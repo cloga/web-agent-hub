@@ -1,0 +1,222 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { MemoryStore } = require('../src/lib/store');
+const { isWorkOrderTimeout } = require('../src/lib/superMaster');
+const { recoverTimedOutWorkOrder } = require('../src/lib/superMasterTimeout');
+const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+
+async function fixture() {
+  const store = new MemoryStore();
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  const ownerSession = await store.createSession({
+    sessionId: 'sm', memberId: 'owner', hostId: 'old', isSuperMaster: true,
+  });
+  const workOrder = await store.createWorkOrder('sm', {
+    workOrderId: 'original', taskType: 'implementation', status: 'failed',
+    prompt: 'Fix only api; preserve all permission boundaries.',
+    acceptanceCriteria: ['All tests pass'], targetHostIds: ['old'],
+    dispatchedBySuperMasterSessionId: 'sm',
+    configSnapshot: { projectRepo: { repo: 'example/project' }, executionMode: 'autopilot' },
+    nodes: { old: { status: 'failed', error: 'Copilot SDK turn timed out after 2400s', workspacePath: 'C:\\repo' } },
+    pivotRoot: { roomId: 'sm', workOrderId: 'original' }, boundedPivot: { count: 1 },
+  });
+  const hosts = [
+    { hostId: 'old', online: true, activeTurnsCount: 3 },
+    { hostId: 'healthy', online: true, activeTurnsCount: 0 },
+    { hostId: 'broken', online: true, health: 'failed', activeTurnsCount: 0 },
+  ];
+  const calls = [];
+  const dispatch = async ({ body }) => {
+    calls.push(body);
+    const child = await store.createWorkOrder('sm', {
+      ...body, workOrderId: 'replacement', status: 'running',
+      continuationOf: body.continuationOf, pivotRoot: workOrder.pivotRoot,
+    });
+    return { status: 201, jsonBody: { workOrder: child } };
+  };
+  const run = (extra = {}) => recoverTimedOutWorkOrder({
+    store, workOrder, ownerSession, member, hosts, dispatch, nowMs: Date.now(), ...extra,
+  });
+  return { store, member, ownerSession, workOrder, hosts, calls, run, dispatch };
+}
+
+test('timeout detection requires terminal timeout evidence, not an arbitrary failure or prompt mention', () => {
+  for (const patch of [
+    { status: 'timed_out' }, { status: 'failed', timedOut: true },
+    { status: 'failed', error: 'SDK exceeded 2400s' },
+    { status: 'failed', nodes: { worker: { status: 'timed_out' } } },
+    { status: 'failed', nodes: { worker: { error: 'Timed out after 2401 seconds' } } },
+    { status: 'failed', error: 'SDK exceeded 2500 seconds' },
+    { status: 'failed', error: 'SDK timeout after 2400000ms' },
+  ]) assert.equal(isWorkOrderTimeout(patch), true, JSON.stringify(patch));
+  for (const patch of [
+    { status: 'running', timedOut: true }, { status: 'completed', error: 'timeout' },
+    { status: 'failed', prompt: 'Implement timeout after 2400s' },
+    { status: 'failed', error: 'Permission denied' },
+    { status: 'failed', error: 'network timed out after 20s' },
+  ]) assert.equal(isWorkOrderTimeout(patch), false, JSON.stringify(patch));
+});
+
+test('one automatic continuation retains scope and criteria, selects low load and archives without claiming verified', async () => {
+  const f = await fixture();
+  const result = await f.run();
+  assert.equal(result.handled, true);
+  assert.equal(f.calls.length, 1);
+  const body = f.calls[0];
+  assert.equal(body.targetHostId, 'healthy');
+  assert.deepEqual(body.projectRepo, f.workOrder.configSnapshot.projectRepo);
+  assert.deepEqual(body.acceptanceCriteria, f.workOrder.acceptanceCriteria);
+  assert.equal(body.executionMode, 'autopilot');
+  assert.deepEqual(body.continuationOf, f.workOrder.pivotRoot);
+  assert.match(body.prompt, /2400s/);
+  assert.match(body.prompt, /worktree/);
+  assert.match(body.prompt, /Fix only api/);
+  const old = await f.store.getWorkOrder('sm', 'original');
+  assert.deepEqual(old.supersededBy, { roomId: 'sm', workOrderId: 'replacement' });
+  assert.equal(old.verificationStatus, 'superseded');
+  assert.equal(old.boundedPivot.count, 1);
+  assert.equal(old.timeoutContinuation.count, 1);
+  assert.equal(classifyWorkOrder(old), 'completed_digest');
+  assert.equal(old.verifiedAt, undefined);
+  await f.run();
+  assert.equal(f.calls.length, 1);
+});
+
+test('concurrent sweeps consume one durable root budget and dispatch once', async () => {
+  const f = await fixture();
+  await Promise.all([f.run(), f.run(), f.run()]);
+  assert.equal(f.calls.length, 1);
+});
+
+test('descendant timeout cannot reset the root continuation or bounded pivot budget', async () => {
+  const f = await fixture();
+  await f.run();
+  const child = await f.store.getWorkOrder('sm', 'replacement');
+  await f.store.createWorkOrder('sm', {
+    ...child, status: 'failed', error: 'SDK timed_out', configSnapshot: f.workOrder.configSnapshot,
+  });
+  const result = await f.run({ workOrder: await f.store.getWorkOrder('sm', 'replacement') });
+  assert.equal(result.handled, false);
+  assert.equal(result.exhausted, true);
+  assert.match(result.suggestion, /2.*PR/);
+  assert.equal(f.calls.length, 1);
+});
+
+test('pre-existing manual replacement suppresses redispatch and retires the old timeout', async () => {
+  const f = await fixture();
+  await f.store.createWorkOrder('sm', {
+    workOrderId: 'manual', status: 'running', continuationOf: f.workOrder.pivotRoot,
+  });
+
+  await f.run();
+  assert.equal(f.calls.length, 0);
+  assert.equal((await f.store.getWorkOrder('sm', 'original')).supersededBy.workOrderId, 'manual');
+});
+
+test('a visible replacement in another authorized owner session also suppresses redispatch', async () => {
+  const f = await fixture();
+  const replacement = await f.store.createWorkOrder('other_sm', {
+    workOrderId: 'original', status: 'running', continuationOf: f.workOrder.pivotRoot,
+  });
+  await f.run({ replacementOrders: [replacement] });
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual((await f.store.getWorkOrder('sm', 'original')).supersededBy, {
+    roomId: 'other_sm', workOrderId: 'original',
+  });
+});
+
+test('policy rejection leaves old order visible with explicit cause; no healthy host does not consume budget', async () => {
+  const f = await fixture();
+  const offline = await f.run({ hosts: [] });
+  assert.equal(offline.handled, false);
+  assert.equal((await f.store.getWorkOrder('sm', 'original')).timeoutContinuation, undefined);
+  const result = await f.run({ dispatch: async () => ({
+    status: 403, jsonBody: { code: 'HIGH_RISK_APPROVAL_REQUIRED', error: 'Human approval is required.' },
+  }) });
+  assert.equal(result.handled, false);
+  const old = await f.store.getWorkOrder('sm', 'original');
+  assert.equal(old.supersededBy, undefined);
+  assert.equal(old.timeoutContinuation.state, 'blocked');
+  assert.match(result.reason, /HIGH_RISK_APPROVAL_REQUIRED/);
+});
+
+test('crashed dispatch resumes with the same idempotency key after the lease expires', async () => {
+  const f = await fixture();
+  const nowMs = Date.now();
+  let firstKey;
+  await assert.rejects(f.run({ nowMs, dispatch: async ({ body }) => {
+    firstKey = body.dispatchKey;
+    throw new Error('Storage temporarily unavailable');
+  } }), /temporarily unavailable/);
+  const pending = await f.run({ nowMs: nowMs + 1000 });
+  assert.equal(pending.handled, true);
+  assert.equal(f.calls.length, 0);
+  await f.run({ nowMs: nowMs + 180001 });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].dispatchKey, firstKey);
+});
+
+test('continuation preserves ordered append restrictions and refuses truncation of effective instructions', async () => {
+  const f = await fixture();
+  await f.store.mutateWorkOrder('sm', 'original', () => ({
+    patch: { appends: [
+      { content: 'Restrict all remaining edits to API only.', status: 'completed' },
+      { content: 'Verifier rework: add the missing ACL regression.', status: 'failed' },
+    ] },
+  }));
+  await f.run();
+  assert.match(f.calls[0].prompt, /Restrict all remaining edits to API only/);
+  assert.match(f.calls[0].prompt, /Verifier rework: add the missing ACL regression/);
+  const large = await fixture();
+  await large.store.mutateWorkOrder('sm', 'original', () => ({
+    patch: { appends: [{ content: 'a'.repeat(24000), status: 'failed' }] },
+  }));
+  const result = await large.run();
+  assert.equal(result.handled, false);
+  assert.match(result.reason, /history exceeds/);
+  assert.equal(large.calls.length, 0);
+  assert.equal((await large.store.getWorkOrder('sm', 'original')).supersededBy, undefined);
+});
+
+test('crash between root finalization and retirement converges without a stuck preparing fence', async (t) => {
+  const f = await fixture();
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  let crash = true;
+  t.mock.method(f.store, 'mutateWorkOrder', async (roomId, workOrderId, callback) => {
+    return mutate(roomId, workOrderId, (latest) => {
+      const change = callback(latest);
+      if (crash && change.patch?.supersededBy) {
+        crash = false;
+        throw new Error('Crash before retirement');
+      }
+      return change;
+    });
+  });
+  await assert.rejects(f.run(), /Crash before retirement/);
+  const root = await f.store.getWorkOrder('sm', 'original');
+  assert.equal(root.timeoutContinuation.state, 'dispatched');
+  assert.equal(root.supersededBy, undefined);
+  await f.run();
+  assert.equal(f.calls.length, 1);
+  assert.equal((await f.store.getWorkOrder('sm', 'original')).supersededBy.workOrderId, 'replacement');
+});
+
+test('internal verifier, pending approval, missing lineage, active append and non-implementation fail closed', async () => {
+  for (const patch of [
+    { sessionRole: 'super_master_verifier' }, { pendingHumanApproval: true },
+    { pivotRoot: { roomId: 'missing', workOrderId: 'missing' } },
+    { taskType: 'review' }, { appends: [{ status: 'running' }] },
+    { humanResolvedAt: new Date().toISOString() }, { pendingApproval: true },
+  ]) {
+    const f = await fixture();
+    const candidate = { ...f.workOrder, ...patch };
+    await f.store.createWorkOrder('sm', candidate);
+    if (patch.pivotRoot) await assert.rejects(f.run({ workOrder: candidate }), /lineage/);
+    else {
+      await f.run({ workOrder: candidate });
+      assert.equal(f.calls.length, 0, JSON.stringify(patch));
+    }
+  }
+});

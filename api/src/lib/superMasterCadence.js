@@ -1,0 +1,322 @@
+'use strict';
+
+const { randomUUID, createHash } = require('node:crypto');
+const { loadMembers, canMemberAccessAgentNode } = require('./auth');
+const { sanitizeId } = require('./protocol');
+const { scanSuperMasterProactive, loadProactiveScope, DAY_MS } = require('./superMasterProactive');
+const { resolveReadonlyCapability } = require('./superMaster');
+
+const LEASE_MS = 5 * 60000;
+const MAX_ACTIONS = 3;
+const MAX_RECORDS = 8;
+const MAX_STATE_BYTES = 28000;
+const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 40);
+const READONLY_BOUNDARY = 'READONLY L1. No external communications, mail or Teams. '
+  + 'Do not modify files, profiles, configuration, skills, credentials or permissions; do not install, authenticate, restart or upgrade. '
+  + 'Do not read private conversations. Use only authorized metadata and at most 3 readonly checks within 5 minutes. '
+  + 'Return one short evidence-based report; any repair boundary remains unapproved.';
+const DEFINITIONS = Object.freeze([
+  { taskId: 'daily_proactive', title: 'Daily proactive scan', intervalMs: DAY_MS },
+  { taskId: 'weekly_dreaming', title: 'Weekly Dreaming', intervalMs: 7 * DAY_MS },
+]);
+
+async function authoritativeSession(store, member, knownSessions) {
+  const sessions = knownSessions || await store.listSessionsForMember(member.memberId, false);
+  // Settings belong to the member, not the current host route. ACL changes must
+  // not silently select a fresh session and reset a disabled automation switch.
+  return sessions.filter((s) => s.memberId === member.memberId && s.isSuperMaster
+    && s.sessionRole !== 'super_master_verifier')
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+      || a.sessionId.localeCompare(b.sessionId))[0] || null;
+}
+
+function stateOf(session) {
+  const previous = session?.superMasterCadence || {};
+  const tasks = {};
+  for (const def of DEFINITIONS) {
+    tasks[def.taskId] = { enabled: true, ...(previous.tasks?.[def.taskId] || {}) };
+  }
+  return { ...previous, version: 2, tasks, actions: { ...(previous.actions || {}) } };
+}
+
+function patchFor(state) {
+  if (Buffer.byteLength(JSON.stringify(state)) > MAX_STATE_BYTES) {
+    throw new Error('Cadence state exceeds its 28000-byte bounded session budget.');
+  }
+  return { superMasterCadence: state };
+}
+
+function publicState(session) {
+  const state = stateOf(session);
+  return {
+    ownerSessionId: session?.sessionId || null, mode: 'active',
+    tasks: DEFINITIONS.map((def) => {
+      const task = state.tasks[def.taskId];
+      return {
+        ...def, source: 'server', enabled: task.enabled !== false,
+        readonly: def.taskId === 'weekly_dreaming', lastSuccessAt: task.lastSuccessAt || null,
+        nextDueAt: task.lastSuccessAt
+          ? new Date(Date.parse(task.lastSuccessAt) + def.intervalMs).toISOString() : null,
+      };
+    }),
+  };
+}
+
+async function getSuperMasterCadence({ store, member }) {
+  return publicState(await authoritativeSession(store, member));
+}
+
+async function setSuperMasterCadence({ store, member, settings }) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)
+    || Object.keys(settings).length === 0 || Object.entries(settings).some(([id, enabled]) =>
+      !DEFINITIONS.some((d) => d.taskId === id) || typeof enabled !== 'boolean')) {
+    const error = new Error('Supply daily_proactive and/or weekly_dreaming boolean switches.');
+    error.status = 400;
+    throw error;
+  }
+  const session = await authoritativeSession(store, member);
+  if (!session) {
+    const error = new Error('A member-owned Super Master session is required.');
+    error.status = 409;
+    throw error;
+  }
+  const updated = await store.mutateSession(session.sessionId, (latest) => {
+    const state = stateOf(latest);
+    for (const [id, enabled] of Object.entries(settings)) state.tasks[id].enabled = enabled;
+    return { patch: patchFor(state) };
+  });
+  if (!updated.session) throw new Error('Cadence owner disappeared during settings update.');
+  return publicState(updated.session);
+}
+
+async function claimTask(store, ownerSession, def, nowMs) {
+  const token = randomUUID();
+  const { session, result } = await store.mutateSession(ownerSession.sessionId, (latest) => {
+    const state = stateOf(latest);
+    const task = state.tasks[def.taskId];
+    if (task.enabled === false || (Date.parse(task.leaseUntil || '') || 0) > nowMs
+      || (task.lastSuccessAt && nowMs < Date.parse(task.lastSuccessAt) + def.intervalMs)) {
+      return { abort: true, result: null };
+    }
+    task.claimToken = token;
+    task.leaseUntil = new Date(nowMs + LEASE_MS).toISOString();
+    return { patch: patchFor(state), result: token };
+  });
+  if (!session) throw new Error('Cadence owner disappeared during task claim.');
+  return result;
+}
+
+async function completeTask(store, ownerSession, def, token, result, nowMs) {
+  const updated = await store.mutateSession(ownerSession.sessionId, (latest) => {
+    const state = stateOf(latest);
+    const task = state.tasks[def.taskId];
+    if (task.claimToken !== token) return { abort: true, result: false };
+    delete task.claimToken;
+    delete task.leaseUntil;
+    task.lastSuccessAt = new Date(nowMs).toISOString();
+    task.result = result;
+    return { patch: patchFor(state), result: true };
+  });
+  if (!updated.session) throw new Error('Cadence owner disappeared during task completion.');
+  return updated.result;
+}
+
+function routeReadonly(scope, project = '') {
+  const candidates = scope.hosts.filter((host) => host.online
+    && ['copilot-cli', 'dsh'].includes(host.adapterType)
+    && !host.readonlyFailure
+    && ![host, host.capabilities || {}, host.controlPlane || {}].some((signals) =>
+      signals.readonly === false || signals.readonlyCapable === false
+      || (host.adapterType === 'copilot-cli' && signals.sdkAvailable === false)
+      || (host.adapterType === 'dsh' && signals.scopedTools === false))
+    && !(host.adapterType === 'copilot-cli'
+      && resolveReadonlyCapability(host).sdkAvailable === false)
+    && host.capabilities?.github !== false && !['failed', 'unhealthy'].includes(host.health))
+    .sort((a, b) => Number(a.busy) - Number(b.busy)
+      || a.activeTurnsCount - b.activeTurnsCount || a.hostId.localeCompare(b.hostId));
+  for (const host of candidates) {
+    const workspace = (host.workspaceTree || []).find((ws) => /^[\w.-]+\/[\w.-]+$/.test(ws.git?.repo || '')
+      && (!project || ws.git.repo.toLowerCase() === project.toLowerCase()));
+    if (workspace) return {
+      hostId: host.hostId, projectRepo: { repo: workspace.git.repo.toLowerCase() },
+      readiness: resolveReadonlyCapability(host).readonlyCapable === true ? 'confirmed' : 'runtime_preflight',
+    };
+  }
+  throw new Error('No healthy ACL-visible readonly Super Master route with a matching project is available.');
+}
+
+function readonlyBody(scope, finding, dreaming = false) {
+  const route = routeReadonly(scope, finding.projectRepo);
+  const metadata = dreaming ? {
+    sessions: scope.accessibleSessions.slice(0, 4).map((s) => ({
+      sessionId: s.sessionId, hostId: s.hostId || '', kind: s.kind || 'direct',
+    })),
+    purpose: 'Readonly weekly Dreaming: synthesize operational patterns and bounded recommendations.',
+  } : {
+    subjectHostId: finding.targetHostId, defect: finding.defect, projectRepo: finding.projectRepo || '',
+    summary: finding.summary,
+  };
+  const prompt = `${READONLY_BOUNDARY}\n${JSON.stringify(metadata)}`;
+  if (prompt.length > 1800) throw new Error('Readonly cadence prompt exceeds its bounded metadata budget.');
+  return {
+    title: dreaming ? 'Weekly readonly Dreaming' : `Readonly diagnosis: ${finding.defect}`,
+    prompt, targetHostId: route.hostId, projectRepo: route.projectRepo,
+    executionMode: 'readonly', taskType: 'readonly',
+    acceptanceCriteria: [
+      'Report only evidence supported by authorized metadata or bounded readonly checks.',
+      'No writes, profile changes, external communications, authentication, installation or restarts.',
+    ],
+    automationMeta: {
+      kind: dreaming ? 'dreaming' : 'proactive_repair', riskTier: 'L1',
+      operation: dreaming ? 'dreaming' : 'diagnosis', dedupeKey: finding.dedupeKey,
+      subjectHostId: finding.targetHostId, readiness: route.readiness,
+    },
+  };
+}
+
+async function reserveAction(store, ownerSession, def, taskToken, finding, body, nowMs) {
+  const key = hash(def.taskId === 'weekly_dreaming'
+    ? ['dreaming', ownerSession.sessionId] : [finding.targetHostId, finding.defect]);
+  const token = randomUUID();
+  const result = await store.mutateSession(ownerSession.sessionId, (latest) => {
+    const state = stateOf(latest);
+    if (state.tasks[def.taskId].claimToken !== taskToken || state.tasks[def.taskId].enabled === false) {
+      return { abort: true, result: null };
+    }
+    for (const [id, record] of Object.entries(state.actions)) {
+      if (record.doneAt && Date.parse(record.doneAt) <= nowMs - DAY_MS) delete state.actions[id];
+    }
+    const old = state.actions[key];
+    if ((old?.doneAt && Date.parse(old.doneAt) > nowMs - DAY_MS)
+      || (old?.leaseUntil && Date.parse(old.leaseUntil) > nowMs)) return { abort: true, result: null };
+    if (!old && Object.keys(state.actions).length >= MAX_RECORDS) {
+      throw new Error('Cadence action capacity reached; unresolved reservations cannot be discarded.');
+    }
+    const record = old || {
+      dispatchKey: `sm_auto_${hash([ownerSession.sessionId, key, token])}`,
+      taskId: def.taskId, finding, body: typeof body === 'function' ? body() : body || null,
+      startedAt: new Date(nowMs).toISOString(),
+    };
+    record.token = token;
+    record.leaseUntil = new Date(nowMs + LEASE_MS).toISOString();
+    if (record.body) record.body.dispatchKey = record.dispatchKey;
+    state.actions[key] = record;
+    return { patch: patchFor(state), result: { key, record } };
+  });
+  if (!result.session) throw new Error('Cadence owner disappeared while reserving an action.');
+  return result.result;
+}
+
+async function finishAction(store, ownerSession, reservation, nowMs) {
+  const { session, result } = await store.mutateSession(ownerSession.sessionId, (latest) => {
+    const state = stateOf(latest);
+    const record = state.actions[reservation.key];
+    if (record?.token !== reservation.record.token) return { abort: true, result: false };
+    state.actions[reservation.key] = {
+      dispatchKey: record.dispatchKey, dedupeKey: record.finding.dedupeKey,
+      doneAt: new Date(nowMs).toISOString(),
+    };
+    return { patch: patchFor(state), result: true };
+  });
+  if (!session || !result) throw new Error('Cadence action completion lost its persistent CAS fence.');
+}
+
+async function executeAction({ store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair }) {
+  const isRepair = finding.autoFixable && ['timeout_recovery', 'verification_reconcile'].includes(finding.repairOperation);
+  const body = isRepair ? null : () => readonlyBody(scope, finding, def.taskId === 'weekly_dreaming');
+  const reservation = await reserveAction(store, ownerSession, def, token, finding, body, nowMs);
+  if (!reservation) return null;
+  const planned = reservation.record;
+  if (planned.body) {
+    if (typeof dispatch !== 'function') throw new Error('A gated dispatch callback is required for readonly cadence orders.');
+    const pinned = scope.hosts.find((h) => h.hostId === planned.body.targetHostId);
+    if (!pinned || routeReadonly({ hosts: [pinned] }, planned.body.projectRepo.repo).hostId !== pinned.hostId) {
+      throw new Error('The durable readonly dispatch route is no longer healthy or authorized.');
+    }
+    const response = await dispatch({ store, ownerSession, member, body: planned.body });
+    if (!(response?.status >= 200 && response.status < 300) || !response.jsonBody?.workOrder?.workOrderId) {
+      const code = String(response?.jsonBody?.code || 'INVALID_DISPATCH_RESPONSE').slice(0, 80);
+      const detail = String(response?.jsonBody?.error || 'No durable work order returned.').replace(/[\r\n]/g, ' ').slice(0, 400);
+      const error = new Error(`Automatic readonly dispatch rejected (${Number(response?.status) || 'invalid response'}): ${code}: ${detail}`);
+      error.code = code;
+      error.status = response?.status;
+      throw error;
+    }
+  } else {
+    if (typeof repair !== 'function') throw new Error('An idempotent backend repair callback is required for safe recovery.');
+    const current = scope.orders.find(({ order, session }) => session.sessionId === planned.finding.roomId
+      && order.workOrderId === planned.finding.workOrderId);
+    if (!current) throw new Error('The durable repair reference is no longer in the authorized work-order scope.');
+    const response = await repair({
+      finding: { ...planned.finding, dispatchKey: planned.dispatchKey },
+      ownerSession: current.session, member,
+    });
+    const repaired = response?.jsonBody?.workOrder;
+    if (!(response?.status >= 200 && response.status < 300) || !repaired?.workOrderId
+      || (planned.finding.defect === 'orphan_timeout'
+        && repaired.workOrderId === planned.finding.workOrderId
+        && (!repaired.roomId || repaired.roomId === planned.finding.roomId))) {
+      throw new Error('Backend repair was blocked or did not confirm a durable repair/replacement.');
+    }
+  }
+  await finishAction(store, ownerSession, reservation, nowMs);
+  return planned.body ? 'dispatched' : 'repaired';
+}
+
+async function runSuperMasterCadence({
+  store, nowMs = Date.now(), dispatch, repair, members = loadMembers(), triggerHostId,
+}) {
+  if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
+  if (triggerHostId !== undefined && (!triggerHostId || sanitizeId(triggerHostId) !== triggerHostId)) {
+    throw new Error('triggerHostId must be a nonempty sanitized authenticated host ID.');
+  }
+  const triggerNode = triggerHostId && typeof store.listAgentNodes === 'function'
+    ? (await store.listAgentNodes()).find((n) => n.agentId === triggerHostId) : null;
+  const outcome = { completed: 0, dispatched: 0, repaired: 0, mode: 'active' };
+  for (const member of members) {
+    const sessions = await store.listSessionsForMember(member.memberId, false);
+    if (triggerHostId && (!canMemberAccessAgentNode(member, triggerHostId, triggerNode)
+      || !sessions.some((s) => s.memberId === member.memberId && s.isSuperMaster
+        && s.sessionRole !== 'super_master_verifier' && s.hostId === triggerHostId))) continue;
+    const ownerSession = await authoritativeSession(store, member, sessions);
+    if (!ownerSession) continue;
+    for (const def of DEFINITIONS) {
+      const token = await claimTask(store, ownerSession, def, nowMs);
+      if (!token) continue;
+      const scan = await scanSuperMasterProactive({ store, member, nowMs });
+      const scope = await loadProactiveScope(store, member, nowMs);
+      const daily = def.taskId === 'daily_proactive';
+      const current = await store.getSession(ownerSession.sessionId);
+      if (!current) throw new Error('Cadence owner disappeared during action reconciliation.');
+      const pending = Object.values(stateOf(current).actions).filter((record) => !record.doneAt
+        && (record.taskId || (record.finding.defect === 'weekly_dreaming' ? 'weekly_dreaming' : 'daily_proactive')) === def.taskId)
+        .map((record) => record.finding);
+      const fresh = daily ? scan.findings.filter((f) =>
+        !f.recentlyDispatched && (f.autoFixable || f.category === 'unhealthy_host'))
+        .sort((a, b) => Number(b.autoFixable) - Number(a.autoFixable) || a.dedupeKey.localeCompare(b.dedupeKey))
+        : [{ targetHostId: ownerSession.hostId, defect: 'weekly_dreaming', dedupeKey: `dreaming_${hash(member.memberId)}` }];
+      const candidates = [...pending, ...fresh];
+      let actions = 0;
+      for (const finding of candidates) {
+        if (actions >= (daily ? MAX_ACTIONS : 1)) break;
+        const action = await executeAction({
+          store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair,
+        });
+        if (action) { outcome[action]++; actions++; }
+      }
+      const latest = await store.getSession(ownerSession.sessionId);
+      if (!latest || Object.values(stateOf(latest).actions).some((record) => !record.doneAt
+        && (record.taskId || (record.finding.defect === 'weekly_dreaming' ? 'weekly_dreaming' : 'daily_proactive')) === def.taskId)) {
+        throw new Error('Cadence still has unresolved durable actions; task completion is deferred.');
+      }
+      const result = {
+        generatedAt: scan.generatedAt, findings: scan.findings.slice(0, 8),
+        totalFindings: scan.findings.length, truncated: scan.findings.length > 8, actions,
+      };
+      if (await completeTask(store, ownerSession, def, token, result, nowMs)) outcome.completed++;
+    }
+  }
+  return outcome;
+}
+
+module.exports = { runSuperMasterCadence, getSuperMasterCadence, setSuperMasterCadence };

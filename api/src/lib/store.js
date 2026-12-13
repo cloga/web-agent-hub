@@ -1,0 +1,3798 @@
+'use strict';
+
+const { isDeployed, allowDevDefaults } = require('./deploymentEnvironment');
+const crypto = require('node:crypto');
+const { sanitizeId } = require('./protocol');
+const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
+const azureOperations = require('./azureOperations');
+const { sanitizeGithubAuth, sanitizeGithubConfig } = require('./githubAuth');
+const githubOperations = require('./githubOperations');
+const { normalizeHostCapacity } = require('./hostCapacity');
+const anomalyInbox = require('./anomalyInbox');
+
+function superMasterMemoryPartition(memberId) {
+  if (typeof memberId !== 'string' || !memberId) throw new Error('Invalid memberId');
+  return `sm_memory:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
+}
+
+const TABLES = Object.freeze({
+  HOSTS: 'WebAgentHubHosts',
+  SESSIONS: 'WebAgentHubSessions',
+  MESSAGES: 'WebAgentHubMessages',
+  AUTH: 'WebAgentHubAuth',
+});
+
+const BLOB_CONTAINER = process.env.HUB_BLOB_CONTAINER || 'web-agent-hub';
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB inline Function upload
+const MAX_DIRECT_ATTACHMENT_BYTES = 100 * 1024 * 1024; // 100 MB direct Blob SAS upload
+// Azure Table Storage single String property limit is 64 KiB (32,768 UTF-16 code units).
+// Keep each chunk safely below 32,768 chars, and offload ultra-large messages (> 336K chars) to Blob.
+const MESSAGE_TABLE_CHUNK_CHARS = 28000;
+const MESSAGE_TABLE_MAX_CHUNKS = 12;
+
+function compareMessages(a, b) {
+  const sa = Number(a.seq) || 0, sb = Number(b.seq) || 0;
+  return sa > 0 && sb > 0 && sa !== sb ? sa - sb
+    : String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.messageId).localeCompare(String(b.messageId));
+}
+
+function messagePage(messages, totalCount, hasMore) {
+  return {
+    messages, hasMore, oldestMessageId: messages[0]?.messageId || null,
+    nextBeforeCursor: messages[0]?.messageId || null,
+    nextAfterCursor: messages.at(-1)?.messageId || null, totalCount,
+  };
+}
+
+function contextPressurePatch(session, message) {
+  if (!session.isSuperMaster) return {};
+  const { formatHandoverMessage } = require('./superMaster');
+  const pointer = message.role === 'system' && (message.dispatchMeta?.workOrderId || message.superMasterVerificationMeta?.workOrderId);
+  return {
+    contextMessages: (session.contextMessages || 0) + (['user', 'assistant'].includes(message.role) ? 1 : 0),
+    contextBytes: (session.contextBytes || 0) + Buffer.byteLength(pointer ? formatHandoverMessage(message) : String(message.content || '')),
+  };
+}
+
+function messageExecutionMeta(message) {
+  return {
+    ...(typeof message.durationMs === 'number' && Number.isFinite(message.durationMs)
+      && message.durationMs >= 0 && message.durationMs <= 86400000
+      ? { durationMs: Math.round(message.durationMs) } : {}),
+    ...(typeof message.timedOut === 'boolean' ? { timedOut: message.timedOut } : {}),
+  };
+}
+
+function packMessagePayloadForTable(rawJson) {
+  const text = String(rawJson || '');
+  if (text.length <= MESSAGE_TABLE_CHUNK_CHARS) {
+    return { mode: 'inline', fields: { payloadJson: text } };
+  }
+
+  const chunkCount = Math.ceil(text.length / MESSAGE_TABLE_CHUNK_CHARS);
+  if (chunkCount <= MESSAGE_TABLE_MAX_CHUNKS) {
+    const fields = { payloadJson: '', payloadChunkCount: chunkCount };
+    for (let i = 0; i < chunkCount; i += 1) {
+      fields[`payloadChunk${i}`] = text.slice(i * MESSAGE_TABLE_CHUNK_CHARS, (i + 1) * MESSAGE_TABLE_CHUNK_CHARS);
+    }
+    return { mode: 'chunked', fields };
+  }
+  return { mode: 'blob', fields: { payloadJson: '' } };
+}
+
+function packSessionPayloadForTable(session) {
+  const packed = packMessagePayloadForTable(JSON.stringify(session));
+  if (packed.mode === 'blob') throw new Error('Session metadata exceeds the bounded Table entity budget.');
+  return packed.fields;
+}
+
+function unpackMessagePayloadFromTable(entity) {
+  if (!entity || typeof entity !== 'object') return { mode: 'inline', json: '' };
+  if (entity.payloadBlobKey) {
+    return { mode: 'blob', blobKey: String(entity.payloadBlobKey) };
+  }
+  const chunkCount = Number(entity.payloadChunkCount || 0);
+  if (Number.isInteger(chunkCount) && chunkCount > 0) {
+    let combined = '';
+    for (let i = 0; i < chunkCount; i += 1) {
+      const part = entity[`payloadChunk${i}`];
+      if (typeof part === 'string') combined += part;
+    }
+    return { mode: 'chunked', json: combined };
+  }
+  return { mode: 'inline', json: typeof entity.payloadJson === 'string' ? entity.payloadJson : '' };
+}
+
+const ALLOWED_MIME_TYPES = Object.freeze({
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'application/pdf': 'pdf',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+  'text/csv': 'csv',
+  'text/tab-separated-values': 'tsv',
+  'text/html': 'html',
+  'text/css': 'css',
+  'text/xml': 'xml',
+  'application/xml': 'xml',
+  'text/yaml': 'yaml',
+  'application/yaml': 'yaml',
+  'application/x-yaml': 'yaml',
+  'application/toml': 'toml',
+  'text/x-toml': 'toml',
+  'text/javascript': 'js',
+  'application/javascript': 'js',
+  'application/x-javascript': 'js',
+  'text/typescript': 'ts',
+  'application/typescript': 'ts',
+  'text/x-python': 'py',
+  'application/x-python-code': 'py',
+  'text/x-sh': 'sh',
+  'application/x-sh': 'sh',
+  'text/x-powershell': 'ps1',
+  'application/sql': 'sql',
+  'text/x-sql': 'sql',
+  'application/json': 'json',
+  'application/zip': 'zip',
+  'application/x-zip-compressed': 'zip',
+  'application/msword': 'doc',
+  'application/vnd.ms-powerpoint': 'ppt',
+  'application/vnd.ms-excel': 'xls',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+});
+
+const EXTENSION_TO_MIME = Object.freeze({
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  log: 'text/plain',
+  ini: 'text/plain',
+  cfg: 'text/plain',
+  conf: 'text/plain',
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+  csv: 'text/csv',
+  tsv: 'text/tab-separated-values',
+  html: 'text/html',
+  htm: 'text/html',
+  css: 'text/css',
+  xml: 'application/xml',
+  yaml: 'text/yaml',
+  yml: 'text/yaml',
+  toml: 'application/toml',
+  json: 'application/json',
+  js: 'text/javascript',
+  mjs: 'text/javascript',
+  cjs: 'text/javascript',
+  jsx: 'text/javascript',
+  ts: 'text/typescript',
+  tsx: 'text/typescript',
+  py: 'text/x-python',
+  sh: 'text/x-sh',
+  bash: 'text/x-sh',
+  zsh: 'text/x-sh',
+  ps1: 'text/x-powershell',
+  bat: 'text/plain',
+  cmd: 'text/plain',
+  sql: 'application/sql',
+  go: 'text/plain',
+  rs: 'text/plain',
+  java: 'text/plain',
+  kt: 'text/plain',
+  c: 'text/plain',
+  cpp: 'text/plain',
+  cc: 'text/plain',
+  h: 'text/plain',
+  hpp: 'text/plain',
+  cs: 'text/plain',
+  rb: 'text/plain',
+  php: 'text/plain',
+  swift: 'text/plain',
+  r: 'text/plain',
+  tex: 'text/plain',
+  diff: 'text/plain',
+  patch: 'text/plain',
+  zip: 'application/zip',
+  doc: 'application/msword',
+  ppt: 'application/vnd.ms-powerpoint',
+  xls: 'application/vnd.ms-excel',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+});
+
+function sanitizeRelativePath(rawPath) {
+  const cleaned = String(rawPath || '')
+    .replace(/\\/g, '/')
+    .replace(/\0/g, '')
+    .trim();
+  if (!cleaned) return '';
+  const parts = cleaned
+    .split('/')
+    .map((part) => part.trim())
+    .filter((part) => part && part !== '.' && part !== '..' && !part.includes(':'));
+  if (parts.length === 0) return '';
+  return parts.join('/').slice(0, 200);
+}
+
+function resolveAttachmentType(declaredMime, filename = '') {
+  let mime = String(declaredMime || '').toLowerCase().split(';')[0].trim();
+  if (mime === 'image/svg+xml') {
+    throw new Error(`Unsupported attachment MIME type: ${mime}`);
+  }
+  if (!ALLOWED_MIME_TYPES[mime]) {
+    const extMatch = String(filename || '').toLowerCase().match(/\.([a-z0-9]{1,10})$/);
+    if (extMatch && EXTENSION_TO_MIME[extMatch[1]]) {
+      mime = EXTENSION_TO_MIME[extMatch[1]];
+    }
+  }
+  const ext = ALLOWED_MIME_TYPES[mime];
+  if (!ext) {
+    throw new Error(`Unsupported attachment MIME type: ${mime || 'unknown'}`);
+  }
+  return { mime, ext };
+}
+
+function validateAttachmentMetadata({ filename = '', mime = '', size = 0, maxBytes = MAX_DIRECT_ATTACHMENT_BYTES }) {
+  const numSize = Number(size);
+  if (!Number.isFinite(numSize) || numSize <= 0) {
+    throw new Error('Attachment size must be a positive number.');
+  }
+  if (numSize > maxBytes) {
+    throw new Error(`Attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit.`);
+  }
+  return resolveAttachmentType(mime, filename);
+}
+
+function validateAttachmentBuffer(buffer, declaredMime, filename = '') {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error('Attachment payload is empty.');
+  }
+  if (buffer.length > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`Attachment exceeds ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB limit.`);
+  }
+  const { mime, ext } = resolveAttachmentType(declaredMime, filename);
+  if (mime === 'image/png' && !(buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47)) {
+    throw new Error('Invalid PNG header.');
+  }
+  if (mime === 'image/jpeg' && !(buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff)) {
+    throw new Error('Invalid JPEG header.');
+  }
+  if (mime === 'image/webp' && buffer.subarray(0, 4).toString('ascii') !== 'RIFF') {
+    throw new Error('Invalid WebP header.');
+  }
+  if (mime === 'image/gif' && !buffer.subarray(0, 6).toString('ascii').startsWith('GIF8')) {
+    throw new Error('Invalid GIF header.');
+  }
+  if (mime === 'application/pdf' && buffer.subarray(0, 4).toString('ascii') !== '%PDF') {
+    throw new Error('Invalid PDF header.');
+  }
+  if (ext === 'zip' && !(buffer[0] === 0x50 && buffer[1] === 0x4b && (buffer[2] === 0x03 || buffer[2] === 0x05))) {
+    throw new Error('Invalid ZIP header.');
+  }
+  return { mime, ext };
+}
+
+function buildContentDisposition(filename, mime, fallbackId = 'download') {
+  const raw = String(filename || fallbackId).replace(/[\r\n"]/g, '_');
+  const asciiFallback = raw.replace(/[^\x20-\x7e]/g, '_').replace(/^[_\s.]+$/, '') || String(fallbackId || 'download');
+  const encoded = encodeURIComponent(raw).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const type = String(mime || '').startsWith('image/') ? 'inline' : 'attachment';
+  return `${type}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
+function normalizeBlobPublicBaseUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+function rewriteBlobPublicUrl(rawUrl, publicBaseUrl) {
+  const origin = normalizeBlobPublicBaseUrl(publicBaseUrl);
+  if (!origin) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    return `${origin}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return rawUrl;
+  }
+}
+function parseStorageConnectionString(connectionString) {
+  const parts = {};
+  for (const segment of String(connectionString || '').split(';')) {
+    const idx = segment.indexOf('=');
+    if (idx <= 0) continue;
+    const key = segment.slice(0, idx).trim();
+    const value = segment.slice(idx + 1).trim();
+    if (key) parts[key] = value;
+  }
+  return {
+    accountName: parts.AccountName || '',
+    accountKey: parts.AccountKey || '',
+  };
+}
+
+function escapeOdata(value) {
+  return String(value || '').replace(/'/g, "''");
+}
+
+function hashKey(value) {
+  return crypto.createHash('sha256').update(String(value || ''), 'utf8').digest('hex');
+}
+
+const MAX_HOST_PAYLOAD_CHARS = 28000;
+// Eight concurrent replies each reserve, stage and promote on the same row.
+const SUPER_MASTER_RUN_CAS_ATTEMPTS = 32;
+
+function materializeAskReplies(run, committedAt) {
+  // Use the store's commit time, never an app timestamp taken before a remote write.
+  if (!run?.results?.some((r) => r.pendingReply?.promote)) return run;
+  const committed = Date.parse(committedAt);
+  const deadline = Date.parse(run.deadlineAt);
+  const accepted = Number.isFinite(committed) && committed < deadline;
+  const results = run.results.map((r) => {
+    if (!r.pendingReply?.promote) return r;
+    const { pendingReply, ...target } = r;
+    return accepted ? pendingReply.receipt : target;
+  });
+  if (!run.async || results.some((r) => r.status === 'pending')) return { ...run, results };
+  return {
+    ...run, results,
+    status: results.every((r) => r.status === 'ok') ? 'completed' : 'partial',
+    completedAt: run.completedAt || committedAt,
+  };
+}
+
+function serializeSuperMasterRunEntity(record) {
+  const entity = {
+    partitionKey: 'smr', rowKey: record.runId, sessionId: sanitizeId(record.superMasterSessionId || ''),
+    updatedAt: record.updatedAt, payloadJson: '',
+  };
+  // Leave headroom below Azure's 64 KiB string and 1 MiB entity limits,
+  // including the second round of JSON escaping on the wire.
+  const fits = (value, limit) => Buffer.byteLength(value, 'utf16le') <= limit
+    && Buffer.byteLength(value, 'utf8') <= limit;
+  const serialize = () => {
+    entity.payloadJson = JSON.stringify(record);
+    return fits(entity.payloadJson, 56 * 1024) && fits(JSON.stringify(entity), 256 * 1024);
+  };
+  if (serialize()) return entity;
+  const prefix = (value, limit) => {
+    const text = value.slice(0, limit);
+    return /[\uD800-\uDBFF]$/.test(text) ? text.slice(0, -1) : text;
+  };
+  for (const [answerLimit, sourceLimit, errorLimit] of [
+    [1200, 120, 240], [800, 80, 240], [400, 40, 240], [120, 16, 120], [2, 0, 80],
+  ]) {
+    const trim = (r) => ({
+      ...r,
+      ...(typeof r.answer === 'string' ? { answer: prefix(r.answer, answerLimit) } : {}),
+      ...(typeof r.error === 'string' ? { error: prefix(r.error, errorLimit) } : {}),
+      ...(Array.isArray(r.sources) ? {
+        sources: sourceLimit ? r.sources.map((s) => prefix(s, sourceLimit)).filter(Boolean) : [],
+      } : {}),
+    });
+    if (!Array.isArray(record.results)) break;
+    record.results = record.results.map((r) => r.pendingReply?.receipt
+      ? { ...trim(r), pendingReply: { ...r.pendingReply, receipt: trim(r.pendingReply.receipt) } }
+      : trim(r));
+    if (serialize()) return entity;
+  }
+  throw new Error('Super Master run exceeds storage budget.');
+}
+const MAX_WORK_ORDER_PAYLOAD_CHARS = 28000;
+
+function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CHARS) {
+  if (!record || JSON.stringify(record).length <= maxChars) return record;
+  const next = JSON.parse(JSON.stringify(record));
+  const trimFields = (roleLimit, previewLimit, promptLimit) => {
+    if (next.configSnapshot && next.configSnapshot.nodes && typeof next.configSnapshot.nodes === 'object') {
+      for (const snap of Object.values(next.configSnapshot.nodes)) {
+        if (snap && typeof snap.rolePrompt === 'string' && snap.rolePrompt.length > roleLimit) {
+          snap.rolePrompt = `${snap.rolePrompt.slice(0, roleLimit)}…`;
+        }
+      }
+    }
+    if (next.nodes && typeof next.nodes === 'object') {
+      for (const n of Object.values(next.nodes)) {
+        if (n && typeof n.resultPreview === 'string' && n.resultPreview.length > previewLimit) {
+          n.resultPreview = `${n.resultPreview.slice(0, previewLimit)}…`;
+        }
+      }
+    }
+    if (typeof next.prompt === 'string' && next.prompt.length > promptLimit) {
+      next.prompt = `${next.prompt.slice(0, promptLimit)}…`;
+    }
+  };
+  for (const [rLim, pLim, prLim] of [
+    [1200, 1200, 4000],
+    [400, 600, 2000],
+    [120, 240, 1000],
+    [0, 120, 400],
+  ]) {
+    trimFields(rLim, pLim, prLim);
+    if (JSON.stringify(next).length <= maxChars) return next;
+  }
+  return next;
+}
+
+function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
+  if (Object.hasOwn(record, 'githubAuth')) {
+    record = { ...record, githubAuth: sanitizeGithubAuth(record.githubAuth) };
+    if (JSON.stringify(record).length > maxChars && record.githubAuth) {
+      record.githubAuth = { ...record.githubAuth, profiles: [...record.githubAuth.profiles] };
+      while (JSON.stringify(record).length > maxChars && record.githubAuth.profiles.length) record.githubAuth.profiles.pop();
+      if (JSON.stringify(record).length > maxChars) delete record.githubAuth;
+    }
+  }
+  if (Object.hasOwn(record, 'azureAuth')) {
+    record = { ...record, azureAuth: sanitizeAzureAuth(record.azureAuth) };
+    // Azure inventory is optional; do not displace live workspace/session state for it.
+    if (JSON.stringify(record).length > maxChars && record.azureAuth) {
+      record.azureAuth = { ...record.azureAuth, profiles: record.azureAuth.profiles.map((profile) => ({ ...profile, subscriptions: [] })) };
+      while (JSON.stringify(record).length > maxChars && record.azureAuth.profiles.length) record.azureAuth.profiles.pop();
+      if (JSON.stringify(record).length > maxChars) delete record.azureAuth;
+    }
+  }
+  if (JSON.stringify(record).length <= maxChars) return record;
+
+  let next = {
+    ...record,
+    models: Array.isArray(record.models) ? [...record.models] : [],
+    workspaces: Array.isArray(record.workspaces) ? [...record.workspaces] : [],
+    workspaceTree: Array.isArray(record.workspaceTree)
+      ? record.workspaceTree.map((ws) => ({
+        ...ws,
+        sessions: Array.isArray(ws.sessions) ? ws.sessions.map((s) => ({ ...s })) : [],
+      }))
+      : [],
+  };
+
+  // Pass 1: progressively trim sessions per workspace
+  for (const cap of [12, 8, 5, 3, 1, 0]) {
+    if (JSON.stringify(next).length <= maxChars) return next;
+    next.workspaceTree = next.workspaceTree.map((ws) => ({
+      ...ws,
+      title: String(ws.title || '').slice(0, 40),
+      path: String(ws.path || '').slice(0, 120),
+      sessions: ws.sessions.slice(0, cap).map((s) => ({
+        ...s,
+        title: String(s.title || '').slice(0, 48),
+      })),
+    }));
+  }
+
+  // Pass 2: drop trailing workspaces if still over budget
+  while (next.workspaceTree.length > 0 && JSON.stringify(next).length > maxChars) {
+    next.workspaceTree.pop();
+  }
+
+  // Pass 3: trim models / workspaces / scheduledTasks / mcpServers lists if still over budget
+  while (next.models.length > 0 && JSON.stringify(next).length > maxChars) {
+    next.models.pop();
+  }
+  while (next.workspaces.length > 0 && JSON.stringify(next).length > maxChars) {
+    next.workspaces.pop();
+  }
+  if (Array.isArray(next.scheduledTasks)) {
+    next.scheduledTasks = [...next.scheduledTasks];
+    while (next.scheduledTasks.length > 0 && JSON.stringify(next).length > maxChars) {
+      next.scheduledTasks.pop();
+    }
+  }
+  if (Array.isArray(next.mcpServers)) {
+    next.mcpServers = [...next.mcpServers];
+    while (next.mcpServers.length > 0 && JSON.stringify(next).length > maxChars) {
+      next.mcpServers.pop();
+    }
+  }
+
+  return next;
+}
+
+function sanitizeHiddenWorkspaces(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [memberKey, list] of Object.entries(raw)) {
+    const mid = sanitizeId(memberKey);
+    if (!mid || !Array.isArray(list)) continue;
+    const cleaned = Array.from(new Set(list.map((id) => String(id || '').trim().slice(0, 80)).filter(Boolean)));
+    if (cleaned.length > 0) out[mid] = cleaned.slice(0, 50);
+  }
+
+  return out;
+}
+
+function sanitizeAgentLabels(raw) {
+  return Array.isArray(raw) ? [...new Set(raw.filter((value) => typeof value === 'string'
+    && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/.test(value)))].slice(0, 16) : [];
+}
+
+function normalizeReplyToMeta(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const messageId = sanitizeId(raw.messageId);
+  if (!messageId) return null;
+  const roleRaw = String(raw.role || '').trim().toLowerCase();
+  const role = ['user', 'assistant', 'system'].includes(roleRaw) ? roleRaw : roleRaw.slice(0, 20);
+  const senderName = String(raw.senderName || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const snippet = String(raw.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 280);
+  return {
+    messageId,
+    role,
+    senderName,
+    snippet,
+  };
+}
+
+async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
+  const { session: previous } = await store.mutateSession(sessionId, (latest) => {
+    if (!latest.isSuperMaster || latest.sessionRole === 'super_master_verifier') {
+      throw new Error('Only a primary Super Master session can roll over.');
+    }
+    if (latest.nextSessionId || latest.rolloverTargetId) return { abort: true };
+    if (Object.keys(latest.superMasterActiveTurns || {}).length) throw new Error('Super Master has active turns.');
+    return { patch: {
+      rolloverTargetId: `s_${crypto.randomBytes(8).toString('hex')}`,
+      rolloverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+    } };
+  });
+  if (!previous) throw new Error('Super Master session not found.');
+  const targetId = previous.nextSessionId || previous.rolloverTargetId;
+  // The intent lives on the old row so a failed create/archive can resume without a second successor.
+  let session = await store.getSession(targetId);
+  if (!session) {
+    const configKeys = ['memberId', 'hostId', 'title', 'agentType', 'workspaceKey', 'workspaceId',
+      'workspaceTitle', 'workspacePath', 'preferredModel', 'allowPeerMessages', 'blockedPeerSessionIds', 'azureContext'];
+    const config = Object.fromEntries(configKeys.filter((key) => previous[key] !== undefined).map((key) => [key, previous[key]]));
+    session = await store.createSession({
+      ...config, sessionId: targetId, isSuperMaster: true, sessionRole: 'super_master',
+      previousSessionId: previous.sessionId, handoverSummary: previous.rolloverSummary || handoverSummary,
+      ifNotExists: true,
+    });
+  }
+  if (session.previousSessionId !== previous.sessionId || session.memberId !== previous.memberId) {
+    throw new Error('Super Master successor lineage does not match the rollover intent.');
+  }
+  const archived = await store.updateSession(sessionId, {
+    archivedAt: previous.archivedAt || new Date().toISOString(), nextSessionId: targetId,
+    rolloverSummary: '', superMasterActiveTurns: {},
+  });
+  return { session, previousSession: archived };
+}
+
+class MemoryStore {
+  async recordAnomaly(input, now = Date.now()) {
+    this.anomalies ||= new Map();
+    const record = anomalyInbox.normalizeAnomaly(input, now);
+    const old = this.anomalies.get(record.anomalyId);
+    if (old) { record.occurrences += old.occurrences; record.firstSeenAt = old.firstSeenAt; }
+    this.anomalies.set(record.anomalyId, record);
+    const sorted = [...this.anomalies.values()].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+    for (const r of sorted) {
+      if (Date.parse(r.lastSeenAt) < now - anomalyInbox.TTL_MS || sorted.indexOf(r) >= anomalyInbox.MAX_RECORDS) this.anomalies.delete(r.anomalyId);
+    }
+    return structuredClone(record);
+  }
+
+  async listAnomalies() {
+    return structuredClone([...(this.anomalies || new Map()).values()]
+      .filter((r) => Date.parse(r.lastSeenAt) >= Date.now() - anomalyInbox.TTL_MS));
+  }
+
+  async enablePatrolPreset(memberId, task) {
+    this.patrolPresets ||= new Map();
+    const key = `${memberId}:${task.taskId}`;
+    if (!this.patrolPresets.has(key)) this.patrolPresets.set(key, structuredClone(task));
+    return structuredClone(this.patrolPresets.get(key));
+  }
+
+  async listPatrolPresets(memberId) {
+    return structuredClone([...(this.patrolPresets || new Map())]
+      .filter(([key]) => key.startsWith(`${memberId}:`)).map(([, task]) => task));
+  }
+  constructor() {
+    this.hosts = new Map();
+    this.sessions = new Map();
+    this.messages = new Map();
+    this.blobs = new Map();
+    this.invites = new Map();
+    this.hostPairings = new Map();
+    this.challenges = new Map();
+    this.qrLogins = new Map();
+    this.passkeys = new Map();
+    this.agentNodes = new Map();
+    this.shares = new Map();
+    this.workOrders = new Map();
+    this._workOrderVersions = new Map();
+    this.bulkResolveRequests = new Map();
+    this.superMasterRuns = new Map();
+    this.superMasterPolicies = new Map();
+    this.superMasterMemory = new Map();
+    this.azureConfigs = new Map();
+    this.azureOperations = new Map();
+    this.githubConfigs = new Map();
+    this.githubOperations = new Map();
+    this.githubStatus = new Map();
+    this.pendingTurns = new Map();
+    this.queueOutboxes = new Map();
+    this.games = new Map();
+  }
+
+  async upsertHost(host) {
+    const now = new Date().toISOString();
+    const existing = this.hosts.get(host.hostId) || {};
+    const merged = {
+      ...existing,
+      ...host,
+      ...normalizeHostCapacity(host),
+      workspaceTree: Array.isArray(host.workspaceTree)
+        ? host.workspaceTree
+        : (Array.isArray(existing.workspaceTree) ? existing.workspaceTree : []),
+      mcpServers: Array.isArray(host.mcpServers)
+        ? host.mcpServers
+        : (Array.isArray(existing.mcpServers) ? existing.mcpServers : []),
+      scheduledTasks: Array.isArray(host.scheduledTasks)
+        ? host.scheduledTasks
+        : (Array.isArray(existing.scheduledTasks) ? existing.scheduledTasks : []),
+      updatedAt: now,
+      lastSeenAt: now,
+    };
+    const record = fitHostRecordToBudget(merged);
+    this.hosts.set(host.hostId, record);
+    return record;
+  }
+
+  async listHosts() {
+    return Array.from(this.hosts.values());
+  }
+
+  async deleteHost(hostId) {
+    return this.hosts.delete(sanitizeId(hostId));
+  }
+
+  async putQueueOutbox(sessionId, outboxId, payload) {
+    const key = `${sanitizeId(sessionId)}:${sanitizeId(outboxId)}`;
+    if (!this.queueOutboxes.has(key)) {
+      this.queueOutboxes.set(key, structuredClone({ ...payload, sessionId, outboxId }));
+    }
+    return structuredClone(this.queueOutboxes.get(key));
+  }
+
+  async getQueueOutbox(sessionId, outboxId) {
+    return structuredClone(this.queueOutboxes.get(`${sanitizeId(sessionId)}:${sanitizeId(outboxId)}`) || null);
+  }
+
+  async listQueueOutboxes(sessionId) {
+    return [...this.queueOutboxes.values()].filter((r) => r.sessionId === sessionId)
+      .map(({ outboxId, createdAt }) => ({ outboxId, createdAt }));
+  }
+
+  async deleteQueueOutbox(sessionId, outboxId) {
+    this.queueOutboxes.delete(`${sanitizeId(sessionId)}:${sanitizeId(outboxId)}`);
+  }
+
+  async cleanupQueueOutboxBlobs() {}
+
+  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000 } = {}) {
+    const safeHostId = sanitizeId(hostId);
+    const safeTurnId = sanitizeId(turnId || (envelope && envelope.turnId));
+    if (!safeHostId || !safeTurnId || !envelope || typeof envelope !== 'object') return null;
+    envelope = await require('./authRouting').prepareHostEnvelope(this, safeHostId, envelope);
+    const now = Date.now();
+    const boundedTtl = Math.max(30 * 1000, Math.min(7 * 86400000, Number(ttlMs) || 15 * 60 * 1000));
+    const record = {
+      hostId: safeHostId,
+      turnId: safeTurnId,
+      sessionId: sanitizeId(envelope.sessionId || ''),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + boundedTtl).toISOString(),
+      envelope,
+    };
+    let bucket = this.pendingTurns.get(safeHostId);
+    if (!bucket) {
+      bucket = new Map();
+      this.pendingTurns.set(safeHostId, bucket);
+    }
+    bucket.set(safeTurnId, record);
+    return { ...record };
+  }
+
+  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '' } = {}) {
+    const safeHostId = sanitizeId(hostId);
+    if (!safeHostId) return [];
+    const bucket = this.pendingTurns.get(safeHostId);
+    if (!bucket || bucket.size === 0) return [];
+    const out = [];
+    for (const [tid, rec] of bucket.entries()) {
+      const exp = Date.parse(rec.expiresAt || '');
+      if (Number.isFinite(exp) && exp <= now) {
+        bucket.delete(tid);
+        continue;
+      }
+      if (!sessionId || rec.sessionId === sessionId) out.push({ ...rec });
+    }
+    out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    const cap = Math.max(1, Math.min(50, Number(limit) || 20));
+    return out.slice(0, cap);
+  }
+
+  async getPendingTurn(hostId, turnId) {
+    const bucket = this.pendingTurns.get(sanitizeId(hostId));
+    const record = bucket && bucket.get(sanitizeId(turnId));
+    return record && Date.parse(record.expiresAt) > Date.now() ? structuredClone(record) : null;
+  }
+
+  async ackPendingTurn(hostId, turnId) {
+    const safeHostId = sanitizeId(hostId);
+    const safeTurnId = sanitizeId(turnId);
+    if (!safeHostId || !safeTurnId) return false;
+    const bucket = this.pendingTurns.get(safeHostId);
+    if (!bucket) return false;
+    return bucket.delete(safeTurnId);
+  }
+
+  async deletePendingTurnsForSession(hostId, sessionId) {
+    const safeHostId = sanitizeId(hostId);
+    const safeSessionId = sanitizeId(sessionId);
+    if (!safeHostId || !safeSessionId) return 0;
+    const bucket = this.pendingTurns.get(safeHostId);
+    if (!bucket) return 0;
+    let removed = 0;
+    for (const [tid, rec] of bucket.entries()) {
+      if (rec && rec.sessionId === safeSessionId) {
+        bucket.delete(tid);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  async createSession({
+    sessionId,
+    memberId,
+    hostId,
+    title,
+    agentType = 'dsh',
+    kind = 'direct',
+    participants = null,
+    participantConfigs = null,
+    leadHostId = '',
+    autoSummarizeAll = false,
+    maxHops = 5,
+    maxParallelWorkers = 5,
+    projectRepo = null,
+    toolkits = null,
+    workspaceKey,
+    workspaceId = '',
+    workspaceTitle = '',
+    workspacePath = '',
+    dshSessionId = '',
+    sourceSessionId = '',
+    sourceSessionTitle = '',
+    sourceTurnId = '',
+    workOrderId = '',
+    workOrderRoomId = '',
+    isSuperMaster = false,
+    sessionRole = '',
+    parentSuperMasterSessionId = '',
+    targetWorkOrderId = '',
+    targetWorkOrderRoomId = '',
+    verificationRunId = '',
+    preferredModel = '',
+    previousSessionId = '',
+    handoverSummary = '',
+    allowPeerMessages = false,
+    blockedPeerSessionIds = [],
+    azureContext = null,
+    ifNotExists = false,
+  }) {
+    const id = sanitizeId(sessionId) || `s_${crypto.randomBytes(8).toString('hex')}`;
+    if (ifNotExists && this.sessions.has(id)) return this.sessions.get(id);
+    const now = new Date().toISOString();
+    const isRoom = kind === 'room';
+    const superMaster = !isRoom && (Boolean(isSuperMaster) || sessionRole === 'super_master');
+    const cleanLead = sanitizeId(leadHostId);
+    const cleanBlockedPeers = Array.isArray(blockedPeerSessionIds)
+      ? Array.from(new Set(blockedPeerSessionIds.map((sid) => sanitizeId(sid)).filter(Boolean))).slice(0, 50)
+      : [];
+    const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 100);
+    const session = {
+      ...(azureContext ? { azureContext: require('./azureRouting').cleanContext(azureContext) } : {}),
+      sessionId: id,
+      memberId,
+      hostId,
+      agentType,
+      kind: isRoom ? 'room' : 'direct',
+      ...(superMaster ? {
+        isSuperMaster: true,
+        runnerEpoch: 1,
+        activeRunner: { hostId, runnerEpoch: 1 },
+        hostWatermarks: {},
+        previousSessionId: sanitizeId(previousSessionId),
+        handoverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        sessionRole: sessionRole === 'super_master_verifier' ? sessionRole : 'super_master',
+        ...(sessionRole === 'super_master_verifier' ? {
+          hidden: true, localEditPolicy: 'orchestrate_only',
+          parentSuperMasterSessionId: sanitizeId(parentSuperMasterSessionId),
+          targetWorkOrderId: sanitizeId(targetWorkOrderId),
+          targetWorkOrderRoomId: sanitizeId(targetWorkOrderRoomId),
+          verificationRunId: sanitizeId(verificationRunId),
+        } : {}),
+        ...(cleanPreferredModel ? { preferredModel: cleanPreferredModel } : {}),
+      } : {}),
+      ...(isRoom ? {
+        participants: Array.isArray(participants) ? participants.map((p) => sanitizeId(p)).filter(Boolean) : [hostId].filter(Boolean),
+        participantConfigs: (participantConfigs && typeof participantConfigs === 'object' && !Array.isArray(participantConfigs)) ? participantConfigs : {},
+        ...(cleanLead ? { leadHostId: cleanLead } : {}),
+        autoSummarizeAll: Boolean(autoSummarizeAll),
+        maxHops: Number.isFinite(Number(maxHops)) ? Math.max(0, Math.min(20, Math.floor(Number(maxHops)))) : 5,
+        maxParallelWorkers: Number.isFinite(Number(maxParallelWorkers)) ? Math.max(1, Math.min(8, Math.floor(Number(maxParallelWorkers)))) : 5,
+        ...(projectRepo && typeof projectRepo === 'object' ? { projectRepo } : {}),
+        ...(Array.isArray(toolkits) && toolkits.length > 0 ? { toolkits } : {}),
+      } : {}),
+      workspaceKey: workspaceKey || memberId,
+      workspaceId: String(workspaceId || '').slice(0, 80),
+      workspaceTitle: String(workspaceTitle || '').slice(0, 60),
+      workspacePath: String(workspacePath || '').slice(0, 260),
+      dshSessionId: String(dshSessionId || '').slice(0, 100),
+      allowPeerMessages: Boolean(allowPeerMessages),
+      blockedPeerSessionIds: cleanBlockedPeers,
+      ...(sourceSessionId ? { sourceSessionId: sanitizeId(sourceSessionId) } : {}),
+      ...(sourceSessionTitle ? { sourceSessionTitle: String(sourceSessionTitle).slice(0, 80) } : {}),
+      ...(sourceTurnId ? { sourceTurnId: String(sourceTurnId).slice(0, 80) } : {}),
+      ...(workOrderId ? { workOrderId: sanitizeId(workOrderId) } : {}),
+      ...(workOrderRoomId ? { workOrderRoomId: sanitizeId(workOrderRoomId) } : {}),
+      title: String(title || (isRoom ? 'Group Chat' : '新对话')).slice(0, 80),
+      createdAt: now,
+      updatedAt: now,
+      lastMessagePreview: '',
+      messageCount: 0,
+      queuedTurns: [],
+      queueEditLock: null,
+      queueVersion: 0,
+      queueCollapsed: false,
+    };
+    await require('./azureRouting').initializeSessionAzureContext(this, session);
+    this.sessions.set(id, session);
+    return session;
+  }
+
+  async getSession(sessionId) {
+    return this.sessions.get(sessionId) || null;
+  }
+
+  async listSessionsForMember(memberId, includeAll = false) {
+    const all = Array.from(this.sessions.values());
+    const filtered = includeAll ? all : all.filter((s) => s.memberId === memberId);
+    return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async mutateSession(sessionId, mutator, { maxRetries = 8 } = {}) {
+    if (!this._sessionVersions) this._sessionVersions = new Map();
+    const id = sanitizeId(sessionId);
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      const existing = this.sessions.get(id);
+      if (!existing) return { session: null, result: null };
+      const ver = this._sessionVersions.get(id) || 0;
+      const snapshot = JSON.parse(JSON.stringify(existing));
+      const outcome = await mutator(snapshot);
+      if (!outcome || outcome.abort) {
+        return { session: existing, result: outcome ? outcome.result : null };
+      }
+      if ((this._sessionVersions.get(id) || 0) !== ver) {
+        continue;
+      }
+      const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
+      const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+      this.sessions.set(id, updated);
+      this._sessionVersions.set(id, ver + 1);
+      return { session: updated, result: outcome.result !== undefined ? outcome.result : null };
+    }
+    throw new Error('Concurrent session update conflict exceeded retries.');
+  }
+
+  async updateSession(sessionId, patch) {
+    const { session } = await this.mutateSession(sessionId, () => ({ patch }));
+    return session;
+  }
+
+  async rolloverSuperMasterSession(sessionId, handoverSummary) {
+    return rolloverSuperMasterSession(this, sessionId, handoverSummary);
+  }
+
+  async deleteSession(sessionId) {
+    const id = sanitizeId(sessionId);
+    const existed = this.sessions.delete(id);
+    this.messages.delete(id);
+    this.workOrders.delete(id);
+    for (const { outboxId } of await this.listQueueOutboxes(id)) await this.deleteQueueOutbox(id, outboxId);
+    return existed;
+  }
+
+  async createWorkOrder(roomId, workOrder) {
+    const rid = sanitizeId(roomId);
+    const wid = sanitizeId(workOrder && workOrder.workOrderId) || `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const now = new Date().toISOString();
+    const record = {
+      ...workOrder,
+      workOrderId: wid,
+      roomId: rid,
+      createdAt: (workOrder && workOrder.createdAt) || now,
+      updatedAt: now,
+    };
+    let roomMap = this.workOrders.get(rid);
+    if (!roomMap) {
+      roomMap = new Map();
+      this.workOrders.set(rid, roomMap);
+    }
+    roomMap.set(wid, JSON.parse(JSON.stringify(record)));
+    return JSON.parse(JSON.stringify(record));
+  }
+
+  async getWorkOrder(roomId, workOrderId) {
+    const rid = sanitizeId(roomId);
+    const wid = sanitizeId(workOrderId);
+    const roomMap = this.workOrders.get(rid);
+    const rec = roomMap ? roomMap.get(wid) : null;
+    return rec ? JSON.parse(JSON.stringify(rec)) : null;
+  }
+
+  async listWorkOrders(roomId, limit = 50, { includeAll = false } = {}) {
+    const rid = sanitizeId(roomId);
+    const roomMap = this.workOrders.get(rid);
+    if (!roomMap) return [];
+    return Array.from(roomMap.values())
+      .map((r) => JSON.parse(JSON.stringify(r)))
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+      .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
+
+  async getBulkResolveRequest(memberId, key) {
+    return structuredClone(this.bulkResolveRequests.get(JSON.stringify([memberId, key])) || null);
+  }
+
+  async reserveBulkResolveRequest(memberId, key, request) {
+    const id = JSON.stringify([memberId, key]);
+    if (!this.bulkResolveRequests.has(id)) this.bulkResolveRequests.set(id, structuredClone(request));
+    return structuredClone(this.bulkResolveRequests.get(id));
+  }
+
+  async saveSuperMasterRun(run) {
+    const runId = sanitizeId(run && run.runId) || `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const now = new Date(Date.now()).toISOString();
+    const record = {
+      ...run,
+      runId,
+      createdAt: (run && run.createdAt) || now,
+      updatedAt: now,
+    };
+    const snapshot = JSON.parse(JSON.stringify(record));
+    this.superMasterRuns.set(runId, snapshot);
+    return materializeAskReplies(JSON.parse(JSON.stringify(snapshot)), snapshot.updatedAt);
+  }
+
+  async getSuperMasterRun(runId) {
+    const id = sanitizeId(runId);
+    const rec = this.superMasterRuns.get(id);
+    return rec ? materializeAskReplies(JSON.parse(JSON.stringify(rec)), rec.updatedAt) : null;
+  }
+
+  async mutateSuperMasterRun(runId, mutator, { maxRetries = SUPER_MASTER_RUN_CAS_ATTEMPTS } = {}) {
+    const id = sanitizeId(runId);
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      const existing = this.superMasterRuns.get(id);
+      if (!existing) return null;
+      const current = materializeAskReplies(JSON.parse(JSON.stringify(existing)), existing.updatedAt);
+      const next = await mutator(current);
+      if (this.superMasterRuns.get(id) !== existing) continue;
+      if (!next) return current;
+      return this.saveSuperMasterRun(next);
+    }
+    throw new Error('Concurrent Super Master run update conflict exceeded retries.');
+  }
+
+  async listSuperMasterRuns(sessionId = '', limit = 30) {
+    const sid = sanitizeId(sessionId);
+    const items = Array.from(this.superMasterRuns.values())
+      .filter((r) => !sid || r.superMasterSessionId === sid)
+      .map((r) => materializeAskReplies(JSON.parse(JSON.stringify(r)), r.updatedAt))
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    return items.slice(0, Math.max(1, Math.min(100, Number(limit) || 30)));
+  }
+
+  async getSuperMasterPolicy(memberId) {
+    const mid = sanitizeId(memberId);
+    if (!mid) return null;
+    const rec = this.superMasterPolicies.get(mid);
+    return rec ? JSON.parse(JSON.stringify(rec)) : null;
+  }
+
+  async listSuperMasterMemory(memberId) {
+    const items = this.superMasterMemory.get(superMasterMemoryPartition(memberId)) || [];
+    return structuredClone(items);
+  }
+
+  async mutateSuperMasterMemory(memberId, mutator) {
+    const partition = superMasterMemoryPartition(memberId);
+    const items = this.superMasterMemory.get(partition) || [];
+    const next = mutator(structuredClone(items));
+    this.superMasterMemory.set(partition, [...items.filter((item) => item.id !== next.id), structuredClone(next)]);
+    return structuredClone(next);
+  }
+
+  async getAzureConfig(memberId) {
+    const config = this.azureConfigs.get(sanitizeId(memberId));
+    return config ? sanitizeAzureConfig(config) : null;
+  }
+
+  async getGithubConfig(memberId) {
+    const config = this.githubConfigs.get(sanitizeId(memberId));
+    return config ? sanitizeGithubConfig(config) : null;
+  }
+
+  async saveGithubConfig(memberId, config) {
+    const mid = sanitizeId(memberId);
+    if (!mid) throw new Error('Invalid memberId');
+    const safe = sanitizeGithubConfig(config);
+    this.githubConfigs.set(mid, safe);
+    return sanitizeGithubConfig(safe);
+  }
+
+  createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
+  getGithubOperation(id) { return githubOperations.getGithubOperation(this, id); }
+  updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
+  claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }
+  finishGithubStatus(...args) { return githubOperations.finishGithubStatus(this, ...args); }
+  updateGithubProfile(...args) { return githubOperations.updateGithubProfile(this, ...args); }
+
+  createAzureOperation(record) { return azureOperations.createAzureOperation(this, record); }
+  getAzureOperation(id) { return azureOperations.getAzureOperation(this, id); }
+  updateAzureOperation(id, mutate) { return azureOperations.updateAzureOperation(this, id, mutate); }
+
+  async saveAzureConfig(memberId, config) {
+    const mid = sanitizeId(memberId);
+    if (!mid) throw new Error('Invalid memberId');
+    const safe = sanitizeAzureConfig(config);
+    this.azureConfigs.set(mid, safe);
+    return sanitizeAzureConfig(safe);
+  }
+
+  async saveSuperMasterPolicy(memberId, policy) {
+    const mid = sanitizeId(memberId);
+    if (!mid) throw new Error('Invalid memberId');
+    const now = new Date().toISOString();
+    const record = {
+      ...(policy && typeof policy === 'object' ? policy : {}),
+      memberId: mid,
+      updatedAt: (policy && policy.updatedAt) || now,
+    };
+    this.superMasterPolicies.set(mid, JSON.parse(JSON.stringify(record)));
+    return JSON.parse(JSON.stringify(record));
+  }
+
+  async saveGame(game) {
+    const gameId = sanitizeId(game && game.gameId) || `gm_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    if (game.gameType === 'werewolf' || game.gameType === 'sandbox_rpg') {
+      this._gameVersions ||= new Map();
+      const version = this._gameVersions.get(gameId);
+      if (version !== game._storageEtag) {
+        throw Object.assign(new Error('Game changed concurrently; reload and retry.'), { code: 'GAME_CONFLICT' });
+      }
+      this._gameVersions.set(gameId, (version || 0) + 1);
+    }
+    const now = new Date().toISOString();
+    const record = {
+      ...game,
+      gameId,
+      createdAt: (game && game.createdAt) || now,
+      updatedAt: now,
+    };
+    this.games.set(gameId, JSON.parse(JSON.stringify(record)));
+    const saved = JSON.parse(JSON.stringify(record));
+    if (game.gameType === 'werewolf' || game.gameType === 'sandbox_rpg') Object.defineProperty(saved, '_storageEtag', { value: this._gameVersions.get(gameId) });
+    return saved;
+  }
+
+  async getGame(gameId) {
+    const id = sanitizeId(gameId);
+    const rec = this.games.get(id);
+    if (!rec) return null;
+    const game = JSON.parse(JSON.stringify(rec));
+    if (game.gameType === 'werewolf' || game.gameType === 'sandbox_rpg') Object.defineProperty(game, '_storageEtag', { value: this._gameVersions?.get(id) });
+    return game;
+  }
+
+  async listGamesForMember(memberId = '', { includeAll = false, gameType = '', limit = 40 } = {}) {
+    const mid = sanitizeId(memberId);
+    const gtype = String(gameType || '').trim().toLowerCase();
+    const items = Array.from(this.games.values())
+      .filter((g) => {
+        if (!includeAll && mid && g.memberId !== mid) return false;
+        if (gtype && String(g.gameType || '').toLowerCase() !== gtype) return false;
+        return true;
+      })
+      .map((g) => JSON.parse(JSON.stringify(g)))
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    return items.slice(0, Math.max(1, Math.min(100, Number(limit) || 40)));
+  }
+
+  async deleteGame(gameId) {
+    const id = sanitizeId(gameId);
+    if (['werewolf', 'sandbox_rpg'].includes(this.games.get(id)?.gameType)) {
+      this._gameVersions.set(id, this._gameVersions.get(id) + 1);
+    }
+    return this.games.delete(id);
+  }
+
+  async mutateWorkOrder(roomId, workOrderId, mutator, { maxRetries = 8 } = {}) {
+    const rid = sanitizeId(roomId);
+    const wid = sanitizeId(workOrderId);
+    const key = `${rid}:${wid}`;
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      const roomMap = this.workOrders.get(rid);
+      const existing = roomMap ? roomMap.get(wid) : null;
+      if (!existing) return { workOrder: null, result: null };
+      const ver = this._workOrderVersions.get(key) || 0;
+      const snapshot = JSON.parse(JSON.stringify(existing));
+      const outcome = await mutator(snapshot);
+      if (!outcome || outcome.abort) {
+        return { workOrder: JSON.parse(JSON.stringify(existing)), result: outcome ? outcome.result : null };
+      }
+      if ((this._workOrderVersions.get(key) || 0) !== ver) {
+        continue;
+      }
+      const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
+      const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+      roomMap.set(wid, JSON.parse(JSON.stringify(updated)));
+      this._workOrderVersions.set(key, ver + 1);
+      return { workOrder: JSON.parse(JSON.stringify(updated)), result: outcome.result !== undefined ? outcome.result : null };
+    }
+    throw new Error('Concurrent work order update conflict exceeded retries.');
+  }
+
+  async appendMessage(sessionId, message) {
+    const list = this.messages.get(sessionId) || [];
+    const messageId = message.messageId || `m_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const existingIdx = list.findIndex((m) => m.messageId === messageId);
+    const existingSeq = existingIdx >= 0 && Number.isInteger(list[existingIdx].seq) && list[existingIdx].seq > 0
+      ? list[existingIdx].seq
+      : 0;
+    const explicitSeq = Number.isInteger(Number(message.seq)) && Number(message.seq) > 0
+      ? Math.floor(Number(message.seq))
+      : 0;
+    const maxListSeq = list.reduce((mx, m) => Math.max(mx, Number.isInteger(m && m.seq) ? m.seq : 0), 0);
+    const existingSession = this.sessions.get(sessionId);
+    const sessionSeq = Number.isInteger(existingSession && existingSession.messageSeq) ? existingSession.messageSeq : 0;
+    const seq = existingSeq || explicitSeq || (Math.max(maxListSeq, sessionSeq, list.length) + 1);
+    const replyToMeta = normalizeReplyToMeta(message.replyToMeta);
+    const entry = {
+      messageId,
+      seq,
+      sessionId,
+      turnId: message.turnId || '',
+      role: message.role || 'user',
+      content: String(message.content || ''),
+      ...messageExecutionMeta(message),
+      attachments: Array.isArray(message.attachments) ? message.attachments : [],
+      ...(Array.isArray(message.artifacts) && message.artifacts.length > 0 ? { artifacts: message.artifacts } : {}),
+      toolEvents: Array.isArray(message.toolEvents) ? message.toolEvents : [],
+      ...(message.senderType ? { senderType: String(message.senderType).slice(0, 20) } : {}),
+      ...(message.senderId ? { senderId: sanitizeId(message.senderId) } : {}),
+      ...(message.senderName ? { senderName: String(message.senderName).slice(0, 60) } : {}),
+      ...(message.senderAdapterType ? { senderAdapterType: String(message.senderAdapterType).slice(0, 24) } : {}),
+      ...(message.externalSessionId ? { externalSessionId: String(message.externalSessionId).trim().slice(0, 100) } : {}),
+      ...(Number.isFinite(Number(message.hopDepth)) ? { hopDepth: Math.max(0, Math.floor(Number(message.hopDepth))) } : {}),
+      ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
+      ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 80) } : {}),
+      ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
+      ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
+      ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
+      ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
+      ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
+      ...(message.compactMeta ? { compactMeta: { runnerEpoch: message.compactMeta.runnerEpoch } } : {}),
+      ...(message.fromSessionId ? { fromSessionId: sanitizeId(message.fromSessionId) } : {}),
+      ...(message.fromSessionTitle ? { fromSessionTitle: String(message.fromSessionTitle).slice(0, 80) } : {}),
+      ...(message.fromHostId ? { fromHostId: sanitizeId(message.fromHostId) } : {}),
+      ...(message.toSessionId ? { toSessionId: sanitizeId(message.toSessionId) } : {}),
+      ...(message.toSessionTitle ? { toSessionTitle: String(message.toSessionTitle).slice(0, 80) } : {}),
+      ...(message.toHostId ? { toHostId: sanitizeId(message.toHostId) } : {}),
+      ...(message.peerMessageId ? { peerMessageId: sanitizeId(message.peerMessageId) } : {}),
+      ...(message.replyToMessageId ? { replyToMessageId: sanitizeId(message.replyToMessageId) } : {}),
+      ...(replyToMeta ? { replyToMeta } : {}),
+      ...(message.peerDirection ? { peerDirection: String(message.peerDirection).slice(0, 24) } : {}),
+      ...(message.deliveryStatus ? { deliveryStatus: String(message.deliveryStatus).slice(0, 24) } : {}),
+      ...(Number.isFinite(Number(message.peerDepth)) ? { peerDepth: Math.max(0, Math.floor(Number(message.peerDepth))) } : {}),
+      ...(message.peerReason ? { peerReason: String(message.peerReason).slice(0, 60) } : {}),
+      ...(message.superMasterVerificationMeta && typeof message.superMasterVerificationMeta === 'object'
+        ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
+        : {}),
+      createdAt: message.createdAt || new Date().toISOString(),
+    };
+    if (existingIdx >= 0) {
+      list[existingIdx] = entry;
+    } else {
+      list.push(entry);
+    }
+    this.messages.set(sessionId, list);
+    if (existingIdx >= 0 || (list.length > 1 && compareMessages(list.at(-2), entry) > 0)) list.sort(compareMessages);
+    await this.mutateSession(sessionId, (latest) => ({ patch: {
+      lastMessagePreview: entry.content.slice(0, 100),
+      messageSeq: Math.max(latest.messageSeq || 0, seq),
+      messageCount: list.length,
+      ...(existingIdx < 0 ? contextPressurePatch(latest, entry) : {}),
+    } }));
+    return entry;
+  }
+
+  async getMessage(sessionId, messageId) {
+    const safeId = sanitizeId(messageId);
+    if (!safeId) return null;
+    const list = this.messages.get(sessionId) || [];
+    return list.find((m) => m && m.messageId === safeId) || null;
+  }
+
+  async listMessages(sessionId, limit = 100) {
+    const list = this.messages.get(sessionId) || [];
+    const sorted = [...list].sort((a, b) => {
+      const sa = Number.isInteger(a && a.seq) ? a.seq : 0;
+      const sb = Number.isInteger(b && b.seq) ? b.seq : 0;
+      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+      return String((a && a.createdAt) || '').localeCompare(String((b && b.createdAt) || ''));
+    });
+    return sorted.slice(-limit);
+  }
+
+  async listMessagePage(sessionId, { limit = 60, before = '', after = '' } = {}) {
+    const list = this.messages.get(sessionId) || [];
+    if (after) {
+      const cursor = list.findIndex((m) => m.messageId === after);
+      if (cursor < 0) return null;
+      const end = cursor + 1 + limit;
+      return messagePage(list.slice(cursor + 1, end), list.length, end < list.length);
+    }
+    const end = before ? list.findIndex((m) => m.messageId === before) : list.length;
+    if (end < 0) return null;
+    const start = Math.max(0, end - limit);
+    return messagePage(list.slice(start, end), list.length, start > 0);
+  }
+
+  async saveRoomArtifact(sessionId, {
+    artifactId = '',
+    kind = 'report',
+    filename = 'artifact.txt',
+    mime = 'text/plain; charset=utf-8',
+    content = '',
+    buffer = null,
+    createdBy = '',
+  } = {}) {
+    const safeSid = sanitizeId(sessionId);
+    if (!safeSid) throw new Error('Invalid sessionId for artifact.');
+    const buf = Buffer.isBuffer(buffer) ? Buffer.from(buffer) : Buffer.from(String(content || ''), 'utf8');
+    if (buf.length > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`Artifact exceeds ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB limit.`);
+    }
+    const id = sanitizeId(artifactId) || `art_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const safeName = String(filename || `${id}.txt`).replace(/[/\\]/g, '_').slice(0, 120);
+    const safeKind = String(kind || 'report').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 32) || 'report';
+    const safeMime = String(mime || 'text/plain; charset=utf-8').slice(0, 100);
+    const blobKey = `artifacts/${safeSid}/${id}`;
+    const record = {
+      artifactId: id,
+      sessionId: safeSid,
+      blobKey,
+      kind: safeKind,
+      filename: safeName,
+      mime: safeMime,
+      version: 1,
+      sizeBytes: buf.length,
+      sha256,
+      createdBy: sanitizeId(createdBy),
+      createdAt: new Date().toISOString(),
+      buffer: buf,
+    };
+    this.blobs.set(blobKey, record);
+    return {
+      artifactId: record.artifactId,
+      sessionId: record.sessionId,
+      kind: record.kind,
+      filename: record.filename,
+      mime: record.mime,
+      version: record.version,
+      sizeBytes: record.sizeBytes,
+      sha256: record.sha256,
+      createdBy: record.createdBy,
+      createdAt: record.createdAt,
+    };
+  }
+
+  async getRoomArtifact(sessionId, artifactId) {
+    const safeSid = sanitizeId(sessionId);
+    const safeAid = sanitizeId(artifactId);
+    if (!safeSid || !safeAid) return null;
+    const blobKey = `artifacts/${safeSid}/${safeAid}`;
+    return this.blobs.get(blobKey) || null;
+  }
+
+  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '' }) {
+    const { mime: safeMime, ext } = validateAttachmentBuffer(buffer, mime, filename);
+    const id = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
+    const blobKey = `attachments/${sanitizeId(memberId)}/${id}`;
+    const safeName = String(filename || id).slice(0, 120);
+    const safeRelPath = sanitizeRelativePath(relativePath);
+    this.blobs.set(blobKey, {
+      blobKey,
+      memberId,
+      filename: safeName,
+      relativePath: safeRelPath,
+      mime: safeMime,
+      size: buffer.length,
+      buffer: Buffer.from(buffer),
+      createdAt: new Date().toISOString(),
+    });
+    return {
+      attachmentId: id,
+      blobKey,
+      filename: safeName,
+      relativePath: safeRelPath,
+      mime: safeMime,
+      size: buffer.length,
+    };
+  }
+
+  async createAttachmentUploadSas({ memberId, filename, mime, size, relativePath = '' }) {
+    const { mime: safeMime } = validateAttachmentMetadata({
+      filename,
+      mime,
+      size,
+      maxBytes: MAX_ATTACHMENT_BYTES,
+    });
+    return {
+      mode: 'inline',
+      maxBytes: MAX_ATTACHMENT_BYTES,
+      memberId: sanitizeId(memberId),
+      filename: String(filename || 'upload').slice(0, 120),
+      relativePath: sanitizeRelativePath(relativePath),
+      mime: safeMime,
+      size: Number(size),
+    };
+  }
+
+  async getAttachmentDownloadSas() {
+    return null;
+  }
+
+  async getAttachment(memberId, attachmentId) {
+    const safeId = sanitizeId(attachmentId);
+    const blobKey = `attachments/${sanitizeId(memberId)}/${safeId}`;
+    return this.blobs.get(blobKey) || null;
+  }
+
+  async createInvite({ tokenHash, memberId, deviceLabel = '', createdBy = 'owner', ttlSec = 600 }) {
+    const now = Date.now();
+    const record = {
+      inviteId: `inv_${crypto.randomBytes(6).toString('hex')}`,
+      tokenHash,
+      memberId: sanitizeId(memberId),
+      deviceLabel: String(deviceLabel || '').slice(0, 60),
+      createdBy: sanitizeId(createdBy, 'owner'),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+      consumed: false,
+      consumedAt: null,
+    };
+    this.invites.set(tokenHash, record);
+    return { ...record };
+  }
+
+  async getInvite(tokenHash) {
+    const rec = this.invites.get(tokenHash);
+    if (!rec) return null;
+    return { ...rec };
+  }
+
+  async consumeInvite(tokenHash) {
+    const rec = this.invites.get(tokenHash);
+    if (!rec || rec.consumed) return false;
+    if (Date.now() > Date.parse(rec.expiresAt)) return false;
+    rec.consumed = true;
+    rec.consumedAt = new Date().toISOString();
+    this.invites.set(tokenHash, rec);
+    return true;
+  }
+
+  async createHostPairingCode({
+    codeHash,
+    agentId = '',
+    displayName = '',
+    adapterType = 'copilot-cli',
+    allowedMembers = ['owner'],
+    createdBy = 'owner',
+    ttlSec = 600,
+  }) {
+    const now = Date.now();
+    const record = {
+      pairingId: `pair_${crypto.randomBytes(6).toString('hex')}`,
+      codeHash: String(codeHash || ''),
+      agentId: sanitizeId(agentId),
+      displayName: String(displayName || '').trim().slice(0, 60),
+      adapterType: ['dsh', 'copilot-cli', 'other'].includes(adapterType) ? adapterType : 'copilot-cli',
+      allowedMembers: Array.isArray(allowedMembers) && allowedMembers.length > 0
+        ? allowedMembers.map((m) => (m === '*' ? '*' : sanitizeId(m))).filter(Boolean)
+        : ['owner'],
+      createdBy: sanitizeId(createdBy, 'owner'),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+      consumed: false,
+      consumedAt: null,
+    };
+    this.hostPairings.set(record.codeHash, record);
+    return { ...record };
+  }
+
+  async getHostPairingCode(codeHash) {
+    const rec = this.hostPairings.get(String(codeHash || ''));
+    if (!rec) return null;
+    return { ...rec };
+  }
+
+  async consumeHostPairingCode(codeHash) {
+    const rec = this.hostPairings.get(String(codeHash || ''));
+    if (!rec || rec.consumed) return null;
+    if (Date.now() > Date.parse(rec.expiresAt)) return null;
+    rec.consumed = true;
+    rec.consumedAt = new Date().toISOString();
+    this.hostPairings.set(rec.codeHash, rec);
+    return { ...rec };
+  }
+
+  async createChallenge({ challenge, type, memberId = '', inviteTokenHash = '', deviceLabel = '', ttlSec = 300 }) {
+    const now = Date.now();
+    const key = hashKey(challenge);
+    const record = {
+      challenge,
+      type,
+      memberId: sanitizeId(memberId),
+      inviteTokenHash: String(inviteTokenHash || ''),
+      deviceLabel: String(deviceLabel || '').slice(0, 60),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+    };
+    this.challenges.set(key, record);
+    return { ...record };
+  }
+
+  async consumeChallenge(challenge) {
+    const key = hashKey(challenge);
+    const rec = this.challenges.get(key);
+    if (!rec) return null;
+    this.challenges.delete(key);
+    if (Date.now() > Date.parse(rec.expiresAt)) return null;
+    return { ...rec };
+  }
+
+  async createQrLogin({ tokenHash, pollSecretHash, deviceHint = '', ttlSec = 120 }) {
+    const now = Date.now();
+    const record = {
+      tokenHash: String(tokenHash),
+      pollSecretHash: String(pollSecretHash),
+      deviceHint: String(deviceHint || '').slice(0, 80),
+      status: 'pending',
+      approvedMemberId: '',
+      consumed: false,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+    };
+    this.qrLogins.set(record.tokenHash, record);
+    return { ...record };
+  }
+
+  async getQrLogin(tokenHash) {
+    const rec = this.qrLogins.get(String(tokenHash || ''));
+    return rec ? { ...rec } : null;
+  }
+
+  async decideQrLogin(tokenHash, { approve, memberId }) {
+    const rec = this.qrLogins.get(String(tokenHash || ''));
+    if (!rec || rec.status !== 'pending' || rec.consumed) return null;
+    if (Date.now() > Date.parse(rec.expiresAt)) return null;
+    rec.status = approve ? 'approved' : 'rejected';
+    rec.approvedMemberId = approve ? sanitizeId(memberId) : '';
+    rec.decidedAt = new Date().toISOString();
+    this.qrLogins.set(rec.tokenHash, rec);
+    return { ...rec };
+  }
+
+  async consumeQrLogin(tokenHash, pollSecretHash) {
+    const rec = this.qrLogins.get(String(tokenHash || ''));
+    if (!rec || rec.consumed || rec.status !== 'approved') return null;
+    if (Date.now() > Date.parse(rec.expiresAt)) return null;
+    const a = Buffer.from(String(rec.pollSecretHash || ''), 'utf8');
+    const b = Buffer.from(String(pollSecretHash || ''), 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    rec.consumed = true;
+    rec.consumedAt = new Date().toISOString();
+    this.qrLogins.set(rec.tokenHash, rec);
+    return { ...rec };
+  }
+
+  async savePasskey({ credentialId, memberId, publicKeyJwk, alg, signCount = 0, deviceLabel = '', transports = [] }) {
+    const now = new Date().toISOString();
+    const record = {
+      credentialId: String(credentialId),
+      memberId: sanitizeId(memberId),
+      publicKeyJwk,
+      alg: Number(alg || -7),
+      signCount: Number(signCount || 0),
+      deviceLabel: String(deviceLabel || '未命名设备').slice(0, 60),
+      transports: Array.isArray(transports) ? transports.map(String) : [],
+      createdAt: now,
+      lastUsedAt: now,
+    };
+    this.passkeys.set(hashKey(credentialId), record);
+    return { ...record };
+  }
+
+  async getPasskey(credentialId) {
+    const rec = this.passkeys.get(hashKey(credentialId));
+    return rec ? { ...rec } : null;
+  }
+
+  async listPasskeys(memberId = null) {
+    const all = Array.from(this.passkeys.values()).map((r) => ({ ...r }));
+    const filtered = memberId ? all.filter((r) => r.memberId === sanitizeId(memberId)) : all;
+    return filtered.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async updatePasskeyUsage(credentialId, signCount) {
+    const key = hashKey(credentialId);
+    const rec = this.passkeys.get(key);
+    if (!rec) return null;
+    rec.signCount = Number(signCount || rec.signCount || 0);
+    rec.lastUsedAt = new Date().toISOString();
+    this.passkeys.set(key, rec);
+    return { ...rec };
+  }
+
+  async deletePasskey(credentialId) {
+    return this.passkeys.delete(hashKey(credentialId));
+  }
+
+  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects }) {
+    const id = sanitizeId(agentId);
+    if (!id) throw new Error('Invalid agentId.');
+    const now = new Date().toISOString();
+    const prev = this.agentNodes.get(id);
+    const record = {
+      agentId: id,
+      enabled: enabled === undefined ? !(prev && prev.enabled === false) : enabled === true,
+      displayName: String(displayName || id).slice(0, 60),
+      adapterType: String(adapterType || 'dsh').slice(0, 30),
+      tokenHash: tokenHash || (prev && prev.tokenHash) || '',
+      allowedMembers: Array.isArray(allowedMembers)
+        ? Array.from(new Set(allowedMembers.map((m) => (m === '*' ? '*' : sanitizeId(m))).filter(Boolean)))
+        : [],
+      hiddenWorkspaces: hiddenWorkspaces !== undefined
+        ? sanitizeHiddenWorkspaces(hiddenWorkspaces)
+        : sanitizeHiddenWorkspaces(prev && prev.hiddenWorkspaces),
+      createdAt: (prev && prev.createdAt) || now,
+      updatedAt: now,
+      tokenRotatedAt: tokenHash ? now : ((prev && prev.tokenRotatedAt) || now),
+      roles: sanitizeAgentLabels(roles === undefined ? prev && prev.roles : roles),
+      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects),
+    };
+    this.agentNodes.set(id, record);
+    return { ...record };
+  }
+
+  async getAgentNode(agentId) {
+    const rec = this.agentNodes.get(sanitizeId(agentId));
+    return rec ? { ...rec } : null;
+  }
+
+  async listAgentNodes() {
+    return Array.from(this.agentNodes.values())
+      .map((r) => ({ ...r }))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async deleteAgentNode(agentId) {
+    const id = sanitizeId(agentId);
+    this.hosts.delete(id);
+    return this.agentNodes.delete(id);
+  }
+
+  async createShare({ tokenHash, sessionId, title, sharedBy, messages = [], ttlSec = 7 * 86400 }) {
+    const now = Date.now();
+    const record = {
+      shareId: `shr_${crypto.randomBytes(6).toString('hex')}`,
+      tokenHash,
+      sessionId: sanitizeId(sessionId),
+      title: String(title || '分享的对话').slice(0, 100),
+      sharedBy: String(sharedBy || '管理员').slice(0, 40),
+      messages: Array.isArray(messages) ? messages : [],
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+    };
+    this.shares.set(tokenHash, record);
+    return { ...record };
+  }
+
+  async getShare(tokenHash) {
+    const rec = this.shares.get(tokenHash);
+    if (!rec) return null;
+    if (Date.now() > Date.parse(rec.expiresAt)) return null;
+    return { ...rec };
+  }
+}
+
+class AzureStorageStore {
+  async recordAnomaly(input, now = Date.now()) {
+    await this._ensureInit();
+    const record = anomalyInbox.normalizeAnomaly(input, now);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      let old;
+      try { old = await this.sessionsTable.getEntity('anomaly', record.anomalyId); }
+      catch (error) { if (error.statusCode !== 404) throw error; }
+      const previous = old ? JSON.parse(old.payloadJson) : null;
+      const next = { ...record, occurrences: (previous?.occurrences || 0) + 1, firstSeenAt: previous?.firstSeenAt || record.firstSeenAt };
+      const entity = { partitionKey: 'anomaly', rowKey: record.anomalyId, payloadJson: JSON.stringify(next) };
+      try {
+        if (old) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: old.etag });
+        else await this.sessionsTable.createEntity(entity);
+      } catch (error) {
+        if ([409, 412].includes(error.statusCode)) continue;
+        throw error;
+      }
+      const records = [];
+      for await (const row of this.sessionsTable.listEntities({ queryOptions: { filter: "PartitionKey eq 'anomaly'" } })) {
+        records.push({ row, record: JSON.parse(row.payloadJson) });
+      }
+      records.sort((a, b) => b.record.lastSeenAt.localeCompare(a.record.lastSeenAt));
+      for (let i = 0; i < records.length; i++) {
+        const { row, record: r } = records[i];
+        if (i < anomalyInbox.MAX_RECORDS && Date.parse(r.lastSeenAt) >= now - anomalyInbox.TTL_MS) continue;
+        try { await this.sessionsTable.deleteEntity('anomaly', row.rowKey, { etag: row.etag }); }
+        catch (error) { if (![404, 412].includes(error.statusCode)) throw error; }
+      }
+      return next;
+    }
+    throw new Error('Concurrent anomaly update exceeded retries.');
+  }
+
+  async listAnomalies() {
+    await this._ensureInit();
+    const records = [];
+    for await (const row of this.sessionsTable.listEntities({ queryOptions: { filter: "PartitionKey eq 'anomaly'" } })) {
+      const record = JSON.parse(row.payloadJson);
+      if (Date.parse(record.lastSeenAt) >= Date.now() - anomalyInbox.TTL_MS) records.push(record);
+    }
+    return records;
+  }
+
+  async enablePatrolPreset(memberId, task) {
+    await this._ensureInit();
+    const partitionKey = `patrol_${sanitizeId(memberId)}`;
+    try { await this.sessionsTable.createEntity({ partitionKey, rowKey: task.taskId, payloadJson: JSON.stringify(task) }); }
+    catch (error) { if (error.statusCode !== 409) throw error; }
+    return JSON.parse((await this.sessionsTable.getEntity(partitionKey, task.taskId)).payloadJson);
+  }
+
+  async listPatrolPresets(memberId) {
+    await this._ensureInit();
+    const tasks = [];
+    for await (const row of this.sessionsTable.listEntities({ queryOptions: { filter: `PartitionKey eq 'patrol_${sanitizeId(memberId)}'` } })) tasks.push(JSON.parse(row.payloadJson));
+    return tasks;
+  }
+  createAzureOperation(record) { return azureOperations.createAzureOperation(this, record); }
+  getAzureOperation(id) { return azureOperations.getAzureOperation(this, id); }
+  updateAzureOperation(id, mutate) { return azureOperations.updateAzureOperation(this, id, mutate); }
+
+  constructor(connectionString, { blobPublicBaseUrl = '' } = {}) {
+    const { TableClient } = require('@azure/data-tables');
+    const { BlobServiceClient, StorageSharedKeyCredential } = require('@azure/storage-blob');
+    this.hostsTable = TableClient.fromConnectionString(connectionString, TABLES.HOSTS);
+    this.sessionsTable = TableClient.fromConnectionString(connectionString, TABLES.SESSIONS);
+    this.messagesTable = TableClient.fromConnectionString(connectionString, TABLES.MESSAGES);
+    this.authTable = TableClient.fromConnectionString(connectionString, TABLES.AUTH);
+    this.blobContainer = BlobServiceClient.fromConnectionString(connectionString).getContainerClient(BLOB_CONTAINER);
+    const { accountName, accountKey } = parseStorageConnectionString(connectionString);
+    this.storageCredential = accountName && accountKey
+      ? new StorageSharedKeyCredential(accountName, accountKey)
+      : null;
+    this.blobPublicBaseUrl = normalizeBlobPublicBaseUrl(blobPublicBaseUrl);
+    this._initialized = false;
+  }
+
+  async _ensureInit() {
+    if (this._initialized) return;
+    await Promise.all([
+      this.hostsTable.createTable().catch(() => {}),
+      this.sessionsTable.createTable().catch(() => {}),
+      this.messagesTable.createTable().catch(() => {}),
+      this.authTable.createTable().catch(() => {}),
+      this.blobContainer.createIfNotExists().catch(() => {}),
+    ]);
+    this._initialized = true;
+  }
+
+  async upsertHost(host, { maxRetries = 8 } = {}) {
+    await this._ensureInit();
+    const safeHostId = sanitizeId(host.hostId);
+    const supportsCas = typeof this.hostsTable?.updateEntity === 'function'
+      && typeof this.hostsTable?.createEntity === 'function';
+    const buildEntity = (existingPayload) => {
+      const now = new Date().toISOString();
+      const parsed = existingPayload || {};
+      const workspaceTree = Array.isArray(host.workspaceTree)
+        ? host.workspaceTree
+        : (Array.isArray(parsed.workspaceTree) ? parsed.workspaceTree : []);
+      const mcpServers = Array.isArray(host.mcpServers)
+        ? host.mcpServers
+        : (Array.isArray(parsed.mcpServers) ? parsed.mcpServers : []);
+      const scheduledTasks = Array.isArray(host.scheduledTasks)
+        ? host.scheduledTasks
+        : (Array.isArray(parsed.scheduledTasks) ? parsed.scheduledTasks : []);
+      const azureAuth = Object.hasOwn(host, 'azureAuth')
+        ? sanitizeAzureAuth(host.azureAuth)
+        : sanitizeAzureAuth(parsed.azureAuth);
+      const githubAuth = Object.hasOwn(host, 'githubAuth')
+        ? sanitizeGithubAuth(host.githubAuth)
+        : sanitizeGithubAuth(parsed.githubAuth);
+      const controlPlane = Object.hasOwn(host, 'controlPlane')
+        ? host.controlPlane
+        : parsed.controlPlane;
+      const hasCapacityInput = ['busy', 'activeTurnsCount', 'queuedTurnsCount', 'maxConcurrentTurns', 'activeSessionIds', 'activeTurnIds']
+        .some((field) => Object.hasOwn(host, field) && host[field] !== undefined);
+      const capacity = hasCapacityInput ? normalizeHostCapacity(host) : normalizeHostCapacity(parsed);
+      const updateStatus = Object.hasOwn(host, 'updateStatus') ? host.updateStatus : parsed.updateStatus;
+      const startedAtSource = Object.hasOwn(host, 'startedAt') ? host.startedAt : parsed.startedAt;
+      const record = fitHostRecordToBudget({
+        hostId: safeHostId,
+        displayName: String(host.displayName || parsed.displayName || host.hostId).slice(0, 60),
+        adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
+        status: String(host.status || parsed.status || 'online'),
+        ...capacity,
+        models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
+        workspaces: Array.isArray(host.workspaces) ? host.workspaces : (Array.isArray(parsed.workspaces) ? parsed.workspaces : []),
+        workspaceTree,
+        mcpServers,
+        scheduledTasks,
+        ...(azureAuth ? { azureAuth } : {}),
+        ...(githubAuth ? { githubAuth } : {}),
+        ...(controlPlane !== undefined ? { controlPlane } : {}),
+        version: String(Object.hasOwn(host, 'version') ? (host.version || '') : (parsed.version || '')),
+        machine: String(Object.hasOwn(host, 'machine') ? (host.machine || '') : (parsed.machine || '')).trim().slice(0, 64),
+        startedAt: startedAtSource ? String(startedAtSource).slice(0, 40) : null,
+        ...(updateStatus ? { updateStatus } : {}),
+        lastSeenAt: now,
+        updatedAt: now,
+      });
+      return {
+        record,
+        entity: {
+          partitionKey: 'host',
+          rowKey: record.hostId,
+          payloadJson: JSON.stringify(record),
+          lastSeenAt: now,
+        },
+      };
+    };
+
+    if (!supportsCas) {
+      let existingPayload = null;
+      const needsMerge = !Array.isArray(host.workspaceTree)
+        || !Array.isArray(host.mcpServers)
+        || !Array.isArray(host.scheduledTasks)
+        || !Object.hasOwn(host, 'azureAuth')
+        || !Object.hasOwn(host, 'githubAuth')
+        || !Object.hasOwn(host, 'controlPlane');
+      if (needsMerge) {
+        try {
+          const existing = await this.hostsTable.getEntity('host', safeHostId);
+          existingPayload = JSON.parse(existing.payloadJson || '{}');
+        } catch (error) {
+          if (error.statusCode !== 404) throw error;
+        }
+      }
+      const { record, entity } = buildEntity(existingPayload);
+      await this.hostsTable.upsertEntity(entity, 'Replace');
+      return record;
+    }
+
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      let existing = null;
+      let existingPayload = null;
+      try {
+        existing = await this.hostsTable.getEntity('host', safeHostId);
+        existingPayload = JSON.parse(existing.payloadJson || '{}');
+      } catch (error) {
+        if (error.statusCode !== 404) throw error;
+      }
+      const { record, entity } = buildEntity(existingPayload);
+      try {
+        if (existing && existing.etag) {
+          await this.hostsTable.updateEntity(entity, 'Replace', { etag: existing.etag });
+        } else if (!existing) {
+          await this.hostsTable.createEntity(entity);
+        } else {
+          await this.hostsTable.upsertEntity(entity, 'Replace');
+        }
+        return record;
+      } catch (error) {
+        const isConflict = existing
+          ? (error?.statusCode === 412 || error?.code === 'UpdateConditionNotSatisfied' || error?.code === 'PreconditionFailed')
+          : (error?.statusCode === 409 || error?.code === 'EntityAlreadyExists');
+        if (isConflict && attempt + 1 < maxRetries) continue;
+        throw error;
+      }
+    }
+    throw new Error(`Host update concurrency conflict for ${safeHostId}`);
+  }
+
+  async listHosts() {
+    await this._ensureInit();
+    const out = [];
+    for await (const entity of this.hostsTable.listEntities({
+      queryOptions: { filter: "PartitionKey eq 'host'" },
+    })) {
+      try {
+        out.push(JSON.parse(entity.payloadJson));
+      } catch {
+        // skip malformed
+      }
+    }
+    return out;
+  }
+
+  async deleteHost(hostId) {
+    await this._ensureInit();
+    try {
+      await this.hostsTable.deleteEntity('host', sanitizeId(hostId));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async putQueueOutbox(sessionId, outboxId, payload) {
+    await this._ensureInit();
+    const record = { ...payload, sessionId, outboxId };
+    const raw = JSON.stringify(record);
+    const packed = packMessagePayloadForTable(raw);
+    const entity = {
+      partitionKey: `queueOutbox:${sanitizeId(sessionId)}`, rowKey: sanitizeId(outboxId),
+      createdAt: record.createdAt, ...packed.fields,
+    };
+    if (packed.mode === 'blob') {
+      // Separate upload keys prevent a losing immutable insert from overwriting the winner's payload.
+      entity.payloadBlobKey = `queue-outbox/${sanitizeId(sessionId)}/${sanitizeId(outboxId)}/${crypto.randomUUID()}.json`;
+      await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).uploadData(Buffer.from(raw, 'utf8'), {
+        blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
+      });
+    }
+    try {
+      await this.messagesTable.createEntity(entity);
+      return record;
+    } catch (error) {
+      // A transport failure may be an accepted insert; retain its blob until recovery can inspect the row.
+      if (error.statusCode !== 409) throw error;
+      if (entity.payloadBlobKey) await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+      return this.getQueueOutbox(sessionId, outboxId);
+    }
+  }
+
+  async getQueueOutbox(sessionId, outboxId) {
+    await this._ensureInit();
+    let entity;
+    try {
+      entity = await this.messagesTable.getEntity(`queueOutbox:${sanitizeId(sessionId)}`, sanitizeId(outboxId));
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+    const packed = unpackMessagePayloadFromTable(entity);
+    const raw = packed.mode === 'blob'
+      ? (await this.blobContainer.getBlockBlobClient(packed.blobKey).downloadToBuffer()).toString('utf8')
+      : packed.json;
+    return JSON.parse(raw);
+  }
+
+  async listQueueOutboxes(sessionId) {
+    await this._ensureInit();
+    const out = [];
+    for await (const entity of this.messagesTable.listEntities({
+      queryOptions: {
+        filter: `PartitionKey eq 'queueOutbox:${escapeOdata(sanitizeId(sessionId))}'`,
+        select: ['rowKey', 'createdAt'],
+      },
+    })) out.push({ outboxId: entity.rowKey, createdAt: entity.createdAt });
+    return out;
+  }
+
+  async deleteQueueOutbox(sessionId, outboxId) {
+    await this._ensureInit();
+    const pk = `queueOutbox:${sanitizeId(sessionId)}`;
+    const rk = sanitizeId(outboxId);
+    let entity;
+    try {
+      entity = await this.messagesTable.getEntity(pk, rk);
+    } catch (error) {
+      if (error.statusCode === 404) return;
+      throw error;
+    }
+    // Delete Blob first: an interrupted delete remains discoverable through its Table row.
+    if (entity.payloadBlobKey) await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+    try {
+      await this.messagesTable.deleteEntity(pk, rk);
+    } catch (error) {
+      if (error.statusCode !== 404) throw error;
+    }
+  }
+
+  async cleanupQueueOutboxBlobs(sessionId, before) {
+    await this._ensureInit();
+    const prefix = sessionId ? `queue-outbox/${sanitizeId(sessionId)}/` : 'queue-outbox/';
+    for await (const blob of this.blobContainer.listBlobsFlat({ prefix })) {
+      if (!(Date.parse(blob.properties?.lastModified) < before)) continue;
+      const [, sid, outboxId] = blob.name.split('/');
+      const session = await this.getSession(sid);
+      if (session?.queueDispatch?.outboxId === outboxId
+        || session?.queueDispatch?.inputOutboxId === outboxId
+        || session?.queueOutbox?.some((ref) => ref.outboxId === outboxId)) continue;
+      let entity;
+      try {
+        entity = await this.messagesTable.getEntity(`queueOutbox:${sid}`, outboxId);
+      } catch (error) {
+        if (error.statusCode !== 404) throw error;
+      }
+      if (entity?.payloadBlobKey !== blob.name) {
+        await this.blobContainer.getBlockBlobClient(blob.name).deleteIfExists();
+      }
+    }
+  }
+
+  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000 } = {}) {
+    await this._ensureInit();
+    const safeHostId = sanitizeId(hostId);
+    const safeTurnId = sanitizeId(turnId || (envelope && envelope.turnId));
+    if (!safeHostId || !safeTurnId || !envelope || typeof envelope !== 'object') return null;
+    envelope = await require('./authRouting').prepareHostEnvelope(this, safeHostId, envelope);
+    const now = Date.now();
+    const boundedTtl = Math.max(30 * 1000, Math.min(7 * 86400000, Number(ttlMs) || 15 * 60 * 1000));
+    const record = {
+      hostId: safeHostId,
+      turnId: safeTurnId,
+      sessionId: sanitizeId(envelope.sessionId || ''),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + boundedTtl).toISOString(),
+      envelope,
+    };
+    const rawJson = JSON.stringify(record);
+    const packed = packMessagePayloadForTable(rawJson);
+    const entity = {
+      partitionKey: `pendingTurn:${safeHostId}`,
+      rowKey: safeTurnId,
+      sessionId: record.sessionId,
+      createdAt: record.createdAt,
+      expiresAt: record.expiresAt,
+      ...packed.fields,
+    };
+    if (packed.mode === 'blob') {
+      const blobKey = `pending-turns/${safeHostId}/${safeTurnId}.json`;
+      const blockBlob = this.blobContainer.getBlockBlobClient(blobKey);
+      const buf = Buffer.from(rawJson, 'utf8');
+      await blockBlob.uploadData(buf, {
+        blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
+      });
+      entity.payloadBlobKey = blobKey;
+    }
+    await this.messagesTable.upsertEntity(entity, 'Replace');
+    return record;
+  }
+
+  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '' } = {}) {
+    await this._ensureInit();
+    const safeHostId = sanitizeId(hostId);
+    if (!safeHostId) return [];
+    const pk = `pendingTurn:${safeHostId}`;
+    const out = [];
+    const expiredRowKeys = [];
+    for await (const entity of this.messagesTable.listEntities({
+      queryOptions: { filter: `PartitionKey eq '${pk}'${sessionId ? ` and sessionId eq '${escapeOdata(sanitizeId(sessionId))}'` : ''}` },
+    })) {
+      const exp = Date.parse(entity.expiresAt || '');
+      if (Number.isFinite(exp) && exp <= now) {
+        expiredRowKeys.push(entity.rowKey);
+        continue;
+      }
+      try {
+        const unpacked = unpackMessagePayloadFromTable(entity);
+        let raw = unpacked.json;
+        if (unpacked.mode === 'blob' && unpacked.blobKey) {
+          raw = (await this.blobContainer.getBlockBlobClient(unpacked.blobKey).downloadToBuffer()).toString('utf8');
+        }
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        const recExp = Date.parse(parsed.expiresAt || '');
+        if (Number.isFinite(recExp) && recExp <= now) {
+          expiredRowKeys.push(entity.rowKey);
+          continue;
+        }
+        out.push(parsed);
+      } catch {
+        // skip malformed entry
+      }
+    }
+    for (const rk of expiredRowKeys) {
+      await this.messagesTable.deleteEntity(pk, rk).catch(() => {});
+    }
+    out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    const cap = Math.max(1, Math.min(50, Number(limit) || 20));
+    return out.slice(0, cap);
+  }
+
+  async getPendingTurn(hostId, turnId) {
+    await this._ensureInit();
+    let entity;
+    try {
+      entity = await this.messagesTable.getEntity(`pendingTurn:${sanitizeId(hostId)}`, sanitizeId(turnId));
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+    if (!(Date.parse(entity.expiresAt) > Date.now())) return null;
+    const packed = unpackMessagePayloadFromTable(entity);
+    let json = packed.json;
+    if (packed.mode === 'blob') {
+      json = (await this.blobContainer.getBlockBlobClient(packed.blobKey).downloadToBuffer()).toString('utf8');
+    }
+    if (!json) return null;
+    const record = JSON.parse(json);
+    return Date.parse(record.expiresAt) > Date.now() ? record : null;
+  }
+
+  async ackPendingTurn(hostId, turnId) {
+    await this._ensureInit();
+    const safeHostId = sanitizeId(hostId);
+    const safeTurnId = sanitizeId(turnId);
+    if (!safeHostId || !safeTurnId) return false;
+    try {
+      await this.messagesTable.deleteEntity(`pendingTurn:${safeHostId}`, safeTurnId);
+      return true;
+    } catch (error) {
+      if (error.statusCode === 404) return false;
+      throw error;
+    }
+  }
+
+  async deletePendingTurnsForSession(hostId, sessionId) {
+    await this._ensureInit();
+    const safeHostId = sanitizeId(hostId);
+    const safeSessionId = sanitizeId(sessionId);
+    if (!safeHostId || !safeSessionId) return 0;
+    const pk = `pendingTurn:${safeHostId}`;
+    let removed = 0;
+    for await (const entity of this.messagesTable.listEntities({
+      queryOptions: { filter: `PartitionKey eq '${pk}'` },
+    })) {
+      if (String(entity.sessionId || '') === safeSessionId) {
+        await this.messagesTable.deleteEntity(pk, entity.rowKey).catch(() => {});
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  async createSession({
+    sessionId,
+    memberId,
+    hostId,
+    title,
+    agentType = 'dsh',
+    kind = 'direct',
+    participants = null,
+    participantConfigs = null,
+    leadHostId = '',
+    autoSummarizeAll = false,
+    maxHops = 5,
+    maxParallelWorkers = 5,
+    projectRepo = null,
+    toolkits = null,
+    workspaceKey,
+    workspaceId = '',
+    workspaceTitle = '',
+    workspacePath = '',
+    dshSessionId = '',
+    sourceSessionId = '',
+    sourceSessionTitle = '',
+    sourceTurnId = '',
+    workOrderId = '',
+    workOrderRoomId = '',
+    isSuperMaster = false,
+    sessionRole = '',
+    parentSuperMasterSessionId = '',
+    targetWorkOrderId = '',
+    targetWorkOrderRoomId = '',
+    verificationRunId = '',
+    preferredModel = '',
+    previousSessionId = '',
+    handoverSummary = '',
+    allowPeerMessages = false,
+    blockedPeerSessionIds = [],
+    azureContext = null,
+    ifNotExists = false,
+  }) {
+    await this._ensureInit();
+    const id = sanitizeId(sessionId) || `s_${crypto.randomBytes(8).toString('hex')}`;
+    const now = new Date().toISOString();
+    const isRoom = kind === 'room';
+    const superMaster = !isRoom && (Boolean(isSuperMaster) || sessionRole === 'super_master');
+    const cleanLead = sanitizeId(leadHostId);
+    const cleanBlockedPeers = Array.isArray(blockedPeerSessionIds)
+      ? Array.from(new Set(blockedPeerSessionIds.map((sid) => sanitizeId(sid)).filter(Boolean))).slice(0, 50)
+      : [];
+    const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 100);
+    const session = {
+      ...(azureContext ? { azureContext: require('./azureRouting').cleanContext(azureContext) } : {}),
+      sessionId: id,
+      memberId,
+      hostId,
+      agentType,
+      kind: isRoom ? 'room' : 'direct',
+      ...(superMaster ? {
+        isSuperMaster: true,
+        runnerEpoch: 1,
+        activeRunner: { hostId, runnerEpoch: 1 },
+        hostWatermarks: {},
+        previousSessionId: sanitizeId(previousSessionId),
+        handoverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        sessionRole: sessionRole === 'super_master_verifier' ? sessionRole : 'super_master',
+        ...(sessionRole === 'super_master_verifier' ? {
+          hidden: true, localEditPolicy: 'orchestrate_only',
+          parentSuperMasterSessionId: sanitizeId(parentSuperMasterSessionId),
+          targetWorkOrderId: sanitizeId(targetWorkOrderId),
+          targetWorkOrderRoomId: sanitizeId(targetWorkOrderRoomId),
+          verificationRunId: sanitizeId(verificationRunId),
+        } : {}),
+        ...(cleanPreferredModel ? { preferredModel: cleanPreferredModel } : {}),
+      } : {}),
+      ...(isRoom ? {
+        participants: Array.isArray(participants) ? participants.map((p) => sanitizeId(p)).filter(Boolean) : [hostId].filter(Boolean),
+        participantConfigs: (participantConfigs && typeof participantConfigs === 'object' && !Array.isArray(participantConfigs)) ? participantConfigs : {},
+        ...(cleanLead ? { leadHostId: cleanLead } : {}),
+        autoSummarizeAll: Boolean(autoSummarizeAll),
+        maxHops: Number.isFinite(Number(maxHops)) ? Math.max(0, Math.min(20, Math.floor(Number(maxHops)))) : 5,
+        maxParallelWorkers: Number.isFinite(Number(maxParallelWorkers)) ? Math.max(1, Math.min(8, Math.floor(Number(maxParallelWorkers)))) : 5,
+        ...(projectRepo && typeof projectRepo === 'object' ? { projectRepo } : {}),
+        ...(Array.isArray(toolkits) && toolkits.length > 0 ? { toolkits } : {}),
+      } : {}),
+      workspaceKey: workspaceKey || memberId,
+      workspaceId: String(workspaceId || '').slice(0, 80),
+      workspaceTitle: String(workspaceTitle || '').slice(0, 60),
+      workspacePath: String(workspacePath || '').slice(0, 260),
+      dshSessionId: String(dshSessionId || '').slice(0, 100),
+      allowPeerMessages: Boolean(allowPeerMessages),
+      blockedPeerSessionIds: cleanBlockedPeers,
+      ...(sourceSessionId ? { sourceSessionId: sanitizeId(sourceSessionId) } : {}),
+      ...(sourceSessionTitle ? { sourceSessionTitle: String(sourceSessionTitle).slice(0, 80) } : {}),
+      ...(sourceTurnId ? { sourceTurnId: String(sourceTurnId).slice(0, 80) } : {}),
+      ...(workOrderId ? { workOrderId: sanitizeId(workOrderId) } : {}),
+      ...(workOrderRoomId ? { workOrderRoomId: sanitizeId(workOrderRoomId) } : {}),
+      title: String(title || (isRoom ? 'Group Chat' : '新对话')).slice(0, 80),
+      createdAt: now,
+      updatedAt: now,
+      lastMessagePreview: '',
+      messageCount: 0,
+      queuedTurns: [],
+      queueEditLock: null,
+      queueVersion: 0,
+      queueCollapsed: false,
+    };
+    await require('./azureRouting').initializeSessionAzureContext(this, session);
+    const entity = {
+      partitionKey: 'session',
+      rowKey: id,
+      memberId,
+      hostId,
+      updatedAt: now,
+      ...packSessionPayloadForTable(session),
+    };
+    if (ifNotExists) {
+      try {
+        await this.sessionsTable.createEntity(entity);
+      } catch (error) {
+        if (error.statusCode !== 409) throw error;
+        const existing = await this.getSession(id);
+        if (!existing) throw error;
+        return existing;
+      }
+    } else await this.sessionsTable.upsertEntity(entity, 'Replace');
+    return session;
+  }
+
+  async getSession(sessionId) {
+    await this._ensureInit();
+    try {
+      const entity = await this.sessionsTable.getEntity('session', sanitizeId(sessionId));
+      return JSON.parse(unpackMessagePayloadFromTable(entity).json);
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async listSessionsForMember(memberId, includeAll = false) {
+    await this._ensureInit();
+    const filter = includeAll
+      ? "PartitionKey eq 'session'"
+      : `PartitionKey eq 'session' and memberId eq '${escapeOdata(memberId)}'`;
+    const out = [];
+    for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter } })) {
+      try {
+        out.push(JSON.parse(unpackMessagePayloadFromTable(entity).json));
+      } catch {
+        // skip
+      }
+    }
+    return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async mutateSession(sessionId, mutator, { maxRetries = 8 } = {}) {
+    await this._ensureInit();
+    const id = sanitizeId(sessionId);
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      let entity;
+      try {
+        entity = await this.sessionsTable.getEntity('session', id);
+      } catch (error) {
+        if (error.statusCode === 404) return { session: null, result: null };
+        throw error;
+      }
+      const existing = JSON.parse(unpackMessagePayloadFromTable(entity).json);
+      const outcome = await mutator(JSON.parse(JSON.stringify(existing)));
+      if (!outcome || outcome.abort) {
+        return { session: existing, result: outcome ? outcome.result : null };
+      }
+      const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
+      const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+      try {
+        await this.sessionsTable.updateEntity({
+          partitionKey: 'session',
+          rowKey: updated.sessionId,
+          memberId: updated.memberId,
+          hostId: updated.hostId,
+          updatedAt: updated.updatedAt,
+          ...packSessionPayloadForTable(updated),
+        }, 'Replace', { etag: entity.etag });
+        return { session: updated, result: outcome.result !== undefined ? outcome.result : null };
+      } catch (err) {
+        if (err && (err.statusCode === 412 || /PreconditionFailed|UpdateConditionNotSatisfied/i.test(String(err.message || '')))) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('Concurrent session update conflict exceeded retries.');
+  }
+
+  async updateSession(sessionId, patch) {
+    const { session } = await this.mutateSession(sessionId, () => ({ patch }));
+    return session;
+  }
+
+  async rolloverSuperMasterSession(sessionId, handoverSummary) {
+    return rolloverSuperMasterSession(this, sessionId, handoverSummary);
+  }
+
+  async deleteSession(sessionId) {
+    await this._ensureInit();
+    const id = sanitizeId(sessionId);
+    if (!id) return false;
+    try {
+      await this.sessionsTable.deleteEntity('session', id);
+    } catch {
+      return false;
+    }
+    const filter = `PartitionKey eq '${escapeOdata(id)}'`;
+    const deletions = [];
+    for await (const entity of this.messagesTable.listEntities({
+      queryOptions: { filter, select: ['partitionKey', 'rowKey'] },
+    })) {
+      deletions.push(this.messagesTable.deleteEntity(entity.partitionKey, entity.rowKey).catch(() => {}));
+    }
+    if (deletions.length > 0) {
+      await Promise.all(deletions);
+    }
+    const woPk = `wo_${id}`;
+    const woDeletions = [];
+    for await (const entity of this.sessionsTable.listEntities({
+      queryOptions: { filter: `PartitionKey eq '${escapeOdata(woPk)}'`, select: ['partitionKey', 'rowKey'] },
+    })) {
+      woDeletions.push(this.sessionsTable.deleteEntity(entity.partitionKey, entity.rowKey).catch(() => {}));
+    }
+    if (woDeletions.length > 0) {
+      await Promise.all(woDeletions);
+    }
+    for (const { outboxId } of await this.listQueueOutboxes(id)) await this.deleteQueueOutbox(id, outboxId);
+    return true;
+  }
+
+  async _packWorkOrderPayload(record) {
+    const raw = JSON.stringify(record);
+    const packed = packMessagePayloadForTable(raw);
+    if (packed.mode !== 'blob') return packed.fields;
+    const blobKey = `work-orders/${record.roomId}/${record.workOrderId}/${crypto.randomBytes(16).toString('hex')}.json`;
+    await this.blobContainer.getBlockBlobClient(blobKey).uploadData(Buffer.from(raw, 'utf8'), {
+      blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
+    });
+    return { ...packed.fields, payloadBlobKey: blobKey };
+  }
+
+  async _readWorkOrderPayload(entity) {
+    const unpacked = unpackMessagePayloadFromTable(entity);
+    const raw = unpacked.mode === 'blob'
+      ? (await this.blobContainer.getBlockBlobClient(unpacked.blobKey).downloadToBuffer()).toString('utf8')
+      : unpacked.json;
+    return JSON.parse(raw);
+  }
+
+  async createWorkOrder(roomId, workOrder) {
+    await this._ensureInit();
+    const rid = sanitizeId(roomId);
+    const wid = sanitizeId(workOrder && workOrder.workOrderId) || `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const now = new Date().toISOString();
+    const record = fitWorkOrderRecordToBudget({
+      ...workOrder,
+      workOrderId: wid,
+      roomId: rid,
+      createdAt: (workOrder && workOrder.createdAt) || now,
+      updatedAt: now,
+    });
+    await this.sessionsTable.upsertEntity({
+      partitionKey: `wo_${rid}`,
+      rowKey: wid,
+      roomId: rid,
+      updatedAt: now,
+      ...await this._packWorkOrderPayload(record),
+    }, 'Replace');
+    return record;
+  }
+
+  async getWorkOrder(roomId, workOrderId) {
+    await this._ensureInit();
+    const rid = sanitizeId(roomId);
+    const wid = sanitizeId(workOrderId);
+    try {
+      const entity = await this.sessionsTable.getEntity(`wo_${rid}`, wid);
+      return await this._readWorkOrderPayload(entity);
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async listWorkOrders(roomId, limit = 50, { includeAll = false } = {}) {
+    await this._ensureInit();
+    const rid = sanitizeId(roomId);
+    const out = [];
+    for await (const entity of this.sessionsTable.listEntities({
+      queryOptions: { filter: `PartitionKey eq 'wo_${escapeOdata(rid)}'` },
+    })) {
+      out.push(await this._readWorkOrderPayload(entity));
+    }
+    return out
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+      .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
+
+  async getBulkResolveRequest(memberId, key) {
+    await this._ensureInit();
+    const rowKey = crypto.createHash('sha256').update(JSON.stringify([memberId, key])).digest('hex');
+    try {
+      const entity = await this.sessionsTable.getEntity('bulk_resolve', rowKey);
+      return JSON.parse(entity.payloadJson);
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async reserveBulkResolveRequest(memberId, key, request) {
+    await this._ensureInit();
+    const rowKey = crypto.createHash('sha256').update(JSON.stringify([memberId, key])).digest('hex');
+    try {
+      await this.sessionsTable.createEntity({ partitionKey: 'bulk_resolve', rowKey, payloadJson: JSON.stringify(request) });
+      return request;
+    } catch (error) {
+      if (error.statusCode !== 409) throw error;
+      return this.getBulkResolveRequest(memberId, key);
+    }
+  }
+
+  async saveSuperMasterRun(run) {
+    await this._ensureInit();
+    const runId = sanitizeId(run && run.runId) || `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const now = new Date().toISOString();
+    const record = {
+      ...run,
+      runId,
+      createdAt: (run && run.createdAt) || now,
+      updatedAt: now,
+    };
+    await this.sessionsTable.upsertEntity(serializeSuperMasterRunEntity(record), 'Replace');
+    return record;
+  }
+
+  async getSuperMasterRun(runId) {
+    await this._ensureInit();
+    const id = sanitizeId(runId);
+    if (!id) return null;
+    try {
+      const entity = await this.sessionsTable.getEntity('smr', id);
+      return materializeAskReplies(JSON.parse(entity.payloadJson), entity.timestamp);
+    } catch {
+      return null;
+    }
+  }
+
+  async mutateSuperMasterRun(runId, mutator, { maxRetries = SUPER_MASTER_RUN_CAS_ATTEMPTS } = {}) {
+    await this._ensureInit();
+    const id = sanitizeId(runId);
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      let entity;
+      try {
+        entity = await this.sessionsTable.getEntity('smr', id);
+      } catch (error) {
+        if (error.statusCode === 404) return null;
+        throw error;
+      }
+      const existing = materializeAskReplies(JSON.parse(entity.payloadJson), entity.timestamp);
+      const next = await mutator(JSON.parse(JSON.stringify(existing)));
+      if (!next) return existing;
+      if (!entity.etag || entity.etag === '*') throw new Error('Super Master run mutation requires a storage ETag.');
+      const record = { ...next, runId: id, updatedAt: new Date().toISOString() };
+      const replacement = serializeSuperMasterRunEntity(record);
+      try {
+        await this.sessionsTable.updateEntity(replacement, 'Replace', { etag: entity.etag });
+        if (record.results.some((r) => r.pendingReply?.promote)) {
+          const committed = await this.sessionsTable.getEntity('smr', id);
+          return materializeAskReplies(JSON.parse(committed.payloadJson), committed.timestamp);
+        }
+        return record;
+      } catch (error) {
+        if (error.statusCode === 412) continue;
+        throw error;
+      }
+    }
+    throw new Error('Concurrent Super Master run update conflict exceeded retries.');
+  }
+
+  async listSuperMasterRuns(sessionId = '', limit = 30) {
+    await this._ensureInit();
+    const sid = sanitizeId(sessionId);
+    const out = [];
+    for await (const entity of this.sessionsTable.listEntities({
+      queryOptions: { filter: "PartitionKey eq 'smr'" },
+    })) {
+      try {
+        const parsed = materializeAskReplies(JSON.parse(entity.payloadJson), entity.timestamp);
+        if (sid && parsed.superMasterSessionId !== sid) continue;
+        out.push(parsed);
+      } catch {
+        // skip malformed
+      }
+    }
+    return out
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+      .slice(0, Math.max(1, Math.min(100, Number(limit) || 30)));
+  }
+
+  async getSuperMasterPolicy(memberId) {
+    await this._ensureInit();
+    const mid = sanitizeId(memberId);
+    if (!mid) return null;
+    try {
+      const entity = await this.sessionsTable.getEntity('smp', mid);
+      return JSON.parse(entity.payloadJson);
+    } catch {
+      return null;
+    }
+  }
+
+  async listSuperMasterMemory(memberId) {
+    await this._ensureInit();
+    const partition = superMasterMemoryPartition(memberId);
+    const items = [];
+    for await (const entity of this.sessionsTable.listEntities({
+      queryOptions: { filter: `PartitionKey eq '${partition}'` },
+    })) {
+      if (entity.rowKey.startsWith('item:')) items.push(JSON.parse(entity.payloadJson));
+    }
+    return items;
+  }
+
+  async mutateSuperMasterMemory(memberId, mutator) {
+    await this._ensureInit();
+    const partitionKey = superMasterMemoryPartition(memberId);
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      let guard = null;
+      try {
+        guard = await this.sessionsTable.getEntity(partitionKey, 'guard');
+      } catch (error) {
+        if (error.statusCode !== 404) throw error;
+      }
+      const next = mutator(await this.listSuperMasterMemory(memberId));
+      const guardEntity = { partitionKey, rowKey: 'guard', revision: crypto.randomUUID() };
+      const actions = [
+        guard ? ['update', guardEntity, 'Replace', { etag: guard.etag }] : ['create', guardEntity],
+        ['upsert', { partitionKey, rowKey: `item:${next.id}`, payloadJson: JSON.stringify(next) }, 'Replace'],
+      ];
+      try {
+        // The partition guard serializes creates, edits and reactivation across Function instances.
+        await this.sessionsTable.submitTransaction(actions);
+        return next;
+      } catch (error) {
+        if (error.statusCode !== 409 && error.statusCode !== 412) throw error;
+      }
+    }
+    throw new Error('Concurrent memory update conflict exceeded retries.');
+  }
+
+  async saveSuperMasterPolicy(memberId, policy) {
+    await this._ensureInit();
+    const mid = sanitizeId(memberId);
+    if (!mid) throw new Error('Invalid memberId');
+    const now = new Date().toISOString();
+    const record = {
+      ...(policy && typeof policy === 'object' ? policy : {}),
+      memberId: mid,
+      updatedAt: (policy && policy.updatedAt) || now,
+    };
+    await this.sessionsTable.upsertEntity({
+      partitionKey: 'smp',
+      rowKey: mid,
+      updatedAt: record.updatedAt,
+      payloadJson: JSON.stringify(record).slice(0, 30000),
+    }, 'Replace');
+    return record;
+  }
+
+  createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
+  getGithubOperation(id) { return githubOperations.getGithubOperation(this, id); }
+  updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
+  claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }
+  finishGithubStatus(...args) { return githubOperations.finishGithubStatus(this, ...args); }
+  updateGithubProfile(...args) { return githubOperations.updateGithubProfile(this, ...args); }
+
+  async getGithubConfig(memberId) {
+    await this._ensureInit();
+    const mid = sanitizeId(memberId);
+    if (!mid) return null;
+    try {
+      const row = await this.sessionsTable.getEntity('github_config', mid);
+      return sanitizeGithubConfig(JSON.parse(row.payloadJson));
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async saveGithubConfig(memberId, config) {
+    await this._ensureInit();
+    const mid = sanitizeId(memberId);
+    if (!mid) throw new Error('Invalid memberId');
+    const safe = sanitizeGithubConfig(config);
+    await this.sessionsTable.upsertEntity({
+      partitionKey: 'github_config', rowKey: mid, payloadJson: JSON.stringify(safe),
+    }, 'Replace');
+    return safe;
+  }
+
+  async getAzureConfig(memberId) {
+    await this._ensureInit();
+    const mid = sanitizeId(memberId);
+    if (!mid) return null;
+    try {
+      const entity = await this.sessionsTable.getEntity('azure_config', mid);
+      return sanitizeAzureConfig(JSON.parse(entity.payloadJson));
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async saveAzureConfig(memberId, config) {
+    await this._ensureInit();
+    const mid = sanitizeId(memberId);
+    if (!mid) throw new Error('Invalid memberId');
+    const safe = sanitizeAzureConfig(config);
+    await this.sessionsTable.upsertEntity({
+      partitionKey: 'azure_config', rowKey: mid, payloadJson: JSON.stringify(safe),
+    }, 'Replace');
+    return safe;
+  }
+
+  async saveGame(game) {
+    await this._ensureInit();
+    const gameId = sanitizeId(game && game.gameId) || `gm_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const now = new Date().toISOString();
+    const record = {
+      ...game,
+      gameId,
+      createdAt: (game && game.createdAt) || now,
+      updatedAt: now,
+    };
+    const rawJson = JSON.stringify(record);
+    const packed = packMessagePayloadForTable(rawJson);
+    const entity = {
+      partitionKey: 'game',
+      rowKey: gameId,
+      memberId: sanitizeId(record.memberId || 'owner'),
+      gameType: String(record.gameType || 'undercover').slice(0, 40),
+      updatedAt: now,
+      ...packed.fields,
+    };
+    if (packed.mode === 'blob') {
+      const blobKey = ['werewolf', 'sandbox_rpg'].includes(record.gameType)
+        ? `games/${gameId}/${crypto.randomUUID()}.json`
+        : `games/${gameId}.json`;
+      const client = this.blobContainer.getBlockBlobClient(blobKey);
+      const buf = Buffer.from(rawJson, 'utf8');
+      await client.uploadData(buf, {
+        blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
+      });
+      entity.payloadBlobKey = blobKey;
+    }
+    if (record.gameType === 'werewolf' || record.gameType === 'sandbox_rpg') {
+      try {
+        if (game._storageEtag) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: game._storageEtag });
+        else await this.sessionsTable.createEntity(entity);
+      } catch (error) {
+        if (packed.mode === 'blob') await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+        if (error.statusCode === 409 || error.statusCode === 412) {
+          throw Object.assign(new Error('Game changed concurrently; reload and retry.'), { code: 'GAME_CONFLICT' });
+        }
+        throw error;
+      }
+    } else await this.sessionsTable.upsertEntity(entity, 'Replace');
+    return record;
+  }
+
+  async getGame(gameId) {
+    await this._ensureInit();
+    const id = sanitizeId(gameId);
+    if (!id) return null;
+    try {
+      const entity = await this.sessionsTable.getEntity('game', id);
+      const unpacked = unpackMessagePayloadFromTable(entity);
+      let raw = unpacked.json;
+      if (unpacked.mode === 'blob' && unpacked.blobKey) {
+        const client = this.blobContainer.getBlockBlobClient(unpacked.blobKey);
+        const buf = await client.downloadToBuffer();
+        raw = buf.toString('utf8');
+      }
+      const game = raw ? JSON.parse(raw) : null;
+      if (game && ['werewolf', 'sandbox_rpg'].includes(game.gameType)) Object.defineProperty(game, '_storageEtag', { value: entity.etag });
+      return game;
+    } catch {
+      return null;
+    }
+  }
+
+  async listGamesForMember(memberId = '', { includeAll = false, gameType = '', limit = 40 } = {}) {
+    await this._ensureInit();
+    const mid = sanitizeId(memberId);
+    const gtype = String(gameType || '').trim().toLowerCase();
+    const out = [];
+    for await (const entity of this.sessionsTable.listEntities({
+      queryOptions: { filter: "PartitionKey eq 'game'" },
+    })) {
+      try {
+        const unpacked = unpackMessagePayloadFromTable(entity);
+        let raw = unpacked.json;
+        if (unpacked.mode === 'blob' && unpacked.blobKey) {
+          const client = this.blobContainer.getBlockBlobClient(unpacked.blobKey);
+          const buf = await client.downloadToBuffer();
+          raw = buf.toString('utf8');
+        }
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (!includeAll && mid && parsed.memberId !== mid) continue;
+        if (gtype && String(parsed.gameType || '').toLowerCase() !== gtype) continue;
+        out.push(parsed);
+      } catch {
+        // skip malformed
+      }
+    }
+    return out
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+      .slice(0, Math.max(1, Math.min(100, Number(limit) || 40)));
+  }
+
+  async deleteGame(gameId) {
+    await this._ensureInit();
+    const id = sanitizeId(gameId);
+    if (!id) return false;
+    try {
+      const entity = await this.sessionsTable.getEntity('game', id);
+      await this.sessionsTable.deleteEntity('game', id);
+      if (entity.gameType === 'werewolf' || entity.gameType === 'sandbox_rpg') {
+        for await (const blob of this.blobContainer.listBlobsFlat({ prefix: `games/${id}/` })) {
+          await this.blobContainer.getBlockBlobClient(blob.name).deleteIfExists();
+        }
+      }
+      return true;
+    } catch (error) {
+      console.warn('[store] game deletion failed', id, error.message);
+      return false;
+    }
+  }
+
+  async mutateWorkOrder(roomId, workOrderId, mutator, { maxRetries = 8 } = {}) {
+    await this._ensureInit();
+    const rid = sanitizeId(roomId);
+    const wid = sanitizeId(workOrderId);
+    const pk = `wo_${rid}`;
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      let entity;
+      try {
+        entity = await this.sessionsTable.getEntity(pk, wid);
+      } catch (error) {
+        if (error.statusCode === 404) return { workOrder: null, result: null };
+        throw error;
+      }
+      const existing = await this._readWorkOrderPayload(entity);
+      const outcome = await mutator(JSON.parse(JSON.stringify(existing)));
+      if (!outcome || outcome.abort) {
+        return { workOrder: existing, result: outcome ? outcome.result : null };
+      }
+      const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
+      const updated = fitWorkOrderRecordToBudget({ ...existing, ...patch, updatedAt: new Date().toISOString() });
+      const payloadFields = await this._packWorkOrderPayload(updated);
+      try {
+        await this.sessionsTable.updateEntity({
+          partitionKey: pk,
+          rowKey: wid,
+          roomId: rid,
+          updatedAt: updated.updatedAt,
+          ...payloadFields,
+        }, 'Replace', { etag: entity.etag });
+        return { workOrder: updated, result: outcome.result !== undefined ? outcome.result : null };
+      } catch (err) {
+        if (err && (err.statusCode === 412 || /PreconditionFailed|UpdateConditionNotSatisfied/i.test(String(err.message || '')))) {
+          if (payloadFields.payloadBlobKey) {
+            await this.blobContainer.getBlockBlobClient(payloadFields.payloadBlobKey).deleteIfExists();
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('Concurrent work order update conflict exceeded retries.');
+  }
+
+  async appendMessage(sessionId, message) {
+    await this._ensureInit();
+    await this._ensureMessagePageSession(sessionId);
+    const createdAt = message.createdAt || new Date().toISOString();
+    const messageId = sanitizeId(message.messageId) || `m_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const explicitSeq = Number.isInteger(Number(message.seq)) && Number(message.seq) > 0
+      ? Math.floor(Number(message.seq))
+      : 0;
+    let seq = explicitSeq;
+    const contentText = String(message.content || '');
+    const preview = contentText.slice(0, 100);
+    if (!seq) {
+      const { result: allocatedSeq } = await this.mutateSession(sessionId, (latest) => {
+        const nextSeq = (Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0) + 1;
+        return {
+          patch: {
+            messageSeq: nextSeq,
+            lastMessagePreview: preview,
+          },
+          result: nextSeq,
+        };
+      });
+      seq = Number.isInteger(allocatedSeq) && allocatedSeq > 0 ? allocatedSeq : 1;
+    }
+    const replyToMeta = normalizeReplyToMeta(message.replyToMeta);
+    const entry = {
+      messageId,
+      seq,
+      sessionId,
+      turnId: message.turnId || '',
+      role: message.role || 'user',
+      content: contentText,
+      ...messageExecutionMeta(message),
+      attachments: Array.isArray(message.attachments) ? message.attachments : [],
+      ...(Array.isArray(message.artifacts) && message.artifacts.length > 0 ? { artifacts: message.artifacts } : {}),
+      toolEvents: Array.isArray(message.toolEvents) ? message.toolEvents : [],
+      ...(message.senderType ? { senderType: String(message.senderType).slice(0, 20) } : {}),
+      ...(message.senderId ? { senderId: sanitizeId(message.senderId) } : {}),
+      ...(message.senderName ? { senderName: String(message.senderName).slice(0, 60) } : {}),
+      ...(message.senderAdapterType ? { senderAdapterType: String(message.senderAdapterType).slice(0, 24) } : {}),
+      ...(message.externalSessionId ? { externalSessionId: String(message.externalSessionId).trim().slice(0, 100) } : {}),
+      ...(Number.isFinite(Number(message.hopDepth)) ? { hopDepth: Math.max(0, Math.floor(Number(message.hopDepth))) } : {}),
+      ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
+      ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 80) } : {}),
+      ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
+      ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
+      ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
+      ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
+      ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
+      ...(message.compactMeta ? { compactMeta: { runnerEpoch: message.compactMeta.runnerEpoch } } : {}),
+      ...(message.fromSessionId ? { fromSessionId: sanitizeId(message.fromSessionId) } : {}),
+      ...(message.fromSessionTitle ? { fromSessionTitle: String(message.fromSessionTitle).slice(0, 80) } : {}),
+      ...(message.fromHostId ? { fromHostId: sanitizeId(message.fromHostId) } : {}),
+      ...(message.toSessionId ? { toSessionId: sanitizeId(message.toSessionId) } : {}),
+      ...(message.toSessionTitle ? { toSessionTitle: String(message.toSessionTitle).slice(0, 80) } : {}),
+      ...(message.toHostId ? { toHostId: sanitizeId(message.toHostId) } : {}),
+      ...(message.peerMessageId ? { peerMessageId: sanitizeId(message.peerMessageId) } : {}),
+      ...(message.replyToMessageId ? { replyToMessageId: sanitizeId(message.replyToMessageId) } : {}),
+      ...(replyToMeta ? { replyToMeta } : {}),
+      ...(message.peerDirection ? { peerDirection: String(message.peerDirection).slice(0, 24) } : {}),
+      ...(message.deliveryStatus ? { deliveryStatus: String(message.deliveryStatus).slice(0, 24) } : {}),
+      ...(Number.isFinite(Number(message.peerDepth)) ? { peerDepth: Math.max(0, Math.floor(Number(message.peerDepth))) } : {}),
+      ...(message.peerReason ? { peerReason: String(message.peerReason).slice(0, 60) } : {}),
+      ...(message.superMasterVerificationMeta && typeof message.superMasterVerificationMeta === 'object'
+        ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
+        : {}),
+      createdAt,
+    };
+    const rowKey = `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
+    const serialized = JSON.stringify(entry);
+    const packed = packMessagePayloadForTable(serialized);
+    const entity = {
+      partitionKey: sanitizeId(sessionId),
+      rowKey,
+      messageId,
+      seq,
+      createdAt,
+      ...packed.fields,
+    };
+    if (packed.mode === 'blob') {
+      const blobKey = `messages/${sanitizeId(sessionId)}/${messageId}.json`;
+      const buf = Buffer.from(serialized, 'utf8');
+      const client = this.blobContainer.getBlockBlobClient(blobKey);
+      await client.uploadData(buf, {
+        blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
+      });
+      entity.payloadBlobKey = blobKey;
+    }
+    let replaced = false;
+    if (message.messageId && typeof this.messagesTable.getEntity === 'function') {
+      try { await this.messagesTable.getEntity(entity.partitionKey, rowKey); replaced = true; } catch (error) {
+        if (error.statusCode !== 404) throw error;
+      }
+    }
+    await this.messagesTable.upsertEntity(entity, 'Replace');
+    if (!replaced) await this.mutateSession(sessionId, (latest) => ({ patch: {
+      ...(Number.isInteger(latest.messageCount) ? { messageCount: latest.messageCount + 1 } : {}),
+      ...contextPressurePatch(latest, entry),
+    } }));
+    if (explicitSeq) {
+      await this.mutateSession(sessionId, (latest) => ({
+        patch: {
+          messageSeq: Math.max(Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0, seq),
+          lastMessagePreview: preview,
+        },
+      }));
+    }
+    return entry;
+  }
+
+  async getMessage(sessionId, messageId) {
+    await this._ensureInit();
+    const safeSid = sanitizeId(sessionId);
+    const safeMid = sanitizeId(messageId);
+    if (!safeSid || !safeMid) return null;
+    const filter = `PartitionKey eq '${escapeOdata(safeSid)}' and messageId eq '${escapeOdata(safeMid)}'`;
+    for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter } })) {
+      try {
+        const unpacked = unpackMessagePayloadFromTable(entity);
+        if (unpacked.mode === 'blob' && unpacked.blobKey) {
+          const client = this.blobContainer.getBlockBlobClient(unpacked.blobKey);
+          const buf = await client.downloadToBuffer();
+          return JSON.parse(buf.toString('utf8'));
+        }
+        if (unpacked.json) {
+          return JSON.parse(unpacked.json);
+        }
+      } catch {
+        // skip corrupted entity
+      }
+    }
+    return null;
+  }
+
+  async listMessages(sessionId, limit = 100) {
+    await this._ensureInit();
+    const filter = `PartitionKey eq '${escapeOdata(sanitizeId(sessionId))}'`;
+    const entities = [];
+    for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter } })) {
+      entities.push(entity);
+    }
+    entities.sort((a, b) => {
+      const sa = Number.isInteger(Number(a && a.seq)) ? Number(a.seq) : 0;
+      const sb = Number.isInteger(Number(b && b.seq)) ? Number(b.seq) : 0;
+      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+    });
+    const recent = entities.slice(-limit);
+    const out = [];
+    for (const entity of recent) {
+      try {
+        const unpacked = unpackMessagePayloadFromTable(entity);
+        if (unpacked.mode === 'blob' && unpacked.blobKey) {
+          const client = this.blobContainer.getBlockBlobClient(unpacked.blobKey);
+          const buf = await client.downloadToBuffer();
+          out.push(JSON.parse(buf.toString('utf8')));
+        } else if (unpacked.json) {
+          out.push(JSON.parse(unpacked.json));
+        }
+      } catch {
+        // skip corrupted entity
+      }
+    }
+    out.sort((a, b) => {
+      const sa = Number.isInteger(a && a.seq) ? a.seq : 0;
+      const sb = Number.isInteger(b && b.seq) ? b.seq : 0;
+      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+    });
+    return out;
+  }
+
+  async _ensureMessagePageSession(sessionId) {
+    const partition = `PartitionKey eq '${escapeOdata(sanitizeId(sessionId))}'`;
+    const select = ['partitionKey', 'rowKey', 'messageId', 'seq', 'createdAt'];
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const session = await this.getSession(sessionId);
+      if (!session) throw new Error('Cannot read messages for a missing session.');
+      if (Number.isInteger(session.messageCount)) return session;
+      const legacyMetadata = [];
+      for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter: partition, select } })) legacyMetadata.push(entity);
+      const { session: counted } = await this.mutateSession(sessionId, (latest) => latest.messageSeq === session.messageSeq
+        && !Number.isInteger(latest.messageCount)
+        ? { patch: { messageCount: legacyMetadata.length, messagePageLegacy: legacyMetadata.some((m) => !m.seq) } } : { abort: true });
+      if (Number.isInteger(counted.messageCount)) return counted;
+    }
+    throw new Error('Concurrent message count initialization exceeded retries.');
+  }
+
+  async listMessagePage(sessionId, { limit = 60, before = '', after = '' } = {}) {
+    await this._ensureInit();
+    const partition = `PartitionKey eq '${escapeOdata(sanitizeId(sessionId))}'`;
+    const select = ['partitionKey', 'rowKey', 'messageId', 'seq', 'createdAt'];
+    const session = await this._ensureMessagePageSession(sessionId);
+    let cursor = null;
+    const cursorId = before || after;
+    if (cursorId) {
+      for await (const entity of this.messagesTable.listEntities({
+        queryOptions: { filter: `${partition} and messageId eq '${escapeOdata(sanitizeId(cursorId))}'`, select },
+      })) { cursor = entity; break; }
+      if (!cursor) return null;
+    }
+    let metadata = [];
+    if (session.messagePageLegacy) {
+      // Pre-sequence rows retain their historical timestamp order.
+      for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter: partition, select } })) metadata.push(entity);
+      metadata.sort(compareMessages);
+      if (cursor) {
+        const index = metadata.findIndex((m) => m.messageId === cursorId);
+        metadata = after ? metadata.slice(index + 1) : metadata.slice(0, index);
+      }
+    } else {
+      const ceiling = Number(session.messageSeq || 0) + 1;
+      const edge = cursor ? Number(cursor.seq) + (after ? 0 : 1) : ceiling;
+      let span = limit + 1;
+      do {
+        const start = after ? edge : Math.max(0, edge - span);
+        const end = after ? Math.min(ceiling, edge + span) : edge;
+        metadata = [];
+        const filter = `${partition} and seq ge ${start} and seq lt ${end}`;
+        for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter, select } })) {
+          if (!cursor || (after ? compareMessages(entity, cursor) > 0 : compareMessages(entity, cursor) < 0)) metadata.push(entity);
+        }
+        if (metadata.length > limit || (after ? end === ceiling : start === 0)) break;
+        span *= 2;
+      } while (true);
+      metadata.sort(compareMessages);
+    }
+    const hasMore = metadata.length > limit;
+    const messages = await Promise.all((after ? metadata.slice(0, limit) : metadata.slice(-limit)).map(async (row) => {
+      const entity = await this.messagesTable.getEntity(sanitizeId(sessionId), row.rowKey);
+      const payload = unpackMessagePayloadFromTable(entity);
+      const raw = payload.mode === 'blob'
+        ? (await this.blobContainer.getBlockBlobClient(payload.blobKey).downloadToBuffer()).toString('utf8') : payload.json;
+      return JSON.parse(raw);
+    }));
+    return messagePage(messages, session.messageCount, hasMore);
+  }
+
+  async saveRoomArtifact(sessionId, {
+    artifactId = '',
+    kind = 'report',
+    filename = 'artifact.txt',
+    mime = 'text/plain; charset=utf-8',
+    content = '',
+    buffer = null,
+    createdBy = '',
+  } = {}) {
+    await this._ensureInit();
+    const safeSid = sanitizeId(sessionId);
+    if (!safeSid) throw new Error('Invalid sessionId for artifact.');
+    const buf = Buffer.isBuffer(buffer) ? Buffer.from(buffer) : Buffer.from(String(content || ''), 'utf8');
+    if (buf.length > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`Artifact exceeds ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB limit.`);
+    }
+    const id = sanitizeId(artifactId) || `art_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const safeName = String(filename || `${id}.txt`).replace(/[/\\]/g, '_').slice(0, 120);
+    const safeKind = String(kind || 'report').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 32) || 'report';
+    const safeMime = String(mime || 'text/plain; charset=utf-8').slice(0, 100);
+    const createdAt = new Date().toISOString();
+    const blobKey = `artifacts/${safeSid}/${id}`;
+    const client = this.blobContainer.getBlockBlobClient(blobKey);
+    await client.uploadData(buf, {
+      blobHTTPHeaders: { blobContentType: safeMime },
+      metadata: {
+        sessionid: safeSid,
+        artifactid: id,
+        kind: safeKind,
+        filename: Buffer.from(safeName, 'utf8').toString('base64'),
+        version: '1',
+        sha256,
+        createdby: sanitizeId(createdBy),
+        createdat: createdAt,
+      },
+    });
+    return {
+      artifactId: id,
+      sessionId: safeSid,
+      kind: safeKind,
+      filename: safeName,
+      mime: safeMime,
+      version: 1,
+      sizeBytes: buf.length,
+      sha256,
+      createdBy: sanitizeId(createdBy),
+      createdAt,
+    };
+  }
+
+  async getRoomArtifact(sessionId, artifactId) {
+    await this._ensureInit();
+    const safeSid = sanitizeId(sessionId);
+    const safeAid = sanitizeId(artifactId);
+    if (!safeSid || !safeAid) return null;
+    const blobKey = `artifacts/${safeSid}/${safeAid}`;
+    const client = this.blobContainer.getBlockBlobClient(blobKey);
+    try {
+      const [props, buffer] = await Promise.all([
+        client.getProperties(),
+        client.downloadToBuffer(),
+      ]);
+      const meta = (props && props.metadata) || {};
+      const filename = meta.filename
+        ? Buffer.from(meta.filename, 'base64').toString('utf8')
+        : safeAid;
+      const sha256 = meta.sha256 || crypto.createHash('sha256').update(buffer).digest('hex');
+      return {
+        artifactId: safeAid,
+        sessionId: safeSid,
+        blobKey,
+        kind: meta.kind || 'report',
+        filename,
+        mime: (props && props.contentType) || 'text/plain; charset=utf-8',
+        version: Number(meta.version || 1),
+        sizeBytes: buffer.length,
+        sha256,
+        createdBy: meta.createdby || '',
+        createdAt: meta.createdat || '',
+        buffer,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '' }) {
+    await this._ensureInit();
+    const { mime: safeMime, ext } = validateAttachmentBuffer(buffer, mime, filename);
+    const id = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
+    const blobKey = `attachments/${sanitizeId(memberId)}/${id}`;
+    const safeName = String(filename || id).slice(0, 120);
+    const safeRelPath = sanitizeRelativePath(relativePath);
+    const client = this.blobContainer.getBlockBlobClient(blobKey);
+    const metadata = {
+      memberId: sanitizeId(memberId),
+      filename: Buffer.from(safeName, 'utf8').toString('base64'),
+    };
+    if (safeRelPath) {
+      metadata.relativepath = Buffer.from(safeRelPath, 'utf8').toString('base64');
+    }
+    await client.uploadData(buffer, {
+      blobHTTPHeaders: { blobContentType: safeMime },
+      metadata,
+    });
+    return {
+      attachmentId: id,
+      blobKey,
+      filename: safeName,
+      relativePath: safeRelPath,
+      mime: safeMime,
+      size: buffer.length,
+    };
+  }
+
+  async createAttachmentUploadSas({ memberId, filename, mime, size, relativePath = '' }) {
+    await this._ensureInit();
+    const { mime: safeMime, ext } = validateAttachmentMetadata({
+      filename,
+      mime,
+      size,
+      maxBytes: this.storageCredential ? MAX_DIRECT_ATTACHMENT_BYTES : MAX_ATTACHMENT_BYTES,
+    });
+    const safeMemberId = sanitizeId(memberId);
+    const safeName = String(filename || 'upload').slice(0, 120);
+    const safeRelPath = sanitizeRelativePath(relativePath);
+    if (!this.storageCredential) {
+      return {
+        mode: 'inline',
+        maxBytes: MAX_ATTACHMENT_BYTES,
+        memberId: safeMemberId,
+        filename: safeName,
+        relativePath: safeRelPath,
+        mime: safeMime,
+        size: Number(size),
+      };
+    }
+
+    const { BlobSASPermissions, SASProtocol, generateBlobSASQueryParameters } = require('@azure/storage-blob');
+    const id = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
+    const blobKey = `attachments/${safeMemberId}/${id}`;
+    const client = this.blobContainer.getBlockBlobClient(blobKey);
+    const startsOn = new Date(Date.now() - 2 * 60 * 1000);
+    const expiresOn = new Date(Date.now() + 15 * 60 * 1000);
+    const sas = generateBlobSASQueryParameters({
+      containerName: BLOB_CONTAINER,
+      blobName: blobKey,
+      permissions: BlobSASPermissions.parse('cw'),
+      startsOn,
+      expiresOn,
+      protocol: SASProtocol.Https,
+      contentType: safeMime,
+    }, this.storageCredential).toString();
+
+    const headers = {
+      'x-ms-blob-type': 'BlockBlob',
+      'Content-Type': safeMime,
+      'x-ms-meta-memberid': safeMemberId,
+      'x-ms-meta-filename': Buffer.from(safeName, 'utf8').toString('base64'),
+    };
+    if (safeRelPath) {
+      headers['x-ms-meta-relativepath'] = Buffer.from(safeRelPath, 'utf8').toString('base64');
+    }
+
+    return {
+      mode: 'sas',
+      attachmentId: id,
+      blobKey,
+      filename: safeName,
+      relativePath: safeRelPath,
+      mime: safeMime,
+      size: Number(size),
+      uploadUrl: `${client.url}?${sas}`,
+      headers,
+      expiresAt: expiresOn.toISOString(),
+    };
+  }
+
+  async getAttachmentDownloadSas(memberId, attachmentId, { usePublicBaseUrl = true } = {}) {
+    if (!this.storageCredential) return null;
+    await this._ensureInit();
+    const safeId = sanitizeId(attachmentId);
+    const blobKey = `attachments/${sanitizeId(memberId)}/${safeId}`;
+    const client = this.blobContainer.getBlockBlobClient(blobKey);
+    try {
+      const props = await client.getProperties();
+      const encodedName = props.metadata && props.metadata.filename;
+      const filename = encodedName
+        ? Buffer.from(encodedName, 'base64').toString('utf8')
+        : safeId;
+      const mime = props.contentType || 'application/octet-stream';
+      const disposition = buildContentDisposition(filename, mime, safeId);
+      const { BlobSASPermissions, SASProtocol, generateBlobSASQueryParameters } = require('@azure/storage-blob');
+      const startsOn = new Date(Date.now() - 2 * 60 * 1000);
+      const expiresOn = new Date(Date.now() + 5 * 60 * 1000);
+      const sas = generateBlobSASQueryParameters({
+        containerName: BLOB_CONTAINER,
+        blobName: blobKey,
+        permissions: BlobSASPermissions.parse('r'),
+        startsOn,
+        expiresOn,
+        protocol: SASProtocol.Https,
+        contentType: mime,
+        contentDisposition: disposition,
+      }, this.storageCredential).toString();
+      const rawSasUrl = `${client.url}?${sas}`;
+      return {
+        url: usePublicBaseUrl ? rewriteBlobPublicUrl(rawSasUrl, this.blobPublicBaseUrl) : rawSasUrl,
+        filename,
+        mime,
+        size: props.contentLength || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async getAttachment(memberId, attachmentId) {
+    await this._ensureInit();
+    const safeId = sanitizeId(attachmentId);
+    const blobKey = `attachments/${sanitizeId(memberId)}/${safeId}`;
+    const client = this.blobContainer.getBlockBlobClient(blobKey);
+    try {
+      const props = await client.getProperties();
+      const buffer = await client.downloadToBuffer();
+      const encodedName = props.metadata && props.metadata.filename;
+      const filename = encodedName
+        ? Buffer.from(encodedName, 'base64').toString('utf8')
+        : safeId;
+      return {
+        blobKey,
+        memberId,
+        filename,
+        mime: props.contentType || 'application/octet-stream',
+        size: buffer.length,
+        buffer,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async createInvite({ tokenHash, memberId, deviceLabel = '', createdBy = 'owner', ttlSec = 600 }) {
+    await this._ensureInit();
+    const now = Date.now();
+    const record = {
+      inviteId: `inv_${crypto.randomBytes(6).toString('hex')}`,
+      tokenHash,
+      memberId: sanitizeId(memberId),
+      deviceLabel: String(deviceLabel || '').slice(0, 60),
+      createdBy: sanitizeId(createdBy, 'owner'),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+      consumed: false,
+      consumedAt: null,
+    };
+    await this.authTable.upsertEntity({
+      partitionKey: 'invite',
+      rowKey: tokenHash,
+      memberId: record.memberId,
+      consumed: false,
+      expiresAt: record.expiresAt,
+      payloadJson: JSON.stringify(record),
+    }, 'Replace');
+    return record;
+  }
+
+  async getInvite(tokenHash) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('invite', tokenHash);
+      return JSON.parse(entity.payloadJson);
+    } catch {
+      return null;
+    }
+  }
+
+  async consumeInvite(tokenHash) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('invite', tokenHash);
+      const record = JSON.parse(entity.payloadJson);
+      if (record.consumed || Date.now() > Date.parse(record.expiresAt)) {
+        return false;
+      }
+      record.consumed = true;
+      record.consumedAt = new Date().toISOString();
+      await this.authTable.updateEntity({
+        partitionKey: 'invite',
+        rowKey: tokenHash,
+        memberId: record.memberId,
+        consumed: true,
+        expiresAt: record.expiresAt,
+        payloadJson: JSON.stringify(record),
+      }, 'Replace', { etag: entity.etag });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async createHostPairingCode({
+    codeHash,
+    agentId = '',
+    displayName = '',
+    adapterType = 'copilot-cli',
+    allowedMembers = ['owner'],
+    createdBy = 'owner',
+    ttlSec = 600,
+  }) {
+    await this._ensureInit();
+    const now = Date.now();
+    const record = {
+      pairingId: `pair_${crypto.randomBytes(6).toString('hex')}`,
+      codeHash: String(codeHash || ''),
+      agentId: sanitizeId(agentId),
+      displayName: String(displayName || '').trim().slice(0, 60),
+      adapterType: ['dsh', 'copilot-cli', 'other'].includes(adapterType) ? adapterType : 'copilot-cli',
+      allowedMembers: Array.isArray(allowedMembers) && allowedMembers.length > 0
+        ? allowedMembers.map((m) => (m === '*' ? '*' : sanitizeId(m))).filter(Boolean)
+        : ['owner'],
+      createdBy: sanitizeId(createdBy, 'owner'),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+      consumed: false,
+      consumedAt: null,
+    };
+    await this.authTable.upsertEntity({
+      partitionKey: 'hostpair',
+      rowKey: record.codeHash,
+      consumed: false,
+      expiresAt: record.expiresAt,
+      payloadJson: JSON.stringify(record),
+    }, 'Replace');
+    return record;
+  }
+
+  async getHostPairingCode(codeHash) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('hostpair', String(codeHash || ''));
+      return JSON.parse(entity.payloadJson);
+    } catch {
+      return null;
+    }
+  }
+
+  async consumeHostPairingCode(codeHash) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('hostpair', String(codeHash || ''));
+      const record = JSON.parse(entity.payloadJson);
+      if (record.consumed || Date.now() > Date.parse(record.expiresAt)) {
+        return null;
+      }
+      record.consumed = true;
+      record.consumedAt = new Date().toISOString();
+      await this.authTable.updateEntity({
+        partitionKey: 'hostpair',
+        rowKey: record.codeHash,
+        consumed: true,
+        expiresAt: record.expiresAt,
+        payloadJson: JSON.stringify(record),
+      }, 'Replace', { etag: entity.etag });
+      return record;
+    } catch {
+      return null;
+    }
+  }
+
+  async createChallenge({ challenge, type, memberId = '', inviteTokenHash = '', deviceLabel = '', ttlSec = 300 }) {
+    await this._ensureInit();
+    const now = Date.now();
+    const key = hashKey(challenge);
+    const record = {
+      challenge,
+      type,
+      memberId: sanitizeId(memberId),
+      inviteTokenHash: String(inviteTokenHash || ''),
+      deviceLabel: String(deviceLabel || '').slice(0, 60),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+    };
+    await this.authTable.upsertEntity({
+      partitionKey: 'challenge',
+      rowKey: key,
+      expiresAt: record.expiresAt,
+      payloadJson: JSON.stringify(record),
+    }, 'Replace');
+    return record;
+  }
+
+  async consumeChallenge(challenge) {
+    await this._ensureInit();
+    const key = hashKey(challenge);
+    try {
+      const entity = await this.authTable.getEntity('challenge', key);
+      await this.authTable.deleteEntity('challenge', key, { etag: entity.etag });
+      const record = JSON.parse(entity.payloadJson);
+      if (Date.now() > Date.parse(record.expiresAt)) return null;
+      return record;
+    } catch {
+      return null;
+    }
+  }
+
+  async createQrLogin({ tokenHash, pollSecretHash, deviceHint = '', ttlSec = 120 }) {
+    await this._ensureInit();
+    const now = Date.now();
+    const record = {
+      tokenHash: String(tokenHash),
+      pollSecretHash: String(pollSecretHash),
+      deviceHint: String(deviceHint || '').slice(0, 80),
+      status: 'pending',
+      approvedMemberId: '',
+      consumed: false,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+    };
+    await this.authTable.upsertEntity({
+      partitionKey: 'qrlogin',
+      rowKey: record.tokenHash,
+      expiresAt: record.expiresAt,
+      payloadJson: JSON.stringify(record),
+    }, 'Replace');
+    return record;
+  }
+
+  async getQrLogin(tokenHash) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('qrlogin', String(tokenHash || ''));
+      return JSON.parse(entity.payloadJson);
+    } catch {
+      return null;
+    }
+  }
+
+  async decideQrLogin(tokenHash, { approve, memberId }) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('qrlogin', String(tokenHash || ''));
+      const record = JSON.parse(entity.payloadJson);
+      if (record.status !== 'pending' || record.consumed) return null;
+      if (Date.now() > Date.parse(record.expiresAt)) return null;
+      record.status = approve ? 'approved' : 'rejected';
+      record.approvedMemberId = approve ? sanitizeId(memberId) : '';
+      record.decidedAt = new Date().toISOString();
+      await this.authTable.updateEntity({
+        partitionKey: 'qrlogin',
+        rowKey: record.tokenHash,
+        expiresAt: record.expiresAt,
+        payloadJson: JSON.stringify(record),
+      }, 'Replace', { etag: entity.etag });
+      return record;
+    } catch {
+      return null;
+    }
+  }
+
+  async consumeQrLogin(tokenHash, pollSecretHash) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('qrlogin', String(tokenHash || ''));
+      const record = JSON.parse(entity.payloadJson);
+      if (record.consumed || record.status !== 'approved') return null;
+      if (Date.now() > Date.parse(record.expiresAt)) return null;
+      const a = Buffer.from(String(record.pollSecretHash || ''), 'utf8');
+      const b = Buffer.from(String(pollSecretHash || ''), 'utf8');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+      record.consumed = true;
+      record.consumedAt = new Date().toISOString();
+      await this.authTable.updateEntity({
+        partitionKey: 'qrlogin',
+        rowKey: record.tokenHash,
+        expiresAt: record.expiresAt,
+        payloadJson: JSON.stringify(record),
+      }, 'Replace', { etag: entity.etag });
+      return record;
+    } catch {
+      return null;
+    }
+  }
+
+  async savePasskey({ credentialId, memberId, publicKeyJwk, alg, signCount = 0, deviceLabel = '', transports = [] }) {
+    await this._ensureInit();
+    const now = new Date().toISOString();
+    const record = {
+      credentialId: String(credentialId),
+      memberId: sanitizeId(memberId),
+      publicKeyJwk,
+      alg: Number(alg || -7),
+      signCount: Number(signCount || 0),
+      deviceLabel: String(deviceLabel || '未命名设备').slice(0, 60),
+      transports: Array.isArray(transports) ? transports.map(String) : [],
+      createdAt: now,
+      lastUsedAt: now,
+    };
+    await this.authTable.upsertEntity({
+      partitionKey: 'passkey',
+      rowKey: hashKey(credentialId),
+      memberId: record.memberId,
+      payloadJson: JSON.stringify(record),
+    }, 'Replace');
+    return record;
+  }
+
+  async getPasskey(credentialId) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('passkey', hashKey(credentialId));
+      return JSON.parse(entity.payloadJson);
+    } catch {
+      return null;
+    }
+  }
+
+  async listPasskeys(memberId = null) {
+    await this._ensureInit();
+    const filter = memberId
+      ? `PartitionKey eq 'passkey' and memberId eq '${escapeOdata(sanitizeId(memberId))}'`
+      : "PartitionKey eq 'passkey'";
+    const out = [];
+    for await (const entity of this.authTable.listEntities({ queryOptions: { filter } })) {
+      try {
+        out.push(JSON.parse(entity.payloadJson));
+      } catch {
+        // skip
+      }
+    }
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async updatePasskeyUsage(credentialId, signCount) {
+    await this._ensureInit();
+    const existing = await this.getPasskey(credentialId);
+    if (!existing) return null;
+    const updated = {
+      ...existing,
+      signCount: Number(signCount || existing.signCount || 0),
+      lastUsedAt: new Date().toISOString(),
+    };
+    await this.authTable.upsertEntity({
+      partitionKey: 'passkey',
+      rowKey: hashKey(credentialId),
+      memberId: updated.memberId,
+      payloadJson: JSON.stringify(updated),
+    }, 'Replace');
+    return updated;
+  }
+
+  async deletePasskey(credentialId) {
+    await this._ensureInit();
+    try {
+      await this.authTable.deleteEntity('passkey', hashKey(credentialId));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects }) {
+    await this._ensureInit();
+    const id = sanitizeId(agentId);
+    if (!id) throw new Error('Invalid agentId.');
+    const now = new Date().toISOString();
+    const prev = await this.getAgentNode(id);
+    const record = {
+      agentId: id,
+      enabled: enabled === undefined ? !(prev && prev.enabled === false) : enabled === true,
+      displayName: String(displayName || id).slice(0, 60),
+      adapterType: String(adapterType || 'dsh').slice(0, 30),
+      tokenHash: tokenHash || (prev && prev.tokenHash) || '',
+      allowedMembers: Array.isArray(allowedMembers)
+        ? Array.from(new Set(allowedMembers.map((m) => (m === '*' ? '*' : sanitizeId(m))).filter(Boolean)))
+        : [],
+      hiddenWorkspaces: hiddenWorkspaces !== undefined
+        ? sanitizeHiddenWorkspaces(hiddenWorkspaces)
+        : sanitizeHiddenWorkspaces(prev && prev.hiddenWorkspaces),
+      createdAt: (prev && prev.createdAt) || now,
+      updatedAt: now,
+      tokenRotatedAt: tokenHash ? now : ((prev && prev.tokenRotatedAt) || now),
+      roles: sanitizeAgentLabels(roles === undefined ? prev && prev.roles : roles),
+      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects),
+    };
+    await this.authTable.upsertEntity({
+      partitionKey: 'agent',
+      rowKey: id,
+      payloadJson: JSON.stringify(record),
+    }, 'Replace');
+    return record;
+  }
+
+  async getAgentNode(agentId) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('agent', sanitizeId(agentId));
+      return JSON.parse(entity.payloadJson);
+    } catch {
+      return null;
+    }
+  }
+
+  async listAgentNodes() {
+    await this._ensureInit();
+    const out = [];
+    for await (const entity of this.authTable.listEntities({
+      queryOptions: { filter: "PartitionKey eq 'agent'" },
+    })) {
+      try {
+        out.push(JSON.parse(entity.payloadJson));
+      } catch {
+        // skip
+      }
+    }
+    return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async deleteAgentNode(agentId) {
+    await this._ensureInit();
+    const id = sanitizeId(agentId);
+    await this.deleteHost(id);
+    try {
+      await this.authTable.deleteEntity('agent', id);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async createShare({ tokenHash, sessionId, title, sharedBy, messages = [], ttlSec = 7 * 86400 }) {
+    await this._ensureInit();
+    const now = Date.now();
+    const record = {
+      shareId: `shr_${crypto.randomBytes(6).toString('hex')}`,
+      tokenHash,
+      sessionId: sanitizeId(sessionId),
+      title: String(title || '分享的对话').slice(0, 100),
+      sharedBy: String(sharedBy || '管理员').slice(0, 40),
+      messages: Array.isArray(messages) ? messages : [],
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlSec * 1000).toISOString(),
+    };
+    // Store snapshot JSON in Blob so large sessions never hit Azure Table's 64 KB property cap
+    const blobKey = `shares/${tokenHash}.json`;
+    const buf = Buffer.from(JSON.stringify(record), 'utf8');
+    const client = this.blobContainer.getBlockBlobClient(blobKey);
+    await client.uploadData(buf, {
+      blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
+    });
+    await this.authTable.upsertEntity({
+      partitionKey: 'share',
+      rowKey: tokenHash,
+      shareId: record.shareId,
+      sessionId: record.sessionId,
+      expiresAt: record.expiresAt,
+      blobKey,
+    }, 'Replace');
+    return record;
+  }
+
+  async getShare(tokenHash) {
+    await this._ensureInit();
+    try {
+      const entity = await this.authTable.getEntity('share', tokenHash);
+      if (!entity || Date.now() > Date.parse(entity.expiresAt)) return null;
+      const blobKey = String(entity.blobKey || `shares/${tokenHash}.json`);
+      const client = this.blobContainer.getBlockBlobClient(blobKey);
+      const buf = await client.downloadToBuffer();
+      return JSON.parse(buf.toString('utf8'));
+    } catch {
+      return null;
+    }
+  }
+}
+
+// Observe committed storage operations, shared by both adapters and all API entry points.
+for (const Store of [MemoryStore, AzureStorageStore]) {
+  for (const method of ['createWorkOrder', 'mutateWorkOrder', 'saveSuperMasterRun', 'mutateSuperMasterRun', 'upsertHost']) {
+    if (Store === MemoryStore && method === 'mutateSuperMasterRun') continue;
+    const original = Store.prototype[method];
+    Store.prototype[method] = async function (...args) {
+      let before;
+      if (method === 'mutateWorkOrder' || method === 'mutateSuperMasterRun') {
+        const index = method === 'mutateWorkOrder' ? 2 : 1;
+        const mutate = args[index];
+        args[index] = (current) => { before = structuredClone(current); return mutate(current); };
+      }
+      const result = await original.apply(this, args);
+      try {
+        if (method === 'createWorkOrder' || method === 'mutateWorkOrder') {
+          await anomalyInbox.recordWorkOrder(this, before, method === 'createWorkOrder' ? result : result.workOrder);
+        } else if (method === 'upsertHost') {
+          const host = args[0];
+          const update = host.updateStatus || {};
+          if (['failed', 'error', 'rolled-back', 'deferred', 'deferred-busy'].includes(update.lastResult || update.state || update.status)) {
+            await anomalyInbox.recordAnomaly(this, {
+              category: 'host_upgrade_issue', source: 'heartbeat', hostId: host.hostId,
+              message: `Host upgrade ${update.lastResult || update.state || update.status}`,
+              sample: update.lastError || update.error || update.reason,
+            });
+          }
+        } else if (result) {
+          const failed = (result.results || []).filter((r) => ['error', 'failed', 'timeout', 'timed_out'].includes(r.status));
+          const oldFailures = new Set((before?.results || []).map((r) => `${r.hostId}:${r.status}`));
+          this._observedAskFailures ||= new Map();
+          const observed = this._observedAskFailures.get(result.runId) || new Set();
+          this._observedAskFailures.set(result.runId, observed);
+          if (this._observedAskFailures.size > 500) this._observedAskFailures.delete(this._observedAskFailures.keys().next().value);
+          for (const failure of failed) {
+            const key = `${failure.hostId}:${failure.status}`;
+            if (oldFailures.has(key) || observed.has(key)) continue;
+            observed.add(key);
+            await anomalyInbox.recordAnomaly(this, {
+              category: 'ask_agents_error', source: 'ask_agents', memberId: result.memberId,
+              hostId: failure.hostId, sessionId: result.superMasterSessionId,
+              message: `ask_agents ${failure.status}`, sample: failure.error,
+            });
+          }
+        }
+      } catch {}
+      return result;
+    };
+  }
+}
+
+let cachedStore = null;
+
+function getStore(env = process.env) {
+  const dev = allowDevDefaults(env);
+  const conn = String(env.HUB_STORAGE_CONNECTION_STRING || '').trim();
+  if (!conn && (isDeployed(env) || !(dev || env.NODE_ENV === 'test' || env.NODE_TEST_CONTEXT))) {
+    throw new Error('HUB_STORAGE_CONNECTION_STRING is required outside explicit local development and tests.');
+  }
+  if (cachedStore && !(conn && cachedStore instanceof MemoryStore)) return cachedStore;
+  const blobPublicBaseUrl = String(env.HUB_BLOB_PUBLIC_BASE_URL || '').trim();
+  cachedStore = conn ? new AzureStorageStore(conn, { blobPublicBaseUrl }) : new MemoryStore();
+  return cachedStore;
+}
+
+function resetStoreForTest(customStore = null) {
+  cachedStore = customStore;
+}
+
+module.exports = {
+  TABLES,
+  BLOB_CONTAINER,
+  MAX_ATTACHMENT_BYTES,
+  MAX_DIRECT_ATTACHMENT_BYTES,
+  MAX_HOST_PAYLOAD_CHARS,
+  MESSAGE_TABLE_CHUNK_CHARS,
+  MESSAGE_TABLE_MAX_CHUNKS,
+  packMessagePayloadForTable,
+  unpackMessagePayloadFromTable,
+  fitHostRecordToBudget,
+  ALLOWED_MIME_TYPES,
+  EXTENSION_TO_MIME,
+  sanitizeRelativePath,
+  resolveAttachmentType,
+  validateAttachmentMetadata,
+  validateAttachmentBuffer,
+  buildContentDisposition,
+  normalizeBlobPublicBaseUrl,
+  rewriteBlobPublicUrl,
+  parseStorageConnectionString,
+  MemoryStore,
+  AzureStorageStore,
+  getStore,
+  resetStoreForTest,
+};

@@ -1,0 +1,715 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const Module = require('node:module');
+const originalLoad = Module._load;
+Module._load = function (name) {
+  if (name === '@azure/functions') return { app: { http() {} } };
+  return originalLoad.apply(this, arguments);
+};
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const {
+  buildSuperMasterHandoverContext: handover, buildSuperMasterRolloverSummary,
+  unfinishedSuperMasterMessages, selectSuperMasterHost,
+  advanceHostWatermark, buildCompactCheckpoint, contextPressure,
+} = require('../src/lib/superMaster');
+const {
+  handleCreateSession, handleSubmitTurn, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
+  handleListMessages, handleStopSession,
+  triggerSuperMasterWorkOrderVerification,
+} = require('../src/functions/sessions');
+const { loadSuperMasterActiveWorkOrders } = require('../src/lib/superMasterSessions');
+
+const req = (body = {}, headers = {}, params = {}) => ({ headers, params, json: async () => body });
+const msg = (messageId, role, content, turnId = messageId) => ({ messageId, role, content, turnId });
+
+async function fixture(t) {
+  const env = { ...process.env };
+  const fetch = globalThis.fetch;
+  process.env.HUB_SESSION_SECRET = 'handover-test-secret';
+  process.env.HUB_OWNER_GITHUB_LOGIN = 'example-owner';
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const sent = [];
+  globalThis.fetch = async (url, options) => {
+    sent.push({ url, ...JSON.parse(options.body) });
+    return { ok: true, status: 202 };
+  };
+  t.after(() => { process.env = env; globalThis.fetch = fetch; resetStoreForTest(null); });
+  const tokenHash = `sha256:${crypto.createHash('sha256').update('host-token').digest('hex')}`;
+  for (const hostId of ['a', 'b', 'c']) {
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'], tokenHash });
+    await store.upsertHost({ hostId, displayName: `Host ${hostId}`, adapterType: 'copilot-cli',
+      controlPlane: { sdkAvailable: true, readonlyCapable: true } });
+  }
+  const session = await store.createSession({
+    sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true, preferredModel: 'test-model',
+  });
+  const headers = { cookie: buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0] };
+  const submit = (prompt = 'Next instruction', sessionId = 'sm') => handleSubmitTurn(req({ prompt }, headers, { sessionId }));
+  const switchHost = (hostId) => handleCreateSession(req({ isSuperMaster: true, hostId }, headers));
+  const reply = (turnId, hostId = 'a', content = 'Reply', sessionId = 'sm', extra = {}) => handleAppendMessage(req({
+    turnId, content, ...extra,
+  }, { authorization: 'Bearer host-token', 'x-hub-host-id': hostId }, { sessionId }));
+  const rollover = (sessionId = 'sm') => handleSuperMasterRollover(req({ sessionId }, headers));
+  return { store, sent, session, headers, submit, switchHost, reply, rollover };
+}
+
+test('handover deterministically fills cold and returning-host blind spots without repeated same-host context', () => {
+  const messages = [msg('u1', 'user', 'Known on A', 't1'), msg('a1', 'assistant', 'A answer', 't1'),
+    msg('noise', 'system', 'NOISE'), msg('u2', 'user', 'New on B', 't2'), msg('a2', 'assistant', 'B answer', 't2')];
+  const session = { sessionId: 'sm', runnerEpoch: 1,
+    hostWatermarks: { a: { epoch: 1, lastDeliveredMsgId: 'a1' } }, lastSuperMasterHostId: 'b' };
+  const returned = handover({ session, targetHostId: 'a', messages, activeWorkOrders: [{ roomId: 'room', workOrderId: 'wo', status: 'running' }] });
+  assert.match(returned, /New on B/);
+  assert.match(returned, /B answer/);
+  assert.match(returned, /Incremental context/);
+  assert.doesNotMatch(returned, /Known on A/);
+  assert.match(handover({ session: { sessionId: 'legacy' }, targetHostId: 'new', messages }), /Known on A/);
+  assert.equal(handover({ session: { ...session, lastSuperMasterHostId: 'a',
+    hostWatermarks: { a: { epoch: 1, lastDeliveredMsgId: 'a2' } } }, targetHostId: 'a', messages }), '');
+});
+
+test('handover keeps unanswered and failed/steered instructions explicit and obeys character AND UTF-8 limits', () => {
+  const messages = Array.from({ length: 60 }, (_, i) => msg(`u${i}`, 'user', `instruction-${i} ${'中😀'.repeat(1000)}`));
+  messages.push(msg('failed', 'assistant', 'Failure', 'u59'));
+  messages.at(-1).status = 'failed';
+  messages.push({ ...msg('done', 'assistant', 'Done', 'u0'), steeredTurnIds: ['u1'] });
+  const pending = unfinishedSuperMasterMessages(messages);
+  assert.ok(pending.some((m) => m.messageId === 'u59'));
+  assert.ok(!pending.some((m) => ['u0', 'u1'].includes(m.messageId)));
+  for (const maxChars of [0, 1, 200, 4000, 6000, 100000]) {
+    const text = handover({ session: {}, targetHostId: 'b', messages, maxChars });
+    assert.ok(text.length <= Math.min(maxChars, 24 * 1024));
+    assert.ok(Buffer.byteLength(text) <= Math.min(maxChars, 24 * 1024));
+    assert.ok(!/[\uD800-\uDBFF]$/.test(text));
+  }
+  const text = handover({ session: {}, targetHostId: 'b', messages });
+  assert.match(text, /未完成\/待接力指令/);
+  assert.match(text, /instruction-59/);
+});
+
+test('switch removes only old-session pending turns, cancels and preserves the unanswered instruction on the next host', async (t) => {
+  const { store, sent, submit, switchHost, reply } = await fixture(t);
+  const first = await submit('Do all of them');
+  await store.enqueuePendingTurn('a', 'unrelated', { sessionId: 'other', turnId: 'unrelated', type: 'turn.start', payload: {} });
+  const switched = await switchHost('b');
+  assert.equal(switched.status, 200);
+  assert.deepEqual((await store.listPendingTurns('a')).map((p) => p.turnId), ['unrelated']);
+  assert.ok(sent.some((event) => event.type === 'turn.cancel' && event.turnId === first.jsonBody.turnId));
+  assert.equal((await reply(first.jsonBody.turnId, 'a', 'Late')).status, 403);
+  await submit('Continue after switching');
+  const prompt = sent.filter((event) => event.type === 'turn.start').at(-1).payload.prompt;
+  assert.match(prompt, /\[Super Master Handover Context\]/);
+  assert.match(prompt, /未完成\/待接力指令[\s\S]*user .*Do all of them/);
+  assert.equal((await store.getSession('sm')).hostWatermarks.b.lastDeliveredMsgId,
+    (await store.listMessages('sm')).filter((m) => m.role === 'user').at(-1).messageId);
+});
+
+test('A -> B -> A rotates runner epochs in place, warm-starts and fences retired A replies', async (t) => {
+  const { sent, submit, reply, switchHost, store } = await fixture(t);
+  const first = await submit('Known first phase');
+  await reply(first.jsonBody.turnId, 'a', 'Known first answer');
+  const switched = await switchHost('b');
+  assert.equal(switched.jsonBody.session.sessionId, 'sm');
+  assert.equal(switched.jsonBody.session.runnerEpoch, 2);
+  assert.deepEqual(switched.jsonBody.session.activeRunner, { hostId: 'b', runnerEpoch: 2 });
+  const second = await submit('Blind B instruction');
+  await reply(second.jsonBody.turnId, 'b', 'Blind B answer');
+  const returned = await switchHost('a');
+  assert.equal(returned.jsonBody.session.runnerEpoch, 3);
+  assert.equal((await reply(first.jsonBody.turnId, 'a', 'Obsolete A reply')).status, 409);
+  const third = await submit('Back on A');
+  const back = sent.filter((e) => e.type === 'turn.start').at(-1).payload.prompt;
+  assert.match(back, /Blind B instruction/);
+  assert.match(back, /Blind B answer/);
+  assert.match(back, /Warm-start context/);
+  assert.match(back, /Known first phase/);
+  assert.equal(sent.filter((e) => e.type === 'turn.start').at(-1).payload.participantId, 'sm_epoch_3');
+  await reply(third.jsonBody.turnId, 'a', 'Returned answer');
+  await submit('Stay on A');
+  assert.doesNotMatch(sent.filter((e) => e.type === 'turn.start').at(-1).payload.prompt, /Handover Context/);
+  assert.ok((await store.getSession('sm')).hostWatermarks.b);
+});
+
+test('host selection excludes offline, unhealthy, SDK/readonly-ineligible and DSH candidates and prefers low load', () => {
+  const base = { online: true, adapterType: 'copilot-cli' };
+  const hosts = [
+    { ...base, hostId: 'offline', online: false }, { ...base, hostId: 'bad', health: 'unhealthy' },
+    { ...base, hostId: 'readonly', controlPlane: { readonlyCapable: false } },
+    { ...base, hostId: 'sdk', controlPlane: { sdkStatus: 'missing' } },
+    { ...base, hostId: 'dsh', adapterType: 'dsh', capabilities: { scopedTools: true } },
+    { ...base, hostId: 'busy', activeTurnsCount: 2 }, { ...base, hostId: 'idle' },
+  ];
+  assert.equal(selectSuperMasterHost(hosts).hostId, 'idle');
+  assert.equal(selectSuperMasterHost(hosts, ['idle']).hostId, 'busy');
+  assert.equal(selectSuperMasterHost(hosts.slice(0, 5)), null);
+});
+
+test('Super Master creation and failover rank eligible hosts by normalized capacity', () => {
+  const base = { online: true, adapterType: 'copilot-cli' };
+  const hosts = [
+    { ...base, hostId: 'saturated', activeTurnsCount: 1, maxRecommendedConcurrency: 1 },
+    { ...base, hostId: 'available', activeTurnsCount: 1, maxRecommendedConcurrency: 4 },
+    { ...base, hostId: 'larger', activeTurnsCount: 2, maxRecommendedConcurrency: 16 },
+    { ...base, hostId: 'legacy-busy', busy: true },
+    { ...base, hostId: 'no-sdk', sdkAvailable: false },
+  ];
+  assert.equal(selectSuperMasterHost(hosts).hostId, 'larger');
+  assert.equal(selectSuperMasterHost(hosts, ['larger']).hostId, 'available');
+  assert.equal(selectSuperMasterHost(hosts, ['larger', 'available']).hostId, 'legacy-busy');
+  assert.equal(selectSuperMasterHost([...hosts, { ...base, hostId: 'idle' }]).hostId, 'idle');
+});
+
+test('all short unanswered instructions survive handover and bounded excerpts require full-history retrieval', () => {
+  const messages = Array.from({ length: 20 }, (_, i) => msg(`u${i}`, 'user', `Instruction ${i}`));
+  const text = handover({ session: { sessionId: 'sm' }, targetHostId: 'b', messages });
+  for (const message of messages) assert.ok(text.includes(message.content));
+  assert.match(text, /Before resuming, retrieve full unanswered instructions/);
+  assert.match(text, /\/api\/sessions\/sm\/messages/);
+  const summary = buildSuperMasterRolloverSummary({ session: { sessionId: 'sm' }, messages, activeWorkOrders: [] });
+  for (const message of messages) assert.ok(summary.includes(message.content));
+});
+
+test('completion retries on a migrated host return the committed message without duplicates', async (t) => {
+  const { store, submit, switchHost, reply } = await fixture(t);
+  await switchHost('b');
+  const turn = await submit('Complete exactly once');
+  const first = await reply(turn.jsonBody.turnId, 'b', 'Committed result');
+  const retry = await reply(turn.jsonBody.turnId, 'b', 'Committed result');
+  assert.equal(first.status, 201);
+  assert.equal(retry.status, 201);
+  assert.equal(first.jsonBody.message.messageId, retry.jsonBody.message.messageId);
+  assert.equal((await store.listMessages('sm')).filter((m) => m.content === 'Committed result').length, 1);
+});
+
+test('fresh idle heartbeat reconciles absorbed steering failures without discarding instructions', async (t) => {
+  const { submit, headers, reply, store, rollover } = await fixture(t);
+  const original = await submit('Original instruction');
+  const steer = await handleSubmitTurn(req({ prompt: 'Steering instruction', deliveryMode: 'steer' }, headers, { sessionId: 'sm' }));
+  await reply(original.jsonBody.turnId, 'a', 'Runtime failed', 'sm', { role: 'system', status: 'failed' });
+  assert.ok((await store.getSession('sm')).superMasterActiveTurns[steer.jsonBody.turnId]);
+  assert.equal((await rollover()).status, 409);
+  await store.ackPendingTurn('a', steer.jsonBody.turnId);
+  store.hosts.get('a').lastSeenAt = new Date(Date.now() + 1000).toISOString();
+  store.hosts.get('a').workspaceTree = [{ sessions: [{ sessionId: 'sm', busy: false }] }];
+  store.hosts.get('a').busy = true;
+  store.hosts.get('a').activeTurnsCount = 1;
+  assert.equal((await rollover()).status, 409);
+  store.hosts.get('a').busy = false;
+  store.hosts.get('a').activeTurnsCount = 0;
+  const next = await rollover();
+  assert.equal(next.status, 201);
+  assert.match(JSON.stringify(next.jsonBody.session.compactCheckpoint), /Original instruction/);
+  assert.match(JSON.stringify(next.jsonBody.session.compactCheckpoint), /Steering instruction/);
+});
+
+test('fallback-steer completion remains accepted after its original turn fails on a migrated host', async (t) => {
+  const { submit, headers, reply, store, switchHost } = await fixture(t);
+  await switchHost('b');
+  const original = await submit('Original');
+  const steer = await handleSubmitTurn(req({ prompt: 'Fallback steer', deliveryMode: 'steer' }, headers, { sessionId: 'sm' }));
+  await reply(original.jsonBody.turnId, 'b', 'Cancelled for fallback', 'sm', { role: 'system', status: 'failed' });
+  assert.ok((await store.getSession('sm')).superMasterActiveTurns[steer.jsonBody.turnId]);
+  assert.equal((await reply(steer.jsonBody.turnId, 'b', 'Fallback completed')).status, 201);
+});
+
+test('archived forwarding rejects a successor owned by another member', async (t) => {
+  const { store, rollover, submit } = await fixture(t);
+  const next = await store.createSession({ sessionId: 'legacy-next', memberId: 'owner', hostId: 'a', isSuperMaster: true });
+  await store.updateSession('sm', { archivedAt: new Date().toISOString(), nextSessionId: next.sessionId });
+  await store.updateSession(next.sessionId, { memberId: 'another' });
+  const result = await submit('Must not cross successor ownership');
+  assert.equal(result.status, 403);
+  assert.equal((await store.listMessages(next.sessionId)).length, 0);
+  assert.equal((await store.listPendingTurns('a')).length, 0);
+});
+
+test('archived forwarding rechecks revoked successor host access for the same member', async (t) => {
+  const { store } = await fixture(t);
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'member1', role: 'family', allowedHosts: ['a'], workspaceKey: 'member1' },
+  ]);
+  await store.saveAgentNode({ agentId: 'a', adapterType: 'copilot-cli', allowedMembers: ['member1'] });
+  await store.saveAgentNode({ agentId: 'b', adapterType: 'copilot-cli', allowedMembers: ['other'] });
+  await store.createSession({ sessionId: 'old', memberId: 'member1', hostId: 'a', isSuperMaster: true });
+  await store.createSession({ sessionId: 'next', memberId: 'member1', hostId: 'b', isSuperMaster: true, previousSessionId: 'old' });
+  await store.updateSession('old', { archivedAt: new Date().toISOString(), nextSessionId: 'next', rolloverTargetId: 'next' });
+  const headers = { cookie: buildSessionCookie(signSessionToken('member1'), { secure: false }).split(';')[0] };
+  for (const sessionId of ['old', 'next']) {
+    const result = await handleSubmitTurn(req({ prompt: 'Access denied' }, headers, { sessionId }));
+    assert.equal(result.status, 403);
+  }
+  assert.equal((await store.listPendingTurns('b')).length, 0);
+});
+
+test('offline Super Master transparently fails over with history, a persisted Chinese notice and durable delivery', async (t) => {
+  const { store, submit, sent } = await fixture(t);
+  await store.appendMessage('sm', msg('old', 'user', 'Unfinished before offline'));
+  store.hosts.get('a').lastSeenAt = '2000-01-01T00:00:00Z';
+  store.hosts.get('b').activeTurnsCount = 3;
+  const result = await submit();
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.session.hostId, 'c');
+  assert.match(result.jsonBody.systemMessages[0].content, /自动切换至 Host c/);
+  const turn = sent.find((e) => e.type === 'turn.start');
+  assert.equal(turn.hostId, 'c');
+  assert.match(turn.payload.prompt, /Unfinished before offline/);
+  assert.equal((await store.listPendingTurns('a')).length, 0);
+  assert.equal((await store.listPendingTurns('c')).length, 1);
+});
+
+test('all-hosts-offline retains the instruction and exposes an honest recovery notice', async (t) => {
+  const { store, submit } = await fixture(t);
+  for (const host of store.hosts.values()) host.lastSeenAt = '2000-01-01T00:00:00Z';
+  const result = await submit('Never lose this');
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.session.hostId, 'a');
+  assert.match(result.jsonBody.systemMessages[0].content, /暂无健康在线/);
+  assert.ok((await store.listMessages('sm')).some((m) => m.content === 'Never lose this'));
+  assert.equal((await store.listPendingTurns('a')).length, 1);
+});
+
+test('realtime failure fails over only when current health also becomes unreachable, not on shared PubSub fallback', async (t) => {
+  const { store, submit } = await fixture(t);
+  globalThis.fetch = async (_url, options) => {
+    const event = JSON.parse(options.body);
+    if (event.type === 'turn.start' && event.hostId === 'a') {
+      store.hosts.get('a').status = 'unreachable';
+      return { ok: false, status: 503, text: async () => 'Unavailable' };
+    }
+    return { ok: true, status: 202 };
+  };
+  const moved = await submit('Dispatch during host failure');
+  assert.equal(moved.jsonBody.session.hostId, 'b');
+  assert.equal((await store.listPendingTurns('a')).length, 0);
+  assert.equal((await store.listMessages('sm')).filter((m) => m.role === 'user').length, 1);
+  delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const stayed = await submit('Storage fallback');
+  assert.equal(stayed.jsonBody.session.hostId, 'b');
+  assert.equal(stayed.jsonBody.realtimeDispatched, false);
+});
+
+test('manual compact and legacy rollover retain the same session, preferences, history and work-order room', async (t) => {
+  const { store, submit, reply, rollover, sent, headers } = await fixture(t);
+  const first = await submit('Previous phase objective');
+  await reply(first.jsonBody.turnId, 'a', 'Previous phase evidence');
+  await store.createWorkOrder('sm', { workOrderId: 'pending', title: 'Review delivery', status: 'completed', verificationStatus: 'pending_verification' });
+  const result = await handleSuperMasterCompact(req({ sessionId: 'sm' }, headers));
+  assert.equal(result.status, 201);
+  const next = result.jsonBody.session;
+  assert.equal(next.sessionId, 'sm');
+  assert.equal(next.runnerEpoch, 2);
+  assert.equal(next.preferredModel, 'test-model');
+  assert.equal(next.dshSessionId, '');
+  assert.match(JSON.stringify(next.compactCheckpoint), /sm\/pending/);
+  assert.ok(!result.jsonBody.previousSession.archivedAt);
+  assert.equal(result.jsonBody.message.compactMeta.runnerEpoch, 2);
+  assert.equal((await rollover()).jsonBody.session.sessionId, next.sessionId);
+  assert.equal((await store.getSession('sm')).runnerEpoch, 3);
+  const created = await handleCreateSession(req({ isSuperMaster: true }, headers));
+  assert.equal(created.jsonBody.session.sessionId, next.sessionId);
+  const turn = await submit('First new phase instruction', next.sessionId);
+  assert.match(sent.filter((e) => e.type === 'turn.start').at(-1).payload.prompt, /Previous phase objective/);
+  assert.equal(sent.filter((e) => e.type === 'turn.start').at(-1).sessionId, 'sm');
+  assert.equal(sent.filter((e) => e.type === 'turn.start').at(-1).payload.sessionEpoch, 3);
+  assert.equal(sent.filter((e) => e.type === 'turn.start').at(-1).payload.participantId, 'sm_epoch_3');
+  assert.equal((await reply(first.jsonBody.turnId, 'a', 'Stale epoch result')).status, 409);
+  await reply(turn.jsonBody.turnId, 'a', 'Next phase answer', next.sessionId);
+  await submit('Stay in new phase', next.sessionId);
+  assert.doesNotMatch(sent.filter((e) => e.type === 'turn.start').at(-1).payload.prompt, /Handover Context/);
+  const history = await handleListMessages(req({}, headers, { sessionId: 'sm' }));
+  assert.ok(history.jsonBody.messages.some((m) => m.content === 'Previous phase evidence'));
+  assert.equal(history.jsonBody.syncRequested, false);
+});
+
+test('cloud memory survives actual host switching and rollover on the first new turn', async (t) => {
+  const { store, submit, reply, switchHost, rollover, sent } = await fixture(t);
+  await require('../src/lib/superMasterMemory').saveSuperMasterMemory(store, 'owner', {
+    category: 'decision', title: 'Permanent decision', content: 'Keep this cloud decision across hosts and phases.',
+  });
+  const first = await submit('Initial phase');
+  await reply(first.jsonBody.turnId, 'a', 'Initial answer');
+  await switchHost('b');
+  const switched = await submit('Switched phase');
+  assert.match(sent.filter((event) => event.type === 'turn.start').at(-1).payload.superMasterSystemPrompt,
+    /Keep this cloud decision across hosts and phases/);
+  await reply(switched.jsonBody.turnId, 'b', 'Switched answer');
+  const rolled = await rollover();
+  assert.equal(rolled.status, 201);
+  const newTurn = await submit('First rollover turn', rolled.jsonBody.session.sessionId);
+  assert.equal(newTurn.status, 202);
+  assert.match(sent.filter((event) => event.type === 'turn.start').at(-1).payload.superMasterSystemPrompt,
+    /Keep this cloud decision across hosts and phases/);
+});
+
+test('more than 200 messages compact automatically at the next idle boundary, never replace the outer session', async (t) => {
+  const { store, submit, rollover, headers, reply, sent } = await fixture(t);
+  for (let i = 0; i < 200; i++) await store.appendMessage('sm', msg(`m${i}`, i % 2 ? 'assistant' : 'user', `History ${i}`, `t${Math.floor(i / 2)}`));
+  await store.updateSession('sm', { superMasterActiveTurns: { running: { hostId: 'a' } } });
+  assert.equal((await rollover()).status, 409);
+  const blocked = await submit('Queued, not rolled');
+  assert.equal(blocked.jsonBody.session.sessionId, 'sm');
+  assert.equal(blocked.jsonBody.session.runnerEpoch, 1);
+  await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+  const next = await submit('Trigger safe automatic rollover');
+  assert.equal(next.status, 202);
+  assert.equal(next.jsonBody.session.sessionId, 'sm');
+  assert.equal(next.jsonBody.session.runnerEpoch, 2);
+  assert.equal(next.jsonBody.previousSession, undefined);
+  assert.ok((await store.getSession('sm')).queueActiveTurns[next.jsonBody.turnId]);
+  assert.ok((await store.listMessages('sm', 500)).length > 200);
+  assert.match(JSON.stringify(next.jsonBody.session.compactCheckpoint), /Queued, not rolled/);
+  assert.equal(store.sessions.size, 1);
+  const { handleSessionQueue } = require('../src/functions/sessionQueue');
+  const queued = await handleSessionQueue(req({ prompt: 'Queued after compaction', clientItemId: 'after-compact' },
+    headers, { sessionId: 'sm' }), { operation: 'POST' });
+  assert.equal(queued.status, 201);
+  await reply(next.jsonBody.turnId);
+  const stale = await reply(blocked.jsonBody.turnId, 'a', 'Obsolete output must never enter history');
+  assert.equal(stale.status, 201);
+  assert.equal(stale.jsonBody.message.status, 'cancelled');
+  assert.ok(!(await store.getSession('sm')).queueActiveTurns[blocked.jsonBody.turnId]);
+  assert.equal((await store.getSession('sm')).queuedTurns.length, 0);
+  assert.match(sent.filter((event) => event.type === 'turn.start').at(-1).payload.prompt, /Queued after compaction/);
+  assert.ok(!(await store.listMessages('sm', 500)).some((message) => message.content.includes('Obsolete output must never enter history')));
+});
+
+test('idle-host recovery settles a stopped prior-epoch queue turn after compaction', async (t) => {
+  const { store, submit, reply, headers, rollover } = await fixture(t);
+  const stopped = await submit('Cancel before compacting');
+  await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+  assert.equal((await rollover()).status, 201);
+  const current = await submit('Current epoch');
+  await reply(current.jsonBody.turnId);
+  await require('../src/functions/sessionQueue').recoverHostQueues(store, 'a', { idle: true });
+  assert.ok(!(await store.getSession('sm')).queueActiveTurns[stopped.jsonBody.turnId]);
+  assert.equal((await store.getMessage('sm', `m_cancel_${stopped.jsonBody.turnId}`)).status, 'cancelled');
+});
+
+test('compaction waits for interrupted committed queue settlement and permits recovery', async (t) => {
+  for (const recovery of ['terminal retry', 'idle heartbeat']) {
+    await t.test(recovery, async (t) => {
+      const { store, submit, reply, rollover, headers, sent } = await fixture(t);
+      const queue = require('../src/functions/sessionQueue');
+      const settle = queue.settleSessionQueue;
+      t.after(() => { queue.settleSessionQueue = settle; });
+      const first = await submit('Finish before compaction');
+      queue.settleSessionQueue = async () => { throw new Error('Interrupted queue settlement'); };
+      await assert.rejects(reply(first.jsonBody.turnId, 'a', 'Committed answer'), /Interrupted queue settlement/);
+      queue.settleSessionQueue = settle;
+      const committed = await store.getSession('sm');
+      assert.ok(committed.superMasterCompletedTurns[first.jsonBody.turnId]);
+      assert.ok(committed.queueActiveTurns[first.jsonBody.turnId]);
+      assert.equal((await rollover()).status, 409);
+      assert.equal((await store.getSession('sm')).runnerEpoch, 1);
+      const queued = await queue.handleSessionQueue(req({
+        prompt: 'Continue after recovery', clientItemId: 'interrupted-completion',
+      }, headers, { sessionId: 'sm' }), { operation: 'POST' });
+      assert.equal(queued.status, 201);
+      if (recovery === 'terminal retry') {
+        const retry = await reply(first.jsonBody.turnId, 'a', 'Do not replace committed answer');
+        assert.equal(retry.status, 201);
+        assert.equal(retry.jsonBody.message.content, 'Committed answer');
+      } else {
+        await queue.recoverHostQueues(store, 'a', { idle: true });
+      }
+      const recovered = await store.getSession('sm');
+      assert.ok(!recovered.queueActiveTurns[first.jsonBody.turnId]);
+      assert.equal(recovered.queuedTurns.length, 0);
+      const next = sent.filter((event) => event.type === 'turn.start').at(-1);
+      assert.match(next.payload.prompt, /Continue after recovery/);
+      await reply(next.turnId);
+      assert.equal((await rollover()).status, 201);
+      assert.equal((await store.getSession('sm')).runnerEpoch, 2);
+    });
+  }
+});
+
+test('rollover intent recovers a failed archive without creating duplicate successors (memory and Azure stores)', async (t) => {
+  const { store } = await fixture(t);
+  const azureRows = new Map();
+  const azure = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {}, listHosts: async () => [],
+    sessionsTable: {
+      async getEntity(pk, rk) {
+        const row = azureRows.get(`${pk}/${rk}`);
+        if (!row) throw Object.assign(new Error('Missing'), { statusCode: 404 });
+        return structuredClone(row);
+      },
+      async upsertEntity(row) { azureRows.set(`${row.partitionKey}/${row.rowKey}`, { ...row, etag: 'etag' }); },
+      async createEntity(row) {
+        if (azureRows.has(`${row.partitionKey}/${row.rowKey}`)) throw Object.assign(new Error('Exists'), { statusCode: 409 });
+        await this.upsertEntity(row);
+      },
+      async updateEntity(row) { this.upsertEntity(row); },
+    },
+  });
+  for (const current of [store, azure]) {
+    if (current === azure) await current.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true });
+    const update = current.updateSession.bind(current);
+    let fail = true;
+    current.updateSession = async (id, patch) => {
+      if (patch.archivedAt && fail) { fail = false; throw new Error('Storage interruption'); }
+      return update(id, patch);
+    };
+    await assert.rejects(current.rolloverSuperMasterSession('sm', 'Durable summary'), /Storage interruption/);
+    const intent = await current.getSession('sm');
+    const result = await current.rolloverSuperMasterSession('sm', 'Do not replace saved summary');
+    assert.equal(result.session.sessionId, intent.rolloverTargetId);
+    assert.equal(result.session.handoverSummary, 'Durable summary');
+    assert.equal(result.session.previousSessionId, 'sm');
+    assert.deepEqual(result.session.hostWatermarks, {});
+    assert.ok(result.previousSession.archivedAt);
+    await current.updateSession(result.session.sessionId, {
+      preferredModel: 'do-not-reset', hostWatermarks: { a: 'latest' },
+      superMasterActiveTurns: { live: { hostId: 'a' } }, messageSeq: 42,
+    });
+    const read = current.getSession.bind(current);
+    let miss = true;
+    current.getSession = async (id) => {
+      if (id === result.session.sessionId && miss) { miss = false; return null; }
+      return read(id);
+    };
+    const recovered = await current.rolloverSuperMasterSession('sm', 'Retry without overwriting');
+    assert.equal(recovered.session.preferredModel, 'do-not-reset');
+    assert.equal(recovered.session.messageSeq, 42);
+    assert.deepEqual(recovered.session.hostWatermarks, { a: 'latest' });
+    assert.ok(recovered.session.superMasterActiveTurns.live);
+    if (current === azure) {
+      current.sessionsTable.getEntity = async () => { throw Object.assign(new Error('Storage unavailable'), { statusCode: 503 }); };
+      await assert.rejects(current.getSession(result.session.sessionId), /Storage unavailable/);
+    }
+  }
+});
+
+test('serial verification retries a contended lease and commits its marker only after durable enqueue', async (t) => {
+  const { store, sent } = await fixture(t);
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+  const order = await store.createWorkOrder('sm', {
+    workOrderId: 'verify-contention', dispatchedBySuperMasterSessionId: 'sm',
+    batchAttempt: 1, status: 'completed', targetHostIds: ['b'],
+    nodes: { b: { status: 'completed', resultPreview: 'Test passed' } },
+  });
+  await store.updateSession('sm', { superMasterLease: { token: 'another-send', expiresAt: Date.now() + 120000 } });
+  await assert.rejects(triggerSuperMasterWorkOrderVerification(store, 'sm', order), /must be retried/);
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).verificationNotifiedAttempt, undefined);
+  await store.updateSession('sm', { superMasterLease: null });
+  const retried = await triggerSuperMasterWorkOrderVerification(store, 'sm', order);
+  assert.ok(retried.turnId);
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).verificationNotifiedAttempt, 1);
+  assert.equal(sent.filter((event) => event.type === 'turn.start').length, 1);
+  assert.equal((await store.listPendingTurns('a')).length, 1);
+  assert.equal(await triggerSuperMasterWorkOrderVerification(store, 'sm', order), null);
+});
+
+test('concurrent send, switch and rollover serialize without accepting a lost instruction', async (t) => {
+  const { store, submit, switchHost, rollover } = await fixture(t);
+  const enqueue = store.enqueuePendingTurn.bind(store);
+  let release, entered;
+  const waiting = new Promise((resolve) => { entered = resolve; });
+  store.enqueuePendingTurn = async (...args) => { entered(); await new Promise((resolve) => { release = resolve; }); return enqueue(...args); };
+  const pending = submit('Preserve concurrent user instruction');
+  await waiting;
+  assert.equal((await switchHost('b')).status, 409);
+  assert.equal((await rollover()).status, 409);
+  release();
+  assert.equal((await pending).status, 202);
+  assert.equal((await store.getSession('sm')).hostId, 'a');
+  assert.ok((await store.listMessages('sm')).some((m) => m.content === 'Preserve concurrent user instruction'));
+});
+
+test('active work orders include archived owners and pending acceptance, excluding completed and inaccessible node evidence', async (t) => {
+  const { store } = await fixture(t);
+  await store.updateSession('sm', { archivedAt: new Date().toISOString() });
+  for (const [workOrderId, status, verificationStatus] of [
+    ['active', 'running', 'pending_delivery'], ['pending', 'completed', 'pending_verification'],
+    ['decision', 'blocked', 'escalated'], ['obsolete', 'blocked', 'escalated'], ['done', 'completed', 'verified'],
+  ]) await store.createWorkOrder('sm', {
+    workOrderId, status, verificationStatus, targetHostIds: ['a'],
+    ...(workOrderId === 'decision' ? { escalationMeta: { blockerCategory: 'interactive_auth' } } : {}),
+  });
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  const orders = await loadSuperMasterActiveWorkOrders(store, member, new Map());
+  assert.deepEqual(orders.map((o) => o.workOrderId).sort(), ['active', 'decision', 'pending']);
+  const summary = buildSuperMasterRolloverSummary({ session: { sessionId: 'sm' }, messages: [], activeWorkOrders: orders });
+  assert.match(summary, /sm\/active/);
+  assert.match(summary, /sm\/pending/);
+  assert.match(summary, /sm\/decision/);
+  const limited = { memberId: 'kid', role: 'member', allowedHosts: ['a'] };
+  await store.createWorkOrder('sm', { workOrderId: 'hidden', status: 'running', targetHostIds: ['b'] });
+  const nodes = new Map([['a', { allowedMembers: ['kid'] }], ['b', { allowedMembers: ['owner'] }]]);
+  const visible = await loadSuperMasterActiveWorkOrders(store, limited, nodes);
+  assert.ok(!visible.some((order) => order.workOrderId === 'hidden'));
+});
+
+test('a persisted host failure releases rollover blocking without pretending the user instruction was answered', async (t) => {
+  const { submit, sent, reply, store, rollover } = await fixture(t);
+  const turn = await submit('Retry this after a runtime failure');
+  assert.equal(sent.find((event) => event.type === 'turn.start').payload.reportFailureToHub, true);
+  await reply(turn.jsonBody.turnId, 'a', 'SDK failed', 'sm', { role: 'system', status: 'failed' });
+  assert.deepEqual((await store.getSession('sm')).superMasterActiveTurns, {});
+  const next = await rollover();
+  assert.equal(next.status, 201);
+  assert.match(JSON.stringify(next.jsonBody.session.compactCheckpoint), /Retry this after a runtime failure/);
+});
+
+test('rollover endpoint rejects anonymous, non-Super-Master, verifier and non-owner writes', async (t) => {
+  const { store, headers, rollover } = await fixture(t);
+  assert.equal((await handleSuperMasterRollover(req({ sessionId: 'sm' }))).status, 401);
+  assert.equal((await handleSuperMasterRollover(req({}, headers))).status, 400);
+  await store.createSession({ sessionId: 'direct', memberId: 'owner', hostId: 'a' });
+  assert.equal((await rollover('direct')).status, 400);
+  await store.createSession({ sessionId: 'verifier', memberId: 'owner', hostId: 'a', isSuperMaster: true, sessionRole: 'super_master_verifier' });
+  assert.equal((await rollover('verifier')).status, 400);
+  await store.updateSession('sm', { memberId: 'another' });
+  assert.equal((await rollover()).status, 403);
+});
+
+test('40 new conversation messages and 80KB text pressure compact only once per idle boundary', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  for (let i = 0; i < 40; i++) await store.appendMessage('sm', msg(`pressure${i}`, i % 2 ? 'assistant' : 'user', 'x', `p${i >> 1}`));
+  const turn = await submit('Boundary');
+  assert.equal(turn.jsonBody.session.runnerEpoch, 2);
+  await reply(turn.jsonBody.turnId);
+  const unchanged = await submit('Small delta');
+  assert.equal(unchanged.jsonBody.session.runnerEpoch, 2);
+  await reply(unchanged.jsonBody.turnId);
+  await store.appendMessage('sm', msg('large', 'assistant', 'x'.repeat(80 * 1024)));
+  const large = await submit('Large text boundary');
+  assert.equal(large.jsonBody.session.runnerEpoch, 3);
+  const starts = sent.filter((e) => e.type === 'turn.start');
+  assert.deepEqual(starts.map((e) => e.payload.participantId), ['sm_epoch_2', 'sm_epoch_2', 'sm_epoch_3']);
+  assert.ok(starts.every((e) => e.sessionId === 'sm' && e.sessionGroup === 'session:sm'));
+});
+
+test('long system work-order cards become pointers, while large/cross-epoch/missing deltas warm-start', () => {
+  const messages = [msg('known', 'assistant', 'Already delivered'),
+    { ...msg('card', 'system', 'VERIFICATION LOG'.repeat(10000)), attachments: [],
+      dispatchMeta: { workOrderId: 'wo_pointer', title: 'Review fix', status: 'running', roomId: 'sm' } },
+    { ...msg('missed', 'user', 'Missed instruction'), attachments: [{ relativePath: 'evidence\\result.txt', url: '/api/attachments/a' }] }];
+  const session = { sessionId: 'sm', runnerEpoch: 3, hostWatermarks: {
+    a: { epoch: 3, lastDeliveredMsgId: 'known', lastDeliveredSeq: 1 },
+  }, compactCheckpoint: { goalsAndPreferences: 'Permanent objective' } };
+  const delta = handover({ session, targetHostId: 'a', messages });
+  assert.match(delta, /Incremental context/);
+  assert.match(delta, /\[WorkOrder wo_pointer\] Review fix · running/);
+  assert.match(delta, /evidence\\result.txt/);
+  assert.doesNotMatch(delta, /VERIFICATION LOG|Already delivered|Permanent objective/);
+  assert.equal(contextPressure({}, messages), false);
+  for (const history of [
+    [...messages, ...Array.from({ length: 20 }, (_, i) => msg(`extra${i}`, 'assistant', 'extra'))],
+    [...messages, msg('huge', 'assistant', 'x'.repeat(25 * 1024))],
+    messages.filter((m) => m.messageId !== 'known'),
+  ]) assert.match(handover({ session, targetHostId: 'a', messages: history }), /Warm-start context[\s\S]*Permanent objective/);
+  session.runnerEpoch = 4;
+  assert.match(handover({ session, targetHostId: 'a', messages }), /Warm-start context/);
+});
+
+test('watermarks strictly retain 16 most recent hosts, including equal-time arrivals; checkpoints fit serialized storage budget', () => {
+  let session = { sessionId: 'sm', runnerEpoch: 7 };
+  for (let i = 0; i < 100; i++) {
+    session.hostWatermarks = advanceHostWatermark(session, `host${i}`, { messageId: `m${i}`, seq: i }, '2026-12-12T00:00:00Z');
+    assert.ok(Object.keys(session.hostWatermarks).length <= 16);
+    assert.equal(session.hostWatermarks[`host${i}`].epoch, 7);
+  }
+  const checkpoint = buildCompactCheckpoint({ session, messages: Array.from({ length: 100 }, (_, i) => msg(`u${i}`, i % 2 ? 'assistant' : 'user', '\\\"中😀\n'.repeat(4000))),
+    activeWorkOrders: Array.from({ length: 100 }, (_, i) => ({ roomId: 'sm', workOrderId: `wo${i}`, title: '中😀'.repeat(100), status: 'running' })) });
+  assert.ok(JSON.stringify(checkpoint).length <= 4000);
+  assert.ok(Buffer.byteLength(JSON.stringify(checkpoint)) <= 4000);
+  assert.ok(Buffer.byteLength(JSON.stringify(session)) < 10000);
+  assert.deepEqual(Object.keys(checkpoint).sort(), ['activeWorkOrders', 'goalsAndPreferences', 'recentDecisions', 'unansweredInstructions', 'version']);
+});
+
+test('compaction cannot retire a durable queued turn that has not yet been registered as active', async (t) => {
+  const { store, rollover } = await fixture(t);
+  await store.enqueuePendingTurn('a', 'unregistered', { sessionId: 'sm', turnId: 'unregistered', type: 'turn.start', payload: {} });
+  assert.equal((await rollover()).status, 409);
+  assert.equal((await store.getSession('sm')).runnerEpoch, 1);
+  assert.equal((await store.listPendingTurns('a')).length, 1);
+});
+
+test('compaction sees its queued turn even behind more than 50 unrelated host turns', async (t) => {
+  const { store, rollover } = await fixture(t);
+  for (let i = 0; i < 55; i++) await store.enqueuePendingTurn('a', `other${i}`, {
+    sessionId: 'other', turnId: `other${i}`, type: 'turn.start', payload: {},
+  });
+  await store.enqueuePendingTurn('a', 'sm-queued', { sessionId: 'sm', turnId: 'sm-queued', type: 'turn.start', payload: {} });
+  assert.equal((await rollover()).status, 409);
+  assert.equal((await store.getSession('sm')).runnerEpoch, 1);
+});
+
+test('pre-epoch sessions warm-start the new native runner before trusting legacy string watermarks', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  await store.appendMessage('sm', msg('legacy-user', 'user', 'Preserve the original objective', 'legacy-turn'));
+  await store.appendMessage('sm', msg('legacy-answer', 'assistant', 'Original evidence', 'legacy-turn'));
+  await store.updateSession('sm', { runnerEpoch: undefined, activeRunner: undefined,
+    hostWatermarks: { a: 'legacy-answer' }, lastSuperMasterHostId: 'a' });
+  const first = await submit('Resume after deployment');
+  const migrated = sent.filter((event) => event.type === 'turn.start').at(-1);
+  assert.equal(migrated.payload.participantId, 'sm_epoch_1');
+  assert.match(migrated.payload.prompt, /Warm-start context[\s\S]*Preserve the original objective/);
+  assert.equal((await store.getSession('sm')).runnerEpoch, 1);
+  assert.equal((await store.getSession('sm')).activeRunner.hostId, 'a');
+  await reply(first.jsonBody.turnId);
+  await submit('Same migrated runner');
+  assert.doesNotMatch(sent.filter((event) => event.type === 'turn.start').at(-1).payload.prompt, /Handover Context/);
+});
+
+test('manual host switch clears old-host queueActiveTurns and immediately drains queued Super Master turns on the new host', async (t) => {
+  const { store, submit, switchHost, headers, sent } = await fixture(t);
+  const { handleSessionQueue } = require('../src/functions/sessionQueue');
+  const first = await submit('Running on host a');
+  assert.equal(first.status, 202);
+  assert.ok((await store.getSession('sm')).queueActiveTurns[first.jsonBody.turnId]);
+
+  const queued = await handleSessionQueue(req({
+    prompt: 'Queued for new host', clientItemId: 'switch-drain-1',
+  }, headers, { sessionId: 'sm' }), { operation: 'POST' });
+  assert.equal(queued.status, 201);
+  assert.equal((await store.getSession('sm')).queuedTurns.length, 1);
+
+  const switched = await switchHost('b');
+  assert.equal(switched.status, 200);
+  const after = await store.getSession('sm');
+  assert.equal(after.hostId, 'b');
+  assert.equal(after.queueActiveTurns[first.jsonBody.turnId], undefined, 'old host active turn must not deadlock the new host');
+  assert.equal(after.queuedTurns.length, 0, 'queued turn drains immediately onto the new host');
+  const dispatchedToB = sent.filter((e) => e.type === 'turn.start' && e.hostId === 'b');
+  assert.equal(dispatchedToB.length, 1);
+  assert.match(dispatchedToB[0].payload.prompt, /Queued for new host/);
+  assert.ok(after.queueActiveTurns[dispatchedToB[0].turnId]);
+});
+
+test('failover on sdkAvailable=false includes the reason, clears old active turns, and refreshes queueBinding during drain', async (t) => {
+  const { store, submit, headers, sent } = await fixture(t);
+  const { handleSessionQueue, drainSessionQueue } = require('../src/functions/sessionQueue');
+  const first = await submit('In-flight on host a');
+  assert.equal(first.status, 202);
+  await store.updateSession('sm', { dshSessionId: 'stale-a-sid' });
+
+  const queued = await handleSessionQueue(req({
+    prompt: 'Drain triggers failover', clientItemId: 'failover-drain-1',
+  }, headers, { sessionId: 'sm' }), { operation: 'POST' });
+  assert.equal(queued.status, 201);
+
+  // Mark host a SDK unavailable and settle host a so drain runs submitTurnForMember -> failover.
+  store.hosts.get('a').controlPlane = { sdkAvailable: false, readonlyCapable: false };
+  await store.updateSession('sm', { queueActiveTurns: {} });
+  await drainSessionQueue(store, 'sm');
+
+  const after = await store.getSession('sm');
+  assert.equal(after.hostId, 'b');
+  assert.equal(after.queuedTurns.length, 0);
+  assert.equal(after.queueOutbox.length, 0);
+  const notices = (await store.listMessages('sm')).filter((m) => m.role === 'system');
+  assert.ok(notices.some((m) => /SDK 尚未就绪/.test(m.content) && /自动切换至 Host b/.test(m.content)));
+  const dispatchedToB = sent.filter((e) => e.type === 'turn.start' && e.hostId === 'b');
+  assert.equal(dispatchedToB.length, 1);
+  assert.match(dispatchedToB[0].payload.prompt, /Drain triggers failover/);
+});
+

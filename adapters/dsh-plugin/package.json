@@ -1,0 +1,31 @@
+{
+  "name": "dsh-web-agent-hub",
+  "version": "0.2.69",
+  "description": "Self-contained DSH Cordis plugin bridging local DeepSeek Harness to Web Agent Hub over Azure Web PubSub.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "lib/*",
+    "package.json"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "verify:contract": "node scripts/verify-dsh-contract.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "minShellVersion": "0.2.24",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

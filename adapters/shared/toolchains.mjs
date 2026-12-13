@@ -1,0 +1,205 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
+import { githubChildEnvironment, listGitHubProfileIds, resolveGitHubProfile } from './githubAuth.mjs';
+
+const CACHE_TTL_MS = 600000;
+let probeCache = new WeakMap();
+let backgroundCache = null;
+let backgroundCheckedAt = 0;
+let pendingWorker = null;
+
+function probePlaywright(roots) {
+  for (const root of roots) {
+    for (const name of ['playwright', '@playwright/test', 'playwright-core']) {
+      try {
+        const manifest = JSON.parse(fs.readFileSync(path.join(root, name, 'package.json'), 'utf8'));
+        if (manifest.name === name && /^\d+\.\d+\.\d+/.test(manifest.version || '')) {
+          return manifest.version.split('.').slice(0, 2).join('.');
+        }
+      } catch (error) {
+        if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code) && !(error instanceof SyntaxError)) throw error;
+      }
+    }
+  }
+  return false;
+}
+
+function playwrightRoots() {
+  const roots = [path.join(process.cwd(), 'node_modules'), path.join(os.homedir(), 'node_modules')];
+  for (const name of ['playwright', '@playwright/test', 'playwright-core']) {
+    try {
+      const manifest = createRequire(import.meta.url).resolve(`${name}/package.json`);
+      roots.push(path.dirname(path.dirname(manifest)));
+      if (name.startsWith('@')) roots.push(path.dirname(path.dirname(path.dirname(manifest))));
+    } catch (error) {
+      if (!['MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED'].includes(error.code)) throw error;
+    }
+  }
+  if (process.env.APPDATA) roots.push(path.join(process.env.APPDATA, 'npm', 'node_modules'));
+  const cache = process.env.npm_config_cache || (process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || os.homedir(), 'npm-cache')
+    : path.join(os.homedir(), '.npm'));
+  try {
+    for (const entry of fs.readdirSync(path.join(cache, '_npx'), { withFileTypes: true }).slice(0, 32)) {
+      if (entry.isDirectory()) roots.push(path.join(cache, '_npx', entry.name, 'node_modules'));
+    }
+  } catch (error) {
+    if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+  }
+  return roots;
+}
+
+export function clearToolchainsCache() {
+  probeCache = new WeakMap();
+  backgroundCache = null;
+  backgroundCheckedAt = 0;
+  const worker = pendingWorker;
+  pendingWorker = null;
+  if (worker) void worker.terminate();
+}
+
+export function probeHostToolchains({
+  cacheTtlMs = CACHE_TTL_MS,
+  timeoutMs = 800,
+  githubAuthTimeoutMs = 3000,
+  execFileSyncImpl = execFileSync,
+  playwrightSearchRoots,
+  homeDir = os.homedir(),
+  env = process.env,
+} = {}) {
+  const cached = probeCache.get(execFileSyncImpl);
+  if (cached && cacheTtlMs > 0 && Date.now() - cached.checkedAt < cacheTtlMs) return cached.value;
+  const timeout = Math.min(800, Math.max(1, Math.trunc(Number(timeoutMs) || 800)));
+  const run = (binary, args, commandTimeout = timeout, childEnv = env) => {
+    try {
+      return String(execFileSyncImpl(binary, args, {
+        timeout: commandTimeout, windowsHide: true, encoding: 'utf8', maxBuffer: 16384,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...childEnv, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GH_PROMPT_DISABLED: '1' },
+      }) || '').trim();
+    } catch (error) {
+      if (Number.isInteger(error.status) || error.signal
+        || ['ENOENT', 'EACCES', 'EPERM', 'ETIMEDOUT', 'ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(error.code)) {
+        return binary === ghBinary && args[0] === 'auth' && error.status === 1
+          ? String(error.stdout || '').trim() : null;
+      }
+      throw error;
+    }
+  };
+  const version = (output, pattern) => {
+    const match = pattern.exec(output || '');
+    return match ? `${Number(match[1])}.${Number(match[2])}` : null;
+  };
+  const ghBinary = execFileSyncImpl === execFileSync ? resolveGhExecutable({ env }).command : 'gh';
+  let git = null;
+  try {
+    git = version(run(resolveGitExecutable(), ['--version']), /^git version (\d{1,3})\.(\d{1,3})(?:\.|\s|$)/);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const result = {
+    node: process.versions.node.split('.').slice(0, 2).join('.'),
+    git,
+    python: null,
+    gh: null,
+    ghPrOwners: [],
+    dotnet: null,
+    playwright: probePlaywright(playwrightSearchRoots || playwrightRoots()),
+  };
+  for (const [binary, args] of [['python', ['--version']], ['python3', ['--version']], ['py', ['-3', '--version']]]) {
+    result.python = version(run(binary, args), /^Python (\d{1,3})\.(\d{1,3})(?:\.|\s|$)/);
+    if (result.python) break;
+  }
+  if (/^gh version \d+\.\d+(?:\.|\s|$)/.test(run(ghBinary, ['--version']) || '')) {
+    const authTimeout = Math.min(8000, Math.max(3000, Math.trunc(Number(githubAuthTimeoutMs) || 3000)));
+    const isLogin = (value) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,38}$/.test(value || '')
+      && !/^(?:gh[pousr]_|github_pat_)/i.test(value);
+    const owners = new Map();
+    const addOwners = (output) => {
+      for (const value of (output || '').split(/\r?\n/)) {
+        if (isLogin(value) && !owners.has(value.toLowerCase()) && owners.size < 8) {
+          owners.set(value.toLowerCase(), value);
+        }
+      }
+    };
+    const login = run(ghBinary, [
+      'auth', 'status', '--active', '--hostname', 'github.com', '--json', 'hosts',
+      '--jq', '.hosts["github.com"][] | select(.active and .state == "success") | .login',
+    ], authTimeout);
+    const accountsArgs = [
+      'auth', 'status', '--hostname', 'github.com', '--json', 'hosts',
+      '--jq', '.hosts["github.com"][] | select(.state == "success") | .login',
+    ];
+    const activeProfiles = new Map([['default', isLogin(login) ? login : null]]);
+    if (isLogin(login)) addOwners(login);
+    addOwners(run(ghBinary, accountsArgs, authTimeout));
+    for (const profileId of listGitHubProfileIds({ homeDir })) {
+      let configDir;
+      try {
+        ({ configDir } = resolveGitHubProfile(profileId, { homeDir }));
+      } catch {
+        continue; // Never probe a linked or otherwise unsafe profile.
+      }
+      const profileEnv = githubChildEnvironment(configDir, env);
+      const accounts = run(ghBinary, [
+        ...accountsArgs.slice(0, -1),
+        '.hosts["github.com"][] | select(.state == "success") | if .active then "active:" + .login else .login end',
+      ], authTimeout, profileEnv);
+      const active = accounts?.split(/\r?\n/).find((line) => line.startsWith('active:'))?.slice(7);
+      activeProfiles.set(profileId, isLogin(active) ? active : null);
+      addOwners(accounts?.replace(/^active:/gm, ''));
+    }
+    result.ghPrOwners = [...owners.values()];
+    result.ghActiveProfiles = Object.fromEntries(activeProfiles);
+    const authenticatedLogin = result.ghPrOwners[0];
+    result.gh = authenticatedLogin ? `auth:${authenticatedLogin}` : 'unauth';
+  }
+  const sdks = (run('dotnet', ['--list-sdks']) || '').split(/\r?\n/)
+    .map((line) => version(line, /^(\d{1,3})\.(\d{1,3})\.\d+(?:[-\s]|$)/))
+    .filter(Boolean).sort((a, b) => Number(b.split('.')[0]) - Number(a.split('.')[0])
+      || Number(b.split('.')[1]) - Number(a.split('.')[1]));
+  result.dotnet = sdks[0] || version(run('dotnet', ['--version']), /^(\d{1,3})\.(\d{1,3})\.\d+(?:[-\s]|$)/);
+  const az = version(run('az', ['version', '--query', '"azure-cli"', '--output', 'tsv']), /^(\d{1,3})\.(\d{1,3})(?:\.|\s|$)/);
+  if (az) result.az = az;
+  const value = Object.freeze(result);
+  if (cacheTtlMs > 0) probeCache.set(execFileSyncImpl, { checkedAt: Date.now(), value });
+  return value;
+}
+
+// Keep synchronous process startup and slow/missing tools off the heartbeat event loop.
+export function getCachedHostToolchains(logger = console) {
+  if (!pendingWorker && Date.now() - backgroundCheckedAt >= CACHE_TTL_MS) {
+    backgroundCheckedAt = Date.now();
+    backgroundCache = null;
+    let worker;
+    try {
+      worker = new Worker(new URL('./toolchains.mjs', import.meta.url), {
+        workerData: { probeToolchains: true },
+      });
+    } catch {
+      logger.warn('[web-agent-hub] toolchain probe worker could not start; readiness unavailable');
+      return null;
+    }
+    pendingWorker = worker;
+    worker.on('message', (value) => {
+      if (pendingWorker === worker) backgroundCache = Object.freeze(value);
+    });
+    worker.on('error', () => logger.warn('[web-agent-hub] toolchain probe worker failed; readiness unavailable'));
+    worker.on('exit', (code) => {
+      if (pendingWorker !== worker) return;
+      pendingWorker = null;
+      if (code !== 0) logger.warn('[web-agent-hub] toolchain probe worker exited without readiness');
+    });
+    worker.unref();
+  }
+  return backgroundCache;
+}
+
+if (!isMainThread && workerData?.probeToolchains === true) {
+  parentPort.postMessage(probeHostToolchains());
+}

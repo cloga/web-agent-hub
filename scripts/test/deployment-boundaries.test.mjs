@@ -1,0 +1,343 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { configureDeployment } from '../configure-swa-deployment.mjs';
+import { scanSourceText } from '../source-sanitization.mjs';
+import { stageDeployedDshRelease } from '../stage-deployed-dsh-release.mjs';
+
+const read = (file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+const { normalizeToolkits } = createRequire(import.meta.url)('../../api/src/lib/groupChat.js');
+
+test('deployment adds only exact origins to the intended directives', () => {
+  const baseline = JSON.parse(read('web/staticwebapp.config.json'));
+  const csp = (headers) => headers['Content-Security-Policy'];
+  const env = {
+    HUB_DEPLOY_URL: 'https://hub.example.test/',
+    HUB_DEPLOY_CONNECT_ORIGINS_JSON: '["https://files.example.test"]',
+    HUB_DEPLOY_FRAME_ANCESTORS_JSON: '["https://portal.example.test"]',
+  };
+  const { config, url } = configureDeployment(baseline, env);
+  assert.equal(url, 'https://hub.example.test');
+  assert.match(csp(config.globalHeaders), /connect-src [^;]* https:\/\/files\.example\.test;/);
+  assert.match(csp(config.globalHeaders), /frame-ancestors 'none'$/);
+  assert.doesNotMatch(csp(config.globalHeaders), /portal\.example\.test/);
+  for (const route of ['/embed', '/embed.html']) {
+    const headers = config.routes.find((entry) => entry.route === route).headers;
+    assert.match(csp(headers), /frame-ancestors 'self' https:\/\/portal\.example\.test$/);
+  }
+  assert.doesNotMatch(JSON.stringify(baseline), /(?:portal|files)\.example\.test/);
+  for (const value of ['*', 'https://*.example.test', 'https://example.test/route', 'https://example.test; script-src *']) {
+    assert.throws(() => configureDeployment(baseline, {
+      ...env, HUB_DEPLOY_FRAME_ANCESTORS_JSON: JSON.stringify([value]),
+    }), /explicit HTTPS origins/);
+  }
+});
+
+test('production preflight rejects absent, empty, or malformed deployment variables', () => {
+  const baseline = JSON.parse(read('web/staticwebapp.config.json'));
+  const valid = {
+    HUB_DEPLOY_URL: 'https://hub.example.test',
+    HUB_DEPLOY_CONNECT_ORIGINS_JSON: '["https://files.example.test"]',
+    HUB_DEPLOY_FRAME_ANCESTORS_JSON: '["https://portal.example.test"]',
+  };
+  const keys = Object.keys(valid);
+  assert.throws(() => configureDeployment(baseline, {}), {
+    message: `Missing required deployment variables: ${keys.join(', ')}.`,
+  });
+  for (const key of keys) {
+    assert.throws(() => configureDeployment(baseline, { ...valid, [key]: '  ' }), {
+      message: `Missing required deployment variables: ${key}.`,
+    });
+    for (const value of key === 'HUB_DEPLOY_URL' ? ['https://example.test:99999', 'http://example.test'] : ['[]', 'null', '[']) {
+      assert.throws(() => configureDeployment(baseline, { ...valid, [key]: value }), {
+        message: new RegExp(`^${key} `),
+      });
+    }
+  }
+  const deploy = read('.github/workflows/deploy-swa.yml');
+  for (const key of keys) assert.ok(deploy.includes(`${key}: \${{ vars.${key} }}`));
+  assert.match(deploy, /id: config[\s\S]*?run: node scripts\/configure-swa-deployment\.mjs/);
+  assert.match(deploy, /if: \$\{\{ success\(\) && steps\.config\.outcome == 'success' && steps\.dsh_assets\.outcome == 'success' \}\}[\s\S]*?npx .* deploy /);
+});
+
+test('PR CI is hosted and has no deployment trust', () => {
+  const ci = read('.github/workflows/ci.yml');
+  const runners = [...ci.matchAll(/^\s+runs-on:\s*(.+)$/gm)].map(([, runner]) => runner.trim());
+  assert.ok(runners.length > 0);
+  assert.ok(runners.every((runner) => ['ubuntu-latest', 'windows-latest'].includes(runner)));
+  assert.match(ci, /^\s+pull_request:$/m);
+  assert.doesNotMatch(ci, /\b(?:pull_request_target|secrets|self-hosted|id-token|write)\b/);
+  assert.doesNotMatch(ci, /^ {0,6}\S.*\brunner\./m, 'runner context is only available to steps');
+  assert.match(ci, /node scripts\/verify-ci-local\.mjs/);
+  for (const workflow of ['deploy-swa.yml', 'release-dsh-plugin.yml']) {
+    assert.doesNotMatch(read(`.github/workflows/${workflow}`), /pull_request/);
+  }
+});
+
+test('all documented first deployments use the guarded bootstrap instead of a raw production upload', () => {
+  const azd = read('azure.yaml');
+  for (const hook of ['preup', 'predeploy']) {
+    const block = azd.split(`\n  ${hook}:`)[1]?.split(/\n  \w+:/)[0];
+    assert.match(block, /\bexit 1\b[\s\S]+\bexit 1\b/);
+  }
+  for (const file of ['docs/deployment.md', 'SETUP_BY_AGENT.md', 'README.md', 'scripts/provision-azure.ps1']) {
+    const guide = read(file);
+    assert.doesNotMatch(guide, /\bazd (?:up|deploy) --no-prompt|swa-cli deploy \.\//, file);
+    assert.match(guide, /bootstrap-swa\.ps1/, file);
+  }
+});
+
+test('retrying staged CSP generation removes origins dropped from the variables', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'wah-csp-retry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const output = join(dir, 'staticwebapp.config.json');
+  const original = read('web/staticwebapp.config.json');
+  for (const host of ['previous.example.test', 'current.example.test']) {
+    const origins = JSON.stringify([`https://${host}`]);
+    const result = spawnSync(process.execPath, ['scripts/configure-swa-deployment.mjs', '--out', output], {
+      cwd: new URL('../../', import.meta.url),
+      encoding: 'utf8',
+      env: {
+        ...process.env, GITHUB_OUTPUT: '',
+        HUB_DEPLOY_URL: 'https://hub.example.test',
+        HUB_DEPLOY_CONNECT_ORIGINS_JSON: origins,
+        HUB_DEPLOY_FRAME_ANCESTORS_JSON: origins,
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const staged = await readFile(output, 'utf8');
+    assert.ok(staged.includes(`https://${host}`));
+    if (host.startsWith('current')) assert.doesNotMatch(staged, /previous\.example\.test/);
+  }
+  assert.equal(read('web/staticwebapp.config.json'), original);
+  const bootstrap = read('scripts/bootstrap-swa.ps1');
+  assert.match(bootstrap, /Join-Path \$web 'staticwebapp\.config\.json'/);
+  assert.match(bootstrap, /configure-swa-deployment\.mjs --out \$config/);
+  assert.match(bootstrap, /static-web-apps-cli deploy \$web --swa-config-location \$web/);
+  assert.match(read('.github/workflows/deploy-swa.yml'), /static-web-apps-cli deploy \.\/web --swa-config-location \.\/web/);
+});
+
+test('bootstrap refuses a used, ambiguous or mismatched Azure target before touching upload credentials', () => {
+  const harness = `
+    function az {
+      if ($args[0] -ne 'rest') { throw 'Unexpected token request' }
+      $global:LASTEXITCODE = 0
+      if ($args -match '/builds\\?') {
+        switch ($env:BOOTSTRAP_FIXTURE) {
+          used { '{"value":[{"name":"default"}]}' }
+          paginated { '{"value":[],"nextLink":"https://management.azure.com/next"}' }
+          malformed { '{"value":{}}' }
+          denied { $global:LASTEXITCODE = 1 }
+          default { '{"value":[]}' }
+        }
+      } else {
+        '{"properties":{"defaultHostname":"new-site.azurestaticapps.net"}}'
+      }
+    }
+    function node { throw 'SHARED_PREFLIGHT_REACHED' }
+    function npx { throw 'Unexpected upload' }
+    & ./scripts/bootstrap-swa.ps1 -SubscriptionId 00000000-0000-0000-0000-000000000001 -ResourceGroup rg -Name new-site
+  `;
+  for (const [fixture, error] of [
+    ['used', /verified empty Azure build list/],
+    ['paginated', /verified empty Azure build list/],
+    ['malformed', /verified empty Azure build list/],
+    ['denied', /Cannot verify the Azure bootstrap target/],
+    ['wrong-site', /must match the Azure default hostname/],
+    ['empty', /SHARED_PREFLIGHT_REACHED/],
+  ]) {
+    const result = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', harness], {
+      cwd: new URL('../../', import.meta.url),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        BOOTSTRAP_FIXTURE: fixture,
+        HUB_DEPLOY_URL: `https://${fixture === 'wrong-site' ? 'other-site' : 'new-site'}.azurestaticapps.net`,
+      },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, fixture);
+    assert.match(result.stderr, error, fixture);
+    assert.doesNotMatch(result.stderr, /Unexpected token request|Unexpected upload/, fixture);
+  }
+});
+
+test('DSH fixture edits do not publish releases or overwrite existing assets', () => {
+  const release = read('.github/workflows/release-dsh-plugin.yml');
+  const triggers = release.slice(0, release.indexOf('workflow_dispatch:'));
+  assert.match(triggers, /adapters\/dsh-plugin\/package\.json/);
+  assert.doesNotMatch(triggers, /adapters\/dsh-plugin\/(?:\*\*|test\/)/);
+  assert.match(release, /gh release view[\s\S]+already exists; leaving it unchanged\.[\s\S]+exit 0[\s\S]+gh release create/);
+  assert.doesNotMatch(release, /gh release (?:upload|edit)/);
+});
+
+test('SWA stages byte-identical DSH assets or stops before uploading', async (t) => {
+  const outDir = await mkdtemp(join(tmpdir(), 'wah-dsh-stage-'));
+  t.after(() => rm(outDir, { recursive: true, force: true }));
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const version = '1.2.3';
+  const prefix = '/releases/dsh-plugin/';
+  const tarball = `dsh-web-agent-hub-${version}.tgz`;
+  const bundle = Buffer.from('known bundle');
+  const shell = Buffer.from('known shell');
+  const manifest = JSON.stringify({
+    format: 'web-agent-hub-dsh-plugin-manifest-v1', version,
+    bundlePath: `${prefix}bundle.bin`, sizeBytes: bundle.length, sha256: sha(bundle),
+    shellTarballPath: `${prefix}${tarball}`, shellTarballSizeBytes: shell.length, shellTarballSha256: sha(shell),
+    shellLatestTarballPath: `${prefix}dsh-web-agent-hub-latest.tgz`,
+  });
+  const latest = 'dsh-web-agent-hub-latest.tgz';
+  const files = new Map([['manifest.json', manifest], ['bundle.bin', bundle], [tarball, shell], [latest, shell]]);
+  const origin = 'https://hub.example.test';
+  const fetchImpl = async (url) => {
+    assert.ok(url.startsWith(`${origin}${prefix}`));
+    const content = files.get(url.slice(`${origin}${prefix}`.length));
+    return content ? new Response(content) : new Response(null, { status: 404 });
+  };
+  const options = { origin, version, outDir, fetchImpl };
+  assert.equal(await stageDeployedDshRelease({ ...options, version: '1.2.4' }), false);
+  await assert.rejects(stageDeployedDshRelease({ ...options, version: '1.2.2' }), /older DSH/);
+  files.delete(tarball);
+  await assert.rejects(stageDeployedDshRelease(options), /HTTP 404/);
+  files.set(tarball, Buffer.from('wrong shell'));
+  await assert.rejects(stageDeployedDshRelease(options), /does not match/);
+  assert.deepEqual(await readdir(outDir), []);
+  files.set(tarball, shell);
+  assert.equal(await stageDeployedDshRelease(options), true);
+  assert.equal(await readFile(join(outDir, 'manifest.json'), 'utf8'), manifest);
+  assert.deepEqual(await readFile(join(outDir, 'bundle.bin')), bundle);
+  for (const file of [tarball, latest]) {
+    assert.deepEqual(await readFile(join(outDir, file)), shell);
+  }
+});
+
+test('room toolkit drafts preserve unchanged refs and honor a new origin or transport', () => {
+  const app = read('web/app.js');
+  const methods = app.slice(app.indexOf('  function normalizeClientGitRepoInput('),
+    app.indexOf('  function updateRoomToolkitsCountBadge('));
+  const saved = { id: 'kit', repo: 'git.example.test/org/kit', url: 'https://git.example.test/org/kit.git', ref: 'stable' };
+  const draft = (value, options = new Map()) => runInNewContext(`${methods}\ngetDraftRoomToolkits()`, {
+    URL, roomExistingToolkits: [saved], roomToolkitOptions: options,
+    els: { roomToolkitCustomInput: { value } },
+  });
+  const result = draft(`${saved.url}, git@git.other.test:org/kit.git`);
+  assert.equal(result.length, 2);
+  assert.equal(result[0].ref, 'stable');
+  assert.equal(result[1].repo, 'git.other.test/org/kit');
+  assert.equal(draft('git@git.example.test:org/kit.git')[0].url, 'git@git.example.test:org/kit.git');
+  const overridden = draft('git@git.example.test:org/kit.git', new Map([[{ checked: true }, saved]]));
+  assert.equal(overridden.length, 1);
+  assert.equal(overridden[0].url, 'git@git.example.test:org/kit.git');
+});
+
+test('creating and editing a room saves checked presets with an empty custom field', async () => {
+  const app = read('web/app.js');
+  const drafts = app.slice(app.indexOf('  function normalizeClientGitRepoInput('),
+    app.indexOf('  function updateRoomToolkitsCountBadge('));
+  const submitStart = app.indexOf('  if (els.roomSaveBtn) {');
+  const submit = app.slice(submitStart, app.indexOf("  els.promptInput.addEventListener('keydown'", submitStart));
+  const kits = [
+    { id: 'one', repo: 'org/one', url: 'git@github.com:org/one.git', ref: 'stable' },
+    { id: 'two', repo: 'org/two', url: 'https://github.com/org/two.git' },
+    { id: 'off', repo: 'org/off', url: 'https://github.com/org/off.git' },
+  ];
+  for (const editingRoomId of ['', 'existing-room']) {
+    const calls = [];
+    let save;
+    const customField = { value: '' };
+    runInNewContext(`${drafts}\n${submit}`, {
+      URL,
+      roomExistingToolkits: [],
+      roomToolkitOptions: new Map(kits.map((kit) => [{ checked: kit.id !== 'off' }, kit])),
+      state: { editingRoomId, sessions: [] },
+      els: {
+        roomAgentsChecks: { querySelectorAll: () => [{ value: 'agent-1' }] },
+        roomToolkitCustomInput: customField,
+        roomSaveBtn: { addEventListener: (_, callback) => { save = callback; } },
+      },
+      api: async (path, { method, body }) => { calls.push({ path, method, toolkits: JSON.parse(body).toolkits }); return {}; },
+      closeRoomModal() {},
+      renderHosts() {},
+    });
+    await save();
+    assert.deepEqual(calls, [{
+      path: editingRoomId ? '/api/sessions/existing-room' : '/api/sessions',
+      method: editingRoomId ? 'PATCH' : 'POST',
+      toolkits: kits.slice(0, 2),
+    }]);
+    customField.value = 'Org/One';
+    await save();
+    assert.equal(calls[1].toolkits[0], 'Org/One');
+    const env = { HUB_PRESET_TOOLKITS_JSON: JSON.stringify(kits) };
+    const [normalized] = normalizeToolkits(calls[1].toolkits, env);
+    assert.equal(normalized.url, kits[0].url);
+    assert.equal(normalized.ref, kits[0].ref);
+  }
+});
+
+test('only exact synthetic Windows paths are exempt from the tracked-tree guard', () => {
+  const fixture = String.raw`C:\Example\Workspace`;
+  const child = String.raw`${fixture}\internal-project`;
+  const sibling = String.raw`${fixture} extension\internal-project`;
+  const scan = (content) => scanSourceText('guide.md', `Example: "${content}"`, {});
+  assert.deepEqual(scan(fixture), []);
+  for (const candidate of [child, sibling, `${fixture};local`, `${fixture} (local)`, `${fixture}'local`,
+    `file:///${child.replaceAll('\\', '/')}`, child.replaceAll('\\', '/'), child.replaceAll('\\', '\\\\')]) {
+    assert.equal(scan(candidate)[0]?.ruleId, 'local-windows-path');
+  }
+  const unc = '\\\\' + ['example-server', 'private-share', 'guide.md'].join('\\');
+  for (const text of [unc, unc.replaceAll('\\', '\\\\'), unc.replaceAll('\\', '/'),
+    `file:${unc.replaceAll('\\', '/')}`, `\`${fixture}'local\``, `${fixture.replaceAll('\\', '/')}'local`,
+    `'${fixture}\\'local'`, `"${fixture}/` + '${local}' + '"']) {
+    assert.equal(scanSourceText('guide.md', text, {})[0]?.ruleId, 'local-windows-path');
+  }
+});
+
+test('Windows namespace paths, four-slash UNC URLs and NTFS streams are not exempt', () => {
+  const fixture = String.raw`C:\Example\Workspace`;
+  const namespace = '\\\\' + '?\\';
+  const device = '\\\\' + '.\\';
+  const unc = ['example-server', 'private-share', 'guide.md'].join('\\');
+  const unicodeUnc = '\\\\' + ['example-server', '\u793a\u4f8b', 'guide.md'].join('\\');
+  for (const candidate of [
+    namespace + 'UNC\\' + unc,
+    (namespace + 'UNC\\' + unc).replaceAll('\\', '\\\\'),
+    namespace + fixture,
+    namespace + 'Volume{11111111-2222-3333-4444-555555555555}\\guide.md',
+    `file:${'////'}${unc.replaceAll('\\', '/')}`,
+    `${fixture}:notes:$DATA`,
+    `${fixture.replaceAll('\\', '/')}:notes`,
+    device + fixture,
+    device + 'PhysicalDrive0',
+    device + 'pipe\\example-pipe',
+    (device + 'pipe\\example-pipe').replaceAll('\\', '\\\\'),
+    namespace + 'PhysicalDrive0',
+    unicodeUnc,
+    unicodeUnc.replaceAll('\\', '\\\\'),
+    `file:${unicodeUnc.replaceAll('\\', '/')}`,
+    '\\\\' + 'example-server/private-share/guide.md',
+    '//' + 'example-server\\private-share\\guide.md',
+    'C:' + '\\',
+  ]) {
+    assert.equal(scanSourceText('guide.md', `"${candidate}"`, {})[0]?.ruleId, 'local-windows-path');
+  }
+  assert.deepEqual(scanSourceText('guide.md', '"file:///var/example/guide.md"', {}), []);
+});
+
+test('tracked files contain no deployment details or credential material', () => {
+  const root = new URL('../../', import.meta.url);
+  const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
+  assert.ok(files.length > 0, 'expected a Git checkout');
+  const findings = files.flatMap((file) => {
+    const bytes = readFileSync(new URL(file.split('/').map(encodeURIComponent).join('/'), root));
+    return scanSourceText(file, bytes.includes(0) ? '' : bytes.toString('utf8'));
+  });
+  assert.deepEqual(findings, []);
+});

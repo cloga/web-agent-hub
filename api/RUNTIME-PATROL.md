@@ -1,0 +1,31 @@
+# Runtime anomaly inbox and patrol foundation
+
+Member-authenticated read routes:
+
+- `GET /api/super-master/anomalies?hours=24&category=api_5xx&minOccurrences=2`
+- `GET /api/super-master/reflection?days=7`
+- `GET /api/super-master/patrol/presets`
+
+Owners can inspect all retained observations; other members only see their own
+session observations or host-only telemetry for accessible hosts. Unattributed
+HTTP failures are owner-only. Samples are bounded and redact common credential
+patterns; never intentionally submit credentials or private payloads.
+
+Anomalies retain up to 500 hourly fingerprint buckets for seven days, with
+optimistic concurrency in Azure Table Storage. Counts describe retained
+observations, not a lossless audit log. Window boundaries have one-hour bucket
+granularity. Host `deferred` observations become recurring at two observations;
+repeated heartbeats can represent continued deferral rather than new attempts.
+The directory summary is optional, below 200 bytes, and dropped first on budget
+pressure. Reflection supports 1–30 days of retained work-order evidence; anomaly
+evidence remains limited to seven days. High duration means at least 20 minutes.
+
+`POST /api/super-master/patrol/presets` with
+`{"presetId":"daily-platform-patrol","timeZone":"Asia/Shanghai"}` saves one
+idempotent desired scheduled-task template per member and preset. The other
+preset is `weekly-dreaming-reflection`. Schedules are local to the explicit IANA
+time zone. Install the returned template through the existing host scheduler;
+saved templates report `pending_host_installation`, not a fictitious running
+job. This backend foundation neither installs host jobs nor sends messages.
+Existing host `scheduledTasks` heartbeat telemetry remains the execution ledger.
+L1/L2 repairs must remain bounded and evidenced; L3 decisions stay with humans.

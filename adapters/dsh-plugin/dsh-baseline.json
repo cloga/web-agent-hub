@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "upstreamRepo": "deepseek-ai/deepseek-harness",
+  "releaseTag": "dsh-v0.3.0-rc.1",
+  "version": "0.3.0-rc.1",
+  "publishedAt": "2026-12-12T12:06:13Z",
+  "verifiedAt": "2026-12-13",
+  "cordisRange": "~4.2.0-alpha.3",
+  "contract": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "exports": {
+        ".": "./lib/index.js",
+        "./cordis.patch.yml": "./cordis.patch.yml",
+        "./package.json": "./package.json"
+      }
+    },
+    "inject": ["agents", "sessions"],
+    "agents": {
+      "get": "agents.get(sessionId) => Agent | undefined",
+      "create": "agents.create({ sessionId, meta: { cwd } }) => Promise<AgentHandle>",
+      "resume": "agents.resume({ resumeSessionId }) => Promise<AgentHandle>",
+      "agent": {
+        "sessionIdPath": "agent.session.id",
+        "followup": "agent.followup(UserMessage) => void",
+        "cancel": "agent.cancel({ kind: 'user' }) => void",
+        "whenIdle": "agent.whenIdle() => Promise<void>"
+      }
+    },
+    "events": {
+      "agent/assistant-stream": "({ agent, frame }) => frame.type === 'chunk' && frame.chunk.type === 'text-delta' ? frame.chunk.text",
+      "session/event": "(session, event) => event.type === 'tool/call' ? event.data.name",
+      "agent/error": "({ agent, turn, step, error })",
+      "agent/disposed": "({ agent })",
+      "approval/request": "waterfall (req, next) with { prepend: true } => Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>",
+      "user-questions/request": "waterfall (request, next) with { prepend: true } => Promise<{ answers: { id, selected, custom? }[] }>"
+    }
+  }
+}

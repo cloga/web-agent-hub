@@ -1,0 +1,637 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const QueueManager = require('../../web/queue-manager');
+const source = fs.readFileSync(path.join(__dirname, '../../web/app.js'), 'utf8');
+const turn = (id, sessionId = 'a', extra = {}) => ({ id, sessionId, prompt: id, attachments: [], ...extra });
+const snapshot = (sessionId, queueVersion, queuedTurns = [], extra = {}) =>
+  ({ sessionId, queueVersion, queuedTurns, editLock: null, queueCollapsed: false, ...extra });
+
+function controller(api, onSnapshot = () => {}) {
+  let id = 0;
+  return QueueManager.createServerQueue({ api, onSnapshot, uuid: () => `window-${++id}` });
+}
+
+function actualFunctions(names, context) {
+  vm.createContext(context);
+  for (const name of names) {
+    const start = source.search(new RegExp(`  (?:async )?function ${name}\\(`));
+    const rest = source.slice(start + 1);
+    const end = rest.search(/\n  }\r?\n/) + 4;
+    assert.ok(start >= 0 && end > 0, `real helper ${name}`);
+    vm.runInContext(source.slice(start, start + 1 + end), context);
+  }
+  return context;
+}
+
+test('server snapshots reject stale, duplicate, malformed and cross-session responses', () => {
+  const seen = [];
+  const queue = controller(async () => {}, (value) => seen.push(value));
+  assert.equal(queue.accept(snapshot('a', 3)), true);
+  for (const value of [snapshot('a', 2), snapshot('a', 3), snapshot('a', NaN),
+    { ...snapshot('a', 5), queuedTurns: null }]) assert.equal(queue.accept(value), false);
+  assert.equal(queue.accept(snapshot('b', 1), 'a'), false);
+  assert.equal(queue.accept(snapshot('b', 1)), true);
+  assert.deepEqual(seen.map((value) => [value.sessionId, value.queueVersion]), [['a', 3], ['b', 1]]);
+});
+
+test('late REST response cannot roll back a newer realtime event', async () => {
+  let resolve;
+  const seen = [];
+  const queue = controller(() => new Promise((done) => { resolve = done; }), (value) => seen.push(value));
+  const request = queue.request('a');
+  queue.accept(snapshot('a', 9, [turn('new')]));
+  resolve(snapshot('a', 8, [turn('old')]));
+  await request;
+  assert.deepEqual(seen.map((value) => value.queuedTurns[0].id), ['new']);
+});
+
+test('append retains idempotency key after unknown failure, then rotates after success', async () => {
+  const requests = [];
+  let fail = true;
+  const queue = controller(async (url, options) => {
+    requests.push({ url, ...options, body: JSON.parse(options.body) });
+    if (fail) { fail = false; throw new Error('connection lost after server committed'); }
+    return snapshot('a', requests.length);
+  });
+  const body = { prompt: 'hello', attachments: [{ attachmentId: 'image' }],
+    replyTo: { messageId: 'quote' }, model: 'model', executionMode: 'readonly' };
+  await assert.rejects(queue.append('a', body), /connection lost/);
+  await queue.append('a', body);
+  await queue.append('a', body);
+  assert.equal(requests[0].body.clientItemId, requests[1].body.clientItemId);
+  assert.notEqual(requests[1].body.clientItemId, requests[2].body.clientItemId);
+  assert.deepEqual(requests[1].body, { ...body, clientItemId: requests[0].body.clientItemId });
+  assert.equal(requests[0].url, '/api/sessions/a/queue');
+});
+
+test('all queue writes use server contracts with captured session and per-window lock token', async () => {
+  const calls = [];
+  const queue = controller(async (url, options) => {
+    calls.push([url, options.method, options.body && JSON.parse(options.body)]);
+    return snapshot('a /', calls.length);
+  });
+  await queue.request('a /', 'PATCH', 'item /', { editLock: 'acquire', lockToken: queue.lockToken });
+  await queue.request('a /', 'PATCH', 'item /', { editLock: 'refresh', lockToken: queue.lockToken });
+  await queue.request('a /', 'PATCH', 'item /', { prompt: 'saved', editLock: 'release', lockToken: queue.lockToken });
+  await queue.request('a /', 'PATCH', '', { queueCollapsed: true });
+  await queue.request('a /', 'DELETE');
+  await queue.request('a /', 'POST', 'item /', {}, 'steer');
+  assert.equal(calls[0][0], '/api/sessions/a%20%2F/queue/item%20%2F');
+  assert.deepEqual(calls.map((call) => call[1]), ['PATCH', 'PATCH', 'PATCH', 'PATCH', 'DELETE', 'POST']);
+  assert.equal(calls[4][0], '/api/sessions/a%20%2F/queue');
+  assert.equal(calls[5][0], '/api/sessions/a%20%2F/queue/item%20%2F/steer');
+  assert.equal(new Set(calls.slice(0, 3).map((call) => call[2].lockToken)).size, 1);
+});
+
+test('real snapshot helper preserves active draft and background-session collapse state', () => {
+  const state = {
+    activeSessionId: 'a', queuedTurns: [turn('one'), turn('other', 'b')],
+    editingQueueItemId: 'one', queueEditDraft: '未提交的输入', queueCollapsed: false,
+  };
+  const errors = [];
+  const context = actualFunctions(['applyQueueSnapshot'], {
+    state, queueEdit: { sessionId: 'a', itemId: 'one', lost: false },
+    serverQueue: { lockToken: 'this-window' },
+    renderQueueBanner() {}, queueEditError: (message) => errors.push(message),
+  });
+  context.applyQueueSnapshot(snapshot('b', 1, [turn('new-other', 'b')], { queueCollapsed: true }));
+  assert.equal(state.queueCollapsed, false);
+  context.applyQueueSnapshot(snapshot('a', 2, [turn('one', 'a', { prompt: 'remote' })], {
+    editLock: { itemId: 'one', memberId: 'same-member', lockToken: 'other-window', expiresAt: new Date(Date.now() + 45000).toISOString() },
+  }));
+  assert.equal(state.queueEditDraft, '未提交的输入');
+  assert.equal(state.editingQueueItemId, 'one');
+  assert.equal(context.queueEdit.lost, true);
+  assert.match(errors[0], /锁已失效/);
+  assert.deepEqual(state.queuedTurns.map((item) => item.id), ['new-other', 'one']);
+});
+
+test('real enqueue helper retains composer on failure and never clears another session draft', async () => {
+  let fail = true;
+  let consume = 0;
+  const state = {
+    activeSessionId: 'a', pendingAttachments: [{ attachmentId: 'image' }],
+    pendingReplyTo: { messageId: 'quote' }, selectedModel: 'm', executionMode: 'hitl',
+  };
+  const els = { promptInput: { value: 'draft' } };
+  const sent = [];
+  const context = actualFunctions(['enqueueComposerDraft'], {
+    state, els, getActiveSession: () => ({}), isReadonlyWatchSession: () => false,
+    snapshotPageContext: () => ({ path: '/at-enqueue' }),
+    alert() {}, consumeComposerDraft() { consume++; },
+    serverQueue: { async append(sessionId, body) {
+      sent.push({ sessionId, body });
+      if (fail) throw new Error('offline');
+      state.activeSessionId = 'b';
+      els.promptInput.value = 'other session draft';
+    } },
+  });
+  await context.enqueueComposerDraft();
+  assert.equal(els.promptInput.value, 'draft');
+  assert.equal(state.pendingAttachments.length, 1);
+  assert.equal(consume, 0);
+  fail = false;
+  await context.enqueueComposerDraft();
+  assert.equal(sent[1].sessionId, 'a');
+  assert.equal(sent[1].body.replyTo.messageId, 'quote');
+  assert.equal(sent[1].body.model, 'm');
+  assert.equal(sent[1].body.pageContext.path, '/at-enqueue');
+  assert.equal(els.promptInput.value, 'other session draft');
+  assert.equal(consume, 0);
+});
+
+test('real cancel releases captured lock and retains draft even when release fails', async () => {
+  const calls = [];
+  const errors = [];
+  const state = { editingQueueItemId: 'one', queueEditDraft: 'keep me' };
+  const context = actualFunctions(['finishQueueEdit'], {
+    state, queueEdit: { sessionId: 'a', itemId: 'one', timer: 1 }, queueDrafts: new Map(),
+    clearInterval() {}, renderQueueBanner() {}, serverQueue: { lockToken: 'window' },
+    async queueRequest(...args) { calls.push(args); throw new Error('offline'); },
+    alert: (message) => errors.push(message),
+  });
+  await context.finishQueueEdit();
+  assert.equal(context.queueDrafts.get('a:one'), 'keep me');
+  assert.deepEqual(Array.from(calls[0].slice(0, 3)), ['a', 'PATCH', 'one']);
+  assert.equal(calls[0][3].lockToken, 'window');
+  assert.equal(calls[0][3].editLock, 'release');
+  assert.match(errors[0], /释放编辑锁失败/);
+});
+
+test('real editor acquires and renews every 15 seconds, retaining draft on renewal failure', async () => {
+  const calls = [];
+  const errors = [];
+  let renew;
+  let delay;
+  let fail = false;
+  const context = actualFunctions(['beginQueueEdit'], {
+    state: { activeSessionId: 'a', queueEditDraft: '' }, queueEdit: null, queueEditAcquiring: false, queueDrafts: new Map(),
+    serverQueue: { lockToken: 'window-token' },
+    renderQueueBanner() {}, queueEditError: (message) => errors.push(message),
+    setInterval(callback, ms) { renew = callback; delay = ms; return 1; },
+    async queueRequest(...args) {
+      calls.push(args);
+      if (fail) throw new Error('offline renewal');
+    },
+  });
+  await context.beginQueueEdit(turn('one'));
+  assert.equal(delay, 15000);
+  assert.equal(calls[0][3].editLock, 'acquire');
+  context.state.queueEditDraft = 'active IME draft';
+  fail = true;
+  await renew();
+  assert.equal(calls[1][0], 'a');
+  assert.equal(calls[1][3].editLock, 'refresh');
+  assert.equal(calls[1][3].lockToken, 'window-token');
+  assert.equal(context.queueEdit.lost, true);
+  assert.equal(context.state.queueEditDraft, 'active IME draft');
+  assert.match(errors[0], /续期编辑锁失败/);
+});
+
+test('real lock reacquisition preserves draft and releases a late lock after session switch', async () => {
+  const calls = [];
+  const edit = { sessionId: 'a', itemId: 'one', lost: true };
+  const state = { activeSessionId: 'a', queueEditDraft: 'keep draft' };
+  const context = actualFunctions(['reacquireQueueEdit'], {
+    state, queueEdit: edit, serverQueue: { lockToken: 'window' },
+    async queueRequest(...args) { calls.push(args); },
+  });
+  assert.equal(await context.reacquireQueueEdit(edit), true);
+  assert.equal(edit.lost, false);
+  assert.equal(state.queueEditDraft, 'keep draft');
+  state.activeSessionId = 'b';
+  assert.equal(await context.reacquireQueueEdit(edit), false);
+  assert.equal(calls.at(-1)[0], 'a');
+  assert.equal(calls.at(-1)[3].editLock, 'release');
+});
+
+test('real queue mutation guard blocks readonly watch but permits snapshot reads', async () => {
+  const calls = [];
+  const context = actualFunctions(['queueRequest'], {
+    state: { sessions: [{ sessionId: 'a' }] }, isReadonlyWatchSession: () => true,
+    serverQueue: { request(...args) { calls.push(args); } },
+  });
+  for (const method of ['POST', 'PATCH', 'DELETE']) {
+    await assert.rejects(context.queueRequest('a', method), /只读观战/);
+  }
+  await context.queueRequest('a');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1], 'GET');
+});
+
+test('unified main and Side Chat engine has no client queue dispatcher or optimistic queue writes', () => {
+  const text = fs.readFileSync(path.join(__dirname, '../../web/app.js'), 'utf8');
+  assert.doesNotMatch(text, /drainNextQueuedTurn|takeNextQueuedTurn|queuedTurns\.(?:push|shift|splice)\(/);
+  assert.match(text, /session\.queue\.updated/);
+  assert.match(text, /serverQueue\.append\(/);
+  const config = JSON.parse(fs.readFileSync(path.join(__dirname, '../../web/staticwebapp.config.json'), 'utf8'));
+  for (const route of ['/embed', '/embed.html']) {
+    assert.equal(config.routes.find((entry) => entry.route === route).rewrite, '/index.html');
+  }
+  for (const removed of ['embed-app.js', 'embed.html']) {
+    assert.equal(fs.existsSync(path.join(__dirname, '../../web', removed)), false);
+  }
+});
+
+test('reorder, edit and collapsed summaries preserve attachment and quote metadata', () => {
+  const attachments = [{ attachmentId: 'image' }];
+  const replyTo = { senderName: 'Alex' };
+  const list = [turn('one', 'a', { attachments, replyTo }), turn('other', 'b'), turn('two')];
+  assert.deepEqual(QueueManager.moveQueuedTurn(list, 'a', 'two', 0).map((item) => item.id), ['two', 'other', 'one']);
+  const edited = QueueManager.editQueuedTurn(list, 'a', 'one', '');
+  assert.equal(edited[0].attachments, attachments);
+  assert.equal(edited[0].replyTo, replyTo);
+  assert.throws(() => QueueManager.editQueuedTurn(list, 'a', 'two', '  '), /Enter a message/);
+  assert.equal(QueueManager.summarizeQueuedTurn(edited[0]), '↩ Alex · （1 个附件）');
+});
+
+test('browser global exposes server queue helpers without CommonJS', () => {
+  const context = {};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../web/queue-manager.js'), 'utf8'), context);
+  assert.equal(typeof context.QueueManager.createServerQueue, 'function');
+  assert.equal(context.QueueManager.summarizeQueuedTurn(turn('Browser')), 'Browser');
+});
+
+test('append clears pending key on deterministic 4xx client errors and bounds map growth via LRU', async () => {
+  const requests = [];
+  let nextErr = Object.assign(new Error('invalid payload'), { status: 400 });
+  const queue = controller(async (url, options) => {
+    requests.push(JSON.parse(options.body));
+    if (nextErr) throw nextErr;
+    return snapshot('a', requests.length);
+  });
+
+  // Deterministic 400 clears signature so next attempt gets a fresh clientItemId
+  await assert.rejects(queue.append('a', { prompt: 'bad' }), /invalid payload/);
+  nextErr = null;
+  await queue.append('a', { prompt: 'bad' });
+  assert.notEqual(requests[0].clientItemId, requests[1].clientItemId);
+
+  // 429 / 5xx still retain idempotency key for safe retries
+  nextErr = Object.assign(new Error('rate limited'), { status: 429 });
+  await assert.rejects(queue.append('a', { prompt: 'retry-429' }), /rate limited/);
+  nextErr = null;
+  await queue.append('a', { prompt: 'retry-429' });
+  assert.equal(requests[2].clientItemId, requests[3].clientItemId);
+
+  // Exceeding 64 distinct failed signatures evicts the oldest entry (LRU bound)
+  nextErr = new Error('network down');
+  await assert.rejects(queue.append('a', { prompt: 'oldest-sig' }), /network down/);
+  const oldestClientItemId = requests.at(-1).clientItemId;
+  for (let i = 0; i < 65; i += 1) {
+    await assert.rejects(queue.append('a', { prompt: `filler-${i}` }), /network down/);
+  }
+  nextErr = null;
+  await queue.append('a', { prompt: 'oldest-sig' });
+  assert.notEqual(requests.at(-1).clientItemId, oldestClientItemId);
+});
+
+test('real upsertSessionStream caps oversized stream text and evicts excess background streams', () => {
+  const state = {
+    activeSessionId: 'active-s',
+    sessionStreams: new Map(),
+  };
+  const context = actualFunctions(['upsertSessionStream'], {
+    state,
+    restoreExecutionTraceSnapshot: () => null,
+    normalizeExecutionStep: (x) => x,
+    traceCount: () => 0,
+    computeMessagesRenderSignature: (arr) => JSON.stringify(arr),
+    persistExecutionTraceSnapshot() {},
+    applyActiveStreamSnapshot() {},
+  });
+
+  const huge = 'A'.repeat(300 * 1024) + 'TAIL_MARKER';
+  const entry = context.upsertSessionStream('active-s', () => ({ turnId: 't1', text: huge, tool: '', tools: [] }));
+  assert.ok(entry.text.length <= 256 * 1024);
+  assert.ok(entry.text.endsWith('TAIL_MARKER'));
+  assert.ok(entry.text.startsWith('…[早期流式输出已折叠'));
+
+  for (let i = 0; i < 35; i += 1) {
+    context.upsertSessionStream(`bg-${i}`, () => ({ turnId: `t-${i}`, text: 'x', tool: '', tools: [] }));
+  }
+  assert.ok(state.sessionStreams.size <= 30);
+  assert.equal(state.sessionStreams.has('active-s'), true, 'active session stream must never be evicted');
+});
+
+test('real loadMessages drops stale out-of-order responses for the same session', async () => {
+  const resolvers = [];
+  const state = {
+    activeSessionId: 's1',
+    loadMessagesSeq: 0,
+    messages: [],
+    messagePaging: { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false },
+    sessions: [{ sessionId: 's1', title: 'Initial', updatedAt: '2026-01-01T00:00:00Z' }],
+    syncingSessionState: false,
+    loadingSession: false,
+    streamingTurnId: null,
+    pendingReplyPollUntil: 0,
+    wsConnected: true,
+    wsReconnectTimer: null,
+    wsQuotaDegraded: false,
+    member: { role: 'member' },
+    selectedHostId: 'h1',
+    selectedModel: '',
+  };
+  const els = { chatTitle: { textContent: '' } };
+  let renderCount = 0;
+  const context = actualFunctions(['loadMessages'], {
+    state,
+    els,
+    async refreshQueue() {},
+    computeMessagesRenderSignature: (msgs) => JSON.stringify(msgs.map((m) => m.messageId)),
+    api: () => new Promise((resolve) => { resolvers.push(resolve); }),
+    serverQueue: { accept() {} },
+    mergeMessages: (_prev, incoming) => incoming,
+    mergeVisibleMessages: (incoming) => incoming,
+    mergePagedMessages: (_existing, incoming) => incoming,
+    boundMessageWindow() {},
+    rememberSuperMasterTransition() {},
+    getGithubAuth: () => ({ restoreSession() {} }),
+    markSessionRead() {},
+    renderBackToSourceButton() {},
+    syncPeerControls() {},
+    renderSessions() {},
+    renderRoomBatchBanner() {},
+    renderHosts() {},
+    setSessionLoading() {},
+    startFallbackPolling() {},
+    pruneCompletedRoomStreams: () => false,
+    renderStreamingControls() {},
+    clearSessionStream() {},
+    isRoomSessionBusyOnServer: () => false,
+    setSessionSyncing() {},
+    renderMessages() { renderCount += 1; },
+  });
+
+  const p1 = context.loadMessages('s1');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(resolvers.length, 1, 'first request reaches /messages API');
+
+  const p2 = context.loadMessages('s1');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(resolvers.length, 2, 'second request reaches /messages API while first is in flight');
+
+  // Newer request resolves first
+  resolvers[1]({
+    messages: [{ messageId: 'm-new', role: 'assistant', content: 'newer' }],
+    session: { sessionId: 's1', title: 'Newer Title' },
+  });
+  await p2;
+  assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
+  assert.equal(els.chatTitle.textContent, 'Newer Title');
+
+  // Stale request resolves later and MUST be ignored
+  const rendersAfterNew = renderCount;
+  resolvers[0]({
+    messages: [{ messageId: 'm-old', role: 'assistant', content: 'stale' }],
+    session: { sessionId: 's1', title: 'Stale Title' },
+  });
+  await p1;
+  assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
+  assert.equal(els.chatTitle.textContent, 'Newer Title');
+  assert.equal(renderCount, rendersAfterNew);
+});
+
+test('real dispatchTurn protects destination session on success and rollback after mid-flight session switch', async () => {
+  let resolveTurn;
+  let rejectTurn;
+  const drafts = new Map();
+  const alerts = [];
+  const state = {
+    activeSessionId: 'sess-a',
+    sendingTurn: false,
+    messages: [],
+    sessions: [
+      { sessionId: 'sess-a', title: '新对话', updatedAt: '' },
+      { sessionId: 'sess-b', title: 'Session B', updatedAt: '' },
+    ],
+    sessionStreams: new Map(),
+    roomStreams: new Map(),
+    streamingTurnId: null,
+    pendingAttachments: [],
+    pendingReplyTo: null,
+    selectedModel: '',
+    executionMode: 'autopilot',
+    defaultExecutionMode: 'autopilot',
+    autoScrollPinned: false,
+  };
+  const els = {
+    sendBtn: { disabled: false },
+    steerBtn: { disabled: false },
+    promptInput: { value: '' },
+    chatTitle: { textContent: '新对话' },
+  };
+  const context = actualFunctions(['dispatchTurn'], {
+    state,
+    els,
+    api: () => new Promise((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; }),
+    mergeAttachmentFields: (a) => a,
+    isSameMessage: (a, b) => a.messageId === b.messageId,
+    readDraft: (sid) => drafts.get(sid) || '',
+    saveDraft: (sid, text) => { if (text) drafts.set(sid, text); else drafts.delete(sid); },
+    renderSessions() {},
+    renderMessages() {},
+    renderStreamingControls() {},
+    upsertSessionStream: (sid, updater) => {
+      const next = updater({ turnId: null, text: '', tool: '', tools: [] });
+      state.sessionStreams.set(sid, next);
+      return next;
+    },
+    autoResizePrompt() {},
+    renderPendingAttachments() {},
+    renderReplyQuoteBanner() {},
+    refreshQueue() {},
+    alert: (msg) => alerts.push(msg),
+  });
+
+  // Case 1: Success after switching from sess-a to sess-b must not pollute sess-b
+  const pSuccess = context.dispatchTurn({ prompt: 'Hello from A' });
+  state.activeSessionId = 'sess-b';
+  state.messages = [{ messageId: 'b-msg-1', role: 'assistant', content: 'from B' }];
+  els.promptInput.value = 'typing in B';
+  els.chatTitle.textContent = 'Session B';
+  resolveTurn({
+    turnId: 'turn-a-1',
+    message: { messageId: 'a-msg-1', role: 'user', content: 'Hello from A' },
+  });
+  await pSuccess;
+  assert.deepEqual(state.messages.map((m) => m.messageId), ['b-msg-1']);
+  assert.equal(els.chatTitle.textContent, 'Session B');
+  assert.equal(drafts.get('sess-a') || '', '');
+  assert.equal(state.sessionStreams.get('sess-a')?.turnId, 'turn-a-1');
+
+  // Case 2: Failure after switching from sess-a to sess-b must not overwrite B's composer or messages
+  state.activeSessionId = 'sess-a';
+  state.messages = [];
+  els.promptInput.value = '';
+  const pFail = context.dispatchTurn({
+    prompt: 'Retry me in A',
+    attachments: [{ attachmentId: 'att-a' }],
+    replyTo: { messageId: 'rep-a' },
+  });
+  state.activeSessionId = 'sess-b';
+  state.messages = [{ messageId: 'b-msg-1', role: 'assistant', content: 'from B' }];
+  els.promptInput.value = '';
+  state.pendingAttachments = [];
+  state.pendingReplyTo = null;
+  rejectTurn(new Error('network timeout'));
+  await pFail;
+  assert.deepEqual(state.messages.map((m) => m.messageId), ['b-msg-1']);
+  assert.equal(els.promptInput.value, '');
+  assert.equal(state.pendingAttachments.length, 0);
+  assert.equal(state.pendingReplyTo, null);
+  assert.equal(drafts.get('sess-a'), 'Retry me in A');
+  assert.match(alerts.at(-1), /原会话草稿/);
+});
+
+test('real connectRealtime requires joinGroup ACK, handles WS error, and closes on liveness probe timeout', async () => {
+  const sockets = [];
+  const timers = [];
+  let now = 100000;
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.OPEN;
+      this.sent = [];
+      this.listeners = new Map();
+      this.closed = false;
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, evt = {}) {
+      for (const fn of this.listeners.get(type) || []) fn(evt);
+    }
+    send(payload) { this.sent.push(JSON.parse(payload)); }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+      this.emit('close');
+    }
+  }
+  FakeWebSocket.CONNECTING = 0;
+  FakeWebSocket.OPEN = 1;
+
+  let fallbackStarted = 0;
+  let fallbackStopped = 0;
+  let reconcileStarted = 0;
+  const state = {
+    activeSessionId: 's1',
+    ws: null,
+    wsConnected: false,
+    wsReconnectTimer: null,
+    wsStableTimer: null,
+    wsLivenessTimer: null,
+    wsLastActivityAt: 0,
+    wsProbeAckId: null,
+    wsProbeDeadline: 0,
+    wsQuotaDegraded: false,
+    wsFastCloseCount: 0,
+    wsBackoffStep: 0,
+    fallbackPollTimer: null,
+    activeTurnReconcileTimer: null,
+    ackSeq: 1,
+    member: { memberId: 'm1' },
+  };
+  const els = { transportPill: { textContent: '', title: '' } };
+  const fakeDate = { now: () => now };
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  const context = actualFunctions([
+    'stopFallbackPolling', 'stopWsLivenessWatchdog', 'stopActiveTurnReconcile',
+    'closeWebSocket', 'markRealtimeHealthy', 'sendWsCommand', 'connectRealtime',
+  ], {
+    state,
+    els,
+    WebSocket: FakeWebSocket,
+    Date: fakeDate,
+    document: { visibilityState: 'visible' },
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      activeTimers.set(id, { fn, ms, interval: false });
+      timers.push({ id, fn, ms, interval: false });
+      return id;
+    },
+    clearTimeout(id) { activeTimers.delete(id); },
+    setInterval(fn, ms) {
+      const id = nextTimerId++;
+      activeTimers.set(id, { fn, ms, interval: true });
+      timers.push({ id, fn, ms, interval: true });
+      return id;
+    },
+    clearInterval(id) { activeTimers.delete(id); },
+    api: async () => ({ mode: 'webpubsub', url: 'wss://example.test/ws', memberGroup: 'member:m1' }),
+    startFallbackPolling() { fallbackStarted += 1; },
+    ensureActiveTurnReconcile() { reconcileStarted += 1; },
+    refreshQueue() {},
+    handleHubEvent() {},
+    async syncSuperMasterAndSessionState() {},
+  });
+  context.stopFallbackPolling = () => { fallbackStopped += 1; };
+
+  // 1. Connect and open -> sends memberGroup + session group joins, does NOT blindly mark healthy
+  const connectPromise = context.connectRealtime();
+  await new Promise((r) => setImmediate(r));
+  const ws1 = sockets[0];
+  ws1.emit('open');
+  assert.equal(ws1.sent.length, 2);
+  assert.equal(reconcileStarted, 0);
+
+  // Fire only memberGroup ack -> still waiting on session join ACK, not healthy yet
+  ws1.emit('message', { data: JSON.stringify({ type: 'ack', ackId: ws1.sent[0].ackId, success: true }) });
+  assert.equal(reconcileStarted, 0);
+
+  // Fire Duplicate ACK for session join -> treated as success -> markRealtimeHealthy + reconcile started
+  ws1.emit('message', {
+    data: JSON.stringify({ type: 'ack', ackId: ws1.sent[1].ackId, success: false, error: { name: 'Duplicate' } }),
+  });
+  await connectPromise;
+  assert.equal(reconcileStarted, 1);
+
+  // 2. Advance clock past 45s silent window -> watchdog sends probe; advance past 10s with no reply -> closes socket + starts fallback
+  const livenessTimer = [...activeTimers.values()].find((t) => t.interval && t.ms === 15000);
+  assert.ok(livenessTimer, 'liveness watchdog interval must be active');
+  now += 46000;
+  livenessTimer.fn();
+  assert.equal(ws1.sent.length, 3);
+  assert.equal(ws1.sent[2].type, 'joinGroup');
+  assert.equal(ws1.closed, false);
+
+  now += 11000;
+  livenessTimer.fn();
+  assert.equal(ws1.closed, true, 'silent half-open WS must be closed after probe timeout');
+  assert.ok(fallbackStarted >= 1);
+
+  // 3. Reconnect and simulate WS error event -> activates fallback polling and closes socket
+  const fallbackBeforeErr = fallbackStarted;
+  const p2 = context.connectRealtime();
+  await new Promise((r) => setImmediate(r));
+  const ws2 = sockets[1];
+  ws2.emit('error');
+  await p2;
+  assert.equal(ws2.closed, true);
+  assert.ok(fallbackStarted > fallbackBeforeErr);
+
+  // 4. Reconnect with unacknowledged joinGroup -> join ACK timeout closes zombie socket without marking healthy
+  const reconcileBeforeTimeout = reconcileStarted;
+  const fallbackBeforeTimeout = fallbackStarted;
+  const p3 = context.connectRealtime();
+  await new Promise((r) => setImmediate(r));
+  const ws3 = sockets[2];
+  ws3.emit('open');
+  const joinTimeoutTimer = [...activeTimers.values()].find((t) => !t.interval && t.ms === 5000);
+  assert.ok(joinTimeoutTimer, 'join ACK timeout guard must be scheduled');
+  joinTimeoutTimer.fn();
+  await p3;
+  assert.equal(ws3.closed, true, 'unacknowledged joinGroup must recycle zombie socket');
+  assert.equal(reconcileStarted, reconcileBeforeTimeout, 'must never mark healthy without join ACK');
+  assert.ok(fallbackStarted > fallbackBeforeTimeout);
+});

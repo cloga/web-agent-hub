@@ -1,0 +1,272 @@
+# Adapter discovery and diagnostics (2026-12-11)
+
+## Benchmark and gap analysis
+
+- [Node process execution](https://nodejs.org/api/child_process.html#child_processexecfilefile-args-options-callback):
+  shell-free `execFile` still needs an executable available to the child.
+  Shared Git discovery now prefers `WEB_AGENT_HUB_GIT_BIN`, PATH, then Windows
+  Copilot caches (newest numeric version first) and standard Git installations.
+  Successful resolutions are cached per environment and revalidated.
+- [Git SSH configuration](https://git-scm.com/docs/git-config#Documentation/git-config.txt-coresshCommand):
+  SSH identity is independent of HTTPS credentials. SSH remotes do not consult
+  `gh auth`; HTTPS owner mismatch and proxy protections remain unchanged.
+  Inspection is metadata-only, not a network proof of push authorization.
+- [Copilot SDK skills](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/skills)
+  documents session `skillDirectories`; discovery settings depend on SDK version.
+  Explicit directory lists remain overrides. Otherwise config skills,
+  `~/.copilot/skills`, and `~/.agents/skills` are merged by canonical path.
+  `disableSkills`, `isSuperMasterAsk`, and `no_tools` omit adapter-injected
+  directories and budget scanning; this does not promise to disable SDK-native
+  discovery.
+
+## Executable guardrails
+
+`adapter-foundations.test.mjs` and `mcp.test.mjs` cover discovery precedence,
+missing Git, both Git execution seams, SSH/HTTPS identity separation, skill
+directory aliases, recursive metadata scanning, exact budget thresholds,
+lightweight sessions, ANSI-before-truncation, and release dependencies.
+Both adapter suites and the DSH build/contract check exercise the shared code.
+
+`scanSkillBudget` reads frontmatter only for indexing, never executes skills,
+follows directory links with cycle detection, and reports scan errors explicitly.
+It returns `totalSkills`, `uniqueSkills`, duplicate names/counts/paths,
+`descriptionChars`, `deduplicatedDescriptionChars` (first name wins),
+`budgetChars`, `exceeded`, and `errors`. Character counts use JavaScript string
+length. The default 15,000-character warning conservatively uses the **raw**
+description total, including duplicate names. It never truncates descriptions
+or blocks sessions. Common scalar, quoted, literal, and folded frontmatter
+fields are supported; this is not a general-purpose YAML parser.
+
+## Host toolchain readiness
+
+Both adapters report `controlPlane.toolchains` through the shared bridge.
+Read-only probes run in a background worker, never on the heartbeat event loop,
+with an 800 ms maximum per local version command, a 3,000 ms per-command GitHub
+authentication budget (configurable up to 8,000 ms), and a ten-minute memory cache. The first
+heartbeat may omit readiness until the worker finishes. Missing or older-host
+telemetry is unknown, not proof that tools are available.
+
+Only major/minor versions and GitHub login state are published: `node`, `git`,
+`python`, `gh`, and optional `az`. Missing tools are `null`; installed GitHub CLI
+without a verified github.com login in the default or isolated profiles is
+`"unauth"`; otherwise `"auth:<login>"` prefers the default active login.
+`controlPlane.ghPrOwners` lists up to eight authenticated logins across profiles.
+The display cap does not stop the bounded scan of isolated profiles.
+PR readiness requires a github.com remote and a matching owner in the profile
+the workspace will use;
+it does not prove GitHub authorization for any particular repository.
+Python tries `python`, `python3`, then `py -3`, accepting only
+successful stdout matching the Python version banner (not Windows Store stubs).
+No paths, raw process output, tokens or environment values are reported.
+The object is strictly under 120 UTF-8 bytes; optional Azure CLI information is
+omitted at that limit. API ingestion and directory reads apply the same field
+allowlist. Under the 25,000-byte directory limit, toolchain summaries are dropped
+before work or reference history, with `toolchainsTruncated=true` when the marker
+itself fits. Missing summaries must always be treated as unknown readiness.
+
+HTTPS GitHub repositories without verified `gh` authentication report a push
+warning, not a block: credential helpers may still support Git pushes. SSH
+readiness remains independent of `gh`. Neither probe proves push authorization.
+The DSH build copies all shared modules into `lib/`, including the worker entry;
+the Copilot release explicitly includes it. Both adapters require the coordinated
+version update; no shell minimum is raised and no live host is modified here.
+
+The activity-aware turn lease rollout requires Copilot worker 0.2.52 and DSH
+plugin 0.2.42. Both release manifests derive their versions from package.json;
+the Copilot release includes `turnLease.mjs` for SDK, ACP, and CLI execution.
+
+## Non-blocking per-turn upgrades
+
+Copilot worker 0.2.53 and DSH plugin 0.2.43 run capability-pack Git commands
+and heartbeat workspace inspection asynchronously. Their inspection/sync APIs
+must be awaited; synchronous injected Git mocks remain supported. Concurrent
+syncs of the same pack directory are serialized across worker generations by an
+exclusive filesystem lock. A bounded lock wait degrades explicitly without
+reading a partially synchronized cache. Locks are released on completion and
+handled Git failures; a lock left by a forcibly killed process is not stolen.
+After verifying that no worker is syncing that pack, an operator may remove its
+`.hub-capabilities/<id>.hub-sync.lock` file to recover. Toolchain probes retain their
+existing background-worker isolation on both adapters.
+
+The shared bridge reports active/preparing turns and queued session IDs at turn
+transitions and heartbeats. Copilot forwards these snapshots over supervisor IPC;
+DSH keeps its existing runtime drain mechanism (no Copilot supervisor IPC).
+Status queries try three times with a five-second timeout per attempt and
+300/800 ms backoff. Only a connected current worker's snapshot younger than
+60 seconds may substitute after retries fail, and only for per-turn drain.
+Missing, invalid, foreign-child, or expired snapshots still defer the upgrade.
+Cached idle snapshots also use drain rather than interrupting potentially newer
+work. Snapshot freshness is rechecked after downloading the release.
+
+HTTP updates deliver the worker/shared changes automatically. An already-running
+supervisor retains its loaded code until it is restarted; its retry/cache
+hardening takes effect on its next launch. No host process is restarted by
+publishing this release.
+
+## Participant queues and capacity telemetry (2026-12-12)
+
+Copilot worker 0.2.54 and DSH plugin 0.2.44 isolate execution by
+`sessionId#p:participantId` whenever a participant is supplied, including the
+host's default role. Direct chats retain `sessionId`. A queue is reserved before
+asynchronous workspace preparation; different roles run concurrently, while
+same-role requests remain FIFO. Native steering uses the participant key;
+fallback steering cancels only that role. Sync, shutdown persistence and stale
+recovery retain the original room ID and participant attribution.
+
+Shared heartbeats retain `busy`, `status` and `activeTurnsCount`, and add
+`queuedTurnsCount` (all local queues) and `maxRecommendedConcurrency`. Set
+`HUB_MAX_CONCURRENT_TURNS` to a decimal integer from `1` to `32`; the default is
+`4`. Invalid values emit a warning and use `4`. This is scheduling advice, not
+a host-wide execution limit. Active counts exclude workspace preparation.
+Diagnostic/upgrade `sessionIds` remain unqualified outer session IDs.
+Room-scoped MCP controls reuse the first still-live participant session instead
+of creating an unrelated idle SDK session; steering remains participant-exact.
+
+`turn-concurrency.test.mjs` exercises both adapter types, including parallel
+roles, same-role preparation races, steering/cancellation, recovery, draining,
+sync, shutdown attribution and heartbeat boundary values.
+
+## Bounded execution traces and private capability packs
+
+Copilot worker 0.2.54 and DSH plugin 0.2.44 retain the latest 80 tool/progress
+steps in the shared bridge, including during per-turn drain. Every emitted step
+increments `totalToolCount`; replay and live events also expose `totalCount` for
+the existing Web client. Labels are ANSI-stripped, whitespace-normalized, and
+capped at 160 UTF-16 units without splitting a surrogate pair. Repeated tool
+invocations remain distinct steps. Steering, peer/queue notices, and file-upload
+progress use the same accounting path; queued future turns do not increment the
+active turn's count. Neither runner needs a separate trace cache.
+
+Capability-pack HTTPS sync first checks active github.com authentication with a
+bounded asynchronous `gh auth status` probe. When authenticated, child-process
+Git configuration resets inherited credential helpers and enables only
+`!gh auth git-credential`; no helper or credential is written to repository or
+global configuration. Public HTTPS and existing noninteractive helpers remain
+available without gh. Authentication/not-found failures retry via SSH with
+`BatchMode=yes` and strict host-key verification; existing SSH access and trusted
+host keys are required. No login, host-key acceptance, or write access is granted.
+
+All Git network operations remain asynchronous, shallow, and timeout-bounded.
+Branch/tag clones retain a shallow-fetch fallback for commit refs. Failed syncs
+report fixed categories (`authentication_or_not_found`, `ref_not_found`,
+`network`, `timeout`, `ssh_host_key`, `git_unavailable`, `local_io`, or
+`sync_failed`), never raw process output, commands, URLs containing credentials,
+or exception causes. Existing caches remain usable after a failed refresh.
+Tests cover both adapter types, normal/draining replay, cumulative counts and
+payload bounds, authenticated clone/refresh, SSH fallback with/without gh, real
+clone configuration persistence, commit refs, and credential-leak regressions.
+
+## Supervisor lifecycle telemetry
+
+Copilot 0.2.54 adds a built-in stable-PID trampoline. After one authorized idle
+restart from an older launcher, both HTTP releases and Git pulls can refresh
+the delegated supervisor automatically without changing the VBS/task format.
+Supervisor handover waits for all draining workers and a fresh explicit idle
+status; cached `active-sessions` can trigger a recheck, never authorize exit.
+Git handover also rechecks tracked worktree cleanliness after the asynchronous
+idle query, including timer and idle-event retries; uncommitted edits defer it.
+The final idle-worker stop uses drain IPC without a forced-kill timeout, closing
+the status-to-shutdown race if a turn arrives just after the idle response.
+Release-supervisor crash rollback and restart-rate backoff live in the outer
+trampoline, independent of worker rollback.
+
+Release supervisors must explicitly export
+`SUPERVISOR_DELEGATION_PROTOCOL_VERSION = 1` before the trampoline will delegate
+to them. Legacy releases (including 0.2.53) still supply the Worker while the
+new local Supervisor bootstraps the next compatible release. The same gate
+applies to self-upgrade detection and previous-supervisor rollback targets.
+
+HTTP publication and both worker/supervisor rollback paths hold one exclusive
+`current.json.lock` across pointer reread, validation and atomic replacement.
+If the pointer advances during a download, that stale publication is deferred.
+Lock contention reports an error for retry; locks are not stolen from another
+owner. An interrupted writer may leave a lock behind: after verifying no
+supervisor is publishing/rolling back, an operator may remove that specific lock
+file. A trampoline that cannot persist rollback still skips the failed release
+in memory and starts the local Supervisor rather than repeatedly crashing.
+That in-memory identity is forwarded as the internal
+`COPILOT_SUPERVISOR_FAILED_RELEASE_DIR` to every delegated Supervisor, so an
+unchanged rejected pointer cannot trigger repeated idle exit-75 handovers.
+A different compatible release remains eligible.
+
+`updateStatus` and `controlPlane` expose `supervisorVersion`, `supervisorSha`
+(12 hexadecimal characters), `supervisorAutoUpdateCapable` and
+`pendingSupervisorUpgrade`. Old workers may omit them. The shared heartbeat and
+API allowlists preserve only these public scalars, never upgrade paths.
+DSH retains its existing thin-shell handover; Copilot supervisor fields are
+absent rather than invented for DSH. For both adapters, `drainingSessionIds`
+keeps the host busy while `activeTurnsCount` still counts only this worker's turns.
+
+## Query and turn deadlines
+
+Both adapters use shared `ask_agents` async read-only queries: 75000ms by default,
+clamped to 5000..120000ms. The bridge polls every second with HTTP requests
+bounded to 15000ms and an overall local deadline of the query budget plus 5000ms.
+Legacy synchronous terminal responses are returned without polling. Query or
+transport failures remain explicit and preserve the latest available results.
+
+Copilot turns use a 3600s base activity lease and default hard cap. Set `COPILOT_TURN_TIMEOUT_MS`
+to a finite duration within 60000..7200000ms; invalid settings fail startup.
+Recent tool/stream activity or pending approvals can renew the lease, but never
+past the 3600s default hard cap (raised to the base lease if necessary).
+The 600s idle timeout and existing hard-cap configuration remain in force.
+DSH keeps its native runner lifecycle; the Copilot lease setting does not apply.
+
+## GitHub profiles and on-demand login (Part 1)
+
+`githubAuth.mjs` owns validated, bounded profile IDs and physical directories at
+`~/.web-agent-hub/gh-profiles/<profileId>`. Directory junctions, credential-file
+links/hardlinks, traversal, and Windows device aliases are rejected.
+Case-only aliases of existing profile directories are rejected on every platform
+so bindings cannot collapse into one Windows credential store. `default`
+only probes the existing CLI configuration; management never changes it.
+Login uses `gh auth login --hostname github.com --git-protocol https --web`
+with `--insecure-storage` deliberately added: credentials stay in that private
+profile's `hosts.yml`, not an OS-keyring entry shared with native CLI accounts.
+Logout deletes only that isolated credential file, never a shared keyring item.
+No global Git configuration, parent environment, or native account is changed.
+
+Both adapters use shared heartbeat `githubAuth` and `github.auth_start`,
+`github.auth_cancel`, and `github.auth_action` (`refresh`/`logout`) events.
+Commands must target this host. Operations are single-flight, replay-protected,
+cancellable by operation ID, and quarantined after unconfirmed tree termination.
+Only fixed messages, sanitized account summaries, the exact
+`https://github.com/login/device` URL, and a complete `XXXX-XXXX` code are sent
+to `/api/github-auth/hosts/{hostId}/operations/{operationId}/update`.
+No CLI output or credential-file contents are sent to the hub.
+
+Per-turn `githubBindings` (or bridge-level defaults) accepts an object mapping
+`owner/repo` or `owner/*` to profile IDs or `{profileId}` objects, or an array
+of `{repo, profileId}`. Exact bindings win. Without a binding, a safe existing
+profile directory named after the GitHub owner can be used. Configure an explicit
+binding for differently named profiles.
+For headless hosts, set `HUB_GITHUB_REPO_PROFILES_JSON` locally in the adapter
+process, for example `{"example-team/private-pack":"pack-reader"}`. This map can
+also use `owner/*` and applies to both adapters' turns and read-only capability
+pack sync. Turn bindings take precedence for turns; a capability pack uses only
+host bindings and its selected isolated profile, not a binding from the turn.
+Part 2's host-projected `githubContext.repo` takes precedence, followed by
+`projectRepo` (a string or `{repo}`), then local workspace Git metadata.
+Copilot SDK, ACP and CLI children compose Azure/GitHub environments and remove
+token overrides, including
+case variants on Windows. Copilot's effective engine token is preserved as
+`COPILOT_GITHUB_TOKEN` (an explicit value wins), without restoring GitHub CLI
+token overrides. Missing authentication still uses the isolated
+directory so another account cannot leak in, but does not block conversation.
+The host asynchronously sends deduplicated session/turn-scoped status to
+`/api/github-auth/hosts/{hostId}/status`; a 404 before Part 2 deployment is silent.
+Steering across profile changes preempts/queues instead of reusing the wrong
+child environment.
+
+DSH Cordis has no verified per-turn child-process environment seam. It receives
+the same routing, management, heartbeat, status notification, and explicit
+command-level `GH_CONFIG_DIR`/token-clearing instructions, but those instructions
+are not runtime-enforced isolation or a security sandbox. The parent DSH
+environment is never mutated. SSH identity remains separate from CLI auth.
+
+Part 1 intentionally changes only `adapters/` and preserves the coordinated
+versions and recommended versions already on `main`. Part 2 (#207) supplies the
+cloud UI/endpoints; its update handler accepts `awaiting_device_login`, `timeout`,
+`login_failed`, `cli_unavailable`, and `auth_required` from this controller.
+`default` remains host-local read-only discovery and is omitted by the cloud
+profile allowlist. A merged commit is not proof that a live host has upgraded.

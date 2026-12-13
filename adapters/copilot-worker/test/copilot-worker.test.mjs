@@ -1,0 +1,3253 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+
+import { extractToolDetail, sanitizeRelayText, stripSystemInjections } from '../src/sanitize.mjs';
+import { DEFAULT_COPILOT_MODELS, normalizeModelId, serializeModelList } from '../src/models.mjs';
+import {
+  collectCopilotWorkspaceTree,
+  isSessionBusy,
+  isSessionEventsIdle,
+  parseSimpleYaml,
+  readCopilotSessionHistory,
+  readCopilotSessionModel,
+} from '../src/sessions.mjs';
+import {
+  buildAcpPermissionResponse,
+  checkCopilotCliAuth,
+  createCopilotRunner,
+  extractAcpModel,
+  formatCopilotError,
+  loadAcpMcpServers,
+  processCopilotJsonlEvent,
+  resolveDisableBuiltinMcps,
+  resolveLatestCopilotBin,
+  resolveSkillDirectories,
+} from '../src/runner.mjs';
+import { createCopilotHubBridge, defaultWorkspacesBaseRoot } from '../src/index.mjs';
+import { CopilotWorkerSupervisor } from '../src/supervisor.mjs';
+import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+
+test('sanitize: redacts tokens/keys in relay text and tool details', () => {
+  const dirty = 'curl -H "Authorization: Bearer super_secret_token_123456" https://x?' + 'sig=abc123&AccountKey=mykey== gho_abcdefghijklmnopqrstuvwxyz';
+  const cleaned = sanitizeRelayText(dirty);
+  assert.ok(!cleaned.includes('super_secret_token_123456'));
+  assert.ok(!cleaned.includes('mykey=='));
+  assert.ok(!cleaned.includes('gho_abcdefghijklmnopqrstuvwxyz'));
+  assert.ok(cleaned.includes('[REDACTED]'));
+
+  const detail = extractToolDetail('powershell', {
+    command: 'echo TOKEN=my_secret_value_12345',
+  });
+  assert.ok(!detail.includes('my_secret_value_12345'));
+  assert.ok(detail.includes('[REDACTED]'));
+});
+
+test('models: validates model IDs and blocks CLI flag injection', () => {
+  assert.equal(normalizeModelId('gpt-6.2-sol'), 'gpt-6.2-sol');
+  assert.equal(normalizeModelId('copilot/gpt-5.3-codex'), 'gpt-5.3-codex');
+  assert.equal(normalizeModelId(''), '');
+  assert.throws(() => normalizeModelId('--allow-all'));
+  assert.throws(() => normalizeModelId('gpt-6; rm -rf /'));
+
+  const list = serializeModelList([
+    { id: 'gpt-6.2-sol', policy: { state: 'enabled' } },
+    { id: 'disabled-model', policy: { state: 'disabled' } },
+    { id: '--bad-flag' },
+  ]);
+  assert.deepEqual(list, ['gpt-6.2-sol']);
+  assert.ok(DEFAULT_COPILOT_MODELS.includes('auto'));
+});
+
+test('sessions: discovers local sessions, detects busy locks with fail-closed idle check, and redacts history', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-worker-sessions-'));
+  try {
+    const sid = 'sess-abc-123';
+    const dir = path.join(root, sid);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'workspace.yaml'),
+      'summary: "排查线上登录问题"\ncwd: "C:\\\\Users\\\\demo\\\\repo"\nrepository: "example-owner/web-agent-hub"\nupdated_at: "2026-12-09T01:00:00Z"\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(dir, 'inuse.9999.lock'), '', 'utf8');
+    const eventsPath = path.join(dir, 'events.jsonl');
+    fs.writeFileSync(
+      eventsPath,
+      [
+        JSON.stringify({ type: 'user.message', id: 'u1', data: { content: '请检查 Bearer secret_token_abcdef123456' } }),
+        JSON.stringify({ type: 'assistant.message', id: 'sub1', agentId: 'sub-1', data: { content: 'subagent internal noise' } }),
+        JSON.stringify({ type: 'assistant.message', id: 'a1', data: { content: '已定位根因' } }),
+        JSON.stringify({ type: 'session.task_complete', id: 'tc1', data: { summary: 'Autopilot 最终总结：已完成修复' } }),
+        JSON.stringify({ type: 'assistant.turn_end', agentId: 'sub-1' }),
+        JSON.stringify({ type: 'assistant.turn_end' }),
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Within 15s grace window -> fail-closed (not idle -> busy)
+    const now = fs.statSync(eventsPath).mtimeMs + 2000;
+    assert.equal(isSessionEventsIdle(dir, { idleGraceSec: 15, nowMs: now }), false);
+    assert.equal(isSessionBusy(dir, { checkPid: () => true, idleGraceSec: 15, nowMs: now }), true);
+
+    // After 20s grace window -> idle -> not busy
+    const later = fs.statSync(eventsPath).mtimeMs + 20000;
+    assert.equal(isSessionEventsIdle(dir, { idleGraceSec: 15, nowMs: later }), true);
+    assert.equal(isSessionBusy(dir, { checkPid: () => true, idleGraceSec: 15, nowMs: later }), false);
+
+    // Workspace tree discovery (headless mode with no Desktop data.db)
+    const tree = await collectCopilotWorkspaceTree({
+      sessionStateRoot: root,
+      appDbPath: path.join(root, 'nonexistent.db'),
+      checkPid: () => false,
+    });
+    assert.equal(tree.length, 1);
+    assert.equal(tree[0].title, 'example-owner/web-agent-hub');
+    assert.equal(tree[0].sessions[0].sessionId, sid);
+
+    // YAML multiline block scalar (`|-`) should never become literal "|-"
+    const parsed = parseSimpleYaml('summary: |-\n  第一行标题\n  第二行说明\nrepository: example-owner/web-agent-hub\n');
+    assert.equal(parsed.summary, '第一行标题 第二行说明');
+    assert.equal(parsed.repository, 'example-owner/web-agent-hub');
+
+    // History sync redacts secrets, includes Autopilot session.task_complete, and excludes subagent messages
+    const history = readCopilotSessionHistory(sid, { sessionStateRoot: root });
+    assert.equal(history.length, 3);
+    assert.ok(!history[0].content.includes('secret_token_abcdef123456'));
+    assert.ok(history[0].content.includes('[REDACTED]'));
+    assert.equal(history[1].content, '已定位根因');
+    assert.equal(history[2].content, 'Autopilot 最终总结：已完成修复');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runner: parallel participant SDK steering stays isolated across epochs and sibling completion', { timeout: 10000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-sdk-role-steer-'));
+  const sessions = [];
+  const started = [];
+  const executions = [];
+  class FakeClient {
+    async start() {}
+    async stop() {}
+    async createSession() {
+      const session = {
+        sessionId: `sdk-role-${sessions.length}`,
+        sent: [],
+        on() { return () => {}; },
+        async send(payload) { this.sent.push(payload); },
+        async sendAndWait() {
+          await new Promise((resolve) => {
+            this.release = resolve;
+            started[sessions.indexOf(this)]();
+          });
+        },
+      };
+      sessions.push(session);
+      return session;
+    }
+  }
+  const runner = createCopilotRunner({
+    engine: 'sdk', configDir: root, sessionStateRoot: root, skillDirectories: [],
+    sdkLoader: async () => ({ CopilotClient: FakeClient }),
+  });
+  t.after(async () => {
+    for (const session of sessions) session.release?.();
+    await Promise.all(executions);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const ready = ['a', 'b'].map((participantId, index) => {
+    const entered = new Promise((resolve) => { started[index] = resolve; });
+    executions.push(runner.runTurn({
+      sessionId: `room#p:${participantId}`, hubSessionId: 'room', participantId,
+      sessionEpoch: 2, turnId: participantId, prompt: 'work', workspaceDir: root,
+      member: { role: 'owner' }, onDelta() {}, onTool() {},
+    }));
+    return entered;
+  });
+  await Promise.all(ready);
+  assert.equal(await runner.steer('room', { prompt: 'ambiguous' }), false);
+  assert.equal(await runner.steer('room#p:a', { prompt: 'only-a' }), true);
+  assert.equal(await runner.steer('room#p:b', { prompt: 'only-b' }), true);
+  assert.deepEqual(sessions[0].sent, [{ prompt: 'only-a', mode: 'immediate' }]);
+  assert.deepEqual(sessions[1].sent, [{ prompt: 'only-b', mode: 'immediate' }]);
+  sessions[0].release();
+  await executions[0];
+  assert.equal(await runner.steer('room#p:a', { prompt: 'finished' }), false);
+  assert.equal(await runner.steer('room#p:b', { prompt: 'still-b' }), true);
+  assert.equal(sessions[1].sent.at(-1).prompt, 'still-b');
+});
+
+test('runner: enforces owner-only guardrail by default', async () => {
+  const runner = createCopilotRunner({ engine: 'sdk', ownerOnly: true });
+  await assert.rejects(
+    () =>
+      runner.runTurn({
+        sessionId: 's1',
+        prompt: 'hi',
+        member: { memberId: 'kid', role: 'kid' },
+        workspaceDir: os.tmpdir(),
+        onDelta: () => {},
+        onTool: () => {},
+      }),
+    /仅允许管理员/,
+  );
+});
+
+test('runner (SDK primary): streams deltas, supports native steer, isolates subagent, handles approval, and flushes task_complete', async () => {
+  let receivedApproval = null;
+  let capturedCliArgs = null;
+  let steeredPayload = null;
+
+  class FakeCopilotClient {
+    constructor(opts) {
+      capturedCliArgs = opts.cliArgs;
+    }
+    async start() {}
+    async stop() {}
+    async createSession(opts) {
+      return {
+        sessionId: 'sdk-sess-1',
+        on(cb) {
+          this._cb = cb;
+          return () => {};
+        },
+        async send(payload) {
+          steeredPayload = payload;
+        },
+        async sendAndWait() {
+          this._cb({ type: 'subagent.started', data: { agentDisplayName: 'explore' } });
+          this._cb({ type: 'assistant.message_delta', agentId: 'sub-9', data: { deltaContent: 'SUBAGENT_SECRET' } });
+          this._cb({ type: 'assistant.message_delta', data: { messageId: 'm1', deltaContent: '你好，' } });
+          await runner.steer('hub-1', { prompt: '请顺便检查测试' });
+          this._cb({ type: 'assistant.message_delta', data: { messageId: 'm1', deltaContent: '已完成。' } });
+          // Duplicate final assistant.message with same messageId should be deduped, while still capturing runtime model
+          this._cb({ type: 'assistant.message', data: { messageId: 'm1', model: 'gemini-4-neon', content: '你好，已完成。' } });
+          receivedApproval = await opts.onPermissionRequest({ kind: 'shell', command: 'git status' });
+          this._cb({ type: 'session.task_complete', data: { summary: '总结：全部检查通过。' } });
+        },
+      };
+    }
+  }
+
+  const runner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'runtime-for-sdk-test',
+    ownerOnly: true,
+    disableBuiltinMcps: true,
+    sdkLoader: async ({ copilotBin }) => {
+      assert.equal(copilotBin, 'runtime-for-sdk-test');
+      return { CopilotClient: FakeCopilotClient };
+    },
+  });
+
+  const deltas = [];
+  const tools = [];
+  const res = await runner.runTurn({
+    sessionId: 'hub-1',
+    prompt: 'check repo',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: os.tmpdir(),
+    onDelta: (c) => deltas.push(c),
+    onTool: (t) => tools.push(t),
+    onApproval: async () => 'allowed-once',
+  });
+
+  assert.ok(capturedCliArgs.includes('--disable-builtin-mcps'));
+  assert.ok(capturedCliArgs.includes('--secret-env-vars'));
+  assert.deepEqual(steeredPayload, { prompt: '请顺便检查测试', mode: 'immediate' });
+  assert.deepEqual(receivedApproval, { kind: 'approve-once', approvedInteractively: true });
+  assert.ok(tools.some((t) => t.includes('子代理启动')));
+  assert.ok(!res.text.includes('SUBAGENT_SECRET'));
+  assert.ok(res.text.includes('你好，已完成。'));
+  assert.ok(res.text.includes('总结：全部检查通过。'));
+  assert.equal(res.effectiveModel, 'gemini-4-neon');
+});
+
+test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-session-map-'));
+  const mapPath = path.join(tmpDir, 'map.json');
+  let resumedSid = null;
+
+  class FakeRestartClient {
+    async start() {}
+    async stop() {}
+    async createSession() {
+      return {
+        sessionId: 'persisted-copilot-sid-999',
+        on(cb) { this._cb = cb; return () => {}; },
+        async sendAndWait() {
+          this._cb({ type: 'assistant.message', data: { messageId: 'm1', content: 'turn 1 ok' } });
+        },
+      };
+    }
+    async resumeSession(sid) {
+      resumedSid = sid;
+      return {
+        sessionId: sid,
+        on(cb) { this._cb = cb; return () => {}; },
+        async sendAndWait() {
+          this._cb({ type: 'assistant.message', data: { messageId: 'm2', content: 'turn 2 resumed ok' } });
+        },
+      };
+    }
+  }
+
+  try {
+    const runner1 = createCopilotRunner({
+      engine: 'sdk',
+      ownerOnly: true,
+      sessionMapPath: mapPath,
+      sdkLoader: async () => ({ CopilotClient: FakeRestartClient }),
+    });
+    await runner1.runTurn({
+      sessionId: 'hub-persist-1',
+      prompt: 'first',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: tmpDir,
+      onDelta: () => {},
+      onTool: () => {},
+    });
+
+    // Simulate full worker process restart with a brand-new runner reading the same mapPath
+    const runner2 = createCopilotRunner({
+      engine: 'sdk',
+      ownerOnly: true,
+      sessionMapPath: mapPath,
+      sdkLoader: async () => ({ CopilotClient: FakeRestartClient }),
+    });
+    const res2 = await runner2.runTurn({
+      sessionId: 'hub-persist-1',
+      prompt: 'second',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: tmpDir,
+      onDelta: () => {},
+      onTool: () => {},
+    });
+    assert.equal(resumedSid, 'persisted-copilot-sid-999');
+    assert.equal(res2.text, 'turn 2 resumed ok');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runner (SDK): falls back to createSession when resumeSession fails with Session not found instead of dropping to ACP', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-resume-fallback-'));
+  const mapPath = path.join(tmpDir, 'map.json');
+  fs.writeFileSync(mapPath, JSON.stringify({ 'hub-stale-1': 'missing-sid-404' }), 'utf8');
+  let createCalls = 0;
+  let acpSpawnCalls = 0;
+
+  class FakeStaleResumeClient {
+    async start() {}
+    async stop() {}
+    async resumeSession(sid) {
+      throw new Error(`Request session.resume failed with message: Failed to load session events: Session not found: ${sid}`);
+    }
+    async createSession() {
+      createCalls += 1;
+      return {
+        sessionId: 'fresh-sdk-sid-200',
+        on(cb) { this._cb = cb; return () => {}; },
+        async sendAndWait() {
+          this._cb({ type: 'assistant.message', data: { messageId: 'm1', content: 'recovered via createSession' } });
+        },
+      };
+    }
+  }
+
+  try {
+    const runner = createCopilotRunner({
+      engine: 'sdk',
+      ownerOnly: true,
+      sessionMapPath: mapPath,
+      sdkLoader: async () => ({ CopilotClient: FakeStaleResumeClient }),
+      spawnImpl: () => {
+        acpSpawnCalls += 1;
+        throw new Error('ACP should not be invoked when SDK resumeSession falls back to createSession');
+      },
+      logger: { warn: () => {}, log: () => {}, error: () => {} },
+    });
+    const res = await runner.runTurn({
+      sessionId: 'hub-stale-1',
+      prompt: 'hello',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: tmpDir,
+      onDelta: () => {},
+      onTool: () => {},
+    });
+    assert.equal(createCalls, 1);
+    assert.equal(acpSpawnCalls, 0);
+    assert.equal(res.text, 'recovered via createSession');
+    assert.equal(res.externalSessionId, 'fresh-sdk-sid-200');
+    const persisted = JSON.parse(fs.readFileSync(mapPath, 'utf8'));
+    assert.equal(persisted['hub-stale-1'], 'fresh-sdk-sid-200');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runner (SDK -> ACP fallback): streams ACP chunks and relays interactive permission request', async () => {
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => { child.emit('exit', 0); };
+
+    let buf = '';
+    child.stdin.on('data', (d) => {
+      buf += d.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
+        } else if (msg.method === 'session/load') {
+          // Simulate ACP replaying prior turn history during session/load (must be ignored!)
+          child.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD_REPLAYED_HISTORY' } } },
+          })}\n`);
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+        } else if (msg.method === 'session/new') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-s1' } })}\n`);
+        } else if (msg.method === 'session/prompt') {
+          child.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 99,
+            method: 'session/request_permission',
+            params: {
+              toolCall: { title: 'powershell', rawInput: { command: 'dir' } },
+              options: [
+                { optionId: 'opt-allow', kind: 'allow_once' },
+                { optionId: 'opt-deny', kind: 'reject_once' },
+              ],
+            },
+          })}\n`);
+          thisPromptId = msg.id;
+        } else if (msg.id === 99 && msg.result) {
+          assert.equal(msg.result.outcome.optionId, 'opt-allow');
+          child.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ACP 回复成功' } } },
+          })}\n`);
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: thisPromptId, result: { stopReason: 'end_turn' } })}\n`);
+        }
+      }
+    });
+    let thisPromptId = null;
+    return child;
+  };
+
+  const runner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'copilot',
+    ownerOnly: true,
+    sdkLoader: async () => { throw new Error('ERR_MODULE_NOT_FOUND'); },
+    spawnImpl: fakeSpawn,
+    logger: { warn() {}, info() {}, error() {} },
+  });
+
+  const deltas = [];
+  const res = await runner.runTurn({
+    sessionId: 'hub-acp-1',
+    externalSessionId: 'acp-s1',
+    prompt: 'hello acp',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: os.tmpdir(),
+    onDelta: (c) => deltas.push(c),
+    onTool: () => {},
+    onApproval: async () => 'allowed-once',
+  });
+
+  assert.equal(res.text, 'ACP 回复成功');
+  assert.ok(!res.text.includes('OLD_REPLAYED_HISTORY'));
+  assert.deepEqual(deltas, ['ACP 回复成功']);
+  assert.deepEqual(
+    buildAcpPermissionResponse([{ optionId: 'r1', kind: 'reject_once' }], 'rejected'),
+    { outcome: { outcome: 'selected', optionId: 'r1' } },
+  );
+});
+
+test('runner (ACP): reports signal name and stderr cleanly instead of exited (null)', async () => {
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    child.stdin.on('data', () => {
+      setTimeout(() => {
+        child.emit('close', null, 'SIGTERM');
+      }, 10);
+    });
+    return child;
+  };
+
+  const runner = createCopilotRunner({
+    engine: 'acp',
+    copilotBin: 'copilot',
+    ownerOnly: true,
+    spawnImpl: fakeSpawn,
+    logger: { warn() {}, info() {}, error() {} },
+  });
+
+  await assert.rejects(
+    () => runner.runTurn({
+      sessionId: 'hub-acp-sig',
+      prompt: 'test',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      onDelta: () => {},
+      onTool: () => {},
+    }),
+    /SIGTERM/,
+  );
+});
+
+test('bridge: sends copilot-cli heartbeat with models, workspaceTree, machine, and startedAt (never borrows DSH WEB_AGENT_HUB identity)', async (t) => {
+  const root = fs.mkdtempSync(path.resolve('.copilot-heartbeat-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const requests = [];
+  const bridge = createCopilotHubBridge(
+    {
+      WEB_AGENT_HUB_URL: 'https://hub.example.test',
+      WEB_AGENT_HUB_HOST_ID: 'dsh-should-not-be-borrowed',
+      WEB_AGENT_HUB_HOST_TOKEN: 'dsh_tok_should_not_be_borrowed',
+      WEB_AGENT_HUB_DISPLAY_NAME: 'DSH 节点',
+      COPILOT_HUB_HOST_ID: 'my-copilot',
+      COPILOT_HUB_HOST_TOKEN: 'tok_123',
+      COPILOT_HUB_DISPLAY_NAME: '个人 Copilot',
+      COPILOT_HUB_MACHINE: 'WORKSTATION-01',
+      COPILOT_SESSION_STATE_ROOT: path.join(root, 'session-state'),
+      COPILOT_HUB_WORKSPACES_ROOT: path.join(root, 'workspaces'),
+      COPILOT_APP_DB_PATH: path.join(root, 'data.db'),
+    },
+    {
+      managedReposRoot: path.join(root, 'managed-repos'),
+      azureAuthOptions: { homeDir: root, execute: async () => '[]' },
+      fetchImpl: async (url, opts) => {
+        requests.push({ url, body: JSON.parse(opts.body) });
+        return { ok: true, json: async () => ({ ok: true }) };
+      },
+      logger: { warn() {}, info() {}, error() {} },
+    },
+  );
+  // Also verify that without COPILOT_HUB_HOST_TOKEN, it stays empty and does NOT borrow WEB_AGENT_HUB_HOST_TOKEN
+  const isolated = createCopilotHubBridge({
+    WEB_AGENT_HUB_HOST_ID: 'example-dsh',
+    WEB_AGENT_HUB_HOST_TOKEN: 'dsh_secret',
+    COPILOT_HUB_WORKSPACES_ROOT: path.join(root, 'workspaces'),
+  });
+  t.after(() => { bridge.stop(); isolated.stop(); });
+  assert.equal(isolated.hostToken, '');
+  assert.equal(isolated.hostId, 'copilot-pc');
+
+  await bridge.sendHeartbeat();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'https://hub.example.test/api/hosts/heartbeat');
+  assert.equal(requests[0].body.adapterType, 'copilot-cli');
+  assert.equal(requests[0].body.machine, 'WORKSTATION-01');
+  assert.ok(Number.isFinite(Date.parse(requests[0].body.startedAt)));
+  assert.ok(requests[0].body.models.includes('gpt-6.2-sol'));
+  assert.deepEqual(requests[0].body.workspaceTree, []);
+  assert.ok(requests[0].body.azureAuth);
+});
+
+function createFakeWorkerChild({ activeTurns = 0, queuedTurns = 0 } = {}) {
+  const child = new EventEmitter();
+  child.connected = true;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.received = [];
+  child.send = (msg) => {
+    child.received.push(msg);
+    if (msg.type === 'status') {
+      queueMicrotask(() => child.emit('message', { type: 'status', activeTurns, queuedTurns }));
+    } else if (msg.type === 'graceful-shutdown') {
+      queueMicrotask(() => {
+        child.connected = false;
+        child.exitCode = 0;
+        child.emit('exit', 0, null);
+      });
+    }
+  };
+  child.kill = () => {
+    child.connected = false;
+    child.signalCode = 'SIGTERM';
+    child.emit('exit', null, 'SIGTERM');
+  };
+  return child;
+}
+
+test('worker heartbeat: reports actual runtime and updater modes with cached skill summaries', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-control-plane-'));
+  try {
+    for (const [extraEnv, expected] of [
+      [{}, { runtimeMode: 'local-checkout', autoUpdateEnabled: false }],
+      [{ COPILOT_WORKER_AUTO_UPDATE: '1' }, { runtimeMode: 'local-checkout', autoUpdateEnabled: false }],
+      [{ COPILOT_WORKER_SUPERVISOR_MODE: 'http', COPILOT_WORKER_RUNTIME_MODE: 'local-checkout' },
+        { runtimeMode: 'local-checkout', autoUpdateEnabled: true }],
+      [{ COPILOT_WORKER_SUPERVISOR_MODE: 'http', COPILOT_WORKER_RUNTIME_MODE: 'http-release' },
+        { runtimeMode: 'http-release', autoUpdateEnabled: true }],
+      [{ COPILOT_WORKER_SUPERVISOR_MODE: 'git', COPILOT_WORKER_AUTO_UPDATE: '0' },
+        { runtimeMode: 'local-checkout', autoUpdateEnabled: false }],
+    ]) {
+      let payload;
+      let summary = null;
+      const bridge = createCopilotHubBridge({
+        ...extraEnv,
+        COPILOT_HUB_URL: 'https://hub.example',
+        COPILOT_HUB_HOST_TOKEN: 'test-token',
+        COPILOT_HUB_WORKSPACES_ROOT: root,
+      }, {
+        runner: { getSkillBudgetInfo: () => summary },
+        getWorkspaceTree: () => [],
+        fetchImpl: async (_url, opts) => {
+          payload = JSON.parse(opts.body);
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+      });
+      const toolchains = { node: '22.14', git: '2.47', python: '3.12', gh: 'auth:example-owner' };
+      bridge.getToolchains = () => toolchains;
+      await bridge.sendHeartbeat();
+      assert.deepEqual(payload.controlPlane, { ...expected, toolchains, sdkAvailable: false, readonlyCapable: false });
+      summary = { totalSkills: 3, totalChars: 300, budgetChars: 15000, exceeded: false };
+      await bridge.sendHeartbeat();
+      assert.deepEqual(payload.controlPlane, { ...expected, toolchains, skillBudget: summary, sdkAvailable: false, readonlyCapable: false });
+      bridge.stop();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function warmupBridge(t, env = {}, overrides = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-sdk-warmup-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(WebAgentHubBridge.prototype, 'start', function () { return this.sendHeartbeat(); });
+  const heartbeats = [];
+  const warnings = [];
+  const bridge = createCopilotHubBridge({
+    NODE_ENV: 'production',
+    COPILOT_HUB_URL: 'https://hub.example',
+    COPILOT_HUB_HOST_TOKEN: 'test-token',
+    COPILOT_HUB_WORKSPACES_ROOT: root,
+    ...env,
+  }, {
+    runner: {},
+    getWorkspaceTree: () => [],
+    getToolchains: () => null,
+    logger: { warn(...args) { warnings.push(args); } },
+    fetchImpl: async (url, opts) => {
+      heartbeats.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    ...overrides,
+  });
+  t.after(() => bridge.stop());
+  return { bridge, heartbeats, warnings };
+}
+
+test('SDK warmup never blocks startup or heartbeats and reports readiness without a turn', { timeout: 5000 }, async (t) => {
+  let finish;
+  let loads = 0;
+  const { bridge, heartbeats } = warmupBridge(t, { COPILOT_CLI_BIN: 'warmup-runtime' }, {
+    sdkLoader: ({ env, workerVersion, copilotBin }) => {
+      loads++;
+      assert.equal(env.NODE_ENV, 'production');
+      assert.equal(copilotBin, 'warmup-runtime');
+      assert.ok(workerVersion);
+      return new Promise((resolve) => { finish = resolve; });
+    },
+  });
+  await bridge.start();
+  await bridge.start();
+  assert.equal(loads, 1, 'warm up only once across repeated starts');
+  assert.ok(heartbeats.every((body) => body.controlPlane.sdkAvailable === false && body.controlPlane.readonlyCapable === false));
+  finish({ CopilotClient: class {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(heartbeats.at(-1).controlPlane.sdkAvailable, true, 'SDK warmup completion triggers an immediate follow-up heartbeat');
+  assert.equal(heartbeats.at(-1).controlPlane.readonlyCapable, true);
+});
+
+test('SDK warmup resolving while initial heartbeat is in-flight queues an immediate ready heartbeat', { timeout: 5000 }, async (t) => {
+  let finishSdk;
+  let releaseFirstHeartbeat;
+  const heartbeats = [];
+  const bridge = createCopilotHubBridge({
+    COPILOT_HUB_URL: 'https://hub.example',
+    COPILOT_HUB_HOST_TOKEN: 'test-token',
+    COPILOT_HUB_HOST_ID: 'warmup-inflight-host',
+    COPILOT_HUB_WORKSPACES_ROOT: fs.mkdtempSync(path.join(os.tmpdir(), 'wah-warmup-inflight-')),
+    NODE_ENV: 'production',
+  }, {
+    getWorkspaceTree: () => [],
+    sdkLoader: () => new Promise((resolve) => { finishSdk = resolve; }),
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith('/api/hosts/heartbeat')) {
+        heartbeats.push(JSON.parse(options.body));
+        if (heartbeats.length === 1) {
+          await new Promise((resolve) => { releaseFirstHeartbeat = resolve; });
+        }
+        return { ok: true, status: 200, json: async () => ({ pendingTurnCount: 0 }) };
+      }
+      return { ok: false, status: 500, text: async () => 'offline', json: async () => ({}) };
+    },
+  });
+  t.after(() => bridge.stop());
+
+  const startPromise = bridge.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(heartbeats.length, 1);
+  assert.equal(heartbeats[0].controlPlane.sdkAvailable, false);
+  // SDK finishes warming up while the initial heartbeat is still in-flight.
+  finishSdk({ CopilotClient: class {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  releaseFirstHeartbeat();
+  await startPromise;
+
+  assert.equal(heartbeats.length, 2);
+  assert.equal(heartbeats[1].controlPlane.sdkAvailable, true);
+  assert.equal(heartbeats[1].controlPlane.readonlyCapable, true);
+});
+
+for (const env of [{ NODE_ENV: 'test' }, { COPILOT_WORKER_ENGINE: 'acp' }, { COPILOT_WORKER_ENGINE: 'cli' }]) {
+  test(`SDK warmup is disabled for ${JSON.stringify(env)}`, async (t) => {
+    const { bridge } = warmupBridge(t, env, { sdkLoader: () => assert.fail('must not warm SDK') });
+    await bridge.start();
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+}
+
+for (const result of ['rejected', 'invalid-export']) {
+  test(`SDK warmup failure only warns and keeps heartbeat capabilities false (${result})`, async (t) => {
+    const { bridge, heartbeats, warnings } = warmupBridge(t, {}, {
+      sdkLoader: async () => {
+        if (result === 'rejected') throw new Error('npm error E401');
+        return {};
+      },
+    });
+    await bridge.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    await bridge.sendHeartbeat();
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0][0], /SDK warmup failed/);
+    assert.equal(heartbeats.at(-1).controlPlane.sdkAvailable, false);
+    assert.equal(heartbeats.at(-1).controlPlane.readonlyCapable, false);
+  });
+}
+
+test('worker heartbeat: forwards only public supervisor fingerprint and upgrade flags to control plane', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-supervisor-telemetry-'));
+  const fields = {
+    supervisorVersion: '0.2.54', supervisorSha: '012345abcdef',
+    supervisorAutoUpdateCapable: true, pendingSupervisorUpgrade: true,
+  };
+  let payload;
+  const bridge = createCopilotHubBridge({
+    COPILOT_HUB_URL: 'https://hub.example', COPILOT_HUB_HOST_TOKEN: 'test-token', COPILOT_HUB_WORKSPACES_ROOT: root,
+  }, {
+    runner: {}, getWorkspaceTree: () => [], getUpdateStatus: () => ({ ...fields, targetPath: 'private' }),
+    fetchImpl: async (_url, opts) => {
+      payload = JSON.parse(opts.body);
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+  });
+  bridge.getToolchains = () => null;
+  try {
+    await bridge.sendHeartbeat();
+    assert.deepEqual(payload.controlPlane, {
+      runtimeMode: 'local-checkout', autoUpdateEnabled: false, ...fields,
+      sdkAvailable: false, readonlyCapable: false,
+    });
+  } finally {
+    bridge.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('supervisor: passes actual spawn-target mode and updater state rather than inherited telemetry', async () => {
+  for (const isRuntimeRelease of [true, false]) {
+    const supervisor = new CopilotWorkerSupervisor({
+      autoUpdate: false,
+      env: { COPILOT_WORKER_AUTO_UPDATE: '1', COPILOT_WORKER_RUNTIME_MODE: 'stale' },
+      spawnImpl(_command, _args, opts) {
+        assert.equal(opts.env.COPILOT_WORKER_RUNTIME_MODE, isRuntimeRelease ? 'http-release' : 'local-checkout');
+        assert.equal(opts.env.COPILOT_WORKER_AUTO_UPDATE, '0');
+        return createFakeWorkerChild();
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    supervisor._resolveActiveSpawnTarget = () => ({
+      entry: 'test-worker.mjs', cwd: os.tmpdir(), version: '0.2.48', isRuntimeRelease,
+    });
+    supervisor.start();
+    await supervisor.stop();
+  }
+});
+
+test('supervisor: pulls fast-forward and restarts idle worker on new remote commit', async () => {
+  const gitCalls = [];
+  const spawned = [];
+  const supervisor = new CopilotWorkerSupervisor({
+    autoUpdate: false,
+    spawnImpl: () => {
+      const c = createFakeWorkerChild({ activeTurns: 0, queuedTurns: 0 });
+      spawned.push(c);
+      return c;
+    },
+    execGit: async (args) => {
+      gitCalls.push(args.join(' '));
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') return 'aaaa111';
+      if (args[0] === 'rev-parse') return 'bbbb222';
+      if (args[0] === 'status') return '';
+      return '';
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  supervisor.start();
+  assert.equal(spawned.length, 1);
+
+  const res = await supervisor.checkForUpdate();
+  assert.equal(res.status, 'updated');
+  assert.ok(gitCalls.includes('pull --ff-only origin main'));
+  assert.equal(spawned.length, 2);
+  await supervisor.stop();
+});
+
+test('supervisor: defers update while worker has active turns and skips dirty worktree', async () => {
+  let dirtyOutput = '';
+  const gitCalls = [];
+  const spawned = [];
+  const supervisor = new CopilotWorkerSupervisor({
+    autoUpdate: false,
+    spawnImpl: () => {
+      const c = createFakeWorkerChild({ activeTurns: 1, queuedTurns: 0 });
+      spawned.push(c);
+      return c;
+    },
+    execGit: async (args) => {
+      gitCalls.push(args.join(' '));
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') return 'aaaa111';
+      if (args[0] === 'rev-parse') return 'bbbb222';
+      if (args[0] === 'status') return dirtyOutput;
+      return '';
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  supervisor.start();
+  const deferred = await supervisor.checkForUpdate();
+  assert.equal(deferred.status, 'deferred');
+  assert.equal(deferred.reason, 'active-turns');
+  assert.equal(spawned.length, 1);
+  assert.ok(!gitCalls.some((c) => c.startsWith('pull')));
+
+  dirtyOutput = ' M adapters/copilot-worker/src/index.mjs';
+  const skipped = await supervisor.checkForUpdate();
+  assert.equal(skipped.status, 'skipped');
+  assert.equal(skipped.reason, 'dirty-worktree');
+  assert.ok(gitCalls.includes('status --porcelain --untracked-files=no'));
+  assert.ok(!gitCalls.some((c) => c.startsWith('pull')));
+  await supervisor.stop();
+});
+
+test('processCopilotJsonlEvent: emits intent, throttled reasoning, and tool completion progress', () => {
+  const tools = [];
+  const state = { fullText: '', streamedMsgIds: new Set(), taskCompleteSummary: '', errors: [], lastReasoningHintAt: 0 };
+  processCopilotJsonlEvent({ type: 'assistant.intent', data: { intent: '正在排查掉线原因' } }, state, {
+    onDelta: () => {},
+    onTool: (t) => tools.push(t),
+  });
+  processCopilotJsonlEvent({ type: 'assistant.reasoning_delta', data: { deltaContent: 'step 1' } }, state, {
+    onDelta: () => {},
+    onTool: (t) => tools.push(t),
+  });
+  processCopilotJsonlEvent({ type: 'assistant.reasoning_delta', data: { deltaContent: 'step 2' } }, state, {
+    onDelta: () => {},
+    onTool: (t) => tools.push(t),
+  });
+  processCopilotJsonlEvent({ type: 'tool.execution_complete', data: { toolName: 'grep', success: true } }, state, {
+    onDelta: () => {},
+    onTool: (t) => tools.push(t),
+  });
+  processCopilotJsonlEvent({ type: 'tool.execution_complete', data: { toolName: 'powershell', success: false } }, state, {
+    onDelta: () => {},
+    onTool: (t) => tools.push(t),
+  });
+  assert.deepEqual(tools, [
+    '正在排查掉线原因',
+    '正在深度思考…',
+    'grep 完成，正在分析结果…',
+    'powershell 执行失败，正在调整方案…',
+  ]);
+});
+
+test('checkCopilotCliAuth: detects persisted config login, env token, or missing auth', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-copilot-auth-'));
+  try {
+    const emptyRes = checkCopilotCliAuth({ env: {}, configDir: tmpRoot });
+    assert.equal(emptyRes.ok, false);
+    assert.equal(emptyRes.source, 'none');
+
+    const envRes = checkCopilotCliAuth({ env: { COPILOT_GITHUB_TOKEN: 'gho_test' }, configDir: tmpRoot });
+    assert.equal(envRes.ok, true);
+    assert.equal(envRes.source, 'env');
+
+    fs.writeFileSync(
+      path.join(tmpRoot, 'config.json'),
+      JSON.stringify({ loggedInUsers: [{ host: 'https://github.com', login: 'alice' }] }),
+      'utf8',
+    );
+    const cfgRes = checkCopilotCliAuth({ env: {}, configDir: tmpRoot });
+    assert.equal(cfgRes.ok, true);
+    assert.equal(cfgRes.source, 'config');
+    assert.equal(cfgRes.usersCount, 1);
+
+    fs.writeFileSync(
+      path.join(tmpRoot, 'config.json'),
+      JSON.stringify({ logged_in_users: [{ host: 'https://github.com', login: 'bob' }] }),
+      'utf8',
+    );
+    const legacyRes = checkCopilotCliAuth({ env: {}, configDir: tmpRoot });
+    assert.equal(legacyRes.ok, true);
+    assert.equal(legacyRes.source, 'config');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runner (ACP): translates Authentication required into actionable login guidance', async () => {
+  assert.match(
+    formatCopilotError('Authentication required', 'C:\\tools\\copilot.exe'),
+    /C:\\tools\\copilot\.exe" login/,
+  );
+
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    let buf = '';
+    child.stdin.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (const line of buf.split('\n')) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+        } else if (msg.method === 'session/new') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } })}\n`);
+        }
+      }
+      buf = '';
+    });
+    return child;
+  };
+
+  const runner = createCopilotRunner({
+    copilotBin: 'C:\\tools\\copilot.exe',
+    engine: 'acp',
+    ownerOnly: true,
+    spawnImpl: fakeSpawn,
+    logger: { warn() {}, info() {}, error() {} },
+  });
+
+  await assert.rejects(
+    () => runner.runTurn({
+      sessionId: 'hub-acp-auth',
+      prompt: 'hello',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      onDelta: () => {},
+      onTool: () => {},
+    }),
+    /Copilot CLI 尚未登录认证.*C:\\tools\\copilot\.exe" login/,
+  );
+});
+
+test('collectCopilotWorkspaceTree: enriches workspaces with git metadata and merges managedReposRoot', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { registerManagedWorkspace } = await import('../../shared/gitRepo.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-git-'));
+  const stateDir = path.join(tmpDir, 'session-state');
+  const repoDir = path.join(tmpDir, 'web-agent-hub');
+  const managedRoot = path.join(tmpDir, 'managed');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:example-owner/copilot-demo-repo.git'], { cwd: repoDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'hi\n', 'utf8');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    registerManagedWorkspace(managedRoot, {
+      repo: 'example-owner/copilot-demo-repo',
+      url: 'https://github.com/example-owner/copilot-demo-repo.git',
+      path: repoDir,
+      title: 'copilot-demo-repo',
+    });
+
+    const tree = await collectCopilotWorkspaceTree({
+      sessionStateRoot: stateDir,
+      appDbPath: path.join(tmpDir, 'absent.db'),
+      managedReposRoot: managedRoot,
+      inspectOpts: { timeoutMs: 15_000, cacheTtlMs: 0 },
+      maxWorkspaces: 10,
+      maxSessionsPerWorkspace: 5,
+    });
+    const matched = tree.find((w) => w.git && w.git.repo === 'example-owner/copilot-demo-repo');
+    assert.ok(matched, 'expected managed repo workspace with git metadata in copilot workspaceTree');
+    assert.equal(matched.git.branch, 'main');
+    assert.equal(matched.git.pushTransport, 'ssh');
+    assert.equal(matched.git.dirty, false);
+    assert.equal(matched.managed, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('supervisor (HTTP CDN mode): builds bundle, verifies sha256, updates isolated runtimeDir, and rejects tampered bundles', async () => {
+  const { buildCopilotWorkerRelease } = await import('../scripts/build-release.mjs');
+  const zlib = await import('node:zlib');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-http-sup-'));
+  const releaseOut = path.join(tmpRoot, 'dist');
+  const runtimeDir = path.join(tmpRoot, 'runtime');
+  try {
+    const manifest = buildCopilotWorkerRelease({ outDir: releaseOut });
+    assert.ok(manifest.version);
+    assert.match(manifest.sha256, /^[0-9a-f]{64}$/);
+    assert.match(manifest.uncompressedSha256, /^[0-9a-f]{64}$/);
+    assert.equal(manifest.bundlePath, '/releases/copilot-worker/bundle.bin');
+    const gzBytes = fs.readFileSync(path.join(releaseOut, 'bundle.bin'));
+    const plainJsonBytes = zlib.gunzipSync(gzBytes);
+
+    let bundleMode = 'gzip';
+    let lastBundleHeaders = null;
+    const fakeFetch = async (url, init = {}) => {
+      if (String(url).includes('manifest.json')) {
+        return { ok: true, status: 200, json: async () => manifest };
+      }
+      if (String(url).includes('bundle.bin')) {
+        lastBundleHeaders = init.headers || {};
+        const payload = bundleMode === 'corrupt'
+          ? Buffer.from('corrupt-bytes')
+          : bundleMode === 'corrupt-json'
+            ? Buffer.from(JSON.stringify({ tampered: true }))
+            : bundleMode === 'decompressed'
+              ? plainJsonBytes
+              : gzBytes;
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => payload,
+        };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const spawnedEntries = [];
+    const supervisor = new CopilotWorkerSupervisor({
+      updateMode: 'http',
+      hubUrl: 'https://hub.example.test',
+      runtimeDir,
+      autoUpdate: false,
+      fetchImpl: fakeFetch,
+      spawnImpl: (_bin, args) => {
+        spawnedEntries.push(args[0]);
+        return createFakeWorkerChild({ activeTurns: 0, queuedTurns: 0 });
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    supervisor.start();
+    assert.equal(spawnedEntries.length, 1);
+
+    // 1. Corrupt bundle is rejected by sha256 check
+    bundleMode = 'corrupt';
+    const badRes = await supervisor.checkForUpdate({ force: true });
+    assert.equal(badRes.status, 'error');
+    assert.equal(badRes.reason, 'sha256-mismatch');
+    assert.equal(lastBundleHeaders && lastBundleHeaders['Accept-Encoding'], 'identity');
+    assert.equal(spawnedEntries.length, 1);
+
+    // 1b. Tampered uncompressed JSON is also rejected
+    bundleMode = 'corrupt-json';
+    const badJsonRes = await supervisor.checkForUpdate({ force: true });
+    assert.equal(badJsonRes.status, 'error');
+    assert.equal(badJsonRes.reason, 'sha256-mismatch');
+    assert.equal(spawnedEntries.length, 1);
+
+    // 2. Transparently decompressed bundle verifies via uncompressedSha256 and updates cleanly
+    bundleMode = 'decompressed';
+    const decompRes = await supervisor.checkForUpdate({ force: true });
+    assert.equal(decompRes.status, 'updated');
+    assert.equal(decompRes.mode, 'http');
+    assert.equal(spawnedEntries.length, 2);
+    assert.ok(spawnedEntries[1].startsWith(runtimeDir), 'updated worker should launch from isolated runtimeDir');
+    assert.ok(fs.existsSync(spawnedEntries[1]));
+
+    // 3. Subsequent check sees same sha256 and returns up-to-date
+    bundleMode = 'gzip';
+    const upToDate = await supervisor.checkForUpdate();
+    assert.equal(upToDate.status, 'up-to-date');
+    await supervisor.stop();
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('processCopilotJsonlEvent & readCopilotSessionModel: extract selectedModel, newModel, and model while isolating subagents', () => {
+  const state = { fullText: '', streamedMsgIds: new Set(), taskCompleteSummary: '', errors: [] };
+  const noop = { onDelta: () => {}, onTool: () => {} };
+
+  processCopilotJsonlEvent({ type: 'session.start', data: { selectedModel: 'claude-sonnet-4.5' } }, state, noop);
+  assert.equal(state.observedModel, 'claude-sonnet-4.5');
+
+  // Subagent model must not override main session model
+  processCopilotJsonlEvent({ type: 'assistant.message', agentId: 'sub-1', data: { model: 'gpt-4o-mini', content: 'sub' } }, state, noop);
+  assert.equal(state.observedModel, 'claude-sonnet-4.5');
+
+  // session.model_change updates model via newModel
+  processCopilotJsonlEvent({ type: 'session.model_change', data: { newModel: 'gpt-5.5' } }, state, noop);
+  assert.equal(state.observedModel, 'gpt-5.5');
+
+  // Generic 'auto' should not downgrade an already confirmed concrete model
+  processCopilotJsonlEvent({ type: 'session.start', data: { selectedModel: 'auto' } }, state, noop);
+  assert.equal(state.observedModel, 'gpt-5.5');
+
+  // Verify readCopilotSessionModel reads events.jsonl and skips subagent entries
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-model-'));
+  try {
+    const sid = 'sess-model-1';
+    const dir = path.join(tmpRoot, sid);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'events.jsonl'),
+      [
+        JSON.stringify({ type: 'session.start', data: { selectedModel: 'auto' } }),
+        JSON.stringify({ type: 'session.model_change', data: { newModel: 'gpt-6.2-sol' } }),
+        JSON.stringify({ type: 'assistant.message', agentId: 'sub-2', data: { model: 'haiku' } }),
+      ].join('\n'),
+      'utf8',
+    );
+    assert.equal(readCopilotSessionModel(sid, { sessionStateRoot: tmpRoot }), 'gpt-6.2-sol');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runner (ACP): reports effectiveModel from ACP session response or events.jsonl fallback', async () => {
+  assert.equal(extractAcpModel({ models: { currentModelId: 'gpt-5.5' } }), 'gpt-5.5');
+  assert.equal(extractAcpModel({ configOptions: [{ id: 'model', currentValue: 'claude-opus-4.6' }] }), 'claude-opus-4.6');
+
+  // Case 1: ACP session/new returns models.currentModelId directly
+  const makeAcpSpawn = ({ sessionId, newResult = {}, promptResult = { stopReason: 'end_turn' } }) => () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    let buf = '';
+    child.stdin.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
+        } else if (msg.method === 'session/new') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId, ...newResult } })}\n`);
+        } else if (msg.method === 'session/prompt') {
+          child.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } },
+          })}\n`);
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: promptResult })}\n`);
+        }
+      }
+    });
+    return child;
+  };
+
+  const runner1 = createCopilotRunner({
+    engine: 'acp',
+    copilotBin: 'copilot',
+    ownerOnly: true,
+    sessionMapPath: '',
+    spawnImpl: makeAcpSpawn({ sessionId: 'acp-m1', newResult: { models: { currentModelId: 'gpt-5.5' } } }),
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  const res1 = await runner1.runTurn({
+    sessionId: 'hub-acp-m1',
+    prompt: 'hi',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: os.tmpdir(),
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(res1.effectiveModel, 'gpt-5.5');
+  assert.equal(res1.modelConfirmed, true);
+
+  for (const stopReason of ['cancelled', 'aborted', 'error']) {
+    const abortedRunner = createCopilotRunner({
+      engine: 'acp',
+      copilotBin: 'copilot',
+      sessionMapPath: '',
+      spawnImpl: makeAcpSpawn({ sessionId: 'stopped-acp', promptResult: { stopReason } }),
+    });
+    await assert.rejects(abortedRunner.runTurn({
+      sessionId: `stopped-${stopReason}`,
+      member: { role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      onDelta() {},
+      onTool() {},
+    }), /Copilot ACP turn stopped/);
+  }
+
+  // Case 2: ACP returns no model (or 'auto'), falls back to local events.jsonl
+  const tmpStateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-acp-events-'));
+  try {
+    const sid = 'acp-m2';
+    fs.mkdirSync(path.join(tmpStateRoot, sid), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpStateRoot, sid, 'events.jsonl'),
+      `${JSON.stringify({ type: 'session.model_change', data: { newModel: 'claude-sonnet-4.5' } })}\n`,
+      'utf8',
+    );
+    const runner2 = createCopilotRunner({
+      engine: 'acp',
+      copilotBin: 'copilot',
+      ownerOnly: true,
+      sessionMapPath: '',
+      sessionStateRoot: tmpStateRoot,
+      spawnImpl: makeAcpSpawn({ sessionId: sid, newResult: { models: { currentModelId: 'auto' } } }),
+      logger: { warn() {}, info() {}, error() {} },
+    });
+    const res2 = await runner2.runTurn({
+      sessionId: 'hub-acp-m2',
+      prompt: 'hi',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      onDelta: () => {},
+      onTool: () => {},
+    });
+    assert.equal(res2.effectiveModel, 'claude-sonnet-4.5');
+    assert.equal(res2.modelConfirmed, true);
+  } finally {
+    fs.rmSync(tmpStateRoot, { recursive: true, force: true });
+  }
+});
+
+test('single-host multi-participant: Copilot runner keeps isolated persistent ACP sessions per participant sessionKey', async () => {
+  let seq = 0;
+  const newSessionCalls = [];
+  const promptSessionIds = [];
+  const makeMultiSpawn = () => () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    let buf = '';
+    child.stdin.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
+        } else if (msg.method === 'session/new') {
+          seq += 1;
+          const sid = `acp-p-${seq}`;
+          newSessionCalls.push(sid);
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } })}\n`);
+        } else if (msg.method === 'session/load') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } })}\n`);
+        } else if (msg.method === 'session/prompt') {
+          promptSessionIds.push(msg.params.sessionId);
+          child.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${msg.params.sessionId}` } } },
+          })}\n`);
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })}\n`);
+        }
+      }
+    });
+    return child;
+  };
+
+  const runner = createCopilotRunner({
+    engine: 'acp',
+    copilotBin: 'copilot',
+    ownerOnly: true,
+    sessionMapPath: '',
+    spawnImpl: makeMultiSpawn(),
+    logger: { warn() {}, info() {}, error() {} },
+  });
+
+  // Turn 1: Role 1 (default participant)
+  const r1 = await runner.runTurn({
+    sessionId: 'room-solo',
+    prompt: 'hello role 1',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: os.tmpdir(),
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  // Turn 2: Role 2 (extra participant on same host)
+  const r2 = await runner.runTurn({
+    sessionId: 'room-solo#p:solo__r2',
+    prompt: 'hello role 2',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: os.tmpdir(),
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  // Turn 3: Role 1 again -> must reuse Role 1's stable ACP session, NOT Role 2's
+  const r1Again = await runner.runTurn({
+    sessionId: 'room-solo',
+    prompt: 'follow-up role 1',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: os.tmpdir(),
+    onDelta: () => {},
+    onTool: () => {},
+  });
+
+  assert.equal(newSessionCalls.length, 2);
+  assert.notEqual(r1.externalSessionId, r2.externalSessionId);
+  assert.equal(r1Again.externalSessionId, r1.externalSessionId);
+  assert.deepEqual(promptSessionIds, [r1.externalSessionId, r2.externalSessionId, r1.externalSessionId]);
+});
+
+test('Copilot names an ID-only tool failure without hiding the remaining parallel tool', () => {
+  const state = { fullText: '', streamedMsgIds: new Set() };
+  const tools = [];
+  const emit = (type, data) => processCopilotJsonlEvent({ type, data }, state, {
+    onDelta() {},
+    onTool: (label) => tools.push(label),
+  });
+  emit('tool.execution_start', { toolCallId: 'grep-1', toolName: 'grep' });
+  emit('tool.execution_start', { callId: 'ask-1', name: 'ask_agents' });
+  emit('tool.execution_start', { id: 'read-1', toolName: 'read' });
+  emit('tool.execution_complete', { id: 'grep-1', success: false });
+  assert.match(tools.at(-1), /grep 执行失败.*ask_agents/);
+  emit('tool.execution_complete', { toolCallId: 'read-1', success: true });
+  assert.match(tools.at(-1), /read 完成.*ask_agents/);
+  emit('tool.execution_complete', { toolCallId: 'ask-1', success: true });
+  assert.match(tools.at(-1), /ask_agents 完成/);
+  emit('tool.execution_complete', { id: 'grep-1', success: false });
+  assert.match(tools.at(-1), /^工具执行失败/);
+});
+
+test('Copilot removes successful report_intent from live tool progress', () => {
+  const state = { fullText: '', streamedMsgIds: new Set() };
+  const tools = [];
+  const emit = (type, data) => processCopilotJsonlEvent({ type, data }, state, {
+    onDelta() {},
+    onTool: (label) => tools.push(label),
+  });
+  emit('tool.execution_start', { toolCallId: 'read-1', toolName: 'read' });
+  emit('tool.execution_start', { toolCallId: 'intent-1', toolName: 'report_intent' });
+  emit('tool.execution_complete', { callId: 'intent-1', success: true });
+  assert.match(tools.at(-1), /正在调用 read/);
+  assert.equal(state.activeTools.has('intent-1'), false);
+  emit('tool.execution_complete', { toolCallId: 'read-1', success: true });
+  emit('tool.execution_start', { toolCallId: 'intent-2', toolName: 'report_intent' });
+  emit('tool.execution_complete', { callId: 'intent-2', success: true });
+  assert.doesNotMatch(tools.at(-1), /report_intent/);
+  assert.equal(state.activeTools.size, 0);
+});
+
+test('Copilot names an ID-only tool failure when no other tool remains', () => {
+  const state = { fullText: '', streamedMsgIds: new Set() };
+  const tools = [];
+  const callbacks = { onDelta() {}, onTool: (label) => tools.push(label) };
+  processCopilotJsonlEvent({ type: 'tool.execution_start', data: { id: 'grep-1', toolName: 'grep' } }, state, callbacks);
+  processCopilotJsonlEvent({ type: 'tool.execution_complete', data: { callId: 'grep-1', success: false } }, state, callbacks);
+  assert.equal(tools.at(-1), 'grep 执行失败，正在调整方案…');
+});
+
+test('Copilot tool rounds move progress into the trace and reset the preview', () => {
+  const state = { fullText: '', streamedMsgIds: new Set() };
+  const trace = [];
+  let preview = '';
+  const emit = (type, data = {}) => processCopilotJsonlEvent({ type, data }, state, {
+    onDelta: (chunk) => { preview += chunk; },
+    onReset: () => { preview = ''; },
+    onTool: (label) => trace.push(label),
+  });
+  emit('assistant.message_delta', { messageId: 'a', deltaContent: 'Checking logs.' });
+  emit('assistant.message', { messageId: 'a', content: 'Checking logs.', toolRequests: [{ name: 'grep' }] });
+  assert.equal(preview, '');
+  emit('tool.execution_start', { toolName: 'grep' });
+  emit('assistant.turn_start');
+  emit('assistant.message_delta', { messageId: 'b', deltaContent: 'Reading source.' });
+  emit('tool.execution_start', { toolName: 'read' });
+  emit('assistant.turn_start');
+  emit('assistant.message_delta', { messageId: 'c', deltaContent: 'Fixed the issue.' });
+  emit('assistant.message', { messageId: 'c', content: 'Fixed the issue.' });
+  assert.equal(state.fullText, 'Fixed the issue.');
+  assert.equal(preview, state.fullText);
+  assert.equal(trace.filter((label) => label.includes('Checking logs.')).length, 1);
+  assert.equal(trace.filter((label) => label.includes('Reading source.')).length, 1);
+});
+
+test('SDK uses only the final text or the most recent nonempty round when the last round is blank', async () => {
+  for (const finalText of ['Fixed.', '   ']) {
+    class FakeClient {
+      async start() {}
+      async stop() {}
+      async createSession() {
+        let emit;
+        return {
+          sessionId: 'sdk-rounds',
+          on(cb) { emit = cb; return () => {}; },
+          async sendAndWait() {
+            for (const progress of ['Reading logs.', 'Checking the source.']) {
+              emit({ type: 'assistant.message_delta', data: { deltaContent: progress } });
+              emit({ type: 'tool.execution_start', data: { toolName: 'read' } });
+              emit({ type: 'assistant.turn_start' });
+            }
+            emit({ type: 'assistant.message_delta', data: { deltaContent: finalText } });
+            emit({ type: 'session.task_complete', data: { summary: 'Task metadata' } });
+          },
+        };
+      }
+    }
+    const runner = createCopilotRunner({
+      engine: 'sdk', copilotBin: 'runtime-for-sdk-test',
+      sdkLoader: async () => ({ CopilotClient: FakeClient }),
+    });
+    let preview = '';
+    const result = await runner.runTurn({
+      sessionId: 'sdk-rounds-hub', prompt: 'check repo', workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta: (chunk) => { preview += chunk; },
+      onReset: () => { preview = ''; },
+      onTool() {},
+    });
+    assert.equal(result.text, finalText.trim() || 'Checking the source.');
+    assert.equal(preview, result.text);
+  }
+});
+
+test('CLI JSONL streams a fresh answer after a tool-only round', async () => {
+  const runner = createCopilotRunner({
+    engine: 'cli', copilotBin: 'cli-for-test',
+    spawnImpl() {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        for (const event of [
+          { type: 'assistant.message_delta', data: { deltaContent: 'Checking.' } },
+          { type: 'tool.execution_start', data: { toolName: 'read' } },
+          { type: 'assistant.message_delta', data: { deltaContent: 'Fixed.' } },
+        ]) child.stdout.write(`${JSON.stringify(event)}\n`);
+        child.stdout.end();
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  });
+  let preview = '';
+  const result = await runner.runTurn({
+    sessionId: 'cli-rounds-hub', prompt: 'check repo', workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta: (chunk) => { preview += chunk; },
+    onReset: () => { preview = ''; },
+    onTool() {},
+  });
+  assert.equal(result.text, 'Fixed.');
+  assert.equal(preview, result.text);
+});
+
+test('dedup: processCopilotJsonlEvent skips assistant.message when already streamed via delta without matching messageId', () => {
+  const state = { fullText: '', streamedMsgIds: new Set(), taskCompleteSummary: '', errors: [] };
+  const deltas = [];
+  const cb = { onDelta: (d) => deltas.push(d), onTool: () => {} };
+
+  processCopilotJsonlEvent({ type: 'assistant.message_delta', data: { deltaContent: '已完成：\n1. 已添加自启' } }, state, cb);
+  processCopilotJsonlEvent({ type: 'assistant.message', data: { messageId: 'm_final', content: '已完成：\n1. 已添加自启' } }, state, cb);
+
+  assert.equal(state.fullText, '已完成：\n1. 已添加自启');
+  assert.equal(deltas.length, 1);
+});
+
+test('dedup: readCopilotSessionHistory avoids duplicate assistant bubbles for overlapping session.task_complete summary', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-dedup-'));
+  try {
+    const sid = 'sess-dedup-1';
+    const dir = path.join(tmpRoot, sid);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'events.jsonl'),
+      [
+        JSON.stringify({ type: 'user.message', id: 'u1', data: { content: '添加自启' } }),
+        JSON.stringify({ type: 'assistant.message', id: 'a1', data: { content: '好的，我现在处理。' } }),
+        JSON.stringify({ type: 'assistant.message', id: 'a2', data: { content: '已完成：\n1. 已添加登录后自启\n2. 已启动 DeepSeek Harness' } }),
+        JSON.stringify({ type: 'session.task_complete', id: 'tc1', data: { summary: '已完成：\n1. 已添加登录后自启\n2. 已启动 DeepSeek Harness' } }),
+      ].join('\n'),
+      'utf8',
+    );
+    const msgs = readCopilotSessionHistory(sid, { sessionStateRoot: tmpRoot });
+    const assistantMsgs = msgs.filter((m) => m.role === 'assistant');
+    assert.equal(assistantMsgs.length, 2);
+    assert.equal(assistantMsgs[0].content, '好的，我现在处理。');
+    assert.ok(assistantMsgs[1].content.startsWith('已完成：'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runner (SDK): resolves and forwards skillDirectories to createSession and resumeSession', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-skills-'));
+  const defaultSkills = path.join(tmpRoot, '.copilot', 'skills');
+  const extraSkills = path.join(tmpRoot, 'extra-skills');
+  fs.mkdirSync(defaultSkills, { recursive: true });
+  fs.mkdirSync(extraSkills, { recursive: true });
+
+  try {
+    const resolved = resolveSkillDirectories({
+      homeDir: tmpRoot,
+      skillDirs: `${extraSkills}${path.delimiter}${path.join(tmpRoot, 'missing-dir')}`,
+    });
+    assert.deepEqual(resolved, [path.resolve(defaultSkills), path.resolve(extraSkills)]);
+
+    const capturedOpts = [];
+    class FakeClient {
+      async start() {}
+      async stop() {}
+      async createSession(opts) {
+        capturedOpts.push({ method: 'createSession', opts });
+        return {
+          sessionId: 'sdk-skill-1',
+          on() { return () => {}; },
+          async sendAndWait() {},
+        };
+      }
+      async resumeSession(sid, opts) {
+        capturedOpts.push({ method: 'resumeSession', sid, opts });
+        return {
+          sessionId: sid,
+          on() { return () => {}; },
+          async sendAndWait() {},
+        };
+      }
+    }
+
+    const runner = createCopilotRunner({
+      engine: 'sdk',
+      ownerOnly: true,
+      skillDirectories: [defaultSkills, extraSkills],
+      sdkLoader: async () => ({ CopilotClient: FakeClient }),
+      sessionMapPath: path.join(tmpRoot, 'map.json'),
+      logger: { warn() {}, info() {}, error() {} },
+    });
+
+    await runner.runTurn({
+      sessionId: 'hub-skill-s1',
+      prompt: 'publish artifact',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: tmpRoot,
+      onDelta: () => {},
+      onTool: () => {},
+    });
+    await runner.runTurn({
+      sessionId: 'hub-skill-s1',
+      prompt: 'follow up',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: tmpRoot,
+      onDelta: () => {},
+      onTool: () => {},
+    });
+
+    assert.equal(capturedOpts.length, 2);
+    assert.equal(capturedOpts[0].method, 'createSession');
+    assert.deepEqual(capturedOpts[0].opts.skillDirectories, [path.resolve(defaultSkills), path.resolve(extraSkills)]);
+    assert.equal(capturedOpts[1].method, 'resumeSession');
+    assert.deepEqual(capturedOpts[1].opts.skillDirectories, [path.resolve(defaultSkills), path.resolve(extraSkills)]);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runner (ACP): loads mcp-config.json respecting disabledMcpServers when disableBuiltinMcps=false', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-acp-mcp-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'mcp-config.json'),
+      JSON.stringify({
+        mcpServers: {
+          workiq: { type: 'local', command: 'workiq', args: ['mcp'], env: { FOO: 'bar' } },
+          remote: { type: 'http', url: 'https://mcp.example.com/v1', headers: { 'X-Api': '1' } },
+          blocked: { command: 'blocked-mcp', args: [] },
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, 'settings.json'),
+      JSON.stringify({ disabledMcpServers: ['blocked'] }),
+      'utf8',
+    );
+
+    assert.deepEqual(loadAcpMcpServers({ disableBuiltinMcps: true, configDir: tmpDir }), []);
+    const loaded = loadAcpMcpServers({ disableBuiltinMcps: false, configDir: tmpDir });
+    assert.deepEqual(loaded, [
+      { name: 'workiq', command: 'workiq', args: ['mcp'], env: [{ name: 'FOO', value: 'bar' }] },
+      { type: 'http', name: 'remote', url: 'https://mcp.example.com/v1', headers: [{ name: 'X-Api', value: '1' }] },
+    ]);
+
+    const seenNewParams = [];
+    const fakeSpawn = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => { child.emit('exit', 0); };
+      let buf = '';
+      child.stdin.on('data', (d) => {
+        buf += d.toString('utf8');
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
+          } else if (msg.method === 'session/new') {
+            seenNewParams.push(msg.params);
+            child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-mcp-1' } })}\n`);
+          } else if (msg.method === 'session/prompt') {
+            child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })}\n`);
+          }
+        }
+      });
+      return child;
+    };
+
+    const runner = createCopilotRunner({
+      engine: 'acp',
+      copilotBin: 'copilot',
+      ownerOnly: true,
+      disableBuiltinMcps: false,
+      configDir: tmpDir,
+      sessionMapPath: path.join(tmpDir, 'map.json'),
+      spawnImpl: fakeSpawn,
+      logger: { warn() {}, info() {}, error() {} },
+    });
+
+    await runner.runTurn({
+      sessionId: 'hub-acp-mcp-1',
+      prompt: 'hi',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: tmpDir,
+      onDelta: () => {},
+      onTool: () => {},
+    });
+
+    assert.equal(seenNewParams.length, 1);
+    assert.deepEqual(seenNewParams[0].mcpServers, loaded);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('supervisor (git mode): restarts idle worker on local HEAD/version drift even when localSha === remoteSha, and logs turn diagnostics on defer', async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-git-drift-'));
+  const pkgDir = path.join(tmpRepo, 'adapters', 'copilot-worker');
+  fs.mkdirSync(pkgDir, { recursive: true });
+  const pkgPath = path.join(pkgDir, 'package.json');
+  fs.writeFileSync(pkgPath, JSON.stringify({ name: 'copilot-worker', version: '0.2.21' }), 'utf8');
+
+  try {
+    let currentHead = 'aaaa11111111';
+    let currentRemote = 'aaaa11111111';
+    let workerBusy = false;
+    const gitCalls = [];
+    const logs = [];
+    const spawned = [];
+
+    const makeChild = () => {
+      const child = new EventEmitter();
+      child.connected = true;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.send = (msg) => {
+        if (msg.type === 'status') {
+          queueMicrotask(() => child.emit('message', {
+            type: 'status',
+            activeTurns: workerBusy ? 1 : 0,
+            queuedTurns: 0,
+            maxActiveMs: workerBusy ? 185000 : 0,
+            maxIdleMs: workerBusy ? 120000 : 0,
+            turns: workerBusy ? [{ turnId: 'turn_stuck_1', sessionId: 's_1', elapsedMs: 185000, idleMs: 120000 }] : [],
+          }));
+        } else if (msg.type === 'graceful-shutdown') {
+          queueMicrotask(() => {
+            child.connected = false;
+            child.exitCode = 0;
+            child.emit('exit', 0, null);
+          });
+        }
+      };
+      child.kill = () => {
+        child.connected = false;
+        child.signalCode = 'SIGTERM';
+        child.emit('exit', null, 'SIGTERM');
+      };
+      return child;
+    };
+
+    const supervisor = new CopilotWorkerSupervisor({
+      repoRoot: tmpRepo,
+      updateMode: 'git',
+      autoUpdate: false,
+      spawnImpl: () => {
+        const c = makeChild();
+        spawned.push(c);
+        return c;
+      },
+      execGit: async (args) => {
+        gitCalls.push(args.join(' '));
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD') return currentHead;
+        if (args[0] === 'rev-parse') return currentRemote;
+        if (args[0] === 'status') return '';
+        return '';
+      },
+      logger: {
+        info(...a) { logs.push(a.join(' ')); },
+        warn(...a) { logs.push(a.join(' ')); },
+        error(...a) { logs.push(a.join(' ')); },
+      },
+    });
+
+    supervisor.start();
+    assert.equal(spawned.length, 1);
+
+    const upToDate = await supervisor.checkForUpdate();
+    assert.equal(upToDate.status, 'up-to-date');
+    assert.equal(spawned.length, 1);
+
+    currentHead = 'bbbb22222222';
+    currentRemote = 'bbbb22222222';
+    workerBusy = true;
+    const deferred = await supervisor.checkForUpdate();
+    assert.equal(deferred.status, 'deferred');
+    assert.equal(deferred.reason, 'active-turns');
+    assert.deepEqual(deferred.turnIds, ['turn_stuck_1']);
+    assert.ok(logs.some((l) => l.includes('turnIds=turn_stuck_1') && l.includes('maxIdle=120s')));
+    assert.equal(spawned.length, 1);
+
+    workerBusy = false;
+    const restartedBySha = await supervisor.checkForUpdate();
+    assert.equal(restartedBySha.status, 'updated');
+    assert.equal(restartedBySha.reason, 'local-drift');
+    assert.equal(spawned.length, 2);
+    assert.ok(!gitCalls.includes('pull --ff-only origin main'));
+
+    fs.writeFileSync(pkgPath, JSON.stringify({ name: 'copilot-worker', version: '0.2.22' }), 'utf8');
+    const restartedByVersion = await supervisor.checkForUpdate();
+    assert.equal(restartedByVersion.status, 'updated');
+    assert.equal(restartedByVersion.reason, 'local-drift');
+    assert.equal(restartedByVersion.version, '0.2.22');
+    assert.equal(spawned.length, 3);
+
+    await supervisor.stop();
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('runner (SDK): enforces idleTimeoutMs and abort without falling back to ACP or hanging on client.stop()', { timeout: 10000 }, async (t) => {
+  // The fake SDK has no child-process handles to keep unref'ed watchdogs alive.
+  const sdkHandle = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(sdkHandle));
+  let acpSpawnCount = 0;
+  let abortCalled = 0;
+  const makeHangingSdkLoader = () => async () => ({
+    CopilotClient: class FakeHangingClient {
+      async start() {}
+      async createSession() {
+        return {
+          sessionId: 'sdk-hang-1',
+          on() { return () => {}; },
+          async sendAndWait() {
+            return new Promise(() => {});
+          },
+          async abort() {
+            abortCalled += 1;
+          },
+        };
+      }
+      async stop() {
+        return new Promise((r) => setTimeout(r, 10));
+      }
+    },
+  });
+
+  const runnerIdle = createCopilotRunner({
+    engine: 'sdk',
+    ownerOnly: true,
+    sessionMapPath: '',
+    turnTimeoutMs: 5000,
+    idleTimeoutMs: 80,
+    sdkLoader: makeHangingSdkLoader(),
+    spawnImpl: () => {
+      acpSpawnCount += 1;
+      throw new Error('ACP fallback should not be invoked on SDK timeout/abort');
+    },
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  await assert.rejects(
+    () => runnerIdle.runTurn({
+      sessionId: 'hub-sdk-idle',
+      prompt: 'hi',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      onDelta: () => {},
+      onTool: () => {},
+    }),
+    /空闲超时/,
+  );
+  assert.equal(acpSpawnCount, 0);
+  assert.ok(abortCalled >= 1);
+
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 30);
+  await assert.rejects(
+    () => runnerIdle.runTurn({
+      sessionId: 'hub-sdk-abort',
+      prompt: 'hi',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      signal: ac.signal,
+      onDelta: () => {},
+      onTool: () => {},
+    }),
+    /已取消执行/,
+  );
+  assert.equal(acpSpawnCount, 0);
+});
+
+test('resolveLatestCopilotBin picks highest Windows runtime/CLI version and respects COPILOT_CLI_BIN override', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-copilot-bin-'));
+  try {
+    const pkgOld = path.join(tmpRoot, 'copilot', 'pkg', 'win32-x64', '1.0.112', 'prebuilds', 'win32-x64', 'copilot-runtime.exe');
+    const pkgNew = path.join(tmpRoot, 'copilot', 'pkg', 'win32-x64', '1.0.124-3', 'prebuilds', 'win32-x64', 'copilot-runtime.exe');
+    const pkgMid = path.join(tmpRoot, 'copilot', 'pkg', 'win32-x64', '1.0.124-2', 'prebuilds', 'win32-x64', 'copilot-runtime.exe');
+    const sdkCli = path.join(tmpRoot, 'copilot-sdk', 'cli', '1.0.124-3', 'copilot.exe');
+    for (const p of [pkgOld, pkgNew, pkgMid, sdkCli]) {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, '', 'utf8');
+    }
+
+    // Explicit COPILOT_CLI_BIN wins
+    assert.equal(
+      resolveLatestCopilotBin({ env: { LOCALAPPDATA: tmpRoot, COPILOT_CLI_BIN: 'C:\\custom\\copilot.exe' }, platform: 'win32' }),
+      'C:\\custom\\copilot.exe',
+    );
+
+    // Highest version wins; on equal version, copilot-runtime.exe takes precedence over copilot-sdk/cli
+    assert.equal(
+      resolveLatestCopilotBin({ env: { LOCALAPPDATA: tmpRoot }, platform: 'win32' }),
+      pkgNew,
+    );
+
+    // If sdk cli has an even newer version (e.g. 1.0.125), it wins
+    const sdkNewer = path.join(tmpRoot, 'copilot-sdk', 'cli', '1.0.125', 'copilot.exe');
+    fs.mkdirSync(path.dirname(sdkNewer), { recursive: true });
+    fs.writeFileSync(sdkNewer, '', 'utf8');
+    assert.equal(
+      resolveLatestCopilotBin({ env: { LOCALAPPDATA: tmpRoot }, platform: 'win32' }),
+      sdkNewer,
+    );
+
+    // Fallback to 'copilot' when nothing exists or on non-Windows
+    assert.equal(
+      resolveLatestCopilotBin({ env: { LOCALAPPDATA: path.join(tmpRoot, 'empty') }, platform: 'win32' }),
+      'copilot',
+    );
+    assert.equal(
+      resolveLatestCopilotBin({ env: { LOCALAPPDATA: tmpRoot }, platform: 'linux' }),
+      'copilot',
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('resolveDisableBuiltinMcps & defaultWorkspacesBaseRoot provide zero-config defaults with explicit overrides', () => {
+  // ownerOnly defaults to enabling builtin MCPs (disableBuiltinMcps = false)
+  assert.equal(resolveDisableBuiltinMcps({ ownerOnly: true, env: {} }), false);
+  // explicit COPILOT_WORKER_DISABLE_BUILTIN_MCPS=1 still disables them
+  assert.equal(resolveDisableBuiltinMcps({ ownerOnly: true, env: { COPILOT_WORKER_DISABLE_BUILTIN_MCPS: '1' } }), true);
+  // non-ownerOnly shared nodes still isolate builtin MCPs by default
+  assert.equal(resolveDisableBuiltinMcps({ ownerOnly: false, env: {} }), true);
+  assert.equal(resolveDisableBuiltinMcps({ ownerOnly: false, env: { COPILOT_WORKER_DISABLE_BUILTIN_MCPS: '0' } }), false);
+
+  // defaultWorkspacesBaseRoot falls back to ~/.copilot/workspaces instead of process.cwd()
+  const fakeHome = path.join(os.tmpdir(), 'fake-example-hub');
+  assert.equal(defaultWorkspacesBaseRoot({}, fakeHome), path.join(fakeHome, '.copilot', 'workspaces'));
+  assert.equal(defaultWorkspacesBaseRoot({ COPILOT_HUB_WORKSPACES_ROOT: 'D:\\work' }, fakeHome), 'D:\\work');
+});
+
+test('createCopilotHubBridge (Copilot): pages >8 KiB indexed group message to tail "DSH 尚未验证", acks readMessageIds, and flags HASH_MISMATCH without advancing cursor', async () => {
+  const cryptoMod = await import('node:crypto');
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-copilot-paging-'));
+  try {
+    const longBody = `${'Copilot 端测试长消息内容：'.repeat(320)}\n【关键反例】DSH 尚未验证`;
+    const buf = Buffer.from(longBody, 'utf8');
+    assert.ok(buf.length > 8192);
+    const sha = cryptoMod.createHash('sha256').update(buf).digest('hex');
+
+    const pageCalls = [];
+    const persisted = [];
+    const runnerPrompts = [];
+    let failWithHashMismatch = false;
+
+    const bridge = createCopilotHubBridge(
+      {
+        COPILOT_HUB_URL: 'https://hub.example.test',
+        COPILOT_HUB_HOST_ID: 'copilot-node',
+        COPILOT_HUB_HOST_TOKEN: 'tok-copilot',
+        COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+      },
+      {
+        workspacesMap: { owner: wsDir },
+        fetchImpl: async (url, init) => {
+          if (url.includes('/messages/m_long_cp/page')) {
+            pageCalls.push(url);
+            if (failWithHashMismatch) {
+              return {
+                ok: false,
+                status: 409,
+                json: async () => ({ code: 'HASH_MISMATCH', error: 'Message content hash mismatch' }),
+              };
+            }
+            const parsed = new URL(url);
+            const offset = Number(parsed.searchParams.get('offset') || 0);
+            const limit = Number(parsed.searchParams.get('limit') || 8192);
+            let end = Math.min(buf.length, offset + limit);
+            while (end < buf.length && (buf[end] & 0xc0) === 0x80) end -= 1;
+            const slice = buf.subarray(offset, end);
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                content: slice.toString('utf8'),
+                offset,
+                nextOffset: end,
+                hasMore: end < buf.length,
+                eof: end >= buf.length,
+                totalBytes: buf.length,
+                sha256: sha,
+              }),
+            };
+          }
+          if (url.endsWith('/api/sessions/s_room_cp/messages') && init && init.method === 'POST') {
+            persisted.push(JSON.parse(init.body));
+            return { ok: true, status: 201, text: async () => '{}' };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+        runner: {
+          async runTurn(opts) {
+            runnerPrompts.push(opts.prompt);
+            return { text: 'Copilot 已完整读到末尾反例。' };
+          },
+        },
+      },
+    );
+    bridge.publishToSession = () => {};
+
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's_room_cp',
+      turnId: 't_cp_page_ok',
+      payload: {
+        prompt: '[Group Chat] 请接话汇总',
+        participantId: 'copilot-node',
+        groupTimeline: {
+          participantId: 'copilot-node',
+          inlinedMessageIds: ['m_cp_short_1'],
+          indexedMessages: [
+            { messageId: 'm_long_cp', seq: 2, senderName: 'DSH', totalBytes: buf.length, sha256: sha },
+          ],
+          pageSizeBytes: 8192,
+        },
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+
+    assert.ok(pageCalls.length >= 2, 'Copilot adapter must page >8 KiB message across >=2 pages');
+    assert.equal(runnerPrompts.length, 1);
+    assert.ok(runnerPrompts[0].includes('DSH 尚未验证'), 'Copilot runner must receive full tail counterexample');
+    assert.equal(persisted.length, 1);
+    assert.deepEqual(persisted[0].readMessageIds.sort(), ['m_cp_short_1', 'm_long_cp']);
+
+    failWithHashMismatch = true;
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's_room_cp',
+      turnId: 't_cp_page_err',
+      payload: {
+        prompt: '[Group Chat] 再次汇总',
+        participantId: 'copilot-node',
+        groupTimeline: {
+          participantId: 'copilot-node',
+          inlinedMessageIds: ['m_cp_short_2'],
+          indexedMessages: [
+            { messageId: 'm_long_cp', seq: 2, senderName: 'DSH', totalBytes: buf.length, sha256: sha },
+          ],
+          pageSizeBytes: 8192,
+        },
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+
+    assert.equal(runnerPrompts.length, 2);
+    assert.match(runnerPrompts[1], /未读全 \/ 未核实/);
+    assert.match(runnerPrompts[1], /HASH_MISMATCH/);
+    assert.equal(persisted.length, 2);
+    assert.deepEqual(persisted[1].readMessageIds, ['m_cp_short_2']);
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 1 Master tools (Copilot): bridge passes all 6 tools on Lead turns and Copilot SDK runner registers them in sessionOpts.tools', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cp-master-tools-'));
+  try {
+    const apiCalls = [];
+    let capturedSessionOpts = null;
+
+    const fakeSdkModule = {
+      CopilotClient: class FakeCopilotClient {
+        async start() {}
+        async stop() {}
+        async createSession(opts) {
+          capturedSessionOpts = opts;
+          return {
+            sessionId: 'cp-master-sess-1',
+            on() { return () => {}; },
+            async sendAndWait() {
+              const appendTool = (opts.tools || []).find((t) => t.name === 'hub_append_task');
+              const stopTool = (opts.tools || []).find((t) => t.name === 'hub_stop_task');
+              const refTool = (opts.tools || []).find((t) => t.name === 'hub_read_session_reference');
+              assert.ok(appendTool && appendTool.skipPermission === true && appendTool.defer === 'never');
+              assert.ok(stopTool && stopTool.skipPermission === true && stopTool.defer === 'never');
+              assert.ok(refTool && refTool.skipPermission === true && refTool.defer === 'never');
+              await appendTool.handler({ workOrderId: 'wo_cp_1', content: '补前端展示' });
+              await stopTool.handler({ workOrderId: 'wo_cp_1' });
+              await refTool.handler({ refSessionId: 's_exec_1', offset: 0, limit: 5 });
+              return { data: { content: 'Copilot Master 工具调用完成。' } };
+            },
+            async destroy() {},
+          };
+        }
+      },
+    };
+
+    const runner = createCopilotRunner({
+      backend: 'sdk',
+      sdkLoader: async () => fakeSdkModule,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    const bridge = createCopilotHubBridge(
+      {
+        COPILOT_HUB_URL: 'https://hub.example.test',
+        COPILOT_HUB_HOST_ID: 'copilot-lead',
+        COPILOT_HUB_HOST_TOKEN: 'tok-cp-lead',
+        COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+      },
+      {
+        workspacesMap: { owner: wsDir },
+        runner,
+        fetchImpl: async (url, init) => {
+          apiCalls.push({ url, method: (init && init.method) || 'GET', body: init && init.body ? JSON.parse(init.body) : null });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+      },
+    );
+    bridge.publishToSession = () => {};
+
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's_room_cp_master',
+      turnId: 't_cp_master_1',
+      payload: {
+        prompt: '把前端展示补到刚才那张单里',
+        isRoom: true,
+        isRoomLead: true,
+        sourceMessageId: 'msg_human_200',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+
+    assert.ok(capturedSessionOpts && Array.isArray(capturedSessionOpts.tools));
+    assert.deepEqual(
+      capturedSessionOpts.tools.map((t) => t.name).sort(),
+      ['hub_append_task', 'hub_dispatch_task', 'hub_get_task_status', 'hub_list_agents', 'hub_read_session_reference', 'hub_stop_task'],
+    );
+    assert.ok(capturedSessionOpts.tools.every((t) => t.defer === 'never'));
+    const appendCall = apiCalls.find((c) => c.url.includes('/api/sessions/s_room_cp_master/work-orders/wo_cp_1/append'));
+    assert.ok(appendCall, 'Copilot append_task must call Hub append endpoint');
+    assert.equal(appendCall.body.sourceMessageId, 'msg_human_200');
+    const stopCall = apiCalls.find((c) => c.url.includes('/api/sessions/s_room_cp_master/work-orders/wo_cp_1/stop'));
+    assert.ok(stopCall, 'Copilot stop_task must call Hub stop endpoint');
+    const refCall = apiCalls.find((c) => c.url.includes('/api/sessions/s_room_cp_master/peer-references'));
+    assert.ok(refCall && refCall.url.includes('refSessionId=s_exec_1'));
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('runner (SDK): surfaces SDK runtime errors directly without falling back to ACP, and blocks --acp on copilot-runtime', async () => {
+  let acpSpawnCount = 0;
+  const failIfSpawned = () => {
+    acpSpawnCount += 1;
+    throw new Error('ACP spawn must not be called');
+  };
+
+  // 1. Active SDK runtime error (e.g. model/RPC error) must NOT fall back to ACP
+  class FailingSessionClient {
+    async start() {}
+    async createSession() {
+      throw new Error('Model gemini-4-neon is temporarily unavailable (HTTP 503)');
+    }
+    async stop() {}
+  }
+  const sdkRunner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'C:\\Program Files\\Copilot\\copilot-runtime.exe',
+    ownerOnly: true,
+    sdkLoader: async () => ({ CopilotClient: FailingSessionClient }),
+    spawnImpl: failIfSpawned,
+    logger: { warn() {}, info() {}, error() {} },
+  });
+
+  await assert.rejects(
+    () => sdkRunner.runTurn({
+      sessionId: 'hub-sdk-err-1',
+      prompt: 'hi',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      onDelta: () => {},
+      onTool: () => {},
+    }),
+    /Model gemini-4-neon is temporarily unavailable/,
+  );
+  assert.equal(acpSpawnCount, 0);
+
+  // 2. Missing SDK package on copilot-runtime must throw clear error without spawning --acp
+  const missingSdkRuntimeRunner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'C:\\Program Files\\Copilot\\copilot-runtime.exe',
+    ownerOnly: true,
+    sdkLoader: async () => { throw new Error('ERR_MODULE_NOT_FOUND'); },
+    spawnImpl: failIfSpawned,
+    logger: { warn() {}, info() {}, error() {} },
+  });
+
+  await assert.rejects(
+    () => missingSdkRuntimeRunner.runTurn({
+      sessionId: 'hub-sdk-missing-runtime-1',
+      prompt: 'hi',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      onDelta: () => {},
+      onTool: () => {},
+    }),
+    /copilot-runtime.*无法降级到 --acp/,
+  );
+  assert.equal(acpSpawnCount, 0);
+
+  // 3. Explicit ACP engine with copilot-runtime fails fast with clear guidance
+  const acpRuntimeRunner = createCopilotRunner({
+    engine: 'acp',
+    copilotBin: '/usr/local/bin/copilot-runtime',
+    ownerOnly: true,
+    spawnImpl: failIfSpawned,
+    logger: { warn() {}, info() {}, error() {} },
+  });
+
+  await assert.rejects(
+    () => acpRuntimeRunner.runTurn({
+      sessionId: 'hub-acp-runtime-1',
+      prompt: 'hi',
+      member: { memberId: 'owner', role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      onDelta: () => {},
+      onTool: () => {},
+    }),
+    /仅支持 SDK 模式的 copilot-runtime，不支持 --acp/,
+  );
+  assert.equal(acpSpawnCount, 0);
+});
+
+test('Copilot bridge pushes IPC snapshots during workspace preparation, execution and turn completion', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-activity-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const previousSend = process.send;
+  const snapshots = [];
+  process.send = (snapshot, callback) => { snapshots.push(snapshot); callback?.(); };
+  t.after(() => {
+    if (previousSend === undefined) delete process.send;
+    else process.send = previousSend;
+  });
+  let releaseWorkspace;
+  let releaseRunner;
+  const workspaceReady = new Promise((resolve) => { releaseWorkspace = resolve; });
+  const runnerReady = new Promise((resolve) => { releaseRunner = resolve; });
+  const bridge = createCopilotHubBridge({
+    COPILOT_HUB_URL: 'https://example.test',
+    COPILOT_HUB_HOST_ID: 'snapshot-host',
+    COPILOT_HUB_HOST_TOKEN: 'test',
+    COPILOT_HUB_WORKSPACES_ROOT: dir,
+  }, {
+    getWorkspaceTree: () => workspaceReady,
+    runner: { runTurn: () => runnerReady },
+    fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+  });
+  bridge.publishToSession = () => {};
+  const running = bridge._runTurn({
+    sessionId: 'snapshot-session', turnId: 'snapshot-turn',
+    payload: { prompt: 'test', workspacePath: dir, member: { role: 'owner' } },
+  });
+  assert.equal(snapshots.at(-1).type, 'active-sessions');
+  assert.equal(snapshots.at(-1).activeTurns, 1, 'workspace preparation must already reserve its session');
+  assert.deepEqual(snapshots.at(-1).sessionIds, ['snapshot-session']);
+  releaseWorkspace([]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(bridge.activeTurns.size, 1);
+  bridge.sessionQueues.set('queued-session', [{ sessionId: 'queued-session', turnId: 'queued-turn' }]);
+  bridge._notifyActiveSessions();
+  assert.equal(snapshots.at(-1).queuedTurns, 1);
+  assert.ok(snapshots.at(-1).sessionIds.includes('queued-session'));
+  bridge.sessionQueues.clear();
+  releaseRunner({ text: 'done' });
+  await running;
+  assert.equal(snapshots.at(-1).activeTurns, 0);
+  assert.deepEqual(snapshots.at(-1).sessionIds, []);
+  assert.ok(Number.isFinite(snapshots.at(-1).at));
+  process.send = () => { throw new Error('IPC closed'); };
+  assert.doesNotThrow(() => bridge._notifyActiveSessions());
+});
+
+test('supervisor (HTTP mode): by-turn drain spawns new worker immediately while old busy worker drains in-flight turns', async () => {
+  const { buildCopilotWorkerRelease } = await import('../scripts/build-release.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-sup-drain-'));
+  const releaseOut = path.join(tmpDir, 'dist');
+  const runtimeDir = path.join(tmpDir, 'runtime');
+  const manifest = buildCopilotWorkerRelease({ outDir: releaseOut });
+  const bundleBuf = fs.readFileSync(path.join(releaseOut, 'bundle.bin'));
+
+  const spawned = [];
+  const supervisor = new CopilotWorkerSupervisor({
+    runtimeDir,
+    updateMode: 'http',
+    manifestUrl: 'https://hub.example.test/releases/copilot-worker/manifest.json',
+    autoUpdate: true,
+    byTurnDrain: true,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/manifest.json')) {
+        return { ok: true, status: 200, json: async () => ({ ...manifest, version: '0.2.99' }) };
+      }
+      if (u.includes('/bundle.bin')) {
+        return { ok: true, status: 200, arrayBuffer: async () => bundleBuf };
+      }
+      return { ok: false, status: 404 };
+    },
+    spawnImpl: (_cmd, args, opts) => {
+      const child = new EventEmitter();
+      child.connected = true;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.received = [];
+      child.spawnArgs = args;
+      child.spawnEnv = opts && opts.env ? opts.env : {};
+      const isFirst = spawned.length === 0;
+      child.send = (msg) => {
+        child.received.push(msg);
+        if (msg && msg.type === 'status') {
+          queueMicrotask(() => child.emit('message', {
+            type: 'status',
+            activeTurns: isFirst ? 1 : 0,
+            queuedTurns: 0,
+            turns: isFirst ? [{ turnId: 't_busy_1', sessionId: 'sess_drain_1' }] : [],
+          }));
+        } else if (msg && msg.type === 'graceful-shutdown') {
+          child.exitCode = 0;
+          child.connected = false;
+          queueMicrotask(() => child.emit('exit', 0, null));
+        }
+      };
+      child.kill = () => {
+        child.exitCode = 0;
+        child.connected = false;
+        child.emit('exit', 0, 'SIGTERM');
+      };
+      spawned.push(child);
+      return child;
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  try {
+    supervisor.start();
+    assert.equal(spawned.length, 1);
+    const oldChild = spawned[0];
+
+    const res = await supervisor.checkForUpdate();
+    assert.equal(res.status, 'updated');
+    assert.equal(res.drained, true);
+    assert.equal(res.drainingTurns, 1);
+    assert.equal(spawned.length, 2, 'must spawn new worker immediately without waiting for old worker to finish');
+
+    const newChild = spawned[1];
+    assert.ok(oldChild.received.some((m) => m && m.type === 'drain'), 'old worker must receive drain IPC');
+    assert.equal(newChild.spawnEnv.COPILOT_WORKER_DRAINING_SESSIONS, 'sess_drain_1');
+    assert.equal(supervisor.drainingChildren.size, 1);
+
+    oldChild.exitCode = 0;
+    oldChild.connected = false;
+    oldChild.emit('exit', 0, null);
+    assert.equal(supervisor.drainingChildren.size, 0);
+    assert.equal(spawned.length, 2, 'draining child exit must NOT respawn another worker');
+    assert.ok(
+      newChild.received.some((m) => m && m.type === 'draining-sessions' && Array.isArray(m.sessionIds) && m.sessionIds.length === 0),
+      'new worker must be notified when draining sessions clear',
+    );
+  } finally {
+    await supervisor.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('supervisor (HTTP mode): releases finished draining sessions individually while other sessions keep draining and strips stale env', async () => {
+  const { buildCopilotWorkerRelease } = await import('../scripts/build-release.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-sup-drain-per-session-'));
+  const releaseOut = path.join(tmpDir, 'dist');
+  const runtimeDir = path.join(tmpDir, 'runtime');
+  const manifest = buildCopilotWorkerRelease({ outDir: releaseOut });
+  const bundleBuf = fs.readFileSync(path.join(releaseOut, 'bundle.bin'));
+
+  const spawned = [];
+  const supervisor = new CopilotWorkerSupervisor({
+    runtimeDir,
+    updateMode: 'http',
+    manifestUrl: 'https://hub.example.test/releases/copilot-worker/manifest.json',
+    autoUpdate: true,
+    byTurnDrain: true,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    env: { ...process.env, COPILOT_WORKER_DRAINING_SESSIONS: 'stale_inherited_session' },
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/manifest.json')) {
+        return { ok: true, status: 200, json: async () => ({ ...manifest, version: '0.2.99' }) };
+      }
+      if (u.includes('/bundle.bin')) {
+        return { ok: true, status: 200, arrayBuffer: async () => bundleBuf };
+      }
+      return { ok: false, status: 404 };
+    },
+    spawnImpl: (_cmd, args, opts) => {
+      const child = new EventEmitter();
+      child.connected = true;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.received = [];
+      child.spawnArgs = args;
+      child.spawnEnv = opts && opts.env ? opts.env : {};
+      const isFirst = spawned.length === 0;
+      child.send = (msg) => {
+        child.received.push(msg);
+        if (msg && msg.type === 'status') {
+          queueMicrotask(() => child.emit('message', {
+            type: 'status',
+            activeTurns: isFirst ? 2 : 0,
+            queuedTurns: 0,
+            sessionIds: isFirst ? ['sess_fast', 'sess_slow'] : [],
+            turns: isFirst
+              ? [
+                { turnId: 't_fast', sessionId: 'sess_fast' },
+                { turnId: 't_slow', sessionId: 'sess_slow' },
+              ]
+              : [],
+          }));
+        } else if (msg && msg.type === 'graceful-shutdown') {
+          child.exitCode = 0;
+          child.connected = false;
+          queueMicrotask(() => child.emit('exit', 0, null));
+        }
+      };
+      child.kill = () => {
+        child.exitCode = 0;
+        child.connected = false;
+        child.emit('exit', 0, 'SIGTERM');
+      };
+      spawned.push(child);
+      return child;
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  try {
+    supervisor.start();
+    assert.equal(spawned[0].spawnEnv.COPILOT_WORKER_DRAINING_SESSIONS, undefined, 'initial worker must not inherit stale draining env');
+
+    const res = await supervisor.checkForUpdate();
+    assert.equal(res.status, 'updated');
+    assert.equal(res.drained, true);
+
+    const oldChild = spawned[0];
+    const newChild = spawned[1];
+    assert.equal(newChild.spawnEnv.COPILOT_WORKER_DRAINING_SESSIONS, 'sess_fast,sess_slow');
+
+    // sess_fast finishes on oldChild while sess_slow is still active
+    oldChild.emit('message', {
+      type: 'active-sessions',
+      activeTurns: 1,
+      queuedTurns: 0,
+      sessionIds: ['sess_slow'],
+      turns: [{ turnId: 't_slow', sessionId: 'sess_slow' }],
+      at: Date.now(),
+    });
+
+    const drainingUpdates = newChild.received.filter((m) => m && m.type === 'draining-sessions');
+    assert.ok(drainingUpdates.length >= 1, 'new worker must receive immediate draining-sessions update when sess_fast finishes');
+    assert.deepEqual(drainingUpdates.at(-1).sessionIds, ['sess_slow'], 'sess_fast must be released immediately while sess_slow keeps draining');
+  } finally {
+    await supervisor.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('WebAgentHubBridge: worker-to-worker drain handoff releases finished sessions immediately and resists stale union supervisor IPC', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-drain-handoff-'));
+  let releaseFast;
+  let releaseSlow;
+  const startedNewTurns = [];
+  const hostBus = [];
+
+  const oldBridge = createCopilotHubBridge({
+    COPILOT_HUB_URL: 'https://example.test',
+    COPILOT_HUB_HOST_ID: 'handoff-host',
+    COPILOT_HUB_HOST_TOKEN: 'test',
+    COPILOT_HUB_WORKSPACES_ROOT: dir,
+  }, {
+    getWorkspaceTree: async () => [],
+    runner: {
+      runTurn: ({ sessionId }) => new Promise((resolve) => {
+        if (sessionId === 'sess_fast') releaseFast = () => resolve({ text: 'fast done' });
+        else releaseSlow = () => resolve({ text: 'slow done' });
+      }),
+    },
+    fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+  });
+
+  const newBridge = createCopilotHubBridge({
+    COPILOT_HUB_URL: 'https://example.test',
+    COPILOT_HUB_HOST_ID: 'handoff-host',
+    COPILOT_HUB_HOST_TOKEN: 'test',
+    COPILOT_HUB_WORKSPACES_ROOT: dir,
+  }, {
+    externalDrainingSessions: new Set(['sess_fast', 'sess_slow']),
+    getWorkspaceTree: async () => [],
+    runner: {
+      runTurn: async ({ sessionId, turnId }) => {
+        startedNewTurns.push({ sessionId, turnId });
+        return { text: 'new done' };
+      },
+    },
+    fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+  });
+
+  const deliverHostGroup = (frame) => {
+    if (frame && frame.type === 'sendToGroup' && frame.group === 'host:handoff-host' && frame.data) {
+      hostBus.push(frame.data);
+      oldBridge.handleEnvelope(frame.data).catch(() => {});
+      newBridge.handleEnvelope(frame.data).catch(() => {});
+    }
+    return true;
+  };
+  oldBridge._sendWs = deliverHostGroup;
+  newBridge._sendWs = deliverHostGroup;
+
+  try {
+    const fastRun = oldBridge._runTurn({
+      sessionId: 'sess_fast', turnId: 't_old_fast',
+      payload: { prompt: 'fast', workspacePath: dir, member: { role: 'owner' } },
+    });
+    const slowRun = oldBridge._runTurn({
+      sessionId: 'sess_slow', turnId: 't_old_slow',
+      payload: { prompt: 'slow', workspacePath: dir, member: { role: 'owner' } },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    oldBridge.startDraining();
+
+    // Queue a new turn on sess_fast on the new bridge while old bridge is draining
+    await newBridge.handleEnvelope({
+      v: '1.0', type: 'turn.start', sessionId: 'sess_fast', turnId: 't_new_fast',
+      payload: { prompt: 'follow up', workspacePath: dir, member: { role: 'owner' } },
+    });
+    assert.equal(startedNewTurns.length, 0, 'sess_fast must wait while old bridge is still running it');
+
+    // Old bridge finishes sess_fast while sess_slow keeps running
+    releaseFast();
+    await fastRun;
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(newBridge.externalDrainingSessions.has('sess_fast'), false, 'sess_fast must be released immediately via peer handoff');
+    assert.equal(newBridge.externalDrainingSessions.has('sess_slow'), true, 'sess_slow must remain draining');
+    assert.equal(startedNewTurns.length, 1, 'queued turn on sess_fast must start immediately after peer release');
+    assert.equal(startedNewTurns[0].turnId, 't_new_fast');
+
+    // Simulate an old union-only supervisor.mjs re-sending ['sess_fast', 'sess_slow']
+    newBridge.setExternalDrainingSessions(['sess_fast', 'sess_slow']);
+    assert.equal(newBridge.externalDrainingSessions.has('sess_fast'), false, 'stale union supervisor IPC must not re-lock released sess_fast');
+    assert.equal(newBridge.externalDrainingSessions.has('sess_slow'), true);
+
+    // Simulate a late-connecting bridge probing for already-released sess_fast
+    const lateBridge = createCopilotHubBridge({
+      COPILOT_HUB_URL: 'https://example.test',
+      COPILOT_HUB_HOST_ID: 'handoff-host',
+      COPILOT_HUB_HOST_TOKEN: 'test',
+      COPILOT_HUB_WORKSPACES_ROOT: dir,
+    }, {
+      externalDrainingSessions: new Set(['sess_fast', 'sess_slow']),
+      getWorkspaceTree: async () => [],
+      runner: { runTurn: async () => ({ text: 'ok' }) },
+      fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+    });
+    lateBridge._sendWs = (frame) => {
+      if (frame && frame.type === 'sendToGroup' && frame.group === 'host:handoff-host' && frame.data) {
+        oldBridge.handleEnvelope(frame.data).catch(() => {});
+        lateBridge.handleEnvelope(frame.data).catch(() => {});
+      }
+      return true;
+    };
+    const prevSend = oldBridge._sendWs;
+    oldBridge._sendWs = (frame) => {
+      prevSend(frame);
+      if (frame && frame.type === 'sendToGroup' && frame.group === 'host:handoff-host' && frame.data) {
+        lateBridge.handleEnvelope(frame.data).catch(() => {});
+      }
+      return true;
+    };
+    lateBridge._probeExternalDrainingSessions({ force: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(lateBridge.externalDrainingSessions.has('sess_fast'), false, 'probe must recover missed release for sess_fast');
+    assert.equal(lateBridge.externalDrainingSessions.has('sess_slow'), true, 'probe must not release active sess_slow');
+
+    // Duplicate host.drain.released must NOT double-drain >=2 queued turns concurrently
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const dupOrder = [];
+    const dupBridge = createCopilotHubBridge({
+      COPILOT_HUB_URL: 'https://example.test',
+      COPILOT_HUB_HOST_ID: 'handoff-host',
+      COPILOT_HUB_HOST_TOKEN: 'test',
+      COPILOT_HUB_WORKSPACES_ROOT: dir,
+    }, {
+      externalDrainingSessions: new Set(['sess_dup']),
+      getWorkspaceTree: async () => [],
+      runner: {
+        runTurn: async ({ turnId }) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          dupOrder.push(turnId);
+          await new Promise((r) => setTimeout(r, 30));
+          inFlight -= 1;
+          return { text: 'dup done' };
+        },
+      },
+      fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+    });
+    dupBridge._sendWs = () => true;
+    await dupBridge.handleEnvelope({
+      v: '1.0', type: 'turn.start', sessionId: 'sess_dup', turnId: 't_dup_1',
+      payload: { prompt: '1', workspacePath: dir, member: { role: 'owner' } },
+    });
+    await dupBridge.handleEnvelope({
+      v: '1.0', type: 'turn.start', sessionId: 'sess_dup', turnId: 't_dup_2',
+      payload: { prompt: '2', workspacePath: dir, member: { role: 'owner' } },
+    });
+    const relEnv = {
+      v: '1.0', type: 'host.drain.released', hostId: 'handoff-host', sessionId: 'sess_dup',
+      payload: { bridgeId: 'other-bridge' },
+    };
+    await dupBridge.handleEnvelope(relEnv);
+    await dupBridge.handleEnvelope(relEnv);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(maxInFlight, 1, 'duplicate host.drain.released must never run two queued turns concurrently');
+    assert.deepEqual(dupOrder, ['t_dup_1', 't_dup_2']);
+
+    releaseSlow();
+    await slowRun;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supervisor retries timed-out IPC and removes per-attempt listeners', async () => {
+  const child = createFakeWorkerChild();
+  let attempts = 0;
+  child.send = (msg) => {
+    if (msg.type !== 'status') return;
+    attempts++;
+    if (attempts === 3) setImmediate(() => child.emit('message', { type: 'status', activeTurns: 1, queuedTurns: 0 }));
+  };
+  const supervisor = new CopilotWorkerSupervisor({ ipcTimeoutMs: 10, ipcAttempts: 3, ipcRetryDelaysMs: [1, 2] });
+  assert.equal((await supervisor.queryWorkerStatus(child)).activeTurns, 1);
+  assert.equal(attempts, 3);
+  assert.equal(child.listenerCount('message'), 0);
+  child.send = (_msg, callback) => callback(new Error('IPC closed'));
+  assert.equal(await supervisor.queryWorkerStatus(child), null);
+  assert.equal(child.listenerCount('message'), 0);
+});
+
+test('supervisor only falls back to fresh current-child snapshots for connected by-turn draining', async (t) => {
+  const { buildCopilotWorkerRelease } = await import('../scripts/build-release.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-status-cache-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const releaseOut = path.join(root, 'dist');
+  const manifest = buildCopilotWorkerRelease({ outDir: releaseOut });
+  const bundleBuf = fs.readFileSync(path.join(releaseOut, 'bundle.bin'));
+  for (const scenario of ['fresh', 'idle', 'stale', 'missing', 'foreign', 'disconnected', 'disabled', 'expires-during-download']) {
+    await t.test(scenario, async () => {
+      const spawned = [];
+      const logs = [];
+      let queries = 0;
+      const supervisor = new CopilotWorkerSupervisor({
+        runtimeDir: path.join(root, scenario),
+        updateMode: 'http',
+        manifestUrl: 'https://example.test/manifest.json',
+        autoUpdate: false,
+        byTurnDrain: scenario !== 'disabled',
+        ipcTimeoutMs: 5,
+        ipcAttempts: 3,
+        ipcRetryDelaysMs: [0, 0],
+        logger: { info() {}, warn(msg) { logs.push(msg); }, error() {} },
+        fetchImpl: async (url) => {
+          if (String(url).includes('manifest.json')) {
+            return { ok: true, json: async () => ({ ...manifest, version: '0.2.99' }) };
+          }
+          if (scenario === 'expires-during-download') supervisor.activeSessionsSnapshot.status.at = Date.now() - 60000;
+          return { ok: true, arrayBuffer: async () => bundleBuf };
+        },
+        spawnImpl: (_cmd, _args, opts) => {
+          const child = createFakeWorkerChild();
+          child.spawnEnv = opts.env;
+          const send = child.send;
+          child.send = (msg) => {
+            if (msg.type === 'status') { queries++; return; }
+            send(msg);
+          };
+          spawned.push(child);
+          return child;
+        },
+      });
+      supervisor.start();
+      const child = supervisor.child;
+      const snapshot = {
+        type: 'active-sessions', activeTurns: scenario === 'idle' ? 0 : 1, queuedTurns: scenario === 'idle' ? 0 : 1,
+        sessionIds: scenario === 'idle' ? [] : ['active-session', 'queued-session'],
+        turns: scenario === 'idle' ? [] : [{ turnId: 'active-turn', sessionId: 'active-session' }],
+        at: Date.now() - (scenario === 'stale' ? 60000 : 0),
+      };
+      if (scenario !== 'missing') child.emit('message', snapshot);
+      if (scenario === 'foreign') supervisor.activeSessionsSnapshot.child = new EventEmitter();
+      if (scenario === 'disconnected') child.connected = false;
+      try {
+        const result = await supervisor.checkForUpdate({ force: true });
+        if (['fresh', 'idle'].includes(scenario)) {
+          assert.equal(result.status, 'updated');
+          assert.equal(result.drained, true);
+          assert.equal(spawned.length, 2);
+          assert.equal(spawned[1].spawnEnv.COPILOT_WORKER_DRAINING_SESSIONS, scenario === 'idle' ? undefined : 'active-session,queued-session');
+          assert.ok(logs.some((msg) => msg.includes('using fresh current-worker')));
+          child.emit('message', { ...snapshot, sessionIds: [...snapshot.sessionIds, 'late-session'], at: Date.now() });
+          assert.ok(supervisor.drainingChildren.get(child).sessionIds.includes('late-session'));
+          assert.equal(supervisor.activeSessionsSnapshot, null, 'old worker must not seed new worker cache');
+        } else {
+          assert.equal(result.status, 'deferred');
+          assert.equal(result.reason, 'status-unavailable');
+          assert.equal(spawned.length, 1);
+          assert.equal(fs.existsSync(path.join(root, scenario, 'current.json')), false);
+        }
+        assert.equal(queries, scenario === 'disconnected' ? 0 : 3);
+        assert.equal(child.listenerCount('message'), 1, 'only the persistent supervisor listener remains');
+      } finally {
+        // Restore the fake IPC connection so stop can finish through its normal path.
+        child.connected = true;
+        await supervisor.stop();
+      }
+    });
+  }
+});
+
+test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Phase 1 tools in SDK sessionOpts.tools and enforces readonly on super_master.ask', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cp-sm-'));
+  try {
+    const apiCalls = [];
+    let capturedSessionOpts = null;
+    let capturedSendPrompt = '';
+
+    const fakeSdkModule = {
+      CopilotClient: class FakeCopilotClient {
+        async start() {}
+        async stop() {}
+        async createSession(opts) {
+          capturedSessionOpts = opts;
+          return {
+            sessionId: 'cp-sm-sess-1',
+            on() { return () => {}; },
+            async sendAndWait(req) {
+              capturedSendPrompt = String((req && req.prompt) || '');
+              const dirTool = (opts.tools || []).find((t) => t.name === 'get_global_directory');
+              const askTool = (opts.tools || []).find((t) => t.name === 'ask_agents');
+              assert.ok(dirTool && dirTool.skipPermission === true);
+              assert.ok(askTool && askTool.skipPermission === true);
+              await dirTool.handler({});
+              await askTool.handler({ targets: ['dsh-a'], question: '查 Agent Hub PR 状态' });
+              return { data: { content: 'Copilot Super Master 汇总完成。' } };
+            },
+            async destroy() {},
+          };
+        }
+      },
+    };
+
+    const runner = createCopilotRunner({
+      backend: 'sdk',
+      sdkLoader: async () => fakeSdkModule,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    const bridge = createCopilotHubBridge(
+      {
+        COPILOT_HUB_URL: 'https://hub.example.test',
+        COPILOT_HUB_HOST_ID: 'copilot-sm',
+        COPILOT_HUB_HOST_TOKEN: 'tok-cp-sm',
+        COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+      },
+      {
+        workspacesMap: { owner: wsDir },
+        runner,
+        fetchImpl: async (url, init) => {
+          apiCalls.push({ url, method: (init && init.method) || 'GET', body: init && init.body ? JSON.parse(init.body) : null });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+      },
+    );
+    bridge.publishToSession = () => {};
+
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's_cp_super_master_1',
+      turnId: 't_cp_sm_1',
+      payload: {
+        prompt: '现在 Agent Hub 的整体开发进度？',
+        isSuperMaster: true,
+        sourceMessageId: 'msg_cp_sm_human_1',
+        superMasterSystemPrompt: '你是 Super Master。',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+
+    assert.ok(capturedSessionOpts && Array.isArray(capturedSessionOpts.tools));
+    assert.deepEqual(capturedSessionOpts.systemMessage, {
+      mode: 'append',
+      content: '你是 Super Master。',
+    });
+    assert.equal(capturedSendPrompt, '现在 Agent Hub 的整体开发进度？');
+    assert.equal(
+      stripSystemInjections('[Super Master 总助手行为约束]\n1. 约束A\n\n[人类当前提问]\n你能干什么？'),
+      '你能干什么？',
+    );
+    assert.deepEqual(
+      capturedSessionOpts.tools.map((t) => t.name).sort(),
+      [
+        'append_task',
+        'ask_agents',
+        'dispatch_task',
+        'get_global_directory',
+        'get_task_status',
+        'read_session_reference',
+        'stop_task',
+        'verify_task',
+      ],
+    );
+    assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
+    const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask'));
+    assert.ok(askCall, 'Copilot ask_agents must call POST /api/super-master/ask');
+    assert.equal(askCall.body.superMasterSessionId, 's_cp_super_master_1');
+    assert.equal(askCall.body.sourceMessageId, 'msg_cp_sm_human_1');
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('createCopilotHubBridge (Copilot): recovers missed turn.start via heartbeat pendingTurnCount and deduplicates repeat WS delivery', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cp-reliable-turn-'));
+  try {
+    const ackedTurnIds = [];
+    const executedPrompts = [];
+    const missedEnv = {
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's_0123456789abcdef',
+      turnId: 't_cp_missed_1',
+      hostId: 'example-copilot',
+      payload: {
+        prompt: '继续处理示例任务',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    };
+    let pendingList = [{ turnId: missedEnv.turnId, sessionId: missedEnv.sessionId, envelope: missedEnv }];
+
+    const bridge = createCopilotHubBridge(
+      {
+        COPILOT_HUB_URL: 'https://hub.example.test',
+        COPILOT_HUB_HOST_ID: 'example-copilot',
+        COPILOT_HUB_HOST_TOKEN: 'tok-cp-reliable',
+        COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+      },
+      {
+        workspacesMap: { owner: wsDir },
+        getWorkspaceTree: () => [],
+        getMcpServers: async () => [],
+        fetchImpl: async (url) => {
+          if (url.endsWith('/api/hosts/heartbeat')) {
+            return { ok: true, status: 200, json: async () => ({ ok: true, pendingTurnCount: pendingList.length }) };
+          }
+          if (url.endsWith('/api/hosts/pending-turns')) {
+            return { ok: true, status: 200, json: async () => ({ ok: true, pendingTurns: [...pendingList] }) };
+          }
+          if (url.includes('/api/hosts/pending-turns/') && url.endsWith('/ack')) {
+            const tid = decodeURIComponent(url.split('/pending-turns/')[1].replace('/ack', ''));
+            ackedTurnIds.push(tid);
+            pendingList = pendingList.filter((p) => p.turnId !== tid);
+            return { ok: true, status: 200, json: async () => ({ ok: true, acked: true }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '{}' };
+        },
+        runner: {
+          async runTurn(opts) {
+            executedPrompts.push(opts.prompt);
+            return { text: '已恢复执行。' };
+          },
+        },
+      },
+    );
+    bridge.publishToSession = () => {};
+
+    await bridge.sendHeartbeat();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(executedPrompts, ['继续处理示例任务']);
+    assert.deepEqual(ackedTurnIds, ['t_cp_missed_1']);
+
+    // Duplicate delivery is ignored
+    await bridge.handleEnvelope(missedEnv);
+    assert.deepEqual(executedPrompts, ['继续处理示例任务']);
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('runner (SDK): Super Master localEditPolicy hard gate & reasoningEffort passthrough with fallback', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cp-sm-gate-'));
+  try {
+    const capturedSessionOpts = [];
+    const permissionResults = {};
+    let attempt = 0;
+
+    class FakeReasoningAndGateClient {
+      async start() {}
+      async stop() {}
+      async createSession(opts) {
+        attempt += 1;
+        capturedSessionOpts.push({ ...opts });
+        if (attempt === 1 && opts.reasoningEffort === 'xhigh') {
+          throw new Error('Model does not support reasoningEffort parameter');
+        }
+        return {
+          sessionId: `sdk-sm-${attempt}`,
+          on(cb) { this._cb = cb; return () => {}; },
+          async sendAndWait() {
+            permissionResults.edit = await opts.onPermissionRequest({ kind: 'write', toolName: 'edit' });
+            permissionResults.create = await opts.onPermissionRequest({ kind: 'write', toolName: 'create' });
+            permissionResults.powershell = await opts.onPermissionRequest({ kind: 'shell', toolName: 'powershell' });
+            permissionResults.shell = await opts.onPermissionRequest({ kind: 'shell' });
+            permissionResults.view = await opts.onPermissionRequest({ kind: 'read', toolName: 'view' });
+            permissionResults.grep = await opts.onPermissionRequest({ kind: 'read', toolName: 'grep' });
+            permissionResults.dispatch = await opts.onPermissionRequest({ kind: 'mcp', toolName: 'dispatch_task' });
+            permissionResults.directory = await opts.onPermissionRequest({ kind: 'mcp', toolName: 'get_global_directory' });
+            permissionResults.verify = await opts.onPermissionRequest({ kind: 'mcp', toolName: 'verify_task' });
+            this._cb({ type: 'assistant.message', data: { messageId: 'm-sm-1', content: '编排完成' } });
+            this._cb({ type: 'session.idle', data: {} });
+          },
+          async destroy() {},
+        };
+      }
+    }
+
+    const runner = createCopilotRunner({
+      engine: 'sdk',
+      ownerOnly: true,
+      sdkLoader: async () => ({ CopilotClient: FakeReasoningAndGateClient }),
+    });
+
+    const res = await runner.runTurn({
+      sessionId: 'hub-sm-gate-1',
+      prompt: '核查并派单',
+      workspaceDir: wsDir,
+      member: { memberId: 'owner', role: 'owner' },
+      executionMode: 'autopilot',
+      localEditPolicy: 'orchestrate_only',
+      reasoningEffort: 'xhigh',
+      onDelta: () => {},
+      onTool: () => {},
+    });
+
+    assert.equal(res.text, '编排完成');
+    assert.equal(capturedSessionOpts.length, 2, 'should retry createSession without reasoningEffort on unsupported error');
+    assert.equal(capturedSessionOpts[0].reasoningEffort, 'xhigh');
+    assert.equal(capturedSessionOpts[1].reasoningEffort, undefined);
+
+    for (const key of ['edit', 'create', 'powershell', 'shell']) {
+      assert.equal(permissionResults[key].kind, 'denied-by-permission-request-hook');
+      assert.equal(permissionResults[key].interrupt, false);
+      assert.match(permissionResults[key].message, /Read-only/);
+    }
+    assert.equal(permissionResults.view.kind, 'approve-once');
+    assert.equal(permissionResults.grep.kind, 'approve-once');
+    assert.equal(permissionResults.dispatch.kind, 'approve-once');
+    assert.equal(permissionResults.directory.kind, 'approve-once');
+    assert.equal(permissionResults.verify.kind, 'approve-once');
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+for (const mode of [
+  { executionMode: 'readonly' },
+  { executionMode: 'autopilot', localEditPolicy: 'orchestrate_only' },
+  { executionMode: 'autopilot', localEditPolicy: 'readonly' },
+]) {
+  for (const resume of [false, true]) {
+    test(`runner (SDK): restricted tool visibility and noninterrupting denial (${JSON.stringify(mode)}, resume=${resume})`, async () => {
+      let captured;
+      const readRequests = [
+        { kind: 'read', path: 'README.md' },
+        { kind: 'url', url: 'https://example.com' },
+        { kind: 'url', toolName: 'web_fetch' },
+        { kind: 'read', toolName: 'glob' },
+        { kind: 'read', toolName: 'grep' },
+        { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'get_file_contents', readOnly: true },
+        { kind: 'mcp', toolName: 'github-mcp-server-search_code' },
+        { kind: 'mcp', toolName: 'get_global_directory' },
+        { kind: 'mcp', toolName: 'dispatch_task' },
+      ];
+      const deniedRequests = [
+        { kind: 'write', toolName: 'view' },
+        { kind: 'shell', toolName: 'grep' },
+        { kind: 'url', toolName: 'powershell' },
+        { kind: 'mcp', toolName: 'github-mcp-server-create_issue', readOnly: true },
+        { kind: 'mcp', toolName: 'github-mcp-server-get_file_contents', readOnly: false },
+        { kind: 'mcp', toolName: 'unknown_tool' },
+        { kind: 'custom-tool', toolName: 'run_code' },
+        { kind: 'url', managedApprovalRequired: true },
+        { kind: 'read', requestSandboxBypass: true },
+      ];
+      class Client {
+        async start() {}
+        async stop() {}
+        async createSession(opts) { assert.equal(resume, false); return this.open(opts); }
+        async resumeSession(sid, opts) { assert.equal(sid, 'existing-restricted'); return this.open(opts); }
+        open(opts) {
+          captured = opts;
+          return {
+            sessionId: 'existing-restricted',
+            on(cb) { this.cb = cb; return () => {}; },
+            async sendAndWait() {
+              for (const req of deniedRequests) {
+                const result = await opts.onPermissionRequest(req);
+                assert.equal(result.kind, 'denied-by-permission-request-hook');
+                assert.equal(result.interrupt, false);
+                assert.match(result.message, /Continue/);
+                assert.deepEqual(Object.keys(result).sort(), ['interrupt', 'kind', 'message']);
+              }
+              for (const req of readRequests) {
+                assert.deepEqual(await opts.onPermissionRequest(req), { kind: 'approve-once' });
+              }
+              this.cb({ type: 'assistant.message', data: { content: 'Finished using read-only tools after denial.' } });
+            },
+          };
+        }
+      }
+      const runner = createCopilotRunner({
+        engine: 'sdk',
+        sessionMapPath: '',
+        sdkLoader: async () => ({ CopilotClient: Client }),
+        idleTimeoutMs: 0,
+      });
+      const result = await runner.runTurn({
+        ...mode,
+        sessionId: 'restricted-hub',
+        ...(resume ? { externalSessionId: 'existing-restricted' } : {}),
+        member: { role: 'owner' },
+        workspaceDir: os.tmpdir(),
+        prompt: 'Research only',
+        systemPrompt: 'Existing system instructions.',
+        hubTools: [
+          { name: 'dispatch_task', execute: async () => 'dispatched' },
+          { name: 'write_file', execute: async () => { throw new Error('Must never run'); } },
+        ],
+        onDelta() {},
+        onTool() {},
+        onApproval: async () => { throw new Error('Restricted requests must not open an approval prompt'); },
+      });
+      assert.match(result.text, /Finished using read-only tools after denial/);
+      for (const name of ['powershell', 'bash', 'shell', 'edit', 'create', 'write_file', 'delete_file', 'run_code', 'task']) {
+        assert.ok(captured.excludedTools.includes(name), name);
+      }
+      for (const name of ['view', 'glob', 'grep', 'web_fetch', 'dispatch_task', 'ask_agents']) {
+        assert.ok(!captured.excludedTools.includes(name), name);
+      }
+      assert.deepEqual(captured.tools.map((spec) => spec.name), ['dispatch_task']);
+      assert.deepEqual(captured.includedBuiltinAgents, []);
+      assert.equal(captured.systemMessage.mode, 'append');
+      assert.match(captured.systemMessage.content, /Existing system instructions/);
+      assert.match(captured.systemMessage.content, /Read-only local tool boundary/);
+      assert.equal(captured.hooks.onPreToolUse({ toolName: 'powershell' }).permissionDecision, 'ask');
+      assert.equal(captured.hooks.onPreToolUse({ toolName: 'view' }), undefined);
+    });
+  }
+}
+
+test('runner: game/no_tools create and resume disable all tools and cannot fall back to ACP', async (t) => {
+  const gameRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-game-scope-'));
+  t.after(() => fs.rmSync(gameRoot, { recursive: true, force: true }));
+  const scopes = [];
+  for (const resume of [false, true]) {
+    let captured;
+    let resumed = false;
+    class Client {
+      async start() {}
+      async stop() {}
+      async createSession(opts) { return this.open(opts); }
+      async resumeSession(sid, opts) {
+        assert.equal(sid, 'game-sdk');
+        resumed = true;
+        return this.open(opts);
+      }
+      open(opts) {
+        captured = opts;
+        return {
+          sessionId: 'game-sdk',
+          on() { return () => {}; },
+          async sendAndWait() {
+            const denied = await opts.onPermissionRequest({ kind: 'read', toolName: 'view' });
+            assert.equal(denied.kind, 'denied-by-permission-request-hook');
+            assert.equal(denied.interrupt, false);
+          },
+        };
+      }
+    }
+    const runner = createCopilotRunner({
+      engine: 'acp',
+      sessionStateRoot: path.join(gameRoot, 'session-state'),
+      sessionMapPath: '',
+      sdkLoader: async () => ({ CopilotClient: Client }),
+      spawnImpl() { throw new Error('Restricted ACP must route to SDK'); },
+    });
+    await runner.runTurn({
+      sessionId: 'game',
+      ...(resume ? { externalSessionId: 'game-sdk' } : {}),
+      executionMode: 'no_tools',
+      disableMcp: true,
+      member: { role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      hubTools: [{ name: 'get_global_directory' }],
+      onDelta() {},
+      onTool() {},
+    });
+    assert.deepEqual(captured.availableTools, []);
+    assert.deepEqual(captured.mcpServers, {});
+    assert.equal(captured.enableSessionStore, true);
+    assert.equal(resumed, resume);
+    scopes.push(captured.configDirectory);
+    assert.deepEqual(captured.includedBuiltinAgents, []);
+    assert.equal(captured.tools, undefined);
+    assert.equal(captured.skillDirectories, undefined);
+    assert.equal(captured.systemMessage.mode, 'replace');
+    assert.match(captured.systemMessage.content, /No-tools game isolation/);
+    assert.equal(captured.hooks.onPreToolUse({ toolName: 'view' }).permissionDecision, 'deny');
+  }
+  assert.equal(scopes[0], scopes[1]);
+  const unavailable = createCopilotRunner({
+    engine: 'acp',
+    sessionMapPath: '',
+    sdkLoader: async () => { throw new Error('Missing SDK'); },
+    spawnImpl() { throw new Error('Must not fall back'); },
+  });
+  await assert.rejects(unavailable.runTurn({
+    sessionId: 'restricted-no-sdk',
+    executionMode: 'readonly',
+    member: { role: 'owner' },
+    workspaceDir: os.tmpdir(),
+    onDelta() {},
+    onTool() {},
+  }), /Restricted tool modes require/);
+});
+
+for (const event of [
+  { type: 'session.error', data: { message: 'Operation cancelled by user' } },
+  { type: 'abort', data: { reason: 'user_abort' } },
+  { type: 'session.idle', data: { aborted: true } },
+  { type: 'session.autopilot_stopped', data: { reason: 'aborted' } },
+  { type: 'session.autopilot_stopped', data: { reason: 'error' } },
+  { type: 'session.autopilot_stopped', data: { reason: 'background_timeout' } },
+]) {
+  test(`runner (SDK): terminal ${event.type} never returns partial output as success`, async () => {
+    class Client {
+      async start() {}
+      async stop() {}
+      async createSession() {
+        return {
+          sessionId: 'aborted-sdk',
+          on(cb) { this.cb = cb; return () => {}; },
+          async sendAndWait() {
+            this.cb({ type: 'assistant.message_delta', data: { deltaContent: 'Partial response' } });
+            this.cb(event);
+          },
+        };
+      }
+    }
+    const runner = createCopilotRunner({ engine: 'sdk', sessionMapPath: '', sdkLoader: async () => ({ CopilotClient: Client }) });
+    await assert.rejects(runner.runTurn({
+      sessionId: 'aborted',
+      member: { role: 'owner' },
+      workspaceDir: os.tmpdir(),
+      onDelta() {},
+      onTool() {},
+    }), /cancelled|abort|error|timeout/i);
+  });
+}
+
+test('copilot-worker watcher suppresses intermediate events.jsonl mirroring while session is externally draining and avoids retroactive dump', async () => {
+  const tmpStateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-watch-drain-'));
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-watch-ws-'));
+  try {
+    const copilotSid = 'sess-watch-drain-1';
+    const sessDir = path.join(tmpStateRoot, copilotSid);
+    fs.mkdirSync(sessDir, { recursive: true });
+    const eventsPath = path.join(sessDir, 'events.jsonl');
+    fs.writeFileSync(
+      eventsPath,
+      `${JSON.stringify({ id: 'u1', type: 'user.message', timestamp: new Date().toISOString(), data: { content: 'start' } })}\n`,
+      'utf8',
+    );
+
+    const published = [];
+    const bridge = createCopilotHubBridge(
+      {
+        COPILOT_HUB_URL: 'https://hub.example',
+        COPILOT_HUB_HOST_ID: 'watch-host',
+        COPILOT_HUB_HOST_TOKEN: 'tok',
+        COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+        COPILOT_SESSION_STATE_ROOT: tmpStateRoot,
+      },
+      {
+        externalDrainingSessions: new Set(['s_hub_drain']),
+        runner: { runTurn: async () => ({ text: 'ok' }) },
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      },
+    );
+    bridge.publishToSession = (sessionId, type, turnId, payload) => {
+      published.push({ sessionId, type, turnId, payload });
+    };
+
+    try {
+      bridge.onSessionBound(copilotSid, 's_hub_drain');
+
+      // Append an intermediate assistant.message while externalDrainingSessions owns s_hub_drain
+      fs.appendFileSync(
+        eventsPath,
+        `${JSON.stringify({ id: 'a_mid', type: 'assistant.message', timestamp: new Date().toISOString(), data: { messageId: 'm_mid', content: '中间进度更新' } })}\n`,
+        'utf8',
+      );
+      await new Promise((r) => setTimeout(r, 1750));
+      assert.equal(
+        published.filter((p) => p.type === 'session.message').length,
+        0,
+        'watcher must not mirror intermediate assistant.message while externally draining',
+      );
+
+      // Clear external draining -> previously seen intermediate message must NOT be retroactively dumped
+      bridge.clearExternalDrainingSession('s_hub_drain');
+      await new Promise((r) => setTimeout(r, 1750));
+      assert.equal(
+        published.filter((p) => p.type === 'session.message').length,
+        0,
+        'cleared draining session must not retroactively emit intermediate messages',
+      );
+
+      // A genuinely new message after drain completes IS mirrored normally
+      fs.appendFileSync(
+        eventsPath,
+        `${JSON.stringify({ id: 'a_after', type: 'assistant.message', timestamp: new Date().toISOString(), data: { messageId: 'm_after', content: '空闲后本地新消息' } })}\n`,
+        'utf8',
+      );
+      await new Promise((r) => setTimeout(r, 1750));
+      const mirrored = published.filter((p) => p.type === 'session.message');
+      assert.equal(mirrored.length, 1);
+      assert.equal(mirrored[0].payload.message.content, '空闲后本地新消息');
+    } finally {
+      bridge.stop();
+    }
+  } finally {
+    fs.rmSync(tmpStateRoot, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+
+
+

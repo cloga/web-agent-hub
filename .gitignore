@@ -1,0 +1,14 @@
+node_modules/
+.hub-uploads/
+.env
+.env.local
+.env.*.local
+.env.copilot-worker
+.azure/
+dist/
+adapters/dsh-plugin/lib/
+web/releases/
+*.tgz
+.DS_Store
+Thumbs.db
+local.settings.json

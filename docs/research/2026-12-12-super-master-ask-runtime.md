@@ -1,0 +1,13 @@
+# Super Master ask runtime isolation
+
+- verified_at: 2026-12-12
+- recheck_trigger: Copilot SDK protocol, MCP discovery or session detach changes; DSH exposes per-agent MCP configuration.
+- related_assets: `ask-client-pool.mjs`, `ask-mcp-scope.mjs`, `ask-runner.test.mjs`, `dsh-plugin.test.mjs`.
+
+**References:** [Copilot SDK client](https://github.com/github/copilot-sdk/blob/main/nodejs/src/client.ts), [Node.js timers](https://nodejs.org/api/timers.html), [Generic Pool lifecycle](https://github.com/coopernurse/node-pool#documentation). A Windows probe on SDK 1.0.34 / bundled runtime 1.0.112 verified that `enableConfigDiscovery: false` alone still exposes user `mcp-config.json`. An empty session config directory plus an explicit server map yielded exactly `[]` and `["target"]` in the passive MCP inventory. Non-persistent sessions detached in about 1.1 seconds, so cleanup has a three-second cap; `deleteSession()` reported no session file with session storage disabled.
+
+**Adopted:** Both dispatch modes carry a deadline, a relative budget, and any validated reasoning override. The host takes the earlier limit and binds both execution and reply to it. The API rejects expired deadline-aware success receipts while preserving the legacy receipt contract for older hosts. Each ask gets a fresh non-persistent SDK session; only the process is leased, exclusively, with a three-process limit and 30-second idle expiry. Reuse requires the same member, workspace, CLI, Copilot config, selected MCP definition, profile selectors, and hashed effective environment. Abort and unhealthy sessions retire the process. A stale connection can be rebuilt once before a prompt is sent, never replayed after sending.
+
+**Rejected:** Ambient MCP discovery, bulk-loading then hiding tools, sharing a client between credential profiles, and resuming ask transcripts. Only exact, enabled definitions in local `mcp-config.json` are eligible for targeted Copilot asks; ambient builtin/plugin definitions and existing runtime-owned OAuth state are not imported. The standalone runtime rejects CLI-only MCP switches; the session config and explicit disabled builtins provide the runtime-side boundary.
+
+**DSH limitation:** Cordis exposes agent tool restrictions and cancellation but no per-agent MCP lifecycle override or reasoning-effort setter. Untargeted asks use a request-owned agent without the default preset, restrict model access to builtin read tools, and dispose the agent even if creation completes after cancellation. They do not stop globally installed services. Targeted MCP asks fail closed before opening an agent and require a scoped Copilot worker.

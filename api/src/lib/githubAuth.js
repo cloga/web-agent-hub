@@ -1,0 +1,102 @@
+'use strict';
+
+const { isObject, uuid, display } = require('./azureAuth');
+
+const PROFILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
+const PROFILE_STATUSES = new Set(['authenticated', 'auth_required', 'error']);
+const OPERATION_STATUSES = new Set(['pending', 'code_ready', 'succeeded', 'failed', 'cancelled', 'timed_out']);
+const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
+const ERRORS = new Set(['cli_unavailable', 'auth_required', 'login_failed', 'timeout', 'cancelled',
+  'invalid_profile', 'operation_failed', 'profile_busy', 'default_profile_forbidden', 'github_operation_failed']);
+
+function isValidProfileId(value) {
+  return typeof value === 'string' && PROFILE_RE.test(value) && !['default', 'native'].includes(value.toLowerCase());
+}
+function timestamp(value) {
+  if (typeof value !== 'string' || value.length > 40 || !Number.isFinite(Date.parse(value))) return null;
+  return new Date(value).toISOString();
+}
+function login(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/.test(value)
+    && !/^(?:github_pat|gh[pousr]_)/i.test(value) ? value : '';
+}
+function sanitizeGithubAuth(raw) {
+  if (!isObject(raw)) return null;
+  const profiles = [], seen = new Set();
+  for (const item of (Array.isArray(raw.profiles) ? raw.profiles.slice(0, 64) : [])) {
+    if (!isObject(item) || !isValidProfileId(item.profileId) || seen.has(item.profileId)) continue;
+    seen.add(item.profileId);
+    const identity = login(item.login);
+    const validHost = item.host === 'github.com';
+    const status = PROFILE_STATUSES.has(item.status) ? item.status : 'error';
+    profiles.push({
+      profileId: item.profileId,
+      status: status === 'authenticated' && (!identity || !validHost) ? 'error' : status,
+      login: validHost ? identity : '', host: 'github.com', checkedAt: timestamp(item.checkedAt),
+    });
+    if (profiles.length === 16) break;
+  }
+  return { cliAvailable: raw.cliAvailable === true, checkedAt: timestamp(raw.checkedAt), profiles };
+}
+function githubDirectorySummary(raw) {
+  return sanitizeGithubAuth(raw);
+}
+function normalizeRepo(raw, wildcard = false) {
+  if (typeof raw !== 'string' || raw.length > 140) return '';
+  const value = raw.toLowerCase();
+  const parts = value.split('/');
+  if (parts.length !== 2 || !/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(parts[0])) return '';
+  if (wildcard && parts[1] === '*') return value;
+  return /^[a-z0-9._-]{1,100}$/.test(parts[1]) && !['.', '..'].includes(parts[1])
+    && !parts[1].endsWith('.git') ? value : '';
+}
+function sanitizeGithubConfig(raw) {
+  const invalid = () => { throw Object.assign(new Error('Invalid GitHub configuration.'), { code: 'invalid_github_config' }); };
+  if (!isObject(raw) || !isObject(raw.bindings) || Object.keys(raw.bindings).length > 64) return invalid();
+  const bindings = {};
+  for (const [name, value] of Object.entries(raw.bindings)) {
+    const repo = normalizeRepo(name, true);
+    if (!repo || !isObject(value) || !isValidProfileId(value.profileId) || Object.hasOwn(bindings, repo)) return invalid();
+    bindings[repo] = { profileId: value.profileId };
+  }
+  return { bindings };
+}
+function resolveGithubBindingForRepo(raw, name) {
+  const repo = normalizeRepo(name);
+  const bindings = isObject(raw?.bindings) ? raw.bindings : raw;
+  if (!repo || !isObject(bindings)) return null;
+  const key = Object.hasOwn(bindings, repo) ? repo : `${repo.split('/')[0]}/*`;
+  if (!Object.hasOwn(bindings, key)) return null;
+  return sanitizeGithubConfig({ bindings: { [key]: bindings[key] } }).bindings[key];
+}
+function safeOperationStatus(raw, record) {
+  if (!isObject(raw) || !OPERATION_STATUSES.has(raw.status)) return null;
+  const safe = {
+    operationId: record.operationId, hostId: record.hostId, profileId: record.profileId,
+    status: raw.status, expiresAt: record.expiresAt,
+    ...(record.sessionId ? { sessionId: record.sessionId } : {}),
+    ...(record.repo ? { repo: record.repo } : {}),
+  };
+  if (raw.status === 'code_ready') {
+    if (record.action !== 'login' || raw.verificationUri !== 'https://github.com/login/device'
+      || typeof raw.userCode !== 'string' || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(raw.userCode)) return null;
+    safe.verificationUri = 'https://github.com/login/device';
+    safe.userCode = raw.userCode;
+  }
+  if (ERRORS.has(raw.error)) safe.error = raw.error;
+  if (raw.status === 'succeeded') {
+    if (isObject(raw.profile) && raw.profile.profileId === record.profileId) {
+      safe.profile = sanitizeGithubAuth({ profiles: [raw.profile] }).profiles[0];
+    }
+    if (record.action === 'login' && (!safe.profile || safe.profile.status !== 'authenticated' || !safe.profile.login)) return null;
+    if (raw.profile !== undefined && (!safe.profile || raw.profile.profileId !== record.profileId)) return null;
+  }
+  return safe;
+}
+
+module.exports = {
+  isObject, uuid, display, isValidProfileId, timestamp, normalizeRepo,
+  safeLogin: login,
+  sanitizeGithubAuth, githubDirectorySummary, sanitizeGithubConfig, resolveGithubBindingForRepo,
+  PROFILE_STATUSES, OPERATION_STATUSES, TERMINAL, safeOperationStatus,
+};

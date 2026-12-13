@@ -1,0 +1,19 @@
+{
+  "name": "copilot-web-agent-hub-worker",
+  "version": "0.2.70",
+  "private": true,
+  "description": "Outbound-only local GitHub Copilot CLI/SDK worker for Web Agent Hub.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "start:auto": "node src/supervisor.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "optionalDependencies": {
+    "@github/copilot-sdk": "^1.0.34"
+  }
+}

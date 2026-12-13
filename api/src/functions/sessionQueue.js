@@ -1,0 +1,559 @@
+'use strict';
+
+const { app } = require('@azure/functions');
+const { authenticateMemberRequest, canMemberAccessSession, findMemberById } = require('../lib/auth');
+const { getStore } = require('../lib/store');
+const { EVENT_TYPES, buildEnvelope, sessionGroup, sanitizeId } = require('../lib/protocol');
+const { sendToGroup } = require('../lib/webPubSub');
+const {
+  createQueueService,
+  queueSnapshot,
+  QueueError,
+  ORPHAN_GRACE_MS,
+  ORPHAN_IDLE_GRACE_MS,
+  ORPHAN_IDLE_CONFIRM_MS,
+  DRAIN_RECOVERY_GRACE_MS,
+  STALE_ACTIVE_TURN_TTL_MS,
+} = require('../lib/sessionQueue');
+const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+
+const GLOBAL_BLOB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+const STALE_OUTBOX_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+const RECENT_SESSION_WINDOW_MS = ORPHAN_GRACE_MS + 5 * 60 * 1000;
+const recoveryHousekeepingState = new WeakMap();
+
+function getRecoveryHousekeeping(store) {
+  let state = recoveryHousekeepingState.get(store);
+  if (!state) {
+    state = {
+      lastBlobCleanupAt: -Infinity,
+      blobCleanupInFlight: false,
+      lastHostStaleSweepAt: new Map(),
+    };
+    recoveryHousekeepingState.set(store, state);
+  }
+  return state;
+}
+
+async function broadcastQueue(snapshot) {
+  const result = await sendToGroup({
+    group: sessionGroup(snapshot.sessionId),
+    message: buildEnvelope(EVENT_TYPES.SESSION_QUEUE_UPDATED, snapshot, { sessionId: snapshot.sessionId }),
+  });
+  if (!result.sent) console.warn('[session.queue] Realtime broadcast unavailable; clients will reconcile by polling.', result.reason || result.status);
+}
+
+async function isReadonlyWatchSession(store, session) {
+  if (!session.dshSessionId || session.kind === 'room') return false;
+  const host = (await store.listHosts()).find((item) => item.hostId === session.hostId);
+  return host?.adapterType === 'copilot-cli' && (host.workspaceTree || []).some((workspace) =>
+    (workspace.sessions || []).some((item) => item.sessionId === session.dshSessionId));
+}
+
+async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false) {
+  if (await isReadonlyWatchSession(store, session)) return null;
+  if (session.sessionRole === VERIFIER_ROLE) {
+    if (!allowLiveVerifier || session.archivedAt || !session.isSuperMaster || !session.verificationRunId
+      || envelope?.turnId !== sanitizeId(`t_${session.verificationRunId}`)
+      || envelope?.payload?.executionMode !== 'readonly' || envelope.payload.autoApprove !== false
+      || envelope.payload.localEditPolicy !== 'orchestrate_only' || envelope.payload.isSuperMaster !== true) return null;
+    const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
+    if (!workOrder || workOrder.verificationRunId !== session.verificationRunId
+      || workOrder.verifierSessionId !== session.sessionId || workOrder.verifierHostId !== targetHostId
+      || !['preparing', 'verifying'].includes(workOrder.verificationStatus)) return null;
+  }
+  const member = findMemberById(memberId);
+  if (!member) return null;
+  const nodes = await store.listAgentNodes();
+  const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) return null;
+  if (targetHostId && !canMemberAccessSession(member, { ...session, kind: 'direct', hostId: targetHostId },
+    nodeMap.get(targetHostId) || null, nodeMap)) return null;
+  if (targetHostId) {
+    const host = (await store.listHosts()).find((host) => host.hostId === targetHostId);
+    const node = nodeMap.get(targetHostId);
+    if (!host || node?.enabled === false) return null;
+    const pid = envelope?.payload?.participantId;
+    const target = session.kind === 'room' ? session.participantConfigs?.[pid] || {} : session;
+    if (session.kind === 'room' && (!pid || !session.participants?.includes(pid)
+      || (target.hostId || pid) !== targetHostId)) return null;
+    if (session.kind !== 'room' && session.hostId !== targetHostId) return null;
+    const path = envelope?.payload?.workspacePath || '';
+    const binding = envelope?.payload?.queueBinding;
+    if (binding && (binding.workspaceId !== (target.workspaceId || '')
+      || binding.workspacePath !== (target.workspacePath || '')
+      || binding.dshSessionId !== (session.kind === 'room' ? '' : session.dshSessionId || ''))) return null;
+    const currentTarget = binding && session.kind === 'room'
+      ? require('./sessions').buildParticipantInfos([pid], new Map([[targetHostId, host]]), nodeMap,
+        session.participantConfigs, { projectRepo: session.projectRepo, member })[0] : target;
+    const workspaceId = currentTarget.workspaceId || '';
+    if (workspaceId === '__ungrouped__' && session.kind !== 'room' && session.dshSessionId
+      && envelope?.payload?.dshSessionId === session.dshSessionId && !path && !target.workspacePath) return member;
+    if (path !== (currentTarget.workspacePath || '')) return null;
+    if (path || workspaceId || currentTarget.workspacePath) {
+      const workspace = (host.workspaceTree || []).find((ws) =>
+        (!workspaceId || ws.workspaceId === workspaceId)
+        && (!path || ws.path === path)
+        && (!currentTarget.workspacePath || ws.path === currentTarget.workspacePath));
+      if (!workspace || !canMemberAccessSession(member, {
+        ...session, kind: 'direct', hostId: targetHostId, workspaceId: workspace.workspaceId,
+      }, node || null, nodeMap)) return null;
+    }
+  }
+  return member;
+}
+
+function serviceFor(store) {
+  return createQueueService({
+    store,
+    resolveMember: (...args) => resolveQueueMember(store, ...args),
+    publish: broadcastQueue,
+    submit: (...args) => require('./sessions').submitTurnForMember(...args),
+    dispatch: (store, hostId, envelope, options) => require('./sessions').dispatchTurnStartReliably(store, hostId, {
+      ...envelope, payload: { ...envelope.payload, queueManaged: true },
+    }, { ttlMs: 7 * 86400000, registerActive: false, ...options }),
+  });
+}
+
+async function filterQueuePendingTurns(store, records) {
+  const allowed = [];
+  for (const record of records) {
+    const session = record.sessionId ? await store.getSession(record.sessionId) : null;
+    const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
+    const active = session?.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
+    const managed = record.envelope?.payload?.queueManaged || ref || active;
+    if (managed) {
+      const { result: authorized } = await store.mutateSession(record.sessionId, async (current) => {
+        const currentRef = current.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
+        const currentActive = current.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
+        const liveVerifier = Boolean(current.verificationRunId
+          && current.queueActiveTurns?.[record.turnId]?.serverVerifierRunId === current.verificationRunId);
+        const steeredBy = currentRef?.steeredBy || current.queueActiveTurns?.[record.turnId]?.steeredBy;
+        if ((!currentRef && !currentActive) || currentRef?.deniedAt
+          || current.queueActiveTurns?.[record.turnId]?.cancelRequestedAt || !await resolveQueueMember(store,
+          currentRef?.memberId || record.envelope?.payload?.member?.memberId, current, record.hostId, record.envelope, liveVerifier)
+          || (steeredBy && !await resolveQueueMember(store, steeredBy, current, record.hostId, record.envelope))) {
+          return { abort: true };
+        }
+        return { patch: { queueActiveTurns: current.queueActiveTurns || {} }, result: true };
+      });
+      if (!authorized) {
+        await serviceFor(store).denyPending(record.sessionId, record.hostId, record.turnId,
+          ref?.memberId || record.envelope?.payload?.member?.memberId);
+        console.warn('[session.queue] Pending delivery excluded by current authorization.', record.sessionId, record.turnId);
+        continue;
+      }
+    }
+    allowed.push(record);
+  }
+  return allowed;
+}
+
+async function drainSessionQueue(store, sessionId) {
+  return serviceFor(store).drain(sessionId);
+}
+
+async function submitSessionTurn(store, sessionId, member, body, options) {
+  try {
+    return await serviceFor(store).submitImmediate(sessionId, member, body, options);
+  } catch (error) {
+    if (error instanceof QueueError) return errorResponse(error);
+    throw error;
+  }
+}
+
+const TURN_ID_EPOCH_RE = /^t_(\d{13})_/;
+
+function resolveActiveTurnTimestampMs(turnId, turn) {
+  const delivered = turn?.deliveredAt ? Date.parse(turn.deliveredAt) : NaN;
+  if (Number.isFinite(delivered)) return delivered;
+  const created = turn?.createdAt ? Date.parse(turn.createdAt) : NaN;
+  if (Number.isFinite(created)) return created;
+  const match = TURN_ID_EPOCH_RE.exec(String(turnId || ''));
+  return match ? Number(match[1]) : NaN;
+}
+
+function isPriorDirectOrphan(otherTurnId, otherTurn, parentTurnId, parentTurn) {
+  if (!otherTurn || !parentTurn) return false;
+  if (otherTurn.cancelRequestedAt) return false;
+  if (otherTurn.parentTurnIds?.includes(parentTurnId)) return false;
+  const otherTs = resolveActiveTurnTimestampMs(otherTurnId, otherTurn);
+  const parentTs = resolveActiveTurnTimestampMs(parentTurnId, parentTurn);
+  if (Number.isFinite(otherTs) && Number.isFinite(parentTs)) {
+    return otherTs < parentTs;
+  }
+  return !Number.isFinite(otherTs) && Number.isFinite(parentTs);
+}
+
+async function settleSessionQueue(store, sessionId, turnIds, hostId) {
+  const service = serviceFor(store);
+  const parentTurnId = turnIds[0];
+  const priorOrphanTurnIds = [];
+  if (parentTurnId && hostId) {
+    const current = await store.getSession(sessionId);
+    if (current && current.kind !== 'room' && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
+      const parentTurn = current.queueActiveTurns[parentTurnId];
+      const outboxSet = new Set(
+        (current.queueOutbox || []).filter((entry) => entry.hostId === hostId).map((entry) => entry.turnId),
+      );
+      const handled = new Set(turnIds);
+      for (const [otherId, otherTurn] of Object.entries(current.queueActiveTurns || {})) {
+        if (handled.has(otherId) || otherTurn?.hostId !== hostId || outboxSet.has(otherId)) continue;
+        if (!isPriorDirectOrphan(otherId, otherTurn, parentTurnId, parentTurn)) continue;
+        if (await store.getPendingTurn(hostId, otherId)) continue;
+        priorOrphanTurnIds.push(otherId);
+      }
+    }
+  }
+  await service.settle(sessionId, turnIds, hostId, { priorOrphanTurnIds });
+  // Host retrying a terminal report is safe: the successor was registered by the same CAS that consumed its item.
+  try {
+    await service.drain(sessionId);
+  } catch (error) {
+    // The terminal report is already persisted; retrying it cannot repair a rejected queued send.
+    console.error('[session.queue] Continuation failed; retained for heartbeat recovery.', sessionId, error.message);
+  }
+}
+
+async function recoverHostQueues(store, hostId, {
+  idle = false,
+  activeSessionIds = null,
+  activeTurnIds = null,
+  hostStartedAt = '',
+  now = Date.now(),
+  orphanIdleGraceMs = ORPHAN_IDLE_GRACE_MS,
+  orphanIdleConfirmMs = ORPHAN_IDLE_CONFIRM_MS,
+  forceBlobCleanup = false,
+  forceStaleSweep = false,
+} = {}) {
+  const housekeeping = getRecoveryHousekeeping(store);
+  const blobCleanupDue = forceBlobCleanup
+    || (!housekeeping.blobCleanupInFlight && (now - housekeeping.lastBlobCleanupAt) >= GLOBAL_BLOB_CLEANUP_INTERVAL_MS);
+  if (blobCleanupDue) {
+    housekeeping.blobCleanupInFlight = true;
+    try {
+      await store.cleanupQueueOutboxBlobs('', now - ORPHAN_GRACE_MS);
+      housekeeping.lastBlobCleanupAt = now;
+    } catch (error) {
+      console.error('[session.queue] Abandoned payload Blob cleanup failed; heartbeat will retry.', error.message);
+    } finally {
+      housekeeping.blobCleanupInFlight = false;
+    }
+  }
+  const activeSessionSet = activeSessionIds instanceof Set
+    ? activeSessionIds
+    : (Array.isArray(activeSessionIds) ? new Set(activeSessionIds.filter(Boolean).map(String)) : null);
+  const activeTurnSet = activeTurnIds instanceof Set
+    ? activeTurnIds
+    : (Array.isArray(activeTurnIds) ? new Set(activeTurnIds.filter(Boolean).map(String)) : null);
+  const hostStartedMs = hostStartedAt ? Date.parse(hostStartedAt) : NaN;
+  const lastHostSweepAt = housekeeping.lastHostStaleSweepAt.get(hostId) ?? -Infinity;
+  const shouldSweepStaleSessions = forceStaleSweep
+    || (now - lastHostSweepAt) >= STALE_OUTBOX_SWEEP_INTERVAL_MS;
+  const sessions = await store.listSessionsForMember('', true);
+  let sweptStaleSessions = true;
+  for (const session of sessions) {
+    const assigned = session.hostId === hostId || (session.kind === 'room'
+      && (session.participants || []).some((pid) => (session.participantConfigs?.[pid]?.hostId || pid) === hostId));
+    if (!assigned) continue;
+    const hasQueueState = Boolean(
+      (session.queuedTurns || []).length
+      || (session.queueOutbox || []).length
+      || session.queueDispatch?.inputOutboxId
+      || session.queueDispatch?.outboxId
+      || Object.keys(session.queueActiveTurns || {}).length,
+    );
+    const updatedMs = session.updatedAt ? Date.parse(session.updatedAt) : NaN;
+    const isRecentSession = !Number.isFinite(updatedMs) || (now - updatedMs) <= RECENT_SESSION_WINDOW_MS;
+    if (!hasQueueState && !isRecentSession && !shouldSweepStaleSessions) continue;
+    try {
+      await serviceFor(store).cleanupOutboxes(session.sessionId);
+      if (hasQueueState) {
+        if (session.kind !== 'room' && session.hostId === hostId) {
+          const hasForeignActive = Object.values(session.queueActiveTurns || {}).some((turn) => turn?.hostId !== hostId);
+          const hasForeignOutbox = (session.queueOutbox || []).some((entry) => entry?.hostId !== hostId);
+          if (hasForeignActive || hasForeignOutbox) {
+            const { session: cleaned, result: reclaimed } = await store.mutateSession(session.sessionId, (latest) => {
+              if (latest.kind === 'room' || latest.hostId !== hostId) return { abort: true, result: null };
+              const nextActive = {};
+              const removedTurns = [];
+              const foreignHosts = new Set();
+              for (const [id, turn] of Object.entries(latest.queueActiveTurns || {})) {
+                if (turn?.hostId === hostId) nextActive[id] = turn;
+                else {
+                  removedTurns.push(id);
+                  if (turn?.hostId) foreignHosts.add(turn.hostId);
+                }
+              }
+              const nextOutbox = [];
+              const droppedOutboxIds = [];
+              for (const entry of latest.queueOutbox || []) {
+                if (entry?.hostId === hostId) nextOutbox.push(entry);
+                else {
+                  if (entry?.outboxId) droppedOutboxIds.push(entry.outboxId);
+                  if (entry?.hostId) foreignHosts.add(entry.hostId);
+                }
+              }
+              if (!removedTurns.length && !droppedOutboxIds.length) return { abort: true, result: null };
+              return {
+                patch: {
+                  queueActiveTurns: nextActive,
+                  queueOutbox: nextOutbox,
+                  queueVersion: Number(latest.queueVersion || 0) + 1,
+                },
+                result: { removedTurns, droppedOutboxIds, foreignHosts: [...foreignHosts] },
+              };
+            });
+            if (reclaimed) {
+              console.warn('[session.queue] Reclaimed foreign-host orphaned active turns after host switch.', session.sessionId, reclaimed.removedTurns);
+              for (const foreignHostId of reclaimed.foreignHosts) {
+                await store.deletePendingTurnsForSession(foreignHostId, session.sessionId).catch(() => {});
+              }
+              if (typeof store.deleteQueueOutbox === 'function') {
+                for (const outboxId of reclaimed.droppedOutboxIds) {
+                  await store.deleteQueueOutbox(session.sessionId, outboxId).catch(() => {});
+                }
+              }
+              await broadcastQueue(queueSnapshot(cleaned));
+            }
+          }
+        }
+        const sessionListedActive = activeSessionSet !== null && activeSessionSet.has(session.sessionId);
+        const sessionIdle = activeSessionSet !== null ? !sessionListedActive : Boolean(idle);
+        const activeForHost = Object.entries(session.queueActiveTurns || {}).filter(([, turn]) => turn.hostId === hostId);
+        for (const [turnId, turn] of activeForHost) {
+          if (turn.idleObservedAt && (!sessionIdle || activeTurnSet?.has(turnId))) {
+            await store.mutateSession(session.sessionId, (latest) => {
+              const current = latest.queueActiveTurns?.[turnId];
+              if (current?.hostId !== hostId || !current.idleObservedAt) return { abort: true };
+              const { idleObservedAt, ...active } = current;
+              return { patch: { queueActiveTurns: { ...latest.queueActiveTurns, [turnId]: active } } };
+            });
+          }
+        }
+        for (const [turnId] of activeForHost) {
+          const pending = await store.getPendingTurn(hostId, turnId);
+          if (pending) await filterQueuePendingTurns(store, [pending]);
+        }
+        const messages = activeForHost.length ? await store.listMessages(session.sessionId, 500) : [];
+        const receipts = new Map(messages.filter((m) => m.role === 'assistant' || m.role === 'system').map((m) => [m.turnId, m]));
+        if (sessionIdle) {
+          for (const [turnId, turn] of activeForHost) {
+            if (activeTurnSet && activeTurnSet.has(turnId)) continue;
+            if (turn.cancelRequestedAt && !receipts.has(turnId) && !await store.getPendingTurn(hostId, turnId)) {
+              const receipt = await store.appendMessage(session.sessionId, {
+                messageId: `m_cancel_${turnId}`, turnId, role: 'system', status: 'cancelled',
+                content: '回合已取消（宿主机已确认空闲）。', createdAt: turn.cancelRequestedAt,
+              });
+              receipts.set(turnId, receipt);
+            }
+          }
+        }
+        for (const [turnId] of activeForHost) {
+          const receipt = receipts.get(turnId);
+          if (receipt) {
+            const result = await require('./sessions').handleAppendMessage({
+              params: { sessionId: session.sessionId },
+              json: async () => receipt,
+            }, { authenticatedHost: { hostId }, persistedMessage: receipt });
+            if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
+          }
+        }
+        if (sessionIdle) {
+          const candidates = Object.entries(session.queueActiveTurns || {}).filter(([turnId, turn]) =>
+            turn.hostId === hostId && turn.parentTurnIds?.length && !(activeTurnSet && activeTurnSet.has(turnId)));
+          if (candidates.length) {
+            const terminal = new Set(receipts.keys());
+            const settledSteers = [];
+            for (const [turnId, turn] of candidates) {
+              if (turn.parentTurnIds.every((parent) => terminal.has(parent))
+                && !await store.getPendingTurn(hostId, turnId)) settledSteers.push(turnId);
+            }
+            if (settledSteers.length) {
+              console.warn('[session.queue] Idle host confirmed steering ended without a separate terminal receipt.', session.sessionId);
+              // Replay the parent receipt through the shared room and queue terminal path.
+              for (const [parentId, receipt] of receipts) {
+                const steeredTurnIds = settledSteers.filter((id) =>
+                  session.queueActiveTurns[id].parentTurnIds.includes(parentId));
+                if (!steeredTurnIds.length) continue;
+                const result = await require('./sessions').handleAppendMessage({
+                  params: { sessionId: session.sessionId },
+                  json: async () => ({ ...receipt, steeredTurnIds }),
+                }, { authenticatedHost: { hostId }, persistedMessage: receipt });
+                if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
+              }
+            }
+          }
+        }
+        const outboxTurnIds = new Set(
+          (session.queueOutbox || []).filter((entry) => entry.hostId === hostId).map((entry) => entry.turnId),
+        );
+        for (const [turnId, turn] of activeForHost) {
+          if (receipts.has(turnId) || turn.cancelRequestedAt || turn.parentTurnIds?.length) continue;
+          if (outboxTurnIds.has(turnId)) continue;
+          if (activeTurnSet && activeTurnSet.has(turnId)) continue;
+          if (await store.getPendingTurn(hostId, turnId)) continue;
+          const turnTs = resolveActiveTurnTimestampMs(turnId, turn);
+          const idleConfirmed = sessionIdle && (
+            !Number.isFinite(turnTs) || (now - turnTs) >= orphanIdleGraceMs
+          );
+          const hostRestartedPastDrain = Number.isFinite(hostStartedMs)
+            && Number.isFinite(turnTs)
+            && (hostStartedMs - turnTs) >= DRAIN_RECOVERY_GRACE_MS
+            && !sessionListedActive;
+          const stalePastHardLimit = Number.isFinite(turnTs)
+            && (now - turnTs) >= STALE_ACTIVE_TURN_TTL_MS;
+          if (!idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) continue;
+          if (idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) {
+            const observedMs = Date.parse(turn.idleObservedAt || '');
+            if (!Number.isFinite(observedMs)) {
+              await store.mutateSession(session.sessionId, (latest) => {
+                const current = latest.queueActiveTurns?.[turnId];
+                if (current?.hostId !== hostId || current.cancelRequestedAt || current.parentTurnIds?.length
+                  || Number.isFinite(Date.parse(current.idleObservedAt || ''))
+                  || latest.queueOutbox?.some((entry) => entry.hostId === hostId && entry.turnId === turnId)) {
+                  return { abort: true };
+                }
+                return { patch: { queueActiveTurns: {
+                  ...latest.queueActiveTurns, [turnId]: { ...current, idleObservedAt: new Date(now).toISOString() },
+                } } };
+              });
+              continue;
+            }
+            if (now - observedMs < orphanIdleConfirmMs) continue;
+            const latest = await store.getSession(session.sessionId);
+            const current = latest?.queueActiveTurns?.[turnId];
+            if (current?.hostId !== hostId || current.cancelRequestedAt
+              || current.idleObservedAt !== turn.idleObservedAt
+              || await store.getPendingTurn(hostId, turnId)) continue;
+          }
+          console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
+          const receipt = await store.appendMessage(session.sessionId, {
+            messageId: `m_orphan_${turnId}`,
+            turnId,
+            role: 'system',
+            status: 'failed',
+            content: '上一回合因宿主机重启或中断未返回结果，已自动清理并继续后续队列。',
+            createdAt: new Date(now).toISOString(),
+          });
+          receipts.set(turnId, receipt);
+          const result = await require('./sessions').handleAppendMessage({
+            params: { sessionId: session.sessionId },
+            json: async () => receipt,
+          }, { authenticatedHost: { hostId }, persistedMessage: receipt });
+          if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
+        }
+        await drainSessionQueue(store, session.sessionId);
+      }
+    } catch (error) {
+      sweptStaleSessions = false;
+      console.error('[session.queue] Host heartbeat recovery failed.', session.sessionId, error.message);
+    }
+  }
+  if (shouldSweepStaleSessions && sweptStaleSessions) {
+    housekeeping.lastHostStaleSweepAt.set(hostId, now);
+  }
+}
+
+async function authorizeQueue(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) throw new QueueError(401, 'Unauthorized');
+  const sessionId = sanitizeId(request.params?.sessionId);
+  if (!sessionId) throw new QueueError(400, 'Missing sessionId');
+  const store = getStore();
+  const session = await store.getSession(sessionId);
+  if (!session) throw new QueueError(404, 'Session not found');
+  const nodes = await store.listAgentNodes();
+  const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+    throw new QueueError(403, 'Host not permitted.');
+  }
+  return { member, session, sessionId, store };
+}
+
+async function readBody(request, optional = false) {
+  try {
+    const body = await request.json();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid object');
+    return body;
+  } catch {
+    if (optional && !request.body) return {};
+    throw new QueueError(400, 'Invalid JSON body.');
+  }
+}
+
+function errorResponse(error) {
+  if (!(error instanceof QueueError)) console.error('[session.queue] Operation failed.', error.message);
+  return {
+    status: error instanceof QueueError ? error.status : 503,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: { error: error instanceof QueueError ? error.message : 'Queue operation could not complete; refresh and retry with the same clientItemId.' },
+  };
+}
+
+async function handleSessionQueue(request, { operation, body: suppliedBody } = {}) {
+  try {
+    const { store, member, sessionId, session } = await authorizeQueue(request);
+    const service = serviceFor(store);
+    const method = operation || request.method;
+    if (method !== 'GET' && await isReadonlyWatchSession(store, session)) {
+      throw new QueueError(403, 'Imported Copilot Desktop sessions are readonly watch sessions; create a new web session.');
+    }
+    if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) {
+      return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
+    }
+    const itemId = sanitizeId(request.params?.itemId);
+    if (method === 'GET') {
+      return {
+        status: 200, headers: { 'Cache-Control': 'no-store' },
+        jsonBody: queueSnapshot(await store.getSession(sessionId)),
+      };
+    }
+    if (method === 'STEER') {
+      const response = await service.drain(sessionId, { steerItemId: itemId, member });
+      if (!response) throw new QueueError(409, 'Queue is being edited or dispatched in another window.');
+      return {
+        ...response,
+        jsonBody: { ...response.jsonBody, ...queueSnapshot(await store.getSession(sessionId)) },
+      };
+    }
+    const body = suppliedBody || await readBody(request, method === 'DELETE');
+    await service.mutate(sessionId, member, method, itemId, body);
+    // Editing, clearing or sorting while idle can be the last event after the previous host turn ended.
+    await service.drain(sessionId);
+    return {
+      status: method === 'POST' ? 201 : 200,
+      headers: { 'Cache-Control': 'no-store' },
+      jsonBody: queueSnapshot(await store.getSession(sessionId)),
+    };
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+async function enqueueSessionTurn(request, body) {
+  const response = await handleSessionQueue(request, { operation: 'POST', body });
+  return response.status === 201
+    ? { ...response, status: 202, jsonBody: { ...response.jsonBody, queued: true } } : response;
+}
+
+app.http('sessionQueue', {
+  methods: ['GET', 'POST', 'PATCH', 'DELETE'],
+  authLevel: 'anonymous',
+  route: 'sessions/{sessionId}/queue',
+  handler: handleSessionQueue,
+});
+app.http('sessionQueueItem', {
+  methods: ['PATCH', 'DELETE'],
+  authLevel: 'anonymous',
+  route: 'sessions/{sessionId}/queue/{itemId}',
+  handler: handleSessionQueue,
+});
+app.http('sessionQueueSteer', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'sessions/{sessionId}/queue/{itemId}/steer',
+  handler: (request) => handleSessionQueue(request, { operation: 'STEER' }),
+});
+
+module.exports = { handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, settleSessionQueue, recoverHostQueues, filterQueuePendingTurns };

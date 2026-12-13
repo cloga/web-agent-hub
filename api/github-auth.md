@@ -1,0 +1,64 @@
+# GitHub authentication cloud contract
+
+verified_at: 2026-12-12  
+recheck_trigger: GitHub device-flow, host profile isolation, or Azure Tables concurrency changes.  
+related_assets: `src/lib/githubAuth.js`, `src/lib/githubOperations.js`, `test/github-auth.test.js`.
+
+## Verified benchmarks and gap
+
+- [GitHub CLI environment](https://cli.github.com/manual/gh_help_environment):
+  isolated `GH_CONFIG_DIR` is required on hosts; environment tokens can override stored credentials.
+- [GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow):
+  only the user-facing `user_code` may reach the owner UI, never `device_code`.
+- [Azure entity-group transactions](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions):
+  profile slots and operation records share one partition with ETag-conditional transactions.
+
+Existing Azure auth is the authorization baseline. GitHub additionally needs owner wildcard
+bindings, session-scoped auth-required notifications, and immediately terminal cancellation.
+
+## Adopted executable guardrails
+
+- Owner-only config/bindings/login/action/cancel/poll; host tokens must match route hosts.
+  Sessions must belong to the current owner and exact host; disabled nodes fail closed.
+- Bindings normalize `owner/repo` or `owner/*`, exact wins; `default`/`native` are reserved.
+- Inventory is allowlisted to `{cliAvailable,checkedAt,profiles:[{profileId,status,login,host,checkedAt}]}`;
+  at most 16 profiles, GitHub.com only. Optional inventory yields to live heartbeat/directory state.
+- Login commands carry `{hostId,operationId,profileId,expiresAt,sessionId?,repo?}`; actions add
+  `action: refresh|logout`. Operations expire after ten minutes; late/replayed terminal updates fail.
+- Only owner polling exposes `code_ready` with `https://github.com/login/device` and `ABCD-1234`
+  shaped codes. Login success requires matching authenticated profile metadata and a valid login.
+- Host status requests require `{sessionId,profileId,repo,status}` (`authenticated|auth_required|error`).
+  They emit `github.auth_status` to that session, with the same fields plus `hostId` in payload
+  and host/session envelope metadata. Up to 16 safe envelopes persist in `session.githubAuthStatuses`,
+  returned by the existing messages-polling API for HTTP fallback. No codes or credentials are broadcast.
+  Bound-session operation success replaces that snapshot, bypassing notification dedup, preserving a
+  validated authenticated `login`; `ts` increases strictly per host/profile/repo even if the clock rolls back.
+  Operations without `sessionId` update heartbeat only; clients still need heartbeat freshness guards.
+- Status dedup is persisted by host/session/profile/repo, 60s after successful delivery;
+  a 10s in-flight lease prevents concurrent sends. Failed delivery releases the lease for retries.
+  Profile metadata updates use ETags and never reset host liveness, models, or active turns.
+  Update route/token/record bind omitted body IDs; supplied IDs must match. Host failure states
+  `login_failed`, `cli_unavailable`, `auth_required` normalize to `failed` with allowlisted errors.
+- Part 1 wire states `awaiting_device_login` and `timeout` normalize to `code_ready` and
+  `timed_out`. Browser and cloud accept the same 1–48 character named-profile contract.
+- Success is immutable with a durable pending-projection marker until inventory/session
+  persistence completes. Host success retries and owner operation polls repair interrupted
+  projections; profile slots remain busy during repair until expiry. Browser cancellation
+  retains its retry path when transport fails, even after polling terminal `cancelled`.
+- `turn.start` resolves the current session owner's binding using host workspace Git metadata or
+  same-owner project provenance, never browser-supplied context. It projects only
+  `payload.githubContext:{profileId,repo}` and `payload.githubBindings:{[repo]:profileId}` (strings),
+  not unrelated owner bindings. Direct and durable dispatch share a snapshot; resumed tasks lose
+  context rather than silently switching accounts if the owner binding has changed.
+
+Rejected: cloud OAuth/CLI execution, credential storage, command-claim routes, and process-only
+dedup. Host adapter rollout is intentionally separate from this API-only implementation.
+Interop gap: Part1's constructor-static string binding resolver must consume the per-turn projection
+above (or fetch an authorized host context in a future locked protocol). Cloud projection is
+implemented; host consumption/rollout is not claimed by this API-only change.
+Browser negotiation is receive-only; old JWT grants expire within one hour. `POST pubsub/command`
+accepts `{hostId,sessionId,type,turnId?,payload}` for only `mcp.list`, `mcp.reconnect`, `turn.cancel`,
+`turn.approval_decision`, `turn.question_answer`, `file.fetch`; returns `202 {ok:true}` or non-2xx
+(delivery failure 503), always no-store. Shared session/host/room ACLs and enabled checks apply;
+member/workspace context is server-derived. OAuth start/relay and MCP toggle reuse their existing HTTP
+routes with the same target checks and verified dispatch; all auth-protocol injection is rejected.

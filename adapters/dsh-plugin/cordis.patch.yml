@@ -1,0 +1,3 @@
+- insert:
+    - id: web-agent-hub
+      name: dsh-web-agent-hub

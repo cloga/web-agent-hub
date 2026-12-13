@@ -1,0 +1,289 @@
+import assert from 'node:assert/strict';
+
+export async function verifyQueueUi(evaluate, viewport) {
+  const result = await evaluate(`(async () => {
+    const { state, renderQueueBanner, renderStreamingControls, renderApproval, handleHubEvent, renderSessions } = layoutFixture;
+    const check = (condition, message) => { if (!condition) throw new Error('Queue: ' + message); };
+    const q = (selector) => document.querySelector(selector);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const click = async (label) => {
+      const target = q('#queue-banner button[aria-label="' + label + '"]');
+      check(target && !target.disabled, 'enabled control ' + label);
+      target.click();
+      await settle();
+    };
+    const keys = ['queuedTurns', 'activeSessionId', 'editingQueueItemId', 'queueEditDraft',
+      'queueCollapsed', 'streamingTurnId', 'sendingTurn', 'hosts', 'sessions', 'pendingApproval',
+      'pendingAttachments', 'pendingReplyTo', 'messages', 'selectedModel', 'executionMode'];
+    const snapshot = Object.fromEntries(keys.map((key) => [key, state[key]]));
+    const theme = document.documentElement.dataset.theme;
+    const prompt = q('#prompt-input').value;
+    const originalFetch = window.fetch;
+    const originalAlert = window.alert;
+    const originalConfirm = window.confirm;
+    const requests = [];
+    const alerts = [];
+    let revision = Date.now();
+    let server = [];
+    let editLock = null;
+    let collapsed = false;
+    let failAppend = false;
+    let failSave = false;
+    const appended = new Map();
+    const make = (id, sessionId = 'queue-session') => ({
+      id, sessionId, prompt: 'A complete queued message ' + id + ' with enough text to test truncation',
+      attachments: id === 'q1' ? [{ attachmentId: 'image' }] : [],
+      replyTo: id === 'q1' ? { messageId: 'quoted', senderName: 'Alex' } : null,
+    });
+    const serverSnapshot = () => ({
+      sessionId: 'queue-session', queuedTurns: server.map((item) => ({ ...item })),
+      editLock, queueVersion: ++revision, queueCollapsed: collapsed,
+    });
+    window.alert = (message) => alerts.push(message);
+    window.fetch = async (url, options = {}) => {
+      const method = options.method || 'GET';
+      const body = options.body ? JSON.parse(options.body) : null;
+      requests.push({ url: String(url), method, body });
+      if (String(url).endsWith('/messages')) return {
+        ok: true, json: async () => ({ messages: [], session: state.sessions[0] }),
+      };
+      const match = String(url).match(/\\/sessions\\/queue-session\\/queue(?:\\/([^/]+))?(?:\\/(steer))?$/);
+      check(match, 'queue actions must use server API, never browser turn dispatch: ' + url);
+      const itemId = match[1];
+      const item = server.find((entry) => entry.id === itemId);
+      if (method === 'POST' && !itemId) {
+        if (!appended.has(body.clientItemId)) {
+          appended.set(body.clientItemId, true);
+          server.push({ ...body, id: body.clientItemId, sessionId: 'queue-session' });
+        }
+        if (failAppend) { failAppend = false; throw new Error('response lost after commit'); }
+      } else if (method === 'POST' && match[2] === 'steer') {
+        server = server.filter((entry) => entry.id !== itemId);
+      } else if (method === 'DELETE') {
+        if (editLock && (!itemId || itemId === editLock.itemId)) {
+          check(body?.lockToken === editLock.lockToken, 'atomic edited delete includes own lock token');
+          editLock = null;
+        }
+        server = itemId ? server.filter((entry) => entry.id !== itemId) : [];
+      } else if (method === 'PATCH') {
+        if (body.prompt !== undefined && failSave) {
+          failSave = false;
+          return { ok: false, status: 503, json: async () => ({ error: 'offline save' }) };
+        }
+        if (body.editLock) {
+          check(body.lockToken, 'lock token required');
+          if (editLock && editLock.lockToken !== body.lockToken) return {
+            ok: false, status: 409, json: async () => ({ error: '编辑锁已失效，其他窗口正在编辑' }),
+          };
+          editLock = body.editLock === 'release' ? null : {
+            itemId, memberId: 'member', lockToken: body.lockToken, expiresAt: new Date(Date.now() + 45000).toISOString(),
+          };
+        }
+        if (body.prompt !== undefined) item.prompt = body.prompt;
+        if (body.targetIndex !== undefined) {
+          server.splice(server.indexOf(item), 1);
+          server.splice(body.targetIndex, 0, item);
+        }
+        if (body.queueCollapsed !== undefined) collapsed = body.queueCollapsed;
+      }
+      const data = serverSnapshot();
+      return { ok: true, json: async () => data };
+    };
+    const reset = (adapter) => {
+      state.hosts = [{ hostId: 'queue-host', adapterType: adapter, online: true }];
+      state.sessions = [{ sessionId: 'queue-session', hostId: 'queue-host' }];
+      state.activeSessionId = 'queue-session';
+      server = Array.from({ length: 9 }, (_, i) => make('q' + (i + 1)));
+      editLock = null;
+      collapsed = false;
+      state.queuedTurns = [make('other', 'other-session')];
+      state.editingQueueItemId = null;
+      state.queueEditDraft = '';
+      state.queueCollapsed = false;
+      state.streamingTurnId = 'queue-busy';
+      state.sendingTurn = false;
+      state.pendingApproval = null;
+      state.pendingAttachments = [];
+      state.pendingReplyTo = null;
+      state.messages = [];
+      q('#prompt-input').value = 'Next prompt';
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+      renderStreamingControls();
+      renderApproval();
+    };
+    async function measure() {
+      const banner = q('#queue-banner');
+      const list = q('.queue-list');
+      check(list.clientHeight <= (${viewport} < 640 ? 200 : 224), 'expanded list height limit');
+      check(list.scrollHeight > list.clientHeight, 'nine entries must scroll internally');
+      check(document.documentElement.scrollWidth <= innerWidth, 'no document overflow');
+      for (const selector of ['.queue-header', '.queue-item', '.queue-item-actions']) {
+        for (const el of document.querySelectorAll(selector)) {
+          check(el.scrollWidth <= el.clientWidth + 1, selector + ' has no horizontal overflow');
+        }
+      }
+      check(q('.queue-item-text').clientWidth >= (innerWidth < 640 ? 150 : 100), 'message text remains readable');
+      check(q('.queue-mini-btn').getBoundingClientRect().height >= 30, 'touch target height');
+      const header = q('.queue-header').getBoundingClientRect();
+      await click('收起队列');
+      check(q('.queue-list').hidden && banner.getBoundingClientRect().height <= 36, 'collapsed single-row height');
+      check(q('[aria-controls="queue-list"]').getAttribute('aria-expanded') === 'false', 'collapsed aria state');
+      check(q('.queue-preview').clientWidth >= 35, 'next message has visible preview space');
+      check(q('.queue-preview').textContent.includes('#1') && q('.queue-preview').textContent.includes('Alex')
+        && q('.queue-preview').textContent.includes('1 个附件'), 'next message context');
+      check(requests.at(-1).body.queueCollapsed === true, 'collapse saved on server');
+      renderQueueBanner();
+      check(q('.queue-list').hidden, 'collapse survives rerender');
+      await click('展开队列');
+      check(!q('.queue-list').hidden && q('.queue-header').getBoundingClientRect().height === header.height, 'expand restores list only');
+    }
+    try {
+      for (const currentTheme of ['tech', 'business', 'playful']) {
+        document.documentElement.dataset.theme = currentTheme;
+        for (const adapter of ['dsh', 'copilot-cli']) {
+          reset(adapter);
+          await measure();
+        }
+      }
+      reset('copilot-cli');
+      check(q('[aria-label="上移第 1 条"]').disabled, 'first move up disabled');
+      check(q('[aria-label="下移第 9 条"]').disabled, 'last move down disabled');
+      await click('上移第 3 条');
+      check(server[1].id === 'q3' && state.queuedTurns[0].id === 'other', 'move up scoped');
+      await click('置顶第 3 条');
+      check(server[0].id === 'q2', 'move to top');
+      const handle = q('.queue-drag-handle');
+      const transfer = new DataTransfer();
+      handle.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: transfer }));
+      check(q('.queue-item').classList.contains('dragging'), 'drag feedback');
+      renderQueueBanner();
+      check(q('.queue-drag-handle') === handle, 'realtime render preserves active native drag');
+      const target = q('.queue-list').lastElementChild;
+      const bounds = target.getBoundingClientRect();
+      target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer, clientY: bounds.bottom - 1 }));
+      check(target.classList.contains('queue-drop-after'), 'drag insertion line');
+      target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer, clientY: bounds.bottom - 1 }));
+      await settle();
+      check(server.at(-1).id === 'q2' && state.queuedTurns[0].id === 'other', 'drag reorder scoped');
+
+      reset('copilot-cli');
+      await click('编辑第 1 条');
+      check(document.activeElement === q('.queue-edit-input'), 'editor autofocus');
+      check([...document.querySelectorAll('.queue-drag-handle')].every((el) => !el.draggable), 'editing disables drag');
+      check(q('.queue-preview').textContent.includes('暂停'), 'editing pause notice');
+      const input = q('.queue-edit-input');
+      input.value = 'Saved inline draft';
+      input.dispatchEvent(new Event('input'));
+      input.setSelectionRange(3, 7);
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+      check(q('.queue-edit-input') === input && input.value === 'Saved inline draft' && document.activeElement === input
+        && input.selectionStart === 3 && input.selectionEnd === 7, 'draft focus and selection survive realtime rerender');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+      check(state.editingQueueItemId === 'q1', 'IME Enter does not save');
+      const newline = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true });
+      input.dispatchEvent(newline);
+      check(!newline.defaultPrevented && state.editingQueueItemId === 'q1', 'Shift Enter allows newline');
+      failSave = true;
+      await click('保存排队消息');
+      check(input.value === 'Saved inline draft' && q('#queue-edit-error').textContent.includes('保存失败'), 'failed save retains draft');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+      await settle();
+      check(server[0].prompt === 'Saved inline draft' && server[0].replyTo.messageId === 'quoted'
+        && server[0].attachments.length === 1 && state.editingQueueItemId === null, 'save releases server lock and preserves payload');
+      check(requests.filter((entry) => entry.body?.editLock).every((entry) =>
+        entry.body.lockToken === requests.find((entry) => entry.body?.editLock).body.lockToken), 'same per-window token on lock calls');
+
+      reset('dsh');
+      await click('编辑第 2 条');
+      q('.queue-edit-input').value = '  ';
+      await click('保存排队消息');
+      check(q('.queue-edit-input').getAttribute('aria-invalid') === 'true'
+        && q('#queue-edit-error').textContent, 'empty text without attachments rejected');
+      q('.queue-edit-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await settle();
+      check(state.editingQueueItemId === null && editLock === null && server[0].id === 'q1', 'Escape releases lock without browser dispatch');
+      await click('编辑第 1 条');
+      q('.queue-edit-input').value = '';
+      await click('保存排队消息');
+      check(server[0].prompt === '' && server[0].attachments.length === 1, 'attachment-only edit allowed');
+      await click('编辑第 1 条');
+      const lostInput = q('.queue-edit-input');
+      lostInput.value = 'Recoverable draft';
+      lostInput.dispatchEvent(new Event('input'));
+      editLock = { ...editLock, lockToken: 'different-window' };
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+      await click('保存排队消息');
+      check(lostInput.value === 'Recoverable draft' && q('#queue-edit-error').textContent.includes('锁已失效'), 'lost lock explicitly preserves draft');
+      await click('取消编辑');
+      check(alerts.at(-1).includes('释放编辑锁失败'), 'lost-lock release failure is reported');
+      editLock = null;
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+      await click('编辑第 1 条');
+      check(q('.queue-edit-input').value === 'Recoverable draft', 'cancelled/lost draft recoverable on re-edit');
+      editLock = null;
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+      await click('保存排队消息');
+      check(state.editingQueueItemId === null && server[0].prompt === 'Recoverable draft', 'save reacquires expired lock without losing draft');
+      await click('编辑第 1 条');
+      await click('移出队列第 1 条');
+      check(state.editingQueueItemId === null && !server.some((item) => item.id === 'q1'), 'remove releases edited item lock');
+      await click('编辑第 1 条');
+      const consumedInput = q('.queue-edit-input');
+      consumedInput.value = 'Draft after another window consumed the expired item';
+      consumedInput.dispatchEvent(new Event('input'));
+      server.shift();
+      editLock = null;
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+      check(q('.queue-edit-input') === consumedInput && consumedInput.value.includes('Draft after'),
+        'consumed item snapshot retains attached live draft editor');
+      await click('取消编辑');
+      reset('dsh');
+      await click('立即插队第 1 条');
+      check(!server.some((item) => item.id === 'q1') && requests.some((entry) => entry.url.endsWith('/q1/steer')), 'steer uses server endpoint');
+
+      reset('copilot-cli');
+      window.confirm = () => false;
+      await click('清空当前会话队列');
+      check(server.length === 9, 'clear requires confirmation');
+      window.confirm = () => true;
+      const beforeClear = requests.length;
+      await click('清空当前会话队列');
+      check(server.length === 0 && state.queuedTurns.length === 1
+        && requests.length === beforeClear + 1 && requests.at(-1).method === 'DELETE'
+        && requests.at(-1).url.endsWith('/queue'), 'clear is atomic and session scoped');
+
+      reset('copilot-cli');
+      failAppend = true;
+      q('#prompt-input').value = 'Retry this';
+      q('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await settle();
+      check(q('#prompt-input').value === 'Retry this' && alerts.at(-1).includes('已保留'), 'failed append preserves composer');
+      q('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await settle();
+      const appends = requests.filter((entry) => entry.method === 'POST' && entry.url.endsWith('/queue'));
+      check(appends.at(-1).body.clientItemId === appends.at(-2).body.clientItemId
+        && server.length === 10 && q('#prompt-input').value === '', 'unknown outcome retry is idempotent');
+      state.sessions[0].dshSessionId = 'desktop';
+      state.hosts[0].workspaceTree = [{ sessions: [{ sessionId: 'desktop' }] }];
+      renderQueueBanner();
+      check([...q('#queue-banner').querySelectorAll('button')].every((button) => button.disabled), 'readonly watch cannot mutate queue');
+      return { viewport: innerWidth, themes: 3, adapters: 2, interactions: 'passed' };
+    } finally {
+      if (state.editingQueueItemId) {
+        q('.queue-edit-input')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await settle();
+      }
+      window.fetch = originalFetch;
+      window.alert = originalAlert;
+      window.confirm = originalConfirm;
+      Object.assign(state, snapshot);
+      renderSessions();
+      q('#prompt-input').value = prompt;
+      if (theme) document.documentElement.dataset.theme = theme;
+      else delete document.documentElement.dataset.theme;
+      renderQueueBanner();
+    }
+  })()`);
+  assert.equal(result.interactions, 'passed');
+  console.log(`[verify-web-mobile] Queue ${viewport}px: scrolling/collapse, 3 themes, both adapters, server sorting/locks/drafts/steer/atomic clear/retry verified.`);
+}

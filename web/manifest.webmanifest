@@ -1,0 +1,10 @@
+{
+  "name": "Web Agent Hub",
+  "short_name": "Agent Hub",
+  "description": "Mobile-first Web Chat hub for remotely controlling local Copilot & DSH agents",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF7F2",
+  "theme_color": "#FAF7F2",
+  "lang": "zh-CN"
+}

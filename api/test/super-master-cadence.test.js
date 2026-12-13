@@ -1,0 +1,349 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const originalLoad = Module._load;
+Module._load = function (name) {
+  if (name === '@azure/functions') return { app: { http() {} } };
+  return originalLoad.apply(this, arguments);
+};
+const { MemoryStore } = require('../src/lib/store');
+const { runSuperMasterCadence, getSuperMasterCadence, setSuperMasterCadence } = require('../src/lib/superMasterCadence');
+require('../src/functions/hosts');
+const { dispatchAutomaticWorkOrder } = require('../src/functions/sessions');
+Module._load = originalLoad;
+const NOW = Date.parse('2026-12-12T00:00:00Z');
+const member = { memberId: 'cadence-member', role: 'family', allowedHosts: ['h1'] };
+async function fixture() {
+  const store = new MemoryStore();
+  for (const sessionId of ['sm_a', 'sm_b']) {
+    await store.createSession({ sessionId, hostId: 'h1', memberId: member.memberId, isSuperMaster: true });
+  }
+  await healthyHost(store, 'h1', member.memberId);
+  return store;
+}
+async function healthyHost(store, hostId, memberId) {
+  await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: [memberId] });
+  await store.upsertHost({
+    hostId, adapterType: 'copilot-cli', version: '99.0.0',
+    controlPlane: { sdkAvailable: true, readonlyCapable: true, autoUpdateEnabled: true },
+    workspaceTree: [{ workspaceId: 'ws', path: 'C:\\work\\repo', git: { repo: 'org/repo', pushHealth: 'ok' } }],
+  });
+  store.hosts.get(hostId).lastSeenAt = new Date(NOW).toISOString();
+}
+const successfulDispatch = async () => ({ status: 201, jsonBody: { workOrder: { workOrderId: 'wo_dispatched' } } });
+const tick = (args) => runSuperMasterCadence({ dispatch: successfulDispatch, ...args });
+
+test('defaults are enabled server-owned tasks; concurrent/repeated ticks claim one authoritative session', async () => {
+  const store = await fixture();
+  let dispatches = 0;
+  const dispatch = async ({ body }) => { dispatches++; assert.equal(body.executionMode, 'readonly'); return successfulDispatch(); };
+  const ticks = await Promise.all(Array.from({ length: 5 }, () => tick({ store, nowMs: NOW, dispatch, members: [member] })));
+  assert.equal(ticks.reduce((n, r) => n + r.completed, 0), 2);
+  const state = await getSuperMasterCadence({ store, member });
+  assert.equal(state.ownerSessionId, 'sm_a');
+  assert.deepEqual(state.tasks.map((t) => [t.taskId, t.enabled, t.source]), [
+    ['daily_proactive', true, 'server'], ['weekly_dreaming', true, 'server'],
+  ]);
+  assert.equal((await tick({ store, nowMs: NOW + 1000, members: [member] })).completed, 0);
+  assert.equal(dispatches, 1, 'weekly Dreaming must execute, not only persist metadata');
+  assert.equal((await store.getSession('sm_b')).superMasterCadence, undefined);
+  const snapshot = (await store.getSession('sm_a')).superMasterCadence;
+  assert.ok(snapshot.tasks.daily_proactive.lastSuccessAt);
+  assert.ok(snapshot.tasks.weekly_dreaming.lastSuccessAt);
+});
+
+test('disabled switches persist through registration, repeated ticks and other task updates', async () => {
+  const store = await fixture();
+  await setSuperMasterCadence({ store, member, settings: { daily_proactive: false } });
+  await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
+  assert.equal((await tick({ store, nowMs: NOW, members: [member] })).completed, 0);
+  assert.ok((await getSuperMasterCadence({ store, member })).tasks.every((t) => !t.enabled));
+  await store.updateSession('sm_a', { hostId: 'no-longer-authorized' });
+  assert.equal((await getSuperMasterCadence({ store, member })).ownerSessionId, 'sm_a');
+  assert.equal((await tick({ store, nowMs: NOW + 86400000, members: [member] })).completed, 0);
+  await assert.rejects(setSuperMasterCadence({ store, member, settings: { daily_proactive: 'false' } }), /boolean/);
+});
+
+test('scan failure propagates and a later tick recovers without marking failed attempt successful', async () => {
+  const store = await fixture();
+  const listHosts = store.listHosts.bind(store);
+  store.listHosts = async () => { throw new Error('storage down'); };
+  await assert.rejects(tick({ store, nowMs: NOW, members: [member] }), /storage down/);
+  const failed = await getSuperMasterCadence({ store, member });
+  assert.equal(failed.tasks[0].lastSuccessAt, null);
+  store.listHosts = listHosts;
+  store.hosts.get('h1').lastSeenAt = new Date(NOW + 5 * 60000 + 1).toISOString();
+  const recovered = await tick({ store, nowMs: NOW + 5 * 60000 + 1, members: [member] });
+  assert.equal(recovered.completed, 2);
+});
+
+test('daily and weekly exact due boundaries and weekly synthesis never includes message bodies', async () => {
+  const store = await fixture();
+  const run = (nowMs) => {
+    store.hosts.get('h1').lastSeenAt = new Date(nowMs).toISOString();
+    return tick({ store, nowMs, members: [member] });
+  };
+  assert.equal((await run(NOW)).completed, 2);
+  assert.equal((await run(NOW + 86400000 - 1)).completed, 0);
+  assert.equal((await run(NOW + 86400000)).completed, 1);
+  assert.equal((await run(NOW + 7 * 86400000)).completed, 2);
+  assert.equal(store.workOrders.size, 0);
+  assert.equal(store.sessions.size, 2);
+});
+
+test('authenticated heartbeat scopes cadence to authorized associated members, not every member', async () => {
+  const store = await fixture();
+  const other = { memberId: 'other', role: 'family', allowedHosts: ['h1', 'h2'] };
+  await store.saveAgentNode({ agentId: 'h1', adapterType: 'copilot-cli', allowedMembers: [member.memberId] });
+  await healthyHost(store, 'h2', other.memberId);
+  await store.createSession({ sessionId: 'other_sm', hostId: 'h2', memberId: other.memberId, isSuperMaster: true });
+  await store.createSession({ sessionId: 'other_denied_sm', hostId: 'h1', memberId: other.memberId, isSuperMaster: true });
+  const args = { store, nowMs: NOW, members: [member, other] };
+  assert.equal((await tick({ ...args, triggerHostId: 'unknown' })).completed, 0);
+  assert.equal((await tick({ ...args, triggerHostId: 'h1' })).completed, 2);
+  assert.equal((await store.getSession('other_sm')).superMasterCadence, undefined);
+  assert.equal((await tick({ ...args, triggerHostId: 'h2' })).completed, 2);
+  await assert.rejects(tick({ ...args, triggerHostId: '' }), /triggerHostId/);
+});
+
+test('concurrent heartbeats from different associated hosts share authoritative member CAS', async () => {
+  const store = await fixture();
+  const allowed = { ...member, allowedHosts: ['h1', 'h2'] };
+  await store.updateSession('sm_b', { hostId: 'h2' });
+  const results = await Promise.all(['h1', 'h2', 'h1', 'h2'].map((triggerHostId) =>
+    tick({ store, nowMs: NOW, members: [allowed], triggerHostId })));
+  assert.equal(results.reduce((sum, r) => sum + r.completed, 0), 2);
+  assert.equal((await store.getSession('sm_b')).superMasterCadence, undefined);
+});
+
+test('daily diagnoses and backend repairs are actually invoked once under concurrent heartbeats', async () => {
+  const store = await fixture();
+  store.hosts.get('h1').mcpServers = [{ status: 'error' }];
+  const root = {
+    roomId: 'sm_b', workOrderId: 'timeout', status: 'failed', error: 'SDK timed_out',
+    dispatchedBySuperMasterSessionId: 'sm_b',
+    targetHostIds: ['h1'], configSnapshot: { projectRepo: { repo: 'org/repo' } },
+  };
+  store.listWorkOrders = async (id) => id === 'sm_b' ? [root] : [];
+  const dispatched = [], repaired = [];
+  const dispatch = async (input) => { dispatched.push(input.body); return successfulDispatch(); };
+  const repair = async ({ finding, ownerSession }) => {
+    repaired.push(finding);
+    assert.equal(ownerSession.sessionId, 'sm_b', 'repair owner is the actual work-order owner, not the cadence leader');
+    return { status: 200, jsonBody: { workOrder: { workOrderId: 'replacement', roomId: 'sm_b' } } };
+  };
+  await Promise.all(Array.from({ length: 4 }, () =>
+    tick({ store, nowMs: NOW, members: [member], triggerHostId: 'h1', dispatch, repair })));
+  assert.equal(repaired.length, 1);
+  assert.equal(repaired[0].roomId, 'sm_b');
+  assert.equal(repaired[0].defect, 'orphan_timeout');
+  assert.equal(repaired[0].workOrderId, 'timeout');
+  assert.ok(repaired[0].dispatchKey);
+  const diagnosis = dispatched.filter((b) => b.automationMeta.operation === 'diagnosis');
+  assert.equal(diagnosis.length, 1);
+  assert.equal(diagnosis[0].executionMode, 'readonly');
+  assert.equal(diagnosis[0].taskType, 'readonly');
+  assert.equal(diagnosis[0].automationMeta.riskTier, 'L1');
+  const dreaming = dispatched.filter((b) => b.automationMeta.kind === 'dreaming');
+  assert.equal(dreaming.length, 1);
+  assert.equal(dreaming[0].executionMode, 'readonly');
+  assert.match(dreaming[0].prompt, /No external communications|no external communications/);
+  assert.doesNotMatch(JSON.stringify(dispatched), /lastMessagePreview|PRIVATE_MESSAGE/);
+  assert.ok(Buffer.byteLength(JSON.stringify((await store.getSession('sm_a')).superMasterCadence)) <= 28000);
+});
+
+test('ordinary room timeout cannot reserve an unsupported repair or block daily and weekly completion', async () => {
+  const store = await fixture();
+  await store.createSession({
+    sessionId: 'room', memberId: member.memberId, kind: 'room', participants: ['h1'],
+    projectRepo: { repo: 'org/repo' },
+  });
+  store.listWorkOrders = async (id) => id === 'room' ? [{
+    roomId: 'room', workOrderId: 'ordinary-timeout', status: 'failed', error: 'SDK timed_out',
+    targetHostIds: ['h1'], configSnapshot: { projectRepo: { repo: 'org/repo' } },
+  }] : [];
+  let dispatches = 0;
+  const dispatch = async () => { dispatches++; return successfulDispatch(); };
+  const repair = async () => { assert.fail('Ordinary room work orders are not eligible for backend recovery.'); };
+  const result = await tick({ store, nowMs: NOW, members: [member], dispatch, repair });
+  assert.equal(result.completed, 2);
+  assert.equal(result.repaired, 0);
+  assert.equal(dispatches, 1, 'Weekly Dreaming still dispatches.');
+  const state = (await store.getSession('sm_a')).superMasterCadence;
+  assert.ok(Object.values(state.actions).every((record) => record.doneAt));
+  assert.equal(state.tasks.daily_proactive.result.findings.find(
+    (finding) => finding.workOrderId === 'ordinary-timeout',
+  ).autoFixable, false);
+  assert.equal((await tick({ store, nowMs: NOW + 5 * 60000 + 1, members: [member], dispatch, repair })).completed, 0);
+});
+
+test('failed dispatch is explicit and resumes the same durable key after a crash without duplicate children', async () => {
+  const store = await fixture();
+  const keys = [], children = new Set();
+  let crash = true;
+  const dispatch = async ({ body }) => {
+    keys.push(body.dispatchKey);
+    children.add(body.dispatchKey);
+    if (crash) throw new Error('connection lost after durable child creation');
+    return successfulDispatch();
+  };
+  await assert.rejects(tick({ store, nowMs: NOW, members: [member], dispatch }), /connection lost/);
+  const state = await getSuperMasterCadence({ store, member });
+  assert.equal(state.tasks.find((t) => t.taskId === 'weekly_dreaming').lastSuccessAt, null);
+  crash = false;
+  const later = NOW + 5 * 60000 + 1;
+  store.hosts.get('h1').lastSeenAt = new Date(later).toISOString();
+  await tick({ store, nowMs: later, members: [member], dispatch });
+  assert.equal(children.size, 1);
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], keys[1]);
+});
+
+test('policy rejection and missing callbacks or healthy routes never become successful task completion', async () => {
+  for (const mode of ['policy', 'missing', 'offline']) {
+    const store = await fixture();
+    if (mode === 'offline') store.hosts.get('h1').lastSeenAt = new Date(NOW - 91000).toISOString();
+    const dispatch = mode === 'missing' ? undefined
+      : async () => ({ status: 403, jsonBody: { error: 'Denied' } });
+    await assert.rejects(runSuperMasterCadence({ store, nowMs: NOW, members: [member], dispatch }),
+      /dispatch|healthy|403/i);
+    const state = await getSuperMasterCadence({ store, member });
+    assert.equal(state.tasks.find((t) => t.taskId === 'weekly_dreaming').lastSuccessAt, null);
+  }
+});
+
+test('one host/defect circuit spans projects and sessions with a strict 24h boundary', async () => {
+  const store = await fixture();
+  const host = store.hosts.get('h1');
+  host.mcpServers = [{ status: 'error' }];
+  host.workspaceTree.push({ workspaceId: 'ws2', path: 'C:\\work\\second', git: { repo: 'org/second' } });
+  await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
+  const keys = [];
+  const dispatch = async ({ body }) => { keys.push(body.dispatchKey); return successfulDispatch(); };
+  const run = async (nowMs) => {
+    host.lastSeenAt = new Date(nowMs).toISOString();
+    await store.mutateSession('sm_a', (latest) => ({
+      patch: { superMasterCadence: {
+        ...latest.superMasterCadence,
+        tasks: { ...latest.superMasterCadence.tasks, daily_proactive: {
+          ...latest.superMasterCadence.tasks.daily_proactive, lastSuccessAt: null,
+        } },
+      } },
+    }));
+    return tick({ store, nowMs, members: [member], dispatch });
+  };
+  await run(NOW);
+  assert.equal(keys.length, 1, 'same host/defect in a second project cannot bypass the circuit');
+  await run(NOW + 86400000 - 1);
+  assert.equal(keys.length, 1);
+  await run(NOW + 86400000);
+  assert.equal(keys.length, 2);
+  assert.notEqual(keys[0], keys[1], 'a new allowed cycle gets a new durable dispatch key');
+});
+
+test('actual standard automatic dispatcher durably queues one readonly Dreaming child', async () => {
+  const store = await fixture();
+  const nowMs = Date.now();
+  store.hosts.get('h1').lastSeenAt = new Date(nowMs).toISOString();
+  const result = await tick({ store, nowMs, members: [member], dispatch: dispatchAutomaticWorkOrder });
+  assert.equal(result.dispatched, 1);
+  const orders = await store.listWorkOrders('sm_a', 200, { includeAll: true });
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0].configSnapshot.executionMode, 'readonly');
+  assert.equal(orders[0].automationMeta.kind, 'dreaming');
+  assert.equal(orders[0].automationDispatchComplete, true);
+  assert.equal((await store.listPendingTurns('h1')).length, 1);
+  await tick({ store, nowMs: nowMs + 1000, members: [member], dispatch: dispatchAutomaticWorkOrder });
+  assert.equal((await store.listWorkOrders('sm_a', 200, { includeAll: true })).length, 1);
+  assert.equal((await store.listPendingTurns('h1')).length, 1);
+});
+
+test('both adapters can runtime-preflight unknown telemetry without claiming confirmed readiness', async () => {
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const store = await fixture();
+    await store.saveAgentNode({ ...await store.getAgentNode('h1'), adapterType });
+    const host = store.hosts.get('h1');
+    host.adapterType = adapterType;
+    host.controlPlane = { autoUpdateEnabled: true };
+    const nowMs = Date.now();
+    host.lastSeenAt = new Date(nowMs).toISOString();
+    await tick({ store, nowMs, members: [member], dispatch: dispatchAutomaticWorkOrder });
+    const [order] = await store.listWorkOrders('sm_a');
+    assert.equal(order.automationMeta.readiness, 'runtime_preflight');
+    const [queued] = await store.listPendingTurns('h1');
+    assert.equal(queued.envelope.payload.executionMode, 'readonly');
+    assert.equal(queued.envelope.payload.autoApprove, false);
+  }
+});
+
+test('resolved signals cannot abandon a durable child after enqueue failure', async (t) => {
+  const store = await fixture();
+  await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
+  const host = store.hosts.get('h1');
+  host.mcpServers = [{ status: 'error' }];
+  const nowMs = Date.now();
+  host.lastSeenAt = new Date(nowMs).toISOString();
+  const enqueue = store.enqueuePendingTurn.bind(store);
+  let unavailable = true;
+  t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+    if (unavailable) throw new Error('Queue unavailable');
+    return enqueue(...args);
+  });
+  await assert.rejects(tick({ store, nowMs, members: [member], dispatch: dispatchAutomaticWorkOrder }), /Queue unavailable/);
+  const [child] = await store.listWorkOrders('sm_a');
+  host.mcpServers = [];
+  unavailable = false;
+  host.lastSeenAt = new Date(nowMs + 300001).toISOString();
+  const result = await tick({ store, nowMs: nowMs + 300001, members: [member], dispatch: dispatchAutomaticWorkOrder });
+  assert.equal(result.dispatched, 1);
+  assert.equal(result.completed, 1);
+  assert.equal((await store.listWorkOrders('sm_a')).length, 1);
+  const [queued] = await store.listPendingTurns('h1');
+  assert.equal(queued.envelope.turnId, child.nodes.h1.turnId);
+  assert.ok(Object.values((await store.getSession('sm_a')).superMasterCadence.actions).every((a) => a.doneAt));
+});
+
+test('automatic replay rejects a revoked frozen workspace even when the repository remains visible', async (t) => {
+  const store = await fixture();
+  const ownerSession = await store.getSession('sm_a');
+  const nowMs = Date.now();
+  store.hosts.get('h1').lastSeenAt = new Date(nowMs).toISOString();
+  const enqueue = store.enqueuePendingTurn.bind(store);
+  let unavailable = true;
+  t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+    if (unavailable) throw new Error('Queue unavailable');
+    return enqueue(...args);
+  });
+  await assert.rejects(tick({ store, nowMs, members: [member], dispatch: dispatchAutomaticWorkOrder }), /Queue unavailable/);
+  const [reservation] = Object.values((await store.getSession('sm_a')).superMasterCadence.actions);
+  const body = reservation.body;
+  await store.saveAgentNode({
+    ...await store.getAgentNode('h1'), hiddenWorkspaces: { [member.memberId]: ['ws'] },
+  });
+  store.hosts.get('h1').workspaceTree.push({
+    workspaceId: 'visible', path: 'C:\\work\\visible', git: { repo: 'org/repo' },
+  });
+  unavailable = false;
+  const result = await dispatchAutomaticWorkOrder({ store, ownerSession, member, body });
+  assert.equal(result.status, 403);
+  assert.equal(result.jsonBody.code, 'AUTOMATION_ROUTE_REVOKED');
+  assert.equal((await store.listPendingTurns('h1')).length, 0);
+  assert.equal((await store.listWorkOrders('sm_a')).length, 1);
+});
+
+test('missing backend repair or a timeout response without a replacement remains an explicit failure', async () => {
+  for (const repair of [undefined, async () => ({
+    status: 200, jsonBody: { workOrder: { workOrderId: 'root', roomId: 'sm_a' } },
+  })]) {
+    const store = await fixture();
+    store.listWorkOrders = async (id) => id === 'sm_a' ? [{
+      workOrderId: 'root', roomId: 'sm_a', targetHostIds: ['h1'], status: 'timed_out',
+      dispatchedBySuperMasterSessionId: 'sm_a',
+      configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    }] : [];
+    await assert.rejects(tick({ store, nowMs: NOW, members: [member], repair }), /repair callback|replacement/);
+    assert.equal((await getSuperMasterCadence({ store, member })).tasks[0].lastSuccessAt, null);
+  }
+});

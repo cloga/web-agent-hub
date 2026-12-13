@@ -1,0 +1,487 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const load = Module._load;
+Module._load = function (name, ...args) {
+  if (name === '@azure/functions') return { app: { http() {} } };
+  return load.call(this, name, ...args);
+};
+const { signSessionToken } = require('../src/lib/auth');
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const github = require('../src/lib/githubAuth');
+const handlers = require('../src/functions/githubAuth');
+const { handleHostHeartbeat, mergeAgentWithHeartbeat, handleListPendingTurns } = require('../src/functions/hosts');
+const { handleSuperMasterDirectory } = require('../src/functions/superMaster');
+const { handleNegotiate } = require('../src/functions/pubsub');
+const { EVENT_TYPES } = require('../src/lib/protocol');
+const profile = (profileId = 'work') => ({ profileId, status: 'authenticated', login: 'octocat', host: 'github.com', checkedAt: new Date().toISOString() });
+
+function setup(t) {
+  process.env.HUB_SESSION_SECRET = 'github-auth-test-secret-123456789';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    { memberId: 'owner2', role: 'owner', allowedHosts: ['*'] },
+    { memberId: 'family', role: 'family', allowedHosts: ['*'] },
+  ]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ pc: 'host-token', other: 'other-token' });
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://unit.test;AccessKey=dummy-test-key';
+  const originalFetch = globalThis.fetch;
+  const messages = [];
+  globalThis.fetch = async (url, options) => {
+    messages.push({ url: String(url), body: JSON.parse(options.body) });
+    return { ok: true, status: 202 };
+  };
+  t.after(() => { globalThis.fetch = originalFetch; delete process.env.WEB_PUBSUB_CONNECTION_STRING; });
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  return { store, messages };
+}
+function request(body = {}, memberId = 'owner', params = {}) {
+  return { params, headers: new Map(memberId ? [['cookie', `hub_session=${signSessionToken(memberId, process.env)}`]] : []), json: async () => body };
+}
+function hostRequest(body = {}, hostId = 'pc', params = {}) {
+  return { params: { hostId, ...params }, headers: new Map([
+    ['x-hub-host-id', hostId], ['authorization', `Bearer ${hostId === 'pc' ? 'host-token' : 'other-token'}`],
+  ]), json: async () => body };
+}
+async function start(store, body = {}, memberId = 'owner') {
+  await store.upsertHost({ hostId: 'pc' });
+  return handlers.handleGithubLogin(request({ profileId: 'work', ...body }, memberId, { hostId: 'pc' }));
+}
+const opRequest = (operationId, body = {}, hostId = 'pc') => hostRequest({ profileId: 'work', ...body }, hostId, { opId: operationId });
+
+test('all GitHub owner routes reject unauthenticated and non-owner callers', async (t) => {
+  setup(t);
+  for (const handler of [handlers.handleGetGithubConfig, handlers.handlePutGithubBindings, handlers.handleGithubLogin,
+    handlers.handleGithubAction, handlers.handleGetGithubOperation, handlers.handleCancelGithubOperation]) {
+    for (const [memberId, status] of [[null, 401], ['family', 403]]) {
+      const result = await handler(request({}, memberId));
+      assert.equal(result.status, status);
+      assert.equal(result.headers['Cache-Control'], 'no-store');
+    }
+  }
+  for (const handler of [handlers.handleUpdateGithubOperation, handlers.handleGithubStatus]) {
+    assert.equal((await handler(request())).status, 401);
+  }
+});
+
+test('bindings normalize names, prefer exact repositories and prohibit paths/native isolation escapes', async (t) => {
+  const { store } = setup(t);
+  const result = await handlers.handlePutGithubBindings(request({ bindings: {
+    'Acme/*': { profileId: 'work', token: 'SECRET' }, 'ACME/Repo': { profileId: 'personal' },
+  } }));
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.jsonBody.bindings, { 'acme/*': { profileId: 'work' }, 'acme/repo': { profileId: 'personal' } });
+  assert.deepEqual(github.resolveGithubBindingForRepo(result.jsonBody.bindings, 'ACME/REPO'), { profileId: 'personal' });
+  assert.deepEqual(github.resolveGithubBindingForRepo(result.jsonBody.bindings, 'acme/other'), { profileId: 'work' });
+  for (const name of ['../repo', 'acme/..', 'acme/.', 'https://github.com/acme/repo', 'acme/repo.git']) {
+    assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { [name]: { profileId: 'work' } } }))).status, 400);
+  }
+  for (const profileId of ['../work', 'default', 'native', '..', 'a/b', 'a'.repeat(49)]) {
+    assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { 'acme/repo': { profileId } } }))).status, 400);
+    assert.equal((await start(store, { profileId })).status, 400);
+  }
+  assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { 'ACME/repo': { profileId: 'work' }, 'acme/repo': { profileId: 'work' } } }))).status, 400);
+});
+
+test('heartbeat inventory is bounded, allowlisted, persisted and owner-only without displacing live state', async (t) => {
+  const { store } = setup(t);
+  const raw = { cliAvailable: true, checkedAt: new Date().toISOString(), token: 'SECRET',
+    profiles: Array.from({ length: 70 }, (_, i) => ({ ...profile(`p${i}`), token: 'SECRET', deviceCode: 'SECRET' })) };
+  await handleHostHeartbeat(hostRequest({ githubAuth: raw, workspaceTree: [{ workspaceId: 'w', sessions: [{ sessionId: 'live' }] }] }));
+  const hb = (await store.listHosts())[0];
+  assert.ok(hb.githubAuth.profiles.length <= 16);
+  assert.doesNotMatch(JSON.stringify(hb.githubAuth), /SECRET|token|deviceCode/);
+  await store.upsertHost({ hostId: 'pc', busy: true });
+  assert.deepEqual((await store.listHosts())[0].githubAuth, hb.githubAuth);
+  assert.equal(mergeAgentWithHeartbeat(null, hb, Date.now(), { role: 'family' }).githubAuth, undefined);
+  assert.ok(mergeAgentWithHeartbeat(null, hb, Date.now(), { role: 'owner' }).githubAuth);
+  const dirty = github.sanitizeGithubAuth({ profiles: [{ ...profile(), login: 'ghp_secret', host: 'evil.test' }] });
+  assert.notEqual(dirty.profiles[0]?.status, 'authenticated');
+  const live = 'x'.repeat(27500);
+  await store.upsertHost({ hostId: 'large', models: [live], githubAuth: raw });
+  const large = (await store.listHosts()).find((h) => h.hostId === 'large');
+  assert.equal(large.models[0], live);
+  assert.ok(JSON.stringify(large).length <= 28000);
+});
+
+test('operation protocol is durable, host/owner bound, sanitized and code-ready constrained', async (t) => {
+  const { store, messages } = setup(t);
+  const started = await start(store);
+  assert.equal(started.status, 202);
+  const id = started.jsonBody.operationId;
+  assert.equal((await store.getGithubOperation(id)).profileId, 'work');
+  assert.equal((await start(store)).status, 409);
+  assert.equal(messages[0].body.type, EVENT_TYPES.GITHUB_AUTH_START);
+  assert.equal(messages[0].body.payload.hostId, 'pc');
+  assert.equal((await handlers.handleGetGithubOperation(request({}, 'owner2', { opId: id }))).status, 404);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'pending' }, 'other'))).status, 404);
+  const mismatchedRoute = opRequest(id, { status: 'pending' });
+  mismatchedRoute.params.hostId = 'other';
+  assert.equal((await handlers.handleUpdateGithubOperation(mismatchedRoute)).status, 404);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'unknown' }))).status, 400);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { profileId: 'other', status: 'pending' }))).status, 404);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { profileId: undefined, status: 'pending' }))).status, 200);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, {
+    status: 'code_ready', verificationUri: 'https://evil.test/login/device', userCode: 'ABCD-1234',
+  }))).status, 400);
+  const code = await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'code_ready',
+    verificationUri: 'https://github.com/login/device', userCode: 'ABCD-1234', deviceCode: 'SECRET', token: 'SECRET' }));
+  assert.equal(code.status, 200);
+  let state = await handlers.handleGetGithubOperation(request({}, 'owner', { opId: id }));
+  assert.equal(state.jsonBody.userCode, 'ABCD-1234');
+  assert.doesNotMatch(JSON.stringify(state), /SECRET|deviceCode|token/);
+  await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'pending' }));
+  assert.equal((await handlers.handleGetGithubOperation(request({}, 'owner', { opId: id }))).jsonBody.status, 'code_ready');
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded' }))).status, 400);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded', profile: profile('other') }))).status, 400);
+  await store.upsertHost({ hostId: 'pc', models: ['live-model'], busy: true, activeTurnsCount: 2 });
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded', profile: profile() }))).status, 200);
+  const refreshed = await handlers.handleGetGithubConfig(request());
+  assert.equal(refreshed.jsonBody.hosts[0].githubAuth.profiles[0].login, 'octocat');
+  assert.equal((await store.listHosts())[0].activeTurnsCount, 2);
+  assert.deepEqual((await store.listHosts())[0].models, ['live-model']);
+  state = await handlers.handleGetGithubOperation(request({}, 'owner', { opId: id }));
+  assert.equal(state.jsonBody.status, 'succeeded');
+  assert.equal(state.jsonBody.userCode, undefined);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'failed' }))).status, 409);
+});
+
+test('real host wire updates omit body IDs and normalize explicit host failure states', async (t) => {
+  const { store, messages } = setup(t);
+  for (const status of ['login_failed', 'cli_unavailable', 'auth_required']) {
+    const operationId = (await start(store)).jsonBody.operationId;
+    const updated = await handlers.handleUpdateGithubOperation(hostRequest({ status }, 'pc', { opId: operationId }));
+    assert.equal(updated.status, 200);
+    const record = await store.getGithubOperation(operationId);
+    assert.equal(record.state.status, 'failed');
+    assert.equal(record.state.error, status);
+  }
+  const operationId = (await start(store)).jsonBody.operationId;
+  assert.equal((await handlers.handleUpdateGithubOperation(hostRequest({ status: 'awaiting_device_login',
+    verificationUri: 'https://github.com/login/device', userCode: 'ABCD-1234' }, 'pc', { opId: operationId }))).status, 200);
+  assert.equal((await store.getGithubOperation(operationId)).state.status, 'code_ready');
+  assert.equal((await handlers.handleUpdateGithubOperation(hostRequest({ status: 'succeeded',
+    profile: profile() }, 'pc', { opId: operationId }))).status, 200);
+  const action = await handlers.handleGithubAction(request({ profileId: 'work', action: 'refresh' }, 'owner', { hostId: 'pc' }));
+  assert.equal(action.status, 202);
+  assert.equal(messages.at(-1).body.payload.hostId, 'pc');
+  await handlers.handleCancelGithubOperation(request({}, 'owner', { hostId: 'pc', opId: action.jsonBody.operationId }));
+  assert.equal(messages.at(-1).body.payload.hostId, 'pc');
+  const legacy = profile('Work.profile-with.dots');
+  assert.equal(github.sanitizeGithubAuth({ profiles: [legacy] }).profiles[0].profileId, legacy.profileId);
+  const timedOut = (await start(store)).jsonBody.operationId;
+  assert.equal((await handlers.handleUpdateGithubOperation(hostRequest({ status: 'timeout' }, 'pc', { opId: timedOut }))).status, 200);
+  assert.equal((await store.getGithubOperation(timedOut)).state.status, 'timed_out');
+});
+
+test('browser PubSub tokens cannot bypass owner auth routes with direct GitHub command injection', async (t) => {
+  const { store } = setup(t);
+  await store.upsertHost({ hostId: 'pc' });
+  const session = await store.createSession({ memberId: 'owner', hostId: 'pc' });
+  const claimsOf = (result) => {
+    const token = new URL(result.jsonBody.url).searchParams.get('access_token');
+    return JSON.parse(Buffer.from(token.split('.')[1], 'base64url'));
+  };
+  for (const memberId of ['owner', 'family']) {
+    const negotiated = await handleNegotiate(request({ sessionId: session.sessionId }, memberId));
+    const claims = claimsOf(negotiated);
+    assert.ok(claims.role.some((role) => role.startsWith('webpubsub.joinLeaveGroup.')));
+    assert.ok(claims.role.every((role) => !role.startsWith('webpubsub.sendToGroup')));
+  }
+  const hostClaims = claimsOf(await handleNegotiate(hostRequest()));
+  assert.ok(hostClaims.role.includes('webpubsub.sendToGroup'));
+});
+
+test('turn delivery resolves owner bindings from authoritative repository state and strips client contexts', async (t) => {
+  const { store, messages } = setup(t);
+  const { sendToGroup } = require('../src/lib/webPubSub');
+  await store.upsertHost({ hostId: 'pc', workspaceTree: [{ workspaceId: 'ws', git: { repo: 'Acme/Repo' } }] });
+  await store.saveGithubConfig('owner', { bindings: { 'acme/*': { profileId: 'wildcard' }, 'acme/repo': { profileId: 'work' } } });
+  await store.saveGithubConfig('owner2', { bindings: { 'acme/repo': { profileId: 'other-owner-profile' } } });
+  const session = await store.createSession({ memberId: 'owner', hostId: 'pc', workspaceId: 'ws' });
+  const envelope = { type: 'turn.start', sessionId: session.sessionId, turnId: 'turn', hostId: 'pc',
+    payload: { member: { memberId: 'owner' }, githubContext: { profileId: 'injected', token: 'SECRET' },
+      githubBindings: { 'acme/repo': 'injected' }, githubProfileId: 'injected' } };
+  await sendToGroup({ group: 'host:pc', message: envelope });
+  assert.deepEqual(messages.at(-1).body.payload.githubContext, { profileId: 'work', repo: 'acme/repo' });
+  assert.deepEqual(messages.at(-1).body.payload.githubBindings, { 'acme/repo': 'work' });
+  assert.doesNotMatch(JSON.stringify(messages.at(-1)), /injected|SECRET|other-owner-profile/);
+  await store.saveGithubConfig('owner', { bindings: { 'acme/repo': { profileId: 'changed' } } });
+  await store.enqueuePendingTurn('pc', 'turn', envelope);
+  assert.equal((await store.listPendingTurns('pc'))[0].envelope.payload.githubContext.profileId, 'work');
+  const pending = await handleListPendingTurns(hostRequest());
+  assert.equal(pending.jsonBody.pendingTurns[0].envelope.payload.githubContext, undefined);
+  for (const [memberId, hostId] of [['family', 'pc'], ['owner2', 'pc'], ['owner', 'other']]) {
+    await sendToGroup({ group: `host:${hostId}`, message: {
+      ...envelope, payload: { ...envelope.payload, member: { memberId } },
+    } });
+    assert.equal(messages.at(-1).body.payload.githubContext, undefined);
+    assert.equal(messages.at(-1).body.payload.githubBindings, undefined);
+  }
+});
+
+test('optional sessions must belong to caller and host; disabled/offline hosts fail', async (t) => {
+  const { store } = setup(t);
+  store.sessions.set('foreign', { sessionId: 'foreign', memberId: 'owner2', hostId: 'pc' });
+  store.sessions.set('wronghost', { sessionId: 'wronghost', memberId: 'owner', hostId: 'other' });
+  store.sessions.set('mine', { sessionId: 'mine', memberId: 'owner', hostId: 'pc' });
+  for (const sessionId of ['foreign', 'wronghost', '../mine', 'missing']) {
+    assert.notEqual((await start(store, { sessionId })).status, 202);
+  }
+  assert.equal((await start(store, { sessionId: 'mine', repo: 'Acme/Repo' })).status, 202);
+  store.hosts.get('pc').lastSeenAt = '2020-01-01T00:00:00Z';
+  assert.equal((await handlers.handleGithubLogin(request({ profileId: 'other' }, 'owner', { hostId: 'pc' }))).status, 409);
+  await store.saveAgentNode({ agentId: 'pc', enabled: false });
+  assert.equal((await start(store, { profileId: 'other' })).status, 404);
+});
+
+test('bound login success replaces stale required snapshot with safe authenticated login and increasing timestamp', async (t) => {
+  const { store, messages } = setup(t);
+  await store.upsertHost({ hostId: 'pc' });
+  store.sessions.set('mine', { sessionId: 'mine', memberId: 'owner', hostId: 'pc' });
+  await handlers.handleGithubStatus(hostRequest({ sessionId: 'mine', profileId: 'work', repo: 'acme/repo', status: 'auth_required' }));
+  await store.mutateSession('mine', (current) => ({ patch: {
+    githubAuthStatuses: current.githubAuthStatuses.map((entry) => ({ ...entry, ts: new Date(Date.now() + 10000).toISOString() })),
+  } }));
+  const before = (await store.getSession('mine')).githubAuthStatuses[0];
+  const operationId = (await start(store, { sessionId: 'mine', repo: 'acme/repo' })).jsonBody.operationId;
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(operationId, {
+    status: 'succeeded', profile: { ...profile(), token: 'SECRET' },
+  }))).status, 200);
+  const snapshots = (await store.getSession('mine')).githubAuthStatuses;
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].payload.status, 'authenticated');
+  assert.equal(snapshots[0].payload.login, 'octocat');
+  assert.ok(Date.parse(snapshots[0].ts) > Date.parse(before.ts));
+  assert.equal(messages.at(-1).body.type, EVENT_TYPES.GITHUB_AUTH_STATUS);
+  assert.doesNotMatch(JSON.stringify(snapshots), /SECRET|userCode|verificationUri|token/);
+});
+
+test('cancel is immediately terminal even if transport fails and rejects late success/replay', async (t) => {
+  const { store } = setup(t);
+  const id = (await start(store)).jsonBody.operationId;
+  assert.equal((await handlers.handleCancelGithubOperation(request({}, 'owner', { hostId: 'other', opId: id }))).status, 404);
+  globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => '' });
+  assert.equal((await handlers.handleCancelGithubOperation(request({}, 'owner', { hostId: 'pc', opId: id }))).status, 503);
+  assert.equal((await store.getGithubOperation(id)).state.status, 'cancelled');
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded', profile: profile() }))).status, 409);
+  globalThis.fetch = async () => ({ ok: true, status: 202 });
+  assert.equal((await handlers.handleCancelGithubOperation(request({}, 'owner', { hostId: 'pc', opId: id }))).status, 202);
+  assert.equal((await handlers.handleCancelGithubOperation(request({}, 'owner', { hostId: 'pc', opId: id }))).status, 409);
+});
+
+test('immutable success repairs interrupted inventory/session projection through host retry or owner poll', async (t) => {
+  for (const failedMethod of ['updateGithubProfile', 'mutateSession']) {
+    for (const retry of ['host', 'owner']) {
+      const { store } = setup(t);
+      store.sessions.set('mine', { sessionId: 'mine', memberId: 'owner', hostId: 'pc' });
+      await store.upsertHost({ hostId: 'pc' });
+      await handlers.handleGithubStatus(hostRequest({ sessionId: 'mine', profileId: 'work', repo: 'acme/repo', status: 'auth_required' }));
+      const id = (await start(store, { sessionId: 'mine', repo: 'acme/repo' })).jsonBody.operationId;
+      const original = store[failedMethod];
+      store[failedMethod] = async () => { throw new Error('temporary_storage_failure'); };
+      const body = { status: 'succeeded', profile: profile() };
+      await assert.rejects(handlers.handleUpdateGithubOperation(opRequest(id, body)), /temporary_storage_failure/);
+      assert.equal((await store.getGithubOperation(id)).state.status, 'succeeded');
+      assert.equal((await store.getGithubOperation(id)).successProjectionPending, true);
+      assert.equal((await start(store)).status, 409);
+      assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'failed' }))).status, 409);
+      store[failedMethod] = original;
+      const result = retry === 'host'
+        ? await handlers.handleUpdateGithubOperation(opRequest(id, { ...body, profile: { ...body.profile, login: 'replacement' } }))
+        : await handlers.handleGetGithubOperation(request({}, 'owner', { opId: id }));
+      assert.equal(result.status, 200);
+      assert.equal((await store.getGithubOperation(id)).successProjectionPending, false);
+      const snapshot = (await store.getSession('mine')).githubAuthStatuses[0];
+      assert.equal(snapshot.payload.status, 'authenticated');
+      assert.equal(snapshot.payload.login, 'octocat', 'repair cannot replace the original terminal outcome');
+      assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, body))).status, 409);
+      assert.equal((await start(store)).status, 202);
+    }
+  }
+});
+
+test('expiry is persisted and cannot be revived; actions cannot expose device codes', async (t) => {
+  const { store } = setup(t);
+  const id = (await start(store)).jsonBody.operationId;
+  await store.updateGithubOperation(id, (r) => ({ ...r, expiresAt: '2020-01-01T00:00:00Z' }));
+  assert.equal((await handlers.handleGetGithubOperation(request({}, 'owner', { opId: id }))).jsonBody.status, 'timed_out');
+  assert.equal((await store.getGithubOperation(id)).state.status, 'timed_out');
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded', profile: profile() }))).status, 409);
+  const action = await handlers.handleGithubAction(request({ profileId: 'work', action: 'logout' }, 'owner', { hostId: 'pc' }));
+  assert.equal(action.status, 202);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(action.jsonBody.operationId, { status: 'code_ready', verificationUri: 'https://github.com/login/device', userCode: 'ABCD-1234' }))).status, 400);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(action.jsonBody.operationId, { status: 'succeeded' }))).status, 200);
+});
+
+test('status delivery is session/owner/host checked, durable-deduped, bounded TTL and retries failed sends', async (t) => {
+  const { store, messages } = setup(t);
+  await store.upsertHost({ hostId: 'pc' });
+  store.sessions.set('mine', { sessionId: 'mine', hostId: 'pc', memberId: 'owner' });
+  store.sessions.set('foreign', { sessionId: 'foreign', hostId: 'other', memberId: 'owner' });
+  store.sessions.set('family', { sessionId: 'family', hostId: 'pc', memberId: 'family' });
+  const body = { sessionId: 'mine', profileId: 'work', repo: 'Acme/Repo', status: 'auth_required',
+    userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device', token: 'SECRET' };
+  for (const bad of [{ ...body, sessionId: 'foreign' }, { ...body, sessionId: 'family' }, { ...body, profileId: '../p' }, { ...body, repo: '../repo' }]) {
+    assert.notEqual((await handlers.handleGithubStatus(hostRequest(bad))).status, 200);
+  }
+  assert.equal((await handlers.handleGithubStatus(hostRequest(body))).status, 200);
+  assert.equal((await handlers.handleGithubStatus(hostRequest({ ...body, status: 'error' }))).jsonBody.deduped, true);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].url, /session%3Amine/);
+  assert.equal(messages[0].body.type, EVENT_TYPES.GITHUB_AUTH_STATUS);
+  assert.deepEqual(messages[0].body.payload, { sessionId: 'mine', hostId: 'pc', profileId: 'work', repo: 'acme/repo', status: 'auth_required' });
+  assert.deepEqual((await store.getSession('mine')).githubAuthStatuses[0], messages[0].body);
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET|userCode|verificationUri/);
+  const realNow = Date.now;
+  Date.now = () => realNow() + 61000;
+  try { assert.equal((await handlers.handleGithubStatus(hostRequest(body))).jsonBody.deduped, false); }
+  finally { Date.now = realNow; }
+  const retryBody = { ...body, repo: 'acme/retry' };
+  globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => '' });
+  assert.equal((await handlers.handleGithubStatus(hostRequest(retryBody))).status, 503);
+  assert.equal((await store.getSession('mine')).githubAuthStatuses.length, 2);
+  globalThis.fetch = async () => ({ ok: true, status: 202 });
+  assert.equal((await handlers.handleGithubStatus(hostRequest(retryBody))).jsonBody.deduped, false);
+});
+
+function tableMock() {
+  const rows = new Map();
+  let version = 0;
+  const keyOf = (r) => `${r.partitionKey}:${r.rowKey}`;
+  return {
+    rows,
+    async getEntity(partition, key) {
+      const row = rows.get(`${partition}:${key}`);
+      if (!row) throw Object.assign(new Error('missing'), { statusCode: 404 });
+      return structuredClone(row);
+    },
+    async submitTransaction(actions) {
+      for (const [type, row, , options] of actions) {
+        const old = rows.get(keyOf(row));
+        if (type === 'create' && old) throw { statusCode: 409 };
+        if (type === 'update' && old?.etag !== options.etag) throw { statusCode: 412 };
+      }
+      for (const [, row] of actions) rows.set(keyOf(row), { ...row, etag: String(++version) });
+    },
+    async createEntity(row) {
+      if (rows.has(keyOf(row))) throw { statusCode: 409 };
+      rows.set(keyOf(row), { ...row, etag: String(++version) });
+    },
+    async updateEntity(row, mode, options) {
+      assert.equal(mode, 'Replace');
+      if (rows.get(keyOf(row))?.etag !== options.etag) throw { statusCode: 412 };
+      rows.set(keyOf(row), { ...row, etag: String(++version) });
+    },
+    async upsertEntity(row) { rows.set(keyOf(row), { ...row, etag: String(++version) }); },
+  };
+}
+test('Azure storage operations and status dedup use ETags across instances, not process maps', async (t) => {
+  setup(t);
+  const table = tableMock();
+  const stores = [0, 1].map(() => Object.assign(Object.create(AzureStorageStore.prototype), { sessionsTable: table, _ensureInit: async () => {} }));
+  const record = { hostId: 'pc', profileId: 'work', action: 'login', memberId: 'owner',
+    expiresAt: new Date(Date.now() + 60000).toISOString(), state: { status: 'pending' } };
+  const created = await Promise.all(stores.map((s, i) => s.createGithubOperation({ ...record, operationId: `00000000-0000-0000-0000-00000000000${i}` })));
+  assert.equal(created.filter(Boolean).length, 1);
+  const id = created.find(Boolean).operationId;
+  const updated = await Promise.all(stores.map((s) => s.updateGithubOperation(id, (r) => {
+    if (r.state.status !== 'pending') return null;
+    return { ...r, state: { status: 'cancelled' } };
+  })));
+  assert.equal(updated.filter(Boolean).length, 1);
+  const claims = await Promise.all(stores.map((s) => s.claimGithubStatus('pc', 'mine', 'work', 'acme/repo')));
+  assert.equal(claims.filter(Boolean).length, 1);
+  const lease = claims.find(Boolean);
+  await stores[0].finishGithubStatus(lease, false);
+  assert.ok(await stores[1].claimGithubStatus('pc', 'mine', 'work', 'acme/repo'));
+  await stores[0].saveGithubConfig('owner', { bindings: { 'acme/*': { profileId: 'work' } } });
+  assert.deepEqual(await stores[1].getGithubConfig('owner'), { bindings: { 'acme/*': { profileId: 'work' } } });
+  const replacement = { ...record, operationId: '10000000-0000-0000-0000-000000000001' };
+  assert.ok(await stores[1].createGithubOperation(replacement));
+  assert.equal((await stores[0].getGithubOperation(id)).state.status, 'cancelled');
+  table.getEntity = async () => { throw { statusCode: 503 }; };
+  await assert.rejects(stores[0].getGithubOperation(id), (e) => e.statusCode === 503);
+  await assert.rejects(stores[0].claimGithubStatus('pc', 'mine', 'work', 'acme/repo'), (e) => e.statusCode === 503);
+  await assert.rejects(stores[0].getGithubConfig('owner'), (e) => e.statusCode === 503);
+});
+
+test('Azure heartbeat round-trips sanitized GitHub metadata and preserves it when omitted', async (t) => {
+  setup(t);
+  const table = tableMock();
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), { hostsTable: table, _ensureInit: async () => {} });
+  const saved = await store.upsertHost({ hostId: 'pc', githubAuth: { cliAvailable: true, profiles: [{ ...profile(), token: 'SECRET' }] } });
+  assert.doesNotMatch(JSON.stringify(saved), /SECRET|token/);
+  const next = await store.upsertHost({ hostId: 'pc' });
+  assert.deepEqual(next.githubAuth, saved.githubAuth);
+  table.getEntity = async () => { throw { statusCode: 503 }; };
+  await assert.rejects(store.upsertHost({ hostId: 'pc' }), (e) => e.statusCode === 503);
+});
+
+test('success patches inventory using ETags without resetting heartbeat/liveness and ignores older profile state', async (t) => {
+  setup(t);
+  const table = tableMock();
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), { hostsTable: table, _ensureInit: async () => {} });
+  const time = new Date(Date.now() - 10000).toISOString();
+  const host = { hostId: 'pc', models: ['model'], activeTurnsCount: 3, busy: true,
+    lastSeenAt: time, githubAuth: { cliAvailable: true, checkedAt: time, profiles: [{ ...profile(), checkedAt: time }] } };
+  await table.upsertEntity({ partitionKey: 'host', rowKey: 'pc', payloadJson: JSON.stringify(host), lastSeenAt: time });
+  const originalUpdate = table.updateEntity;
+  let concurrent = true;
+  table.updateEntity = async (...args) => {
+    if (concurrent) {
+      concurrent = false;
+      const current = await table.getEntity('host', 'pc');
+      const next = JSON.parse(current.payloadJson);
+      next.activeTurnsCount = 4;
+      next.models = ['new-model'];
+      await table.upsertEntity({ ...current, payloadJson: JSON.stringify(next) });
+    }
+    return originalUpdate(...args);
+  };
+  assert.equal(await store.updateGithubProfile('pc', profile()), true);
+  let next = JSON.parse((await table.getEntity('host', 'pc')).payloadJson);
+  assert.equal(next.activeTurnsCount, 4);
+  assert.deepEqual(next.models, ['new-model']);
+  assert.equal(next.lastSeenAt, time);
+  assert.equal(await store.updateGithubProfile('pc', { ...profile(), status: 'auth_required', checkedAt: time }), false);
+  assert.equal(await store.updateGithubProfile('pc', { ...profile(), status: 'auth_required', checkedAt: null }), false);
+  next = JSON.parse((await table.getEntity('host', 'pc')).payloadJson);
+  assert.equal(next.githubAuth.profiles[0].status, 'authenticated');
+});
+
+test('directory inventory remains owner-only and yields to live ledgers under the UTF-8 budget', async (t) => {
+  const { store } = setup(t);
+  for (let i = 0; i < 20; i++) {
+    await store.saveAgentNode({ agentId: `pc-${i}`, allowedMembers: ['*'] });
+    await store.upsertHost({ hostId: `pc-${i}`, githubAuth: { cliAvailable: true, profiles: Array.from({ length: 16 }, (_, j) => profile(`p${j}`)) } });
+  }
+  const room = await store.createSession({ memberId: 'owner', hostId: 'pc-0', kind: 'room', participants: ['pc-0'] });
+  await store.createWorkOrder(room.sessionId, { workOrderId: 'active', status: 'running', title: 'Active',
+    ownerKind: 'super_master', nodes: {}, configSnapshot: {} });
+  const ownerDirectory = await handleSuperMasterDirectory(request());
+  assert.equal(ownerDirectory.status, 200);
+  assert.ok(Buffer.byteLength(JSON.stringify(ownerDirectory.jsonBody)) < 25000);
+  assert.ok(ownerDirectory.jsonBody.activeWorkOrders.some((w) => w.workOrderId === 'active'));
+  const familyDirectory = await handleSuperMasterDirectory(request({}, 'family'));
+  assert.ok(familyDirectory.jsonBody.agents.every((a) => !Object.hasOwn(a, 'githubAuth')));
+});
+
+test('dispatch failures are durable and do not relay transport secrets; revoked owners cannot update/status', async (t) => {
+  const { store } = setup(t);
+  globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => 'Bearer SECRET' });
+  const failed = await start(store);
+  assert.equal(failed.status, 503);
+  const state = await store.getGithubOperation(failed.jsonBody.operationId);
+  assert.equal(state.state.status, 'failed');
+  assert.doesNotMatch(JSON.stringify(state), /SECRET|Bearer/);
+  globalThis.fetch = async () => ({ ok: true, status: 202 });
+  const id = (await start(store)).jsonBody.operationId;
+  store.sessions.set('mine', { sessionId: 'mine', hostId: 'pc', memberId: 'owner' });
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'family', allowedHosts: ['*'] }]);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded', profile: profile() }))).status, 404);
+  assert.equal((await handlers.handleGithubStatus(hostRequest({ sessionId: 'mine', profileId: 'work', repo: 'acme/repo', status: 'auth_required' }))).status, 404);
+});

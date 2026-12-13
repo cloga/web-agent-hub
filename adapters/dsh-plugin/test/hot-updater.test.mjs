@@ -1,0 +1,696 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { buildDshPluginRelease } from '../scripts/build-release.mjs';
+import {
+  DSH_PLUGIN_BUNDLE_FORMAT,
+  DSH_PLUGIN_MANIFEST_FORMAT,
+  DshHotUpdater,
+  resolveManifestUrl,
+  shouldEnableHotUpdate,
+  verifyAndExtractDshBundle,
+} from '../src/hotUpdater.mjs';
+
+function makeSignedRelease({ version, minShellVersion = '0.2.24', entryCode, commit = 'abc123def456' }) {
+  const entry = 'adapters/dsh-plugin/src/runtime.mjs';
+  const bundle = {
+    format: DSH_PLUGIN_BUNDLE_FORMAT,
+    version,
+    minShellVersion,
+    commit,
+    builtAt: new Date().toISOString(),
+    entry,
+    files: {
+      [entry]: entryCode,
+    },
+  };
+  const jsonBuf = Buffer.from(JSON.stringify(bundle), 'utf8');
+  const uncompressedSha256 = crypto.createHash('sha256').update(jsonBuf).digest('hex');
+  const gzBuf = zlib.gzipSync(jsonBuf);
+  const sha256 = crypto.createHash('sha256').update(gzBuf).digest('hex');
+  const manifest = {
+    format: DSH_PLUGIN_MANIFEST_FORMAT,
+    version,
+    minShellVersion,
+    commit,
+    sha256,
+    uncompressedSha256,
+    sizeBytes: gzBuf.length,
+    uncompressedSizeBytes: jsonBuf.length,
+    bundlePath: `/releases/dsh-plugin/bundle-${version}.bin`,
+    entry,
+    builtAt: bundle.builtAt,
+  };
+  return { manifest, gzBuf };
+}
+
+function createTrackingCtx() {
+  const listeners = new Map(); // event -> Set<fn>
+  return {
+    listeners,
+    totalListeners() {
+      let n = 0;
+      for (const set of listeners.values()) n += set.size;
+      return n;
+    },
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event).add(fn);
+      return () => {
+        const set = listeners.get(event);
+        if (set) set.delete(fn);
+      };
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  };
+}
+
+test('buildDshPluginRelease & verifyAndExtractDshBundle: builds valid bundle and rejects tampered or traversal payloads', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-rel-build-'));
+  const outDir = path.join(tmpDir, 'out');
+  const extractDir = path.join(tmpDir, 'extracted');
+
+  try {
+    const manifest = buildDshPluginRelease({ outDir });
+    assert.equal(manifest.format, DSH_PLUGIN_MANIFEST_FORMAT);
+    assert.equal(manifest.bundlePath, '/releases/dsh-plugin/bundle.bin');
+    assert.equal(manifest.entry, 'adapters/dsh-plugin/src/runtime.mjs');
+    assert.ok(manifest.minShellVersion, 'manifest must include minShellVersion');
+    assert.match(manifest.sha256, /^[a-f0-9]{64}$/);
+    assert.match(manifest.uncompressedSha256, /^[a-f0-9]{64}$/);
+
+    const gzBuf = fs.readFileSync(path.join(outDir, 'bundle.bin'));
+    const extracted = verifyAndExtractDshBundle(gzBuf, manifest, extractDir);
+    assert.equal(extracted.version, manifest.version);
+    assert.ok(fs.existsSync(extracted.entryPath), 'extracted runtime.mjs must exist');
+    assert.ok(fs.existsSync(path.join(extractDir, 'adapters/shared/bridge.mjs')));
+    assert.ok(fs.existsSync(path.join(extractDir, 'adapters/shared/toolchains.mjs')));
+
+    // Tampered compressed payload must fail SHA-256 check
+    const tampered = Buffer.from(gzBuf);
+    tampered[tampered.length - 1] ^= 0xff;
+    assert.throws(
+      () => verifyAndExtractDshBundle(tampered, manifest, path.join(tmpDir, 'tampered')),
+      /sha256 mismatch/i,
+    );
+
+    // Path traversal inside bundle must be rejected
+    const badBundle = {
+      format: DSH_PLUGIN_BUNDLE_FORMAT,
+      version: '9.9.9',
+      entry: 'adapters/dsh-plugin/src/runtime.mjs',
+      files: {
+        'adapters/dsh-plugin/src/runtime.mjs': 'export function startRuntime() {}',
+        '../evil.mjs': 'console.log("pwn")',
+      },
+    };
+    const badJson = Buffer.from(JSON.stringify(badBundle), 'utf8');
+    const badGz = zlib.gzipSync(badJson);
+    const badManifest = {
+      format: DSH_PLUGIN_MANIFEST_FORMAT,
+      version: '9.9.9',
+      sha256: crypto.createHash('sha256').update(badGz).digest('hex'),
+      uncompressedSha256: crypto.createHash('sha256').update(badJson).digest('hex'),
+      bundlePath: '/releases/dsh-plugin/bundle.bin',
+      entry: badBundle.entry,
+    };
+    assert.throws(
+      () => verifyAndExtractDshBundle(badGz, badManifest, path.join(tmpDir, 'bad-traversal')),
+      /unsafe path/i,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DshHotUpdater: defers hot-swap while busy, swaps automatically on idle with zero listener leaks, and preserves session bindings', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hot-busy-'));
+  const ctx = createTrackingCtx();
+
+  let baselineBusy = true;
+  let baselineStopped = 0;
+  const startBaselineRuntime = (c, opts) => {
+    opts.dshToHubSession.set('dsh-session-1', 'hub-session-1');
+    const off1 = c.on('approval/request', () => 'allowed');
+    const off2 = c.on('session/event', () => {});
+    return {
+      version: opts.version,
+      isBusy: () => baselineBusy,
+      getBusyDiagnostics: () => ({ activeTurns: baselineBusy ? 1 : 0 }),
+      async stop() {
+        baselineStopped += 1;
+        off1();
+        off2();
+      },
+    };
+  };
+
+  const relV2 = makeSignedRelease({
+    version: '0.2.25',
+    minShellVersion: '0.2.24',
+    entryCode: `
+      export const RUNTIME_VERSION = '0.2.25';
+      export function startRuntime(ctx, opts) {
+        const off1 = ctx.on('approval/request', () => 'v2');
+        const off2 = ctx.on('session/event', () => {});
+        return {
+          version: '0.2.25',
+          preservedHubSession: opts.dshToHubSession.get('dsh-session-1'),
+          isBusy: () => false,
+          getBusyDiagnostics: () => ({ activeTurns: 0 }),
+          async stop() { off1(); off2(); },
+        };
+      }
+    `,
+  });
+
+  const mockFetch = async (url) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname.endsWith('/manifest.json')) {
+      return { ok: true, status: 200, json: async () => relV2.manifest };
+    }
+    if (pathname.endsWith(relV2.manifest.bundlePath)) {
+      return { ok: true, status: 200, arrayBuffer: async () => relV2.gzBuf };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const updater = new DshHotUpdater({
+    ctx,
+    shellVersion: '0.2.24',
+    startBaselineRuntime,
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpDir,
+    autoUpdate: true,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    idlePollIntervalMs: 50,
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    updater.start();
+    assert.equal(updater.activeVersion, '0.2.24');
+    assert.equal(ctx.totalListeners(), 2);
+
+    // 1. Busy: update must be downloaded & staged, NOT swapped yet
+    const res1 = await updater.checkForUpdate();
+    assert.equal(res1.updated, false);
+    assert.equal(res1.deferred, true);
+    assert.equal(res1.reason, 'busy');
+    assert.equal(baselineStopped, 0);
+    assert.equal(updater.activeVersion, '0.2.24');
+    assert.equal(updater.updateStatus.lastResult, 'deferred-busy');
+
+    // 2. Become idle: idlePollTimer should automatically perform the hot-swap
+    baselineBusy = false;
+    await new Promise((r) => setTimeout(r, 180));
+
+    assert.equal(baselineStopped, 1, 'old runtime must be stopped once');
+    assert.equal(updater.activeVersion, '0.2.25');
+    assert.equal(updater.updateStatus.lastResult, 'updated');
+    assert.equal(updater.currentRuntime.preservedHubSession, 'hub-session-1', 'dshToHubSession must survive hot-swap');
+    assert.equal(ctx.totalListeners(), 2, 'old listeners must be cleaned up with zero leaks');
+
+    // 3. Pointer file persisted and duplicate check is a no-op
+    const ptr = JSON.parse(fs.readFileSync(path.join(tmpDir, 'current.json'), 'utf8'));
+    assert.equal(ptr.version, '0.2.25');
+    assert.equal(ptr.sha256, relV2.manifest.sha256);
+    const res2 = await updater.checkForUpdate();
+    assert.equal(res2.updated, false);
+    assert.equal(res2.reason, 'up-to-date');
+
+    await updater.stop();
+    assert.equal(ctx.totalListeners(), 0, 'all listeners must be removed on updater.stop()');
+  } finally {
+    await updater.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DshHotUpdater: rolls back to baseline on broken release and skips re-applying failed sha256', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hot-rollback-'));
+  const ctx = createTrackingCtx();
+
+  let baselineStarts = 0;
+  const startBaselineRuntime = (c, opts) => {
+    baselineStarts += 1;
+    const off = c.on('approval/request', () => 'baseline');
+    return {
+      version: opts.version,
+      bridge: { stopped: false },
+      isBusy: () => false,
+      async stop() {
+        this.bridge.stopped = true;
+        off();
+      },
+    };
+  };
+
+  const brokenRel = makeSignedRelease({
+    version: '0.2.26',
+    minShellVersion: '0.2.24',
+    entryCode: `
+      export function startRuntime() {
+        throw new Error('simulated runtime crash');
+      }
+    `,
+  });
+
+  const mockFetch = async (url) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname.endsWith('/manifest.json')) {
+      return { ok: true, status: 200, json: async () => brokenRel.manifest };
+    }
+    if (pathname.endsWith(brokenRel.manifest.bundlePath)) {
+      return { ok: true, status: 200, arrayBuffer: async () => brokenRel.gzBuf };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const updater = new DshHotUpdater({
+    ctx,
+    shellVersion: '0.2.24',
+    startBaselineRuntime,
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpDir,
+    autoUpdate: true,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    updater.start();
+    assert.equal(baselineStarts, 1);
+
+    const res = await updater.checkForUpdate();
+    assert.equal(res.updated, false);
+    assert.equal(res.rolledBack, true);
+    assert.equal(updater.activeVersion, '0.2.24', 'must roll back to baseline version');
+    assert.equal(updater.updateStatus.lastResult, 'rolled-back');
+    assert.equal(baselineStarts, 2, 'baseline runtime must be restarted after failed swap');
+    assert.equal(ctx.totalListeners(), 1, 'no leaked listeners after rollback');
+
+    // Subsequent check with same broken sha256 must be skipped
+    const resAgain = await updater.checkForUpdate();
+    assert.equal(resAgain.updated, false);
+    assert.equal(resAgain.reason, 'previously-failed');
+  } finally {
+    await updater.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DshHotUpdater: respects minShellVersion gate, DSH_HUB_AUTO_UPDATE=0, DSH_HUB_RELEASE_MANIFEST_URL, and remote trigger', async () => {
+  assert.equal(shouldEnableHotUpdate({}, { DSH_HUB_AUTO_UPDATE: '0' }), false);
+  assert.equal(shouldEnableHotUpdate({}, { DSH_HUB_AUTO_UPDATE: 'false' }), false);
+  assert.equal(shouldEnableHotUpdate({}, {}), true);
+  assert.equal(
+    resolveManifestUrl({ hubUrl: 'https://hub.example.com', env: { DSH_HUB_RELEASE_MANIFEST_URL: 'https://cdn.example/m.json' } }),
+    'https://cdn.example/m.json',
+  );
+  assert.equal(
+    resolveManifestUrl({ hubUrl: 'https://hub.example.com/', env: {} }),
+    'https://hub.example.com/releases/dsh-plugin/manifest.json',
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hot-minshell-'));
+  const ctx = createTrackingCtx();
+  let capturedOnUpdateRequested = null;
+
+  const startBaselineRuntime = (_c, opts) => {
+    capturedOnUpdateRequested = opts.onUpdateRequested;
+    return {
+      version: opts.version,
+      isBusy: () => false,
+      async stop() {},
+    };
+  };
+
+  const incompatibleRel = makeSignedRelease({
+    version: '0.3.0',
+    minShellVersion: '0.3.0',
+    entryCode: 'export function startRuntime() {}',
+  });
+
+  let manifestFetches = 0;
+  const mockFetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (`${parsed.origin}${parsed.pathname}` === 'https://custom-cdn.example/dsh/manifest.json') {
+      manifestFetches += 1;
+      return { ok: true, status: 200, json: async () => incompatibleRel.manifest };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const updater = new DshHotUpdater({
+    ctx,
+    shellVersion: '0.2.24',
+    startBaselineRuntime,
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpDir,
+    autoUpdate: true,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    fetchImpl: mockFetch,
+    env: { DSH_HUB_RELEASE_MANIFEST_URL: 'https://custom-cdn.example/dsh/manifest.json' },
+  });
+
+  try {
+    updater.start();
+    assert.equal(typeof capturedOnUpdateRequested, 'function');
+
+    // Trigger via remote host.update callback
+    capturedOnUpdateRequested();
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(manifestFetches, 1);
+    assert.equal(updater.activeVersion, '0.2.24', 'must skip incompatible minShellVersion');
+    assert.equal(updater.updateStatus.lastResult, 'shell-upgrade-required');
+    assert.match(updater.updateStatus.lastError, /dsh\.cmd plugin --profile desktop add/);
+  } finally {
+    await updater.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DshHotUpdater: by-turn drain starts new runtime immediately while old runtime finishes in-flight turns and releases draining session', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hot-drain-'));
+  const ctx = createTrackingCtx();
+
+  let oldStopped = false;
+  let drainCallback = null;
+  let clearedSessions = [];
+
+  const startBaselineRuntime = (_c, opts) => ({
+    version: opts.version,
+    isBusy: () => !oldStopped,
+    getBusyDiagnostics: () => ({ activeTurns: oldStopped ? 0 : 1 }),
+    getActiveSessionIds: () => ['sess_active_1'],
+    drain(onDrained) {
+      drainCallback = onDrained;
+    },
+    async stop() {
+      oldStopped = true;
+    },
+  });
+
+  const rel = makeSignedRelease({
+    version: '0.2.25',
+    minShellVersion: '0.2.24',
+    entryCode: `
+      export const RUNTIME_VERSION = '0.2.25';
+      export function startRuntime(_ctx, opts) {
+        globalThis.__dshDrainTestNewOpts = opts;
+        return {
+          version: opts.version || RUNTIME_VERSION,
+          bridge: {
+            clearExternalDrainingSession(sid) {
+              if (Array.isArray(globalThis.__dshDrainCleared)) globalThis.__dshDrainCleared.push(sid);
+            },
+          },
+          isBusy: () => false,
+          getBusyDiagnostics: () => ({ activeTurns: 0 }),
+          getActiveSessionIds: () => [],
+          drain(cb) { if (cb) cb(); },
+          async stop() {},
+        };
+      }
+    `,
+  });
+  globalThis.__dshDrainCleared = clearedSessions;
+
+  const mockFetch = async (url) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname.endsWith('/manifest.json')) return { ok: true, status: 200, json: async () => rel.manifest };
+    if (pathname.endsWith('.bin')) return { ok: true, status: 200, arrayBuffer: async () => rel.gzBuf };
+    return { ok: false, status: 404 };
+  };
+
+  const updater = new DshHotUpdater({
+    ctx,
+    shellVersion: '0.2.24',
+    startBaselineRuntime,
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpDir,
+    autoUpdate: true,
+    byTurnDrain: true,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    updater.start();
+    const res = await updater.checkForUpdate();
+    assert.equal(res.updated, true, 'must hot-swap immediately via by-turn drain instead of deferring');
+    assert.equal(res.drained, true);
+    assert.equal(updater.activeVersion, '0.2.25');
+    assert.equal(updater.drainingRuntimes.size, 1);
+    assert.equal(updater.drainingSessions.has('sess_active_1'), true);
+    assert.equal(oldStopped, false, 'old runtime must stay alive until its active turn finishes');
+    assert.equal(typeof drainCallback, 'function');
+
+    // Simulate old runtime finishing its in-flight turn
+    await drainCallback();
+    assert.equal(oldStopped, true, 'old runtime must stop once drained');
+    assert.equal(updater.drainingRuntimes.size, 0);
+    assert.equal(updater.drainingSessions.has('sess_active_1'), false);
+    assert.deepEqual(clearedSessions, ['sess_active_1']);
+
+    // Also verify buildDshPluginRelease records shell tarball metadata without GitHub dependency
+    const releaseOut = path.join(tmpDir, 'rel-out');
+    const fakeTgz = path.join(tmpDir, 'dsh-web-agent-hub-0.2.25.tgz');
+    fs.writeFileSync(fakeTgz, Buffer.from('fake-tgz-bytes'));
+    const manifestWithShell = buildDshPluginRelease({ outDir: releaseOut, shellTarballPath: fakeTgz });
+    assert.equal(manifestWithShell.shellTarballPath, '/releases/dsh-plugin/dsh-web-agent-hub-0.2.25.tgz');
+    assert.equal(manifestWithShell.shellLatestTarballPath, '/releases/dsh-plugin/dsh-web-agent-hub-latest.tgz');
+    assert.match(manifestWithShell.shellTarballSha256, /^[0-9a-f]{64}$/);
+    assert.equal(fs.existsSync(path.join(releaseOut, 'dsh-web-agent-hub-latest.tgz')), true);
+  } finally {
+    delete globalThis.__dshDrainTestNewOpts;
+    delete globalThis.__dshDrainCleared;
+    await updater.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DshHotUpdater: by-turn drain releases finished sessions individually via onActiveSessions before old runtime exits', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hot-drain-per-session-'));
+  const ctx = createTrackingCtx();
+
+  let oldStopped = false;
+  let drainCallback = null;
+  let baselineOnActiveSessions = null;
+  const syncedSnapshots = [];
+
+  const startBaselineRuntime = (_c, opts) => {
+    baselineOnActiveSessions = opts.onActiveSessions;
+    return {
+      version: opts.version,
+      isBusy: () => !oldStopped,
+      getBusyDiagnostics: () => ({ activeTurns: oldStopped ? 0 : 2 }),
+      getActiveSessionIds: () => ['sess_fast', 'sess_slow'],
+      drain(onDrained) {
+        drainCallback = onDrained;
+      },
+      async stop() {
+        oldStopped = true;
+      },
+    };
+  };
+
+  const rel = makeSignedRelease({
+    version: '0.2.25',
+    minShellVersion: '0.2.24',
+    entryCode: `
+      export const RUNTIME_VERSION = '0.2.25';
+      export function startRuntime(_ctx, opts) {
+        const external = new Set(opts.externalDrainingSessions || []);
+        return {
+          version: opts.version || RUNTIME_VERSION,
+          bridge: {
+            externalDrainingSessions: external,
+            setExternalDrainingSessions(list) {
+              external.clear();
+              for (const s of list) external.add(s);
+              if (Array.isArray(globalThis.__dshDrainSynced)) globalThis.__dshDrainSynced.push([...list]);
+            },
+            clearExternalDrainingSession(sid) {
+              external.delete(sid);
+            },
+          },
+          isBusy: () => false,
+          getBusyDiagnostics: () => ({ activeTurns: 0 }),
+          getActiveSessionIds: () => [],
+          drain(cb) { if (cb) cb(); },
+          async stop() {},
+        };
+      }
+    `,
+  });
+  globalThis.__dshDrainSynced = syncedSnapshots;
+
+  const mockFetch = async (url) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname.endsWith('/manifest.json')) return { ok: true, status: 200, json: async () => rel.manifest };
+    if (pathname.endsWith('.bin')) return { ok: true, status: 200, arrayBuffer: async () => rel.gzBuf };
+    return { ok: false, status: 404 };
+  };
+
+  const updater = new DshHotUpdater({
+    ctx,
+    shellVersion: '0.2.24',
+    startBaselineRuntime,
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpDir,
+    autoUpdate: true,
+    byTurnDrain: true,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    updater.start();
+    assert.equal(typeof baselineOnActiveSessions, 'function', 'baseline runtime must receive onActiveSessions callback');
+    const res = await updater.checkForUpdate();
+    assert.equal(res.updated, true);
+    assert.equal(res.drained, true);
+    assert.equal(updater.drainingSessions.has('sess_fast'), true);
+    assert.equal(updater.drainingSessions.has('sess_slow'), true);
+
+    // sess_fast finishes on oldRuntime while sess_slow is still active
+    baselineOnActiveSessions({
+      type: 'active-sessions',
+      activeTurns: 1,
+      queuedTurns: 0,
+      sessionIds: ['sess_slow'],
+      turns: [{ turnId: 't_slow', sessionId: 'sess_slow' }],
+      at: Date.now(),
+    });
+
+    assert.equal(updater.drainingSessions.has('sess_fast'), false, 'sess_fast must be released immediately');
+    assert.equal(updater.drainingSessions.has('sess_slow'), true, 'sess_slow must remain draining');
+    assert.deepEqual(syncedSnapshots.at(-1), ['sess_slow']);
+    assert.equal(oldStopped, false, 'old runtime must stay alive until sess_slow completes');
+
+    await drainCallback();
+    assert.equal(updater.drainingSessions.size, 0);
+    assert.deepEqual(syncedSnapshots.at(-1), []);
+    assert.equal(oldStopped, true);
+  } finally {
+    delete globalThis.__dshDrainSynced;
+    await updater.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Adapter versions stay synced across package.json, runtime exports, and RECOMMENDED_ADAPTER_VERSIONS', async () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..', '..');
+  const dshPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'adapters', 'dsh-plugin', 'package.json'), 'utf8'));
+  const copilotPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'adapters', 'copilot-worker', 'package.json'), 'utf8'));
+  const hostsSrc = fs.readFileSync(path.join(repoRoot, 'api', 'src', 'functions', 'hosts.js'), 'utf8');
+
+  const dshIndex = await import('../src/index.mjs');
+  const dshRuntime = await import('../src/runtime.mjs');
+  const { WebAgentHubBridge } = await import('../../shared/bridge.mjs');
+  const { COPILOT_WORKER_VERSION } = await import('../../copilot-worker/src/index.mjs');
+
+  assert.equal(dshIndex.SHELL_VERSION, dshPkg.version, 'dsh-plugin SHELL_VERSION must match package.json');
+  assert.equal(dshRuntime.RUNTIME_VERSION, dshPkg.version, 'dsh-plugin RUNTIME_VERSION must match package.json');
+  const defaultBridge = new WebAgentHubBridge({ hubUrl: 'https://hub.example.com', hostId: 'h', hostToken: 't', displayName: 'd' });
+  assert.equal(defaultBridge.version, dshPkg.version, 'WebAgentHubBridge default version must match dsh-plugin package.json');
+  assert.equal(COPILOT_WORKER_VERSION, copilotPkg.version, 'COPILOT_WORKER_VERSION must match copilot-worker package.json');
+
+  const recMatch = hostsSrc.match(/RECOMMENDED_ADAPTER_VERSIONS\s*=\s*Object\.freeze\(\{([\s\S]*?)\}\)/);
+  assert.ok(recMatch, 'hosts.js must declare RECOMMENDED_ADAPTER_VERSIONS');
+  assert.match(recMatch[1], new RegExp(`dsh:\\s*'${dshPkg.version.replace(/\./g, '\\.')}'`));
+  assert.match(recMatch[1], new RegExp(`'copilot-cli':\\s*'${copilotPkg.version.replace(/\./g, '\\.')}'`));
+});
+
+test('DshHotUpdater force-stops a hung draining runtime after drainTimeoutMs elapses', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hot-drain-timeout-'));
+  const ctx = createTrackingCtx();
+  let oldStopped = false;
+
+  const startBaselineRuntime = () => ({
+    version: '0.2.60',
+    isBusy: () => true,
+    getBusyDiagnostics: () => ({ activeTurns: 1 }),
+    getActiveSessionIds: () => ['sess_hung'],
+    drain() {
+      // Deliberately never invokes onDrained to simulate a hung turn
+    },
+    async stop() {
+      oldStopped = true;
+    },
+  });
+
+  const rel = makeSignedRelease({
+    version: '0.2.61',
+    minShellVersion: '0.2.24',
+    entryCode: `
+      export const RUNTIME_VERSION = '0.2.61';
+      export function startRuntime(_ctx, opts) {
+        return {
+          version: opts.version || RUNTIME_VERSION,
+          bridge: {
+            setExternalDrainingSessions() {},
+            clearExternalDrainingSession() {},
+          },
+          isBusy: () => false,
+          getBusyDiagnostics: () => ({ activeTurns: 0 }),
+          getActiveSessionIds: () => [],
+          drain(cb) { if (cb) cb(); },
+          async stop() {},
+        };
+      }
+    `,
+  });
+
+  const mockFetch = async (url) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname.endsWith('/manifest.json')) return { ok: true, status: 200, json: async () => rel.manifest };
+    if (pathname.endsWith('.bin')) return { ok: true, status: 200, arrayBuffer: async () => rel.gzBuf };
+    return { ok: false, status: 404 };
+  };
+
+  const updater = new DshHotUpdater({
+    ctx,
+    shellVersion: '0.2.60',
+    startBaselineRuntime,
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpDir,
+    autoUpdate: true,
+    byTurnDrain: true,
+    drainTimeoutMs: 60,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    updater.start();
+    const res = await updater.checkForUpdate();
+    assert.equal(res.updated, true);
+    assert.equal(res.drained, true);
+    assert.equal(updater.drainingRuntimes.size, 1);
+    assert.equal(oldStopped, false);
+
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(oldStopped, true, 'hung draining runtime must be force-stopped after drainTimeoutMs');
+    assert.equal(updater.drainingRuntimes.size, 0);
+    assert.equal(updater.drainingSessions.size, 0);
+  } finally {
+    await updater.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+

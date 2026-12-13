@@ -1,0 +1,124 @@
+name: Deploy Azure Static Web App
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'api/**'
+      - 'adapters/shared/**'
+      - 'adapters/copilot-worker/**'
+      - 'adapters/dsh-plugin/src/**'
+      - 'scripts/verify-post-deploy-ux.mjs'
+      - 'scripts/configure-swa-deployment.mjs'
+      - 'scripts/stage-deployed-dsh-release.mjs'
+      - 'scripts/ux-probe/**'
+      - '.github/workflows/deploy-swa.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-swa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private
+    runs-on: [self-hosted, Windows, web-agent-hub]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      url: ${{ steps.config.outputs.url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+      - name: Validate required deployment variables and generate production CSP
+        id: config
+        env:
+          HUB_DEPLOY_URL: ${{ vars.HUB_DEPLOY_URL }}
+          HUB_DEPLOY_CONNECT_ORIGINS_JSON: ${{ vars.HUB_DEPLOY_CONNECT_ORIGINS_JSON }}
+          HUB_DEPLOY_FRAME_ANCESTORS_JSON: ${{ vars.HUB_DEPLOY_FRAME_ANCESTORS_JSON }}
+        run: node scripts/configure-swa-deployment.mjs
+      - name: Preserve checksum-verified DSH assets for the deployed version
+        id: dsh_assets
+        env:
+          HUB_DEPLOY_URL: ${{ steps.config.outputs.url }}
+        run: node scripts/stage-deployed-dsh-release.mjs
+      - name: Build public Copilot worker release bundle
+        shell: pwsh
+        run: |
+          node adapters/copilot-worker/scripts/build-release.mjs --out web/releases/copilot-worker
+      - name: Build public DSH plugin release bundle and shell tarball
+        if: ${{ success() && steps.dsh_assets.outputs.reused == 'false' }}
+        shell: pwsh
+        run: |
+          node adapters/dsh-plugin/scripts/build.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $outDir = (Resolve-Path .).Path + '\web\releases\dsh-plugin'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $dshVer = (Get-Content adapters/dsh-plugin/package.json -Raw | ConvertFrom-Json).version
+          Push-Location adapters/dsh-plugin
+          npm pack --pack-destination $outDir
+          $packCode = $LASTEXITCODE
+          Pop-Location
+          if ($packCode -ne 0) { exit $packCode }
+          $tgzPath = Join-Path $outDir "dsh-web-agent-hub-$dshVer.tgz"
+          node adapters/dsh-plugin/scripts/build-release.mjs --out web/releases/dsh-plugin --shell-tarball $tgzPath
+      - name: Install production API dependencies
+        shell: pwsh
+        run: |
+          npm --prefix api ci --omit=dev --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { npm --prefix api install --omit=dev --no-audit --no-fund }
+      - name: Deploy to Azure Static Web Apps (Windows SWA CLI)
+        if: ${{ success() && steps.config.outcome == 'success' && steps.dsh_assets.outcome == 'success' }}
+        shell: pwsh
+        env:
+          CI: 'true'
+          SWA_CLI_DEPLOYMENT_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+        run: |
+          npx --yes @azure/static-web-apps-cli deploy ./web --swa-config-location ./web --api-location ./api --api-language node --api-version 20 --env production --no-use-keychain
+
+  post-deploy-ux-probe:
+    needs: deploy
+    runs-on: [self-hosted, Windows, web-agent-hub]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install pinned UX probe and isolated browser
+        shell: pwsh
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}\wah-ux-browsers
+        run: |
+          npm --prefix scripts/ux-probe ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell
+      - name: Probe deployed mobile and desktop UX
+        shell: pwsh
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}\wah-ux-browsers
+          HUB_DEPLOY_URL: ${{ needs.deploy.outputs.url }}
+        run: |
+          node scripts/verify-post-deploy-ux.mjs --url $env:HUB_DEPLOY_URL --readiness-attempts 4 --json-out ux-reports/report.json --md-out ux-reports/report.md --screenshot-dir ux-reports/screenshots
+      - name: Publish UX job summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path ux-reports/report.md) {
+            Get-Content ux-reports/report.md -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          } else {
+            '## Post-deploy UX probe did not produce a report. Inspect failed setup/probe steps.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: post-deploy-ux-${{ github.sha }}
+          path: ux-reports/
+          if-no-files-found: error
+          retention-days: 14

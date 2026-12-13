@@ -1,0 +1,1303 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#F6F7F9" id="meta-theme-color" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <title>Web Agent Hub</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/styles.css?v=20261213publicfixtures1" />
+  </head>
+  <body>
+    <div id="boot-view" class="boot-view" role="status" aria-live="polite">
+      <div class="boot-card">
+        <span class="boot-spinner" aria-hidden="true"></span>
+        <p id="boot-status-text" class="boot-status-text">正在连接 Agent Hub…</p>
+        <p id="boot-error-text" class="boot-error-text hidden" role="alert"></p>
+        <div id="boot-actions" class="boot-actions hidden">
+          <button id="boot-retry-btn" type="button" class="btn-primary">重新连接</button>
+          <button id="boot-login-btn" type="button" class="btn-secondary">前往登录页</button>
+          <a id="embed-login-link" class="btn-secondary embed-only" href="/" target="_blank" rel="noopener noreferrer">新窗口登录主站 ↗</a>
+        </div>
+      </div>
+    </div>
+
+    <section id="login-view" class="login-view hidden" aria-label="登录">
+      <div id="login-card" class="login-card">
+        <div id="passkey-stage" class="passkey-stage" data-stage="idle">
+          <div class="pk-emblem" aria-hidden="true">
+            <span class="pk-ripple pk-ripple-1"></span>
+            <span class="pk-ripple pk-ripple-2"></span>
+            <svg class="pk-ring" viewBox="0 0 76 76" fill="none">
+              <circle class="pk-ring-track" cx="38" cy="38" r="34" stroke-width="2.5" />
+              <circle class="pk-ring-arc" cx="38" cy="38" r="34" stroke-width="2.5" stroke-linecap="round" />
+            </svg>
+            <div class="pk-core">
+              <span class="pk-scan-line"></span>
+              <svg class="pk-icon pk-icon-fp" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/>
+                <path d="M14 13.12c0 2.38 0 6.38-1 8.88"/>
+                <path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/>
+                <path d="M2 12a10 10 0 0 1 18-6"/>
+                <path d="M2 16h.01"/>
+                <path d="M21.8 16c.2-2 .131-5.354 0-6"/>
+                <path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/>
+                <path d="M8.65 22c.21-.66.45-1.32.57-2"/>
+                <path d="M9 6.8a6 6 0 0 1 9 5.2v2"/>
+              </svg>
+              <svg class="pk-icon pk-icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <path class="pk-check-path" d="M5 13l4 4L19 7" />
+              </svg>
+              <svg class="pk-icon pk-icon-err" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </div>
+          </div>
+          <div id="passkey-progress" class="pk-progress" aria-live="polite">
+            <div class="pk-progress-inner">
+              <div class="pk-steps" aria-hidden="true">
+                <span class="pk-step" data-step="1"><i></i>准备</span>
+                <span class="pk-step-sep"></span>
+                <span class="pk-step" data-step="2"><i></i>识别</span>
+                <span class="pk-step-sep"></span>
+                <span class="pk-step" data-step="3"><i></i>验证</span>
+              </div>
+              <p id="passkey-status-text" class="pk-status-text"></p>
+            </div>
+          </div>
+        </div>
+        <h1>家庭 AI 助手</h1>
+
+        <div id="invite-panel" class="auth-stack hidden">
+          <p id="invite-subtitle" class="login-subtitle">正在核验邀请二维码…</p>
+          <div id="invite-form-wrap" class="auth-stack hidden">
+            <label class="field-label" for="invite-device-input">设备名称（方便管理员识别）</label>
+            <input
+              id="invite-device-input"
+              type="text"
+              maxlength="60"
+              placeholder="例如：我的 iPhone"
+            />
+            <button id="invite-bind-btn" type="button" class="btn-primary">
+              绑定本机 Passkey（Face ID / 指纹）
+            </button>
+          </div>
+          <p id="invite-error" class="error-text hidden" role="alert"></p>
+          <button id="invite-back-btn" type="button" class="btn-ghost">返回普通登录</button>
+        </div>
+
+        <div id="qr-login-panel" class="auth-stack hidden">
+          <p class="login-subtitle">用已登录的手机自带「相机」扫码，授权当前电脑登录</p>
+          <div class="qr-result">
+            <div id="qr-login-box" class="qr-box"></div>
+            <p id="qr-login-status" class="qr-meta">正在生成二维码…</p>
+            <div class="qr-camera-callout">
+              <svg class="qr-cam-mini-svg" viewBox="0 0 68 88" fill="none" aria-hidden="true">
+                <rect class="pkg-frame" x="3" y="2" width="62" height="84" rx="11" stroke-width="1.6" />
+                <rect class="pkg-cam-screen" x="8" y="10" width="52" height="52" rx="4" />
+                <path class="pkg-viewfinder" d="M21 24v-5h5M47 24v-5h-5M21 42v5h5M47 42v5h-5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                <rect x="27" y="26" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.2" class="pkg-mini-qr" />
+                <rect x="36" y="26" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.2" class="pkg-mini-qr" />
+                <rect x="27" y="35" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.2" class="pkg-mini-qr" />
+                <rect x="36" y="35" width="5" height="5" fill="currentColor" class="pkg-mini-qr" />
+                <circle class="qr-mini-pulse" cx="18" cy="52" r="8" stroke-width="1.6" />
+                <circle class="pkg-cam-qr-bg" cx="18" cy="52" r="6.8" />
+                <rect x="14.7" y="48.7" width="2.5" height="2.5" rx="0.4" fill="#fff" />
+                <rect x="18.8" y="48.7" width="2.5" height="2.5" rx="0.4" fill="#fff" />
+                <rect x="14.7" y="52.8" width="2.5" height="2.5" rx="0.4" fill="#fff" />
+                <rect x="18.8" y="52.8" width="2.5" height="2.5" rx="0.4" fill="#fff" />
+                <circle class="pkg-shutter" cx="34" cy="74" r="5.5" stroke-width="1.5" />
+                <circle class="pkg-shutter-dot" cx="34" cy="74" r="3.4" />
+              </svg>
+              <div class="qr-camera-callout-body">
+                <strong>请用手机自带「相机」扫码</strong>
+                <span>对准上方二维码，点相机画面里的 <span class="pk-inline-qr-badge" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor"><rect x="1" y="1" width="4" height="4" rx="0.8"/><rect x="7" y="1" width="4" height="4" rx="0.8"/><rect x="1" y="7" width="4" height="4" rx="0.8"/><rect x="7" y="7" width="4" height="4" rx="0.8"/></svg></span> 扫码图标或弹窗打开</span>
+                <em class="qr-camera-warn">勿用微信 / 支付宝（无法读取系统浏览器登录态）</em>
+              </div>
+            </div>
+          </div>
+          <p id="qr-login-error" class="error-text hidden" role="alert"></p>
+          <button id="qr-login-refresh-btn" type="button" class="btn-secondary">刷新二维码</button>
+          <button id="qr-login-back-btn" type="button" class="btn-ghost">返回 Passkey 登录</button>
+        </div>
+
+        <div id="qr-approve-panel" class="auth-stack hidden">
+          <p id="qr-approve-subtitle" class="login-subtitle">正在核验电脑登录请求…</p>
+          <div id="qr-approve-actions" class="auth-stack hidden">
+            <button id="qr-approve-confirm-btn" type="button" class="btn-primary">确认登录该电脑</button>
+            <button id="qr-approve-reject-btn" type="button" class="btn-secondary">拒绝</button>
+          </div>
+          <p id="qr-approve-error" class="error-text hidden" role="alert"></p>
+          <button id="qr-approve-done-btn" type="button" class="btn-ghost">返回主页</button>
+        </div>
+
+        <div id="standard-login-panel" class="auth-stack">
+          <p class="login-subtitle">刷脸 / 指纹直接进入，安全连接家里电脑助手</p>
+          <div id="passkey-login-wrap" class="pk-login-wrap">
+            <button id="passkey-login-btn" type="button" class="btn-primary pk-login-btn">
+              使用 Passkey 登录（Face ID / 指纹）
+            </button>
+            <div id="passkey-guide" class="pk-guide" aria-label="电脑使用手机 Passkey 扫码登录演示">
+              <div class="pk-guide-inner">
+                <div class="pk-guide-card">
+                  <svg class="pk-guide-svg" viewBox="0 0 280 96" fill="none" aria-hidden="true">
+                    <!-- PC Monitor -->
+                    <rect class="pkg-frame" x="14" y="12" width="108" height="66" rx="8" stroke-width="1.6" />
+                    <line class="pkg-divider" x1="14" y1="24" x2="122" y2="24" stroke-width="1.2" />
+                    <circle class="pkg-dot" cx="23" cy="18" r="2" />
+                    <circle class="pkg-dot" cx="30" cy="18" r="2" />
+                    <path class="pkg-frame" d="M56 78v7m24-7v7M46 85h44" stroke-width="1.6" stroke-linecap="round" />
+
+                    <!-- Step 1: Passkey button + pointer tap inside PC -->
+                    <g class="pkg-pc-btn">
+                      <rect x="34" y="42" width="68" height="18" rx="5" fill="currentColor" />
+                      <line x1="46" y1="51" x2="90" y2="51" stroke="#fff" stroke-width="2" stroke-linecap="round" />
+                    </g>
+                    <g class="pkg-cursor">
+                      <path d="M84 54l11 6-4.5 1.5L89 66l-5-12z" fill="currentColor" stroke="#fff" stroke-width="1" stroke-linejoin="round" />
+                      <circle class="pkg-tap-ring" cx="84" cy="54" r="7" stroke-width="1.5" />
+                    </g>
+
+                    <!-- Step 2: QR popup on PC screen -->
+                    <g class="pkg-qr">
+                      <rect x="46" y="30" width="44" height="42" rx="5" class="pkg-qr-bg" stroke-width="1.3" />
+                      <rect x="52" y="36" width="10" height="10" rx="1.5" stroke="currentColor" stroke-width="1.6" />
+                      <rect x="74" y="36" width="10" height="10" rx="1.5" stroke="currentColor" stroke-width="1.6" />
+                      <rect x="52" y="56" width="10" height="10" rx="1.5" stroke="currentColor" stroke-width="1.6" />
+                      <rect x="65" y="48" width="5" height="5" fill="currentColor" />
+                      <rect x="74" y="52" width="4" height="4" fill="currentColor" />
+                      <rect x="80" y="58" width="4" height="8" fill="currentColor" />
+                      <rect x="66" y="58" width="6" height="4" fill="currentColor" />
+                    </g>
+
+                    <!-- Connection beam PC -> Phone -->
+                    <path class="pkg-beam" d="M128 48 C 148 34, 162 34, 182 48" stroke-width="1.8" stroke-dasharray="4 4" stroke-linecap="round" />
+
+                    <!-- Phone Camera UI with highlighted QR scan button -->
+                    <g class="pkg-phone">
+                      <rect class="pkg-frame" x="184" y="6" width="66" height="86" rx="11" stroke-width="1.6" />
+                      <!-- Camera viewport -->
+                      <rect class="pkg-cam-screen" x="189" y="14" width="56" height="54" rx="4" />
+                      <!-- Mini QR inside camera viewfinder -->
+                      <g class="pkg-viewfinder">
+                        <path d="M204 28v-5h5M230 28v-5h-5M204 46v5h5M230 46v5h-5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                        <rect x="210" y="30" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.2" />
+                        <rect x="219" y="30" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.2" />
+                        <rect x="210" y="39" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.2" />
+                        <rect x="219" y="39" width="5" height="5" fill="currentColor" />
+                        <line class="pkg-phone-scan" x1="205" y1="37" x2="229" y2="37" stroke-width="1.8" stroke-linecap="round" />
+                      </g>
+                      <!-- Bottom-left floating QR scan button inside Camera (like Xiaomi/Android/iOS) -->
+                      <g class="pkg-cam-qr-btn">
+                        <circle class="pkg-cam-qr-pulse" cx="199" cy="58" r="7.5" stroke-width="1.5" />
+                        <circle class="pkg-cam-qr-bg" cx="199" cy="58" r="6.5" />
+                        <rect x="195.8" y="54.8" width="2.4" height="2.4" rx="0.4" fill="#fff" />
+                        <rect x="199.8" y="54.8" width="2.4" height="2.4" rx="0.4" fill="#fff" />
+                        <rect x="195.8" y="58.8" width="2.4" height="2.4" rx="0.4" fill="#fff" />
+                        <rect x="199.8" y="58.8" width="2.4" height="2.4" rx="0.4" fill="#fff" />
+                      </g>
+                      <!-- Camera shutter bar at bottom -->
+                      <circle class="pkg-shutter" cx="217" cy="79" r="5.5" stroke-width="1.5" />
+                      <circle class="pkg-shutter-dot" cx="217" cy="79" r="3.4" />
+                      <!-- Step 3: Biometric checkmark -->
+                      <g class="pkg-phone-ok">
+                        <circle cx="217" cy="41" r="13" fill="currentColor" />
+                        <path d="M211 41l4 4 8-8" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" />
+                      </g>
+                    </g>
+                  </svg>
+                  <div class="pk-guide-steps">
+                    <span class="pkg-label pkg-l1">① 点 Passkey</span>
+                    <span class="pkg-arrow">→</span>
+                    <span class="pkg-label pkg-l2">② 相机点扫码图标</span>
+                    <span class="pkg-arrow">→</span>
+                    <span class="pkg-label pkg-l3">③ 手机确认进入</span>
+                  </div>
+                  <p class="pk-guide-note">
+                    打开手机自带「相机」对准二维码，点击画面里的
+                    <span class="pk-inline-qr-badge" aria-hidden="true">
+                      <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
+                        <rect x="1" y="1" width="4" height="4" rx="0.8"/><rect x="7" y="1" width="4" height="4" rx="0.8"/>
+                        <rect x="1" y="7" width="4" height="4" rx="0.8"/><rect x="7" y="7" width="4" height="4" rx="0.8"/>
+                      </svg>
+                    </span>
+                    扫码图标或弹窗（微信 / 支付宝不行）
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+          <button id="qr-login-btn" type="button" class="btn-secondary">
+            手机扫码登录（适合老电脑 / 无 Passkey）
+          </button>
+          <a
+            id="github-login-btn"
+            href="/.auth/login/github?post_login_redirect_uri=/"
+            class="btn-secondary btn-link hidden"
+          >
+            管理员 GitHub 登录
+          </a>
+          <p id="login-error" class="error-text hidden" role="alert"></p>
+
+          <details id="passcode-fallback" class="passcode-fallback hidden">
+            <summary>使用备用口令登录</summary>
+            <form id="login-form" class="login-form">
+              <label class="field-label" for="passcode-input">成员口令</label>
+              <input
+                id="passcode-input"
+                type="password"
+                autocomplete="current-password"
+                placeholder="请输入你的专属口令"
+                required
+              />
+              <button id="login-submit" type="submit" class="btn-secondary">口令进入</button>
+            </form>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <div id="app-view" class="app-shell hidden">
+      <aside id="sidebar" class="sidebar" aria-label="历史对话">
+        <div class="sidebar-header">
+          <div class="sidebar-brand">
+            <span class="brand-dot" aria-hidden="true"></span>
+            <span id="brand-title">Agent Hub</span>
+          </div>
+          <div class="sidebar-header-actions">
+            <button
+              id="sidebar-reorder-btn"
+              type="button"
+              class="icon-btn sidebar-fold-btn sidebar-reorder-btn hidden"
+              title="调整排序"
+              aria-label="切换排序模式"
+              aria-pressed="false"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M7 16V4" />
+                <path d="m4 7 3-3 3 3" />
+                <path d="M17 8v12" />
+                <path d="m14 17 3 3 3-3" />
+              </svg>
+            </button>
+            <button
+              id="sidebar-fold-all-btn"
+              type="button"
+              class="icon-btn sidebar-fold-btn hidden"
+              title="全部收起"
+              aria-label="全部收起工作区"
+            >
+              <svg id="sidebar-fold-collapse-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m7 20 5-5 5 5" />
+                <path d="m7 4 5 5 5-5" />
+              </svg>
+              <svg id="sidebar-fold-expand-icon" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m7 15 5 5 5-5" />
+                <path d="m7 9 5-5 5 5" />
+              </svg>
+            </button>
+            <button id="sidebar-close-btn" type="button" class="icon-btn sidebar-close-btn" aria-label="关闭侧边栏">×</button>
+          </div>
+        </div>
+        <div id="session-list" class="session-list" role="list"></div>
+        <div class="embed-sidebar-tools embed-only">
+          <button id="embed-new-session" type="button" class="btn-secondary">新建当前仓库对话</button>
+          <label for="embed-theme">主题</label>
+          <select id="embed-theme" aria-label="主题">
+            <option value="business">商务</option>
+            <option value="tech">极客</option>
+            <option value="playful">童趣</option>
+          </select>
+        </div>
+        <div class="sidebar-footer">
+          <div class="sidebar-footer-row">
+            <div id="member-badge" class="member-badge"></div>
+            <div class="sidebar-footer-actions">
+              <button id="devices-btn" type="button" class="footer-icon-btn" title="设置" aria-label="设置">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                </svg>
+              </button>
+              <button id="logout-btn" type="button" class="footer-icon-btn" title="退出登录" aria-label="退出登录">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+      <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="调整左侧边栏宽度" title="拖动调整宽度（双击恢复默认）"></div>
+      <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+      <main class="chat-main">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button id="menu-btn" type="button" class="icon-btn" aria-label="切换侧边栏">☰</button>
+            <div class="topbar-title-wrap">
+              <div class="chat-title-row">
+                <h2 id="chat-title" class="chat-title">新对话</h2>
+                <span id="embed-repo-badge" class="embed-repo-badge embed-only"></span>
+                <button id="room-rename-btn" type="button" class="title-edit-btn hidden" title="重命名 Group Chat" aria-label="重命名 Group Chat">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+                  </svg>
+                </button>
+              </div>
+              <div class="status-row">
+                <span id="host-status-dot" class="status-dot offline"></span>
+                <span id="host-status-text" class="status-text">正在连接家里电脑…</span>
+                <span id="transport-pill" class="transport-pill">连接中</span>
+              </div>
+            </div>
+          </div>
+          <div class="topbar-right">
+            <a id="embed-open-main" class="topbar-icon-btn embed-only" href="/" target="_blank" rel="noopener noreferrer" aria-label="新窗口打开主站" title="新窗口打开主站">↗</a>
+            <button id="embed-close" type="button" class="topbar-icon-btn embed-only" aria-label="关闭侧栏" title="关闭侧栏">×</button>
+            <button id="back-to-source-btn" type="button" class="topbar-icon-btn hidden" title="返回原讨论位置" aria-label="返回原讨论">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>
+              </svg>
+              <span id="back-to-source-label" class="topbar-btn-label">原讨论</span>
+            </button>
+            <button id="locate-session-btn" type="button" class="topbar-icon-btn hidden" title="在侧边栏定位当前会话" aria-label="在侧边栏定位当前会话">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/>
+                <line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/>
+              </svg>
+              <span class="topbar-btn-label">定位</span>
+            </button>
+            <button id="sm-ledger-btn" type="button" class="topbar-icon-btn hidden" title="查看 Super Master 任务台账与验收状态" aria-label="任务台账">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+              </svg>
+              <span class="topbar-btn-label">任务台账</span>
+              <span id="sm-ledger-badge" class="sm-topbar-badge hidden">0</span>
+            </button>
+            <button id="sm-policy-btn" type="button" class="topbar-icon-btn hidden" title="Super Master 配置（承载宿主与 Opt-in 权限护栏）" aria-label="Super Master 配置">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3"/>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+              </svg>
+              <span class="topbar-btn-label">配置</span>
+              <span id="sm-policy-badge" class="sm-topbar-badge hidden">0</span>
+            </button>
+            <button id="room-members-btn" type="button" class="topbar-icon-btn hidden" title="管理 Group Chat 成员与接力上限" aria-label="管理群成员">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>
+                <path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+              </svg>
+              <span id="room-members-label" class="topbar-btn-label">群成员</span>
+            </button>
+            <button id="copy-session-id-btn" type="button" class="topbar-icon-btn hidden" title="复制当前会话 Session ID（用于跨会话定向发消息）" aria-label="复制 Session ID">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <span id="copy-session-id-label" class="topbar-btn-label">复制 ID</span>
+            </button>
+            <button id="share-session-btn" type="button" class="topbar-icon-btn hidden" title="复制会话直达链接（仅限有权限的已登录成员打开）" aria-label="分享当前会话">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+                <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+              </svg>
+              <span id="share-btn-label" class="topbar-btn-label">分享</span>
+            </button>
+          </div>
+        </header>
+
+        <nav id="room-subview-tabs" class="room-subview-tabs hidden" role="tablist" aria-label="群聊视图切换">
+          <button
+            id="room-tab-discussion"
+            type="button"
+            class="room-subview-tab active"
+            role="tab"
+            aria-selected="true"
+            aria-controls="messages"
+          >
+            讨论
+          </button>
+          <button
+            id="room-tab-workorders"
+            type="button"
+            class="room-subview-tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="room-workorders-view"
+          >
+            <span>派单</span>
+            <span id="room-tab-workorders-count" class="room-tab-count hidden">0</span>
+            <span id="room-tab-workorders-dot" class="room-tab-running-dot hidden" aria-hidden="true"></span>
+          </button>
+        </nav>
+
+        <div id="frontend-update-banner" class="frontend-update-banner hidden" role="status" aria-live="polite">
+          <button id="frontend-update-refresh" type="button" class="btn-ghost">发现新版本已上线 · 点此刷新</button>
+          <button id="frontend-update-dismiss" type="button" class="btn-ghost" aria-label="关闭新版本提示">×</button>
+        </div>
+
+        <div id="host-update-banner" class="host-update-banner hidden" role="status" aria-live="polite">
+          <span id="host-update-text" class="host-update-text"></span>
+          <div class="host-update-actions">
+            <button id="host-update-remote-btn" type="button" class="btn-primary host-update-btn hidden">立即远程升级</button>
+            <button id="host-update-peer-btn" type="button" class="btn-primary host-update-btn hidden"></button>
+            <button id="host-update-guide-btn" type="button" class="btn-secondary host-update-btn hidden">升级指南</button>
+            <button id="host-update-dismiss-btn" type="button" class="btn-ghost host-update-close" aria-label="暂时关闭更新提示">×</button>
+          </div>
+        </div>
+
+        <div id="room-context-banner" class="room-context-banner hidden" role="status" aria-live="polite"></div>
+
+        <div id="messages-stage" class="messages-stage">
+          <section id="messages" class="messages" aria-live="polite"></section>
+          <nav id="turn-rail" class="turn-rail hidden" aria-label="对话轮次快捷跳转"></nav>
+          <div id="turn-rail-preview" class="turn-rail-preview hidden" aria-hidden="true"></div>
+        </div>
+
+        <section id="room-workorders-view" class="workorders-view hidden" aria-label="本群派单工作台">
+          <div id="workorders-list-pane" class="workorders-list-pane">
+            <div class="workorders-toolbar">
+              <div class="workorders-toolbar-title">
+                <strong>本群派单工作台</strong>
+                <span id="workorders-summary-meta" class="workorders-summary-meta"></span>
+              </div>
+              <button id="workorders-refresh-btn" type="button" class="btn-ghost-sm" title="刷新派单状态">刷新</button>
+            </div>
+            <div id="workorders-list" class="workorders-list" role="list"></div>
+          </div>
+
+          <div id="workorders-detail-pane" class="workorders-detail-pane hidden">
+            <div class="workorders-detail-topbar">
+              <button id="workorders-back-list-btn" type="button" class="btn-ghost-sm">← 派单列表</button>
+              <button id="workorders-jump-source-btn" type="button" class="btn-secondary workorders-jump-btn">回跳原消息 ↩</button>
+            </div>
+            <div id="workorders-detail-body" class="workorders-detail-body"></div>
+          </div>
+        </section>
+
+        <section id="game-room-view" class="game-room-view hidden" aria-label="Agent 游戏房"></section>
+
+        <div id="mcp-notice-bar" class="mcp-notice-bar hidden" role="status" aria-live="polite"></div>
+
+        <div id="approval-banner" class="approval-banner hidden" role="dialog" aria-label="操作确认">
+          <div class="approval-content">
+            <strong id="approval-title">家里电脑请求确认操作</strong>
+            <p id="approval-desc"></p>
+          </div>
+          <div class="approval-actions">
+            <button id="approval-reject-btn" type="button" class="btn-secondary">拒绝</button>
+            <button id="approval-allow-btn" type="button" class="btn-primary">允许一次</button>
+          </div>
+        </div>
+
+        <div id="question-banner" class="question-banner hidden" role="dialog" aria-label="助手提问">
+          <div class="question-header">
+            <strong>助手需要你确认或回答</strong>
+          </div>
+          <div id="question-items" class="question-items"></div>
+          <div class="question-actions">
+            <button id="question-cancel-btn" type="button" class="btn-secondary">取消</button>
+            <button id="question-submit-btn" type="button" class="btn-primary">提交回答</button>
+          </div>
+        </div>
+
+        <div id="readonly-watch-banner" class="readonly-watch-banner hidden" role="status" aria-live="polite">
+          <div id="readonly-watch-content" class="readonly-watch-content" title="点击展开或收起说明">
+            <strong id="readonly-watch-title" class="readonly-watch-title-full">桌面 App 实时观战</strong>
+            <strong id="readonly-watch-short" class="readonly-watch-title-short">🔒 只读观战</strong>
+            <p id="readonly-watch-desc"></p>
+          </div>
+          <div class="readonly-watch-actions">
+            <button id="readonly-copy-id-btn" type="button" class="btn-secondary" title="复制 Session ID">
+              <span class="label-desktop">📋 复制 ID</span>
+              <span class="label-mobile">📋 ID</span>
+              <span class="label-copied">已复制 ✓</span>
+            </button>
+            <button id="readonly-quote-btn" type="button" class="btn-primary" title="引用到新网页对话">
+              <span class="label-desktop">➡️ 引用到新网页对话</span>
+              <span class="label-mobile">➡️ 引用对话</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="room-batch-banner" class="room-batch-banner hidden" role="status" aria-live="polite"></div>
+
+        <footer id="composer-wrap" class="composer-wrap">
+          <label id="embed-context-chip" class="embed-context-chip hidden">
+            <input id="embed-context-enabled" type="checkbox" checked />
+            <span id="embed-context-label"></span>
+          </label>
+          <div id="mention-popover" class="mention-popover hidden" role="listbox" aria-label="选择要 @ 的 Agent"></div>
+          <div id="queue-banner" class="queue-banner hidden" aria-label="待发送队列"></div>
+          <div id="reply-quote-banner" class="reply-quote-banner hidden" role="region" aria-label="引用回复预览"></div>
+          <div id="pending-attachments" class="pending-attachments hidden"></div>
+          <form id="composer-form" class="composer-form">
+            <input
+              id="file-input"
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,.txt,.md,.csv,.tsv,.json,.html,.htm,.log,.yaml,.yml,.toml,.ini,.conf,.xml,.css,.js,.mjs,.cjs,.jsx,.ts,.tsx,.py,.sh,.ps1,.bat,.sql,.go,.rs,.java,.c,.cpp,.h,.cs,.rb,.php,.diff,.patch,.zip,.doc,.docx,.ppt,.pptx,.xls,.xlsx"
+              multiple
+              class="hidden"
+            />
+            <input
+              id="folder-input"
+              type="file"
+              webkitdirectory
+              directory
+              multiple
+              class="hidden"
+            />
+            <div class="composer-box">
+              <textarea
+                id="prompt-input"
+                rows="1"
+                placeholder="输入消息，支持拖拽或 Ctrl+V 粘贴文件/截图…（Enter 发送 · Shift+Enter 换行）"
+              ></textarea>
+              <div class="composer-toolbar">
+                <div class="composer-tools-left">
+                  <button id="attach-btn" type="button" class="composer-icon-btn" title="上传图片、文档、代码/日志或 ZIP（支持拖拽或粘贴，最大 100 MB）" aria-label="上传图片或文件">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+                    </svg>
+                  </button>
+                  <button id="folder-btn" type="button" class="composer-icon-btn" title="上传文件夹（自动保留目录结构）" aria-label="上传文件夹">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                    </svg>
+                  </button>
+                  <button id="mcp-settings-btn" type="button" class="composer-icon-btn" title="MCP Settings（查看/登录/开关 MCP Server）" aria-label="MCP Settings">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 22v-5"/>
+                      <path d="M9 8V2"/>
+                      <path d="M15 8V2"/>
+                      <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>
+                    </svg>
+                  </button>
+                  <div id="mode-picker" class="composer-mode-picker">
+                    <button
+                      id="mode-btn"
+                      type="button"
+                      class="composer-icon-btn composer-mode-btn"
+                      data-mode="autopilot"
+                      aria-haspopup="menu"
+                      aria-expanded="false"
+                      aria-label="执行模式：Autopilot"
+                      title="执行模式：Autopilot（点击切换）"
+                    >
+                      <svg class="mode-icon mode-icon-autopilot" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                      </svg>
+                      <svg class="mode-icon mode-icon-hitl" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                        <path d="M9 12l2 2 4-4"/>
+                      </svg>
+                      <svg class="mode-icon mode-icon-readonly" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                      </svg>
+                    </button>
+                    <div id="mode-menu" class="composer-mode-menu hidden" role="menu" aria-label="切换执行模式">
+                      <button type="button" class="composer-mode-option" role="menuitemradio" data-mode="autopilot" aria-checked="true">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                        </svg>
+                        <span class="composer-mode-option-text">
+                          <strong>Autopilot</strong>
+                          <small>自动执行命令与修改</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-mode-option" role="menuitemradio" data-mode="hitl" aria-checked="false">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                          <path d="M9 12l2 2 4-4"/>
+                        </svg>
+                        <span class="composer-mode-option-text">
+                          <strong>改前确认</strong>
+                          <small>高风险操作先审批</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-mode-option" role="menuitemradio" data-mode="readonly" aria-checked="false">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                        </svg>
+                        <span class="composer-mode-option-text">
+                          <strong>只读聊天</strong>
+                          <small>仅问答不修改文件</small>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div class="composer-tools-right">
+                  <select id="model-select" class="composer-ghost-select composer-model-select hidden" aria-label="当前 Agent 模型"></select>
+                  <button id="steer-btn" type="button" class="composer-pill-btn hidden" title="立即插队转向当前任务 (Steer)">
+                    插队
+                  </button>
+                  <button id="send-btn" type="submit" class="send-circle-btn" aria-label="发送" title="发送 (Enter)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>
+                    </svg>
+                  </button>
+                  <button id="stop-btn" type="button" class="stop-circle-btn hidden" aria-label="停止" title="停止当前任务">
+                    <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                      <rect x="1.5" y="1.5" width="9" height="9" rx="1.8"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
+        </footer>
+      </main>
+    </div>
+
+    <div id="admin-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="设置">
+      <div class="modal-card modal-card-wide">
+        <div class="modal-header">
+          <h3>设置</h3>
+          <button id="admin-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+
+        <div class="modal-tabs" role="tablist">
+          <button id="tab-btn-appearance" type="button" class="tab-btn active" role="tab" aria-selected="true">
+            外观主题
+          </button>
+          <button id="tab-btn-agents" type="button" class="tab-btn" role="tab" aria-selected="false">
+            Agent 节点
+          </button>
+          <button id="tab-btn-passkeys" type="button" class="tab-btn" role="tab" aria-selected="false">
+            成员与二维码
+          </button>
+        </div>
+
+        <div id="tab-panel-appearance" class="tab-panel">
+          <div class="modal-section">
+            <h4>界面主题</h4>
+            <p class="settings-hint">按当前账号保存在本机浏览器，切换后立即生效。</p>
+            <select id="theme-select" class="host-select settings-theme-select" aria-label="界面风格">
+              <option value="tech">技术（深色极客风）</option>
+              <option value="business">商务（浅色极简风）</option>
+              <option value="playful">童趣（暖色亲子风）</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="tab-panel-agents" class="tab-panel hidden">
+          <nav class="auth-settings-nav hidden" id="admin-agent-shortcuts" aria-label="Agent 节点快捷定位">
+            <a href="#admin-registered-agents">已注册节点</a>
+            <a href="#github-auth-panel">GitHub 多账号</a>
+            <a href="#azure-auth-panel">Azure CLI</a>
+          </nav>
+          <div class="modal-section">
+            <div class="section-row">
+              <h4>+ 添加 Agent 节点</h4>
+              <a
+                id="agent-onboarding-link"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn-ghost btn-link-sm hidden"
+              >
+                安装文档 ↗
+              </a>
+            </div>
+            <div class="invite-controls">
+              <input
+                id="agent-name-input"
+                type="text"
+                maxlength="60"
+                class="text-input"
+                placeholder="Agent 名称（如：家里 DSH 助手）"
+              />
+              <div class="form-row-2">
+                <input
+                  id="agent-id-input"
+                  type="text"
+                  maxlength="40"
+                  class="text-input"
+                  placeholder="节点 ID（可选，如 example-dsh）"
+                />
+                <select id="agent-type-select" class="host-select" aria-label="Agent 类型">
+                  <option value="dsh">DSH Desktop</option>
+                  <option value="copilot-cli">Copilot CLI</option>
+                  <option value="other">其他适配器</option>
+                </select>
+              </div>
+              <div class="field-label">允许访问的家庭成员（管理员默认全部可访问）</div>
+              <div id="agent-members-checks" class="member-checks"></div>
+              <button id="agent-create-btn" type="button" class="btn-primary">创建并生成连接 Token</button>
+            </div>
+
+            <div id="agent-token-box" class="token-box hidden">
+              <div class="section-row">
+                <strong id="agent-token-title">发给新机器 Agent 的一键指令（Token 仅显示一次）</strong>
+                <button id="agent-copy-prompt-btn" type="button" class="btn-primary">复制给 Agent</button>
+              </div>
+              <pre id="agent-prompt-cmd" class="code-block"></pre>
+              <details class="ws-acl-details">
+                <summary>手动 PowerShell 环境变量命令</summary>
+                <div class="section-row">
+                  <span class="qr-meta">仅需手动配置时使用</span>
+                  <button id="agent-copy-cmd-btn" type="button" class="btn-secondary">复制命令</button>
+                </div>
+                <pre id="agent-setup-cmd" class="code-block"></pre>
+              </details>
+            </div>
+          </div>
+
+          <div class="modal-section">
+            <h4 id="admin-registered-agents" tabindex="-1">已注册 Agent 节点</h4>
+            <div id="admin-agent-list" class="passkey-list"></div>
+          </div>
+          <section id="github-auth-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="GitHub 多账号治理"></section>
+          <section id="azure-auth-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="Azure CLI 权限治理"></section>
+        </div>
+
+        <div id="tab-panel-passkeys" class="tab-panel hidden">
+          <div class="modal-section">
+            <h4>生成 10 分钟一次性绑定二维码</h4>
+            <div class="invite-controls">
+              <select id="admin-member-select" class="host-select" aria-label="选择家庭成员"></select>
+              <input
+                id="admin-device-label"
+                type="text"
+                maxlength="60"
+                class="text-input"
+                placeholder="设备备注（如：我的 iPhone）"
+              />
+              <button id="admin-gen-qr-btn" type="button" class="btn-primary">生成二维码</button>
+            </div>
+            <div id="admin-qr-result" class="qr-result hidden">
+              <div id="admin-qr-box" class="qr-box"></div>
+              <p id="admin-qr-meta" class="qr-meta"></p>
+              <div class="qr-camera-callout">
+                <svg class="qr-cam-mini-svg" viewBox="0 0 68 88" fill="none" aria-hidden="true">
+                  <rect class="pkg-frame" x="3" y="2" width="62" height="84" rx="11" stroke-width="1.6" />
+                  <rect class="pkg-cam-screen" x="8" y="10" width="52" height="52" rx="4" />
+                  <path class="pkg-viewfinder" d="M21 24v-5h5M47 24v-5h-5M21 42v5h5M47 42v5h-5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                  <rect x="27" y="26" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.2" class="pkg-mini-qr" />
+                  <rect x="36" y="26" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.2" class="pkg-mini-qr" />
+                  <rect x="27" y="35" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.2" class="pkg-mini-qr" />
+                  <rect x="36" y="35" width="5" height="5" fill="currentColor" class="pkg-mini-qr" />
+                  <circle class="qr-mini-pulse" cx="18" cy="52" r="8" stroke-width="1.6" />
+                  <circle class="pkg-cam-qr-bg" cx="18" cy="52" r="6.8" />
+                  <rect x="14.7" y="48.7" width="2.5" height="2.5" rx="0.4" fill="#fff" />
+                  <rect x="18.8" y="48.7" width="2.5" height="2.5" rx="0.4" fill="#fff" />
+                  <rect x="14.7" y="52.8" width="2.5" height="2.5" rx="0.4" fill="#fff" />
+                  <rect x="18.8" y="52.8" width="2.5" height="2.5" rx="0.4" fill="#fff" />
+                  <circle class="pkg-shutter" cx="34" cy="74" r="5.5" stroke-width="1.5" />
+                  <circle class="pkg-shutter-dot" cx="34" cy="74" r="3.4" />
+                </svg>
+                <div class="qr-camera-callout-body">
+                  <strong>请用手机自带「相机」扫码</strong>
+                  <span>对准二维码，点相机画面里的 <span class="pk-inline-qr-badge" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor"><rect x="1" y="1" width="4" height="4" rx="0.8"/><rect x="7" y="1" width="4" height="4" rx="0.8"/><rect x="1" y="7" width="4" height="4" rx="0.8"/><rect x="7" y="7" width="4" height="4" rx="0.8"/></svg></span> 扫码图标或弹窗打开</span>
+                  <em class="qr-camera-warn">勿用微信 / 支付宝扫码</em>
+                </div>
+              </div>
+              <div class="qr-actions">
+                <button id="admin-copy-link-btn" type="button" class="btn-secondary">复制绑定链接</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="modal-section">
+            <div class="section-row">
+              <h4>已绑定 Passkey 设备</h4>
+              <button id="bind-self-passkey-btn" type="button" class="btn-secondary">+ 绑定当前设备</button>
+            </div>
+            <div id="admin-passkey-list" class="passkey-list"></div>
+          </div>
+        </div>
+
+        <p id="admin-error" class="error-text hidden" role="alert"></p>
+      </div>
+    </div>
+
+    <div id="room-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="room-modal-title">
+      <div class="modal-card modal-card-room">
+        <div class="modal-header room-sheet-header">
+          <div class="room-modal-title-wrap">
+            <h3 id="room-modal-title">新建 Group Chat</h3>
+          </div>
+          <button id="room-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+
+        <div class="room-modal-body">
+          <div class="room-settings-grid">
+            <div class="room-field-block">
+              <label class="field-label" for="room-lead-select">群主（必选）</label>
+              <select id="room-lead-select" class="host-select">
+                <option value="">随机指派在线群主</option>
+              </select>
+              <p class="room-inline-hint">未指定时随机分配在线成员；掉线自动随机换人；@all 时其他成员先发言，结束后由群主统一总结。</p>
+            </div>
+
+            <div class="room-field-block">
+              <label class="field-label" for="room-max-hops-input">编排深度上限（默认 5，0 关闭自动接力）</label>
+              <input
+                id="room-max-hops-input"
+                type="number"
+                min="0"
+                max="20"
+                step="1"
+                value="5"
+                class="text-input"
+              />
+            </div>
+
+            <div class="room-field-block">
+              <label class="field-label" for="room-max-parallel-input">单轮并行上限（默认 5，最多同时 @ 几人）</label>
+              <input
+                id="room-max-parallel-input"
+                type="number"
+                min="1"
+                max="8"
+                step="1"
+                value="5"
+                class="text-input"
+              />
+            </div>
+          </div>
+
+          <div class="room-field-block">
+            <label class="field-label" for="room-title-input">群名称（可选）</label>
+            <input
+              id="room-title-input"
+              type="text"
+              maxlength="80"
+              class="text-input"
+              placeholder="例如：DSH + Copilot 协作群"
+            />
+          </div>
+
+          <div class="room-field-block">
+            <label class="field-label" for="room-repo-input">绑定项目仓库（可选 · 项目讨论室）</label>
+            <div class="room-repo-grid">
+              <input
+                id="room-repo-input"
+                type="text"
+                maxlength="240"
+                class="text-input"
+                placeholder="owner/repo 或 Git URL（如 your-org/your-repo）"
+              />
+              <input
+                id="room-repo-ref-input"
+                type="text"
+                maxlength="80"
+                class="text-input"
+                placeholder="基准分支/commit（可选）"
+              />
+            </div>
+            <p class="room-inline-hint">按各节点本地 Git remote 自动匹配工作区；不自动 pull 或切分支，默认只读讨论，缺失节点需手动确认克隆。</p>
+          </div>
+
+          <details id="room-toolkits-details" class="room-toolkits-details">
+            <summary class="room-toolkits-summary">
+              <span>附加通用工具箱（可选 · 只读上下文）</span>
+              <span id="room-toolkits-count" class="room-toolkits-count">未启用</span>
+            </summary>
+            <div class="room-toolkits-body">
+              <div id="room-toolkit-presets"></div>
+              <input
+                id="room-toolkit-custom-input"
+                type="text"
+                maxlength="300"
+                class="text-input"
+                placeholder="其他工具箱仓库（可选，逗号分隔 owner/repo）"
+              />
+            </div>
+          </details>
+
+          <div class="room-field-block">
+            <div class="room-agents-header">
+              <div class="field-label">群成员与角色摘要</div>
+              <div class="room-agents-header-actions">
+                <button id="room-randomize-models-btn" type="button" class="btn-secondary room-random-models-btn" title="为所有已选成员随机分配不同模型">随机模型</button>
+                <label id="room-agents-select-all-wrap" class="room-agents-select-all" title="快速全选 / 全不选">
+                  <input id="room-agents-select-all" type="checkbox" />
+                  <span id="room-agents-select-all-label">全选</span>
+                </label>
+              </div>
+            </div>
+            <p class="room-inline-hint">默认 1 个 Agent = 1 位参与者；也可点「+ 加角色」用同一 Agent 添加多位独立参与者（各自独立 Session）。角色仅作为本群职责提示词生效，不改变工具权限。</p>
+            <div id="room-agents-checks" class="room-agents-checks"></div>
+          </div>
+        </div>
+
+        <div class="room-sheet-footer">
+          <p id="room-modal-error" class="error-text hidden" role="alert"></p>
+          <div class="room-sheet-footer-actions">
+            <button id="room-save-btn" type="button" class="btn-primary">创建 Group Chat</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="room-member-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile modal-backdrop-top hidden" role="dialog" aria-modal="true" aria-labelledby="room-member-modal-title">
+      <div class="modal-card modal-card-member-editor">
+        <div class="modal-header room-sheet-header">
+          <div class="room-member-header-left">
+            <button id="room-member-modal-back" type="button" class="btn-ghost-sm" aria-label="返回群设置">← 返回</button>
+            <div class="room-member-title-group">
+              <span id="room-member-status-dot" class="status-dot offline"></span>
+              <h3 id="room-member-modal-title">配置成员</h3>
+              <span id="room-member-lead-badge" class="room-lead-pill hidden">群主</span>
+            </div>
+          </div>
+          <button id="room-member-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+
+        <div class="room-member-modal-body">
+          <section class="room-member-section">
+            <div class="room-member-section-head">
+              <span class="field-label">参与者身份与运行环境</span>
+              <span id="room-member-meta" class="room-member-meta-text"></span>
+            </div>
+            <div class="room-field-block">
+              <label class="field-label" for="room-member-display-name-input">群内显示名（角色名，可选）</label>
+              <input
+                id="room-member-display-name-input"
+                type="text"
+                maxlength="60"
+                class="text-input"
+                placeholder="例如：架构师、测试员、产品经理（留空默认使用宿主机名）"
+              />
+            </div>
+            <div class="room-member-env-grid">
+              <div class="room-field-block">
+                <label class="field-label" for="room-member-model-select">模型</label>
+                <select id="room-member-model-select" class="host-select"></select>
+              </div>
+              <div class="room-field-block">
+                <label class="field-label" for="room-member-workspace-select">工作目录</label>
+                <select id="room-member-workspace-select" class="host-select"></select>
+              </div>
+            </div>
+            <p class="room-inline-hint">模型、工作目录与群主身份独立生效，不能通过角色提示词修改。</p>
+          </section>
+
+          <section class="room-member-section room-member-role-section">
+            <div class="room-member-section-head">
+              <label class="field-label" for="room-member-role-input">本群职责提示词（Custom Prompt）</label>
+              <span id="room-member-role-count" class="room-role-count">0 / 4000</span>
+            </div>
+            <div class="room-role-boundary-note">
+              角色是本群职责提示词（Custom Prompt），不等于 DSH / Copilot 原生 Custom Agent，不会增加工具或目录权限。
+            </div>
+            <textarea
+              id="room-member-role-input"
+              class="room-member-textarea"
+              rows="10"
+              maxlength="4000"
+              placeholder="描述该成员在本群的职责、输出规范与协作边界，例如：&#10;- 负责方案评审与风险识别，先给结论再列依据&#10;- 不直接改写无关模块；需要代码落地时交由 @copilot-worker&#10;- 汇报时附带复现步骤与验证结果"
+            ></textarea>
+            <div class="room-role-template-slot" data-template-slot="v2">
+              角色模板库（后续增量）：完成后可在此直接选择模板并保留版本快照，再补充仅本群生效的说明。
+            </div>
+          </section>
+        </div>
+
+        <div class="room-sheet-footer">
+          <div class="room-member-footer-actions">
+            <button id="room-member-clear-role-btn" type="button" class="btn-ghost-sm">清空职责</button>
+            <div class="room-member-footer-right">
+              <button id="room-member-cancel-btn" type="button" class="btn-secondary">取消</button>
+              <button id="room-member-apply-btn" type="button" class="btn-primary">应用配置</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="host-update-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="host-update-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="host-update-modal-title">宿主机升级指南</h3>
+          <button id="host-update-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-section">
+          <div id="host-update-modal-meta" class="host-update-modal-meta"></div>
+          <p id="host-update-modal-hint" class="host-update-modal-hint"></p>
+          <div class="field-label">在这台机器执行的升级命令</div>
+          <pre id="host-update-modal-cmd" class="host-update-cmd-block"></pre>
+          <div class="host-update-modal-actions">
+            <button id="host-update-copy-cmd-btn" type="button" class="btn-primary">复制升级命令</button>
+            <button id="host-update-copy-prompt-btn" type="button" class="btn-secondary">复制给该机 Agent 的指令</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="dispatch-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="dispatch-modal-title">
+      <div class="modal-card modal-card-dispatch">
+        <div class="modal-header room-sheet-header">
+          <h3 id="dispatch-modal-title">派单给执行人</h3>
+          <button id="dispatch-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+        <div class="dispatch-modal-body">
+          <div id="dispatch-context-summary" class="dispatch-context-summary"></div>
+
+          <label class="field-label" for="dispatch-title-input">派单标题（可微调）</label>
+          <input
+            id="dispatch-title-input"
+            type="text"
+            maxlength="60"
+            class="text-input"
+            placeholder="任务摘要-群聊名"
+          />
+
+          <div class="dispatch-targets-head">
+            <label class="field-label">选择执行人（单选，可指定模型）</label>
+          </div>
+          <div id="dispatch-targets-list" class="dispatch-targets-list"></div>
+
+          <label class="field-label" for="dispatch-mode-select">执行模式（显式授权，绝不突破宿主机已有权限）</label>
+          <select id="dispatch-mode-select" class="host-select">
+            <option value="autopilot" selected>允许修改 · Autopilot（默认，在宿主机权限内自动执行）</option>
+            <option value="hitl">允许修改 · 改前确认（写文件/命令前需审批）</option>
+            <option value="readonly">只读分析（不修改文件、不执行写命令）</option>
+          </select>
+          <div id="dispatch-mode-hint" class="dispatch-mode-hint"></div>
+
+          <label class="field-label" for="dispatch-prompt-input">任务指令（可微调，确认后冻结快照）</label>
+          <textarea
+            id="dispatch-prompt-input"
+            class="dispatch-modal-textarea"
+            rows="6"
+            placeholder="请按此方案/共识落地实现并完成必要验证…"
+          ></textarea>
+        </div>
+
+        <div class="room-sheet-footer">
+          <p id="dispatch-modal-error" class="error-text hidden" role="alert"></p>
+          <div class="room-sheet-footer-actions">
+            <button id="dispatch-cancel-btn" type="button" class="btn-secondary">取消</button>
+            <button id="dispatch-submit-btn" type="button" class="btn-primary">派给 TA 干活</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="session-rename-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="session-rename-modal-title">
+      <div class="modal-card modal-card-rename">
+        <div class="modal-header">
+          <h3 id="session-rename-modal-title">重命名会话</h3>
+          <button id="session-rename-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-section">
+          <label class="field-label" for="session-rename-input">会话名称</label>
+          <input
+            id="session-rename-input"
+            type="text"
+            maxlength="80"
+            class="text-input"
+            placeholder="输入新的会话名称"
+          />
+          <p id="session-rename-error" class="error-text hidden" role="alert"></p>
+          <div class="rename-modal-actions">
+            <button id="session-rename-cancel" type="button" class="btn-secondary">取消</button>
+            <button id="session-rename-save" type="button" class="btn-primary">保存</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="image-preview-modal" class="modal-backdrop image-preview-backdrop hidden" role="dialog" aria-modal="true" aria-label="图片预览">
+      <div class="image-preview-dialog">
+        <div class="image-preview-bar">
+          <span id="image-preview-name" class="image-preview-name">图片预览</span>
+          <div class="image-preview-actions">
+            <button id="image-preview-download" type="button" class="btn-secondary image-preview-btn">下载</button>
+            <a id="image-preview-open" class="btn-secondary btn-link image-preview-btn" target="_blank" rel="noopener noreferrer">新标签打开</a>
+            <button id="image-preview-close" type="button" class="icon-btn" aria-label="关闭预览">×</button>
+          </div>
+        </div>
+        <div class="image-preview-stage">
+          <img id="image-preview-img" class="image-preview-img" alt="图片预览" />
+        </div>
+      </div>
+    </div>
+
+    <div id="mcp-settings-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="mcp-settings-modal-title">
+      <div class="modal-card modal-card-mcp">
+        <div class="modal-header room-sheet-header">
+          <div class="mcp-modal-title-wrap">
+            <h3 id="mcp-settings-modal-title">MCP Settings</h3>
+            <span id="mcp-settings-host-badge" class="mcp-host-badge hidden"></span>
+          </div>
+          <div class="mcp-modal-header-actions">
+            <button id="mcp-settings-refresh-btn" type="button" class="btn-ghost-sm" title="刷新 MCP 列表">刷新</button>
+            <button id="mcp-settings-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+          </div>
+        </div>
+        <div class="mcp-settings-body">
+          <p id="mcp-settings-hint" class="mcp-settings-hint">切换开关会同步更新宿主机 ~/.copilot/settings.json 的 disabledMcpServers 并热重载当前会话。</p>
+          <p id="mcp-settings-error" class="error-text hidden" role="alert"></p>
+          <div id="mcp-settings-list" class="mcp-settings-list" role="list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="sm-ledger-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="sm-ledger-modal-title">
+      <div class="modal-card modal-card-sm-ledger">
+        <div class="modal-header room-sheet-header">
+          <div class="mcp-modal-title-wrap">
+            <h3 id="sm-ledger-modal-title"><span class="inbox-desktop-title">Decision Inbox · </span>任务看板</h3>
+          </div>
+          <div class="mcp-modal-header-actions">
+            <button id="sm-ledger-refresh-btn" type="button" class="btn-ghost-sm" title="刷新任务台账">刷新</button>
+            <button id="sm-ledger-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+          </div>
+        </div>
+        <div class="sm-modal-body">
+          <div id="sm-ledger-filters" class="sm-ledger-filters" role="tablist" aria-label="任务台账筛选"></div>
+          <p id="sm-ledger-error" class="error-text hidden" role="alert"></p>
+          <div id="sm-ledger-list" class="sm-ledger-list" role="list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="sm-policy-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="sm-policy-modal-title">
+      <div class="modal-card modal-card-sm-policy">
+        <div class="modal-header room-sheet-header">
+          <div class="mcp-modal-title-wrap">
+            <h3 id="sm-policy-modal-title">Super Master 配置</h3>
+            <span class="mcp-host-badge">承载宿主 · 模型 · 行为策略 · 能力包 · 护栏</span>
+          </div>
+          <div class="mcp-modal-header-actions">
+            <button id="sm-policy-reset-btn" type="button" class="btn-ghost-sm" title="恢复行为策略与权限护栏为默认值">恢复默认</button>
+            <button id="sm-policy-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+          </div>
+        </div>
+        <div class="sm-modal-body">
+          <div class="sm-settings-section">
+            <div class="sm-policy-section-title">承载宿主（Agent 节点）</div>
+            <select id="sm-settings-host-select" class="sm-settings-host-select" aria-label="选择 Super Master 承载宿主"></select>
+            <p id="sm-settings-host-hint" class="mcp-settings-hint">默认自动选择在线节点；修改后点击「保存配置」即切换到指定宿主继续对话。</p>
+          </div>
+          <div class="sm-settings-section sm-settings-model-section">
+            <div class="sm-policy-section-title">首选模型（Model）</div>
+            <select id="sm-settings-model-select" class="sm-settings-host-select" aria-label="选择 Super Master 首选模型"></select>
+            <p id="sm-settings-model-hint" class="mcp-settings-hint">留空则跟随当前承载宿主默认模型；切宿主时若新宿主不支持原模型会自动降级默认并保留原偏好。</p>
+          </div>
+          <div class="sm-settings-divider"></div>
+          <div class="sm-settings-section">
+            <button id="sm-rollover-btn" type="button" class="btn-ghost-sm">压缩上下文</button>
+            <p class="mcp-settings-hint">空闲时原地压缩，主线程、历史消息与待办保持不变；旧版历史阶段仍可回看。</p>
+            <select id="sm-history-select" class="sm-settings-host-select" aria-label="回看 Super Master 历史阶段"></select>
+          </div>
+          <div class="sm-settings-divider"></div>
+          <div class="sm-settings-section sm-behavior-section">
+            <div class="sm-policy-section-title">行为与硬门禁策略</div>
+            <div class="sm-behavior-grid">
+              <div class="sm-behavior-field">
+                <label class="sm-behavior-label" for="sm-behavior-reasoning-select">推理深度（Reasoning Effort）</label>
+                <select id="sm-behavior-reasoning-select" class="sm-settings-host-select" aria-label="选择 Super Master 推理深度">
+                  <option value="auto">自动（跟随模型默认）</option>
+                  <option value="low">低（快速响应）</option>
+                  <option value="medium">中（均衡）</option>
+                  <option value="high">高（默认·推荐）</option>
+                  <option value="xhigh">极高（深度规划）</option>
+                </select>
+                <p class="mcp-settings-hint">控制思考深度；不支持该参数的模型或宿主会自动降级。</p>
+              </div>
+              <div class="sm-behavior-field">
+                <label class="sm-behavior-label" for="sm-behavior-local-edit-select">本机编辑权限（硬门禁）</label>
+                <select id="sm-behavior-local-edit-select" class="sm-settings-host-select" aria-label="选择 Super Master 本机编辑权限">
+                  <option value="orchestrate_only">纯编排·禁写代码（默认·硬门禁）</option>
+                  <option value="readonly">仅只读查询（硬门禁）</option>
+                  <option value="allow_edit">允许本机编辑</option>
+                </select>
+                <p class="mcp-settings-hint">硬门禁开启时宿主机直接拦截本机写文件与写命令，始终放行只读工具与 Hub 编排工具。</p>
+              </div>
+              <div class="sm-behavior-field">
+                <label class="sm-behavior-label" for="sm-behavior-delegation-select">派单策略（Delegation）</label>
+                <select id="sm-behavior-delegation-select" class="sm-settings-host-select" aria-label="选择 Super Master 派单策略">
+                  <option value="strict">严格派单（默认·无健康节点回报阻塞）</option>
+                  <option value="prefer_delegate">优先派单（无节点时可酌情处理）</option>
+                </select>
+                <p class="mcp-settings-hint">严格模式下无健康节点时直接回报阻塞并请示，不越界代劳。</p>
+              </div>
+              <div class="sm-behavior-field">
+                <label class="sm-behavior-label" for="sm-behavior-verification-select">验收严格度（Verification）</label>
+                <select id="sm-behavior-verification-select" class="sm-settings-host-select" aria-label="选择 Super Master 验收严格度">
+                  <option value="strict">严格证据验收（默认·核验 commit/测试/CI）</option>
+                  <option value="light">轻量验收（核对交付摘要与核心结果）</option>
+                </select>
+                <p class="mcp-settings-hint">详细核验证据落盘到任务台账，聊天流仅回传极简结论。</p>
+              </div>
+            </div>
+          </div>
+          <div class="sm-settings-divider"></div>
+          <div class="sm-settings-section">
+            <div class="sm-cap-header-row">
+              <div class="sm-policy-section-title">通用能力包（Capability Packs · 跨宿主只读）</div>
+              <div id="sm-cap-presets"></div>
+            </div>
+            <p class="mcp-settings-hint">挂载 GitHub 能力仓库后，任意宿主承载 Super Master 时都会只读同步到隔离目录 <code>.hub-capabilities/</code> 并加载按需 Skill 索引，不污染本机全局配置。</p>
+            <div class="sm-cap-add-row">
+              <input id="sm-cap-repo-input" type="text" maxlength="120" placeholder="GitHub 仓库，如 org/repo" />
+              <input id="sm-cap-ref-input" type="text" maxlength="80" placeholder="分支或 SHA（默认 main）" value="main" />
+              <button id="sm-cap-add-btn" type="button" class="btn-secondary">添加</button>
+            </div>
+            <div id="sm-cap-list" class="sm-cap-list"></div>
+          </div>
+          <div class="sm-settings-divider"></div>
+          <details id="sm-memory-section" class="sm-memory-section">
+            <summary>长期记忆（跨会话继承）</summary>
+            <p class="mcp-settings-hint">云端永久保存；仅作偏好与经验参考，不能覆盖 Hub 安全红线与 ACL。活跃记忆最多 40 条，回合参考区块最多 2400 字符。</p>
+            <p id="sm-memory-status" class="mcp-settings-hint" aria-live="polite"></p>
+            <p id="sm-memory-error" class="error-text hidden" role="alert"></p>
+            <button id="sm-memory-refresh" type="button" class="btn-ghost-sm">刷新记忆</button>
+            <div id="sm-memory-list" class="sm-memory-list"></div>
+            <form id="sm-memory-form" class="sm-memory-form">
+              <label for="sm-memory-category">类别</label>
+              <select id="sm-memory-category">
+                <option value="preference">用户偏好</option>
+                <option value="decision">长期决策</option>
+                <option value="cluster_lesson">集群经验</option>
+                <option value="routing_rule">路由规则</option>
+              </select>
+              <label for="sm-memory-title">标题</label>
+              <input id="sm-memory-title" type="text" maxlength="80" required placeholder="例如：回复保持简洁" />
+              <label for="sm-memory-content">内容</label>
+              <textarea id="sm-memory-content" maxlength="400" rows="3" required placeholder="记录长期偏好或经验，不要填写密钥或敏感凭据"></textarea>
+              <div class="sm-memory-actions">
+                <label><input id="sm-memory-pinned" type="checkbox" /> 置顶</label>
+                <button id="sm-memory-add" type="submit" class="btn-secondary">新增记忆</button>
+              </div>
+            </form>
+          </details>
+          <div class="sm-settings-divider"></div>
+          <div class="sm-policy-section-title">Opt-in 权限护栏（默认全自主）</div>
+          <p class="mcp-settings-hint">默认所有操作均为「自主推进」，无需逐项审批。仅对你不想让 Super Master 擅自执行的操作开启「需我确认」或「禁止」。</p>
+          <p id="sm-policy-error" class="error-text hidden" role="alert"></p>
+          <div id="sm-policy-actions-list" class="sm-policy-actions-list"></div>
+          <div class="sm-policy-custom-section">
+            <div class="sm-policy-section-title">自定义补充规则（自然语言）</div>
+            <div class="sm-policy-custom-add">
+              <input id="sm-policy-custom-input" type="text" maxlength="200" placeholder="例如：禁止自动向公司全员群发消息" />
+              <button id="sm-policy-custom-add-btn" type="button" class="btn-secondary">添加</button>
+            </div>
+            <div id="sm-policy-custom-list" class="sm-policy-custom-list"></div>
+          </div>
+          <div class="sm-policy-footer">
+            <span id="sm-policy-status" class="sm-policy-status"></span>
+            <button id="sm-policy-save-btn" type="button" class="btn-primary">保存配置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="/qr.js?v=20261209aq" defer></script>
+    <script src="/queue-manager.js?v=20261212stability1" defer></script>
+    <script src="/game-audio-controls.js?v=20261212stop1" defer></script>
+    <script src="/werewolf-audio.js?v=20261212sandbox3" defer></script>
+    <script src="/werewolf-stage.js?v=20261212stop1" defer></script>
+    <script src="/werewolf.js?v=20261212pipeline1" defer></script>
+    <script src="/sandbox-rpg.js?v=20261212sandbox3" defer></script>
+    <script src="/azure-auth.js?v=20261212authpanels2" defer></script>
+    <script src="/github-auth.js?v=20261213publicfixtures1" defer></script>
+    <script src="/decision-inbox.js?v=20261213publicfixtures2" defer></script>
+    <script src="/app.js?v=20261213publicfixtures1" defer></script>
+  </body>
+</html>

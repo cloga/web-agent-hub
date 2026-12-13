@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "environmentName": {
+      "value": "${AZURE_ENV_NAME=web-agent-hub}"
+    },
+    "location": {
+      "value": "${AZURE_LOCATION=eastasia}"
+    },
+    "ownerGithubLogin": {
+      "value": "${HUB_OWNER_GITHUB_LOGIN=}"
+    },
+    "memberPreset": {
+      "value": "${HUB_MEMBER_PRESET=owner}"
+    },
+    "customDomain": {
+      "value": "${HUB_CUSTOM_DOMAIN=}"
+    },
+    "blobPublicBaseUrl": {
+      "value": "${HUB_BLOB_PUBLIC_BASE_URL=}"
+    },
+    "initialHostId": {
+      "value": "${HUB_INITIAL_HOST_ID=my-copilot}"
+    },
+    "hubSessionSecret": {
+      "value": "${HUB_SESSION_SECRET}"
+    },
+    "initialHostToken": {
+      "value": "${HUB_INITIAL_HOST_TOKEN=}"
+    },
+    "webPubSubSku": {
+      "value": "${AZURE_WEB_PUBSUB_SKU=Free_F1}"
+    }
+  }
+}

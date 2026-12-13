@@ -1,0 +1,555 @@
+'use strict';
+
+const crypto = require('crypto');
+
+const DEFAULT_WORK_ORDER_TIMEOUT_MS = 10 * 60 * 1000;
+const MIN_WORK_ORDER_TIMEOUT_MS = 30 * 1000;
+const MAX_WORK_ORDER_TIMEOUT_MS = 60 * 60 * 1000;
+const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000;
+const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
+const MAX_WORK_ORDER_OFFLINE_GRACE_MS = 24 * 60 * 60 * 1000;
+const AUTO_DEDUP_WINDOW_MS = 60 * 1000;
+
+const HIGH_RISK_ACTION_PATTERNS = [
+  { id: 'force_push', regex: /\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|-f\b)/i },
+  { id: 'destructive_rm', regex: /\brm\s+-[a-z]*r[a-z]*f\b|\brm\s+-[a-z]*f[a-z]*r\b/i },
+  { id: 'drop_table', regex: /\bdrop\s+(?:table|database)\b/i },
+  { id: 'reset_hard', regex: /\bgit\s+reset\s+--hard\b/i },
+];
+
+const WORK_ORDER_NODE_STATUSES = Object.freeze({
+  RUNNING: 'running',
+  COMPLETED: 'completed',
+  BLOCKED: 'blocked',
+  OFFLINE: 'offline',
+  TIMED_OUT: 'timed_out',
+  FAILED: 'failed',
+});
+
+const WORK_ORDER_APPEND_STATUSES = Object.freeze({
+  QUEUED: 'queued',
+  RUNNING: 'running',
+  COMPLETED: 'completed',
+  BLOCKED: 'blocked',
+  FAILED: 'failed',
+});
+
+const EXECUTION_MODE_RANK = Object.freeze({
+  readonly: 0,
+  hitl: 1,
+  autopilot: 2,
+});
+
+function isExecutionModeEscalation(requestedMode, baseMode) {
+  const req = String(requestedMode || '').trim().toLowerCase();
+  if (!req) return false;
+  if (!(req in EXECUTION_MODE_RANK)) return false;
+  const base = String(baseMode || 'hitl').trim().toLowerCase();
+  const baseRank = (base in EXECUTION_MODE_RANK) ? EXECUTION_MODE_RANK[base] : EXECUTION_MODE_RANK.hitl;
+  return EXECUTION_MODE_RANK[req] > baseRank;
+}
+
+const TERMINAL_NODE_STATUSES = new Set([
+  WORK_ORDER_NODE_STATUSES.COMPLETED,
+  WORK_ORDER_NODE_STATUSES.BLOCKED,
+  WORK_ORDER_NODE_STATUSES.OFFLINE,
+  WORK_ORDER_NODE_STATUSES.TIMED_OUT,
+  WORK_ORDER_NODE_STATUSES.FAILED,
+]);
+
+const RETRYABLE_NODE_STATUSES = new Set([
+  WORK_ORDER_NODE_STATUSES.BLOCKED,
+  WORK_ORDER_NODE_STATUSES.OFFLINE,
+  WORK_ORDER_NODE_STATUSES.TIMED_OUT,
+  WORK_ORDER_NODE_STATUSES.FAILED,
+]);
+
+function resolveWorkOrderTimeoutMs(env = process.env) {
+  const raw = Number(env && env.HUB_WORK_ORDER_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_WORK_ORDER_TIMEOUT_MS;
+  return Math.max(MIN_WORK_ORDER_TIMEOUT_MS, Math.min(MAX_WORK_ORDER_TIMEOUT_MS, Math.floor(raw)));
+}
+
+function resolveWorkOrderOfflineGraceMs(env = process.env) {
+  const raw = Number(env && env.HUB_WORK_ORDER_OFFLINE_GRACE_MS);
+  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS;
+  return Math.max(MIN_WORK_ORDER_OFFLINE_GRACE_MS, Math.min(MAX_WORK_ORDER_OFFLINE_GRACE_MS, Math.floor(raw)));
+}
+
+function formatOfflineGraceDuration(ms) {
+  const safeMs = Math.max(1000, Math.floor(Number(ms) || DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS));
+  if (safeMs % 60000 === 0) return `${safeMs / 60000} 分钟`;
+  if (safeMs >= 60000) return `${Math.round(safeMs / 60000)} 分钟`;
+  return `${Math.round(safeMs / 1000)} 秒`;
+}
+
+function deriveWorkOrderStatus(nodes = {}, targetHostIds = [], appends = []) {
+  const list = (Array.isArray(targetHostIds) && targetHostIds.length > 0
+    ? targetHostIds.map((id) => nodes[id]).filter(Boolean)
+    : Object.values(nodes || {}).filter(Boolean));
+  if (list.length === 0) return 'failed';
+  const hasActiveAppend = Array.isArray(appends) && appends.some(
+    (a) => a && (a.status === WORK_ORDER_APPEND_STATUSES.QUEUED || a.status === WORK_ORDER_APPEND_STATUSES.RUNNING),
+  );
+  if (hasActiveAppend || list.some((n) => n.status === WORK_ORDER_NODE_STATUSES.RUNNING)) return 'running';
+  const completedCount = list.filter((n) => n.status === WORK_ORDER_NODE_STATUSES.COMPLETED).length;
+  if (completedCount === list.length) return 'completed';
+  if (completedCount > 0) return 'partial';
+  if (list.every((n) => n.status === WORK_ORDER_NODE_STATUSES.BLOCKED)) return 'blocked';
+  if (list.every((n) => n.status === WORK_ORDER_NODE_STATUSES.TIMED_OUT)) return 'timed_out';
+  if (list.every((n) => n.status === WORK_ORDER_NODE_STATUSES.OFFLINE)) return 'offline';
+  return 'failed';
+}
+
+function summarizeWorkOrder(workOrder) {
+  if (!workOrder || typeof workOrder !== 'object') return null;
+  const nodes = workOrder.nodes && typeof workOrder.nodes === 'object' ? workOrder.nodes : {};
+  const targetIds = Array.isArray(workOrder.targetHostIds) ? workOrder.targetHostIds : Object.keys(nodes);
+  const appends = Array.isArray(workOrder.appends) ? workOrder.appends : [];
+  const counts = {
+    total: targetIds.length,
+    running: 0,
+    completed: 0,
+    blocked: 0,
+    failed: 0,
+    offline: 0,
+    timedOut: 0,
+  };
+  for (const hid of targetIds) {
+    const n = nodes[hid];
+    if (!n) continue;
+    if (n.status === WORK_ORDER_NODE_STATUSES.RUNNING) counts.running += 1;
+    else if (n.status === WORK_ORDER_NODE_STATUSES.COMPLETED) counts.completed += 1;
+    else if (n.status === WORK_ORDER_NODE_STATUSES.BLOCKED) counts.blocked += 1;
+    else if (n.status === WORK_ORDER_NODE_STATUSES.OFFLINE) counts.offline += 1;
+    else if (n.status === WORK_ORDER_NODE_STATUSES.TIMED_OUT) counts.timedOut += 1;
+    else counts.failed += 1;
+  }
+  const activeAppendCount = appends.filter(
+    (a) => a && (a.status === WORK_ORDER_APPEND_STATUSES.QUEUED || a.status === WORK_ORDER_APPEND_STATUSES.RUNNING),
+  ).length;
+  const latestAppend = appends.length > 0 ? appends[appends.length - 1] : null;
+  return {
+    workOrderId: workOrder.workOrderId,
+    roomId: workOrder.roomId,
+    title: workOrder.title || '派单任务',
+    status: deriveWorkOrderStatus(nodes, targetIds, appends),
+    executionMode: (workOrder.configSnapshot && workOrder.configSnapshot.executionMode) || 'hitl',
+    appendCount: appends.length,
+    activeAppendCount,
+    ...(latestAppend ? { latestAppendStatus: latestAppend.status } : {}),
+    ...(workOrder.dispatchedBySuperMasterSessionId ? { dispatchedBySuperMasterSessionId: workOrder.dispatchedBySuperMasterSessionId } : {}),
+    ...(Array.isArray(workOrder.acceptanceCriteria) && workOrder.acceptanceCriteria.length > 0 ? { acceptanceCriteria: workOrder.acceptanceCriteria } : {}),
+    ...(workOrder.verificationStatus ? { verificationStatus: workOrder.verificationStatus } : {}),
+    ...(Number.isFinite(Number(workOrder.verificationAttempts)) ? { verificationAttempts: Number(workOrder.verificationAttempts) } : {}),
+    ...counts,
+  };
+}
+
+function executionModeLabel(mode) {
+  if (mode === 'readonly') return '只读分析';
+  if (mode === 'autopilot') return '允许修改 · Autopilot';
+  return '允许修改 · 改前确认';
+}
+
+function isReadOnlyWorkOrder(workOrder, execMode) {
+  const taskType = String((workOrder && workOrder.taskType) || '').trim().toLowerCase();
+  return execMode === 'readonly' || ['research', 'review', 'readonly'].includes(taskType);
+}
+
+function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
+  const safety = '严禁跨项目切换到其他仓库、突破宿主机已有权限或修改全局 `.gitconfig`。';
+  if (isReadOnlyWorkOrder(workOrder, execMode)) {
+    return `[权限边界] ${isAppend ? '沿用' : '当前为'}「只读分析」模式：仅可阅读、检索与分析，不得修改文件或执行写操作。${safety}`;
+  }
+  return `[权限边界] 以已核对的锁定工作区确认目标仓库；明确允许在同一目标仓库的隔离 git worktree 中开发与验证（可通过 git worktree add 创建），保持锁定主工作区文件与分支不变。${safety}${isAppend ? '不得突破原工单授权。' : ''}`;
+}
+
+function workOrderDeliveryBaseline(workOrder, execMode) {
+  const taskType = String((workOrder && workOrder.taskType) || '').trim().toLowerCase();
+  if (isReadOnlyWorkOrder(workOrder, execMode)) {
+    return '只读交付：严禁写源码或远端推送；结论严格区分已核实事实、第三方报告与未知项，并附文件路径或行号证据。';
+  }
+  if (!taskType || taskType === 'implementation') {
+    return '实现交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；合入/推送前 git fetch origin && git rebase origin/main 并跑通仓库本地 CI（本仓为 node scripts/verify-ci-local.mjs）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因）；合并/推送并核验云端 CI 与部署后清理临时 worktree 与分支。';
+  }
+  return '';
+}
+
+const WORK_ORDER_BLOCKED_PROTOCOL = '[阻塞上报协议] 先核查事实与根因并尝试本机授权范围内的自愈；仅在真正需要人工介入（OAuth/2FA 登录、新 Secret/凭据、显式 L3 人工审批、目标机不可达）或本机可自愈路径已穷尽时，才在回复首行标注 `[WORK_ORDER_BLOCKED]`。须简明列出：① 已核查的事实与根因；② 已尝试的自愈及为何无法在本机授权范围内解决；③ 最小解除条件/可选方案。不得绕过权限或以“已完成”口吻结束。';
+
+function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
+  const snap = (workOrder && workOrder.configSnapshot) || {};
+  const execMode = snap.executionMode || 'hitl';
+  const lines = [
+    `[群聊派单执行指令]`,
+    `来源群聊：${roomTitle || 'Group Chat'}`,
+    `派单标题：${(workOrder && workOrder.title) || '派单任务'}`,
+    `执行模式：${executionModeLabel(execMode)}`,
+  ];
+
+  if (snap.projectRepo && snap.projectRepo.repo) {
+    const repoParts = [snap.projectRepo.repo];
+    if (snap.baselineRef) repoParts.push(`ref: ${snap.baselineRef}`);
+    if (snap.baselineCommit) repoParts.push(`commit: ${snap.baselineCommit}`);
+    lines.push(`绑定仓库：${repoParts.join(' · ')}`);
+  }
+
+  if (nodeSnapshot && nodeSnapshot.workspacePath) {
+    const git = nodeSnapshot.matchedGit;
+    const gitMeta = git
+      ? [git.branch ? `分支 ${git.branch}` : '', git.commit ? `@${git.commit}` : '', git.dirty ? '有未提交修改' : ''].filter(Boolean).join(' ')
+      : '';
+    lines.push(`锁定工作区：${nodeSnapshot.workspacePath}${gitMeta ? `（${gitMeta}）` : ''}`);
+  }
+
+  if (nodeSnapshot && nodeSnapshot.rolePrompt) {
+    lines.push('', '[本群角色职责（已冻结快照）]', String(nodeSnapshot.rolePrompt).trim());
+  }
+
+  lines.push('', workOrderPermissionBoundary(workOrder, execMode));
+
+  lines.push('', '[任务指令]', String((workOrder && workOrder.prompt) || '').trim());
+  const baseline = workOrderDeliveryBaseline(workOrder, execMode);
+  if (baseline) lines.push('', '[通用交付基线]', baseline);
+  const criteria = Array.isArray(workOrder && workOrder.acceptanceCriteria)
+    ? workOrder.acceptanceCriteria.map((c) => String(c || '').trim()).filter(Boolean)
+    : [];
+  if (criteria.length > 0) {
+    lines.push('', '[验收标准 (DoD) — 完成后请逐项给出可核验证据（文件/commit/测试结果/部署状态）]');
+    criteria.forEach((c, idx) => lines.push(`${idx + 1}. ${c}`));
+  }
+  lines.push('', WORK_ORDER_BLOCKED_PROTOCOL);
+  return lines.join('\n');
+}
+
+function detectBlockedWorkOrderReply(content = '', explicitStatus = '') {
+  const rawStatus = String(explicitStatus || '').trim().toLowerCase();
+  const text = String(content || '').trim();
+  const extractSnippet = () => text.replace(/\r\n/g, '\n').replace(/\s+/g, ' ').slice(0, 240);
+
+  if (rawStatus === WORK_ORDER_NODE_STATUSES.BLOCKED) {
+    return { blocked: true, reason: extractSnippet() || '执行节点上报前置条件或环境阻塞' };
+  }
+  if (!text) return { blocked: false, reason: '' };
+
+  const markerMatch = /^\s*(?:\*{0,2})?(?:\[WORK_ORDER_BLOCKED\]|WORK_ORDER_BLOCKED|BLOCKED|状态\s*[:：]\s*阻塞)(?:\*{0,2})?\s*[:：-]?\s*(.*)$/im.exec(text);
+  if (markerMatch) {
+    const lineReason = String(markerMatch[1] || '').trim().slice(0, 240);
+    return { blocked: true, reason: lineReason || extractSnippet() };
+  }
+
+  const noEditRe = /(?:未开始修改|尚未修改或提交|工作区未修改|未做任何修改|未对代码做任何修改|未进行任何修改|no changes (?:were )?made|have not modified)/i;
+  const blockerRe = /(?:前置条件未满足|环境阻塞|当前有[^\n]{0,12}阻塞|无法(?:安全)?验证推送权限|无\s*(?:push|推送|写)\s*权限|TLS\s*证书|代理镜像|ghfast\.top|auth_required|blocked by)/i;
+  if (noEditRe.test(text) && blockerRe.test(text)) {
+    return { blocked: true, reason: extractSnippet() };
+  }
+  return { blocked: false, reason: '' };
+}
+
+function formatWorkOrderCompletionSummary(workOrder) {
+  const summary = summarizeWorkOrder(workOrder);
+  const nodes = (workOrder && workOrder.nodes) || {};
+  const targetIds = Array.isArray(workOrder && workOrder.targetHostIds) ? workOrder.targetHostIds : Object.keys(nodes);
+  const statusText = summary.status === 'completed'
+    ? '全部完成'
+    : (summary.status === 'blocked'
+      ? '环境/前置阻塞'
+      : (summary.status === 'partial' ? '部分完成' : '执行未完成'));
+
+  const lines = [
+    `**派单验收摘要 · ${workOrder.title || '派单任务'}**（${statusText}：${summary.completed}/${summary.total} 成功）`,
+  ];
+
+  for (const hid of targetIds) {
+    const n = nodes[hid];
+    if (!n) continue;
+    const name = n.displayName || hid;
+    if (n.status === WORK_ORDER_NODE_STATUSES.COMPLETED) {
+      const snippet = String(n.resultPreview || '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 140);
+      lines.push(`- ✅ **${name}**${n.effectiveModel ? ` (${n.effectiveModel})` : ''}：${snippet || '已完成'}`);
+    } else if (n.status === WORK_ORDER_NODE_STATUSES.BLOCKED) {
+      lines.push(`- 🚧 **${name}**：环境/前置阻塞（${String(n.error || n.resultPreview || '前置条件未满足').replace(/\s+/g, ' ').slice(0, 140)}）`);
+    } else if (n.status === WORK_ORDER_NODE_STATUSES.OFFLINE) {
+      const offlineLabel = n.execSessionId ? '宿主机离线' : '离线未派发';
+      lines.push(`- ⚪ **${name}**：${offlineLabel}（${n.error || '节点当前离线'}）`);
+    } else if (n.status === WORK_ORDER_NODE_STATUSES.TIMED_OUT) {
+      lines.push(`- ⏱ **${name}**：执行超时（${n.error || '超时未返回'}）`);
+    } else {
+      lines.push(`- ❌ **${name}**：执行失败（${String(n.error || '执行异常').slice(0, 140)}）`);
+    }
+  }
+
+  if (summary.status !== 'completed') {
+    lines.push(
+      '',
+      summary.total <= 1
+        ? '可点击下方按钮进入「派单」详情进行重试。'
+        : '可点击下方按钮进入「派单」详情，仅重试失败/未完成节点（已成功结果将保留）。',
+    );
+  }
+  return lines.join('\n');
+}
+
+function detectHighRiskActions(prompt = '', riskActions = []) {
+  const found = new Set();
+  if (Array.isArray(riskActions)) {
+    for (const item of riskActions) {
+      const clean = String(item || '').trim().slice(0, 64);
+      if (clean) found.add(clean);
+    }
+  }
+  const text = String(prompt || '');
+  for (const rule of HIGH_RISK_ACTION_PATTERNS) {
+    if (rule.regex.test(text)) {
+      found.add(rule.id);
+    }
+  }
+  return Array.from(found);
+}
+
+function evaluateDispatchGate({
+  session,
+  executionMode = 'hitl',
+  taskType = '',
+  prompt = '',
+  riskActions = [],
+  dispatchSource = '',
+  requestedByHostId = '',
+  delegatedBySuperMaster = false,
+  explicitApproval = false,
+  allowStoppedOverride = false,
+} = {}) {
+  const normalizedSourceRaw = String(dispatchSource || 'human').trim().toLowerCase();
+  const normalizedSource = ['human', 'lead_auto', 'agent'].includes(normalizedSourceRaw)
+    ? normalizedSourceRaw
+    : 'human';
+  const normalizedTaskType = String(taskType || (executionMode === 'readonly' ? 'readonly' : 'implementation'))
+    .trim()
+    .toLowerCase()
+    .slice(0, 40) || 'implementation';
+
+  const detectedHighRiskActions = detectHighRiskActions(prompt, riskActions);
+
+  if (session && session.activeHopChain && session.activeHopChain.stopped === true && !allowStoppedOverride) {
+    return {
+      allowed: false,
+      status: 409,
+      code: 'ROOM_STOPPED',
+      error: '执行门禁拦截：当前群聊已处于停止状态，禁止发起派单。',
+      taskType: normalizedTaskType,
+      dispatchSource: normalizedSource,
+      detectedHighRiskActions,
+    };
+  }
+
+  if (
+    normalizedSource !== 'human'
+    && !delegatedBySuperMaster
+    && session
+    && session.leadHostId
+    && requestedByHostId
+    && requestedByHostId !== session.leadHostId
+  ) {
+    return {
+      allowed: false,
+      status: 403,
+      code: 'LEAD_ONLY_DISPATCH',
+      error: '执行门禁拦截：仅群聊主控节点（Lead）可自动发起派单。',
+      taskType: normalizedTaskType,
+      dispatchSource: normalizedSource,
+      detectedHighRiskActions,
+    };
+  }
+
+  const hasExplicitRiskList = Array.isArray(riskActions) && riskActions.some((item) => String(item || '').trim().length > 0);
+  const requiresApproval = explicitApproval !== true
+    && detectedHighRiskActions.length > 0
+    && (hasExplicitRiskList || normalizedSource !== 'human');
+  if (requiresApproval) {
+    return {
+      allowed: false,
+      status: 403,
+      code: 'HIGH_RISK_APPROVAL_REQUIRED',
+      error: `执行门禁拦截：检测到高风险操作（${detectedHighRiskActions.join(', ')}），需人工显式确认后再派单。`,
+      taskType: normalizedTaskType,
+      dispatchSource: normalizedSource,
+      detectedHighRiskActions,
+    };
+  }
+
+  return {
+    allowed: true,
+    taskType: normalizedTaskType,
+    dispatchSource: normalizedSource,
+    detectedHighRiskActions,
+  };
+}
+
+function computeDispatchKey({
+  roomId = '',
+  dispatchKey = '',
+  idempotencyKey = '',
+  sourceMessageId = '',
+  sourceTurnId = '',
+  title = '',
+  prompt = '',
+  targetHostIds = [],
+  executionMode = '',
+  taskType = '',
+} = {}) {
+  const explicitRaw = String(dispatchKey || idempotencyKey || '').trim().slice(0, 120);
+  if (explicitRaw) {
+    return {
+      key: explicitRaw,
+      explicit: true,
+    };
+  }
+
+  const normalizedTargets = Array.isArray(targetHostIds)
+    ? Array.from(new Set(targetHostIds.map((id) => String(id || '').trim()).filter(Boolean))).sort()
+    : [];
+  const payload = JSON.stringify({
+    roomId: String(roomId || ''),
+    sourceMessageId: String(sourceMessageId || ''),
+    sourceTurnId: String(sourceTurnId || ''),
+    title: String(title || '').trim(),
+    prompt: String(prompt || '').trim(),
+    targetHostIds: normalizedTargets,
+    executionMode: String(executionMode || ''),
+    taskType: String(taskType || ''),
+  });
+  const hash = crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24);
+  return {
+    key: `dk_${hash}`,
+    explicit: false,
+  };
+}
+
+function findDuplicateWorkOrder(existingList = [], dispatchKeyInfo = null, nowMs = Date.now()) {
+  if (!Array.isArray(existingList) || !dispatchKeyInfo || !dispatchKeyInfo.key) return null;
+  const targetKey = String(dispatchKeyInfo.key);
+  for (const wo of existingList) {
+    if (!wo || wo.dispatchKey !== targetKey) continue;
+    if (dispatchKeyInfo.explicit) return wo;
+    if (wo.status === WORK_ORDER_NODE_STATUSES.RUNNING) return wo;
+    const createdMs = Date.parse(wo.createdAt || '');
+    if (Number.isFinite(createdMs) && nowMs - createdMs <= AUTO_DEDUP_WINDOW_MS) {
+      return wo;
+    }
+  }
+  return null;
+}
+
+function computeAppendKey({
+  workOrderId = '',
+  idempotencyKey = '',
+  sourceMessageId = '',
+  content = '',
+} = {}) {
+  const explicitRaw = String(idempotencyKey || '').trim().slice(0, 120);
+  if (explicitRaw) {
+    return { key: explicitRaw, explicit: true };
+  }
+  const payload = JSON.stringify({
+    workOrderId: String(workOrderId || ''),
+    sourceMessageId: String(sourceMessageId || ''),
+    content: String(content || '').trim(),
+  });
+  const hash = crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24);
+  return { key: `ak_${hash}`, explicit: false };
+}
+
+function findDuplicateAppend(appends = [], appendKeyInfo = null, nowMs = Date.now()) {
+  if (!Array.isArray(appends) || !appendKeyInfo || !appendKeyInfo.key) return null;
+  const targetKey = String(appendKeyInfo.key);
+  for (const item of appends) {
+    if (!item || item.idempotencyKey !== targetKey) continue;
+    if (appendKeyInfo.explicit) return item;
+    if (
+      item.status === WORK_ORDER_APPEND_STATUSES.QUEUED
+      || item.status === WORK_ORDER_APPEND_STATUSES.RUNNING
+    ) {
+      return item;
+    }
+    const createdMs = Date.parse(item.createdAt || '');
+    if (Number.isFinite(createdMs) && nowMs - createdMs <= AUTO_DEDUP_WINDOW_MS) {
+      return item;
+    }
+  }
+  return null;
+}
+
+function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSnapshot, roomTitle = '' }) {
+  const snap = (workOrder && workOrder.configSnapshot) || {};
+  const execMode = snap.executionMode || 'hitl';
+  const lines = [
+    `[群聊工单追加指令 #${appendIndex}]`,
+    `来源群聊：${roomTitle || 'Group Chat'}`,
+    `原派单标题：${(workOrder && workOrder.title) || '派单任务'}`,
+    `工单 ID：${(workOrder && workOrder.workOrderId) || ''}`,
+    `沿用执行模式：${executionModeLabel(execMode)}（不可提权）`,
+  ];
+  if (nodeSnapshot && nodeSnapshot.workspacePath) {
+    lines.push(`锁定工作区：${nodeSnapshot.workspacePath}`);
+  }
+  lines.push('', workOrderPermissionBoundary(workOrder, execMode, true));
+  lines.push('', '[追加需求内容]', String((append && append.content) || '').trim());
+  const baseline = workOrderDeliveryBaseline(workOrder, execMode);
+  if (baseline) lines.push('', '[通用交付基线]', baseline);
+  lines.push('', WORK_ORDER_BLOCKED_PROTOCOL);
+  return lines.join('\n');
+}
+
+function formatWorkOrderAppendSummary(workOrder, append, appendIndex = 1) {
+  const ok = append && append.status === WORK_ORDER_APPEND_STATUSES.COMPLETED;
+  const blocked = append && append.status === WORK_ORDER_APPEND_STATUSES.BLOCKED;
+  const icon = ok ? '✅' : (blocked ? '🚧' : '❌');
+  const statusLabel = ok ? '追加已完成' : (blocked ? '追加环境阻塞' : '追加执行失败');
+  const snippet = String((ok ? append.resultPreview : (append && (append.error || append.resultPreview))) || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  const reqSnippet = String((append && append.content) || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+  const lines = [
+    `**派单追加更新摘要 · ${(workOrder && workOrder.title) || '派单任务'}（追加 #${appendIndex} · ${statusLabel}）**`,
+    `- 追加需求：${reqSnippet || '（无内容）'}`,
+    `- ${icon} 结果：${snippet || (ok ? '已完成' : '执行异常')}`,
+  ];
+  return lines.join('\n');
+}
+
+module.exports = {
+  DEFAULT_WORK_ORDER_TIMEOUT_MS,
+  DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS,
+  WORK_ORDER_NODE_STATUSES,
+  WORK_ORDER_APPEND_STATUSES,
+  TERMINAL_NODE_STATUSES,
+  RETRYABLE_NODE_STATUSES,
+  isExecutionModeEscalation,
+  computeDispatchKey,
+  computeAppendKey,
+  evaluateDispatchGate,
+  findDuplicateWorkOrder,
+  findDuplicateAppend,
+  resolveWorkOrderTimeoutMs,
+  resolveWorkOrderOfflineGraceMs,
+  formatOfflineGraceDuration,
+  deriveWorkOrderStatus,
+  summarizeWorkOrder,
+  executionModeLabel,
+  buildWorkOrderPrompt,
+  buildWorkOrderAppendPrompt,
+  detectBlockedWorkOrderReply,
+  formatWorkOrderCompletionSummary,
+  formatWorkOrderAppendSummary,
+};

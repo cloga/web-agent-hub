@@ -1,0 +1,257 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { resolveGitExecutable } from '../../shared/gitExec.mjs';
+import { clearToolchainsCache, getCachedHostToolchains, probeHostToolchains } from '../../shared/toolchains.mjs';
+
+function fakeExec({ python = 'Python 3.12.8', login = 'example-owner', accounts = login, az = '2.67.0', installedGh = true } = {}) {
+  const calls = [];
+  const exec = (binary, args, options) => {
+    calls.push({ binary, args, options });
+    if (binary === resolveGitExecutable()) return 'git version 2.47.1.windows.1';
+    if (binary === 'python') return python;
+    if (binary === 'gh') {
+      if (!installedGh) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      if (args[0] === '--version') return 'gh version 2.65.0 (2025-01-01)';
+      return args.includes('--active') ? login : accounts;
+    }
+    if (binary === 'az') return az;
+    throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+  };
+  return { exec, calls };
+}
+
+test('toolchains probe publishes only compact versions and verified GitHub login with bounded noninteractive commands', (t) => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-toolchain-home-'));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const { exec, calls } = fakeExec();
+  const result = probeHostToolchains({ homeDir, execFileSyncImpl: exec, timeoutMs: 99999, cacheTtlMs: 0, playwrightSearchRoots: [] });
+  assert.deepEqual(result, {
+    node: process.versions.node.split('.').slice(0, 2).join('.'),
+    git: '2.47', python: '3.12', gh: 'auth:example-owner', az: '2.67',
+    ghPrOwners: ['example-owner'], ghActiveProfiles: { default: 'example-owner' }, dotnet: null, playwright: false,
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) < 768);
+  assert.equal(calls.some(({ binary }) => binary === 'node'), false);
+  for (const { args, options } of calls) {
+    assert.equal(options.timeout, args[0] === 'auth' ? 3000 : 800);
+    assert.equal(options.windowsHide, true);
+    assert.equal(options.env.GIT_TERMINAL_PROMPT, '0');
+    assert.equal(options.env.GH_PROMPT_DISABLED, '1');
+    assert.deepEqual(options.stdio, ['ignore', 'pipe', 'pipe']);
+    assert.equal(options.shell, undefined);
+  }
+  const auth = calls.find(({ binary, args }) => binary === 'gh' && args[0] === 'auth');
+  assert.ok(auth.args.includes('github.com'));
+  assert.match(auth.args.at(-1), /active.*state.*success/);
+});
+
+test('GitHub authentication survives a cold startup longer than 800ms and is cached', () => {
+  const { exec, calls } = fakeExec();
+  const coldExec = (binary, args, options) => {
+    if (binary === 'gh' && args[0] === 'auth' && options.timeout < 2500) {
+      throw Object.assign(new Error('cold startup'), { code: 'ETIMEDOUT' });
+    }
+    return exec(binary, args, options);
+  };
+  assert.equal(probeHostToolchains({ execFileSyncImpl: coldExec }).gh, 'auth:example-owner');
+  const count = calls.length;
+  assert.equal(probeHostToolchains({ execFileSyncImpl: coldExec }).gh, 'auth:example-owner');
+  assert.equal(calls.length, count);
+});
+
+test('Python falls back past Windows Store stubs and nonzero exits, accepting only successful version stdout', () => {
+  for (const first of ['Python was not found; run without arguments to install from the Microsoft Store.', '', 'C:\\WindowsApps\\python.exe']) {
+    const calls = [];
+    const result = probeHostToolchains({
+      cacheTtlMs: 0,
+      execFileSyncImpl(binary, args) {
+        calls.push([binary, args]);
+        if (binary === 'python') return first;
+        if (binary === 'python3') throw Object.assign(new Error('exit 1'), { status: 1, stdout: 'Python 3.99.0' });
+        if (binary === 'py') {
+          assert.deepEqual(args, ['-3', '--version']);
+          return 'Python 3.13.1\r\n';
+        }
+        throw Object.assign(new Error('unavailable'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(result.python, '3.13');
+    assert.equal(result.git, null);
+    assert.deepEqual(calls.filter(([binary]) => ['python', 'python3', 'py'].includes(binary)).map(([binary]) => binary), ['python', 'python3', 'py']);
+  }
+  const { exec } = fakeExec({ python: 'Python not found' });
+  assert.equal(probeHostToolchains({ execFileSyncImpl: exec }).python, null);
+  const python3 = probeHostToolchains({
+    cacheTtlMs: 0,
+    execFileSyncImpl(binary) {
+      if (binary === 'python3') return 'Python 3.11.9';
+      if (binary === 'py') assert.fail('must stop at first successful Python');
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    },
+  });
+  assert.equal(python3.python, '3.11');
+});
+
+test('toolchains distinguishes missing gh, unauthenticated gh, timeouts and sanitized active identities', () => {
+  for (const [options, expected] of [
+    [{ installedGh: false }, null],
+    [{ login: '' }, 'unauth'],
+    [{ login: 'alice_microsoft' }, 'auth:alice_microsoft'],
+    [{ login: 'ghp_secret' }, 'unauth'],
+    [{ login: 'github_pat_secret' }, 'unauth'],
+    [{ login: 'example-owner\nTOKEN=secret', accounts: '' }, 'unauth'],
+    [{ login: 'C:\\Users\\private' }, 'unauth'],
+    [{ login: 'a'.repeat(40) }, 'unauth'],
+  ]) {
+    const { exec } = fakeExec(options);
+    assert.equal(probeHostToolchains({ execFileSyncImpl: exec }).gh, expected);
+  }
+  const result = probeHostToolchains({
+    playwrightSearchRoots: [],
+    execFileSyncImpl() {
+      throw Object.assign(new Error('secret timeout'), { code: 'ETIMEDOUT', stdout: 'secret', stderr: 'secret' });
+    },
+  });
+  assert.deepEqual(result, { node: process.versions.node.split('.').slice(0, 2).join('.'), git: null, python: null, gh: null,
+    ghPrOwners: [], dotnet: null, playwright: false });
+  assert.ok(!JSON.stringify(result).includes('secret'));
+  const { exec } = fakeExec({ python: 'Python 999.999.999', login: 'a'.repeat(39), az: '999.999.999' });
+  const compact = probeHostToolchains({ execFileSyncImpl: exec });
+  assert.ok(Buffer.byteLength(JSON.stringify(compact)) < 768);
+});
+
+test('toolchains cache respects TTL, disabled caching, executor isolation and explicit clearing', (t) => {
+  clearToolchainsCache();
+  t.after(clearToolchainsCache);
+  let now = 1000000;
+  t.mock.method(Date, 'now', () => now);
+  const { exec, calls } = fakeExec();
+  const first = probeHostToolchains({ execFileSyncImpl: exec });
+  const count = calls.length;
+  now += 599999;
+  assert.equal(probeHostToolchains({ execFileSyncImpl: exec }), first);
+  assert.equal(calls.length, count);
+  assert.ok(Object.isFrozen(first));
+  now += 1;
+  assert.notEqual(probeHostToolchains({ execFileSyncImpl: exec }), first);
+  assert.equal(calls.length, count * 2);
+  probeHostToolchains({ execFileSyncImpl: exec, cacheTtlMs: 0 });
+  assert.equal(calls.length, count * 3);
+  const other = fakeExec({ python: 'Python 3.10.1' });
+  assert.equal(probeHostToolchains({ execFileSyncImpl: other.exec }).python, '3.10');
+  clearToolchainsCache();
+  probeHostToolchains({ execFileSyncImpl: exec });
+  assert.equal(calls.length, count * 4);
+});
+
+test('background readiness never waits for process probes and becomes available to subsequent heartbeats', async (t) => {
+  clearToolchainsCache();
+  t.after(clearToolchainsCache);
+  assert.equal(getCachedHostToolchains(), null);
+  let value;
+  const deadline = Date.now() + 15000;
+  while (!(value = getCachedHostToolchains()) && Date.now() < deadline) await delay(25);
+  assert.ok(value, 'background worker must publish readiness without blocking the event loop');
+  assert.match(value.node, /^\d+\.\d+$/);
+  assert.ok(Buffer.byteLength(JSON.stringify(value)) < 768);
+  assert.equal(getCachedHostToolchains(), value);
+  t.mock.method(Date, 'now', () => deadline + 600000);
+  let expired = value;
+  for (let attempt = 0; attempt < 100 && expired; attempt++) {
+    expired = getCachedHostToolchains();
+    if (expired) await delay(10);
+  }
+  assert.equal(expired, null, 'expired readiness must not masquerade as a fresh heartbeat after the worker exits');
+});
+
+test('dotnet selects the newest installed SDK, falls back to version and rejects unavailable runtimes', () => {
+  for (const [sdks, version, expected] of [
+    [`8.0.405 [${'C:\\dotnet\\sdk'}]\n10.0.100 [${'C:\\dotnet\\sdk'}]`, '', '10.0'],
+    ['', '9.0.101', '9.0'],
+    ['No SDKs were found.', 'not available', null],
+  ]) {
+    const { exec } = fakeExec();
+    const result = probeHostToolchains({ cacheTtlMs: 0, playwrightSearchRoots: [],
+      execFileSyncImpl(binary, args, options) {
+        if (binary === 'dotnet') {
+          assert.ok(options.timeout <= 800);
+          return args[0] === '--list-sdks' ? sdks : version;
+        }
+        return exec(binary, args, options);
+      },
+    });
+    assert.equal(result.dotnet, expected);
+  }
+});
+
+test('Playwright detects an existing local or npx cache package without executing or installing anything', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-playwright-probe-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const packageDir = path.join(root, 'node_modules', '@playwright', 'test');
+  fs.mkdirSync(packageDir, { recursive: true });
+  fs.writeFileSync(path.join(packageDir, 'package.json'), JSON.stringify({ name: '@playwright/test', version: '1.57.0' }));
+  const { exec, calls } = fakeExec();
+  const options = { cacheTtlMs: 0, execFileSyncImpl: exec, playwrightSearchRoots: [path.join(root, 'node_modules')] };
+  assert.equal(probeHostToolchains(options).playwright, '1.57');
+  fs.writeFileSync(path.join(packageDir, 'package.json'), '{broken');
+  assert.equal(probeHostToolchains(options).playwright, false);
+  assert.ok(!calls.some(({ binary }) => /npx|npm|playwright/.test(binary)));
+});
+
+test('ghPrOwners records only successful sanitized accounts, independently of Git transport', () => {
+  const { exec } = fakeExec();
+  const result = probeHostToolchains({ cacheTtlMs: 0, playwrightSearchRoots: [],
+    execFileSyncImpl(binary, args, options) {
+      if (binary === 'gh' && args[0] === 'auth' && !args.includes('--active')) {
+        assert.match(args.at(-1), /state.*success/);
+        return 'example-owner\nalice_microsoft\nexample-owner\nghp_secret\nC:\\private';
+      }
+      return exec(binary, args, options);
+    },
+  });
+  assert.deepEqual(result.ghPrOwners, ['example-owner', 'alice_microsoft']);
+});
+
+test('isolated GitHub profiles contribute authenticated owners even if the default is unauthenticated', (t) => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wah-profile-probe-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const configDir = path.join(homeDir, '.web-agent-hub', 'gh-profiles', 'example-owner');
+  fs.mkdirSync(configDir, { recursive: true });
+  const { exec } = fakeExec();
+  const result = probeHostToolchains({
+    homeDir, env: { GH_TOKEN: 'fixture', GITHUB_TOKEN: 'fixture' },
+    cacheTtlMs: 0, playwrightSearchRoots: [],
+    execFileSyncImpl(binary, args, options) {
+      if (binary !== 'gh' || args[0] !== 'auth') return exec(binary, args, options);
+      if (options.env.GH_CONFIG_DIR !== configDir) return '';
+      assert.equal(options.env.GH_TOKEN, undefined);
+      assert.equal(options.env.GITHUB_TOKEN, undefined);
+      return 'active:example-owner\nEXAMPLE-OWNER\nghp_secret';
+    },
+  });
+  assert.equal(result.gh, 'auth:example-owner');
+  assert.deepEqual(result.ghPrOwners, ['example-owner']);
+  assert.deepEqual(result.ghActiveProfiles, { default: null, 'example-owner': 'example-owner' });
+});
+
+test('a full account display still probes isolated profiles for workspace readiness', (t) => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wah-profile-cap-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const configDir = path.join(homeDir, '.web-agent-hub', 'gh-profiles', 'example-owner');
+  fs.mkdirSync(configDir, { recursive: true });
+  const accounts = ['primary', 'example-owner', 'three', 'four', 'five', 'six', 'seven', 'eight'];
+  const { exec } = fakeExec({ login: 'primary', accounts: accounts.join('\n') });
+  const result = probeHostToolchains({
+    homeDir, env: {}, cacheTtlMs: 0, playwrightSearchRoots: [],
+    execFileSyncImpl(binary, args, options) {
+      return binary === 'gh' && args[0] === 'auth' && options.env.GH_CONFIG_DIR === configDir
+        ? 'active:example-owner\nanother' : exec(binary, args, options);
+    },
+  });
+  assert.deepEqual(result.ghPrOwners, accounts);
+  assert.deepEqual(result.ghActiveProfiles, { default: 'primary', 'example-owner': 'example-owner' });
+});

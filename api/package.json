@@ -1,0 +1,12 @@
+{
+  "name": "web-agent-hub-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Azure Static Web Apps managed Functions API for Web Agent Hub",
+  "main": "src/functions/*.js",
+  "dependencies": {
+    "@azure/data-tables": "^13.2.2",
+    "@azure/functions": "^4.5.0",
+    "@azure/storage-blob": "^12.26.0"
+  }
+}

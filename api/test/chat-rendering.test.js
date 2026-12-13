@@ -1,0 +1,260 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const root = path.resolve(__dirname, '..', '..');
+const source = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
+
+// 2026-12-12: native disclosure state and DOM identity are independent of message data.
+// Contracts: https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/details
+// https://developer.mozilla.org/en-US/docs/Web/API/Node/insertBefore
+// Guardrails below cover queued toggle capture, stable keys, and unchanged-node reuse.
+test('message signatures detect equal-length edits and attachment/metadata changes', () => {
+  const start = source.indexOf('  function computeMessagesRenderSignature(');
+  const end = source.indexOf('\n  function captureMessageDetails(', start);
+  const context = vm.createContext({});
+  vm.runInContext(source.slice(start, end), context);
+  const signature = context.computeMessagesRenderSignature;
+  const original = [{ messageId: 'm', content: 'abc', attachments: [{ url: '/a' }], senderName: 'A' }];
+  assert.equal(signature(original), signature(structuredClone(original)));
+  for (const edit of [
+    { content: 'xyz' },
+    { attachments: [{ url: '/b' }] },
+    { senderName: 'B' },
+    { superMasterRun: { runId: 'r', checkedCount: 2 } },
+  ]) {
+    assert.notEqual(signature(original), signature([{ ...original[0], ...edit }]));
+  }
+});
+
+test('real browser: chat updates retain disclosures, DOM identity, and scroll position', { timeout: 120000 }, async () => {
+  const { measureSidebarLayout } = await import('../../scripts/measure-sidebar-layout.mjs');
+  const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
+  // Elapsed time text must not change between renders in the DOM identity fixture.
+  const appJs = source.replaceAll(boot, `window.chatRenderTest = {
+    captureMessageDetails, restoreMessageDetails, reconcileMessageRows,
+    refreshRenderedWorkOrderCards, setSessionLoading, setSessionSyncing,
+  }; Date.now = () => 1767225600000; ${boot}`).replace(
+    'function renderMessages({ forceScroll = false } = {}) {',
+    'function renderMessages({ forceScroll = false } = {}) { window.chatRenderCount = (window.chatRenderCount || 0) + 1;',
+  );
+  const layouts = await measureSidebarLayout({
+    html: fs.readFileSync(path.join(root, 'web', 'index.html'), 'utf8'),
+    css: fs.readFileSync(path.join(root, 'web', 'styles.css'), 'utf8'),
+    queueJs: fs.readFileSync(path.join(root, 'web', 'queue-manager.js'), 'utf8'),
+    inboxJs: fs.readFileSync(path.join(root, 'web', 'decision-inbox.js'), 'utf8'),
+    appJs,
+    artifactDir: process.env.CHAT_RENDER_ARTIFACT_DIR,
+    verifyPage: async (evaluate) => {
+      for (const adapter of ['dsh', 'copilot-cli']) {
+        for (const mode of ['single', 'super-master', 'room']) {
+          const result = await evaluate(`(async () => {
+            const { state, renderMessages, handleHubEvent, upsertSessionStream, loadMessages,
+              updateLiveSingleStreamRowInPlace } = layoutFixture;
+            const check = (condition, message) => { if (!condition) throw new Error(message); };
+            const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            const adapter = ${JSON.stringify(adapter)};
+            const mode = ${JSON.stringify(mode)};
+            const sessionId = 'chat-' + mode + '-' + adapter;
+            state.member = null;
+            state.pendingApproval = null;
+            state.pendingQuestion = null;
+            state.pendingReplyPollUntil = 0;
+            state.sessionStreams.clear();
+            state.roomStreams.clear();
+            state.streamingTurnId = null;
+            state.streamingText = '';
+            state.streamingTools = [];
+            state.loadingSession = false;
+            state.syncingSessionState = false;
+            state.roomActiveTab = 'discussion';
+            state.activeSessionId = sessionId;
+            state.sessions = [{
+              sessionId, hostId: 'host-0', kind: mode === 'room' ? 'room' : 'direct',
+              isSuperMaster: mode === 'super-master', participants: [],
+            }];
+            const ctx = { messageId: 'ctx', role: 'user', turnId: 'prompt',
+              content: '[执行约束]\\nContext\\n[用户指令]\\nKeep the chat stable' };
+            const run = { runId: 'run', checkedCount: 1, results: [], okCount: 0 };
+            const verification = { messageId: 'reply', role: 'system', content: 'Delivered',
+              superMasterVerificationMeta: { workOrderId: 'wo', deliverySummary: 'Node reply' } };
+            const dispatch = { messageId: 'dispatch', role: 'system', content: 'Dispatched task',
+              dispatchMeta: { workOrderId: 'wo', title: 'Task', status: 'running' } };
+            state.messages = [
+              ctx, { messageId: 'run-message', role: 'system', content: 'Collaboration audit', superMasterRun: run },
+              verification, dispatch,
+              ...Array.from({ length: 20 }, (_, i) => ({
+                messageId: 'history-' + i, role: 'assistant', content: 'History ' + i + '\\n\\n' + 'Long content. '.repeat(30),
+              })),
+            ];
+            window.fetch = async (url) => {
+              check(url === '/api/sessions/' + sessionId + '/messages?limit=60', 'Unexpected fixture request: ' + url);
+              return { ok: true, json: async () => ({ messages: structuredClone(state.messages) }) };
+            };
+            if (mode !== 'room') {
+              upsertSessionStream(sessionId, () => ({
+                turnId: 'live', text: 'Streaming answer', tool: 'Step 2', tools: ['Step 1', 'Step 2'],
+              }));
+            } else {
+              state.roomStreams.set('room-live', {
+                sessionId, turnId: 'room-live', hostId: 'host-0', adapterType: adapter,
+                startedAt: Date.now(), text: 'Room answer', tool: 'Running',
+              });
+            }
+            renderMessages();
+            const messages = document.getElementById('messages');
+            const details = [...messages.querySelectorAll('details')];
+            check(details.length === (mode === 'room' ? 3 : 4), 'All disclosure types must be exercised');
+            check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
+            for (const el of details) el.open = true;
+            // Force replacement before the asynchronous native toggle has fired.
+            ctx.content += ' changed';
+            run.checkedCount += 1;
+            verification.superMasterVerificationMeta.deliverySummary += ' changed';
+            renderMessages();
+            check([...messages.querySelectorAll('details')].every((el) => el.open), 'Immediate rebuild must capture open intent');
+            check(messages.querySelector('.sm-reply-card.is-expanded'), 'Restored reply must restore its expanded class');
+            const lateRun = { ...run, checkedCount: run.checkedCount + 1, status: 'completed' };
+            const emitRun = () => handleHubEvent({ type: 'super_master.run', sessionId, payload: { run: lateRun } });
+            emitRun();
+            const runRow = messages.querySelector('.sm-collab-row');
+            check(runRow.dataset.renderKey && runRow.querySelector('details').dataset.collapseKey,
+              'Late receipts must retain reconciliation and disclosure keys');
+            check(runRow.querySelector('details').open, 'Late receipts must preserve expanded state');
+            emitRun();
+            check(messages.querySelector('.sm-collab-row') === runRow, 'Duplicate receipts must not replace the card');
+            runRow.querySelector('details').open = false;
+            renderMessages();
+            check(!messages.querySelector('.sm-collab-row details').open, 'Close after late receipt must survive reconciliation');
+            messages.querySelector('.sm-collab-row details').open = true;
+            state.autoScrollPinned = false;
+            messages.scrollTop = Math.min(200, messages.scrollHeight - messages.clientHeight);
+            const scrollTop = messages.scrollTop;
+            check(scrollTop > 0, 'Fixture must actually scroll');
+            const history = messages.querySelector('[data-message-id="history-0"]');
+            const liveRow = messages.querySelector('[data-live-single-stream], [data-live-room-stream-turn-id]');
+            const bubble = liveRow.querySelector('[data-live-stream-bubble]');
+            const observer = new MutationObserver(() => {});
+            observer.observe(messages, { childList: true });
+            let before = window.chatRenderCount;
+            for (let i = 0; i < 3; i++) {
+              handleHubEvent({ type: 'session.history', sessionId, payload: { messages: structuredClone(state.messages) } });
+              handleHubEvent({ type: 'session.message', sessionId, payload: { message: structuredClone(ctx) } });
+              await loadMessages(sessionId, { isPoll: true });
+            }
+            check(window.chatRenderCount === before, 'Identical history, duplicate messages and polling must skip rendering');
+            check(observer.takeRecords().length === 0, 'No-op sync must not mutate the list');
+            if (mode !== 'room') {
+              const previousStream = state.sessionStreams.get(sessionId);
+              before = window.chatRenderCount;
+              handleHubEvent({ type: 'turn.state', sessionId, payload: {
+                active: true, turnId: 'live', text: 'Streaming answer', tool: 'Step 2', tools: ['Step 1', 'Step 2'],
+              } });
+              await delay(120);
+              check(previousStream === state.sessionStreams.get(sessionId), 'Identical snapshots must retain stream identity');
+              check(window.chatRenderCount === before, 'Active snapshot must not rebuild the list');
+              handleHubEvent({ type: 'turn.state', sessionId, payload: {
+                active: true, turnId: 'live', text: 'Streaming answer updated', tool: 'Step 3',
+                tools: ['Step 1', 'Step 2', 'Step 3'],
+              } });
+              await delay(120);
+              check(window.chatRenderCount === before, 'Changed active snapshot must patch in place');
+              check(liveRow.isConnected && bubble.isConnected, 'Streaming must retain row and bubble identity');
+              check(messages.querySelector('.activity-trace').open, 'Streaming trace must stay open');
+              check(messages.querySelectorAll('.activity-trace-list li').length === 3, 'Trace steps must update');
+              const markdown = bubble.firstChild;
+              handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'live', payload: { label: 'Step 4' } });
+              await delay(120);
+              check(markdown === bubble.firstChild, 'Tool-only updates must not reparse Markdown');
+              handleHubEvent({ type: 'turn.delta', sessionId, turnId: 'live', payload: { delta: '', textEpoch: 1, textEnd: 0 } });
+              handleHubEvent({ type: 'turn.state', sessionId, payload: {
+                active: true, turnId: 'live', text: 'Long superseded transition',
+              } });
+              handleHubEvent({ type: 'turn.state', sessionId, payload: {
+                active: true, turnId: 'live', text: 'Fix', textEpoch: 1, textEnd: 3,
+              } });
+              handleHubEvent({ type: 'turn.delta', sessionId, turnId: 'live', payload: { delta: 'Fixed.', textEpoch: 1, textEnd: 6 } });
+              await delay(120);
+              check(bubble.textContent.trim() === 'Fixed.', 'Reset must discard earlier preview and stale snapshots');
+              check(liveRow.isConnected && messages.querySelector('.activity-trace').open, 'Reset must preserve the trace');
+            } else {
+              state.activeSessionId = 'another-session';
+              handleHubEvent({ type: 'turn.delta', sessionId, turnId: 'live', payload: { delta: '', textEpoch: 1, textEnd: 0 } });
+              check(state.roomStreams.get('live').text === '', 'Room reset must update the room stream while unselected');
+              state.activeSessionId = sessionId;
+            }
+            before = window.chatRenderCount;
+            handleHubEvent({ type: 'room.work_order', sessionId, payload: {
+              workOrder: { workOrderId: 'wo', title: 'Updated task', status: 'completed', verificationStatus: 'verified' },
+            } });
+            check(window.chatRenderCount === before, 'Background work-order updates must not render the chat');
+            check(messages.querySelector('[data-work-order-id] .wo-status-pill').classList.contains('is-completed'),
+              'Work-order status must still update in place');
+            check(messages.querySelector('[data-work-order-id] .dispatch-notice-text').textContent.includes('Updated task'),
+              'Work-order title must still update');
+            handleHubEvent({ type: 'room.batch', sessionId, payload: { phase: 'running' } });
+            check(window.chatRenderCount === before, 'Batch metadata must not render unchanged streams');
+            handleHubEvent({ type: 'mcp.status', sessionId, hostId: 'host-0', payload: {
+              serverId: 'test-mcp', status: 'auth_required', blocking: true,
+            } });
+            before = window.chatRenderCount;
+            handleHubEvent({ type: 'mcp.status', sessionId, hostId: 'host-0', payload: {
+              serverId: 'test-mcp', status: 'auth_required', blocking: true,
+            } });
+            check(window.chatRenderCount === before, 'Repeated MCP status must skip rendering');
+            check(history.isConnected, 'Unchanged history must survive unrelated card insertion');
+            check(liveRow.isConnected, 'Live row must survive unrelated card insertion');
+            for (let i = 0; i < 3; i++) renderMessages();
+            check(history.isConnected, 'Explicit renders must retain unchanged history DOM');
+            check([...messages.querySelectorAll('details')].every((el) => el.open), 'All details must survive repeated renders');
+            check(Math.abs(messages.scrollTop - scrollTop) <= 1, 'Unpinned scrollTop must remain stable');
+            const ctxDetails = messages.querySelector('.user-ctx-fold');
+            ctxDetails.open = false;
+            ctx.content += ' again';
+            renderMessages();
+            await delay(30);
+            check(!messages.querySelector('.user-ctx-fold').open, 'Explicit close must also survive replacement');
+            check(messages.querySelector('.sm-reply-details').open, 'Closing context must not close another card');
+            if (mode !== 'room') {
+              state.streamingTools = ['Only step'];
+              updateLiveSingleStreamRowInPlace();
+              check(!messages.querySelector('.activity-trace'), 'Trace must disappear below two steps');
+              state.streamingTools = ['Only step', 'Next step'];
+              updateLiveSingleStreamRowInPlace();
+              check(messages.querySelector('.activity-trace').open, 'Reinserted trace must restore user intent');
+              handleHubEvent({ type: 'turn.state', sessionId, payload: { active: true, turnId: 'next-turn' } });
+              await delay(120);
+              check(!messages.querySelector('.activity-trace')?.open, 'New turn must not inherit previous trace intent');
+            }
+            state.loadingSession = true;
+            before = window.chatRenderCount;
+            handleHubEvent({ type: 'session.history', sessionId, payload: { messages: structuredClone(state.messages) } });
+            check(window.chatRenderCount === before + 1 && !state.loadingSession, 'Loading transition must still render');
+            const edited = structuredClone(state.messages);
+            const oldText = edited.find((m) => m.messageId === 'history-0').content;
+            edited.find((m) => m.messageId === 'history-0').content = oldText.replace('History', 'Changed');
+            handleHubEvent({ type: 'session.history', sessionId, payload: { messages: edited } });
+            check(messages.querySelector('[data-message-id="history-0"]').textContent.includes('Changed'),
+              'Same-length history corrections must become visible');
+            observer.disconnect();
+            chatRenderTest.setSessionLoading(false);
+            chatRenderTest.setSessionSyncing(false);
+            return { mode, adapter, scrollTop, disclosures: details.length };
+          })()`);
+          assert.ok(result.scrollTop > 0);
+          console.log(`Chat rendering regression: ${JSON.stringify(result)}`);
+        }
+      }
+    },
+  });
+  for (const layout of layouts) {
+    for (const chatState of layout.chatStates) {
+      assert.equal(chatState.overflow, false, `${layout.viewport}px/${chatState.mode}: no overflow`);
+      assert.equal(chatState.overlap, false, `${layout.viewport}px/${chatState.mode}: no overlapping controls`);
+    }
+  }
+});

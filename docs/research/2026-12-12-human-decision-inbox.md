@@ -1,0 +1,35 @@
+# Human-first Decision Inbox
+
+verified_at: 2026-12-12
+recheck_trigger: Changes to decision buckets, human approval semantics, bulk archive ACL, or modal scrolling.
+related_assets: api/src/lib/workOrderInbox.js, api/src/functions/superMaster.js, web/decision-inbox.js, scripts/verify-decision-inbox-ui.mjs
+
+## Verified benchmarks
+
+- [GitHub notifications](https://docs.github.com/en/subscriptions-and-notifications/how-tos/viewing-and-triaging-notifications/managing-notifications-from-your-inbox): distinguish done from unsubscribe, with explicit bulk triage.
+- [GOV.UK error messages](https://design-system.service.gov.uk/components/error-message/): explain what happened and how the person can act, rather than exposing implementation diagnostics.
+- [W3C tabs pattern](https://www.w3.org/WAI/ARIA/apg/patterns/tabs/): named tabs, selected state, associated panel and keyboard navigation.
+
+## Gap analysis and adopted guardrails
+
+Previously every failed or escalated record created a red decision, including verifier threads and obsolete failures. Raw evidence previews obscured the human decision; the whole modal body scrolled the tabs away.
+
+1. Filter internal verification threads and every record marked `recoveredFromSession: true` before ACL-visible totals, filtering and pagination, regardless of title.
+2. Derive supersession only from visible successors and conservative lineage/topic matching; do not rewrite execution or verification outcomes.
+3. Count only unresolved legal human blockers, explicit approvals, two-rejection circuit breakers and recent Super Master failures, including escalated Attempt-1 failures. Automatic rework that cannot start persists `escalationMeta.reworkFailed`, so delivery of its transient alert cannot archive the decision. Unresolved escalations with an alert pending also remain actionable. Preserve stale failures without a human boundary and legacy completed Attempt-1 escalations as historical digest entries; supersession and human closure still archive stopped work. Chat ownership labels and inbox navigation follow the authoritative bucket before legacy verification hints.
+4. Human cards contain three complete, plain-language statements and contextual actions. Never infer absence of code changes from a timeout. Keep full machine evidence in folded, sectioned text.
+5. Bulk cleanup requires explicit confirmation, strict Member/Owner and execution-node ACL, atomic per-record rechecks and idempotent audit. Requests require an `idempotencyKey`, retained across retries and stored with the audit so replay cannot close a later execution. Stale cleanup processes at most 100 records per confirmation and returns `remainingCount` for another batch. It never approves or verifies a delivery.
+6. Only the card list scrolls. Measure tab positions after scrolling, header single-line containment and >=36px touch targets at 360/390/1280px across all themes.
+
+Codified by Decision Inbox API/unit/browser regressions and the six-stage local CI runner.
+
+An interrupted explicit-ID batch returns `BULK_RESOLVE_INCOMPLETE` on replay rather than silently treating unfinished records as archived. Refresh and explicitly confirm the remaining records with a new request key; stale-scope replay reports the current remaining count without selecting additional records.
+
+Request-level reservations also retain empty selections and already-resolved no-ops, so replay cannot close a later execution. Azure Table create-only reservations bind concurrent Function instances to the same selection and reviewed state. Realtime transport preserves contextual supersession, but shared human-decision broadcasts omit caller-scoped projection hints to avoid exposing a hidden successor. Work-order events coalesce an ACL-scoped ledger refresh after any older in-flight snapshot to reconcile affected predecessors.
+
+## Rejected / deferred
+
+- Title-dependent filtering of recovered sessions: leaves recovered records in the ledger and badges despite the explicit exclusion requirement.
+- Broad fuzzy-title matching: could suppress an unrelated blocker; prefer explicit lineage and conservative substantive topics.
+- Raw log truncation or JSON evidence dumps: hides the decision and can cut an identifier mid-word.
+- Host-side rollout, new notification SDKs or a parallel chat composer: unnecessary; reuse cloud projection and the existing draft composer.

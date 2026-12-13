@@ -1,0 +1,393 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import os from 'node:os';
+import { createCopilotRunner } from '../src/runner.mjs';
+
+const options = {
+  copilotBin: 'copilot',
+  sessionMapPath: '', skillDirectories: [],
+  turnTimeoutMs: 100, maxTurnTimeoutMs: 300, leaseExtendMs: 100,
+  activeGraceMs: 30, idleTimeoutMs: 60, softWrapUpMs: 50,
+};
+const context = () => ({
+  sessionId: 'lease-hub', prompt: 'work',
+  member: { role: 'owner' }, workspaceDir: os.tmpdir(),
+  onDelta() {}, onTool() {},
+});
+
+async function sdkTurn(t, overrides = {}, ctx = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
+  let ready;
+  const started = new Promise((resolve) => { ready = resolve; });
+  let complete;
+  let permission;
+  const sends = [];
+  const logs = [];
+  let maxWait;
+  let aborts = 0;
+  let unsubscribed = false;
+  const session = {
+    sessionId: 'sdk-recover',
+    on(cb) { this.emit = cb; return () => { unsubscribed = true; }; },
+    send(payload) { sends.push(payload); return Promise.resolve(); },
+    sendAndWait(_payload, timeout) {
+      maxWait = timeout;
+      ready();
+      return new Promise((resolve) => { complete = resolve; });
+    },
+    async abort() { aborts++; },
+  };
+  const runner = createCopilotRunner({
+    ...options, ...overrides, engine: 'sdk',
+    logger: { warn() {}, info(...args) { logs.push(args); } },
+    sdkLoader: async () => ({
+      CopilotClient: class {
+        async start() {}
+        async stop() {}
+        async createSession(opts) { permission = opts.onPermissionRequest; return session; }
+      },
+    }),
+  });
+  const result = runner.runTurn({ ...context(), ...ctx }).then(
+    (value) => ({ value }), (error) => ({ error }),
+  );
+  await started;
+  return {
+    session, sends, logs, result,
+    complete: () => complete(),
+    permission: (req) => permission(req),
+    get maxWait() { return maxWait; },
+    get aborts() { return aborts; },
+    get unsubscribed() { return unsubscribed; },
+    async tick(ms) { t.mock.timers.tick(ms); await nextTurn(); },
+    activity(text = '') {
+      session.emit({ type: 'assistant.message_delta', data: { deltaContent: text } });
+    },
+  };
+}
+
+test('SDK activity renews the base lease and uses the maximum SDK wait', async (t) => {
+  const run = await sdkTurn(t, { idleTimeoutMs: 0 });
+  await run.tick(80);
+  run.activity('phase one');
+  await run.tick(30);
+  assert.equal(run.maxWait, 300);
+  assert.equal(run.logs.length, 1);
+  run.complete();
+  assert.equal((await run.result).value.text, 'phase one');
+  assert.equal(run.aborts, 0);
+  await run.tick(1000);
+  assert.equal(run.sends.length, 1);
+  assert.equal(run.unsubscribed, true);
+});
+
+test('SDK default hard cap stops active turns at 3600s and reports its configured duration', async (t) => {
+  const previous = process.env.COPILOT_TURN_TIMEOUT_MS;
+  const previousMax = process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
+  delete process.env.COPILOT_TURN_TIMEOUT_MS;
+  delete process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COPILOT_TURN_TIMEOUT_MS;
+    else process.env.COPILOT_TURN_TIMEOUT_MS = previous;
+    if (previousMax === undefined) delete process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
+    else process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS = previousMax;
+  });
+  const run = await sdkTurn(t, {
+    turnTimeoutMs: undefined, maxTurnTimeoutMs: undefined, idleTimeoutMs: 0, softWrapUpMs: 0,
+  });
+  assert.equal(run.maxWait, 3600000);
+  await run.tick(2400000);
+  assert.equal(run.aborts, 0);
+  await run.tick(1199999);
+  assert.equal(run.aborts, 0);
+  run.activity('active at the hard deadline');
+  await run.tick(1);
+  const { error } = await run.result;
+  assert.equal(error.code, 'TURN_MAX_TIMEOUT');
+  assert.match(error.message, /3600s/);
+  assert.equal(error.partialText, 'active at the hard deadline');
+});
+
+for (const timeoutMs of [60000, 7200000]) {
+  test(`SDK accepts COPILOT_TURN_TIMEOUT_MS=${timeoutMs} and enforces a finite hard cap`, async (t) => {
+    const previous = process.env.COPILOT_TURN_TIMEOUT_MS;
+    process.env.COPILOT_TURN_TIMEOUT_MS = String(timeoutMs);
+    t.after(() => {
+      if (previous === undefined) delete process.env.COPILOT_TURN_TIMEOUT_MS;
+      else process.env.COPILOT_TURN_TIMEOUT_MS = previous;
+    });
+    const run = await sdkTurn(t, {
+      turnTimeoutMs: undefined, maxTurnTimeoutMs: timeoutMs, idleTimeoutMs: 0, softWrapUpMs: 0,
+    });
+    assert.equal(run.maxWait, timeoutMs);
+    await run.tick(timeoutMs - 1);
+    run.activity('final checkpoint');
+    assert.equal(run.aborts, 0);
+    await run.tick(1);
+    const { error } = await run.result;
+    assert.equal(error.code, 'TURN_MAX_TIMEOUT');
+    assert.match(error.message, new RegExp(`${timeoutMs / 1000}s`));
+    assert.equal(error.partialText, 'final checkpoint');
+  });
+}
+
+test('runner rejects invalid environment turn budgets instead of disabling the fuse', (t) => {
+  const previous = process.env.COPILOT_TURN_TIMEOUT_MS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COPILOT_TURN_TIMEOUT_MS;
+    else process.env.COPILOT_TURN_TIMEOUT_MS = previous;
+  });
+  for (const value of ['', 'NaN', 'Infinity', '-1', '0', '59999', '7200001']) {
+    process.env.COPILOT_TURN_TIMEOUT_MS = value;
+    assert.throws(() => createCopilotRunner({ ...options, turnTimeoutMs: undefined }), /COPILOT_TURN_TIMEOUT_MS/);
+  }
+});
+
+test('SDK sends one immediate soft wrap-up; failed steer does not fail the turn', async (t) => {
+  const run = await sdkTurn(t, { idleTimeoutMs: 0 });
+  run.session.send = (payload) => { run.sends.push(payload); throw new Error('steer unavailable'); };
+  await run.tick(50);
+  assert.equal(run.sends.length, 1);
+  assert.equal(run.sends[0].mode, 'immediate');
+  assert.match(run.sends[0].prompt, /提交|推送/);
+  await run.tick(30);
+  run.activity('done');
+  await run.tick(20);
+  await run.tick(20);
+  run.complete();
+  assert.equal((await run.result).value.text, 'done');
+  assert.equal(run.sends.length, 1);
+});
+
+test('SDK no-output idle timeout retains recoverable context', async (t) => {
+  const run = await sdkTurn(t);
+  await run.tick(60);
+  const { error } = await run.result;
+  assert.equal(error.code, 'TURN_IDLE_TIMEOUT');
+  assert.equal(error.partialText, '');
+  assert.equal(error.externalSessionId, 'sdk-recover');
+  assert.equal(error.timedOut, true);
+  assert.equal(run.aborts, 1);
+});
+
+test('SDK active turn hits the absolute maximum and retains its last progress', async (t) => {
+  const run = await sdkTurn(t, { idleTimeoutMs: 0 });
+  for (let i = 0; i < 3; i++) {
+    await run.tick(80);
+    run.activity(`phase ${i};`);
+    await run.tick(20);
+  }
+  const { error } = await run.result;
+  assert.equal(error.code, 'TURN_MAX_TIMEOUT');
+  assert.equal(error.partialText, 'phase 0;phase 1;phase 2;');
+  assert.equal(error.externalSessionId, 'sdk-recover');
+  assert.equal(error.timedOut, true);
+  assert.equal(run.aborts, 1);
+});
+
+test('SDK approvals pause idle timeout and renew leases but not the hard maximum', async (t) => {
+  const run = await sdkTurn(t, {}, { onApproval: () => new Promise(() => {}) });
+  void run.permission({ kind: 'shell' });
+  await run.tick(100);
+  assert.equal(run.aborts, 0);
+  await run.tick(100);
+  assert.equal(run.aborts, 0);
+  await run.tick(100);
+  assert.equal((await run.result).error.code, 'TURN_MAX_TIMEOUT');
+});
+
+test('SDK cancellation keeps partial progress and session without marking a timeout', async (t) => {
+  const controller = new AbortController();
+  const run = await sdkTurn(t, {}, { signal: controller.signal });
+  run.activity('checkpoint');
+  controller.abort();
+  const { error } = await run.result;
+  assert.equal(error.partialText, 'checkpoint');
+  assert.equal(error.externalSessionId, 'sdk-recover');
+  assert.notEqual(error.timedOut, true);
+});
+
+test('SDK soft reminder can be disabled and cleans up on early completion', async (t) => {
+  const run = await sdkTurn(t, { softWrapUpMs: 0 });
+  run.complete();
+  assert.ok((await run.result).value);
+  await run.tick(1000);
+  assert.equal(run.sends.length, 0);
+  assert.equal(run.aborts, 0);
+});
+
+test('SDK reads environment budgets and clamps the maximum to the base lease', async (t) => {
+  const previousSoft = process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS;
+  const previousMax = process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
+  t.after(() => {
+    if (previousSoft === undefined) delete process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS;
+    else process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS = previousSoft;
+    if (previousMax === undefined) delete process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
+    else process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS = previousMax;
+  });
+  process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS = '0';
+  process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS = '50';
+  const run = await sdkTurn(t, { softWrapUpMs: undefined, maxTurnTimeoutMs: undefined, idleTimeoutMs: 0 });
+  assert.equal(run.maxWait, 100);
+  await run.tick(80);
+  run.activity('checkpoint');
+  await run.tick(20);
+  assert.equal((await run.result).error.code, 'TURN_MAX_TIMEOUT');
+  assert.equal(run.sends.length, 0);
+});
+
+test('SDK execution failure retains context without marking timeout', async (t) => {
+  const run = await sdkTurn(t);
+  run.activity('progress before error');
+  run.session.emit({ type: 'session.error', data: { message: 'provider failure' } });
+  run.complete();
+  const { error } = await run.result;
+  assert.match(error.message, /provider failure/);
+  assert.equal(error.partialText, 'progress before error');
+  assert.equal(error.externalSessionId, 'sdk-recover');
+  assert.notEqual(error.timedOut, true);
+});
+
+test('SDK inactive base lease expires instead of extending to the cap', async (t) => {
+  const run = await sdkTurn(t, { idleTimeoutMs: 0 });
+  run.activity('old checkpoint');
+  await run.tick(100);
+  const { error } = await run.result;
+  assert.equal(error.code, 'TURN_MAX_TIMEOUT');
+  assert.equal(error.partialText, 'old checkpoint');
+  assert.equal(run.logs.length, 0);
+});
+
+test('SDK rejected asynchronous soft steer is ignored', async (t) => {
+  const run = await sdkTurn(t);
+  run.session.send = () => Promise.reject(new Error('send failed'));
+  await run.tick(50);
+  run.complete();
+  assert.ok((await run.result).value);
+});
+
+test('SDK pre-aborted turn does not send and retains the resumed session ID', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let sends = 0;
+  let unsubscribed = false;
+  const runner = createCopilotRunner({
+    ...options, engine: 'sdk',
+    sdkLoader: async () => ({
+      CopilotClient: class {
+        async start() {}
+        async stop() {}
+        async createSession() {
+          return {
+            sessionId: 'pre-abort-session',
+            on() { return () => { unsubscribed = true; }; },
+            async abort() {},
+            async sendAndWait() { sends++; },
+          };
+        }
+      },
+    }),
+  });
+  await assert.rejects(runner.runTurn({ ...context(), signal: controller.signal }), (err) => {
+    assert.equal(err.externalSessionId, 'pre-abort-session');
+    assert.equal(err.partialText, '');
+    return true;
+  });
+  assert.equal(sends, 0);
+  assert.equal(unsubscribed, true);
+});
+
+for (const failure of ['idle', 'lease', 'cancel']) {
+  test(`ACP resumed session preserves ${failure} interruption instead of creating a replacement`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => setImmediate(() => child.emit('close', null, 'SIGTERM'));
+    let ready;
+    const loading = new Promise((resolve) => { ready = resolve; });
+    const methods = [];
+    child.stdin.on('data', (chunk) => {
+      const req = JSON.parse(String(chunk));
+      methods.push(req.method);
+      if (!req.id) return;
+      if (req.method === 'session/load') { ready(); return; }
+      if (req.method === 'initialize') {
+        child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`);
+      }
+    });
+    const controller = new AbortController();
+    const runner = createCopilotRunner({
+      ...options, engine: 'acp', idleTimeoutMs: failure === 'idle' ? 60 : 0,
+      spawnImpl: () => child,
+    });
+    const result = runner.runTurn({
+      ...context(), externalSessionId: 'resume-recover', signal: controller.signal,
+    }).then(() => null, (err) => err);
+    await Promise.race([loading, result.then((err) => { if (err) throw err; })]);
+    if (failure === 'cancel') controller.abort();
+    else t.mock.timers.tick(failure === 'idle' ? 60 : 100);
+    await nextTurn();
+    const error = await result;
+    assert.equal(error.externalSessionId, 'resume-recover');
+    assert.equal(error.partialText, '');
+    if (failure !== 'cancel') {
+      assert.equal(error.timedOut, true);
+      assert.equal(error.code, failure === 'idle' ? 'TURN_IDLE_TIMEOUT' : 'TURN_MAX_TIMEOUT');
+    }
+    assert.equal(methods.includes('session/new'), false);
+  });
+}
+
+for (const engine of ['acp', 'cli']) {
+  test(`${engine} renews on activity and keeps progress on the hard maximum`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => {};
+    let ready;
+    const started = new Promise((resolve) => { ready = resolve; });
+    child.stdin.on('data', (chunk) => {
+      const req = JSON.parse(String(chunk));
+      if (!req.id) return;
+      if (req.method === 'session/prompt') { ready(); return; }
+      child.stdout.write(`${JSON.stringify({
+        jsonrpc: '2.0', id: req.id, result: { sessionId: 'process-recover' },
+      })}\n`);
+    });
+    const logs = [];
+    const runner = createCopilotRunner({
+      ...options, engine, idleTimeoutMs: 0,
+      spawnImpl: () => { if (engine === 'cli') ready(); return child; },
+      logger: { warn() {}, info(...args) { logs.push(args); } },
+    });
+    const result = runner.runTurn(context()).then(
+      (value) => ({ value }), (error) => ({ error }),
+    );
+    await started;
+    await nextTurn();
+    for (let i = 0; i < 3; i++) {
+      t.mock.timers.tick(80);
+      child.stdout.write(`${JSON.stringify(engine === 'cli'
+        ? { type: 'assistant.message_delta', sessionId: 'process-recover', data: { deltaContent: 'progress;' } }
+        : { method: 'session/update', params: { update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'progress;' },
+        } } })}\n`);
+      await nextTurn();
+      t.mock.timers.tick(20);
+      await nextTurn();
+    }
+    const { error } = await result;
+    assert.equal(logs.length, 2);
+    assert.equal(error.code, 'TURN_MAX_TIMEOUT');
+    assert.equal(error.partialText, 'progress;progress;progress;');
+    assert.equal(error.externalSessionId, 'process-recover');
+    assert.equal(error.timedOut, true);
+  });
+}

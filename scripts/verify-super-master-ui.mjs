@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict';
+
+export async function verifySuperMasterUi(evaluate, viewport) {
+  const result = await evaluate(`(async () => {
+    const app = layoutFixture;
+    const { state } = app;
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const saved = { sessions: state.sessions, activeSessionId: state.activeSessionId, messages: state.messages,
+      queuedTurns: state.queuedTurns, sessionStreams: state.sessionStreams, selectedHostId: state.selectedHostId,
+      streamingTurnId: state.streamingTurnId, sendingTurn: state.sendingTurn, selectedModel: state.selectedModel,
+      messagePaging: state.messagePaging, autoScrollPinned: state.autoScrollPinned };
+    const modal = document.getElementById('sm-policy-modal');
+    const button = document.getElementById('sm-rollover-btn');
+    const input = document.getElementById('prompt-input');
+    const old = { sessionId: 'sm-ui-old', isSuperMaster: true, hostId: 'host-0', title: 'Super Master',
+      updatedAt: new Date().toISOString() };
+    const archived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: 'sm-ui-new' };
+    const next = { ...old, sessionId: 'sm-ui-new', previousSessionId: old.sessionId, hostId: 'host-1',
+      superMasterRetiredTurns: [{ hostId: 'host-0', turnId: 'ui-auto-turn' }] };
+    const compacted = { ...old, runnerEpoch: 2 };
+    const compactMessage = { messageId: 'compact-ui', role: 'system', content: 'Compacted in place',
+      compactMeta: { runnerEpoch: 2 } };
+    let mode = 'busy', release, releaseSelection, calls = 0, selected = '', preview = '', turnEntered = false, selectionEntered = false;
+    const pageRequests = [];
+    let historyBarrier = null;
+    let tail = 240;
+    const restore = app.setSuperMasterTestHooks({
+      api: async (path, options) => {
+        if (path === '/api/super-master/policy') return {};
+        if (path.startsWith('/api/sessions/sm-ui-old/messages?')) {
+          const query = new URL(path, location.origin).searchParams;
+          check(query.get('limit') === '60', 'history always requests a bounded 60-message page');
+          const end = query.has('before') ? Number(query.get('before').slice(1)) - 1 : tail;
+          pageRequests.push(path);
+          const messages = Array.from({ length: 60 }, (_, i) => ({ messageId: 'm' + (end - 59 + i),
+            seq: end - 59 + i, role: i % 2 ? 'assistant' : 'user', content: ('History ' + (end - 59 + i) + '\\n').repeat(8) }));
+          if (historyBarrier) await historyBarrier;
+          return { session: compacted, messages, hasMore: end > 60, nextBeforeCursor: messages[0].messageId, totalCount: tail };
+        }
+        if (path === '/api/super-master/session/compact') {
+          calls++;
+          check(JSON.parse(options.body).sessionId === old.sessionId, 'rollover submits exact active session');
+          if (mode === 'busy') throw new Error('Current turn is still active');
+          if (mode === 'defer') await new Promise((resolve) => { release = resolve; });
+          return { session: compacted, previousSession: old, notice: 'Context compacted', message: compactMessage };
+        }
+        if (path.endsWith('/turns')) {
+          turnEntered = true;
+          if (mode === 'auto-defer') await new Promise((resolve) => { release = resolve; });
+          return {
+          turnId: 'ui-auto-turn', session: next, previousSession: archived,
+          message: { messageId: 'ui-auto-user', sessionId: next.sessionId, role: 'user', content: 'Automatic phase instruction' },
+          systemMessages: [{ messageId: 'ui-notice', role: 'system', content: 'Failover notice' }],
+          };
+        }
+        throw new Error('Unexpected request: ' + path);
+      },
+      selectSession: async (id) => {
+        app.saveDraft(state.activeSessionId, input.value);
+        selected = id; state.activeSessionId = id; state.messages = [];
+        app.restoreDraft(id, { replace: true });
+        if (mode === 'auto-defer' && id === next.sessionId) {
+          selectionEntered = true;
+          await new Promise((resolve) => { releaseSelection = resolve; });
+        }
+      },
+      showTurnRailPreview: (_title, text) => { preview = text; },
+    });
+    try {
+      state.sessions = [old]; state.activeSessionId = old.sessionId; state.messages = [];
+      state.queuedTurns = [{ id: 'keep', sessionId: old.sessionId, prompt: 'Preserve queued instruction' }];
+      state.sessionStreams = new Map(); state.streamingTurnId = null; state.sendingTurn = false;
+      state.selectedModel = '';
+      input.value = 'Preserve draft through rollover';
+      await app.openSuperMasterPolicyModal();
+      await app.rolloverSuperMasterSession();
+      check(state.activeSessionId === old.sessionId && !button.disabled, 'busy rollover keeps current session and re-enables button');
+      check(document.getElementById('sm-policy-error').textContent.includes('still active'), 'busy failure is explicit');
+      mode = 'defer';
+      const pending = app.rolloverSuperMasterSession();
+      await Promise.resolve();
+      check(button.disabled, 'manual rollover disables duplicate submissions');
+      button.click();
+      check(calls === 2, 'double-click never submits a second rollover');
+      release(); await pending;
+      check(selected === '' && state.activeSessionId === old.sessionId && preview === 'Context compacted',
+        'compaction never selects another session or reconnects its subscription');
+      check(input.value.includes('Preserve draft'), 'manual compaction preserves composer draft');
+      check(state.queuedTurns[0].sessionId === old.sessionId, 'queue remains attached to the permanent session');
+      check(!state.sessions.find((s) => s.sessionId === old.sessionId).archivedAt, 'current history is never archived');
+      check(document.querySelector('.context-compact-divider')?.textContent === 'Compacted in place', 'compaction divider rendered in the same stream');
+      state.sessions.push({ ...archived, sessionId: 'sm-ui-history' });
+      await app.openSuperMasterPolicyModal();
+      const history = document.getElementById('sm-history-select');
+      check([...history.options].some((option) => option.value === 'sm-ui-history'), 'legacy archive remains reachable in settings');
+      for (const theme of ['tech', 'business', 'playful']) {
+        document.documentElement.dataset.theme = theme;
+        const box = modal.querySelector('.modal-card').getBoundingClientRect();
+        check(box.left >= 0 && box.right <= innerWidth, 'settings modal fits viewport');
+        check(button.getBoundingClientRect().height >= 32, 'rollover touch target');
+        check(![modal.querySelector('.sm-modal-body'), button, history].some((node) => node.scrollWidth > node.clientWidth + 1),
+          'no rollover/settings horizontal overflow: ' + theme);
+      }
+      modal.classList.add('hidden');
+      state.messages = [];
+      state.queuedTurns = [];
+      state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
+      state.autoScrollPinned = true;
+      await app.loadMessages(old.sessionId);
+      check(state.messages.length === 60 && state.messages[0].messageId === 'm181',
+        'opens only the latest 60 messages: ' + JSON.stringify({ count: state.messages.length, first: state.messages[0]?.messageId, active: state.activeSessionId, requests: pageRequests }));
+      const scroller = document.getElementById('messages');
+      scroller.scrollTop = 300;
+      const anchor = [...scroller.children].find((row) => row.dataset.renderKey?.includes(':message:')
+        && row.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top);
+      const anchorKey = anchor.dataset.renderKey, anchorTop = anchor.getBoundingClientRect().top;
+      await app.loadEarlierMessages();
+      const restored = [...scroller.children].find((row) => row.dataset.renderKey === anchorKey);
+      check(Math.abs(restored.getBoundingClientRect().top - anchorTop) <= 1, 'prepending history preserves the visible scroll anchor');
+      check(state.messages.length === 120 && state.messages[0].messageId === 'm121', 'older page is prepended without duplicates');
+      await app.loadEarlierMessages(); await app.loadEarlierMessages();
+      check(state.messages.length === 180 && state.messagePaging.hasNewer, 'history rendering stays bounded at 180 messages');
+      check(!state.messagePaging.hasMore && document.querySelector('[data-message-page="latest"]'), 'bounded history exposes return-to-latest navigation');
+      document.querySelector('[data-message-page="latest"]').click();
+      for (let i = 0; state.messages.length !== 60 && i < 100; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      check(state.messages[0]?.messageId === 'm181', 'return-to-latest restores the current tail');
+      check(pageRequests.some((path) => path.includes('before=m181')), 'older-page cursor is exclusive and exact');
+      const retained = document.querySelector('[data-render-key="' + old.sessionId + ':message:m181"]');
+      app.handleHubEvent({ type: 'session.message', sessionId: old.sessionId, hostId: old.hostId,
+        payload: { message: { messageId: 'live-tail', seq: 241, role: 'user', content: 'New live message' } } });
+      check(state.messages.at(-1).messageId === 'live-tail', 'realtime appends to the live tail');
+      check(document.querySelector('[data-render-key="' + old.sessionId + ':message:m181"]') === retained,
+        'appending a new page or realtime message retains existing DOM rows');
+      tail = 480;
+      await app.loadMessages(old.sessionId, { isPoll: true });
+      check(state.messages.length === 180 && state.messages[0].messageId === 'm301'
+        && state.messages.at(-1).messageId === 'm480', 'a long reconnect opens a bounded contiguous latest window');
+      check(state.messages.every((message, index) => !index || message.seq === state.messages[index - 1].seq + 1),
+        'no gaps or duplicates after reconnecting beyond one page');
+      await app.loadEarlierMessages();
+      const historicalIds = state.messages.map((message) => message.messageId).join(',');
+      state.messagePaging.hasNewer = false;
+      app.renderMessages();
+      check(!document.querySelector('[data-message-page="latest"]'), 'fixture starts without a newer-message control');
+      tail = 540;
+      await app.loadMessages(old.sessionId, { isPoll: true });
+      check(state.messages.map((message) => message.messageId).join(',') === historicalIds,
+        'polling never splices a disconnected latest page into an older window');
+      check(document.querySelector('[data-message-page="latest"]'), 'polling renders return-to-latest even when visible messages are unchanged');
+      app.handleHubEvent({ type: 'session.history', sessionId: old.sessionId,
+        payload: { messages: [{ messageId: 'native-new', role: 'assistant', content: 'New native history' }] } });
+      check(state.messages.map((message) => message.messageId).join(',') === historicalIds && state.messagePaging.hasNewer,
+        'native history respects the bounded older window');
+      state.sessionStreams.clear(); state.streamingTurnId = null;
+      app.handleHubEvent({ type: 'turn.delta', sessionId: old.sessionId, hostId: old.hostId, turnId: 'obsolete-epoch',
+        payload: { participantId: 'sm_epoch_1', delta: 'Obsolete epoch output' } });
+      check(!state.sessionStreams.has(old.sessionId), 'late prior-epoch realtime cannot revive a retired context');
+      state.messagePaging.viewingOlder = false;
+      state.messages = [
+        { messageId: 'hub-1', seq: 1, role: 'user', content: 'Repeated instruction' },
+        { messageId: 'hub-2', seq: 2, role: 'user', content: 'Repeated instruction' },
+        { messageId: 'hub-3', seq: 3, role: 'assistant', content: 'Native reply' },
+      ];
+      app.handleHubEvent({ type: 'session.history', sessionId: old.sessionId,
+        payload: { messages: [
+          { messageId: 'native-1', role: 'user', content: 'Repeated instruction' },
+          { messageId: 'native-2', role: 'user', content: 'Repeated instruction' },
+          { messageId: 'native-3', role: 'assistant', content: 'Native reply' },
+        ] } });
+      check(state.messages.map((message) => message.messageId).join(',') === 'hub-1,hub-2,hub-3',
+        'native aliases reconcile one-to-one without duplicating or collapsing canonical durable messages');
+      const originalQueueRequest = app.serverQueue.request;
+      const queueReleases = new Map();
+      let releaseHistory;
+      historyBarrier = new Promise((resolve) => { releaseHistory = resolve; });
+      app.serverQueue.request = (id) => new Promise((resolve) => queueReleases.set(id, resolve));
+      try {
+        state.activeSessionId = 'sm-ui-obsolete';
+        state.messagePaging = {};
+        const obsoleteLoad = app.loadMessages('sm-ui-obsolete');
+        state.activeSessionId = old.sessionId;
+        state.messages = [];
+        state.messagePaging = {};
+        const activePaging = state.messagePaging;
+        const requestsBefore = pageRequests.length;
+        const currentLoad = app.loadMessages(old.sessionId);
+        queueReleases.get(old.sessionId)();
+        for (let i = 0; pageRequests.length === requestsBefore && i < 10; i++) await Promise.resolve();
+        check(pageRequests.length > requestsBefore, 'current history starts before the old queue refresh resolves');
+        queueReleases.get('sm-ui-obsolete')();
+        await obsoleteLoad;
+        releaseHistory();
+        await currentLoad;
+        check(activePaging.requestId === 1 && state.messages.length === 60
+          && state.messages[0].messageId === 'm481', 'old-session queue refresh cannot invalidate current history');
+      } finally {
+        releaseHistory();
+        historyBarrier = null;
+        app.serverQueue.request = originalQueueRequest;
+      }
+      await app.openSuperMasterPolicyModal();
+      history.value = 'sm-ui-history'; history.dispatchEvent(new Event('change'));
+      check(selected === 'sm-ui-history', 'history selector opens the legacy archived session');
+      state.sessions = [old]; state.activeSessionId = old.sessionId; state.messages = [];
+      state.queuedTurns = []; input.value = '';
+      mode = 'auto-defer';
+      const sending = app.dispatchTurn({ prompt: 'Automatic phase instruction' });
+      for (let i = 0; !turnEntered && i < 10; i++) await Promise.resolve();
+      check(turnEntered, 'turn submission is pending');
+      input.value = 'New instruction typed while sending';
+      release();
+      for (let i = 0; !selectionEntered && i < 10; i++) await Promise.resolve();
+      check(selectionEntered, 'successor loading remains pending');
+      check(input.value === 'New instruction typed while sending', 'transferred draft is ready before successor loading');
+      input.value = 'Newer instruction typed while successor loads';
+      releaseSelection(); await sending;
+      check(state.activeSessionId === next.sessionId, 'automatic rollover follows the returned session');
+      check(input.value === 'Newer instruction typed while successor loads', 'automatic rollover never overwrites newer input after selection');
+      input.value = ''; app.restoreDraft(next.sessionId, { replace: true });
+      check(input.value === 'Newer instruction typed while successor loads', 'new phase draft survives reload');
+      check(state.messages.some((m) => m.messageId === 'ui-auto-user'), 'automatic rollover keeps persisted user instruction');
+      check(state.messages.some((m) => m.messageId === 'ui-notice'), 'failover notice is shown in chat');
+      check(state.sessionStreams.get(next.sessionId)?.turnId === 'ui-auto-turn', 'stream belongs to the new session');
+      check(!state.sessionStreams.has(old.sessionId), 'retired stream is removed');
+      app.handleHubEvent({ type: 'turn.delta', sessionId: next.sessionId, hostId: 'host-0',
+        turnId: 'ui-auto-turn', payload: { delta: 'Obsolete response' } });
+      check(!state.sessionStreams.get(next.sessionId).text.includes('Obsolete'), 'old host attempt is fenced');
+      app.handleHubEvent({ type: 'turn.delta', sessionId: next.sessionId, hostId: 'host-1',
+        turnId: 'ui-auto-turn', payload: { delta: 'Replacement host progress' } });
+      check(state.sessionStreams.get(next.sessionId).text.includes('Replacement host progress'),
+        'replacement host streams even when it shares the retired attempt turn ID');
+      app.renderSessions();
+      check(document.querySelectorAll('.sm-entry-btn').length === 1, 'one primary Super Master entry');
+      return { calls, width: innerWidth };
+    } finally {
+      restore(); Object.assign(state, saved);
+      modal.classList.add('hidden');
+      input.value = '';
+      document.documentElement.dataset.theme = 'business';
+      app.renderSessions(); app.renderMessages(); app.renderStreamingControls();
+    }
+  })()`);
+  assert.equal(result.calls, 2);
+  assert.equal(result.width, viewport);
+  console.log(`[verify-web-mobile] Super Master ${viewport}px: in-place compaction, duplicate/busy guards, draft/queue preservation, legacy-server compatibility, failover and 3-theme containment verified.`);
+}

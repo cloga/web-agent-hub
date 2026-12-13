@@ -1,0 +1,992 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const { app } = require('@azure/functions');
+const {
+  authenticateHostRequestAsync,
+  authenticateMemberRequest,
+  canMemberAccessAgentNode,
+  loadMembers,
+  sha256Hex,
+  toPublicMember,
+} = require('../lib/auth');
+const { ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol');
+const { getStore } = require('../lib/store');
+const { deriveWebAuthnContext } = require('../lib/webauthn');
+const { sendToGroup } = require('../lib/webPubSub');
+const { normalizeControlPlaneTelemetry } = require('../lib/superMaster');
+const { sanitizeAzureAuth } = require('../lib/azureAuth');
+const { sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
+const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
+const { normalizeHostCapacity } = require('../lib/hostCapacity');
+
+const ONLINE_TTL_MS = 90 * 1000;
+const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
+const HEARTBEAT_BG_TIMEOUT_MS = 8 * 1000;
+const heartbeatRuntimeState = new WeakMap();
+
+function getHeartbeatRuntimeState(store) {
+  let state = heartbeatRuntimeState.get(store);
+  if (!state) {
+    state = {
+      lastCadenceSuccessAt: new Map(),
+      recoverInFlight: new Map(),
+    };
+    heartbeatRuntimeState.set(store, state);
+  }
+  return state;
+}
+
+function runWithTimeout(promise, timeoutMs, label) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${timeoutMs}ms`);
+      err.code = 'TIMEOUT';
+      reject(err);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
+  dsh: '0.2.69',
+  'copilot-cli': '0.2.70',
+});
+
+function parseSemverTuple(raw) {
+  const m = String(raw || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemverTuple(a);
+  const pb = parseSemverTuple(b);
+  if (!pa || !pb) return pa ? 1 : (pb ? -1 : 0);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+function isHostUpdateAvailable(adapterType, hb) {
+  const recommended = RECOMMENDED_ADAPTER_VERSIONS[adapterType] || '';
+  if (!recommended || !hb || !hb.lastSeenAt) return false;
+  const current = String(hb.version || '').trim();
+  if (!current) return true;
+  return compareSemver(current, recommended) < 0;
+}
+
+function sanitizeIsoTimestamp(raw) {
+  const s = String(raw || '').trim().slice(0, 40);
+  if (!s) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function sanitizeWorkspaceTree(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const ws of raw.slice(0, 20)) {
+    if (!ws || typeof ws !== 'object') continue;
+    const workspaceId = String(ws.workspaceId || '').trim().slice(0, 80);
+    if (!workspaceId) continue;
+    const title = String(ws.title || workspaceId).trim().slice(0, 60);
+    const wsPath = String(ws.path || '').trim().slice(0, 260);
+    const sessions = [];
+    if (Array.isArray(ws.sessions)) {
+      for (const s of ws.sessions.slice(0, 20)) {
+        if (!s || typeof s !== 'object') continue;
+        const sessionId = String(s.sessionId || '').trim().slice(0, 100);
+        if (!sessionId) continue;
+        sessions.push({
+          sessionId,
+          title: String(s.title || '未命名').trim().slice(0, 80),
+          updatedAt: String(s.updatedAt || '').slice(0, 40),
+          ...(s.busy ? { busy: true } : {}),
+          ...(s.source ? { source: String(s.source).slice(0, 20) } : {}),
+        });
+      }
+    }
+    let git = null;
+    if (ws.git && typeof ws.git === 'object' && !Array.isArray(ws.git)) {
+      const repo = String(ws.git.repo || '').trim().toLowerCase().slice(0, 120);
+      const branch = String(ws.git.branch || '').trim().slice(0, 80);
+      const commit = String(ws.git.commit || '').trim().slice(0, 16);
+      const dirty = Boolean(ws.git.dirty);
+      const remoteHost = String(ws.git.remoteHost || '').trim().toLowerCase().slice(0, 120);
+      const ghUser = String(ws.git.ghUser || '').trim().slice(0, 64);
+      const rawPushHealth = String(ws.git.pushHealth || '').trim().toLowerCase();
+      const pushHealth = ['ok', 'warning', 'blocked', 'unknown'].includes(rawPushHealth) ? rawPushHealth : '';
+      const pushHealthReason = String(ws.git.pushHealthReason || '').trim().slice(0, 160);
+      if (repo || branch || commit) {
+        git = {
+          ...(repo ? { repo } : {}),
+          ...(branch ? { branch } : {}),
+          ...(commit ? { commit } : {}),
+          dirty,
+          ...(remoteHost ? { remoteHost } : {}),
+          ...(ghUser ? { ghUser } : {}),
+          ...(pushHealth ? { pushHealth } : {}),
+          ...(pushHealthReason ? { pushHealthReason } : {}),
+          ...(typeof ws.git.canGitPush === 'boolean' ? { canGitPush: ws.git.canGitPush } : {}),
+          ...(typeof ws.git.canCreatePr === 'boolean' ? { canCreatePr: ws.git.canCreatePr } : {}),
+          ...(typeof ws.git.githubProfileReady === 'boolean' ? { githubProfileReady: ws.git.githubProfileReady } : {}),
+        };
+      }
+    }
+    out.push({
+      workspaceId,
+      title,
+      path: wsPath,
+      ...(ws.managed ? { managed: true } : {}),
+      ...(git ? { git } : {}),
+      sessions,
+    });
+  }
+  return out;
+}
+
+function filterWorkspaceTreeForMember(tree, member, node = null) {
+  const list = Array.isArray(tree) ? tree : [];
+  if (!member || member.role === ROLES.OWNER) return list;
+  const hiddenMap = (node && node.hiddenWorkspaces && typeof node.hiddenWorkspaces === 'object')
+    ? node.hiddenWorkspaces
+    : {};
+  const hiddenList = Array.isArray(hiddenMap[member.memberId]) ? hiddenMap[member.memberId] : [];
+  if (hiddenList.length === 0) return list;
+  const hiddenSet = new Set(hiddenList.map(String));
+  return list.filter((ws) => !hiddenSet.has(String(ws.workspaceId)));
+}
+
+function sanitizeMcpServers(raw, fallbackCheckedAt = null) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== 'object') continue;
+    const serverId = String(item.serverId || item.id || item.name || '').trim().toLowerCase().slice(0, 64);
+    if (!serverId || seen.has(serverId)) continue;
+    seen.add(serverId);
+    const rawStatus = String(item.status || 'unknown').trim().toLowerCase();
+    const status = ['connected', 'auth_required', 'connecting', 'disabled', 'error', 'unknown'].includes(rawStatus)
+      ? rawStatus
+      : 'unknown';
+    const authenticated = typeof item.authenticated === 'boolean'
+      ? item.authenticated
+      : status === 'connected';
+    out.push({
+      serverId,
+      displayName: String(item.displayName || item.name || serverId).trim().slice(0, 60),
+      status,
+      authenticated,
+      checkedAt: sanitizeIsoTimestamp(item.checkedAt) || fallbackCheckedAt || new Date().toISOString(),
+      ...(item.error ? { error: String(item.error).trim().slice(0, 160) } : {}),
+    });
+  }
+  return out;
+}
+
+function sanitizeScheduledTasks(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== 'object') continue;
+    const taskId = String(item.taskId || item.id || '').trim().slice(0, 80);
+    const title = String(item.title || item.name || taskId).trim().slice(0, 80);
+    if (!taskId && !title) continue;
+    const key = taskId || title;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      taskId: taskId || key,
+      title,
+      schedule: String(item.schedule || '').trim().slice(0, 80),
+      ...(item.status ? { status: String(item.status).trim().slice(0, 24) } : {}),
+      ...(item.sessionId ? { sessionId: sanitizeId(item.sessionId) } : {}),
+      ...(item.artifactId ? { artifactId: String(item.artifactId).trim().slice(0, 80) } : {}),
+      lastSuccessAt: sanitizeIsoTimestamp(item.lastSuccessAt),
+      summary: String(item.summary || '').trim().slice(0, 280),
+    });
+  }
+  return out;
+}
+
+function sanitizeUpdateStatus(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const telemetry = normalizeControlPlaneTelemetry(raw) || {};
+  const supervisor = {};
+  for (const key of ['supervisorVersion', 'supervisorSha', 'supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade']) {
+    if (Object.hasOwn(telemetry, key)) supervisor[key] = telemetry[key];
+  }
+  return {
+    managed: Boolean(raw.managed),
+    mode: String(raw.mode || '').trim().slice(0, 20),
+    currentVersion: String(raw.currentVersion || '').trim().slice(0, 40),
+    latestVersion: String(raw.latestVersion || '').trim().slice(0, 40),
+    lastCheckedAt: sanitizeIsoTimestamp(raw.lastCheckedAt),
+    lastResult: String(raw.lastResult || '').trim().slice(0, 30),
+    lastError: String(raw.lastError || '').trim().slice(0, 200),
+    ...supervisor,
+  };
+}
+
+function loadGithubReadinessBindings(store, member) {
+  return member?.role === ROLES.OWNER ? store.getGithubConfig(member.memberId) : null;
+}
+
+function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = null) {
+  const lastSeenAt = (hb && hb.lastSeenAt) || null;
+  const lastSeenMs = Date.parse(lastSeenAt || '') || 0;
+  const online = lastSeenMs > 0 && now - lastSeenMs <= ONLINE_TTL_MS;
+  const rawTree = (hb && Array.isArray(hb.workspaceTree)) ? hb.workspaceTree : [];
+  const controlPlane = normalizeControlPlaneTelemetry(hb && hb.controlPlane);
+  const filteredTree = (member ? filterWorkspaceTreeForMember(rawTree, member, node) : rawTree)
+    .map((ws) => {
+      if (!ws.git) return ws;
+      const git = { ...ws.git };
+      git.canGitPush = git.pushHealth !== 'blocked'
+        && (typeof git.canGitPush === 'boolean' ? git.canGitPush : git.pushHealth === 'ok');
+      const owner = /^([^/]+)\/[^/]+$/.exec(String(git.repo || ''))?.[1].toLowerCase();
+      const binding = resolveGithubBindingForRepo(githubConfig, git.repo);
+      const profileReady = binding ? hb?.githubAuth?.profiles?.some((profile) =>
+        profile.profileId === binding.profileId && profile.status === 'authenticated'
+        && profile.login?.toLowerCase() === owner) === true : git.githubProfileReady !== false;
+      git.canCreatePr = controlPlane?.canCreatePr === true && Boolean(owner)
+        && git.remoteHost === 'github.com'
+        && profileReady
+        && controlPlane.ghPrOwners.some((login) => login.toLowerCase() === owner);
+      if (git.canGitPush && !git.canCreatePr) {
+        git.pushHealthReason = [git.pushHealthReason, 'ssh_push_only_no_gh_pr'].filter(Boolean).join('; ').slice(-160);
+      }
+      return { ...ws, git };
+    });
+  const adapterType = (node && node.adapterType) || (hb && hb.adapterType) || 'dsh';
+  const version = (hb && hb.version) || '';
+  const recommendedVersion = RECOMMENDED_ADAPTER_VERSIONS[adapterType] || '';
+  const anySessionBusy = filteredTree.some((ws) => Array.isArray(ws.sessions) && ws.sessions.some((s) => Boolean(s && s.busy)));
+  const capacity = normalizeHostCapacity(hb || {}, { legacyBusy: anySessionBusy });
+  const mcpServers = (hb && Array.isArray(hb.mcpServers)) ? hb.mcpServers : [];
+  const scheduledTasks = (hb && Array.isArray(hb.scheduledTasks)) ? hb.scheduledTasks : [];
+  return {
+    agentId: node ? node.agentId : hb.hostId,
+    hostId: node ? node.agentId : hb.hostId,
+    displayName: (node && node.displayName) || (hb && hb.displayName) || (node ? node.agentId : hb.hostId),
+    adapterType,
+    allowedMembers: node ? node.allowedMembers : ['*'],
+    hiddenWorkspaces: (node && node.hiddenWorkspaces) || {},
+    managed: Boolean(node),
+    online,
+    ...capacity,
+    lastSeenAt,
+    startedAt: (hb && hb.startedAt) || null,
+    machine: (hb && hb.machine) || '',
+    models: (hb && hb.models) || [],
+    workspaceTree: filteredTree,
+    mcpServers,
+    scheduledTasks,
+    controlPlane,
+    roles: Array.isArray(node?.roles) ? node.roles : [],
+    mutedDefects: Array.isArray(node?.mutedDefects) ? node.mutedDefects : [],
+    capabilities: (node && node.capabilities) || (hb && hb.capabilities) || {},
+    ...(member && member.role === ROLES.OWNER && hb && hb.azureAuth
+      ? { azureAuth: sanitizeAzureAuth(hb.azureAuth) } : {}),
+    ...(member && member.role === ROLES.OWNER && hb && hb.githubAuth
+      ? { githubAuth: sanitizeGithubAuth(hb.githubAuth) } : {}),
+    version,
+    recommendedVersion,
+    updateAvailable: isHostUpdateAvailable(adapterType, hb),
+    updateStatus: (hb && hb.updateStatus) ? hb.updateStatus : null,
+    createdAt: (node && node.createdAt) || null,
+    tokenRotatedAt: (node && node.tokenRotatedAt) || null,
+  };
+}
+
+const HOST_PAIRING_DEFAULT_TTL_SEC = 600;
+const HOST_PAIRING_MIN_TTL_SEC = 60;
+const HOST_PAIRING_MAX_TTL_SEC = 900;
+
+function getOnboardingDocUrl(env = process.env) {
+  const explicit = String(env.HUB_ONBOARDING_DOC_URL || '').trim();
+  if (explicit) {
+    let url;
+    try {
+      url = new URL(explicit);
+    } catch {
+      throw new Error('HUB_ONBOARDING_DOC_URL must be an absolute HTTPS URL.');
+    }
+    if (url.protocol !== 'https:' || url.username || url.password) {
+      throw new Error('HUB_ONBOARDING_DOC_URL must be an absolute HTTPS URL without credentials.');
+    }
+    return url.href;
+  }
+  const slug = getHubRepoSlug(env);
+  return slug ? `https://github.com/${slug}/blob/main/docs/agent-onboarding.md` : '';
+}
+
+function getHubRepoSlug(env = process.env) {
+  const slug = String(env.HUB_REPO_SLUG || '').trim();
+  if (slug && !/^[a-z\d][\w.-]*\/[a-z\d][\w.-]*$/i.test(slug)) {
+    throw new Error('HUB_REPO_SLUG must be a GitHub owner/repo slug.');
+  }
+  return slug;
+}
+
+function buildSetupCommand({ origin, agentId, hostToken, displayName, adapterType = 'dsh' }) {
+  const safeName = String(displayName || agentId).replace(/'/g, "''");
+  const prefix = adapterType === 'copilot-cli'
+    ? 'COPILOT_HUB'
+    : (adapterType === 'dsh' ? 'DSH_HUB' : 'WEB_AGENT_HUB');
+  return [
+    `[Environment]::SetEnvironmentVariable('${prefix}_URL', '${origin}', 'User')`,
+    `[Environment]::SetEnvironmentVariable('${prefix}_HOST_ID', '${agentId}', 'User')`,
+    `[Environment]::SetEnvironmentVariable('${prefix}_HOST_TOKEN', '${hostToken}', 'User')`,
+    `[Environment]::SetEnvironmentVariable('${prefix}_DISPLAY_NAME', '${safeName}', 'User')`,
+  ].join('\n');
+}
+
+function buildAgentPrompt({ origin, agentId, hostToken, displayName, adapterType = 'dsh' }) {
+  const safeName = String(displayName || agentId).trim();
+  const docUrl = getOnboardingDocUrl();
+  const repoSlug = getHubRepoSlug();
+  const reading = docUrl
+    ? `请阅读 ${docUrl}${repoSlug ? `（或本地克隆 ${repoSlug}）` : ''}，`
+    : '请阅读当前部署随附的 docs/agent-onboarding.md，';
+  if (adapterType === 'copilot-cli') {
+    return [
+      reading,
+      '按文档完成本机 adapters/copilot-worker 的环境预检、COPILOT_HUB_* 环境变量写入、直连冒烟验证、使用 supervisor.mjs 后台启动常驻，并注册 WebAgentHub-CopilotWorker 登录自启计划任务。',
+      '以下是管理中心生成的节点配置：',
+      `- COPILOT_HUB_URL: ${origin}`,
+      `- COPILOT_HUB_HOST_ID: ${agentId}`,
+      `- COPILOT_HUB_HOST_TOKEN: ${hostToken}`,
+      `- COPILOT_HUB_DISPLAY_NAME: ${safeName}`,
+      '注意：使用专用 COPILOT_HUB_* 变量避免与 DSH 冲突；严禁打印或提交 Token。',
+    ].join('\n');
+  }
+  const prefix = adapterType === 'dsh' ? 'DSH_HUB' : 'WEB_AGENT_HUB';
+  return [
+    reading,
+    '按文档完成本机 DSH 插件 dsh-web-agent-hub 的安装、环境变量写入与心跳/WebPubSub 冒烟验证。',
+    '以下是管理中心生成的节点配置：',
+    `- ${prefix}_URL: ${origin}`,
+    `- ${prefix}_HOST_ID: ${agentId}`,
+    `- ${prefix}_HOST_TOKEN: ${hostToken}`,
+    `- ${prefix}_DISPLAY_NAME: ${safeName}`,
+    '注意：不要打印或提交 Token；如果 DSH Desktop 正在执行任务，不要强行重启，等我确认。',
+  ].join('\n');
+}
+
+async function handleListHosts(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) {
+    return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  }
+  const store = getStore();
+  const now = Date.now();
+  const [heartbeats, agentNodes, githubConfig] = await Promise.all([
+    store.listHosts(),
+    typeof store.listAgentNodes === 'function' ? store.listAgentNodes() : [],
+    loadGithubReadinessBindings(store, member),
+  ]);
+
+  const hbMap = new Map(heartbeats.map((h) => [h.hostId, h]));
+  const nodeMap = new Map(agentNodes.map((n) => [n.agentId, n]));
+  const allIds = Array.from(new Set([...nodeMap.keys(), ...hbMap.keys()]));
+
+  const hosts = allIds
+    .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
+    .map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig));
+
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: { hosts },
+  };
+}
+
+async function handleHostHeartbeat(request) {
+  const store = getStore();
+  const hostAuth = await authenticateHostRequestAsync(request, store);
+  if (!hostAuth) {
+    return { status: 401, jsonBody: { error: 'Invalid host token.' } };
+  }
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+  const node = hostAuth.agentNode || (typeof store.getAgentNode === 'function' ? await store.getAgentNode(hostAuth.hostId) : null);
+  const hasWorkspaceTree = Object.prototype.hasOwnProperty.call(body, 'workspaceTree') && Array.isArray(body.workspaceTree);
+  const hasMcpServers = Object.prototype.hasOwnProperty.call(body, 'mcpServers') && Array.isArray(body.mcpServers);
+  const hasScheduledTasks = Object.prototype.hasOwnProperty.call(body, 'scheduledTasks') && Array.isArray(body.scheduledTasks);
+  const capacity = normalizeHostCapacity({
+    ...body, drainingSessionIds: Array.isArray(body.drainingSessionIds) ? body.drainingSessionIds : [],
+  });
+  const nowIso = new Date().toISOString();
+  const record = await store.upsertHost({
+    hostId: hostAuth.hostId,
+    displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
+    adapterType: body.adapterType || (node && node.adapterType) || 'dsh',
+    status: body.status || (capacity.busy ? 'busy' : 'online'),
+    ...capacity,
+    models: Array.isArray(body.models) ? body.models.slice(0, 50) : [],
+    workspaces: Array.isArray(body.workspaces) ? body.workspaces.slice(0, 20) : [],
+    ...(hasWorkspaceTree ? { workspaceTree: sanitizeWorkspaceTree(body.workspaceTree) } : {}),
+    ...(hasMcpServers ? { mcpServers: sanitizeMcpServers(body.mcpServers, nowIso) } : {}),
+    ...(hasScheduledTasks ? { scheduledTasks: sanitizeScheduledTasks(body.scheduledTasks) } : {}),
+    ...(Object.hasOwn(body, 'azureAuth') ? { azureAuth: sanitizeAzureAuth(body.azureAuth) } : {}),
+    ...(Object.hasOwn(body, 'githubAuth') ? { githubAuth: sanitizeGithubAuth(body.githubAuth) } : {}),
+    version: String(body.version || '').slice(0, 40),
+    machine: String(body.machine || '').trim().slice(0, 64),
+    startedAt: sanitizeIsoTimestamp(body.startedAt),
+    ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
+  });
+  const hbState = getHeartbeatRuntimeState(store);
+  const nowMs = Date.now();
+  const lastCadenceAt = hbState.lastCadenceSuccessAt.get(hostAuth.hostId) ?? -Infinity;
+  let automationFailure;
+  if ((nowMs - lastCadenceAt) >= HEARTBEAT_CADENCE_INTERVAL_MS) {
+    try {
+      await runWithTimeout(
+        Promise.resolve().then(() => require('./sessions').runSuperMasterAutomationTick({ store, triggerHostId: hostAuth.hostId })),
+        HEARTBEAT_BG_TIMEOUT_MS,
+        'super-master cadence',
+      );
+      hbState.lastCadenceSuccessAt.set(hostAuth.hostId, nowMs);
+    } catch (error) {
+      console.error('[super-master] Heartbeat cadence failed; durable leases retain retry intent:', error.message);
+      automationFailure = { status: 'failed', code: 'CADENCE_FAILED' };
+    }
+  }
+  const pendingTurns = typeof store.listPendingTurns === 'function'
+    ? await store.listPendingTurns(hostAuth.hostId, { limit: 50 }).catch(() => [])
+    : [];
+  const activeSessionIds = Array.isArray(body.activeSessionIds)
+    ? new Set(body.activeSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
+    : null;
+  const activeTurnIds = Array.isArray(body.activeTurnIds)
+    ? new Set(body.activeTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
+    : null;
+  if (!hbState.recoverInFlight.has(hostAuth.hostId)) {
+    const recoveryPromise = Promise.resolve()
+      .then(() => require('./sessionQueue').recoverHostQueues(store, hostAuth.hostId, {
+        // The per-session activity list includes turns owned by an older draining worker.
+        idle: body.busy === false && !capacity.busy,
+        activeSessionIds,
+        activeTurnIds,
+        hostStartedAt: record.startedAt || '',
+      }))
+      .finally(() => {
+        if (hbState.recoverInFlight.get(hostAuth.hostId) === recoveryPromise) {
+          hbState.recoverInFlight.delete(hostAuth.hostId);
+        }
+      });
+    hbState.recoverInFlight.set(hostAuth.hostId, recoveryPromise);
+    try {
+      await runWithTimeout(recoveryPromise, HEARTBEAT_BG_TIMEOUT_MS, 'host queue recovery');
+    } catch (error) {
+      console.error('[hosts.heartbeat] Queue recovery degraded; heartbeat continues.', hostAuth.hostId, error.message);
+    }
+  }
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      ok: true, host: record, pendingTurnCount: pendingTurns.length,
+      ...(automationFailure ? { automation: automationFailure } : {}),
+    },
+  };
+}
+
+async function handleListPendingTurns(request) {
+  const store = getStore();
+  const hostAuth = await authenticateHostRequestAsync(request, store);
+  if (!hostAuth) {
+    return { status: 401, jsonBody: { error: 'Invalid host token.' } };
+  }
+  const pendingTurns = typeof store.listPendingTurns === 'function'
+    ? await store.listPendingTurns(hostAuth.hostId, { limit: 20 })
+    : [];
+  const queueAuthorized = await require('./sessionQueue').filterQueuePendingTurns(store, pendingTurns);
+  const authorizedPendingTurns = await Promise.all(queueAuthorized.map(async (record) => ({
+    ...record, envelope: await authorizeStoredHostEnvelope(store, record.envelope, hostAuth.hostId),
+  })));
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: { ok: true, hostId: hostAuth.hostId, pendingTurns: authorizedPendingTurns },
+  };
+}
+
+async function handleAckPendingTurn(request) {
+  const store = getStore();
+  const hostAuth = await authenticateHostRequestAsync(request, store);
+  if (!hostAuth) {
+    return { status: 401, jsonBody: { error: 'Invalid host token.' } };
+  }
+  const turnId = sanitizeId(request.params && request.params.turnId);
+  if (!turnId) {
+    return { status: 400, jsonBody: { error: 'Invalid turnId.' } };
+  }
+  const pending = await store.getPendingTurn(hostAuth.hostId, turnId);
+  if (pending?.sessionId) {
+    // Persist acknowledgement before deleting the delivery row, including interrupted outbox handoffs.
+    await store.mutateSession(pending.sessionId, (latest) => {
+      const active = latest.queueActiveTurns?.[turnId];
+      return active?.hostId === hostAuth.hostId ? {
+        patch: { queueActiveTurns: {
+          ...latest.queueActiveTurns, [turnId]: { ...active, deliveredAt: new Date().toISOString() },
+        } },
+      } : { abort: true };
+    });
+  }
+  const acked = typeof store.ackPendingTurn === 'function'
+    ? await store.ackPendingTurn(hostAuth.hostId, turnId)
+    : false;
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: { ok: true, hostId: hostAuth.hostId, turnId, acked: Boolean(acked) },
+  };
+}
+
+async function handleAdminListAgents(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  if (member.role !== ROLES.OWNER) return { status: 403, jsonBody: { error: 'Forbidden' } };
+
+  const store = getStore();
+  const now = Date.now();
+  const [heartbeats, agentNodes, githubConfig] = await Promise.all([
+    store.listHosts(),
+    store.listAgentNodes(),
+    loadGithubReadinessBindings(store, member),
+  ]);
+  const hbMap = new Map(heartbeats.map((h) => [h.hostId, h]));
+  const nodeMap = new Map(agentNodes.map((n) => [n.agentId, n]));
+  const allIds = Array.from(new Set([...nodeMap.keys(), ...hbMap.keys()]));
+  const agents = allIds.map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig));
+
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      agents,
+      members: loadMembers().map(toPublicMember),
+      onboardingDocUrl: getOnboardingDocUrl(),
+    },
+  };
+}
+
+async function handleAdminCreateAgent(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  if (member.role !== ROLES.OWNER) return { status: 403, jsonBody: { error: 'Forbidden' } };
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+
+  const displayName = String(body.displayName || '').trim().slice(0, 60);
+  if (!validAgentOperations(body)) return { status: 400, jsonBody: { error: 'roles and mutedDefects must be arrays of at most 16 valid labels (96 characters each).' } };
+  if (!displayName) {
+    return { status: 400, jsonBody: { error: '请填写 Agent 名称。' } };
+  }
+
+  const rawId = String(body.agentId || '').trim();
+  const agentId = sanitizeId(rawId) || `agent-${crypto.randomBytes(3).toString('hex')}`;
+  const adapterType = ['dsh', 'copilot-cli', 'other'].includes(body.adapterType)
+    ? body.adapterType
+    : 'dsh';
+  const allowedMembers = Array.isArray(body.allowedMembers) ? body.allowedMembers : ['owner'];
+
+  const store = getStore();
+  const existing = await store.getAgentNode(agentId);
+  if (existing) {
+    return { status: 409, jsonBody: { error: `节点 ID「${agentId}」已存在，请换一个 ID。` } };
+  }
+
+  const hostToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = `sha256:${sha256Hex(hostToken)}`;
+  const { origin } = deriveWebAuthnContext(request);
+  const setupCommand = buildSetupCommand({ origin, agentId, hostToken, displayName, adapterType });
+  const agentPrompt = buildAgentPrompt({ origin, agentId, hostToken, displayName, adapterType });
+  const onboardingDocUrl = getOnboardingDocUrl();
+  const saved = await store.saveAgentNode({
+    agentId,
+    displayName,
+    adapterType,
+    tokenHash,
+    allowedMembers,
+    roles: body.roles,
+    mutedDefects: body.mutedDefects,
+  });
+
+  return {
+    status: 201,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      agent: mergeAgentWithHeartbeat(saved, null, Date.now(), member),
+      hostToken,
+      setupCommand,
+      agentPrompt,
+      onboardingDocUrl,
+    },
+  };
+}
+
+async function handleAdminUpdateAgent(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  if (member.role !== ROLES.OWNER) return { status: 403, jsonBody: { error: 'Forbidden' } };
+
+  const agentId = sanitizeId(request.params && request.params.agentId);
+  if (!agentId) return { status: 400, jsonBody: { error: 'Invalid agentId.' } };
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+
+  const store = getStore();
+  if (!validAgentOperations(body)) return { status: 400, jsonBody: { error: 'roles and mutedDefects must be arrays of at most 16 valid labels (96 characters each).' } };
+  const existing = await store.getAgentNode(agentId);
+  if (!existing) return { status: 404, jsonBody: { error: '未找到该 Agent 节点。' } };
+
+  const saved = await store.saveAgentNode({
+    agentId,
+    displayName: body.displayName ? String(body.displayName).trim().slice(0, 60) : existing.displayName,
+    adapterType: ['dsh', 'copilot-cli', 'other'].includes(body.adapterType) ? body.adapterType : existing.adapterType,
+    allowedMembers: Array.isArray(body.allowedMembers) ? body.allowedMembers : existing.allowedMembers,
+    hiddenWorkspaces: body.hiddenWorkspaces !== undefined ? body.hiddenWorkspaces : existing.hiddenWorkspaces,
+    roles: body.roles,
+    mutedDefects: body.mutedDefects,
+  });
+
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: { agent: mergeAgentWithHeartbeat(saved, null, Date.now(), member) },
+  };
+}
+
+function validAgentOperations(body) {
+  return ['roles', 'mutedDefects'].every((key) => !Object.hasOwn(body, key)
+    || (Array.isArray(body[key]) && body[key].length <= 16 && body[key].every((value) => (
+      typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/.test(value)
+    ))));
+}
+
+async function handleAdminRotateAgentToken(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  if (member.role !== ROLES.OWNER) return { status: 403, jsonBody: { error: 'Forbidden' } };
+
+  const agentId = sanitizeId(request.params && request.params.agentId);
+  if (!agentId) return { status: 400, jsonBody: { error: 'Invalid agentId.' } };
+
+  const store = getStore();
+  const existing = await store.getAgentNode(agentId);
+  if (!existing) return { status: 404, jsonBody: { error: '未找到该 Agent 节点。' } };
+
+  const hostToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = `sha256:${sha256Hex(hostToken)}`;
+  const { origin } = deriveWebAuthnContext(request);
+  const setup = { origin, agentId, hostToken, displayName: existing.displayName, adapterType: existing.adapterType };
+  const setupCommand = buildSetupCommand(setup);
+  const agentPrompt = buildAgentPrompt(setup);
+  const onboardingDocUrl = getOnboardingDocUrl();
+  const saved = await store.saveAgentNode({
+    ...existing,
+    tokenHash,
+  });
+
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      agent: mergeAgentWithHeartbeat(saved, null, Date.now(), member),
+      hostToken,
+      setupCommand,
+      agentPrompt,
+      onboardingDocUrl,
+    },
+  };
+}
+
+async function handleAdminDeleteAgent(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  if (member.role !== ROLES.OWNER) return { status: 403, jsonBody: { error: 'Forbidden' } };
+
+  const agentId = sanitizeId(request.params && request.params.agentId);
+  if (!agentId) return { status: 400, jsonBody: { error: 'Invalid agentId.' } };
+
+  const store = getStore();
+  const deleted = await store.deleteAgentNode(agentId);
+  if (!deleted) return { status: 404, jsonBody: { error: '未找到该 Agent 节点。' } };
+
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: { deleted: true, agentId },
+  };
+}
+
+app.http('hostsList', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'hosts',
+  handler: handleListHosts,
+});
+
+app.http('hostsHeartbeat', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'hosts/heartbeat',
+  handler: handleHostHeartbeat,
+});
+
+app.http('adminListAgents', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'agents/manage',
+  handler: handleAdminListAgents,
+});
+
+app.http('adminCreateAgent', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'agents/manage',
+  handler: handleAdminCreateAgent,
+});
+
+app.http('adminUpdateAgent', {
+  methods: ['PATCH'],
+  authLevel: 'anonymous',
+  route: 'agents/manage/{agentId}',
+  handler: handleAdminUpdateAgent,
+});
+
+app.http('adminRotateAgentToken', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'agents/manage/{agentId}/rotate-token',
+  handler: handleAdminRotateAgentToken,
+});
+
+async function handleTriggerHostUpdate(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  if (member.role !== ROLES.OWNER) {
+    return { status: 403, jsonBody: { error: '仅管理员可触发远程升级。' } };
+  }
+  const hostId = sanitizeId(request.params && request.params.hostId);
+  if (!hostId) return { status: 400, jsonBody: { error: 'Missing hostId' } };
+
+  const env = buildEnvelope('host.update', { requestedBy: member.memberId, force: true }, { hostId });
+  const dispatch = await sendToGroup({ group: hostGroup(hostId), message: env }).catch(() => ({ sent: false }));
+  return {
+    status: 202,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: { ok: true, hostId, dispatched: Boolean(dispatch && dispatch.sent) },
+  };
+}
+
+app.http('hostTriggerUpdate', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'hosts/{hostId}/update',
+  handler: handleTriggerHostUpdate,
+});
+
+async function handleAdminCreateHostPairingCode(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  if (member.role !== ROLES.OWNER) return { status: 403, jsonBody: { error: 'Forbidden' } };
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+
+  const adapterType = ['dsh', 'copilot-cli', 'other'].includes(body.adapterType)
+    ? body.adapterType
+    : 'copilot-cli';
+  const agentId = sanitizeId(body.agentId || '');
+  const displayName = String(body.displayName || '').trim().slice(0, 60);
+  const allowedMembers = Array.isArray(body.allowedMembers) && body.allowedMembers.length > 0
+    ? body.allowedMembers
+    : ['owner'];
+  const requestedTtl = Number(body.ttlSec);
+  const ttlSec = Number.isFinite(requestedTtl)
+    ? Math.max(HOST_PAIRING_MIN_TTL_SEC, Math.min(Math.floor(requestedTtl), HOST_PAIRING_MAX_TTL_SEC))
+    : HOST_PAIRING_DEFAULT_TTL_SEC;
+
+  const pairingCode = `pair_${crypto.randomBytes(24).toString('base64url')}`;
+  const codeHash = sha256Hex(pairingCode);
+  const store = getStore();
+  const record = await store.createHostPairingCode({
+    codeHash,
+    agentId,
+    displayName,
+    adapterType,
+    allowedMembers,
+    createdBy: member.memberId,
+    ttlSec,
+  });
+
+  const { origin } = deriveWebAuthnContext(request);
+  const pairCommand = `node scripts/pair-copilot-worker.mjs --hub "${origin}" --code "${pairingCode}" --write-env --smoke-test`;
+
+  return {
+    status: 201,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      pairingId: record.pairingId,
+      pairingCode,
+      expiresAt: record.expiresAt,
+      ttlSec,
+      agentId: record.agentId || null,
+      displayName: record.displayName || null,
+      adapterType: record.adapterType,
+      pairCommand,
+    },
+  };
+}
+
+async function handleHostPair(request) {
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+
+  const pairingCode = String(body.pairingCode || body.code || '').trim();
+  if (!pairingCode || pairingCode.length < 16) {
+    return { status: 400, jsonBody: { error: 'Valid pairingCode is required.' } };
+  }
+
+  const store = getStore();
+  if (typeof store.consumeHostPairingCode !== 'function') {
+    return { status: 501, jsonBody: { error: 'Host pairing is not supported by current store.' } };
+  }
+
+  const codeHash = sha256Hex(pairingCode);
+  const record = await store.consumeHostPairingCode(codeHash);
+  if (!record) {
+    return { status: 401, jsonBody: { error: 'Invalid, expired, or already used pairing code.' } };
+  }
+
+  const requestedAgentId = sanitizeId(body.agentId || body.hostId || '');
+  const agentId = record.agentId || requestedAgentId || `agent-${crypto.randomBytes(3).toString('hex')}`;
+  const adapterType = record.adapterType || (['dsh', 'copilot-cli', 'other'].includes(body.adapterType) ? body.adapterType : 'copilot-cli');
+  const displayName = (record.displayName || String(body.displayName || '').trim() || agentId).slice(0, 60);
+
+  const hostToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = `sha256:${sha256Hex(hostToken)}`;
+  const saved = await store.saveAgentNode({
+    agentId,
+    displayName,
+    adapterType,
+    tokenHash,
+    allowedMembers: record.allowedMembers || ['owner'],
+  });
+
+  const { origin } = deriveWebAuthnContext(request);
+  const envPrefix = adapterType === 'copilot-cli'
+    ? 'COPILOT_HUB'
+    : (adapterType === 'dsh' ? 'DSH_HUB' : 'WEB_AGENT_HUB');
+
+  return {
+    status: 201,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      ok: true,
+      hostId: saved.agentId,
+      agentId: saved.agentId,
+      displayName: saved.displayName,
+      adapterType: saved.adapterType,
+      hostToken,
+      hubUrl: origin,
+      envPrefix,
+    },
+  };
+}
+
+app.http('adminCreateHostPairingCode', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'agents/pairing-codes',
+  handler: handleAdminCreateHostPairingCode,
+});
+
+app.http('hostsPair', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'hosts/pair',
+  handler: handleHostPair,
+});
+
+app.http('hostsPendingTurnsList', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'hosts/pending-turns',
+  handler: handleListPendingTurns,
+});
+
+app.http('hostsPendingTurnAck', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'hosts/pending-turns/{turnId}/ack',
+  handler: handleAckPendingTurn,
+});
+
+app.http('adminDeleteAgent', {
+  methods: ['DELETE'],
+  authLevel: 'anonymous',
+  route: 'agents/manage/{agentId}',
+  handler: handleAdminDeleteAgent,
+});
+
+module.exports = {
+  sanitizeAzureAuth,
+  ONLINE_TTL_MS,
+  RECOMMENDED_ADAPTER_VERSIONS,
+  getOnboardingDocUrl,
+  getHubRepoSlug,
+  filterWorkspaceTreeForMember,
+  mergeAgentWithHeartbeat,
+  loadGithubReadinessBindings,
+  sanitizeMcpServers,
+  sanitizeScheduledTasks,
+  handleListHosts,
+  handleHostHeartbeat,
+  handleListPendingTurns,
+  handleAckPendingTurn,
+  handleTriggerHostUpdate,
+  handleAdminListAgents,
+  handleAdminCreateAgent,
+  handleAdminUpdateAgent,
+  handleAdminRotateAgentToken,
+  handleAdminDeleteAgent,
+  handleAdminCreateHostPairingCode,
+  handleHostPair,
+};

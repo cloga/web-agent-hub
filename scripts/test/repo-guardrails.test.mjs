@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import test from 'node:test';
+import {
+  collectRuntimeModules,
+  readReleaseIncludeFiles,
+  verifyAdapterVersions,
+  verifyCacheBusting,
+  verifyReleaseBuild,
+  verifyReleaseIncludes,
+  verifyRepoGuardrails,
+} from '../verify-repo-guardrails.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const WORKER = 'adapters/copilot-worker/src/index.mjs';
+const SUPERVISOR = 'adapters/copilot-worker/src/supervisor.mjs';
+const BUILDER = 'adapters/copilot-worker/scripts/build-release.mjs';
+const BRIDGE = 'adapters/shared/bridge.mjs';
+const HOSTS = 'api/src/functions/hosts.js';
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-guardrails-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function write(root, file, source) {
+  const target = path.join(root, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, source);
+}
+
+function writeVersions(root, { worker = '1.2.3', bridge = '4.5.6', recommendedWorker = worker, recommendedDsh = bridge } = {}) {
+  write(root, 'adapters/copilot-worker/package.json', '{"version":"1.2.3"}');
+  write(root, 'adapters/dsh-plugin/package.json', '{"version":"4.5.6"}');
+  write(root, WORKER, `function readWorkerPackageVersion() {\n  return '${worker}';\n}\n`);
+  write(root, BRIDGE, `class Bridge { constructor({ version = '${bridge}' } = {}) {} }\n`);
+  write(root, HOSTS, `const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({ dsh: '${recommendedDsh}', 'copilot-cli': '${recommendedWorker}' });\n`);
+}
+
+function html({ css = '1', queue = '1', azure = '1', inbox = '1', app = '1', qr = '1' } = {}) {
+  return `<link href="/styles.css?v=${css}"><script src="/queue-manager.js?v=${queue}"></script><script src="/azure-auth.js?v=${azure}"></script><script src="/decision-inbox.js?v=${inbox}"></script><script src="/app.js?v=${app}"></script><script src="/qr.js?v=${qr}"></script>`;
+}
+
+test('release dependency scan follows both entry points, multiline re-exports, side effects, shared modules and cycles without executing code', (t) => {
+  const root = fixture(t);
+  write(root, WORKER, `
+    import { bridge } from '../../shared/bridge.mjs';
+    import './side-effect.mjs';
+    export {
+      value
+    } from './exported.mjs';
+    export * as shared from '../../shared/deep.mjs';
+    // import './not-a-dependency.mjs';
+    const example = "import './also-not-a-dependency.mjs'";
+    throw new Error('Adapters must not execute during scanning');
+  `);
+  write(root, SUPERVISOR, "import './supervisor-only.mjs';");
+  write(root, BRIDGE, "export { bridge } from './deep.mjs';");
+  write(root, 'adapters/shared/deep.mjs', "import './bridge.mjs'; export const bridge = 1;");
+  for (const name of ['side-effect', 'exported', 'supervisor-only']) {
+    write(root, `adapters/copilot-worker/src/${name}.mjs`, 'export const value = 1;');
+  }
+  assert.deepEqual(collectRuntimeModules(root), [
+    WORKER, 'adapters/copilot-worker/src/side-effect.mjs', SUPERVISOR,
+    'adapters/copilot-worker/src/supervisor-only.mjs', 'adapters/copilot-worker/src/exported.mjs',
+    BRIDGE, 'adapters/shared/deep.mjs',
+  ].sort());
+});
+
+test('release dependency gate lists every missing INCLUDE_FILES entry, including supervisor and recursive shared imports', (t) => {
+  const root = fixture(t);
+  write(root, WORKER, "import '../../shared/bridge.mjs';");
+  write(root, SUPERVISOR, "import './supervisor-only.mjs';");
+  write(root, 'adapters/copilot-worker/src/supervisor-only.mjs', '');
+  write(root, BRIDGE, "export * from './deep.mjs';");
+  write(root, 'adapters/shared/deep.mjs', '');
+  write(root, BUILDER, `const INCLUDE_FILES = ['${WORKER}', '${SUPERVISOR}', '${BRIDGE}'];`);
+  assert.throws(() => verifyReleaseIncludes(root), (error) => {
+    assert.match(error.message, /runtime files missing from INCLUDE_FILES/);
+    assert.ok(error.message.includes('adapters/shared/deep.mjs'));
+    assert.ok(error.message.includes('adapters/copilot-worker/src/supervisor-only.mjs'));
+    return true;
+  });
+});
+
+test('release include parser rejects computed lists instead of silently omitting dependencies', (t) => {
+  const root = fixture(t);
+  write(root, BUILDER, `const INCLUDE_FILES = ['${WORKER}', ...otherFiles];`);
+  assert.throws(() => readReleaseIncludeFiles(root), /literal relative file paths/);
+});
+
+test('adapter version gate accepts matching versions and reports all mismatched files and values', (t) => {
+  const root = fixture(t);
+  writeVersions(root);
+  assert.deepEqual(verifyAdapterVersions(root), { 'copilot-cli': '1.2.3', dsh: '4.5.6' });
+  writeVersions(root, { worker: '1.2.4', recommendedDsh: '4.5.7' });
+  assert.throws(() => verifyAdapterVersions(root), (error) => {
+    for (const evidence of [WORKER, BRIDGE, HOSTS, 'adapters/copilot-worker/package.json', 'adapters/dsh-plugin/package.json', '1.2.3', '1.2.4', '4.5.6', '4.5.7']) {
+      assert.ok(error.message.includes(evidence), evidence);
+    }
+    return true;
+  });
+});
+
+test('adapter version gate fails closed when a runtime fallback is no longer readable', (t) => {
+  const root = fixture(t);
+  writeVersions(root);
+  write(root, WORKER, 'function readWorkerPackageVersion() { return computedVersion; }\n');
+  assert.throws(() => verifyAdapterVersions(root), /index\.mjs fallback: cannot read version literal/);
+});
+
+for (const fail of [false, true]) {
+  test(`temporary release directory is removed after ${fail ? 'failed' : 'successful'} packaging`, async (t) => {
+    const root = fixture(t);
+    write(root, BUILDER, `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      export let observedOutDir;
+      export function buildCopilotWorkerRelease({ outDir }) {
+        observedOutDir = outDir;
+        fs.writeFileSync(path.join(outDir, 'bundle.bin'), 'bundle');
+        ${fail ? "throw new Error('fixture packaging failure');" : `
+          fs.writeFileSync(path.join(outDir, 'manifest.json'), '{}');
+          return { sizeBytes: 6 };
+        `}
+      }
+    `);
+    if (fail) await assert.rejects(verifyReleaseBuild(root), /fixture packaging failure/);
+    else assert.equal((await verifyReleaseBuild(root)).sizeBytes, 6);
+    const { observedOutDir } = await import(pathToFileURL(path.join(root, BUILDER)));
+    assert.ok(observedOutDir);
+    assert.equal(fs.existsSync(observedOutDir), false);
+  });
+}
+
+test('cache gate validates all five asset URLs even without Git metadata', (t) => {
+  const root = fixture(t);
+  write(root, 'web/index.html', html());
+  assert.equal(verifyCacheBusting({ repoRoot: root, baseRef: '' }).mode, 'static');
+  for (const asset of ['styles.css', 'queue-manager.js', 'azure-auth.js', 'decision-inbox.js', 'app.js', 'qr.js']) {
+    write(root, 'web/index.html', html().replace(`${asset}?v=1`, asset));
+    assert.throws(() => verifyCacheBusting({ repoRoot: root, baseRef: '' }), /valid cache-busting/);
+  }
+  write(root, 'web/index.html', html({ qr: '' }));
+  assert.throws(() => verifyCacheBusting({ repoRoot: root, baseRef: '' }), /qr\.js/);
+});
+
+test('cache gate compares per-asset versions across unstaged, staged and committed changes, with explicit and automatic baselines', (t) => {
+  const root = fixture(t);
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '--quiet');
+  write(root, 'web/index.html', html());
+  for (const asset of ['styles.css', 'queue-manager.js', 'azure-auth.js', 'decision-inbox.js', 'app.js', 'qr.js']) write(root, `web/${asset}`, 'original');
+  git('add', '.');
+  git('-c', 'user.name=Guardrail Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'baseline');
+  const baseRef = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/main', baseRef);
+  const check = (options = {}) => verifyCacheBusting({ repoRoot: root, baseRef, ...options });
+  assert.deepEqual(check().checkedAssets, []);
+
+  for (const asset of ['styles.css', 'queue-manager.js', 'azure-auth.js', 'decision-inbox.js', 'app.js', 'qr.js']) write(root, `web/${asset}`, 'changed');
+  assert.throws(() => check(), (error) => {
+    for (const asset of ['styles.css', 'queue-manager.js', 'azure-auth.js', 'decision-inbox.js', 'app.js', 'qr.js']) assert.ok(error.message.includes(`web/${asset}`));
+    return true;
+  });
+  write(root, 'web/index.html', `${html()}\n<!-- unrelated HTML edit -->`);
+  assert.throws(() => check(), /update each changed asset/);
+  write(root, 'web/index.html', html({ css: '2', app: '2' }));
+  assert.throws(() => check(), /web\/qr\.js/);
+  write(root, 'web/index.html', html({ css: '2', app: '2', qr: '2' }));
+  assert.throws(() => check(), /web\/queue-manager\.js/);
+  write(root, 'web/index.html', html({ css: '2', queue: '2', app: '2', qr: '2' }));
+  assert.throws(() => check(), /web\/azure-auth\.js/);
+  write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', app: '2', qr: '2' }));
+  assert.throws(() => check(), /web\/decision-inbox\.js/);
+  write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', inbox: '2', app: '2', qr: '2' }));
+  assert.equal(check().checkedAssets.length, 6);
+  git('add', '.');
+  assert.equal(check().checkedAssets.length, 6);
+  git('-c', 'user.name=Guardrail Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'update assets');
+  assert.equal(check().checkedAssets.length, 6);
+  assert.equal(check({ baseRef: '' }).baseRef, baseRef);
+  assert.throws(() => check({ baseRef: 'not-a-commit' }), /baseline is not a commit/);
+  assert.equal(check({ git: path.join(root, 'nonexistent-git') }).reason, 'Git executable unavailable');
+  git('update-ref', '-d', 'refs/remotes/origin/main');
+  assert.equal(check({ baseRef: '' }).baseRef, baseRef);
+});
+
+test('cache gate degrades to static validation when a repository has no comparable commits', (t) => {
+  const root = fixture(t);
+  execFileSync('git', ['init', '--quiet'], { cwd: root });
+  write(root, 'web/index.html', html());
+  assert.equal(verifyCacheBusting({ repoRoot: root, baseRef: '' }).reason, 'no comparable HEAD commit');
+});
+
+test('normal repository passes dependency, version, actual release build and cache checks', async () => {
+  const output = [];
+  const result = await verifyRepoGuardrails({ repoRoot: ROOT, log: (line) => output.push(line) });
+  assert.ok(result.runtimeFiles.includes(WORKER));
+  assert.ok(result.runtimeFiles.includes(SUPERVISOR));
+  assert.ok(result.runtimeFiles.includes(BRIDGE));
+  assert.ok(result.release.sizeBytes > 0);
+  assert.equal(result.release.version, result.versions['copilot-cli']);
+  assert.equal(output.length, 4);
+});

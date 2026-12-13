@@ -1,0 +1,1220 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const originalLoad = Module._load;
+Module._load = function (name) {
+  if (name === '@azure/functions') return { app: { http() {} } };
+  return originalLoad.apply(this, arguments);
+};
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { signSessionToken } = require('../src/lib/auth');
+const { handleSessionQueue, recoverHostQueues, drainSessionQueue } = require('../src/functions/sessionQueue');
+const { handleSubmitTurn, submitTurnForMember, dispatchTurnStartReliably, handlePostMessage, handleAppendMessage, handleListMessages, handleStopSession } = require('../src/functions/sessions');
+const { createQueueService } = require('../src/lib/sessionQueue');
+const { handleAckPendingTurn, handleListPendingTurns, handleHostHeartbeat } = require('../src/functions/hosts');
+Module._load = originalLoad;
+
+function request({ method = 'POST', member = 'owner', itemId = '', body = {}, host = '' } = {}) {
+  const headers = host
+    ? { 'x-hub-host-id': host, 'x-hub-host-token': 'host-dev-token' }
+    : member ? { cookie: `hub_session=${signSessionToken(member)}` } : {};
+  return { method, headers, params: { sessionId: 's', itemId }, json: async () => body };
+}
+
+async function fixture(t, adapterType = 'dsh') {
+  const before = { ...process.env };
+  process.env.HUB_ALLOW_DEV_DEFAULTS = '1';
+  process.env.HUB_SESSION_SECRET = 'queue-test-session-secret-1234567';
+  delete process.env.HUB_MEMBERS_JSON;
+  delete process.env.HUB_HOST_TOKENS_JSON;
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://queue-test.webpubsub.azure.com;AccessKey=test-only;Version=1.0;';
+  const events = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    events.push(JSON.parse(init.body));
+    return { ok: true, status: 202 };
+  });
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key];
+    Object.assign(process.env, before);
+    resetStoreForTest(null);
+  });
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  await store.upsertHost({ hostId: 'home-pc', adapterType, lastSeen: new Date().toISOString() });
+  await store.createSession({ sessionId: 's', memberId: 'owner', hostId: 'home-pc', agentType: adapterType === 'dsh' ? 'dsh' : 'copilot' });
+  return { store, events };
+}
+
+test('queue endpoints enforce authentication, session ACL, host rejection and malformed bodies', async (t) => {
+  const { store } = await fixture(t);
+  assert.equal((await handleSessionQueue(request({ member: '' }))).status, 401);
+  assert.equal((await handleSessionQueue(request({ host: 'home-pc' }))).status, 401);
+  await store.updateSession('s', { hostId: 'work-pc' });
+  for (const method of ['GET', 'POST', 'PATCH', 'DELETE', 'STEER']) {
+    assert.equal((await handleSessionQueue(request({ member: 'wife', method }), { operation: method })).status, 403);
+  }
+  assert.equal((await handleSessionQueue(request({ body: [] }))).status, 400);
+  assert.equal((await handleSessionQueue(request({ body: { prompt: 'a' } }))).status, 400);
+});
+
+test('imported ungrouped DSH sessions continue without a workspace-tree entry and still honor ACL', async (t) => {
+  const { store, events } = await fixture(t);
+  await store.updateSession('s', { workspaceId: '__ungrouped__', workspacePath: '', dshSessionId: 'existing-dsh-session' });
+  const response = await handleSubmitTurn(request({ member: 'wife', body: { prompt: 'continue imported session' } }));
+  assert.equal(response.status, 202);
+  assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+  assert.equal(events.find((e) => e.type === 'turn.start').payload.dshSessionId, 'existing-dsh-session');
+  assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 1);
+  await store.saveAgentNode({
+    agentId: 'home-pc', allowedMembers: ['wife'], hiddenWorkspaces: { wife: ['__ungrouped__'] },
+  });
+  await recoverHostQueues(store, 'home-pc');
+  assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0);
+  assert.deepEqual((await store.getSession('s')).queueActiveTurns, {});
+});
+
+test('imported Copilot watch rejects queue writes and existing pending delivery server-side', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.updateSession('s', { dshSessionId: 'desktop-session' });
+  const first = await handleSubmitTurn(request({ body: { prompt: 'before import' } }));
+  assert.equal(first.status, 202);
+  await store.upsertHost({ hostId: 'home-pc', adapterType: 'copilot-cli',
+    workspaceTree: [{ workspaceId: 'w', sessions: [{ sessionId: 'desktop-session' }] }] });
+  for (const method of ['POST', 'PATCH', 'DELETE', 'STEER']) {
+    assert.equal((await handleSessionQueue(request({ method, body: {
+      prompt: 'must not run', clientItemId: 'readonly',
+    } }), { operation: method })).status, 403);
+  }
+  assert.equal((await handleSubmitTurn(request({ body: { prompt: 'direct bypass' } }))).status, 403);
+  assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0);
+  assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+});
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  for (const queued of [false, true]) {
+  for (const room of [false, true]) {
+  test(`${adapterType}: Stop cancels a preparing ${room ? 'room' : 'direct'} ${queued ? 'queued' : 'immediate'} reservation before it can commit`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    if (room) await store.updateSession('s', { kind: 'room', participants: ['home-pc'] });
+    if (queued) {
+      await store.updateSession('s', { queueActiveTurns: { running: { hostId: 'home-pc' } } });
+      await handleSessionQueue(request({ body: { prompt: 'queued at Stop', clientItemId: 'stop-preparing' } }));
+      await store.updateSession('s', { queueActiveTurns: {} });
+    }
+    const put = store.putQueueOutbox.bind(store);
+    let stopped;
+    const mutate = store.mutateSession.bind(store);
+    store.mutateSession = (id, mutator, options) => mutate(id, async (latest) => {
+      const outcome = await mutator(latest);
+      if (room && !stopped && outcome?.patch?.activeHopChain?.stopped === false) {
+        stopped = { pending: true };
+        stopped = await handleStopSession(request());
+      }
+      return outcome;
+    }, options);
+    store.putQueueOutbox = async (...args) => {
+      const record = await put(...args);
+      if (!room && !stopped && args[2].envelopes) stopped = await handleStopSession(request());
+      return record;
+    };
+    const result = queued
+      ? await drainSessionQueue(store, 's').then(() => null, (error) => ({ status: error.status }))
+      : await handleSubmitTurn(request({ body: { prompt: 'preparing at Stop' } }));
+    assert.equal(stopped.status, 200);
+    assert.equal(result.status, 409);
+    await recoverHostQueues(store, 'home-pc', { idle: true });
+    const session = await store.getSession('s');
+    assert.equal(session.queueDispatch, null);
+    assert.equal((session.queuedTurns || []).length, 0);
+    assert.equal(Object.keys(session.queueActiveTurns || {}).length, 0);
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 0);
+    assert.equal((await store.listPendingTurns('home-pc')).length, 0);
+    if (room) assert.equal(session.activeHopChain.stopped, true);
+    await handleSessionQueue(request({ body: { prompt: 'successor', clientItemId: 'after-stop' } }));
+    await recoverHostQueues(store, 'home-pc', { idle: true });
+    assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+  });
+  }
+  }
+}
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  for (const prompt of ['injected', '@all injected']) {
+    test(`${adapterType}: idle recovery settles failed room Steer ${prompt} before FIFO continuation`, async (t) => {
+      const { store, events } = await fixture(t, adapterType);
+      await store.updateSession('s', { kind: 'room', participants: ['home-pc'] });
+      const parent = await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+      const parentId = parent.jsonBody.turns[0].turnId;
+      await handleSessionQueue(request({ body: { prompt, clientItemId: 'failed-room-steer' } }));
+      const itemId = (await store.getSession('s')).queuedTurns[0].id;
+      const steer = await handleSessionQueue(request({ itemId }), { operation: 'STEER' });
+      const steerId = steer.jsonBody.turns[0].turnId;
+      if (prompt.startsWith('@all')) {
+        const session = await store.getSession('s');
+        await store.updateSession('s', { activeHopChain: {
+          ...session.activeHopChain, phase: 'all_discussion', autoSummarizeAll: false,
+          activeBatch: { kind: 'all_discussion', tasks: {
+            [steerId]: { turnId: steerId, participantId: 'home-pc', hostId: 'home-pc', status: 'pending' },
+          } },
+        } });
+      }
+      await handleSessionQueue(request({ body: { prompt: 'successor', clientItemId: 'failed-room-next' } }));
+      const parentAck = request({ host: 'home-pc' });
+      parentAck.params.turnId = parentId;
+      assert.equal((await handleAckPendingTurn(parentAck)).status, 200);
+      await handleAppendMessage(request({ host: 'home-pc', body: {
+        turnId: parentId, role: 'system', status: 'failed', content: 'parent failed',
+      } }));
+      await recoverHostQueues(store, 'home-pc', { idle: true });
+      assert.equal((await store.getSession('s')).queuedTurns.length, 1, 'pending Steer cannot be settled');
+      const steerAck = request({ host: 'home-pc' });
+      steerAck.params.turnId = steerId;
+      assert.equal((await handleAckPendingTurn(steerAck)).status, 200);
+      await recoverHostQueues(store, 'home-pc');
+      assert.equal((await store.getSession('s')).queuedTurns.length, 1, 'busy host cannot settle Steer');
+      const chains = [];
+      const mutate = store.mutateSession.bind(store);
+      store.mutateSession = async (...args) => {
+        const result = await mutate(...args);
+        if (result.session?.activeHopChain) chains.push(structuredClone(result.session.activeHopChain));
+        return result;
+      };
+      await Promise.all(Array.from({ length: 3 }, () => recoverHostQueues(store, 'home-pc', { idle: true })));
+      const session = await store.getSession('s');
+      assert.equal(session.queuedTurns.length, 0);
+      assert.ok(!session.queueActiveTurns[steerId]);
+      assert.ok(!session.activeHopChain.activeTurns[steerId]);
+      if (prompt.startsWith('@all')) {
+        assert.ok(chains.some((chain) => chain.activeBatch?.tasks?.[steerId]?.status === 'failed'),
+          'idle recovery terminalizes the pending batch task before replacing the chain');
+      }
+      assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt.includes('successor')).length, 1);
+    });
+  }
+
+  test(`${adapterType}: duplicate parent terminal cannot settle an unrelated active turn or its Outbox`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    const first = await handleSubmitTurn(request({ body: { prompt: 'parent A' } }));
+    const parentId = first.jsonBody.turnId;
+    await handleAppendMessage(request({ host: 'home-pc', body: { turnId: parentId, content: 'done A' } }));
+    const next = await handleSubmitTurn(request({ body: { prompt: 'unrelated B' } }));
+    const nextId = next.jsonBody.turnId;
+    await handleSessionQueue(request({ body: { prompt: 'queued C', clientItemId: 'unrelated-next' } }));
+    await store.putQueueOutbox('s', 'unrelated-outbox', { createdAt: new Date().toISOString(), envelopes: [] });
+    await store.updateSession('s', { queueOutbox: [{
+      outboxId: 'unrelated-outbox', hostId: 'home-pc', turnId: nextId,
+      leaseExpiresAt: new Date(Date.now() + 120000).toISOString(),
+    }] });
+    assert.equal((await handleAppendMessage(request({ host: 'home-pc', body: {
+      turnId: parentId, content: 'duplicate A', steeredTurnIds: [nextId],
+    } }))).status, 201);
+    const session = await store.getSession('s');
+    assert.ok(session.queueActiveTurns[nextId], 'unrelated B remains active');
+    assert.equal(session.queueOutbox[0].turnId, nextId);
+    assert.ok(await store.getQueueOutbox('s', 'unrelated-outbox'));
+    assert.equal(session.queuedTurns.length, 1);
+    assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'queued C').length, 0);
+  });
+
+  test(`${adapterType}: pending Steer keeps actor authorization after Outbox cleanup`, async (t) => {
+    const { store } = await fixture(t, adapterType);
+    await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+    await handleSessionQueue(request({ body: { prompt: 'owner authored', clientItemId: 'steer-actor' } }));
+    const itemId = (await store.getSession('s')).queuedTurns[0].id;
+    const steer = await handleSessionQueue(request({ member: 'wife', itemId }), { operation: 'STEER' });
+    assert.equal(steer.status, 202);
+    assert.equal((await store.getSession('s')).queueOutbox.length, 0);
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]);
+    const polled = await handleListPendingTurns(request({ host: 'home-pc' }));
+    assert.ok(!polled.jsonBody.pendingTurns.some((item) => item.turnId === steer.jsonBody.turnId));
+  });
+}
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  for (const prompt of ['injected', '@all injected']) {
+  test(`${adapterType}: merged room Steer ${prompt} completion releases the hop chain and FIFO successor`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    await store.updateSession('s', { kind: 'room', participants: ['home-pc'] });
+    const first = await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+    const parentId = first.jsonBody.turns[0].turnId;
+    await handleSessionQueue(request({ body: { prompt, clientItemId: 'merged-room' } }));
+    const itemId = (await store.getSession('s')).queuedTurns[0].id;
+    const steer = await handleSessionQueue(request({ itemId }), { operation: 'STEER' });
+    const steerId = steer.jsonBody.turns[0].turnId;
+    await handleSessionQueue(request({ body: { prompt: 'successor', clientItemId: 'merged-successor' } }));
+    for (const turnId of [parentId, steerId]) await handleAckPendingTurn(request({
+      host: 'home-pc', body: { turnId },
+    }));
+    const terminal = await handleAppendMessage(request({ host: 'home-pc', body: {
+      turnId: parentId, content: 'merged completion', steeredTurnIds: [steerId],
+    } }));
+    assert.equal(terminal.status, 201);
+    await recoverHostQueues(store, 'home-pc', { idle: true });
+    assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+    assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt.includes('successor')).length, 1);
+  });
+  }
+}
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  for (const trigger of ['heartbeat', 'poll']) {
+    test(`${adapterType}: ${trigger} terminalizes a revoked pending handoff after its Outbox reference is gone`, async (t) => {
+      const { store, events } = await fixture(t, adapterType);
+      await store.upsertHost({
+        hostId: 'home-pc', adapterType, workspaceTree: [{ workspaceId: 'private', path: 'C:\\private' }],
+      });
+      await store.saveAgentNode({ agentId: 'home-pc', allowedMembers: ['wife'] });
+      await store.updateSession('s', { workspaceId: 'private', workspacePath: 'C:\\private' });
+      const original = await handleSubmitTurn(request({ member: 'wife', body: { prompt: 'original author' } }));
+      assert.equal(original.status, 202);
+      assert.equal((await store.getSession('s')).queueOutbox.length, 0);
+      assert.ok(await store.getPendingTurn('home-pc', original.jsonBody.turnId));
+      await handleSessionQueue(request({ body: { prompt: 'authorized successor', clientItemId: 'successor' } }));
+      await store.saveAgentNode({
+        agentId: 'home-pc', allowedMembers: ['wife'], hiddenWorkspaces: { wife: ['private'] },
+      });
+      const ack = store.ackPendingTurn.bind(store);
+      store.ackPendingTurn = async () => { throw new Error('pending cancellation unavailable'); };
+      if (trigger === 'poll') {
+        assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0);
+      } else await recoverHostQueues(store, 'home-pc', { idle: true });
+      assert.ok((await store.getSession('s')).queueOutbox[0].deniedAt);
+      await store.saveAgentNode({ agentId: 'home-pc', allowedMembers: ['wife'], hiddenWorkspaces: {} });
+      assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0,
+        'accepted handoff cannot resurrect after ACL restoration');
+      store.ackPendingTurn = ack;
+      await recoverHostQueues(store, 'home-pc', { idle: true });
+      const terminal = await store.getSession('s');
+      assert.equal(await store.getPendingTurn('home-pc', original.jsonBody.turnId), null);
+      assert.equal(terminal.queueActiveTurns[original.jsonBody.turnId], undefined);
+      assert.equal(terminal.queuedTurns.length, 0);
+      assert.equal(events.filter((e) => e.type === 'turn.start').length, 2);
+      assert.equal(events.filter((e) => e.type === 'turn.start').at(-1).payload.prompt, 'authorized successor');
+    });
+  }
+}
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: terminal reports drain with all browsers closed and duplicate callbacks cannot double-send`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    const first = await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+    assert.equal(first.status, 202);
+    for (const id of ['one', 'two', 'three', 'four']) {
+      const response = await handleSessionQueue(request({ body: { prompt: id, clientItemId: id } }));
+      assert.equal(response.status, 201);
+    }
+    assert.equal((await store.getSession('s')).queuedTurns.length, 4);
+    const before = events.filter((event) => event.type === 'turn.start').length;
+    await Promise.all(Array.from({ length: 4 }, () => handleAppendMessage(request({
+      host: 'home-pc', body: { messageId: 'terminal', turnId: first.jsonBody.turnId, content: 'done' },
+    }))));
+    assert.equal(events.filter((event) => event.type === 'turn.start').length, before + 1);
+    let session = await store.getSession('s');
+    assert.equal(session.queuedTurns.length, 3);
+    assert.equal(session.queuedTurns[0].prompt, 'two');
+    const next = Object.keys(session.queueActiveTurns)[0];
+    await handleAppendMessage(request({ host: 'home-pc', body: { turnId: next, role: 'system', status: 'failed', content: 'failed' } }));
+    session = await store.getSession('s');
+    assert.equal(session.queuedTurns.length, 2);
+    assert.ok(events.some((e) => e.type === 'turn.start' && e.payload.reportFailureToHub));
+    const messages = await handleListMessages(request({ method: 'GET' }));
+    assert.deepEqual(messages.jsonBody.session.queuedTurns.map((q) => q.prompt), ['three', 'four']);
+    const snapshots = events.filter((e) => e.type === 'session.queue.updated').map((e) => e.payload);
+    assert.equal(snapshots.at(-1).queuedTurns.length, 2);
+    assert.ok(snapshots.at(-1).queueVersion > snapshots[0].queueVersion);
+  });
+}
+
+test('editing release and expired-lock heartbeat recovery continue without a browser drain', async (t) => {
+  const { store, events } = await fixture(t);
+  const first = await handleSubmitTurn(request({ body: { prompt: 'busy' } }));
+  await handleSessionQueue(request({ body: { prompt: 'original', clientItemId: 'a' } }));
+  const itemId = (await store.getSession('s')).queuedTurns[0].id;
+  await handleSessionQueue(request({ method: 'PATCH', itemId, body: { editLock: 'acquire', lockToken: 'window' } }));
+  const sends = events.filter((e) => e.type === 'turn.start').length;
+  await handleAppendMessage(request({ host: 'home-pc', body: { turnId: first.jsonBody.turnId, content: 'done' } }));
+  assert.equal(events.filter((e) => e.type === 'turn.start').length, sends);
+  const saved = await handleSessionQueue(request({
+    method: 'PATCH', itemId, body: { prompt: 'saved', editLock: 'release', lockToken: 'window' },
+  }));
+  assert.equal(saved.status, 200);
+  assert.equal(events.filter((e) => e.type === 'turn.start').at(-1).payload.prompt, 'saved');
+  await store.updateSession('s', { queueActiveTurns: {} });
+  await store.updateSession('s', {
+    queuedTurns: [{ id: 'later', sessionId: 's', prompt: 'after-expiry', attachments: [], createdBy: 'owner' }],
+    queueEditLock: { itemId: 'later', memberId: 'owner', lockToken: 'closed', expiresAt: new Date(0).toISOString() },
+  });
+  await recoverHostQueues(store, 'home-pc');
+  assert.equal(events.filter((e) => e.type === 'turn.start').at(-1).payload.prompt, 'after-expiry');
+});
+
+test('queue mutation APIs broadcast edit/reorder/collapse/delete snapshots and clear under the owning lease atomically', async (t) => {
+  const { store, events } = await fixture(t);
+  await handleSubmitTurn(request({ body: { prompt: 'busy' } }));
+  for (const id of ['one', 'two']) await handleSessionQueue(request({ body: { prompt: id, clientItemId: id } }));
+  const itemId = (await store.getSession('s')).queuedTurns[0].id;
+  assert.equal((await handleSessionQueue(request({ method: 'PATCH', itemId, body: { prompt: 'edited', targetIndex: 1 } }))).status, 200);
+  assert.deepEqual(events.filter((e) => e.type === 'session.queue.updated').at(-1).payload.queuedTurns.map((q) => q.prompt), ['two', 'edited']);
+  await handleSessionQueue(request({ method: 'PATCH', body: { queueCollapsed: true } }));
+  const loaded = await handleSessionQueue(request({ method: 'GET' }));
+  assert.equal(loaded.jsonBody.queueCollapsed, true);
+  await handleSessionQueue(request({ method: 'DELETE', itemId }));
+  assert.equal(events.filter((e) => e.type === 'session.queue.updated').at(-1).payload.queuedTurns.length, 1);
+  const remainingId = (await store.getSession('s')).queuedTurns[0].id;
+  await handleSessionQueue(request({ method: 'PATCH', itemId: remainingId, body: { editLock: 'acquire', lockToken: 'ours' } }));
+  assert.equal((await handleSessionQueue(request({ method: 'DELETE', body: { lockToken: 'other' } }))).status, 409);
+  assert.equal((await handleSessionQueue(request({ method: 'DELETE', body: { lockToken: 'ours' } }))).status, 200);
+  assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+});
+
+test('queued unified Side Chat preserves captured page context without exposing it in user history', async (t) => {
+  const { store, events } = await fixture(t);
+  const first = await handleSubmitTurn(request({ body: { prompt: 'busy' } }));
+  const response = await handlePostMessage(request({ body: {
+    content: 'visible prompt', deliveryMode: 'queue', clientItemId: 'side-chat',
+    pageContext: { page: 'captured-page', nested: { ignored: true } },
+  } }));
+  assert.equal(response.status, 202);
+  assert.deepEqual((await store.getSession('s')).queuedTurns[0].pageContext, { page: 'captured-page' });
+  await handleAppendMessage(request({ host: 'home-pc', body: { turnId: first.jsonBody.turnId, content: 'done' } }));
+  const dispatched = events.filter((e) => e.type === 'turn.start').at(-1);
+  assert.match(dispatched.payload.prompt, /captured-page/);
+  assert.match(dispatched.payload.prompt, /untrusted read-only data/);
+  const messages = await store.listMessages('s');
+  assert.equal(messages.filter((m) => m.role === 'user').at(-1).content, 'visible prompt');
+  assert.equal((await handleSessionQueue(request({ body: {
+    prompt: 'invalid context', clientItemId: 'invalid-context', pageContext: [],
+  } }))).status, 400);
+});
+
+test('steer endpoint consumes once, preserves attachment/model/reply and does not accept a replacement payload', async (t) => {
+  const { store, events } = await fixture(t);
+  await handleSubmitTurn(request({ body: { prompt: 'busy' } }));
+  await handleSessionQueue(request({ body: {
+    prompt: 'steer me', clientItemId: 'steer', model: 'test-model',
+    attachments: [{ attachmentId: 'file' }], replyTo: { messageId: 'quote' },
+  } }));
+  const itemId = (await store.getSession('s')).queuedTurns[0].id;
+  const results = await Promise.all(Array.from({ length: 4 }, () => handleSessionQueue(
+    request({ itemId, body: { prompt: 'ignored' } }), { operation: 'STEER' },
+  )));
+  assert.equal(results.filter((r) => r.status === 202).length, 1);
+  const sends = events.filter((e) => e.type === 'turn.start' && e.payload.deliveryMode === 'steer');
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].payload.prompt, 'steer me');
+  assert.equal(sends[0].payload.model, 'test-model');
+  assert.deepEqual(sends[0].payload.attachments, [{ attachmentId: 'file' }]);
+});
+
+test('current author permissions are revalidated before automatic dispatch', async (t) => {
+  const { store, events } = await fixture(t);
+  await store.updateSession('s', {
+    hostId: 'work-pc',
+    queuedTurns: [{ id: 'revoked', prompt: 'must not run', attachments: [], createdBy: 'wife' }],
+  });
+  await recoverHostQueues(store, 'work-pc');
+  const session = await store.getSession('s');
+  assert.equal(session.queuedTurns.length, 0);
+  assert.match(session.queueError, /permitted/);
+  assert.equal(events.filter((e) => e.type === 'turn.start').length, 0);
+});
+
+test('idle heartbeat reconciles merged steers on parent failure without settling busy or pending turns', async (t) => {
+  const { store, events } = await fixture(t);
+  const first = await handleSubmitTurn(request({ body: { prompt: 'busy' } }));
+  const steer = await handleSubmitTurn(request({ body: { prompt: 'steer', deliveryMode: 'steer' } }));
+  await handleSessionQueue(request({ body: { prompt: 'next', clientItemId: 'next' } }));
+  await handleAppendMessage(request({
+    host: 'home-pc', body: { turnId: first.jsonBody.turnId, role: 'system', status: 'failed', content: 'failed' },
+  }));
+  await recoverHostQueues(store, 'home-pc', { idle: true });
+  assert.equal((await store.getSession('s')).queuedTurns.length, 1, 'unacknowledged steering stays active');
+  await store.ackPendingTurn('home-pc', steer.jsonBody.turnId);
+  await recoverHostQueues(store, 'home-pc');
+  assert.equal((await store.getSession('s')).queuedTurns.length, 1, 'busy host cannot settle steering');
+  await recoverHostQueues(store, 'home-pc', { idle: true });
+  assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+  assert.equal(events.filter((e) => e.type === 'turn.start').at(-1).payload.prompt, 'next');
+});
+
+for (const kind of ['direct', 'room']) {
+  test(`${kind}: heartbeat recovers a crash after the terminal receipt but before settlement`, async (t) => {
+    const { store, events } = await fixture(t);
+    if (kind === 'room') await store.updateSession('s', { kind, participants: ['home-pc'], leadHostId: 'home-pc' });
+    const first = await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+    await handleSessionQueue(request({ body: { prompt: 'successor', clientItemId: 'successor' } }));
+    await store.appendMessage('s', {
+      messageId: 'persisted-before-crash', turnId: first.jsonBody.turnId, role: 'assistant', content: 'done',
+    });
+    const before = events.filter((event) => event.type === 'turn.start').length;
+    await Promise.all(Array.from({ length: 3 }, () => recoverHostQueues(store, 'home-pc', { idle: true })));
+    assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+    assert.equal(events.filter((event) => event.type === 'turn.start').length, before + 1);
+    assert.equal((await store.listMessages('s')).filter((m) => m.messageId === 'persisted-before-crash').length, 1);
+  });
+}
+
+test('unavailable room targets retain queued work and retry when the host returns', async (t) => {
+  const { store, events } = await fixture(t);
+  await store.updateSession('s', { kind: 'room', participants: ['home-pc'], leadHostId: 'home-pc' });
+  store.hosts.get('home-pc').lastSeenAt = new Date(0).toISOString();
+  const response = await handleSessionQueue(request({ body: { prompt: 'wait for host', clientItemId: 'offline' } }));
+  assert.equal(response.status, 409);
+  let session = await store.getSession('s');
+  assert.equal(session.queuedTurns.length, 1);
+  assert.match(session.queueError, /dispatch|unavailable/i);
+  assert.equal(events.filter((e) => e.type === 'turn.start').length, 0);
+  await store.upsertHost({ hostId: 'home-pc' });
+  await recoverHostQueues(store, 'home-pc');
+  session = await store.getSession('s');
+  assert.equal(session.queuedTurns.length, 0);
+  assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+});
+
+for (const kind of ['direct', 'room']) {
+  test(`${kind}: cancelling an undelivered turn settles on idle-host confirmation and continues the queue`, async (t) => {
+    const { store, events } = await fixture(t);
+    if (kind === 'room') await store.updateSession('s', { kind, participants: ['home-pc'], leadHostId: 'home-pc' });
+    const first = await handleSubmitTurn(request({ body: { prompt: 'not delivered' } }));
+    await handleSessionQueue(request({ body: { prompt: 'successor', clientItemId: 'successor' } }));
+    assert.equal((await handleStopSession(request())).status, 200);
+    assert.equal(await store.getPendingTurn('home-pc', first.jsonBody.turnId), null);
+    await recoverHostQueues(store, 'home-pc');
+    assert.equal((await store.getSession('s')).queuedTurns.length, 1, 'a busy host must confirm cancellation first');
+    await Promise.all(Array.from({ length: 3 }, () => recoverHostQueues(store, 'home-pc', { idle: true })));
+    assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+    assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt.includes('successor')).length, 1);
+    assert.ok(events.some((e) => e.type === 'turn.cancel' && e.turnId === first.jsonBody.turnId));
+  });
+}
+
+test('Azure Table ETag CAS retries actual stale writes and never hides storage failures', async () => {
+  const store = Object.create(AzureStorageStore.prototype);
+  store._ensureInit = async () => {};
+  let version = 0;
+  let entity = { payloadJson: JSON.stringify({ sessionId: 's', memberId: 'owner', hostId: 'home-pc' }), etag: '0' };
+  let conflicts = 0;
+  store.sessionsTable = {
+    async getEntity() { return structuredClone(entity); },
+    async updateEntity(next, mode, options) {
+      assert.equal(mode, 'Replace');
+      if (options.etag !== entity.etag) { conflicts++; throw { statusCode: 412 }; }
+      entity = { ...structuredClone(next), etag: String(++version) };
+    },
+  };
+  const service = createQueueService({ store, publish: async () => {} });
+  await Promise.all(['a', 'b', 'c', 'd'].map((id) => service.mutate('s', { memberId: 'owner' }, 'POST', '', { prompt: id, clientItemId: id })));
+  assert.equal((await store.getSession('s')).queuedTurns.length, 4);
+  assert.ok(conflicts > 0);
+  store.sessionsTable.getEntity = async () => { throw { statusCode: 503 }; };
+  await assert.rejects(store.getSession('s'), (e) => e.statusCode === 503);
+  await assert.rejects(store.mutateSession('s', () => ({ patch: {} })), (e) => e.statusCode === 503);
+});
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: two-node room with 16KB history persists detached outbox and broadcasts atomic dequeue`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    await store.upsertHost({ hostId: 'work-pc', adapterType });
+    await store.updateSession('s', { kind: 'room', participants: ['home-pc', 'work-pc'], leadHostId: 'home-pc' });
+    for (let i = 0; i < 8; i++) await store.appendMessage('s', {
+      role: i % 2 ? 'assistant' : 'user', content: `${i}:` + 'history '.repeat(256),
+    });
+    assert.ok((await store.listMessages('s')).reduce((n, m) => n + m.content.length, 0) >= 16384);
+    const first = await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+    const enqueue = await handleSessionQueue(request({ body: { prompt: '@all successor', clientItemId: 'large-room' } }));
+    assert.equal(enqueue.status, 201);
+    const original = store.enqueuePendingTurn.bind(store);
+    let fail = true;
+    store.enqueuePendingTurn = async (...args) => {
+      if (fail) throw new Error('injected handoff interruption');
+      return original(...args);
+    };
+    await handleAppendMessage(request({ host: 'home-pc', body: { turnId: first.jsonBody.turnId, content: 'done' } }));
+    let session = await store.getSession('s');
+    assert.equal(session.queuedTurns.length, 0, session.queueError);
+    assert.equal(session.queueOutbox.length, 2);
+    assert.ok(JSON.stringify(session).length < 30000);
+    for (const ref of session.queueOutbox) {
+      assert.equal(ref.envelope, undefined);
+      assert.ok(JSON.stringify(ref).length < 600);
+      const record = await store.getQueueOutbox('s', ref.outboxId);
+      assert.ok(JSON.stringify(record).length > 16384);
+    }
+    const snapshots = events.filter((e) => e.type === 'session.queue.updated').map((e) => e.payload);
+    assert.equal(snapshots.at(-1).queuedTurns.length, 0);
+    assert.ok(snapshots.at(-1).queueVersion > snapshots[0].queueVersion);
+    fail = false;
+    await Promise.all(Array.from({ length: 4 }, () => recoverHostQueues(store, 'home-pc')));
+    session = await store.getSession('s');
+    assert.equal(session.queueOutbox.length, 0);
+    assert.equal((await store.listQueueOutboxes('s')).length, 0);
+    const sends = events.filter((e) => e.type === 'turn.start' && e.payload.prompt.includes('successor'));
+    assert.equal(sends.length, 2);
+    assert.equal(new Set(sends.map((e) => e.turnId)).size, 2);
+    const reload = await handleSessionQueue(request({ method: 'GET' }));
+    assert.equal(reload.jsonBody.queuedTurns.length, 0);
+    assert.ok(reload.jsonBody.queueVersion >= snapshots.at(-1).queueVersion);
+    assert.equal(reload.jsonBody.queueError, '');
+    assert.equal(reload.jsonBody.queueVersion,
+      events.filter((e) => e.type === 'session.queue.updated').at(-1).payload.queueVersion);
+  });
+}
+
+test('verifier archives reject every queue write and shared submission, including heartbeat recovery', async (t) => {
+  const { store, events } = await fixture(t);
+  const session = await store.updateSession('s', {
+    sessionRole: 'super_master_verifier',
+    queuedTurns: [{ id: 'existing', prompt: 'must not run', attachments: [], createdBy: 'owner' }],
+  });
+  for (const method of ['POST', 'PATCH', 'DELETE', 'STEER']) {
+    const response = await handleSessionQueue(request({
+      method, itemId: method === 'STEER' ? 'existing' : '',
+      body: { clientItemId: 'verifier', prompt: 'injection', queueCollapsed: true },
+    }), { operation: method });
+    assert.equal(response.status, 403, method);
+  }
+  assert.equal((await handleSessionQueue(request({ method: 'GET' }))).status, 200);
+  assert.equal((await submitTurnForMember(store, session, { memberId: 'owner', role: 'owner' }, { prompt: 'injection' })).status, 403);
+  await recoverHostQueues(store, 'home-pc');
+  assert.equal(events.filter((e) => e.type === 'turn.start').length, 0);
+  assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+});
+
+for (const restriction of ['removed-author', 'verifier-archive']) {
+  test(`committed outbox revalidates ${restriction} before heartbeat dispatch`, async (t) => {
+    const { store, events } = await fixture(t);
+    const first = await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+    await handleSessionQueue(request({ body: { prompt: 'successor', clientItemId: 'acl-retry' } }));
+    const enqueue = store.enqueuePendingTurn.bind(store);
+    store.enqueuePendingTurn = async () => { throw new Error('interrupted handoff'); };
+    await handleAppendMessage(request({ host: 'home-pc', body: { turnId: first.jsonBody.turnId, content: 'done' } }));
+    assert.equal((await store.getSession('s')).queueOutbox.length, 1);
+    store.enqueuePendingTurn = enqueue;
+    if (restriction === 'removed-author') {
+      process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'other', role: 'owner', allowedHosts: ['*'] }]);
+    } else await store.updateSession('s', { sessionRole: 'super_master_verifier' });
+    const before = events.filter((e) => e.type === 'turn.start').length;
+    await recoverHostQueues(store, 'home-pc');
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, before);
+    assert.equal((await store.getSession('s')).queueOutbox.length, 0);
+    assert.deepEqual((await store.getSession('s')).queueActiveTurns, {});
+    assert.match((await store.getSession('s')).queueError, /authorized|permitted/);
+    delete process.env.HUB_MEMBERS_JSON;
+    await store.updateSession('s', { sessionRole: null });
+    await recoverHostQueues(store, 'home-pc');
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, before);
+  });
+}
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: project room follow-up keeps polling delivery and rejects a later explicit rebinding`, async (t) => {
+    const { store } = await fixture(t, adapterType);
+    await store.upsertHost({
+      hostId: 'home-pc', adapterType, workspaceTree: [{
+        workspaceId: 'project', path: 'C:\\project', git: { repo: 'example-owner/web-agent-hub' },
+      }],
+    });
+    await store.updateSession('s', {
+      kind: 'room', participants: ['worker'], projectRepo: { repo: 'example-owner/web-agent-hub' },
+      participantConfigs: { worker: { hostId: 'home-pc' } },
+    });
+    await dispatchTurnStartReliably(store, 'home-pc', {
+      type: 'turn.start', sessionId: 's', turnId: 'followup',
+      payload: { participantId: 'worker', workspacePath: 'C:\\project', member: { memberId: 'owner' } },
+    });
+    const pending = await handleListPendingTurns(request({ host: 'home-pc' }));
+    assert.equal(pending.jsonBody.pendingTurns.length, 1, 'server follow-up retains project-derived routing');
+    await store.updateSession('s', { participantConfigs: {
+      worker: { hostId: 'home-pc', workspaceId: 'other', workspacePath: 'C:\\other' },
+    } });
+    assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0);
+    assert.ok((await store.getSession('s')).queueOutbox[0].deniedAt);
+  });
+
+  test(`${adapterType}: live server verifier polls its exact run but archived or stale runs cannot`, async (t) => {
+    const { store } = await fixture(t, adapterType);
+    await store.updateSession('s', {
+      isSuperMaster: true, sessionRole: 'super_master_verifier', verificationRunId: 'vr_live',
+      targetWorkOrderId: 'wo_live', targetWorkOrderRoomId: 'parent',
+    });
+    await store.createWorkOrder('parent', {
+      workOrderId: 'wo_live', verificationRunId: 'vr_live', verifierSessionId: 's',
+      verifierHostId: 'home-pc', verificationStatus: 'verifying',
+    });
+    await dispatchTurnStartReliably(store, 'home-pc', {
+      type: 'turn.start', sessionId: 's', turnId: 't_vr_live',
+      payload: {
+        isSuperMaster: true, executionMode: 'readonly', autoApprove: false,
+        localEditPolicy: 'orchestrate_only', member: { memberId: 'owner' },
+      },
+    }, { requireDurability: true });
+    assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 1);
+    assert.equal((await handleSubmitTurn(request({ body: { prompt: 'user injection' } }))).status, 403);
+    await store.updateSession('s', { archivedAt: new Date().toISOString() });
+    assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0);
+    await store.updateSession('s', { archivedAt: null });
+    assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0,
+      'unarchiving cannot resurrect the denied verification run');
+  });
+
+  test(`${adapterType}: Steer preserves the original author and cannot launder revoked input through owner`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+    await handleSessionQueue(request({ member: 'wife', body: { prompt: 'authored by wife', clientItemId: 'wife-steer' } }));
+    const itemId = (await store.getSession('s')).queuedTurns[0].id;
+    await store.saveAgentNode({ agentId: 'home-pc', allowedMembers: ['owner'] });
+    const before = events.filter((e) => e.type === 'turn.start').length;
+    const response = await handleSessionQueue(request({ itemId }), { operation: 'STEER' });
+    assert.equal(response.status, 403);
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, before);
+    assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+  });
+
+  test(`${adapterType}: authorized cross-member Steer keeps the original member and approval policy`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+    await handleSessionQueue(request({ member: 'wife', body: {
+      prompt: 'wife policy', clientItemId: 'original-policy', executionMode: 'hitl',
+    } }));
+    const itemId = (await store.getSession('s')).queuedTurns[0].id;
+    assert.equal((await handleSessionQueue(request({ itemId }), { operation: 'STEER' })).status, 202);
+    const steer = events.filter((e) => e.type === 'turn.start').at(-1);
+    assert.equal(steer.payload.member.memberId, 'wife');
+    assert.equal(steer.payload.deliveryMode, 'steer');
+    assert.equal(steer.payload.member.approvalPolicy, require('../src/lib/auth').findMemberById('wife').approvalPolicy);
+    assert.equal(steer.payload.autoApprove, false);
+  });
+
+  for (const cleanupFails of [false, true]) {
+    test(`${adapterType}: Stop wins a late pending write with cleanup failure=${cleanupFails}`, async (t) => {
+      const { store, events } = await fixture(t, adapterType);
+      const enqueue = store.enqueuePendingTurn.bind(store);
+      const ack = store.ackPendingTurn.bind(store);
+      let stoppedTurnId;
+      store.enqueuePendingTurn = async (...args) => {
+        stoppedTurnId = args[1];
+        assert.equal((await handleStopSession(request())).status, 200);
+        if (cleanupFails) store.ackPendingTurn = async () => { throw new Error('cancel delete unavailable'); };
+        return enqueue(...args);
+      };
+      if (cleanupFails) {
+        await assert.rejects(handleSubmitTurn(request({ body: { prompt: 'stopped before persistence' } })), /cancel delete unavailable/);
+        assert.ok((await store.getSession('s')).queueOutbox[0].deniedAt);
+      } else {
+        await handleSubmitTurn(request({ body: { prompt: 'stopped before persistence' } }));
+      }
+      assert.deepEqual((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns, []);
+      assert.equal(events.filter((e) => e.type === 'turn.start').length, 0);
+      store.ackPendingTurn = ack;
+      store.enqueuePendingTurn = enqueue;
+      await handleSessionQueue(request({ body: { prompt: 'after stop', clientItemId: 'after-stop' } }));
+      assert.equal((await store.getSession('s')).queuedTurns.length, 1, 'busy host cancellation remains active');
+      await recoverHostQueues(store, 'home-pc', { idle: true });
+      await recoverHostQueues(store, 'home-pc', { idle: true });
+      assert.equal(await store.getPendingTurn('home-pc', stoppedTurnId), null);
+      assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+      assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+      assert.equal(events.filter((e) => e.type === 'turn.start')[0].payload.prompt, 'after stop');
+    });
+  }
+
+  test(`${adapterType}: ACK racing pending persistence suppresses realtime without terminalizing the accepted turn`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    const enqueue = store.enqueuePendingTurn.bind(store);
+    let acknowledged;
+    store.enqueuePendingTurn = async (...args) => {
+      const saved = await enqueue(...args);
+      if (!acknowledged) {
+        acknowledged = saved.turnId;
+        const ack = request({ host: 'home-pc' });
+        ack.params.turnId = saved.turnId;
+        assert.equal((await handleAckPendingTurn(ack)).status, 200);
+      }
+      return saved;
+    };
+    const first = await handleSubmitTurn(request({ body: { prompt: 'already accepted via polling' } }));
+    assert.equal(first.status, 202);
+    assert.ok((await store.getSession('s')).queueActiveTurns[acknowledged].deliveredAt);
+    assert.equal((await store.getSession('s')).queueOutbox.length, 0);
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 0);
+    await handleSessionQueue(request({ body: { prompt: 'wait for accepted turn', clientItemId: 'wait' } }));
+    assert.equal((await store.getSession('s')).queuedTurns.length, 1);
+    await handleAppendMessage(request({ host: 'home-pc', body: { turnId: acknowledged, content: 'done' } }));
+    assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+  });
+
+  for (const window of ['pending-write', 'completion-cas']) {
+    test(`${adapterType}: persisted denial wins concurrent ${window} even after ACL restoration`, async (t) => {
+      const { store, events } = await fixture(t, adapterType);
+      await store.upsertHost({
+        hostId: 'home-pc', adapterType, workspaceTree: [{ workspaceId: 'private', path: 'C:\\private' }],
+      });
+      await store.saveAgentNode({ agentId: 'home-pc', allowedMembers: ['wife'] });
+      await store.updateSession('s', { workspaceId: 'private', workspacePath: 'C:\\private' });
+      let interrupted = false;
+      let deniedTurnId;
+      async function rejectDuringHandoff() {
+        interrupted = true;
+        deniedTurnId = (await store.getSession('s')).queueOutbox[0].turnId;
+        await store.saveAgentNode({
+          agentId: 'home-pc', allowedMembers: ['wife'], hiddenWorkspaces: { wife: ['private'] },
+        });
+        const poll = await handleListPendingTurns(request({ host: 'home-pc' }));
+        assert.deepEqual(poll.jsonBody.pendingTurns, []);
+        assert.ok((await store.getSession('s')).queueOutbox[0].deniedAt);
+        await store.saveAgentNode({ agentId: 'home-pc', allowedMembers: ['wife'], hiddenWorkspaces: {} });
+      }
+      if (window === 'pending-write') {
+        const enqueue = store.enqueuePendingTurn.bind(store);
+        store.enqueuePendingTurn = async (...args) => {
+          const result = await enqueue(...args);
+          if (!interrupted) await rejectDuringHandoff();
+          return result;
+        };
+      } else {
+        const mutate = store.mutateSession.bind(store);
+        store.mutateSession = async (id, mutator) => {
+          // Preview only to identify the exact handoff-removal CAS, then run the
+          // real mutator again against the concurrently terminalized session.
+          const before = await store.getSession(id);
+          const outcome = await mutator(structuredClone(before));
+          if (!interrupted && before.queueOutbox?.length && outcome?.patch?.queueOutbox?.length === 0) {
+            await rejectDuringHandoff();
+          }
+          return mutate(id, mutator);
+        };
+      }
+      await handleSubmitTurn(request({ member: 'wife', body: { prompt: 'denied original' } }));
+      assert.ok(interrupted);
+      assert.equal(await store.getPendingTurn('home-pc', deniedTurnId), null);
+      assert.deepEqual((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns, []);
+      assert.equal((await store.getSession('s')).queueOutbox.length, 0);
+      assert.deepEqual((await store.getSession('s')).queueActiveTurns, {});
+      const originalSends = events.filter((event) => event.type === 'turn.start' && event.turnId === deniedTurnId);
+      assert.equal(originalSends.length, window === 'pending-write' ? 0 : 1,
+        'no realtime publication after the denial was persisted');
+      await handleSessionQueue(request({ body: { prompt: 'authorized successor', clientItemId: 'successor' } }));
+      assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+      assert.equal(events.filter((event) => event.type === 'turn.start').at(-1).payload.prompt, 'authorized successor');
+    });
+  }
+
+  test(`${adapterType}: accepted pending write with lost response is cancelled durably after workspace revocation`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    await store.upsertHost({
+      hostId: 'home-pc', adapterType, workspaceTree: [{ workspaceId: 'private', path: 'C:\\private' }],
+    });
+    await store.saveAgentNode({ agentId: 'home-pc', allowedMembers: ['wife'] });
+    await store.updateSession('s', { workspaceId: 'private', workspacePath: 'C:\\private' });
+    const enqueue = store.enqueuePendingTurn.bind(store);
+    store.enqueuePendingTurn = async (...args) => {
+      await enqueue(...args);
+      throw new Error('accepted pending write; response lost');
+    };
+    await assert.rejects(handleSubmitTurn(request({ member: 'wife', body: { prompt: 'revoked input' } })), /response lost/);
+    const ref = (await store.getSession('s')).queueOutbox[0];
+    const pendingSnapshot = await store.listPendingTurns('home-pc');
+    store.enqueuePendingTurn = enqueue;
+    assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 1);
+    await store.saveAgentNode({
+      agentId: 'home-pc', allowedMembers: ['wife'], hiddenWorkspaces: { wife: ['private'] },
+    });
+    assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0,
+      'polling reauthorizes before recovery has run');
+    const ack = store.ackPendingTurn.bind(store);
+    store.ackPendingTurn = async () => { throw new Error('pending delete unavailable'); };
+    await recoverHostQueues(store, 'home-pc');
+    const denied = await store.getSession('s');
+    assert.ok(denied.queueOutbox[0].deniedAt, 'terminal denial survives failed pending cancellation');
+    assert.ok(await store.getPendingTurn('home-pc', ref.turnId));
+    assert.ok(await store.getQueueOutbox('s', ref.outboxId), 'reference and payload retained for cancellation retry');
+    assert.match(denied.queueError, /pending delete unavailable/);
+    await store.saveAgentNode({ agentId: 'home-pc', allowedMembers: ['wife'], hiddenWorkspaces: {} });
+    assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0,
+      'restoring ACL cannot resurrect a terminally denied pending turn');
+    store.ackPendingTurn = ack;
+    await recoverHostQueues(store, 'home-pc');
+    const terminal = await store.getSession('s');
+    assert.equal(terminal.queueOutbox.length, 0);
+    assert.deepEqual(terminal.queueActiveTurns, {});
+    assert.equal(await store.getPendingTurn('home-pc', ref.turnId), null);
+    assert.equal(await store.getQueueOutbox('s', ref.outboxId), null);
+    assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0);
+    const list = store.listPendingTurns.bind(store);
+    store.listPendingTurns = async () => pendingSnapshot;
+    assert.equal((await handleListPendingTurns(request({ host: 'home-pc' }))).jsonBody.pendingTurns.length, 0,
+      'a poll snapshot racing terminal cleanup cannot return the removed turn');
+    store.listPendingTurns = list;
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 0);
+    assert.equal((await handleSessionQueue(request({ member: 'wife', body: { prompt: 'successor', clientItemId: 'next' } }))).status, 201);
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+  });
+
+  test(`${adapterType}: project-matched workspace remains routable without an explicit participant path`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    await store.upsertHost({
+      hostId: 'home-pc', adapterType, workspaceTree: [{
+        workspaceId: 'private', path: 'C:\\private', git: { repo: 'example-owner/web-agent-hub' },
+      }],
+    });
+    await store.updateSession('s', {
+      kind: 'room', participants: ['worker'], leadHostId: 'worker',
+      projectRepo: { repo: 'example-owner/web-agent-hub' },
+      participantConfigs: { worker: { hostId: 'home-pc' } },
+    });
+    const response = await handleSubmitTurn(request({ body: { prompt: 'project default' } }));
+    assert.equal(response.status, 202);
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+    assert.equal(events.find((e) => e.type === 'turn.start').payload.workspacePath, 'C:\\private');
+  });
+
+  for (const restriction of ['workspace-revoked', 'workspace-removed', 'participant-removed', 'participant-rebound', 'workspace-cleared', 'workspace-id-rebound', 'host-removed']) {
+    test(`${adapterType}: committed room outbox terminates after ${restriction} without blocking successors`, async (t) => {
+      const { store, events } = await fixture(t, adapterType);
+      await store.upsertHost({
+        hostId: 'home-pc', adapterType, lastSeen: new Date().toISOString(),
+        workspaceTree: [{ workspaceId: 'private', path: 'C:\\private', title: 'Private' }],
+      });
+      await store.saveAgentNode({ agentId: 'home-pc', allowedMembers: ['wife'] });
+      await store.updateSession('s', {
+        kind: 'room', participants: ['worker'], leadHostId: 'worker',
+        participantConfigs: { worker: { hostId: 'home-pc', workspaceId: 'private', workspacePath: 'C:\\private' } },
+      });
+      const enqueue = store.enqueuePendingTurn.bind(store);
+      store.enqueuePendingTurn = async () => { throw new Error('interrupted handoff'); };
+      await assert.rejects(handleSubmitTurn(request({ member: 'wife', body: { prompt: 'must not recover' } })), /interrupted handoff/);
+      const before = events.filter((e) => e.type === 'turn.start').length;
+      assert.equal((await store.getSession('s')).queueOutbox.length, 1);
+      store.enqueuePendingTurn = enqueue;
+      if (restriction === 'workspace-revoked') await store.saveAgentNode({
+        agentId: 'home-pc', allowedMembers: ['wife'], hiddenWorkspaces: { wife: ['private'] },
+      });
+      if (restriction === 'workspace-removed') await store.upsertHost({ hostId: 'home-pc', workspaceTree: [] });
+      if (restriction === 'participant-removed') await store.updateSession('s', { participants: [] });
+      if (restriction === 'participant-rebound') await store.updateSession('s', {
+        participantConfigs: { worker: { hostId: 'home-pc', workspaceId: 'different', workspacePath: 'C:\\different' } },
+      });
+      if (restriction === 'workspace-cleared') await store.updateSession('s', {
+        participantConfigs: { worker: { hostId: 'home-pc' } },
+      });
+      if (restriction === 'workspace-id-rebound') {
+        await store.upsertHost({
+          hostId: 'home-pc', workspaceTree: [{ workspaceId: 'renamed', path: 'C:\\private' }],
+        });
+        await store.updateSession('s', {
+          participantConfigs: { worker: { hostId: 'home-pc', workspaceId: 'renamed', workspacePath: 'C:\\private' } },
+        });
+      }
+      if (restriction === 'host-removed') await store.deleteHost('home-pc');
+      // Another current participant on this host may trigger the recovery sweep.
+      const { drainSessionQueue } = require('../src/functions/sessionQueue');
+      await drainSessionQueue(store, 's');
+      const terminal = await store.getSession('s');
+      assert.equal(events.filter((e) => e.type === 'turn.start').length, before);
+      assert.equal(terminal.queueOutbox.length, 0);
+      assert.deepEqual(terminal.queueActiveTurns, {});
+      assert.match(terminal.queueError, /authorized|permitted/);
+      assert.equal(terminal.activeHopChain?.stopped ?? true, true);
+      assert.equal((await store.listQueueOutboxes('s')).some((record) => record.outboxId.startsWith('ob_')), false);
+      await store.upsertHost({
+        hostId: 'home-pc', adapterType, lastSeen: new Date().toISOString(),
+        workspaceTree: [{ workspaceId: 'private', path: 'C:\\private' }],
+      });
+      await store.saveAgentNode({ agentId: 'home-pc', allowedMembers: ['wife'], hiddenWorkspaces: {} });
+      await store.updateSession('s', {
+        participants: ['worker'],
+        participantConfigs: { worker: { hostId: 'home-pc', workspaceId: 'private', workspacePath: 'C:\\private' } },
+      });
+      const successor = await handleSessionQueue(request({ member: 'wife', body: { prompt: 'successor', clientItemId: 'next' } }));
+      assert.equal(successor.status, 201);
+      assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+      assert.equal(events.filter((e) => e.type === 'turn.start').length, before + 1);
+    });
+  }
+}
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: crash after normal-submit reservation recovers original dispatch before queued successor`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    const mutate = store.mutateSession.bind(store);
+    let crash = true;
+    store.mutateSession = async (id, mutator) => {
+      let reservation = false;
+      const result = await mutate(id, async (latest) => {
+        const outcome = await mutator(latest);
+        reservation = Boolean(outcome?.patch?.queueDispatch?.inputOutboxId
+          || (outcome?.patch?.queueActiveTurns && !outcome.patch.queueOutbox));
+        return outcome;
+      });
+      if (crash && reservation) { crash = false; throw new Error('crash after reservation'); }
+      return result;
+    };
+    await assert.rejects(handleSubmitTurn(request({ body: { prompt: 'original' } })), /crash after reservation/);
+    const interrupted = await store.getSession('s');
+    if (interrupted.queueDispatch) await store.updateSession('s', {
+      queueDispatch: { ...interrupted.queueDispatch, leaseExpiresAt: new Date(0).toISOString() },
+    });
+    await handleSessionQueue(request({ body: { prompt: 'successor', clientItemId: 'after-crash' } }));
+    await Promise.all(Array.from({ length: 3 }, () => recoverHostQueues(store, 'home-pc', { idle: true })));
+    const sends = events.filter((e) => e.type === 'turn.start');
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].payload.prompt, 'original');
+    await handleAppendMessage(request({ host: 'home-pc', body: { turnId: sends[0].turnId, content: 'done' } }));
+    assert.equal((await store.getSession('s')).queuedTurns.length, 0);
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 2);
+    assert.equal((await store.listQueueOutboxes('s')).length, 0);
+  });
+}
+
+test('host ACK survives pending deletion and prevents a repeated outbox handoff after interruption', async (t) => {
+  const { store, events } = await fixture(t);
+  const first = await handleSubmitTurn(request({ body: { prompt: 'running' } }));
+  await handleSessionQueue(request({ body: { prompt: 'successor', clientItemId: 'acked' } }));
+  const mutate = store.mutateSession.bind(store);
+  let interrupt = true;
+  store.mutateSession = (id, mutator) => mutate(id, async (latest) => {
+    const outcome = await mutator(latest);
+    if (interrupt && latest.queueOutbox?.length && outcome?.patch?.queueOutbox?.length === 0) {
+      throw new Error('interrupted reference cleanup');
+    }
+    return outcome;
+  });
+  await handleAppendMessage(request({ host: 'home-pc', body: { turnId: first.jsonBody.turnId, content: 'done' } }));
+  const session = await store.getSession('s');
+  const ref = session.queueOutbox[0];
+  assert.ok(await store.getPendingTurn('home-pc', ref.turnId));
+  const ackRequest = request({ host: 'home-pc' });
+  ackRequest.params.turnId = ref.turnId;
+  assert.equal((await handleAckPendingTurn(ackRequest)).status, 200);
+  assert.equal(await store.getPendingTurn('home-pc', ref.turnId), null);
+  assert.ok((await store.getSession('s')).queueActiveTurns[ref.turnId].deliveredAt);
+  interrupt = false;
+  await recoverHostQueues(store, 'home-pc');
+  assert.equal((await store.getSession('s')).queueOutbox.length, 0);
+  assert.equal(events.filter((e) => e.type === 'turn.start' && e.turnId === ref.turnId).length, 1);
+});
+
+test('direct session terminal completion clears prior orphaned queueActiveTurns and drains queued successor', async (t) => {
+  const { store, events } = await fixture(t);
+  const current = await handleSubmitTurn(request({ body: { prompt: 'current turn' } }));
+  const currentTurnId = current.jsonBody.turnId;
+  // Inject a legacy orphan active turn (no createdAt/deliveredAt) and an older timestamped orphan.
+  const olderTs = new Date(Date.now() - 10 * 60000).toISOString();
+  await store.updateSession('s', {
+    queueActiveTurns: {
+      ...(await store.getSession('s')).queueActiveTurns,
+      t_q_legacydeadbeef: { hostId: 'home-pc' },
+      t_1700000000000_old: { hostId: 'home-pc', createdAt: olderTs },
+    },
+  });
+  const queued = await handleSessionQueue(request({ body: { prompt: 'next queued', clientItemId: 'orphan-drain' } }));
+  assert.equal(queued.status, 201);
+  assert.equal((await store.getSession('s')).queuedTurns.length, 1);
+
+  const appended = await handleAppendMessage(request({
+    host: 'home-pc',
+    body: { turnId: currentTurnId, content: 'finished' },
+  }));
+  assert.equal(appended.status, 201);
+  const after = await store.getSession('s');
+  assert.equal(after.queuedTurns.length, 0);
+  assert.equal(after.queueActiveTurns.t_q_legacydeadbeef, undefined);
+  assert.equal(after.queueActiveTurns.t_1700000000000_old, undefined);
+  assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'next queued').length, 1);
+});
+
+test('busy host heartbeat reclaims idle sessions only after grace and a second idle observation', async (t) => {
+  const { store, events } = await fixture(t);
+  await store.createSession({
+    sessionId: 's2',
+    hostId: 'home-pc',
+    title: 'Active session',
+    ownerMemberId: 'example-owner',
+    createdBy: 'example-owner',
+    allowedMemberIds: ['example-owner'],
+  });
+  const now = Date.now();
+  const oldIso = new Date(now - 60000).toISOString();
+  const recentIso = new Date(now - 2000).toISOString();
+  await store.updateSession('s', {
+    queueActiveTurns: {
+      t_q_orphan_old: { hostId: 'home-pc', createdAt: oldIso },
+      t_q_too_fresh: { hostId: 'home-pc', createdAt: recentIso },
+    },
+  });
+  await store.updateSession('s2', {
+    queueActiveTurns: {
+      t_q_still_running: { hostId: 'home-pc', createdAt: oldIso },
+    },
+  });
+  await handleSessionQueue(request({ body: { prompt: 'queued behind orphan', clientItemId: 'hb-idle' } }));
+
+  await recoverHostQueues(store, 'home-pc', {
+    idle: false,
+    activeSessionIds: new Set(['s2']),
+    activeTurnIds: new Set(['t_q_still_running']),
+    now,
+  });
+  let s1 = await store.getSession('s');
+  let s2 = await store.getSession('s2');
+  assert.equal(s1.queueActiveTurns.t_q_orphan_old.idleObservedAt, new Date(now).toISOString());
+  assert.equal(s1.queueActiveTurns.t_q_too_fresh.idleObservedAt, undefined);
+  assert.ok(s1.queueActiveTurns.t_q_too_fresh);
+  assert.ok(s2.queueActiveTurns.t_q_still_running);
+  assert.equal(s1.queuedTurns.length, 1);
+
+  await recoverHostQueues(store, 'home-pc', {
+    idle: false,
+    activeSessionIds: new Set(['s2']),
+    activeTurnIds: new Set(['t_q_still_running']),
+    now: now + 25000,
+  });
+  s1 = await store.getSession('s');
+  assert.equal(s1.queueActiveTurns.t_q_orphan_old, undefined);
+  assert.ok(s1.queueActiveTurns.t_q_too_fresh);
+  assert.equal(s1.queuedTurns.length, 1);
+  for (const offset of [60000, 84999]) {
+    await recoverHostQueues(store, 'home-pc', { activeSessionIds: ['s2'], now: now + offset });
+    assert.ok((await store.getSession('s')).queueActiveTurns.t_q_too_fresh);
+  }
+  await recoverHostQueues(store, 'home-pc', { activeSessionIds: ['s2'], now: now + 85000 });
+  s1 = await store.getSession('s');
+  assert.equal(s1.queueActiveTurns.t_q_too_fresh, undefined);
+  assert.equal(s1.queuedTurns.length, 0);
+  assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'queued behind orphan').length, 1);
+});
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: first idle worker heartbeat protects draining sessions even past restart drain grace`, async (t) => {
+    const { store } = await fixture(t, adapterType);
+    const now = Date.now();
+    await store.updateSession('s', { queueActiveTurns: {
+      draining: { hostId: 'home-pc', createdAt: new Date(now - 50 * 60000).toISOString(),
+        idleObservedAt: new Date(now - 60000).toISOString() },
+    } });
+    const response = await handleHostHeartbeat(request({ host: 'home-pc', body: {
+      busy: false, activeTurnsCount: 0, activeTurnIds: [], activeSessionIds: ['s'],
+      startedAt: new Date(now).toISOString(), adapterType,
+    } }));
+    assert.equal(response.status, 200);
+    const active = (await store.getSession('s')).queueActiveTurns.draining;
+    assert.ok(active);
+    assert.equal(active.idleObservedAt, undefined);
+    assert.equal((await store.listMessages('s', 500)).length, 0);
+  });
+}
+
+for (const active of [{ activeSessionIds: ['s'] }, { activeSessionIds: [], activeTurnIds: ['orphan'] }]) {
+  test(`transient idle observation resets on resumed activity ${JSON.stringify(active)}`, async (t) => {
+    const { store } = await fixture(t);
+    const now = Date.now();
+    await store.updateSession('s', { queueActiveTurns: {
+      orphan: { hostId: 'home-pc', createdAt: new Date(now - 60000).toISOString() },
+    } });
+    await recoverHostQueues(store, 'home-pc', { idle: true, now });
+    assert.equal((await store.getSession('s')).queueActiveTurns.orphan.idleObservedAt, new Date(now).toISOString());
+    await recoverHostQueues(store, 'home-pc', { idle: true, now: now + 30000, ...active });
+    assert.equal((await store.getSession('s')).queueActiveTurns.orphan.idleObservedAt, undefined);
+    await recoverHostQueues(store, 'home-pc', { idle: true, activeSessionIds: [], now: now + 60000 });
+    assert.equal((await store.getSession('s')).queueActiveTurns.orphan.idleObservedAt, new Date(now + 60000).toISOString());
+    await recoverHostQueues(store, 'home-pc', { idle: true, activeSessionIds: [], now: now + 84999 });
+    assert.equal((await store.listMessages('s', 500)).length, 0);
+    await recoverHostQueues(store, 'home-pc', { idle: true, activeSessionIds: [], now: now + 85000 });
+    assert.equal((await store.getSession('s')).queueActiveTurns.orphan, undefined);
+    const receipts = await store.listMessages('s', 500);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].status, 'failed');
+  });
+}
+
+test('zero injected confirmation window still requires two idle observations and does not resurrect settled turns', async (t) => {
+  const { store } = await fixture(t);
+  const now = Date.now();
+  await store.updateSession('s', { queueActiveTurns: { legacy: { hostId: 'home-pc' } } });
+  await recoverHostQueues(store, 'home-pc', { idle: true, now, orphanIdleConfirmMs: 0 });
+  assert.equal((await store.getSession('s')).queueActiveTurns.legacy.idleObservedAt, new Date(now).toISOString());
+  await recoverHostQueues(store, 'home-pc', { idle: true, now, orphanIdleConfirmMs: 0 });
+  assert.equal((await store.getSession('s')).queueActiveTurns.legacy, undefined);
+  assert.equal((await store.listMessages('s', 500)).length, 1);
+});
+
+test('busy host heartbeat without activeSessionIds reclaims orphan older than hostStartedAt by drain grace', async (t) => {
+  const { store, events } = await fixture(t);
+  const now = Date.now();
+  const preRestartIso = new Date(now - 50 * 60000).toISOString();
+  const hostStartedAt = new Date(now - 10 * 60000).toISOString();
+  await store.updateSession('s', {
+    queueActiveTurns: {
+      t_q_pre_restart: { hostId: 'home-pc', createdAt: preRestartIso },
+    },
+  });
+  await handleSessionQueue(request({ body: { prompt: 'queued after restart', clientItemId: 'restart-drain' } }));
+
+  await recoverHostQueues(store, 'home-pc', {
+    idle: false,
+    activeSessionIds: null,
+    hostStartedAt,
+    now,
+  });
+  const after = await store.getSession('s');
+  assert.equal(after.queueActiveTurns.t_q_pre_restart, undefined);
+  assert.equal(after.queuedTurns.length, 0);
+  assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'queued after restart').length, 1);
+});
+
+test('recoverHostQueues reclaims foreign-host orphaned queueActiveTurns on a switched non-room session and drains queued turns', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.upsertHost({
+    hostId: 'home-pc', adapterType: 'copilot-cli',
+    lastSeenAt: new Date().toISOString(), status: 'online', health: 'healthy',
+    controlPlane: { sdkAvailable: true, readonlyCapable: true },
+  });
+  await store.enqueuePendingTurn('old-pc', 't_foreign_1', {
+    sessionId: 's', turnId: 't_foreign_1', type: 'turn.start', payload: { prompt: 'stale' },
+  });
+  await store.putQueueOutbox('s', 'ob_foreign', {
+    outboxId: 'ob_foreign', createdAt: new Date().toISOString(), envelopes: [],
+  });
+  await store.updateSession('s', {
+    isSuperMaster: true,
+    queueActiveTurns: { t_foreign_1: { hostId: 'old-pc', createdAt: new Date().toISOString() } },
+    queueOutbox: [{ outboxId: 'ob_foreign', hostId: 'old-pc', turnId: 't_foreign_1' }],
+  });
+  await handleSessionQueue(request({ body: { prompt: 'unblock after failover', clientItemId: 'foreign-reclaim' } }));
+  assert.equal((await store.getSession('s')).queuedTurns.length, 1);
+
+  await recoverHostQueues(store, 'home-pc', { idle: false, activeSessionIds: new Set(['other-session']) });
+  const after = await store.getSession('s');
+  assert.equal(after.queueActiveTurns.t_foreign_1, undefined);
+  assert.equal(after.queueOutbox.length, 0);
+  assert.equal(after.queuedTurns.length, 0);
+  assert.equal(await store.getPendingTurn('old-pc', 't_foreign_1'), null);
+  assert.equal(await store.getQueueOutbox('s', 'ob_foreign'), null);
+  assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt.includes('unblock after failover')).length, 1);
+});
+
+test('handleStopSession directly removes foreign-host orphaned queueActiveTurns on non-room sessions', async (t) => {
+  const { store } = await fixture(t);
+  await store.updateSession('s', {
+    queueActiveTurns: {
+      t_foreign_dead: { hostId: 'old-pc', createdAt: new Date().toISOString() },
+      t_current_live: { hostId: 'home-pc', createdAt: new Date().toISOString() },
+    },
+    queueOutbox: [
+      { outboxId: 'ob_foreign', hostId: 'old-pc', turnId: 't_foreign_dead' },
+      { outboxId: 'ob_current', hostId: 'home-pc', turnId: 't_current_live' },
+    ],
+  });
+  const stopped = await handleStopSession(request());
+  assert.equal(stopped.status, 200);
+  const after = await store.getSession('s');
+  assert.equal(after.queueActiveTurns.t_foreign_dead, undefined);
+  assert.ok(after.queueActiveTurns.t_current_live.cancelRequestedAt);
+  assert.equal(after.queueOutbox.length, 1);
+  assert.equal(after.queueOutbox[0].outboxId, 'ob_current');
+});
+

@@ -1,0 +1,271 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
+const { isWorkOrderTimeout, resolveReadonlyCapability, loadReadonlyCapabilityFailures } = require('./superMaster');
+const { classifyWorkOrder } = require('./workOrderInbox');
+
+const DAY_MS = 86400000;
+const time = (value) => Date.parse(value || '') || 0;
+const repoOf = (value) => String(typeof value === 'string' ? value : value?.repo || '').toLowerCase();
+const projectOf = (order, session) => repoOf(order.configSnapshot?.projectRepo || session.projectRepo);
+const targetIds = (order) => [...new Set([
+  order.targetHostId, order.verifierHostId,
+  ...(order.targetHostIds || []), ...(order.targets || []).map((t) => t?.hostId),
+  ...Object.keys(order.nodes || {}), ...Object.keys(order.configSnapshot?.nodes || {}),
+  ...Object.values(order.nodes || {}).map((n) => n?.hostId),
+  ...Object.values(order.configSnapshot?.nodes || {}).map((n) => n?.hostId),
+].filter(Boolean))];
+const internal = (order) => order.sessionRole === 'super_master_verifier'
+  || order.sessionRole === 'verifier' || order.internal === true
+  || order.automationMeta?.kind === 'dreaming'
+  || ['verification', 'verifier', 'internal'].includes(order.taskType)
+  || ['verification', 'verifier', 'internal'].includes(order.configSnapshot?.taskType);
+const superseded = (order) => Boolean(order.supersededBy || order.supersededAt || order.archivedAt
+  || order.verificationStatus === 'superseded');
+
+function dedupeKey(memberId, hostId, defect, scope = '') {
+  return `proactive_${createHash('sha256').update(JSON.stringify([memberId, hostId, defect, scope])).digest('hex').slice(0, 40)}`;
+}
+
+function verificationProgressAt(order, verifierUpdatedAt = '') {
+  return Math.max(
+    time(order.verificationStartedAt), time(order.verificationDispatchedAt),
+    time(order.verificationLastProgressAt), time(order.lastProgressAt), time(verifierUpdatedAt),
+    ...((order.verificationHistory || []).map((entry) => time(entry.at || entry.createdAt))),
+  ) || time(order.updatedAt || order.createdAt);
+}
+
+async function loadProactiveScope(store, member, nowMs) {
+  const [heartbeats, nodes, sessions] = await Promise.all([
+    store.listHosts(), typeof store.listAgentNodes === 'function' ? store.listAgentNodes() : [],
+    store.listSessionsForMember(member.memberId, false),
+  ]);
+  const nodeMap = new Map(nodes.map((n) => [n.agentId, n]));
+  const allowedHost = (id) => canMemberAccessAgentNode(member, id, nodeMap.get(id));
+  const projectVisible = (id, project, workspaceId) => {
+    if (member.role === 'owner') return true;
+    const hidden = nodeMap.get(id)?.hiddenWorkspaces?.[member.memberId] || [];
+    if (hidden.includes(workspaceId)) return false;
+    const hb = heartbeats.find((h) => h.hostId === id);
+    const matches = (hb?.workspaceTree || []).filter((ws) => project && repoOf(ws.git?.repo) === project);
+    return !matches.length || matches.some((ws) => !hidden.includes(ws.workspaceId));
+  };
+  const accessibleSessions = sessions.filter((s) => s.memberId === member.memberId
+    && s.sessionRole !== 'super_master_verifier'
+    && canMemberAccessSession(member, s, nodeMap.get(s.hostId), nodeMap)
+    && (s.kind === 'room' ? (s.participants || []).every((id) => {
+      const cfg = s.participantConfigs?.[id] || {};
+      return projectVisible(cfg.hostId || id, repoOf(s.projectRepo), cfg.workspaceId);
+    }) : projectVisible(s.hostId, repoOf(s.projectRepo), s.workspaceId)));
+  // Use the same version, online TTL and workspace ACL logic as the host directory.
+  const { mergeAgentWithHeartbeat, loadGithubReadinessBindings } = require('../functions/hosts');
+  const [readonlyFailures, githubConfig] = await Promise.all([
+    loadReadonlyCapabilityFailures(store, member.memberId, sessions),
+    loadGithubReadinessBindings(store, member),
+  ]);
+  const hosts = heartbeats.filter((h) => allowedHost(h.hostId))
+    .map((h) => ({
+      ...mergeAgentWithHeartbeat(nodeMap.get(h.hostId), h, nowMs, member, githubConfig),
+      readonlyFailure: readonlyFailures.get(h.hostId) || null,
+    }));
+  const hostMap = new Map(hosts.map((h) => [h.hostId, h]));
+  const orders = [];
+  for (const session of accessibleSessions.filter((s) => s.isSuperMaster || s.kind === 'room')) {
+    const list = await store.listWorkOrders(session.sessionId, 200, { includeAll: true });
+    for (const order of list) {
+      const ids = targetIds(order);
+      if (!ids.length || !ids.every(allowedHost)) continue;
+      const project = projectOf(order, session);
+      const hiddenTarget = ids.some((id) => {
+        const workspaceId = order.nodes?.[id]?.workspaceId || order.configSnapshot?.nodes?.[id]?.workspaceId;
+        return !projectVisible(id, project, workspaceId);
+      });
+      if (!hiddenTarget) orders.push({ order, session, ids, project });
+    }
+  }
+  const verifierProgress = new Map();
+  for (const { order, session } of orders) {
+    const verifier = sessions.find((s) => s.sessionId === order.verifierSessionId);
+    if (verifier?.memberId === member.memberId && verifier.sessionRole === 'super_master_verifier'
+      && verifier.targetWorkOrderId === order.workOrderId && verifier.targetWorkOrderRoomId === session.sessionId
+      && order.verificationRunId && verifier.verificationRunId === order.verificationRunId
+      && verifier.hostId === order.verifierHostId && allowedHost(verifier.hostId)
+      && canMemberAccessSession(member, verifier, nodeMap.get(verifier.hostId), nodeMap)) {
+      verifierProgress.set(`${session.sessionId}/${order.workOrderId}`, verifier.updatedAt);
+    }
+  }
+  return { accessibleSessions, orders, hosts, hostMap, allowedHost, verifierProgress };
+}
+
+async function scanSuperMasterProactive({ store, member, nowMs = Date.now() }) {
+  if (!member?.memberId) throw new Error('A resolved Super Master member is required.');
+  if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
+  const scope = await loadProactiveScope(store, member, nowMs);
+  const findings = [];
+  const signalKeys = new Set();
+  const add = (category, hostId, defect, summary, suggestedAction, {
+    severity = 'warning', project = '', scopeId = '', autoFixable = false, ref,
+  } = {}) => {
+    if (category === 'unhealthy_host' && scope.hostMap.get(hostId)?.mutedDefects?.includes(defect)) return;
+    const key = dedupeKey(member.memberId, hostId, defect, scopeId || project);
+    if (signalKeys.has(key)) return;
+    signalKeys.add(key);
+    const recentlyDispatched = scope.orders.some(({ order, ids, project: repairProject }) => {
+      const created = time(order.createdAt);
+      return order.automationMeta?.kind === 'proactive_repair'
+        && order.automationMeta.operation !== 'diagnosis'
+        && order.automationMeta.dedupeKey === key && ids.includes(hostId)
+        && repairProject === project && created > nowMs - DAY_MS && created <= nowMs;
+    });
+    findings.push({
+      category, severity, autoFixable, dedupeKey: key, targetHostId: hostId,
+      defect, summary, suggestedAction, recentlyDispatched,
+      ...(project ? { projectRepo: project } : {}),
+      ...(ref ? { roomId: ref.roomId, workOrderId: ref.workOrderId, repairOperation: ref.operation } : {}),
+    });
+  };
+  for (const host of scope.hosts.filter((h) => h.online)) {
+    const id = host.hostId;
+    const projects = [...new Set([
+      ...(host.workspaceTree || []).map((ws) => repoOf(ws.git?.repo)),
+      ...scope.accessibleSessions.filter((s) => s.hostId === id).map((s) => repoOf(s.projectRepo)),
+    ].filter(Boolean))];
+    if (!projects.length) projects.push('');
+    const addHost = (defect, summary, suggestedAction) => {
+      for (const project of projects) add('unhealthy_host', id, defect, summary, suggestedAction, { project });
+    };
+    if (host.updateAvailable && host.controlPlane?.autoUpdateEnabled !== true) {
+      addHost('host_update', 'Host update is available; automatic updates are not confirmed enabled.',
+        'Review the host update policy; do not upgrade or restart automatically.');
+    }
+    if (host.adapterType === 'copilot-cli' && resolveReadonlyCapability(host).sdkAvailable === false) {
+      addHost('sdk_unavailable', 'Copilot SDK is unavailable.',
+        'Inspect SDK readiness read-only; installation and authentication require separate authorization.');
+    }
+    if (host.mcpServers.some((mcp) => mcp.status === 'error')) {
+      addHost('mcp_error', 'One or more MCP servers report an error.',
+        'Inspect sanitized MCP health read-only; do not authenticate, reconnect or restart automatically.');
+    }
+    for (const ws of host.workspaceTree || []) {
+      if (ws.git?.pushHealth === 'blocked') {
+        add('unhealthy_host', id, 'push_blocked', 'A visible project workspace reports blocked push health.',
+          'Diagnose the matching repository read-only; do not change remotes, credentials or permissions.',
+          { project: repoOf(ws.git.repo) });
+      }
+    }
+  }
+
+  const replacementRefs = new Set();
+  for (const { order } of scope.orders) {
+    for (const ref of [order.continuationOf, order.pivotRoot]) {
+      if (ref?.roomId && ref?.workOrderId
+        && (ref.roomId !== order.roomId || ref.workOrderId !== order.workOrderId)) {
+        replacementRefs.add(`${ref.roomId}/${ref.workOrderId}`);
+      }
+    }
+  }
+  for (const { order, session, ids, project } of scope.orders) {
+    if (internal(order) || superseded(order) || order.stoppedAt || order.verificationStatus === 'stopped') continue;
+    const verification = order.verificationAutoRestartPending === true
+      || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
+    if (verification) {
+      const progress = verificationProgressAt(order, scope.verifierProgress.get(`${session.sessionId}/${order.workOrderId}`));
+      if (order.verificationAutoRestartPending === true || (progress && nowMs - progress > 30 * 60000)) {
+        add('stalled_verification', order.verifierHostId || ids[0], 'stalled_verification', 'Verification has not progressed for over 30 minutes.',
+          'Inspect verifier liveness and evidence read-only; preserve the existing verification gate.',
+          {
+            project, scopeId: `${project}:${session.sessionId}:${order.workOrderId}`,
+            autoFixable: !order.pendingHumanApproval && (order.verificationAutoRestartPending === true
+              || ['preparing', 'verifying'].includes(order.verificationStatus)),
+            ref: { roomId: session.sessionId, workOrderId: order.workOrderId, operation: 'verification_reconcile' },
+          });
+      }
+    } else if (['failed', 'timed_out', 'error'].includes(order.status) && isWorkOrderTimeout(order)
+      && !replacementRefs.has(`${session.sessionId}/${order.workOrderId}`)) {
+      add('orphan_timeout', ids[0], 'orphan_timeout', 'A failed SDK timeout business order has no visible replacement.',
+        'Inspect the existing timeout-continuation policy; do not create an unlinked replacement.',
+        {
+          project, scopeId: `${project}:${session.sessionId}:${order.workOrderId}`,
+          autoFixable: Boolean(project) && scope.accessibleSessions.some((s) => s.isSuperMaster
+            && s.hostId && s.sessionId === order.dispatchedBySuperMasterSessionId)
+            && !order.pendingHumanApproval && !order.timeoutContinuation?.count
+            && ['', 'implementation'].includes(order.taskType || order.configSnapshot?.taskType || '')
+            && !(order.appends || []).some((a) => ['queued', 'running'].includes(a.status)),
+          ref: { roomId: session.sessionId, workOrderId: order.workOrderId, operation: 'timeout_recovery' },
+        });
+    }
+  }
+  const decisions = scope.orders.filter(({ order }) => classifyWorkOrder(order) === 'needs_decision'
+    || ((superseded(order) || internal(order)) && !order.humanResolvedAt
+      && (order.pendingHumanApproval || ['failed', 'timed_out', 'blocked', 'error'].includes(order.status))));
+  const noisy = decisions.filter(({ order }) => internal(order) || superseded(order));
+  if (decisions.length >= 5 || noisy.length) {
+    add('decision_inbox', '', 'decision_noise', 'Decision Inbox contains a surge or superseded/internal noise.',
+      'Review decision classification read-only; retain genuine human approvals and do not resolve orders automatically.');
+  }
+
+  // Sensor1 is optional. Its absence is normal; actual storage errors must remain failures.
+  if (typeof store.listRuntimeAnomalies === 'function') {
+    const anomalies = await store.listRuntimeAnomalies({
+      memberId: member.memberId, since: new Date(nowMs - DAY_MS).toISOString(),
+    });
+    for (const anomaly of anomalies) {
+      const session = scope.accessibleSessions.find((s) => s.sessionId === anomaly.sessionId);
+      const hostId = anomaly.hostId;
+      const project = repoOf(anomaly.projectRepo);
+      const sessionHosts = session?.kind === 'room'
+        ? (session.participants || []).map((id) => session.participantConfigs?.[id]?.hostId || id)
+        : [session?.hostId];
+      const at = time(anomaly.createdAt);
+      if (anomaly.memberId !== member.memberId || !session || !scope.allowedHost(hostId)
+        || !sessionHosts.includes(hostId) || !project || project !== repoOf(session.projectRepo)
+        || !at || at <= nowMs - DAY_MS || at > nowMs) continue;
+      const packFailure = ['capability_pack_sync_failed', 'capability_pack_sync_failure'].includes(anomaly.category);
+      if (packFailure && scope.hostMap.get(hostId)?.online) {
+        add('unhealthy_host', hostId, 'capability_pack_sync_failed', 'Capability pack synchronization failed.',
+          'Inspect pack synchronization metadata read-only; do not install or modify capability packs automatically.',
+          { project });
+      }
+      add('runtime_anomaly', hostId, packFailure ? 'runtime_capability_pack_sync_failed' : 'runtime_error',
+        packFailure ? 'Capability pack synchronization failed.' : 'Scoped runtime anomalies require inspection.',
+        'Inspect the scoped runtime metadata read-only; do not expose raw anomaly messages or broaden permissions.',
+        { project, scopeId: `${project}:${session.sessionId}` });
+    }
+  }
+  if (typeof store.listAnomalies === 'function') {
+    for (const anomaly of await store.listAnomalies()) {
+      const at = time(anomaly.lastSeenAt);
+      if (!at || at <= nowMs - DAY_MS || at > nowMs) continue;
+      if (!anomaly.memberId && !anomaly.sessionId && !anomaly.hostId) {
+        if (member.role === 'owner') add('runtime_anomaly', '', 'platform_runtime_error',
+          'Unattributed platform runtime failures require owner inspection.',
+          'Inspect the owner-only anomaly inbox read-only; do not broaden permissions.');
+        continue;
+      }
+      if (anomaly.memberId !== member.memberId) continue;
+      const session = scope.accessibleSessions.find((s) => s.sessionId === anomaly.sessionId);
+      if (!session) continue;
+      const related = anomaly.workOrderId && scope.orders.find(({ order }) =>
+        order.roomId === session.sessionId && order.workOrderId === anomaly.workOrderId);
+      if (anomaly.workOrderId && !related) continue;
+      const sessionHosts = session.kind === 'room'
+        ? (session.participants || []).map((id) => session.participantConfigs?.[id]?.hostId || id)
+        : [session.hostId];
+      const hostId = anomaly.hostId || (related?.order.targetHostIds?.length === 1
+        ? related.order.targetHostIds[0] : sessionHosts.length === 1 ? sessionHosts[0] : '');
+      const project = related?.project || repoOf(session.projectRepo);
+      if (!hostId || (!project && !session.isSuperMaster) || !scope.allowedHost(hostId)
+        || !(related ? related.ids : sessionHosts).includes(hostId)) continue;
+      add('runtime_anomaly', hostId, 'runtime_error', 'Scoped runtime anomalies require inspection.',
+        'Inspect the scoped runtime metadata read-only; do not expose raw anomaly messages.',
+        { project, scopeId: `${project}:${session.sessionId}` });
+    }
+  }
+  return {
+    generatedAt: new Date(nowMs).toISOString(), mode: 'scan_only',
+    findings: findings.sort((a, b) => a.dedupeKey.localeCompare(b.dedupeKey)),
+  };
+}
+
+module.exports = { scanSuperMasterProactive, loadProactiveScope, verificationProgressAt, DAY_MS };

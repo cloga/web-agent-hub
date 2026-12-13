@@ -1,0 +1,148 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const { uuid, TERMINAL } = require('./githubAuth');
+const partitionKey = 'github_operations';
+const hash = (parts) => crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
+const slotKey = (r) => `profile_${hash([r.hostId, r.profileId])}`;
+const live = (r) => r && Date.parse(r.expiresAt) > Date.now()
+  && (!TERMINAL.has(r.state.status) || r.successProjectionPending);
+const conflict = (e) => [409, 412].includes(e.statusCode);
+
+async function entity(store, key) {
+  try { return await store.sessionsTable.getEntity(partitionKey, key); }
+  catch (error) { if (error.statusCode === 404) return null; throw error; }
+}
+async function createGithubOperation(store, record) {
+  const key = slotKey(record);
+  if (!store.sessionsTable) {
+    if (live(store.githubOperations.get(store.githubOperations.get(key)))) return null;
+    store.githubOperations.set(record.operationId, structuredClone(record));
+    store.githubOperations.set(key, record.operationId);
+    return structuredClone(record);
+  }
+  await store._ensureInit();
+  const previous = await entity(store, key);
+  if (previous) {
+    const operation = await entity(store, previous.operationId);
+    if (operation && live(JSON.parse(operation.payloadJson))) return null;
+  }
+  const slot = { partitionKey, rowKey: key, operationId: record.operationId };
+  try {
+    await store.sessionsTable.submitTransaction([
+      ['create', { partitionKey, rowKey: record.operationId, payloadJson: JSON.stringify(record) }],
+      previous ? ['update', slot, 'Replace', { etag: previous.etag }] : ['create', slot],
+    ]);
+  } catch (error) { if (conflict(error)) return null; throw error; }
+  return structuredClone(record);
+}
+async function getGithubOperation(store, id) {
+  if (!uuid(id)) return null;
+  if (!store.sessionsTable) return structuredClone(store.githubOperations.get(id) || null);
+  await store._ensureInit();
+  const row = await entity(store, id);
+  return row ? JSON.parse(row.payloadJson) : null;
+}
+async function updateGithubOperation(store, id, mutate) {
+  if (!uuid(id)) return null;
+  if (!store.sessionsTable) {
+    const record = store.githubOperations.get(id);
+    if (!record) return null;
+    const next = mutate(structuredClone(record));
+    if (!next) return null;
+    store.githubOperations.set(id, structuredClone(next));
+    return structuredClone(next);
+  }
+  await store._ensureInit();
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const row = await entity(store, id);
+    if (!row) return null;
+    const next = mutate(JSON.parse(row.payloadJson));
+    if (!next) return null;
+    try {
+      await store.sessionsTable.updateEntity({ partitionKey, rowKey: id, payloadJson: JSON.stringify(next) }, 'Replace', { etag: row.etag });
+      return next;
+    } catch (error) { if (error.statusCode !== 412) throw error; }
+  }
+  throw new Error('GitHub operation update contention.');
+}
+
+async function claimGithubStatus(store, hostId, sessionId, profileId, repo) {
+  const rowKey = `status_${hash([hostId, sessionId, profileId, repo || ''])}`;
+  const leaseId = crypto.randomUUID();
+  const now = Date.now();
+  const next = { partitionKey, rowKey, leaseId, expiresAt: now + 10000 };
+  if (!store.sessionsTable) {
+    if ((store.githubStatus.get(rowKey)?.expiresAt || 0) > now) return null;
+    // Drop expired leases rather than retaining unbounded in-process dedup history.
+    for (const [key, lease] of store.githubStatus) if (lease.expiresAt <= now) store.githubStatus.delete(key);
+    store.githubStatus.set(rowKey, next);
+    return { rowKey, leaseId };
+  }
+  await store._ensureInit();
+  const previous = await entity(store, rowKey);
+  if (previous && previous.expiresAt > now) return null;
+  try {
+    if (previous) await store.sessionsTable.updateEntity(next, 'Replace', { etag: previous.etag });
+    else await store.sessionsTable.createEntity(next);
+  } catch (error) { if (conflict(error)) return null; throw error; }
+  return { rowKey, leaseId };
+}
+async function finishGithubStatus(store, lease, sent) {
+  if (!store.sessionsTable) {
+    const current = store.githubStatus.get(lease.rowKey);
+    if (!current || current.leaseId !== lease.leaseId) return false;
+    if (sent) current.expiresAt = Date.now() + 60000;
+    else store.githubStatus.delete(lease.rowKey);
+    return true;
+  }
+  await store._ensureInit();
+  const current = await entity(store, lease.rowKey);
+  if (!current || current.leaseId !== lease.leaseId) return false;
+  try {
+    await store.sessionsTable.updateEntity({
+      partitionKey, rowKey: lease.rowKey, leaseId: lease.leaseId, expiresAt: sent ? Date.now() + 60000 : 0,
+    }, 'Replace', { etag: current.etag });
+    return true;
+  } catch (error) { if (error.statusCode === 412) return false; throw error; }
+}
+
+// Patch only inventory with an ETag: never re-upsert a stale host snapshot over live turns.
+async function updateGithubProfile(store, hostId, rawProfile) {
+  const { sanitizeGithubAuth, timestamp } = require('./githubAuth');
+  const profile = sanitizeGithubAuth({ profiles: [rawProfile] })?.profiles[0];
+  if (!profile || !timestamp(profile.checkedAt)) return false;
+  const merge = (host) => {
+    const previous = sanitizeGithubAuth(host.githubAuth);
+    const existing = previous?.profiles.find((p) => p.profileId === profile.profileId);
+    if (Date.parse(existing?.checkedAt) > Date.parse(profile.checkedAt)
+      || Date.parse(previous?.checkedAt) > Date.parse(profile.checkedAt)) return null;
+    const profiles = [...(previous?.profiles || []).filter((p) => p.profileId !== profile.profileId), profile].slice(-16);
+    return { ...host, githubAuth: { cliAvailable: true,
+      checkedAt: timestamp(profile.checkedAt), profiles } };
+  };
+  if (!store.hostsTable) {
+    const host = store.hosts.get(hostId);
+    if (!host) return false;
+    const next = merge(host);
+    if (!next || JSON.stringify(next).length > 28000) return false;
+    store.hosts.set(hostId, next);
+    return true;
+  }
+  await store._ensureInit();
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let row;
+    try { row = await store.hostsTable.getEntity('host', hostId); }
+    catch (error) { if (error.statusCode === 404) return false; throw error; }
+    const next = merge(JSON.parse(row.payloadJson));
+    if (!next || JSON.stringify(next).length > 28000) return false;
+    try {
+      await store.hostsTable.updateEntity({ ...row, payloadJson: JSON.stringify(next) }, 'Replace', { etag: row.etag });
+      return true;
+    } catch (error) { if (error.statusCode !== 412) throw error; }
+  }
+  throw new Error('GitHub profile update contention.');
+}
+
+module.exports = { createGithubOperation, getGithubOperation, updateGithubOperation,
+  claimGithubStatus, finishGithubStatus, updateGithubProfile };

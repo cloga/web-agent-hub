@@ -1,0 +1,77 @@
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const directory = '/releases/dsh-plugin/';
+const versionPattern = /^\d+\.\d+\.\d+$/;
+
+function newerVersion(candidate, existing) {
+  const current = existing.split('.').map(Number);
+  for (const [index, next] of candidate.split('.').map(Number).entries()) {
+    if (next !== current[index]) return next > current[index];
+  }
+  return false;
+}
+
+export async function stageDeployedDshRelease({ origin, version, outDir, fetchImpl = fetch }) {
+  if (!versionPattern.test(version)) throw new Error('Invalid DSH package version.');
+  const site = new URL(origin);
+  if (site.protocol !== 'https:' || ![site.origin, `${site.origin}/`].includes(origin)) {
+    throw new Error('DSH release staging requires the deployment HTTPS origin.');
+  }
+
+  const download = async (file) => {
+    const response = await fetchImpl(`${site.origin}${directory}${file}`, {
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(30000),
+    });
+    if (!response.ok) throw new Error(`Cannot read deployed DSH ${file} (HTTP ${response.status}).`);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  const manifestBytes = await download('manifest.json');
+  const manifest = JSON.parse(manifestBytes.toString('utf8'));
+  if (manifest?.format !== 'web-agent-hub-dsh-plugin-manifest-v1' || !versionPattern.test(manifest.version)) {
+    throw new Error('Invalid deployed DSH manifest.');
+  }
+  if (newerVersion(version, manifest.version)) return false;
+  if (manifest.version !== version) throw new Error('Refusing to publish an older DSH package version.');
+
+  const tgz = `dsh-web-agent-hub-${version}.tgz`;
+  const latest = 'dsh-web-agent-hub-latest.tgz';
+  const bundle = 'bundle.bin';
+  if (manifest.bundlePath !== `${directory}${bundle}`
+    || manifest.shellTarballPath !== `${directory}${tgz}`
+    || manifest.shellLatestTarballPath !== `${directory}${latest}`) {
+    throw new Error('Deployed DSH manifest does not identify the expected same-origin assets.');
+  }
+  const verified = async (file, size, sha) => {
+    const bytes = await download(file);
+    if (bytes.length !== size || createHash('sha256').update(bytes).digest('hex') !== sha) {
+      throw new Error(`Deployed DSH ${file} does not match its manifest.`);
+    }
+    return bytes;
+  };
+  const [bundleBytes, shellBytes, latestBytes] = await Promise.all([
+    verified(bundle, manifest.sizeBytes, manifest.sha256),
+    verified(tgz, manifest.shellTarballSizeBytes, manifest.shellTarballSha256),
+    verified(latest, manifest.shellTarballSizeBytes, manifest.shellTarballSha256),
+  ]);
+  await mkdir(outDir, { recursive: true });
+  await Promise.all([
+    writeFile(join(outDir, 'manifest.json'), manifestBytes),
+    writeFile(join(outDir, bundle), bundleBytes),
+    writeFile(join(outDir, tgz), shellBytes),
+    writeFile(join(outDir, latest), latestBytes),
+  ]);
+  return true;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const { version } = JSON.parse(await readFile(new URL('../adapters/dsh-plugin/package.json', import.meta.url), 'utf8'));
+  const reused = await stageDeployedDshRelease({
+    origin: process.env.HUB_DEPLOY_URL, version,
+    outDir: fileURLToPath(new URL(`../web${directory}`, import.meta.url)),
+  });
+  await writeFile(process.env.GITHUB_OUTPUT, `reused=${reused}\n`, { flag: 'a' });
+  console.log(reused ? `Preserved deployed DSH assets for v${version}.` : `Staging a new DSH release for v${version}.`);
+}

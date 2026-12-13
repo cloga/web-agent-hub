@@ -1,0 +1,108 @@
+name: Release DSH Plugin
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'adapters/dsh-plugin/package.json'
+      - 'adapters/dsh-plugin/cordis.patch.yml'
+      - 'adapters/dsh-plugin/src/**'
+      - 'adapters/dsh-plugin/scripts/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-dsh-plugin
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Build, contract-check, and test DSH plugin
+        shell: pwsh
+        run: |
+          node adapters/dsh-plugin/scripts/build.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node adapters/dsh-plugin/scripts/verify-dsh-contract.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tests = Get-ChildItem adapters/dsh-plugin/test/*.test.mjs | ForEach-Object { $_.FullName }
+          node --test $tests
+
+      - name: Pack tarball and verify contents
+        id: pack
+        shell: pwsh
+        run: |
+          $version = (Get-Content adapters/dsh-plugin/package.json -Raw | ConvertFrom-Json).version
+          $tag = "dsh-plugin-v$version"
+          $outDir = Join-Path $env:RUNNER_TEMP 'dsh-release'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          Push-Location adapters/dsh-plugin
+          npm pack --pack-destination $outDir
+          $packCode = $LASTEXITCODE
+          Pop-Location
+          if ($packCode -ne 0) { exit $packCode }
+
+          $tgz = Join-Path $outDir "dsh-web-agent-hub-$version.tgz"
+          if (-not (Test-Path $tgz)) { throw "Tarball not found: $tgz" }
+
+          $entries = tar -tzf $tgz
+          foreach ($req in @('package/lib/index.js', 'package/cordis.patch.yml', 'package/lib/bridge.mjs')) {
+            if ($entries -notcontains $req) { throw "Missing required file in tarball: $req" }
+          }
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $tgz).Hash.ToLowerInvariant()
+          $sums = Join-Path $outDir 'SHA256SUMS.txt'
+          "$hash  dsh-web-agent-hub-$version.tgz" | Set-Content -Path $sums -Encoding ascii
+          Get-Content $sums
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tgz=$tgz" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sums=$sums" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish a new DSH plugin version without replacing an existing release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pack.outputs.tag }}
+          VERSION: ${{ steps.pack.outputs.version }}
+          TGZ: ${{ steps.pack.outputs.tgz }}
+          SUMS: ${{ steps.pack.outputs.sums }}
+        run: |
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $notes = @"
+          Automated release of ``dsh-web-agent-hub@$($env:VERSION)`` (commit ``$shortSha``).
+
+          ### Install / Upgrade on Windows (DSH Desktop bundled ``dsh.cmd``)
+
+          ``````powershell
+          `$artifactDir = "`$env:USERPROFILE\.dsh\profiles\desktop\.desktop-plugin-artifacts"
+          New-Item -ItemType Directory -Force -Path `$artifactDir | Out-Null
+          gh release download "$($env:TAG)" --repo "${{ github.repository }}" --pattern "dsh-web-agent-hub-*.tgz" --dir `$artifactDir --clobber
+          `$tgz = Join-Path `$artifactDir "dsh-web-agent-hub-$($env:VERSION).tgz"
+          & "`$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add `$tgz
+          ``````
+
+          Verify no active DSH Desktop turn is running before restarting DSH Desktop.
+          "@
+
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Output "Release $($env:TAG) already exists; leaving it unchanged."
+            exit 0
+          }
+          gh release create $env:TAG $env:TGZ $env:SUMS --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "dsh-web-agent-hub v$($env:VERSION)" --notes $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

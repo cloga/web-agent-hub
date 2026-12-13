@@ -1,0 +1,1174 @@
+import crypto from 'node:crypto';
+import { WebAgentHubBridge, buildPeerMessagePrompt } from '../../shared/bridge.mjs';
+import { withAbortSignal } from '../../shared/abortable.mjs';
+import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
+import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
+import { mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
+import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
+
+export const RUNTIME_VERSION = '0.2.69';
+
+export function toDshSessionId(hubSessionId) {
+  const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
+  return `hub-${hash}`;
+}
+
+export function createUserPromptMessage(text, extraBlocks = []) {
+  const blocks = [Object.freeze({ type: 'text', text: String(text || '') })];
+  for (const b of extraBlocks || []) {
+    if (b && typeof b === 'object') blocks.push(Object.freeze(b));
+  }
+  return Object.freeze({
+    id: crypto.randomUUID(),
+    role: 'user',
+    content: Object.freeze(blocks),
+    source: Object.freeze({ kind: 'user' }),
+  });
+}
+
+function resolveAgentSessionId(agent, fallback) {
+  return (agent && agent.session && agent.session.id) || (agent && agent.id) || fallback;
+}
+
+function formatApprovalReason(req) {
+  if (!req || typeof req !== 'object') return '';
+  if (req.reason) return String(req.reason);
+  if (req.displayReason && typeof req.displayReason === 'object') {
+    return String(req.displayReason.zh || req.displayReason['zh-CN'] || req.displayReason.en || '');
+  }
+  return String(req.summary || req.description || '');
+}
+
+const SYSTEM_INJECTION_BLOCK_RE =
+  /<(system[-_]reminder|system[-_]notification|current_datetime|app_user_message_source_json)>[\s\S]*?<\/\1>/gi;
+const SUPER_MASTER_PROMPT_WRAPPER_RE =
+  /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
+
+export function stripSystemInjections(text) {
+  let cleaned = String(text || '').replace(SYSTEM_INJECTION_BLOCK_RE, '');
+  if (/^\s*<system[-_](?:reminder|notification)>/i.test(cleaned)) {
+    return '';
+  }
+  cleaned = cleaned.replace(SUPER_MASTER_PROMPT_WRAPPER_RE, '');
+  return cleaned.trim();
+}
+
+function isHumanUserMessage(data) {
+  if (!data || typeof data !== 'object') return false;
+  const kind = data.source && typeof data.source === 'object' ? String(data.source.kind || '') : '';
+  if (kind && kind !== 'user' && kind !== 'im') {
+    return false;
+  }
+  return true;
+}
+
+function extractTextBlocks(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('\n')
+    .trim();
+}
+
+export async function readDshSessionHistory(ctx, dshSessionId, limit = 60) {
+  if (!ctx || !dshSessionId) return [];
+  const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
+  const persistence = getService('sessionPersistence');
+  if (!persistence || typeof persistence.open !== 'function') return [];
+  let reader = null;
+  try {
+    reader = await persistence.open(String(dshSessionId), 'read');
+    const result = await reader.read();
+    const events = (result && Array.isArray(result.events)) ? result.events : [];
+    const out = [];
+    for (const ev of events) {
+      if (!ev || !ev.data) continue;
+      if (ev.type === 'user/message') {
+        if (!isHumanUserMessage(ev.data)) continue;
+        const text = stripSystemInjections(extractTextBlocks(ev.data.content));
+        if (text) {
+          out.push({
+            messageId: String(ev.data.id || `u_${out.length}`),
+            role: 'user',
+            content: text,
+            createdAt: ev.time ? new Date(ev.time).toISOString() : '',
+          });
+        }
+      } else if (ev.type === 'assistant/message') {
+        const msg = ev.data.message || ev.data;
+        const text = extractTextBlocks(msg && msg.content);
+        if (text) {
+          out.push({
+            messageId: String((msg && msg.id) || `a_${out.length}`),
+            role: 'assistant',
+            content: text,
+            createdAt: ev.time ? new Date(ev.time).toISOString() : '',
+          });
+        }
+      }
+    }
+    return out.slice(-limit);
+  } catch {
+    return [];
+  } finally {
+    if (reader && typeof reader.close === 'function') {
+      await reader.close().catch(() => {});
+    }
+  }
+}
+
+function normalizeIsoTime(val) {
+  if (val === null || val === undefined || val === '') return '';
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    return new Date(val).toISOString();
+  }
+  const s = String(val).trim();
+  if (!s) return '';
+  if (/^\d{10,16}$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n) && n > 0) return new Date(n).toISOString();
+  }
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) && parsed > 0 ? new Date(parsed).toISOString() : '';
+}
+
+const coldSessionMetaCache = new Map(); // sessionId -> { revision, title, updatedAt }
+
+export function collectWorkspaceTree(ctx, {
+  maxWorkspaces = 20,
+  maxSessionsPerWorkspace = 15,
+  managedReposRoot = '',
+  inspectGit = inspectGitWorkspace,
+} = {}) {
+  if (!ctx || typeof ctx !== 'object') return Promise.resolve([]);
+  const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
+  const wsRegistry = getService('workspaceRegistry');
+  const persistence = getService('sessionPersistence');
+  const projections = getService('sessionProjections');
+  const sessionsSvc = getService('sessions');
+
+  async function readColdLogMeta(sid, revision) {
+    const revKey = String(revision || '');
+    const cached = coldSessionMetaCache.get(sid);
+    if (cached && cached.revision === revKey) {
+      return { title: cached.title, updatedAt: cached.updatedAt };
+    }
+    if (!persistence || typeof persistence.open !== 'function') {
+      return { title: '', updatedAt: '' };
+    }
+    let reader = null;
+    try {
+      reader = await persistence.open(String(sid), 'read');
+      const result = await reader.read();
+      const events = (result && Array.isArray(result.events)) ? result.events : [];
+      let title = '';
+      let firstUserText = '';
+      let lastTime = 0;
+      for (const ev of events) {
+        if (!ev) continue;
+        if (typeof ev.time === 'number' && ev.time > lastTime) lastTime = ev.time;
+        if (ev.type === 'session/title' && ev.data && typeof ev.data.title === 'string' && ev.data.title.trim()) {
+          title = ev.data.title.trim();
+        } else if (!firstUserText && ev.type === 'user/message' && ev.data) {
+          const text = extractTextBlocks(ev.data.content).replace(/\s+/g, ' ').trim();
+          if (text) firstUserText = text.slice(0, 36);
+        }
+      }
+      const resolved = {
+        revision: revKey,
+        title: (title || firstUserText || '').slice(0, 80),
+        updatedAt: lastTime > 0 ? new Date(lastTime).toISOString() : '',
+      };
+      coldSessionMetaCache.set(sid, resolved);
+      if (coldSessionMetaCache.size > 500) {
+        const oldestKey = coldSessionMetaCache.keys().next().value;
+        if (oldestKey !== undefined) coldSessionMetaCache.delete(oldestKey);
+      }
+      return { title: resolved.title, updatedAt: resolved.updatedAt };
+    } catch {
+      return { title: '', updatedAt: '' };
+    } finally {
+      if (reader && typeof reader.close === 'function') {
+        await reader.close().catch(() => {});
+      }
+    }
+  }
+
+  async function readSessionMeta(sid, header, revision, fallbackUpdatedAt = '') {
+    let title = '';
+    let updatedAt = '';
+    if (projections) {
+      try {
+        const live = sessionsSvc && typeof sessionsSvc.get === 'function' ? sessionsSvc.get(sid) : undefined;
+        let snap = null;
+        if (live && typeof projections.getProjections === 'function') {
+          const res = projections.getProjections(live, ['title', 'sessionListMetadata']);
+          if (res && !('error' in res)) snap = res;
+        } else if (header && typeof projections.getProjectionsFromCache === 'function') {
+          snap = projections.getProjectionsFromCache(header, ['title', 'sessionListMetadata'])
+            || projections.getProjectionsFromCache(header, ['title'], { acceptLowerFormatVersion: true });
+        }
+        const vals = snap && snap.values ? snap.values : null;
+        if (vals) {
+          const titleVal = vals.title;
+          if (typeof titleVal === 'string' && titleVal.trim()) title = titleVal.trim();
+          else if (titleVal && typeof titleVal.title === 'string' && titleVal.title.trim()) title = titleVal.title.trim();
+
+          const metaVal = vals.sessionListMetadata;
+          const ts = (metaVal && typeof metaVal.lastPromptAt === 'number' && metaVal.lastPromptAt > 0)
+            ? metaVal.lastPromptAt
+            : (titleVal && typeof titleVal.updatedAt === 'number' && titleVal.updatedAt > 0 ? titleVal.updatedAt : 0);
+          if (ts > 0) updatedAt = new Date(ts).toISOString();
+        }
+      } catch {}
+    }
+    if (!title && header) {
+      title = String(header.title || (header.meta && header.meta.title) || '').trim();
+    }
+    if (!title || !updatedAt) {
+      const fromLog = await readColdLogMeta(String(sid), revision);
+      if (!title && fromLog.title) title = fromLog.title;
+      if (!updatedAt && fromLog.updatedAt) updatedAt = fromLog.updatedAt;
+    }
+    if (!updatedAt) {
+      updatedAt = normalizeIsoTime(header && (header.updatedAt || header.createdAt))
+        || normalizeIsoTime(fallbackUpdatedAt);
+    }
+    return {
+      sessionId: String(sid),
+      title: (title || '未命名').slice(0, 80),
+      updatedAt,
+    };
+  }
+
+  return Promise.resolve().then(async () => {
+    const snapshots = persistence && typeof persistence.list === 'function'
+      ? await persistence.list().catch(() => [])
+      : [];
+    const snapById = new Map();
+    for (const snap of snapshots || []) {
+      const h = snap && snap.header;
+      if (h && h.id) snapById.set(String(h.id), snap);
+    }
+
+    const archived = new Set(
+      wsRegistry && wsRegistry.archivedSessionIds
+        ? Array.from(wsRegistry.archivedSessionIds, String)
+        : [],
+    );
+
+    const assignedSessionIds = new Set();
+    const workspaces = [];
+
+    const rawWorkspaces = wsRegistry && typeof wsRegistry.list === 'function'
+      ? wsRegistry.list()
+      : [];
+
+    for (const ws of (rawWorkspaces || []).slice(0, maxWorkspaces)) {
+      if (!ws || !ws.id) continue;
+      const wsSessions = [];
+      const rawList = Array.isArray(ws.sessionIds)
+        ? ws.sessionIds
+        : (Array.isArray(ws.sessions) ? ws.sessions : []);
+      for (const entry of rawList) {
+        const sid = typeof entry === 'string' ? entry : (entry && entry.id);
+        if (!sid || archived.has(String(sid))) continue;
+        assignedSessionIds.add(String(sid));
+        const snap = snapById.get(String(sid));
+        const header = (typeof entry === 'object' && entry) || (snap && snap.header) || null;
+        if (header && header.origin === 'subagent') continue;
+        wsSessions.push(await readSessionMeta(sid, header, snap && snap.revision, ws.updatedAt || ''));
+        if (wsSessions.length >= maxSessionsPerWorkspace) break;
+      }
+      const wsPath = String(ws.path || '').slice(0, 260);
+      workspaces.push({
+        workspaceId: String(ws.id),
+        title: String(ws.title || ws.path || '工作区').slice(0, 60),
+        path: wsPath,
+        sessions: wsSessions,
+      });
+    }
+
+    if (typeof inspectGit === 'function') {
+      await mapWithConcurrency(workspaces, 4, async (ws) => {
+        if (!ws.path) return;
+        const git = await inspectGit(ws.path);
+        if (git) ws.git = git;
+      });
+    }
+
+    const mergedWorkspaces = managedReposRoot
+      ? await mergeManagedWorkspacesIntoTree(workspaces, {
+        managedRoot: managedReposRoot,
+        maxWorkspaces: Math.max(1, maxWorkspaces - 1),
+      })
+      : workspaces;
+
+    function estimateSortTime(sid, header) {
+      if (projections) {
+        try {
+          const live = sessionsSvc && typeof sessionsSvc.get === 'function' ? sessionsSvc.get(sid) : undefined;
+          let snap = null;
+          if (live && typeof projections.getProjections === 'function') {
+            const res = projections.getProjections(live, ['title', 'sessionListMetadata']);
+            if (res && !('error' in res)) snap = res;
+          } else if (header && typeof projections.getProjectionsFromCache === 'function') {
+            snap = projections.getProjectionsFromCache(header, ['title', 'sessionListMetadata'])
+              || projections.getProjectionsFromCache(header, ['title'], { acceptLowerFormatVersion: true });
+          }
+          const vals = snap && snap.values ? snap.values : null;
+          if (vals) {
+            const metaVal = vals.sessionListMetadata;
+            if (metaVal && typeof metaVal.lastPromptAt === 'number' && metaVal.lastPromptAt > 0) {
+              return new Date(metaVal.lastPromptAt).toISOString();
+            }
+            const titleVal = vals.title;
+            if (titleVal && typeof titleVal.updatedAt === 'number' && titleVal.updatedAt > 0) {
+              return new Date(titleVal.updatedAt).toISOString();
+            }
+          }
+        } catch {}
+      }
+      return normalizeIsoTime(header && (header.updatedAt || header.createdAt)) || '';
+    }
+
+    const ungroupedCandidates = [];
+    for (const [sid, snap] of snapById.entries()) {
+      if (assignedSessionIds.has(sid) || archived.has(sid)) continue;
+      const header = snap && snap.header;
+      if (header && header.origin === 'subagent') continue;
+      ungroupedCandidates.push({
+        sid,
+        snap,
+        header,
+        sortTime: estimateSortTime(sid, header),
+      });
+    }
+    ungroupedCandidates.sort((a, b) => String(b.sortTime).localeCompare(String(a.sortTime)));
+    const topUngrouped = ungroupedCandidates.slice(0, Math.max(maxSessionsPerWorkspace * 2, 30));
+    const ungrouped = [];
+    for (const item of topUngrouped) {
+      ungrouped.push(await readSessionMeta(item.sid, item.header, item.snap && item.snap.revision, ''));
+    }
+    ungrouped.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    if (ungrouped.length > 0) {
+      mergedWorkspaces.push({
+        workspaceId: '__ungrouped__',
+        title: '未分组',
+        path: '',
+        sessions: ungrouped.slice(0, maxSessionsPerWorkspace),
+      });
+    }
+
+    return mergedWorkspaces;
+  }).catch(() => []);
+}
+
+export async function collectAvailableModels(ctx, { maxModels = 50 } = {}) {
+  if (!ctx || typeof ctx !== 'object') return [];
+  const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
+  const llm = getService('llm');
+  const defaultModelSvc = getService('agentDefaultModel');
+  const out = [];
+  const seen = new Set();
+
+  const add = (provider, model) => {
+    const p = String(provider || '').trim();
+    const m = String(model || '').trim();
+    if (!m) return;
+    const key = p ? `${p}/${m}` : m;
+    if (seen.has(key) || out.length >= maxModels) return;
+    seen.add(key);
+    out.push(key);
+  };
+
+  try {
+    const def = defaultModelSvc && typeof defaultModelSvc.currentSelection === 'function'
+      ? defaultModelSvc.currentSelection()
+      : null;
+    if (def && def.model) add(def.provider, def.model);
+  } catch {}
+
+  if (llm && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
+    try {
+      const providers = llm.listProviders() || [];
+      for (const info of providers) {
+        const pid = typeof info === 'string' ? info : (info && (info.provider || info.id || info.name));
+        if (!pid) continue;
+        const models = await Promise.resolve(llm.listModels(pid)).catch(() => []);
+        for (const item of models || []) {
+          const mid = typeof item === 'string' ? item : (item && (item.id || item.model || item.name));
+          if (mid) add(pid, mid);
+          if (out.length >= maxModels) break;
+        }
+        if (out.length >= maxModels) break;
+      }
+    } catch {}
+  }
+  return out;
+}
+
+function parseModelSelection(requestedModel, fallbackSelection) {
+  const raw = String(requestedModel || '').trim();
+  if (!raw) return fallbackSelection || undefined;
+  const slash = raw.indexOf('/');
+  if (slash > 0) {
+    return {
+      provider: raw.slice(0, slash),
+      model: raw.slice(slash + 1),
+    };
+  }
+  return {
+    ...(fallbackSelection && fallbackSelection.provider ? { provider: fallbackSelection.provider } : {}),
+    model: raw,
+  };
+}
+
+export function createCordisRunner(ctx) {
+  const handles = new Map(); // dshSessionId -> AgentHandle
+  const activeByDshSession = new Map(); // dshSessionId -> { sessionId, turnId, member }
+  const registeredHubTools = new Map();
+  const asksLifetime = new AbortController();
+  const activeAsks = new Set();
+
+  const unsubDisposed = ctx.on('agent/disposed', ({ agent } = {}) => {
+    const id = resolveAgentSessionId(agent);
+    if (!id) return;
+    const handle = handles.get(id);
+    if (handle && handle.agent === agent) {
+      handles.delete(id);
+    }
+    registeredHubTools.delete(id);
+  });
+
+  async function attachSessionToWorkspace(dshSessionId, workspaceDir) {
+    if (!dshSessionId || !workspaceDir) return;
+    const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
+    const wsRegistry = getService('workspaceRegistry');
+    if (!wsRegistry) return;
+    try {
+      let ws = typeof wsRegistry.resolveByPath === 'function'
+        ? await wsRegistry.resolveByPath(workspaceDir)
+        : null;
+      if (!ws && typeof wsRegistry.create === 'function') {
+        ws = await wsRegistry.create(workspaceDir);
+      }
+      if (ws && typeof ws.attachSession === 'function') {
+        await ws.attachSession(dshSessionId);
+      }
+    } catch {
+      // Best-effort: workspace may already contain this session or path may be unavailable.
+    }
+  }
+
+  function registerHubToolsOnRegistry(toolsSvc, dshSessionId, hubTools) {
+    if (!toolsSvc || typeof toolsSvc.register !== 'function' || !Array.isArray(hubTools)) {
+      return;
+    }
+    const registered = registeredHubTools.get(dshSessionId) || new Map();
+    registeredHubTools.set(dshSessionId, registered);
+    const wanted = new Set(hubTools.filter(Boolean).map((spec) => spec.name));
+    for (const [name, dispose] of registered) {
+      if (wanted.has(name)) continue;
+      if (typeof dispose === 'function') dispose();
+      registered.delete(name);
+    }
+    for (const spec of hubTools) {
+      if (!spec || !spec.name) continue;
+      if (registered.has(spec.name)) continue;
+      if (typeof toolsSvc.get === 'function' && toolsSvc.get(spec.name)) continue;
+      const toolName = spec.name;
+      try {
+        const dispose = toolsSvc.register({
+          name: toolName,
+          description: spec.description || toolName,
+          parameters: spec.parameters || { type: 'object', properties: {} },
+          output: {
+            schema: { type: 'string' },
+            render: (_args, value) => [
+              { type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value ?? '') },
+            ],
+          },
+          environment: 'independent',
+          execute: async (args) => {
+            const active = activeByDshSession.get(dshSessionId);
+            if (active && isRestrictedToolMode(active)
+              && (active.executionMode === 'no_tools' || !isToolAllowedUnderLocalEditPolicy(toolName, 'readonly'))) {
+              throw new Error('Read-only policy denied this tool. Continue using read-only tools.');
+            }
+            const liveSpec = (active && Array.isArray(active.hubTools)
+              ? active.hubTools.find((t) => t && t.name === toolName)
+              : null) || spec;
+            const res = await liveSpec.execute(args || {});
+            return typeof res === 'string' ? res : JSON.stringify(res);
+          },
+        });
+        registered.set(toolName, dispose);
+      } catch (err) {
+        throw new Error(`Failed to register DSH Hub tool ${toolName}: ${err && err.message ? err.message : err}`, { cause: err });
+      }
+    }
+  }
+
+  async function openAgent(dshSessionId, workspaceDir, requestedModel, hubTools = [], ephemeral = false) {
+    const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
+    const defaultModelSvc = getService('agentDefaultModel');
+    const defaultSelection = defaultModelSvc && typeof defaultModelSvc.currentSelection === 'function'
+      ? defaultModelSvc.currentSelection()
+      : undefined;
+    const effectiveSelection = parseModelSelection(requestedModel, defaultSelection);
+
+    if (requestedModel && (!effectiveSelection || !effectiveSelection.provider || !effectiveSelection.model)) {
+      throw new Error(`无法解析指定模型 "${requestedModel}"，请选择节点上报的完整 provider/model。`);
+    }
+
+    const live = !ephemeral && typeof ctx.agents.get === 'function' ? ctx.agents.get(dshSessionId) : undefined;
+    if (live) {
+      const liveTools = (live.ctx && live.ctx.tools) || live.tools || null;
+      registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools);
+      if (requestedModel && effectiveSelection && live.model && typeof live.model.select === 'function') {
+        try {
+          live.model.select(effectiveSelection);
+        } catch (err) {
+          throw new Error(`切换模型 ${requestedModel} 失败：${err && err.message ? err.message : err}`);
+        }
+      }
+      return live;
+    }
+
+    const presets = getService('agentPresets');
+    const defaultPresetId = !ephemeral && presets && presets.defaultId;
+    const hasPresets = Boolean(!ephemeral && presets && typeof presets.mount === 'function');
+    const hasHubTools = Array.isArray(hubTools) && hubTools.length > 0;
+
+    const commonOptions = {
+      ...(effectiveSelection ? { agentOptions: effectiveSelection } : {}),
+      ...(hasPresets || hasHubTools
+        ? {
+          setup: async (agentCtx) => {
+            if (hasPresets) {
+              const currentPresets = getService('agentPresets');
+              if (currentPresets && typeof currentPresets.mount === 'function') {
+                await currentPresets.mount(agentCtx, currentPresets.defaultId);
+              }
+            }
+            if (hasHubTools && agentCtx) {
+              const agentTools = (typeof agentCtx.get === 'function' ? agentCtx.get('tools') : undefined) || agentCtx.tools;
+              registerHubToolsOnRegistry(agentTools, dshSessionId, hubTools);
+            }
+          },
+        }
+        : {}),
+    };
+
+    const createOptions = {
+      ...commonOptions,
+      sessionId: dshSessionId,
+      meta: {
+        cwd: workspaceDir,
+        ...(defaultPresetId ? { agentPreset: defaultPresetId } : {}),
+      },
+    };
+
+    const persistence = getService('sessionPersistence');
+    const persisted = !ephemeral && persistence && typeof persistence.stat === 'function'
+      ? await persistence.stat(dshSessionId)
+      : null;
+
+    const openOp = () => (persisted && typeof ctx.agents.resume === 'function'
+      ? ctx.agents.resume({ ...commonOptions, resumeSessionId: dshSessionId })
+      : ctx.agents.create(createOptions));
+
+    const handle = typeof ctx.agents.withoutInitiator === 'function'
+      ? await ctx.agents.withoutInitiator(openOp)
+      : await openOp();
+
+    if (!handle || !handle.agent) {
+      throw new Error('DSH ctx.agents.create/resume did not return a valid AgentHandle.');
+    }
+    if (ephemeral) return handle;
+    handles.set(dshSessionId, handle);
+    if (!persisted && workspaceDir) {
+      await attachSessionToWorkspace(resolveAgentSessionId(handle.agent, dshSessionId), workspaceDir);
+    }
+    return handle.agent;
+  }
+
+  return {
+    getActiveTurn(dshSessionId) {
+      return activeByDshSession.get(dshSessionId) || null;
+    },
+
+    async dispose() {
+      asksLifetime.abort(new Error('DSH ask runner stopped.'));
+      const askTurns = [...activeAsks];
+      if (typeof unsubDisposed === 'function') unsubDisposed();
+      const pending = Array.from(handles.values());
+      handles.clear();
+      activeByDshSession.clear();
+      for (const tools of registeredHubTools.values()) {
+        for (const dispose of tools.values()) if (typeof dispose === 'function') dispose();
+      }
+      registeredHubTools.clear();
+      await Promise.allSettled(
+        [...pending.map((h) => (typeof h.dispose === 'function' ? h.dispose() : Promise.resolve())), ...askTurns],
+      );
+    },
+
+    async listMcpServers() {
+      const mcpSvc = (typeof ctx.get === 'function' ? ctx.get('mcp') : undefined) || ctx.mcp;
+      if (mcpSvc && typeof mcpSvc.list === 'function') {
+        const raw = await Promise.resolve(mcpSvc.list()).catch(() => []);
+        const list = Array.isArray(raw) ? raw : (Array.isArray(raw && raw.servers) ? raw.servers : []);
+        return {
+          supported: true,
+          servers: list.map((s) => ({
+            serverId: String((s && (s.name || s.id)) || ''),
+            displayName: String((s && (s.displayName || s.name || s.id)) || ''),
+            status: String((s && s.status) || 'connected').toLowerCase(),
+            enabled: !(s && s.disabled),
+            ...(s && s.error ? { error: String(s.error).slice(0, 400) } : {}),
+          })).filter((s) => s.serverId),
+          disabledMcpServers: [],
+        };
+      }
+      return {
+        supported: false,
+        servers: [],
+        disabledMcpServers: [],
+        note: 'DSH Desktop Cordis runtime does not expose native MCP OAuth/settings RPCs yet; please manage MCP connections in DSH Desktop.',
+      };
+    },
+
+    async startMcpOAuth({ serverId, onStatus }) {
+      const mcpSvc = (typeof ctx.get === 'function' ? ctx.get('mcp') : undefined) || ctx.mcp;
+      if (mcpSvc && typeof mcpSvc.startOAuth === 'function') {
+        return mcpSvc.startOAuth({ serverId, onStatus });
+      }
+      throw new Error('DSH Desktop Cordis runtime does not expose native MCP OAuth login RPCs yet; please sign in within DSH Desktop.');
+    },
+
+    async reconnectMcpServer({ serverId, onStatus }) {
+      const mcpSvc = (typeof ctx.get === 'function' ? ctx.get('mcp') : undefined) || ctx.mcp;
+      if (mcpSvc && typeof mcpSvc.reconnect === 'function') {
+        if (typeof onStatus === 'function') onStatus({ serverId, displayName: serverId, status: 'connecting' });
+        await mcpSvc.reconnect(serverId);
+        if (typeof onStatus === 'function') onStatus({ serverId, displayName: serverId, status: 'connected', retryable: true });
+        return { ok: true, serverId };
+      }
+      throw new Error('DSH Desktop Cordis runtime does not expose native MCP hot-reconnect RPCs yet.');
+    },
+
+    async toggleMcpServer({ serverId, enabled }) {
+      const mcpSvc = (typeof ctx.get === 'function' ? ctx.get('mcp') : undefined) || ctx.mcp;
+      if (mcpSvc && typeof mcpSvc.setEnabled === 'function') {
+        await mcpSvc.setEnabled(serverId, Boolean(enabled));
+        return this.listMcpServers();
+      }
+      throw new Error('DSH Desktop Cordis runtime does not expose native MCP toggle RPCs yet.');
+    },
+
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus }) {
+      if (isSuperMasterAsk && requiredMcp) {
+        throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
+      }
+      if (isSuperMasterAsk) {
+        executionMode = 'readonly';
+        signal = signal ? AbortSignal.any([signal, asksLifetime.signal]) : asksLifetime.signal;
+      }
+      signal?.throwIfAborted();
+      const restricted = isRestrictedToolMode({ executionMode, localEditPolicy });
+      const allowedTool = (name) => executionMode !== 'no_tools'
+        && (isSuperMasterAsk ? isBuiltinReadTool(name) : isToolAllowedUnderLocalEditPolicy(name, 'readonly'));
+      const effectiveHubTools = isSuperMasterAsk || executionMode === 'no_tools' ? []
+        : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
+      const epochKey = Number(sessionEpoch) > 0 ? `${sessionId}#e${Math.floor(Number(sessionEpoch))}` : sessionId;
+      const dshSessionId = externalSessionId && !isSuperMasterAsk ? String(externalSessionId) : toDshSessionId(epochKey);
+      let askHandle;
+      let cleanup;
+      const disposeAsk = () => {
+        if (!askHandle) return;
+        cleanup ??= Promise.resolve().then(() => askHandle.dispose());
+        return cleanup;
+      };
+      const open = async () => {
+        const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk);
+        if (!isSuperMasterAsk) return opened;
+        askHandle = opened;
+        if (typeof askHandle.dispose !== 'function') throw new Error('DSH ask requires a disposable AgentHandle.');
+        if (signal?.aborted) {
+          await disposeAsk();
+          signal.throwIfAborted();
+        }
+        return askHandle.agent;
+      };
+      const pending = execute();
+      if (isSuperMasterAsk) activeAsks.add(pending);
+      try {
+        return await pending;
+      } finally {
+        if (isSuperMasterAsk) activeAsks.delete(pending);
+      }
+
+      async function execute() {
+        const agent = await withAbortSignal(open, isSuperMasterAsk ? signal : undefined).catch((error) => {
+          const err = error instanceof Error ? error : new Error(String(error));
+          err.externalSessionId = dshSessionId;
+          throw err;
+        });
+        try {
+          return await runAgentTurn(agent);
+        } finally {
+          if (askHandle) await withAbortSignal(disposeAsk, AbortSignal.timeout(3000));
+        }
+      }
+
+      async function runAgentTurn(agent) {
+        const effectiveSessionId = resolveAgentSessionId(agent, dshSessionId);
+        const toolDisposers = [];
+        if (restricted) {
+          const scopedTools = (agent.ctx && (typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : agent.ctx.tools)) || agent.tools;
+          if (!scopedTools || typeof scopedTools.restrict !== 'function'
+            || typeof scopedTools.schemas !== 'function' || typeof scopedTools.guard !== 'function'
+            || typeof scopedTools.presentAs !== 'function') {
+            throw new Error('Restricted modes require DSH scoped tools.restrict/guard/presentAs support. Update DSH before retrying.');
+          }
+          try {
+            toolDisposers.push(scopedTools.presentAs('native'));
+            const ownHubNames = new Set((registeredHubTools.get(dshSessionId) || new Map()).keys());
+            const allow = scopedTools.schemas(agent).map((spec) => spec.name)
+              .filter((name) => allowedTool(name) && !ownHubNames.has(name));
+            toolDisposers.push(scopedTools.restrict({ allow }));
+            toolDisposers.push(scopedTools.guard((exec) => allowedTool(exec.name)
+              ? undefined : 'Read-only policy denied this call. Continue with view/grep/glob/web_fetch.'));
+            if (scopedTools.schemas(agent).some((spec) => !allowedTool(spec.name))) {
+              throw new Error('DSH exposes scope-local unsafe tools that cannot be hidden. Start a fresh restricted session without those tools.');
+            }
+          } catch (err) {
+            for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
+            throw err;
+          }
+        }
+
+        let turnError = null;
+        let partialText = '';
+        let lastReasoningHintAt = 0;
+
+        const unsubStream = ctx.on('agent/assistant-stream', ({ agent: evAgent, frame } = {}) => {
+          if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
+          if (frame && frame.type === 'chunk' && frame.chunk) {
+            if (frame.chunk.type === 'text-delta' && frame.chunk.text) {
+              partialText += frame.chunk.text;
+              onDelta(frame.chunk.text);
+            } else if (frame.chunk.type === 'reasoning-delta' && Date.now() - lastReasoningHintAt > 2500) {
+              lastReasoningHintAt = Date.now();
+              onTool('正在深度思考…');
+            }
+          }
+        });
+
+        const unsubSessionEvent = ctx.on('session/event', (session, event) => {
+          if (!session || session.id !== effectiveSessionId || !event) return;
+          if (event.type === 'tool/call' && event.data && event.data.name) {
+            onTool(`正在调用 ${event.data.name}…`);
+          } else if (event.type === 'tool/result') {
+            onTool('工具执行完成，正在分析结果…');
+            if (typeof onMcpStatus === 'function' && event.data) {
+              const errText = String(event.data.error || (event.data.result && event.data.result.error) || '');
+              if (errText && /\b(401|unauthorized|needs[-_ ]?auth|oauth|token\s+expired|sign[- ]?in\s+required)\b/i.test(errText)) {
+                const tName = String(event.data.name || event.data.toolName || '');
+                const srvId = String(event.data.mcpServerName || (tName.includes('-') ? tName.split('-')[0] : '') || '').trim();
+                if (srvId) {
+                  onMcpStatus({
+                    serverId: srvId,
+                    displayName: srvId,
+                    status: 'auth_required',
+                    blocking: true,
+                    error: errText.slice(0, 400),
+                  });
+                }
+              }
+            }
+          } else if (event.type === 'turn/end' && event.data && event.data.reason
+            && ['aborted', 'blocked', 'error'].includes(event.data.reason.kind)) {
+            const reason = event.data.reason;
+            turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
+          }
+        });
+
+        const unsubError = ctx.on('agent/error', ({ agent: evAgent, error } = {}) => {
+          if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
+          turnError = error instanceof Error ? error : new Error(String(error || 'DSH agent error'));
+        });
+
+        const onAbort = () => {
+          if (typeof agent.cancel === 'function') {
+            Promise.resolve().then(() => agent.cancel({ kind: 'user' })).catch(() => {
+              console.warn('[dsh-web-agent-hub] Failed to cancel DSH agent turn.');
+            });
+          }
+        };
+        try {
+          if (signal.aborted) {
+            onAbort();
+            throw new Error('DSH turn cancelled before sending.');
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          activeByDshSession.set(effectiveSessionId, { sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools });
+          const cleanSysPrompt = [
+            typeof systemPrompt === 'string' ? systemPrompt.trim() : '',
+            toolPolicyPrompt({ executionMode, localEditPolicy }),
+          ].filter(Boolean).join('\n\n');
+          const withSystemPrompt = cleanSysPrompt
+            ? `${cleanSysPrompt}\n\n[人类当前提问]\n${prompt}`
+            : prompt;
+          const finalPrompt = member && member.systemPromptHint
+            ? `[家庭成员指引: ${member.systemPromptHint}]\n\n${withSystemPrompt}`
+            : withSystemPrompt;
+
+          const extraBlocks = [];
+          const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
+          const attStore = getService('attachments');
+          if (attStore && Array.isArray(attachments) && attachments.length > 0) {
+            for (const att of attachments) {
+              if (!att || !att.data) continue;
+              const mime = String(att.mime || '').toLowerCase();
+              if (['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime) && typeof attStore.saveImages === 'function') {
+                try {
+                  const [saved] = await attStore.saveImages([{
+                    data: att.data,
+                    mediaType: mime,
+                    ...(att.filename ? { name: att.filename } : {}),
+                  }]);
+                  if (saved) extraBlocks.push({ type: 'image', attachment: saved });
+                } catch {}
+              } else if (typeof attStore.saveFile === 'function') {
+                try {
+                  const saved = await attStore.saveFile({
+                    data: att.data,
+                    ...(att.filename ? { name: att.filename } : {}),
+                  });
+                  if (saved) extraBlocks.push({ type: 'file', attachment: saved });
+                } catch {}
+              }
+            }
+          }
+
+          const message = createUserPromptMessage(finalPrompt, extraBlocks);
+          if (typeof agent.followup === 'function') {
+            agent.followup(message);
+          } else if (typeof agent.send === 'function') {
+            agent.send(message, 'next-turn', true);
+          } else {
+            throw new Error('DSH Agent does not expose followup() or send().');
+          }
+
+          if (typeof agent.whenIdle === 'function') {
+            await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
+          }
+          if (signal.aborted) throw new Error('DSH turn cancelled.');
+          if (turnError) throw turnError;
+          let effectiveModel = String(model || '');
+          try {
+            const curSel = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null;
+            if (curSel && curSel.provider && curSel.model) {
+              effectiveModel = `${curSel.provider}/${curSel.model}`;
+            }
+          } catch {}
+          return { externalSessionId: effectiveSessionId, ...(effectiveModel ? { effectiveModel } : {}) };
+        } catch (error) {
+          const err = error instanceof Error ? error : new Error(String(error));
+          err.partialText = partialText;
+          err.externalSessionId = effectiveSessionId;
+          throw err;
+        } finally {
+          activeByDshSession.delete(effectiveSessionId);
+          signal.removeEventListener('abort', onAbort);
+          if (typeof unsubStream === 'function') unsubStream();
+          if (typeof unsubSessionEvent === 'function') unsubSessionEvent();
+          if (typeof unsubError === 'function') unsubError();
+          const releaseTools = () => {
+            for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
+          };
+          if (askHandle) void disposeAsk().then(releaseTools)
+            .catch(() => console.warn('[dsh-web-agent-hub] Failed to dispose a restricted DSH ask agent.'));
+          else releaseTools();
+        }
+      }
+    },
+  };
+}
+
+export function startRuntime(ctx, opts = {}) {
+  const config = (opts && opts.config && typeof opts.config === 'object') ? opts.config : opts;
+  const env = (opts && opts.env)
+    ? opts.env
+    : (config && config.env
+      ? config.env
+      : mergeWindowsUserEnv(process.env, {
+          prefixes: ['DSH_HUB_', 'WEB_AGENT_HUB_'],
+          requiredKeys: ['DSH_HUB_HOST_TOKEN', 'WEB_AGENT_HUB_HOST_TOKEN'],
+        }));
+  const hubUrl = String(opts.hubUrl || config.hubUrl || env.DSH_HUB_URL || env.WEB_AGENT_HUB_URL || '').trim();
+  const hostId = opts.hostId || config.hostId || env.DSH_HUB_HOST_ID || env.WEB_AGENT_HUB_HOST_ID || 'home-pc';
+  const hostToken = opts.hostToken || config.hostToken || env.DSH_HUB_HOST_TOKEN || env.WEB_AGENT_HUB_HOST_TOKEN || '';
+  const displayName = opts.displayName || config.displayName || env.DSH_HUB_DISPLAY_NAME || env.WEB_AGENT_HUB_DISPLAY_NAME || '家里主力电脑';
+  const machine = opts.machine || config.machine || env.DSH_HUB_MACHINE || env.WEB_AGENT_HUB_MACHINE || '';
+  const workspacesBaseRoot = opts.workspacesBaseRoot || config.workspacesBaseRoot || env.DSH_HUB_WORKSPACES_ROOT || env.WEB_AGENT_HUB_WORKSPACES_ROOT || '';
+  const managedReposRoot = opts.managedReposRoot || config.managedReposRoot || defaultManagedReposRoot(env);
+  let workspacesMap = opts.workspacesMap || config.workspacesMap || {};
+  const rawWorkspacesJson = env.DSH_HUB_WORKSPACES_JSON || env.WEB_AGENT_HUB_WORKSPACES_JSON;
+  if (!Object.keys(workspacesMap).length && rawWorkspacesJson) {
+    try {
+      workspacesMap = JSON.parse(rawWorkspacesJson);
+    } catch {
+      workspacesMap = {};
+    }
+  }
+
+  const effectiveVersion = String(opts.version || RUNTIME_VERSION);
+  const sleepInhibitor = new SleepInhibitor({
+    enabled: shouldPreventSleep(config, env),
+    spawnImpl: opts.spawnImpl || config.spawnImpl,
+    logger: ctx.logger || console,
+  });
+  sleepInhibitor.start();
+
+  // Preserve Desktop <-> Web session mirroring map across hot-swaps when provided by the shell.
+  const sharedSessionMap = opts.dshToHubSession instanceof Map;
+  const dshToHubSession = sharedSessionMap ? opts.dshToHubSession : new Map();
+
+  const runner = createCordisRunner(ctx);
+  // Cordis has no verified per-turn child-env seam; shared prompts scope Azure/GitHub commands without mutating process.env.
+  const bridge = new WebAgentHubBridge({
+    hubUrl,
+    hostId,
+    hostToken,
+    displayName,
+    machine,
+    adapterType: 'dsh',
+    version: effectiveVersion,
+    workspacesMap,
+    workspacesBaseRoot,
+    managedReposRoot,
+    getModels: () => collectAvailableModels(ctx),
+    getWorkspaceTree: () => collectWorkspaceTree(ctx, { managedReposRoot }),
+    getMcpServers: async () => {
+      const getSvc = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
+      const mcpSvc = getSvc('mcp') || getSvc('mcpService');
+      if (mcpSvc && typeof mcpSvc.listServers === 'function') {
+        const list = await Promise.resolve(mcpSvc.listServers()).catch(() => null);
+        if (Array.isArray(list)) return list;
+      }
+      return null;
+    },
+    readSessionHistory: (dshSessionId) => readDshSessionHistory(ctx, dshSessionId),
+    onSessionBound: (dshSessionId, hubSessionId) => {
+      if (dshSessionId && hubSessionId) {
+        dshToHubSession.set(String(dshSessionId), String(hubSessionId));
+      }
+    },
+    getUpdateStatus: typeof opts.getUpdateStatus === 'function' ? opts.getUpdateStatus : null,
+    onUpdateRequested: typeof opts.onUpdateRequested === 'function' ? opts.onUpdateRequested : null,
+    onActiveSessions: typeof opts.onActiveSessions === 'function' ? opts.onActiveSessions : null,
+    externalDrainingSessions: opts.externalDrainingSessions || config.externalDrainingSessions || null,
+    runner,
+    logger: ctx.logger || console,
+    fetchImpl: opts.fetchImpl || config.fetchImpl,
+    WebSocketImpl: opts.WebSocketImpl || config.WebSocketImpl,
+    azureAuthController: opts.azureAuthController || config.azureAuthController,
+    azureAuthOptions: opts.azureAuthOptions || config.azureAuthOptions,
+  });
+
+  // Real-time App -> Web mirroring for sessions currently bound to a web session
+  const unsubMirrorStream = typeof ctx.on === 'function'
+    ? ctx.on('agent/assistant-stream', ({ agent, frame } = {}) => {
+      const dshId = resolveAgentSessionId(agent);
+      if (!dshId || runner.getActiveTurn(dshId)) return;
+      const hubSessionId = dshToHubSession.get(dshId);
+      if (!hubSessionId || bridge.isSessionBusy(hubSessionId)) return;
+      if (frame && frame.type === 'chunk' && frame.chunk && frame.chunk.type === 'text-delta' && frame.chunk.text) {
+        bridge.publishToSession(hubSessionId, 'turn.delta', `app_${dshId}`, { delta: frame.chunk.text });
+      }
+    })
+    : null;
+
+  const unsubMirrorEvent = typeof ctx.on === 'function'
+    ? ctx.on('session/event', (session, event) => {
+      const dshId = session && session.id;
+      if (!dshId || !event || runner.getActiveTurn(dshId)) return;
+      const hubSessionId = dshToHubSession.get(dshId);
+      if (!hubSessionId || bridge.isSessionBusy(hubSessionId)) return;
+      if (event.type === 'user/message' && event.data) {
+        if (!isHumanUserMessage(event.data)) return;
+        const text = stripSystemInjections(extractTextBlocks(event.data.content));
+        if (text) {
+          bridge.publishToSession(hubSessionId, 'session.message', '', {
+            message: {
+              messageId: String(event.data.id || `app_u_${Date.now()}`),
+              role: 'user',
+              content: text,
+              createdAt: event.time ? new Date(event.time).toISOString() : new Date().toISOString(),
+            },
+          });
+        }
+      } else if (event.type === 'assistant/message' && event.data) {
+        const msg = event.data.message || event.data;
+        const text = extractTextBlocks(msg && msg.content);
+        if (text) {
+          bridge.publishToSession(hubSessionId, 'session.message', '', {
+            message: {
+              messageId: String((msg && msg.id) || `app_a_${Date.now()}`),
+              role: 'assistant',
+              content: text,
+              createdAt: event.time ? new Date(event.time).toISOString() : new Date().toISOString(),
+            },
+          });
+        }
+      } else if (event.type === 'tool/call' && event.data && event.data.name) {
+        bridge.publishToSession(hubSessionId, 'turn.tool', `app_${dshId}`, {
+          label: `正在调用 ${event.data.name}…`,
+        });
+      }
+    })
+    : null;
+
+  // Intercept approval waterfall BEFORE DSH Desktop UI (prepend: true) only for turns
+  // owned by this hub bridge; delegate all other DSH Desktop agents via next() so native UI stays intact.
+  const offApproval = ctx.on('approval/request', async (req, next) => {
+    const reqSessionId = resolveAgentSessionId(req && req.agent);
+    const active = reqSessionId ? runner.getActiveTurn(reqSessionId) : null;
+    if (!active) {
+      return typeof next === 'function' ? next() : 'unavailable';
+    }
+    return bridge.requestWebApproval({
+      sessionId: active.sessionId,
+      participantId: active.participantId,
+      turnId: active.turnId || '',
+      member: active.member,
+      executionMode: active.executionMode || 'hitl',
+      localEditPolicy: active.localEditPolicy || '',
+      toolName: (req && req.toolName) || '',
+      permissionRequest: req,
+      summary: formatApprovalReason(req),
+      signal: req && req.signal,
+    });
+  }, { prepend: true });
+
+  // Intercept user-questions (ask_user_question) waterfall BEFORE DSH Desktop UI for hub-owned turns.
+  const offQuestions = ctx.on('user-questions/request', async (req, next) => {
+    const reqSessionId = resolveAgentSessionId(req && req.agent);
+    const active = reqSessionId ? runner.getActiveTurn(reqSessionId) : null;
+    if (!active) {
+      return typeof next === 'function' ? next() : Promise.reject(new Error('No user-questions answerer available.'));
+    }
+    const questions = Array.isArray(req && req.questions) ? req.questions.map((q) => {
+      const display = q && q.intent && q.intent.display;
+      const pickLocale = (obj, fallback) => {
+        if (!obj || typeof obj !== 'object') return fallback;
+        return String(obj.zh || obj['zh-CN'] || obj.en || fallback || '');
+      };
+      return {
+        id: String(q.id || ''),
+        header: q.header ? String(q.header) : '',
+        question: pickLocale(display && display.question, q.question || ''),
+        detail: pickLocale(display && display.detail, q.detail || ''),
+        multiSelect: Boolean(q.multiSelect),
+        allowCustom: !(q.intent && q.intent.kind === 'approval'),
+        options: Array.isArray(q.options)
+          ? q.options.map((opt) => ({
+            label: String(opt.label || ''),
+            description: opt.description ? String(opt.description) : '',
+          }))
+          : [],
+      };
+    }) : [];
+    return bridge.requestWebQuestions({
+      sessionId: active.sessionId,
+      participantId: active.participantId,
+      turnId: active.turnId || '',
+      questions,
+      signal: req && req.signal,
+    });
+  }, { prepend: true });
+
+  bridge.start().catch((err) => {
+    ctx.logger?.error?.('[web-agent-hub] failed to start bridge:', err);
+    if (typeof opts.onBridgeStartError === 'function') {
+      try { opts.onBridgeStartError(err); } catch {}
+    }
+  });
+
+  let mirrorUnsubscribed = false;
+  const unsubscribeMirrors = () => {
+    if (mirrorUnsubscribed) return;
+    mirrorUnsubscribed = true;
+    if (typeof unsubMirrorStream === 'function') try { unsubMirrorStream(); } catch {}
+    if (typeof unsubMirrorEvent === 'function') try { unsubMirrorEvent(); } catch {}
+  };
+
+  let stopped = false;
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    try { sleepInhibitor.stop(); } catch {}
+    unsubscribeMirrors();
+    if (typeof offApproval === 'function') try { offApproval(); } catch {}
+    if (typeof offQuestions === 'function') try { offQuestions(); } catch {}
+    if (!sharedSessionMap) dshToHubSession.clear();
+    try { bridge.stop(); } catch {}
+    await runner.dispose().catch(() => {});
+  };
+
+  const drain = (onDrained) => {
+    if (stopped) {
+      if (typeof onDrained === 'function') queueMicrotask(() => { try { onDrained(); } catch {} });
+      return;
+    }
+    // Release desktop mirroring immediately so the newly started runtime owns mirroring without duplicates.
+    unsubscribeMirrors();
+    bridge.startDraining(onDrained);
+  };
+
+  const getActiveSessionIds = () => [...new Set(Array.from(bridge.activeSessionTurns.values(), (entry) => entry.sessionId))];
+
+  const getBusyDiagnostics = () => {
+    let queuedTurns = 0;
+    for (const q of bridge.sessionQueues.values()) {
+      if (Array.isArray(q)) queuedTurns += q.length;
+    }
+    return {
+      activeTurns: bridge.activeTurns.size,
+      activeSessionTurns: bridge.activeSessionTurns.size,
+      pendingApprovals: bridge.pendingApprovals.size,
+      pendingQuestions: bridge.pendingQuestions.size,
+      queuedTurns,
+    };
+  };
+
+  const isBusy = () => {
+    const diag = getBusyDiagnostics();
+    return (
+      diag.activeTurns > 0 ||
+      diag.activeSessionTurns > 0 ||
+      diag.pendingApprovals > 0 ||
+      diag.pendingQuestions > 0 ||
+      diag.queuedTurns > 0
+    );
+  };
+
+  return {
+    version: effectiveVersion,
+    bridge,
+    runner,
+    isBusy,
+    getBusyDiagnostics,
+    getActiveSessionIds,
+    drain,
+    stop,
+  };
+}
+
+export { WebAgentHubBridge, buildPeerMessagePrompt, SleepInhibitor };

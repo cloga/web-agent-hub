@@ -1,0 +1,311 @@
+'use strict';
+
+const { app } = require('@azure/functions');
+const crypto = require('node:crypto');
+const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
+const { getStore } = require('../lib/store');
+const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup } = require('../lib/protocol');
+const { sendToGroup } = require('../lib/webPubSub');
+const {
+  isObject, display, isValidProfileId, normalizeRepo, sanitizeGithubAuth, sanitizeGithubConfig,
+  PROFILE_STATUSES, OPERATION_STATUSES, TERMINAL, safeOperationStatus, safeLogin,
+} = require('../lib/githubAuth');
+
+const response = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
+const validId = (id) => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(id) && !['.', '..'].includes(id);
+const expired = (r) => !Number.isFinite(Date.parse(r.expiresAt)) || Date.parse(r.expiresAt) <= Date.now();
+const finished = (r) => expired(r) || TERMINAL.has(r.state.status);
+const online = (hb) => Boolean(hb && Date.now() - Date.parse(hb.lastSeenAt) <= 90000);
+
+function owner(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { error: response(401, { error: 'Unauthorized' }) };
+  if (member.role !== 'owner') return { error: response(403, { error: 'Forbidden' }) };
+  return { member };
+}
+async function bodyOf(request) {
+  try {
+    const body = await request.json();
+    return isObject(body) && Buffer.byteLength(JSON.stringify(body)) <= 30000 ? body : null;
+  } catch { return null; }
+}
+async function hostForOwner(store, member, hostId) {
+  if (!validId(hostId)) return null;
+  const [node, hosts] = await Promise.all([store.getAgentNode(hostId), store.listHosts()]);
+  const hb = hosts.find((h) => h.hostId === hostId);
+  return (node || hb) && !(node && (node.enabled === false || node.disabled === true))
+    && canMemberAccessAgentNode(member, hostId, node) ? { node, hb } : null;
+}
+async function sessionForOwner(store, member, sessionId, hostId) {
+  if (!validId(sessionId)) return null;
+  const session = await store.getSession(sessionId);
+  return session && session.memberId === member.memberId && session.hostId === hostId && session.kind !== 'room' ? session : null;
+}
+async function persistStatusEnvelope(store, member, payload) {
+  let envelope;
+  const persisted = await store.mutateSession(payload.sessionId, (current) => {
+    if (current.hostId !== payload.hostId || current.memberId !== member.memberId || current.kind === 'room') {
+      return { abort: true, result: false };
+    }
+    const previous = Array.isArray(current.githubAuthStatuses) ? current.githubAuthStatuses : [];
+    const matches = (entry) => entry.hostId === payload.hostId
+      && entry.payload?.profileId === payload.profileId && entry.payload?.repo === payload.repo;
+    const lastTimestamp = Date.parse(previous.find(matches)?.ts);
+    const now = Math.max(Date.now(), Number.isFinite(lastTimestamp) ? lastTimestamp + 1 : 0);
+    envelope = buildEnvelope(EVENT_TYPES.GITHUB_AUTH_STATUS, payload, {
+      hostId: payload.hostId, sessionId: payload.sessionId, ts: new Date(now).toISOString(),
+    });
+    const statuses = previous.filter((entry) => !matches(entry)).slice(-15);
+    return { patch: { githubAuthStatuses: [...statuses, envelope] }, result: true };
+  });
+  return persisted.result ? envelope : null;
+}
+async function dispatch(record, type, payload) {
+  const result = await sendToGroup({
+    group: hostGroup(record.hostId),
+    message: buildEnvelope(type, { ...payload, hostId: record.hostId }, {
+      hostId: record.hostId, ...(record.sessionId ? { sessionId: record.sessionId } : {}),
+    }),
+  });
+  return result.sent === true;
+}
+
+async function handleGetGithubConfig(request) {
+  const caller = owner(request);
+  if (caller.error) return caller.error;
+  const store = getStore();
+  const [config, nodes, heartbeats] = await Promise.all([
+    store.getGithubConfig(caller.member.memberId), store.listAgentNodes(), store.listHosts(),
+  ]);
+  const nodeMap = new Map(nodes.map((n) => [n.agentId, n]));
+  const hbMap = new Map(heartbeats.map((h) => [h.hostId, h]));
+  const hosts = [];
+  for (const hostId of new Set([...nodeMap.keys(), ...hbMap.keys()])) {
+    const node = nodeMap.get(hostId), hb = hbMap.get(hostId);
+    if (node && (node.enabled === false || node.disabled === true)) continue;
+    if (!canMemberAccessAgentNode(caller.member, hostId, node)) continue;
+    hosts.push({
+      hostId, displayName: display(node?.displayName || hb?.displayName || hostId, 80),
+      online: online(hb), githubAuth: sanitizeGithubAuth(hb?.githubAuth),
+    });
+  }
+  return response(200, { bindings: config?.bindings || {}, hosts });
+}
+async function handlePutGithubBindings(request) {
+  const caller = owner(request);
+  if (caller.error) return caller.error;
+  const body = await bodyOf(request);
+  let config;
+  try { config = sanitizeGithubConfig(body); }
+  catch { return response(400, { error: 'invalid_github_config' }); }
+  const saved = await getStore().saveGithubConfig(caller.member.memberId, config);
+  return response(200, { bindings: saved.bindings });
+}
+async function startOperation(request, login) {
+  const caller = owner(request);
+  if (caller.error) return caller.error;
+  const store = getStore(), hostId = request.params?.hostId;
+  const host = await hostForOwner(store, caller.member, hostId);
+  if (!host) return response(404, { error: 'host_unavailable' });
+  if (!online(host.hb)) return response(409, { error: 'host_offline' });
+  const body = await bodyOf(request);
+  if (!body || !isValidProfileId(body.profileId)) return response(400, { error: 'invalid_profile' });
+  const action = login ? 'login' : body.action;
+  if (!login && !['refresh', 'logout'].includes(action)) return response(400, { error: 'invalid_action' });
+  const repo = body.repo === undefined ? '' : normalizeRepo(body.repo);
+  if (body.repo !== undefined && !repo) return response(400, { error: 'invalid_repo' });
+  if (body.sessionId !== undefined && !await sessionForOwner(store, caller.member, body.sessionId, hostId)) {
+    return response(404, { error: 'session_not_found' });
+  }
+  const operationId = crypto.randomUUID(), expiresAt = new Date(Date.now() + 10 * 60000).toISOString();
+  const payload = {
+    operationId, profileId: body.profileId, expiresAt,
+    ...(body.sessionId ? { sessionId: body.sessionId } : {}), ...(repo ? { repo } : {}),
+    ...(!login ? { action } : {}),
+  };
+  const record = {
+    operationId, hostId, memberId: caller.member.memberId, profileId: body.profileId, action, expiresAt,
+    createdAt: new Date().toISOString(),
+    ...(body.sessionId ? { sessionId: body.sessionId } : {}), ...(repo ? { repo } : {}),
+  };
+  record.state = safeOperationStatus({ status: 'pending' }, record);
+  if (!await store.createGithubOperation(record)) return response(409, { error: 'profile_busy' });
+  let sent = false;
+  try { sent = await dispatch(record, login ? EVENT_TYPES.GITHUB_AUTH_START : EVENT_TYPES.GITHUB_AUTH_ACTION, payload); }
+  catch { /* A transport exception is reported and the durable state is failed below. */ }
+  if (!sent) {
+    await store.updateGithubOperation(operationId, (current) => finished(current) ? null : ({
+      ...current, state: safeOperationStatus({ status: 'failed', error: 'operation_failed' }, current),
+    }));
+    return response(503, { error: 'dispatch_failed', operationId, expiresAt });
+  }
+  return response(202, { operationId, expiresAt });
+}
+const handleGithubLogin = (request) => startOperation(request, true);
+const handleGithubAction = (request) => startOperation(request, false);
+
+async function ownerOperation(request) {
+  const caller = owner(request);
+  if (caller.error) return caller;
+  const store = getStore();
+  const record = await store.getGithubOperation(request.params?.opId);
+  if (!record || record.memberId !== caller.member.memberId
+    || (request.params?.hostId !== undefined && request.params.hostId !== record.hostId)
+    || !await hostForOwner(store, caller.member, record.hostId)) return { error: response(404, { error: 'operation_not_found' }) };
+  return { store, record, member: caller.member };
+}
+async function expireOperation(store, record) {
+  if (!expired(record) || TERMINAL.has(record.state.status)) return record;
+  return await store.updateGithubOperation(record.operationId, (current) => {
+    if (!expired(current) || TERMINAL.has(current.state.status)) return current;
+    return { ...current, state: safeOperationStatus({ status: 'timed_out', error: 'timeout' }, current) };
+  }) || record;
+}
+async function handleGetGithubOperation(request) {
+  const result = await ownerOperation(request);
+  if (result.error) return result.error;
+  const record = await expireOperation(result.store, result.record);
+  if (record.successProjectionPending) await projectGithubSuccess(result.store, record, result.member);
+  return response(200, record.state);
+}
+async function handleCancelGithubOperation(request) {
+  const result = await ownerOperation(request);
+  if (result.error) return result.error;
+  const { store } = result;
+  const record = await expireOperation(store, result.record);
+  const next = await store.updateGithubOperation(record.operationId, (current) => {
+    if (current.state.status === 'cancelled' && current.cancelRequested && !current.cancelDelivered) return current;
+    if (finished(current)) return null;
+    return { ...current, cancelRequested: true, cancelDelivered: false,
+      state: safeOperationStatus({ status: 'cancelled' }, current) };
+  });
+  if (!next) return response(409, { error: 'operation_terminal' });
+  let sent = false;
+  try {
+    sent = await dispatch(next, EVENT_TYPES.GITHUB_AUTH_CANCEL, {
+      operationId: next.operationId, profileId: next.profileId, expiresAt: next.expiresAt,
+      ...(next.sessionId ? { sessionId: next.sessionId } : {}), ...(next.repo ? { repo: next.repo } : {}),
+    });
+  } catch { /* Cancellation stays terminal; the caller can retry failed transport. */ }
+  if (!sent) return response(503, { error: 'cancel_dispatch_failed', operationId: next.operationId });
+  await store.updateGithubOperation(next.operationId, (current) => ({ ...current, cancelDelivered: true }));
+  return response(202, { operationId: next.operationId, cancelRequested: true });
+}
+async function authenticatedHost(request) {
+  const store = getStore(), auth = await authenticateHostRequestAsync(request, store);
+  if (!auth) return { error: response(401, { error: 'Unauthorized' }) };
+  if (!validId(request.params?.hostId) || request.params.hostId !== auth.hostId) {
+    return { error: response(404, { error: 'host_unavailable' }) };
+  }
+  return { store, auth };
+}
+async function projectGithubSuccess(store, record, member) {
+  const checkedAt = record.successProjectionAt || record.createdAt;
+  const metadata = record.state.profile ? {
+    ...record.state.profile, checkedAt: record.state.profile.checkedAt || checkedAt,
+  } : (record.action === 'logout' ? {
+    profileId: record.profileId, status: 'auth_required', login: '', host: 'github.com', checkedAt,
+  } : null);
+  let envelope;
+  if (metadata) {
+    await store.updateGithubProfile(record.hostId, metadata);
+    if (record.sessionId) {
+      envelope = await persistStatusEnvelope(store, member, {
+        sessionId: record.sessionId, hostId: record.hostId, profileId: record.profileId,
+        ...(record.repo ? { repo: record.repo } : {}), status: metadata.status,
+        ...(metadata.status === 'authenticated' && safeLogin(metadata.login) ? { login: safeLogin(metadata.login) } : {}),
+      });
+    }
+  }
+  await store.updateGithubOperation(record.operationId, (current) => ({ ...current, successProjectionPending: false }));
+  if (envelope) {
+    let delivered = false;
+    try { delivered = (await sendToGroup({ group: sessionGroup(record.sessionId), message: envelope })).sent === true; }
+    catch { /* The persisted session snapshot remains available to HTTP fallback clients. */ }
+    return delivered;
+  }
+  return true;
+}
+async function handleUpdateGithubOperation(request) {
+  const host = await authenticatedHost(request);
+  if (host.error) return host.error;
+  const { store, auth } = host;
+  let body = await bodyOf(request);
+  const record = await store.getGithubOperation(request.params?.opId);
+  const member = record && findMemberById(record.memberId);
+  if (!record || !body || record.hostId !== auth.hostId || (body.profileId !== undefined && body.profileId !== record.profileId)
+    || (body.hostId !== undefined && body.hostId !== auth.hostId)
+    || (body.operationId !== undefined && body.operationId !== record.operationId)
+    || (body.sessionId !== undefined && body.sessionId !== record.sessionId)
+    || (body.repo !== undefined && normalizeRepo(body.repo) !== record.repo)
+    || !member || member.role !== 'owner' || !await hostForOwner(store, member, auth.hostId)
+    || (record.sessionId && !await sessionForOwner(store, member, record.sessionId, auth.hostId))) {
+    return response(404, { error: 'operation_not_found' });
+  }
+  const current = await expireOperation(store, record);
+  const aliases = { awaiting_device_login: 'code_ready', timeout: 'timed_out' };
+  if (Object.hasOwn(aliases, body.status)) body = { ...body, status: aliases[body.status] };
+  if (['login_failed', 'cli_unavailable', 'auth_required'].includes(body.status)) {
+    body = { ...body, error: body.status, status: 'failed' };
+  }
+  const repairing = (r) => r.state.status === 'succeeded' && r.successProjectionPending && body.status === 'succeeded';
+  if (finished(current) && !repairing(current)) return response(409, { error: 'operation_terminal' });
+  if (!OPERATION_STATUSES.has(body.status) || !safeOperationStatus(body, current)) return response(400, { error: 'invalid_status' });
+  const next = await store.updateGithubOperation(record.operationId, (r) => {
+    if (repairing(r)) return r;
+    if (finished(r)) return null;
+    if (r.state.status === 'code_ready' && body.status === 'pending') return r;
+    return { ...r, state: safeOperationStatus(body, r), ...(body.status === 'succeeded' ? {
+      successProjectionPending: true, successProjectionAt: new Date().toISOString(),
+    } : {}) };
+  });
+  if (!next) return response(409, { error: 'operation_terminal' });
+  if (next.state.status === 'succeeded') {
+    if (!await projectGithubSuccess(store, next, member)) return response(200, { ok: true, warning: 'status_dispatch_failed' });
+  }
+  return response(200, { ok: true });
+}
+async function handleGithubStatus(request) {
+  const host = await authenticatedHost(request);
+  if (host.error) return host.error;
+  const { store, auth } = host;
+  const body = await bodyOf(request);
+  const repo = normalizeRepo(body?.repo);
+  if (!body || !validId(body.sessionId) || !isValidProfileId(body.profileId) || !repo
+    || !PROFILE_STATUSES.has(body.status)) return response(400, { error: 'invalid_status' });
+  if (body.hostId !== undefined && body.hostId !== auth.hostId) return response(404, { error: 'session_not_found' });
+  const session = await store.getSession(body.sessionId);
+  const member = session && findMemberById(session.memberId);
+  if (!member || member.role !== 'owner' || !await sessionForOwner(store, member, body.sessionId, auth.hostId)
+    || !await hostForOwner(store, member, auth.hostId)) return response(404, { error: 'session_not_found' });
+  const lease = await store.claimGithubStatus(auth.hostId, body.sessionId, body.profileId, repo);
+  if (!lease) return response(200, { ok: true, deduped: true });
+  const payload = { sessionId: body.sessionId, hostId: auth.hostId, profileId: body.profileId, repo, status: body.status,
+    ...(body.status === 'authenticated' && safeLogin(body.login) ? { login: safeLogin(body.login) } : {}) };
+  let sent = false;
+  try {
+    const envelope = await persistStatusEnvelope(store, member, payload);
+    if (!envelope) return response(404, { error: 'session_not_found' });
+    try {
+      const result = await sendToGroup({ group: sessionGroup(body.sessionId), message: envelope });
+      sent = result.sent === true;
+    } catch { /* HTTP fallback retains the safe envelope; release the lease for transport retries. */ }
+  } finally { await store.finishGithubStatus(lease, sent); }
+  return sent ? response(200, { ok: true, deduped: false }) : response(503, { error: 'status_dispatch_failed' });
+}
+
+for (const [name, methods, route, handler] of [
+  ['githubConfig', ['GET'], 'github-auth/config', handleGetGithubConfig],
+  ['githubBindings', ['PUT'], 'github-auth/bindings', handlePutGithubBindings],
+  ['githubLogin', ['POST'], 'github-auth/hosts/{hostId}/login', handleGithubLogin],
+  ['githubAction', ['POST'], 'github-auth/hosts/{hostId}/action', handleGithubAction],
+  ['githubCancel', ['POST'], 'github-auth/hosts/{hostId}/operations/{opId}/cancel', handleCancelGithubOperation],
+  ['githubOperation', ['GET'], 'github-auth/operations/{opId}', handleGetGithubOperation],
+  ['githubUpdate', ['POST'], 'github-auth/hosts/{hostId}/operations/{opId}/update', handleUpdateGithubOperation],
+  ['githubStatus', ['POST'], 'github-auth/hosts/{hostId}/status', handleGithubStatus],
+]) app.http(name, { methods, authLevel: 'anonymous', route, handler });
+
+module.exports = {
+  handleGetGithubConfig, handlePutGithubBindings, handleGithubLogin, handleGithubAction,
+  handleGetGithubOperation, handleCancelGithubOperation, handleUpdateGithubOperation, handleGithubStatus,
+};
