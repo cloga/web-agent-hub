@@ -59,7 +59,7 @@ test('timeout detection requires terminal timeout evidence, not an arbitrary fai
   ]) assert.equal(isWorkOrderTimeout(patch), false, JSON.stringify(patch));
 });
 
-test('one automatic continuation retains scope and criteria, selects low load and archives without claiming verified', async () => {
+test('one automatic continuation retains scope and criteria, selects fewer active turns and archives without claiming verified', async () => {
   const f = await fixture();
   const result = await f.run();
   assert.equal(result.handled, true);
@@ -82,6 +82,25 @@ test('one automatic continuation retains scope and criteria, selects low load an
   assert.equal(old.verifiedAt, undefined);
   await f.run();
   assert.equal(f.calls.length, 1);
+});
+
+test('timeout continuation uses active counts, not drain status or legacy limits', async () => {
+  for (const [smaller, larger] of [
+    [{ hostId: 'four', activeTurnsCount: 4, maxRecommendedConcurrency: 4 },
+      { hostId: 'eight', activeTurnsCount: 8, maxRecommendedConcurrency: 32 }],
+    [{ hostId: 'z-draining', activeTurnsCount: 0, busy: true, draining: true },
+      { hostId: 'a-active', activeTurnsCount: 1 }],
+  ]) {
+    const f = await fixture();
+    const result = await f.run({ hosts: [
+      { hostId: 'offline', online: false, activeTurnsCount: 0 },
+      { hostId: 'broken', online: true, health: 'failed', activeTurnsCount: 0 },
+      { ...larger, online: true },
+      { ...smaller, online: true },
+    ] });
+    assert.equal(result.handled, true);
+    assert.equal(f.calls[0].targetHostId, smaller.hostId);
+  }
 });
 
 test('concurrent sweeps consume one durable root budget and dispatch once', async () => {

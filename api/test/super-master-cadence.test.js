@@ -66,6 +66,18 @@ test('disabled switches persist through registration, repeated ticks and other t
   await assert.rejects(setSuperMasterCadence({ store, member, settings: { daily_proactive: 'false' } }), /boolean/);
 });
 
+test('cadence routing does not treat the drain flag as an active turn', async () => {
+  const store = await fixture();
+  await healthyHost(store, 'h2', member.memberId);
+  Object.assign(store.hosts.get('h1'), { activeTurnsCount: 0, draining: true, busy: true });
+  const dispatched = [];
+  await tick({
+    store, nowMs: NOW, members: [{ ...member, allowedHosts: ['h1', 'h2'] }],
+    dispatch: async ({ body }) => { dispatched.push(body.targetHostId); return successfulDispatch(); },
+  });
+  assert.deepEqual(dispatched, ['h1']);
+});
+
 test('scan failure propagates and a later tick recovers without marking failed attempt successful', async () => {
   const store = await fixture();
   const listHosts = store.listHosts.bind(store);

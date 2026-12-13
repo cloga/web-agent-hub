@@ -179,7 +179,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await until(() => h.calls.length === 3);
   });
 
-  test(`${adapterType}: heartbeat reports live and queued load while retaining busy/status`, async (t) => {
+  test(`${adapterType}: heartbeat reports active, queued and draining work`, async (t) => {
     const h = harness(t, adapterType);
     h.start('a', 'a');
     h.start('b', 'b');
@@ -187,10 +187,13 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await h.start('a-next', 'a');
     await h.start('b-next', 'b');
     await h.start('b-third', 'b');
+    h.bridge.setExternalDrainingSessions(['older-session']);
     await h.bridge.sendHeartbeat();
     const body = h.requests.find((req) => req.url.endsWith('/heartbeat')).body;
     assert.equal(body.activeTurnsCount, 2);
     assert.equal(body.queuedTurnsCount, 3);
+    assert.deepEqual([...body.activeSessionIds].sort(), ['older-session', 'room']);
+    assert.deepEqual(body.drainingSessionIds, ['older-session']);
     assert.equal(body.busy, true);
     assert.equal(body.status, 'busy');
   });
@@ -240,23 +243,14 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   });
 }
 
-test('heartbeat capacity accepts only integer environment values in 1..32, defaults to 4 and warns on invalid values', async (t) => {
-  const previous = process.env.HUB_MAX_CONCURRENT_TURNS;
-  t.after(() => {
-    if (previous === undefined) delete process.env.HUB_MAX_CONCURRENT_TURNS;
-    else process.env.HUB_MAX_CONCURRENT_TURNS = previous;
-  });
-  for (const value of [undefined, '1', '32', '8', '', '0', '33', '-1', '1.5', '4x', '1e1', 'Infinity']) {
-    if (value === undefined) delete process.env.HUB_MAX_CONCURRENT_TURNS;
-    else process.env.HUB_MAX_CONCURRENT_TURNS = value;
-    const h = harness(t, 'copilot-cli');
+test('both adapters report objective heartbeat counters without an artificial limit', async (t) => {
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const h = harness(t, adapterType);
     await h.bridge.sendHeartbeat();
     const body = h.requests.find((req) => req.url.endsWith('/heartbeat')).body;
-    const valid = ['1', '32', '8'].includes(value);
-    assert.equal(body.maxRecommendedConcurrency, valid ? Number(value) : 4, `value ${value}`);
+    assert.equal(Object.hasOwn(body, 'maxRecommendedConcurrency'), false);
     assert.equal(body.activeTurnsCount, 0);
     assert.equal(body.queuedTurnsCount, 0);
     assert.equal(body.busy, false);
-    assert.equal(h.warnings.some((warning) => warning.includes('HUB_MAX_CONCURRENT_TURNS')), value !== undefined && !valid);
   }
 });

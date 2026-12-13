@@ -515,9 +515,9 @@ test('verifier preserves isolation and capability gates while ranking capacity b
   const choose = (list) => verifier.selectVerifierHost({
     hosts: list, workOrder: { targetHostIds: ['executor'] }, preferredHostId: 'small',
   });
-  assert.equal(choose(hosts).hostId, 'large');
+  assert.equal(choose(hosts).hostId, 'small');
   assert.equal(choose([...hosts, host('idle', 0, 4)]).hostId, 'idle');
-  assert.equal(choose([hosts[0], hosts[3]]).hostId, 'full', 'Independent hosts remain preferred even when saturated');
+  assert.equal(choose([hosts[0], hosts[3]]).hostId, 'full', 'Independence remains preferred regardless of active turn count');
   assert.equal(choose([hosts[2], { ...host('bad', 0, 4), sdkAvailable: false }]).hostId, 'large');
   assert.equal(choose([hosts[2], { ...host('bad', 0, 4), readonlyCapable: false }]).hostId, 'large');
   assert.equal(choose([hosts[0], { ...hosts[1], activeTurnsCount: 4 }, hosts[2]]).hostId, 'large');

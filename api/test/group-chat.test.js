@@ -68,26 +68,26 @@ test('group lead election and healthy fallback use capacity without losing parti
   const hosts = [
     { hostId: 'small', activeTurnsCount: 1, maxRecommendedConcurrency: 4 },
     { hostId: 'large', activeTurnsCount: 2, maxRecommendedConcurrency: 16 },
-    { hostId: 'full', activeTurnsCount: 1, maxRecommendedConcurrency: 1 },
+    { hostId: 'full', activeTurnsCount: 4, maxRecommendedConcurrency: 1 },
     { hostId: 'bad', activeTurnsCount: 0, health: 'failed' },
   ];
   const hostMap = new Map(hosts.map((host) => [host.hostId, { ...host, lastSeenAt: new Date().toISOString() }]));
-  assert.equal(pickRandomLeadHost(participants, hostMap, { participantConfigs }), 'large-role');
+  assert.equal(pickRandomLeadHost(participants, hostMap, { participantConfigs }), 'small-role');
   const choose = (batchSnapshot = {}) => selectFallbackLeadHost({
     leadHostId: 'former', hostMap, nodeMap: new Map(), batchSnapshot,
     initiator: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
     participantInfos: participants.map((participantId) => ({ participantId, hostId: participantConfigs[participantId].hostId })),
   });
-  assert.equal(choose().participantId, 'large-role');
+  assert.equal(choose().participantId, 'small-role');
   assert.equal(choose({ tasks: {
     small: { participantId: 'small-role', status: 'completed' },
     large: { participantId: 'large-role', status: 'completed' },
-  } }).participantId, 'large-role');
+  } }).participantId, 'small-role');
   hostMap.get('small').activeTurnsCount = 0;
   assert.equal(choose().hostId, 'small');
   assert.equal(choose({ tasks: {
     full: { participantId: 'full-role', status: 'completed' },
-  } }).hostId, 'small', 'A completed but saturated worker must not override idle capacity');
+  } }).hostId, 'small', 'A completed worker with more active turns must not displace an idle worker');
   hostMap.get('small').controlPlane = { sdkAvailable: false, sdkStatus: 'missing' };
   assert.equal(pickRandomLeadHost(participants, hostMap, { participantConfigs }), 'small-role');
   assert.equal(choose().hostId, 'small', 'Unrestricted ACP/CLI execution must not require the SDK');

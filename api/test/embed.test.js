@@ -153,7 +153,7 @@ test('automatic embed fallback enforces execution health before capacity and pre
     { hostId: 'small', online: true, activeTurnsCount: 1, maxRecommendedConcurrency: 4, workspaceTree },
     { hostId: 'large', online: true, activeTurnsCount: 2, maxRecommendedConcurrency: 16, workspaceTree },
   ];
-  assert.equal(buildEmbedSitePayload({ site, mergedHosts }).site.defaultHostId, 'large');
+  assert.equal(buildEmbedSitePayload({ site, mergedHosts }).site.defaultHostId, 'small');
   assert.equal(buildEmbedSitePayload({ site: { ...site, defaultHostId: 'small' }, mergedHosts }).site.defaultHostId, 'small');
   assert.equal(buildEmbedSitePayload({ site: { ...site, defaultHostId: 'bad' }, mergedHosts }).site.defaultHostId, 'bad');
   const unavailable = buildEmbedSitePayload({ site, mergedHosts: mergedHosts.slice(0, 1) });

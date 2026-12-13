@@ -112,7 +112,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
     if (azureJs) await evaluate(azureJs);
     if (inboxJs) await evaluate(inboxJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
-      state, renderSessions, renderHosts, hostTooltip, hostCapacityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
+      state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
       renderMessages, handleHubEvent, upsertSessionStream, loadMessages, loadEarlierMessages, boundMessageWindow,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
       renderHostUpdateBanner,
@@ -180,7 +180,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       // Exercise the real drawer width on phones, not a smaller synthetic sidebar.
       const metrics = await evaluate(`(() => {
         const q = (selector) => document.querySelector(selector);
-        const { state, hostCapacityLabel } = layoutFixture;
+        const { state, hostActivityLabel } = layoutFixture;
         for (const host of state.hosts) {
           const name = [...document.querySelectorAll('.agent-name')].find((el) => el.textContent === String(host.displayName));
           const row = name.closest('.agent-header');
@@ -192,8 +192,8 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
             throw new Error('Sidebar tooltips must identify ' + host.hostId + ' exactly once');
           }
           const secondary = [...name.parentElement.children].slice(1);
-          if (host.online ? secondary.length !== 1 || secondary[0].textContent !== hostCapacityLabel(host) : secondary.length) {
-            throw new Error('Host tooltips must not change the original capacity row or add an offline row');
+          if (host.online ? secondary.length !== 1 || secondary[0].textContent !== hostActivityLabel(host) : secondary.length) {
+            throw new Error('Host tooltips must not change the activity row or add an offline row');
           }
         }
         const rows = [...document.querySelectorAll('.workspace-sessions .tree-session-row')];
@@ -307,25 +307,27 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
         }
       }
       await evaluate(`(() => {
-        const { state, renderSessions, renderHosts, hostCapacityLabel } = layoutFixture;
+        const { state, renderSessions, renderHosts, hostActivityLabel } = layoutFixture;
         const host = state.hosts[0];
-        const previous = { active: host.activeTurnsCount, max: host.maxRecommendedConcurrency, theme: document.documentElement.dataset.theme };
+        const previous = { active: host.activeTurnsCount, theme: document.documentElement.dataset.theme };
         for (const theme of ['tech', 'business', 'playful']) {
           document.documentElement.dataset.theme = theme;
-          for (const [active, expected] of [[0, '在线'], [1, '运行 1/4'], [4, '高负载 4/4']]) {
+          for (const [active, expected] of [[0, '在线'], [1, '运行 1'], [4, '运行 4'], [8, '运行 8'], [16, '运行 16']]) {
             host.activeTurnsCount = active;
-            host.maxRecommendedConcurrency = 4;
             renderHosts();
             renderSessions();
-            if (hostCapacityLabel(host) !== expected) throw new Error('Incorrect host capacity label');
-            const label = [...document.querySelectorAll('.agent-type-pill')].find((el) => el.textContent === expected);
-            if (active && !label) throw new Error('Missing visible capacity label');
-            if (label && label.scrollWidth > label.clientWidth + 1) throw new Error('Capacity label overflow');
-            if (document.documentElement.scrollWidth > innerWidth) throw new Error('Capacity page overflow');
+            if (hostActivityLabel(host) !== expected) throw new Error('Incorrect host activity label');
+            const name = [...document.querySelectorAll('.agent-name')].find((el) => el.textContent === host.displayName);
+            if (!name) throw new Error('Missing host activity row');
+            const labels = name.closest('.agent-header').querySelectorAll('.agent-type-pill');
+            if (labels.length !== Number(active > 0) || (active && labels[0].textContent !== expected)) {
+              throw new Error('Incorrect visible host activity');
+            }
+            if (active && labels[0].scrollWidth > labels[0].clientWidth + 1) throw new Error('Activity label overflow');
+            if (document.documentElement.scrollWidth > innerWidth) throw new Error('Activity page overflow');
           }
         }
         host.activeTurnsCount = previous.active;
-        host.maxRecommendedConcurrency = previous.max;
         if (previous.theme) document.documentElement.dataset.theme = previous.theme;
         else document.documentElement.removeAttribute('data-theme');
         renderHosts();

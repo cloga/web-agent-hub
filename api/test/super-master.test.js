@@ -266,6 +266,12 @@ test('strict API gates and explicit workspace selection apply equally to both ad
       assert.equal(exact.status, 201);
       assert.equal(exact.jsonBody.workOrder.configSnapshot.nodes.worker.workspaceId, 'managed:hub');
       assert.equal(exact.jsonBody.workOrder.configSnapshot.nodes.worker.matchedGit.pushHealth, 'ok');
+      for (const activeTurnsCount of [4, 8, 16]) {
+        await store.upsertHost({ hostId: 'worker', activeTurnsCount });
+        const result = await dispatch();
+        assert.equal(result.status, 201, `${adapterType} with ${activeTurnsCount} active turns`);
+        assert.deepEqual(result.jsonBody.workOrder.targetHostIds, ['worker']);
+      }
       for (const taskType of ['research', 'review']) {
         assert.equal((await dispatch({ taskType, executionMode: 'readonly', workspaceId: 'normal', acceptanceCriteria: [] })).status, 201);
       }
@@ -518,33 +524,38 @@ test('escalation API enforces fresh target liveness, persists bounded metadata a
   }
 });
 
-test('directory capacity stays compact below 25KB and automatic Super Master placement uses utilization', async (t) => {
-  const { store, cookie, session } = await createAskFixture(t, ['saturated', 'available', 'larger', 'no-sdk']);
+test('directory reports counts without limits and Super Master placement accepts 4, 8 and 16 active turns', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['four', 'eight', 'sixteen', 'no-sdk']);
   const cases = [
-    ['saturated', 4, 4], ['available', 1, 4], ['larger', 2, 16], ['no-sdk', 0, 4],
+    ['four', 4, 4], ['eight', 8, 32], ['sixteen', 16, 32], ['no-sdk', null, 4],
   ];
   for (const [hostId, activeTurnsCount, maxRecommendedConcurrency] of cases) {
     await store.upsertHost({
       hostId, adapterType: 'copilot-cli', activeTurnsCount, maxRecommendedConcurrency,
-      ...(hostId === 'no-sdk' ? { controlPlane: { sdkAvailable: false } } : {}),
+      ...(hostId === 'no-sdk' ? { busy: true, controlPlane: { sdkAvailable: false } } : {}),
     });
   }
   const result = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   assert.equal(result.status, 200);
   assert.ok(Buffer.byteLength(JSON.stringify(result.jsonBody), 'utf8') <= 25000);
-  for (const [hostId, active, max] of cases) {
+  for (const [hostId, active] of cases) {
     const card = result.jsonBody.agents.find((agent) => agent.hostId === hostId);
     assert.equal(card.activeTurnsCount, active);
-    assert.equal(card.maxConcurrency, max);
-    assert.equal(card.busy, active > 0);
-    assert.equal(card.loadState, !active ? 'idle' : active < max ? 'available' : 'saturated');
+    assert.equal(card.busy, active === null || active > 0);
+    for (const field of ['maxRecommendedConcurrency', 'maxConcurrency', 'loadState']) {
+      assert.equal(Object.hasOwn(card, field), false, field);
+    }
   }
   await store.deleteSession(session.sessionId);
-  const created = await handleCreateSession(makeReq({
-    headers: { cookie }, body: { isSuperMaster: true, title: 'Capacity placement' },
-  }));
-  assert.equal(created.status, 201);
-  assert.equal(created.jsonBody.session.hostId, 'larger');
+  for (const [hostId, active] of cases.slice(0, 3)) {
+    const created = await handleCreateSession(makeReq({
+      headers: { cookie }, body: { isSuperMaster: true, title: `${active} active turns` },
+    }));
+    assert.equal(created.status, 201);
+    assert.equal(created.jsonBody.session.hostId, hostId);
+    await store.deleteSession(created.jsonBody.session.sessionId);
+    await store.deleteHost(hostId);
+  }
 });
 
 test('directory controlPlane uses server-derived capabilities and allowlisted heartbeat telemetry for both adapters', async (t) => {
@@ -1223,7 +1234,9 @@ test('24 live orders preserve every online capability card under heavy metadata 
     assert.equal(card.workspaces.length, 5);
     assert.ok(card.workspaces.every((ws) => ws.git.canGitPush && ws.git.canCreatePr));
     assert.equal(card.mcpSummary.total, 20);
-    assert.ok(['busy', 'idle'].includes(card.loadState));
+    assert.equal(card.busy, card.activeTurnsCount > 0);
+    assert.equal(Object.hasOwn(card, 'loadState'), false);
+    assert.equal(Object.hasOwn(card, 'maxConcurrency'), false);
   }
   t.diagnostic(`12 online nodes + 24 live orders: ${Buffer.byteLength(JSON.stringify(response.jsonBody))} UTF-8 bytes`);
 });

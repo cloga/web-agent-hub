@@ -247,7 +247,7 @@ function pickRandomLineup({ availableAgents = [], aiCount = 4 } = {}) {
       persona: p.name,
       personaHint: p.hint,
     });
-    agent.activeTurnsCount += 1;
+    agent.activeTurnsCount = (agent.activeTurnsCount ?? Number(agent.busy)) + 1;
   }
   return chosen;
 }
