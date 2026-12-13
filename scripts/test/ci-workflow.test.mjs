@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 
 const read = (file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -10,15 +13,20 @@ const jobs = new Map([...jobBody.matchAll(/^ {2}([\w-]+):\n([\s\S]*?)(?=^ {2}[\w
   .map(([, name, config]) => [name, config]));
 const runLine = /^        run: node scripts\/verify-ci-local\.mjs --fast-stages=([\w,-]+)$/gm;
 const guardrailStages = ['adapters', 'web', 'guardrails', 'repo-contract', 'web-api-contracts'];
+const browserJobs = [
+  ['browser-ux-probes', 'browser-probes', false],
+  ['browser-ux-auth', 'browser-auth', false],
+  ['browser-ux-suites', 'browser-suites', true],
+];
 
-test('CI retains its workflow identity and has three independent hosted jobs', () => {
+test('CI retains its workflow identity and has five independent hosted jobs', () => {
   assert.equal(header.trimEnd(), [
     'name: CI', '', 'on:', '  push:', '    branches: [main]', '  pull_request:', '',
     'permissions:', '  contents: read', '', 'concurrency:',
     '  group: ${{ github.workflow }}-${{ github.ref }}',
     "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}",
   ].join('\n'));
-  assert.deepEqual([...jobs.keys()].sort(), ['adapters-guardrails', 'api-unit', 'browser-ux']);
+  assert.deepEqual([...jobs.keys()].sort(), ['adapters-guardrails', 'api-unit', 'browser-ux-auth', 'browser-ux-probes', 'browser-ux-suites']);
   assert.doesNotMatch(jobBody, /\b(?:pull_request_target|secrets)\b|^ {4}(?:needs|if|permissions|continue-on-error):/m);
   for (const [name, config] of jobs) {
     assert.match(config, /^ {4}runs-on: ubuntu-24\.04$/m, name);
@@ -33,38 +41,46 @@ test('CI retains its workflow identity and has three independent hosted jobs', (
 
 test('npm and Chromium caches preserve pinned installs and system dependencies', () => {
   const api = jobs.get('api-unit');
-  const browser = jobs.get('browser-ux');
-  for (const config of [api, browser]) {
-    assert.match(config, /^          cache: 'npm'$/m);
-    assert.match(config, /npm --prefix api ci --no-audit --no-fund/);
-  }
+  assert.match(api, /^          cache: 'npm'$/m);
+  assert.match(api, /npm --prefix api ci --no-audit --no-fund/);
   assert.match(api, /^          cache-dependency-path: api\/package-lock\.json$/m);
-  assert.match(browser, /cache-dependency-path: \|\n            api\/package-lock\.json\n            scripts\/ux-probe\/package-lock\.json\n/);
-  assert.match(browser, /npm --prefix scripts\/ux-probe ci --no-audit --no-fund/);
-  assert.ok(browser.includes([
-    '',
-    '        id: playwright-cache',
-    '        uses: actions/cache@v4',
-    '        with:',
-    '          path: ${{ runner.temp }}/wah-ux-browsers',
-    "          key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}",
-    '',
-  ].join('\n')));
-  assert.doesNotMatch(browser, /^\s+restore-keys:/m);
+
   const browserPath = '          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers';
   const cli = '        run: node scripts/ux-probe/node_modules/playwright/cli.js';
-  assert.ok(browser.includes([
-    "        if: steps.playwright-cache.outputs.cache-hit != 'true'",
-    '        env:', browserPath, `${cli} install chromium --only-shell --with-deps`,
-  ].join('\n')));
-  assert.ok(browser.includes([
-    "        if: steps.playwright-cache.outputs.cache-hit == 'true'",
-    `${cli} install-deps chromium`,
-  ].join('\n')));
-  assert.ok(browser.includes([
-    '        env:', browserPath, "          HUB_LOCAL_CI_NO_LOCK: '1'",
-    '        run: node scripts/verify-ci-local.mjs --fast-stages=browser',
-  ].join('\n')));
+  for (const [name, stage, needsApi] of browserJobs) {
+    const browser = jobs.get(name);
+    assert.match(browser, /^          cache: 'npm'$/m, name);
+    if (needsApi) {
+      assert.match(browser, /cache-dependency-path: \|\n            api\/package-lock\.json\n            scripts\/ux-probe\/package-lock\.json\n/, name);
+      assert.match(browser, /npm --prefix api ci --no-audit --no-fund/, name);
+    } else {
+      assert.match(browser, /^          cache-dependency-path: scripts\/ux-probe\/package-lock\.json$/m, name);
+      assert.doesNotMatch(browser, /npm --prefix api ci/, name);
+    }
+    assert.match(browser, /npm --prefix scripts\/ux-probe ci --no-audit --no-fund/, name);
+    assert.ok(browser.includes([
+      '',
+      '        id: playwright-cache',
+      '        uses: actions/cache@v4',
+      '        with:',
+      '          path: ${{ runner.temp }}/wah-ux-browsers',
+      "          key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}",
+      '',
+    ].join('\n')), name);
+    assert.doesNotMatch(browser, /^\s+restore-keys:/m, name);
+    assert.ok(browser.includes([
+      "        if: steps.playwright-cache.outputs.cache-hit != 'true'",
+      '        env:', browserPath, `${cli} install chromium --only-shell --with-deps`,
+    ].join('\n')), name);
+    assert.ok(browser.includes([
+      "        if: steps.playwright-cache.outputs.cache-hit == 'true'",
+      `${cli} install-deps chromium`,
+    ].join('\n')), name);
+    assert.ok(browser.includes([
+      '        env:', browserPath, "          HUB_LOCAL_CI_NO_LOCK: '1'",
+      `        run: node scripts/verify-ci-local.mjs --fast-stages=${stage}`,
+    ].join('\n')), name);
+  }
 });
 
 test('the shards preserve all six stages and the single API browser test file', () => {
@@ -75,30 +91,99 @@ test('the shards preserve all six stages and the single API browser test file', 
   }));
   assert.deepEqual(selectors.get('api-unit'), ['api']);
   assert.deepEqual(selectors.get('adapters-guardrails'), guardrailStages);
-  assert.deepEqual(selectors.get('browser-ux'), ['browser']);
+  for (const [name, stage] of browserJobs) {
+    assert.deepEqual(selectors.get(name), [stage]);
+  }
 
   assert.deepEqual([...runner.matchAll(/await stage\((\d), /g)].map(([, n]) => n), ['1', '2', '3', '4', '5', '6']);
   assert.match(runner, /const apiBrowserTest = 'chat-rendering\.test\.js';/);
+  assert.match(runner, /const authBrowserTest = 'github-auth-ui\.test\.mjs';/);
   assert.match(runner, /const browserPrefix = 'real browser:';/);
+  assert.match(runner, /const wantsBrowser = wants\('browser', 'browser-probes', 'browser-auth', 'browser-suites'\);/);
+  assert.match(runner, /const isFastNonBrowser = Boolean\(selection && !wantsBrowser\);/);
   assert.match(runner, /--test-name-pattern=\^\$\{browserPrefix\}[\s\S]*?--test-skip-pattern=\^\$\{browserPrefix\}/);
   assert.match(runner, /if \(wants\('api'\)\) files\.push\(\.\.\.listTests\('api\/test', '\.test\.js'\)\)/);
-  assert.match(runner, /if \(wants\('browser'\)\) names\.add\(apiBrowserTest\)/);
+  assert.match(runner, /const apiBrowser = wants\('browser', 'browser-suites'\);/);
+  assert.match(runner, /if \(apiBrowser\) names\.add\(apiBrowserTest\)/);
   const apiTests = readdirSync(new URL('../../api/test/', import.meta.url)).filter((file) => file.endsWith('.test.js'));
   assert.deepEqual(apiTests.filter((file) => read(`api/test/${file}`).includes('real browser:')), ['chat-rendering.test.js']);
 
   for (const stage of [2, 3, 4]) {
     assert.ok(runner.includes(`if (wants('adapters')) await stage(${stage},`));
   }
-  assert.match(runner, /wants\('web', 'browser'\)\) await stage\(5,/);
-  assert.match(runner, /'verify-web-mobile\.mjs'\), \.\.\.\(!wants\('browser'\) \? \['--static-only'\] : \[\]\)/);
-  assert.match(runner, /if \(wants\('browser'\)\) await runNode\(\[path\.join\(root, 'scripts', 'verify-post-deploy-ux\.mjs'\)\]\)/);
-  const stage6 = runner.match(/^  if \(wants\('web', 'guardrails', 'browser', 'repo-contract', 'web-api-contracts'\)\) await stage\(6,[\s\S]*?^  \}\);$/m)?.[0];
+  assert.match(runner, /const browserProbes = wants\('browser', 'browser-probes'\);/);
+  assert.match(runner, /if \(wants\('web'\) \|\| browserProbes\) await stage\(5,/);
+  assert.match(runner, /'verify-web-mobile\.mjs'\), \.\.\.\(!browserProbes \? \['--static-only'\] : \[\]\)/);
+  assert.match(runner, /if \(browserProbes\) await runNode\(\[path\.join\(root, 'scripts', 'verify-post-deploy-ux\.mjs'\)\]\)/);
+  const stage6 = runner.match(/^  if \(wants\('web', 'guardrails', 'repo-contract', 'web-api-contracts'\) \|\| browserAuth \|\| browserSuites\) await stage\(6,[\s\S]*?^  \}\);$/m)?.[0];
   assert.ok(stage6, 'Stage 6 must run on both the browser and guardrails shards');
   assert.match(stage6, /listTests\('scripts\/test', '\.test\.mjs'\)\.filter/);
-  assert.match(stage6, /if \(browserTests\.has\(name\)\) return wants\('browser'\)/);
+  assert.match(stage6, /if \(browserTests\.has\(name\)\) return name === authBrowserTest \? browserAuth : browserSuites/);
   assert.match(stage6, /if \(harnessTests\.has\(name\)\) return wants\('guardrails'\)/);
   assert.match(stage6, /return wants\('web'\) \|\| \(wants\('web-api-contracts'\) && webApiContracts\.has\(name\)\)/);
   assert.match(stage6, /if \(wants\('web'\)\) tests\.push\(\.\.\.listTests\('web', '\.test\.mjs'\)\)/);
   assert.match(stage6, /^      await runNode\(\[\.\.\.testArgs, \.\.\.tests\], testEnv\);$/m);
   assert.match(stage6, /if \(wants\('guardrails', 'repo-contract'\)\) await runNode\(\[path\.join\(root, 'scripts', 'verify-repo-guardrails\.mjs'\)\]\)/);
+});
+
+test('the three browser sub-shards form an exact disjoint union of --fast-stages=browser', (t) => {
+  const browserSetMatch = runner.match(/const browserTests = new Set\(\[([\s\S]*?)\]\);/);
+  assert.ok(browserSetMatch, 'browserTests set must exist');
+  const scriptTests = new Set(readdirSync(new URL('./', import.meta.url)).filter((f) => f.endsWith('.test.mjs')));
+  const declaredBrowserTests = [
+    ...[...browserSetMatch[1].matchAll(/'([^']+\.test\.mjs)'/g)].map(([, file]) => file),
+    ...(browserSetMatch[1].includes('authBrowserTest') ? ['github-auth-ui.test.mjs'] : []),
+  ].sort();
+  assert.ok(declaredBrowserTests.includes('github-auth-ui.test.mjs'), 'authBrowserTest must be in browserTests');
+  for (const file of declaredBrowserTests) {
+    assert.ok(scriptTests.has(file), `browserTests entry missing on disk: ${file}`);
+  }
+
+  const cwd = mkdtempSync(path.join(tmpdir(), 'wah-ci-browser-split-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const dir of ['scripts/lib', 'scripts/test', 'api/test', 'web', 'home']) {
+    mkdirSync(path.join(cwd, dir), { recursive: true });
+  }
+  for (const file of ['verify-ci-local.mjs', 'lib/local-ci-lock.mjs']) {
+    copyFileSync(new URL(`../${file}`, import.meta.url), path.join(cwd, 'scripts', file));
+  }
+  writeFileSync(path.join(cwd, 'api/test/chat-rendering.test.js'), [
+    "const test = require('node:test');",
+    "test('API unit case', () => console.log('MARKER:api-unit'));",
+    "test('real browser: API rendering', () => console.log('MARKER:api-browser'));",
+  ].join('\n'));
+  writeFileSync(path.join(cwd, 'scripts/verify-web-mobile.mjs'),
+    "console.log(process.argv.includes('--static-only') ? 'MARKER:web-mobile-static' : 'MARKER:web-mobile-browser');");
+  writeFileSync(path.join(cwd, 'scripts/verify-post-deploy-ux.mjs'), "console.log('MARKER:post-deploy-ux');");
+  for (const file of declaredBrowserTests) {
+    writeFileSync(path.join(cwd, 'scripts/test', file), `console.log('MARKER:suite:${file}');`);
+  }
+  writeFileSync(path.join(cwd, 'scripts/test/web-experience.test.mjs'), "console.log('MARKER:web-unit');");
+
+  const home = path.join(cwd, 'home');
+  const env = { ...process.env, HOME: home, USERPROFILE: home, HUB_LOCAL_CI_NO_LOCK: '1' };
+  delete env.NODE_TEST_CONTEXT;
+  const runStage = (stage) => {
+    const res = spawnSync(process.execPath, [path.join(cwd, 'scripts/verify-ci-local.mjs'), `--fast-stages=${stage}`],
+      { cwd, env, encoding: 'utf8' });
+    assert.equal(res.status, 0, `${stage} failed: ${res.stderr}`);
+    return [...res.stdout.matchAll(/^(?:# )?MARKER:(.+)$/gm)].map(([, marker]) => marker).sort();
+  };
+
+  const probes = runStage('browser-probes');
+  const auth = runStage('browser-auth');
+  const suites = runStage('browser-suites');
+  const fullBrowser = runStage('browser');
+  const webOnly = runStage('web');
+
+  assert.deepEqual(probes, ['post-deploy-ux', 'web-mobile-browser']);
+  assert.deepEqual(auth, ['suite:github-auth-ui.test.mjs']);
+  assert.deepEqual(suites, [
+    'api-browser',
+    ...declaredBrowserTests.filter((f) => f !== 'github-auth-ui.test.mjs').map((f) => `suite:${f}`),
+  ].sort());
+  const combined = [...probes, ...auth, ...suites];
+  assert.equal(new Set(combined).size, combined.length, 'browser sub-shards must be pairwise disjoint');
+  assert.deepEqual(combined.sort(), fullBrowser, 'union of browser sub-shards must equal --fast-stages=browser');
+  assert.deepEqual(webOnly, ['web-mobile-static', 'web-unit']);
 });
