@@ -823,6 +823,17 @@ function sanitizeAutoUpdateError(value) {
   return redact(text.trim(), 160).trimEnd();
 }
 
+function normalizeUpdateCheckedAt(value) {
+  if (typeof value !== 'string' || value.length > 40
+    || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)) return null;
+  const timestamp = Date.parse(value);
+  const day = value.slice(0, 10);
+  const midnight = new Date(`${day}T00:00:00Z`);
+  if (!Number.isFinite(timestamp) || !Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) return null;
+  const iso = new Date(timestamp).toISOString();
+  return iso.length === 24 ? iso : null;
+}
+
 function normalizeHostUpdateOutcome(raw, adapterType) {
   const { lastResult, lastError } = raw;
   const dshOutcomes = {
@@ -835,6 +846,7 @@ function normalizeHostUpdateOutcome(raw, adapterType) {
     ? dshOutcomes[lastResult] : lastResult;
   return {
     ...raw,
+    lastCheckedAt: normalizeUpdateCheckedAt(raw.lastCheckedAt),
     lastResult: UPDATE_RESULTS.has(result) ? result : '',
     lastError: sanitizeAutoUpdateError(lastError) || (result === 'error' && lastResult !== result ? lastResult : ''),
   };
@@ -844,15 +856,10 @@ function normalizeUpdateTelemetry(raw) {
   const telemetry = {};
   const lastResult = raw.updateLastResult;
   const lastError = sanitizeAutoUpdateError(raw.updateLastError);
-  const checkedAt = raw.updateLastCheckedAt;
+  const checkedAt = normalizeUpdateCheckedAt(raw.updateLastCheckedAt);
   if (UPDATE_RESULTS.has(lastResult)) telemetry.updateLastResult = lastResult;
   if (lastError) telemetry.updateLastError = lastError;
-  if (typeof checkedAt === 'string' && checkedAt.length <= 40
-    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(checkedAt)
-    && Number.isFinite(Date.parse(checkedAt))
-    && new Date(`${checkedAt.slice(0, 10)}T00:00:00Z`).toISOString().startsWith(checkedAt.slice(0, 10))) {
-    telemetry.updateLastCheckedAt = new Date(checkedAt).toISOString();
-  }
+  if (checkedAt) telemetry.updateLastCheckedAt = checkedAt;
   if (isAutoUpdateBlockedStatus({ lastResult, lastError })) telemetry.autoUpdateBlocked = true;
   else if (typeof raw.autoUpdateBlocked === 'boolean') {
     telemetry.autoUpdateBlocked = telemetry.updateLastResult ? false : raw.autoUpdateBlocked;
@@ -1045,6 +1052,10 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
         updateLastError: agent.controlPlane.updateLastError || agent.controlPlane.updateLastResult,
       },
     }));
+  }
+  if (overBudget()) {
+    // At this tier, only offline blockers omit the explicit online flag.
+    directory.agents = directory.agents.map((agent) => agent.online ? agent : pick(agent, ['hostId', 'controlPlane']));
   }
   if (overBudget()) {
     directory.activeWorkOrders = directory.activeWorkOrders.map((order) => pick(order, [
@@ -1655,6 +1666,7 @@ module.exports = {
   normalizeEscalationMeta,
   normalizeControlPlaneTelemetry,
   sanitizeAutoUpdateError,
+  normalizeUpdateCheckedAt,
   normalizeHostUpdateOutcome,
   directoryControlPlane,
   compactSuperMasterDirectory,
