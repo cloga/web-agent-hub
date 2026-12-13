@@ -1402,3 +1402,29 @@ test('Phase 1 Master orchestration API: list_agents, delegated dispatch/append/s
   }
 });
 
+test('workOrderPrompt: includes Windows git -h guardrail to prevent browser help popups', () => {
+  const { buildWorkOrderPrompt } = require('../src/lib/workOrders');
+  const implPrompt = buildWorkOrderPrompt({
+    workOrder: {
+      title: '测试派单',
+      prompt: '检查 git 参数',
+      configSnapshot: { executionMode: 'autopilot', taskType: 'implementation' },
+    },
+    nodeSnapshot: {},
+    roomTitle: '测试群',
+  });
+  assert.match(implPrompt, /git <子命令> -h/);
+  assert.match(implPrompt, /--help/);
+
+  const roPrompt = buildWorkOrderPrompt({
+    workOrder: {
+      title: '只读排查',
+      prompt: '核查状态',
+      configSnapshot: { executionMode: 'readonly', taskType: 'readonly' },
+    },
+    nodeSnapshot: {},
+    roomTitle: '测试群',
+  });
+  assert.match(roPrompt, /git <子命令> -h/);
+});
+
