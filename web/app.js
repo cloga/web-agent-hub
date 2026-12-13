@@ -3617,9 +3617,9 @@
 
   function isHostAutoUpdateBlocked(host) {
     const { lastResult, lastError, blockedWithoutResult } = getHostUpdateOutcome(host);
+    const routineDelay = lastError === 'active-turns' || lastError === 'busy-or-stopped';
     return lastResult === 'error' || lastResult === 'rolled-back'
-      || (lastResult === 'skipped' && Boolean(lastError) && !['active-turns', 'busy-or-stopped'].includes(lastError))
-      || blockedWithoutResult === true;
+      || (!routineDelay && ((lastResult === 'skipped' && Boolean(lastError)) || blockedWithoutResult === true));
   }
 
   function hostUpdateBlockReason(host) {

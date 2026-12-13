@@ -811,9 +811,13 @@ const UPDATE_RESULTS = new Set([
   'idle', 'up-to-date', 'updated', 'updating', 'skipped', 'deferred', 'error', 'rolled-back', 'unmanaged', 'unknown',
 ]);
 
+function isRoutineUpdateDelay(reason) {
+  return reason === 'active-turns' || reason === 'busy-or-stopped';
+}
+
 function isAutoUpdateBlockedStatus({ lastResult, lastError } = {}) {
   return lastResult === 'error' || lastResult === 'rolled-back'
-    || (lastResult === 'skipped' && Boolean(lastError) && !['active-turns', 'busy-or-stopped'].includes(lastError));
+    || (lastResult === 'skipped' && Boolean(lastError) && !isRoutineUpdateDelay(lastError));
 }
 
 function sanitizeAutoUpdateError(value) {
@@ -862,7 +866,7 @@ function normalizeUpdateTelemetry(raw) {
   if (checkedAt) telemetry.updateLastCheckedAt = checkedAt;
   if (isAutoUpdateBlockedStatus({ lastResult, lastError })) telemetry.autoUpdateBlocked = true;
   else if (typeof raw.autoUpdateBlocked === 'boolean') {
-    telemetry.autoUpdateBlocked = telemetry.updateLastResult ? false : raw.autoUpdateBlocked;
+    telemetry.autoUpdateBlocked = raw.autoUpdateBlocked && !telemetry.updateLastResult && !isRoutineUpdateDelay(lastError);
   }
   return telemetry;
 }
@@ -1117,7 +1121,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     }
     const reasons = [];
     const reasonIndexes = new Map();
-    for (const [reason, count] of agentsByReason) {
+    for (const [reason, count] of [...agentsByReason].sort((a, b) => b[1] - a[1])) {
       if (count < 2) continue;
       const inlineBytes = Buffer.byteLength(JSON.stringify({ updateLastError: reason }));
       const refBytes = Buffer.byteLength(JSON.stringify({ updateLastErrorRef: reasons.length }));
@@ -1139,13 +1143,15 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
   setAgentsWithReasonTable(agents);
   if (!overBudget()) return true;
 
-  for (const { controlPlane } of offlineBlockers) {
+  let firstShortened = -1;
+  for (const [index, { controlPlane }] of offlineBlockers.entries()) {
     const reason = controlPlane.updateLastError;
     if (!reason) continue;
     const prefix = Array.from(reason).slice(0, 40).join('');
     controlPlane.updateLastError = prefix;
-    if (prefix !== reason) directory.offlineBlockedReasonsTruncated = true;
+    if (prefix !== reason && firstShortened === -1) firstShortened = index;
   }
+  if (firstShortened !== -1) directory.offlineBlockedReasonsTruncated = true;
   setAgentsWithReasonTable(agents);
   if (!overBudget()) return true;
 
@@ -1154,6 +1160,8 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     let remaining = count;
     setAgentsWithReasonTable(agents.filter((agent) => !isOfflineBlocker(agent) || remaining-- > 0));
     directory.omittedOfflineBlockedAgentCount = offlineBlockers.length - count;
+    if (firstShortened !== -1 && count > firstShortened) directory.offlineBlockedReasonsTruncated = true;
+    else delete directory.offlineBlockedReasonsTruncated;
   };
   keepOfflinePrefix(0);
   if (overBudget()) return false;

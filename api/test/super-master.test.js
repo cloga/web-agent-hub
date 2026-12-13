@@ -863,6 +863,11 @@ test('control plane accepts only bounded, single-line update telemetry and detec
       updateLastResult: result, updateLastError: reason, autoUpdateBlocked: true,
     }).autoUpdateBlocked, false);
   }
+  for (const reason of ['active-turns', 'busy-or-stopped']) {
+    assert.equal(normalizeControlPlaneTelemetry({
+      updateLastError: reason, autoUpdateBlocked: true,
+    }).autoUpdateBlocked, false);
+  }
 });
 
 test('invalid update timestamps cannot mask a valid blocker on the heartbeat or directory', async (t) => {
@@ -1122,6 +1127,37 @@ test('directory summarizes offline blocker overflow without evicting online capa
   assert.deepEqual(retained, offline.slice(0, retained.length).map(({ hostId, controlPlane }) => ({
     hostId, controlPlane: { autoUpdateBlocked: true, updateLastError: controlPlane.updateLastError.slice(0, 40) },
   })));
+
+  const indexed = {
+    agents: offline.map(({ hostId }, i) => ({
+      hostId: hostId.padEnd(25, 'x'), online: false, controlPlane: {
+        autoUpdateBlocked: true,
+        updateLastError: `${i < 20 ? `${String(Math.floor(i / 2)).padStart(2, '0')}${sharedPrefix.slice(2)}` : sharedPrefix}${i}`.padEnd(160, 'x'),
+      },
+    })),
+    activeWorkOrders: [], delegatedWorkOrders: [], pendingVerifications: [],
+    groups: [], referenceableSessions: [], scheduledTasks: [],
+  };
+  const hostIds = indexed.agents.map((agent) => agent.hostId);
+  assert.ok(compactSuperMasterDirectory(indexed, new Set()));
+  assert.ok(Buffer.byteLength(JSON.stringify(indexed)) < 25000);
+  assert.deepEqual(indexed.agents.map((agent) => agent.hostId), hostIds);
+  assert.equal(indexed.updateBlockerReasons[indexed.agents.at(-1).controlPlane.updateLastErrorRef], sharedPrefix);
+
+  const orders = Array.from({ length: 180 }, (_, i) => ({
+    workOrderId: `order-${i}`, roomId: 'r'.repeat(i === 0 ? 74 : 54), status: 'running', targetHostId: 'online',
+  }));
+  const noBlockerCardsFit = {
+    ...indexed, agents: structuredClone(offline.slice(0, 98)), activeWorkOrders: orders,
+  };
+  delete noBlockerCardsFit.updateBlockerReasons;
+  delete noBlockerCardsFit.offlineBlockedReasonsTruncated;
+  assert.ok(compactSuperMasterDirectory(noBlockerCardsFit, new Set()));
+  assert.equal(Buffer.byteLength(JSON.stringify(noBlockerCardsFit)), 24999);
+  assert.deepEqual(noBlockerCardsFit.activeWorkOrders, orders);
+  assert.deepEqual(noBlockerCardsFit.agents, []);
+  assert.equal(noBlockerCardsFit.omittedOfflineBlockedAgentCount, 98);
+  assert.equal(noBlockerCardsFit.offlineBlockedReasonsTruncated, undefined);
 });
 
 test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {

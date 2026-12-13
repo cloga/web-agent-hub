@@ -61,6 +61,10 @@ test('same-version update blockers are visible, dismissible, and counted separat
     controlPlane: { autoUpdateBlocked: true, updateLastResult: 'skipped', updateLastError: 'active-turns' } };
   renderHostUpdateBanner(busy);
   assert.equal(banner.classList.contains('hidden'), true);
+  for (const reason of ['active-turns', 'busy-or-stopped']) {
+    renderHostUpdateBanner({ ...busy, controlPlane: { autoUpdateBlocked: true, updateLastError: reason } });
+    assert.equal(banner.classList.contains('hidden'), true);
+  }
   state.hosts = [busy, host, { ...host, updateAvailable: true }];
   renderDevicesUpdateBadge();
   assert.match(els.devicesBtn.title, /1 个宿主机节点可更新.*1 个宿主机节点自动更新受阻/);
