@@ -1182,6 +1182,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const durationMs = body.durationMs != null && Number.isFinite(rawDurationMs) && rawDurationMs >= 0 && rawDurationMs <= 86400000
     ? Math.round(rawDurationMs)
     : null;
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(body.failurePhase) ? body.failurePhase : '';
   const entry = {
     messageId: body.messageId,
     turnId: body.turnId,
@@ -1192,6 +1193,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     toolEvents: Array.isArray(body.toolEvents) ? body.toolEvents : [],
     ...(durationMs !== null ? { durationMs } : {}),
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
+    ...(failurePhase ? { failurePhase } : {}),
+    ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
     ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),
     ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 80) } : {}),
@@ -1873,7 +1876,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   if (body.turnId) {
     await require('./sessionQueue').settleSessionQueue(store, sessionId, [
       body.turnId, ...steeredTurnIds,
-    ], hostAuth.hostId);
+    ], hostAuth.hostId, { receipt: message });
   }
 
   // WorkOrder completion hook: when a backing execution session finishes a turn, update the room WorkOrder
@@ -2327,6 +2330,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       content: prompt,
       attachments,
       ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
+      ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
+      ...(executionMode ? { executionMode } : {}),
       senderType: 'member',
       senderId: member.memberId,
       senderName: member.displayName || member.memberId,
@@ -2716,6 +2721,8 @@ async function submitDirectTurn({
     content: prompt,
     attachments,
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
+    ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
+    ...(executionMode ? { executionMode } : {}),
   });
 
   if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {

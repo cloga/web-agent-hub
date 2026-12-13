@@ -2113,6 +2113,16 @@ html, body {
   overflow-wrap: anywhere;
 }
 
+.system-event-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .error-text {
   margin: 0;
   color: var(--danger);
@@ -5216,6 +5226,66 @@ body.msg-sheet-open {
 
 .queue-header > button {
   flex-shrink: 0;
+}
+
+.queue-paused-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border));
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.queue-paused-info {
+  flex: 1 1 180px;
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.queue-paused-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.queue-recover-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.queue-recover-btn:hover:not(:disabled) {
+  background: var(--surface-muted);
+}
+
+.queue-recover-btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.queue-recover-btn-primary:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--accent);
 }
 
 .queue-list {

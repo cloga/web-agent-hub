@@ -9542,6 +9542,45 @@
     textEl.textContent = String((msg && msg.content) || '').trim();
     strip.appendChild(textEl);
     row.appendChild(strip);
+
+    const activeSessionId = state.activeSessionId;
+    const readonly = isReadonlyWatchSession(getActiveSession());
+    const paused = state.queuePausedMap?.get(activeSessionId) || null;
+    const isFailedSystem = Boolean(msg && msg.role === 'system' && msg.status === 'failed' && msg.turnId);
+    const meta = msg && msg.recoveryMeta && typeof msg.recoveryMeta === 'object' ? msg.recoveryMeta : null;
+    const matchesPaused = Boolean(paused && paused.interruptedTurnId && paused.interruptedTurnId === msg.turnId);
+    const showResume = isFailedSystem && !readonly
+      && (matchesPaused || (meta && meta.canResume !== false && meta.reason !== 'pre_start_auto_retry'));
+    if (showResume) {
+      const actions = document.createElement('div');
+      actions.className = 'system-event-actions';
+      const recovering = Boolean(state.queueRecovering?.has(activeSessionId));
+      const resumeBtn = document.createElement('button');
+      resumeBtn.type = 'button';
+      resumeBtn.className = 'queue-recover-btn queue-recover-btn-primary';
+      resumeBtn.dataset.queueRecover = 'resume_interrupted';
+      resumeBtn.textContent = recovering ? '正在恢复…' : '继续刚才那条';
+      resumeBtn.disabled = recovering;
+      resumeBtn.addEventListener('click', () => {
+        recoverSessionQueue(activeSessionId, 'resume_interrupted', msg.turnId);
+      });
+      actions.appendChild(resumeBtn);
+
+      const hasQueued = state.queuedTurns.some((q) => q.sessionId === activeSessionId);
+      if (matchesPaused || (meta?.paused && hasQueued)) {
+        const skipBtn = document.createElement('button');
+        skipBtn.type = 'button';
+        skipBtn.className = 'queue-recover-btn';
+        skipBtn.dataset.queueRecover = 'skip_and_continue';
+        skipBtn.textContent = '跳过并继续后续队列';
+        skipBtn.disabled = recovering;
+        skipBtn.addEventListener('click', () => {
+          recoverSessionQueue(activeSessionId, 'skip_and_continue', msg.turnId);
+        });
+        actions.appendChild(skipBtn);
+      }
+      row.appendChild(actions);
+    }
     return row;
   }
 
@@ -10943,7 +10982,11 @@
 
   function applyQueueSnapshot(snapshot) {
     state.queueLocks ||= new Map();
+    state.queuePausedMap ||= new Map();
+    const prevPaused = state.queuePausedMap.get(snapshot.sessionId) || null;
+    const nextPaused = snapshot.queuePaused || null;
     state.queueLocks.set(snapshot.sessionId, snapshot.editLock);
+    state.queuePausedMap.set(snapshot.sessionId, nextPaused);
     state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId)
       .concat(snapshot.queuedTurns.map((item) => ({ ...item, sessionId: snapshot.sessionId })));
     if (snapshot.sessionId !== state.activeSessionId) return;
@@ -10957,8 +11000,38 @@
       }
     }
     renderQueueBanner();
+    if (JSON.stringify(prevPaused) !== JSON.stringify(nextPaused) && typeof renderMessages === 'function') {
+      renderMessages();
+    }
     if (snapshot.queueError) queueEditError(`队列暂停：${typeof snapshot.queueError === 'string'
       ? snapshot.queueError : snapshot.queueError.message || '宿主机暂不可用，请稍后重试。'}`);
+  }
+
+  async function recoverSessionQueue(sessionId, action, turnId = '') {
+    if (!sessionId) return;
+    const session = state.sessions.find((item) => item.sessionId === sessionId);
+    if (isReadonlyWatchSession(session)) {
+      queueEditError('只读观战会话不能恢复或修改队列。');
+      return;
+    }
+    state.queueRecovering ||= new Set();
+    if (state.queueRecovering.has(sessionId)) return;
+    state.queueRecovering.add(sessionId);
+    renderQueueBanner();
+    renderMessages();
+    try {
+      await serverQueue.recover(sessionId, action, { turnId });
+      await refreshQueue(sessionId);
+      if (state.activeSessionId === sessionId) {
+        await loadMessages(sessionId, { isPoll: true }).catch(() => {});
+      }
+    } catch (err) {
+      queueEditError(`恢复队列失败：${err && err.message ? err.message : '请稍后重试'}`);
+    } finally {
+      state.queueRecovering.delete(sessionId);
+      renderQueueBanner();
+      renderMessages();
+    }
   }
 
   function queueEditError(message) {
@@ -11072,6 +11145,8 @@
     draggedQueueItem = null;
     const list = state.queuedTurns.filter((q) => q.sessionId === state.activeSessionId);
     const readonly = isReadonlyWatchSession(getActiveSession());
+    const queuePaused = state.queuePausedMap?.get(state.activeSessionId) || null;
+    const recovering = Boolean(state.queueRecovering?.has(state.activeSessionId));
     const lock = state.queueLocks?.get(state.activeSessionId);
     const remotelyEditing = lock && lock.lockToken !== serverQueue.lockToken
       && new Date(lock.expiresAt).getTime() > Date.now() && !queueEdit;
@@ -11084,7 +11159,7 @@
     const selection = restoreFocus ? [oldEditor.selectionStart, oldEditor.selectionEnd] : null;
     const scrollTop = els.queueBanner.querySelector('.queue-list')?.scrollTop || 0;
     const editing = QueueManager.isQueueEditing(list, state.activeSessionId, state.editingQueueItemId);
-    const collapsed = state.queueCollapsed && !editing;
+    const collapsed = state.queueCollapsed && !editing && !queuePaused;
     const editingIndex = list.findIndex((item) => item.id === state.editingQueueItemId);
     const oldRow = oldEditor?.closest('.queue-item');
     const preservedRow = editing && oldRow?.dataset.queueId === state.editingQueueItemId ? oldRow : null;
@@ -11092,12 +11167,13 @@
     if (preservedRow) {
       // Keep the live editor attached so polling cannot interrupt IME composition or undo.
       els.queueBanner.querySelector('.queue-header')?.remove();
+      els.queueBanner.querySelector('.queue-paused-bar')?.remove();
       Array.from(oldContainer.children).forEach((row) => { if (row !== preservedRow) row.remove(); });
     } else {
       els.queueBanner.textContent = '';
     }
     els.queueBanner.classList.toggle('queue-collapsed', collapsed);
-    els.queueBanner.classList.toggle('queue-paused', editing);
+    els.queueBanner.classList.toggle('queue-paused', editing || Boolean(queuePaused));
     if (list.length === 0) {
       els.queueBanner.classList.add('hidden');
       return;
@@ -11137,6 +11213,7 @@
     const preview = document.createElement('span');
     preview.className = 'queue-preview';
     preview.textContent = editing ? '编辑中已暂停自动发送'
+      : queuePaused ? QueueManager.formatQueuePausedReason(queuePaused)
       : remotelyEditing ? '其他窗口正在编辑，已暂停自动发送' : `#1 ${QueueManager.summarizeQueuedTurn(list[0])}`;
     preview.title = preview.textContent;
     preview.setAttribute('role', 'status');
@@ -11168,6 +11245,43 @@
     toggle.setAttribute('aria-controls', 'queue-list');
     header.appendChild(toggle);
     els.queueBanner.insertBefore(header, els.queueBanner.firstChild);
+    if (queuePaused) {
+      const pausedBar = document.createElement('div');
+      pausedBar.className = 'queue-paused-bar';
+      pausedBar.setAttribute('role', 'status');
+      const info = document.createElement('span');
+      info.className = 'queue-paused-info';
+      const baseReason = QueueManager.formatQueuePausedReason(queuePaused);
+      info.textContent = queuePaused.errorSummary
+        ? `${baseReason}（${queuePaused.errorSummary.slice(0, 90)}）`
+        : baseReason;
+      pausedBar.appendChild(info);
+      if (!readonly) {
+        const actions = document.createElement('div');
+        actions.className = 'queue-paused-actions';
+        const resumeBtn = document.createElement('button');
+        resumeBtn.type = 'button';
+        resumeBtn.className = 'queue-recover-btn queue-recover-btn-primary';
+        resumeBtn.dataset.queueRecover = 'resume_interrupted';
+        resumeBtn.textContent = recovering ? '正在恢复…' : '继续刚才那条';
+        resumeBtn.disabled = recovering || editing || remotelyEditing;
+        resumeBtn.addEventListener('click', () => {
+          recoverSessionQueue(state.activeSessionId, 'resume_interrupted', queuePaused.interruptedTurnId || '');
+        });
+        const skipBtn = document.createElement('button');
+        skipBtn.type = 'button';
+        skipBtn.className = 'queue-recover-btn';
+        skipBtn.dataset.queueRecover = 'skip_and_continue';
+        skipBtn.textContent = '跳过并继续后续队列';
+        skipBtn.disabled = recovering || editing || remotelyEditing;
+        skipBtn.addEventListener('click', () => {
+          recoverSessionQueue(state.activeSessionId, 'skip_and_continue', queuePaused.interruptedTurnId || '');
+        });
+        actions.append(resumeBtn, skipBtn);
+        pausedBar.appendChild(actions);
+      }
+      header.after(pausedBar);
+    }
     const container = oldContainer || document.createElement('div');
     container.id = 'queue-list';
     container.className = 'queue-list';
@@ -13015,6 +13129,21 @@
     if (target.role !== 'system' && source.role === 'system') {
       ensureNext().role = 'system';
     }
+    if (!target.messageId && source.messageId) {
+      ensureNext().messageId = source.messageId;
+    }
+    if (!target.status && source.status) {
+      ensureNext().status = source.status;
+    }
+    if (!target.failurePhase && source.failurePhase) {
+      ensureNext().failurePhase = source.failurePhase;
+    }
+    if (typeof target.zeroSideEffect !== 'boolean' && typeof source.zeroSideEffect === 'boolean') {
+      ensureNext().zeroSideEffect = source.zeroSideEffect;
+    }
+    if (!target.recoveryMeta && source.recoveryMeta && typeof source.recoveryMeta === 'object') {
+      ensureNext().recoveryMeta = source.recoveryMeta;
+    }
     return next || target;
   }
 
@@ -13667,10 +13796,13 @@
         }
         const dupIdx = state.messages.findIndex(
           (m, idx) => (msg.messageId && m.messageId === msg.messageId)
+            || (msg.role === 'system' && msg.turnId && m.role === 'system' && m.turnId === msg.turnId)
             || (idx >= state.messages.length - 3 && isSameMessage(m, msg)),
         );
         if (dupIdx >= 0) {
-          state.messages[dupIdx] = mergeAttachmentFields(state.messages[dupIdx], msg);
+          state.messages[dupIdx] = msg.messageId && !state.messages[dupIdx].messageId
+            ? mergeAttachmentFields(msg, state.messages[dupIdx])
+            : mergeAttachmentFields(state.messages[dupIdx], msg);
         } else {
           const overlap = findTailAssistantOverlap(state.messages, msg);
           if (overlap.covered) {
@@ -13684,8 +13816,8 @@
             state.messages.push(msg);
           }
         }
-        if (msg.role === 'assistant') {
-          clearSessionStream(targetSid, { preserveTrace: true });
+        if (msg.role === 'assistant' || (msg.role === 'system' && msg.status === 'failed')) {
+          clearSessionStream(targetSid, { preserveTrace: msg.role === 'assistant' });
           renderStreamingControls();
           if (targetSid === state.activeSessionId) {
             refreshQueue(state.activeSessionId);
@@ -13989,13 +14121,16 @@
       const baseName = (errHost && errHost.displayName) || (errStream && errStream.displayName) || errHostId || 'Agent';
       const machineTag = errHost && errHost.machine ? ` · ${errHost.machine}` : '';
       const errAdapter = (errHost && errHost.adapterType) || (errStream && errStream.adapterType) || '';
-      state.messages.push({
-        role: 'assistant',
+      state.messages = QueueManager.upsertTurnErrorMessage(state.messages, {
+        role: 'system',
+        status: 'failed',
         turnId: env.turnId || '',
         ...(errHostId ? { senderId: errHostId } : {}),
         senderName: `${baseName}${machineTag}`,
         ...(errAdapter ? { senderAdapterType: errAdapter } : {}),
         ...(errStream && errStream.replyToTurnId ? { replyToTurnId: errStream.replyToTurnId } : {}),
+        ...(env.payload && env.payload.failurePhase ? { failurePhase: env.payload.failurePhase } : {}),
+        ...(env.payload && typeof env.payload.zeroSideEffect === 'boolean' ? { zeroSideEffect: env.payload.zeroSideEffect } : {}),
         content: `⚠️ ${(env.payload && env.payload.message) || '执行出错，请稍后重试。'}`,
       });
       renderMessages();
@@ -14341,7 +14476,7 @@
     if (data.session?.queuedTurns) serverQueue.accept({
       sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
       queueVersion: data.session.queueVersion, queueCollapsed: data.session.queueCollapsed,
-      queueError: data.session.queueError,
+      queueError: data.session.queueError, queuePaused: data.session.queuePaused || null,
     }, sessionId);
     if (
       requestSeq !== state.loadMessagesSeq
