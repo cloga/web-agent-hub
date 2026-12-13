@@ -1098,6 +1098,17 @@ test('directory summarizes offline blocker overflow without evicting online capa
     agents: [...offline, online], activeWorkOrders: [active, pending], delegatedWorkOrders: [],
     pendingVerifications: [{ workOrderId: 'pending' }], groups: [], referenceableSessions: [], scheduledTasks: [],
   };
+  const sharedPrefix = 'dirty-worktree: '.padEnd(40, 'x');
+  const matchingPrefixes = structuredClone(directory);
+  for (const [i, agent] of matchingPrefixes.agents.slice(0, -1).entries()) {
+    agent.controlPlane.updateLastError = `${sharedPrefix}${i}`.padEnd(160, 'x');
+  }
+  assert.ok(compactSuperMasterDirectory(matchingPrefixes, new Set(['completed'])));
+  assert.ok(Buffer.byteLength(JSON.stringify(matchingPrefixes)) < 25000);
+  assert.equal(matchingPrefixes.agents.length, offline.length + 1);
+  assert.equal(matchingPrefixes.omittedOfflineBlockedAgentCount, undefined);
+  assert.deepEqual(matchingPrefixes.updateBlockerReasons, [sharedPrefix]);
+
   assert.ok(compactSuperMasterDirectory(directory, new Set(['completed'])));
   assert.ok(Buffer.byteLength(JSON.stringify(directory)) < 25000);
   assert.equal(directory.offlineBlockedAgentsTruncated, true);

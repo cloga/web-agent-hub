@@ -1103,50 +1103,56 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
       }
     }
   }
-  if (overBudget()) {
-    const agentsByReason = new Map();
-    for (const agent of directory.agents) {
-      const { updateLastError } = agent.controlPlane;
-      if (!isOfflineBlocker(agent) || !updateLastError) continue;
-      if (!agentsByReason.has(updateLastError)) agentsByReason.set(updateLastError, []);
-      agentsByReason.get(updateLastError).push(agent);
-    }
-    const reasons = [];
-    for (const [reason, agents] of agentsByReason) {
-      if (agents.length < 2) continue;
-      const inlineBytes = Buffer.byteLength(JSON.stringify({ updateLastError: reason }));
-      const refBytes = Buffer.byteLength(JSON.stringify({ updateLastErrorRef: reasons.length }));
-      const tableBytes = reasons.length ? Buffer.byteLength(JSON.stringify(reason)) + 1
-        : Buffer.byteLength(JSON.stringify({ updateBlockerReasons: [reason] }));
-      if (agents.length * (inlineBytes - refBytes) <= tableBytes) continue;
-      for (const agent of agents) {
-        delete agent.controlPlane.updateLastError;
-        agent.controlPlane.updateLastErrorRef = reasons.length;
-      }
-      reasons.push(reason);
-    }
-    if (reasons.length) directory.updateBlockerReasons = reasons;
-  }
   if (!overBudget()) return true;
 
   const agents = directory.agents;
   const offlineBlockers = agents.filter(isOfflineBlocker);
   if (!offlineBlockers.length) return false;
+  const setAgentsWithReasonTable = (cards) => {
+    const agentsByReason = new Map();
+    for (const agent of cards) {
+      const { updateLastError } = agent.controlPlane;
+      if (!isOfflineBlocker(agent) || !updateLastError) continue;
+      agentsByReason.set(updateLastError, (agentsByReason.get(updateLastError) || 0) + 1);
+    }
+    const reasons = [];
+    const reasonIndexes = new Map();
+    for (const [reason, count] of agentsByReason) {
+      if (count < 2) continue;
+      const inlineBytes = Buffer.byteLength(JSON.stringify({ updateLastError: reason }));
+      const refBytes = Buffer.byteLength(JSON.stringify({ updateLastErrorRef: reasons.length }));
+      const tableBytes = reasons.length ? Buffer.byteLength(JSON.stringify(reason)) + 1
+        : Buffer.byteLength(JSON.stringify({ updateBlockerReasons: [reason] }));
+      if (count * (inlineBytes - refBytes) <= tableBytes) continue;
+      reasonIndexes.set(reason, reasons.length);
+      reasons.push(reason);
+    }
+    directory.agents = reasons.length ? cards.map((agent) => {
+      if (!isOfflineBlocker(agent)) return agent;
+      const { updateLastError, ...controlPlane } = agent.controlPlane;
+      const ref = reasonIndexes.get(updateLastError);
+      return ref === undefined ? agent : { ...agent, controlPlane: { ...controlPlane, updateLastErrorRef: ref } };
+    }) : cards;
+    if (reasons.length) directory.updateBlockerReasons = reasons;
+    else delete directory.updateBlockerReasons;
+  };
+  setAgentsWithReasonTable(agents);
+  if (!overBudget()) return true;
+
   for (const { controlPlane } of offlineBlockers) {
-    const reason = controlPlane.updateLastError ?? directory.updateBlockerReasons?.[controlPlane.updateLastErrorRef];
+    const reason = controlPlane.updateLastError;
     if (!reason) continue;
     const prefix = Array.from(reason).slice(0, 40).join('');
     controlPlane.updateLastError = prefix;
-    delete controlPlane.updateLastErrorRef;
     if (prefix !== reason) directory.offlineBlockedReasonsTruncated = true;
   }
-  delete directory.updateBlockerReasons;
+  setAgentsWithReasonTable(agents);
   if (!overBudget()) return true;
 
   directory.offlineBlockedAgentsTruncated = true;
   const keepOfflinePrefix = (count) => {
     let remaining = count;
-    directory.agents = agents.filter((agent) => !isOfflineBlocker(agent) || remaining-- > 0);
+    setAgentsWithReasonTable(agents.filter((agent) => !isOfflineBlocker(agent) || remaining-- > 0));
     directory.omittedOfflineBlockedAgentCount = offlineBlockers.length - count;
   };
   keepOfflinePrefix(0);
