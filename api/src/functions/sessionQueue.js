@@ -155,9 +155,19 @@ function serviceFor(store, overrides = {}) {
 }
 
 async function filterQueuePendingTurns(store, records) {
+  const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
   const allowed = [];
   for (const record of records) {
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
+    if (session && record.turnId?.startsWith('t_triage_handback_')) {
+      const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
+      if (isLeadTriageHandbackMessage(source)) {
+        const meta = source.superMasterVerificationMeta;
+        const order = await store.getWorkOrder(meta.roomId, meta.workOrderId);
+        // Do not let polling acknowledge an enqueue before the durable handback receipt exists.
+        if (needsLeadTriageHandback(order) && Number(order.triageAttempts || 1) === meta.triageAttempts) continue;
+      }
+    }
     const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
     const active = session?.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
     const managed = record.envelope?.payload?.queueManaged || ref || active;
