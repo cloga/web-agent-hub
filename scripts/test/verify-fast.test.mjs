@@ -23,17 +23,68 @@ test('routes changed paths, deduplicating in execution order', () => {
     [['web/queue-manager.js'], ['api-web-contracts', 'web']],
     [['api/src/lib/superMaster.js'], ['api', 'web-api-contracts']],
     [['web/app.js', 'API\\index.js', 'api/test/example.test.js'], ['api', 'web']],
-    [['scripts/ux-probe/browser.mjs'], core],
+    [['scripts/ux-probe/browser.mjs'], ['web', 'guardrails']],
+    [['scripts/verify-web-mobile.mjs'], ['web', 'guardrails']],
+    [['scripts/verify-live-turn-timers.mjs'], ['web', 'guardrails']],
+    [['scripts/verify-post-deploy-ux.mjs'], ['web', 'guardrails']],
+    [['scripts/measure-sidebar-layout.mjs'], ['web', 'guardrails']],
+    [['scripts/verify-queue-ui.mjs'], ['web', 'guardrails']],
+    [['scripts/verify-azure-ui.mjs'], ['web', 'guardrails']],
+    [['scripts/verify-embed-mode.mjs'], ['web', 'guardrails']],
+    [['scripts/verify-decision-inbox-ui.mjs'], ['web', 'guardrails']],
+    [['scripts/verify-ci-local.mjs'], ['web', 'guardrails']],
+    [['.github/workflows/ci.yml'], ['web', 'guardrails']],
+    [['.github/workflows/deploy-swa.yml'], ['web', 'guardrails']],
     [['config/human-approval-paths.json'], ['guardrails']],
     [['scripts/agent-risk-tier.mjs'], ['guardrails']],
     [['scripts/verify-repo-guardrails.mjs'], ['guardrails']],
+    [['scripts/verify-fast.mjs'], ['guardrails']],
+    [['scripts/lib/local-ci-lock.mjs'], ['guardrails']],
     [['scripts/test/example.test.mjs'], ['guardrails']],
+    [['package.json'], core],
     [['package-lock.json'], core],
-    [['.github/workflows/ci.yml'], core],
     [['shared/protocol.js'], core],
+    [['unknown/file.txt'], core],
   ]) {
     assert.deepEqual(selectChecks(files), expected, files.join(', '));
   }
+});
+
+test('selectChecks routes targeted browser shards and auto mode accurately', () => {
+  assert.deepEqual(selectChecks(['api/index.js'], { browser: true }), ['api', 'browser']);
+  assert.deepEqual(selectChecks(['api/index.js'], { browser: 'all' }), ['api', 'browser']);
+  assert.deepEqual(selectChecks(['api/index.js'], { browser: 'probes' }), ['api', 'browser-probes']);
+  assert.deepEqual(selectChecks(['api/index.js'], { browser: 'auth' }), ['api', 'browser-auth']);
+  assert.deepEqual(selectChecks(['api/index.js'], { browser: 'suites' }), ['api', 'browser-suites']);
+
+  for (const [files, expected] of [
+    [['web/github-auth.js'], ['web', 'browser-auth']],
+    [['scripts/test/github-auth-ui.test.mjs'], ['browser-auth', 'guardrails']],
+    [['web/styles.css'], ['web', 'browser-probes']],
+    [['web/index.html'], ['web', 'browser-probes']],
+    [['scripts/verify-web-mobile.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['scripts/verify-live-turn-timers.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['scripts/verify-post-deploy-ux.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['scripts/measure-sidebar-layout.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['scripts/verify-queue-ui.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['scripts/verify-azure-ui.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['scripts/verify-embed-mode.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['scripts/verify-decision-inbox-ui.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['scripts/ux-probe/browser.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['web/decision-inbox.js'], ['web', 'browser-suites']],
+    [['scripts/test/decision-inbox-cleanup-ui.test.mjs'], ['browser-suites', 'guardrails']],
+    [['scripts/test/super-master-memory-ui.test.mjs'], ['browser-suites', 'guardrails']],
+    [['scripts/test/sandbox-rpg-browser.test.mjs'], ['browser-suites', 'guardrails']],
+    [['scripts/test/post-deploy-ux-probe.test.mjs'], ['browser-suites', 'guardrails']],
+    [['api/test/chat-rendering.test.js'], ['api', 'browser-suites']],
+    [['web/app.js'], ['api-web-contracts', 'web', 'browser-probes']],
+    [['web/azure-auth.js'], ['web', 'browser-probes']],
+    [['web/app.js', 'web/github-auth.js', 'web/decision-inbox.js'], ['api-web-contracts', 'web', 'browser-probes', 'browser-auth', 'browser-suites']],
+    [['api/index.js', 'adapters/shared/bridge.mjs', 'scripts/verify-repo-guardrails.mjs', 'AGENTS.md', 'web/README.md'], ['api', 'adapters', 'guardrails']],
+  ]) {
+    assert.deepEqual(selectChecks(files, { browser: 'auto' }), expected, files.join(', '));
+  }
+  assert.deepEqual(selectChecks([], { fallback: true, browser: 'auto' }), ['api', 'adapters', 'web', 'browser', 'guardrails']);
 });
 
 test('Git combines committed, staged, unstaged and untracked paths, including both ends of a rename', (t) => {
@@ -95,9 +146,61 @@ test('dry-run reports selected and skipped checks without spawning the test runn
   const { output, children, options } = harness();
   assert.equal(runFast(['--files', 'web/styles.css', '--dry-run'], options), 0);
   assert.match(output.join('\n'), /Stage 5 Playwright browser checks skipped locally/);
+  assert.match(output.join('\n'), /--browser=auto/);
+  assert.match(output.join('\n'), /--with-browser/);
   assert.match(output.join('\n'), /Run: .*Web/);
   assert.match(output.join('\n'), /Skip: .*API/);
   assert.deepEqual(children, []);
+});
+
+test('--browser flag supports auto, explicit shards, precedence, and rejects invalid values with exit 2', () => {
+  {
+    const { output, children, options } = harness();
+    assert.equal(runFast(['--files', 'api/index.js', '--browser=auto'], options), 0);
+    assert.match(children[0][1].at(-1), /=api$/);
+    assert.match(output.join('\n'), /Browser checks skipped \(--browser=auto matched no UI\/browser paths/);
+  }
+  {
+    const { output, children, options } = harness();
+    assert.equal(runFast(['--files', 'web/github-auth.js', '--browser=auto'], options), 0);
+    assert.match(children[0][1].at(-1), /=web,browser-auth$/);
+    assert.doesNotMatch(output.join('\n'), /browser checks skipped/i);
+  }
+  {
+    const { children, options } = harness();
+    assert.equal(runFast(['--files', 'api/index.js', '--browser=probes'], options), 0);
+    assert.match(children[0][1].at(-1), /=api,browser-probes$/);
+  }
+  {
+    const { children, options } = harness();
+    assert.equal(runFast(['--files', 'api/index.js', '--browser=auth'], options), 0);
+    assert.match(children[0][1].at(-1), /=api,browser-auth$/);
+  }
+  {
+    const { children, options } = harness();
+    assert.equal(runFast(['--files', 'api/index.js', '--browser=suites'], options), 0);
+    assert.match(children[0][1].at(-1), /=api,browser-suites$/);
+  }
+  {
+    const { children, options } = harness();
+    assert.equal(runFast(['--files', 'api/index.js', '--browser=all'], options), 0);
+    assert.match(children[0][1].at(-1), /=api,browser$/);
+  }
+  {
+    const { children, options } = harness();
+    assert.equal(runFast(['--files', 'api/index.js', '--with-browser', '--browser=probes'], options), 0);
+    assert.match(children[0][1].at(-1), /=api,browser$/);
+  }
+  {
+    const { children, options } = harness();
+    assert.equal(runFast(['--full', '--browser=probes'], options), 0);
+    assert.deepEqual(children[0][1].map((arg) => path.basename(arg)), ['verify-ci-local.mjs']);
+  }
+  for (const invalidArgs of [['--browser=bogus'], ['--browser='], ['--browser']]) {
+    const { children, options } = harness();
+    assert.equal(runFast(invalidArgs, options), 2, invalidArgs.join(' '));
+    assert.deepEqual(children, []);
+  }
 });
 
 test('docs and empty diffs do not run tests; --with-browser opts in regardless of selection', () => {
@@ -177,7 +280,7 @@ test('open-source export does not advertise an unsupported fast runner', () => {
     assert.ok(shouldExcludeRelPath(name));
   }
   for (const name of ['README.md', 'AGENTS.md']) {
-    assert.doesNotMatch(exported(name), /verify:fast|--with-browser/);
+    assert.doesNotMatch(exported(name), /verify:fast|--with-browser|--browser=/);
     assert.match(exported(name), /npm run test:ci/);
   }
 });
@@ -212,6 +315,7 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   }
   file('verify-post-deploy-ux.mjs', "console.log('PROBE_RAN');");
   file('verify-repo-guardrails.mjs', "console.log('REPO_CONTRACT_RAN');");
+  file('test/github-auth-ui.test.mjs', "console.log('AUTH_BROWSER_RAN');");
   file('test/post-deploy-ux-probe.test.mjs', "console.log('BROWSER_SUITE_RAN');");
   file('test/web-experience.test.mjs', "console.log('WEB_SUITE_RAN');");
   file('test/decision-inbox.test.mjs', "console.log('DECISION_CONTRACT_RAN');");
@@ -245,8 +349,28 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   assert.doesNotMatch(adapterContracts.stdout, /API_UNIT_RAN|QUEUE_CONTRACT_RAN|WEB_SUITE_RAN/);
   const browser = cli('--files', 'web/styles.css', '--with-browser');
   assert.equal(browser.status, 0, browser.stderr);
-  assert.match(browser.stdout, /API_BROWSER_RAN[\s\S]+VIEWPORT_RAN[\s\S]+PROBE_RAN[\s\S]+BROWSER_SUITE_RAN/);
+  assert.match(browser.stdout, /API_BROWSER_RAN[\s\S]+VIEWPORT_RAN[\s\S]+PROBE_RAN[\s\S]+AUTH_BROWSER_RAN[\s\S]+BROWSER_SUITE_RAN/);
   assert.doesNotMatch(browser.stdout, /API_UNIT_RAN/);
+  const browserAutoAuth = cli('--files', 'web/github-auth.js', '--browser=auto');
+  assert.equal(browserAutoAuth.status, 0, browserAutoAuth.stderr);
+  assert.match(browserAutoAuth.stdout, /STATIC_RAN[\s\S]+AUTH_BROWSER_RAN[\s\S]+WEB_SUITE_RAN/);
+  assert.doesNotMatch(browserAutoAuth.stdout, /API_BROWSER_RAN|VIEWPORT_RAN|PROBE_RAN|BROWSER_SUITE_RAN/);
+  const browserAutoProbes = cli('--files', 'web/styles.css', '--browser=auto');
+  assert.equal(browserAutoProbes.status, 0, browserAutoProbes.stderr);
+  assert.match(browserAutoProbes.stdout, /VIEWPORT_RAN[\s\S]+PROBE_RAN[\s\S]+WEB_SUITE_RAN/);
+  assert.doesNotMatch(browserAutoProbes.stdout, /API_BROWSER_RAN|AUTH_BROWSER_RAN|BROWSER_SUITE_RAN/);
+  const browserAutoSuites = cli('--files', 'web/decision-inbox.js', '--browser=auto');
+  assert.equal(browserAutoSuites.status, 0, browserAutoSuites.stderr);
+  assert.match(browserAutoSuites.stdout, /API_BROWSER_RAN[\s\S]+STATIC_RAN[\s\S]+BROWSER_SUITE_RAN/);
+  assert.doesNotMatch(browserAutoSuites.stdout, /VIEWPORT_RAN|PROBE_RAN|AUTH_BROWSER_RAN/);
+  const browserAutoNonUi = cli('--files', 'api/index.js', '--browser=auto');
+  assert.equal(browserAutoNonUi.status, 0, browserAutoNonUi.stderr);
+  assert.match(browserAutoNonUi.stdout, /API_UNIT_RAN/);
+  assert.doesNotMatch(browserAutoNonUi.stdout, /API_BROWSER_RAN|VIEWPORT_RAN|PROBE_RAN|AUTH_BROWSER_RAN|BROWSER_SUITE_RAN/);
+  const browserExplicitAuth = cli('--files', 'web/styles.css', '--browser=auth');
+  assert.equal(browserExplicitAuth.status, 0, browserExplicitAuth.stderr);
+  assert.match(browserExplicitAuth.stdout, /STATIC_RAN[\s\S]+AUTH_BROWSER_RAN/);
+  assert.doesNotMatch(browserExplicitAuth.stdout, /VIEWPORT_RAN|PROBE_RAN|API_BROWSER_RAN|BROWSER_SUITE_RAN/);
   file('verify-web-mobile.mjs', 'process.exit(23);');
   const failed = cli('--files', 'web/app.js', '--with-browser');
   assert.equal(failed.status, 23, failed.stderr);
@@ -254,4 +378,10 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   const invalid = cli('--base', '--dry-run');
   assert.equal(invalid.status, 2);
   assert.match(invalid.stderr, /--base/);
+  const invalidBrowser = cli('--browser=invalid');
+  assert.equal(invalidBrowser.status, 2);
+  assert.match(invalidBrowser.stderr, /--browser/);
+  const emptyBrowser = cli('--browser=');
+  assert.equal(emptyBrowser.status, 2);
+  assert.match(emptyBrowser.stderr, /--browser/);
 });
