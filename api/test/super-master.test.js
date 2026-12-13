@@ -916,7 +916,7 @@ test('directory fits long UTF-8 offline reasons without dropping online nodes or
   const reason = '中'.repeat(50);
   const offlineCount = 103;
   const online = { hostId: 'live', online: true, controlPlane: {}, mcpServers: [], workspaces: [] };
-  const work = { workOrderId: 'active', roomId: 'room', status: 'running', targetHostId: 'live' };
+  const work = { workOrderId: 'active', roomId: 'room', status: 'running', targetHostId: 'live', summary: 'Keep live summary' };
   const directory = {
     activeWorkOrders: [work], delegatedWorkOrders: [], groups: [], referenceableSessions: [], scheduledTasks: [],
     agents: [online, ...Array.from({ length: offlineCount }, (_, i) => ({
@@ -930,7 +930,7 @@ test('directory fits long UTF-8 offline reasons without dropping online nodes or
   assert.ok(compactSuperMasterDirectory(directory, new Set()));
   assert.ok(Buffer.byteLength(JSON.stringify(directory)) < 25000);
   assert.deepEqual(directory.activeWorkOrders, [work]);
-  assert.equal(directory.agents[0].online, true);
+  assert.deepEqual(directory.agents[0], online);
   assert.deepEqual(directory.agents.slice(1).map((agent) => [agent.hostId, agent.controlPlane]),
     Array.from({ length: offlineCount }, (_, i) => [`blocked-${i}`, { autoUpdateBlocked: true, updateLastError: reason }]));
 });

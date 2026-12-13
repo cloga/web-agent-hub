@@ -250,6 +250,11 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
         ? sanitizeRelayText(update.lastError.replace(/\s+/g, ' ').trim(), 160)
         : '';
       const checkedAt = update?.lastCheckedAt;
+      const checkedDay = typeof checkedAt === 'string' ? checkedAt.slice(0, 10) : '';
+      const validCheckedAt = typeof checkedAt === 'string' && checkedAt.length <= 40
+        && /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(checkedAt)
+        && Number.isFinite(Date.parse(checkedAt))
+        && new Date(`${checkedDay}T00:00:00Z`).toJSON()?.slice(0, 10) === checkedDay;
       return {
         runtimeMode: env.COPILOT_WORKER_RUNTIME_MODE === 'http-release' ? 'http-release' : 'local-checkout',
         autoUpdateEnabled: Boolean(env.COPILOT_WORKER_SUPERVISOR_MODE) && env.COPILOT_WORKER_AUTO_UPDATE !== '0',
@@ -257,8 +262,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
         ...supervisor,
         ...(updateLastResult ? { updateLastResult } : {}),
         ...(updateLastError ? { updateLastError } : {}),
-        ...(typeof checkedAt === 'string' && checkedAt.length <= 40 && /^\d{4}-\d\d-\d\dT/.test(checkedAt)
-          && Number.isFinite(Date.parse(checkedAt)) ? { updateLastCheckedAt: new Date(checkedAt).toISOString() } : {}),
+        ...(validCheckedAt ? { updateLastCheckedAt: checkedAt } : {}),
       };
     },
     getWorkspaceTree: () => collectCopilotWorkspaceTree({ sessionStateRoot, appDbPath, repoFilter, managedReposRoot }),

@@ -41,4 +41,8 @@ test('Copilot control plane forwards only bounded supervisor update fields in th
   status.lastError = 'x'.repeat(300);
   status.lastCheckedAt = 'not-a-date';
   assert.deepEqual(await fields(), { updateLastError: 'x'.repeat(160) });
+  for (const invalid of ['2026-02-30T12:00:00Z', '2026-02-28T24:00:00Z']) {
+    status.lastCheckedAt = invalid;
+    assert.equal((await fields()).updateLastCheckedAt, undefined);
+  }
 });
