@@ -19,6 +19,14 @@ function readWorkerPackageVersion() {
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
 
+function validUpdateCheckedAt(value) {
+  if (typeof value !== 'string' || value.length > 40
+    || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)
+    || !Number.isFinite(Date.parse(value))) return false;
+  const day = value.slice(0, 10);
+  return new Date(`${day}T00:00:00Z`).toJSON()?.slice(0, 10) === day;
+}
+
 export function sendActiveSessionsSnapshot(snapshot) {
   if (typeof process.send !== 'function' || process.connected === false) return;
   try {
@@ -250,11 +258,6 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
         ? sanitizeRelayText(update.lastError.replace(/\s+/g, ' ').trim(), 160)
         : '';
       const checkedAt = update?.lastCheckedAt;
-      const checkedDay = typeof checkedAt === 'string' ? checkedAt.slice(0, 10) : '';
-      const validCheckedAt = typeof checkedAt === 'string' && checkedAt.length <= 40
-        && /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(checkedAt)
-        && Number.isFinite(Date.parse(checkedAt))
-        && new Date(`${checkedDay}T00:00:00Z`).toJSON()?.slice(0, 10) === checkedDay;
       return {
         runtimeMode: env.COPILOT_WORKER_RUNTIME_MODE === 'http-release' ? 'http-release' : 'local-checkout',
         autoUpdateEnabled: Boolean(env.COPILOT_WORKER_SUPERVISOR_MODE) && env.COPILOT_WORKER_AUTO_UPDATE !== '0',
@@ -262,7 +265,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
         ...supervisor,
         ...(updateLastResult ? { updateLastResult } : {}),
         ...(updateLastError ? { updateLastError } : {}),
-        ...(validCheckedAt ? { updateLastCheckedAt: checkedAt } : {}),
+        ...(validUpdateCheckedAt(checkedAt) ? { updateLastCheckedAt: checkedAt } : {}),
       };
     },
     getWorkspaceTree: () => collectCopilotWorkspaceTree({ sessionStateRoot, appDbPath, repoFilter, managedReposRoot }),
@@ -281,6 +284,12 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     onSessionBound,
     runner,
     ...overrides,
+    getUpdateStatus: typeof overrides.getUpdateStatus === 'function' ? async () => {
+      const status = await overrides.getUpdateStatus();
+      if (!status || validUpdateCheckedAt(status.lastCheckedAt)) return status;
+      const { lastCheckedAt, ...rest } = status;
+      return rest;
+    } : null,
     githubAuthOptions: { env, ...overrides.githubAuthOptions },
     // The shared bridge allowlists telemetry; enrich only this adapter's heartbeat.
     fetchImpl: (url, options) => {
