@@ -906,6 +906,9 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     }
     if (!overBudget()) return true;
   }
+  if (overBudget()) {
+    directory.agents = directory.agents.filter((agent) => agent.online || isOfflineBlocker(agent));
+  }
   for (const limit of [5, 0]) {
     if (!overBudget()) break;
     let kept = 0;
@@ -947,7 +950,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     directory.referenceableSessions = [];
   }
   if (overBudget()) {
-    directory.agents = directory.agents.filter((agent) => agent.online || isOfflineBlocker(agent)).map((agent) => {
+    directory.agents = directory.agents.map((agent) => {
       if (!agent.online) return agent;
       const blockedFields = ['autoUpdateBlocked', 'updateLastResult', 'updateLastError'];
       const controlPlane = pick(agent.controlPlane, [...blockedFields, 'autoUpdateEnabled', 'toolchains', 'ghPrOwners', 'canCreatePr']);
@@ -989,6 +992,11 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
       }
     }
     directory.delegatedWorkOrders = directory.delegatedWorkOrders.map((order) => pick(order, ['workOrderId']));
+  }
+  if (overBudget()) {
+    for (const agent of directory.agents) {
+      if (agent.online) agent.workspaces = agent.workspaces.map((ws) => pick(ws, ['workspaceId']));
+    }
   }
   return !overBudget();
 }

@@ -37,6 +37,7 @@ test('Copilot control plane forwards only bounded supervisor update fields in th
     updateLastError: 'dirty-worktree',
     updateLastCheckedAt: status.lastCheckedAt,
   });
+  assert.equal(payloads.at(-1).updateStatus.lastCheckedAt, status.lastCheckedAt);
   status.lastResult = '';
   status.lastError = 'x'.repeat(300);
   status.lastCheckedAt = 'not-a-date';
@@ -44,5 +45,6 @@ test('Copilot control plane forwards only bounded supervisor update fields in th
   for (const invalid of ['2026-02-30T12:00:00Z', '2026-02-28T24:00:00Z']) {
     status.lastCheckedAt = invalid;
     assert.equal((await fields()).updateLastCheckedAt, undefined);
+    assert.equal(payloads.at(-1).updateStatus.lastCheckedAt, undefined);
   }
 });

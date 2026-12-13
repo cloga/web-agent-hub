@@ -5416,6 +5416,7 @@
         const onlineInGroup = mGroup.hosts.filter((h) => h.online).length;
         const updatableHosts = mGroup.hosts.filter((h) => h && h.updateAvailable);
         const blockedHosts = mGroup.hosts.filter(isHostAutoUpdateBlocked);
+        const blockedOnlyCount = blockedHosts.filter((h) => !h.updateAvailable).length;
         container.className = `machine-group${hasActiveMachine ? ' active' : ''}${isMachineCollapsed ? ' collapsed' : ''}`;
         const mh = document.createElement('div');
         mh.className = 'machine-group-header';
@@ -5432,7 +5433,7 @@
         const statusSummary = `${onlineInGroup}/${mGroup.hosts.length} 个 Agent 在线`;
         const updSummary = [
           ...(updatableHosts.length ? [` · ${updatableHosts.length} 个可更新`] : []),
-          ...(blockedHosts.length ? [` · ${blockedHosts.length} 个自动更新受阻`] : []),
+          ...(blockedOnlyCount ? [` · ${blockedOnlyCount} 个自动更新受阻`] : []),
         ].join('');
         mToggle.title = `宿主机：${mGroup.label}（${statusSummary}${updSummary}，点击${isMachineCollapsed ? '展开' : '收起'}）`;
         mToggle.setAttribute('aria-expanded', String(!isMachineCollapsed));

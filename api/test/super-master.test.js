@@ -925,6 +925,14 @@ test('directory fits long UTF-8 offline reasons without dropping online nodes or
       mcpServers: [], workspaces: [],
     }))],
   };
+  const withWorkspaceDetails = structuredClone(directory);
+  withWorkspaceDetails.agents.splice(99);
+  withWorkspaceDetails.agents[0].workspaces = Array.from({ length: 20 }, (_, i) => ({
+    workspaceId: `workspace-${i}`, git: { repo: 'sample/repo', pushHealthReason: 'x'.repeat(250) },
+  }));
+  directory.agents.push({
+    hostId: 'offline-healthy', displayName: '中'.repeat(300), online: false, controlPlane: {}, mcpServers: [], workspaces: [],
+  });
   const before = JSON.stringify(directory);
   assert.ok(Buffer.byteLength(before) >= 25000);
   assert.ok(compactSuperMasterDirectory(directory, new Set()));
@@ -933,6 +941,14 @@ test('directory fits long UTF-8 offline reasons without dropping online nodes or
   assert.deepEqual(directory.agents[0], online);
   assert.deepEqual(directory.agents.slice(1).map((agent) => [agent.hostId, agent.controlPlane]),
     Array.from({ length: offlineCount }, (_, i) => [`blocked-${i}`, { autoUpdateBlocked: true, updateLastError: reason }]));
+  assert.ok(compactSuperMasterDirectory(withWorkspaceDetails, new Set()));
+  assert.ok(Buffer.byteLength(JSON.stringify(withWorkspaceDetails)) < 25000);
+  assert.deepEqual(withWorkspaceDetails.agents[0].workspaces, Array.from({ length: 20 }, (_, i) => ({
+    workspaceId: `workspace-${i}`,
+  })));
+  assert.equal(withWorkspaceDetails.activeWorkOrders[0].workOrderId, 'active');
+  assert.deepEqual(withWorkspaceDetails.agents.slice(1).map((agent) => [agent.hostId, agent.controlPlane.updateLastError]),
+    Array.from({ length: 98 }, (_, i) => [`blocked-${i}`, reason]));
 });
 
 test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {
