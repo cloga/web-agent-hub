@@ -28,8 +28,10 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   Flow enabled. `PUT /api/github-auth/oauth-client` accepts `{oauthClientId}` (empty
   clears the saved value). The owner config takes precedence over the Hub
   `HUB_GITHUB_OAUTH_CLIENT_ID`; clearing it reveals that fallback if configured. GitHub token
-  prefixes and legacy 40-hex secrets are rejected. Azure uses ETags so a concurrent binding
-  save cannot erase the OAuth setting, or vice versa.
+  prefixes and legacy 40-hex secrets are rejected. A binding update preserves the
+  setting unless its request explicitly includes `oauthClientId`. Azure uses ETags
+  so concurrent edits to different fields cannot overwrite each other. Invalid IDs
+  already in storage are ignored so the fallback and settings repair remain available.
 - Inventory is allowlisted to `{cliAvailable,checkedAt,deviceLoginConfigured?,supportsRemoteClientId?,profiles:[{profileId,status,login,host,checkedAt}]}`;
   at most 16 profiles, GitHub.com only. Optional inventory yields to live heartbeat/directory state.
 - Login commands carry `{hostId,operationId,profileId,expiresAt,sessionId?,repo?,clientId?}`.

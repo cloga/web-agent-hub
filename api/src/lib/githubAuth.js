@@ -73,6 +73,10 @@ function sanitizeGithubConfig(raw) {
   if (!isValidOauthClientId(id)) return invalid();
   return { bindings, oauthClientId: id.trim() };
 }
+function sanitizeStoredGithubConfig(raw) {
+  return sanitizeGithubConfig(isObject(raw) && !isValidOauthClientId(raw.oauthClientId)
+    ? { bindings: raw.bindings } : raw);
+}
 function resolveGithubBindingForRepo(raw, name) {
   const repo = normalizeRepo(name);
   const bindings = isObject(raw?.bindings) ? raw.bindings : raw;
@@ -111,6 +115,6 @@ function safeOperationStatus(raw, record) {
 module.exports = {
   isObject, uuid, display, isValidProfileId, isValidOauthClientId, timestamp, normalizeRepo,
   safeLogin: login,
-  sanitizeGithubAuth, githubDirectorySummary, sanitizeGithubConfig, resolveGithubBindingForRepo,
+  sanitizeGithubAuth, githubDirectorySummary, sanitizeGithubConfig, sanitizeStoredGithubConfig, resolveGithubBindingForRepo,
   PROFILE_STATUSES, OPERATION_STATUSES, TERMINAL, safeOperationStatus,
 };

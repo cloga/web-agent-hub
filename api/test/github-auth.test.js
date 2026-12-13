@@ -87,6 +87,11 @@ test('Owner OAuth client configuration rejects tokens, preserves bindings, and f
   assert.equal((await get('owner2')).jsonBody.oauthClientId, '');
   await handlers.handlePutGithubBindings(request({ bindings: { 'example/repo': { profileId: 'work' } } }));
   assert.equal((await get()).jsonBody.oauthClientId, 'Ov23liExample');
+  const explicit = await handlers.handlePutGithubBindings(request({
+    bindings: { 'example/repo': { profileId: 'work' } }, oauthClientId: 'Iv1.explicitApp',
+  }));
+  assert.equal(explicit.status, 200);
+  assert.equal((await get()).jsonBody.oauthClientId, 'Iv1.explicitApp');
   assert.deepEqual((await put('')).jsonBody, {
     oauthClientId: '', hubDeviceLoginConfigured: true, oauthClientIdSource: 'hub_env',
   });
@@ -471,6 +476,18 @@ test('Azure config patches preserve both fields when two tabs write concurrently
   assert.deepEqual(await first.getGithubConfig('owner'), { bindings, oauthClientId });
   await Promise.all([first.patchGithubConfig('owner', { oauthClientId: '' }), second.patchGithubConfig('owner', { bindings: {} })]);
   assert.deepEqual(await second.getGithubConfig('owner'), { bindings: {} });
+});
+
+test('Azure ignores an invalid stored Client ID and can replace it without losing bindings', async () => {
+  const sessionsTable = tableMock();
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), { sessionsTable, _ensureInit: async () => {} });
+  const bindings = { 'example/*': { profileId: 'work' } };
+  await sessionsTable.createEntity({
+    partitionKey: 'github_config', rowKey: 'owner', payloadJson: JSON.stringify({ bindings, oauthClientId: 'invalid/id' }),
+  });
+  assert.deepEqual(await store.getGithubConfig('owner'), { bindings });
+  const oauthClientId = 'Iv1.exampleApp';
+  assert.deepEqual(await store.patchGithubConfig('owner', { oauthClientId }), { bindings, oauthClientId });
 });
 
 test('Azure storage operations and status dedup use ETags across instances, not process maps', async (t) => {
