@@ -798,6 +798,59 @@ test('directory preserves toolchains instead of evicting online capability cards
   assert.deepEqual(exact.jsonBody.referenceableSessions, baseline.jsonBody.referenceableSessions);
 });
 
+test('directory retains blocked update reasons through tight compaction but omits healthy update fields', async (t) => {
+  const { store, cookie } = await createAskFixture(t, ['dirty', 'busy', 'rollback']);
+  const dirty = await store.getAgentNode('dirty');
+  store.agentNodes.set('dirty', { ...dirty, displayName: '中'.repeat(9000) });
+  await store.upsertHost({
+    hostId: 'dirty', lastSeenAt: new Date().toISOString(), version: RECOMMENDED_ADAPTER_VERSIONS['copilot-cli'],
+    updateStatus: { lastResult: 'skipped', lastError: 'dirty-worktree' },
+  });
+  await store.upsertHost({
+    hostId: 'busy', lastSeenAt: new Date().toISOString(),
+    updateStatus: { lastResult: 'skipped', lastError: 'active-turns' },
+    controlPlane: { updateLastResult: 'error', autoUpdateBlocked: true },
+  });
+  await store.upsertHost({
+    hostId: 'rollback', lastSeenAt: '2020-01-01T00:00:00Z',
+    controlPlane: { updateLastResult: 'rolled-back', updateLastError: 'rollback\n reason' },
+  });
+  const response = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(response.status, 200);
+  assert.ok(Buffer.byteLength(JSON.stringify(response.jsonBody)) < 25000);
+  assert.equal(response.jsonBody.agentCapabilitiesCompacted, true);
+  const byId = Object.fromEntries(response.jsonBody.agents.map((agent) => [agent.hostId, agent]));
+  assert.equal(byId.dirty.controlPlane.autoUpdateBlocked, true);
+  assert.equal(byId.dirty.controlPlane.updateLastError, 'dirty-worktree');
+  assert.equal(byId.rollback.controlPlane.updateLastError, 'rollback reason');
+  assert.equal(byId.busy.controlPlane.autoUpdateBlocked, undefined);
+  assert.equal(byId.busy.controlPlane.updateLastResult, undefined);
+});
+
+test('control plane accepts only bounded, single-line update telemetry and detects real failures', () => {
+  assert.deepEqual(normalizeControlPlaneTelemetry({
+    updateLastResult: 'skipped', updateLastError: ' dirty-worktree\n', updateLastCheckedAt: '2026-01-02T03:04:05Z',
+    autoUpdateBlocked: false,
+  }), {
+    updateLastResult: 'skipped', updateLastError: 'dirty-worktree', updateLastCheckedAt: '2026-01-02T03:04:05.000Z',
+    autoUpdateBlocked: true,
+  });
+  assert.equal(normalizeControlPlaneTelemetry({
+    updateLastResult: 'invented', updateLastCheckedAt: 'January 2 2026', autoUpdateBlocked: 'true',
+  }), null);
+  assert.equal(normalizeControlPlaneTelemetry({ updateLastResult: 'error' }).autoUpdateBlocked, true);
+  assert.equal(normalizeControlPlaneTelemetry({ updateLastError: 'x'.repeat(240) }).updateLastError.length, 160);
+  assert.equal(normalizeControlPlaneTelemetry({
+    updateLastError: 'failed at /home/synthetic/repo\npassword: placeholder',
+    updateLastCheckedAt: '2026-02-30T12:00:00Z',
+  }).updateLastError, 'failed at [redacted] password: [redacted]');
+  assert.equal(normalizeControlPlaneTelemetry({ updateLastCheckedAt: '2026-02-30T12:00:00Z' }), null);
+  for (const [result, reason] of [['skipped', 'active-turns'], ['skipped', 'busy-or-stopped'], ['updated', 'dirty-worktree']]) {
+    assert.equal(normalizeControlPlaneTelemetry({ updateLastResult: result, updateLastError: reason }).autoUpdateBlocked,
+      undefined);
+  }
+});
+
 test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {
   const { store, cookie, session } = await createAskFixture(t, ['worker']);
   const initial = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));

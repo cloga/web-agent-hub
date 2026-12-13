@@ -14,7 +14,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.72';
+  return '0.2.73';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
@@ -245,11 +245,20 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       for (const key of ['supervisorVersion', 'supervisorSha', 'supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade']) {
         if (update && Object.hasOwn(update, key)) supervisor[key] = update[key];
       }
+      const updateLastResult = typeof update?.lastResult === 'string' ? update.lastResult.trim().slice(0, 30) : '';
+      const updateLastError = typeof update?.lastError === 'string'
+        ? sanitizeRelayText(update.lastError.replace(/\s+/g, ' ').trim(), 160)
+        : '';
+      const checkedAt = update?.lastCheckedAt;
       return {
         runtimeMode: env.COPILOT_WORKER_RUNTIME_MODE === 'http-release' ? 'http-release' : 'local-checkout',
         autoUpdateEnabled: Boolean(env.COPILOT_WORKER_SUPERVISOR_MODE) && env.COPILOT_WORKER_AUTO_UPDATE !== '0',
         ...(skillBudget ? { skillBudget } : {}),
         ...supervisor,
+        ...(updateLastResult ? { updateLastResult } : {}),
+        ...(updateLastError ? { updateLastError } : {}),
+        ...(typeof checkedAt === 'string' && checkedAt.length <= 40 && /^\d{4}-\d\d-\d\dT/.test(checkedAt)
+          && Number.isFinite(Date.parse(checkedAt)) ? { updateLastCheckedAt: new Date(checkedAt).toISOString() } : {}),
       };
     },
     getWorkspaceTree: () => collectCopilotWorkspaceTree({ sessionStateRoot, appDbPath, repoFilter, managedReposRoot }),
