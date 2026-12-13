@@ -340,6 +340,7 @@
     buildOauthForm() {
       const form = node('form', '', 'azure-form github-auth-form');
       this.oauthInput = input(form, '全局 GitHub OAuth App Client ID（一次配置、全节点通用）', 80);
+      this.oauthInput.value = this.oauthClientId || '';
       this.oauthInput.required = false;
       this.oauthInput.removeAttribute('maxlength');
       this.oauthInput.setAttribute('aria-describedby', 'github-oauth-public-id-hint');

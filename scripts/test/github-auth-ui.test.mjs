@@ -85,6 +85,7 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
   await page.evaluate(() => { window.uxFixture.state.member.role = 'owner'; });
   return { page, calls, errors, site, setState: (value, hostId) => { if (hostId) hostStates.set(hostId, value); else state = value; },
     setDeviceLoginConfigured: (value) => { deviceLoginConfigured = value; },
+    setOauthClientId: (value) => { oauthClientId = value; },
     setUri: (value) => { verificationUri = value; }, setExpiry: (value) => { expiryMs = value; },
     failCancel: (count) => { cancelFailures = count; },
     deferCancel: (count) => { pendingCancellations = count; },
@@ -139,6 +140,21 @@ test('global Client ID settings refresh both login surfaces and keep legacy/offl
       } finally { await f.close(); }
     }
   } finally { await browser.close(); }
+});
+
+test('settings show the saved Client ID when a chat card loaded it first', async () => {
+  const browser = await launchBrowser(), f = await fixture(browser, 390, PROFILE_ID, false, false, true), { page } = f;
+  try {
+    f.setOauthClientId('Ov23liExample');
+    await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+    await page.locator('.github-auth-card').getByRole('button', { name: '登录 GitHub', exact: true })
+      .and(page.locator('button:enabled')).waitFor();
+    await page.evaluate(() => document.getElementById('devices-btn').click());
+    await page.locator('#tab-btn-agents').click();
+    const panel = page.locator('#github-auth-panel');
+    await panel.getByText('已配置 · 网页设置', { exact: true }).waitFor();
+    assert.equal(await panel.getByLabel('全局 GitHub OAuth App Client ID（一次配置、全节点通用）').inputValue(), 'Ov23liExample');
+  } finally { await f.close(); await browser.close(); }
 });
 
 test('Host controls in dispatch, Super Master, MCP and rooms do not add visible IDs', async () => {
