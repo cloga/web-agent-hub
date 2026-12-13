@@ -3357,6 +3357,7 @@
       }
       if (els.smLedgerBtn) els.smLedgerBtn.classList.add('hidden');
       if (els.smPolicyBtn) els.smPolicyBtn.classList.add('hidden');
+      renderSuperMasterReasoningPicker();
       renderHostUpdateBanner(null);
       renderDevicesUpdateBadge();
       if (els.modelSelect) { els.modelSelect.classList.add('hidden'); els.modelSelect.textContent = ''; }
@@ -3379,6 +3380,7 @@
     if (els.roomMembersBtn) els.roomMembersBtn.classList.add('hidden');
     if (els.smLedgerBtn) els.smLedgerBtn.classList.toggle('hidden', !isSmActive);
     if (els.smPolicyBtn) els.smPolicyBtn.classList.toggle('hidden', !isSmActive);
+    renderSuperMasterReasoningPicker();
     renderRoomContextBanner(null);
     renderRoomBatchBanner(null);
 

@@ -14,6 +14,12 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         const page = await context.newPage();
         const runtimeErrors = [];
         page.on('pageerror', (err) => runtimeErrors.push(err.message));
+        await page.addInitScript(() => {
+          window.__unhandledRejections = [];
+          window.addEventListener('unhandledrejection', (ev) => {
+            window.__unhandledRejections.push(String(ev.reason?.stack || ev.reason || 'unknown'));
+          });
+        });
 
         let savedPolicy = {
           reasoningEffort: 'xhigh',
@@ -123,6 +129,7 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
             activeSessionId: state.activeSessionId,
             pickerClass: picker ? picker.className : null,
             composerClass: document.getElementById('composer-form')?.className || null,
+            rejections: window.__unhandledRejections || [],
           };
         });
         assert.equal(diag.activeSessionId, 'sm-1', `${width}px: expected activeSessionId=sm-1, got ${JSON.stringify(diag)} errors=${JSON.stringify(runtimeErrors)}`);
