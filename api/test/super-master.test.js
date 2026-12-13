@@ -1260,7 +1260,10 @@ test('both adapters distinguish SSH push from owner-aware noninteractive PR read
         body: { adapterType: hostId, controlPlane: { ghPrOwners, canCreatePr,
           toolchains: { node: '22.14', git: '2.47', python: null, gh: activeLogin } },
           workspaceTree: [{ workspaceId: 'repo', git: { repo: 'alice/project', remoteHost: 'github.com',
-            pushHealth: 'ok', canGitPush: true, canCreatePr: true, githubProfileReady } },
+            pushHealth: 'ok', canGitPush: true, canCreatePr: true, githubProfileReady,
+            pushTransport: 'ssh', sshIdentityVerified: true, pushHealthReason: 'ssh_push_only_no_gh_pr' } },
+          { workspaceId: 'legacy', git: { repo: 'alice/legacy', remoteHost: 'github.com',
+            pushTransport: 'ssh', pushHealth: 'ok', canGitPush: true } },
           { workspaceId: 'enterprise', git: { repo: 'alice/project', remoteHost: 'git.example.com',
             pushHealth: 'ok', canCreatePr: true } }] },
       }));
@@ -1272,7 +1275,11 @@ test('both adapters distinguish SSH push from owner-aware noninteractive PR read
       assert.equal(card.workspaces.find((ws) => ws.workspaceId === 'enterprise').git.canCreatePr, false);
       assert.equal(git.canGitPush, true);
       assert.equal(git.canCreatePr, expected, 'unverified workspace claims cannot override host PR readiness');
-      if (!expected) assert.match(git.pushHealthReason, /ssh_push_only_no_gh_pr/);
+      assert.equal(git.pushHealthReason, expected ? undefined : 'ssh_push_only_no_gh_pr');
+      const { git: legacy } = card.workspaces.find((ws) => ws.workspaceId === 'legacy');
+      assert.equal(legacy.pushHealth, 'warning');
+      assert.equal(legacy.canGitPush, false);
+      assert.equal(legacy.pushHealthReason, 'ssh_identity_unverified');
     }
   }
   await store.saveGithubConfig('owner', { bindings: { 'alice/project': { profileId: 'release-profile' } } });

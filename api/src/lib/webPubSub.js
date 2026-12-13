@@ -70,6 +70,7 @@ async function sendToGroup({
   hub = process.env.WEB_PUBSUB_HUB || DEFAULT_PUBSUB_HUB,
   group,
   message,
+  signal,
   fetchImpl = globalThis.fetch,
 }) {
   if (message && ['room.work_order', 'turn.start'].includes(message.type)) {
@@ -94,6 +95,7 @@ async function sendToGroup({
 
   const res = await fetchImpl(url, {
     method: 'POST',
+    ...(signal ? { signal } : {}),
     headers: {
       Authorization: `Bearer ${jwt}`,
       'Content-Type': 'application/json',

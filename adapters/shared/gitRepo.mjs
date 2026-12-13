@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { isIPv6 } from 'node:net';
 import os from 'node:os';
@@ -10,6 +11,54 @@ const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/;
 const SAFE_HOST_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,120}[a-zA-Z0-9])?$/;
 const SAFE_REF_RE = /^[a-zA-Z0-9._/-]{1,120}$/;
 const execFileAsync = promisify(execFile);
+const githubSshCaches = new Map();
+const windowsGitSshLookup =
+  'p=$(command -v "$1") && h=$(cd -- "$HOME" && pwd -W) && cd -- "${p%/*}" && printf "%s/%s\\n%s\\n" "$(pwd -W)" "${p##*/}" "$h"';
+
+export async function probeGitHubSshIdentity({ run = execFileAsync, cache, ttlMs = 600000, cwd, env, command = 'ssh' } = {}) {
+  const options = { cwd, env, timeout: 5000, windowsHide: true, encoding: 'utf8', maxBuffer: 65536 };
+  let config;
+  try {
+    ({ stdout: config } = await run(command, ['-G', 'git@github.com'], options));
+  } catch {
+    return '';
+  }
+  const fields = new Map(config.split(/\r?\n/).map((line) => [line.split(' ', 1)[0], line.slice(line.indexOf(' ') + 1)]));
+  if (fields.get('hostname') !== 'github.com' || fields.get('user') !== 'git' || fields.get('port') !== '22'
+    || ['proxycommand', 'proxyjump', 'hostkeyalias', 'controlpath', 'remotecommand']
+      .some((key) => fields.has(key) && fields.get(key) !== 'none')) return '';
+  if (!cache) {
+    const key = createHash('sha256').update(JSON.stringify([
+      command, path.resolve(cwd || '.'), env?.PATH || env?.Path, env?.HOME, env?.SSH_AUTH_SOCK, config,
+    ])).digest('hex');
+    if (!githubSshCaches.has(key)) {
+      if (githubSshCaches.size >= 32) githubSshCaches.delete(githubSshCaches.keys().next().value);
+      githubSshCaches.set(key, {});
+    }
+    cache = githubSshCaches.get(key);
+  }
+  if (cache.pending) return cache.pending;
+  if (cache.checkedAt !== undefined && Date.now() - cache.checkedAt < ttlMs) return cache.login;
+  cache.pending = (async () => {
+    let output;
+    try {
+      await run(command, ['-T', '-n', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+        '-o', 'UpdateHostKeys=no', '-o', 'ClearAllForwardings=yes', '-o', 'ControlPath=none',
+        '-o', 'PermitLocalCommand=no', '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=4',
+        '-o', 'HostName=github.com', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none', '-p', '22', 'git@github.com'], options);
+    } catch (error) {
+      // GitHub authenticates but deliberately returns 1 because it does not offer a shell.
+      if (error.code === 1 && !error.signal && !error.killed) output = `${error.stdout || ''}\n${error.stderr || ''}`;
+    }
+    const login = /permission denied|host key verification failed/i.test(output || '') ? ''
+      : /^Hi ([a-z0-9][a-z0-9-]{0,38})! You've successfully authenticated, but GitHub does not provide shell access\.\r?$/im
+        .exec(output || '')?.[1].toLowerCase() || '';
+    cache.login = login;
+    cache.checkedAt = Date.now();
+    return login;
+  })();
+  try { return await cache.pending; } finally { cache.pending = null; }
+}
 
 async function runInspectionCommand(execFileSyncImpl, binary, args, options) {
   if (execFileSyncImpl !== execFileSync) return execFileSyncImpl(binary, args, options);
@@ -17,9 +66,11 @@ async function runInspectionCommand(execFileSyncImpl, binary, args, options) {
   return stdout;
 }
 
+const isSafeSegment = (s) => SAFE_SEGMENT_RE.test(s) && !s.includes('..');
+
 function assertSafeSegment(seg, label) {
   const s = String(seg || '').trim();
-  if (!s || s === '.' || s === '..' || s.includes('..') || !SAFE_SEGMENT_RE.test(s)) {
+  if (!isSafeSegment(s)) {
     throw new Error(`非法的仓库${label}标识：${s || '(空)'}`);
   }
   return s;
@@ -218,7 +269,7 @@ async function detectGhAuthUser(execFileSyncImpl, { timeoutMs = 1000, cacheTtlMs
     let user = '';
     try {
       const out = String(
-        await runInspectionCommand(execFileSyncImpl, ghBinary, ['auth', 'status'], {
+        await runInspectionCommand(execFileSyncImpl, ghBinary, ['auth', 'status', '--no-refresh'], {
           timeout: timeoutMs,
           windowsHide: true,
           encoding: 'utf8',
@@ -235,7 +286,7 @@ async function detectGhAuthUser(execFileSyncImpl, { timeoutMs = 1000, cacheTtlMs
         || /Logged in to github\.com as\s+([a-zA-Z0-9_.-]+)/i.exec(combined);
       if (m) user = String(m[1] || '').trim().slice(0, 64);
     }
-    if (useSharedCache) {
+    if (useSharedCache && ghAuthInflight === task) {
       ghAuthCache = { ts: Date.now(), value: user };
     }
     return user;
@@ -270,17 +321,57 @@ async function detectProxyInsteadOf(execFileSyncImpl, dirPath, timeoutMs) {
   return false;
 }
 
-async function runGitInspection(execFileSyncImpl, dirPath, args, timeoutMs, { trim = true } = {}) {
+async function runGitInspection(execFileSyncImpl, dirPath, args, timeoutMs, { trim = true, env = process.env } = {}) {
   const output = String(
-    await runInspectionCommand(execFileSyncImpl, resolveGitExecutable(), ['-C', dirPath, ...args], {
+    await runInspectionCommand(execFileSyncImpl, resolveGitExecutable({ env }), ['-C', dirPath, ...args], {
       timeout: timeoutMs,
       windowsHide: true,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: { ...env, GIT_TERMINAL_PROMPT: '0' },
     }) || '',
   );
   return trim ? output.trim() : output;
+}
+
+export async function resolveGitSshClient({ env, readGit, platform = process.platform }) {
+  const envValue = (name) => env[Object.keys(env).find((key) => platform === 'win32'
+    ? key.toUpperCase() === name : key === name)];
+  const gitCommand = async (name) => {
+    try { return await readGit(['config', '--get', name]); }
+    catch (error) {
+      if (error?.code === 1 && !error.signal && !error.killed) return undefined;
+      throw error;
+    }
+  };
+  try {
+    const variant = envValue('GIT_SSH_VARIANT') ?? await gitCommand('ssh.variant');
+    if (variant && !['ssh', 'auto'].includes(variant)) return null;
+    const shellCommand = envValue('GIT_SSH_COMMAND') ?? await gitCommand('core.sshCommand');
+    const raw = shellCommand ?? envValue('GIT_SSH') ?? 'ssh';
+    const quoted = shellCommand === undefined ? null
+      : /^'([^'\x00-\x1f]+)'$/.exec(raw) || /^"([^"\\$`\x00-\x1f]+)"$/.exec(raw);
+    const configured = quoted?.[1] ?? raw;
+    const windows = platform === 'win32';
+    const paths = windows ? path.win32 : path.posix;
+    const bare = configured === 'ssh' || (windows && configured.toLowerCase() === 'ssh.exe');
+    // Shell fragments, wrappers and extra arguments cannot be reproduced safely.
+    const absolute = windows ? /^[a-z]:[\\/]/i.test(configured) : paths.isAbsolute(configured);
+    if (!bare && (!absolute || !/^ssh(?:\.exe)?$/i.test(paths.basename(configured))
+      || (shellCommand !== undefined && !quoted && /[\s\\'"$`;&|<>()*?!]/.test(configured)))) return null;
+    if (!windows) return { command: configured, env };
+    // Git for Windows establishes its own PATH and HOME before launching SSH.
+    const output = await readGit(bare
+      ? ['-c', `alias.hub-ssh-path=!f() { ${windowsGitSshLookup}; }; f`, 'hub-ssh-path', configured]
+      : ['-c', 'alias.hub-ssh-path=!cd -- "$HOME" && pwd -W', 'hub-ssh-path']);
+    const [executable, home, ...rest] = (bare ? output : `\n${output}`).split(/\r?\n/);
+    if (rest.length || !paths.isAbsolute(home || '') || (bare && !paths.isAbsolute(executable || ''))) return null;
+    const command = bare ? paths.normalize(/\.exe$/i.test(executable) ? executable : `${executable}.exe`) : configured;
+    const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== 'HOME'));
+    return { command, env: { ...childEnv, HOME: paths.normalize(home) } };
+  } catch {
+    return null;
+  }
 }
 
 async function inspectPushUrls(execFileSyncImpl, dirPath, timeoutMs, branch) {
@@ -357,6 +448,8 @@ export async function inspectGitWorkspace(dirPath, {
   timeoutMs = 2000,
   cacheTtlMs = 60000,
   execFileSyncImpl = execFileSync,
+  probeSsh = execFileSyncImpl === execFileSync ? probeGitHubSshIdentity : async () => '',
+  env = process.env,
 } = {}) {
   const raw = String(dirPath || '').trim();
   if (!raw) return null;
@@ -369,10 +462,11 @@ export async function inspectGitWorkspace(dirPath, {
     return null;
   }
 
-  const useSharedCache = execFileSyncImpl === execFileSync && cacheTtlMs > 0;
+  const useSharedCache = execFileSyncImpl === execFileSync && env === process.env && cacheTtlMs > 0;
   const now = Date.now();
   const cached = gitInspectCache.get(resolved);
-  if (cached && cacheTtlMs > 0 && (now - cached.ts) < cacheTtlMs) {
+  if (useSharedCache && cached && cached.value?.pushTransport !== 'ssh' && !cached.value?.canGitPush
+    && (now - cached.ts) < cacheTtlMs) {
     return cached.value;
   }
   if (useSharedCache && gitInspectInflight.has(resolved)) {
@@ -380,7 +474,7 @@ export async function inspectGitWorkspace(dirPath, {
   }
 
   const storeCache = (val) => {
-    if (cacheTtlMs > 0) {
+    if (useSharedCache && gitInspectInflight.get(resolved) === inspectTask) {
       gitInspectCache.set(resolved, { ts: Date.now(), value: val });
       if (gitInspectCache.size > 200) {
         const firstKey = gitInspectCache.keys().next().value;
@@ -462,6 +556,9 @@ export async function inspectGitWorkspace(dirPath, {
     const pushTransport = protocols.size === 0 || protocols.has('unknown') ? 'unknown'
       : protocols.size > 1 ? 'mixed' : transports[0];
     const sshRemote = pushTransport === 'ssh';
+    const githubHosts = ['github.com', 'ssh.github.com'];
+    const githubSsh = sshRemote && (githubHosts.includes(remoteHost)
+      || pushUrls.some((url) => githubHosts.includes(extractRemoteHost(url))));
     let sshCommandConfigured = false;
     if (sshRemote) {
       try {
@@ -470,6 +567,7 @@ export async function inspectGitWorkspace(dirPath, {
         // An unset repository-local SSH command uses the host's normal SSH configuration.
       }
     }
+    let sshIdentityVerified = false;
     const webPush = pushTransport === 'https' || pushTransport === 'http';
     const githubWebPush = webPush && (remoteHost === 'github.com'
       || pushUrls.some((url) => extractRemoteHost(url) === 'github.com'));
@@ -505,6 +603,28 @@ export async function inspectGitWorkspace(dirPath, {
     } else if (remoteHost === 'github.com' && ghUser && repoOwner && ghUser.toLowerCase() !== repoOwner.toLowerCase()) {
       pushHealth = 'warning';
       pushHealthReason = `gh 当前登录账号 (${ghUser}) 与仓库所有者 (${repoOwner}) 不一致，派写单前需确认推送权限`;
+    } else if (githubSsh) {
+      const standardTarget = repoOwner && remoteHost === 'github.com' && pushUrls.length === 1 && pushUrls.every((url) => {
+        const target = /^(?:git@github\.com:|(?:git\+)?ssh:\/\/git@github\.com\/)([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)$/.exec(url);
+        const repoName = target?.[2].replace(/\.git$/, '');
+        return target?.[1].toLowerCase() === repoOwner.toLowerCase() && Boolean(repoName && isSafeSegment(repoName));
+      });
+      const readGit = (args) => runGitInspection(execFileSyncImpl, resolved, args, timeoutMs, {
+        env: execFileSyncImpl === execFileSync ? env : process.env,
+      });
+      const workspaceRoot = standardTarget && execFileSyncImpl === execFileSync
+        ? await readGit(['rev-parse', '--show-toplevel']).catch(() => '') : resolved;
+      const client = standardTarget && path.isAbsolute(workspaceRoot) ? await resolveGitSshClient({
+        env, readGit, platform: execFileSyncImpl === execFileSync ? process.platform : 'linux',
+      }) : null;
+      const login = client ? await probeSsh({ cwd: path.normalize(workspaceRoot), ...client }) : '';
+      sshIdentityVerified = Boolean(login) && login.toLowerCase() === repoOwner.toLowerCase();
+      pushHealth = sshIdentityVerified ? 'ok' : 'warning';
+      if (!sshIdentityVerified) pushHealthReason = !client ? 'ssh_target_unverified'
+        : login ? 'ssh_owner_mismatch' : 'ssh_auth_failed';
+    } else if (sshRemote) {
+      pushHealth = 'warning';
+      pushHealthReason = 'ssh_target_unverified';
     } else if (remoteHost) {
       pushHealth = 'ok';
     }
@@ -518,6 +638,7 @@ export async function inspectGitWorkspace(dirPath, {
       ...(ghUser ? { ghUser } : {}),
       ...(sshCommandConfigured ? { sshCommandConfigured: true } : {}),
       pushTransport,
+      ...(githubSsh ? { sshIdentityVerified } : {}),
       pushHealth,
       canGitPush: pushHealth === 'ok',
       ...(pushHealthReason ? { pushHealthReason: pushHealthReason.slice(0, 160) } : {}),

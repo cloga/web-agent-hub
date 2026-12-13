@@ -2,6 +2,7 @@
 
 const { app } = require('@azure/functions');
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup } = require('../lib/protocol');
@@ -13,7 +14,10 @@ const {
 
 const response = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
 const validId = (id) => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(id) && !['.', '..'].includes(id);
-const expired = (r) => !Number.isFinite(Date.parse(r.expiresAt)) || Date.parse(r.expiresAt) <= Date.now();
+const expired = (r) => {
+  const deadline = Date.parse(r.expiresAt);
+  return !Number.isFinite(deadline) || deadline <= Date.now();
+};
 const finished = (r) => expired(r) || TERMINAL.has(r.state.status);
 const online = (hb) => Boolean(hb && Date.now() - Date.parse(hb.lastSeenAt) <= 90000);
 
@@ -60,9 +64,10 @@ async function persistStatusEnvelope(store, member, payload) {
   });
   return persisted.result ? envelope : null;
 }
-async function dispatch(record, type, payload) {
+async function dispatch(record, type, payload, signal) {
   const result = await sendToGroup({
     group: hostGroup(record.hostId),
+    signal,
     message: buildEnvelope(type, { ...payload, hostId: record.hostId }, {
       hostId: record.hostId, ...(record.sessionId ? { sessionId: record.sessionId } : {}),
     }),
@@ -117,6 +122,9 @@ async function startOperation(request, login) {
   if (body.sessionId !== undefined && !await sessionForOwner(store, caller.member, body.sessionId, hostId)) {
     return response(404, { error: 'session_not_found' });
   }
+  if (login && host.hb?.githubAuth?.deviceLoginConfigured !== true) {
+    return response(409, { error: 'device_login_unconfigured' });
+  }
   const operationId = crypto.randomUUID(), expiresAt = new Date(Date.now() + 10 * 60000).toISOString();
   const payload = {
     operationId, profileId: body.profileId, expiresAt,
@@ -166,6 +174,9 @@ async function handleGetGithubOperation(request) {
   if (result.error) return result.error;
   const record = await expireOperation(result.store, result.record);
   if (record.successProjectionPending) await projectGithubSuccess(result.store, record, result.member);
+  if (record.state.status === 'code_ready' && Date.parse(record.state.expiresAt) <= Date.now()) {
+    return response(200, safeOperationStatus({ status: 'pending' }, record));
+  }
   return response(200, record.state);
 }
 async function handleCancelGithubOperation(request) {
@@ -173,23 +184,35 @@ async function handleCancelGithubOperation(request) {
   if (result.error) return result.error;
   const { store } = result;
   const record = await expireOperation(store, result.record);
+  const leaseId = crypto.randomUUID();
   const next = await store.updateGithubOperation(record.operationId, (current) => {
-    if (current.state.status === 'cancelled' && current.cancelRequested && !current.cancelDelivered) return current;
-    if (finished(current)) return null;
+    const retry = current.state.status === 'cancelled' && current.cancelRequested;
+    if (retry && (current.cancelDelivered || current.cancelLease?.expiresAt > Date.now())) return current;
+    if (!retry && finished(current)) return null;
     return { ...current, cancelRequested: true, cancelDelivered: false,
-      state: safeOperationStatus({ status: 'cancelled' }, current) };
+      cancelLease: { id: leaseId, expiresAt: Date.now() + 30000 },
+      state: retry ? current.state : safeOperationStatus({ status: 'cancelled' }, current) };
   });
   if (!next) return response(409, { error: 'operation_terminal' });
+  if (next.cancelLease?.id !== leaseId) return response(202, {
+    operationId: next.operationId, cancelRequested: true, cancelDelivered: next.cancelDelivered === true,
+  });
   let sent = false;
   try {
+    const remaining = next.cancelLease.expiresAt - Date.now();
+    if (remaining <= 1000) throw new Error('Cancellation delivery lease is expiring.');
     sent = await dispatch(next, EVENT_TYPES.GITHUB_AUTH_CANCEL, {
       operationId: next.operationId, profileId: next.profileId, expiresAt: next.expiresAt,
       ...(next.sessionId ? { sessionId: next.sessionId } : {}), ...(next.repo ? { repo: next.repo } : {}),
-    });
+    }, AbortSignal.timeout(Math.min(8000, remaining - 1000)));
   } catch { /* Cancellation stays terminal; the caller can retry failed transport. */ }
+  await store.updateGithubOperation(next.operationId, (current) => {
+    if (current.cancelLease?.id !== leaseId) return null;
+    const { cancelLease, ...rest } = current;
+    return { ...rest, cancelDelivered: sent };
+  });
   if (!sent) return response(503, { error: 'cancel_dispatch_failed', operationId: next.operationId });
-  await store.updateGithubOperation(next.operationId, (current) => ({ ...current, cancelDelivered: true }));
-  return response(202, { operationId: next.operationId, cancelRequested: true });
+  return response(202, { operationId: next.operationId, cancelRequested: true, cancelDelivered: true });
 }
 async function authenticatedHost(request) {
   const store = getStore(), auth = await authenticateHostRequestAsync(request, store);
@@ -245,14 +268,19 @@ async function handleUpdateGithubOperation(request) {
   const current = await expireOperation(store, record);
   const aliases = { awaiting_device_login: 'code_ready', timeout: 'timed_out' };
   if (Object.hasOwn(aliases, body.status)) body = { ...body, status: aliases[body.status] };
-  if (['login_failed', 'cli_unavailable', 'auth_required'].includes(body.status)) {
+  if (body.status === 'timed_out') body = { ...body, error: 'timeout' };
+  if (['login_failed', 'cli_unavailable', 'auth_required', 'device_login_unconfigured'].includes(body.status)) {
     body = { ...body, error: body.status, status: 'failed' };
   }
   const repairing = (r) => r.state.status === 'succeeded' && r.successProjectionPending && body.status === 'succeeded';
-  if (finished(current) && !repairing(current)) return response(409, { error: 'operation_terminal' });
-  if (!OPERATION_STATUSES.has(body.status) || !safeOperationStatus(body, current)) return response(400, { error: 'invalid_status' });
+  const state = safeOperationStatus(body, current);
+  const replay = (r) => isDeepStrictEqual(r.state, state);
+  if (finished(current) && !repairing(current) && !replay(current)) return response(409, { error: 'operation_terminal' });
+  if (!OPERATION_STATUSES.has(body.status) || !state) return response(400, { error: 'invalid_status' });
+  if (replay(current) && !repairing(current)) return response(200, { ok: true });
   const next = await store.updateGithubOperation(record.operationId, (r) => {
     if (repairing(r)) return r;
+    if (replay(r)) return r;
     if (finished(r)) return null;
     if (r.state.status === 'code_ready' && body.status === 'pending') return r;
     return { ...r, state: safeOperationStatus(body, r), ...(body.status === 'succeeded' ? {
@@ -260,7 +288,7 @@ async function handleUpdateGithubOperation(request) {
     } : {}) };
   });
   if (!next) return response(409, { error: 'operation_terminal' });
-  if (next.state.status === 'succeeded') {
+  if (next.state.status === 'succeeded' && next.successProjectionPending) {
     if (!await projectGithubSuccess(store, next, member)) return response(200, { ok: true, warning: 'status_dispatch_failed' });
   }
   return response(200, { ok: true });

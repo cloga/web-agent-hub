@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
-import { githubChildEnvironment, listGitHubProfileIds, resolveGitHubProfile } from './githubAuth.mjs';
+import { findWindowsPythonExecutables, resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
+import { githubChildEnvironment, hasGitHubProfileConfig, listGitHubProfileIds, resolveGitHubProfile } from './githubAuth.mjs';
 
 const CACHE_TTL_MS = 600000;
 let probeCache = new WeakMap();
@@ -71,6 +71,8 @@ export function probeHostToolchains({
   playwrightSearchRoots,
   homeDir = os.homedir(),
   env = process.env,
+  platform = process.platform,
+  fsImpl = fs,
 } = {}) {
   const cached = probeCache.get(execFileSyncImpl);
   if (cached && cacheTtlMs > 0 && Date.now() - cached.checkedAt < cacheTtlMs) return cached.value;
@@ -95,7 +97,8 @@ export function probeHostToolchains({
     const match = pattern.exec(output || '');
     return match ? `${Number(match[1])}.${Number(match[2])}` : null;
   };
-  const ghBinary = execFileSyncImpl === execFileSync ? resolveGhExecutable({ env }).command : 'gh';
+  const ghBinary = execFileSyncImpl === execFileSync || platform === 'win32' && fsImpl !== fs
+    ? resolveGhExecutable({ env, platform, fsImpl }).command : 'gh';
   let git = null;
   try {
     git = version(run(resolveGitExecutable(), ['--version']), /^git version (\d{1,3})\.(\d{1,3})(?:\.|\s|$)/);
@@ -111,7 +114,10 @@ export function probeHostToolchains({
     dotnet: null,
     playwright: probePlaywright(playwrightSearchRoots || playwrightRoots()),
   };
-  for (const [binary, args] of [['python', ['--version']], ['python3', ['--version']], ['py', ['-3', '--version']]]) {
+  const pythonCandidates = platform === 'win32' && (execFileSyncImpl === execFileSync || fsImpl !== fs)
+    ? findWindowsPythonExecutables({ env, fsImpl }) : ['python', 'python3', 'py'];
+  for (const binary of pythonCandidates) {
+    const args = /(?:^|\\)py(?:\.exe)?$/i.test(binary) ? ['-3', '--version'] : ['--version'];
     result.python = version(run(binary, args), /^Python (\d{1,3})\.(\d{1,3})(?:\.|\s|$)/);
     if (result.python) break;
   }
@@ -128,11 +134,11 @@ export function probeHostToolchains({
       }
     };
     const login = run(ghBinary, [
-      'auth', 'status', '--active', '--hostname', 'github.com', '--json', 'hosts',
+      'auth', 'status', '--no-refresh', '--active', '--hostname', 'github.com', '--json', 'hosts',
       '--jq', '.hosts["github.com"][] | select(.active and .state == "success") | .login',
     ], authTimeout);
     const accountsArgs = [
-      'auth', 'status', '--hostname', 'github.com', '--json', 'hosts',
+      'auth', 'status', '--no-refresh', '--hostname', 'github.com', '--json', 'hosts',
       '--jq', '.hosts["github.com"][] | select(.state == "success") | .login',
     ];
     const activeProfiles = new Map([['default', isLogin(login) ? login : null]]);
@@ -144,6 +150,10 @@ export function probeHostToolchains({
         ({ configDir } = resolveGitHubProfile(profileId, { homeDir }));
       } catch {
         continue; // Never probe a linked or otherwise unsafe profile.
+      }
+      if (!hasGitHubProfileConfig(configDir)) {
+        activeProfiles.set(profileId, null);
+        continue;
       }
       const profileEnv = githubChildEnvironment(configDir, env);
       const accounts = run(ghBinary, [
@@ -201,5 +211,6 @@ export function getCachedHostToolchains(logger = console) {
 }
 
 if (!isMainThread && workerData?.probeToolchains === true) {
-  parentPort.postMessage(probeHostToolchains());
+  const githubCheckedAt = Date.now();
+  parentPort.postMessage({ ...probeHostToolchains(), githubCheckedAt });
 }

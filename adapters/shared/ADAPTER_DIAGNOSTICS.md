@@ -217,16 +217,35 @@ links/hardlinks, traversal, and Windows device aliases are rejected.
 Case-only aliases of existing profile directories are rejected on every platform
 so bindings cannot collapse into one Windows credential store. `default`
 only probes the existing CLI configuration; management never changes it.
-Login uses `gh auth login --hostname github.com --git-protocol https --web`
-with `--insecure-storage` deliberately added: credentials stay in that private
-profile's `hosts.yml`, not an OS-keyring entry shared with native CLI accounts.
-Logout deletes only that isolated credential file, never a shared keyring item.
-No global Git configuration, parent environment, or native account is changed.
+Background status probes require `gh auth status --no-refresh` (verified with
+gh 2.107.0). If the installed CLI rejects the flag, authentication stays
+unverified; the adapters do not retry with automatic credential refresh enabled.
+Remote login uses the [GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)
+without starting the GitHub CLI login command. Register an OAuth app for the
+deployment, enable Device Flow, and set its public client ID in the host adapter
+environment as `HUB_GITHUB_OAUTH_CLIENT_ID`. No client secret is needed. An
+unconfigured or older host cannot start remote login through the Hub. Existing profiles can
+still be refreshed or used with no client ID.
+
+The adapter verifies the newly authorized account with `GET /user` before
+atomically writing its single account to the named profile's `hosts.yml`.
+Keep that host-user directory private; on Windows it inherits the host user's
+directory ACL. Authorize again when an expiring access token stops working.
+Logout deletes only the isolated file. Upstream `gh` activation can mutate the
+shared keyring even with `--insecure-storage`, so neither login nor logout
+invokes it. No global Git configuration, parent environment or native account
+is changed. A named profile that is also selected by the host's default
+`GH_CONFIG_DIR` remains read-only.
+
+Contract checked 2026-12-13 against [gh 2.107.0 account activation](https://github.com/cli/cli/blob/v2.107.0/internal/config/config.go).
+Revisit when gh offers a supported per-profile keyring boundary; a file-storage
+flag alone is not that boundary.
 
 Both adapters use shared heartbeat `githubAuth` and `github.auth_start`,
 `github.auth_cancel`, and `github.auth_action` (`refresh`/`logout`) events.
 Commands must target this host. Operations are single-flight, replay-protected,
-cancellable by operation ID, and quarantined after unconfirmed tree termination.
+cancellable by operation ID. Status delivery retries transient failures without
+cancelling authorization.
 Only fixed messages, sanitized account summaries, the exact
 `https://github.com/login/device` URL, and a complete `XXXX-XXXX` code are sent
 to `/api/github-auth/hosts/{hostId}/operations/{operationId}/update`.
@@ -261,9 +280,18 @@ command-level `GH_CONFIG_DIR`/token-clearing instructions, but those instruction
 are not runtime-enforced isolation or a security sandbox. The parent DSH
 environment is never mutated. SSH identity remains separate from CLI auth.
 
-Part 1 intentionally changes only `adapters/` and preserves the coordinated
-versions and recommended versions already on `main`. Part 2 (#207) supplies the
-cloud UI/endpoints; its update handler accepts `awaiting_device_login`, `timeout`,
-`login_failed`, `cli_unavailable`, and `auth_required` from this controller.
+On Windows, CLI discovery keeps inherited PATH first, then checks standard
+install locations and a short-lived cache of the Windows registry PATH. This
+does not change PATH for other applications or turn processes.
+
+GitHub SSH push readiness is an identity check, not a repository or branch
+permission check. On Windows the probe resolves OpenSSH through Git's own
+environment. Simple executable overrides follow Git's precedence; wrappers and
+shell commands with arguments are not executed. With the standard SSH target the adapters use a strict,
+noninteractive handshake cached for ten minutes. A missing/mismatched identity
+or an SSH alias, explicit port, multiple push URLs, effective host/port/proxy
+override, or custom Git SSH command that the baseline handshake cannot verify is not
+advertised as push-ready. See [GitHub's SSH handshake contract](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/testing-your-ssh-connection)
+and [Windows registry read syntax](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/reg-query).
 `default` remains host-local read-only discovery and is omitted by the cloud
 profile allowlist. A merged commit is not proof that a live host has upgraded.

@@ -16,6 +16,30 @@ import { createCopilotRunner } from '../src/runner.mjs';
 const operationId = '11111111-2222-3333-4444-555555555555';
 const summary = (login = 'example-owner') => JSON.stringify({ hosts: { 'github.com': login
   ? [{ active: true, state: 'success', login, oauth_token: 'PRIVATE_TOKEN', token: 'SECRET' }] : [] } });
+const appEnv = { HUB_GITHUB_OAUTH_CLIENT_ID: 'fixture_app' };
+const deviceCode = { device_code: '1'.repeat(40), verification_uri: 'https://github.com/login/device',
+  user_code: 'ABCD-1234', expires_in: 900, interval: 5 };
+const response = (body) => ({ ok: true, json: async () => body });
+const fixtureToken = 'TEST_CREDENTIAL_MATERIAL_12345';
+
+function fixtureDeviceFetch(result = { access_token: fixtureToken, token_type: 'bearer' }) {
+  return async (url, init) => {
+    assert.equal(init.redirect, 'error');
+    assert.ok(init.signal instanceof AbortSignal);
+    if (url === 'https://github.com/login/device/code') {
+      assert.equal(init.body.get('client_id'), appEnv.HUB_GITHUB_OAUTH_CLIENT_ID);
+      assert.equal(init.body.get('scope'), 'repo');
+      return response(deviceCode);
+    }
+    if (url === 'https://github.com/login/oauth/access_token') {
+      assert.equal(init.body.get('device_code'), deviceCode.device_code);
+      return response(result);
+    }
+    assert.equal(url, 'https://api.github.com/user');
+    assert.equal(init.headers.Authorization, `Bearer ${fixtureToken}`);
+    return response({ login: 'example-owner' });
+  };
+}
 function fixture(t) {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-github-test-'));
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
@@ -74,12 +98,14 @@ test('case-only profile aliases cannot route or log out another profile on Windo
 
 test('probe discovers isolated profiles, coalesces, caches and only publishes allowlisted account data', async (t) => {
   const homeDir = fixture(t), cache = {};
-  resolveGitHubProfile('example-owner', { homeDir, create: true });
-  resolveGitHubProfile('alice_microsoft', { homeDir, create: true });
+  for (const id of ['example-owner', 'alice_microsoft']) {
+    const { configDir } = resolveGitHubProfile(id, { homeDir, create: true });
+    fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
+  }
   let calls = 0;
   const execute = async (args, dir) => {
     calls++;
-    assert.deepEqual(args, ['auth', 'status', '--active', '--hostname', 'github.com', '--json', 'hosts']);
+    assert.deepEqual(args, ['auth', 'status', '--no-refresh', '--active', '--hostname', 'github.com', '--json', 'hosts']);
     return summary(dir.endsWith('alice_microsoft') ? 'alice_microsoft' : 'example-owner');
   };
   const [a, b] = await Promise.all([probeGitHubAuth({ homeDir, cache, execute }), probeGitHubAuth({ homeDir, cache, execute })]);
@@ -91,7 +117,7 @@ test('probe discovers isolated profiles, coalesces, caches and only publishes al
   await probeGitHubAuth({ homeDir, cache, execute });
   assert.equal(calls, 3);
   await probeGitHubAuth({ homeDir, cache, execute, profileIds: ['new-profile'] });
-  assert.equal(calls, 7);
+  assert.equal(calls, 6);
 });
 
 test('probe reports no account, malformed output, unavailable CLI and network failures without secrets', async (t) => {
@@ -99,6 +125,14 @@ test('probe reports no account, malformed output, unavailable CLI and network fa
   const cases = [
     [async () => summary(''), 'auth_required', true],
     [async () => '{"hosts":{}}', 'auth_required', true],
+    [async () => '{"hosts":{"github.com":[{"active":true,"login":"","state":"error","error":"HTTP 401: Bad credentials"}]}}', 'auth_required', true],
+    [async () => '{"hosts":{"github.com":[{"active":true,"login":"alice","state":"timeout","error":"SECRET"}]}}', 'error', true],
+    [async () => '{"hosts":{"github.com":[{"active":true,"login":"alice","state":"error","error":"connection reset SECRET"}]}}', 'error', true],
+    [async () => '{"hosts":[]}', 'error', true],
+    [async () => '{"hosts":{"github.com":[{}]}}', 'error', true],
+    [async () => '{"hosts":{"other.example":{}}}', 'error', true],
+    [async () => '{"hosts":{"github.com":[{"active":false,"login":"","state":"success"}]}}', 'error', true],
+    [async () => '{"hosts":{"github.com":[{"active":true,"login":"","state":"error","error":["HTTP 401"]}]}}', 'error', true],
     [async () => summary('ghp_secret'), 'error', true],
     [async () => 'SECRET malformed json', 'error', true],
     [async () => { throw Object.assign(new Error('SECRET'), { code: 'GITHUB_CLI_UNAVAILABLE' }); }, 'error', false],
@@ -113,17 +147,31 @@ test('probe reports no account, malformed output, unavailable CLI and network fa
   await assert.rejects(probeGitHubAuth({ homeDir, profileIds: ['../escape'] }), /Invalid/);
 });
 
-test('device parser accepts only the canonical URL and a complete eight-character code across chunks', () => {
-  assert.deepEqual(parseGitHubDeviceCode('\u001b[33m! First copy your one-time code: ABCD-1234\nOpen https://github.com/login/device\n'),
-    { verificationUri: 'https://github.com/login/device', userCode: 'ABCD-1234' });
-  for (const uri of ['https://evil.test/login/device', 'https://github.com.evil.test/login/device',
-    'https://user:pass@github.com/login/device', 'https://github.com/login/device?token=SECRET',
-    'https://github.com/login/device#secret', 'https://github.com:443/login/device', 'http://github.com/login/device']) {
+test('empty named profile is signed out even when gh cannot summarize it', async (t) => {
+  const homeDir = fixture(t);
+  resolveGitHubProfile('empty', { homeDir, create: true });
+  const { configDir } = resolveGitHubProfile('blank', { homeDir, create: true });
+  fs.writeFileSync(path.join(configDir, 'hosts.yml'), '');
+  const snapshot = await probeGitHubAuth({ homeDir, cache: {}, async execute(_args, dir) {
+    if (['empty', 'blank'].includes(path.basename(dir))) throw new Error('gh failed to summarize an empty profile');
+    return summary('');
+  } });
+  for (const id of ['empty', 'blank']) {
+    assert.equal(snapshot.profiles.find((item) => item.profileId === id).status, 'auth_required');
+  }
+});
+
+test('legacy CLI diagnostics recognize standard pasted device code formats without accepting alternate URLs', () => {
+  for (const text of ['\x1b[33m! First copy your one-time code: ABCD-1234,\x1b[0m',
+    '! One-time code (ABCD-1234) copied to clipboard', 'Device code:ABCD-1234']) {
+    assert.deepEqual(parseGitHubDeviceCode(`${text}\nOpen (https://github.com/login/device).`),
+      { verificationUri: 'https://github.com/login/device', userCode: 'ABCD-1234' });
+  }
+  for (const uri of ['https://github.com.evil.test/login/device', 'https://github.com/login/device?next=bad',
+    'https://user@github.com/login/device', 'http://github.com/login/device']) {
     assert.equal(parseGitHubDeviceCode(`code: ABCD-1234\nOpen ${uri}\n`), null);
   }
-  for (const code of ['ABCD-123', 'ABCD-12345 ', 'ABCD1234 ', 'ABCD-1234']) {
-    assert.equal(parseGitHubDeviceCode(`https://github.com/login/device code: ${code}`), null);
-  }
+  assert.equal(parseGitHubDeviceCode('code: ABCD-12345\nOpen https://github.com/login/device'), null);
 });
 
 test('repository routing prefers exact bindings and uses only existing owner-named profile directories as defaults', (t) => {
@@ -167,47 +215,42 @@ test('prompt annotation scopes commands, expected identity and secret redaction 
   assert.doesNotMatch(unknown, /expected login: work/);
 });
 
-test('device login streams only safe progress, uses isolated file storage and cancels its own process', async (t) => {
+test('device login publishes only safe progress and cancels polling without invoking gh login', async (t) => {
   const homeDir = fixture(t), reports = [];
-  let settings, args, finish, cancelled = false;
+  let polling;
+  const started = new Promise((resolve) => { polling = resolve; });
   const controller = createGitHubAuthController({
-    homeDir, env: { GH_TOKEN: 'SECRET', GITHUB_TOKEN: 'PRIVATE' }, emit: async (state) => reports.push(state),
-    launch(argv, options) {
-      args = argv; settings = options;
-      return { completion: new Promise((resolve) => { finish = resolve; }),
-        cancel() { cancelled = true; finish({ code: null, cancelled: true }); } };
+    homeDir, env: appEnv, emit: async (state) => reports.push(state),
+    deviceFetch: fixtureDeviceFetch(),
+    deviceWait(ms, _value, { signal }) {
+      assert.equal(ms, 5000);
+      polling();
+      return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     },
+    launch() { assert.fail('must not launch gh login'); },
   });
   t.after(() => controller.dispose());
   const running = controller.startDeviceCodeLogin({ operationId, profileId: 'example-owner' });
-  await new Promise(setImmediate);
-  assert.deepEqual(args, ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web', '--insecure-storage']);
-  assert.equal(settings.captureStdout, false);
-  assert.equal(settings.env.GH_TOKEN, undefined);
-  assert.equal(settings.env.GITHUB_TOKEN, undefined);
-  assert.equal(settings.env.GH_CONFIG_DIR, resolveGitHubProfile('example-owner', { homeDir }).configDir);
-  settings.onData('First copy your one-time code: ABCD-12');
-  settings.onData('34');
-  settings.onData('\nOpen https://github.com/login/de');
-  assert.equal(reports.at(-1).status, 'pending');
-  settings.onData('vice\nBearer SECRET');
-  await new Promise(setImmediate);
+  await started;
   assert.equal(reports.at(-1).status, 'awaiting_device_login');
   assert.equal(reports.at(-1).userCode, 'ABCD-1234');
   assert.ok(Date.parse(reports.at(-1).expiresAt) > Date.now());
   await assert.rejects(controller.startDeviceCodeLogin({ operationId: 'other', profileId: 'work' }), /busy/);
   assert.equal(controller.cancel({ operationId }), true);
   await running;
-  assert.equal(cancelled, true);
   assert.equal(reports.at(-1).status, 'cancelled');
-  assert.doesNotMatch(JSON.stringify(reports), /SECRET|PRIVATE|Bearer|stdout|token/);
+  assert.equal(fs.existsSync(path.join(resolveGitHubProfile('example-owner', { homeDir }).configDir, 'hosts.yml')), false);
+  assert.ok(!JSON.stringify(reports).includes(deviceCode.device_code));
   await assert.rejects(controller.startDeviceCodeLogin({ operationId, profileId: 'example-owner' }), /replayed/);
 });
 
 test('default login/logout, traversal and non-GitHub login targets are rejected without spawning', async (t) => {
-  const controller = createGitHubAuthController({ homeDir: fixture(t), launch() { assert.fail('must not spawn'); } });
+  const homeDir = fixture(t);
+  const { configDir } = resolveGitHubProfile('aliased', { homeDir, create: true });
+  const controller = createGitHubAuthController({ homeDir, env: { ...appEnv, GH_CONFIG_DIR: configDir },
+    deviceFetch() { assert.fail('must not request a code'); }, launch() { assert.fail('must not spawn'); } });
   t.after(() => controller.dispose());
-  for (const profileId of ['default', '../escape', '..\\escape']) {
+  for (const profileId of ['default', 'aliased', '../escape', '..\\escape']) {
     await assert.rejects(controller.startDeviceCodeLogin({ operationId, profileId }));
     await assert.rejects(controller.action({ operationId, profileId, action: 'logout' }));
   }
@@ -241,40 +284,65 @@ test('refresh and logout only change isolated files, never global credentials or
   assert.ok(calls.every(({ args }) => args[1] !== 'logout'));
 });
 
-test('successful login verifies the new account and reports a sanitized profile', async (t) => {
-  const reports = [];
+test('successful device login isolates its file and survives failed status delivery', async (t) => {
+  const reports = [], warnings = [], waits = [];
+  const homeDir = fixture(t);
+  const native = path.join(homeDir, 'native');
+  fs.mkdirSync(native);
+  fs.writeFileSync(path.join(native, 'hosts.yml'), 'NATIVE_UNTOUCHED');
+  const fetchDevice = fixtureDeviceFetch();
+  let polls = 0;
   const controller = createGitHubAuthController({
-    homeDir: fixture(t), execute: async () => summary(), emit: async (state) => reports.push(state),
-    launch: () => ({ completion: Promise.resolve({ code: 0 }), cancel() {} }),
+    homeDir, env: { ...appEnv, GH_CONFIG_DIR: native },
+    async execute(args, dir) {
+      assert.equal(args[1], 'status');
+      assert.notEqual(dir, native, 'remote login must not probe native credentials');
+      const hosts = JSON.parse(fs.readFileSync(path.join(dir, 'hosts.yml'), 'utf8'));
+      assert.equal(hosts['github.com'].users['example-owner'].oauth_token, fixtureToken);
+      return summary();
+    },
+    emit: async (state) => {
+      reports.push(state);
+      if (state.status !== 'succeeded') throw new Error('DO_NOT_LOG');
+    },
+    deviceFetch(url, init) {
+      if (url.endsWith('/access_token') && polls++ < 2) {
+        return response(polls === 1 ? { error: 'slow_down', interval: 10 } : { error: 'authorization_pending' });
+      }
+      return fetchDevice(url, init);
+    },
+    deviceWait: async (ms) => waits.push(ms),
+    launch() { assert.fail('must not spawn a mutating gh command'); },
+    logger: { warn: (msg) => warnings.push(msg) },
   });
   t.after(() => controller.dispose());
   await controller.startDeviceCodeLogin({ operationId, profileId: 'example-owner' });
-  assert.equal(reports.at(-1).status, 'succeeded');
+  assert.deepEqual(reports.map(({ status }) => status), ['pending', 'awaiting_device_login', 'succeeded']);
   assert.equal(reports.at(-1).profile.login, 'example-owner');
-  assert.doesNotMatch(JSON.stringify(reports), /SECRET|PRIVATE|token/);
+  assert.equal(controller.getCached().deviceLoginConfigured, true);
+  assert.deepEqual(waits, [5000, 10000, 10000]);
+  assert.equal(warnings.length, 2);
+  assert.equal(fs.readFileSync(path.join(native, 'hosts.yml'), 'utf8'), 'NATIVE_UNTOUCHED');
+  assert.doesNotMatch(JSON.stringify([reports, warnings]), /SECRET|PRIVATE|token|TEST_CREDENTIAL|DO_NOT_LOG/);
 });
 
 for (const [result, status] of [
-  [{ code: null, timedOut: true, cancelled: true }, 'timeout'],
-  [{ code: 1, stdout: 'Bearer SECRET' }, 'login_failed'],
-  [{ code: null, error: 'GITHUB_CLI_UNAVAILABLE' }, 'cli_unavailable'],
-  [{ code: null, terminationUnconfirmed: true }, 'login_failed'],
+  [{ error: 'expired_token' }, 'timeout'],
+  [{ error: 'access_denied' }, 'cancelled'],
+  [{ error: 'SECRET' }, 'login_failed'],
 ]) {
   test(`login reports ${status} with bounded, secret-free terminal output`, async (t) => {
     const reports = [];
-    const controller = createGitHubAuthController({ homeDir: fixture(t), emit: async (state) => reports.push(state),
-      launch: () => ({ completion: Promise.resolve(result), cancel() {} }) });
+    const controller = createGitHubAuthController({ homeDir: fixture(t), env: appEnv, emit: async (state) => reports.push(state),
+      deviceFetch: fixtureDeviceFetch(result), deviceWait: async () => {} });
     t.after(() => controller.dispose());
     await controller.startDeviceCodeLogin({ operationId, profileId: 'example-owner' });
     assert.equal(reports.at(-1).status, status);
     assert.doesNotMatch(JSON.stringify(reports), /SECRET|Bearer|stdout/);
-    if (result.terminationUnconfirmed) {
-      await assert.rejects(controller.startDeviceCodeLogin({ operationId: 'retry', profileId: 'example-owner' }), /busy|unconfirmed/);
-    }
   });
 }
 
-test('cancellation before start prevents any login process and delivery failures fail closed', async (t) => {
+test('pre-cancellation and missing device client configuration start no authorization', async (t) => {
   const reports = [];
   const controller = createGitHubAuthController({ homeDir: fixture(t), emit: async (state) => reports.push(state),
     launch() { assert.fail('pre-cancelled login must not spawn'); } });
@@ -282,10 +350,56 @@ test('cancellation before start prevents any login process and delivery failures
   controller.cancel({ operationId });
   await controller.startDeviceCodeLogin({ operationId, profileId: 'example-owner' });
   assert.equal(reports.at(-1).status, 'cancelled');
-  const failed = createGitHubAuthController({ homeDir: fixture(t), emit() { throw new Error('SECRET'); },
-    launch() { assert.fail('unreported login must not spawn'); } });
+  const failed = createGitHubAuthController({ homeDir: fixture(t), env: {}, emit: (state) => reports.push(state),
+    deviceFetch() { assert.fail('unconfigured login must not fetch'); },
+    launch() { assert.fail('unconfigured login must not spawn'); } });
   t.after(() => failed.dispose());
-  await assert.rejects(failed.startDeviceCodeLogin({ operationId, profileId: 'example-owner' }), /delivery failed/);
+  await failed.startDeviceCodeLogin({ operationId, profileId: 'example-owner' });
+  assert.equal(reports.at(-1).status, 'device_login_unconfigured');
+});
+
+test('OAuth setup failures are reported from either endpoint on non-success HTTP responses', async (t) => {
+  const reports = [];
+  for (const [endpoint, error] of [['/device/code', 'device_flow_disabled'], ['/oauth/access_token', 'incorrect_client_credentials']]) {
+    let requests = 0;
+    const device = fixtureDeviceFetch({});
+    const controller = createGitHubAuthController({ homeDir: fixture(t), env: appEnv,
+      emit: async (state) => reports.push(state), deviceWait: async () => {},
+      deviceFetch: async (url, init) => {
+        requests++;
+        return url.endsWith(endpoint) ? Response.json({ error }, { status: 422 }) : device(url, init);
+      } });
+    t.after(() => controller.dispose());
+    await controller.startDeviceCodeLogin({ operationId, profileId: 'example-owner' });
+    assert.equal(requests, endpoint === '/device/code' ? 1 : 2);
+    assert.equal(reports.at(-1).status, 'device_login_unconfigured');
+  }
+});
+
+test('bridge retries transient device-code delivery in order and does not retry permanent rejections', async (t) => {
+  const updates = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'fixture',
+    getToolchains: () => null,
+    githubAuthOptions: {
+      homeDir: fixture(t), env: appEnv, deviceFetch: fixtureDeviceFetch(), deviceWait: async () => {},
+      execute: async () => summary(),
+    },
+    azureAuthController: { getCached: () => ({}), dispose() {} },
+    logger: { warn() {}, info() {}, log() {} },
+    async fetchImpl(url, init) {
+      if (!url.includes('/operations/')) return { ok: true };
+      const { status } = JSON.parse(init.body);
+      updates.push(status);
+      if (status === 'pending') return { ok: false, status: 400 };
+      if (status === 'awaiting_device_login' && updates.length === 2) throw new Error('network');
+      if (status === 'awaiting_device_login' && updates.length === 3) return { ok: false, status: 503 };
+      return { ok: true };
+    },
+  });
+  t.after(() => bridge.stop());
+  await bridge.githubAuth.startDeviceCodeLogin({ operationId, profileId: 'example-owner' });
+  assert.deepEqual(updates, ['pending', 'awaiting_device_login', 'awaiting_device_login', 'awaiting_device_login', 'succeeded']);
 });
 
 test('GitHub process uses shell-free launch and confirms cancellation of the owned Windows tree', async () => {
@@ -473,33 +587,34 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
 
 test('resolveGhExecutable finds Windows gh.exe in standard install locations even when PATH is empty', (t) => {
   const root = fixture(t);
-  // Translate simulated Windows paths at the fixture filesystem boundary.
-  const nativePath = (file) => path.normalize(file.replaceAll('\\', '/'));
+  const win = path.win32;
+  const fixtureRoot = 'C:\\repo';
+  const nativePath = (file) => path.join(root, ...win.relative(fixtureRoot, file).split('\\'));
   const fsImpl = {
     statSync: (file) => fs.statSync(nativePath(file)),
     accessSync: (file, mode) => fs.accessSync(nativePath(file), mode),
     readdirSync: (dir, options) => fs.readdirSync(nativePath(dir), options),
   };
   const resolveWindowsGh = (env) => resolveGhExecutable({ platform: 'win32', env, fsImpl });
-  const progFiles = path.join(root, 'Program Files');
-  const ghStandard = path.join(progFiles, 'GitHub CLI', 'gh.exe');
-  fs.mkdirSync(path.dirname(ghStandard), { recursive: true });
-  fs.writeFileSync(ghStandard, 'stub');
+  const progFiles = win.join(fixtureRoot, 'Program Files');
+  const ghStandard = win.join(progFiles, 'GitHub CLI', 'gh.exe');
+  fs.mkdirSync(path.dirname(nativePath(ghStandard)), { recursive: true });
+  fs.writeFileSync(nativePath(ghStandard), 'stub');
   const foundStandard = resolveWindowsGh({ PATH: '', ProgramFiles: progFiles });
   assert.equal(foundStandard.command, path.win32.normalize(ghStandard));
 
-  const localAppData = path.join(root, 'LocalAppData');
-  const olderBundled = path.join(localAppData, 'copilot-desktop-gh-2.60.0', 'gh.exe');
-  const newerBundled = path.join(localAppData, 'copilot-desktop-gh-2.89.0', 'gh.exe');
+  const localAppData = win.join(fixtureRoot, 'LocalAppData');
+  const olderBundled = win.join(localAppData, 'copilot-desktop-gh-2.60.0', 'gh.exe');
+  const newerBundled = win.join(localAppData, 'copilot-desktop-gh-2.89.0', 'gh.exe');
   for (const p of [olderBundled, newerBundled]) {
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, 'stub');
+    fs.mkdirSync(path.dirname(nativePath(p)), { recursive: true });
+    fs.writeFileSync(nativePath(p), 'stub');
   }
   const foundBundled = resolveWindowsGh({ PATH: '', LOCALAPPDATA: localAppData });
   assert.equal(foundBundled.command, path.win32.normalize(newerBundled));
 
   const fallback = resolveWindowsGh({
-    PATH: '', ProgramFiles: path.join(root, 'empty'), LOCALAPPDATA: path.join(root, 'empty-local'),
+    PATH: '', ProgramFiles: win.join(fixtureRoot, 'empty'), LOCALAPPDATA: win.join(fixtureRoot, 'empty-local'),
   });
   assert.equal(fallback.command, 'gh.exe');
 });
