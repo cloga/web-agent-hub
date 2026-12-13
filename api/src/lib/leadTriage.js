@@ -172,6 +172,53 @@ const latestNodeDeliveries = (order) => Object.entries(order.nodes || {}).map(([
   latestAppendPreview: redact(node?.latestAppendPreview, 600),
 }));
 
+function sanitizePacketValue(value, limit = 400, depth = 0) {
+  if (value === null || value === undefined || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') return redact(value, limit);
+  if (depth >= 3) return redact(typeof value === 'object' ? JSON.stringify(value) : String(value), limit);
+  if (Array.isArray(value)) return value.slice(0, 12).map((item) => sanitizePacketValue(item, limit, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [key, item] of Object.entries(value).slice(0, 16)) {
+      out[redact(key, 64)] = sanitizePacketValue(item, limit, depth + 1);
+    }
+    return out;
+  }
+  return redact(String(value), limit);
+}
+
+const sanitizeTriageHistory = (history) => (Array.isArray(history) ? history.slice(-8) : []).map((entry) => ({
+  roomId: redact(entry?.roomId, 100),
+  workOrderId: redact(entry?.workOrderId, 100),
+  failureKey: redact(entry?.failureKey, 160),
+  reason: redact(entry?.reason, 400),
+  evidence: redact(entry?.evidence, 600),
+  ...(entry?.investigationEvidence ? { investigationEvidence: redact(entry.investigationEvidence, 600) } : {}),
+  hostIds: Array.isArray(entry?.hostIds) ? entry.hostIds.slice(0, 24).map((id) => redact(id, 100)) : [],
+  checkedControlPlanes: Array.isArray(entry?.checkedControlPlanes)
+    ? entry.checkedControlPlanes.slice(0, 8).map((item) => redact(item, 80)) : [],
+  at: redact(entry?.at, 40),
+  ...(entry?.completedAt ? { completedAt: redact(entry.completedAt, 40) } : {}),
+  ...(entry?.completedSessionId ? { completedSessionId: redact(entry.completedSessionId, 100) } : {}),
+}));
+
+const sanitizeVerificationHistory = (history) => (Array.isArray(history) ? history.slice(-4) : []).map((entry) => ({
+  verdict: redact(entry?.verdict, 40),
+  evidence: redact(entry?.evidence, 600),
+  ...(Number.isFinite(Number(entry?.attempt)) ? { attempt: Number(entry.attempt) } : {}),
+  ...(entry?.verificationRunId ? { verificationRunId: redact(entry.verificationRunId, 100) } : {}),
+  ...(entry?.at ? { at: redact(entry.at, 40) } : {}),
+  ...(entry?.createdAt ? { createdAt: redact(entry.createdAt, 40) } : {}),
+  ...(entry?.isolatedVerifier !== undefined ? { isolatedVerifier: Boolean(entry.isolatedVerifier) } : {}),
+  ...(entry?.boundedPivot !== undefined ? { boundedPivot: Boolean(entry.boundedPivot) } : {}),
+  ...(entry?.internalDesignReview && typeof entry.internalDesignReview === 'object'
+    ? { internalDesignReview: sanitizePacketValue(entry.internalDesignReview, 400, 1) } : {}),
+}));
+
+const sanitizeRecoveryCandidates = (candidates) => (Array.isArray(candidates) ? candidates.slice(0, 12) : [])
+  .map((candidate) => sanitizePacketValue(candidate, 200, 1));
+
 function leadTriageOrderContext(order) {
   const append = order.appends?.at(-1);
   return {
@@ -255,7 +302,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
       messageId, role: 'system', senderType: 'system', content: '内部自治分诊接管', hidden: true,
       superMasterVerificationMeta: { kind: LEAD_TRIAGE_HANDBACK, roomId, workOrderId, triageAttempts: attempt },
     });
-    const data = { roomId, workOrderId, triageAttempts: attempt, reason: redact(current.triageReason || reason, 400),
+    const data = { roomId: redact(roomId, 100), workOrderId: redact(workOrderId, 100), triageAttempts: attempt, reason: redact(current.triageReason || reason, 400),
       failureSummary: redact(current.verificationEvidence || current.error, 600), latestNodeDeliveries: latestNodeDeliveries(current) };
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...runnerContext, ...superMasterRunnerPayload(runner), workspacePath: runner.workspacePath || undefined,
@@ -377,8 +424,11 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   const current = claimed.workOrder;
   if (!await authorizeRunner(child, current)) return close(accessDenied);
   const packet = {
-    roomId: current.roomId, workOrderId: current.workOrderId, reason: current.triageReason,
-    history: current.triageHistory, verificationHistory: current.verificationHistory || [], recoveryCandidates,
+    roomId: redact(current.roomId, 100), workOrderId: redact(current.workOrderId, 100),
+    reason: redact(current.triageReason, 400),
+    history: sanitizeTriageHistory(current.triageHistory),
+    verificationHistory: sanitizeVerificationHistory(current.verificationHistory),
+    recoveryCandidates: sanitizeRecoveryCandidates(recoveryCandidates),
     orderContext: leadTriageOrderContext(current),
   };
   const source = await store.appendMessage(sessionId, {

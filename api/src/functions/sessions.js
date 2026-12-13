@@ -4123,7 +4123,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
 
   const taskType = gate.taskType;
   const acceptanceCriteria = normalizeAcceptanceCriteria(body.acceptanceCriteria);
-  if (continuationSource && (continuationSource.acceptanceCriteria || []).some((criterion) => !acceptanceCriteria.includes(criterion))) {
+  if (continuationSource && (continuationSource.acceptanceCriteria || []).some((criterion) => !acceptanceCriteria.includes(String(criterion || '').trim()))) {
     return { status: 400, jsonBody: { code: 'CONTINUATION_CRITERIA_REQUIRED', error: 'A continuation must retain all original acceptance criteria.' } };
   }
   const dispatchSource = gate.dispatchSource;

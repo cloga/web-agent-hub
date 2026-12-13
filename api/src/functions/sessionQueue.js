@@ -154,6 +154,26 @@ function serviceFor(store, overrides = {}) {
   });
 }
 
+const isInternalHandbackTurn = (turnId) => String(turnId || '').startsWith('t_triage_handback_');
+
+async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
+  const { session, result } = await store.mutateSession(sessionId, (latest) => {
+    const active = { ...(latest.queueActiveTurns || {}) };
+    const smActive = { ...(latest.superMasterActiveTurns || {}) };
+    const outbox = (latest.queueOutbox || []).filter((entry) => entry.hostId !== hostId || entry.turnId !== turnId);
+    let changed = outbox.length !== (latest.queueOutbox || []).length;
+    if (active[turnId]?.hostId === hostId) { delete active[turnId]; changed = true; }
+    if (smActive[turnId]?.hostId === hostId) { delete smActive[turnId]; changed = true; }
+    if (!changed) return { abort: true, result: false };
+    return {
+      patch: { queueActiveTurns: active, superMasterActiveTurns: smActive, queueOutbox: outbox },
+      result: true,
+    };
+  });
+  if (result && session) await broadcastQueue(queueSnapshot(session));
+  return result;
+}
+
 async function filterQueuePendingTurns(store, records) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
   const allowed = [];
@@ -187,6 +207,14 @@ async function filterQueuePendingTurns(store, records) {
         return { patch: { queueActiveTurns: current.queueActiveTurns || {} }, result: true };
       });
       if (!authorized) {
+        if (isInternalHandbackTurn(record.turnId)) {
+          await store.ackPendingTurn(record.hostId, record.turnId);
+          if (!await store.getPendingTurn(record.hostId, record.turnId)) {
+            await settleSilentHandbackTurn(store, record.sessionId, record.hostId, record.turnId);
+          }
+          console.warn('[session.queue] Pending handback delivery silently settled after authorization change.', record.sessionId, record.turnId);
+          continue;
+        }
         await serviceFor(store).denyPending(record.sessionId, record.hostId, record.turnId,
           ref?.memberId || record.envelope?.payload?.member?.memberId);
         console.warn('[session.queue] Pending delivery excluded by current authorization.', record.sessionId, record.turnId);
@@ -414,6 +442,10 @@ async function recoverHostQueues(store, hostId, {
           for (const [turnId, turn] of activeForHost) {
             if (activeTurnSet && activeTurnSet.has(turnId)) continue;
             if (turn.cancelRequestedAt && !receipts.has(turnId) && !await store.getPendingTurn(hostId, turnId)) {
+              if (isInternalHandbackTurn(turnId)) {
+                await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
+                continue;
+              }
               const receipt = await store.appendMessage(session.sessionId, {
                 messageId: `m_cancel_${turnId}`, turnId, role: 'system', status: 'cancelled',
                 content: '回合已取消（宿主机已确认空闲）。', createdAt: turn.cancelRequestedAt,
@@ -501,6 +533,10 @@ async function recoverHostQueues(store, hostId, {
               || await store.getPendingTurn(hostId, turnId)) continue;
           }
           console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
+          if (isInternalHandbackTurn(turnId)) {
+            await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
+            continue;
+          }
           const pauseInteractiveQueue = isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
           const receipt = await store.appendMessage(session.sessionId, {
             messageId: `m_orphan_${turnId}`,
