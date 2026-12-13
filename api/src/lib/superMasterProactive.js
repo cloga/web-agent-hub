@@ -4,6 +4,8 @@ const { createHash } = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
 const { isWorkOrderTimeout, resolveReadonlyCapability, loadReadonlyCapabilityFailures } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
+const { LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, needsLeadTriageHandback, resolveLeadTriageParent,
+  canAccessLeadTriage } = require('./leadTriage');
 
 const DAY_MS = 86400000;
 const time = (value) => Date.parse(value || '') || 0;
@@ -17,6 +19,7 @@ const targetIds = (order) => [...new Set([
   ...Object.values(order.configSnapshot?.nodes || {}).map((n) => n?.hostId),
 ].filter(Boolean))];
 const internal = (order) => order.sessionRole === 'super_master_verifier'
+  || order.sessionRole === LEAD_TRIAGE_ROLE
   || order.sessionRole === 'verifier' || order.internal === true
   || order.automationMeta?.kind === 'dreaming'
   || ['verification', 'verifier', 'internal'].includes(order.taskType)
@@ -53,6 +56,7 @@ async function loadProactiveScope(store, member, nowMs) {
   };
   const accessibleSessions = sessions.filter((s) => s.memberId === member.memberId
     && s.sessionRole !== 'super_master_verifier'
+    && s.sessionRole !== LEAD_TRIAGE_ROLE
     && canMemberAccessSession(member, s, nodeMap.get(s.hostId), nodeMap)
     && (s.kind === 'room' ? (s.participants || []).every((id) => {
       const cfg = s.participantConfigs?.[id] || {};
@@ -95,7 +99,7 @@ async function loadProactiveScope(store, member, nowMs) {
       verifierProgress.set(`${session.sessionId}/${order.workOrderId}`, verifier.updatedAt);
     }
   }
-  return { accessibleSessions, orders, hosts, hostMap, allowedHost, verifierProgress };
+  return { accessibleSessions, orders, hosts, hostMap, nodeMap, allowedHost, verifierProgress };
 }
 
 async function scanSuperMasterProactive({ store, member, nowMs = Date.now() }) {
@@ -167,6 +171,21 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now() }) {
   }
   for (const { order, session, ids, project } of scope.orders) {
     if (internal(order) || superseded(order) || order.stoppedAt || order.verificationStatus === 'stopped') continue;
+    if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+      const ageFrom = time(order.lastTriagedAt) || time(order.updatedAt);
+      if (needsLeadTriageHandback(order) && ageFrom && nowMs - ageFrom > 10 * 60000
+        && !replacementRefs.has(`${session.sessionId}/${order.workOrderId}`)) {
+        const parent = await resolveLeadTriageParent(store, order);
+        if (parent?.memberId === member.memberId && scope.accessibleSessions.some((s) => s.sessionId === parent.sessionId)
+          && await canAccessLeadTriage(store, member, parent, order, scope.nodeMap)) {
+          add('stalled_triage', parent.hostId, LEAD_TRIAGE_INCOMPLETE, 'Lead triage ended without a recorded parent handback.',
+            'Inspect the handback and work-order ledger read-only; do not dispatch from this finding.',
+            { project, scopeId: `${session.sessionId}:${order.workOrderId}`,
+              ref: { roomId: session.sessionId, workOrderId: order.workOrderId } });
+        }
+      }
+      continue;
+    }
     const verification = order.verificationAutoRestartPending === true
       || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
     if (verification) {

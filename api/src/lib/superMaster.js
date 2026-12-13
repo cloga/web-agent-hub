@@ -745,7 +745,7 @@ function normalizeAcceptanceCriteria(raw) {
   const out = [];
   const seen = new Set();
   for (const item of rawList) {
-    const text = String(item || '').replace(/^\s*[-*•\d.)]+\s*/, '').trim().slice(0, MAX_ACCEPTANCE_CRITERION_CHARS);
+    const text = String(item || '').replace(/^\s*[-*•\d.)]+\s*/, '').trim().slice(0, MAX_ACCEPTANCE_CRITERION_CHARS).trim();
     if (!text || seen.has(text)) continue;
     seen.add(text);
     out.push(text);

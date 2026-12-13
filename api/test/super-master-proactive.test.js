@@ -51,6 +51,21 @@ const failed = (extra = {}) => ({
   configSnapshot: { projectRepo: { repo: 'org/repo' } }, ...extra,
 });
 
+test('only an overdue, current and owned incomplete triage is reported read-only', async () => {
+  const f = fixture();
+  f.store.getSession = async (id) => f.sessions.find((s) => s.sessionId === id);
+  const stalled = (workOrderId, extra = {}) => failed({ workOrderId, verificationStatus: 'lead_triage_incomplete',
+    triageAttempts: 2, lastTriagedAt: iso(-660000), ...extra });
+  f.orders.get('sm').push(stalled('stalled'), stalled('handed-back', { triageParentHandbackAttempt: 2 }),
+    stalled('young', { lastTriagedAt: iso(-600000) }), stalled('stopped', { stoppedAt: iso() }),
+    stalled('resolved', { humanResolvedAt: iso() }), stalled('internal', { internal: true }),
+    stalled('no-owner', { dispatchedBySuperMasterSessionId: '' }), stalled('foreign-owner', { dispatchedBySuperMasterSessionId: 'foreign' }),
+    stalled('replaced'), failed({ workOrderId: 'replacement', continuationOf: { roomId: 'sm', workOrderId: 'replaced' } }));
+  const result = await proactive.scanSuperMasterProactive({ store: f.store, member, nowMs: NOW });
+  const findings = result.findings.filter((s) => s.category === 'stalled_triage');
+  assert.deepEqual(findings.map((s) => [s.workOrderId, s.defect, s.autoFixable]), [['stalled', 'lead_triage_incomplete', false]]);
+});
+
 test('scan emits safe host metadata and excludes mixed-target and foreign work orders', async () => {
   const f = fixture();
   f.orders.get('sm').push(failed(), failed({
