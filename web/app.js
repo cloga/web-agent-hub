@@ -1804,6 +1804,7 @@
       isOwner: () => state.member?.role === 'owner',
       onChange: () => renderMessages(),
       hostName: (id) => state.hosts.find((host) => host.hostId === id)?.displayName || id,
+      hostTooltip,
     });
     return githubAuth;
   }
@@ -1823,6 +1824,7 @@
     if (!azureAuthPanel) azureAuthPanel = new window.AzureAuthPanel({
       root: document.getElementById('azure-auth-panel'), api,
       isOwner: () => state.member?.role === 'owner',
+      hostTooltip,
     });
     try {
       await Promise.all([loadAdminAgents(), loadAdminOverview(), azureAuthPanel.load(), getGithubAuth().openPanel()]);
@@ -1947,6 +1949,15 @@
   }
   function isRoomSession(sess) { return Boolean(sess && sess.kind === 'room'); }
   function getHostInfo(hostId) { return state.hosts.find((h) => h.hostId === hostId) || null; }
+
+  function sameHostLabel(label, hostId) {
+    return String(label ?? '').trim().toLowerCase() === String(hostId ?? '').trim().toLowerCase();
+  }
+
+  function hostTooltip({ hostId, displayName }) {
+    const name = String(displayName ?? '').trim();
+    return name && hostId && !sameHostLabel(name, hostId) ? `${name} (${hostId})` : name || hostId || '';
+  }
   function countLiveRoomStreams(sessionId) {
     if (!sessionId) return 0;
     let count = 0;
@@ -2596,12 +2607,14 @@
     const displayName = (cfg.displayName && String(cfg.displayName).trim()) || host.displayName || pid;
     if (els.roomMemberModalTitle) {
       els.roomMemberModalTitle.textContent = displayName;
+      els.roomMemberModalTitle.title = hostTooltip(host);
     }
     const leadId = els.roomLeadSelect ? (els.roomLeadSelect.value || '') : '';
     if (els.roomMemberLeadBadge) {
       els.roomMemberLeadBadge.classList.toggle('hidden', leadId !== pid);
     }
     if (els.roomMemberMeta) {
+      els.roomMemberMeta.title = hostTooltip(host);
       els.roomMemberMeta.textContent = [
         `宿主机：${host.displayName || host.hostId}`,
         String(host.adapterType || 'dsh').toUpperCase(),
@@ -2893,6 +2906,7 @@
   function buildRoomParticipantCard(pid, host, { checked = false, isExtra = false } = {}) {
     const card = document.createElement('div');
     card.className = `room-agent-card${checked ? ' is-selected' : ''}${isExtra ? ' is-extra-participant' : ''}`;
+    card.title = hostTooltip(host);
     card.dataset.hostId = host.hostId;
     card.dataset.participantId = pid;
 
@@ -5151,8 +5165,8 @@
 
       const row = document.createElement('div');
       row.className = 'agent-header offline';
-      const machineSuffix = host.machine ? `（宿主机：${host.machine}）` : '';
-      row.title = `${host.displayName || host.hostId}${machineSuffix} 当前离线`;
+      const machineSuffix = host.machine && !sameHostLabel(host.machine, host.hostId) ? `（宿主机：${host.machine}）` : '';
+      row.title = `${hostTooltip(host)}${machineSuffix} 当前离线`;
 
       const inner = document.createElement('div');
       inner.className = 'agent-toggle offline-toggle';
@@ -5166,7 +5180,7 @@
       const nameEl = document.createElement('span');
       nameEl.className = 'agent-name';
       nameEl.textContent = host.displayName || host.hostId;
-      nameEl.title = nameEl.textContent;
+      nameEl.title = row.title;
       const meta = document.createElement('span');
       meta.className = 'agent-meta';
       meta.appendChild(nameEl);
@@ -5537,7 +5551,8 @@
       avatar.appendChild(createAgentHostIconSvg(host.adapterType));
       const badge = document.createElement('span');
       badge.className = `agent-status-badge ${host.online ? 'online' : 'offline'}`;
-      badge.title = hostCapacityLabel(host);
+      const identity = hostTooltip(host);
+      badge.title = `${identity} · ${hostCapacityLabel(host)}`;
       avatar.appendChild(badge);
 
       const meta = document.createElement('span');
@@ -5546,7 +5561,6 @@
       const nameSpan = document.createElement('span');
       nameSpan.className = 'agent-name';
       nameSpan.textContent = fullHostName;
-      nameSpan.title = fullHostName;
       meta.appendChild(nameSpan);
       if (host.online && Number(host.activeTurnsCount) > 0) {
         const capacity = document.createElement('span');
@@ -5556,7 +5570,9 @@
       }
 
       const adapterLabel = String(host.adapterType || 'dsh').toUpperCase();
-      toggleBtn.title = `${fullHostName}（${adapterLabel}${host.machine ? ` · ${host.machine}` : ''}）`;
+      const machine = host.machine && !sameHostLabel(host.machine, host.hostId) ? ` · ${host.machine}` : '';
+      header.title = toggleBtn.title = `${identity}（${adapterLabel}${machine}）`;
+      nameSpan.title = toggleBtn.title;
 
       const chev = document.createElement('span');
       chev.className = `tree-chevron${isAgentCollapsed ? ' collapsed' : ''}`;
@@ -5586,8 +5602,8 @@
       const addHostBtn = document.createElement('button');
       addHostBtn.type = 'button';
       addHostBtn.className = 'tree-action-btn';
-      addHostBtn.title = `在 ${host.displayName || host.hostId} 新建对话`;
-      addHostBtn.setAttribute('aria-label', `在 ${host.displayName || host.hostId} 新建对话`);
+      addHostBtn.title = `在 ${identity} 新建对话`;
+      addHostBtn.setAttribute('aria-label', addHostBtn.title);
       addHostBtn.textContent = '+';
       addHostBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -8757,13 +8773,16 @@
       const opt = document.createElement('option');
       opt.value = h.hostId;
       opt.textContent = `${h.displayName || h.hostId}${h.online ? '（在线）' : '（离线）'}`;
+      opt.title = hostTooltip(h);
       els.smSettingsHostSelect.appendChild(opt);
     }
     els.smSettingsHostSelect.value = hosts.some((h) => h.hostId === currentSmHostId) ? currentSmHostId : '';
+    els.smSettingsHostSelect.title = els.smSettingsHostSelect.selectedOptions[0]?.title || '';
     if (els.smSettingsHostHint) {
       const activeHost = hosts.find((h) => h.hostId === currentSmHostId);
       const hostLabel = activeHost ? (activeHost.displayName || activeHost.hostId) : (currentSmHostId || '自动选择');
       els.smSettingsHostHint.textContent = `当前承载宿主：${hostLabel}。切换后点击「保存配置」生效。`;
+      els.smSettingsHostHint.title = activeHost ? hostTooltip(activeHost) : currentSmHostId;
     }
     renderSuperMasterModelSelect();
   }
@@ -9056,6 +9075,7 @@
   }
   if (els.smSettingsHostSelect) {
     els.smSettingsHostSelect.addEventListener('change', () => {
+      els.smSettingsHostSelect.title = els.smSettingsHostSelect.selectedOptions[0]?.title || '';
       renderSuperMasterModelSelect(els.smSettingsHostSelect.value || '');
     });
   }
@@ -12154,6 +12174,7 @@
     if (els.mcpSettingsHostBadge) {
       const host = state.hosts.find((h) => h.hostId === hostId);
       els.mcpSettingsHostBadge.textContent = host ? (host.displayName || host.hostId) : (hostId || '未连接宿主机');
+      els.mcpSettingsHostBadge.title = host ? hostTooltip(host) : hostId || '';
       els.mcpSettingsHostBadge.classList.remove('hidden');
     }
     refreshMcpSettings();
@@ -16687,6 +16708,7 @@
       const matchedWs = hostMatchMap.get(h.hostId);
       const row = document.createElement('div');
       row.className = `dispatch-target-row${isSelected ? ' is-selected' : ''}`;
+      row.title = hostTooltip(h);
 
       const head = document.createElement('label');
       head.className = 'dispatch-target-head';

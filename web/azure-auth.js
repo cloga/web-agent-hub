@@ -42,10 +42,11 @@
     } catch { return ''; }
   }
   class AzureAuthPanel {
-    constructor({ root, api, isOwner }) {
+    constructor({ root, api, isOwner, hostTooltip }) {
       this.root = root;
       this.api = api;
       this.isOwner = isOwner;
+      this.hostTooltip = hostTooltip;
       this.generation = 0;
       this.bindings = {};
       this.hosts = [];
@@ -160,7 +161,9 @@
       for (const host of this.hosts) {
         const card = node('section', '', 'azure-host'), auth = host.azureAuth;
         const head = node('header', '', 'auth-host-head');
-        head.append(node('h5', host.displayName || host.hostId), badge(host.online ? '在线' : '离线', host.online),
+        const title = node('h5', host.displayName || host.hostId);
+        head.title = title.title = this.hostTooltip(host);
+        head.append(title, badge(host.online ? '在线' : '离线', host.online),
           node('p', auth ? `Azure CLI ${auth.cliAvailable ? '可用' : '未检测到'} · ${auth.checkedAt || '等待探测'}`
             : '尚无 Azure 状态，请更新宿主适配器。', 'settings-hint'));
         card.append(head);

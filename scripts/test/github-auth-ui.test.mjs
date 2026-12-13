@@ -22,7 +22,7 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
   let cancelFailures = 0;
   const operations = new Map(), hostStates = new Map(), profiles = new Map();
   let bindings = {};
-  const hosts = multiHost ? ['Dev PC', 'Home DSH', 'Offline PC'] : ['Dev PC'];
+  const hosts = multiHost ? ['Dev PC', 'Home DSH', ' HOST-2 '] : ['Dev PC'];
   profiles.set('host-0', { [profileId]: { profileId, status: 'auth_required', host: 'github.com' } });
   page.on('pageerror', (error) => errors.push(error.message));
   await page.route('**/app.js?*', async (route) => {
@@ -30,7 +30,7 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
     const text = await response.text();
     assert.ok(text.includes('window.uxFixture = {'));
     await route.fulfill({ response, body: text.replaceAll('window.uxFixture = {',
-      'window.uxFixture = {handleHubEvent,loadMessages,refreshMcpSettings,sendMcpReconnect,sendApprovalDecision,sendQuestionAnswer,') });
+      'window.uxFixture = {handleHubEvent,loadMessages,refreshMcpSettings,sendMcpReconnect,sendApprovalDecision,sendQuestionAnswer,openDispatchModal,renderSuperMasterHostSelect,openMcpSettingsModal,openRoomMemberModal,buildRoomParticipantCard,') });
   });
   await page.route('**/api/**', (route) => {
     calls.push({ path: new URL(route.request().url()).pathname, method: route.request().method(), body: route.request().postDataJSON() });
@@ -85,6 +85,34 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
     close: async () => { await context.close(); await site.close(); } };
 }
 
+test('Host controls in dispatch, Super Master, MCP and rooms do not add visible IDs', async () => {
+  const browser = await launchBrowser(), f = await fixture(browser, 390), { page } = f;
+  try {
+    const identity = await page.evaluate(() => {
+      const app = window.uxFixture;
+      const host = app.state.hosts[0];
+      app.openDispatchModal({ sourceSession: app.state.sessions[0], message: { content: 'Dispatch fixture' } });
+      app.state.superMasterHostId = host.hostId;
+      app.renderSuperMasterHostSelect();
+      app.openMcpSettingsModal();
+      app.openRoomMemberModal(host.hostId);
+      const roomCard = app.buildRoomParticipantCard(host.hostId, host);
+      return [...[
+        '.dispatch-target-row',
+        '#sm-settings-host-select option:checked',
+        '#sm-settings-host-hint',
+        '#mcp-settings-host-badge',
+        '#room-member-meta',
+      ].map((selector) => document.querySelector(selector)), roomCard].map((el) => [el.title, el.textContent]);
+    });
+    for (const [title, visible] of identity) {
+      assert.equal(title, 'Probe dsh (host-0)');
+      assert.doesNotMatch(visible, /host-0/);
+    }
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); await browser.close(); }
+});
+
 test('GitHub on-demand card stays in the chat through code, copy, success and dismissal at 360/390/1280', async () => {
   const browser = await launchBrowser();
   try {
@@ -98,7 +126,9 @@ test('GitHub on-demand card stays in the chat through code, copy, success and di
         const card = page.locator('#messages .github-auth-card');
         await card.waitFor();
         assert.equal(await card.count(), 1);
-        assert.match(await card.textContent(), new RegExp(`Dev PC.*${PROFILE_ID}.*${PROJECT_REPO}`, 's'));
+        const subtitle = card.locator('.mcp-auth-card-subtitle');
+        assert.equal(await subtitle.textContent(), `Dev PC · ${PROFILE_ID} · ${PROJECT_REPO}`);
+        assert.match(await subtitle.getAttribute('title'), /host-0/);
         await card.getByRole('button', { name: '登录 GitHub', exact: true }).click();
         await card.locator('.github-device-code').waitFor();
         assert.equal(await card.locator('.github-device-code').textContent(), 'ABCD-1234');
@@ -181,7 +211,12 @@ test('Owner settings keep concurrent host logins out of the list and project suc
     assert.equal(await panel.getByRole('button', { name: '+ 添加账号', exact: true }).count(), 3);
     const dev = panel.locator('.azure-host').filter({ has: page.getByRole('heading', { name: 'Dev PC' }) });
     const home = panel.locator('.azure-host').filter({ has: page.getByRole('heading', { name: 'Home DSH' }) });
-    const offline = panel.locator('.azure-host').filter({ has: page.getByRole('heading', { name: 'Offline PC' }) });
+    const offline = panel.locator('.azure-host').filter({ has: page.getByRole('heading', { name: 'HOST-2' }) });
+    const head = dev.locator('.auth-host-head');
+    assert.match(await head.getAttribute('title'), /host-0/);
+    assert.equal(await head.locator('h5').getAttribute('title'), await head.getAttribute('title'));
+    assert.doesNotMatch(await head.textContent(), /host-0/);
+    assert.equal((await offline.locator('h5').getAttribute('title')).toLowerCase().split('host-2').length, 2);
     assert.equal(await offline.getByRole('button', { name: '+ 添加账号' }).isDisabled(), true);
     assert.equal(await page.locator('#azure-auth-panel').count(), 1);
     const suggestions = panel.locator('#github-binding-profile-options option');
@@ -193,7 +228,7 @@ test('Owner settings keep concurrent host logins out of the list and project suc
     assert.deepEqual(f.calls.find((call) => call.path.endsWith('/bindings')).body, { bindings: { 'example-org/*': { profileId: PROFILE_ID } } });
     const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
     await dev.getByRole('button', { name: '登录', exact: true }).click();
-    await dialog.getByText(`Dev PC · ${PROFILE_ID}`, { exact: true }).waitFor();
+    assert.match(await dialog.getByText(`Dev PC · ${PROFILE_ID}`, { exact: true }).getAttribute('title'), /host-0/);
     await dialog.getByText('ABCD-1234', { exact: true }).waitFor();
     const link = dialog.getByRole('link', { name: '前往 GitHub 授权 ↗' });
     assert.equal(await link.getAttribute('href'), 'https://github.com/login/device');
