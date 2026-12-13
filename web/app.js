@@ -11068,6 +11068,7 @@
     if (queueEdit?.sessionId === state.activeSessionId && !list.some((item) => item.id === queueEdit.itemId)) {
       list.push(queueEdit.item);
     }
+    const singleItem = list.length === 1;
     const oldEditor = els.queueBanner.querySelector('.queue-edit-input');
     const restoreFocus = oldEditor && document.activeElement === oldEditor;
     const selection = restoreFocus ? [oldEditor.selectionStart, oldEditor.selectionEnd] : null;
@@ -11105,6 +11106,19 @@
       return btn;
     }
 
+    function steerButton(item, idx, label) {
+      const btn = button(label, `立即插队第 ${idx + 1} 条`, async () => {
+        try {
+          await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
+          await refreshQueue(item.sessionId);
+          if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
+        } catch (err) { alert(`插队发送失败：${err.message}`); }
+      });
+      btn.classList.add('queue-mini-btn-accent');
+      btn.disabled ||= editing;
+      return btn;
+    }
+
     const header = document.createElement('div');
     header.className = 'queue-header';
     const heading = document.createElement('span');
@@ -11117,7 +11131,9 @@
     preview.title = preview.textContent;
     preview.setAttribute('role', 'status');
     header.append(heading, preview);
-    if (list.length >= 2) {
+    if (collapsed) {
+      header.appendChild(steerButton(list[0], 0, '⚡ 插队'));
+    } else if (list.length >= 2) {
       header.appendChild(button('清空', '清空当前会话队列', async () => {
         if (!confirm(`清空当前会话的 ${list.length} 条排队消息？`)) return;
         const sessionId = state.activeSessionId;
@@ -11147,27 +11163,26 @@
     container.className = 'queue-list';
     container.hidden = collapsed;
     if (!oldContainer) els.queueBanner.appendChild(container);
-    list.forEach((item, idx) => {
-      if (preservedRow && item.id === state.editingQueueItemId) {
-        preservedRow.querySelector('.queue-item-badge').textContent = `#${idx + 1}`;
-        oldEditor.setAttribute('aria-label', `编辑排队消息 #${idx + 1}`);
-        preservedRow.querySelectorAll('.queue-item-actions button').forEach((btn) => {
-          btn.title = btn.title.replace(/第 \d+ 条/, `第 ${idx + 1} 条`);
-          btn.setAttribute('aria-label', btn.title);
-        });
-        return;
-      }
-      const row = document.createElement('div');
-      row.className = 'queue-item';
-      row.dataset.queueId = item.id;
-      row.tabIndex = -1;
-      const isEditing = state.editingQueueItemId === item.id;
+
+    function addQueueSorting(row, actions, item, idx) {
       const handle = document.createElement('span');
       handle.className = 'queue-drag-handle';
       handle.textContent = '⋮⋮';
       handle.title = editing ? '编辑时暂停拖拽' : '拖拽排序；也可使用上移和下移按钮';
       handle.draggable = !editing && !readonly && !remotelyEditing;
       handle.setAttribute('aria-hidden', 'true');
+      row.prepend(handle);
+      const sortButtons = [
+        button('↑', `上移第 ${idx + 1} 条`, () => moveQueueItem(item, idx - 1)),
+        button('↓', `下移第 ${idx + 1} 条`, () => moveQueueItem(item, idx + 1)),
+        button('⇡', `置顶第 ${idx + 1} 条`, () => moveQueueItem(item, 0)),
+      ];
+      sortButtons.forEach((btn, index) => {
+        btn.classList.add('queue-sort-btn');
+        btn.disabled ||= editing || (index === 1 ? idx === list.length - 1 : idx === 0);
+      });
+      actions.prepend(...sortButtons);
+      if (!handle.draggable) return;
       handle.addEventListener('dragstart', (event) => {
         if (editing || readonly || remotelyEditing) { event.preventDefault(); return; }
         draggedQueueItem = { id: item.id, sessionId: item.sessionId };
@@ -11208,6 +11223,29 @@
         draggedQueueItem = null;
         moveQueueItem(moved, target);
       });
+    }
+
+    list.forEach((item, idx) => {
+      if (preservedRow && item.id === state.editingQueueItemId) {
+        if (preservedRow.classList.toggle('queue-item-single', singleItem)) {
+          preservedRow.querySelectorAll('.queue-drag-handle, .queue-sort-btn').forEach((el) => el.remove());
+        } else if (!preservedRow.querySelector('.queue-drag-handle')) {
+          addQueueSorting(preservedRow, preservedRow.querySelector('.queue-item-actions'), item, idx);
+        }
+        preservedRow.querySelector('.queue-item-badge').textContent = `#${idx + 1}`;
+        oldEditor.setAttribute('aria-label', `编辑排队消息 #${idx + 1}`);
+        preservedRow.querySelectorAll('.queue-item-actions button').forEach((btn) => {
+          btn.title = btn.title.replace(/第 \d+ 条/, `第 ${idx + 1} 条`);
+          btn.setAttribute('aria-label', btn.title);
+        });
+        return;
+      }
+      const row = document.createElement('div');
+      row.className = 'queue-item';
+      row.classList.toggle('queue-item-single', singleItem);
+      row.dataset.queueId = item.id;
+      row.tabIndex = -1;
+      const isEditing = state.editingQueueItemId === item.id;
 
       const badge = document.createElement('span');
       badge.className = 'queue-item-badge';
@@ -11220,22 +11258,8 @@
 
       const actions = document.createElement('div');
       actions.className = 'queue-item-actions';
-      const up = button('↑', `上移第 ${idx + 1} 条`, () => moveQueueItem(item, idx - 1));
-      up.disabled = idx === 0 || editing || readonly || remotelyEditing;
-      const down = button('↓', `下移第 ${idx + 1} 条`, () => moveQueueItem(item, idx + 1));
-      down.disabled = idx === list.length - 1 || editing || readonly || remotelyEditing;
-      const top = button('⇡', `置顶第 ${idx + 1} 条`, () => moveQueueItem(item, 0));
-      top.disabled = idx === 0 || editing || readonly || remotelyEditing;
       const edit = button('编辑', `编辑第 ${idx + 1} 条`, () => beginQueueEdit(item));
       edit.disabled = editing || readonly || remotelyEditing;
-      const steerNowBtn = button('⚡ 立即插队', `立即插队第 ${idx + 1} 条`, async () => {
-        try {
-          await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
-          await refreshQueue(item.sessionId);
-          if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
-        } catch (err) { alert(`插队发送失败：${err.message}`); }
-      });
-      steerNowBtn.disabled = editing || readonly || remotelyEditing;
       const cancelBtn = button('×', `移出队列第 ${idx + 1} 条`, async () => {
         const edit = queueEdit;
         try {
@@ -11248,8 +11272,9 @@
         }
       });
 
-      actions.append(up, down, top, edit, steerNowBtn, cancelBtn);
-      row.append(handle, badge, text, actions);
+      actions.append(edit, steerButton(item, idx, '⚡ 立即插队'), cancelBtn);
+      row.append(badge, text, actions);
+      if (!singleItem) addQueueSorting(row, actions, item, idx);
       if (isEditing) {
         row.classList.add('queue-item-editing');
         text.textContent = '';

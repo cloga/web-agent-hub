@@ -60,6 +60,7 @@ export async function verifyQueueUi(evaluate, viewport) {
         if (!appended.has(body.clientItemId)) {
           appended.set(body.clientItemId, true);
           server.push({ ...body, id: body.clientItemId, sessionId: 'queue-session' });
+          collapsed = false;
         }
         if (failAppend) { failAppend = false; throw new Error('response lost after commit'); }
       } else if (method === 'POST' && match[2] === 'steer') {
@@ -70,6 +71,7 @@ export async function verifyQueueUi(evaluate, viewport) {
           editLock = null;
         }
         server = itemId ? server.filter((entry) => entry.id !== itemId) : [];
+        if (!itemId) collapsed = false;
       } else if (method === 'PATCH') {
         if (body.prompt !== undefined && failSave) {
           failSave = false;
@@ -94,11 +96,11 @@ export async function verifyQueueUi(evaluate, viewport) {
       const data = serverSnapshot();
       return { ok: true, json: async () => data };
     };
-    const reset = (adapter) => {
+    const reset = (adapter, count = 9) => {
       state.hosts = [{ hostId: 'queue-host', adapterType: adapter, online: true }];
       state.sessions = [{ sessionId: 'queue-session', hostId: 'queue-host' }];
       state.activeSessionId = 'queue-session';
-      server = Array.from({ length: 9 }, (_, i) => make('q' + (i + 1)));
+      server = Array.from({ length: count }, (_, i) => make('q' + (i + 1)));
       editLock = null;
       collapsed = false;
       state.queuedTurns = [make('other', 'other-session')];
@@ -116,23 +118,37 @@ export async function verifyQueueUi(evaluate, viewport) {
       renderStreamingControls();
       renderApproval();
     };
+    function checkLayout() {
+      check(document.documentElement.scrollWidth <= innerWidth, 'no document overflow');
+      for (const selector of ['.queue-banner', '.queue-header', '.queue-item', '.queue-item-actions']) {
+        for (const el of document.querySelectorAll(selector)) {
+          check(el.scrollWidth <= el.clientWidth + 1, selector + ' has no horizontal overflow');
+        }
+      }
+      for (const el of document.querySelectorAll('.queue-mini-btn')) {
+        if (el.getClientRects().length) check(el.getBoundingClientRect().height >= 30, 'touch target height');
+      }
+    }
     async function measure() {
       const banner = q('#queue-banner');
       const list = q('.queue-list');
       check(list.clientHeight <= (${viewport} < 640 ? 200 : 224), 'expanded list height limit');
       check(list.scrollHeight > list.clientHeight, 'nine entries must scroll internally');
-      check(document.documentElement.scrollWidth <= innerWidth, 'no document overflow');
-      for (const selector of ['.queue-header', '.queue-item', '.queue-item-actions']) {
-        for (const el of document.querySelectorAll(selector)) {
-          check(el.scrollWidth <= el.clientWidth + 1, selector + ' has no horizontal overflow');
-        }
-      }
+      checkLayout();
       check(q('.queue-item-text').clientWidth >= (innerWidth < 640 ? 150 : 100), 'message text remains readable');
-      check(q('.queue-mini-btn').getBoundingClientRect().height >= 30, 'touch target height');
+      check(parseFloat(getComputedStyle(q('.queue-header')).fontSize) >= (innerWidth < 769 ? 12 : 12.5), 'readable header type');
+      check(parseFloat(getComputedStyle(banner).borderTopWidth) >= 1
+        && parseFloat(getComputedStyle(banner).borderTopLeftRadius) > 0, 'rounded card border');
       const header = q('.queue-header').getBoundingClientRect();
       const beforeCollapse = requests.length;
       await click('收起队列');
-      check(q('.queue-list').hidden && banner.getBoundingClientRect().height <= 36, 'collapsed single-row height');
+      checkLayout();
+      check(q('.queue-list').hidden && banner.getBoundingClientRect().height <= 52
+        && q('.queue-header').getBoundingClientRect().height === header.height, 'collapsed single-row height');
+      const shortcut = q('.queue-header [aria-label="立即插队第 1 条"]');
+      check(shortcut?.textContent === '⚡ 插队' && !shortcut.disabled
+        && !q('.queue-header [aria-label="清空当前会话队列"]'), 'collapsed shortcut replaces clear');
+      checkSteerType(shortcut);
       check(q('[aria-controls="queue-list"]').getAttribute('aria-expanded') === 'false', 'collapsed aria state');
       check(q('.queue-preview').clientWidth >= 35, 'next message has visible preview space');
       check(q('.queue-preview').textContent.includes('#1') && q('.queue-preview').textContent.includes('Alex')
@@ -145,12 +161,36 @@ export async function verifyQueueUi(evaluate, viewport) {
       await click('展开队列');
       check(!q('.queue-list').hidden && q('.queue-header').getBoundingClientRect().height === header.height, 'expand restores list only');
     }
+    function checkSteerType(button) {
+      const size = parseFloat(getComputedStyle(button).fontSize);
+      check(innerWidth <= 768 ? size >= 12 : size === 12.5, 'readable steer action type');
+    }
+    function checkSingle() {
+      const row = q('.queue-item');
+      check(!row.querySelector('.queue-drag-handle') && row.querySelectorAll('.queue-item-actions button').length === 3
+        && row.querySelector('.queue-item-badge').textContent === '#1', 'single item omits sorting controls');
+      for (const label of ['立即插队第 1 条', '编辑第 1 条', '移出队列第 1 条']) {
+        const action = row.querySelector('[aria-label="' + label + '"]');
+        check(action && !action.disabled, 'enabled single item action ' + label);
+      }
+      checkSteerType(row.querySelector('[aria-label="立即插队第 1 条"]'));
+      const text = q('.queue-item-text');
+      const style = getComputedStyle(text);
+      check(style.whiteSpace !== 'nowrap' && style.webkitLineClamp === '2'
+        && Math.abs(text.clientHeight - parseFloat(style.lineHeight) * 2) <= 1
+        && text.scrollHeight > text.clientHeight && text.title === text.textContent, 'single item clamps long text to two readable lines');
+      checkLayout();
+    }
     try {
       for (const currentTheme of ['tech', 'business', 'playful']) {
         document.documentElement.dataset.theme = currentTheme;
         for (const adapter of ['dsh', 'copilot-cli']) {
           reset(adapter);
           await measure();
+          reset(adapter, 1);
+          server[0].prompt = 'Long queued text with a very long token ' + 'x'.repeat(240);
+          handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+          checkSingle();
         }
       }
       reset('copilot-cli');
@@ -177,6 +217,9 @@ export async function verifyQueueUi(evaluate, viewport) {
       reset('copilot-cli');
       await click('编辑第 1 条');
       check(document.activeElement === q('.queue-edit-input'), 'editor autofocus');
+      const editorTextStyle = getComputedStyle(q('.queue-item-editing .queue-item-text'));
+      check(editorTextStyle.display === 'block' && editorTextStyle.overflow === 'visible'
+        && editorTextStyle.webkitLineClamp === 'none', 'inline editor is not clamped');
       check([...document.querySelectorAll('.queue-drag-handle')].every((el) => !el.draggable), 'editing disables drag');
       check(q('.queue-preview').textContent.includes('暂停'), 'editing pause notice');
       const input = q('.queue-edit-input');
@@ -186,6 +229,16 @@ export async function verifyQueueUi(evaluate, viewport) {
       handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
       check(q('.queue-edit-input') === input && input.value === 'Saved inline draft' && document.activeElement === input
         && input.selectionStart === 3 && input.selectionEnd === 7, 'draft focus and selection survive realtime rerender');
+      const editingQueue = server;
+      server = server.slice(0, 1);
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+      check(q('.queue-edit-input') === input && !q('.queue-item .queue-drag-handle')
+        && !q('[aria-label="下移第 1 条"]'), 'live editor survives transition to a single item without sorting controls');
+      server = editingQueue;
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+      check(document.activeElement === input && input.selectionStart === 3 && input.selectionEnd === 7
+        && q('.queue-drag-handle').draggable === false && q('[aria-label="下移第 1 条"]').disabled,
+        'multi-item editing restores disabled sorting without replacing the editor');
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
       check(state.editingQueueItemId === 'q1', 'IME Enter does not save');
       const newline = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true });
@@ -249,6 +302,34 @@ export async function verifyQueueUi(evaluate, viewport) {
       await click('立即插队第 1 条');
       check(!server.some((item) => item.id === 'q1') && requests.some((entry) => entry.url.endsWith('/q1/steer')), 'steer uses server endpoint');
 
+      for (const adapter of ['dsh', 'copilot-cli']) {
+        reset(adapter);
+        await click('收起队列');
+        const shortcut = () => q('.queue-header [aria-label="立即插队第 1 条"]');
+        editLock = { itemId: 'q1', lockToken: 'different-window', expiresAt: new Date(Date.now() + 45000).toISOString() };
+        handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+        check(shortcut().disabled, 'remote editor disables collapsed shortcut');
+        editLock = null;
+        handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+        if (adapter === 'copilot-cli') {
+          state.sessions[0].dshSessionId = 'desktop';
+          state.hosts[0].workspaceTree = [{ sessions: [{ sessionId: 'desktop' }] }];
+          renderQueueBanner();
+          check(shortcut().disabled, 'readonly watch disables collapsed shortcut');
+          delete state.sessions[0].dshSessionId;
+          renderQueueBanner();
+        }
+        const beforeSteer = requests.length;
+        await click('立即插队第 1 条');
+        check(requests.slice(beforeSteer).some(({ method, url }) => method === 'POST' && url === queuePath + '/q1/steer')
+          && server[0].id === 'q2' && q('.queue-list').hidden, 'collapsed shortcut steers head without expanding');
+        q('#prompt-input').value = 'New prompt expands queue';
+        q('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await settle();
+        check(!q('.queue-list').hidden && q('.queue-list').lastElementChild.textContent.includes('New prompt expands queue'),
+          'composer append expands queue and renders new message');
+      }
+
       reset('copilot-cli');
       window.confirm = () => false;
       await click('清空当前会话队列');
@@ -293,5 +374,5 @@ export async function verifyQueueUi(evaluate, viewport) {
     }
   })()`);
   assert.equal(result.interactions, 'passed');
-  console.log(`[verify-web-mobile] Queue ${viewport}px: scrolling/collapse, 3 themes, both adapters, server sorting/locks/drafts/steer/atomic clear/retry verified.`);
+  console.log(`[verify-web-mobile] Queue ${viewport}px: 3 themes, both adapters, two-line single item, collapsed steer, auto-expand, scrolling, sorting, locks, drafts, atomic clear and retry verified.`);
 }

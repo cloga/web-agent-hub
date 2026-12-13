@@ -136,13 +136,14 @@ function createQueueService({
         });
         patch = {
           queuedTurns: queue,
+          queueCollapsed: false,
           queueReceipts: [...receipts, { memberId: member.memberId, clientItemId: key, itemId: newId }].slice(-50),
         };
       } else if (!itemId) {
         if (method === 'DELETE') {
           if (lock && !ownsLock) throw new QueueError(409, 'Queue is being edited in another window.');
           if (preparing) throw new QueueError(409, 'A queued message is being dispatched.');
-          patch = { queuedTurns: [], queueEditLock: null, queueDispatch: null, queueError: '' };
+          patch = { queuedTurns: [], queueCollapsed: false, queueEditLock: null, queueDispatch: null, queueError: '' };
         } else if (method === 'PATCH' && typeof body.queueCollapsed === 'boolean') {
           patch = { queueCollapsed: body.queueCollapsed };
         } else {
