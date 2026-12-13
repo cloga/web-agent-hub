@@ -8438,6 +8438,31 @@
     }
   }
 
+  async function loadSuperMasterPolicy() {
+    if (smPanelState.policyLoading) return smPanelState.policyLoadPromise;
+    smPanelState.policyLoading = true;
+    smPanelState.policyLoadPromise = (async () => {
+      try {
+        const data = await api('/api/super-master/policy');
+        if (data && data.policy) {
+          smPanelState.policy = data.policy;
+          if (!smPanelState.draftPolicy) {
+            smPanelState.draftPolicy = JSON.parse(JSON.stringify(data.policy));
+          } else {
+            smPanelState.draftPolicy.reasoningEffort = data.policy.reasoningEffort;
+          }
+          if (data.activeGuardCount !== undefined) {
+            smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
+          }
+          renderSuperMasterTopbarBadges();
+        }
+      } finally {
+        smPanelState.policyLoading = false;
+      }
+    })();
+    return smPanelState.policyLoadPromise;
+  }
+
   async function loadSuperMasterPanelState({ afterBulk = false } = {}) {
     const pausedForBulk = () => smPanelState.inbox?.bulkPending && !afterBulk;
     if (pausedForBulk()) return;
@@ -14492,6 +14517,7 @@
       loadRoomWorkOrders(sessionId).catch(() => {});
     } else if (known && known.isSuperMaster) {
       loadSuperMasterPanelState().catch(() => {});
+      loadSuperMasterPolicy().catch(() => {});
     }
     await connectRealtime();
     const activeAfterConnect = state.sessions.find((s) => s.sessionId === sessionId);

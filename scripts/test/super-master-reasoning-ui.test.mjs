@@ -50,6 +50,10 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
             await route.fulfill({ json: { ok: true, policy: savedPolicy, activeGuardCount: 0 } });
             return;
           }
+          if (url.pathname.endsWith('/work-orders')) {
+            await route.fulfill({ json: { ok: true, workOrders: [], offset: 0, total: 0, hasMore: false } });
+            return;
+          }
           await route.fulfill({ json: { ok: true, workOrders: [], items: [], policy: savedPolicy, tasks: [] } });
         });
         await page.route('**/api/sessions/sm-1/queue**', (route) => route.fulfill({
