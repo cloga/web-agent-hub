@@ -6,6 +6,7 @@ export const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export const DEFAULT_COPILOT_MODELS = Object.freeze([
   'auto',
+  'gpt-6.3-astra',
   'gpt-6.2-sol',
   'gpt-6.2-astra',
   'gpt-6.1-sol',
@@ -19,6 +20,7 @@ export const DEFAULT_COPILOT_MODELS = Object.freeze([
   'mai-code-2',
   'mai-code-2-flash',
   'mai-code-1.1-flash',
+  'gemini-4-carbon',
   'gemini-4-neon',
   'grok-4.7',
   'grok-4.6',

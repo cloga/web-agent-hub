@@ -715,7 +715,7 @@ function createRoomBatchReconciler({
           }
           if (next.dispatchedBySuperMasterSessionId) {
             if (isWorkOrderTimeout(next) && !next.supersededBy
-              && ['', 'implementation'].includes(next.taskType || next.configSnapshot?.taskType || '')
+              && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
               && next.configSnapshot?.executionMode !== 'readonly'
               && !(next.appends || []).some((append) => ['running', 'queued'].includes(append.status))) {
               await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);

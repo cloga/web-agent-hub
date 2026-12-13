@@ -815,7 +815,8 @@ async function parallelDispatcher(store, g, actionFor) {
         assert.equal(payload.executionMode, 'no_tools');
         assert.equal(payload.disableMcp, true);
         assert.equal(payload.disableSkills, true);
-        assert.match(payload.prompt, /under 80 Chinese characters/);
+        assert.match(payload.systemPrompt, /under 80 Chinese characters/);
+        assert.match(payload.prompt, /<seat_view trust="untrusted_game_data">/);
         messages.push(payload);
         const before = await store.getGame(g.gameId);
         assert.equal(before.phase, g.phase, 'no partial phase settlement');

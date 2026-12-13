@@ -1101,26 +1101,26 @@ function buildGroupChatContext({
     : peerList.length > 0;
   let phaseInstruction = '';
   if (phase === 'lead_summary') {
-    const structuredSummaryReq = '输出请明确区分三部分：（1）全员共识；（2）关键分歧与补充证据（含离线、超时或失败节点状态）；（3）群主独立判断与拍板（对照自己第一轮盲答观点，说明坚持、修正或折中的理由）。';
+    const structuredSummaryReq = '输出区分三部分：（1）全员共识；（2）关键分歧与补充证据（含离线、超时或失败节点状态）；（3）群主独立判断与拍板（对照自己第一轮盲答观点，按证据评估——推理仍成立则坚持并给依据，不确定则核查，错了则明确修正）。';
     phaseInstruction = remainingHops > 0
-      ? `当前阶段：【群主自主汇总与编排阶段】（剩余编排轮次：${remainingHops}）。你作为本群群主全权负责讨论推进与收敛（服务端仅做异常兜底）：请先综合下方本批所有成员的回执（含失败、超时或未派发情况）给出阶段判断；${structuredSummaryReq}若认为仍需补充调查、红队互评或继续讨论，请自主在本条回复末尾写 \`@<对方hostId> 具体任务\`（单轮最多并行 ${parallelCap} 位不同成员，严禁使用 \`@all\`），服务端会自动唤醒下一轮；若认为已充分达成共识，请自主收敛并输出清晰完整的最终结论（不要再 @ 其他成员）。注意：群内讨论与 @ 绝不自动转为正式派单执行。`
-      : `当前阶段：【群主最终收敛阶段】。本轮编排预算已达上限，请作为群主综合下方所有成员的回执（含失败、超时或未派发情况）输出清晰完整的最终结论，不要再 @ 其他成员。${structuredSummaryReq}注意：群内讨论绝不自动转为正式派单执行。`;
+      ? `当前阶段：【群主自主汇总与编排阶段】（剩余编排轮次：${remainingHops}）。你作为本群群主全权负责讨论推进与收敛：先综合下方成员回执（含失败、超时或未派发情况）给出阶段判断；${structuredSummaryReq}若仍需补充调查或红队互评，在回复末尾写 \`@<对方hostId> 具体任务\`（单轮最多并行 ${parallelCap} 位不同成员，不使用 \`@all\`）开启下一轮；若已充分达成共识，直接收敛并输出清晰完整的最终结论（不要再 @ 他人）。群内讨论与 @ 不会自动转为正式派单。`
+      : `当前阶段：【群主最终收敛阶段】。本轮编排预算已达上限，请综合下方所有成员回执输出清晰完整的最终结论，不再 @ 其他成员。${structuredSummaryReq}群内讨论不会自动转为正式派单。`;
   } else if (phase === 'lead_initial' && isSelfLead) {
     phaseInstruction = remainingHops > 0
-      ? `当前阶段：【群主编排阶段】（剩余编排轮次：${remainingHops}）。你可以直接回答，或一次最多并行派活给 ${parallelCap} 位不同 Worker（在回复中写 \`@<对方hostId> 具体任务\`，严禁使用 \`@all\`）。服务端会自动等待全部 Worker 完成后一次性回流给你做最终汇总。受限自治红线：聊天中的 @ 仅用于讨论征集意见，绝不触发正式派单开工；如需正式执行，须按群主专用 dispatch Skill 模板提交结构化派单，且高风险动作（git pull / 切分支 / 覆盖未提交修改 / 发布合并）必须经人类显式审批。`
-      : '当前阶段：【群主收口阶段】。本轮编排预算已达上限，请直接给出当前结论，不要再 @ 其他成员。';
+      ? `当前阶段：【群主编排阶段】（剩余编排轮次：${remainingHops}）。你可以直接回答，或一次最多并行派活给 ${parallelCap} 位不同 Worker（写 \`@<对方hostId> 具体任务\`，不使用 \`@all\`），全部完成后服务端会一次性回流给你汇总。群内 @ 仅用于讨论征集意见，如需正式改代码请调用派单工具，高风险动作须经人类显式审批。`
+      : '当前阶段：【群主收口阶段】。本轮编排预算已达上限，请直接给出当前结论，不再 @ 其他成员。';
   } else if (phase === 'worker_batch') {
-    phaseInstruction = '当前阶段：【Worker 并行执行阶段】。请直接完成分配给你的子任务并给出明确结果；服务端会自动将你的结果回流给群主汇总，无需手动 @ 群主，严禁使用 @all。';
+    phaseInstruction = '当前阶段：【Worker 并行执行阶段】。请直接完成分配给你的子任务并给出明确结果；服务端会自动回流给群主汇总，无需手动 @ 群主，不使用 @all。';
   } else if (phase === 'all_discussion') {
     phaseInstruction = isSelfLead
       ? (isParallelBlindAnswer
-        ? '当前阶段：【全员并行盲答阶段】。请先以独立成员身份结合自身职责发表你的观点，勿 @ 其他成员或使用 @all；待本批结束后服务端会再次唤醒你做最终汇总与拍板。'
-        : '当前阶段：【全员讨论阶段】。当前群内仅你在线，请直接代表团队给出完整回复，无需 @ 其他成员或使用 @all。')
-      : '当前阶段：【全员并行盲答阶段】。请结合自身职责给出独立意见，勿 @ 其他成员或使用 @all；待所有成员发言结束后群主会统一做最终汇总。';
+        ? '当前阶段：【全员并行盲答阶段】。先以独立成员身份结合自身职责发表观点，不 @ 其他成员或 @all；待本批结束后服务端会再次唤醒你做最终汇总与拍板。'
+        : '当前阶段：【全员讨论阶段】。当前群内仅你在线，请直接代表团队给出完整回复，无需 @ 他人或 @all。')
+      : '当前阶段：【全员并行盲答阶段】。请结合自身职责给出独立意见，不 @ 其他成员或 @all；待全部发言结束后由群主统一汇总。';
   } else {
     phaseInstruction = remainingHops > 0
-      ? `协作规则：请以你的真实本地工具能力直接完成分配给你的部分。若确实需要群内另一位 Agent 接力执行下一步，可在回复末尾明确写 \`@<对方hostId> 具体任务\`（本轮剩余自动接力次数：${remainingHops}）；如无需他人接力，请直接给出结论且不要随意 @ 他人。`
-      : '协作规则：本轮自动接力已达上限，请直接总结当前结果并交还给人类用户决定下一步，不要再 @ 其他 Agent。';
+      ? `协作规则：请基于真实本地工具能力直接完成分配给你的部分；确需群内另一位 Agent 接力时，在末尾写 \`@<对方hostId> 具体任务\`（本轮剩余自动接力次数：${remainingHops}）；否则直接收口。`
+      : '协作规则：本轮自动接力已达上限，请直接总结当前结果交还人类用户决定下一步，不再 @ 其他 Agent。';
   }
 
   const selfRolePrompt = targetHost && typeof targetHost.rolePrompt === 'string'
@@ -1151,9 +1151,8 @@ function buildGroupChatContext({
   if (isSelfLead) {
     lines.push(
       '',
-      '[Master 统一调度工具与行为约束]',
-      '- 你已挂载以下本群专用调度工具：hub_list_agents（查看在线成员与项目目录匹配）、hub_dispatch_task（在群 Scope 内指定 1 位匹配目录的 Slave 发起派单）、hub_append_task（给本群已有工单追加需求：忙时排队 / 完后续跑）、hub_get_task_status（查询 Hub 持久化工单进度与追加记录）、hub_stop_task（直达急停，不走排队）、hub_read_session_reference（查目录与分页读参考会话）。',
-      '- 当人类明确吩咐派活、追加需求、查进度或停止工单时，直接调用对应工具办完并给出清晰回执；必须严格区分「已排队 (queued) / 处理中 (running) / 已完成 (completed) / 失败 (failed)」，绝不把已排队说成已完成。',
+      '[Master 调度行为约束]',
+      '- 当人类明确吩咐派活、追加需求、查进度或停止工单时，直接调用已挂载的 hub_* 调度工具（具体参数见各工具声明）办完并给出清晰回执；严格区分「已排队 (queued) / 处理中 (running) / 已完成 (completed) / 失败 (failed)」，绝不把已排队说成已完成。',
       '- 仅在以下 3 种例外情况才反问用户：① 多张活跃工单指代不清；② 全员无匹配项目工作目录（NO_MATCHING_WORKSPACE）；③ 超出原授权或触发高风险操作需人工显式审批。',
     );
   }
@@ -1376,27 +1375,31 @@ function buildGroupChatContext({
     if (res) timelineLines.push(res.line);
   }
 
+  const escapeXml = (value) => String(value ?? '').replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+
   if (refLines.length > 0) {
-    lines.push('', '[直接引用 / 点名回应的原消息]', ...refLines);
+    lines.push('', '<referenced_messages trust="untrusted_peer_data">', '[直接引用 / 点名回应的原消息]', ...refLines.map(escapeXml), '</referenced_messages>');
   }
 
   if (timelineLines.length > 0) {
-    lines.push('', `[群时间线未读消息（游标 seq > ${cursor.lastReadSeq}）]`, ...timelineLines);
+    lines.push('', `<room_timeline trust="untrusted_peer_data" after_seq="${cursor.lastReadSeq}">`, `[群时间线未读消息（游标 seq > ${cursor.lastReadSeq}）]`, ...timelineLines.map(escapeXml), '</room_timeline>');
   }
 
   if (batchReceiptLines.length > 0) {
-    lines.push('', '[本批各成员回执汇总]', ...batchReceiptLines);
+    lines.push('', '<batch_receipts trust="untrusted_peer_data">', '[本批各成员回执汇总]', ...batchReceiptLines.map(escapeXml), '</batch_receipts>');
   } else if (batchReport) {
-    lines.push('', '[本批各成员回执汇总]', batchReport);
+    lines.push('', '<batch_receipts trust="untrusted_peer_data">', '[本批各成员回执汇总]', escapeXml(batchReport), '</batch_receipts>');
   }
 
   if (indexedArtifacts.length > 0) {
     lines.push(
       '',
+      '<room_artifacts>',
       '[房间不可变产物 / 附件索引（严禁使用宿主机本地路径，请按 artifactId 分页读取）]',
-      ...indexedArtifacts.map((a) => (
-        `- [未载入] artifactId=${a.artifactId} | 来源=${a.messageId || 'room'} | 文件=${a.filename} | 类型=${a.kind} (${a.mime}) | 大小=${a.sizeBytes} B | v${a.version}${a.sha256 ? ` | sha256=${a.sha256.slice(0, 12)}` : ''}`
+      ...indexedArtifacts.map((a) => escapeXml(
+        `- [未载入] artifactId=${a.artifactId} | 来源=${a.messageId || 'room'} | 文件=${a.filename} | 类型=${a.kind} (${a.mime}) | 大小=${a.sizeBytes} B | v${a.version}${a.sha256 ? ` | sha256=${a.sha256.slice(0, 12)}` : ''}`,
       )),
+      '</room_artifacts>',
     );
   }
 
@@ -1415,16 +1418,19 @@ function buildGroupChatContext({
     );
   }
 
+  const safePhase = escapeXml(phase);
   if (currentPromptIndexed && cleanCurrentMsgId) {
     const curMsg = messagesById.get(cleanCurrentMsgId);
     const curSha = sha256Utf8(String((curMsg && curMsg.content) || currentPromptText));
     lines.push(
       '',
+      `<current_instruction phase="${safePhase}">`,
       phase === 'lead_summary' ? '[汇总要求]' : '[用户指令]',
-      `${speakerName}: [未载入 · 超长指令] seq=#${curMsg ? curMsg.seq : '?'} | messageId=${cleanCurrentMsgId} | 大小=${currentPromptBytes} B | sha256=${curSha.slice(0, 12)}（请先分页读全再回应）`,
+      escapeXml(`${speakerName}: [未载入 · 超长指令] seq=#${curMsg ? curMsg.seq : '?'} | messageId=${cleanCurrentMsgId} | 大小=${currentPromptBytes} B | sha256=${curSha.slice(0, 12)}（请先分页读全再回应）`),
+      '</current_instruction>',
     );
   } else {
-    lines.push('', phase === 'lead_summary' ? '[汇总要求]' : '[用户指令]', `${speakerName}: ${currentPromptText}`);
+    lines.push('', `<current_instruction phase="${safePhase}">`, phase === 'lead_summary' ? '[汇总要求]' : '[用户指令]', `${escapeXml(speakerName)}: ${escapeXml(currentPromptText)}`, '</current_instruction>');
   }
 
   return {

@@ -1819,7 +1819,8 @@ test('ask isolates seven targets: success, SDK error, empty reply, transport rej
     assert.equal(event.payload.disableSkills, true);
     assert.equal(event.payload.allowWrite, false);
     assert.equal(event.payload.executionMode, 'readonly');
-    assert.match(event.payload.prompt, /Lightweight query/);
+    assert.match(event.payload.prompt, /<readonly_contract>/);
+    assert.match(event.payload.prompt, /<query>/);
     if (hostId === 'rejected') return { ok: false, status: 503, text: async () => 'Agent transport unavailable' };
     if (hostId === 'exception') throw new Error('SDK transport missing');
     if (hostId !== 'slow') {
@@ -3216,7 +3217,8 @@ test('Super Master 4 behavior configs: defaults, validation, persistence, turn.s
     assert.equal(env2.payload.executionMode, 'autopilot');
     assert.equal(env2.payload.autoApprove, true);
     assert.equal(env2.payload.localEditPolicy, 'allow_edit');
-    assert.equal(env2.payload.reasoningEffort, undefined);
+    assert.equal(env2.payload.reasoningEffort, 'medium');
+    assert.equal(env2.payload.reasoningEffortSource, 'auto:standard_coordination');
   } finally {
     process.env = prevEnv;
     resetStoreForTest(null);

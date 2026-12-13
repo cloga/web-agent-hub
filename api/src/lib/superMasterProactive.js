@@ -190,7 +190,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now() }) {
           autoFixable: Boolean(project) && scope.accessibleSessions.some((s) => s.isSuperMaster
             && s.hostId && s.sessionId === order.dispatchedBySuperMasterSessionId)
             && !order.pendingHumanApproval && !order.timeoutContinuation?.count
-            && ['', 'implementation'].includes(order.taskType || order.configSnapshot?.taskType || '')
+            && ['', 'implementation', 'refactor'].includes(order.taskType || order.configSnapshot?.taskType || '')
             && !(order.appends || []).some((a) => ['queued', 'running'].includes(a.status)),
           ref: { roomId: session.sessionId, workOrderId: order.workOrderId, operation: 'timeout_recovery' },
         });
