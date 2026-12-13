@@ -152,7 +152,12 @@ function createSuperMasterVerificationHandlers({
       const workspace = resolveWorkOrderNodeWorkspace({ hostId: info.hostId, hostInfo: info, hostRecord: host,
         agentNode: node, member, projectRepo });
       return workspace.ready && workspace.matchedGit?.pushHealth !== 'blocked'
-        ? [mergeAgentWithHeartbeat(node, host, Date.now(), member)] : [];
+        ? [{
+          ...mergeAgentWithHeartbeat(node, host, Date.now(), member),
+          matchedWorkspaceCanCreatePr: workspace.matchedGit?.canCreatePr ?? null,
+          matchedWorkspaceCanGitPush: workspace.matchedGit?.canGitPush ?? null,
+          matchedWorkspacePushHealth: workspace.matchedGit?.pushHealth ?? null,
+        }] : [];
     });
     return recoverTimedOutWorkOrder({ store, workOrder: order, ownerSession, member, hosts,
       dispatch: dispatchAutomaticWorkOrder, leadTriageSessionId: child.sessionId });
@@ -214,19 +219,25 @@ function createSuperMasterVerificationHandlers({
       const infos = buildParticipantInfos([...hostMap.keys()], hostMap, nodeMap, ownerSession?.participantConfigs, {
         projectRepo, toolkits: ownerSession?.toolkits || [], member,
       });
-      const hosts = infos.filter((info) => {
-        if (!canMemberAccessAgentNode(member, info.hostId, nodeMap.get(info.hostId) || null)
+      const hosts = infos.flatMap((info) => {
+        const host = hostMap.get(info.hostId);
+        const node = nodeMap.get(info.hostId) || null;
+        if (!canMemberAccessAgentNode(member, info.hostId, node)
           || (roomScope && !roomScope.has(info.hostId))
-          || !canMemberDispatchHost(member, info.hostId, info, nodeMap).allowed) return false;
+          || !canMemberDispatchHost(member, info.hostId, info, nodeMap).allowed) return [];
         const workspace = resolveWorkOrderNodeWorkspace({
-          hostId: info.hostId, hostInfo: info, hostRecord: hostMap.get(info.hostId),
-          agentNode: nodeMap.get(info.hostId), member, projectRepo,
+          hostId: info.hostId, hostInfo: info, hostRecord: host,
+          agentNode: node, member, projectRepo,
         });
-        return workspace.ready && workspace.matchedGit?.pushHealth !== 'blocked';
-      }).map((info) => ({
-        ...hostMap.get(info.hostId),
-        ...mergeAgentWithHeartbeat(nodeMap.get(info.hostId) || null, hostMap.get(info.hostId), Date.now(), member),
-      }));
+        if (!workspace.ready || workspace.matchedGit?.pushHealth === 'blocked') return [];
+        return [{
+          ...host,
+          ...mergeAgentWithHeartbeat(node, host, Date.now(), member),
+          matchedWorkspaceCanCreatePr: workspace.matchedGit?.canCreatePr ?? null,
+          matchedWorkspaceCanGitPush: workspace.matchedGit?.canGitPush ?? null,
+          matchedWorkspacePushHealth: workspace.matchedGit?.pushHealth ?? null,
+        }];
+      });
       const sessions = await store.listSessionsForMember(member.memberId, member.role === ROLES.OWNER);
       const owners = sessions.filter((candidate) => candidate.sessionId !== roomId
         && isWorkOrderOwnerSession(candidate) && candidate.sessionRole !== VERIFIER_ROLE

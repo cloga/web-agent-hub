@@ -13,6 +13,38 @@ const sameReference = (a, b) => a?.roomId === b?.roomId && a?.workOrderId === b?
 const active = (order) => ['running', 'queued', 'retrying'].includes(order.status)
   || (order.appends || []).some((append) => ['running', 'queued'].includes(append.status));
 
+function firstBoolean(...values) {
+  for (const value of values) {
+    if (typeof value === 'boolean') return value;
+  }
+  return null;
+}
+
+function capabilityRank(host = {}) {
+  const prReady = firstBoolean(host.matchedWorkspaceCanCreatePr, host.canCreatePr, host.controlPlane?.canCreatePr);
+  if (prReady === true) return 0;
+  if (prReady === false) return 2;
+  return 1;
+}
+
+function gitPushRank(host = {}) {
+  const pushReady = firstBoolean(host.matchedWorkspaceCanGitPush, host.canGitPush, host.controlPlane?.canGitPush);
+  if (pushReady === true) return 0;
+  if (pushReady === false) return 2;
+  return 1;
+}
+
+function buildTimeoutInterruptionLead(workOrder, previousNodes = []) {
+  const rawError = [
+    workOrder.error,
+    ...Object.values(workOrder.nodes || {}).map((node) => node?.error),
+    ...previousNodes.map((node) => node?.error),
+    ...(workOrder.appends || []).map((append) => append?.error),
+  ].map((value) => String(value || '').replace(/\s+/g, ' ').trim()).find(Boolean) || '';
+  const detail = rawError ? `（前次中断原因：${rawError.slice(0, 160)}）` : '';
+  return `前次执行因超时中断${detail}，请精简步骤、聚焦剩余缺口、优先小步闭环。先检查已完成的 commit/PR/测试，避免重做；必要时拆小步收口。`;
+}
+
 async function retireTimeout(store, workOrder, replacement, nowMs, current) {
   const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
     if (active(latest) || latest.supersededBy || (current && !current(latest))) return { abort: true };
@@ -86,8 +118,14 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   }
   const candidates = hosts.filter((host) => host.online === true && !['failed', 'unhealthy'].includes(host.health)
     && host.sdkAvailable !== false && host.controlPlane?.sdkAvailable !== false
-    && host.capabilities?.sdkAvailable !== false && host.pushHealth !== 'blocked');
-  const chosen = candidates.sort((a, b) => compareHostCapacity(a, b) || a.hostId.localeCompare(b.hostId))[0];
+    && host.capabilities?.sdkAvailable !== false && host.pushHealth !== 'blocked'
+    && host.matchedWorkspacePushHealth !== 'blocked');
+  const chosen = candidates.sort((a, b) => (
+    capabilityRank(a) - capabilityRank(b)
+    || gitPushRank(a) - gitPushRank(b)
+    || compareHostCapacity(a, b)
+    || a.hostId.localeCompare(b.hostId)
+  ))[0];
   if (!chosen) return { handled: false, reason: 'No healthy authorized project host is online.' };
   const leaseId = crypto.randomUUID();
   const claim = await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => {
@@ -113,7 +151,7 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   const previousNodes = Object.values(workOrder.configSnapshot?.nodes || workOrder.nodes || {});
   const prompt = [
     leadTriageSessionId ? '内部自治分诊已改派同仓库健康节点。先检查已完成的 commit/PR/测试，只处理剩余缺口。'
-      : '前次因 2400s 超时中断，请精简步骤、聚焦剩余缺口、优先小步闭环。先检查已完成的 commit/PR/测试，避免重做；必要时拆小步收口。',
+      : buildTimeoutInterruptionLead(workOrder, previousNodes),
     '保留原仓库、DoD 和全部权限边界；不得扩大授权或绕过 L3 人类审批。不要重启宿主、申请新凭据或向外发送邮件/Teams。',
     `原节点 ${workOrder.targetHostIds?.join(', ') || ''} 可能留有 worktree；优先只读排查并在同一宿主可安全访问时复用，不跨主机假定路径存在。`,
     `原工作区提示：${previousNodes.map((node) => node.workspacePath || '').filter(Boolean).join(', ')}`,
