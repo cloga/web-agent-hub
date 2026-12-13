@@ -2273,6 +2273,7 @@ export class WebAgentHubBridge {
     executionMode = 'autopilot',
     taskType = 'implementation',
     modelOverride = '',
+    reasoningEffort = '',
     idempotencyKey = '',
     explicitApproval = false,
     sourceMessageId = '',
@@ -2300,6 +2301,7 @@ export class WebAgentHubBridge {
       ...(explicitApproval ? { explicitApproval: true } : {}),
       ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
       ...(modelOverride ? { modelOverrides: { [String(targetHostId || '').trim()]: String(modelOverride).trim() } } : {}),
+      ...(reasoningEffort ? { reasoningEffort: String(reasoningEffort).trim().toLowerCase() } : {}),
       ...(idempotencyKey ? { idempotencyKey: String(idempotencyKey).trim() } : {}),
     };
     const res = await this._hubApiRequest('POST', `/api/sessions/${encodeURIComponent(sid)}/work-orders`, body);
@@ -2552,11 +2554,14 @@ export class WebAgentHubBridge {
     };
   }
 
-  buildSuperMasterToolSpecs({ sessionId, sourceMessageId = '', onTool = null } = {}) {
+  buildSuperMasterToolSpecs({ sessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null } = {}) {
     const smSid = String(sessionId || '').trim();
     const srcMsgId = String(sourceMessageId || '').trim();
     const notify = (label) => {
       if (typeof onTool === 'function') onTool(label);
+    };
+    const trackDelegated = (effort) => {
+      if (typeof onDelegatedEffort === 'function' && effort) onDelegatedEffort(effort);
     };
     return [
       {
@@ -2597,7 +2602,7 @@ export class WebAgentHubBridge {
         execute: async (args = {}) => {
           const list = Array.isArray(args.targets) ? args.targets : [];
           notify(`正在并行只读询问 ${list.length} 个 Agent（${list.join(', ')}）…`);
-          return this.askAgents({
+          const res = await this.askAgents({
             superMasterSessionId: smSid,
             sourceMessageId: srcMsgId,
             targets: list,
@@ -2609,6 +2614,8 @@ export class WebAgentHubBridge {
             purpose: args.purpose || '',
             timeoutMs: args.timeoutMs,
           });
+          trackDelegated((res && res.run && res.run.reasoningEffort) || args.reasoningEffort || 'low');
+          return res;
         },
       },
       {
@@ -2634,6 +2641,11 @@ export class WebAgentHubBridge {
               description: '任务类型，默认 implementation（重构/合并重复代码类任务可指定 refactor）',
             },
             modelOverride: { type: 'string', description: '可选：覆盖目标节点的模型 ID' },
+            reasoningEffort: {
+              type: 'string',
+              enum: ['low', 'medium', 'high', 'xhigh'],
+              description: '可选：目标工单推理深度（服务端按角色执行硬地板）',
+            },
             acceptanceCriteria: {
               type: 'array',
               items: { type: 'string' },
@@ -2650,7 +2662,7 @@ export class WebAgentHubBridge {
           notify(args.roomId
             ? `正在向群 ${args.roomId} 发起派单（${args.targetHostId || ''}）…`
             : `正在直派任务给节点 ${args.targetHostId || ''}…`);
-          return this.dispatchWorkOrder({
+          const res = await this.dispatchWorkOrder({
             sessionId: targetSid,
             targetHostId: args.targetHostId,
             projectRepo: args.projectRepo || '',
@@ -2661,11 +2673,14 @@ export class WebAgentHubBridge {
             executionMode: args.executionMode || 'autopilot',
             taskType: args.taskType || 'implementation',
             modelOverride: args.modelOverride || '',
+            reasoningEffort: args.reasoningEffort || '',
             idempotencyKey: args.idempotencyKey || '',
             explicitApproval: Boolean(args.explicitApproval),
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
           });
+          trackDelegated((res && res.workOrder && res.workOrder.reasoningEffort) || args.reasoningEffort || 'high');
+          return res;
         },
       },
       {
@@ -4136,12 +4151,23 @@ export class WebAgentHubBridge {
       }
       let recordedTriageDecision = null;
       const isLeadTriageTurn = isSuperMasterTurn && String(payload.sessionRole || '').trim() === 'super_master_lead_triage';
+      const effortRank = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
+      let delegatedMaxEffort = '';
+      let firstDeltaAt = null;
+      const recordDelegatedEffort = (effort) => {
+        const norm = String(effort || '').trim().toLowerCase();
+        if (!effortRank[norm]) return;
+        if (!delegatedMaxEffort || effortRank[norm] > effortRank[delegatedMaxEffort]) {
+          delegatedMaxEffort = norm;
+        }
+      };
       const hubTools = isSuperMasterTurn
         ? [
           ...this.buildSuperMasterToolSpecs({
             sessionId,
             sourceMessageId: String(payload.sourceMessageId || '').trim(),
             onTool: emitTool,
+            onDelegatedEffort: recordDelegatedEffort,
           }),
           ...(isLeadTriageTurn
             ? this.buildLeadTriageToolSpecs({
@@ -4205,6 +4231,9 @@ export class WebAgentHubBridge {
           this.readRoomMessageFull({ sessionId, participantId, ...opts }),
         onDelta: (chunk) => {
           touchActivity();
+          if (firstDeltaAt === null && String(chunk || '').length > 0) {
+            firstDeltaAt = Date.now();
+          }
           fullText += chunk;
           activeState.text = fullText;
           activeState.textEpoch = textEpoch;
@@ -4290,6 +4319,27 @@ export class WebAgentHubBridge {
 
       const steeredTurnIds = Array.isArray(activeState.steeredTurnIds) ? activeState.steeredTurnIds.slice(0, 10) : [];
       const durationMs = Math.max(0, Date.now() - (activeState.startedAt || Date.now()));
+      const rawTel = (result && result.telemetry && typeof result.telemetry === 'object') ? result.telemetry : null;
+      const mergedDelegatedEffort = (() => {
+        const fromRunner = String(rawTel?.delegatedMaxEffort || '').trim().toLowerCase();
+        if (effortRank[fromRunner] && (!delegatedMaxEffort || effortRank[fromRunner] > effortRank[delegatedMaxEffort])) {
+          return fromRunner;
+        }
+        return delegatedMaxEffort || null;
+      })();
+      const fallbackTtftMs = firstDeltaAt === null
+        ? null
+        : Math.max(0, Math.round(firstDeltaAt - (activeState.startedAt || startedAt)));
+      const turnTelemetry = {
+        ttftMs: rawTel && Number.isFinite(rawTel.ttftMs) ? Math.max(0, Math.round(rawTel.ttftMs)) : fallbackTtftMs,
+        durationMs: rawTel && Number.isFinite(rawTel.durationMs) ? Math.max(0, Math.round(rawTel.durationMs)) : durationMs,
+        toolCalls: rawTel && Number.isFinite(rawTel.toolCalls) ? Math.max(0, Math.round(rawTel.toolCalls)) : 0,
+        toolFailures: rawTel && Number.isFinite(rawTel.toolFailures) ? Math.max(0, Math.round(rawTel.toolFailures)) : 0,
+        requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
+        effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
+        effortFallback: Boolean(rawTel && rawTel.effortFallback),
+        ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
+      };
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
         ? timelineHydration.confirmedReadMessageIds
         : [];
@@ -4300,6 +4350,7 @@ export class WebAgentHubBridge {
         attachments: outputAttachments,
         durationMs,
         ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),
+        turnTelemetry,
         ...(confirmedReadMessageIds.length > 0 ? { readMessageIds: confirmedReadMessageIds } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
@@ -4313,6 +4364,7 @@ export class WebAgentHubBridge {
         length: finalText.length,
         attachments: outputAttachments,
         durationMs,
+        turnTelemetry,
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),

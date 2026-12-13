@@ -253,7 +253,21 @@ async function prepareSuperMasterHandover(store, session, member, nodeMap, messa
   return buildSuperMasterHandoverContext({ session, targetHostId: session.hostId, messages, activeWorkOrders, maxChars: 24 * 1024 });
 }
 
-async function recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, { registerQueueActive = false } = {}) {
+async function recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, reasoningOrOpts = null) {
+  const registerQueueActive = Boolean(reasoningOrOpts && typeof reasoningOrOpts === 'object' && reasoningOrOpts.registerQueueActive === true);
+  const reasoningRouting = reasoningOrOpts && typeof reasoningOrOpts === 'object'
+    ? (reasoningOrOpts.policyMode || reasoningOrOpts.classifiedTier ? reasoningOrOpts : (reasoningOrOpts.reasoning || null))
+    : null;
+  const safeReasoning = reasoningRouting && typeof reasoningRouting === 'object'
+    ? {
+      policyMode: reasoningRouting.policyMode || '',
+      selectedMode: reasoningRouting.selectedMode || '',
+      isOneTurnOverride: Boolean(reasoningRouting.isOneTurnOverride),
+      classifiedTier: reasoningRouting.classifiedTier || '',
+      classifierReason: String(reasoningRouting.classifierReason || '').slice(0, 40),
+      requestedEffort: reasoningRouting.requestedEffort || '',
+    }
+    : null;
   await store.mutateSession(session.sessionId, (latest) => ({
     patch: {
       runnerEpoch: runnerEpoch(session),
@@ -271,6 +285,7 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
         ...(latest.superMasterActiveTurns || {}),
         [turnId]: {
           hostId: session.hostId, sourceMessageId: userMessage.messageId, runnerEpoch: runnerEpoch(session), startedAt: new Date().toISOString(),
+          ...(safeReasoning ? { reasoning: safeReasoning } : {}),
           ...(deliveryMode === 'steer' && Object.keys(latest.superMasterActiveTurns || {}).length
             ? { steerParentTurnId: Object.keys(latest.superMasterActiveTurns)[0] } : {}),
         },

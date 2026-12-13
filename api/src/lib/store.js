@@ -1277,6 +1277,9 @@ class MemoryStore {
         ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
         : {}),
       ...(message.role === 'system' && message.hidden === true ? { hidden: true } : {}),
+      ...(message.reasoningMeta && typeof message.reasoningMeta === 'object' && !Array.isArray(message.reasoningMeta)
+        ? { reasoningMeta: message.reasoningMeta }
+        : {}),
       createdAt: message.createdAt || new Date().toISOString(),
     };
     if (existingIdx >= 0) {
@@ -2940,6 +2943,9 @@ class AzureStorageStore {
         ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
         : {}),
       ...(hidden ? { hidden: true } : {}),
+      ...(message.reasoningMeta && typeof message.reasoningMeta === 'object' && !Array.isArray(message.reasoningMeta)
+        ? { reasoningMeta: message.reasoningMeta }
+        : {}),
       createdAt,
     };
     const rowKey = `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);

@@ -32,6 +32,7 @@ const {
   superMasterRunnerPayload,
 } = require('./superMaster');
 const { recoverTimedOutWorkOrder, TIMEOUT_SUGGESTION } = require('./superMasterTimeout');
+const { resolveSuperMasterTurnReasoning } = require('./superMasterReasoning');
 const {
   withSuperMasterLease,
   compactSuperMaster,
@@ -436,10 +437,18 @@ function createSuperMasterVerificationHandlers({
       : [];
     const smLocalEditPolicy = normPolicy.localEditPolicy || DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
     const smRestrictedEdit = smLocalEditPolicy === 'orchestrate_only' || smLocalEditPolicy === 'readonly';
-    const { reasoningEffort: smReasoningEffort, reasoningEffortSource: smReasoningEffortSource } = resolveSuperMasterTurnEffort(
+    const { reasoningEffort: legacyEffort, reasoningEffortSource: smReasoningEffortSource } = resolveSuperMasterTurnEffort(
       normPolicy,
       { isVerification: true },
     );
+    const smReasoning = resolveSuperMasterTurnReasoning({
+      policyEffort: normPolicy.reasoningEffort,
+      prompt: triggerPrompt,
+      hasWorkOrderContext: true,
+      hasConsecutiveFailures: Number(markedWo.verificationAttempts || 0) >= 1 || markedWo.status === 'failed',
+      recentWorkOrderEfforts: [markedWo.reasoningEffort || markedWo.configSnapshot?.reasoningEffort].filter(Boolean),
+    });
+    const smReasoningEffort = smReasoning.requestedEffort || legacyEffort;
     const { hostMap: smHostMap, nodeMap: smNodeMap } = await loadNodeAndHostMaps(store);
     const smModelRes = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', smHostMap.get(smSession.hostId) || null);
 
@@ -491,7 +500,7 @@ function createSuperMasterVerificationHandlers({
       envelope.payload.prompt = [context, triggerPrompt].filter(Boolean).join('\n\n');
       await dispatchTurnStartReliably(store, latest.hostId, envelope, {
         requireDurability: true, beforeSend: async () => {
-          await recordSuperMasterDelivery(store, latest, triggerMsg, turnId);
+          await recordSuperMasterDelivery(store, latest, triggerMsg, turnId, 'queue', smReasoning);
           await store.mutateWorkOrder(roomId, markedWo.workOrderId, () => ({
             patch: { verificationNotifiedAttempt: currentRound, verificationNotifiedDeliveryKey: deliveryKey,
               verificationSerial: { sessionId: smSessionId, turnId, deliveryKey,

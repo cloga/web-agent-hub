@@ -55,6 +55,7 @@ const browserSuitePaths = new Set([
   'web/decision-inbox.js',
   'scripts/test/decision-inbox-cleanup-ui.test.mjs',
   'scripts/test/super-master-memory-ui.test.mjs',
+  'scripts/test/super-master-reasoning-ui.test.mjs',
   'scripts/test/sandbox-rpg-browser.test.mjs',
   'scripts/test/post-deploy-ux-probe.test.mjs',
   'api/test/chat-rendering.test.js',

@@ -48,6 +48,13 @@ const {
   withSuperMasterLease, switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
   rolloverSuperMaster, compactSuperMaster, prepareSuperMasterHandover, recordSuperMasterDelivery,
 } = require('../lib/superMasterSessions');
+const {
+  SUPER_MASTER_REASONING_EFFORTS,
+  CONCRETE_REASONING_EFFORTS,
+  resolveSuperMasterTurnReasoning,
+  resolveDerivedRoleReasoningEffort,
+  buildMessageReasoningMeta,
+} = require('../lib/superMasterReasoning');
 const { mergeAgentWithHeartbeat } = require('./hosts');
 const {
   VERIFIER_ROLE,
@@ -1233,9 +1240,17 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           && latest.superMasterActiveTurns[body.turnId].runnerEpoch !== runnerEpoch(latest))) {
         return { status: 409, jsonBody: { error: 'This turn was retired during handover.', code: 'SUPER_MASTER_STALE_TURN' } };
       }
-      const saved = persistedMessage || await store.appendMessage(sessionId, entry);
       const active = { ...(latest.superMasterActiveTurns || {}) };
       const sourceMessageId = active[body.turnId]?.sourceMessageId;
+      const reasoningMeta = entry.role === 'assistant'
+        ? buildMessageReasoningMeta({
+          routing: active[body.turnId]?.reasoning || null,
+          turnTelemetry: body.turnTelemetry || null,
+          fallbackDurationMs: durationMs,
+        })
+        : null;
+      const entryToSave = reasoningMeta ? { ...entry, reasoningMeta } : entry;
+      const saved = persistedMessage || await store.appendMessage(sessionId, entryToSave);
       for (const id of steeredTurnIds) {
         if (active[id]?.steerParentTurnId === body.turnId) delete active[id];
       }
@@ -2745,9 +2760,22 @@ async function submitDirectTurn({
   let superMasterLocalEditPolicy = DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
   let superMasterReasoningEffort = '';
   let superMasterReasoningEffortSource = '';
+  let superMasterReasoningRouting = null;
   let effectiveSuperMasterModel = '';
   let superMasterModelFallbackNotice = '';
   if (isSuperMasterTurn) {
+    const rawTurnReasoningOverride = body.reasoningEffort !== undefined && body.reasoningEffort !== null
+      ? String(body.reasoningEffort).trim().toLowerCase()
+      : '';
+    if (rawTurnReasoningOverride && !SUPER_MASTER_REASONING_EFFORTS.includes(rawTurnReasoningOverride)) {
+      return {
+        status: 400,
+        jsonBody: {
+          error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
+          code: 'INVALID_REASONING_EFFORT',
+        },
+      };
+    }
     const rawPolicy = typeof store.getSuperMasterPolicy === 'function'
       ? await store.getSuperMasterPolicy(member.memberId).catch(() => null)
       : null;
@@ -2758,13 +2786,33 @@ async function submitDirectTurn({
       ? normPolicy.capabilityPacks.filter((p) => p && p.enabled !== false)
       : [];
     superMasterLocalEditPolicy = normPolicy.localEditPolicy || DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
-    const effortResolved = resolveSuperMasterTurnEffort(normPolicy, {
-      prompt: effectivePrompt,
+    const recentHistory = Array.isArray(history) ? history.slice(-12) : [];
+    const hasWorkOrderContext = recentHistory.slice(-6).some((m) => Boolean(
+      m && (m.dispatchMeta?.workOrderId || m.superMasterVerificationMeta?.workOrderId),
+    ));
+    superMasterReasoningRouting = resolveSuperMasterTurnReasoning({
+      policyEffort: normPolicy.reasoningEffort,
+      turnOverrideEffort: rawTurnReasoningOverride,
+      prompt,
       attachments,
-      pageContext,
+      historyCount: Array.isArray(history) ? history.length : 0,
+      recentMessages: recentHistory,
+      hasWorkOrderContext,
     });
-    superMasterReasoningEffort = effortResolved.reasoningEffort;
-    superMasterReasoningEffortSource = effortResolved.reasoningEffortSource;
+    if (superMasterReasoningRouting.selectedMode === 'auto') {
+      const effortResolved = resolveSuperMasterTurnEffort(normPolicy, {
+        prompt: effectivePrompt,
+        attachments,
+        pageContext,
+      });
+      superMasterReasoningEffort = effortResolved.reasoningEffort;
+      superMasterReasoningEffortSource = effortResolved.reasoningEffortSource;
+    } else {
+      superMasterReasoningEffort = superMasterReasoningRouting.requestedEffort;
+      superMasterReasoningEffortSource = superMasterReasoningRouting.selectedMode === 'adaptive'
+        ? `adaptive:${superMasterReasoningRouting.classifierReason}`
+        : (superMasterReasoningRouting.isOneTurnOverride ? 'turn_override' : 'policy');
+    }
     const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
     effectiveSuperMasterModel = modelRes.effectiveModel;
     if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;
@@ -2811,11 +2859,11 @@ async function submitDirectTurn({
   );
 
   if (options.dispatch && isSuperMasterTurn) {
-    await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode);
+    await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting);
   }
   let dispatch = await dispatchPreparedTurn(store, session.hostId, envelope, {
     requireDurability: isSuperMasterTurn,
-    ...(isSuperMasterTurn ? { beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode) } : {}),
+    ...(isSuperMasterTurn ? { beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting) } : {}),
   });
   if (options.afterPreparation) {
     const delivered = await options.afterPreparation({ status: 202, jsonBody: { turnId, message: userMessage } });
@@ -2839,7 +2887,7 @@ async function submitDirectTurn({
           prompt: buildPromptWithPageContext([context, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
         } };
         dispatch = await dispatchTurnStartReliably(store, session.hostId, envelope, {
-          requireDurability: true, beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode),
+          requireDurability: true, beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting),
         });
       }
     }
@@ -4055,6 +4103,18 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   if (member.role === ROLES.KID && executionMode === 'autopilot') {
     executionMode = 'hitl';
   }
+  const rawWorkOrderEffort = body.reasoningEffort !== undefined && body.reasoningEffort !== null
+    ? String(body.reasoningEffort).trim().toLowerCase()
+    : '';
+  if (rawWorkOrderEffort && !CONCRETE_REASONING_EFFORTS.includes(rawWorkOrderEffort)) {
+    return {
+      status: 400,
+      jsonBody: {
+        error: `工单推理深度（reasoningEffort）无效（仅支持 ${CONCRETE_REASONING_EFFORTS.join(' / ')}）。`,
+        code: 'INVALID_REASONING_EFFORT',
+      },
+    };
+  }
   if (continuationSource && isExecutionModeEscalation(executionMode, continuationSource.configSnapshot?.executionMode || 'hitl')) {
     return { status: 403, jsonBody: { code: 'EXECUTION_MODE_ESCALATION_BLOCKED', error: 'A continuation cannot increase the original execution mode.' } };
   }
@@ -4270,11 +4330,13 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
           senderId: member.memberId, senderName: member.displayName || member.memberId,
         });
         const mode = order.configSnapshot.executionMode;
+        const contEffort = order.reasoningEffort || order.configSnapshot?.reasoningEffort || '';
         const result = await dispatchTurnStartReliably(store, hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
           prompt: execPrompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
           ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
+          ...(contEffort ? { reasoningEffort: contEffort } : {}),
           reportFailureToHub: true, member: memberPayload,
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
@@ -4501,10 +4563,20 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     plannedDispatches.push({ hostId: hid, nodeSnap, execSessionId: execSession.sessionId, turnId });
   }
 
+  const workOrderReasoningEffort = resolveDerivedRoleReasoningEffort('dispatch_task', {
+    requestedEffort: rawWorkOrderEffort,
+    taskType,
+    title,
+    prompt,
+    acceptanceCriteria,
+    boundedPivotCount: Number(continuationRoot?.boundedPivot?.count || 0),
+    isContinuation: Boolean(continuationOf),
+  });
   const configSnapshot = {
     executionMode,
     taskType,
     dispatchSource,
+    reasoningEffort: workOrderReasoningEffort,
     explicitApproval: body.explicitApproval === true,
     detectedHighRiskActions,
     projectRepo: effectiveProjectRepo ? { ...effectiveProjectRepo } : null,
@@ -4545,6 +4617,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     ...(dispatchKeyInfo.key ? { dispatchKey: dispatchKeyInfo.key } : {}),
     taskType,
     dispatchSource,
+    reasoningEffort: workOrderReasoningEffort,
     title,
     prompt,
     ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
@@ -4677,6 +4750,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         executionMode,
         deliveryMode: 'normal',
         autoApprove: executionMode === 'autopilot',
+        ...(workOrderReasoningEffort ? { reasoningEffort: workOrderReasoningEffort } : {}),
         reportFailureToHub: true,
         member: memberPayload,
       },
@@ -4769,6 +4843,8 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
       executionMode: order.configSnapshot.executionMode, deliveryMode: 'queue',
       autoApprove: order.configSnapshot.executionMode === 'autopilot', reportFailureToHub: true,
+      ...(order.reasoningEffort || order.configSnapshot?.reasoningEffort
+        ? { reasoningEffort: order.reasoningEffort || order.configSnapshot.reasoningEffort } : {}),
       member: {
         memberId: member.memberId, displayName: member.displayName, role: member.role,
         workspaceKey: member.workspaceKey, approvalPolicy: member.approvalPolicy, systemPromptHint: member.systemPromptHint,
@@ -5159,6 +5235,8 @@ async function handleRetryWorkOrder(request) {
         executionMode,
         deliveryMode: 'normal',
         autoApprove: executionMode === 'autopilot',
+        ...(updatedWo.reasoningEffort || updatedWo.configSnapshot?.reasoningEffort
+          ? { reasoningEffort: updatedWo.reasoningEffort || updatedWo.configSnapshot.reasoningEffort } : {}),
         reportFailureToHub: true,
         member: memberPayload,
       },
@@ -5694,6 +5772,15 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     approvalPolicy: member.approvalPolicy,
     systemPromptHint: member.systemPromptHint,
   };
+  const appendReasoningEffort = resolveDerivedRoleReasoningEffort('dispatch_task', {
+    requestedEffort: workOrder.reasoningEffort || snap.reasoningEffort || '',
+    taskType: workOrder.taskType || snap.taskType || 'implementation',
+    title: workOrder.title || '',
+    prompt: `${workOrder.prompt || ''}\n${append.content || ''}`,
+    acceptanceCriteria: workOrder.acceptanceCriteria || [],
+    boundedPivotCount: Number(workOrder.boundedPivot?.count || 0),
+    isRework: Boolean(workOrder.verificationReworkPending || (workOrder.verificationAttempts || 0) >= 1),
+  });
   const env = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
@@ -5705,6 +5792,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       executionMode: frozenExecMode,
       deliveryMode: append.route === 'queue' ? 'queue' : 'normal',
       autoApprove: frozenExecMode === 'autopilot',
+      ...(appendReasoningEffort ? { reasoningEffort: appendReasoningEffort } : {}),
       reportFailureToHub: true,
       workOrderAppendId: append.appendId,
       member: memberPayload,
