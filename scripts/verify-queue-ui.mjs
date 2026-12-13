@@ -21,6 +21,8 @@ export async function verifyQueueUi(evaluate, viewport) {
     const originalFetch = window.fetch;
     const originalAlert = window.alert;
     const originalConfirm = window.confirm;
+    const sessionPath = '/api/sessions/queue-session';
+    const queuePath = sessionPath + '/queue';
     const queueRequests = [];
     const alerts = [];
     let revision = Date.now();
@@ -41,14 +43,15 @@ export async function verifyQueueUi(evaluate, viewport) {
     });
     window.alert = (message) => alerts.push(message);
     window.fetch = async (url, options = {}) => {
+      const requestUrl = String(url);
       const method = options.method || 'GET';
-      const body = options.body ? JSON.parse(options.body) : null;
-      if (String(url).endsWith('/messages')) return {
+      if (method === 'GET' && requestUrl.split('?', 1)[0] === sessionPath + '/messages') return {
         ok: true, json: async () => ({ messages: [], session: state.sessions[0] }),
       };
-      const match = String(url).match(/\\/sessions\\/queue-session\\/queue(?:\\/([^/]+))?(?:\\/(steer))?$/);
+      const match = requestUrl.match(/^\\/api\\/sessions\\/queue-session\\/queue(?:\\/([^/]+))?(?:\\/(steer))?$/);
       check(match, 'queue actions must use server API, never browser turn dispatch: ' + url);
-      queueRequests.push({ url: String(url), method, body });
+      const body = options.body ? JSON.parse(options.body) : null;
+      queueRequests.push({ url: requestUrl, method, body });
       const itemId = match[1];
       const item = server.find((entry) => entry.id === itemId);
       if (method === 'POST' && !itemId) {
@@ -133,7 +136,7 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(q('.queue-preview').textContent.includes('#1') && q('.queue-preview').textContent.includes('Alex')
         && q('.queue-preview').textContent.includes('1 个附件'), 'next message context');
       const collapse = queueRequests.slice(beforeCollapse).at(-1);
-      check(collapse?.method === 'PATCH' && collapse.url.endsWith('/queue')
+      check(collapse?.method === 'PATCH' && collapse.url === queuePath
         && collapse.body?.queueCollapsed === true, 'collapse saved on server');
       renderQueueBanner();
       check(q('.queue-list').hidden, 'collapse survives rerender');
@@ -253,7 +256,7 @@ export async function verifyQueueUi(evaluate, viewport) {
       await click('清空当前会话队列');
       check(server.length === 0 && state.queuedTurns.length === 1
         && queueRequests.length === beforeClear + 1 && queueRequests.at(-1).method === 'DELETE'
-        && queueRequests.at(-1).url.endsWith('/queue'), 'clear is atomic and session scoped');
+        && queueRequests.at(-1).url === queuePath, 'clear is atomic and session scoped');
 
       reset('copilot-cli');
       failAppend = true;
