@@ -3,21 +3,22 @@ const { test } = require('node:test');
 const { buildCollabRunSummary, normalizeSuperMasterAskResult, sanitizeAskTelemetry } = require('../src/lib/superMaster');
 
 const target = { hostId: 'host', displayName: 'Agent' };
-const payload = { permissionDenials: 4, deniedTools: ['lookup?query=private', '/private/file'], prompt: 'private' };
+const payload = { permissionDenials: 4, deniedTools: ['search?query=private', '/private/file'], prompt: 'private' };
 
 test('untrusted telemetry admits only bounded fields and identifiers', () => {
   for (const raw of [null, [], new Date(), Object.create({ permissionDenials: 4 })]) {
     assert.equal(sanitizeAskTelemetry(raw), null);
   }
-  const tools = ['lookup?query=private', 'lookup#dup', 'a'.repeat(65), '/private/file',
-    ...Array.from({ length: 10 }, (_, i) => `tool${i}`)];
+  const knownTools = ['search', 'grep', 'glob', 'view', 'read', 'edit', 'edit_file', 'bash', 'shell'];
+  const tools = ['search?query=private', 'search#dup', 'a'.repeat(65), '/private/file',
+    'private_workspace_report', 'glpat-fixture', 'xoxb-fixture', ...knownTools.slice(1)];
   assert.deepEqual(sanitizeAskTelemetry({
-    ...payload, deniedTools: tools, deniedKinds: ['p'.repeat(33)], toolCalls: 100001,
+    ...payload, deniedTools: tools, deniedKinds: ['hook#fragment', 'p'.repeat(33), 'unknown_custom_kind'], toolCalls: 100001,
     toolSuccesses: '10', toolFailures: -1, preToolUseDenials: 2.9, durationMs: 86400001,
   }), {
     durationMs: 86400000, toolCalls: 100000, toolSuccesses: 0, toolFailures: 0,
     permissionDenials: 4, preToolUseDenials: 2,
-    deniedTools: ['lookup', 'a'.repeat(64), ...tools.slice(4, 10)], deniedKinds: ['p'.repeat(32)],
+    deniedTools: knownTools.slice(0, 8), deniedKinds: ['hook'],
   });
 });
 

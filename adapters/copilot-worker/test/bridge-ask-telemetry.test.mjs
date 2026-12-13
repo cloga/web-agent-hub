@@ -8,8 +8,8 @@ import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 const telemetry = {
   durationMs: 90000000, toolCalls: 200000, toolFailures: -1,
   permissionDenials: 4, preToolUseDenials: 2.8,
-  deniedTools: ['search?arg=private', 'search#fragment', '/private/tool', {}],
-  deniedKinds: ['policy'], prompt: 'private prompt', toolArgs: { path: '/private/data' },
+  deniedTools: ['search?arg=private', 'search#fragment', '/private/tool', 'private_workspace_report', 'xoxb-fixture', {}],
+  deniedKinds: ['hook', 'private_kind'], prompt: 'private prompt', toolArgs: { path: '/private/data' },
 };
 
 function setup(t, runTurn, adapterType = 'copilot-cli') {
@@ -39,7 +39,7 @@ for (const [toolSuccesses, status] of [[0, 'permission_blocked'], [1, 'degraded'
     assert.match(replies[0].error, /权限/);
     assert.deepEqual(replies[0].telemetry, {
       durationMs: 86400000, toolCalls: 100000, toolSuccesses, toolFailures: 0,
-      permissionDenials: 4, preToolUseDenials: 2, deniedTools: ['search'], deniedKinds: ['policy'],
+      permissionDenials: 4, preToolUseDenials: 2, deniedTools: ['search'], deniedKinds: ['hook'],
     });
   });
 }
@@ -64,7 +64,11 @@ test('ordinary completion warns before turn.done, and failed turns carry safe te
   fails = true;
   await run('failed');
   await bridge._handleSuperMasterAsk({ payload: { runId: 'run', prompt: 'answer' } });
-  assert.deepEqual(events.find(({ type }) => type === 'turn.error').body.telemetry, events[done].body.telemetry);
+  const failed = events.findIndex(({ type }) => type === 'turn.error');
+  assert.ok(events.slice(done + 1, failed).some(({ body }) =>
+    JSON.stringify(body).includes('本轮有 4 次工具调用被权限策略拦截')));
+  assert.equal(warnings.filter((args) => JSON.stringify(args).includes('权限策略拦截')).length, 2);
+  assert.deepEqual(events[failed].body.telemetry, events[done].body.telemetry);
   assert.deepEqual(replies[0].telemetry, events[done].body.telemetry);
   assert.equal(replies[0].status, 'error');
 });

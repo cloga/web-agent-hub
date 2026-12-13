@@ -1346,19 +1346,30 @@ function buildSuperMasterAskPrompt({ question = '', purpose = '', requiredMcp = 
   ].join('\n');
 }
 
+// Keep in sync with the bridge's closed vocabulary; arbitrary identifiers can contain secrets.
+const TELEMETRY_TOOLS = new Set([
+  'view', 'read', 'read_file', 'glob', 'grep', 'search', 'rg', 'web_search', 'web_fetch',
+  'edit', 'edit_file', 'create_file', 'write', 'write_file', 'delete_file', 'apply_patch',
+  'bash', 'shell', 'powershell', 'pwsh', 'terminal', 'task', 'sql',
+  'ask_agents', 'dispatch_task', 'append_task', 'get_task_status', 'stop_task', 'verify_task',
+  'workiq-ask', 'workiq-retrieve', 'workiq-list_meetings', 'ask', 'retrieve', 'list_meetings',
+  'github-mcp-server-list_issues', 'github-mcp-server-create_issue', 'mcp',
+]);
+const TELEMETRY_KINDS = new Set(['read', 'write', 'shell', 'url', 'mcp', 'hook', 'custom-tool', 'pre_tool_use', 'unknown']);
+
 function sanitizeAskTelemetry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const proto = Object.getPrototypeOf(raw);
   if (proto !== Object.prototype && proto !== null) return null;
   const count = (value, max = 100000) => Number.isFinite(value) ? Math.min(max, Math.max(0, Math.trunc(value))) : 0;
-  const tokens = (values, maxLength) => {
+  const tokens = (values, catalog, maxLength) => {
     const safe = new Set();
     if (Array.isArray(values)) {
       for (const value of values) {
         if (typeof value !== 'string') continue;
         const token = value.split(/[?#]/, 1)[0].trim();
-        if (!/^[a-zA-Z0-9._:-]+$/.test(token) || /^(?:gh[pousr]_|github_pat_|sk-)/i.test(token)) continue;
-        safe.add(token.slice(0, maxLength));
+        if (token.length > maxLength || !catalog.has(token)) continue;
+        safe.add(token);
         if (safe.size >= 8) break;
       }
     }
@@ -1371,8 +1382,8 @@ function sanitizeAskTelemetry(raw) {
     toolFailures: count(raw.toolFailures),
     permissionDenials: count(raw.permissionDenials),
     preToolUseDenials: count(raw.preToolUseDenials),
-    deniedTools: tokens(raw.deniedTools, 64),
-    deniedKinds: tokens(raw.deniedKinds, 32),
+    deniedTools: tokens(raw.deniedTools, TELEMETRY_TOOLS, 64),
+    deniedKinds: tokens(raw.deniedKinds, TELEMETRY_KINDS, 32),
   };
 }
 
