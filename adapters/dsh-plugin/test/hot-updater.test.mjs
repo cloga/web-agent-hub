@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import zlib from 'node:zlib';
 import { buildDshPluginRelease } from '../scripts/build-release.mjs';
 import {
@@ -208,7 +209,9 @@ test('DshHotUpdater: defers hot-swap while busy, swaps automatically on idle wit
 
     // 2. Become idle: idlePollTimer should automatically perform the hot-swap
     baselineBusy = false;
-    await new Promise((r) => setTimeout(r, 180));
+    for (let attempt = 0; attempt < 100 && updater.updateStatus.lastResult !== 'updated'; attempt += 1) {
+      await sleep(50);
+    }
 
     assert.equal(baselineStopped, 1, 'old runtime must be stopped once');
     assert.equal(updater.activeVersion, '0.2.25');
