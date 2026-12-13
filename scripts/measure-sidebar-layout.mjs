@@ -35,7 +35,10 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
+    // Headless hosts may have no mouse. Start with Blink's hover (2) and fine pointer (4);
+    // CDP touch emulation overrides these defaults for the mobile cases below.
     browser = spawn(browserPath, [
+      '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
       '--headless', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
     ], { stdio: 'ignore' });
     let launchError;
@@ -162,9 +165,17 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       document.querySelector('.sidebar').classList.add('open');
     })()`);
     const results = [];
+    let touchEnabled = false;
     for (const [viewport, sidebar, touch] of [[1280, 260, false], [1280, 280, false], [1280, 288, false], [360, 280, true], [390, 280, true]]) {
       await send('Emulation.setDeviceMetricsOverride', { width: viewport, height: 900, deviceScaleFactor: 1, mobile: touch });
-      await send('Emulation.setTouchEmulationEnabled', { enabled: touch });
+      // Sending disabled before touch starts restores the host's pointer settings.
+      if (touch !== touchEnabled) {
+        await send('Emulation.setTouchEmulationEnabled', { enabled: touch });
+        touchEnabled = touch;
+      }
+      const inputMode = touch ? '(hover: none) and (pointer: coarse)' : '(hover: hover) and (pointer: fine)';
+      assert.ok(await evaluate(`matchMedia(${JSON.stringify(inputMode)}).matches`),
+        `${viewport}px layout fixture requires ${inputMode}.`);
       await evaluate(`document.documentElement.style.setProperty('--sidebar-width', '${sidebar}px')`);
       // Exercise the real drawer width on phones, not a smaller synthetic sidebar.
       const metrics = await evaluate(`(() => {
