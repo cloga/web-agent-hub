@@ -112,7 +112,7 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
             adapterType: 'copilot-cli',
             online: true,
             workspaceTree: [],
-            models: [{ id: 'gpt-5', name: 'GPT-5' }],
+            models: ['gpt-5'],
           }];
           state.sessions.unshift({
             sessionId: 'sm-1',
