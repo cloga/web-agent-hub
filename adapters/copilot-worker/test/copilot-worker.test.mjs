@@ -2457,6 +2457,13 @@ test('supervisor (HTTP mode): releases finished draining sessions individually w
 });
 
 test('WebAgentHubBridge: worker-to-worker drain handoff releases finished sessions immediately and resists stale union supervisor IPC', async () => {
+  const waitFor = async (ready, message) => {
+    const deadline = performance.now() + 5000;
+    while (!ready() && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(ready(), message);
+  };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-drain-handoff-'));
   let releaseFast;
   let releaseSlow;
@@ -2516,7 +2523,7 @@ test('WebAgentHubBridge: worker-to-worker drain handoff releases finished sessio
       sessionId: 'sess_slow', turnId: 't_old_slow',
       payload: { prompt: 'slow', workspacePath: dir, member: { role: 'owner' } },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(() => releaseFast && releaseSlow, 'both old turns must start before draining');
     oldBridge.startDraining();
 
     // Queue a new turn on sess_fast on the new bridge while old bridge is draining
@@ -2529,7 +2536,7 @@ test('WebAgentHubBridge: worker-to-worker drain handoff releases finished sessio
     // Old bridge finishes sess_fast while sess_slow keeps running
     releaseFast();
     await fastRun;
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(() => startedNewTurns.length > 0, 'peer release must start the queued turn');
 
     assert.equal(newBridge.externalDrainingSessions.has('sess_fast'), false, 'sess_fast must be released immediately via peer handoff');
     assert.equal(newBridge.externalDrainingSessions.has('sess_slow'), true, 'sess_slow must remain draining');
@@ -2569,7 +2576,7 @@ test('WebAgentHubBridge: worker-to-worker drain handoff releases finished sessio
       return true;
     };
     lateBridge._probeExternalDrainingSessions({ force: true });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => !lateBridge.externalDrainingSessions.has('sess_fast'), 'probe must recover missed release');
     assert.equal(lateBridge.externalDrainingSessions.has('sess_fast'), false, 'probe must recover missed release for sess_fast');
     assert.equal(lateBridge.externalDrainingSessions.has('sess_slow'), true, 'probe must not release active sess_slow');
 
@@ -2612,7 +2619,7 @@ test('WebAgentHubBridge: worker-to-worker drain handoff releases finished sessio
     };
     await dupBridge.handleEnvelope(relEnv);
     await dupBridge.handleEnvelope(relEnv);
-    await new Promise((r) => setTimeout(r, 120));
+    await waitFor(() => dupOrder.length === 2, 'both queued turns must eventually start');
     assert.equal(maxInFlight, 1, 'duplicate host.drain.released must never run two queued turns concurrently');
     assert.deepEqual(dupOrder, ['t_dup_1', 't_dup_2']);
 

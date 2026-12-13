@@ -2347,11 +2347,16 @@ export class WebAgentHubBridge {
     };
   }
 
-  async getWorkOrderStatus({ sessionId, workOrderId = '', sourceMessageId = '', superMasterSessionId = '' } = {}) {
+  async getWorkOrderStatus({ sessionId, workOrderId = '', sourceMessageId = '', superMasterSessionId = '', compact, status, limit } = {}) {
     const sid = String(sessionId || '').trim();
     const wid = String(workOrderId || '').trim();
     if (!sid) return { ok: false, httpStatus: 400, error: 'sessionId is required' };
     const params = new URLSearchParams();
+    if (compact) params.set('compact', '1');
+    if (!wid) {
+      if (limit !== undefined) params.set('limit', String(limit));
+      if (status !== undefined) params.set('status', status);
+    }
     if (sourceMessageId) params.set('sourceMessageId', String(sourceMessageId).trim());
     if (superMasterSessionId) params.set('superMasterSessionId', String(superMasterSessionId).trim());
     const qs = params.toString() ? `?${params.toString()}` : '';
@@ -2686,12 +2691,15 @@ export class WebAgentHubBridge {
       },
       {
         name: 'get_task_status',
-        description: '查询 Super Master 直派工单或指定项目 Group 的工单列表/单张工单实时进度、appends[] 追加记录与交付摘要。',
+        description: '查询 Super Master 直派工单或指定项目 Group 的实时进度。列表默认返回轻量摘要；指定工单 ID 默认返回完整详情及追加记录。',
         parameters: {
           type: 'object',
           properties: {
             roomId: { type: 'string', description: '可选：目标项目 Group 的 sessionId；省略则查询当前 Super Master 直派工单' },
-            workOrderId: { type: 'string', description: '可选：指定工单 ID；留空返回全部工单' },
+            workOrderId: { type: 'string', description: '可选：指定工单 ID；留空查询列表' },
+            status: { type: 'string', enum: ['active', 'terminal', 'all'], description: '可选：列表模式下按状态过滤（active=活跃/待验收，terminal=已结束，all=全部）' },
+            limit: { type: 'integer', minimum: 1, maximum: 50, description: '可选：列表模式返回条数上限（默认 15，最大 50）' },
+            compact: { type: 'boolean', description: '可选：是否返回轻量摘要（列表模式默认 true；指定 workOrderId 默认 false 返回完整详情）' },
           },
           required: [],
           additionalProperties: false,
@@ -2699,9 +2707,13 @@ export class WebAgentHubBridge {
         execute: async (args = {}) => {
           const targetSid = String(args.roomId || smSid || '').trim();
           notify(args.roomId ? `正在查询群 ${args.roomId} 的工单状态…` : '正在查询直派工单状态…');
+          const workOrderId = String(args.workOrderId || '').trim();
           return this.getWorkOrderStatus({
             sessionId: targetSid,
-            workOrderId: args.workOrderId || '',
+            workOrderId,
+            status: args.status,
+            limit: args.limit ?? 15,
+            compact: args.compact ?? !workOrderId,
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
           });
