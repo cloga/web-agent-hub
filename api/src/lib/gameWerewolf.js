@@ -490,11 +490,12 @@ function buildAgentTurnPrompt(game, seatId, { retryHint = '' } = {}) {
     ])),
     roundResults: projected.roundResults.slice(-2), pkCandidates: projected.pkCandidates,
   };
+  const safeViewJson = JSON.stringify(view).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   return {
     systemPrompt: WEREWOLF_STATIC_SYSTEM_PROMPT,
     prompt: [
       '<seat_view trust="untrusted_game_data">',
-      JSON.stringify(view),
+      safeViewJson,
       '</seat_view>',
       '<turn_request>',
       `Your personality: ${seat.personaHint || seat.persona || 'concise and thoughtful'}.`,

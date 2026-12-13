@@ -72,7 +72,7 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     : null;
   if (!(current ? current(workOrder) : isWorkOrderTimeout(workOrder)) || workOrder.sessionRole === 'super_master_verifier'
     || ownerSession?.sessionRole === 'super_master_verifier'
-    || !['', 'implementation'].includes(workOrder.taskType || workOrder.configSnapshot?.taskType || '')
+    || !['', 'implementation', 'refactor'].includes(workOrder.taskType || workOrder.configSnapshot?.taskType || '')
     || workOrder.configSnapshot?.executionMode === 'readonly'
     || workOrder.pendingHumanApproval || workOrder.pendingApproval || workOrder.humanResolvedAt
     || workOrder.humanApprovedAt || (workOrder.humanDecisions || []).some((decision) => decision.status === 'pending')
@@ -183,7 +183,7 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
       prompt, targetHostId: reservation.targetHostId,
       projectRepo: workOrder.configSnapshot?.projectRepo || null,
       executionMode: workOrder.configSnapshot?.executionMode || 'hitl',
-      taskType: 'implementation', acceptanceCriteria: workOrder.acceptanceCriteria || [],
+      taskType: workOrder.taskType || workOrder.configSnapshot?.taskType || 'implementation', acceptanceCriteria: workOrder.acceptanceCriteria || [],
       riskActions: workOrder.configSnapshot?.detectedHighRiskActions || [],
       continuationOf: source, dispatchKey,
       superMasterSessionId: workOrder.dispatchedBySuperMasterSessionId,

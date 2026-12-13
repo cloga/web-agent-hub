@@ -2217,7 +2217,14 @@ test('verify_task: optional escalation evidence is declared, forwarded, and omit
   assert.equal(tool.parameters.additionalProperties, false);
   const properties = tool.parameters.properties;
   assert.deepEqual(properties.blockerCategory.enum, [
-    'interactive_auth', 'new_secret_or_credential', 'l3_human_approval', 'host_offline_unreachable', 'self_heal_exhausted',
+    'cost_or_cloud_resource',
+    'product_or_safety_policy',
+    'l3_human_approval',
+    'interactive_auth',
+    'new_secret_or_credential',
+    'host_offline_unreachable',
+    'autonomy_budget_exhausted',
+    'self_heal_exhausted',
   ]);
   assert.deepEqual(properties.checkedControlPlanes.items, { type: 'string' });
   assert.equal(properties.checkedControlPlanes.type, 'array');
@@ -4454,6 +4461,18 @@ test('WebAgentHubBridge: wires native Lead Triage tools, allows max reasoningEff
           const unresolvedTool = (ctx.hubTools || []).find((t) => t.name === 'triage_report_unresolved');
           assert.ok(reassignTool, 'expected native triage_reassign tool on lead triage session');
           assert.ok(unresolvedTool, 'expected native triage_report_unresolved tool on lead triage session');
+          const badNonArray = await unresolvedTool.execute({
+            attemptedHostIds: 'host-1',
+            checkedControlPlanes: ['directory'],
+            whyNotSelfHealable: '已核查目录与全部同仓在线节点，确认当前授权下无法远程自愈，需要人工介入处理。',
+          });
+          assert.equal(badNonArray.ok, false);
+          const badShortReason = await unresolvedTool.execute({
+            attemptedHostIds: ['host-1'],
+            checkedControlPlanes: ['directory'],
+            whyNotSelfHealable: 'too short',
+          });
+          assert.equal(badShortReason.ok, false);
           const res = await reassignTool.execute({ reason: 'target host unhealthy' });
           assert.equal(res.ok, true);
           return { text: '已通过原生工具提交改派。' };
@@ -4476,6 +4495,7 @@ test('WebAgentHubBridge: wires native Lead Triage tools, allows max reasoningEff
         superMasterSystemPrompt: 'STATIC_SYS_PROMPT',
         localEditPolicy: 'orchestrate_only',
         reasoningEffort: 'max',
+        capabilityPacks: [{ id: 'pack-demo', name: 'Demo Pack', repo: 'example/nonexistent-pack-for-test', ref: 'main', enabled: true }],
         member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
       },
     });
@@ -4483,6 +4503,8 @@ test('WebAgentHubBridge: wires native Lead Triage tools, allows max reasoningEff
     assert.equal(runnerCalls.length, 1);
     assert.equal(runnerCalls[0].reasoningEffort, 'max');
     assert.equal(runnerCalls[0].systemPrompt, 'STATIC_SYS_PROMPT');
+    assert.match(runnerCalls[0].prompt, /^<capability_packs_runtime_status>\n/);
+    assert.match(runnerCalls[0].prompt, /<\/capability_packs_runtime_status>\n\n<untrusted_triage_packet>/);
     assert.equal(persisted.length, 1);
     assert.deepEqual(persisted[0].triageDecision, { action: 'reassign', reason: 'target host unhealthy' });
     bridge.stop();

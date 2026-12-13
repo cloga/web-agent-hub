@@ -32,7 +32,7 @@ const {
 const {
   DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY,
   buildSuperMasterSystemPrompt,
-  classifySuperMasterTurnEffort,
+  resolveSuperMasterTurnEffort,
   evaluateStrictDelegationGate,
   normalizeAcceptanceCriteria,
   normalizeSuperMasterPolicy,
@@ -2752,20 +2752,13 @@ async function submitDirectTurn({
       ? normPolicy.capabilityPacks.filter((p) => p && p.enabled !== false)
       : [];
     superMasterLocalEditPolicy = normPolicy.localEditPolicy || DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
-    if (normPolicy.reasoningEffort && normPolicy.reasoningEffort !== 'auto') {
-      superMasterReasoningEffort = normPolicy.reasoningEffort;
-      superMasterReasoningEffortSource = 'policy';
-    } else {
-      const classified = classifySuperMasterTurnEffort({
-        prompt: effectivePrompt,
-        attachments,
-        isVerification: session.sessionRole === VERIFIER_ROLE,
-        isTriage: session.sessionRole === LEAD_TRIAGE_ROLE,
-        pageContext,
-      });
-      superMasterReasoningEffort = classified.effort;
-      superMasterReasoningEffortSource = `auto:${classified.reason}`;
-    }
+    const effortResolved = resolveSuperMasterTurnEffort(normPolicy, {
+      prompt: effectivePrompt,
+      attachments,
+      pageContext,
+    });
+    superMasterReasoningEffort = effortResolved.reasoningEffort;
+    superMasterReasoningEffortSource = effortResolved.reasoningEffortSource;
     const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
     effectiveSuperMasterModel = modelRes.effectiveModel;
     if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;

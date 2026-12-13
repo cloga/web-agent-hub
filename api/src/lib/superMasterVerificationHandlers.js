@@ -24,6 +24,7 @@ const {
   normalizeEscalationMeta,
   normalizeSuperMasterPolicy,
   resolveSuperMasterEffectiveModel,
+  resolveSuperMasterTurnEffort,
   readInternalDesignReview,
   canUseBoundedPivot,
   loadBoundedPivotRoot,
@@ -116,8 +117,14 @@ function createSuperMasterVerificationHandlers({
           loadSuperMasterPolicy(store, member),
           listRepositoryEvidence(store, member, order.configSnapshot?.projectRepo || order.projectRepo),
         ]);
-        return { member: toPublicMember(member), superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy),
-          recoveryCandidates: hosts.slice(0, 12).map(({ hostId, online, adapterType }) => ({ hostId, online, adapterType })) };
+        const { reasoningEffort, reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isTriage: true });
+        return {
+          member: toPublicMember(member),
+          superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(reasoningEffortSource ? { reasoningEffortSource } : {}),
+          recoveryCandidates: hosts.slice(0, 12).map(({ hostId, online, adapterType }) => ({ hostId, online, adapterType })),
+        };
       },
     });
   };
@@ -400,9 +407,10 @@ function createSuperMasterVerificationHandlers({
       : [];
     const smLocalEditPolicy = normPolicy.localEditPolicy || DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
     const smRestrictedEdit = smLocalEditPolicy === 'orchestrate_only' || smLocalEditPolicy === 'readonly';
-    const smReasoningEffort = normPolicy.reasoningEffort && normPolicy.reasoningEffort !== 'auto'
-      ? normPolicy.reasoningEffort
-      : '';
+    const { reasoningEffort: smReasoningEffort, reasoningEffortSource: smReasoningEffortSource } = resolveSuperMasterTurnEffort(
+      normPolicy,
+      { isVerification: true },
+    );
     const { hostMap: smHostMap, nodeMap: smNodeMap } = await loadNodeAndHostMaps(store);
     const smModelRes = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', smHostMap.get(smSession.hostId) || null);
 
@@ -429,6 +437,7 @@ function createSuperMasterVerificationHandlers({
         superMasterSystemPrompt,
         localEditPolicy: smLocalEditPolicy,
         ...(smReasoningEffort ? { reasoningEffort: smReasoningEffort } : {}),
+        ...(smReasoningEffortSource ? { reasoningEffortSource: smReasoningEffortSource } : {}),
         ...(smCapabilityPacks.length > 0 ? { capabilityPacks: smCapabilityPacks } : {}),
       },
       {

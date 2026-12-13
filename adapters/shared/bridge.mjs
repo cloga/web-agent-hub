@@ -2630,8 +2630,8 @@ export class WebAgentHubBridge {
             },
             taskType: {
               type: 'string',
-              enum: ['implementation', 'research', 'review'],
-              description: '任务类型，默认 implementation',
+              enum: ['implementation', 'refactor', 'research', 'review'],
+              description: '任务类型，默认 implementation（重构/合并重复代码类任务可指定 refactor）',
             },
             modelOverride: { type: 'string', description: '可选：覆盖目标节点的模型 ID' },
             acceptanceCriteria: {
@@ -2768,15 +2768,24 @@ export class WebAgentHubBridge {
             evidence: { type: 'string', description: '必填：可核验的验收证据（commit SHA、测试输出、CI/部署状态或具体缺口说明）' },
             blockerCategory: {
               type: 'string',
-              enum: ['interactive_auth', 'new_secret_or_credential', 'l3_human_approval', 'host_offline_unreachable', 'self_heal_exhausted'],
+              enum: [
+                'cost_or_cloud_resource',
+                'product_or_safety_policy',
+                'l3_human_approval',
+                'interactive_auth',
+                'new_secret_or_credential',
+                'host_offline_unreachable',
+                'autonomy_budget_exhausted',
+                'self_heal_exhausted',
+              ],
               description: '可选（escalated 时必填）：经核实的真实人类阻塞分类',
             },
             checkedControlPlanes: {
               type: 'array',
               items: { type: 'string' },
-              description: '可选（self_heal_exhausted 时必填，最多 8 项）：已核查的控制面（如 directory、source、auto-update、online-self-heal）',
+              description: '可选（self_heal_exhausted / cost_or_cloud_resource / product_or_safety_policy / interactive_auth / new_secret_or_credential 必填，最多 8 项）：已核查的控制面',
             },
-            whyNotSelfHealable: { type: 'string', description: '可选（self_heal_exhausted 时必填，最多 600 字）：无法远程自愈的具体事实与证据' },
+            whyNotSelfHealable: { type: 'string', description: '可选（上述分类必填，最多 600 字）：无法远程自愈或需人工裁决的具体事实与证据' },
           },
           required: ['workOrderId', 'verdict', 'evidence'],
           additionalProperties: false,
@@ -2882,12 +2891,13 @@ export class WebAgentHubBridge {
         },
         execute: async (args = {}) => {
           notify('正在记录分诊未恢复证据…');
-          const attemptedHostIds = Array.isArray(args.attemptedHostIds)
-            ? args.attemptedHostIds.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim().slice(0, 80)).slice(0, 8)
-            : [];
-          const checkedControlPlanes = Array.isArray(args.checkedControlPlanes)
-            ? args.checkedControlPlanes.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim().slice(0, 80)).slice(0, 8)
-            : [];
+          if (!Array.isArray(args.attemptedHostIds) || !Array.isArray(args.checkedControlPlanes)) {
+            return { ok: false, error: 'attemptedHostIds and checkedControlPlanes must be arrays of strings.' };
+          }
+          const attemptedHostIds = args.attemptedHostIds
+            .filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim().slice(0, 80)).slice(0, 8);
+          const checkedControlPlanes = args.checkedControlPlanes
+            .filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim().slice(0, 80)).slice(0, 8);
           const whyNotSelfHealable = typeof args.whyNotSelfHealable === 'string' ? args.whyNotSelfHealable.trim().slice(0, 600) : '';
           if (!checkedControlPlanes.length || whyNotSelfHealable.replace(/\s/g, '').length < 30) {
             return { ok: false, error: 'checkedControlPlanes must be non-empty and whyNotSelfHealable must contain at least 30 non-whitespace characters.' };
@@ -3225,8 +3235,8 @@ export class WebAgentHubBridge {
             },
             taskType: {
               type: 'string',
-              enum: ['implementation', 'research', 'review'],
-              description: '任务类型，默认 implementation',
+              enum: ['implementation', 'refactor', 'research', 'review'],
+              description: '任务类型，默认 implementation（重构/合并重复代码类任务可指定 refactor）',
             },
             modelOverride: { type: 'string', description: '可选：覆盖目标节点的模型 ID' },
             idempotencyKey: { type: 'string', description: '可选：幂等去重键，防止重复派单' },
