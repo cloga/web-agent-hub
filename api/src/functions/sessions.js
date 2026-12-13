@@ -154,7 +154,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs 
     await store.enqueuePendingTurn(safeHostId, turnId, envelope, { ttlMs });
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
-  if (beforeSend) await beforeSend();
+  if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };
   return sendToGroup({
     group: hostGroup(safeHostId),
     message: envelope,

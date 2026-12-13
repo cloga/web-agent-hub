@@ -101,14 +101,15 @@ async function recordLeadTriage(store, order, failure, guard = () => true) {
 
 function incompleteLeadTriagePatch(reason) {
   return { triageState: '', triageReason: reason, escalationTier: '', escalationMeta: null,
-    verificationStatus: LEAD_TRIAGE_INCOMPLETE, verificationAlertPending: false };
+    verificationStatus: LEAD_TRIAGE_INCOMPLETE, verificationAlertPending: false, triageParentHandbackLeaseUntil: 0 };
 }
 
 async function closeIncompleteLeadTriage(store, order, reason) {
   const result = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
     latest.triageState === LEAD_TRIAGE && latest.verificationStatus === LEAD_TRIAGE
       && latest.triageAttempts === order.triageAttempts && !latest.stoppedAt && !latest.humanResolvedAt
-      && !latest.supersededBy && !latest.pendingHumanApproval && latest.escalationTier !== 'needs_human_decision'
+      && !latest.supersededBy && !latest.pendingHumanApproval && !latest.pendingApproval
+      && latest.escalationTier !== 'needs_human_decision'
       ? { patch: incompleteLeadTriagePatch(reason) } : { abort: true }
   ));
   return result.workOrder;
@@ -134,7 +135,7 @@ async function resolveLeadTriageParent(store, order) {
 
 const handbackAttempt = (order) => Number(order.triageAttempts || 1);
 const hasHandbackBoundary = (order) => Boolean(order.stoppedAt || order.supersededBy || order.humanResolvedAt
-  || order.pendingHumanApproval || order.escalationTier === 'needs_human_decision' || order.status === 'stopped');
+  || order.pendingHumanApproval || order.pendingApproval || order.escalationTier === 'needs_human_decision' || order.status === 'stopped');
 const isIncompleteForHandback = (order) => order?.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !hasHandbackBoundary(order);
 const needsLeadTriageHandback = (order) => isIncompleteForHandback(order)
   && Number(order.triageParentHandbackAttempt || 0) < handbackAttempt(order);
@@ -188,8 +189,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const turnId = `t_triage_handback_${hash}`;
   const ownsLease = (current) => current?.triageParentHandbackLeaseUntil === leaseUntil && handbackAttempt(current) === attempt;
   const recordDelivery = () => store.mutateWorkOrder(roomId, workOrderId, (current) => ownsLease(current)
+    && pending(current) && Date.now() < leaseUntil
     ? { patch: { triageParentHandbackAttempt: attempt, triageParentHandbackAt: new Date().toISOString(),
-      triageParentHandbackLeaseUntil: 0 } } : { abort: true });
+      triageParentHandbackLeaseUntil: 0 }, result: true } : { abort: true });
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current) || !pending(current) || Date.now() >= leaseUntil) return false;
@@ -228,11 +230,16 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     await recordSuperMasterDelivery(store, runner, trigger, turnId);
     let saved;
     const delivery = await dispatch(store, parent.hostId, envelope, { requireDurability: true, authorizeDispatch,
-      beforeSend: async () => { saved = await recordDelivery(); } });
-    if (!saved && delivery?.reason !== 'already_delivered') saved = await recordDelivery();
+      beforeSend: async () => {
+        saved = await recordDelivery();
+        return Boolean(saved.result);
+      } });
+    if (!saved && delivery?.reason !== 'already_delivered' && await store.getPendingTurn(parent.hostId, turnId)) {
+      saved = await recordDelivery();
+    }
     return { saved };
   });
-  if (delivered) return delivered.workOrder;
+  if (delivered?.result) return delivered.workOrder;
   const saved = await store.mutateWorkOrder(roomId, workOrderId, (current) => ownsLease(current)
     ? { patch: { triageParentHandbackLeaseUntil: 0 } } : { abort: true });
   return saved.workOrder;

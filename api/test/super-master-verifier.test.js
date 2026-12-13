@@ -1776,10 +1776,12 @@ test('a bound lead callback can reassign through the dispatch gate or hand back 
         const verify = () => sessions.handleVerifyWorkOrder(request({
           headers: hostHeaders, params, body: { ...credentials, verdict: 'verified', evidence: EVIDENCE },
         }));
-        await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch: { pendingHumanApproval: true } }));
-        assert.equal((await verify()).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
-        assert.equal((await filterQueuePendingTurns(f.store, [pending])).length, 0);
-        await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch: { pendingHumanApproval: false } }));
+        for (const flag of ['pendingHumanApproval', 'pendingApproval']) {
+          await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch: { [flag]: true } }));
+          assert.equal((await verify()).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
+          assert.equal((await filterQueuePendingTurns(f.store, [pending])).length, 0);
+          await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch: { [flag]: false } }));
+        }
         assert.equal((await verify()).status, 200, 'Handback is not a serial verification trigger');
         const continuation = await dispatch({ continuationOf });
         assert.ok([201, 202].includes(continuation.status), JSON.stringify(continuation.jsonBody));
@@ -1792,26 +1794,58 @@ test('a bound lead callback can reassign through the dispatch gate or hand back 
 });
 
 test('failed and repository-less lead callbacks hand back without a human decision', async (t) => {
-  for (const [status, content] of [['failed', 'Runner stopped'], ['completed', '[LEAD_TRIAGE_REASSIGN]']]) {
-    await t.test(status, async (t) => {
+  for (const [status, content, fault] of [
+    ['failed', 'Runner stopped'], ['completed', '[LEAD_TRIAGE_REASSIGN]'],
+    ['failed', 'Runner stopped', 'busy parent'], ['failed', 'Runner stopped', 'lost enqueue response'],
+  ]) {
+    await t.test(fault ? `retry on sweep after ${fault}` : status, async (t) => {
       const f = await fixture(t, 'dsh');
       const { roomId, workOrderId } = f.workOrder;
       await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { configSnapshot: { projectRepo: null } } }));
       const started = await f.start();
       const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
       const child = await f.store.getSession(active.triageWakeSessionId);
-      const done = await sessions.handleAppendMessage(request({
+      if (fault === 'busy parent') {
+        await f.store.updateSession(f.smSession.sessionId, { superMasterLease: { expiresAt: Date.now() + 60000 } });
+      }
+      let interrupted;
+      const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+      if (fault === 'lost enqueue response') {
+        const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+        t.mock.method(f.store, 'enqueuePendingTurn', async (hostId, turnId, ...args) => {
+          const pending = await enqueue(hostId, turnId, ...args);
+          if (!turnId.startsWith('t_triage_handback_')) return pending;
+          assert.equal(interrupted, undefined, 'Retry must reuse the persisted envelope');
+          interrupted = pending;
+          assert.deepEqual(await filterQueuePendingTurns(f.store, [pending]), []);
+          throw new Error('Injected uncertain handback enqueue');
+        });
+      }
+      const finish = () => sessions.handleAppendMessage(request({
         headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
         params: { sessionId: child.sessionId },
         body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status, content },
       }));
-      assert.equal(done.status, 201);
+      if (fault === 'lost enqueue response') {
+        await assert.rejects(finish(), /Injected uncertain handback enqueue/);
+        await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { triageParentHandbackLeaseUntil: 0 } }));
+      } else assert.equal((await finish()).status, 201);
+      if (fault) {
+        assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).triageParentHandbackAttempt, undefined);
+        await f.store.updateSession(f.smSession.sessionId, { superMasterLease: null });
+        await sessions.reconcileAllExpiredRoomBatches(f.store);
+        await sessions.reconcileAllExpiredRoomBatches(f.store);
+      }
+      if (interrupted) {
+        assert.equal((await filterQueuePendingTurns(f.store, [interrupted])).length, 1);
+        assert.equal((await finish()).status, 201);
+      }
       const closed = await f.store.getWorkOrder(roomId, workOrderId);
       assert.equal(closed.verificationStatus, 'lead_triage_incomplete');
       assert.equal(closed.triageParentHandbackAttempt, 1);
       assert.equal(closed.verificationAlertPending, false);
       assert.ok((await f.store.getSession(child.sessionId)).archivedAt);
-      assert.equal(f.network.filter(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')).length, 1);
+      assert.equal(f.network.filter(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')).length, interrupted ? 0 : 1);
     });
   }
 });

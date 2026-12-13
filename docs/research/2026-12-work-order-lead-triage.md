@@ -17,8 +17,10 @@ missing result closes without an actionable card or active badge. When the
 original owner still has access, the current main session receives one hidden,
 durably queued handback per triage attempt. Its tool scope is the bound order
 and validated continuations only; it grants no human approval. Ownerless or
-revoked orders do not dispatch. The proactive scan reports overdue, unsent
-handbacks read-only, not as human decisions.
+revoked orders do not dispatch. The existing sweep retries newly recorded
+handbacks after a busy runner or expired lease; legacy incomplete orders
+remain scan-only. The proactive scan reports overdue, unsent handbacks
+read-only, not as human decisions.
 
 [AutoGen termination conditions](https://microsoft.github.io/autogen/stable/user-guide/agentchat-user-guide/tutorial/termination.html)
 separate failure events from termination policy. Here the ledger owns a two-round
