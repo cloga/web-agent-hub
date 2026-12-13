@@ -1047,8 +1047,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
           const git = pick(ws.git || {}, ['repo', 'canGitPush', 'pushHealth', 'pushHealthReason', 'ghUser', 'canCreatePr']);
           return { workspaceId: ws.workspaceId, id: ws.workspaceId, ...git, git };
         }),
-        // A count cannot replace dated or mixed per-server readiness.
-        ...(agent.mcpServers.some((server) => server.checkedAt || server.authenticated !== true || server.status !== 'connected') ? {
+        ...(agent.mcpServers.length ? {
           mcpServers: agent.mcpServers.map((server) => pick(server, ['serverId', 'status', 'authenticated', 'checkedAt'])),
         } : {}),
         mcpSummary: {
@@ -1085,6 +1084,23 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
       if (!agent.online) continue;
       delete agent.displayName;
       if (agent.mcpServers || agent.mcpSummary?.total === 0) delete agent.mcpSummary;
+    }
+  }
+  if (overBudget()) {
+    for (const agent of directory.agents) {
+      if (!agent.online || !agent.mcpServers?.length) continue;
+      const byReadiness = new Map();
+      for (const server of agent.mcpServers) {
+        const readiness = pick(server, ['status', 'authenticated', 'checkedAt']);
+        const key = JSON.stringify(readiness);
+        if (!byReadiness.has(key)) byReadiness.set(key, { ...readiness, serverIds: [] });
+        byReadiness.get(key).serverIds.push(server.serverId);
+      }
+      const mcpReadiness = [...byReadiness.values()];
+      if (Buffer.byteLength(JSON.stringify({ mcpReadiness })) < Buffer.byteLength(JSON.stringify({ mcpServers: agent.mcpServers }))) {
+        agent.mcpReadiness = mcpReadiness;
+        delete agent.mcpServers;
+      }
     }
   }
   return !overBudget();
@@ -1235,6 +1251,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     '3. 直派解耦与能力优先路由：调用 dispatch_task 默认省略 roomId 直派（传 targetHostId + projectRepo 与可选 workspaceId），不污染项目群也不自动建永久群；仅用户明确指定项目群时才传 roomId。严禁跨项目/敏感域转发私密正文。选节点前先核查 controlPlane.toolchains（node/git/python/gh/az）与匹配工作区 git.pushHealth：capability-first routing — toolchains readiness, pushHealth and verified delivery history in the same repository take priority over idleness; prefer parallel isolated worktrees on one capable node to an idle node with an incomplete environment。写单不派给 pushHealth=blocked 节点；开 PR/跟 CI/合并优先选 canCreatePr=true 节点（仅 canGitPush=true 适合只读校验或显式移交）。',
     '4. 事实汇报与独立判断：汇报进度按可核验产物区分「开发中 / 已提 PR / 已合并 / 已部署 / 宿主已更新」。面对质疑时按证据独立判断——推理仍成立则说明依据并坚持，不确定则查证，错了则直接指出并修正。',
     '5. 进度节奏与低上下文可读性：复杂多步任务先用 1 句说明计划，长耗时工具链中在关键里程碑或约每 60 秒给 1 句简报，纯等待无变化时跳过。对外回复面向未看过工具调用的低上下文读者：区分内部排障记录与对外结论，首句给结论，不堆砌未请求的工单 ID、长串 SHA 或内部缩写。',
+    'Directory API contract: a navigation index under a strict 25,000-byte UTF-8 budget, not the Web task ledger. activeWorkOrders contains pointers with summaries of at most 60 characters; delegatedWorkOrders and pendingVerifications contain workOrderId references and optional verificationStatus, resolved through activeWorkOrders. Fetch full details using get_task_status. Live and pending/preparing/verifying orders and every online agent capability card are never evicted. On pressure, terminal history shrinks from 15 to 5 to 0, then work-order summaries and static policyActions are omitted, then groups/scheduledTasks/referenceableSessions metadata is trimmed, then agents enter compact mode without losing toolchains or workspace Git/PR readiness. In the tightest representation, mcpReadiness groups serverIds by identical status, authenticated and checkedAt values instead of repeating those fields per server. directoryMetadataTruncated and agentCapabilitiesCompacted flag compaction. Only an irreducible minimum index returns DIRECTORY_BUDGET_EXCEEDED, never a success with missing online nodes. The independent Member-authenticated GET /api/super-master/work-orders?limit=50&offset=0&status=all paginates complete Web summaries with total/hasMore and no AI byte budget; status also accepts active, pending_verification or terminal. Legacy view=ledger/compact=1 remain budgeted index aliases, not the Web ledger. Dispatch sessions are hidden unless includeDispatchSessions=1 is requested.',
   ];
 
   // Behavior policy constraints (localEditPolicy / delegationMode / verificationMode)
