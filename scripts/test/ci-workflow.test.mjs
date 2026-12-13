@@ -23,6 +23,7 @@ test('CI retains its workflow identity and has three independent hosted jobs', (
   for (const [name, config] of jobs) {
     assert.match(config, /^ {4}runs-on: ubuntu-24\.04$/m, name);
     assert.match(config, /uses: actions\/checkout@v7\n        with:\n          fetch-depth: [01]\n          persist-credentials: false\n/, name);
+    assert.match(config, /^      - uses: actions\/setup-node@v7\n        with:\n          node-version: '22'$/m, name);
     assert.match(config, /^          HUB_LOCAL_CI_NO_LOCK: '1'$/m, name);
   }
   const guardrails = jobs.get('adapters-guardrails');
@@ -40,9 +41,15 @@ test('npm and Chromium caches preserve pinned installs and system dependencies',
   assert.match(api, /^          cache-dependency-path: api\/package-lock\.json$/m);
   assert.match(browser, /cache-dependency-path: \|\n            api\/package-lock\.json\n            scripts\/ux-probe\/package-lock\.json\n/);
   assert.match(browser, /npm --prefix scripts\/ux-probe ci --no-audit --no-fund/);
-  assert.match(browser, /id: playwright-cache\n        uses: actions\/cache@v4\n        with:\n/);
-  assert.ok(browser.includes('path: ${{ runner.temp }}/wah-ux-browsers'));
-  assert.ok(browser.includes("${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}"));
+  assert.ok(browser.includes([
+    '',
+    '        id: playwright-cache',
+    '        uses: actions/cache@v4',
+    '        with:',
+    '          path: ${{ runner.temp }}/wah-ux-browsers',
+    "          key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}",
+    '',
+  ].join('\n')));
   assert.doesNotMatch(browser, /^\s+restore-keys:/m);
   const browserPath = '          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers';
   const cli = '        run: node scripts/ux-probe/node_modules/playwright/cli.js';
@@ -85,10 +92,13 @@ test('the shards preserve all six stages and the single API browser test file', 
   assert.match(runner, /wants\('web', 'browser'\)\) await stage\(5,/);
   assert.match(runner, /'verify-web-mobile\.mjs'\), \.\.\.\(!wants\('browser'\) \? \['--static-only'\] : \[\]\)/);
   assert.match(runner, /if \(wants\('browser'\)\) await runNode\(\[path\.join\(root, 'scripts', 'verify-post-deploy-ux\.mjs'\)\]\)/);
-  assert.match(runner, /listTests\('scripts\/test', '\.test\.mjs'\)\.filter/);
-  assert.match(runner, /if \(browserTests\.has\(name\)\) return wants\('browser'\)/);
-  assert.match(runner, /if \(harnessTests\.has\(name\)\) return wants\('guardrails'\)/);
-  assert.match(runner, /return wants\('web'\) \|\| \(wants\('web-api-contracts'\) && webApiContracts\.has\(name\)\)/);
-  assert.match(runner, /if \(wants\('web'\)\) tests\.push\(\.\.\.listTests\('web', '\.test\.mjs'\)\)/);
-  assert.match(runner, /if \(wants\('guardrails', 'repo-contract'\)\) await runNode\(\[path\.join\(root, 'scripts', 'verify-repo-guardrails\.mjs'\)\]\)/);
+  const stage6 = runner.match(/^  if \(wants\('web', 'guardrails', 'browser', 'repo-contract', 'web-api-contracts'\)\) await stage\(6,[\s\S]*?^  \}\);$/m)?.[0];
+  assert.ok(stage6, 'Stage 6 must run on both the browser and guardrails shards');
+  assert.match(stage6, /listTests\('scripts\/test', '\.test\.mjs'\)\.filter/);
+  assert.match(stage6, /if \(browserTests\.has\(name\)\) return wants\('browser'\)/);
+  assert.match(stage6, /if \(harnessTests\.has\(name\)\) return wants\('guardrails'\)/);
+  assert.match(stage6, /return wants\('web'\) \|\| \(wants\('web-api-contracts'\) && webApiContracts\.has\(name\)\)/);
+  assert.match(stage6, /if \(wants\('web'\)\) tests\.push\(\.\.\.listTests\('web', '\.test\.mjs'\)\)/);
+  assert.match(stage6, /^    if \(tests\.length\) await runNode\(\[\.\.\.testArgs, \.\.\.tests\]\);$/m);
+  assert.match(stage6, /if \(wants\('guardrails', 'repo-contract'\)\) await runNode\(\[path\.join\(root, 'scripts', 'verify-repo-guardrails\.mjs'\)\]\)/);
 });
