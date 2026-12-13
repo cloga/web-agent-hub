@@ -1047,6 +1047,10 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
           const git = pick(ws.git || {}, ['repo', 'canGitPush', 'pushHealth', 'pushHealthReason', 'ghUser', 'canCreatePr']);
           return { workspaceId: ws.workspaceId, id: ws.workspaceId, ...git, git };
         }),
+        // A count cannot replace dated or mixed per-server readiness.
+        ...(agent.mcpServers.some((server) => server.checkedAt || server.authenticated !== true || server.status !== 'connected') ? {
+          mcpServers: agent.mcpServers.map((server) => pick(server, ['serverId', 'status', 'authenticated', 'checkedAt'])),
+        } : {}),
         mcpSummary: {
           total: agent.mcpServers.length,
           authenticated: agent.mcpServers.filter((server) => server.authenticated === true).length,
@@ -1078,7 +1082,9 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
   }
   if (overBudget()) {
     for (const agent of directory.agents) {
-      if (agent.online) agent.workspaces = agent.workspaces.map((ws) => pick(ws, ['workspaceId']));
+      if (!agent.online) continue;
+      delete agent.displayName;
+      if (agent.mcpServers || agent.mcpSummary?.total === 0) delete agent.mcpSummary;
     }
   }
   return !overBudget();

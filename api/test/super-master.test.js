@@ -927,8 +927,10 @@ test('directory fits long UTF-8 offline reasons without dropping online nodes or
   };
   const withWorkspaceDetails = structuredClone(directory);
   withWorkspaceDetails.agents.splice(99);
+  for (const agent of withWorkspaceDetails.agents.slice(1)) agent.controlPlane.updateLastError = '中'.repeat(40);
   withWorkspaceDetails.agents[0].workspaces = Array.from({ length: 20 }, (_, i) => ({
-    workspaceId: `workspace-${i}`, git: { repo: 'sample/repo', pushHealthReason: 'x'.repeat(250) },
+    workspaceId: `workspace-${i}`, path: `/synthetic/workspace-${i}/${'x'.repeat(200)}`,
+    git: { repo: 'sample/repo', canGitPush: true, canCreatePr: true, pushHealth: 'ok' },
   }));
   directory.agents.push({
     hostId: 'offline-healthy', displayName: '中'.repeat(300), online: false, controlPlane: {}, mcpServers: [], workspaces: [],
@@ -943,12 +945,97 @@ test('directory fits long UTF-8 offline reasons without dropping online nodes or
     Array.from({ length: offlineCount }, (_, i) => [`blocked-${i}`, { autoUpdateBlocked: true, updateLastError: reason }]));
   assert.ok(compactSuperMasterDirectory(withWorkspaceDetails, new Set()));
   assert.ok(Buffer.byteLength(JSON.stringify(withWorkspaceDetails)) < 25000);
-  assert.deepEqual(withWorkspaceDetails.agents[0].workspaces, Array.from({ length: 20 }, (_, i) => ({
-    workspaceId: `workspace-${i}`,
-  })));
+  assert.equal(withWorkspaceDetails.agents[0].workspaces.length, 20);
+  assert.ok(withWorkspaceDetails.agents[0].workspaces.every((ws) => ws.git.canGitPush && ws.git.canCreatePr));
   assert.equal(withWorkspaceDetails.activeWorkOrders[0].workOrderId, 'active');
   assert.deepEqual(withWorkspaceDetails.agents.slice(1).map((agent) => [agent.hostId, agent.controlPlane.updateLastError]),
-    Array.from({ length: 98 }, (_, i) => [`blocked-${i}`, reason]));
+    Array.from({ length: 98 }, (_, i) => [`blocked-${i}`, '中'.repeat(40)]));
+});
+
+test('last directory tier fits 98 blockers, five online capabilities, and live work without dropping readiness', async (t) => {
+  const reason = '中'.repeat(47);
+  const blockers = Array.from({ length: 98 }, (_, i) => ({
+    hostId: `blocked-${i}`, online: false, controlPlane: { autoUpdateBlocked: true, updateLastError: reason },
+  }));
+  const checkedAt = '2026-02-28T12:00:00.000Z';
+  const mcp = { serverId: 'mcp', status: 'auth_required', authenticated: false, checkedAt };
+  const git = { repo: 'alice/repo', canGitPush: true, pushHealth: 'ok', ghUser: 'alice', canCreatePr: true };
+  const toolchains = { git: '2.47', gh: 'auth:alice' };
+  const online = Array.from({ length: 5 }, (_, i) => ({
+    hostId: `online-${i}`, displayName: '中'.repeat(60), online: true, sdkAvailable: true, readonlyCapable: true,
+    controlPlane: { toolchains, canCreatePr: true }, mcpServers: [{ ...mcp, displayName: 'MCP status' }],
+    workspaces: [{ workspaceId: `workspace-${i}`, git }],
+  }));
+  const order = { workOrderId: 'live', roomId: 'room', status: 'running', targetHostId: 'online-0' };
+  const directory = {
+    agents: [...blockers, ...online], activeWorkOrders: [order], delegatedWorkOrders: [], groups: [],
+    referenceableSessions: [], scheduledTasks: [],
+  };
+  assert.ok(compactSuperMasterDirectory(directory, new Set()), `${Buffer.byteLength(JSON.stringify(directory))} UTF-8 bytes`);
+  assert.ok(Buffer.byteLength(JSON.stringify(directory)) < 25000);
+  assert.equal(directory.agentCapabilitiesCompacted, true);
+  assert.equal(directory.directoryMetadataTruncated, true);
+  assert.deepEqual(directory.activeWorkOrders, [order]);
+  assert.deepEqual(directory.agents.slice(0, 98).map(({ hostId, controlPlane }) => [hostId, controlPlane]),
+    blockers.map(({ hostId, controlPlane }) => [hostId, controlPlane]));
+  const cards = directory.agents.slice(98);
+  assert.deepEqual(cards.map((card) => card.hostId), online.map((card) => card.hostId));
+  for (const [i, card] of cards.entries()) {
+    assert.equal(card.online, true);
+    assert.equal(card.sdkAvailable, true);
+    assert.equal(card.readonlyCapable, true);
+    assert.deepEqual(card.controlPlane.toolchains, toolchains);
+    assert.deepEqual(card.mcpServers, [mcp]);
+    assert.deepEqual(card.workspaces, [{ workspaceId: `workspace-${i}`, git }]);
+    assert.equal(card.displayName, undefined);
+    assert.equal(card.mcpSummary, undefined);
+  }
+
+  const { store, cookie, session } = await createAskFixture(t, online.map((card) => card.hostId));
+  const endpointReason = '中'.repeat(41);
+  for (const card of online) {
+    const node = await store.getAgentNode(card.hostId);
+    await store.saveAgentNode({ ...node, displayName: card.displayName });
+    await store.upsertHost({
+      hostId: card.hostId, controlPlane: { ...card.controlPlane, sdkAvailable: true, readonlyCapable: true },
+      mcpServers: card.mcpServers,
+      workspaceTree: card.workspaces.map((ws) => ({ ...ws, git: { ...ws.git, remoteHost: 'github.com' } })),
+    });
+  }
+  for (const blocker of blockers) {
+    await store.saveAgentNode({ agentId: blocker.hostId, displayName: blocker.hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+    const snapshot = await store.upsertHost({
+      hostId: blocker.hostId,
+      updateStatus: { lastResult: 'error', lastError: endpointReason },
+    });
+    store.hosts.set(blocker.hostId, { ...snapshot, lastSeenAt: '2020-01-01T00:00:00Z' });
+  }
+  await store.createWorkOrder(session.sessionId, {
+    workOrderId: order.workOrderId, status: order.status, targetHostIds: [order.targetHostId], ownerKind: 'super_master',
+  });
+  const response = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(response.status, 200, JSON.stringify(response.jsonBody).slice(0, 250));
+  const bytes = Buffer.byteLength(JSON.stringify(response.jsonBody));
+  assert.ok(bytes < 25000);
+  assert.equal(response.jsonBody.agentCapabilitiesCompacted, true);
+  assert.equal(response.jsonBody.directoryMetadataTruncated, true);
+  assert.ok(response.jsonBody.activeWorkOrders.some((entry) => entry.workOrderId === order.workOrderId));
+  const returned = new Map(response.jsonBody.agents.map((card) => [card.hostId, card]));
+  assert.equal(returned.size, 103);
+  for (const card of online) {
+    const value = returned.get(card.hostId);
+    assert.equal(value.online, true);
+    assert.deepEqual(value.mcpServers, [mcp]);
+    assert.deepEqual(value.controlPlane.toolchains, toolchains);
+    assert.equal(value.workspaces[0].git.canGitPush, true);
+    assert.equal(value.workspaces[0].git.canCreatePr, true);
+  }
+  for (const blocker of blockers) {
+    assert.deepEqual(returned.get(blocker.hostId).controlPlane, {
+      autoUpdateBlocked: true, updateLastError: endpointReason,
+    });
+  }
+  t.diagnostic(`Directory HTTP 200: ${bytes} UTF-8 bytes; 98 blockers, 5 online hosts, 1 live order`);
 });
 
 test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {
