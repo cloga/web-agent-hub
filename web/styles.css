@@ -5770,6 +5770,7 @@ body.msg-sheet-open {
   min-width: 0;
 }
 
+.machines-section,
 .room-section {
   padding-bottom: 8px;
   margin-bottom: 2px;
@@ -10042,12 +10043,6 @@ body.msg-sheet-open {
 }
 
 /* ===== Agent Game Room (Mobile-First V1: Who is the Spy) ===== */
-.game-room-nav-section {
-  margin-bottom: 10px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--border);
-}
-
 .game-room-nav-section.collapsed .game-entity-list {
   display: none;
 }
@@ -11646,6 +11641,12 @@ body.embed-mode .topbar-right > :not(.embed-only),
 body.embed-mode .chat-title-row > .title-edit-btn,
 body.embed-mode #boot-login-btn {
   display: none;
+}
+
+body.embed-mode .room-section {
+  border-bottom: 0;
+  padding-bottom: 0;
+  margin-bottom: 0;
 }
 
 body.embed-mode #menu-btn,
