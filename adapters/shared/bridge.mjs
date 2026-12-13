@@ -367,6 +367,10 @@ export class WebAgentHubBridge {
           for (const key of ['supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade']) {
             if (typeof controlPlaneResult[key] === 'boolean') controlPlane[key] = controlPlaneResult[key];
           }
+          for (const [key, limit] of [['updateLastResult', 30], ['updateLastError', 160], ['updateLastCheckedAt', 40]]) {
+            const value = controlPlaneResult[key];
+            if (typeof value === 'string' && value.trim()) controlPlane[key] = value.trim().slice(0, limit);
+          }
           if (typeof controlPlaneResult.supervisorVersion === 'string' && /^\d+\.\d+\.\d+$/.test(controlPlaneResult.supervisorVersion)) {
             controlPlane.supervisorVersion = controlPlaneResult.supervisorVersion.slice(0, 40);
           }

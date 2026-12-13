@@ -1589,6 +1589,16 @@ html, body {
   vertical-align: middle;
 }
 
+.update-badge.is-update-blocked,
+.host-update-banner.is-update-blocked {
+  background: color-mix(in srgb, var(--attention) 14%, var(--surface-muted));
+  border-color: var(--attention);
+}
+
+.host-update-banner.is-update-blocked {
+  border-inline-start: 3px solid var(--attention);
+}
+
 .update-guide-details {
   background: var(--warn-bg);
   border-color: var(--warn-border);
@@ -3393,7 +3403,7 @@ body.is-resizing-sidebar {
   padding: 6px 8px;
 }
 
-/* Host Adapter Update Banner (shown on sessions whose host has a newer adapter version) */
+/* Host Adapter Update Banner */
 .host-update-banner {
   display: flex;
   align-items: center;

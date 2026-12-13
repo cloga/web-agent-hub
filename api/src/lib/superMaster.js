@@ -1,6 +1,7 @@
 'use strict';
 
 const { sanitizeId } = require('./protocol');
+const { redact } = require('./anomalyInbox');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 
 const SUPER_MASTER_COMPACT_MESSAGES = 40;
@@ -806,9 +807,43 @@ function normalizeEscalationMeta({ blockerCategory, checkedControlPlanes, whyNot
   };
 }
 
+const UPDATE_RESULTS = new Set([
+  'idle', 'up-to-date', 'updated', 'updating', 'skipped', 'deferred', 'error', 'rolled-back', 'unmanaged', 'unknown',
+]);
+
+function isAutoUpdateBlockedStatus({ lastResult, lastError } = {}) {
+  return lastResult === 'error' || lastResult === 'rolled-back'
+    || (lastResult === 'skipped' && Boolean(lastError) && !['active-turns', 'busy-or-stopped'].includes(lastError));
+}
+
+function sanitizeAutoUpdateError(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\b(?:gh[pousr]_\w+|github_pat_\w+|AccountKey\s*=\s*[^\s;]+|https?:\/\/\S+)|(?:[A-Za-z]:\x5c|\x5c{2})[^,;]+|\/(?:Users|home|tmp|var\/folders)\/[^\s,;]+/gi, '[redacted]');
+  return redact(text.trim(), 160).trimEnd();
+}
+
+function normalizeUpdateTelemetry(raw) {
+  const telemetry = {};
+  const lastResult = raw.updateLastResult;
+  const lastError = sanitizeAutoUpdateError(raw.updateLastError);
+  const checkedAt = raw.updateLastCheckedAt;
+  if (UPDATE_RESULTS.has(lastResult)) telemetry.updateLastResult = lastResult;
+  if (lastError) telemetry.updateLastError = lastError;
+  if (typeof checkedAt === 'string' && checkedAt.length <= 40
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(checkedAt)
+    && Number.isFinite(Date.parse(checkedAt))
+    && new Date(`${checkedAt.slice(0, 10)}T00:00:00Z`).toISOString().startsWith(checkedAt.slice(0, 10))) {
+    telemetry.updateLastCheckedAt = new Date(checkedAt).toISOString();
+  }
+  if (isAutoUpdateBlockedStatus({ lastResult, lastError })) telemetry.autoUpdateBlocked = true;
+  else if (typeof raw.autoUpdateBlocked === 'boolean') telemetry.autoUpdateBlocked = raw.autoUpdateBlocked;
+  return telemetry;
+}
+
 function normalizeControlPlaneTelemetry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const telemetry = {};
+  const telemetry = normalizeUpdateTelemetry(raw);
   const tools = raw.toolchains;
   if (tools && typeof tools === 'object' && !Array.isArray(tools)) {
     const toolchains = {};
@@ -856,6 +891,25 @@ function normalizeControlPlaneTelemetry(raw) {
     };
   }
   return Object.keys(telemetry).length > 0 ? telemetry : null;
+}
+
+function directoryControlPlane(controlPlane, updateStatus) {
+  const { updateLastResult, updateLastError, updateLastCheckedAt, autoUpdateBlocked, ...base } = controlPlane || {};
+  const current = normalizeUpdateTelemetry({
+    updateLastResult: updateStatus?.lastResult,
+    updateLastError: updateStatus?.lastError,
+    updateLastCheckedAt: updateStatus?.lastCheckedAt,
+  });
+  const update = updateStatus?.lastResult
+    ? current
+    : { updateLastResult, updateLastError, updateLastCheckedAt, autoUpdateBlocked };
+  return update.autoUpdateBlocked === true ? {
+    ...base,
+    autoUpdateBlocked: true,
+    updateLastResult: update.updateLastResult || 'unknown',
+    updateLastError: update.updateLastError || '',
+    ...(update.updateLastCheckedAt ? { updateLastCheckedAt: update.updateLastCheckedAt } : {}),
+  } : base;
 }
 
 function resolveReadonlyCapability(host, failure = null) {
@@ -930,12 +984,18 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     directory.referenceableSessions = [];
   }
   if (overBudget()) {
-    directory.agents = directory.agents.filter((agent) => agent.online).map((agent) => {
-      const controlPlane = pick(agent.controlPlane, ['autoUpdateEnabled', 'toolchains', 'ghPrOwners', 'canCreatePr']);
+    directory.agents = directory.agents.filter((agent) => agent.online || agent.controlPlane.autoUpdateBlocked).map((agent) => {
+      const blockedFields = ['autoUpdateBlocked', 'updateLastResult', 'updateLastError'];
+      const controlPlane = pick(agent.controlPlane, [...blockedFields, 'autoUpdateEnabled', 'toolchains', 'ghPrOwners', 'canCreatePr']);
+      const displayName = Array.from(agent.displayName || agent.hostId).slice(0, 60).join('');
+      if (!agent.online) return {
+        hostId: agent.hostId, displayName, online: false, adapterType: agent.adapterType,
+        controlPlane: pick(controlPlane, blockedFields), workspaces: [],
+      };
       return {
         ...pick(agent, ['hostId', 'displayName', 'online', 'adapterType', 'version', 'recommendedVersion',
           'sdkAvailable', 'readonlyCapable', 'busy', 'activeTurnsCount', 'roles', 'mutedDefects']),
-        displayName: Array.from(agent.displayName || agent.hostId).slice(0, 60).join(''),
+        displayName,
         controlPlane,
         workspaces: agent.workspaces.map((ws) => {
           const git = pick(ws.git || {}, ['repo', 'canGitPush', 'pushHealth', 'pushHealthReason', 'ghUser', 'canCreatePr']);
@@ -1563,6 +1623,8 @@ module.exports = {
   ESCALATION_BLOCKER_CATEGORIES,
   normalizeEscalationMeta,
   normalizeControlPlaneTelemetry,
+  sanitizeAutoUpdateError,
+  directoryControlPlane,
   compactSuperMasterDirectory,
   resolveReadonlyCapability,
   loadReadonlyCapabilityFailures,

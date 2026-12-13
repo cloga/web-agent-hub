@@ -1533,6 +1533,14 @@
         badge.textContent = '需更新';
         title.appendChild(badge);
       }
+      const updateBlocked = isHostAutoUpdateBlocked(ag);
+      if (updateBlocked) {
+        const badge = document.createElement('span');
+        badge.className = 'update-badge is-update-blocked';
+        badge.textContent = '自动更新受阻';
+        badge.title = hostUpdateBlockReason(ag);
+        title.appendChild(badge);
+      }
 
       const formatAllowedNames = (allowedList) => ((allowedList || []).includes('*')
         ? '全部成员'
@@ -1561,6 +1569,12 @@
 
       info.appendChild(title);
       info.appendChild(sub);
+      if (updateBlocked) {
+        const hint = document.createElement('div');
+        hint.className = 'passkey-item-sub';
+        hint.textContent = `${hostUpdateBlockReason(ag)}。${hostUpdateBlockHint(ag)}`;
+        info.appendChild(hint);
+      }
       row.appendChild(info);
 
       if (ag.managed) {
@@ -3420,11 +3434,13 @@
   function renderDevicesUpdateBadge() {
     if (!els.devicesBtn) return;
     const outdatedCount = state.hosts.filter((h) => h.updateAvailable).length;
-    const hasUpdate = outdatedCount > 0;
-    els.devicesBtn.classList.toggle('has-update', hasUpdate);
-    els.devicesBtn.title = hasUpdate
-      ? `设置与管理（${outdatedCount} 个宿主机节点可更新）`
-      : '设置';
+    const blockedCount = state.hosts.filter((h) => !h.updateAvailable && isHostAutoUpdateBlocked(h)).length;
+    const counts = [
+      ...(outdatedCount ? [`${outdatedCount} 个宿主机节点可更新`] : []),
+      ...(blockedCount ? [`${blockedCount} 个宿主机节点自动更新受阻`] : []),
+    ];
+    els.devicesBtn.classList.toggle('has-update', counts.length > 0);
+    els.devicesBtn.title = counts.length ? `设置与管理（${counts.join('，')}）` : '设置';
   }
 
   function normalizeMachineKey(machine) {
@@ -3573,8 +3589,56 @@
       'active-turns': '有进行中任务，空闲后自动升级',
       'dirty-worktree': '工作区有未提交改动，已暂缓',
       'busy-or-stopped': '升级检查进行中',
+      'error': '更新检查或安装出错',
+      'rolled-back': '新版本已回滚',
     };
     return Object.hasOwn(labels, text) ? labels[text] : (text.length > 180 ? `${text.slice(0, 179)}…` : text);
+  }
+
+  function getHostUpdateOutcome(host) {
+    if (host?.updateStatus?.lastResult) return host.updateStatus;
+    const telemetry = host?.controlPlane;
+    return { lastResult: telemetry?.updateLastResult, lastError: telemetry?.updateLastError };
+  }
+
+  function isHostAutoUpdateBlocked(host) {
+    const { lastResult, lastError } = getHostUpdateOutcome(host);
+    return lastResult === 'error' || lastResult === 'rolled-back'
+      || (lastResult === 'skipped' && Boolean(lastError) && !['active-turns', 'busy-or-stopped'].includes(lastError))
+      || (!host?.updateStatus?.lastResult && host?.controlPlane?.autoUpdateBlocked === true);
+  }
+
+  function hostUpdateBlockReason(host) {
+    const { lastResult, lastError } = getHostUpdateOutcome(host);
+    return formatHostUpdateStatus(lastError || lastResult) || '原因暂不可用';
+  }
+
+  function hostUpdateBlockHint(host) {
+    return getHostUpdateOutcome(host).lastError === 'dirty-worktree'
+      ? '请用 git status 核查并清理主工作区未提交改动，或切换至 CDN 自动托管（http-release）。'
+      : '请核查宿主机更新日志，处理错误后再重试。';
+  }
+
+  function hostUpdateDismissKey(host) {
+    if (isHostAutoUpdateBlocked(host)) {
+      const { lastError, lastResult } = getHostUpdateOutcome(host);
+      return `blocked:${host.hostId}:${lastError || lastResult || 'unknown'}`;
+    }
+    return `${host.hostId}:${host.recommendedVersion || 'latest'}`;
+  }
+
+  function hostUpdateMenuItem(host) {
+    const blocked = isHostAutoUpdateBlocked(host);
+    return {
+      label: blocked ? '查看自动更新受阻原因' : '查看升级',
+      meta: blocked ? hostUpdateBlockReason(host) : (host.recommendedVersion ? `v${host.recommendedVersion}` : '有更新'),
+      accent: true,
+      onSelect: () => {
+        state.dismissedHostUpdates.delete(hostUpdateDismissKey(host));
+        renderHostUpdateBanner(host);
+        toggleSidebar(false);
+      },
+    };
   }
 
   function renderHostUpdateBanner(host) {
@@ -3583,11 +3647,12 @@
       els.hostUpdateBanner.classList.add('hidden');
       return;
     }
-    if (!host || !host.updateAvailable) {
+    const updateBlocked = isHostAutoUpdateBlocked(host);
+    if (!host || (!host.updateAvailable && !updateBlocked)) {
       els.hostUpdateBanner.classList.add('hidden');
       return;
     }
-    const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
+    const dismissKey = hostUpdateDismissKey(host);
     if (state.dismissedHostUpdates.has(dismissKey)) {
       els.hostUpdateBanner.classList.add('hidden');
       return;
@@ -3600,19 +3665,23 @@
     const isOwner = Boolean(state.member && state.member.role === 'owner');
     const name = host.displayName || host.hostId;
     const updStatus = host.updateStatus && typeof host.updateStatus === 'object' ? host.updateStatus : null;
-    const quietAutoUpdate = host.controlPlane?.autoUpdateEnabled === true && !updStatus?.lastError;
+    const quietAutoUpdate = !updateBlocked && host.controlPlane?.autoUpdateEnabled === true && !updStatus?.lastError;
     els.hostUpdateBanner.classList.toggle('is-auto-update', quietAutoUpdate);
+    els.hostUpdateBanner.classList.toggle('is-update-blocked', updateBlocked);
     const statusHint = updStatus
       ? (updStatus.lastError
         ? ` · ${formatHostUpdateStatus(updStatus.lastError)}`
         : (updStatus.managed ? ` · ${updStatus.mode === 'http' ? 'CDN 自动托管' : 'Supervisor 托管'}` : ' · 未由 supervisor 托管'))
       : '';
-    els.hostUpdateText.textContent = isOwner
-      ? `「${name}」宿主机 ${adapterLabel} 可更新（${curVer} → ${recVer}）${statusHint}`
-      : `「${name}」宿主机 ${adapterLabel} 有新版本（${curVer} → ${recVer}），可提醒管理员升级`;
+    els.hostUpdateText.textContent = updateBlocked
+      ? `「${name}」宿主机自动更新受阻（${hostUpdateBlockReason(host)}），可能未同步最新代码；${hostUpdateBlockHint(host)}`
+      : (isOwner
+        ? `「${name}」宿主机 ${adapterLabel} 可更新（${curVer} → ${recVer}）${statusHint}`
+        : `「${name}」宿主机 ${adapterLabel} 有新版本（${curVer} → ${recVer}），可提醒管理员升级`);
 
     const canRemoteUpdate = Boolean(
       isOwner
+      && host.updateAvailable
       && host.online
       && (host.adapterType === 'copilot-cli' || host.adapterType === 'dsh')
       && updStatus
@@ -3625,7 +3694,7 @@
       els.hostUpdateRemoteBtn.classList.toggle('hidden', quietAutoUpdate || !canRemoteUpdate);
     }
 
-    const peer = isOwner ? findSameMachineHelperHost(host) : null;
+    const peer = isOwner && host.updateAvailable ? findSameMachineHelperHost(host) : null;
     if (els.hostUpdatePeerBtn) {
       if (peer && !quietAutoUpdate) {
         els.hostUpdatePeerBtn.textContent = `让同机「${peer.displayName || peer.hostId}」升级`;
@@ -3642,7 +3711,7 @@
         ? `${updStatus?.lastResult === 'updating' ? '升级中' : '空闲自动升'} ${recVer}`
         : '升级指南';
       els.hostUpdateGuideBtn.title = quietAutoUpdate ? `${els.hostUpdateText.textContent} · 点击查看详情` : '升级指南';
-      els.hostUpdateGuideBtn.classList.toggle('hidden', !quietAutoUpdate && !isOwner);
+      els.hostUpdateGuideBtn.classList.toggle('hidden', !host.updateAvailable || (!quietAutoUpdate && !isOwner));
     }
     els.hostUpdateBanner.dataset.dismissKey = dismissKey;
     els.hostUpdateBanner.classList.remove('hidden');
@@ -5206,25 +5275,14 @@
       inner.appendChild(badge);
 
       row.appendChild(inner);
-      if ((reorderCtx && reorderCtx.enabled) || host.updateAvailable) {
+      const hasHostUpdate = host.updateAvailable || isHostAutoUpdateBlocked(host);
+      if ((reorderCtx && reorderCtx.enabled) || hasHostUpdate) {
         const moreBtn = createSidebarMoreButton({
           label: `${host.displayName || host.hostId} 更多操作`,
-          hasUpdate: Boolean(host.updateAvailable),
+          hasUpdate: Boolean(hasHostUpdate),
           onOpen: (btn) => {
             const menuItems = [];
-            if (host.updateAvailable) {
-              menuItems.push({
-                label: '查看升级',
-                meta: host.recommendedVersion ? `v${host.recommendedVersion}` : '有更新',
-                accent: true,
-                onSelect: () => {
-                  const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
-                  state.dismissedHostUpdates.delete(dismissKey);
-                  renderHostUpdateBanner(host);
-                  toggleSidebar(false);
-                },
-              });
-            }
+            if (hasHostUpdate) menuItems.push(hostUpdateMenuItem(host));
             if (reorderCtx && reorderCtx.enabled && Array.isArray(reorderCtx.visibleIds)) {
               const idx = reorderCtx.visibleIds.indexOf(host.hostId);
               if (menuItems.length > 0) menuItems.push({ divider: true });
@@ -5349,6 +5407,7 @@
       if (showMachineHeaders) {
         const onlineInGroup = mGroup.hosts.filter((h) => h.online).length;
         const updatableHosts = mGroup.hosts.filter((h) => h && h.updateAvailable);
+        const blockedHosts = mGroup.hosts.filter(isHostAutoUpdateBlocked);
         container.className = `machine-group${hasActiveMachine ? ' active' : ''}${isMachineCollapsed ? ' collapsed' : ''}`;
         const mh = document.createElement('div');
         mh.className = 'machine-group-header';
@@ -5363,7 +5422,10 @@
         mToggle.type = 'button';
         mToggle.className = 'machine-toggle';
         const statusSummary = `${onlineInGroup}/${mGroup.hosts.length} 个 Agent 在线`;
-        const updSummary = updatableHosts.length > 0 ? ` · ${updatableHosts.length} 个可更新` : '';
+        const updSummary = [
+          ...(updatableHosts.length ? [` · ${updatableHosts.length} 个可更新`] : []),
+          ...(blockedHosts.length ? [` · ${blockedHosts.length} 个自动更新受阻`] : []),
+        ].join('');
         mToggle.title = `宿主机：${mGroup.label}（${statusSummary}${updSummary}，点击${isMachineCollapsed ? '展开' : '收起'}）`;
         mToggle.setAttribute('aria-expanded', String(!isMachineCollapsed));
 
@@ -5400,30 +5462,32 @@
         });
         mh.appendChild(mToggle);
 
-        if (orderedMachineGroups.length > 1 || updatableHosts.length > 0) {
+        if (orderedMachineGroups.length > 1 || updatableHosts.length > 0 || blockedHosts.length > 0) {
           const machineIdx = visibleMachineKeys.indexOf(mGroup.key);
           const moreBtn = createSidebarMoreButton({
-            label: `${mGroup.label} 更多操作${updatableHosts.length > 0 ? `（${updatableHosts.length} 个 Agent 可更新）` : ''}`,
-            hasUpdate: updatableHosts.length > 0,
+            label: `${mGroup.label} 更多操作${updSummary}`,
+            hasUpdate: updatableHosts.length > 0 || blockedHosts.length > 0,
             onOpen: (btn) => {
               const menuItems = [];
-              if (updatableHosts.length > 0) {
-                const target = updatableHosts.find((h) => h.online) || updatableHosts[0];
+              for (const host of blockedHosts) {
+                const item = hostUpdateMenuItem(host);
+                menuItems.push({ ...item, label: `${host.displayName || host.hostId}：${item.label}` });
+              }
+              const availableHosts = updatableHosts.filter((h) => !isHostAutoUpdateBlocked(h));
+              if (availableHosts.length > 0) {
+                const target = availableHosts.find((h) => h.online) || availableHosts[0];
                 menuItems.push({
-                  label: updatableHosts.length > 1 ? `查看 ${updatableHosts.length} 个可更新 Agent` : '查看升级',
+                  label: availableHosts.length > 1 ? `查看 ${availableHosts.length} 个可更新 Agent` : '查看升级',
                   meta: target && target.recommendedVersion ? `v${target.recommendedVersion}` : '有更新',
                   accent: true,
                   onSelect: () => {
-                    if (updatableHosts.length > 1 && state.collapsedMachines.has(mGroup.key)) {
+                    if (availableHosts.length > 1 && state.collapsedMachines.has(mGroup.key)) {
                       state.collapsedMachines.delete(mGroup.key);
                       saveCollapsedMachines();
                       renderSessions();
                     }
                     if (target) {
-                      const dismissKey = `${target.hostId}:${target.recommendedVersion || 'latest'}`;
-                      state.dismissedHostUpdates.delete(dismissKey);
-                      renderHostUpdateBanner(target);
-                      toggleSidebar(false);
+                      hostUpdateMenuItem(target).onSelect();
                     }
                   },
                 });
@@ -5623,25 +5687,15 @@
 
       header.appendChild(toggleBtn);
       header.appendChild(addHostBtn);
-      if (host.updateAvailable || agentReorderCtx.enabled) {
+      const updateBlocked = isHostAutoUpdateBlocked(host);
+      const hasHostUpdate = host.updateAvailable || updateBlocked;
+      if (hasHostUpdate || agentReorderCtx.enabled) {
         const moreBtn = createSidebarMoreButton({
-          label: `${fullHostName} 更多操作${host.updateAvailable ? '（有可用更新）' : ''}`,
-          hasUpdate: Boolean(host.updateAvailable),
+          label: `${fullHostName} 更多操作${updateBlocked ? '（自动更新受阻）' : (host.updateAvailable ? '（有可用更新）' : '')}`,
+          hasUpdate: Boolean(hasHostUpdate),
           onOpen: (btn) => {
             const menuItems = [];
-            if (host.updateAvailable) {
-              menuItems.push({
-                label: '查看升级',
-                meta: host.recommendedVersion ? `v${host.recommendedVersion}` : '有更新',
-                accent: true,
-                onSelect: () => {
-                  const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
-                  state.dismissedHostUpdates.delete(dismissKey);
-                  renderHostUpdateBanner(host);
-                  toggleSidebar(false);
-                },
-              });
-            }
+            if (hasHostUpdate) menuItems.push(hostUpdateMenuItem(host));
             if (agentReorderCtx.enabled) {
               const idx = agentReorderCtx.visibleIds.indexOf(host.hostId);
               if (menuItems.length > 0) menuItems.push({ divider: true });

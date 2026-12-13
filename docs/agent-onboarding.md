@@ -326,6 +326,7 @@ Write-Host "Negotiate OK: mode=$($neg.mode), group=$($neg.hostGroup)"
 - 目录控制面提供 `supervisorVersion`、12 位 `supervisorSha`、`supervisorAutoUpdateCapable`、`pendingSupervisorUpgrade`。旧 Worker 缺失字段表示未知；未由 Trampoline 托管的 Supervisor 只报告待更新，不自行退出。
 - 已运行的旧 Supervisor 不可能替换其内存中的启动逻辑，需安排一次**所有对话排空后的授权重启**以启用新引导；之后 Supervisor 自更新全自动。本次发布不会修改或重启宿主机服务。
 - 可选环境变量：`COPILOT_WORKER_AUTO_UPDATE=0`（关闭自动更新）、`COPILOT_WORKER_UPDATE_INTERVAL_MS`（检查间隔毫秒，默认 `300000`）、`COPILOT_WORKER_UPDATE_BRANCH`（默认 `main`）。
+- Web 显示「自动更新受阻」时，即使适配器版本号相同，宿主机也可能未同步最新代码。若原因是 `dirty-worktree`，在宿主 checkout 中用 `git status` 核查并保留或提交未提交改动，再等待自动重试；也可切换至 CDN 自动托管（`http-release`）。有活跃任务而正常暂缓，不视为故障。
 
 ```powershell
 # 查看是否已在运行
