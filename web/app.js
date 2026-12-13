@@ -3596,16 +3596,25 @@
   }
 
   function getHostUpdateOutcome(host) {
-    if (host?.updateStatus?.lastResult) return host.updateStatus;
+    const legacy = host?.updateStatus;
     const telemetry = host?.controlPlane;
-    return { lastResult: telemetry?.updateLastResult, lastError: telemetry?.updateLastError };
+    const legacyChecked = Date.parse(legacy?.lastCheckedAt);
+    const telemetryChecked = Date.parse(telemetry?.updateLastCheckedAt);
+    const telemetryIsNewer = telemetry?.updateLastResult && Number.isFinite(telemetryChecked)
+      && (!Number.isFinite(legacyChecked) || telemetryChecked > legacyChecked);
+    if (legacy?.lastResult && !telemetryIsNewer) return legacy;
+    return {
+      lastResult: telemetry?.updateLastResult,
+      lastError: telemetry?.updateLastError,
+      blockedWithoutResult: !telemetry?.updateLastResult && telemetry?.autoUpdateBlocked === true,
+    };
   }
 
   function isHostAutoUpdateBlocked(host) {
-    const { lastResult, lastError } = getHostUpdateOutcome(host);
+    const { lastResult, lastError, blockedWithoutResult } = getHostUpdateOutcome(host);
     return lastResult === 'error' || lastResult === 'rolled-back'
       || (lastResult === 'skipped' && Boolean(lastError) && !['active-turns', 'busy-or-stopped'].includes(lastError))
-      || (!host?.updateStatus?.lastResult && host?.controlPlane?.autoUpdateBlocked === true);
+      || blockedWithoutResult === true;
   }
 
   function hostUpdateBlockReason(host) {

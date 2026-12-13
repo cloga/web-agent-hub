@@ -26,6 +26,7 @@ const {
   ESCALATION_BLOCKER_CATEGORIES,
   normalizeEscalationMeta,
   normalizeControlPlaneTelemetry,
+  compactSuperMasterDirectory,
   resolveReadonlyCapability,
   loadReadonlyCapabilityFailures,
 } = require('../src/lib/superMaster');
@@ -804,12 +805,13 @@ test('directory retains blocked update reasons through tight compaction but omit
   store.agentNodes.set('dirty', { ...dirty, displayName: '中'.repeat(9000) });
   await store.upsertHost({
     hostId: 'dirty', lastSeenAt: new Date().toISOString(), version: RECOMMENDED_ADAPTER_VERSIONS['copilot-cli'],
-    updateStatus: { lastResult: 'skipped', lastError: 'dirty-worktree' },
+    updateStatus: { lastResult: 'up-to-date', lastCheckedAt: '2026-01-02T03:04:04Z' },
+    controlPlane: { updateLastResult: 'skipped', updateLastError: 'dirty-worktree', updateLastCheckedAt: '2026-01-02T03:04:05Z' },
   });
   await store.upsertHost({
     hostId: 'busy', lastSeenAt: new Date().toISOString(),
-    updateStatus: { lastResult: 'skipped', lastError: 'active-turns' },
-    controlPlane: { updateLastResult: 'error', autoUpdateBlocked: true },
+    updateStatus: { lastResult: 'skipped', lastError: 'active-turns', lastCheckedAt: '2026-01-02T03:04:05Z' },
+    controlPlane: { updateLastResult: 'error', updateLastCheckedAt: '2026-01-02T03:04:04Z' },
   });
   await store.upsertHost({
     hostId: 'rollback', lastSeenAt: '2020-01-01T00:00:00Z',
@@ -848,7 +850,27 @@ test('control plane accepts only bounded, single-line update telemetry and detec
   for (const [result, reason] of [['skipped', 'active-turns'], ['skipped', 'busy-or-stopped'], ['updated', 'dirty-worktree']]) {
     assert.equal(normalizeControlPlaneTelemetry({ updateLastResult: result, updateLastError: reason }).autoUpdateBlocked,
       undefined);
+    assert.equal(normalizeControlPlaneTelemetry({
+      updateLastResult: result, updateLastError: reason, autoUpdateBlocked: true,
+    }).autoUpdateBlocked, false);
   }
+});
+
+test('tightest directory trims offline blocker cards before dropping their reasons', () => {
+  const directory = {
+    activeWorkOrders: [], delegatedWorkOrders: [], groups: [], referenceableSessions: [], scheduledTasks: [],
+    agents: Array.from({ length: 130 }, (_, i) => ({
+      hostId: `blocked-${i}`, displayName: `offline ${'中'.repeat(60)}`, adapterType: 'copilot-cli', online: false,
+      controlPlane: { autoUpdateBlocked: true, updateLastResult: 'skipped', updateLastError: 'dirty-worktree' },
+      mcpServers: [], workspaces: [],
+    })),
+  };
+  assert.equal(compactSuperMasterDirectory(directory, new Set()), true);
+  assert.ok(Buffer.byteLength(JSON.stringify(directory)) < 25000);
+  assert.equal(directory.agents.length, 130);
+  assert.deepEqual(directory.agents.at(-1), {
+    hostId: 'blocked-129', online: false, controlPlane: { autoUpdateBlocked: true, updateLastError: 'dirty-worktree' },
+  });
 });
 
 test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {

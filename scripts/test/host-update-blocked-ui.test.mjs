@@ -47,15 +47,17 @@ test('same-version update blockers are visible, dismissible, and counted separat
   hostUpdateMenuItem(host).onSelect();
   assert.equal(banner.classList.contains('hidden'), false);
 
-  renderHostUpdateBanner({ ...host, updateStatus: null,
-    controlPlane: { autoUpdateEnabled: true, updateLastResult: 'rolled-back' } });
+  renderHostUpdateBanner({ ...host,
+    updateStatus: { lastResult: 'up-to-date', lastCheckedAt: '2026-01-02T03:04:04Z' },
+    controlPlane: { autoUpdateEnabled: true, updateLastResult: 'rolled-back', updateLastCheckedAt: '2026-01-02T03:04:05Z' } });
   assert.equal(banner.classList.contains('is-auto-update'), false);
   assert.match(els.hostUpdateText.textContent, /新版本已回滚/);
 
-  const busy = { ...host, updateStatus: { lastResult: 'skipped', lastError: 'active-turns' } };
+  const busy = { ...host, updateStatus: null,
+    controlPlane: { autoUpdateBlocked: true, updateLastResult: 'skipped', updateLastError: 'active-turns' } };
   renderHostUpdateBanner(busy);
   assert.equal(banner.classList.contains('hidden'), true);
-  state.hosts = [busy, host, { updateAvailable: true }];
+  state.hosts = [busy, host, { ...host, updateAvailable: true }];
   renderDevicesUpdateBadge();
   assert.match(els.devicesBtn.title, /1 个宿主机节点可更新.*1 个宿主机节点自动更新受阻/);
   state.hosts = [busy];
