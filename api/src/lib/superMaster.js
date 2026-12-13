@@ -973,6 +973,22 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     .map((key) => [key, value[key]]));
   const terminal = (order) => terminalStatuses.has(String(order.status).toLowerCase())
     && !['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
+  const isOfflineBlocker = (agent) => !agent.online && agent.controlPlane.autoUpdateBlocked === true;
+  if (overBudget() && directory.agents.some(isOfflineBlocker)) {
+    directory.agents = directory.agents.map((agent) => isOfflineBlocker(agent) ? {
+      hostId: agent.hostId,
+      online: false,
+      controlPlane: {
+        autoUpdateBlocked: true,
+        updateLastError: agent.controlPlane.updateLastError || agent.controlPlane.updateLastResult,
+      },
+    } : agent);
+    if (overBudget()) {
+      // Only offline blockers omit the explicit online flag at this tier.
+      directory.agents = directory.agents.map((agent) => isOfflineBlocker(agent) ? pick(agent, ['hostId', 'controlPlane']) : agent);
+    }
+    if (!overBudget()) return true;
+  }
   for (const limit of [5, 0]) {
     if (!overBudget()) break;
     let kept = 0;
@@ -1014,14 +1030,11 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     directory.referenceableSessions = [];
   }
   if (overBudget()) {
-    directory.agents = directory.agents.filter((agent) => agent.online || agent.controlPlane.autoUpdateBlocked).map((agent) => {
+    directory.agents = directory.agents.filter((agent) => agent.online || isOfflineBlocker(agent)).map((agent) => {
+      if (!agent.online) return agent;
       const blockedFields = ['autoUpdateBlocked', 'updateLastResult', 'updateLastError'];
       const controlPlane = pick(agent.controlPlane, [...blockedFields, 'autoUpdateEnabled', 'toolchains', 'ghPrOwners', 'canCreatePr']);
       const displayName = Array.from(agent.displayName || agent.hostId).slice(0, 60).join('');
-      if (!agent.online) return {
-        hostId: agent.hostId, displayName, online: false, adapterType: agent.adapterType,
-        controlPlane: pick(controlPlane, blockedFields), workspaces: [],
-      };
       return {
         ...pick(agent, ['hostId', 'displayName', 'online', 'adapterType', 'version', 'recommendedVersion',
           'sdkAvailable', 'readonlyCapable', 'busy', 'activeTurnsCount', 'roles', 'mutedDefects']),
@@ -1042,20 +1055,8 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
   }
   if (overBudget()) {
     for (const agent of directory.agents) {
-      agent.workspaces = agent.workspaces.map((ws) => pick(ws, ['workspaceId', 'git']));
+      if (agent.online) agent.workspaces = agent.workspaces.map((ws) => pick(ws, ['workspaceId', 'git']));
     }
-    directory.agents = directory.agents.map((agent) => agent.online ? agent : ({
-      hostId: agent.hostId,
-      online: false,
-      controlPlane: {
-        autoUpdateBlocked: true,
-        updateLastError: agent.controlPlane.updateLastError || agent.controlPlane.updateLastResult,
-      },
-    }));
-  }
-  if (overBudget()) {
-    // At this tier, only offline blockers omit the explicit online flag.
-    directory.agents = directory.agents.map((agent) => agent.online ? agent : pick(agent, ['hostId', 'controlPlane']));
   }
   if (overBudget()) {
     directory.activeWorkOrders = directory.activeWorkOrders.map((order) => pick(order, [
