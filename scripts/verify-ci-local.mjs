@@ -71,23 +71,27 @@ const ciEnv = resolveEnvWithGit(process.env);
 const selection = process.argv.find((arg) => arg.startsWith('--fast-stages='));
 const selected = new Set(selection?.slice('--fast-stages='.length).split(','));
 if ([...selected].some((check) => ![
-  'api', 'api-web-contracts', 'api-page-context', 'adapters', 'web', 'browser', 'guardrails', 'repo-contract', 'web-api-contracts',
+  'api', 'api-web-contracts', 'api-page-context', 'adapters', 'web',
+  'browser', 'browser-probes', 'browser-auth', 'browser-suites',
+  'guardrails', 'repo-contract', 'web-api-contracts',
 ].includes(check))) {
   console.error(`[verify-ci-local] Invalid check selection: ${selection}`);
   process.exit(2);
 }
 const wants = (...checks) => !selection || checks.some((check) => selected.has(check));
-const isFastNonBrowser = Boolean(selection && !wants('browser'));
+const wantsBrowser = wants('browser', 'browser-probes', 'browser-auth', 'browser-suites');
+const isFastNonBrowser = Boolean(selection && !wantsBrowser);
 const testConcurrency = isFastNonBrowser ? Math.min(4, Math.max(1, Math.floor(os.availableParallelism() / 2))) : 1;
 const testArgs = ['--test', `--test-concurrency=${testConcurrency}`];
 const apiBrowserTest = 'chat-rendering.test.js';
+const authBrowserTest = 'github-auth-ui.test.mjs';
 const apiWebContracts = [apiBrowserTest, 'passkey.test.js', 'queue-manager.test.js'];
 const webApiContracts = new Set(['decision-inbox.test.mjs', 'werewolf-moderator.test.mjs']);
 const browserPrefix = 'real browser:';
 const timings = [];
 const browserTests = new Set([
   'decision-inbox-cleanup-ui.test.mjs',
-  'github-auth-ui.test.mjs',
+  authBrowserTest,
   'post-deploy-ux-probe.test.mjs',
   'sandbox-rpg-browser.test.mjs',
   'super-master-memory-ui.test.mjs',
@@ -163,7 +167,8 @@ try {
   lock = await acquireLocalCiLock({ cwd: root, signal: controller.signal, pool: isFastNonBrowser ? 'fast' : 'browser' });
   controller.signal.throwIfAborted();
   const apiUnits = wants('api', 'api-web-contracts', 'api-page-context');
-  if (apiUnits || wants('browser')) await stage(1, apiUnits ? 'API unit tests' : 'API browser test', async () => {
+  const apiBrowser = wants('browser', 'browser-suites');
+  if (apiUnits || apiBrowser) await stage(1, apiUnits ? 'API unit tests' : 'API browser test', async () => {
     const hasAzureFn = fs.existsSync(path.join(root, 'api', 'node_modules', '@azure', 'functions'));
     const apiEnv = { ...ciEnv };
     if (!hasAzureFn) {
@@ -175,13 +180,13 @@ try {
       console.log('[verify-ci-local] api/node_modules/@azure/functions not found; using temporary offline stub.');
     }
     const filter = !apiUnits ? [`--test-name-pattern=^${browserPrefix}`]
-      : !wants('browser') ? [`--test-skip-pattern=^${browserPrefix}`] : [];
+      : !apiBrowser ? [`--test-skip-pattern=^${browserPrefix}`] : [];
     const files = [];
     if (wants('api')) files.push(...listTests('api/test', '.test.js'));
     else {
       const names = new Set(wants('api-web-contracts') ? apiWebContracts : []);
       if (wants('api-page-context')) names.add('page-context.test.js');
-      if (wants('browser')) names.add(apiBrowserTest);
+      if (apiBrowser) names.add(apiBrowserTest);
       files.push(...[...names].map((file) => path.join(root, 'api', 'test', file)));
     }
     await runNode([...testArgs, ...filter, ...files], apiEnv);
@@ -225,15 +230,18 @@ try {
     });
   });
 
-  if (wants('web', 'browser')) await stage(5, 'Verify Web mobile-first UX invariants', async () => {
-    await runNode([path.join(root, 'scripts', 'verify-web-mobile.mjs'), ...(!wants('browser') ? ['--static-only'] : [])]);
-    if (wants('browser')) await runNode([path.join(root, 'scripts', 'verify-post-deploy-ux.mjs')]);
+  const browserProbes = wants('browser', 'browser-probes');
+  if (wants('web') || browserProbes) await stage(5, 'Verify Web mobile-first UX invariants', async () => {
+    await runNode([path.join(root, 'scripts', 'verify-web-mobile.mjs'), ...(!browserProbes ? ['--static-only'] : [])]);
+    if (browserProbes) await runNode([path.join(root, 'scripts', 'verify-post-deploy-ux.mjs')]);
   });
 
-  if (wants('web', 'guardrails', 'browser', 'repo-contract', 'web-api-contracts')) await stage(6, 'Repository and Web tests', async () => {
+  const browserAuth = wants('browser', 'browser-auth');
+  const browserSuites = wants('browser', 'browser-suites');
+  if (wants('web', 'guardrails', 'repo-contract', 'web-api-contracts') || browserAuth || browserSuites) await stage(6, 'Repository and Web tests', async () => {
     const tests = listTests('scripts/test', '.test.mjs').filter((file) => {
       const name = path.basename(file);
-      if (browserTests.has(name)) return wants('browser');
+      if (browserTests.has(name)) return name === authBrowserTest ? browserAuth : browserSuites;
       if (harnessTests.has(name)) return wants('guardrails');
       return wants('web') || (wants('web-api-contracts') && webApiContracts.has(name));
     });
