@@ -14,9 +14,9 @@ const jobs = new Map([...jobBody.matchAll(/^ {2}([\w-]+):\n([\s\S]*?)(?=^ {2}[\w
 const runLine = /^        run: node scripts\/verify-ci-local\.mjs --fast-stages=([\w,-]+)$/gm;
 const guardrailStages = ['adapters', 'web', 'guardrails', 'repo-contract', 'web-api-contracts'];
 const browserJobs = [
-  ['browser-ux-probes', 'browser-probes', false],
-  ['browser-ux-auth', 'browser-auth', false],
-  ['browser-ux-suites', 'browser-suites', true],
+  ['browser-ux-probes', 'browser-probes'],
+  ['browser-ux-auth', 'browser-auth'],
+  ['browser-ux-suites', 'browser-suites'],
 ];
 
 test('CI retains its workflow identity and has five independent hosted jobs', () => {
@@ -39,24 +39,20 @@ test('CI retains its workflow identity and has five independent hosted jobs', ()
   assert.ok(guardrails.includes('      REPO_GUARDRAILS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}'));
 });
 
-test('npm and Chromium caches preserve pinned installs and system dependencies', () => {
+test('npm and Chromium caches preserve pinned installs, skip redundant api ci, and fail-closed on shared libs', () => {
   const api = jobs.get('api-unit');
   assert.match(api, /^          cache: 'npm'$/m);
   assert.match(api, /npm --prefix api ci --no-audit --no-fund/);
   assert.match(api, /^          cache-dependency-path: api\/package-lock\.json$/m);
 
   const browserPath = '          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers';
-  const cli = '        run: node scripts/ux-probe/node_modules/playwright/cli.js';
-  for (const [name, stage, needsApi] of browserJobs) {
+  const cli = 'node scripts/ux-probe/node_modules/playwright/cli.js';
+  for (const [name, stage] of browserJobs) {
     const browser = jobs.get(name);
     assert.match(browser, /^          cache: 'npm'$/m, name);
-    if (needsApi) {
-      assert.match(browser, /cache-dependency-path: \|\n            api\/package-lock\.json\n            scripts\/ux-probe\/package-lock\.json\n/, name);
-      assert.match(browser, /npm --prefix api ci --no-audit --no-fund/, name);
-    } else {
-      assert.match(browser, /^          cache-dependency-path: scripts\/ux-probe\/package-lock\.json$/m, name);
-      assert.doesNotMatch(browser, /npm --prefix api ci/, name);
-    }
+    assert.match(browser, /^          cache-dependency-path: scripts\/ux-probe\/package-lock\.json$/m, name);
+    assert.doesNotMatch(browser, /api\/package-lock\.json/, name);
+    assert.doesNotMatch(browser, /npm --prefix api ci/, name);
     assert.match(browser, /npm --prefix scripts\/ux-probe ci --no-audit --no-fund/, name);
     assert.ok(browser.includes([
       '',
@@ -70,12 +66,20 @@ test('npm and Chromium caches preserve pinned installs and system dependencies',
     assert.doesNotMatch(browser, /^\s+restore-keys:/m, name);
     assert.ok(browser.includes([
       "        if: steps.playwright-cache.outputs.cache-hit != 'true'",
-      '        env:', browserPath, `${cli} install chromium --only-shell --with-deps`,
+      '        env:', browserPath, `        run: ${cli} install chromium --only-shell --with-deps`,
     ].join('\n')), name);
+    // Cache-hit step must verify shared libraries via ldd and fail-closed to install-deps chromium.
     assert.ok(browser.includes([
+      '      - name: Verify or install system dependencies for cached Chromium',
       "        if: steps.playwright-cache.outputs.cache-hit == 'true'",
-      `${cli} install-deps chromium`,
+      '        env:',
+      browserPath,
+      '        run: |',
+      '          set -euo pipefail',
     ].join('\n')), name);
+    assert.match(browser, /find "\$PLAYWRIGHT_BROWSERS_PATH"[\s\S]*chrome-headless-shell[\s\S]*headless_shell[\s\S]*chrome/, name);
+    assert.match(browser, /\[ -z "\$CHROME_BIN" \][\s\S]*ldd "\$CHROME_BIN"[\s\S]*grep -q 'not found'/, name);
+    assert.match(browser, /node scripts\/ux-probe\/node_modules\/playwright\/cli\.js install-deps chromium/, name);
     assert.ok(browser.includes([
       '        env:', browserPath, "          HUB_LOCAL_CI_NO_LOCK: '1'",
       `        run: node scripts/verify-ci-local.mjs --fast-stages=${stage}`,
@@ -83,7 +87,7 @@ test('npm and Chromium caches preserve pinned installs and system dependencies',
   }
 });
 
-test('the shards preserve all six stages and the single API browser test file', () => {
+test('the shards preserve all six stages, parallel local runner invariants, and harness test coverage', () => {
   const selectors = new Map([...jobs].map(([name, config]) => {
     const commands = [...config.matchAll(runLine)];
     assert.equal(commands.length, 1, name);
@@ -101,6 +105,7 @@ test('the shards preserve all six stages and the single API browser test file', 
   assert.match(runner, /const browserPrefix = 'real browser:';/);
   assert.match(runner, /const wantsBrowser = wants\('browser', 'browser-probes', 'browser-auth', 'browser-suites'\);/);
   assert.match(runner, /const isFastNonBrowser = Boolean\(selection && !wantsBrowser\);/);
+  assert.match(runner, /const runParallel = isFastNonBrowser && ciEnv\.HUB_LOCAL_CI_SERIAL !== '1';/);
   assert.match(runner, /--test-name-pattern=\^\$\{browserPrefix\}[\s\S]*?--test-skip-pattern=\^\$\{browserPrefix\}/);
   assert.match(runner, /if \(wants\('api'\)\) files\.push\(\.\.\.listTests\('api\/test', '\.test\.js'\)\)/);
   assert.match(runner, /const apiBrowser = wants\('browser', 'browser-suites'\);/);
@@ -108,22 +113,26 @@ test('the shards preserve all six stages and the single API browser test file', 
   const apiTests = readdirSync(new URL('../../api/test/', import.meta.url)).filter((file) => file.endsWith('.test.js'));
   assert.deepEqual(apiTests.filter((file) => read(`api/test/${file}`).includes('real browser:')), ['chat-rendering.test.js']);
 
-  for (const stage of [2, 3, 4]) {
-    assert.ok(runner.includes(`if (wants('adapters')) await stage(${stage},`));
-  }
+  const harnessSetMatch = runner.match(/const harnessTests = new Set\(\[([\s\S]*?)\]\);/);
+  assert.ok(harnessSetMatch, 'harnessTests set must exist');
+  assert.match(harnessSetMatch[1], /'ci-workflow\.test\.mjs'/);
+  assert.match(harnessSetMatch[1], /'verify-ci-local-parallel\.test\.mjs'/);
+
+  assert.match(runner, /if \(wants\('adapters'\)\) \{[\s\S]*?stages: \[2, 3\][\s\S]*?stages: \[4\]/);
   assert.match(runner, /const browserProbes = wants\('browser', 'browser-probes'\);/);
-  assert.match(runner, /if \(wants\('web'\) \|\| browserProbes\) await stage\(5,/);
+  assert.match(runner, /if \(wants\('web'\) \|\| browserProbes\) lanes\.push\(\{ stages: \[5\], run: runStage5 \}\);/);
   assert.match(runner, /'verify-web-mobile\.mjs'\), \.\.\.\(!browserProbes \? \['--static-only'\] : \[\]\)/);
-  assert.match(runner, /if \(browserProbes\) await runNode\(\[path\.join\(root, 'scripts', 'verify-post-deploy-ux\.mjs'\)\]\)/);
-  const stage6 = runner.match(/^  if \(wants\('web', 'guardrails', 'repo-contract', 'web-api-contracts'\) \|\| browserAuth \|\| browserSuites\) await stage\(6,[\s\S]*?^  \}\);$/m)?.[0];
-  assert.ok(stage6, 'Stage 6 must run on both the browser and guardrails shards');
+  assert.match(runner, /if \(browserProbes\) await runNode\(\[path\.join\(root, 'scripts', 'verify-post-deploy-ux\.mjs'\)\], ciEnv, 5\);/);
+
+  const stage6 = runner.match(/const runStage6 = async \(\) => \{[\s\S]*?^  \};$/m)?.[0];
+  assert.ok(stage6, 'Stage 6 must exist');
   assert.match(stage6, /listTests\('scripts\/test', '\.test\.mjs'\)\.filter/);
   assert.match(stage6, /if \(browserTests\.has\(name\)\) return name === authBrowserTest \? browserAuth : browserSuites/);
   assert.match(stage6, /if \(harnessTests\.has\(name\)\) return wants\('guardrails'\)/);
   assert.match(stage6, /return wants\('web'\) \|\| \(wants\('web-api-contracts'\) && webApiContracts\.has\(name\)\)/);
   assert.match(stage6, /if \(wants\('web'\)\) tests\.push\(\.\.\.listTests\('web', '\.test\.mjs'\)\)/);
-  assert.match(stage6, /^      await runNode\(\[\.\.\.testArgs, \.\.\.tests\], testEnv\);$/m);
-  assert.match(stage6, /if \(wants\('guardrails', 'repo-contract'\)\) await runNode\(\[path\.join\(root, 'scripts', 'verify-repo-guardrails\.mjs'\)\]\)/);
+  assert.match(stage6, /await runNode\(\[\.\.\.testArgs, \.\.\.tests\], testEnv, 6\);/);
+  assert.match(stage6, /if \(wants\('guardrails', 'repo-contract'\)\) \{[\s\S]*?verify-repo-guardrails\.mjs/);
 });
 
 test('the three browser sub-shards form an exact disjoint union of --fast-stages=browser', (t) => {
