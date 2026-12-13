@@ -1664,7 +1664,7 @@ test('a serial no-verdict callback only routes its own delivery generation', asy
   });
 });
 
-test('a bound lead callback can reassign through the dispatch gate or close silently without evidence', async (t) => {
+test('a bound lead callback can reassign through the dispatch gate or hand back silently', async (t) => {
   for (const [adapter, marker, manual, retryDispatch] of [
     ['dsh', '[LEAD_TRIAGE_REASSIGN]', false], ['copilot-cli', '[LEAD_TRIAGE_REASSIGN]', true],
     ['copilot-cli', '[LEAD_TRIAGE_REASSIGN]', false, true],
@@ -1739,9 +1739,79 @@ test('a bound lead callback can reassign through the dispatch gate or close sile
       } else {
         assert.equal(closed.verificationStatus, 'lead_triage_incomplete');
         assert.equal(closed.triageAttempts, 1);
+        assert.equal(closed.triageParentHandbackAttempt, 1);
+        const turns = f.network.map(({ envelope }) => envelope).filter((envelope) => envelope.turnId?.startsWith('t_triage_handback_'));
+        assert.equal(turns.length, 1);
+        const [turn] = turns;
+        assert.equal(turn.sessionId, f.smSession.sessionId);
+        assert.equal(turn.payload.executionMode, 'readonly');
+        assert.equal(turn.payload.deliveryMode, 'queue');
+        const source = await f.store.getMessage(turn.sessionId, turn.payload.sourceMessageId);
+        assert.equal(source.hidden, true);
+        const timeline = await sessions.handleListMessages(request({
+          headers: { cookie: cookie() }, params: { sessionId: turn.sessionId },
+        }));
+        assert.equal(timeline.status, 200);
+        assert.ok(timeline.jsonBody.messages.some((message) => message.content === PRIVATE_HISTORY));
+        assert.ok(!timeline.jsonBody.messages.some((message) => message.messageId === source.messageId));
+        const hostHeaders = { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'sm-host' };
+        const credentials = { superMasterSessionId: turn.sessionId, sourceMessageId: source.messageId };
+        const params = { sessionId: active.roomId, workOrderId: active.workOrderId };
+        const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+        const pending = await f.store.getPendingTurn('sm-host', turn.turnId);
+        assert.equal((await filterQueuePendingTurns(f.store, [pending])).length, 1);
+        const read = (workOrderId) => sessions.handleGetWorkOrder(request({ headers: hostHeaders,
+          params: { ...params, workOrderId }, url: `http://localhost/api/test?${new URLSearchParams(credentials)}` }));
+        assert.equal((await read(active.workOrderId)).status, 200);
+        assert.equal((await read('unrelated')).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
+        const dispatch = (extra) => sessions.handleCreateWorkOrder(request({ headers: hostHeaders,
+          params, body: { ...credentials, prompt: 'Continue the original task.', targetHostId: 'reviewer',
+            projectRepo: 'example/project', acceptanceCriteria: active.acceptanceCriteria, ...extra } }));
+        const continuationOf = `${active.roomId}/${active.workOrderId}`;
+        for (const extra of [{}, { continuationOf: `${active.roomId}/unrelated` }, { continuationOf, explicitApproval: true }]) {
+          assert.equal((await dispatch(extra)).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
+        }
+        assert.equal((await dispatch({ continuationOf, projectRepo: 'example/unrelated' })).jsonBody.code,
+          'CONTINUATION_SCOPE_MISMATCH');
+        const verify = () => sessions.handleVerifyWorkOrder(request({
+          headers: hostHeaders, params, body: { ...credentials, verdict: 'verified', evidence: EVIDENCE },
+        }));
+        await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch: { pendingHumanApproval: true } }));
+        assert.equal((await verify()).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
+        assert.equal((await filterQueuePendingTurns(f.store, [pending])).length, 0);
+        await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch: { pendingHumanApproval: false } }));
+        assert.equal((await verify()).status, 200, 'Handback is not a serial verification trigger');
+        const continuation = await dispatch({ continuationOf });
+        assert.ok([201, 202].includes(continuation.status), JSON.stringify(continuation.jsonBody));
+        assert.deepEqual(continuation.jsonBody.workOrder.continuationOf, { roomId: active.roomId, workOrderId: active.workOrderId });
       }
       assert.equal((await f.store.listMessages(f.smSession.sessionId, 20))
         .filter((message) => message.dispatchMeta?.priority === 'high').length, 0);
+    });
+  }
+});
+
+test('failed and repository-less lead callbacks hand back without a human decision', async (t) => {
+  for (const [status, content] of [['failed', 'Runner stopped'], ['completed', '[LEAD_TRIAGE_REASSIGN]']]) {
+    await t.test(status, async (t) => {
+      const f = await fixture(t, 'dsh');
+      const { roomId, workOrderId } = f.workOrder;
+      await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { configSnapshot: { projectRepo: null } } }));
+      const started = await f.start();
+      const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+      const child = await f.store.getSession(active.triageWakeSessionId);
+      const done = await sessions.handleAppendMessage(request({
+        headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+        params: { sessionId: child.sessionId },
+        body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status, content },
+      }));
+      assert.equal(done.status, 201);
+      const closed = await f.store.getWorkOrder(roomId, workOrderId);
+      assert.equal(closed.verificationStatus, 'lead_triage_incomplete');
+      assert.equal(closed.triageParentHandbackAttempt, 1);
+      assert.equal(closed.verificationAlertPending, false);
+      assert.ok((await f.store.getSession(child.sessionId)).archivedAt);
+      assert.equal(f.network.filter(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')).length, 1);
     });
   }
 });

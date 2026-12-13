@@ -1242,6 +1242,7 @@ class MemoryStore {
       ...(message.superMasterVerificationMeta && typeof message.superMasterVerificationMeta === 'object'
         ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
         : {}),
+      ...(message.role === 'system' && message.hidden === true ? { hidden: true } : {}),
       createdAt: message.createdAt || new Date().toISOString(),
     };
     if (existingIdx >= 0) {
@@ -1252,7 +1253,7 @@ class MemoryStore {
     this.messages.set(sessionId, list);
     if (existingIdx >= 0 || (list.length > 1 && compareMessages(list.at(-2), entry) > 0)) list.sort(compareMessages);
     await this.mutateSession(sessionId, (latest) => ({ patch: {
-      lastMessagePreview: entry.content.slice(0, 100),
+      ...(!entry.hidden ? { lastMessagePreview: entry.content.slice(0, 100) } : {}),
       messageSeq: Math.max(latest.messageSeq || 0, seq),
       messageCount: list.length,
       ...(existingIdx < 0 ? contextPressurePatch(latest, entry) : {}),
@@ -2848,13 +2849,14 @@ class AzureStorageStore {
     let seq = explicitSeq;
     const contentText = String(message.content || '');
     const preview = contentText.slice(0, 100);
+    const hidden = message.role === 'system' && message.hidden === true;
     if (!seq) {
       const { result: allocatedSeq } = await this.mutateSession(sessionId, (latest) => {
         const nextSeq = (Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0) + 1;
         return {
           patch: {
             messageSeq: nextSeq,
-            lastMessagePreview: preview,
+            ...(!hidden ? { lastMessagePreview: preview } : {}),
           },
           result: nextSeq,
         };
@@ -2903,6 +2905,7 @@ class AzureStorageStore {
       ...(message.superMasterVerificationMeta && typeof message.superMasterVerificationMeta === 'object'
         ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
         : {}),
+      ...(hidden ? { hidden: true } : {}),
       createdAt,
     };
     const rowKey = `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
@@ -2940,7 +2943,7 @@ class AzureStorageStore {
       await this.mutateSession(sessionId, (latest) => ({
         patch: {
           messageSeq: Math.max(Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0, seq),
-          lastMessagePreview: preview,
+          ...(!entry.hidden ? { lastMessagePreview: preview } : {}),
         },
       }));
     }

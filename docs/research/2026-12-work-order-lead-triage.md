@@ -12,9 +12,13 @@ does not count as an investigation: both exhaustion aliases require structured
 results bound to the completed lead turns, not verifier-supplied claims.
 An online original host vetoes an all-offline verdict even when its heartbeat
 omits the repository workspace. Previously recorded legacy human decisions,
-including escalated `reworkFailed` records without a tier, remain readable. A missing result
-or owner closes silently rather than
-creating an actionable card or leaving a permanent active badge.
+including escalated `reworkFailed` records without a tier, remain readable. A
+missing result closes without an actionable card or active badge. When the
+original owner still has access, the current main session receives one hidden,
+durably queued handback per triage attempt. Its tool scope is the bound order
+and validated continuations only; it grants no human approval. Ownerless or
+revoked orders do not dispatch. The proactive scan reports overdue, unsent
+handbacks read-only, not as human decisions.
 
 [AutoGen termination conditions](https://microsoft.github.io/autogen/stable/user-guide/agentchat-user-guide/tutorial/termination.html)
 separate failure events from termination policy. Here the ledger owns a two-round

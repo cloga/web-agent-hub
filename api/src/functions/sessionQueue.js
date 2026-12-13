@@ -53,7 +53,8 @@ async function isReadonlyWatchSession(store, session) {
 async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false) {
   if (await isReadonlyWatchSession(store, session)) return null;
   const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, canAccessLeadTriage,
-    leadContinuationAuthorized } = require('../lib/leadTriage');
+    leadContinuationAuthorized, isLeadTriageHandbackMessage, isIncompleteForHandback,
+    authorizeLeadTriageHandback } = require('../lib/leadTriage');
   const { canAccessContinuation } = require('../lib/workOrderContinuation');
   let triageOrder = null;
   let workOrder = null;
@@ -86,6 +87,14 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (!member) return null;
   const nodes = await store.listAgentNodes();
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  if (envelope?.turnId?.startsWith('t_triage_handback_')) {
+    const source = await store.getMessage(session.sessionId, envelope.payload?.sourceMessageId);
+    if (!isLeadTriageHandbackMessage(source)) return null;
+    const meta = source.superMasterVerificationMeta;
+    const order = await store.getWorkOrder(meta.roomId, meta.workOrderId);
+    if (!isIncompleteForHandback(order)
+      || !await authorizeLeadTriageHandback(store, session, order, meta, member, nodeMap)) return null;
+  }
   if (triageOrder && !await canAccessLeadTriage(store, member, session, triageOrder, nodeMap)) return null;
   if (workOrder?.continuationOf) {
     const snapshot = workOrder.configSnapshot?.nodes?.[targetHostId];
