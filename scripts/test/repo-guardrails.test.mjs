@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,7 +26,11 @@ const BRIDGE = 'adapters/shared/bridge.mjs';
 const HOSTS = 'api/src/functions/hosts.js';
 
 let fixtureConfig;
+let supportsRefFormat;
 before((t) => {
+  const initHelp = spawnSync('git', ['init', '-h'], { encoding: 'utf8' });
+  if (initHelp.error) throw initHelp.error;
+  supportsRefFormat = `${initHelp.stdout}\n${initHelp.stderr}`.includes('--ref-format');
   fixtureConfig = path.join(fixture(t), 'gitconfig');
   fs.writeFileSync(fixtureConfig, `
 [init]
@@ -271,7 +275,7 @@ function commit(root, message) {
 }
 
 function historyFixture(t, { root = fixture(t), refFormat = 'files' } = {}) {
-  runGit(root, 'init', '--quiet', `--ref-format=${refFormat}`);
+  runGit(root, 'init', '--quiet', ...(supportsRefFormat ? [`--ref-format=${refFormat}`] : []));
   const expectedRoot = commit(root, 'public root');
   commit(root, 'public tip');
   return { repoRoot: root, expectedRoot };
@@ -302,6 +306,7 @@ test('public root gate preserves trailing Unicode whitespace in the checkout pat
 });
 
 test('public root gate verifies reftable branch and detached HEAD, and rejects non-branch first hops', (t) => {
+  if (!supportsRefFormat) return t.skip('Installed Git does not support reftable');
   const options = historyFixture(t, { refFormat: 'reftable' });
   const git = (...args) => runGit(options.repoRoot, ...args);
   git('switch', '--quiet', '-c', 'trailing-nbsp\u00a0');
@@ -319,11 +324,19 @@ test('public root gate verifies reftable branch and detached HEAD, and rejects n
 });
 
 test('public root gate rejects a reftable HEAD with a missing commit object', (t) => {
+  if (!supportsRefFormat) return t.skip('Installed Git does not support reftable');
   const options = historyFixture(t, { refFormat: 'reftable' });
   const { repoRoot } = options;
   const tip = runGit(repoRoot, 'rev-parse', 'HEAD');
   const object = path.join(repoRoot, '.git', 'objects', tip.slice(0, 2), tip.slice(2));
   fs.renameSync(object, path.join(repoRoot, 'missing-commit'));
+  assert.throws(() => verifyPublicRootCommit(options), /public root.*HEAD.*unreadable/i);
+});
+
+test('public root gate rejects a missing HEAD branch when the repository has commits', (t) => {
+  const options = historyFixture(t);
+  runGit(options.repoRoot, 'symbolic-ref', 'HEAD', 'refs/heads/missing');
+  runGit(options.repoRoot, 'update-ref', '-d', 'refs/heads/main');
   assert.throws(() => verifyPublicRootCommit(options), /public root.*HEAD.*unreadable/i);
 });
 

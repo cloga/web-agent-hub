@@ -208,7 +208,9 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
   const rawHead = fs.readFileSync(headPath, 'utf8').replace(/\r?\n$/, '');
   const refFormat = runGit('rev-parse', '--show-ref-format');
   if (refFormat.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
-  const backend = refFormat.stdout.replace(/\r?\n$/, '');
+  const reportedFormat = refFormat.stdout.replace(/\r?\n$/, '');
+  // Older Git echoes unknown rev-parse flags and only supports the files backend.
+  const backend = reportedFormat === '--show-ref-format' ? 'files' : reportedFormat;
   if (refFormat.status !== 0 || (backend !== 'files' && backend !== 'reftable')) {
     throw new Error('Public root HEAD commit is unreadable: cannot determine Git reference backend');
   }
@@ -263,7 +265,19 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
   if (name && head.status === 1) {
     const ref = runGit('show-ref', '--exists', name);
     if (ref.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
-    if (ref.status === 2) return staticOnly('no comparable HEAD commit');
+    if (ref.status === 2) {
+      const refs = runGit('for-each-ref', '--count=1', '--format=%(refname)');
+      if (refs.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+      if (refs.status === 0 && !refs.stdout && !refs.stderr) {
+        // A deleted last branch can leave commits that no reference points to.
+        const objects = runGit('cat-file', '--batch-all-objects', '--batch-check=%(objecttype)');
+        if (objects.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+        if (objects.status === 0 && !objects.stderr && !/^commit\r?$/m.test(objects.stdout)) {
+          return staticOnly('no comparable HEAD commit');
+        }
+      }
+      throw new Error(`Public root HEAD commit is unreadable: missing ${name} in a repository that is not empty`);
+    }
     throw new Error(`Public root HEAD commit is unreadable for ${name}${ref.stderr.trim() ? `: ${ref.stderr.trim()}` : ''}`);
   }
   if (name) {
