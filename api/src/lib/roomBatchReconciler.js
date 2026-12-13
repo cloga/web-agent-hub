@@ -12,7 +12,8 @@ const {
   sessionGroup,
 } = require('./protocol');
 const { isWorkOrderTimeout } = require('./superMaster');
-const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal } = require('./leadTriage');
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, hasLeadTriageHandbackIntent,
+  hasAutonomyExhaustionSignal } = require('./leadTriage');
 const {
   VERIFIER_ROLE,
   notifyVerificationEscalation,
@@ -709,13 +710,19 @@ function createRoomBatchReconciler({
             await wakeTriage(store, next);
             continue;
           }
+          if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+            // Only retry handbacks recorded by this flow; legacy rows are scan-only.
+            if (hasLeadTriageHandbackIntent(next) && next.triageParentHandbackLeaseUntil <= nowMs
+              && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')) await wakeTriage(store, next);
+            continue;
+          }
           if (hasAutonomyExhaustionSignal(next)) {
             await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
             continue;
           }
           if (next.dispatchedBySuperMasterSessionId) {
             if (isWorkOrderTimeout(next) && !next.supersededBy
-              && ['', 'implementation'].includes(next.taskType || next.configSnapshot?.taskType || '')
+              && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
               && next.configSnapshot?.executionMode !== 'readonly'
               && !(next.appends || []).some((append) => ['running', 'queued'].includes(append.status))) {
               await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);

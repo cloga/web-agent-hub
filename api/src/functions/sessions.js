@@ -32,6 +32,7 @@ const {
 const {
   DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY,
   buildSuperMasterSystemPrompt,
+  resolveSuperMasterTurnEffort,
   evaluateStrictDelegationGate,
   normalizeAcceptanceCriteria,
   normalizeSuperMasterPolicy,
@@ -47,6 +48,13 @@ const {
   withSuperMasterLease, switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
   rolloverSuperMaster, compactSuperMaster, prepareSuperMasterHandover, recordSuperMasterDelivery,
 } = require('../lib/superMasterSessions');
+const {
+  SUPER_MASTER_REASONING_EFFORTS,
+  CONCRETE_REASONING_EFFORTS,
+  resolveSuperMasterTurnReasoning,
+  resolveDerivedRoleReasoningEffort,
+  buildMessageReasoningMeta,
+} = require('../lib/superMasterReasoning');
 const { mergeAgentWithHeartbeat } = require('./hosts');
 const {
   VERIFIER_ROLE,
@@ -110,8 +118,9 @@ const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
-const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseUnresolvedTriage,
-  closeIncompleteLeadTriage, leadContinuationAuthorized } = require('../lib/leadTriage');
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
+  LEAD_TRIAGE_INCOMPLETE, leadContinuationAuthorized, isLeadTriageHandbackMessage,
+  authorizeLeadTriageHandback } = require('../lib/leadTriage');
 const { canAccessContinuation, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
 
 const HOST_ONLINE_TTL_MS = 90 * 1000;
@@ -153,7 +162,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs 
     await store.enqueuePendingTurn(safeHostId, turnId, envelope, { ttlMs });
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
-  if (beforeSend) await beforeSend();
+  if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };
   return sendToGroup({
     group: hostGroup(safeHostId),
     message: envelope,
@@ -392,6 +401,7 @@ const {
   handleVerifyWorkOrder,
   returnVerifierRework,
   wakeTriage,
+  closeAndHandBackTriage,
   routeTriage,
 } = createSuperMasterVerificationHandlers({
   getStore,
@@ -973,7 +983,7 @@ async function handleListMessages(request) {
   }
   const page = await store.listMessagePage(sessionId, { limit: limitValue === null ? 150 : Number(limitValue), before, after });
   if (!page) return { status: 404, jsonBody: { error: 'Message cursor not found.' } };
-  const rawMessages = page.messages;
+  const rawMessages = page.messages.filter((message) => !isLeadTriageHandbackMessage(message));
   const dshFallbackSid = session.kind === 'room'
     ? `hub-${crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 32)}`
     : '';
@@ -1182,6 +1192,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const durationMs = body.durationMs != null && Number.isFinite(rawDurationMs) && rawDurationMs >= 0 && rawDurationMs <= 86400000
     ? Math.round(rawDurationMs)
     : null;
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(body.failurePhase) ? body.failurePhase : '';
   const entry = {
     messageId: body.messageId,
     turnId: body.turnId,
@@ -1192,6 +1203,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     toolEvents: Array.isArray(body.toolEvents) ? body.toolEvents : [],
     ...(durationMs !== null ? { durationMs } : {}),
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
+    ...(failurePhase ? { failurePhase } : {}),
+    ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
     ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),
     ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 80) } : {}),
@@ -1227,9 +1240,17 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           && latest.superMasterActiveTurns[body.turnId].runnerEpoch !== runnerEpoch(latest))) {
         return { status: 409, jsonBody: { error: 'This turn was retired during handover.', code: 'SUPER_MASTER_STALE_TURN' } };
       }
-      const saved = persistedMessage || await store.appendMessage(sessionId, entry);
       const active = { ...(latest.superMasterActiveTurns || {}) };
       const sourceMessageId = active[body.turnId]?.sourceMessageId;
+      const reasoningMeta = entry.role === 'assistant'
+        ? buildMessageReasoningMeta({
+          routing: active[body.turnId]?.reasoning || null,
+          turnTelemetry: body.turnTelemetry || null,
+          fallbackDurationMs: durationMs,
+        })
+        : null;
+      const entryToSave = reasoningMeta ? { ...entry, reasoningMeta } : entry;
+      const saved = persistedMessage || await store.appendMessage(sessionId, entryToSave);
       for (const id of steeredTurnIds) {
         if (active[id]?.steerParentTurnId === body.turnId) delete active[id];
       }
@@ -1257,7 +1278,9 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     if (persisted.sourceMessageId) {
       const source = await store.getMessage(sessionId, persisted.sourceMessageId);
       const ref = source?.superMasterVerificationMeta;
-      if (ref?.roomId && ref.workOrderId) await reconcileSerialVerification(store, ref, sessionId, body.turnId);
+      if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(source)) {
+        await reconcileSerialVerification(store, ref, sessionId, body.turnId);
+      }
     }
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
@@ -1273,18 +1296,18 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   if (session.sessionRole === LEAD_TRIAGE_ROLE && body.turnId === `t_${sessionId}`) {
     await store.ackPendingTurn(hostAuth.hostId, body.turnId);
     const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
-    const investigation = parseUnresolvedTriage(message.content);
+    const triageDecision = parseLeadTriageDecision(body.triageDecision, message.content);
     if (order?.triageWakeSessionId === sessionId && order.triageState === LEAD_TRIAGE && !session.archivedAt) {
       const assistantCompleted = message.role === 'assistant' && !['failed', 'cancelled', 'stopped'].includes(message.status);
       if (order.triageRecoverySessionId === sessionId) {
         await wakeTriage(store, order);
         return { status: 201, jsonBody: { message } };
       }
-      if (assistantCompleted && investigation) {
+      if (assistantCompleted && triageDecision?.kind === 'unresolved') {
         await routeTriage(store, order, `lead-result:${sessionId}`, '负责分诊的 Super Master 已排查，但未找到可执行的恢复路径。',
           (latest) => latest.triageWakeSessionId === sessionId && latest.verificationStatus === LEAD_TRIAGE,
-          { ...investigation, completedSessionId: sessionId });
-      } else if (assistantCompleted && String(message.content).trim() === '[LEAD_TRIAGE_REASSIGN]') {
+          { ...triageDecision.investigation, completedSessionId: sessionId });
+      } else if (assistantCompleted && triageDecision?.kind === 'reassign') {
         const intent = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
           latest.triageWakeSessionId === sessionId && latest.triageState === LEAD_TRIAGE
             && latest.verificationStatus === LEAD_TRIAGE && !latest.stoppedAt && !latest.supersededBy
@@ -1295,8 +1318,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         if (intent.result?.recorded) await wakeTriage(store, intent.workOrder);
         return { status: 201, jsonBody: { message } };
       } else {
-        await closeIncompleteLeadTriage(store, order, '自治分诊结束，但未返回可核验的排查结果。');
+        await closeAndHandBackTriage(store, order, '自治分诊结束，但未返回可核验的排查结果。');
       }
+    } else if (order?.triageWakeSessionId === sessionId && order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+      await wakeTriage(store, order);
     }
     await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
     return { status: 201, jsonBody: { message } };
@@ -1873,7 +1898,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   if (body.turnId) {
     await require('./sessionQueue').settleSessionQueue(store, sessionId, [
       body.turnId, ...steeredTurnIds,
-    ], hostAuth.hostId);
+    ], hostAuth.hostId, { receipt: message });
   }
 
   // WorkOrder completion hook: when a backing execution session finishes a turn, update the room WorkOrder
@@ -2327,6 +2352,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       content: prompt,
       attachments,
       ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
+      ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
+      ...(executionMode ? { executionMode } : {}),
       senderType: 'member',
       senderId: member.memberId,
       senderName: member.displayName || member.memberId,
@@ -2716,6 +2743,8 @@ async function submitDirectTurn({
     content: prompt,
     attachments,
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
+    ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
+    ...(executionMode ? { executionMode } : {}),
   });
 
   if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
@@ -2730,9 +2759,23 @@ async function submitDirectTurn({
   let superMasterCapabilityPacks = [];
   let superMasterLocalEditPolicy = DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
   let superMasterReasoningEffort = '';
+  let superMasterReasoningEffortSource = '';
+  let superMasterReasoningRouting = null;
   let effectiveSuperMasterModel = '';
   let superMasterModelFallbackNotice = '';
   if (isSuperMasterTurn) {
+    const rawTurnReasoningOverride = body.reasoningEffort !== undefined && body.reasoningEffort !== null
+      ? String(body.reasoningEffort).trim().toLowerCase()
+      : '';
+    if (rawTurnReasoningOverride && !SUPER_MASTER_REASONING_EFFORTS.includes(rawTurnReasoningOverride)) {
+      return {
+        status: 400,
+        jsonBody: {
+          error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
+          code: 'INVALID_REASONING_EFFORT',
+        },
+      };
+    }
     const rawPolicy = typeof store.getSuperMasterPolicy === 'function'
       ? await store.getSuperMasterPolicy(member.memberId).catch(() => null)
       : null;
@@ -2743,9 +2786,33 @@ async function submitDirectTurn({
       ? normPolicy.capabilityPacks.filter((p) => p && p.enabled !== false)
       : [];
     superMasterLocalEditPolicy = normPolicy.localEditPolicy || DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
-    superMasterReasoningEffort = normPolicy.reasoningEffort && normPolicy.reasoningEffort !== 'auto'
-      ? normPolicy.reasoningEffort
-      : '';
+    const recentHistory = Array.isArray(history) ? history.slice(-12) : [];
+    const hasWorkOrderContext = recentHistory.slice(-6).some((m) => Boolean(
+      m && (m.dispatchMeta?.workOrderId || m.superMasterVerificationMeta?.workOrderId),
+    ));
+    superMasterReasoningRouting = resolveSuperMasterTurnReasoning({
+      policyEffort: normPolicy.reasoningEffort,
+      turnOverrideEffort: rawTurnReasoningOverride,
+      prompt,
+      attachments,
+      historyCount: Array.isArray(history) ? history.length : 0,
+      recentMessages: recentHistory,
+      hasWorkOrderContext,
+    });
+    if (superMasterReasoningRouting.selectedMode === 'auto') {
+      const effortResolved = resolveSuperMasterTurnEffort(normPolicy, {
+        prompt: effectivePrompt,
+        attachments,
+        pageContext,
+      });
+      superMasterReasoningEffort = effortResolved.reasoningEffort;
+      superMasterReasoningEffortSource = effortResolved.reasoningEffortSource;
+    } else {
+      superMasterReasoningEffort = superMasterReasoningRouting.requestedEffort;
+      superMasterReasoningEffortSource = superMasterReasoningRouting.selectedMode === 'adaptive'
+        ? `adaptive:${superMasterReasoningRouting.classifierReason}`
+        : (superMasterReasoningRouting.isOneTurnOverride ? 'turn_override' : 'policy');
+    }
     const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
     effectiveSuperMasterModel = modelRes.effectiveModel;
     if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;
@@ -2779,6 +2846,7 @@ async function submitDirectTurn({
         superMasterSystemPrompt,
         localEditPolicy: superMasterLocalEditPolicy,
         ...(superMasterReasoningEffort ? { reasoningEffort: superMasterReasoningEffort } : {}),
+        ...(superMasterReasoningEffortSource ? { reasoningEffortSource: superMasterReasoningEffortSource } : {}),
         ...(superMasterCapabilityPacks.length > 0 ? { capabilityPacks: superMasterCapabilityPacks } : {}),
       } : {}),
     },
@@ -2791,11 +2859,11 @@ async function submitDirectTurn({
   );
 
   if (options.dispatch && isSuperMasterTurn) {
-    await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode);
+    await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting);
   }
   let dispatch = await dispatchPreparedTurn(store, session.hostId, envelope, {
     requireDurability: isSuperMasterTurn,
-    ...(isSuperMasterTurn ? { beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode) } : {}),
+    ...(isSuperMasterTurn ? { beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting) } : {}),
   });
   if (options.afterPreparation) {
     const delivered = await options.afterPreparation({ status: 202, jsonBody: { turnId, message: userMessage } });
@@ -2819,7 +2887,7 @@ async function submitDirectTurn({
           prompt: buildPromptWithPageContext([context, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
         } };
         dispatch = await dispatchTurnStartReliably(store, session.hostId, envelope, {
-          requireDurability: true, beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode),
+          requireDurability: true, beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting),
         });
       }
     }
@@ -3448,6 +3516,22 @@ async function authenticateWorkOrderActor(request, store, session, {
         error: '无法解析 Super Master 会话所属人类成员身份，已拒绝代调。',
       };
     }
+    if (isLeadTriageHandbackMessage(sourceMessage)) {
+      const meta = sourceMessage.superMasterVerificationMeta;
+      const deny = { ok: false, status: 403, code: 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED',
+        error: 'Handback delegation is limited to its bound work order and cannot grant explicit approval.' };
+      if (body.explicitApproval || !['read', 'append', 'verify', 'stop', 'dispatch'].includes(verifierAction)) return deny;
+      if (verifierAction === 'dispatch') {
+        let continuation;
+        try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim().slice(0, 6000)); }
+        catch (error) { return { ok: false, status: 400, code: 'INVALID_CONTINUATION', error: error.message }; }
+        if (!continuation || continuation.roomId !== meta.roomId || continuation.workOrderId !== meta.workOrderId) return deny;
+      } else if (session.sessionId !== meta.roomId || sanitizeId(request.params?.workOrderId) !== meta.workOrderId) {
+        return deny;
+      }
+      const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
+      if (!await authorizeLeadTriageHandback(store, superMasterSession, bound, meta, effectiveMember, nodeMap)) return deny;
+    }
   } else if (requireSourceMessage) {
     const sourceMessageId = String((body && body.sourceMessageId) || '').trim().slice(0, 80);
     if (!sourceMessageId) {
@@ -3908,6 +3992,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     requireSourceMessage: true,
     body,
     nodeMap,
+    verifierAction: 'dispatch',
   });
   if (!actor.ok) {
     return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
@@ -4018,6 +4103,18 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   if (member.role === ROLES.KID && executionMode === 'autopilot') {
     executionMode = 'hitl';
   }
+  const rawWorkOrderEffort = body.reasoningEffort !== undefined && body.reasoningEffort !== null
+    ? String(body.reasoningEffort).trim().toLowerCase()
+    : '';
+  if (rawWorkOrderEffort && !CONCRETE_REASONING_EFFORTS.includes(rawWorkOrderEffort)) {
+    return {
+      status: 400,
+      jsonBody: {
+        error: `工单推理深度（reasoningEffort）无效（仅支持 ${CONCRETE_REASONING_EFFORTS.join(' / ')}）。`,
+        code: 'INVALID_REASONING_EFFORT',
+      },
+    };
+  }
   if (continuationSource && isExecutionModeEscalation(executionMode, continuationSource.configSnapshot?.executionMode || 'hitl')) {
     return { status: 403, jsonBody: { code: 'EXECUTION_MODE_ESCALATION_BLOCKED', error: 'A continuation cannot increase the original execution mode.' } };
   }
@@ -4086,7 +4183,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
 
   const taskType = gate.taskType;
   const acceptanceCriteria = normalizeAcceptanceCriteria(body.acceptanceCriteria);
-  if (continuationSource && (continuationSource.acceptanceCriteria || []).some((criterion) => !acceptanceCriteria.includes(criterion))) {
+  if (continuationSource && (continuationSource.acceptanceCriteria || []).some((criterion) => !acceptanceCriteria.includes(String(criterion || '').trim()))) {
     return { status: 400, jsonBody: { code: 'CONTINUATION_CRITERIA_REQUIRED', error: 'A continuation must retain all original acceptance criteria.' } };
   }
   const dispatchSource = gate.dispatchSource;
@@ -4233,11 +4330,13 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
           senderId: member.memberId, senderName: member.displayName || member.memberId,
         });
         const mode = order.configSnapshot.executionMode;
+        const contEffort = order.reasoningEffort || order.configSnapshot?.reasoningEffort || '';
         const result = await dispatchTurnStartReliably(store, hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
           prompt: execPrompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
           ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
+          ...(contEffort ? { reasoningEffort: contEffort } : {}),
           reportFailureToHub: true, member: memberPayload,
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
@@ -4464,10 +4563,20 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     plannedDispatches.push({ hostId: hid, nodeSnap, execSessionId: execSession.sessionId, turnId });
   }
 
+  const workOrderReasoningEffort = resolveDerivedRoleReasoningEffort('dispatch_task', {
+    requestedEffort: rawWorkOrderEffort,
+    taskType,
+    title,
+    prompt,
+    acceptanceCriteria,
+    boundedPivotCount: Number(continuationRoot?.boundedPivot?.count || 0),
+    isContinuation: Boolean(continuationOf),
+  });
   const configSnapshot = {
     executionMode,
     taskType,
     dispatchSource,
+    reasoningEffort: workOrderReasoningEffort,
     explicitApproval: body.explicitApproval === true,
     detectedHighRiskActions,
     projectRepo: effectiveProjectRepo ? { ...effectiveProjectRepo } : null,
@@ -4508,6 +4617,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     ...(dispatchKeyInfo.key ? { dispatchKey: dispatchKeyInfo.key } : {}),
     taskType,
     dispatchSource,
+    reasoningEffort: workOrderReasoningEffort,
     title,
     prompt,
     ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
@@ -4640,6 +4750,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         executionMode,
         deliveryMode: 'normal',
         autoApprove: executionMode === 'autopilot',
+        ...(workOrderReasoningEffort ? { reasoningEffort: workOrderReasoningEffort } : {}),
         reportFailureToHub: true,
         member: memberPayload,
       },
@@ -4732,6 +4843,8 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
       executionMode: order.configSnapshot.executionMode, deliveryMode: 'queue',
       autoApprove: order.configSnapshot.executionMode === 'autopilot', reportFailureToHub: true,
+      ...(order.reasoningEffort || order.configSnapshot?.reasoningEffort
+        ? { reasoningEffort: order.reasoningEffort || order.configSnapshot.reasoningEffort } : {}),
       member: {
         memberId: member.memberId, displayName: member.displayName, role: member.role,
         workspaceKey: member.workspaceKey, approvalPolicy: member.approvalPolicy, systemPromptHint: member.systemPromptHint,
@@ -5122,6 +5235,8 @@ async function handleRetryWorkOrder(request) {
         executionMode,
         deliveryMode: 'normal',
         autoApprove: executionMode === 'autopilot',
+        ...(updatedWo.reasoningEffort || updatedWo.configSnapshot?.reasoningEffort
+          ? { reasoningEffort: updatedWo.reasoningEffort || updatedWo.configSnapshot.reasoningEffort } : {}),
         reportFailureToHub: true,
         member: memberPayload,
       },
@@ -5657,6 +5772,15 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     approvalPolicy: member.approvalPolicy,
     systemPromptHint: member.systemPromptHint,
   };
+  const appendReasoningEffort = resolveDerivedRoleReasoningEffort('dispatch_task', {
+    requestedEffort: workOrder.reasoningEffort || snap.reasoningEffort || '',
+    taskType: workOrder.taskType || snap.taskType || 'implementation',
+    title: workOrder.title || '',
+    prompt: `${workOrder.prompt || ''}\n${append.content || ''}`,
+    acceptanceCriteria: workOrder.acceptanceCriteria || [],
+    boundedPivotCount: Number(workOrder.boundedPivot?.count || 0),
+    isRework: Boolean(workOrder.verificationReworkPending || (workOrder.verificationAttempts || 0) >= 1),
+  });
   const env = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
@@ -5668,6 +5792,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       executionMode: frozenExecMode,
       deliveryMode: append.route === 'queue' ? 'queue' : 'normal',
       autoApprove: frozenExecMode === 'autopilot',
+      ...(appendReasoningEffort ? { reasoningEffort: appendReasoningEffort } : {}),
       reportFailureToHub: true,
       workOrderAppendId: append.appendId,
       member: memberPayload,
@@ -5720,6 +5845,7 @@ async function handleStopWorkOrder(request) {
     requireSourceMessage: true,
     body,
     nodeMap,
+    verifierAction: 'stop',
   });
   if (!actor.ok) {
     return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };

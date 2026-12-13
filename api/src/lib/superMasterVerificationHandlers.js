@@ -24,6 +24,7 @@ const {
   normalizeEscalationMeta,
   normalizeSuperMasterPolicy,
   resolveSuperMasterEffectiveModel,
+  resolveSuperMasterTurnEffort,
   readInternalDesignReview,
   canUseBoundedPivot,
   loadBoundedPivotRoot,
@@ -31,6 +32,7 @@ const {
   superMasterRunnerPayload,
 } = require('./superMaster');
 const { recoverTimedOutWorkOrder, TIMEOUT_SUGGESTION } = require('./superMasterTimeout');
+const { resolveSuperMasterTurnReasoning } = require('./superMasterReasoning');
 const {
   withSuperMasterLease,
   compactSuperMaster,
@@ -47,7 +49,8 @@ const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder } = require('./workOrders');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
-  leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage } = require('./leadTriage');
+  leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
+  handbackIncompleteLeadTriage, isLeadTriageHandbackMessage } = require('./leadTriage');
 
 const serialDeliveryParts = (order) => [
   Number(order.batchAttempt || 1),
@@ -95,7 +98,37 @@ function createSuperMasterVerificationHandlers({
     };
   }
 
+  const authorizeTriageRunner = async (store, session, bound) => {
+    const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
+    if (!member) return false;
+    const { nodeMap, hostMap } = await loadNodeAndHostMaps(store);
+    return hostMap.has(session.hostId) && canAccessLeadTriage(store, member, session, bound, nodeMap);
+  };
+
+  const handbackOptions = (store) => ({
+    dispatch: dispatchTurnStartReliably,
+    authorizeRunner: (session, bound) => authorizeTriageRunner(store, session, bound),
+    buildRunnerContext: async (session) => {
+      const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
+      if (!member) return null;
+      const [policy, memory, { nodeMap }, history] = await Promise.all([
+        loadSuperMasterPolicy(store, member), loadSuperMasterMemoryBlock(store, member.memberId),
+        loadNodeAndHostMaps(store), store.listMessagePage(session.sessionId, { limit: 80 }),
+      ]);
+      return { member: toPublicMember(member), policy, superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy, memory),
+        handoverContext: await prepareSuperMasterHandover(store, session, member, nodeMap, history.messages) };
+    },
+  });
+
+  async function closeAndHandBackTriage(store, order, reason) {
+    const closed = await closeIncompleteLeadTriage(store, order, reason);
+    return handbackIncompleteLeadTriage({ store, order: closed, reason, ...handbackOptions(store) });
+  }
+
   const wakeTriage = async (store, order) => {
+    if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+      return handbackIncompleteLeadTriage({ store, order, ...handbackOptions(store) });
+    }
     if (order.triageRecoverySessionId) return resumeLeadReassignment(store, order);
     if (order.verificationCooldownRunId && order.verificationCooldownRunId === order.verificationRunId) {
       const session = await store.getSession(order.verifierSessionId);
@@ -103,12 +136,8 @@ function createSuperMasterVerificationHandlers({
     }
     return wakeLeadTriage({
       store, order, dispatch: dispatchTurnStartReliably,
-      authorizeRunner: async (session, bound) => {
-        const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
-        if (!member) return false;
-        const { nodeMap, hostMap } = await loadNodeAndHostMaps(store);
-        return hostMap.has(session.hostId) && canAccessLeadTriage(store, member, session, bound, nodeMap);
-      },
+      authorizeRunner: (session, bound) => authorizeTriageRunner(store, session, bound),
+      buildParentContext: handbackOptions(store).buildRunnerContext,
       buildRunnerContext: async (session) => {
         const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
         if (!member) return null;
@@ -116,8 +145,14 @@ function createSuperMasterVerificationHandlers({
           loadSuperMasterPolicy(store, member),
           listRepositoryEvidence(store, member, order.configSnapshot?.projectRepo || order.projectRepo),
         ]);
-        return { member: toPublicMember(member), superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy),
-          recoveryCandidates: hosts.slice(0, 12).map(({ hostId, online, adapterType }) => ({ hostId, online, adapterType })) };
+        const { reasoningEffort, reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isTriage: true });
+        return {
+          member: toPublicMember(member),
+          superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(reasoningEffortSource ? { reasoningEffortSource } : {}),
+          recoveryCandidates: hosts.slice(0, 12).map(({ hostId, online, adapterType }) => ({ hostId, online, adapterType })),
+        };
       },
     });
   };
@@ -126,7 +161,9 @@ function createSuperMasterVerificationHandlers({
     const { workOrder: next, result } = await recordLeadTriage(store, order, {
       failureKey: leadTriageFailureKey(order, trigger), reason, ...investigation,
     }, guard);
-    if (next?.triageState === LEAD_TRIAGE) return wakeTriage(store, next);
+    if (next?.triageState === LEAD_TRIAGE || (result?.applied && next?.verificationStatus === LEAD_TRIAGE_INCOMPLETE)) {
+      return wakeTriage(store, next);
+    }
     if (result?.applied && next?.verificationAlertPending) await notifyVerificationEscalation(store, next, sendToGroup);
     return next;
   }
@@ -167,7 +204,7 @@ function createSuperMasterVerificationHandlers({
     const child = await store.getSession(order.triageRecoverySessionId);
     const recovery = child ? await recoverLeadTriage(store, order, child) : { handled: false };
     if (recovery.pending && Date.now() - Date.parse(order.lastTriagedAt) < TRIAGE_DEADLINE_MS) return recovery.workOrder;
-    const result = recovery.handled && !recovery.pending ? recovery.workOrder : await closeIncompleteLeadTriage(store, order,
+    const result = recovery.handled && !recovery.pending ? recovery.workOrder : await closeAndHandBackTriage(store, order,
       '安全改派未能启动：没有可用的授权同仓库节点或派单门禁未通过。');
     if (child) await store.updateSession(child.sessionId, { hidden: true, archivedAt: new Date().toISOString() });
     return result;
@@ -400,9 +437,18 @@ function createSuperMasterVerificationHandlers({
       : [];
     const smLocalEditPolicy = normPolicy.localEditPolicy || DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
     const smRestrictedEdit = smLocalEditPolicy === 'orchestrate_only' || smLocalEditPolicy === 'readonly';
-    const smReasoningEffort = normPolicy.reasoningEffort && normPolicy.reasoningEffort !== 'auto'
-      ? normPolicy.reasoningEffort
-      : '';
+    const { reasoningEffort: legacyEffort, reasoningEffortSource: smReasoningEffortSource } = resolveSuperMasterTurnEffort(
+      normPolicy,
+      { isVerification: true },
+    );
+    const smReasoning = resolveSuperMasterTurnReasoning({
+      policyEffort: normPolicy.reasoningEffort,
+      prompt: triggerPrompt,
+      hasWorkOrderContext: true,
+      hasConsecutiveFailures: Number(markedWo.verificationAttempts || 0) >= 1 || markedWo.status === 'failed',
+      recentWorkOrderEfforts: [markedWo.reasoningEffort || markedWo.configSnapshot?.reasoningEffort].filter(Boolean),
+    });
+    const smReasoningEffort = smReasoning.requestedEffort || legacyEffort;
     const { hostMap: smHostMap, nodeMap: smNodeMap } = await loadNodeAndHostMaps(store);
     const smModelRes = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', smHostMap.get(smSession.hostId) || null);
 
@@ -429,6 +475,7 @@ function createSuperMasterVerificationHandlers({
         superMasterSystemPrompt,
         localEditPolicy: smLocalEditPolicy,
         ...(smReasoningEffort ? { reasoningEffort: smReasoningEffort } : {}),
+        ...(smReasoningEffortSource ? { reasoningEffortSource: smReasoningEffortSource } : {}),
         ...(smCapabilityPacks.length > 0 ? { capabilityPacks: smCapabilityPacks } : {}),
       },
       {
@@ -453,7 +500,7 @@ function createSuperMasterVerificationHandlers({
       envelope.payload.prompt = [context, triggerPrompt].filter(Boolean).join('\n\n');
       await dispatchTurnStartReliably(store, latest.hostId, envelope, {
         requireDurability: true, beforeSend: async () => {
-          await recordSuperMasterDelivery(store, latest, triggerMsg, turnId);
+          await recordSuperMasterDelivery(store, latest, triggerMsg, turnId, 'queue', smReasoning);
           await store.mutateWorkOrder(roomId, markedWo.workOrderId, () => ({
             patch: { verificationNotifiedAttempt: currentRound, verificationNotifiedDeliveryKey: deliveryKey,
               verificationSerial: { sessionId: smSessionId, turnId, deliveryKey,
@@ -587,7 +634,8 @@ function createSuperMasterVerificationHandlers({
       return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
     }
 
-    const serialTrigger = !actor.verifierSession && actor.sourceMessage?.superMasterVerificationMeta;
+    const serialTrigger = !actor.verifierSession && !isLeadTriageHandbackMessage(actor.sourceMessage)
+      && actor.sourceMessage?.superMasterVerificationMeta;
     const isStaleSerialTrigger = (order) => {
       if (!serialTrigger) return false;
       const parts = serialDeliveryParts(order);
@@ -797,7 +845,7 @@ function createSuperMasterVerificationHandlers({
       }
     }
     if ([LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE].includes(verifyResult.effectiveVerdict)) {
-      if (updatedWo.triageState === LEAD_TRIAGE) updatedWo = await wakeTriage(store, updatedWo);
+      updatedWo = await wakeTriage(store, updatedWo);
       return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
         workOrder: updatedWo, summary: summarizeWorkOrder(updatedWo), verdict: updatedWo.verificationStatus,
         verificationAttempts: verifyResult.nextAttempts, escalatedByCircuitBreaker: verifyResult.escalatedByCircuitBreaker,
@@ -890,6 +938,7 @@ function createSuperMasterVerificationHandlers({
     handleVerifyWorkOrder,
     returnVerifierRework,
     wakeTriage,
+    closeAndHandBackTriage,
     routeTriage,
   };
 }

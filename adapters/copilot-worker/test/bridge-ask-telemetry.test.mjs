@@ -73,6 +73,27 @@ test('ordinary completion warns before turn.done, and failed turns carry safe te
   assert.equal(replies[0].status, 'error');
 });
 
+test('assistant persistence failure retains the runner permission warning and telemetry', async (t) => {
+  const { bridge, dir, events, warnings } = setup(t, async () => ({ text: 'answer', telemetry }));
+  bridge._persistMessageWithRetry = async () => {
+    throw new Error('assistant message write failed');
+  };
+  await bridge._runTurn({
+    sessionId: 'session', turnId: 'persist-failure',
+    payload: { prompt: 'answer', workspacePath: dir, member: { role: 'owner' } },
+  });
+  const warning = events.findIndex(({ body }) => JSON.stringify(body).includes('本轮有 4 次工具调用被权限策略拦截'));
+  const failed = events.findIndex(({ type }) => type === 'turn.error');
+  assert.ok(warning >= 0 && warning < failed);
+  assert.match(JSON.stringify(warnings), /权限策略拦截/);
+  assert.equal(events.some(({ type }) => type === 'turn.done'), false);
+  assert.equal(events[failed].body.message, 'assistant message write failed');
+  assert.deepEqual(events[failed].body.telemetry, {
+    durationMs: 86400000, toolCalls: 100000, toolSuccesses: 0, toolFailures: 0,
+    permissionDenials: 4, preToolUseDenials: 2, deniedTools: ['search'], deniedKinds: ['hook'],
+  });
+});
+
 test('an adapter without telemetry keeps its normal reply', async (t) => {
   const { bridge, replies } = setup(t, async () => ({ text: 'answer' }), 'dsh');
   await bridge._handleSuperMasterAsk({ payload: { runId: 'run', prompt: 'answer' } });

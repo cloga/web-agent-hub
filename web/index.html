@@ -7,7 +7,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>Web Agent Hub</title>
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=20261214asktelemetry2" />
+    <link rel="stylesheet" href="/styles.css?v=20261214asktelemetry4" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -629,6 +629,53 @@
                   </div>
                 </div>
                 <div class="composer-tools-right">
+                  <div id="sm-reasoning-picker" class="composer-reasoning-picker hidden">
+                    <button id="sm-reasoning-btn" type="button" class="composer-ghost-btn composer-reasoning-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="sm-reasoning-menu" aria-label="Super Master 推理深度" title="Super Master 推理深度">
+                      <span id="sm-reasoning-btn-label" class="composer-reasoning-btn-label">🔒 高</span>
+                    </button>
+                    <div id="sm-reasoning-menu" class="composer-reasoning-menu hidden" role="menu" aria-label="选择 Super Master 推理深度">
+                      <label class="composer-reasoning-once-row" title="开启后本次选择仅对下一轮对话生效，发后自动恢复持久化策略">
+                        <input id="sm-reasoning-once-toggle" type="checkbox" />
+                        <span>仅本轮覆写</span>
+                      </label>
+                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="adaptive" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>⚡ 动态</strong>
+                          <small>按任务复杂度自动分档（主控 ≥ 中）</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="xhigh" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>🔒 极高</strong>
+                          <small>架构重构、安全门禁与深度规划</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="high" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>🔒 高</strong>
+                          <small>综合分析、派单与验收结论</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="medium" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>🔒 中</strong>
+                          <small>均衡响应与状态核查</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="low" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>🔒 低</strong>
+                          <small>快速轻问答（不降级派生子工单）</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="auto" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>默认</strong>
+                          <small>跟随模型默认推理策略</small>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
                   <select id="model-select" class="composer-ghost-select composer-model-select hidden" aria-label="当前 Agent 模型"></select>
                   <button id="steer-btn" type="button" class="composer-pill-btn hidden" title="立即插队转向当前任务 (Steer)">
                     插队
@@ -1190,17 +1237,6 @@
             <div class="sm-policy-section-title">行为与硬门禁策略</div>
             <div class="sm-behavior-grid">
               <div class="sm-behavior-field">
-                <label class="sm-behavior-label" for="sm-behavior-reasoning-select">推理深度（Reasoning Effort）</label>
-                <select id="sm-behavior-reasoning-select" class="sm-settings-host-select" aria-label="选择 Super Master 推理深度">
-                  <option value="auto">自动（跟随模型默认）</option>
-                  <option value="low">低（快速响应）</option>
-                  <option value="medium">中（均衡）</option>
-                  <option value="high">高（默认·推荐）</option>
-                  <option value="xhigh">极高（深度规划）</option>
-                </select>
-                <p class="mcp-settings-hint">控制思考深度；不支持该参数的模型或宿主会自动降级。</p>
-              </div>
-              <div class="sm-behavior-field">
                 <label class="sm-behavior-label" for="sm-behavior-local-edit-select">本机编辑权限（硬门禁）</label>
                 <select id="sm-behavior-local-edit-select" class="sm-settings-host-select" aria-label="选择 Super Master 本机编辑权限">
                   <option value="orchestrate_only">纯编排·禁写代码（默认·硬门禁）</option>
@@ -1289,7 +1325,7 @@
     </div>
 
     <script src="/qr.js?v=20261209aq" defer></script>
-    <script src="/queue-manager.js?v=20261212stability1" defer></script>
+    <script src="/queue-manager.js?v=20261214queuerecover1" defer></script>
     <script src="/game-audio-controls.js?v=20261212stop1" defer></script>
     <script src="/werewolf-audio.js?v=20261212sandbox3" defer></script>
     <script src="/werewolf-stage.js?v=20261212stop1" defer></script>
@@ -1298,6 +1334,6 @@
     <script src="/azure-auth.js?v=20261213hosttooltip1" defer></script>
     <script src="/github-auth.js?v=20261214centralclient3" defer></script>
     <script src="/decision-inbox.js?v=20261213leadtriage2" defer></script>
-    <script src="/app.js?v=20261214asktelemetry3" defer></script>
+    <script src="/app.js?v=20261214asktelemetry4" defer></script>
   </body>
 </html>

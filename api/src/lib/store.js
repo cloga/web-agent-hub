@@ -70,12 +70,46 @@ function contextPressurePatch(session, message) {
   };
 }
 
+function sanitizeRecoveryMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const interruptedTurnId = sanitizeId(raw.interruptedTurnId);
+  const sourceTurnId = sanitizeId(raw.sourceTurnId);
+  const sourceMessageId = sanitizeId(raw.sourceMessageId);
+  const reason = ['mid_turn', 'orphan', 'pre_start_retries_exhausted', 'pre_start_auto_retry'].includes(raw.reason)
+    ? raw.reason : '';
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(raw.failurePhase) ? raw.failurePhase : '';
+  if (!interruptedTurnId && !reason) return null;
+  return {
+    ...(interruptedTurnId ? { interruptedTurnId } : {}),
+    ...(sourceTurnId ? { sourceTurnId } : {}),
+    ...(sourceMessageId ? { sourceMessageId } : {}),
+    ...(reason ? { reason } : {}),
+    ...(failurePhase ? { failurePhase } : {}),
+    ...(typeof raw.zeroSideEffect === 'boolean' ? { zeroSideEffect: raw.zeroSideEffect } : {}),
+    ...(Number.isInteger(Number(raw.autoRetryCount)) && Number(raw.autoRetryCount) >= 0
+      ? { autoRetryCount: Math.min(10, Math.floor(Number(raw.autoRetryCount))) } : {}),
+    ...(typeof raw.canResume === 'boolean' ? { canResume: raw.canResume } : {}),
+    ...(typeof raw.paused === 'boolean' ? { paused: raw.paused } : {}),
+    ...(raw.notBeforeAt ? { notBeforeAt: String(raw.notBeforeAt).slice(0, 40) } : {}),
+    ...(raw.pausedAt ? { pausedAt: String(raw.pausedAt).slice(0, 40) } : {}),
+  };
+}
+
 function messageExecutionMeta(message) {
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(message.failurePhase)
+    ? message.failurePhase : '';
+  const recoveryMeta = sanitizeRecoveryMeta(message.recoveryMeta);
+  const executionMode = typeof message.executionMode === 'string' && message.executionMode.trim()
+    ? message.executionMode.trim().slice(0, 24) : '';
   return {
     ...(typeof message.durationMs === 'number' && Number.isFinite(message.durationMs)
       && message.durationMs >= 0 && message.durationMs <= 86400000
       ? { durationMs: Math.round(message.durationMs) } : {}),
     ...(typeof message.timedOut === 'boolean' ? { timedOut: message.timedOut } : {}),
+    ...(failurePhase ? { failurePhase } : {}),
+    ...(typeof message.zeroSideEffect === 'boolean' ? { zeroSideEffect: message.zeroSideEffect } : {}),
+    ...(recoveryMeta ? { recoveryMeta } : {}),
+    ...(executionMode ? { executionMode } : {}),
   };
 }
 
@@ -1242,6 +1276,10 @@ class MemoryStore {
       ...(message.superMasterVerificationMeta && typeof message.superMasterVerificationMeta === 'object'
         ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
         : {}),
+      ...(message.role === 'system' && message.hidden === true ? { hidden: true } : {}),
+      ...(message.reasoningMeta && typeof message.reasoningMeta === 'object' && !Array.isArray(message.reasoningMeta)
+        ? { reasoningMeta: message.reasoningMeta }
+        : {}),
       createdAt: message.createdAt || new Date().toISOString(),
     };
     if (existingIdx >= 0) {
@@ -1252,7 +1290,7 @@ class MemoryStore {
     this.messages.set(sessionId, list);
     if (existingIdx >= 0 || (list.length > 1 && compareMessages(list.at(-2), entry) > 0)) list.sort(compareMessages);
     await this.mutateSession(sessionId, (latest) => ({ patch: {
-      lastMessagePreview: entry.content.slice(0, 100),
+      ...(!entry.hidden ? { lastMessagePreview: entry.content.slice(0, 100) } : {}),
       messageSeq: Math.max(latest.messageSeq || 0, seq),
       messageCount: list.length,
       ...(existingIdx < 0 ? contextPressurePatch(latest, entry) : {}),
@@ -2848,13 +2886,14 @@ class AzureStorageStore {
     let seq = explicitSeq;
     const contentText = String(message.content || '');
     const preview = contentText.slice(0, 100);
+    const hidden = message.role === 'system' && message.hidden === true;
     if (!seq) {
       const { result: allocatedSeq } = await this.mutateSession(sessionId, (latest) => {
         const nextSeq = (Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0) + 1;
         return {
           patch: {
             messageSeq: nextSeq,
-            lastMessagePreview: preview,
+            ...(!hidden ? { lastMessagePreview: preview } : {}),
           },
           result: nextSeq,
         };
@@ -2903,6 +2942,10 @@ class AzureStorageStore {
       ...(message.superMasterVerificationMeta && typeof message.superMasterVerificationMeta === 'object'
         ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
         : {}),
+      ...(hidden ? { hidden: true } : {}),
+      ...(message.reasoningMeta && typeof message.reasoningMeta === 'object' && !Array.isArray(message.reasoningMeta)
+        ? { reasoningMeta: message.reasoningMeta }
+        : {}),
       createdAt,
     };
     const rowKey = `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
@@ -2940,7 +2983,7 @@ class AzureStorageStore {
       await this.mutateSession(sessionId, (latest) => ({
         patch: {
           messageSeq: Math.max(Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0, seq),
-          lastMessagePreview: preview,
+          ...(!entry.hidden ? { lastMessagePreview: preview } : {}),
         },
       }));
     }

@@ -73,6 +73,13 @@ test('concurrent callbacks enqueue one hidden Super Master turn, without a paren
   });
   const order = await store.createWorkOrder(owner.sessionId, {
     workOrderId: 'wo', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
+    title: 'password=synthetic-secret ' + 't'.repeat(200),
+    prompt: 'Keep the original authorized objective. Bearer synthetic-secret ' + 'p'.repeat(2000),
+    acceptanceCriteria: Array(12).fill('secret=synthetic-secret ' + 'a'.repeat(250)),
+    configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    nodes: { worker: { status: 'blocked', resultPreview: 'r'.repeat(610), error: 'e'.repeat(410),
+      latestAppendPreview: 'a'.repeat(610) } },
+    appends: [{ appendId: 'first' }, { appendId: 'last', status: 'blocked', content: 'c'.repeat(510) }],
   });
   let dispatches = 0;
   await Promise.all(Array.from({ length: 12 }, async () => {
@@ -81,6 +88,18 @@ test('concurrent callbacks enqueue one hidden Super Master turn, without a paren
       store, order: next, buildRunnerContext: async () => ({}), authorizeRunner: async () => true,
       dispatch: async (storage, hostId, envelope, { authorizeDispatch }) => {
         assert.equal(await authorizeDispatch(), true);
+        const packet = JSON.parse(envelope.payload.prompt.match(/<untrusted_triage_packet[^>]*>\n([\s\S]*?)\n<\/untrusted_triage_packet>/)[1]);
+        const context = packet.orderContext;
+        assert.equal(context.title.length, 160);
+        assert.equal(context.projectRepo, 'org/repo');
+        assert.equal(context.promptSummary.length, 1800);
+        assert.match(context.promptSummary, /original authorized objective/);
+        assert.equal(context.acceptanceCriteria.length, 10);
+        assert.equal(context.acceptanceCriteria[0].length, 220);
+        assert.deepEqual(context.latestNodeDeliveries, [{ hostId: 'worker', status: 'blocked',
+          resultPreview: 'r'.repeat(600), error: 'e'.repeat(400), latestAppendPreview: 'a'.repeat(600) }]);
+        assert.deepEqual(context.latestAppend, { appendId: 'last', status: 'blocked', content: 'c'.repeat(500) });
+        assert.doesNotMatch(JSON.stringify(context), /synthetic-secret/);
         dispatches++;
         await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
       },
@@ -109,6 +128,111 @@ test('ownerless or expired triage closes without reporting active work or raisin
     assert.equal(closed.verificationAlertPending, false);
     assert.equal(classifyWorkOrder(closed), 'completed_digest');
   }
+});
+
+test('concurrent expired triage closes and hands back once to the current parent', async () => {
+  const store = new MemoryStore();
+  await store.createSession({ sessionId: 'old', hostId: 'old-host', memberId: 'owner', isSuperMaster: true });
+  await store.createSession({ sessionId: 'current', hostId: 'current-host', memberId: 'owner', isSuperMaster: true });
+  await store.updateSession('old', { archivedAt: new Date().toISOString(), nextSessionId: 'current' });
+  const order = await store.createWorkOrder('old', { workOrderId: 'wo', status: 'blocked',
+    ownerKind: 'super_master', nodes: { worker: { error: 'token=synthetic-secret' } } });
+  const { workOrder } = await recordLeadTriage(store, order, { failureKey: 'expired', reason: 'failure',
+    now: new Date(0).toISOString() });
+  let dispatches = 0;
+  const wake = (authorizeRunner) => wakeLeadTriage({
+    store, order: workOrder, authorizeRunner, buildRunnerContext: async () => ({ policy: { localEditPolicy: 'orchestrate_only' } }),
+    dispatch: async (storage, hostId, envelope, { authorizeDispatch, requireDurability }) => {
+      assert.equal(requireDurability, true);
+      assert.equal(await authorizeDispatch(), true);
+      assert.equal(hostId, 'current-host');
+      assert.equal(envelope.payload.deliveryMode, 'queue');
+      assert.equal(envelope.payload.executionMode, 'readonly');
+      assert.match(envelope.payload.prompt, /get_task_status/);
+      assert.doesNotMatch(envelope.payload.prompt, /synthetic-secret/);
+      dispatches++;
+      await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+    },
+  });
+  await wake(async () => false);
+  assert.equal(dispatches, 0);
+  await Promise.all(Array.from({ length: 12 }, () => wake(async () => true)));
+  assert.equal(dispatches, 1);
+  const closed = await store.getWorkOrder('old', 'wo');
+  assert.equal(closed.triageParentHandbackAttempt, 1);
+  assert.equal(classifyWorkOrder(closed), 'completed_digest');
+  const [trigger] = await store.listMessages('current', 10);
+  assert.equal(trigger.superMasterVerificationMeta.kind, 'lead_triage_handback');
+  assert.match(trigger.messageId, /^m_triage_handback_[a-f0-9]{24}$/);
+});
+
+test('wakeLeadTriage redacts and bounds all free-text fields across packet history, verification evidence, and candidates', async () => {
+  const store = new MemoryStore();
+  const owner = await store.createSession({
+    sessionId: 'sm_redact', hostId: 'lead-host', memberId: 'owner', isSuperMaster: true,
+  });
+  const order = await store.createWorkOrder(owner.sessionId, {
+    workOrderId: 'wo_redact', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
+    title: 'token=synthetic-title-secret',
+    prompt: 'Bearer synthetic-prompt-secret',
+    verificationHistory: [
+      {
+        verdict: 'rejected',
+        evidence: 'Authorization: Bearer synthetic-verif-bearer api_key=synthetic-verif-key sig=synthetic-verif-sig https://hooks.example.test/cb?auth=synthetic-verif-query ops@example.test ' + 'v'.repeat(700),
+        attempt: 1,
+        internalDesignReview: {
+          alternative: 'password=synthetic-review-pass ' + 'd'.repeat(500),
+        },
+      },
+    ],
+  });
+  const { workOrder: triaged } = await recordLeadTriage(store, order, {
+    failureKey: 'failed:1:token=synthetic-fkey-secret',
+    reason: 'Bearer synthetic-reason-bearer password=synthetic-reason-pass ' + 'r'.repeat(500),
+    evidence: 'secret=synthetic-hist-secret cookie=synthetic-cookie https://api.example.test/x?token=synthetic-query ' + 'h'.repeat(700),
+  });
+  await store.mutateWorkOrder(owner.sessionId, 'wo_redact', (latest) => ({
+    patch: {
+      triageHistory: latest.triageHistory.map((entry) => ({
+        ...entry,
+        investigationEvidence: 'api-key=synthetic-inv-key ' + 'i'.repeat(700),
+      })),
+    },
+  }));
+  const current = await store.getWorkOrder(owner.sessionId, 'wo_redact');
+  let dispatchedPacket = null;
+  await wakeLeadTriage({
+    store,
+    order: current,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({
+      recoveryCandidates: [
+        { hostId: 'worker-a', online: true, adapterType: 'dsh', reason: 'token=synthetic-cand-token ' + 'c'.repeat(300) },
+      ],
+    }),
+    dispatch: async (storage, hostId, envelope) => {
+      dispatchedPacket = JSON.parse(envelope.payload.prompt.match(/<untrusted_triage_packet[^>]*>\n([\s\S]*?)\n<\/untrusted_triage_packet>/)[1]);
+      await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+    },
+  });
+  assert.ok(dispatchedPacket, 'Packet should be dispatched');
+  const storedMessages = await store.listMessages(current.triageWakeSessionId || (await store.getWorkOrder(owner.sessionId, 'wo_redact')).triageWakeSessionId, 10);
+  const combined = `${JSON.stringify(dispatchedPacket)}\n${JSON.stringify(storedMessages)}`;
+  for (const leaked of [
+    'synthetic-title-secret', 'synthetic-prompt-secret', 'synthetic-verif-bearer', 'synthetic-verif-key',
+    'synthetic-verif-sig', 'synthetic-verif-query', 'ops@example.test', 'synthetic-review-pass', 'synthetic-fkey-secret',
+    'synthetic-reason-bearer', 'synthetic-reason-pass', 'synthetic-hist-secret', 'synthetic-cookie',
+    'synthetic-query', 'synthetic-inv-key', 'synthetic-cand-token',
+  ]) {
+    assert.ok(!combined.includes(leaked), `Packet leaked credential-shaped value: ${leaked}`);
+  }
+  assert.ok(dispatchedPacket.reason.length <= 400);
+  assert.ok(dispatchedPacket.history[0].reason.length <= 400);
+  assert.ok(dispatchedPacket.history[0].evidence.length <= 600);
+  assert.ok(dispatchedPacket.history[0].investigationEvidence.length <= 600);
+  assert.ok(dispatchedPacket.verificationHistory[0].evidence.length <= 600);
+  assert.ok(dispatchedPacket.verificationHistory[0].internalDesignReview.alternative.length <= 400);
+  assert.ok(dispatchedPacket.recoveryCandidates[0].reason.length <= 200);
 });
 
 test('workspace-only revocation denies triage access even with host access', async () => {
