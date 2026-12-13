@@ -323,7 +323,7 @@ test('continuation prioritizes canCreatePr=true over idle canCreatePr=false on b
   const triageResult = await triage.run({
     leadTriageSessionId: 'triage-child',
     hosts: [
-      { hostId: 'japaneast0116', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false },
+      { hostId: 'non-pr-node', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false },
       { hostId: 'pr-ready-node', online: true, activeTurnsCount: 4, matchedWorkspaceCanCreatePr: true },
     ],
   });

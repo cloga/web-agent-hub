@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { TERMINAL_STATUSES } = require('./workOrderInbox');
 
 const DEFAULT_WORK_ORDER_TIMEOUT_MS = 10 * 60 * 1000;
 const MIN_WORK_ORDER_TIMEOUT_MS = 30 * 1000;
@@ -9,6 +10,7 @@ const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000;
 const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
 const MAX_WORK_ORDER_OFFLINE_GRACE_MS = 24 * 60 * 60 * 1000;
 const AUTO_DEDUP_WINDOW_MS = 60 * 1000;
+const WORK_ORDER_DISPATCH_HEADER = '[群聊派单执行指令]';
 
 const HIGH_RISK_ACTION_PATTERNS = [
   { id: 'force_push', regex: /\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|-f\b)/i },
@@ -146,6 +148,144 @@ function summarizeWorkOrder(workOrder) {
   };
 }
 
+function isActiveWorkOrderForStatus(wo) {
+  const status = String(wo.status || '').toLowerCase();
+  return !TERMINAL_STATUSES.has(status)
+    || (!wo.humanResolvedAt && status !== 'stopped' && (wo.verificationReworkPending === true
+      || ['pending_delivery', 'pending_verification', 'preparing', 'verifying', 'reworking'].includes(wo.verificationStatus)))
+    || (Array.isArray(wo.appends) && wo.appends.some(
+      (append) => append && [WORK_ORDER_APPEND_STATUSES.QUEUED, WORK_ORDER_APPEND_STATUSES.RUNNING].includes(append.status),
+    ));
+}
+
+function appendResultOrdering(appends) {
+  const turns = new Set(appends.map((append) => append.turnId).filter(Boolean));
+  const completions = new Set(appends.map((append) => append.completedAt).filter(Boolean));
+  return {
+    turns,
+    // Both append completion and append liveness reconciliation can overwrite this timestamp.
+    overwroteNodeCompletion: (node) => completions.has(node.completedAt)
+      || (node.status === WORK_ORDER_NODE_STATUSES.OFFLINE && turns.has(node.turnId)),
+  };
+}
+
+function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
+  const { acceptanceCriteria, ...summary } = summarizeWorkOrder(wo);
+  const appends = Array.isArray(wo.appends) ? wo.appends.filter(Boolean) : [];
+  const nodeEntries = Object.entries(wo.nodes || {}).filter(([, node]) => node);
+  const clip = (value) => String(value || '').slice(0, 240);
+  const ref = ({ roomId, workOrderId }) => ({ roomId, workOrderId });
+  const time = (entry) => entry.completedAt || entry.updatedAt || entry.startedAt || entry.createdAt || '';
+  const { overwroteNodeCompletion } = appendResultOrdering(appends);
+  const candidates = [
+    ...appends.slice().reverse().map((entry) => ({ entry, resultAt: time(entry) })),
+    ...nodeEntries.map(([id, entry]) => ({
+      entry,
+      resultAt: originalResultTimes.get(id)
+        || (overwroteNodeCompletion(entry) ? (entry.startedAt || wo.createdAt || '') : time(entry)),
+    })),
+  ];
+  const latest = (field, timestamp) => candidates.reduce((best, candidate) => (
+    candidate.entry[field] && (!best || timestamp(candidate) > timestamp(best)) ? candidate : best
+  ), null)?.entry[field];
+  const executionMode = wo.executionMode || summary.executionMode;
+  const status = wo.status || summary.status;
+  const title = clip(summary.title);
+  return {
+    workOrderId: wo.workOrderId,
+    roomId: wo.roomId,
+    title,
+    status,
+    taskType: wo.taskType,
+    executionMode,
+    verificationStatus: wo.verificationStatus,
+    verificationAttempts: summary.verificationAttempts,
+    headSha: wo.headSha,
+    targetHostIds: Array.isArray(wo.targetHostIds) ? wo.targetHostIds : nodeEntries.map(([id]) => id),
+    createdAt: wo.createdAt,
+    updatedAt: wo.updatedAt,
+    stoppedAt: wo.stoppedAt,
+    pendingHumanApproval: wo.pendingHumanApproval === true,
+    humanResolvedAt: wo.humanResolvedAt,
+    ...(wo.continuationOf ? { continuationOf: ref(wo.continuationOf) } : {}),
+    ...(wo.pivotRoot ? { pivotRoot: ref(wo.pivotRoot) } : {}),
+    summary: { ...summary, title, status, executionMode, acceptanceCriteriaCount: acceptanceCriteria?.length || 0 },
+    appendCount: summary.appendCount,
+    activeAppendCount: summary.activeAppendCount,
+    latestAppendStatus: summary.latestAppendStatus,
+    latestResultPreview: clip(latest('resultPreview', ({ resultAt }) => resultAt)),
+    latestError: clip(latest('error', ({ entry }) => time(entry))),
+    nodes: Object.fromEntries(nodeEntries.map(([id, node]) => [id, {
+      hostId: node.hostId || id,
+      displayName: clip(node.displayName),
+      status: node.status,
+      execSessionId: node.execSessionId,
+      startedAt: node.startedAt,
+      completedAt: node.completedAt,
+      error: clip(node.error),
+    }])),
+  };
+}
+
+async function compactStoredWorkOrderForStatus(store, wo) {
+  const nodes = Object.entries(wo.nodes || {}).filter(([, node]) => node?.resultPreview);
+  const appends = Array.isArray(wo.appends) ? wo.appends.filter(Boolean) : [];
+  if (!nodes.length || typeof store.listMessagePage !== 'function'
+    || (nodes.length === 1 && !appends.some((append) => append.resultPreview))) return compactWorkOrderForStatus(wo);
+  const { turns, overwroteNodeCompletion } = appendResultOrdering(appends);
+  const originalResultTimes = new Map();
+  for (const [id, node] of nodes) {
+    if (!node.execSessionId || !overwroteNodeCompletion(node)) continue;
+    const resultAt = await findOriginalNodeResultTime(store, node, turns);
+    if (resultAt) originalResultTimes.set(id, resultAt);
+  }
+  return compactWorkOrderForStatus(wo, originalResultTimes);
+}
+
+async function findOriginalNodeResultTime(store, node, appendTurns) {
+  const sessionId = node.execSessionId;
+  const session = await store.getSession(sessionId);
+  if (session === null) return '';
+  const originalTurn = node.turnId && !appendTurns.has(node.turnId) ? node.turnId : '';
+  const receipts = new Map();
+  const seenCursors = new Set();
+  let before = '';
+  for (;;) {
+    let page;
+    try {
+      page = await store.listMessagePage(sessionId, { limit: 100, before });
+    } catch (error) {
+      // The legacy Azure count initializer can dereference a null mutation result after deletion.
+      const countInitializationRace = !Number.isInteger(session.messageCount) && error instanceof TypeError
+        && error.message === "Cannot read properties of null (reading 'messageCount')";
+      if ((error.statusCode === 404 || error.message === 'Cannot read messages for a missing session.' || countInitializationRace)
+        && (await store.getSession(sessionId)) === null) return '';
+      throw error;
+    }
+    if (!page) {
+      if ((await store.getSession(sessionId)) === null) return '';
+      throw new Error('Work order execution history cursor is missing.');
+    }
+    for (let index = page.messages.length - 1; index >= 0; index--) {
+      const { turnId, role, content, status, createdAt } = page.messages[index];
+      if (!turnId || appendTurns.has(turnId) || (originalTurn && turnId !== originalTurn)) continue;
+      if (role === 'assistant' && status !== 'failed' && createdAt
+        && createdAt >= (node.startedAt || '') && createdAt <= node.completedAt) {
+        if (originalTurn) return createdAt;
+        if (!receipts.has(turnId)) receipts.set(turnId, createdAt);
+      }
+      // If an append replaced the node's turn ID, correlate the receipt with its dispatch.
+      if (!originalTurn && role === 'user' && content?.startsWith(`${WORK_ORDER_DISPATCH_HEADER}\n`) && receipts.has(turnId)) {
+        return receipts.get(turnId);
+      }
+    }
+    if (!page.hasMore) return '';
+    before = page.nextBeforeCursor;
+    if (!before || seenCursors.has(before)) throw new Error('Work order execution history cursor did not advance.');
+    seenCursors.add(before);
+  }
+}
+
 function executionModeLabel(mode) {
   if (mode === 'readonly') return '只读分析';
   if (mode === 'autopilot') return '允许修改 · Autopilot';
@@ -182,7 +322,7 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
   const snap = (workOrder && workOrder.configSnapshot) || {};
   const execMode = snap.executionMode || 'hitl';
   const lines = [
-    `[群聊派单执行指令]`,
+    WORK_ORDER_DISPATCH_HEADER,
     `来源群聊：${roomTitle || 'Group Chat'}`,
     `派单标题：${(workOrder && workOrder.title) || '派单任务'}`,
     `执行模式：${executionModeLabel(execMode)}`,
@@ -546,6 +686,9 @@ module.exports = {
   formatOfflineGraceDuration,
   deriveWorkOrderStatus,
   summarizeWorkOrder,
+  compactWorkOrderForStatus,
+  compactStoredWorkOrderForStatus,
+  isActiveWorkOrderForStatus,
   executionModeLabel,
   buildWorkOrderPrompt,
   buildWorkOrderAppendPrompt,

@@ -12,6 +12,7 @@ import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 import { inspectGitWorkspace, cloneManagedRepo, resolveGitSshClient } from '../../shared/gitRepo.mjs';
 import { formatCapabilityPackSyncError, inspectCapabilityPackDir, syncCapabilityPacks } from '../../shared/capabilityPacks.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { isPermissionAllowedUnderLocalEditPolicy, isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 import { resolveSkillDirectories, scanSkillBudget, createCopilotRunner } from '../src/runner.mjs';
 import { sanitizeRelayText } from '../src/sanitize.mjs';
 import { buildCopilotWorkerRelease } from '../scripts/build-release.mjs';
@@ -24,6 +25,62 @@ function temporary(t) {
 }
 
 const unavailableGh = async () => { throw Object.assign(new Error('gh unavailable'), { code: 'ENOENT' }); };
+
+test('restricted tool policy admits code search and GitHub Actions queries only', () => {
+  for (const policy of ['readonly', 'orchestrate_only']) {
+    for (const toolName of ['lexical_code_search', 'semantic_code_search']) {
+      assert.equal(isToolAllowedUnderLocalEditPolicy(toolName, policy), true, toolName);
+      assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'mcp', serverName: toolName, toolName }, policy), true, toolName);
+    }
+    for (const toolName of ['actions_list', 'actions_get']) {
+      for (const prefix of ['github-mcp-server-', 'github_', 'mcp__github-mcp-server__', 'mcp__github__']) {
+        assert.equal(isToolAllowedUnderLocalEditPolicy(prefix + toolName, policy), true, prefix + toolName);
+      }
+      const request = { kind: 'mcp', serverName: 'github-mcp-server', toolName };
+      assert.equal(isPermissionAllowedUnderLocalEditPolicy(request, policy), true, toolName);
+      for (const flag of [{ readOnly: false }, { managedApprovalRequired: true }, { requestSandboxBypass: true }]) {
+        assert.equal(isPermissionAllowedUnderLocalEditPolicy({ ...request, ...flag }, policy), false);
+      }
+    }
+    for (const toolName of ['actions_run_trigger', 'rerun_workflow', 'cancel_workflow', 'delete_workflow_run', 'get_workflow_dispatch',
+      'actions_create', 'actions_get_extra', 'create_issue', 'update_issue', 'merge_pull_request', 'push_files']) {
+      assert.equal(isToolAllowedUnderLocalEditPolicy(`github-mcp-server-${toolName}`, policy), false, toolName);
+      assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'mcp', serverName: 'github-mcp-server', toolName, readOnly: true }, policy), false, toolName);
+    }
+    for (const toolName of ['powershell', 'edit', 'task', 'run_dynamic_workflow', 'sql']) {
+      assert.equal(isToolAllowedUnderLocalEditPolicy(toolName, policy), false, toolName);
+      assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName }, policy), false, toolName);
+    }
+  }
+});
+
+test('get_task_status defaults to compact lists and preserves full detail and actor context', async () => {
+  const bridge = new WebAgentHubBridge({ hubUrl: 'https://example.test', hostId: 'test', hostToken: 'test', runner: {} });
+  const tool = bridge.buildSuperMasterToolSpecs({ sessionId: 's_master', sourceMessageId: 'm_source' })
+    .find(({ name }) => name === 'get_task_status');
+  bridge._hubApiRequest = async (method, path) => ({ ok: true, data: { method, path } });
+  const cases = [
+    [{}, 's_master/work-orders', { compact: '1', limit: '15' }],
+    [{ roomId: 's_room', status: 'active', limit: 3 }, 's_room/work-orders', { compact: '1', status: 'active', limit: '3' }],
+    [{ compact: false, status: 'terminal' }, 's_master/work-orders', { status: 'terminal', limit: '15' }],
+    [{ workOrderId: 'wo_one' }, 's_master/work-orders/wo_one', {}],
+    [{ workOrderId: 'wo_one', compact: true, status: 'all', limit: 2 }, 's_master/work-orders/wo_one', { compact: '1' }],
+  ];
+  assert.deepEqual(tool.parameters.properties.status?.enum, ['active', 'terminal', 'all']);
+  for (const [args, path, query] of cases) {
+    const result = await tool.execute(args);
+    const url = new URL(result.path, 'https://example.test');
+    assert.equal(result.method, 'GET');
+    assert.equal(url.pathname, `/api/sessions/${path}`);
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      ...query, sourceMessageId: 'm_source', superMasterSessionId: 's_master',
+    });
+  }
+  const legacyTool = bridge.buildMasterToolSpecs({ sessionId: 's_room', sourceMessageId: 'm_source' })
+    .find(({ name }) => name === 'hub_get_task_status');
+  const legacy = await legacyTool.execute();
+  assert.equal(legacy.path, '/api/sessions/s_room/work-orders?sourceMessageId=m_source');
+});
 
 function gitConfigEntries(env) {
   return Array.from({ length: Number(env.GIT_CONFIG_COUNT || 0) }, (_, index) =>
@@ -699,7 +756,7 @@ test('SSH authentication cache separates workspaces with identical relative iden
   assert.equal(handshakes, 2);
 });
 
-test('a previously verified SSH workspace rechecks its effective push target before reporting readiness', async (t) => {
+test('a previously verified SSH workspace rechecks its effective push target before reporting readiness', { timeout: 120000 }, async (t) => {
   const dir = temporary(t);
   const git = resolveGitExecutable();
   const run = (...args) => execFileSync(git, ['-C', dir, ...args], { stdio: 'ignore' });
@@ -708,10 +765,14 @@ test('a previously verified SSH workspace rechecks its effective push target bef
   run('config', 'core.sshCommand', 'ssh');
   const nested = path.join(dir, 'nested');
   fs.mkdirSync(nested);
-  const opts = { probeSsh: async ({ cwd }) => {
-    assert.equal(fs.realpathSync(cwd), fs.realpathSync(dir));
-    return 'example-owner';
-  } };
+  const opts = {
+    // Bound the fixture as a whole; per-command timers can mask push-target classification.
+    timeoutMs: 0,
+    probeSsh: async ({ cwd }) => {
+      assert.equal(fs.realpathSync(cwd), fs.realpathSync(dir));
+      return 'example-owner';
+    },
+  };
   assert.equal((await inspectGitWorkspace(nested, opts)).canGitPush, true);
   for (const pushUrl of ['git@github.com:example-owner/repo..name.git', 'ssh://git@github.com:443/example-owner/project.git']) {
     run('remote', 'set-url', '--push', 'origin', pushUrl);
