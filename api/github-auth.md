@@ -63,10 +63,8 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   context rather than silently switching accounts if the owner binding has changed.
 
 Rejected: cloud OAuth/CLI execution, credential storage, command-claim routes, and process-only
-dedup. Host adapter rollout is intentionally separate from this API-only implementation.
-Interop gap: Part1's constructor-static string binding resolver must consume the per-turn projection
-above (or fetch an authorized host context in a future locked protocol). Cloud projection is
-implemented; host consumption/rollout is not claimed by this API-only change.
+dedup. The Hub distributes only the public identifier; the host performs OAuth and stores
+the resulting credential. Legacy adapters that only advertise local configuration keep using it.
 Browser negotiation is receive-only; old JWT grants expire within one hour. `POST pubsub/command`
 accepts `{hostId,sessionId,type,turnId?,payload}` for only `mcp.list`, `mcp.reconnect`, `turn.cancel`,
 `turn.approval_decision`, `turn.question_answer`, `file.fetch`; returns `202 {ok:true}` or non-2xx

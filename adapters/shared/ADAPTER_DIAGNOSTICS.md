@@ -209,7 +209,7 @@ past the 3600s default hard cap (raised to the base lease if necessary).
 The 600s idle timeout and existing hard-cap configuration remain in force.
 DSH keeps its native runner lifecycle; the Copilot lease setting does not apply.
 
-## GitHub profiles and on-demand login (Part 1)
+## GitHub profiles and on-demand login
 
 `githubAuth.mjs` owns validated, bounded profile IDs and physical directories at
 `~/.web-agent-hub/gh-profiles/<profileId>`. Directory junctions, credential-file
@@ -221,11 +221,12 @@ Background status probes require `gh auth status --no-refresh` (verified with
 gh 2.107.0). If the installed CLI rejects the flag, authentication stays
 unverified; the adapters do not retry with automatic credential refresh enabled.
 Remote login uses the [GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)
-without starting the GitHub CLI login command. Register an OAuth app for the
-deployment, enable Device Flow, and set its public client ID in the host adapter
-environment as `HUB_GITHUB_OAUTH_CLIENT_ID`. No client secret is needed. An
-unconfigured or older host cannot start remote login through the Hub. Existing profiles can
-still be refreshed or used with no client ID.
+without starting the GitHub CLI login command. Register an OAuth app, enable Device
+Flow, and save its public Client ID once in the Owner's **GitHub 多账号治理** settings.
+Copilot Worker and DSH advertise `supportsRemoteClientId` after updating and receive
+the public ID only for a login request. No client secret is needed. An adapter
+can still use its host-local `HUB_GITHUB_OAUTH_CLIENT_ID` when the Hub does not
+send an ID. Existing profiles can be refreshed or used without any Client ID.
 
 The adapter verifies the newly authorized account with `GET /user` before
 atomically writing its single account to the named profile's `hosts.yml`.
