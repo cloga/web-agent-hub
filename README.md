@@ -367,9 +367,13 @@ technical evidence stays in folded, sectioned text. Retry/recheck prepares a
 lineage-preserving Super Master draft, never sends automatically or asks for
 credentials. Mobile tabs remain outside the independently scrolling card list.
 `POST /api/super-master/work-orders/bulk-resolve` accepts
-`{ scope: 'stale' | 'ids', workOrderIds?: string[], note?: string }`.
+`{ scope: 'stale' | 'ids', idempotencyKey: string, workOrderIds?: string[], note?: string }`.
 Member/Owner and execution-node ACL apply; historical cleanup is confirmed,
 idempotent and audited, and never claims verification or bypasses execution gates.
+Stale cleanup includes stopped circuit breakers with a visible, dispatched successor, but not pending
+approval, login, credential, L3, cost, or product/safety decisions. In Needs Decision, select eligible stopped
+orders to archive in batches of up to 100; retries use the same batch IDs and key.
+Stale cleanup retries keep the original selection and remaining-count snapshot.
 
 The orchestrator prompt prioritizes toolchain/push readiness and same-repository
 delivery history over idleness. For user-repairable node gaps it calls for healthy

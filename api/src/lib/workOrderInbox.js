@@ -1,7 +1,7 @@
 'use strict';
 
 const { hasHumanBoundary } = require('./humanBoundaryGate');
-const { LEAD_TRIAGE } = require('./leadTriage');
+const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('./leadTriage');
 
 const TERMINAL_STATUSES = new Set([
   'done', 'completed', 'partial', 'blocked', 'offline', 'timed_out', 'failed',
@@ -9,8 +9,13 @@ const TERMINAL_STATUSES = new Set([
 ]);
 const BUCKETS = Object.freeze(['needs_decision', 'in_flight', 'completed_digest']);
 const COUNT_KEYS = { needs_decision: 'needsDecision', in_flight: 'inFlight', completed_digest: 'completedDigest' };
+const REQUIRED_HUMAN_BLOCKERS = new Set([
+  'interactive_auth', 'new_secret_or_credential', 'l3_human_approval', 'cost_or_cloud_resource', 'product_or_safety_policy',
+]);
 const FAILURE_STATUSES = new Set(['failed', 'blocked', 'timed_out', 'error']);
 const DAY_MS = 24 * 60 * 60 * 1000;
+const INBOX_DISPATCH_CONFIRMED = Symbol('inboxDispatchConfirmed');
+const INBOX_SUCCESSOR = Symbol('inboxSuccessor');
 
 function isInternalWorkOrder(order) {
   return /^(legacy_sm_verify_|sm_verify_)/.test(order.workOrderId || '')
@@ -27,6 +32,20 @@ function hasLiveWork(order) {
   return isWorkOrderActive(order) || order.verificationReworkPending === true
     || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)
     || (order.humanDecisions || []).some((decision) => decision.status === 'pending');
+}
+
+function hasPendingWorkOrderApproval(order) {
+  return Boolean(order.pendingHumanApproval || order.pendingApproval);
+}
+
+function requiresHumanDecision(order) {
+  return hasPendingWorkOrderApproval(order) || REQUIRED_HUMAN_BLOCKERS.has(order.escalationMeta?.blockerCategory);
+}
+
+function isStoppedUserWorkOrder(order) {
+  return !isInternalWorkOrder(order) && TERMINAL_STATUSES.has(order.status) && !hasLiveWork(order)
+    && order.triageState !== LEAD_TRIAGE && !['pending_delivery', 'reworking'].includes(order.verificationStatus)
+    && !Object.values(order.nodes || {}).some((node) => ['queued', 'running'].includes(node?.status));
 }
 
 function failureReferenceTime(order) {
@@ -55,12 +74,20 @@ function classifyWorkOrder(order) {
   const terminal = TERMINAL_STATUSES.has(status);
   if ((order.stoppedAt || verification === 'stopped') && !order.pendingHumanApproval) return 'completed_digest';
   if (hasLiveWork(order)) return 'in_flight';
-  if (order.supersededBy && terminal) return 'completed_digest';
-  if (order.humanResolvedAt || order.autoArchivedReason === 'superseded') return 'completed_digest';
+  if (order.humanResolvedAt) return 'completed_digest';
   if (verification === 'verified' && !order.pendingHumanApproval) return 'completed_digest';
-  if (hasHumanBoundary(order)) return 'needs_decision';
+  const humanBoundary = hasInboxHumanBoundary(order);
+  if (humanBoundary && requiresHumanDecision(order)) return 'needs_decision';
+  if (order.autoArchivedReason === 'superseded') return 'completed_digest';
+  if (humanBoundary) return 'needs_decision';
   if (order.triageState === LEAD_TRIAGE && verification !== 'verified') return 'in_flight';
   return terminal || verification === 'verified' ? 'completed_digest' : 'in_flight';
+}
+
+function hasInboxHumanBoundary(order) {
+  // Retirement overwrites the verification status used by the legacy rework gate.
+  return hasHumanBoundary(order.supersededBy && order.verificationStatus === 'superseded'
+    ? { ...order, verificationStatus: 'escalated' } : order);
 }
 
 function repository(order) {
@@ -83,7 +110,43 @@ function similarTitle(a, b) {
 }
 
 function isFailedHistory(order) {
-  return FAILURE_STATUSES.has(order.status) || ['failed', 'blocked', 'escalated'].includes(order.verificationStatus);
+  return FAILURE_STATUSES.has(order.status)
+    || ['failed', 'blocked', 'escalated', 'superseded', LEAD_TRIAGE_INCOMPLETE].includes(order.verificationStatus);
+}
+
+function successorDispatchState(order) {
+  if (order.continuationDispatchPending === true
+    || (order.automationMeta && order.automationDispatchComplete !== true)) return false;
+  if (order.verificationStatus === 'verified' || ['completed', 'done', 'verified'].includes(order.status)) return true;
+  if (Object.values(order.nodes || {}).some((node) => node?.execSessionId && node.turnId && node.completedAt
+    && (node.status === 'completed' || node.resultPreview || node.effectiveModel))) return true;
+  // Dispatch replay can finish by skipping nodes that went offline before enqueue.
+  if (!TERMINAL_STATUSES.has(order.status)
+    && (order.continuationDispatchPending === false || order.automationDispatchComplete === true)) return true;
+  return null;
+}
+
+function canHaveInboxSuccessor(order) {
+  return isStoppedUserWorkOrder(order) && !requiresHumanDecision(order) && isFailedHistory(order);
+}
+
+function matchesInboxSuccessor(source, candidate) {
+  if (candidate.roomId === source.roomId && candidate.workOrderId === source.workOrderId) return false;
+  const candidateTime = Date.parse(candidate.createdAt);
+  const sourceTime = Date.parse(source.createdAt);
+  const lineage = candidate.continuationOf;
+  const replacement = source.supersededBy;
+  if ((replacement?.roomId === candidate.roomId && replacement?.workOrderId === candidate.workOrderId)
+    || (lineage?.roomId === source.roomId && lineage?.workOrderId === source.workOrderId)) {
+    return candidateTime >= sourceTime;
+  }
+  if (!(candidateTime > sourceTime)) return false;
+  const repo = repository(source);
+  if (!repo || repo !== repository(candidate)) return false;
+  if (!['queued', 'running', 'partial', 'completed', 'done', 'verified'].includes(candidate.status)
+    && candidate.verificationStatus !== 'verified') return false;
+  return (typeof source.dispatchKey === 'string' && source.dispatchKey.trim() && source.dispatchKey === candidate.dispatchKey)
+    || similarTitle(source.title, candidate.title);
 }
 
 // Callers must supply only records visible to the same member; hidden continuations are not evidence.
@@ -93,27 +156,20 @@ function projectWorkOrderInbox(orders, now = Date.now()) {
     // Projection hints from an older broadcast must never outlive a new execution.
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionBrief, inboxLabel, ...raw } = order;
     const result = { ...raw };
-    const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
-    if (stopped && isFailedHistory(raw)) {
-      const successor = visible.filter((candidate) => {
-        if (candidate === order || !(Date.parse(candidate.createdAt) > Date.parse(raw.createdAt))) return false;
-        const lineage = candidate.continuationOf;
-        if (lineage?.roomId === raw.roomId && lineage?.workOrderId === raw.workOrderId) return true;
-        if (!repository(raw) || repository(raw) !== repository(candidate)) return false;
-        if (!['running', 'completed', 'done', 'verified'].includes(candidate.status) && candidate.verificationStatus !== 'verified') return false;
-        return (typeof raw.dispatchKey === 'string' && raw.dispatchKey.trim() && raw.dispatchKey === candidate.dispatchKey)
-          || similarTitle(raw.title, candidate.title);
-      }).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+    if (canHaveInboxSuccessor(raw)) {
+      const successor = visible.filter((candidate) => (successorDispatchState(candidate) ?? candidate[INBOX_DISPATCH_CONFIRMED])
+        && matchesInboxSuccessor(raw, candidate)).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
       if (successor) {
         result.autoArchivedReason = 'superseded';
         result.supersededByWorkOrderId = successor.workOrderId;
+        result[INBOX_SUCCESSOR] = { roomId: successor.roomId, workOrderId: successor.workOrderId };
       } else if (FAILURE_STATUSES.has(raw.status) && !raw.escalationMeta
-        && !hasHumanBoundary(raw) && Number(now) - failureReferenceTime(raw) > DAY_MS) result.autoArchivedReason = 'stale';
+        && !hasInboxHumanBoundary(raw)
+        && !(raw.verificationStatus === 'escalated' && (Number(raw.verificationAttempts) >= 2 || raw.verificationAlertPending))
+        && Number(now) - failureReferenceTime(raw) > DAY_MS) result.autoArchivedReason = 'stale';
     }
     result.bucket = classifyWorkOrder(result, now);
-    result.staleEligible = stopped && !hasHumanBoundary(raw)
-      && !(raw.verificationStatus === 'escalated' && Number(raw.verificationAttempts) >= 2)
-      && (result.autoArchivedReason === 'stale' || result.autoArchivedReason === 'superseded');
+    result.staleEligible = result.autoArchivedReason === 'stale' || result.autoArchivedReason === 'superseded';
     if (result.autoArchivedReason === 'stale') result.inboxLabel = '历史记录已过期';
     if (result.bucket === 'needs_decision') result.decisionBrief = buildDecisionBrief(result);
     return result;
@@ -173,17 +229,20 @@ function buildDecisionBrief(order) {
 function workOrderInboxState(order, now = Date.now(), projection = null) {
   const pending = (order.humanDecisions || []).find((decision) => decision.status === 'pending');
   const projected = projection || (order.bucket === 'completed_digest' && order.autoArchivedReason === 'superseded'
-    && order.supersededByWorkOrderId && !hasLiveWork(order)
+    && order.supersededByWorkOrderId && isStoppedUserWorkOrder(order) && !requiresHumanDecision(order)
     ? order : projectWorkOrderInbox([order], now)[0]);
+  const triaging = projected?.bucket === 'in_flight' && order.triageState === LEAD_TRIAGE;
   return {
     bucket: projected?.bucket || 'completed_digest',
+    inboxStateUpdatedAt: order.updatedAt || order.createdAt || '',
     autoArchivedReason: projected?.autoArchivedReason || '',
     supersededByWorkOrderId: projected?.supersededByWorkOrderId || '',
     staleEligible: projected?.staleEligible === true,
+    bulkArchiveEligible: isStoppedUserWorkOrder(order) && !hasPendingWorkOrderApproval(order) && !order.humanResolvedAt,
     failureReferenceAt: Number.isFinite(failureReferenceTime(order)) ? new Date(failureReferenceTime(order)).toISOString() : '',
     ...(projected?.decisionBrief ? { decisionBrief: projected.decisionBrief } : {}),
-    ...(projected?.bucket === 'in_flight' && order.triageState === LEAD_TRIAGE
-      ? { triageState: LEAD_TRIAGE, triageReason: order.triageReason || '' } : {}),
+    triageState: triaging ? LEAD_TRIAGE : '',
+    triageReason: triaging ? order.triageReason || '' : '',
     pendingHumanDecision: pending ? {
       requestedByMemberId: pending.memberId, action: pending.action, note: pending.note,
       roomId: order.roomId, idempotencyKey: pending.id,
@@ -238,6 +297,6 @@ function humanDecisionStateError(order, body, projected = order) {
 module.exports = {
   BUCKETS, classifyWorkOrder, countWorkOrderBuckets, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, projectWorkOrderInbox, buildDecisionBrief,
-  hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
-  failureReferenceTime,
+  hasLiveWork, hasHumanBoundary, hasPendingWorkOrderApproval, isStoppedUserWorkOrder, successorDispatchState, TERMINAL_STATUSES,
+  failureReferenceTime, INBOX_DISPATCH_CONFIRMED, INBOX_SUCCESSOR, canHaveInboxSuccessor, matchesInboxSuccessor,
 };

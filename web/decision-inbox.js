@@ -1,6 +1,11 @@
 (function (root) {
   'use strict';
 
+  const BULK_LIMIT = 100;
+  const TERMINAL = new Set(['done', 'completed', 'partial', 'blocked', 'offline', 'timed_out', 'failed',
+    'error', 'stopped', 'cancelled', 'canceled']);
+  const LEGACY_HUMAN_BLOCKERS = new Set(['l3_human_approval', 'interactive_auth', 'new_secret_or_credential',
+    'host_offline_unreachable', 'self_heal_exhausted']);
   const TABS = [
     ['needs_decision', '待你拍板', 'needsDecision'],
     ['in_flight', '自动推进中', 'inFlight'],
@@ -61,15 +66,32 @@
   function inboxOrders(orders) {
     return orders.filter((order) => !/^(?:legacy_sm_verify_|sm_verify_)/.test(order.workOrderId || '')
       && order.recoveredFromSession !== true).map((order) => {
-      const active = ['running', 'queued', 'preparing', 'retrying'].includes(order.status)
+      // Only a projection tied to the current snapshot outranks cached raw fields.
+      if (order.bucket && order.inboxStateUpdatedAt?.length
+        && order.inboxStateUpdatedAt === (order.updatedAt || order.createdAt)) return order;
+      const active = ['running', 'queued', 'preparing', 'retrying', 'reworking', 'verifying'].includes(order.status)
         || order.verificationReworkPending
-        || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
+        || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)
+        || order.appends?.some(({ status }) => status === 'queued' || status === 'running')
+        || order.pendingHumanDecision || order.humanDecisions?.some(({ status }) => status === 'pending');
+      const verification = order.verificationStatus;
+      const stopped = (order.stoppedAt || verification === 'stopped') && !order.pendingHumanApproval;
+      // Realtime snapshots can inherit an older bucket from the cached ledger row.
+      if (stopped) return { ...order, bucket: 'completed_digest' };
+      if (active) return { ...order, bucket: 'in_flight' };
       if (!active && (order.humanResolvedAt || order.autoArchivedReason)) return { ...order, bucket: 'completed_digest' };
       if (order.triageState === 'needs_lead_triage' && !order.pendingHumanApproval && !order.stoppedAt
-        && !order.supersededBy && !['verified', 'stopped'].includes(order.verificationStatus)) {
+        && !order.supersededByWorkOrderId && !['verified', 'stopped'].includes(order.verificationStatus)) {
         return { ...order, bucket: 'in_flight' };
       }
-      return order;
+      if (!order.inboxStateUpdatedAt && order.bucket && order.bucket !== 'in_flight') return order;
+      const humanBoundary = order.pendingHumanApproval || order.escalationTier === 'needs_human_decision'
+        || (!Object.hasOwn(order, 'escalationTier') && (LEGACY_HUMAN_BLOCKERS.has(order.escalationMeta?.blockerCategory)
+          || (order.escalationMeta?.reworkFailed === true && (verification === 'escalated'
+            || (verification === 'superseded' && order.supersededBy)))));
+      const bucket = verification === 'verified' && !order.pendingHumanApproval ? 'completed_digest'
+        : humanBoundary ? 'needs_decision' : TERMINAL.has(order.status) ? 'completed_digest' : 'in_flight';
+      return { ...order, bucket };
     });
   }
 
@@ -102,6 +124,7 @@
       this.messages = new Map();
       this.expanded = new Set();
       this.previousNeeds = 0;
+      this.archiveSelection = new Set();
     }
 
     render(orders, { focusWorkOrderId = '' } = {}) {
@@ -156,7 +179,13 @@
         Number(Boolean(a.humanAckAt)) - Number(Boolean(b.humanAckAt))
         || String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
       ));
-      if (this.bulkPending || this.bulkRequestKey || counts.needsDecision >= 2 || visible.some((order) => order.autoArchivedReason)) {
+      const selectable = (order) => this.selected === 'needs_decision' && order.bulkArchiveEligible === true;
+      const ids = visible.filter(selectable).map((order) => order.workOrderId);
+      if (this.selected === 'needs_decision' && !this.archiveRequest && !this.bulkPending) {
+        this.archiveSelection = new Set(ids.filter((id) => this.archiveSelection.has(id)));
+      }
+      if (this.bulkPending || this.bulkRequestKey || counts.needsDecision >= 2 || visible.some((order) => order.autoArchivedReason)
+        || orders.some((order) => order.staleEligible && !order.humanResolvedAt)) {
         const cleanup = element('div', 'inbox-cleanup');
         const button = element('button', 'btn-secondary inbox-cleanup-button', '批量清理历史项');
         button.type = 'button'; button.dataset.bulkResolve = 'stale'; button.disabled = Boolean(this.bulkPending);
@@ -168,7 +197,13 @@
         const message = element('p', 'inbox-feedback', this.bulkMessage);
         message.setAttribute('role', 'status'); this.list.append(message);
       }
-      for (const order of visible) this.list.append(this.card(order));
+      const archiveInputs = new Map();
+      this.syncArchiveControls = null;
+      if (this.selected === 'needs_decision' && (ids.length || this.archiveRequest)) {
+        this.renderArchiveToolbar(ids, archiveInputs);
+      }
+      for (const order of visible) this.list.append(this.card(order, selectable(order) ? archiveInputs : null));
+      this.syncArchiveControls?.();
       if (!visible.length) this.list.append(element('p', 'mcp-settings-empty', '此栏暂无工单。'));
       if (focusKey) {
         const input = [...this.list.querySelectorAll('[data-inbox-input]')].find((node) => node.dataset.inboxInput === focusKey);
@@ -176,7 +211,40 @@
       }
     }
 
-    card(order) {
+    renderArchiveToolbar(ids, inputs) {
+      const toolbar = element('div', 'inbox-cleanup');
+      const allLabel = element('label', 'inbox-archive-check sm-ledger-item-meta');
+      const all = element('input');
+      all.type = 'checkbox';
+      allLabel.append(all, element('span', '', '全选本页已停止项'));
+      if (ids.length) toolbar.append(allLabel);
+      const button = element('button', 'btn-secondary inbox-cleanup-button');
+      button.type = 'button'; button.dataset.bulkResolve = 'ids';
+      button.addEventListener('click', () => this.bulkResolve('ids'));
+      toolbar.append(button, element('span', 'sm-ledger-item-meta',
+        ids.length > BULK_LIMIT ? '超过 100 条将分批提交；不标记验收通过' : '仅归档，不标记验收通过'));
+      this.syncArchiveControls = () => {
+        const count = this.archiveSelection.size;
+        const blocked = Boolean(this.bulkPending || this.archiveRequest);
+        const selectedHere = ids.filter((id) => this.archiveSelection.has(id)).length;
+        all.checked = ids.length > 0 && selectedHere === ids.length;
+        all.indeterminate = selectedHere > 0 && !all.checked;
+        all.disabled = blocked;
+        for (const [id, input] of inputs) {
+          input.checked = this.archiveSelection.has(id);
+          input.disabled = blocked;
+        }
+        button.disabled = Boolean(this.bulkPending || !count);
+        button.textContent = `${this.archiveRequest && !this.bulkPending ? '重试批量归档' : '批量归档所选'} (${count})`;
+      };
+      all.addEventListener('change', () => {
+        this.archiveSelection = new Set(all.checked ? ids : []);
+        this.syncArchiveControls();
+      });
+      this.list.append(toolbar);
+    }
+
+    card(order, archiveInputs) {
       const key = `${order.roomId}:${order.workOrderId}`;
       const card = element('article', `sm-ledger-item inbox-card is-${order.bucket}`);
       card.dataset.ledgerWoId = order.workOrderId;
@@ -185,11 +253,25 @@
       const head = element('div', 'sm-ledger-item-head');
       const brief = briefFor(order);
       const safeTitle = String(order.title || '').replace(/\b(?:wo_|sm_verify_|legacy_sm_verify_)[\w-]*|\b[a-f0-9]{7,64}\b/gi, '').trim();
+      if (archiveInputs) {
+        const label = element('label', 'inbox-archive-check');
+        const input = element('input');
+        input.type = 'checkbox';
+        input.setAttribute('aria-label', `选择归档：${safeTitle || '待处理任务'}`);
+        input.addEventListener('change', () => {
+          if (input.checked) this.archiveSelection.add(order.workOrderId);
+          else this.archiveSelection.delete(order.workOrderId);
+          this.syncArchiveControls();
+        });
+        archiveInputs.set(order.workOrderId, input);
+        label.append(input);
+        head.append(label);
+      }
       head.append(element('h4', 'sm-ledger-item-title', safeTitle || '待处理任务'));
       const triaging = order.bucket === 'in_flight' && order.triageState === 'needs_lead_triage';
       const label = triaging ? '自治排障中' : order.bucket === 'needs_decision' ? brief.badgeLabel
         : order.humanResolvedAt ? '人工归档 · 非自动验收'
-          : order.autoArchivedReason === 'superseded' || order.supersededByWorkOrderId || order.supersededBy ? '已由新任务接替'
+          : order.autoArchivedReason === 'superseded' || order.supersededByWorkOrderId ? '已由新任务接替'
             : order.autoArchivedReason === 'stale' ? '历史异常（已过期）'
               : order.verificationStatus === 'escalated'
                 ? order.bucket === 'completed_digest' ? '已归档' : STATUS[order.status] || '系统自动推进中'
@@ -367,37 +449,69 @@
       }
     }
 
-    async bulkResolve() {
+    async bulkResolve(scope = 'stale') {
       if (this.bulkPending) return;
-      if (!this.confirm('确定批量关闭历史项？仅归档已过期的旧异常或已由新任务接替的终态记录；不会关闭执行中、登录待办或待审批任务，也不会标记验收通过。')) return;
-      this.bulkRequestKey ||= `bulk_${crypto.randomUUID()}`;
-      this.bulkPending = true; this.bulkMessage = '正在清理历史项…'; this.render(this.orders);
+      const byIds = scope === 'ids';
+      const count = this.archiveSelection.size;
+      if (byIds && !count) return;
+      if (!this.confirm(byIds
+        ? `确定归档 ${count} 条已停止工单？仅归档，不会标记验收通过。`
+        : '确定批量关闭历史项？仅归档已过期的旧异常或已由新任务接替的终态记录；不会关闭执行中、登录待办或待审批任务，也不会标记验收通过。')) return;
+      const progress = { resolvedCount: 0, alreadyResolvedCount: 0, syncPending: false };
+      const totals = byIds ? (this.archiveProgress ||= progress) : progress;
+      const clearRequest = () => {
+        if (byIds) {
+          this.archiveRequest = null;
+          this.archiveProgress = null;
+          this.archiveSelection.clear();
+        } else this.bulkRequestKey = '';
+      };
+      this.bulkPending = true;
+      this.bulkMessage = byIds ? '正在归档所选工单…' : '正在清理历史项…';
+      this.render(this.orders);
       try {
-        const result = await this.api('/api/super-master/work-orders/bulk-resolve', {
-          method: 'POST', timeoutMs: 45000,
-          body: JSON.stringify({ scope: 'stale', note: '用户从任务看板批量关闭历史项', idempotencyKey: this.bulkRequestKey }),
-        });
-        if (!Array.isArray(result?.workOrders) || !Number.isSafeInteger(result.resolvedCount) || result.resolvedCount < 0
-          || !Number.isSafeInteger(result.remainingCount) || result.remainingCount < 0) {
-          throw new Error('Invalid bulk cleanup response');
-        }
-        for (const order of result.workOrders) this.onUpdate(order);
-        this.bulkMessage = `已关闭 ${result.resolvedCount} 条历史项；当前决策任务不受影响。`;
-        if (result.alreadyResolvedCount) this.bulkMessage += ` 另有 ${result.alreadyResolvedCount} 条已归档。`;
+        let result;
+        do {
+          const payload = byIds ? (this.archiveRequest ||= {
+            scope, workOrderIds: [...this.archiveSelection].slice(0, BULK_LIMIT),
+            note: '用户在任务台账批量归档已停止项', idempotencyKey: `bulk_${crypto.randomUUID()}`,
+          }) : {
+            scope, note: '用户从任务看板批量关闭历史项', idempotencyKey: this.bulkRequestKey ||= `bulk_${crypto.randomUUID()}`,
+          };
+          result = await this.api('/api/super-master/work-orders/bulk-resolve', {
+            method: 'POST', timeoutMs: 45000, body: JSON.stringify(payload),
+          });
+          if (!Array.isArray(result?.workOrders) || !Number.isSafeInteger(result.resolvedCount) || result.resolvedCount < 0
+            || !Number.isSafeInteger(result.remainingCount) || result.remainingCount < 0) {
+            throw new Error('Invalid bulk cleanup response');
+          }
+          for (const order of result.workOrders) this.onUpdate(order);
+          totals.resolvedCount += result.resolvedCount;
+          totals.alreadyResolvedCount += result.alreadyResolvedCount || 0;
+          totals.syncPending ||= result.syncPending;
+          if (byIds) {
+            for (const id of payload.workOrderIds) this.archiveSelection.delete(id);
+            this.archiveRequest = null;
+          }
+        } while (byIds && this.archiveSelection.size);
+        this.bulkMessage = byIds ? `已归档 ${totals.resolvedCount} 条所选工单，未标记验收通过。`
+          : `已关闭 ${totals.resolvedCount} 条历史项；当前决策任务不受影响。`;
+        if (totals.alreadyResolvedCount) this.bulkMessage += ` 另有 ${totals.alreadyResolvedCount} 条已归档。`;
         if (result.remainingCount) this.bulkMessage += ` 还有 ${result.remainingCount} 条历史项，可再次清理。`;
-        if (result.syncPending) this.bulkMessage += ' 实时同步延迟，其他页面可能稍后才看到更新。';
-        this.bulkRequestKey = '';
+        if (totals.syncPending) this.bulkMessage += ' 实时同步延迟，其他页面可能稍后才看到更新。';
+        clearRequest();
       } catch (error) {
-        const count = Number.isSafeInteger(error.data?.resolvedCount) && error.data.resolvedCount > 0
-          ? `本次已关闭 ${error.data.resolvedCount} 条。` : '';
-        const needsNewConfirmation = error.status === 403 || error.status === 409;
-        if (needsNewConfirmation) this.bulkRequestKey = '';
+        const partial = Number.isSafeInteger(error.data?.resolvedCount) && error.data.resolvedCount > 0 ? error.data.resolvedCount : 0;
+        const completed = totals.resolvedCount + partial;
+        const needsNewConfirmation = error.status === 403 || error.status === 409 || (byIds && [400, 404].includes(error.status));
+        if (needsNewConfirmation) clearRequest();
         const reason = error.code === 'TIMEOUT' ? '请求超时，服务端可能仍在处理'
-          : error.status === 403 ? '部分记录已不可访问'
+          : [403, 404].includes(error.status) ? '部分记录已不可访问'
+          : error.status === 400 ? '服务器拒绝了本次选择'
           : error.status === 409 ? '部分记录状态已变化，需要重新核对'
           : '暂时无法确认服务端结果';
         const next = needsNewConfirmation ? '请核对台账后重新确认清理。' : '可重试同一次清理，不会重复归档。';
-        this.bulkMessage = `清理未完成：${reason}。${count}${next}`;
+        this.bulkMessage = `${byIds ? '归档' : '清理'}未完成：${reason}。${completed ? `本次已关闭 ${completed} 条。` : ''}${next}`;
       } finally {
         try {
           this.render(this.orders);

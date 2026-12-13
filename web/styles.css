@@ -9194,6 +9194,9 @@ body.msg-sheet-open {
 }
 .inbox-cleanup-button:not(:disabled):hover { background: var(--surface); border-color: var(--accent); }
 .inbox-cleanup-button:disabled { opacity: 0.6; cursor: not-allowed; }
+.inbox-archive-check { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; }
+.inbox-card .inbox-archive-check { justify-content: center; min-width: 36px; flex: 0 0 auto; }
+.inbox-archive-check input { accent-color: var(--accent); }
 .inbox-evidence-heading { color: var(--text); font-size: 12px; margin: 12px 0 4px; }
 .inbox-control-planes, .inbox-anchors { display: flex; flex-wrap: wrap; gap: 6px 12px; min-width: 0; font-size: 12px; }
 .inbox-control-tag { color: var(--text-muted); overflow-wrap: anywhere; }

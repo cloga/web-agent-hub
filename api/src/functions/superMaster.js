@@ -55,8 +55,8 @@ const { CATEGORIES, summarizeAnomalies, recordAnomaly } = require('../lib/anomal
 const { PRESETS, BOUNDARY, buildReflection } = require('../lib/autonomousPatrol');
 const {
   BUCKETS, classifyWorkOrder, countWorkOrderBuckets, workOrderInboxState, validateHumanDecision, humanDecisionStateError,
-  isInternalWorkOrder, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
-  failureReferenceTime,
+  isInternalWorkOrder, projectWorkOrderInbox, hasPendingWorkOrderApproval, isStoppedUserWorkOrder, successorDispatchState,
+  failureReferenceTime, INBOX_DISPATCH_CONFIRMED, INBOX_SUCCESSOR, canHaveInboxSuccessor, matchesInboxSuccessor,
 } = require('../lib/workOrderInbox');
 
 // In-process notification waiters so single-instance / test runs resolve immediately on reply
@@ -326,6 +326,14 @@ function canAccessWorkOrder(member, order, nodeMap) {
   return workOrderTargetIds(order).every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
 }
 
+function inboxRecordOrder(session, order) {
+  return {
+    ...order, roomId: session.sessionId,
+    ownerKind: session.isSuperMaster || order.ownerKind === 'super_master' ? 'super_master' : 'room',
+    projectRepo: order.projectRepo || order.configSnapshot?.projectRepo || session.projectRepo || '',
+  };
+}
+
 async function loadInboxRecords(store, member, nodeMap) {
   const { workOrdersByOwner } = await loadAccessibleWorkOrders(store, member, nodeMap);
   const records = [];
@@ -335,18 +343,38 @@ async function loadInboxRecords(store, member, nodeMap) {
       const key = `${ownerSession.sessionId}/${wo?.workOrderId}`;
       if (!wo?.workOrderId || seen.has(key) || isInternalWorkOrder(wo) || !canAccessWorkOrder(member, wo, nodeMap)) continue;
       seen.add(key);
-      records.push({ ownerSession, order: {
-        ...wo, roomId: ownerSession.sessionId,
-        ownerKind: ownerSession.isSuperMaster || wo.ownerKind === 'super_master' ? 'super_master' : 'room',
-        projectRepo: wo.projectRepo || wo.configSnapshot?.projectRepo || ownerSession.projectRepo || '',
-      } });
+      records.push({ ownerSession, order: inboxRecordOrder(ownerSession, wo) });
     }
   }
   return records;
 }
 
-function projectInboxRecords(records, now = Date.now()) {
-  const projected = projectWorkOrderInbox(records.map(({ order }) => order), now);
+async function confirmInboxSuccessorDispatches(store, candidates, sources) {
+  // A planned node is saved before its turn is enqueued; check the outbox or its delivery receipt.
+  const eligible = sources.filter(canHaveInboxSuccessor);
+  const ambiguous = candidates.filter((order) => successorDispatchState(order) === null
+    && eligible.some((source) => matchesInboxSuccessor(source, order)));
+  for (let i = 0; i < ambiguous.length; i += 8) {
+    await Promise.all(ambiguous.slice(i, i + 8).map(async (order) => {
+      for (const [hostId, node] of Object.entries(order.nodes || {})) {
+        if (!node?.execSessionId || !node.turnId) continue;
+        const queued = await store.getPendingTurn(hostId, node.turnId);
+        const active = queued?.sessionId === node.execSessionId ? null
+          : (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId];
+        const delivered = queued?.sessionId === node.execSessionId
+          || (active?.hostId === hostId && active.deliveredAt);
+        if (!delivered) continue;
+        order[INBOX_DISPATCH_CONFIRMED] = true;
+        break;
+      }
+    }));
+  }
+}
+
+async function projectInboxRecords(store, records, now = Date.now()) {
+  const orders = records.map(({ order }) => order);
+  await confirmInboxSuccessorDispatches(store, orders, orders);
+  const projected = projectWorkOrderInbox(orders, now);
   const byKey = new Map(projected.map((order) => [`${order.roomId}/${order.workOrderId}`, order]));
   return records.map((record) => ({ ...record, projection: byKey.get(`${record.order.roomId}/${record.order.workOrderId}`) }));
 }
@@ -434,7 +462,7 @@ async function handleSuperMasterWorkOrders(request, context) {
   try {
     const store = getStore();
     const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-    const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap), Date.parse(generatedAt));
+    const records = await projectInboxRecords(store, await loadInboxRecords(store, member, nodeMap), Date.parse(generatedAt));
     const orders = [];
     const accessibleOrders = [];
     for (const { ownerSession, order: wo, projection } of records) {
@@ -474,7 +502,7 @@ async function handleSuperMasterWorkOrders(request, context) {
 
 async function broadcastHumanDecision(workOrder, context, memberIds, signal) {
   // Supersession evidence is member-scoped; shared broadcasts must not expose a hidden successor.
-  const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionBrief, ...sharedOrder } = workOrder;
+  const { bucket, autoArchivedReason, supersededByWorkOrderId, supersededBy, staleEligible, decisionBrief, ...sharedOrder } = workOrder;
   const sessions = new Set([workOrder.roomId, workOrder.dispatchedBySuperMasterSessionId].filter(Boolean));
   const groups = [
     ...[...sessions].map((sessionId) => [sessionGroup(sessionId), sessionId]),
@@ -556,25 +584,21 @@ async function sendBulkResolutionNotifications(store, member, orders, context, s
 
 async function contextualInboxOrder(store, member, nodeMap, session, latest) {
   const records = await loadInboxRecords(store, member, nodeMap);
-  const order = {
-    ...latest, roomId: session.sessionId,
-    ownerKind: session.isSuperMaster || latest.ownerKind === 'super_master' ? 'super_master' : 'room',
-    projectRepo: latest.projectRepo || latest.configSnapshot?.projectRepo || session.projectRepo || '',
-  };
-  const others = records.filter((record) => record.order.roomId !== order.roomId || record.order.workOrderId !== order.workOrderId);
-  return projectWorkOrderInbox([...others.map((record) => record.order), order])
-    .find((record) => record.roomId === order.roomId && record.workOrderId === order.workOrderId);
+  const order = inboxRecordOrder(session, latest);
+  const candidates = canHaveInboxSuccessor(order)
+    ? records.map((record) => record.order).filter((candidate) => matchesInboxSuccessor(order, candidate)) : [];
+  await confirmInboxSuccessorDispatches(store, candidates, [order]);
+  return projectWorkOrderInbox([order, ...candidates])[0];
 }
 
 function bulkStateError(order, projection, scope) {
-  if (isInternalWorkOrder(order) || hasLiveWork(order) || !TERMINAL_STATUSES.has(order.status)
-    || (order.humanDecisions || []).some((decision) => decision.status === 'pending')) {
+  if (!isStoppedUserWorkOrder(order)) {
     return { status: 409, code: 'WORK_ORDER_STILL_ACTIVE', error: 'Only stopped user work orders can be archived.' };
   }
-  if (scope === 'stale' && (!projection?.staleEligible || hasHumanBoundary(order))) {
+  if (scope === 'stale' && !projection?.staleEligible) {
     return { status: 409, code: 'STALE_SCOPE_INELIGIBLE', error: 'This order requires review and cannot be archived as stale.' };
   }
-  if (order.pendingHumanApproval) {
+  if (hasPendingWorkOrderApproval(order)) {
     return { status: 409, code: 'APPROVAL_PENDING', error: 'Review the pending approval individually.' };
   }
   return null;
@@ -586,6 +610,33 @@ function bulkReviewedState(order) {
     order.verificationAttempts, order.humanDecisionVersion, order.nodes, order.targets, order.appends,
     order.escalationMeta, order.pendingHumanApproval, order.continuationOf, order.humanResolvedAt,
   ])).digest('hex');
+}
+
+async function loadReservedBulkRecords(store, member, nodeMap, selection) {
+  const sessions = new Map();
+  const records = [];
+  for (const { roomId, workOrderId } of selection) {
+    if (!sessions.has(roomId)) sessions.set(roomId, await store.getSession(roomId));
+    const ownerSession = sessions.get(roomId);
+    if (!ownerSession || [VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(ownerSession.sessionRole)
+      || !(ownerSession.kind === 'room' || ownerSession.isSuperMaster)
+      || !canMemberAccessSessionRecord(member, ownerSession, nodeMap)) continue;
+    const order = await store.getWorkOrder(roomId, workOrderId);
+    if (order?.roomId === roomId && !isInternalWorkOrder(order) && canAccessWorkOrder(member, order, nodeMap)) {
+      records.push({ ownerSession, order: inboxRecordOrder(ownerSession, order) });
+    }
+  }
+  return records;
+}
+
+async function reservedStaleProjection(store, member, nodeMap, session, latest, successor) {
+  const order = inboxRecordOrder(session, latest);
+  const standalone = projectWorkOrderInbox([order])[0];
+  if (standalone?.staleEligible || !successor || !canHaveInboxSuccessor(order)) return standalone;
+  const [record] = await loadReservedBulkRecords(store, member, nodeMap, [successor]);
+  if (!record) return standalone;
+  await confirmInboxSuccessorDispatches(store, [record.order], [order]);
+  return projectWorkOrderInbox([order, record.order])[0];
 }
 
 async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
@@ -609,13 +660,17 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
   let store, failure, remainingCount = 0;
   try {
     store = getStore();
-    const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-    const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap));
     const fingerprint = JSON.stringify([body.scope, [...(body.workOrderIds || [])].sort(), (body.note || '').trim()]);
     let reservation = await store.getBulkResolveRequest(member.memberId, body.idempotencyKey);
     if (reservation && reservation.fingerprint !== fingerprint) {
       return { status: 409, jsonBody: { code: 'IDEMPOTENCY_CONFLICT', error: 'Use a new request key for a different archive request.' } };
     }
+    const staleRetry = body.scope === 'stale' && !!reservation;
+    const nodeMap = new Map((staleRetry && !reservation.selection.length ? [] : await store.listAgentNodes())
+      .map((node) => [node.agentId, node]));
+    const visible = staleRetry ? await loadReservedBulkRecords(store, member, nodeMap, reservation.selection)
+      : await loadInboxRecords(store, member, nodeMap);
+    const records = body.scope === 'stale' && !staleRetry ? await projectInboxRecords(store, visible) : visible;
     const previousDecision = (order) => (order.humanDecisions || []).find((decision) => (
       decision.source === 'bulk_resolve' && decision.id === body.idempotencyKey && decision.memberId === member.memberId
     ));
@@ -624,12 +679,10 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
       return { status: 409, jsonBody: { code: 'IDEMPOTENCY_CONFLICT', error: 'Use a new request key for a different archive request.' } };
     }
     let selected;
-    const reservedNoops = reservation?.selection.filter((entry) => entry.alreadyResolved
-      && !replay.some(({ order }) => order.roomId === entry.roomId && order.workOrderId === entry.workOrderId)).length || 0;
-    if (replay.length && body.scope === 'ids' && replay.length + reservedNoops !== body.workOrderIds.length) {
+    if (!reservation && replay.length && body.scope === 'ids' && replay.length !== body.workOrderIds.length) {
       return { status: 409, jsonBody: {
         code: 'BULK_RESOLVE_INCOMPLETE', error: 'The previous batch only partially completed. Refresh and explicitly confirm the remaining records with a new request key.',
-        alreadyResolvedCount: replay.length + reservedNoops, remainingCount: body.workOrderIds.length - replay.length - reservedNoops, refreshRequired: true,
+        alreadyResolvedCount: replay.length, remainingCount: body.workOrderIds.length - replay.length, refreshRequired: true,
       } };
     }
     if (reservation) {
@@ -663,10 +716,11 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
     }
     if (!reservation) {
       reservation = await store.reserveBulkResolveRequest(member.memberId, body.idempotencyKey, {
-        fingerprint,
-        selection: selected.map(({ order }) => ({
+        fingerprint, remainingCount,
+        selection: selected.map(({ order, projection }) => ({
           roomId: order.roomId, workOrderId: order.workOrderId,
           reviewedState: bulkReviewedState(order), alreadyResolved: !!order.humanResolvedAt,
+          ...(projection?.[INBOX_SUCCESSOR] ? { successor: projection[INBOX_SUCCESSOR] } : {}),
         })),
       });
     }
@@ -680,8 +734,7 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
       selected.push({ ...record, reserved: entry });
     }
     if (body.scope === 'stale') {
-      remainingCount = records.filter(({ projection }) => projection.staleEligible && !projection.humanResolvedAt
-        && !reservation.selection.some((entry) => entry.roomId === projection.roomId && entry.workOrderId === projection.workOrderId)).length;
+      remainingCount = reservation.remainingCount ?? 0;
     }
     for (const { ownerSession, order: reviewed, reserved } of selected) {
       const claim = await store.mutateWorkOrder(reviewed.roomId, reviewed.workOrderId, async (latest) => {
@@ -698,7 +751,9 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
           return { abort: true, result: { alreadyResolved: true } };
         }
         if (reserved.alreadyResolved) return { abort: true, result: { alreadyResolved: true } };
-        const projection = body.scope === 'stale' ? await contextualInboxOrder(store, member, freshNodes, session, latest) : null;
+        const projection = body.scope !== 'stale' ? null : staleRetry
+          ? await reservedStaleProjection(store, member, freshNodes, session, latest, reserved.successor)
+          : await contextualInboxOrder(store, member, freshNodes, session, latest);
         const stateError = bulkStateError(latest, projection, body.scope);
         if (stateError) return { abort: true, result: { error: stateError } };
         if (latest.humanResolvedAt) return { abort: true, result: { alreadyResolved: true } };
@@ -726,8 +781,8 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
       if (claim.result?.alreadyResolved) alreadyResolvedCount++;
       else resolvedCount++;
       notifications.push({ roomId: reviewed.roomId, workOrderId: reviewed.workOrderId });
-      const freshNodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-      const projection = await contextualInboxOrder(store, member, freshNodes, ownerSession, claim.workOrder);
+      const projection = staleRetry ? null : await contextualInboxOrder(store, member,
+        new Map((await store.listAgentNodes()).map((node) => [node.agentId, node])), ownerSession, claim.workOrder);
       const order = { ...claim.workOrder, ...workOrderInboxState(claim.workOrder, Date.now(), projection) };
       workOrders.push(order);
     }
