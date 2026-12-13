@@ -7,8 +7,9 @@ import { DeltaBatcher } from './deltaBatcher.mjs';
 import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
 import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
-import { cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
+import { clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   ensureWorkspaceDir,
   evaluateApprovalPolicy,
@@ -68,7 +69,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.69',
+    version = '0.2.70',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -247,16 +248,29 @@ export class WebAgentHubBridge {
     this.githubAuth = githubAuthController || createGitHubAuthController({
       logger: this.logger,
       ...githubAuthOptions,
+      onProfileChanged: () => {
+        this._invalidateGitWorkspaceReadiness();
+        setImmediate(() => {
+          if (this.stopped) return;
+          if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
+          else this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
+        }).unref?.();
+      },
       emit: async ({ operationId, ...status }) => {
-        const res = await this.fetchImpl(`${this.hubUrl}/api/github-auth/hosts/${encodeURIComponent(this.hostId)}/operations/${encodeURIComponent(operationId)}/update`, {
-          method: 'POST', headers: this._authHeaders(), body: JSON.stringify(status), signal: AbortSignal.timeout(8000),
-        });
-        if (!res?.ok) throw new Error('GitHub status delivery failed.');
-        if (status.status === 'succeeded') {
-          setImmediate(() => {
-            if (!this.stopped) this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
-          }).unref?.();
+        const url = `${this.hubUrl}/api/github-auth/hosts/${encodeURIComponent(this.hostId)}/operations/${encodeURIComponent(operationId)}/update`;
+        let httpStatus;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const res = await Promise.resolve().then(() => this.fetchImpl(url, {
+            method: 'POST', headers: this._authHeaders(), body: JSON.stringify(status), signal: AbortSignal.timeout(8000),
+          })).catch(() => null);
+          if (res?.ok) return;
+          httpStatus = res?.status;
+          if (res && res.status !== 408 && res.status !== 429 && !(res.status >= 500 && res.status <= 599)) {
+            break;
+          }
+          if (attempt < 2) await sleep(250 * 2 ** attempt);
         }
+        throw Object.assign(new Error('GitHub status delivery failed.'), { httpStatus });
       },
     });
   }
@@ -281,12 +295,27 @@ export class WebAgentHubBridge {
     });
   }
 
+  _invalidateGitWorkspaceReadiness() {
+    clearGitInspectCache();
+    if (this._lastWorkspaceTree) this._lastWorkspaceTree = this._lastWorkspaceTree.map(({ git, ...ws }) => ws);
+  }
+
   async sendHeartbeat() {
     this._notifyActiveSessions();
     if (!this.hubUrl || !this.hostToken || this._heartbeatInFlight) return;
     this._heartbeatInFlight = true;
     const TIMEOUT = Symbol('heartbeat-collect-timeout');
     try {
+      const githubAuth = this.githubAuth.getCached();
+      const readiness = this.getToolchains?.(this.logger);
+      const gitAuthEvidence = JSON.stringify([
+        readiness?.gh, readiness?.ghPrOwners, readiness?.ghActiveProfiles, githubAuth.cliAvailable,
+        githubAuth.profiles.map(({ profileId, status, login }) => [profileId, status, login]),
+      ]);
+      if (this._gitAuthEvidence !== gitAuthEvidence) {
+        this._gitAuthEvidence = gitAuthEvidence;
+        this._invalidateGitWorkspaceReadiness();
+      }
       const [modelsResult, treeResult, mcpResult, scheduledResult, controlPlaneResult] = await Promise.all([
         this.getModels
           ? this._withTimeout(
@@ -360,14 +389,27 @@ export class WebAgentHubBridge {
 
       let ghActiveProfiles;
       if (this.getToolchains) {
-        const readiness = this.getToolchains(this.logger);
-        if (readiness) {
-          const { ghPrOwners, ghActiveProfiles: profiles, ...toolchains } = readiness;
+        if (readiness || githubAuth.cliAvailable) {
+          const { ghPrOwners, ghActiveProfiles: profiles, githubCheckedAt, ...toolchains } = readiness || {};
           ghActiveProfiles = profiles;
+          let owners = ghPrOwners;
+          if ((!readiness || githubCheckedAt < Date.parse(githubAuth.checkedAt)) && githubAuth.cliAvailable) {
+            ghActiveProfiles = { ...profiles };
+            const logins = new Map((owners || []).map((login) => [login.toLowerCase(), login]));
+            for (const profile of githubAuth.profiles) {
+              if (readiness && Date.parse(profile.checkedAt) <= githubCheckedAt) continue;
+              const previous = ghActiveProfiles[profile.profileId];
+              if (previous) logins.delete(previous.toLowerCase());
+              ghActiveProfiles[profile.profileId] = profile.status === 'authenticated' ? profile.login : null;
+            }
+            for (const login of Object.values(ghActiveProfiles)) if (login) logins.set(login.toLowerCase(), login);
+            owners = [...logins.values()].slice(0, 8);
+            toolchains.gh = owners.length ? `auth:${owners[0]}` : 'unauth';
+          }
           controlPlane = { ...controlPlane, toolchains,
-            ...(Array.isArray(ghPrOwners) ? {
-              ghPrOwners,
-              canCreatePr: ghPrOwners.length > 0,
+            ...(Array.isArray(owners) ? {
+              ghPrOwners: owners,
+              canCreatePr: owners.length > 0,
             } : {}),
           };
         } else {
@@ -411,16 +453,20 @@ export class WebAgentHubBridge {
         ...this.activeTurns.keys(),
         ...Array.from(this.sessionQueues.values()).flat().map((env) => env && env.turnId).filter(Boolean),
       ].filter(Boolean))];
-      const githubAuth = this.githubAuth.getCached();
-      const knownProfileIds = new Set(githubAuth.profiles.map((profile) => profile.profileId));
-      const discoveredProfiles = Object.entries(ghActiveProfiles || {})
-        .filter(([profileId, login]) => profileId !== 'default' && login && !knownProfileIds.has(profileId))
-        .map(([profileId, login]) => ({ profileId, login, host: 'github.com', status: 'authenticated' }));
+      const profileMetadata = new Map(githubAuth.profiles.map((profile) => [profile.profileId, profile]));
+      for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
+        if (profileId === 'default') continue;
+        const previous = profileMetadata.get(profileId);
+        if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
+          profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated' });
+        } else if (!login && previous?.status === 'authenticated') {
+          profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required' });
+        }
+      }
       const payload = {
         azureAuth: this.azureAuth.getCached(),
-        githubAuth: discoveredProfiles.length ? {
-          ...githubAuth, cliAvailable: true, profiles: [...githubAuth.profiles, ...discoveredProfiles],
-        } : githubAuth,
+        githubAuth: { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
+          profiles: [...profileMetadata.values()] },
         displayName: this.displayName,
         adapterType: this.adapterType,
         status: busy ? 'busy' : 'online',
@@ -451,9 +497,10 @@ export class WebAgentHubBridge {
       } else {
         const tree = Array.isArray(treeResult) ? treeResult : [];
         this._lastWorkspaceTree = tree;
-        payload.workspaceTree = tree;
+        if (this._githubHeartbeatPending) this._invalidateGitWorkspaceReadiness();
+        payload.workspaceTree = this._lastWorkspaceTree;
       }
-      if (Array.isArray(payload.workspaceTree) && Array.isArray(controlPlane?.ghPrOwners)) {
+      if (Array.isArray(payload.workspaceTree)) {
         payload.workspaceTree = payload.workspaceTree.map((ws) => {
           if (!ws.git) return ws;
           const git = { ...ws.git };
@@ -463,11 +510,21 @@ export class WebAgentHubBridge {
             git.githubProfileReady = Object.hasOwn(ghActiveProfiles, profileId)
               && ghActiveProfiles[profileId]?.toLowerCase() === owner;
           }
-          git.canCreatePr = Boolean(owner) && git.remoteHost === 'github.com'
-            && git.githubProfileReady !== false
-            && controlPlane.ghPrOwners.some((login) => login.toLowerCase() === owner);
-          if (git.canGitPush && !git.canCreatePr) {
-            git.pushHealthReason = [git.pushHealthReason, 'ssh_push_only_no_gh_pr'].filter(Boolean).join('; ').slice(-160);
+          git.canCreatePr = Boolean(owner) && git.remoteHost === 'github.com' && git.githubProfileReady !== false
+            && controlPlane?.ghPrOwners?.some((login) => login.toLowerCase() === owner) === true;
+          if (git.pushTransport === 'ssh') {
+            if (git.sshIdentityVerified !== true || treeResult === TIMEOUT) {
+              git.sshIdentityVerified = false;
+              git.canGitPush = false;
+              if (git.pushHealth === 'ok') {
+                git.pushHealth = 'warning';
+                git.pushHealthReason = 'ssh_identity_unverified';
+              }
+            }
+            const reasons = (git.pushHealthReason || '').split('; ').filter((reason) => reason && reason !== 'ssh_push_only_no_gh_pr');
+            if (git.canGitPush && !git.canCreatePr) reasons.push('ssh_push_only_no_gh_pr');
+            if (reasons.length) git.pushHealthReason = reasons.join('; ').slice(-160);
+            else delete git.pushHealthReason;
           }
           return { ...ws, git };
         });
@@ -503,6 +560,10 @@ export class WebAgentHubBridge {
       this.logger.warn('[web-agent-hub] heartbeat failed:', this._lastHeartbeatError);
     } finally {
       this._heartbeatInFlight = false;
+      if (this._githubHeartbeatPending) {
+        this._githubHeartbeatPending = false;
+        if (!this.stopped) this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
+      }
     }
   }
 

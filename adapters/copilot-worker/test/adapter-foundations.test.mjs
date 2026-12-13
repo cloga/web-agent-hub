@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
-import { inspectGitWorkspace, cloneManagedRepo } from '../../shared/gitRepo.mjs';
+import { inspectGitWorkspace, cloneManagedRepo, resolveGitSshClient } from '../../shared/gitRepo.mjs';
 import { formatCapabilityPackSyncError, inspectCapabilityPackDir, syncCapabilityPacks } from '../../shared/capabilityPacks.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { resolveSkillDirectories, scanSkillBudget, createCopilotRunner } from '../src/runner.mjs';
@@ -340,7 +340,7 @@ test('workspace Git inspection reports only the effective push transport', async
       'url.ssh://git@github.com/example/.pushInsteadOf=fixture:\n',
     ]],
     ['SSH URL missing repository path', 'unknown', scp, ['remote.origin.pushurl=ssh://git@fixture.invalid', `remote.origin.pushurl=${scp}`], 'unknown'],
-    ['SSH URL with root repository path', 'ssh', scp, ['remote.origin.pushurl=ssh://git@demo.example/'], 'ok'],
+    ['SSH URL with root repository path', 'ssh', scp, ['remote.origin.pushurl=ssh://git@demo.example/'], 'warning'],
     ['Windows backslash', 'other', https, ['remote.origin.pushurl=C:\\repo']],
     ['Windows slash', 'other', https, ['remote.origin.pushurl=C:/repo']],
     ['Windows drive relative', 'other', https, ['remote.origin.pushurl=C:repo']],
@@ -394,6 +394,7 @@ test('workspace Git inspection reports only the effective push transport', async
     const settings = config.flatMap((value) => ['-c', value]);
     const result = await inspectGitWorkspace(dir, {
       cacheTtlMs: 0,
+      env: {}, probeSsh: async () => 'example',
       execFileSyncImpl(_binary, args) {
         if (args[0] !== '-C') return ''; // no authenticated gh
         if (args.includes('--is-inside-work-tree')) return 'true';
@@ -411,6 +412,7 @@ test('workspace Git inspection reports only the effective push transport', async
           }
           return args.includes('symbolic-ref') ? 'refs/heads/main' : 'main';
         }
+        if (args.includes('config') && args.includes('--get')) throw Object.assign(new Error('unset'), { code: 1 });
         if (!args.includes('remote') && !args.includes('--get-regexp')) return '';
         if (args.includes('--null') && failure === 'config-timeout') {
           throw Object.assign(new Error('config probe timed out'), { code: 'ETIMEDOUT' });
@@ -611,21 +613,137 @@ test('shared Git inspection and capability packs use explicit Git executable wit
   }
 });
 
+test('GitHub SSH handshake is single-flight, expires and accepts only verified success on exit 1', async (t) => {
+  const { probeGitHubSshIdentity } = await import('../../shared/gitRepo.mjs');
+  const cache = {};
+  let now = 1000, attempts = 0, release;
+  t.mock.method(Date, 'now', () => now);
+  const config = 'user git\nhostname github.com\nport 22\n';
+  let route = config;
+  const welcome = "Hi Example-owner! You've successfully authenticated, but GitHub does not provide shell access.";
+  const options = { cache, async run(program, args, settings) {
+    assert.equal(program, 'ssh');
+    assert.equal(args.at(-1), 'git@github.com');
+    if (args[0] === '-G') return { stdout: route };
+    assert.ok(args.includes('BatchMode=yes') && args.includes('StrictHostKeyChecking=yes'));
+    assert.equal(settings.timeout, 5000);
+    if (++attempts === 1) {
+      await new Promise((resolve) => { release = resolve; });
+      throw Object.assign(new Error('no shell'), { code: 1, stderr: welcome });
+    }
+    throw Object.assign(new Error('permission denied'), { code: 255, stderr: `Permission denied (publickey).\n${welcome}` });
+  } };
+  const first = probeGitHubSshIdentity(options), duplicate = probeGitHubSshIdentity(options);
+  await Promise.resolve();
+  assert.equal(attempts, 1);
+  release();
+  assert.deepEqual(await Promise.all([first, duplicate]), ['example-owner', 'example-owner']);
+  for (const alternate of [config.replace('port 22', 'port 443'),
+    config.replace('github.com', 'ssh.github.com'), `${config}proxyjump proxy.example\n`, `${config}remotecommand other\n`]) {
+    route = alternate;
+    assert.equal(await probeGitHubSshIdentity(options), '');
+  }
+  route = config;
+  now += 599999;
+  assert.equal(await probeGitHubSshIdentity(options), 'example-owner');
+  now++;
+  assert.equal(await probeGitHubSshIdentity(options), '');
+  assert.equal(await probeGitHubSshIdentity(options), '');
+  assert.equal(attempts, 2);
+});
+
+test('Windows SSH inspection follows Git path and override precedence without running a shell override', async () => {
+  const winPath = (...parts) => ['C:', ...parts].join('/');
+  const configured = winPath('bin', 'config', 'ssh.exe');
+  const override = winPath('bin', 'env', 'ssh.exe');
+  const bundled = winPath('bin', 'bundled', 'ssh');
+  const home = winPath('local');
+  const config = new Map([['core.sshCommand', configured]]);
+  const readGit = async (args) => {
+    if (args.includes('hub-ssh-path')) return args.at(-1) === 'hub-ssh-path' ? home : `${bundled}\n${home}`;
+    const key = args.at(-1);
+    if (!config.has(key)) throw Object.assign(new Error('unset'), { code: 1 });
+    return config.get(key);
+  };
+  const resolve = (env = {}) => resolveGitSshClient({ env, readGit, platform: 'win32' });
+  assert.equal((await resolve({ GIT_SSH: override })).command, configured);
+  assert.equal(await resolve({ GIT_SSH_COMMAND: 'ssh -p 443' }), null);
+  const quoted = winPath('Program Files', 'example', 'ssh.exe');
+  assert.equal((await resolve({ GIT_SSH_COMMAND: `"${quoted}"` })).command, quoted);
+  const nativePath = path.win32.normalize(quoted);
+  assert.equal((await resolve({ GIT_SSH_COMMAND: `'${nativePath}'` })).command, nativePath);
+  assert.equal(await resolve({ GIT_SSH_COMMAND: `'${nativePath}' -p 443` }), null);
+  assert.equal(await resolve({ GIT_SSH_COMMAND: "'/usr/bin/ssh.exe'" }), null);
+  assert.equal(await resolve({ GIT_SSH_COMMAND: "'C:ssh.exe'" }), null);
+  assert.equal(await resolve({ GIT_SSH_COMMAND: `"${quoted}" -p 443` }), null);
+  assert.equal((await resolve({ GIT_SSH_COMMAND: 'ssh' })).command, path.win32.normalize(`${bundled}.exe`));
+  config.clear();
+  assert.equal((await resolve({ GIT_SSH: override })).command, override);
+  assert.equal((await resolve()).env.HOME, path.win32.normalize(home));
+  assert.equal(await resolve({ GIT_SSH_VARIANT: 'plink' }), null);
+});
+
+test('SSH authentication cache separates workspaces with identical relative identity configuration', async (t) => {
+  const { probeGitHubSshIdentity } = await import('../../shared/gitRepo.mjs');
+  const first = temporary(t), second = temporary(t);
+  let handshakes = 0;
+  const run = async (_command, args, { cwd }) => {
+    if (args[0] === '-G') return { stdout: 'user git\nhostname github.com\nport 22\nidentityfile .ssh/example\n' };
+    handshakes++;
+    if (cwd === second) throw Object.assign(new Error('no key'), { code: 255 });
+    throw Object.assign(new Error('no shell'), { code: 1,
+      stderr: "Hi Example-owner! You've successfully authenticated, but GitHub does not provide shell access." });
+  };
+  assert.equal(await probeGitHubSshIdentity({ cwd: first, run }), 'example-owner');
+  assert.equal(await probeGitHubSshIdentity({ cwd: second, run }), '');
+  assert.equal(handshakes, 2);
+});
+
+test('a previously verified SSH workspace rechecks its effective push target before reporting readiness', async (t) => {
+  const dir = temporary(t);
+  const git = resolveGitExecutable();
+  const run = (...args) => execFileSync(git, ['-C', dir, ...args], { stdio: 'ignore' });
+  run('init', '-b', 'main');
+  run('remote', 'add', 'origin', 'git@github.com:example-owner/project.git');
+  run('config', 'core.sshCommand', 'ssh');
+  const nested = path.join(dir, 'nested');
+  fs.mkdirSync(nested);
+  const opts = { probeSsh: async ({ cwd }) => {
+    assert.equal(fs.realpathSync(cwd), fs.realpathSync(dir));
+    return 'example-owner';
+  } };
+  assert.equal((await inspectGitWorkspace(nested, opts)).canGitPush, true);
+  for (const pushUrl of ['git@github.com:example-owner/repo..name.git', 'ssh://git@github.com:443/example-owner/project.git']) {
+    run('remote', 'set-url', '--push', 'origin', pushUrl);
+    const result = await inspectGitWorkspace(nested, opts);
+    assert.equal(result.canGitPush, false);
+    assert.equal(result.pushHealthReason, 'ssh_target_unverified');
+  }
+});
+
 test('SSH health ignores gh HTTPS identity, while HTTPS and proxy safeguards remain unchanged', async (t) => {
   const dir = temporary(t);
   const cases = [
-    ['git@github.com:example-owner/web-agent-hub.git', '', 'ok', false],
-    ['git@github.com:example-owner/web-agent-hub.git', 'ssh -i isolated', 'ok', false],
-    ['ssh://git@ssh.github.com:443/example-owner/web-agent-hub.git', 'ssh -i isolated', 'ok', false],
-    ['ssh://git@github.com/example-owner/web-agent-hub.git', '', 'ok', false],
+    ['git@github.com:example-owner/web-agent-hub.git', '', 'ok', false, 'example-owner'],
+    ['git@github.com:example-owner/web-agent-hub.git\ngit@github.com:example-owner/web-agent-hub.git',
+      '', 'warning', false, 'example-owner', 'ssh_target_unverified'],
+    ['git@github.com:example-owner/web-agent-hub.git', 'ssh -i isolated', 'warning', false, 'example-owner', 'ssh_target_unverified'],
+    ['ssh://git@ssh.github.com:443/example-owner/web-agent-hub.git', 'ssh -i isolated', 'warning', false, 'example-owner', 'ssh_target_unverified'],
+    ['ssh://git@github.com/example-owner/web-agent-hub.git', '', 'ok', false, 'example-owner'],
+    ['ssh://git@github.com:22/example-owner/web-agent-hub.git', '', 'warning', false, 'example-owner', 'ssh_target_unverified'],
+    ['git@github-alias:example-owner/web-agent-hub.git', '', 'warning', false, 'example-owner', 'ssh_target_unverified'],
+    ['git@github.com:example-owner/not a github repo.git', '', 'warning', false, 'example-owner', 'ssh_target_unverified'],
+    ['git@github.com:example-owner/web-agent-hub.git', '', 'warning', false, 'someone-else', 'ssh_owner_mismatch'],
+    ['git@github.com:example-owner/web-agent-hub.git', '', 'warning', false, '', 'ssh_auth_failed'],
     ['https://github.com/example-owner/web-agent-hub.git', '', 'warning', true],
     ['https://github.com/example-owner/web-agent-hub.git', 'ssh -i isolated', 'warning', true],
     ['git@ghproxy.example:example-owner/web-agent-hub.git', '', 'blocked', false],
   ];
-  for (const [remote, sshCommand, expected, expectGh] of cases) {
+  for (const [remote, sshCommand, expected, expectGh, sshLogin, reason] of cases) {
     let ghCalls = 0;
     const meta = await inspectGitWorkspace(dir, {
       cacheTtlMs: 0,
+      env: {}, probeSsh: async () => sshLogin,
       execFileSyncImpl(bin, args) {
         if (bin === 'gh') {
           ghCalls++;
@@ -634,14 +752,21 @@ test('SSH health ignores gh HTTPS identity, while HTTPS and proxy safeguards rem
         assert.equal(bin, resolveGitExecutable());
         const command = args.slice(2).join(' ');
         if (command === 'rev-parse --is-inside-work-tree') return 'true';
-        if (command === 'remote get-url origin' || command === 'remote get-url --push --all -- origin') return remote;
+        if (command === 'remote get-url origin') return remote.split('\n')[0];
+        if (command === 'remote get-url --push --all -- origin') return remote;
         if (command === 'symbolic-ref --quiet HEAD') return 'refs/heads/main';
         if (command === 'rev-parse --short=7 HEAD') return 'abcdef0';
         if (command === 'config --local --get core.sshCommand') return sshCommand;
+        if (command === 'config --get core.sshCommand') {
+          if (sshCommand) return sshCommand;
+          throw Object.assign(new Error('unset'), { code: 1 });
+        }
         return '';
       },
     });
     assert.equal(meta.pushHealth, expected, remote);
+    assert.equal(meta.canGitPush, expected === 'ok', remote);
+    if (reason) assert.equal(meta.pushHealthReason, reason);
     assert.equal(ghCalls > 0, expectGh, remote);
     assert.equal(Boolean(meta.sshCommandConfigured), Boolean(sshCommand) && !expectGh);
     assert.equal(JSON.stringify(meta).includes('ssh -i isolated'), false);
@@ -660,7 +785,7 @@ test('managed clone passes resolved Git executable to asynchronous execution', a
     },
   });
 
-  await test('GitHub HTTPS without gh is a warning, SSH remains healthy, and missing origins stay blocked', async (t) => {
+  await test('GitHub HTTPS without gh and GitHub SSH without a verified owner warn', async (t) => {
     const dir = temporary(t);
     for (const remote of ['https://github.com/example-owner/web-agent-hub.git', 'git@github.com:example-owner/web-agent-hub.git', 'ssh://git@github.com/example-owner/web-agent-hub.git', '']) {
       for (const missing of [true, false]) {
@@ -678,7 +803,7 @@ test('managed clone passes resolved Git executable to asynchronous execution', a
             return '';
           },
         });
-        assert.equal(meta.pushHealth, !remote ? 'blocked' : remote.startsWith('https:') ? 'warning' : 'ok');
+        assert.equal(meta.pushHealth, !remote ? 'blocked' : 'warning');
         if (remote.startsWith('https:')) assert.match(meta.pushHealthReason, /gh.*github\.com.*HTTPS/);
       }
     }

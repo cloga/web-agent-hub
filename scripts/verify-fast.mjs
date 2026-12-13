@@ -14,17 +14,52 @@ const checks = {
   adapters: 'Stages 2–4 DSH build/contract and both adapter unit suites',
   web: 'Stage 5 Web static checks + Stage 6 Web unit tests',
   browser: 'Stage 1 browser case, Stage 5 real viewport/Playwright probes, and Stage 6 browser suites',
+  'browser-probes': 'Stage 5 real viewport/Playwright probes',
+  'browser-auth': 'Stage 6 GitHub auth browser suite',
+  'browser-suites': 'Stage 1 browser case and Stage 6 remaining browser suites',
   guardrails: 'Stage 6 repository guardrails and harness unit tests',
   'repo-contract': 'Stage 6 adapter version and release integrity checks',
   'web-api-contracts': 'Stage 6 targeted tests for API/Web contracts',
 };
 const core = ['api', 'adapters', 'web', 'guardrails'];
+const browserShards = ['browser-probes', 'browser-auth', 'browser-suites'];
+const browserModes = new Set(['auto', 'probes', 'auth', 'suites', 'all']);
 const webContracts = new Set(['web/app.js', 'web/queue-manager.js', 'web/qr.js', 'web/staticwebapp.config.json']);
 const apiContracts = new Set(['api/src/lib/supermaster.js', 'api/src/lib/gameengine.js', 'api/src/lib/workorderinbox.js']);
 const guardrailPaths = new Set([
-  'config/human-approval-paths.json', 'scripts/agent-risk-tier.mjs', 'scripts/verify-repo-guardrails.mjs',
+  'config/human-approval-paths.json',
+  'scripts/agent-risk-tier.mjs',
+  'scripts/verify-repo-guardrails.mjs',
+  'scripts/verify-fast.mjs',
+  'scripts/lib/local-ci-lock.mjs',
 ]);
-const browserSkip = 'Stage 5 Playwright browser checks skipped locally (enforced by GitHub Actions PR CI); pass --with-browser to run locally';
+const webProbeScripts = new Set([
+  'scripts/verify-web-mobile.mjs',
+  'scripts/verify-live-turn-timers.mjs',
+  'scripts/verify-post-deploy-ux.mjs',
+  'scripts/measure-sidebar-layout.mjs',
+  'scripts/verify-queue-ui.mjs',
+  'scripts/verify-azure-ui.mjs',
+  'scripts/verify-embed-mode.mjs',
+  'scripts/verify-decision-inbox-ui.mjs',
+]);
+const webAndGuardrailPaths = new Set([
+  '.github/workflows/ci.yml',
+  '.github/workflows/deploy-swa.yml',
+  'scripts/verify-ci-local.mjs',
+  ...webProbeScripts,
+]);
+const browserAuthPaths = new Set(['web/github-auth.js', 'scripts/test/github-auth-ui.test.mjs']);
+const browserProbePaths = new Set(['web/styles.css', 'web/index.html', ...webProbeScripts]);
+const browserSuitePaths = new Set([
+  'web/decision-inbox.js',
+  'scripts/test/decision-inbox-cleanup-ui.test.mjs',
+  'scripts/test/super-master-memory-ui.test.mjs',
+  'scripts/test/sandbox-rpg-browser.test.mjs',
+  'scripts/test/post-deploy-ux-probe.test.mjs',
+  'api/test/chat-rendering.test.js',
+]);
+const browserSkip = 'Stage 5 Playwright browser checks skipped locally (enforced by GitHub Actions PR CI); pass --browser=auto (affected shard only) or --with-browser to run locally';
 
 function normalize(file) {
   return file.replaceAll('\\', '/').replace(/^\.\/+/, '');
@@ -39,15 +74,38 @@ function uniquePaths(files) {
   return [...found.values()];
 }
 
+function selectBrowserShards(normalizedNames, { fallback, browser }) {
+  if (!browser) return [];
+  if (browser === true || browser === 'all') return ['browser'];
+  if (browser === 'probes') return ['browser-probes'];
+  if (browser === 'auth') return ['browser-auth'];
+  if (browser === 'suites') return ['browser-suites'];
+  if (browser !== 'auto') throw new Error(`Invalid browser mode: ${browser}`);
+  if (fallback) return ['browser'];
+  const shards = new Set();
+  for (const name of normalizedNames) {
+    if (browserAuthPaths.has(name)) shards.add('browser-auth');
+    else if (browserProbePaths.has(name) || name.startsWith('scripts/ux-probe/')) shards.add('browser-probes');
+    else if (browserSuitePaths.has(name)) shards.add('browser-suites');
+    else if (name.startsWith('web/') && !name.endsWith('.md')) shards.add('browser-probes');
+  }
+  return browserShards.filter((shard) => shards.has(shard));
+}
+
 export function selectChecks(files, { fallback = false, browser = false } = {}) {
   const selected = new Set(fallback ? core : []);
-  for (const file of files) {
-    const name = normalize(file).toLowerCase();
+  const normalizedNames = files.map((file) => normalize(file).toLowerCase());
+  for (const name of normalizedNames) {
     if (guardrailPaths.has(name) || name.startsWith('scripts/test/')) {
       selected.add('guardrails');
       continue;
     }
     if (name.endsWith('.md') || /^(docs|\.copilot)\//.test(name)) continue;
+    if (webAndGuardrailPaths.has(name) || name.startsWith('scripts/ux-probe/')) {
+      selected.add('web');
+      selected.add('guardrails');
+      continue;
+    }
     if (name.startsWith('api/')) selected.add('api');
     else if (name.startsWith('adapters/')) {
       selected.add('adapters');
@@ -66,7 +124,12 @@ export function selectChecks(files, { fallback = false, browser = false } = {}) 
   }
   if (selected.has('web')) selected.delete('web-api-contracts');
   if (selected.has('guardrails')) selected.delete('repo-contract');
-  if (browser) selected.add('browser');
+  for (const shard of selectBrowserShards(normalizedNames, { fallback, browser })) {
+    selected.add(shard);
+  }
+  if (selected.has('browser')) {
+    for (const shard of browserShards) selected.delete(shard);
+  }
   return Object.keys(checks).filter((check) => selected.has(check));
 }
 
@@ -128,10 +191,14 @@ export function runFast(args, { env = process.env, log = console.log, git, run =
         files: { type: 'string' },
         'dry-run': { type: 'boolean' },
         'with-browser': { type: 'boolean' },
+        browser: { type: 'string' },
         full: { type: 'boolean' },
       },
     }));
     if (flags.base === '') throw new Error('--base requires a nonempty ref');
+    if (flags.browser !== undefined && !browserModes.has(flags.browser)) {
+      throw new Error(`--browser must be one of: ${[...browserModes].join(', ')}`);
+    }
   } catch (error) {
     console.error(`[verify-fast] ${error.message}`);
     return 2;
@@ -143,13 +210,25 @@ export function runFast(args, { env = process.env, log = console.log, git, run =
   const { files, reason, mergeBase } = flags.full ? { files: [] } : explicitFiles && flags.base === undefined
     ? { files: explicitFiles } : detectChanges({ base: flags.base, files: explicitFiles, env: childEnv, git });
   if (mergeBase) childEnv.REPO_GUARDRAILS_BASE = mergeBase;
-  const selected = selectChecks(files, { fallback: Boolean(reason), browser: flags['with-browser'] || flags.full });
+  const browserMode = flags.full || flags['with-browser'] ? 'all' : (flags.browser ?? false);
+  const selected = selectChecks(files, { fallback: Boolean(reason), browser: browserMode });
   if (reason) log(`[verify-fast] Fallback: ${reason}. Running all non-browser core checks by default.`);
   else if (!flags.full) log(`[verify-fast] ${files.length} changed file(s).`);
   log(`[verify-fast] Run: ${flags.full ? 'Full local CI (all 6 stages)' : selected.map((check) => checks[check]).join('; ') || 'none'}`);
-  const skipped = Object.keys(checks).filter((check) => !selected.includes(check));
+  const covered = new Set(selected);
+  if (covered.has('browser')) {
+    for (const shard of browserShards) covered.add(shard);
+  }
+  const skipped = Object.keys(checks).filter((check) => !covered.has(check));
   log(`[verify-fast] Skip: ${flags.full ? 'none' : skipped.map((check) => checks[check]).join('; ') || 'none'}`);
-  if (!selected.includes('browser')) log(`[verify-fast] ${browserSkip}`);
+  const hasBrowser = selected.includes('browser') || browserShards.some((shard) => selected.includes(shard));
+  if (!hasBrowser) {
+    if (browserMode === 'auto') {
+      log('[verify-fast] Browser checks skipped (--browser=auto matched no UI/browser paths; enforced by GitHub Actions PR CI).');
+    } else {
+      log(`[verify-fast] ${browserSkip}`);
+    }
+  }
   if (flags['dry-run']) return 0;
 
   let status = 0;

@@ -34,6 +34,7 @@ const INCLUDE_FILES = [
   'adapters/shared/gitRepo.mjs',
   'adapters/shared/gitExec.mjs',
   'adapters/shared/githubAuth.mjs',
+  'adapters/shared/githubDeviceFlow.mjs',
   'adapters/shared/skillMetadata.mjs',
   'adapters/shared/policy.mjs',
   'adapters/shared/sleepInhibitor.mjs',

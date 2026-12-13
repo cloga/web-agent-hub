@@ -7,7 +7,8 @@ const PROFILE_STATUSES = new Set(['authenticated', 'auth_required', 'error']);
 const OPERATION_STATUSES = new Set(['pending', 'code_ready', 'succeeded', 'failed', 'cancelled', 'timed_out']);
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
 const ERRORS = new Set(['cli_unavailable', 'auth_required', 'login_failed', 'timeout', 'cancelled',
-  'invalid_profile', 'operation_failed', 'profile_busy', 'default_profile_forbidden', 'github_operation_failed']);
+  'invalid_profile', 'operation_failed', 'profile_busy', 'default_profile_forbidden', 'github_operation_failed',
+  'device_login_unconfigured']);
 
 function isValidProfileId(value) {
   return typeof value === 'string' && PROFILE_RE.test(value) && !['default', 'native'].includes(value.toLowerCase());
@@ -17,7 +18,7 @@ function timestamp(value) {
   return new Date(value).toISOString();
 }
 function login(value) {
-  return typeof value === 'string' && /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/.test(value)
+  return typeof value === 'string' && /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,37}[a-zA-Z0-9])?$/.test(value)
     && !/^(?:github_pat|gh[pousr]_)/i.test(value) ? value : '';
 }
 function sanitizeGithubAuth(raw) {
@@ -36,7 +37,9 @@ function sanitizeGithubAuth(raw) {
     });
     if (profiles.length === 16) break;
   }
-  return { cliAvailable: raw.cliAvailable === true, checkedAt: timestamp(raw.checkedAt), profiles };
+  return { cliAvailable: raw.cliAvailable === true,
+    ...(typeof raw.deviceLoginConfigured === 'boolean' ? { deviceLoginConfigured: raw.deviceLoginConfigured } : {}),
+    checkedAt: timestamp(raw.checkedAt), profiles };
 }
 function githubDirectorySummary(raw) {
   return sanitizeGithubAuth(raw);
@@ -82,6 +85,8 @@ function safeOperationStatus(raw, record) {
       || typeof raw.userCode !== 'string' || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(raw.userCode)) return null;
     safe.verificationUri = 'https://github.com/login/device';
     safe.userCode = raw.userCode;
+    const expiresAt = timestamp(raw.expiresAt);
+    if (expiresAt && Date.parse(expiresAt) < Date.parse(record.expiresAt)) safe.expiresAt = expiresAt;
   }
   if (ERRORS.has(raw.error)) safe.error = raw.error;
   if (raw.status === 'succeeded') {

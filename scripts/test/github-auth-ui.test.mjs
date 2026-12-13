@@ -13,13 +13,13 @@ const PROJECT_REPO = 'example-org/web-agent-hub';
 const required = { type: 'github.auth_status', hostId: 'host-0', sessionId: 'chat',
   payload: { profileId: PROFILE_ID, status: 'auth_required', repo: PROJECT_REPO, displayName: 'Dev PC' } };
 
-async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false) {
+async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false, deviceLoginConfigured = true) {
   const site = await serveLocalSite();
   const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
   const page = await context.newPage();
   const errors = [], calls = [];
   let state = 'code_ready', failure = false, verificationUri = 'https://github.com/login/device', expiryMs = 60000;
-  let cancelFailures = 0;
+  let cancelFailures = 0, pendingCancellations = 0;
   const operations = new Map(), hostStates = new Map(), profiles = new Map();
   let bindings = {};
   const hosts = multiHost ? ['Dev PC', 'Home DSH', ' HOST-2 '] : ['Dev PC'];
@@ -45,7 +45,7 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
     if (path.endsWith('/config')) response = { bindings, hosts: hosts.map((displayName, index) => {
       const hostId = `host-${index}`;
       return { hostId, displayName, online: index !== 2,
-        githubAuth: { cliAvailable: true, profiles: Object.values(profiles.get(hostId) || {}) } };
+        githubAuth: { cliAvailable: true, deviceLoginConfigured, profiles: Object.values(profiles.get(hostId) || {}) } };
     }) };
     else if (path.endsWith('/bindings')) { bindings = body.bindings; response = { bindings }; }
     else if (path.endsWith('/cancel')) {
@@ -53,6 +53,7 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
       else state = 'cancelled';
       status = cancelFailures > 0 ? 503 : 202;
       if (cancelFailures > 0) { cancelFailures--; response = { error: 'cancel_dispatch_failed' }; }
+      else if (pendingCancellations > 0) { pendingCancellations--; response = { cancelDelivered: false }; }
     }
     else if (request.method() === 'POST') {
       status = failure ? 503 : 202;
@@ -79,8 +80,10 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
   await page.evaluate(renderLocalState, 'idle');
   await page.evaluate(() => { window.uxFixture.state.member.role = 'owner'; });
   return { page, calls, errors, site, setState: (value, hostId) => { if (hostId) hostStates.set(hostId, value); else state = value; },
+    setDeviceLoginConfigured: (value) => { deviceLoginConfigured = value; },
     setUri: (value) => { verificationUri = value; }, setExpiry: (value) => { expiryMs = value; },
     failCancel: (count) => { cancelFailures = count; },
+    deferCancel: (count) => { pendingCancellations = count; },
     fail: () => { failure = true; },
     close: async () => { await context.close(); await site.close(); } };
 }
@@ -198,6 +201,37 @@ test('GitHub cards isolate background sessions, support cancel/retry and disappe
     assert.equal(await page.locator('.github-auth-card').count(), 0);
     assert.deepEqual(f.errors, []);
   } finally { await f.close(); await browser.close(); }
+});
+
+test('Owner settings and session cards require device configuration without disabling profile refresh', async () => {
+  const browser = await launchBrowser();
+  try {
+    for (const width of [360, 1280]) {
+      const f = await fixture(browser, width, PROFILE_ID, false, false), { page } = f;
+      try {
+        await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+        const card = page.locator('#messages .github-auth-card');
+        await card.getByText(/HUB_GITHUB_OAUTH_CLIENT_ID/).waitFor();
+        const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
+        assert.equal(await login.isDisabled(), true);
+        f.setDeviceLoginConfigured(true);
+        await card.getByRole('button', { name: '刷新宿主状态', exact: true }).click();
+        await page.waitForFunction(() => [...document.querySelectorAll('.github-auth-card button')]
+          .some((button) => button.textContent === '登录 GitHub' && !button.disabled));
+        f.setDeviceLoginConfigured(false);
+        assert.equal(f.calls.filter((call) => call.path.endsWith('/login')).length, 0);
+        await page.evaluate(() => document.getElementById('devices-btn').click());
+        await page.locator('#tab-btn-agents').click();
+        const host = page.locator('#github-auth-panel .azure-host');
+        await host.getByText(/HUB_GITHUB_OAUTH_CLIENT_ID/).waitFor();
+        assert.equal(await host.getByRole('button', { name: '+ 添加账号', exact: true }).isDisabled(), true);
+        assert.equal(await host.getByRole('button', { name: '登录', exact: true }).isDisabled(), true);
+        assert.equal(await host.getByRole('button', { name: '刷新', exact: true }).isEnabled(), true);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+        assert.deepEqual(f.errors, []);
+      } finally { await f.close(); }
+    }
+  } finally { await browser.close(); }
 });
 
 test('Owner settings keep concurrent host logins out of the list and project success only to the matching host', async () => {
@@ -415,19 +449,44 @@ test('Owner auth settings use bounded cards, compact forms and keyboard shortcut
 test('GitHub cancellation retries failed delivery after polling terminal cancelled', async () => {
   const browser = await launchBrowser(), f = await fixture(browser, 360), { page } = f;
   try {
-    f.failCancel(2);
+    f.failCancel(1);
+    f.deferCancel(1);
     await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
     const card = page.locator('#messages .github-auth-card');
     await card.getByRole('button', { name: '登录 GitHub', exact: true }).click();
     await card.locator('.github-device-code').waitFor();
     await card.getByRole('button', { name: '取消', exact: true }).click();
     await card.getByText('cancel_dispatch_failed', { exact: true }).waitFor();
+    assert.equal(await card.getByText('正在取消，等待送达…', { exact: true }).isVisible(), true);
+    assert.equal(await card.getByText('已取消', { exact: true }).count(), 0);
     assert.equal(await card.getByRole('button', { name: '取消', exact: true }).isEnabled(), true);
     assert.equal(await card.getByRole('button', { name: '登录 GitHub', exact: true }).count(), 0);
     assert.equal(await card.locator('.github-device-code').count(), 0);
     await card.getByRole('button', { name: '登录 GitHub', exact: true }).waitFor();
     assert.equal(f.calls.filter((call) => call.path.endsWith('/cancel')).length, 3);
     await card.getByText('已取消', { exact: true }).waitFor();
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); await browser.close(); }
+});
+
+test('a cancellation that stays pending through expiry does not hide the next device code', async () => {
+  const browser = await launchBrowser(), f = await fixture(browser, 360), { page } = f;
+  try {
+    f.setExpiry(6500);
+    f.deferCancel(20);
+    await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+    const card = page.locator('#messages .github-auth-card');
+    const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
+    await login.click();
+    await card.locator('.github-device-code').waitFor();
+    await card.getByRole('button', { name: '取消', exact: true }).click();
+    await card.getByText('正在取消，等待送达…', { exact: true }).waitFor();
+    await card.getByText('操作超时，请重试', { exact: true }).waitFor();
+    f.setExpiry(60000);
+    f.setState('code_ready');
+    await login.click();
+    await card.locator('.github-device-code').waitFor();
+    assert.equal(await card.locator('.github-device-code').textContent(), 'ABCD-1234');
     assert.deepEqual(f.errors, []);
   } finally { await f.close(); await browser.close(); }
 });

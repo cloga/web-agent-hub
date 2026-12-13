@@ -118,7 +118,7 @@ async function updateGithubProfile(store, hostId, rawProfile) {
     if (Date.parse(existing?.checkedAt) > Date.parse(profile.checkedAt)
       || Date.parse(previous?.checkedAt) > Date.parse(profile.checkedAt)) return null;
     const profiles = [...(previous?.profiles || []).filter((p) => p.profileId !== profile.profileId), profile].slice(-16);
-    return { ...host, githubAuth: { cliAvailable: true,
+    return { ...host, githubAuth: { ...previous, cliAvailable: true,
       checkedAt: timestamp(profile.checkedAt), profiles } };
   };
   if (!store.hostsTable) {

@@ -8,7 +8,10 @@
   const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
   const LABELS = { auth_required: '需要登录 GitHub', pending: '等待宿主机响应…',
     code_ready: '输入设备码完成授权', succeeded: '操作成功', failed: '操作失败',
-    cancelled: '已取消', timed_out: '操作超时，请重试' };
+    cancel_pending: '正在取消，等待送达…', cancelled: '已取消', timed_out: '操作超时，请重试' };
+  const LOGIN_SETUP = '请升级宿主适配器，并在宿主上为已启用 Device Flow 的 OAuth 应用设置 HUB_GITHUB_OAUTH_CLIENT_ID。';
+  const statusError = (error) => String(error || '').includes('device_login_unconfigured') ? LOGIN_SETUP : error;
+  const canDeviceLogin = (host) => host?.githubAuth?.deviceLoginConfigured === true;
   function node(tag, text = '', className = '') {
     const element = document.createElement(tag);
     element.textContent = text;
@@ -55,6 +58,16 @@
       this.generation = 0;
     }
     key(entry) { return JSON.stringify([entry.sessionId || '', entry.hostId, entry.profileId]); }
+    hostFor(entry) { return this.hosts?.find((host) => host.hostId === entry.hostId); }
+    loadCardHosts() {
+      if (this.cardHostsPending) return;
+      const pending = this.cardHostsPending = this.load();
+      void pending.then(() => {
+        if (this.cardHostsPending !== pending) return;
+        this.cardHostsPending = null;
+        this.changed();
+      });
+    }
     changed(entry) {
       if (entry?.settings) {
         this.updateHostOperation(entry.hostId);
@@ -91,6 +104,7 @@
         entry.status = authenticated ? 'succeeded' : 'auth_required';
         entry.login = authenticated && typeof payload.login === 'string' ? payload.login.slice(0, 39) : '';
       }
+      if (entry.status === 'auth_required') this.loadCardHosts();
       this.changed();
       return true;
     }
@@ -157,7 +171,10 @@
           actions.append(cancel);
         } else if (entry.status !== 'succeeded') {
           const login = button('登录 GitHub', () => this.begin(entry, 'login'), true);
-          login.disabled = Boolean(entry.submitting);
+          const host = this.hostFor(entry);
+          login.disabled = Boolean(entry.submitting) || !canDeviceLogin(host);
+          if (host && !canDeviceLogin(host)) card.append(node('p', LOGIN_SETUP, 'settings-hint'));
+          actions.append(button('刷新宿主状态', () => this.loadCardHosts()));
           actions.append(login);
         }
         if (!entry.active && !entry.submitting) actions.append(button('忽略', () => { entry.dismissed = true; this.changed(); }));
@@ -169,8 +186,17 @@
       }
     }
     clearCode(entry) { delete entry.userCode; delete entry.verificationUri; }
+    endOperation(entry, status) {
+      clearTimeout(entry.timer);
+      entry.active = null;
+      entry.cancelPending = false;
+      entry.cancelling = false;
+      entry.status = status;
+      this.clearCode(entry);
+    }
     async begin(entry, action) {
       if (!this.isOwner() || entry.active || entry.submitting) return;
+      if (action === 'login' && !canDeviceLogin(this.hostFor(entry))) return;
       const generation = this.generation;
       entry.submitting = true;
       entry.status = 'pending';
@@ -189,7 +215,7 @@
         entry.active = { operationId: operation.operationId, expiresAt: operation.expiresAt };
         await this.poll(entry);
       } catch (error) {
-        if (generation === this.generation && this.isOwner()) { entry.status = 'failed'; entry.error = error.message; }
+        if (generation === this.generation && this.isOwner()) { entry.status = 'failed'; entry.error = statusError(error.message); }
       } finally {
         if (generation === this.generation) { entry.submitting = false; this.changed(entry); }
       }
@@ -201,9 +227,7 @@
       const current = () => generation === this.generation && this.isOwner() && entry.active === active;
       try {
         if (Date.parse(active.expiresAt) <= Date.now()) {
-          entry.status = 'timed_out';
-          entry.active = null;
-          this.clearCode(entry);
+          this.endOperation(entry, 'timed_out');
           this.changed(entry);
           return;
         }
@@ -213,12 +237,13 @@
         if (state.operationId !== active.operationId || state.hostId !== entry.hostId || state.profileId !== entry.profileId
           || !['pending', 'code_ready', ...TERMINAL].includes(state.status)) throw new Error('无效的登录状态响应');
         this.clearCode(entry);
-        entry.status = state.status;
-        if (!entry.cancelPending) entry.error = state.error || '';
+        entry.status = entry.cancelPending ? 'cancel_pending' : state.status;
+        if (!entry.cancelPending) entry.error = statusError(state.error) || '';
         if (Date.parse(active.expiresAt) <= Date.now()) {
-          entry.status = 'timed_out';
-          entry.active = null;
-        } else if (state.status === 'code_ready' && !entry.cancelPending) {
+          this.endOperation(entry, 'timed_out');
+          return;
+        }
+        if (state.status === 'code_ready' && !entry.cancelPending) {
           if (!deviceState(state)) throw new Error('无效的 GitHub 设备码');
           entry.userCode = state.userCode;
           entry.verificationUri = state.verificationUri;
@@ -226,8 +251,7 @@
         if (state.status === 'cancelled' && entry.cancelPending) {
           await this.cancel(entry);
         } else if (TERMINAL.has(state.status)) {
-          entry.cancelPending = false;
-          entry.active = null;
+          this.endOperation(entry, state.status);
           entry.notice = '';
           entry.login = typeof state.profile?.login === 'string' ? state.profile.login : '';
           entry.evidenceAt = Math.max(entry.evidenceAt || 0, Date.parse(state.profile?.checkedAt) || Date.now());
@@ -235,12 +259,10 @@
         }
       } catch (error) {
         if (!current()) return;
-        entry.error = `${error.message}；将重试查询`;
         if ([401, 403, 404].includes(error.status)) {
-          entry.active = null;
-          entry.status = 'failed';
-          this.clearCode(entry);
-        }
+          this.endOperation(entry, 'failed');
+          entry.error = error.message;
+        } else entry.error = `${error.message}；将重试查询`;
       } finally {
         if (generation === this.generation && this.isOwner()) {
           this.changed(entry);
@@ -254,22 +276,23 @@
       if (!active || entry.cancelling || !this.isOwner()) return;
       entry.cancelling = true;
       entry.cancelPending = true;
+      entry.status = 'cancel_pending';
       this.clearCode(entry);
       this.changed(entry);
       try {
-        await this.api(`/api/github-auth/hosts/${encodeURIComponent(entry.hostId)}/operations/${encodeURIComponent(active.operationId)}/cancel`,
+        const result = await this.api(`/api/github-auth/hosts/${encodeURIComponent(entry.hostId)}/operations/${encodeURIComponent(active.operationId)}/cancel`,
           { method: 'POST', body: '{}', timeoutMs: 12000 });
         if (generation !== this.generation || entry.active !== active) return;
-        clearTimeout(entry.timer);
-        entry.active = null;
-        entry.cancelPending = false;
-        entry.status = 'cancelled';
+        if (result?.cancelDelivered === false) return;
+        this.endOperation(entry, 'cancelled');
         entry.notice = entry.error = '';
-        this.clearCode(entry);
       } catch (error) {
-        if (generation === this.generation) entry.error = error.message;
+        if (generation === this.generation && entry.active === active) entry.error = error.message;
       } finally {
-        if (generation === this.generation) { entry.cancelling = false; this.changed(entry); }
+        if (generation === this.generation && (!entry.active || entry.active === active)) {
+          entry.cancelling = false;
+          this.changed(entry);
+        }
       }
     }
     buildPanel() {
@@ -398,6 +421,10 @@
     }
     startSettingsOperation(host, profileId, action) {
       if (!this.isOwner() || !this.dialog.open || !host.online || !validProfile(profileId)) return;
+      if (action === 'login' && !canDeviceLogin(host)) {
+        this.dialogStatus.textContent = LOGIN_SETUP;
+        return;
+      }
       const entry = this.dialogEntry = { settings: true, hostId: host.hostId, profileId };
       this.dialogHost.textContent = `${host.displayName || host.hostId} · ${profileId}`;
       this.settingsEntries.set(host.hostId, entry);
@@ -414,7 +441,7 @@
       const pending = Boolean(this.pendingSettingsOperation(hostId));
       const entry = this.settingsEntries.get(hostId);
       add.textContent = pending ? '查看进行中的操作' : '+ 添加账号';
-      add.disabled = !pending && add.dataset.offline === 'true';
+      add.disabled = !pending && (add.dataset.offline === 'true' || add.dataset.loginUnconfigured === 'true');
       const card = add.closest('.azure-host');
       for (const control of card.querySelectorAll('[data-profile-action]')) control.disabled = pending;
       const notice = card.querySelector('.github-host-notice');
@@ -474,6 +501,7 @@
         add.setAttribute('aria-describedby', title.id);
         add.classList.add('auth-host-action');
         if (!host.online) add.dataset.offline = 'true';
+        if (!canDeviceLogin(host)) add.dataset.loginUnconfigured = 'true';
         this.hostAddButtons.set(host.hostId, add);
         const accounts = host.githubAuth?.profiles || [];
         const shared = accounts.filter((item) => item.status === 'authenticated' && signedIn.get(item.profileId) > 1)
@@ -481,6 +509,7 @@
         const cli = host.githubAuth ? `GitHub CLI ${host.githubAuth.cliAvailable ? '可用' : '不可用'}` : '尚无 GitHub CLI 状态。';
         head.append(title, badge(host.online ? '在线' : '离线', host.online), add,
           node('p', [cli, shared.length && `其他节点也登录了同名档位：${shared.join('、')}`].filter(Boolean).join(' · '), 'settings-hint'));
+        if (!canDeviceLogin(host)) head.append(node('p', LOGIN_SETUP, 'settings-hint'));
         const notice = node('p', '', 'settings-hint github-host-notice');
         notice.setAttribute('role', 'status');
         section.append(head, notice);
@@ -497,7 +526,7 @@
                 this.openSettingsDialog(host, event.currentTarget, item.profileId, action);
               }
             });
-            control.disabled = !host.online || !validProfile(item.profileId);
+            control.disabled = !host.online || !validProfile(item.profileId) || (action === 'login' && !canDeviceLogin(host));
             if (!control.disabled) control.dataset.profileAction = '';
             actions.append(control);
           }
@@ -544,6 +573,7 @@
       this.hostAddButtons?.clear();
       this.bindings = {};
       this.hosts = [];
+      this.cardHostsPending = null;
       if (this.root) { this.root.textContent = ''; this.root.classList.add('hidden'); }
       this.panelBuilt = false;
     }

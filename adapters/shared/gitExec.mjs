@@ -1,7 +1,58 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 const executableCache = new Map();
+const envValue = (env, name) => String(env[Object.keys(env).find((key) => key.toLowerCase() === name.toLowerCase())] || '');
+const windowsAbsolute = (dir) => /^[a-z]:[\\/]/i.test(dir);
+let registryCache;
+
+function readWindowsPath(env) {
+  const root = envValue(env, 'SystemRoot');
+  if (process.platform !== 'win32' || !windowsAbsolute(root)) return [];
+  if (registryCache?.env === env && Date.now() - registryCache.at < 60000) return registryCache.dirs;
+  const dirs = [];
+  const reg = path.win32.join(root, 'System32', 'reg.exe');
+  for (const key of ['HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment', 'HKCU\\Environment']) {
+    try {
+      const output = execFileSync(reg, ['query', key, '/v', 'Path'], {
+        encoding: 'utf8', windowsHide: true, timeout: 500, maxBuffer: 65536, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const row = /^\s*Path[ \t]+(REG_(?:EXPAND_)?SZ)[ \t]+([^\r\n]*)/im.exec(output);
+      if (!row) continue;
+      const expand = (value) => row[1] === 'REG_EXPAND_SZ' ? value.replace(/%([^%]+)%/g, (match, name) =>
+        name.toLowerCase() === 'path' ? match : envValue(env, name) || match) : value;
+      dirs.push(...row[2].split(';').map(expand).filter((dir) => !dir.includes('%')));
+    } catch (error) {
+      if (error.status !== 1 && !['ENOENT', 'ETIMEDOUT', 'EACCES', 'EPERM', 'ENOBUFS'].includes(error.code)) throw error;
+    }
+  }
+  registryCache = { env, at: Date.now(), dirs };
+  return dirs;
+}
+
+function* findExecutables(names, dirs, { platform = process.platform, fsImpl = fs } = {}) {
+  const win = platform === 'win32';
+  const paths = win ? path.win32 : path;
+  const found = new Set();
+  for (const raw of dirs) {
+    const dir = raw.trim().replace(/^"|"$/g, '');
+    if (win ? !windowsAbsolute(dir) : !paths.isAbsolute(dir)) continue;
+    for (const name of names) {
+      const file = paths.join(dir, name);
+      try {
+        if (!fsImpl.statSync(file).isFile()) continue;
+        fsImpl.accessSync(file, win ? fs.constants.F_OK : fs.constants.X_OK);
+        const key = win ? file.toLowerCase() : file;
+        if (found.has(key)) continue;
+        found.add(key);
+        yield file;
+      } catch (error) {
+        if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+      }
+    }
+  }
+}
 
 export function resolveGitExecutable({
   env = process.env,
@@ -71,51 +122,70 @@ export function resolveGitExecutable({
   return executable;
 }
 
+function versionedWindowsDirs(root, pattern, fsImpl) {
+  if (!windowsAbsolute(root)) return [];
+  try {
+    return fsImpl.readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && pattern.test(entry.name))
+      .map((entry) => entry.name).sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+      .map((name) => path.win32.join(root, name));
+  } catch (error) {
+    if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    return [];
+  }
+}
+
+function windowsRoots(env) {
+  const home = envValue(env, 'USERPROFILE');
+  const local = envValue(env, 'LOCALAPPDATA') || (home ? path.win32.join(home, 'AppData', 'Local') : '');
+  const programs = [envValue(env, 'ProgramFiles'), envValue(env, 'ProgramFiles(x86)')].filter(windowsAbsolute);
+  return { home, local, programs };
+}
+
 export function resolveGhExecutable({ env = process.env, platform = process.platform, fsImpl = fs } = {}) {
   const win = platform === 'win32';
-  const paths = win ? path.win32 : path;
-  const fallback = { command: win ? 'gh.exe' : 'gh', prefix: [] };
-  const value = (name) => String(env[Object.keys(env || {}).find((key) => key.toLowerCase() === name.toLowerCase())] || '');
-  const usable = (file) => {
-    try {
-      if (!fsImpl.statSync(file).isFile()) return false;
-      fsImpl.accessSync(file, win ? fs.constants.F_OK : fs.constants.X_OK);
-      return true;
-    } catch { return false; }
-  };
-  const dirs = value('PATH').split(win ? ';' : ':').filter(Boolean).map((dir) => dir.replace(/^"|"$/g, ''));
+  const options = { platform, fsImpl };
+  const names = win ? ['gh.exe', 'gh'] : ['gh'];
+  const inPath = findExecutables(names, envValue(env, 'PATH').split(win ? ';' : ':'), options).next().value;
+  if (inPath) return { command: inPath, prefix: [] };
+  const dirs = [];
   if (win) {
-    const localAppData = value('LOCALAPPDATA') || (value('USERPROFILE') ? paths.join(value('USERPROFILE'), 'AppData', 'Local') : '');
-    const userProfile = value('USERPROFILE');
-    for (const root of [value('ProgramFiles'), value('ProgramFiles(x86)')].filter(Boolean)) {
-      dirs.push(paths.join(root, 'GitHub CLI'));
+    const join = path.win32.join;
+    const { home, local, programs } = windowsRoots(env);
+    dirs.push(...programs.map((root) => join(root, 'GitHub CLI')));
+    if (windowsAbsolute(local)) {
+      dirs.push(join(local, 'Programs', 'GitHub CLI'), join(local, 'Microsoft', 'WinGet', 'Links'),
+        ...versionedWindowsDirs(local, /^copilot-desktop-gh-[a-z0-9._-]+$/i, fsImpl));
     }
-    if (localAppData) {
-      dirs.push(paths.join(localAppData, 'Programs', 'GitHub CLI'));
-      dirs.push(paths.join(localAppData, 'Microsoft', 'WinGet', 'Links'));
-      try {
-        const bundledDirs = fsImpl.readdirSync(localAppData, { withFileTypes: true })
-          .filter((entry) => entry.isDirectory() && /^copilot-desktop-gh-/i.test(entry.name))
-          .map((entry) => entry.name)
-          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-        for (const name of bundledDirs) dirs.push(paths.join(localAppData, name));
-      } catch {}
-    }
-    if (userProfile) {
-      dirs.push(paths.join(userProfile, 'scoop', 'shims'));
-    }
+    if (windowsAbsolute(home)) dirs.push(join(home, '.web-agent-hub', 'bin'), join(home, 'scoop', 'shims'));
   } else {
     dirs.push('/opt/homebrew/bin', '/usr/local/bin', '/usr/bin');
   }
-  const seen = new Set();
-  for (const dir of dirs) {
-    const key = win ? dir.toLowerCase() : dir;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    for (const name of win ? ['gh.exe', 'gh'] : ['gh']) {
-      const file = paths.resolve(dir, name);
-      if (usable(file)) return { command: file, prefix: [] };
-    }
+  const standard = findExecutables(names, dirs, options).next().value;
+  const livePath = win && !standard && fsImpl === fs ? findExecutables(names, readWindowsPath(env), options).next().value : '';
+  return { command: standard || livePath || names[0], prefix: [] };
+}
+
+export function* findWindowsPythonExecutables({ env = process.env, fsImpl = fs } = {}) {
+  const options = { platform: 'win32', fsImpl };
+  const join = path.win32.join;
+  const { local, programs } = windowsRoots(env);
+  const search = envValue(env, 'PATH').split(';');
+  yield* findExecutables(['python.exe', 'python3.exe', 'py.exe'], search, options);
+  const dirs = programs.flatMap((root) => versionedWindowsDirs(root, /^Python3[0-9]{1,3}$/i, fsImpl));
+  if (windowsAbsolute(local)) {
+    dirs.push(...versionedWindowsDirs(join(local, 'Programs', 'Python'), /^Python3[0-9]{1,3}$/i, fsImpl),
+      join(local, 'Programs', 'Python', 'Launcher'), join(local, 'Microsoft', 'WinGet', 'Links'));
   }
-  return fallback;
+  const windows = envValue(env, 'SystemRoot');
+  if (windowsAbsolute(windows)) dirs.push(windows);
+  const seen = new Set(search.map((dir) => dir.trim().replace(/^"|"$/g, '').toLowerCase()));
+  const remaining = (candidates) => candidates.filter((dir) => {
+    const key = dir.trim().replace(/^"|"$/g, '').toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  yield* findExecutables(['python.exe', 'python3.exe', 'py.exe'], remaining(dirs), options);
+  if (fsImpl === fs) yield* findExecutables(['python.exe', 'python3.exe', 'py.exe'], remaining(readWindowsPath(env)), options);
 }
