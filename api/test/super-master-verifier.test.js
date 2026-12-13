@@ -1850,6 +1850,39 @@ test('failed and repository-less lead callbacks hand back without a human decisi
   }
 });
 
+test('handback does not register an unqueued turn or dispatch a replay for a legacy incomplete order', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  const started = await f.start();
+  const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  const append = f.store.appendMessage.bind(f.store);
+  t.mock.method(f.store, 'appendMessage', async (sessionId, message) => {
+    const saved = await append(sessionId, message);
+    if (message.superMasterVerificationMeta?.kind === 'lead_triage_handback') {
+      await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { pendingApproval: true } }));
+    }
+    return saved;
+  });
+  const finish = () => sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+    params: { sessionId: child.sessionId },
+    body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status: 'failed', content: 'Runner stopped' },
+  }));
+  assert.equal((await finish()).status, 201);
+  const parent = await f.store.getSession(roomId);
+  for (const turns of [parent.queueActiveTurns, parent.superMasterActiveTurns]) {
+    assert.ok(!Object.keys(turns || {}).some((turnId) => turnId.startsWith('t_triage_handback_')));
+  }
+  assert.ok(!(await f.store.listPendingTurns(parent.hostId)).some((turn) => turn.turnId.startsWith('t_triage_handback_')));
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { pendingApproval: false, triageParentHandbackLeaseUntil: undefined },
+  }));
+  assert.equal((await finish()).status, 201);
+  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).triageParentHandbackAttempt, undefined);
+  assert.ok(!f.network.some(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')));
+});
+
 test('archived verifier cannot append after automatic rework has been dispatched', async (t) => {
   for (const adapterType of ['copilot-cli', 'dsh']) {
     await t.test(adapterType, async (t) => {

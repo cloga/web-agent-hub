@@ -12,7 +12,7 @@ const {
   sessionGroup,
 } = require('./protocol');
 const { isWorkOrderTimeout } = require('./superMaster');
-const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, needsLeadTriageHandback,
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, hasLeadTriageHandbackIntent,
   hasAutonomyExhaustionSignal } = require('./leadTriage');
 const {
   VERIFIER_ROLE,
@@ -712,9 +712,8 @@ function createRoomBatchReconciler({
           }
           if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
             // Only retry handbacks recorded by this flow; legacy rows are scan-only.
-            if (Object.hasOwn(next, 'triageParentHandbackLeaseUntil') && next.triageParentHandbackLeaseUntil <= nowMs
-              && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')
-              && needsLeadTriageHandback(next)) await wakeTriage(store, next);
+            if (hasLeadTriageHandbackIntent(next) && next.triageParentHandbackLeaseUntil <= nowMs
+              && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')) await wakeTriage(store, next);
             continue;
           }
           if (hasAutonomyExhaustionSignal(next)) {
