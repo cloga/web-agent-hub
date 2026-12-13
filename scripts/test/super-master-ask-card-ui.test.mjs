@@ -49,6 +49,16 @@ test('permission-affected cards never look green and retain answers and counts',
   assert.equal(findAll(render({ results: [{ status: 'ok', answer: 'answer' }] }), 'sm-pill')[0].className, 'sm-pill is-ok');
 });
 
+test('a failed source with denials still shows its partial answer and error', () => {
+  const card = render({ results: [{
+    status: 'failed', answer: 'partial answer', error: 'query failed', telemetry: { permissionDenials: 1 },
+  }] });
+  assert.equal(findAll(card, 'sm-source-quote')[0]?.textContent, 'partial answer');
+  assert.equal(findAll(card, 'sm-source-quote')[0].className, 'sm-source-quote md-body is-err');
+  assert.equal(findAll(card, 'sm-source-empty')[0].textContent, 'query failed');
+  assert.equal(findAll(card, 'sm-source-telemetry')[0].textContent, '本轮拦截 1 次工具调用');
+});
+
 test('checkedAt uses local time with raw values in the tooltip and an invalid-date fallback', () => {
   const originalTZ = process.env.TZ;
   try {

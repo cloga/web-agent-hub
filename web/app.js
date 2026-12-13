@@ -9621,15 +9621,17 @@
         }
         itemEl.appendChild(head);
 
-        const permissionLimited = item.status === 'permission_blocked' || item.status === 'degraded';
-        const answerText = (item.status === 'ok' || permissionLimited) ? String(item.answer || '').trim() : '';
-        if (answerText || permissionLimited) {
+        const permissionStatus = item.status === 'permission_blocked' || item.status === 'degraded';
+        const hasDenials = item.telemetry?.permissionDenials > 0;
+        const answerText = (item.status === 'ok' || permissionStatus || hasDenials) ? String(item.answer || '').trim() : '';
+        if (answerText || permissionStatus) {
           const quoteEl = document.createElement('div');
-          quoteEl.className = `sm-source-quote md-body${permissionLimited ? ` ${st.cls}` : ''}`;
+          quoteEl.className = `sm-source-quote md-body${item.status !== 'ok' ? ` ${st.cls}` : ''}`;
           if (answerText) renderMarkdownToElement(quoteEl, answerText, []);
           else quoteEl.textContent = item.error || st.label;
           itemEl.appendChild(quoteEl);
-        } else {
+        }
+        if (!permissionStatus && (!answerText || item.status !== 'ok')) {
           const emptyEl = document.createElement('div');
           emptyEl.className = `sm-source-empty${item.status === 'ok' ? '' : ' is-err'}`;
           emptyEl.textContent = item.status === 'ok'
@@ -9638,7 +9640,7 @@
           itemEl.appendChild(emptyEl);
         }
 
-        if (item.telemetry?.permissionDenials > 0) {
+        if (hasDenials) {
           const note = document.createElement('div');
           note.className = 'sm-source-telemetry';
           const tools = item.telemetry.deniedTools?.join('、');
