@@ -3413,6 +3413,11 @@ body.is-resizing-sidebar {
   line-height: 1.45;
 }
 
+.host-update-banner.is-update-blocked .host-update-text,
+.host-update-blocked-hint {
+  overflow-wrap: anywhere;
+}
+
 .host-update-actions {
   display: flex;
   align-items: center;

@@ -14,7 +14,9 @@ const { ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol
 const { getStore } = require('../lib/store');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
-const { normalizeControlPlaneTelemetry, normalizeHostUpdateOutcome, sanitizeAutoUpdateError } = require('../lib/superMaster');
+const {
+  normalizeControlPlaneTelemetry, normalizeHostUpdateOutcome, normalizeUpdateCheckedAt, sanitizeAutoUpdateError,
+} = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
@@ -234,7 +236,7 @@ function sanitizeUpdateStatus(raw) {
     mode: String(raw.mode || '').trim().slice(0, 20),
     currentVersion: String(raw.currentVersion || '').trim().slice(0, 40),
     latestVersion: String(raw.latestVersion || '').trim().slice(0, 40),
-    lastCheckedAt: sanitizeIsoTimestamp(raw.lastCheckedAt),
+    lastCheckedAt: normalizeUpdateCheckedAt(raw.lastCheckedAt),
     lastResult: String(raw.lastResult || '').trim().slice(0, 30),
     lastError: sanitizeAutoUpdateError(raw.lastError),
     ...supervisor,

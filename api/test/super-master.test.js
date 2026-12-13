@@ -865,6 +865,31 @@ test('control plane accepts only bounded, single-line update telemetry and detec
   }
 });
 
+test('invalid update timestamps cannot mask a valid blocker on the heartbeat or directory', async (t) => {
+  const { cookie } = await createAskFixture(t, ['worker']);
+  const heartbeat = (updateStatus, controlPlane) => handleHostHeartbeat(makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
+    body: { updateStatus, controlPlane },
+  }));
+  const response = await heartbeat(
+    { lastResult: 'up-to-date', lastCheckedAt: '2026-02-30T12:00:00Z' },
+    { updateLastResult: 'skipped', updateLastError: 'dirty-worktree', updateLastCheckedAt: '2026-02-28T13:00:00+01:00' },
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.jsonBody.host.updateStatus.lastCheckedAt, null);
+  assert.equal(response.jsonBody.host.controlPlane.updateLastCheckedAt, '2026-02-28T12:00:00.000Z');
+  const directory = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(directory.jsonBody.agents[0].controlPlane.updateLastError, 'dirty-worktree');
+
+  const reverse = await heartbeat(
+    { lastResult: 'rolled-back', lastCheckedAt: '2026-02-28T12:00:00Z' },
+    { updateLastResult: 'up-to-date', updateLastCheckedAt: '2026-02-28T24:00:00Z' },
+  );
+  assert.equal(reverse.jsonBody.host.controlPlane.updateLastCheckedAt, undefined);
+  const nextDirectory = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(nextDirectory.jsonBody.agents[0].controlPlane.updateLastResult, 'rolled-back');
+});
+
 test('tightest directory trims offline blocker cards before dropping their reasons', () => {
   const directory = {
     activeWorkOrders: [], delegatedWorkOrders: [], groups: [], referenceableSessions: [], scheduledTasks: [],
@@ -885,6 +910,29 @@ test('tightest directory trims offline blocker cards before dropping their reaso
   assert.deepEqual(directory.agents.at(-1), {
     hostId: 'blocked-129', online: false, controlPlane: { autoUpdateBlocked: true, updateLastError: 'rolled-back' },
   });
+});
+
+test('directory fits long UTF-8 offline reasons without dropping online nodes or active work', () => {
+  const reason = '中'.repeat(50);
+  const offlineCount = 103;
+  const online = { hostId: 'live', online: true, controlPlane: {}, mcpServers: [], workspaces: [] };
+  const work = { workOrderId: 'active', roomId: 'room', status: 'running', targetHostId: 'live' };
+  const directory = {
+    activeWorkOrders: [work], delegatedWorkOrders: [], groups: [], referenceableSessions: [], scheduledTasks: [],
+    agents: [online, ...Array.from({ length: offlineCount }, (_, i) => ({
+      hostId: `blocked-${i}`, displayName: `offline ${i}`, adapterType: 'copilot-cli', online: false,
+      controlPlane: { autoUpdateBlocked: true, updateLastResult: 'error', updateLastError: reason },
+      mcpServers: [], workspaces: [],
+    }))],
+  };
+  const before = JSON.stringify(directory);
+  assert.ok(Buffer.byteLength(before) >= 25000);
+  assert.ok(compactSuperMasterDirectory(directory, new Set()));
+  assert.ok(Buffer.byteLength(JSON.stringify(directory)) < 25000);
+  assert.deepEqual(directory.activeWorkOrders, [work]);
+  assert.equal(directory.agents[0].online, true);
+  assert.deepEqual(directory.agents.slice(1).map((agent) => [agent.hostId, agent.controlPlane]),
+    Array.from({ length: offlineCount }, (_, i) => [`blocked-${i}`, { autoUpdateBlocked: true, updateLastError: reason }]));
 });
 
 test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {

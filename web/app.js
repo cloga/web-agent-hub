@@ -1567,7 +1567,7 @@
       info.appendChild(sub);
       if (updateBlocked) {
         const hint = document.createElement('div');
-        hint.className = 'passkey-item-sub';
+        hint.className = 'passkey-item-sub host-update-blocked-hint';
         hint.textContent = `${hostUpdateBlockReason(ag)}。${hostUpdateBlockHint(ag)}`;
         info.appendChild(hint);
       }
