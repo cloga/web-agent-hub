@@ -10,6 +10,22 @@ const githubOperations = require('./githubOperations');
 const { normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 
+function omitLegacyHostLimits({ maxRecommendedConcurrency, maxConcurrency, maxConcurrentTurns, loadState, ...host }) {
+  return host;
+}
+
+function readPersistedHost(host) {
+  const record = omitLegacyHostLimits(host);
+  // Old rows could synthesize one for busy-only work or zero for drain-only work.
+  if (Object.hasOwn(host, 'loadState') && (
+    (host.busy === true && host.activeTurnsCount === 1)
+    || (host.draining === true && host.activeTurnsCount === 0)
+  )) {
+    record.activeTurnsCount = null;
+  }
+  return record;
+}
+
 function superMasterMemoryPartition(memberId) {
   if (typeof memberId !== 'string' || !memberId) throw new Error('Invalid memberId');
   return `sm_memory:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
@@ -651,7 +667,7 @@ class MemoryStore {
       updatedAt: now,
       lastSeenAt: now,
     };
-    const record = fitHostRecordToBudget(merged);
+    const record = fitHostRecordToBudget(omitLegacyHostLimits(merged));
     this.hosts.set(host.hostId, record);
     return record;
   }
@@ -1737,7 +1753,7 @@ class AzureStorageStore {
       && typeof this.hostsTable?.createEntity === 'function';
     const buildEntity = (existingPayload) => {
       const now = new Date().toISOString();
-      const parsed = existingPayload || {};
+      const parsed = existingPayload ? readPersistedHost(existingPayload) : {};
       const workspaceTree = Array.isArray(host.workspaceTree)
         ? host.workspaceTree
         : (Array.isArray(parsed.workspaceTree) ? parsed.workspaceTree : []);
@@ -1756,7 +1772,8 @@ class AzureStorageStore {
       const controlPlane = Object.hasOwn(host, 'controlPlane')
         ? host.controlPlane
         : parsed.controlPlane;
-      const hasCapacityInput = ['busy', 'activeTurnsCount', 'queuedTurnsCount', 'maxConcurrentTurns', 'activeSessionIds', 'activeTurnIds']
+      const hasCapacityInput = ['busy', 'activeTurnsCount', 'queuedTurnsCount', 'draining', 'drainingSessionIds',
+        'activeSessionIds', 'activeTurnIds']
         .some((field) => Object.hasOwn(host, field) && host[field] !== undefined);
       const capacity = hasCapacityInput ? normalizeHostCapacity(host) : normalizeHostCapacity(parsed);
       const updateStatus = Object.hasOwn(host, 'updateStatus') ? host.updateStatus : parsed.updateStatus;
@@ -1851,7 +1868,7 @@ class AzureStorageStore {
       queryOptions: { filter: "PartitionKey eq 'host'" },
     })) {
       try {
-        out.push(JSON.parse(entity.payloadJson));
+        out.push(readPersistedHost(JSON.parse(entity.payloadJson)));
       } catch {
         // skip malformed
       }

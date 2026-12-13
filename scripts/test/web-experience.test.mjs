@@ -4,6 +4,19 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+test('host status shows only connectivity and the active turn count', () => {
+  const context = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('  function hostActivityLabel('),
+    app.indexOf('  function pickHighestSessionStatus(')), context);
+  for (const [online, activeTurnsCount, label] of [
+    [false, 16, '离线'], [true, 0, '在线'], [true, 1, '运行 1'],
+    [true, 4, '运行 4'], [true, 8, '运行 8'], [true, 16, '运行 16'],
+  ]) {
+    assert.equal(context.hostActivityLabel({ online, activeTurnsCount, maxRecommendedConcurrency: 4 }), label);
+  }
+  assert.equal(context.hostActivityLabel({ online: true, busy: true, activeTurnsCount: null }), '在线');
+});
+
 const helpers = app.slice(app.indexOf('  const EXECUTION_TRACE_LIMIT'), app.indexOf('  const embedParams'));
 const ownershipContext = vm.createContext({});
 vm.runInContext(app.slice(app.indexOf('  function getWorkOrderNoticeOwnership('),

@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { compareHostCapacity } = require('./hostCapacity');
 const { isWorkOrderTimeout, loadBoundedPivotRoot } = require('./superMaster');
 
 const TIMEOUT_SUGGESTION = '自动超时续跑额度已用尽。任务体量可能过大，建议拆成 2 个独立 PR，先核查残留 worktree 与已交付证据，再处理剩余缺口。';
@@ -51,11 +52,10 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   if (root.timeoutContinuation?.state === 'blocked') {
     return { handled: false, reason: root.timeoutContinuation.reason };
   }
-  const load = (host) => Math.max(Number(host.activeTurnsCount) || 0, host.busy ? 1 : 0);
   const candidates = hosts.filter((host) => host.online === true && !['failed', 'unhealthy'].includes(host.health)
     && host.sdkAvailable !== false && host.controlPlane?.sdkAvailable !== false
     && host.capabilities?.sdkAvailable !== false && host.pushHealth !== 'blocked');
-  const chosen = candidates.sort((a, b) => load(a) - load(b) || a.hostId.localeCompare(b.hostId))[0];
+  const chosen = candidates.sort((a, b) => compareHostCapacity(a, b) || a.hostId.localeCompare(b.hostId))[0];
   if (!chosen) return { handled: false, reason: 'No healthy authorized project host is online.' };
   const leaseId = crypto.randomUUID();
   const dispatchKey = `timeout_${crypto.createHash('sha256').update(`${root.roomId}/${root.workOrderId}`).digest('hex').slice(0, 40)}`;

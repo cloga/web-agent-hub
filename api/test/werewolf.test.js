@@ -676,11 +676,11 @@ test('werewolf failover and offline reassignment prefer idle hosts then ascendin
       { hostId: 'a-loaded', busy: true, activeTurnsCount: 4 },
       { hostId: 'z-lighter', busy: true, activeTurnsCount: 1 },
     ], expected: ['failed', 'z-lighter'] },
-    { name: 'utilization-before-count', current: 'offline', hosts: [
+    { name: 'count-ignores-legacy-capacity', current: 'offline', hosts: [
       { hostId: 'a-small', activeTurnsCount: 1, maxRecommendedConcurrency: 4 },
       { hostId: 'z-large', activeTurnsCount: 2, maxRecommendedConcurrency: 16 },
-      { hostId: 'full', activeTurnsCount: 1, maxRecommendedConcurrency: 1 },
-    ], expected: ['z-large'] },
+      { hostId: 'full', activeTurnsCount: 4, maxRecommendedConcurrency: 1 },
+    ], expected: ['a-small'] },
     { name: 'offline-assignment', current: 'offline', hosts: [
       { hostId: 'a-busy', busy: true, activeTurnsCount: 2 },
       { hostId: 'z-idle', busy: false },

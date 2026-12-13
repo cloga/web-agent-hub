@@ -666,7 +666,7 @@ test('effectiveModel writeback syncs seat.model and seat.label via syncSeatEffec
   }
 });
 
-test('GET /api/games forwards heartbeat models into agents[].availableModels, models, and defaultModel', async () => {
+test('GET /api/games reports heartbeat models and active counts without legacy limits', async () => {
   const prevSecret = process.env.HUB_SESSION_SECRET;
   const prevOwner = process.env.HUB_OWNER_GITHUB_LOGIN;
   process.env.HUB_SESSION_SECRET = 'test-game-models-session-secret-123456';
@@ -680,6 +680,8 @@ test('GET /api/games forwards heartbeat models into agents[].availableModels, mo
       displayName: '家里电脑-Copilot',
       adapterType: 'copilot-cli',
       lastSeenAt: nowIso,
+      activeTurnsCount: 8,
+      maxRecommendedConcurrency: 4,
       models: [
         'gpt-6.2-sol',
         { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
@@ -694,6 +696,8 @@ test('GET /api/games forwards heartbeat models into agents[].availableModels, mo
       displayName: '办公电脑-DSH',
       adapterType: 'dsh',
       lastSeenAt: nowIso,
+      activeTurnsCount: 16,
+      maxRecommendedConcurrency: 4,
       models: ['deepseek-v4-pro', 'claude-4.5-sonnet'],
     });
 
@@ -720,6 +724,12 @@ test('GET /api/games forwards heartbeat models into agents[].availableModels, mo
     assert.deepEqual(dshAgent.availableModels, ['deepseek-v4-pro', 'claude-4.5-sonnet']);
     assert.deepEqual(dshAgent.models, ['deepseek-v4-pro', 'claude-4.5-sonnet']);
     assert.equal(dshAgent.defaultModel, 'deepseek-v4-pro');
+    for (const [agent, count] of [[copilotAgent, 8], [dshAgent, 16]]) {
+      assert.equal(agent.activeTurnsCount, count);
+      for (const field of ['maxRecommendedConcurrency', 'maxConcurrency', 'loadState']) {
+        assert.equal(Object.hasOwn(agent, field), false, field);
+      }
+    }
 
     // Verify POST /api/games in random mode also picks concrete models from heartbeat models
     const createRes = await handleCreateGame({
@@ -1000,7 +1010,7 @@ test('handleStepGame never silently falls back to rule_bot: retries with hint, f
               turnId: message.payload.turnId,
               seatId: message.payload.seatId,
               status: 'error',
-              error: 'node-a overloaded',
+              error: 'node-a execution failed',
             });
           } else {
             notifyGameTurnWaiter(message.payload.turnId, {

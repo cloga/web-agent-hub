@@ -113,18 +113,15 @@ same-role requests remain FIFO. Native steering uses the participant key;
 fallback steering cancels only that role. Sync, shutdown persistence and stale
 recovery retain the original room ID and participant attribution.
 
-Shared heartbeats retain `busy`, `status` and `activeTurnsCount`, and add
-`queuedTurnsCount` (all local queues) and `maxRecommendedConcurrency`. Set
-`HUB_MAX_CONCURRENT_TURNS` to a decimal integer from `1` to `32`; the default is
-`4`. Invalid values emit a warning and use `4`. This is scheduling advice, not
-a host-wide execution limit. Active counts exclude workspace preparation.
+Shared heartbeats report `busy`, `status`, `activeTurnsCount`, and
+`queuedTurnsCount` (all local queues). Active counts exclude workspace preparation.
 Diagnostic/upgrade `sessionIds` remain unqualified outer session IDs.
 Room-scoped MCP controls reuse the first still-live participant session instead
 of creating an unrelated idle SDK session; steering remains participant-exact.
 
 `turn-concurrency.test.mjs` exercises both adapter types, including parallel
 roles, same-role preparation races, steering/cancellation, recovery, draining,
-sync, shutdown attribution and heartbeat boundary values.
+sync, shutdown attribution and heartbeat counts.
 
 ## Bounded execution traces and private capability packs
 

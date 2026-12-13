@@ -427,9 +427,7 @@ async function handleHostHeartbeat(request) {
   const hasWorkspaceTree = Object.prototype.hasOwnProperty.call(body, 'workspaceTree') && Array.isArray(body.workspaceTree);
   const hasMcpServers = Object.prototype.hasOwnProperty.call(body, 'mcpServers') && Array.isArray(body.mcpServers);
   const hasScheduledTasks = Object.prototype.hasOwnProperty.call(body, 'scheduledTasks') && Array.isArray(body.scheduledTasks);
-  const capacity = normalizeHostCapacity({
-    ...body, drainingSessionIds: Array.isArray(body.drainingSessionIds) ? body.drainingSessionIds : [],
-  });
+  const capacity = normalizeHostCapacity({ ...body, draining: body.draining === true });
   const nowIso = new Date().toISOString();
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,

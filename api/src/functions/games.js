@@ -196,8 +196,6 @@ async function loadAccessibleAgentsForMember(store, member) {
       online: Boolean(merged.online),
       busy: merged.busy,
       activeTurnsCount: merged.activeTurnsCount,
-      maxRecommendedConcurrency: merged.maxRecommendedConcurrency,
-      loadState: merged.loadState,
       capabilities: merged.capabilities,
       controlPlane: merged.controlPlane,
       defaultModel,

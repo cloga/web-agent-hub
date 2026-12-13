@@ -205,15 +205,6 @@ export class WebAgentHubBridge {
     this._preparingTurns = new Map();
     this.activeSessionTurns = new Map(); // queueKey -> { sessionId, participantId, turnId, cancel, ... }
     this.sessionQueues = new Map(); // queueKey -> env[] (retains original sessionId + payload.participantId)
-    const concurrency = process.env.HUB_MAX_CONCURRENT_TURNS;
-    this.maxRecommendedConcurrency = 4;
-    if (concurrency !== undefined) {
-      if (/^(?:[1-9]|[12][0-9]|3[0-2])$/.test(concurrency)) {
-        this.maxRecommendedConcurrency = Number(concurrency);
-      } else {
-        this.logger.warn('[web-agent-hub] HUB_MAX_CONCURRENT_TURNS must be an integer in 1..32; using default 4.');
-      }
-    }
     this.pendingApprovals = new Map(); // approvalId -> { resolve, timer }
     this.pendingQuestions = new Map(); // questionId -> { resolve, reject, timer }
     this._bridgeInstanceId = crypto.randomUUID();
@@ -436,7 +427,6 @@ export class WebAgentHubBridge {
         busy,
         activeTurnsCount,
         queuedTurnsCount: diag.queuedTurns,
-        maxRecommendedConcurrency: this.maxRecommendedConcurrency,
         activeSessionIds,
         drainingSessionIds,
         activeTurnIds,

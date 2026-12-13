@@ -3394,7 +3394,7 @@
     const machineTag = current && current.machine ? ` · ${current.machine}` : '';
     if (current && current.online) {
       els.hostStatusDot.className = 'status-dot online';
-      els.hostStatusText.textContent = `${current.displayName}${machineTag} ${hostCapacityLabel(current)}`;
+      els.hostStatusText.textContent = `${current.displayName}${machineTag} ${hostActivityLabel(current)}`;
     } else if (current) {
       els.hostStatusDot.className = 'status-dot offline';
       els.hostStatusText.textContent = `${current.displayName}${machineTag} 离线`;
@@ -5552,7 +5552,7 @@
       const badge = document.createElement('span');
       badge.className = `agent-status-badge ${host.online ? 'online' : 'offline'}`;
       const identity = hostTooltip(host);
-      badge.title = `${identity} · ${hostCapacityLabel(host)}`;
+      badge.title = `${identity} · ${hostActivityLabel(host)}`;
       avatar.appendChild(badge);
 
       const meta = document.createElement('span');
@@ -5563,10 +5563,10 @@
       nameSpan.textContent = fullHostName;
       meta.appendChild(nameSpan);
       if (host.online && Number(host.activeTurnsCount) > 0) {
-        const capacity = document.createElement('span');
-        capacity.className = 'agent-type-pill';
-        capacity.textContent = hostCapacityLabel(host);
-        meta.appendChild(capacity);
+        const activity = document.createElement('span');
+        activity.className = 'agent-type-pill';
+        activity.textContent = hostActivityLabel(host);
+        meta.appendChild(activity);
       }
 
       const adapterLabel = String(host.adapterType || 'dsh').toUpperCase();
@@ -13402,12 +13402,11 @@
     return false;
   }
 
-  function hostCapacityLabel(host) {
+  function hostActivityLabel(host) {
     if (!host.online) return '离线';
     const active = Math.max(0, Math.floor(Number(host.activeTurnsCount) || 0));
     if (!active) return '在线';
-    const max = Math.max(1, Math.min(32, Math.floor(Number(host.maxRecommendedConcurrency) || 4)));
-    return `${active >= max ? '高负载' : '运行'} ${active}/${max}`;
+    return `运行 ${active}`;
   }
 
   function pickHighestSessionStatus(statusList = []) {

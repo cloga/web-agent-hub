@@ -88,32 +88,42 @@ function makeReq({ headers = {}, body = null, params = {}, query = {} } = {}) {
   };
 }
 
-test('host heartbeat and public host list expose normalized concurrency for both adapters', async () => {
+test('host heartbeat and host list expose turn counts but ignore legacy limits on both adapters', async () => {
   const previous = { ...process.env };
   Object.assign(process.env, makeEnv());
   const store = new MemoryStore();
   resetStoreForTest(store);
   try {
     for (const adapterType of ['copilot-cli', 'dsh']) {
-      for (const [activeTurnsCount, loadState, drainingSessionIds] of [
-        [0, 'available', ['draining-session']], [0, 'idle', []], [1, 'available'], [8, 'saturated'],
+      for (const [activeTurnsCount, drainingSessionIds, reportedBusy, busy, reportedDrain, draining = false] of [
+        [0, ['draining-session'], false, true, undefined, true], [0, [], true, false],
+        [4, [], false, true], [8, [], false, true], [16, [], false, true],
+        [undefined, [], true, true], [undefined, ['draining-session'], false, true, undefined, true],
+        [undefined, undefined, false, true, true, true], [0, undefined, false, true, true, true],
+        [0, undefined, false, false], [0, [], false, false, true],
+        [null, [], false, false],
       ]) {
         const heartbeat = await handleHostHeartbeat(makeReq({
           headers: { authorization: 'Bearer secret-home-token', 'x-hub-host-id': 'home-pc' },
-          body: { adapterType, activeTurnsCount, drainingSessionIds,
-            queuedTurnsCount: 2.8, maxRecommendedConcurrency: 8, busy: !activeTurnsCount },
+          body: { adapterType, activeTurnsCount, drainingSessionIds, draining: reportedDrain,
+            queuedTurnsCount: 2.8, maxRecommendedConcurrency: 8, busy: reportedBusy },
         }));
         assert.equal(heartbeat.status, 200);
-        assert.equal(heartbeat.jsonBody.host.loadState, loadState);
-        const busy = activeTurnsCount > 0 || Boolean(drainingSessionIds?.length);
+        for (const field of ['maxRecommendedConcurrency', 'maxConcurrency', 'loadState']) {
+          assert.equal(Object.hasOwn(heartbeat.jsonBody.host, field), false, field);
+        }
+        assert.equal(heartbeat.jsonBody.host.activeTurnsCount, activeTurnsCount ?? null);
         assert.equal(heartbeat.jsonBody.host.busy, busy);
+        assert.equal(heartbeat.jsonBody.host.draining, draining);
         const listed = await handleListHosts(makeReq({ headers: { cookie: buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0] } }));
         const host = listed.jsonBody.hosts.find((item) => item.hostId === 'home-pc');
-        assert.equal(host.activeTurnsCount, activeTurnsCount);
+        assert.equal(host.activeTurnsCount, activeTurnsCount ?? null);
         assert.equal(host.queuedTurnsCount, 2);
-        assert.equal(host.maxRecommendedConcurrency, 8);
-        assert.equal(host.loadState, loadState);
+        for (const field of ['maxRecommendedConcurrency', 'maxConcurrency', 'loadState']) {
+          assert.equal(Object.hasOwn(host, field), false, field);
+        }
         assert.equal(host.busy, busy);
+        assert.equal(host.draining, draining);
       }
     }
   } finally {

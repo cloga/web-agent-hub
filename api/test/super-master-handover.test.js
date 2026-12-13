@@ -153,15 +153,15 @@ test('host selection excludes offline, unhealthy, SDK/readonly-ineligible and DS
 test('Super Master creation and failover rank eligible hosts by normalized capacity', () => {
   const base = { online: true, adapterType: 'copilot-cli' };
   const hosts = [
-    { ...base, hostId: 'saturated', activeTurnsCount: 1, maxRecommendedConcurrency: 1 },
+    { ...base, hostId: 'four', activeTurnsCount: 4, maxRecommendedConcurrency: 1 },
     { ...base, hostId: 'available', activeTurnsCount: 1, maxRecommendedConcurrency: 4 },
     { ...base, hostId: 'larger', activeTurnsCount: 2, maxRecommendedConcurrency: 16 },
     { ...base, hostId: 'legacy-busy', busy: true },
     { ...base, hostId: 'no-sdk', sdkAvailable: false },
   ];
-  assert.equal(selectSuperMasterHost(hosts).hostId, 'larger');
-  assert.equal(selectSuperMasterHost(hosts, ['larger']).hostId, 'available');
-  assert.equal(selectSuperMasterHost(hosts, ['larger', 'available']).hostId, 'legacy-busy');
+  assert.equal(selectSuperMasterHost(hosts).hostId, 'available');
+  assert.equal(selectSuperMasterHost(hosts, ['available']).hostId, 'legacy-busy');
+  assert.equal(selectSuperMasterHost(hosts, ['available', 'legacy-busy']).hostId, 'larger');
   assert.equal(selectSuperMasterHost([...hosts, { ...base, hostId: 'idle' }]).hostId, 'idle');
 });
 

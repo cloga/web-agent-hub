@@ -93,14 +93,14 @@ are reclaimed. Live runners renew their leases and release on exit or interrupti
 Fast mode caps parallel test files at four per stage; browser and full runs
 keep the existing sequential execution within each stage.
 
-Host heartbeats accept `activeTurnsCount`, optional `queuedTurnsCount`, and
-`maxRecommendedConcurrency` (default 4, clamped to 1..32). The API derives `busy`
-and `loadState` (`idle`, `available`, `saturated`); the compact global directory uses
-`maxConcurrency` for the limit. Automatic routing preserves authorization, health
-and capability gates, then prefers idle hosts, available hosts
-by utilization, and saturated hosts only as a fallback. Normal game turns retain
-their assigned host. Verifiers prefer independent machines and retain the existing
-same-host fallback in a separate readonly session. Both adapters need no update.
+Host heartbeats report `activeTurnsCount` and `queuedTurnsCount`. The API retains
+the compatibility `busy` signal for active or draining work. A busy-only legacy
+heartbeat leaves the active count unknown rather than inventing a count. Automatic
+routing preserves authorization, health and capability gates, then prefers hosts
+with fewer active turns. The count alone never makes a healthy host ineligible.
+Normal game turns retain their assigned host. Verifiers prefer independent machines
+and retain the existing same-host fallback in a separate readonly session.
+Older heartbeats remain compatible.
 
 Heartbeat queue recovery treats an explicit `activeSessionIds` list (including
 older draining workers' sessions) as authoritative over the new worker's idle
