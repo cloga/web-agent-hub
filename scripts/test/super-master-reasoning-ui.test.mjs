@@ -28,6 +28,10 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         const turnPosts = [];
 
         await page.route('**/api/toolkit-catalog', (route) => route.fulfill({ json: { toolkits: [] } }));
+        await page.route('**/api/realtime/negotiate**', (route) => route.fulfill({
+          status: 503,
+          json: { error: 'disabled in ui test' },
+        }));
         await page.route('**/api/super-master/policy', async (route) => {
           const req = route.request();
           if (req.method() === 'PUT') {
@@ -39,6 +43,9 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         });
         await page.route('**/api/super-master/**', (route) => route.fulfill({
           json: { ok: true, workOrders: [], items: [], policy: savedPolicy, tasks: [] },
+        }));
+        await page.route('**/api/sessions/sm-1/queue**', (route) => route.fulfill({
+          json: { queued: [], active: [] },
         }));
         await page.route('**/api/sessions/sm-1/turns', async (route) => {
           const body = route.request().postDataJSON();
@@ -83,66 +90,37 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         // 2. Verify #sm-reasoning-picker is hidden on regular session
         assert.equal(await page.locator('#sm-reasoning-picker').evaluate((el) => el.classList.contains('hidden')), true);
 
-        // 3. Switch to a Super Master session with an assistant message carrying reasoningMeta
+        // 3. Add a Super Master session to uxFixture and click the sidebar .sm-entry-btn to select it
         await page.evaluate(() => {
-          const sm = {
+          const { state, renderSessions } = window.uxFixture;
+          state.hosts = [{
+            hostId: 'host-1',
+            displayName: 'Probe Copilot',
+            adapterType: 'copilot-cli',
+            online: true,
+            models: [{ id: 'gpt-5', name: 'GPT-5' }],
+          }];
+          state.sessions.unshift({
             sessionId: 'sm-1',
-            hostId: 'h1',
+            hostId: 'host-1',
             title: 'Super Master',
             kind: 'direct',
             isSuperMaster: true,
             agentType: 'copilot-cli',
-            updatedAt: new Date().toISOString(),
-          };
-          // Trigger session selection via existing UI state hook
-          window.__testSelectSm = sm;
+            updatedAt: '2026-12-14T00:00:00Z',
+          });
+          renderSessions();
+          const entryBtn = document.querySelector('.sm-entry-btn');
+          if (!entryBtn) throw new Error('Missing .sm-entry-btn in sidebar');
+          entryBtn.click();
         });
-        // Intercept sessions list and reload into Super Master session cleanly
-        await page.route('**/api/sessions', (route) => route.fulfill({
-          json: {
-            sessions: [{
-              sessionId: 'sm-1',
-              hostId: 'h1',
-              title: 'Super Master',
-              kind: 'direct',
-              isSuperMaster: true,
-              agentType: 'copilot-cli',
-              updatedAt: new Date().toISOString(),
-            }],
-          },
-        }));
-        await page.route('**/api/hosts', (route) => route.fulfill({
-          json: {
-            hosts: [{
-              hostId: 'h1',
-              displayName: 'Host 1',
-              adapterType: 'copilot-cli',
-              online: true,
-              models: [{ id: 'gpt-5', name: 'GPT-5' }],
-            }],
-          },
-        }));
-        await page.route('**/api/auth/me', (route) => route.fulfill({
-          json: {
-            authenticated: true,
-            member: { memberId: 'owner-1', displayName: 'Owner', role: 'owner' },
-          },
-        }));
-        await page.route('**/api/sessions/sm-1/queue**', (route) => route.fulfill({
-          json: { queued: [], active: [] },
-        }));
-        await page.route('**/api/realtime/negotiate**', (route) => route.fulfill({
-          status: 503,
-          json: { error: 'disabled in ui test' },
-        }));
 
-        await page.goto(`${site.url}/?session=sm-1`);
         await page.locator('#sm-reasoning-picker:not(.hidden)').waitFor({ timeout: 8000 });
 
         // 4. Verify initial persisted xhigh is preserved and displayed
         await page.locator('#sm-reasoning-btn-label').filter({ hasText: '🔒 极高' }).waitFor({ timeout: 5000 });
 
-        // 5. Verify picker is to the left of #model-select in .composer-tools-right
+        // 5. Verify picker is to the left of #model-select in .composer-tools-right with zero overflow
         const orderCheck = await page.evaluate(() => {
           const picker = document.getElementById('sm-reasoning-picker');
           const modelSel = document.getElementById('model-select');
@@ -162,7 +140,7 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         // 6. Verify assistant message effective effort badge is rendered
         await page.locator('.msg-reasoning-meta').filter({ hasText: '⚡ 高' }).waitFor({ timeout: 5000 });
 
-        // 7. Persistent switch to adaptive calls PUT /api/super-master/policy
+        // 7. Persistent switch to adaptive calls PUT /api/super-master/policy and menu stays inside viewport
         await page.locator('#sm-reasoning-btn').click();
         await page.locator('#sm-reasoning-menu:not(.hidden)').waitFor();
         const menuOverflow = await page.evaluate(() => {
