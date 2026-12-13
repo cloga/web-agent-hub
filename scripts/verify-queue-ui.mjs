@@ -21,7 +21,7 @@ export async function verifyQueueUi(evaluate, viewport) {
     const originalFetch = window.fetch;
     const originalAlert = window.alert;
     const originalConfirm = window.confirm;
-    const requests = [];
+    const queueRequests = [];
     const alerts = [];
     let revision = Date.now();
     let server = [];
@@ -43,12 +43,12 @@ export async function verifyQueueUi(evaluate, viewport) {
     window.fetch = async (url, options = {}) => {
       const method = options.method || 'GET';
       const body = options.body ? JSON.parse(options.body) : null;
-      requests.push({ url: String(url), method, body });
       if (String(url).endsWith('/messages')) return {
         ok: true, json: async () => ({ messages: [], session: state.sessions[0] }),
       };
       const match = String(url).match(/\\/sessions\\/queue-session\\/queue(?:\\/([^/]+))?(?:\\/(steer))?$/);
       check(match, 'queue actions must use server API, never browser turn dispatch: ' + url);
+      queueRequests.push({ url: String(url), method, body });
       const itemId = match[1];
       const item = server.find((entry) => entry.id === itemId);
       if (method === 'POST' && !itemId) {
@@ -125,13 +125,16 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(q('.queue-item-text').clientWidth >= (innerWidth < 640 ? 150 : 100), 'message text remains readable');
       check(q('.queue-mini-btn').getBoundingClientRect().height >= 30, 'touch target height');
       const header = q('.queue-header').getBoundingClientRect();
+      const beforeCollapse = queueRequests.length;
       await click('收起队列');
       check(q('.queue-list').hidden && banner.getBoundingClientRect().height <= 36, 'collapsed single-row height');
       check(q('[aria-controls="queue-list"]').getAttribute('aria-expanded') === 'false', 'collapsed aria state');
       check(q('.queue-preview').clientWidth >= 35, 'next message has visible preview space');
       check(q('.queue-preview').textContent.includes('#1') && q('.queue-preview').textContent.includes('Alex')
         && q('.queue-preview').textContent.includes('1 个附件'), 'next message context');
-      check(requests.at(-1).body.queueCollapsed === true, 'collapse saved on server');
+      const collapse = queueRequests.slice(beforeCollapse).at(-1);
+      check(collapse?.method === 'PATCH' && collapse.url.endsWith('/queue')
+        && collapse.body?.queueCollapsed === true, 'collapse saved on server');
       renderQueueBanner();
       check(q('.queue-list').hidden, 'collapse survives rerender');
       await click('展开队列');
@@ -190,8 +193,8 @@ export async function verifyQueueUi(evaluate, viewport) {
       await settle();
       check(server[0].prompt === 'Saved inline draft' && server[0].replyTo.messageId === 'quoted'
         && server[0].attachments.length === 1 && state.editingQueueItemId === null, 'save releases server lock and preserves payload');
-      check(requests.filter((entry) => entry.body?.editLock).every((entry) =>
-        entry.body.lockToken === requests.find((entry) => entry.body?.editLock).body.lockToken), 'same per-window token on lock calls');
+      check(queueRequests.filter((entry) => entry.body?.editLock).every((entry) =>
+        entry.body.lockToken === queueRequests.find((entry) => entry.body?.editLock).body.lockToken), 'same per-window token on lock calls');
 
       reset('dsh');
       await click('编辑第 2 条');
@@ -239,18 +242,18 @@ export async function verifyQueueUi(evaluate, viewport) {
       await click('取消编辑');
       reset('dsh');
       await click('立即插队第 1 条');
-      check(!server.some((item) => item.id === 'q1') && requests.some((entry) => entry.url.endsWith('/q1/steer')), 'steer uses server endpoint');
+      check(!server.some((item) => item.id === 'q1') && queueRequests.some((entry) => entry.url.endsWith('/q1/steer')), 'steer uses server endpoint');
 
       reset('copilot-cli');
       window.confirm = () => false;
       await click('清空当前会话队列');
       check(server.length === 9, 'clear requires confirmation');
       window.confirm = () => true;
-      const beforeClear = requests.length;
+      const beforeClear = queueRequests.length;
       await click('清空当前会话队列');
       check(server.length === 0 && state.queuedTurns.length === 1
-        && requests.length === beforeClear + 1 && requests.at(-1).method === 'DELETE'
-        && requests.at(-1).url.endsWith('/queue'), 'clear is atomic and session scoped');
+        && queueRequests.length === beforeClear + 1 && queueRequests.at(-1).method === 'DELETE'
+        && queueRequests.at(-1).url.endsWith('/queue'), 'clear is atomic and session scoped');
 
       reset('copilot-cli');
       failAppend = true;
@@ -260,7 +263,7 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(q('#prompt-input').value === 'Retry this' && alerts.at(-1).includes('已保留'), 'failed append preserves composer');
       q('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
       await settle();
-      const appends = requests.filter((entry) => entry.method === 'POST' && entry.url.endsWith('/queue'));
+      const appends = queueRequests.filter((entry) => entry.method === 'POST' && entry.url.endsWith('/queue'));
       check(appends.at(-1).body.clientItemId === appends.at(-2).body.clientItemId
         && server.length === 10 && q('#prompt-input').value === '', 'unknown outcome retry is idempotent');
       state.sessions[0].dshSessionId = 'desktop';
