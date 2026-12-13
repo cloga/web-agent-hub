@@ -13,7 +13,8 @@ process.on('message', (message) => {
 let lock;
 try {
   lock = await acquireLocalCiLock({
-    lockDir: process.argv[2], pollMs: 20, logIntervalMs: 10000,
+    lockDir: process.argv[2] || undefined, pool: process.env.TEST_CI_POOL || undefined,
+    pollMs: 20, logIntervalMs: 10000,
     staleMs: Number(process.env.TEST_STALE_MS) || undefined,
     signal: controller.signal,
     log: (text) => process.send({ type: 'log', text }),
