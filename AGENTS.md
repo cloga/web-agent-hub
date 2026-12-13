@@ -72,10 +72,8 @@ Cloud `web/**` and `api/**` changes auto-deploy via `.github/workflows/deploy-sw
 
 ## Opt-In Merge Protection
 
-- **Protected files (explicit opt-in required before merge)**: Only files/globs explicitly listed below (or explicitly designated by the owner in conversation) require explicit owner confirmation before merging changes that touch them.
-- **All other files**: Changes that do **not** touch any listed protected file may be committed, merged, and pushed to `main` autonomously without waiting for merge confirmation once all applicable tests, linters, and CI checks pass.
-
-### Protected Files List
-<!-- Add owner-designated protected file paths or globs below, one per line. -->
-- *(none currently configured)*
+- `config/human-approval-paths.json` and `scripts/agent-risk-tier.mjs` are the sole machine-readable sources for L3 change classification. Run `node scripts/agent-risk-tier.mjs --base origin/main --json` from the repository root on the rebased PR before merging. This checks committed `HEAD` only. A classifier error blocks merge; use `--files a,b` for path-only checks, not for unprotected workflows without their diffs.
+- **L3** requires explicit owner confirmation before merge. It covers the self-protected policy, classifier and critical workflows, owner opt-in exact paths and directory prefixes, and workflow additions containing the configured credential or permission keywords. Base protection still applies when a PR removes an owner rule. Separately honor owner instructions and non-file human boundaries.
+- **L1** covers documentation and test paths. Treat edits to executable source conservatively as **L2** when comment-only intent cannot be established mechanically. L1/L2 need no further merge confirmation once the required CI and Critic gates pass.
+- Policy rationale (2026-12-13): [CODEOWNERS](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners) demonstrates opt-in path ownership against the base; the classifier adds [Git diff](https://git-scm.com/docs/git-diff) checks for added lines and both ends of a rename. Path ownership alone cannot detect workflow privilege changes. Revisit when Git's diff contract or the approval schema changes.
 

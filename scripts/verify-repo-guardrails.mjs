@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
+import { loadHumanApprovalPolicy } from './agent-risk-tier.mjs';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(scriptPath), '..');
@@ -188,7 +189,20 @@ export function verifyCacheBusting({
   return { mode: 'diff', baseRef: baseline, checkedAssets };
 }
 
+export function verifyHumanApprovalPolicy(repoRoot = ROOT) {
+  const policy = loadHumanApprovalPolicy(repoRoot);
+  for (const file of policy.groups.approval_policy_self.exact_paths) {
+    const target = path.join(repoRoot, file);
+    if (!fs.existsSync(target) || !fs.lstatSync(target).isFile()) {
+      throw new Error(`Missing regular self-protected file: ${file}`);
+    }
+  }
+  return policy;
+}
+
 export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, log = console.log } = {}) {
+  verifyHumanApprovalPolicy(repoRoot);
+  log('[verify-repo-guardrails] OK: Opt-In approval policy and self-protected files.');
   const runtimeFiles = verifyReleaseIncludes(repoRoot);
   log(`[verify-repo-guardrails] OK: ${runtimeFiles.length} runtime .mjs files registered in INCLUDE_FILES.`);
   const versions = verifyAdapterVersions(repoRoot);

@@ -566,6 +566,142 @@ test('recent isolated SDK failures exclude a host on subsequent verification sta
   assert.notEqual(result.workOrder.verifierHostId, 'reviewer');
 });
 
+test('verifier completions without a verdict cool down the host across work orders', async (t) => {
+  for (const [reason, content] of [['no verdict', 'I inspected the delivery.'], ['not signed in', 'Copilot CLI: not signed in']]) {
+    await t.test(reason, async (t) => {
+      const f = await fixture(t);
+      const bad = f.hosts.find((host) => host.hostId === 'reviewer');
+      const worker = f.hosts.find((host) => host.hostId === 'worker');
+      const healthy = f.hosts.find((host) => host.hostId === 'sm-host');
+      const started = await f.start({ hosts: [bad, worker, healthy] });
+      assert.equal(started.verifierSession.hostId, bad.hostId);
+      const response = await sessions.handleAppendMessage(request({
+        headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': bad.hostId },
+        params: { sessionId: started.verifierSession.sessionId },
+        body: { turnId: started.turnId, messageId: 'empty_verification', content },
+      }));
+      assert.equal(response.status, 201);
+      const next = async (id, hosts) => f.start({ hosts, workOrder: await f.store.createWorkOrder(
+        f.workOrder.roomId, delivery({ workOrderId: id, verificationStatus: 'pending_verification' }),
+      ) });
+      const restarted = { ...bad, startedAt: new Date(Date.now() + 1000).toISOString(), sdkAvailable: true };
+      assert.equal((await next('wo_healthy', [restarted, worker, healthy])).verifierSession.hostId, healthy.hostId);
+      const fallback = await next('wo_fallback', [bad, worker]);
+      assert.equal(fallback.verifierSession.hostId, worker.hostId);
+      assert.equal(fallback.verifierSession.sessionRole, verifier.VERIFIER_ROLE);
+      assert.notEqual(fallback.verifierSession.sessionId, f.smSession.sessionId);
+      await f.store.updateSession(started.verifierSession.sessionId, {
+        verifierNoVerdictAt: new Date(Date.now() - 25 * 60 * 60000).toISOString(),
+      });
+      assert.equal((await next('wo_after_cooldown', [bad, worker, healthy])).verifierSession.hostId, bad.hostId);
+    });
+  }
+});
+
+test('legacy verifier terminal sign-in errors are considered for routing', async (t) => {
+  const f = await fixture(t);
+  const previous = await f.store.createSession({
+    sessionId: 'legacy_verifier', hostId: 'reviewer', memberId: 'owner', agentType: 'copilot-cli',
+    isSuperMaster: true, sessionRole: verifier.VERIFIER_ROLE, verificationRunId: 'legacy_run',
+  });
+  await f.store.appendMessage(previous.sessionId, {
+    turnId: 't_legacy_run', role: 'assistant', status: 'failed', content: 'Copilot CLI: not signed in',
+  });
+  assert.equal((await f.start()).verifierSession.hostId, 'sm-host');
+});
+
+test('persisted Copilot worker authentication failures cool down the verifier', async (t) => {
+  for (const [label, progress, detail, english] of [
+    ['standalone', '', 'Authentication required'],
+    ['partial output', 'Checking the work order.\n\n---\n', 'Authentication required'],
+    ['multiline diagnostic', '', 'Authentication required\nNo authentication session available'],
+    ['English standalone warning', '', 'Copilot CLI: not signed in.', true],
+    ['English after partial output', 'Checking the work order.\n\n---\n', 'Copilot CLI: not signed in.', true],
+    ['English split across lines', '', 'Copilot CLI:\nnot signed in.', true],
+  ]) await t.test(label, async (t) => {
+    const f = await fixture(t);
+    const previous = await f.store.createSession({
+      sessionId: 'legacy_auth', hostId: 'reviewer', memberId: 'owner', agentType: 'copilot-cli',
+      isSuperMaster: true, sessionRole: verifier.VERIFIER_ROLE, verificationRunId: 'legacy_auth_run',
+    });
+    const rendered = english ? detail
+      : `Copilot CLI 尚未登录认证（${detail}）。请在宿主机终端执行一次：copilot login，完成 GitHub OAuth 授权后直接重试对话即可。`;
+    const diagnostic = {
+      turnId: 't_legacy_auth_run', role: 'system',
+      content: `${progress}⚠️ ${rendered}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`,
+    };
+    await f.store.appendMessage(previous.sessionId, diagnostic);
+    assert.equal((await f.start()).verifierSession.hostId, 'reviewer');
+    await f.store.appendMessage(previous.sessionId, { ...diagnostic, status: 'failed' });
+    const next = await f.store.createWorkOrder(f.workOrder.roomId,
+      delivery({ workOrderId: 'wo_after_auth_failure', verificationStatus: 'pending_verification' }));
+    assert.equal((await f.start({ workOrder: next })).verifierSession.hostId, 'sm-host');
+  });
+});
+
+test('ordinary verifier output about a signed-out test does not penalize the host', async (t) => {
+  const f = await fixture(t);
+  for (const [index, agentType, content] of [
+    [1, 'copilot-cli', 'Verified that the page displays "not signed in" to signed-out users.'],
+    [2, 'copilot-cli', 'Copilot CLI: not signed in.\nThis was the expected diagnostic in the test fixture.'],
+    [3, 'dsh', 'Copilot CLI: not signed in.'],
+    [4, 'copilot-cli', 'Copilot CLI: not signed in.'],
+    [5, 'copilot-cli', 'Not signed in.\nThis was the expected diagnostic in the test fixture.'],
+  ]) {
+    const id = `legacy_${index}`;
+    await f.store.createSession({
+      sessionId: id, hostId: 'reviewer', memberId: 'owner', agentType,
+      isSuperMaster: true, sessionRole: verifier.VERIFIER_ROLE, verificationRunId: id,
+    });
+    await f.store.appendMessage(id, {
+      turnId: `t_${id}`, role: 'assistant', status: index === 4 ? 'completed' : 'failed', content,
+    });
+  }
+  assert.equal((await f.start()).verifierSession.hostId, 'reviewer');
+});
+
+test('a dispatched verifier that expires online is cooled down for the next delivery', async (t) => {
+  const f = await fixture(t);
+  const started = await f.start();
+  await verifier.reconcileVerificationRun({
+    store: f.store, workOrder: started.workOrder, hosts: f.hosts,
+    nowMs: Date.parse(started.workOrder.verificationDeadlineAt) + 1,
+    send: async () => ({ sent: true }),
+  });
+  const next = await f.store.createWorkOrder(f.workOrder.roomId,
+    delivery({ workOrderId: 'wo_after_expiry', verificationStatus: 'pending_verification' }));
+  assert.equal((await f.start({ workOrder: next })).verifierSession.hostId, 'sm-host');
+});
+
+test('escalation alert retry restores cooldown after the first session write fails', async (t) => {
+  const f = await fixture(t);
+  const started = await f.start();
+  const updateSession = f.store.updateSession.bind(f.store);
+  const nowMs = Date.now();
+  let failed = false;
+  t.mock.method(f.store, 'updateSession', async (id, patch) => {
+    if (!failed && id === started.verifierSession.sessionId && patch.verifierNoVerdictAt) {
+      failed = true;
+      throw new Error('injected session write failure');
+    }
+    return updateSession(id, patch);
+  });
+  const send = async () => ({ sent: true });
+  await assert.rejects(verifier.reconcileVerificationRun({
+    store: f.store, workOrder: started.workOrder, hosts: f.hosts, send, nowMs, endedWithoutVerdict: true,
+  }), /injected session write failure/);
+  const order = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+  assert.equal(order.verificationAlertPending, true);
+  assert.equal(order.verificationStatus, 'escalated');
+  await verifier.notifyVerificationEscalation(f.store, order, send);
+  const session = await f.store.getSession(started.verifierSession.sessionId);
+  assert.equal(session.verifierNoVerdictAt, new Date(nowMs).toISOString());
+  assert.equal((await f.store.getWorkOrder(order.roomId, order.workOrderId)).verificationAlertPending, false);
+  const next = await f.store.createWorkOrder(order.roomId,
+    delivery({ workOrderId: 'wo_after_alert_retry', verificationStatus: 'pending_verification' }));
+  assert.equal((await f.start({ workOrder: next })).verifierSession.hostId, 'sm-host');
+});
+
 test('parallel start claims only one run, creates readonly isolated envelopes, and never reads or starts parent chat', async (t) => {
   for (const adapterType of ['copilot-cli', 'dsh']) {
     await t.test(adapterType, async (t) => {

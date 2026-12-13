@@ -92,7 +92,9 @@ const browserTests = new Set([
   'sandbox-rpg-browser.test.mjs',
   'super-master-memory-ui.test.mjs',
 ]);
-const harnessTests = new Set(['local-ci-lock.test.mjs', 'repo-guardrails.test.mjs', 'verify-fast.test.mjs']);
+const harnessTests = new Set([
+  'agent-risk-tier.test.mjs', 'local-ci-lock.test.mjs', 'repo-guardrails.test.mjs', 'verify-fast.test.mjs',
+]);
 
 let activeChild;
 let stageExitCode;
