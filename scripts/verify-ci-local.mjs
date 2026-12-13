@@ -98,6 +98,7 @@ const browserTests = new Set([
   'post-deploy-ux-probe.test.mjs',
   'sandbox-rpg-browser.test.mjs',
   'super-master-memory-ui.test.mjs',
+  'super-master-reasoning-ui.test.mjs',
 ]);
 const harnessTests = new Set([
   'agent-risk-tier.test.mjs',

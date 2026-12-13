@@ -183,14 +183,19 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
         return result;
       };
       await Promise.all(Array.from({ length: 3 }, () => recoverHostQueues(store, 'home-pc', { idle: true })));
-      const session = await store.getSession('s');
-      assert.equal(session.queuedTurns.length, 0);
+      let session = await store.getSession('s');
       assert.ok(!session.queueActiveTurns[steerId]);
       assert.ok(!session.activeHopChain.activeTurns[steerId]);
+      assert.equal(session.queuedTurns.length, 1, 'failed parent pauses interactive queue until explicit recovery');
+      assert.equal(session.queuePaused?.reason, 'mid_turn');
       if (prompt.startsWith('@all')) {
         assert.ok(chains.some((chain) => chain.activeBatch?.tasks?.[steerId]?.status === 'failed'),
           'idle recovery terminalizes the pending batch task before replacing the chain');
       }
+      assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt.includes('successor')).length, 0);
+      await handleSessionQueue(request({ body: { action: 'skip_and_continue' } }), { operation: 'RECOVER' });
+      session = await store.getSession('s');
+      assert.equal(session.queuedTurns.length, 0);
       assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt.includes('successor')).length, 1);
     });
   }
@@ -318,6 +323,10 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const next = Object.keys(session.queueActiveTurns)[0];
     await handleAppendMessage(request({ host: 'home-pc', body: { turnId: next, role: 'system', status: 'failed', content: 'failed' } }));
     session = await store.getSession('s');
+    assert.equal(session.queuedTurns.length, 3, 'mid-turn failure pauses subsequent queued messages');
+    assert.equal(session.queuePaused?.reason, 'mid_turn');
+    await handleSessionQueue(request({ body: { action: 'skip_and_continue' } }), { operation: 'RECOVER' });
+    session = await store.getSession('s');
     assert.equal(session.queuedTurns.length, 2);
     assert.ok(events.some((e) => e.type === 'turn.start' && e.payload.reportFailureToHub));
     const messages = await handleListMessages(request({ method: 'GET' }));
@@ -436,6 +445,9 @@ test('idle heartbeat reconciles merged steers on parent failure without settling
   await recoverHostQueues(store, 'home-pc');
   assert.equal((await store.getSession('s')).queuedTurns.length, 1, 'busy host cannot settle steering');
   await recoverHostQueues(store, 'home-pc', { idle: true });
+  assert.equal((await store.getSession('s')).queuedTurns.length, 1, 'parent failure pauses subsequent queued message');
+  assert.equal((await store.getSession('s')).queuePaused?.reason, 'mid_turn');
+  await handleSessionQueue(request({ body: { action: 'skip_and_continue' } }), { operation: 'RECOVER' });
   assert.equal((await store.getSession('s')).queuedTurns.length, 0);
   assert.equal(events.filter((e) => e.type === 'turn.start').at(-1).payload.prompt, 'next');
 });
@@ -1084,7 +1096,11 @@ test('busy host heartbeat reclaims idle sessions only after grace and a second i
   await recoverHostQueues(store, 'home-pc', { activeSessionIds: ['s2'], now: now + 85000 });
   s1 = await store.getSession('s');
   assert.equal(s1.queueActiveTurns.t_q_too_fresh, undefined);
-  assert.equal(s1.queuedTurns.length, 0);
+  assert.equal(s1.queuedTurns.length, 1, 'orphan reclaim pauses interactive queue instead of blindly draining');
+  assert.equal(s1.queuePaused?.reason, 'orphan');
+  assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'queued behind orphan').length, 0);
+  await handleSessionQueue(request({ body: { action: 'skip_and_continue' } }), { operation: 'RECOVER' });
+  assert.equal((await store.getSession('s')).queuedTurns.length, 0);
   assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'queued behind orphan').length, 1);
 });
 
@@ -1162,7 +1178,11 @@ test('busy host heartbeat without activeSessionIds reclaims orphan older than ho
   });
   const after = await store.getSession('s');
   assert.equal(after.queueActiveTurns.t_q_pre_restart, undefined);
-  assert.equal(after.queuedTurns.length, 0);
+  assert.equal(after.queuedTurns.length, 1, 'orphan reclaim pauses interactive queue until recovery');
+  assert.equal(after.queuePaused?.reason, 'orphan');
+  assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'queued after restart').length, 0);
+  await handleSessionQueue(request({ body: { action: 'skip_and_continue' } }), { operation: 'RECOVER' });
+  assert.equal((await store.getSession('s')).queuedTurns.length, 0);
   assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'queued after restart').length, 1);
 });
 

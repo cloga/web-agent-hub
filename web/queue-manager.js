@@ -81,7 +81,53 @@
         throw err;
       }
     }
-    return { accept, request, append, lockToken };
+    async function recover(sessionId, action, { turnId = '' } = {}) {
+      const payload = { action, ...(turnId ? { turnId } : {}) };
+      return request(sessionId, 'POST', '', payload, 'recover');
+    }
+    return { accept, request, append, recover, lockToken };
+  }
+
+  function formatQueuePausedReason(queuePaused) {
+    if (!queuePaused || typeof queuePaused !== 'object') return '';
+    if (queuePaused.reason === 'pre_start_retries_exhausted') {
+      return '启动前自动重试已达上限，队列已暂停';
+    }
+    if (queuePaused.reason === 'orphan') {
+      return '上一回合因宿主机中断未返回结果，队列已暂停';
+    }
+    return '上一回合中途中断，后续队列已暂停';
+  }
+
+  function upsertTurnErrorMessage(messages, incoming) {
+    const list = Array.isArray(messages) ? messages.slice() : [];
+    if (!incoming || typeof incoming !== 'object') return list;
+    const normalized = {
+      ...incoming,
+      role: 'system',
+      status: incoming.status || 'failed',
+    };
+    const turnId = String(normalized.turnId || '').trim();
+    const messageId = String(normalized.messageId || '').trim();
+    const matchIdx = list.findIndex((m) => {
+      if (!m || m.role !== 'system') return false;
+      if (messageId && m.messageId && m.messageId === messageId) return true;
+      if (turnId && m.turnId && m.turnId === turnId) return true;
+      return false;
+    });
+    if (matchIdx >= 0) {
+      const prev = list[matchIdx];
+      list[matchIdx] = {
+        ...prev,
+        ...normalized,
+        messageId: normalized.messageId || prev.messageId || '',
+        content: normalized.messageId ? normalized.content : (prev.messageId ? prev.content : normalized.content),
+        recoveryMeta: normalized.recoveryMeta || prev.recoveryMeta || undefined,
+      };
+      return list;
+    }
+    list.push(normalized);
+    return list;
   }
 
   function summarizeQueuedTurn(item) {
@@ -92,5 +138,13 @@
     return `${quote}${text}${attachments ? `${text ? ' · ' : ''}（${attachments} 个附件）` : ''}`;
   }
 
-  return { moveQueuedTurn, editQueuedTurn, isQueueEditing, createServerQueue, summarizeQueuedTurn };
+  return {
+    moveQueuedTurn,
+    editQueuedTurn,
+    isQueueEditing,
+    createServerQueue,
+    summarizeQueuedTurn,
+    formatQueuePausedReason,
+    upsertTurnErrorMessage,
+  };
 });

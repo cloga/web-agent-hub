@@ -96,6 +96,22 @@ function extractHookMcpServerPrefix(toolName) {
   return genericMcp ? genericMcp[1] : '';
 }
 
+function normalizeScopedMcpServerName(serverName, mcpScopeName = '') {
+  const normalized = String(serverName || '').trim().toLowerCase();
+  const scope = String(mcpScopeName || '').trim().toLowerCase();
+  if (scope === 'github-mcp-server' && normalized === 'github') {
+    return 'github-mcp-server';
+  }
+  return normalized;
+}
+
+function isScopedMcpServerMatch(serverName, mcpScopeName = '') {
+  const scope = String(mcpScopeName || '').trim().toLowerCase();
+  if (!scope) return false;
+  const normalized = normalizeScopedMcpServerName(serverName, scope);
+  return Boolean(normalized) && normalized === scope;
+}
+
 function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {}) {
   const reqToolName = String((req && req.toolName) || '').trim();
   if (!reqToolName) return false;
@@ -106,19 +122,34 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {})
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
   if (isAsk) {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) return false;
+    if (req && req.serverName && !isScopedMcpServerMatch(req.serverName, mcpScopeName)) {
+      return false;
+    }
     const mcpPrefix = extractHookMcpServerPrefix(lowerToolName);
-    if (mcpPrefix && (!mcpScopeName || mcpPrefix !== String(mcpScopeName).trim().toLowerCase())) {
+    if (mcpPrefix && !isScopedMcpServerMatch(mcpPrefix, mcpScopeName)) {
       return false;
     }
   }
-  return isToolAllowedUnderLocalEditPolicy(reqToolName, 'readonly') === true;
+  const effectiveToolName = (req && req.serverName && !extractHookMcpServerPrefix(lowerToolName))
+    ? `${normalizeScopedMcpServerName(req.serverName, mcpScopeName)}-${reqToolName}`
+    : reqToolName;
+  return isToolAllowedUnderLocalEditPolicy(effectiveToolName, 'readonly') === true;
 }
 
-function createTurnTelemetryTracker(startedAt = Date.now()) {
+const TELEMETRY_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4 });
+
+function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = '' } = {}) {
   const deniedTools = [];
   const deniedToolSet = new Set();
   const deniedKinds = [];
   const deniedKindSet = new Set();
+  const normalizedReq = TELEMETRY_EFFORT_RANK[String(requestedEffort || '').trim().toLowerCase()]
+    ? String(requestedEffort).trim().toLowerCase()
+    : 'auto';
+  let effectiveEffort = normalizedReq;
+  let effortFallback = false;
+  let firstDeltaAt = null;
+  let delegatedMaxEffort = '';
   const counts = {
     toolCalls: 0,
     toolSuccesses: 0,
@@ -127,6 +158,28 @@ function createTurnTelemetryTracker(startedAt = Date.now()) {
     preToolUseDenials: 0,
   };
   return {
+    recordDelta(chunk) {
+      if (firstDeltaAt === null && String(chunk || '').length > 0) {
+        firstDeltaAt = Date.now();
+      }
+    },
+    setRequestedEffort(effort) {
+      const norm = TELEMETRY_EFFORT_RANK[String(effort || '').trim().toLowerCase()]
+        ? String(effort).trim().toLowerCase()
+        : 'auto';
+      if (!effortFallback) effectiveEffort = norm;
+    },
+    recordEffortFallback() {
+      effortFallback = true;
+      effectiveEffort = 'auto';
+    },
+    recordDelegatedEffort(effort) {
+      const norm = String(effort || '').trim().toLowerCase();
+      if (!TELEMETRY_EFFORT_RANK[norm]) return;
+      if (!delegatedMaxEffort || TELEMETRY_EFFORT_RANK[norm] > TELEMETRY_EFFORT_RANK[delegatedMaxEffort]) {
+        delegatedMaxEffort = norm;
+      }
+    },
     recordToolStart(toolName) {
       if (String(toolName || '').trim().toLowerCase() === 'report_intent') return;
       counts.toolCalls += 1;
@@ -153,6 +206,7 @@ function createTurnTelemetryTracker(startedAt = Date.now()) {
     },
     snapshot() {
       return {
+        ttftMs: firstDeltaAt === null ? null : Math.max(0, Math.round(firstDeltaAt - startedAt)),
         durationMs: Math.max(0, Math.round(Date.now() - startedAt)),
         toolCalls: counts.toolCalls,
         toolSuccesses: counts.toolSuccesses,
@@ -161,6 +215,10 @@ function createTurnTelemetryTracker(startedAt = Date.now()) {
         preToolUseDenials: counts.preToolUseDenials,
         deniedTools: [...deniedTools],
         deniedKinds: [...deniedKinds],
+        requestedEffort: normalizedReq,
+        effectiveEffort,
+        effortFallback,
+        ...(delegatedMaxEffort ? { delegatedMaxEffort } : {}),
       };
     },
   };
@@ -726,10 +784,22 @@ export function createCopilotRunner({
   maxTurnTimeoutMs = Number(process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS ?? DEFAULT_MAX_TURN_TIMEOUT_MS),
   leaseExtendMs = DEFAULT_LEASE_EXTEND_MS,
   activeGraceMs = DEFAULT_ACTIVE_GRACE_MS,
+  startupRetryDelayMs = 1500,
+  startupMaxRetries = 1,
+  startupTimeoutMs = 0,
   spawnImpl = spawn,
   sdkLoader = null,
   logger = console,
 } = {}) {
+  const safeStartupRetryDelayMs = Number.isFinite(Number(startupRetryDelayMs))
+    ? Math.max(0, Math.floor(Number(startupRetryDelayMs)))
+    : 1500;
+  const safeStartupMaxRetries = Number.isFinite(Number(startupMaxRetries))
+    ? Math.max(0, Math.min(3, Math.floor(Number(startupMaxRetries))))
+    : 1;
+  const safeStartupTimeoutMs = Number.isFinite(Number(startupTimeoutMs)) && Number(startupTimeoutMs) > 0
+    ? Math.floor(Number(startupTimeoutMs))
+    : 0;
   validateTurnBudgets({ turnTimeoutMs, idleTimeoutMs, softWrapUpMs, maxTurnTimeoutMs, leaseExtendMs, activeGraceMs });
   maxTurnTimeoutMs = Math.max(turnTimeoutMs, maxTurnTimeoutMs);
   const leaseBudgets = { turnTimeoutMs, maxTurnTimeoutMs, leaseExtendMs, activeGraceMs, idleTimeoutMs };
@@ -1272,7 +1342,11 @@ export function createCopilotRunner({
       : readDisabledMcpServers(mcpController.settingsPath);
     const mcpConfigDir = path.resolve(configDir || process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'));
     const mcpScope = scoped ? resolveAskMcpScope(ctx, mcpConfigDir, disabledMcpServers) : null;
-    const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: scoped || disableBuiltinMcps, configDir });
+    if (scoped && mcpScope?.isBuiltin && disableBuiltinMcps) {
+      throw new Error(`Required built-in MCP "${mcpScope.name}" is disabled by host policy.`);
+    }
+    const effectiveDisableBuiltinMcps = disableBuiltinMcps || (scoped && !(mcpScope && mcpScope.isBuiltin));
+    const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: effectiveDisableBuiltinMcps, configDir });
     const env = (isAsk || ctx.azureConfigDir || ctx.githubConfigDir) ? taskEnvironment(ctx) : undefined;
     const createClient = () => {
       const client = new CopilotClient(buildCopilotClientOptions(mod, {
@@ -1289,34 +1363,132 @@ export function createCopilotRunner({
       return { client, configDirectory: isAsk ? fs.mkdtempSync(path.join(os.tmpdir(), 'hub-copilot-scope-')) : '' };
     };
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
-      copilotBin, mcpConfigDir, scoped || disableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
+      copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
       ctx.githubConfigDir, ctx.azureConfigDir,
       createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex'),
     ]) : '';
     const lease = poolKey ? await askPool.acquire(poolKey, createClient, askSignal) : null;
-    const handle = lease?.client || createClient();
-    const { client, configDirectory } = handle;
+    let handle = lease?.client || createClient();
+    let { client, configDirectory } = handle;
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
-    const telemetry = createTurnTelemetryTracker(Date.now());
+    const effectiveStartTimeoutMs = safeStartupTimeoutMs || lifecycleTimeoutMs;
+    const initialRawEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
+    const initialEffort = ['low', 'medium', 'high', 'xhigh'].includes(initialRawEffort)
+      ? initialRawEffort
+      : (isAsk ? 'low' : 'auto');
+    const telemetry = createTurnTelemetryTracker(Date.now(), { requestedEffort: initialEffort });
     let askSession;
     let healthy = false;
     let reconnect = false;
+    let enteredSendAndWait = false;
+    const safeStopClient = async (targetClient) => {
+      if (!targetClient) return;
+      if (typeof targetClient.stop === 'function') {
+        let stopTimedOut = false;
+        let stopTimer = null;
+        await Promise.race([
+          Promise.resolve(targetClient.stop()).catch(() => {}),
+          new Promise((resolve) => {
+            stopTimer = setTimeout(() => {
+              stopTimedOut = true;
+              resolve();
+            }, 5000);
+            if (typeof stopTimer.unref === 'function') stopTimer.unref();
+          }),
+        ]).finally(() => {
+          if (stopTimer) clearTimeout(stopTimer);
+        });
+        if (stopTimedOut && typeof targetClient.forceStop === 'function') {
+          try {
+            await Promise.race([
+              Promise.resolve(targetClient.forceStop()).catch(() => {}),
+              new Promise((r) => setTimeout(r, 1000)),
+            ]);
+          } catch {}
+        }
+      } else if (typeof targetClient.forceStop === 'function') {
+        try {
+          await Promise.race([
+            Promise.resolve(targetClient.forceStop()).catch(() => {}),
+            new Promise((r) => setTimeout(r, 1000)),
+          ]);
+        } catch {}
+      }
+    };
+    const sleepAbortable = (ms, signal) => {
+      if (!ms || ms <= 0) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error('已取消执行'));
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new Error('已取消执行'));
+        };
+        const timer = setTimeout(() => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      });
+    };
     try {
       if (!lease?.reused) {
-        if (typeof ctx.onTool === 'function') ctx.onTool('正在连接 Copilot 引擎…');
-        await withBoundedTimeout(
-          withAbortSignal(() => client.start(), askSignal),
-          lifecycleTimeoutMs,
-          `Copilot SDK 启动超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
-        );
+        const retryWaitSignal = askSignal || ctx.signal;
+        const maxStartAttempts = 1 + safeStartupMaxRetries;
+        for (let attempt = 0; attempt < maxStartAttempts; attempt += 1) {
+          if (typeof ctx.onTool === 'function') {
+            ctx.onTool(attempt === 0 ? '正在连接 Copilot 引擎…' : 'Copilot 引擎启动重试中…');
+          }
+          const startAttemptAt = Date.now();
+          try {
+            await withBoundedTimeout(
+              withAbortSignal(() => client.start(), askSignal),
+              effectiveStartTimeoutMs,
+              `Copilot SDK 启动超时（>${Math.max(1, Math.round(effectiveStartTimeoutMs / 1000))}s）`,
+            );
+            break;
+          } catch (startErr) {
+            const elapsedMs = Math.max(0, Date.now() - startAttemptAt);
+            const rawDetail = (startErr && (startErr.stderr || startErr.message)) || String(startErr || '');
+            const sanitizedSummary = sanitizeRelayText(rawDetail, 240);
+            logger.warn('[copilot-worker] SDK client.start() failed', {
+              attempt: attempt + 1,
+              maxAttempts: maxStartAttempts,
+              elapsedMs,
+              error: sanitizedSummary,
+            });
+            const abortedNow = Boolean(ctx.signal?.aborted || askSignal?.aborted);
+            const authFailure = isCopilotAuthError(startErr && startErr.message ? startErr.message : rawDetail);
+            const canRetry = !abortedNow && !authFailure && attempt + 1 < maxStartAttempts;
+            if (canRetry) {
+              if (isAsk && !lease) {
+                await destroyScopedClient(handle, true);
+              } else {
+                await safeStopClient(client);
+              }
+              await sleepAbortable(safeStartupRetryDelayMs, retryWaitSignal);
+              handle = createClient();
+              client = handle.client;
+              configDirectory = handle.configDirectory;
+              continue;
+            }
+            if (startErr && typeof startErr === 'object') {
+              startErr.failurePhase = 'pre_start';
+              startErr.zeroSideEffect = !abortedNow && !authFailure;
+            }
+            throw startErr;
+          }
+        }
       }
       const safeModel = normalizeModelId(ctx.model || defaultModel);
       const execMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
       const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
       const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
       const rawReasoningEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-      const reasoningEffort = ['low', 'medium', 'high', 'xhigh'].includes(rawReasoningEffort)
+      const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : (isAsk ? 'low' : '');
       const isNoTools = execMode === 'no_tools';
@@ -1488,7 +1660,7 @@ export function createCopilotRunner({
             }
             if (isAsk && (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(reqToolName.toLowerCase())
               || reqKind === 'custom-tool' || (reqKind === 'mcp'
-              && (!mcpScope.name || String(req.serverName || '').toLowerCase() !== mcpScope.name.toLowerCase())))) {
+              && !isScopedMcpServerMatch(req.serverName, mcpScope?.name)))) {
               logAndRecordDenial({
                 phase: 'permission_request',
                 kind: reqKind || 'unknown',
@@ -1547,6 +1719,7 @@ export function createCopilotRunner({
           );
         } catch (err) {
           if (!askSignal?.aborted && opts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
+            telemetry.recordEffortFallback();
             logger.warn(`[copilot-worker] SDK createSession rejected reasoningEffort=${opts.reasoningEffort}, retrying without reasoningEffort:`, err && err.message ? err.message : err);
             const { reasoningEffort: _dropped, ...fallbackOpts } = opts;
             return await withBoundedTimeout(
@@ -1573,6 +1746,7 @@ export function createCopilotRunner({
           const resumeMsg = resumeErr && resumeErr.message ? resumeErr.message : String(resumeErr || '');
           if (isCopilotAuthError(resumeMsg)) throw resumeErr;
           if (sessionOpts.reasoningEffort && isReasoningEffortUnsupportedError(resumeErr)) {
+            telemetry.recordEffortFallback();
             logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) rejected reasoningEffort=${sessionOpts.reasoningEffort}, retrying without reasoningEffort:`, resumeMsg);
             const { reasoningEffort: _dropped, ...fallbackOpts } = sessionOpts;
             try {
@@ -1609,10 +1783,10 @@ export function createCopilotRunner({
             lifecycleTimeoutMs,
             'Scoped Copilot MCP verification timed out',
           );
-          if (configured.servers.some(({ name, enabled }) => enabled && name !== mcpScope.name)) {
+          if (configured.servers.some(({ name, enabled }) => enabled && !isScopedMcpServerMatch(name, mcpScope.name))) {
             throw new Error('Copilot reported an enabled MCP server outside the requested scope.');
           }
-          if (mcpScope.name && !configured.servers.some(({ name, enabled }) => enabled && name === mcpScope.name)) {
+          if (mcpScope.name && !configured.servers.some(({ name, enabled }) => enabled && isScopedMcpServerMatch(name, mcpScope.name))) {
             throw new Error(`Required MCP "${mcpScope.name}" is not enabled in the Copilot session.`);
           }
         }
@@ -1630,6 +1804,13 @@ export function createCopilotRunner({
       };
       const effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       const mcpMeta = { servers: new Map() };
+      const trackedCtx = {
+        ...ctx,
+        onDelta: (chunk) => {
+          telemetry.recordDelta(chunk);
+          if (typeof ctx.onDelta === 'function') ctx.onDelta(chunk);
+        },
+      };
       const unsub = typeof session.on === 'function'
         ? session.on((ev) => {
           lastActivity = Date.now();
@@ -1648,7 +1829,7 @@ export function createCopilotRunner({
             onMcpStatus: ctx.onMcpStatus,
             hubSessionId: ctx.hubSessionId || ctx.sessionId,
           });
-          processCopilotJsonlEvent(ev, state, ctx);
+          processCopilotJsonlEvent(ev, state, trackedCtx);
         })
         : null;
 
@@ -1686,6 +1867,7 @@ export function createCopilotRunner({
           .filter((a) => a && a.localPath)
           .map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
         if (typeof ctx.onTool === 'function') ctx.onTool('正在思考…');
+        enteredSendAndWait = true;
         const sendPromise = Promise.resolve(
           session.sendAndWait(
             {
@@ -1717,6 +1899,8 @@ export function createCopilotRunner({
       } catch (error) {
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
         err.telemetry = telemetry.snapshot();
+        err.failurePhase = 'mid_turn';
+        err.zeroSideEffect = false;
         // The SDK's own maximum-wait timer may win the race at the same deadline.
         if (!ctx.signal?.aborted && Date.now() - turnStartedAt >= maxTurnTimeoutMs) {
           err.timedOut = true;
@@ -1736,8 +1920,25 @@ export function createCopilotRunner({
       reconnect = retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
         && /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i.test(error?.message || '');
       if (!reconnect) {
-        if (error && typeof error === 'object' && !error.telemetry) {
-          error.telemetry = telemetry.snapshot();
+        if (error && typeof error === 'object') {
+          if (!error.telemetry) {
+            error.telemetry = telemetry.snapshot();
+          }
+          const snap = error.telemetry;
+          const hasPartial = Boolean(typeof error.partialText === 'string' && error.partialText.trim());
+          const authFailure = isCopilotAuthError(error.message || '');
+          const abortedNow = Boolean(ctx.signal?.aborted || askSignal?.aborted);
+          const isPreStartZeroSideEffect = !enteredSendAndWait
+            && (!snap || Number(snap.toolCalls || 0) === 0)
+            && !hasPartial
+            && !abortedNow
+            && !authFailure;
+          if (!error.failurePhase) {
+            error.failurePhase = enteredSendAndWait ? 'mid_turn' : 'pre_start';
+          }
+          if (typeof error.zeroSideEffect !== 'boolean') {
+            error.zeroSideEffect = isPreStartZeroSideEffect;
+          }
         }
         throw error;
       }
@@ -1756,26 +1957,18 @@ export function createCopilotRunner({
             if (!askSignal?.aborted) logger.warn('[copilot-worker] Scoped Copilot session cleanup failed; retiring client.');
           }
         }
-        if (lease) await lease.release(healthy && !askSignal?.aborted);
-        else await destroyScopedClient(handle, !healthy);
-      } else if (typeof client.stop === 'function') {
-        let stopTimedOut = false;
-        let stopTimer = null;
-        await Promise.race([
-          Promise.resolve(client.stop()).catch(() => {}),
-          new Promise((resolve) => {
-            stopTimer = setTimeout(() => {
-              stopTimedOut = true;
-              resolve();
-            }, 5000);
-            if (typeof stopTimer.unref === 'function') stopTimer.unref();
-          }),
-        ]).finally(() => {
-          if (stopTimer) clearTimeout(stopTimer);
-        });
-        if (stopTimedOut && typeof client.forceStop === 'function') {
-          try { await Promise.race([Promise.resolve(client.forceStop()).catch(() => {}), new Promise((r) => setTimeout(r, 1000))]); } catch {}
+        if (lease) {
+          if (handle !== lease.client) {
+            await destroyScopedClient(handle, !healthy);
+            await lease.release(false);
+          } else {
+            await lease.release(healthy && !askSignal?.aborted);
+          }
+        } else {
+          await destroyScopedClient(handle, !healthy);
         }
+      } else {
+        await safeStopClient(client);
       }
     }
     return runViaSdk(ctx, false);
@@ -1854,8 +2047,12 @@ export function createCopilotRunner({
           }
           if (!err || !err.isSdkUnavailable) {
             const failure = err instanceof Error ? err : new Error(msg);
-            if (err && typeof err === 'object' && err.telemetry && !failure.telemetry) {
-              failure.telemetry = err.telemetry;
+            if (err && typeof err === 'object') {
+              if (err.telemetry && !failure.telemetry) failure.telemetry = err.telemetry;
+              if (err.failurePhase && !failure.failurePhase) failure.failurePhase = err.failurePhase;
+              if (typeof err.zeroSideEffect === 'boolean' && typeof failure.zeroSideEffect !== 'boolean') {
+                failure.zeroSideEffect = err.zeroSideEffect;
+              }
             }
             failure.message = formatCopilotError(msg, copilotBin);
             throw failure;

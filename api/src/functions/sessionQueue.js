@@ -8,6 +8,7 @@ const { sendToGroup } = require('../lib/webPubSub');
 const {
   createQueueService,
   queueSnapshot,
+  isInteractiveHumanSession,
   QueueError,
   ORPHAN_GRACE_MS,
   ORPHAN_IDLE_GRACE_MS,
@@ -53,7 +54,8 @@ async function isReadonlyWatchSession(store, session) {
 async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false) {
   if (await isReadonlyWatchSession(store, session)) return null;
   const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, canAccessLeadTriage,
-    leadContinuationAuthorized } = require('../lib/leadTriage');
+    leadContinuationAuthorized, isLeadTriageHandbackMessage, isIncompleteForHandback,
+    authorizeLeadTriageHandback } = require('../lib/leadTriage');
   const { canAccessContinuation } = require('../lib/workOrderContinuation');
   let triageOrder = null;
   let workOrder = null;
@@ -86,6 +88,14 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (!member) return null;
   const nodes = await store.listAgentNodes();
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  if (envelope?.turnId?.startsWith('t_triage_handback_')) {
+    const source = await store.getMessage(session.sessionId, envelope.payload?.sourceMessageId);
+    if (!isLeadTriageHandbackMessage(source)) return null;
+    const meta = source.superMasterVerificationMeta;
+    const order = await store.getWorkOrder(meta.roomId, meta.workOrderId);
+    if (!isIncompleteForHandback(order)
+      || !await authorizeLeadTriageHandback(store, session, order, meta, member, nodeMap)) return null;
+  }
   if (triageOrder && !await canAccessLeadTriage(store, member, session, triageOrder, nodeMap)) return null;
   if (workOrder?.continuationOf) {
     const snapshot = workOrder.configSnapshot?.nodes?.[targetHostId];
@@ -131,7 +141,7 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   return member;
 }
 
-function serviceFor(store) {
+function serviceFor(store, overrides = {}) {
   return createQueueService({
     store,
     resolveMember: (...args) => resolveQueueMember(store, ...args),
@@ -140,13 +150,44 @@ function serviceFor(store) {
     dispatch: (store, hostId, envelope, options) => require('./sessions').dispatchTurnStartReliably(store, hostId, {
       ...envelope, payload: { ...envelope.payload, queueManaged: true },
     }, { ttlMs: 7 * 86400000, registerActive: false, ...options }),
+    ...overrides,
   });
 }
 
+const isInternalHandbackTurn = (turnId) => String(turnId || '').startsWith('t_triage_handback_');
+
+async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
+  const { session, result } = await store.mutateSession(sessionId, (latest) => {
+    const active = { ...(latest.queueActiveTurns || {}) };
+    const smActive = { ...(latest.superMasterActiveTurns || {}) };
+    const outbox = (latest.queueOutbox || []).filter((entry) => entry.hostId !== hostId || entry.turnId !== turnId);
+    let changed = outbox.length !== (latest.queueOutbox || []).length;
+    if (active[turnId]?.hostId === hostId) { delete active[turnId]; changed = true; }
+    if (smActive[turnId]?.hostId === hostId) { delete smActive[turnId]; changed = true; }
+    if (!changed) return { abort: true, result: false };
+    return {
+      patch: { queueActiveTurns: active, superMasterActiveTurns: smActive, queueOutbox: outbox },
+      result: true,
+    };
+  });
+  if (result && session) await broadcastQueue(queueSnapshot(session));
+  return result;
+}
+
 async function filterQueuePendingTurns(store, records) {
+  const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
   const allowed = [];
   for (const record of records) {
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
+    if (session && record.turnId?.startsWith('t_triage_handback_')) {
+      const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
+      if (isLeadTriageHandbackMessage(source)) {
+        const meta = source.superMasterVerificationMeta;
+        const order = await store.getWorkOrder(meta.roomId, meta.workOrderId);
+        // Do not let polling acknowledge an enqueue before the durable handback receipt exists.
+        if (needsLeadTriageHandback(order) && Number(order.triageAttempts || 1) === meta.triageAttempts) continue;
+      }
+    }
     const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
     const active = session?.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
     const managed = record.envelope?.payload?.queueManaged || ref || active;
@@ -166,6 +207,14 @@ async function filterQueuePendingTurns(store, records) {
         return { patch: { queueActiveTurns: current.queueActiveTurns || {} }, result: true };
       });
       if (!authorized) {
+        if (isInternalHandbackTurn(record.turnId)) {
+          await store.ackPendingTurn(record.hostId, record.turnId);
+          if (!await store.getPendingTurn(record.hostId, record.turnId)) {
+            await settleSilentHandbackTurn(store, record.sessionId, record.hostId, record.turnId);
+          }
+          console.warn('[session.queue] Pending handback delivery silently settled after authorization change.', record.sessionId, record.turnId);
+          continue;
+        }
         await serviceFor(store).denyPending(record.sessionId, record.hostId, record.turnId,
           ref?.memberId || record.envelope?.payload?.member?.memberId);
         console.warn('[session.queue] Pending delivery excluded by current authorization.', record.sessionId, record.turnId);
@@ -177,8 +226,8 @@ async function filterQueuePendingTurns(store, records) {
   return allowed;
 }
 
-async function drainSessionQueue(store, sessionId) {
-  return serviceFor(store).drain(sessionId);
+async function drainSessionQueue(store, sessionId, options = {}) {
+  return serviceFor(store).drain(sessionId, options);
 }
 
 async function submitSessionTurn(store, sessionId, member, body, options) {
@@ -213,12 +262,24 @@ function isPriorDirectOrphan(otherTurnId, otherTurn, parentTurnId, parentTurn) {
   return !Number.isFinite(otherTs) && Number.isFinite(parentTs);
 }
 
-async function settleSessionQueue(store, sessionId, turnIds, hostId) {
-  const service = serviceFor(store);
+async function settleSessionQueue(store, sessionId, turnIds, hostId, {
+  receipt = null,
+  now = Date.now(),
+  preStartMaxAutoRetries,
+  preStartRetryDelaysMs,
+} = {}) {
+  const overrides = {};
+  if (preStartMaxAutoRetries !== undefined) overrides.preStartMaxAutoRetries = preStartMaxAutoRetries;
+  if (preStartRetryDelaysMs !== undefined) overrides.preStartRetryDelaysMs = preStartRetryDelaysMs;
+  const service = serviceFor(store, overrides);
   const parentTurnId = turnIds[0];
   const priorOrphanTurnIds = [];
+  let activeTurnSnapshot = null;
   if (parentTurnId && hostId) {
     const current = await store.getSession(sessionId);
+    if (current?.queueActiveTurns?.[parentTurnId]) {
+      activeTurnSnapshot = { ...current.queueActiveTurns[parentTurnId] };
+    }
     if (current && current.kind !== 'room' && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
       const outboxSet = new Set(
@@ -234,9 +295,21 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId) {
     }
   }
   await service.settle(sessionId, turnIds, hostId, { priorOrphanTurnIds });
+  if (receipt && receipt.role === 'system' && receipt.status === 'failed' && parentTurnId && !isInternalHandbackTurn(parentTurnId)) {
+    try {
+      await service.applyFailureRecovery(sessionId, {
+        turnId: parentTurnId,
+        receipt,
+        activeTurn: activeTurnSnapshot,
+        now,
+      });
+    } catch (error) {
+      console.error('[session.queue] Failure recovery state transition failed.', sessionId, parentTurnId, error.message);
+    }
+  }
   // Host retrying a terminal report is safe: the successor was registered by the same CAS that consumed its item.
   try {
-    await service.drain(sessionId);
+    await service.drain(sessionId, { now });
   } catch (error) {
     // The terminal report is already persisted; retrying it cannot repair a rejected queued send.
     console.error('[session.queue] Continuation failed; retained for heartbeat recovery.', sessionId, error.message);
@@ -369,6 +442,10 @@ async function recoverHostQueues(store, hostId, {
           for (const [turnId, turn] of activeForHost) {
             if (activeTurnSet && activeTurnSet.has(turnId)) continue;
             if (turn.cancelRequestedAt && !receipts.has(turnId) && !await store.getPendingTurn(hostId, turnId)) {
+              if (isInternalHandbackTurn(turnId)) {
+                await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
+                continue;
+              }
               const receipt = await store.appendMessage(session.sessionId, {
                 messageId: `m_cancel_${turnId}`, turnId, role: 'system', status: 'cancelled',
                 content: '回合已取消（宿主机已确认空闲）。', createdAt: turn.cancelRequestedAt,
@@ -456,12 +533,21 @@ async function recoverHostQueues(store, hostId, {
               || await store.getPendingTurn(hostId, turnId)) continue;
           }
           console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
+          if (isInternalHandbackTurn(turnId)) {
+            await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
+            continue;
+          }
+          const pauseInteractiveQueue = isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
           const receipt = await store.appendMessage(session.sessionId, {
             messageId: `m_orphan_${turnId}`,
             turnId,
             role: 'system',
             status: 'failed',
-            content: '上一回合因宿主机重启或中断未返回结果，已自动清理并继续后续队列。',
+            failurePhase: 'orphan',
+            zeroSideEffect: false,
+            content: pauseInteractiveQueue
+              ? '上一回合因宿主机重启或中断未返回结果，后续队列已暂停等待恢复或跳过。'
+              : '上一回合因宿主机重启或中断未返回结果，已自动清理。',
             createdAt: new Date(now).toISOString(),
           });
           receipts.set(turnId, receipt);
@@ -471,7 +557,7 @@ async function recoverHostQueues(store, hostId, {
           }, { authenticatedHost: { hostId }, persistedMessage: receipt });
           if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
         }
-        await drainSessionQueue(store, session.sessionId);
+        await drainSessionQueue(store, session.sessionId, { now });
       }
     } catch (error) {
       sweptStaleSessions = false;
@@ -545,6 +631,18 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
         jsonBody: { ...response.jsonBody, ...queueSnapshot(await store.getSession(sessionId)) },
       };
     }
+    if (method === 'RECOVER') {
+      const body = suppliedBody || await readBody(request);
+      const snapshot = await service.recover(sessionId, member, {
+        action: body.action,
+        turnId: body.turnId,
+      });
+      return {
+        status: 200,
+        headers: { 'Cache-Control': 'no-store' },
+        jsonBody: { ok: true, action: body.action, ...snapshot },
+      };
+    }
     const body = suppliedBody || await readBody(request, method === 'DELETE');
     await service.mutate(sessionId, member, method, itemId, body);
     // Editing, clearing or sorting while idle can be the last event after the previous host turn ended.
@@ -582,6 +680,12 @@ app.http('sessionQueueSteer', {
   authLevel: 'anonymous',
   route: 'sessions/{sessionId}/queue/{itemId}/steer',
   handler: (request) => handleSessionQueue(request, { operation: 'STEER' }),
+});
+app.http('sessionQueueRecover', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'sessions/{sessionId}/queue/recover',
+  handler: (request) => handleSessionQueue(request, { operation: 'RECOVER' }),
 });
 
 module.exports = { handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, settleSessionQueue, recoverHostQueues, filterQueuePendingTurns };

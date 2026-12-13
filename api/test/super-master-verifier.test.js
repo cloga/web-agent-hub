@@ -1664,7 +1664,7 @@ test('a serial no-verdict callback only routes its own delivery generation', asy
   });
 });
 
-test('a bound lead callback can reassign through the dispatch gate or close silently without evidence', async (t) => {
+test('a bound lead callback can reassign through the dispatch gate or hand back silently', async (t) => {
   for (const [adapter, marker, manual, retryDispatch] of [
     ['dsh', '[LEAD_TRIAGE_REASSIGN]', false], ['copilot-cli', '[LEAD_TRIAGE_REASSIGN]', true],
     ['copilot-cli', '[LEAD_TRIAGE_REASSIGN]', false, true],
@@ -1739,11 +1739,305 @@ test('a bound lead callback can reassign through the dispatch gate or close sile
       } else {
         assert.equal(closed.verificationStatus, 'lead_triage_incomplete');
         assert.equal(closed.triageAttempts, 1);
+        assert.equal(closed.triageParentHandbackAttempt, 1);
+        const turns = f.network.map(({ envelope }) => envelope).filter((envelope) => envelope.turnId?.startsWith('t_triage_handback_'));
+        assert.equal(turns.length, 1);
+        const [turn] = turns;
+        assert.equal(turn.sessionId, f.smSession.sessionId);
+        assert.equal(turn.payload.executionMode, 'readonly');
+        assert.equal(turn.payload.deliveryMode, 'queue');
+        const source = await f.store.getMessage(turn.sessionId, turn.payload.sourceMessageId);
+        assert.equal(source.hidden, true);
+        const timeline = await sessions.handleListMessages(request({
+          headers: { cookie: cookie() }, params: { sessionId: turn.sessionId },
+        }));
+        assert.equal(timeline.status, 200);
+        assert.ok(timeline.jsonBody.messages.some((message) => message.content === PRIVATE_HISTORY));
+        assert.ok(!timeline.jsonBody.messages.some((message) => message.messageId === source.messageId));
+        const hostHeaders = { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'sm-host' };
+        const credentials = { superMasterSessionId: turn.sessionId, sourceMessageId: source.messageId };
+        const params = { sessionId: active.roomId, workOrderId: active.workOrderId };
+        const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+        const pending = await f.store.getPendingTurn('sm-host', turn.turnId);
+        assert.equal((await filterQueuePendingTurns(f.store, [pending])).length, 1);
+        const read = (workOrderId) => sessions.handleGetWorkOrder(request({ headers: hostHeaders,
+          params: { ...params, workOrderId }, url: `http://localhost/api/test?${new URLSearchParams(credentials)}` }));
+        assert.equal((await read(active.workOrderId)).status, 200);
+        assert.equal((await read('unrelated')).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
+        const dispatch = (extra) => sessions.handleCreateWorkOrder(request({ headers: hostHeaders,
+          params, body: { ...credentials, prompt: 'Continue the original task.', targetHostId: 'reviewer',
+            projectRepo: 'example/project', acceptanceCriteria: active.acceptanceCriteria, ...extra } }));
+        const continuationOf = `${active.roomId}/${active.workOrderId}`;
+        for (const extra of [{}, { continuationOf: `${active.roomId}/unrelated` }, { continuationOf, explicitApproval: true }]) {
+          assert.equal((await dispatch(extra)).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
+        }
+        assert.equal((await dispatch({ continuationOf, projectRepo: 'example/unrelated' })).jsonBody.code,
+          'CONTINUATION_SCOPE_MISMATCH');
+        const verify = () => sessions.handleVerifyWorkOrder(request({
+          headers: hostHeaders, params, body: { ...credentials, verdict: 'verified', evidence: EVIDENCE },
+        }));
+        for (const flag of ['pendingHumanApproval', 'pendingApproval']) {
+          await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch: { [flag]: true } }));
+          assert.equal((await verify()).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
+          assert.equal((await filterQueuePendingTurns(f.store, [pending])).length, 0);
+          await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch: { [flag]: false } }));
+        }
+        assert.equal((await verify()).status, 200, 'Handback is not a serial verification trigger');
+        const continuation = await dispatch({ continuationOf });
+        assert.ok([201, 202].includes(continuation.status), JSON.stringify(continuation.jsonBody));
+        assert.deepEqual(continuation.jsonBody.workOrder.continuationOf, { roomId: active.roomId, workOrderId: active.workOrderId });
       }
       assert.equal((await f.store.listMessages(f.smSession.sessionId, 20))
         .filter((message) => message.dispatchMeta?.priority === 'high').length, 0);
     });
   }
+});
+
+test('failed and repository-less lead callbacks hand back without a human decision', async (t) => {
+  for (const [status, content, fault] of [
+    ['failed', 'Runner stopped'], ['completed', '[LEAD_TRIAGE_REASSIGN]'],
+    ['failed', 'Runner stopped', 'busy parent'], ['failed', 'Runner stopped', 'lost enqueue response'],
+  ]) {
+    await t.test(fault ? `retry on sweep after ${fault}` : status, async (t) => {
+      const f = await fixture(t, 'dsh');
+      const { roomId, workOrderId } = f.workOrder;
+      await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { configSnapshot: { projectRepo: null } } }));
+      const started = await f.start();
+      const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+      const child = await f.store.getSession(active.triageWakeSessionId);
+      if (fault === 'busy parent') {
+        await f.store.updateSession(f.smSession.sessionId, { superMasterLease: { expiresAt: Date.now() + 60000 } });
+      }
+      let interrupted;
+      const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+      if (fault === 'lost enqueue response') {
+        const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+        t.mock.method(f.store, 'enqueuePendingTurn', async (hostId, turnId, ...args) => {
+          const pending = await enqueue(hostId, turnId, ...args);
+          if (!turnId.startsWith('t_triage_handback_')) return pending;
+          assert.equal(interrupted, undefined, 'Retry must reuse the persisted envelope');
+          interrupted = pending;
+          assert.deepEqual(await filterQueuePendingTurns(f.store, [pending]), []);
+          throw new Error('Injected uncertain handback enqueue');
+        });
+      }
+      const finish = () => sessions.handleAppendMessage(request({
+        headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+        params: { sessionId: child.sessionId },
+        body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status, content },
+      }));
+      if (fault === 'lost enqueue response') {
+        await assert.rejects(finish(), /Injected uncertain handback enqueue/);
+        await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { triageParentHandbackLeaseUntil: 0 } }));
+      } else assert.equal((await finish()).status, 201);
+      if (fault) {
+        assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).triageParentHandbackAttempt, undefined);
+        await f.store.updateSession(f.smSession.sessionId, { superMasterLease: null });
+        await sessions.reconcileAllExpiredRoomBatches(f.store);
+        await sessions.reconcileAllExpiredRoomBatches(f.store);
+      }
+      if (interrupted) {
+        assert.equal((await filterQueuePendingTurns(f.store, [interrupted])).length, 1);
+        assert.equal((await finish()).status, 201);
+      }
+      const closed = await f.store.getWorkOrder(roomId, workOrderId);
+      assert.equal(closed.verificationStatus, 'lead_triage_incomplete');
+      assert.equal(closed.triageParentHandbackAttempt, 1);
+      assert.equal(closed.verificationAlertPending, false);
+      assert.ok((await f.store.getSession(child.sessionId)).archivedAt);
+      assert.equal(f.network.filter(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')).length, interrupted ? 0 : 1);
+    });
+  }
+});
+
+test('handback does not register an unqueued turn or dispatch a replay for a legacy incomplete order', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  const started = await f.start();
+  const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  const append = f.store.appendMessage.bind(f.store);
+  t.mock.method(f.store, 'appendMessage', async (sessionId, message) => {
+    const saved = await append(sessionId, message);
+    if (message.superMasterVerificationMeta?.kind === 'lead_triage_handback') {
+      await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { pendingApproval: true } }));
+    }
+    return saved;
+  });
+  const finish = () => sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+    params: { sessionId: child.sessionId },
+    body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status: 'failed', content: 'Runner stopped' },
+  }));
+  assert.equal((await finish()).status, 201);
+  const parent = await f.store.getSession(roomId);
+  for (const turns of [parent.queueActiveTurns, parent.superMasterActiveTurns]) {
+    assert.ok(!Object.keys(turns || {}).some((turnId) => turnId.startsWith('t_triage_handback_')));
+  }
+  assert.ok(!(await f.store.listPendingTurns(parent.hostId)).some((turn) => turn.turnId.startsWith('t_triage_handback_')));
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { pendingApproval: false, triageParentHandbackLeaseUntil: undefined },
+  }));
+  assert.equal((await finish()).status, 201);
+  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).triageParentHandbackAttempt, undefined);
+  assert.ok(!f.network.some(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')));
+});
+
+test('revoked handback after lost claim response settles silently on idle recovery while preserving normal orphan notices', async (t) => {
+  const f = await fixture(t, 'dsh');
+  const { roomId, workOrderId } = f.workOrder;
+  const started = await f.start();
+  const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  const finish = await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+    params: { sessionId: child.sessionId },
+    body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status: 'failed', content: 'Runner stopped' },
+  }));
+  assert.equal(finish.status, 201);
+  const handbackTurn = f.network.map(({ envelope }) => envelope).find((envelope) => envelope.turnId?.startsWith('t_triage_handback_'));
+  assert.ok(handbackTurn, 'Handback turn should be dispatched once');
+  const handbackCountBefore = f.network.filter(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')).length;
+
+  // Simulate host claiming the pending handback turn (pending row removed, deliveredAt persisted) with lost claim response.
+  await f.store.mutateSession(f.smSession.sessionId, (latest) => ({
+    patch: {
+      queueActiveTurns: {
+        ...(latest.queueActiveTurns || {}),
+        [handbackTurn.turnId]: { ...(latest.queueActiveTurns?.[handbackTurn.turnId] || {}), deliveredAt: new Date(Date.now() - 120000).toISOString() },
+      },
+    },
+  }));
+  await f.store.ackPendingTurn(f.smSession.hostId, handbackTurn.turnId);
+  assert.equal(await f.store.getPendingTurn(f.smSession.hostId, handbackTurn.turnId), null);
+
+  // Revoke authorization after claim before idle recovery runs.
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { pendingHumanApproval: true } }));
+
+  const { recoverHostQueues } = require('../src/functions/sessionQueue');
+  const baseNow = Date.now();
+  await recoverHostQueues(f.store, f.smSession.hostId, {
+    idle: true, now: baseNow, orphanIdleGraceMs: 0, orphanIdleConfirmMs: 0,
+  });
+  await recoverHostQueues(f.store, f.smSession.hostId, {
+    idle: true, now: baseNow + 1000, orphanIdleGraceMs: 0, orphanIdleConfirmMs: 0,
+  });
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+
+  const parentAfterHandback = await f.store.getSession(f.smSession.sessionId);
+  assert.equal(parentAfterHandback.queueActiveTurns?.[handbackTurn.turnId], undefined);
+  assert.equal(parentAfterHandback.superMasterActiveTurns?.[handbackTurn.turnId], undefined);
+  assert.equal(parentAfterHandback.queueError || '', '');
+  assert.equal(f.network.filter(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')).length, handbackCountBefore);
+  assert.equal(await f.store.getPendingTurn(f.smSession.hostId, handbackTurn.turnId), null);
+  const handbackMessages = await f.store.listMessages(f.smSession.sessionId, 50);
+  assert.ok(!handbackMessages.some((m) => m.messageId === `m_orphan_${handbackTurn.turnId}`));
+  assert.ok(!handbackMessages.some((m) => m.turnId === handbackTurn.turnId && m.status === 'failed'));
+
+  // Verify normal queued turn idle recovery still emits the user-visible orphan failure notice.
+  const normalTurnId = `t_${Date.now()}_abcd1234`;
+  await f.store.mutateSession(f.smSession.sessionId, (latest) => ({
+    patch: {
+      queueActiveTurns: {
+        ...(latest.queueActiveTurns || {}),
+        [normalTurnId]: { hostId: f.smSession.hostId, createdAt: new Date(baseNow - 120000).toISOString(), deliveredAt: new Date(baseNow - 120000).toISOString() },
+      },
+      superMasterActiveTurns: {
+        ...(latest.superMasterActiveTurns || {}),
+        [normalTurnId]: { hostId: f.smSession.hostId, runnerEpoch: 1, createdAt: new Date(baseNow - 120000).toISOString() },
+      },
+    },
+  }));
+  await recoverHostQueues(f.store, f.smSession.hostId, {
+    idle: true, now: baseNow + 2000, orphanIdleGraceMs: 0, orphanIdleConfirmMs: 0,
+  });
+  await recoverHostQueues(f.store, f.smSession.hostId, {
+    idle: true, now: baseNow + 3000, orphanIdleGraceMs: 0, orphanIdleConfirmMs: 0,
+  });
+  const afterNormal = await f.store.listMessages(f.smSession.sessionId, 50);
+  const orphanNotice = afterNormal.find((m) => m.messageId === `m_orphan_${normalTurnId}`);
+  assert.ok(orphanNotice, 'Normal orphaned turn must still emit a user-visible failure notice');
+  assert.equal(orphanNotice.status, 'failed');
+  assert.match(orphanNotice.content, /上一回合因宿主机重启或中断未返回结果/);
+});
+
+test('host-reported system failed receipt for internal handback does not pause Super Master human queue', async (t) => {
+  const f = await fixture(t, 'dsh');
+  const started = await f.start();
+  const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  assert.equal((await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+    params: { sessionId: child.sessionId },
+    body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status: 'failed', content: 'Runner stopped' },
+  }))).status, 201);
+  const handbackTurn = f.network.map(({ envelope }) => envelope).find((envelope) => envelope.turnId?.startsWith('t_triage_handback_'));
+  assert.ok(handbackTurn);
+  // Queue a pending human message behind the active internal handback turn.
+  await f.store.mutateSession(f.smSession.sessionId, (latest) => ({
+    patch: {
+      queuedTurns: [{
+        id: 'q_human_1', prompt: 'Follow up after internal handback.',
+        createdBy: f.smSession.memberId, createdAt: new Date().toISOString(),
+      }],
+    },
+  }));
+  // Host reports a system failed receipt for the internal handback turn.
+  const failedReceipt = await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': f.smSession.hostId },
+    params: { sessionId: f.smSession.sessionId },
+    body: {
+      messageId: 'm_handback_fail', turnId: handbackTurn.turnId,
+      role: 'system', status: 'failed', content: 'Internal handback runner error',
+    },
+  }));
+  assert.equal(failedReceipt.status, 201);
+  const parentAfter = await f.store.getSession(f.smSession.sessionId);
+  assert.equal(parentAfter.queuePaused || null, null, 'Failed internal handback must not pause human queue');
+  assert.equal(parentAfter.queuedTurns.length, 0, 'Queued human message must drain normally');
+});
+
+test('normalizeAcceptanceCriteria trims post-slice trailing space and continuation accepts legacy trailing-space criteria', async (t) => {
+  const { normalizeAcceptanceCriteria, MAX_ACCEPTANCE_CRITERION_CHARS } = require('../src/lib/superMaster');
+  const spacedAtLimit = `${'a'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 1)} tail-beyond-limit`;
+  const [normalized] = normalizeAcceptanceCriteria([spacedAtLimit]);
+  assert.equal(normalized, 'a'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 1));
+  assert.equal(normalized.endsWith(' '), false);
+
+  const f = await fixture(t, 'dsh');
+  f.store.hosts.get('worker').workspaceTree = [{
+    workspaceId: 'repo', title: 'project', path: 'C:\\work\\repo',
+    git: { repo: 'example/project', pushHealth: 'ok' },
+  }];
+  const { roomId, workOrderId } = f.workOrder;
+  const legacyCriterion = `${'b'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 1)} `;
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { acceptanceCriteria: [legacyCriterion] },
+  }));
+  const started = await f.start();
+  const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+    params: { sessionId: child.sessionId },
+    body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status: 'failed', content: 'Runner stopped' },
+  }));
+  const handbackTurn = f.network.map(({ envelope }) => envelope).find((envelope) => envelope.turnId?.startsWith('t_triage_handback_'));
+  const continuation = await sessions.handleCreateWorkOrder(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': f.smSession.hostId },
+    params: { sessionId: roomId },
+    body: {
+      superMasterSessionId: handbackTurn.sessionId,
+      sourceMessageId: handbackTurn.payload.sourceMessageId,
+      continuationOf: `${roomId}/${workOrderId}`,
+      prompt: 'Continue task with legacy trailing-space criterion.',
+      targetHostId: 'worker',
+      projectRepo: 'example/project',
+      acceptanceCriteria: [legacyCriterion],
+    },
+  }));
+  assert.ok([201, 202].includes(continuation.status), JSON.stringify(continuation.jsonBody));
+  assert.deepEqual(continuation.jsonBody.workOrder.acceptanceCriteria, ['b'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 1)]);
 });
 
 test('archived verifier cannot append after automatic rework has been dispatched', async (t) => {

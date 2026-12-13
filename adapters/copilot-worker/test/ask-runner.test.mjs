@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createAskClientPool } from '../src/ask-client-pool.mjs';
+import { resolveAskMcpScope } from '../src/ask-mcp-scope.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
 
 function fixture(t, { phase = '', ...options } = {}) {
@@ -38,7 +39,13 @@ function fixture(t, { phase = '', ...options } = {}) {
         disconnect: async () => { this.disconnected.push(sessionId); },
         sendAndWait: async () => stall('send'),
         rpc: { mcp: { listConfigured: async () => ({
-          servers: [...Object.keys(options.mcpServers || {}), ...(this.ambient || [])].map((name) => ({ name, enabled: true })),
+          servers: [
+            ...Object.keys(options.mcpServers || {}),
+            ...(!this.options.cliArgs.includes('--disable-builtin-mcps')
+              ? ['github-mcp-server', 'githubiq'].filter((name) => !(options.disabledMcpServers || []).includes(name))
+              : []),
+            ...(this.ambient || []),
+          ].map((name) => ({ name, enabled: true })),
         }) } },
       };
     }
@@ -206,4 +213,83 @@ test('capacity eviction marks the client unavailable before another borrower can
   retiring.resolve();
   await Promise.all([replacement, borrower]);
   await pool.stop();
+});
+
+test('ask enables built-in github-mcp-server without mcp-config.json, isolates poolKey, and enforces strict readonly GitHub permissions', async (t) => {
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ask-builtin-mcp-'));
+  t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));
+
+  // Direct scope unit assertions: distinct keys, no mcp-config.json required, disabledMcpServers honored
+  const noMcpScope = resolveAskMcpScope({ disableMcp: true }, configDir, []);
+  const ghScope = resolveAskMcpScope({ requiredMcp: 'github-mcp-server' }, configDir, []);
+  const iqScope = resolveAskMcpScope({ requiredMcp: 'githubiq' }, configDir, []);
+  assert.equal(noMcpScope.isBuiltin, false);
+  assert.equal(ghScope.isBuiltin, true);
+  assert.equal(ghScope.name, 'github-mcp-server');
+  assert.deepEqual(ghScope.mcpServers, {});
+  assert.deepEqual(ghScope.disabledMcpServers, ['githubiq']);
+  assert.notEqual(ghScope.key, noMcpScope.key);
+  assert.notEqual(ghScope.key, iqScope.key);
+  assert.throws(
+    () => resolveAskMcpScope({ requiredMcp: 'github-mcp-server' }, configDir, ['github-mcp-server']),
+    /disabled/,
+  );
+
+  // Runner integration: no-MCP ask vs built-in github-mcp-server ask use separate CLI clients
+  const { ask, clients } = fixture(t, { configDir });
+  await ask({ disableMcp: true });
+  await ask({ requiredMcp: 'github-mcp-server' });
+  assert.equal(clients.length, 2);
+  assert.equal(clients[0].options.cliArgs.includes('--disable-builtin-mcps'), true);
+  assert.equal(clients[1].options.cliArgs.includes('--disable-builtin-mcps'), false);
+
+  const ghSession = clients[1].sessions[0];
+  assert.deepEqual(ghSession.mcpServers, {});
+  assert.deepEqual(ghSession.disabledMcpServers, ['githubiq']);
+
+  // Read-only GitHub tools allowed under both github-mcp-server and github alias
+  for (const serverName of ['github-mcp-server', 'github']) {
+    for (const toolName of ['get_file_contents', 'list_commits', 'search_code', 'actions_list', 'actions_get', 'issue_read', 'pull_request_read']) {
+      const decision = await ghSession.onPermissionRequest({ kind: 'mcp', serverName, toolName, readOnly: true });
+      assert.equal(decision.kind, 'approve-once', `${serverName}:${toolName} should be allowed`);
+    }
+  }
+  // Hook-classified read-only GitHub tool allowed
+  assert.equal(
+    (await ghSession.onPermissionRequest({ kind: 'hook', toolName: 'github-mcp-server-get_file_contents', readOnly: true })).kind,
+    'approve-once',
+  );
+  assert.equal(
+    (await ghSession.onPermissionRequest({ kind: 'hook', serverName: 'github', toolName: 'issue_read', readOnly: true })).kind,
+    'approve-once',
+  );
+
+  // Mutating GitHub tools, non-readonly requests, other MCPs, and Hub orchestration tools fail closed
+  const deniedCases = [
+    { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'create_pull_request', readOnly: false },
+    { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'create_pull_request', readOnly: true },
+    { kind: 'mcp', serverName: 'github', toolName: 'merge_pull_request', readOnly: true },
+    { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'actions_rerun_workflow', readOnly: true },
+    { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'get_file_contents', readOnly: false },
+    { kind: 'mcp', serverName: 'workiq', toolName: 'list_meetings', readOnly: true },
+    { kind: 'mcp', serverName: 'githubiq', toolName: 'search_code', readOnly: true },
+    { kind: 'hook', toolName: 'github-mcp-server-create_issue', readOnly: true },
+    { kind: 'hook', toolName: 'mcp__workiq__list_meetings', readOnly: true },
+    { kind: 'custom-tool', toolName: 'dispatch_task' },
+  ];
+  for (const req of deniedCases) {
+    const decision = await ghSession.onPermissionRequest(req);
+    assert.match(decision.kind, /^denied/, `expected denial for ${JSON.stringify(req)}`);
+  }
+
+  // Respects settings.json disabledMcpServers for built-in github-mcp-server
+  fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify({ disabledMcpServers: ['github-mcp-server'] }));
+  await assert.rejects(ask({ requiredMcp: 'github-mcp-server' }), /disabled/);
+
+  // Respects host-level disableBuiltinMcps=true policy (fail-closed without spawning a client)
+  const isolatedConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ask-builtin-host-policy-'));
+  t.after(() => fs.rmSync(isolatedConfigDir, { recursive: true, force: true }));
+  const disabledHost = fixture(t, { configDir: isolatedConfigDir, disableBuiltinMcps: true });
+  await assert.rejects(disabledHost.ask({ requiredMcp: 'github-mcp-server' }), /disabled by host policy/);
+  assert.equal(disabledHost.clients.length, 0);
 });

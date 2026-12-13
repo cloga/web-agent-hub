@@ -4,6 +4,47 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+
+test('sidebar mounts the four main sections in their declared order before offline agents', () => {
+  const expected = ['super-master', 'machines', 'rooms', 'game-room'];
+  const context = vm.createContext({});
+  const renderStart = app.indexOf('  function renderSessions(');
+  vm.runInContext(app.slice(app.indexOf('  const SIDEBAR_SECTION_ORDER'), renderStart), context);
+  assert.deepEqual(Array.from(vm.runInContext('SIDEBAR_SECTION_ORDER', context)), expected);
+  const sections = Object.fromEntries([...expected].reverse().map((key) => [key, { key }]));
+  assert.deepEqual(Array.from(context.orderSidebarSections(sections)), expected.map((key) => sections[key]));
+
+  const renderer = app.slice(renderStart, app.indexOf('  function renderSidebarDisclosure('));
+  const mount = renderer.match(/for \(const section of orderSidebarSections\(\{[\s\S]+?\n    \}\)\) \{\s+els\.sessionList\.appendChild\(section\);\s+\}/);
+  assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
+  const nodes = { smSec: expected[0], machinesSec: expected[1], roomSec: expected[2], gameNavSec: expected[3] };
+  const mounted = [];
+  vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
+    els: { sessionList: { appendChild: (node) => mounted.push(node) } } });
+  assert.deepEqual(mounted, expected);
+  assert.deepEqual(Array.from(renderer.matchAll(/els\.sessionList\.appendChild\((\w+)\)/g), ([, node]) => node),
+    ['empty', 'section', 'offlineSection']);
+});
+
+test('sidebar dividers separate main sections without a trailing solid line', () => {
+  const css = fs.readFileSync(new URL('../../web/styles.css', import.meta.url), 'utf8');
+  const rules = Array.from(css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g));
+  const declarations = (selector) => rules
+    .filter(([, selectors]) => selectors.split(',').some((item) => item.trim() === selector))
+    .map(([, , body]) => body).join('\n');
+  for (const selector of ['.super-master-section', '.machines-section', '.room-section']) {
+    const body = declarations(selector);
+    assert.match(body, /border-bottom: 1px solid var\(--border\);/);
+    assert.match(body, /padding-bottom: 8px;/);
+    assert.match(body, selector === '.super-master-section' ? /margin-bottom: 10px;/ : /margin-bottom: 2px;/);
+  }
+  assert.doesNotMatch(declarations('.game-room-nav-section'), /(?:border|padding|margin)-bottom:/);
+  assert.match(declarations('.offline-agents-section'), /border-top: 1px dashed var\(--border\);/);
+  for (const property of ['border', 'padding', 'margin']) {
+    assert.match(declarations('body.embed-mode .room-section'), new RegExp(`${property}-bottom: 0;`));
+  }
+});
+
 test('host status shows only connectivity and the active turn count', () => {
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('  function hostActivityLabel('),
