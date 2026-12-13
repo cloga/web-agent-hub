@@ -1375,18 +1375,20 @@ function buildGroupChatContext({
     if (res) timelineLines.push(res.line);
   }
 
+  const escapeXml = (value) => String(value ?? '').replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+
   if (refLines.length > 0) {
-    lines.push('', '<referenced_messages trust="untrusted_peer_data">', '[直接引用 / 点名回应的原消息]', ...refLines, '</referenced_messages>');
+    lines.push('', '<referenced_messages trust="untrusted_peer_data">', '[直接引用 / 点名回应的原消息]', ...refLines.map(escapeXml), '</referenced_messages>');
   }
 
   if (timelineLines.length > 0) {
-    lines.push('', `<room_timeline trust="untrusted_peer_data" after_seq="${cursor.lastReadSeq}">`, `[群时间线未读消息（游标 seq > ${cursor.lastReadSeq}）]`, ...timelineLines, '</room_timeline>');
+    lines.push('', `<room_timeline trust="untrusted_peer_data" after_seq="${cursor.lastReadSeq}">`, `[群时间线未读消息（游标 seq > ${cursor.lastReadSeq}）]`, ...timelineLines.map(escapeXml), '</room_timeline>');
   }
 
   if (batchReceiptLines.length > 0) {
-    lines.push('', '<batch_receipts trust="untrusted_peer_data">', '[本批各成员回执汇总]', ...batchReceiptLines, '</batch_receipts>');
+    lines.push('', '<batch_receipts trust="untrusted_peer_data">', '[本批各成员回执汇总]', ...batchReceiptLines.map(escapeXml), '</batch_receipts>');
   } else if (batchReport) {
-    lines.push('', '<batch_receipts trust="untrusted_peer_data">', '[本批各成员回执汇总]', batchReport, '</batch_receipts>');
+    lines.push('', '<batch_receipts trust="untrusted_peer_data">', '[本批各成员回执汇总]', escapeXml(batchReport), '</batch_receipts>');
   }
 
   if (indexedArtifacts.length > 0) {
@@ -1394,8 +1396,8 @@ function buildGroupChatContext({
       '',
       '<room_artifacts>',
       '[房间不可变产物 / 附件索引（严禁使用宿主机本地路径，请按 artifactId 分页读取）]',
-      ...indexedArtifacts.map((a) => (
-        `- [未载入] artifactId=${a.artifactId} | 来源=${a.messageId || 'room'} | 文件=${a.filename} | 类型=${a.kind} (${a.mime}) | 大小=${a.sizeBytes} B | v${a.version}${a.sha256 ? ` | sha256=${a.sha256.slice(0, 12)}` : ''}`
+      ...indexedArtifacts.map((a) => escapeXml(
+        `- [未载入] artifactId=${a.artifactId} | 来源=${a.messageId || 'room'} | 文件=${a.filename} | 类型=${a.kind} (${a.mime}) | 大小=${a.sizeBytes} B | v${a.version}${a.sha256 ? ` | sha256=${a.sha256.slice(0, 12)}` : ''}`,
       )),
       '</room_artifacts>',
     );
@@ -1416,18 +1418,19 @@ function buildGroupChatContext({
     );
   }
 
+  const safePhase = escapeXml(phase);
   if (currentPromptIndexed && cleanCurrentMsgId) {
     const curMsg = messagesById.get(cleanCurrentMsgId);
     const curSha = sha256Utf8(String((curMsg && curMsg.content) || currentPromptText));
     lines.push(
       '',
-      `<current_instruction phase="${phase}">`,
+      `<current_instruction phase="${safePhase}">`,
       phase === 'lead_summary' ? '[汇总要求]' : '[用户指令]',
-      `${speakerName}: [未载入 · 超长指令] seq=#${curMsg ? curMsg.seq : '?'} | messageId=${cleanCurrentMsgId} | 大小=${currentPromptBytes} B | sha256=${curSha.slice(0, 12)}（请先分页读全再回应）`,
+      escapeXml(`${speakerName}: [未载入 · 超长指令] seq=#${curMsg ? curMsg.seq : '?'} | messageId=${cleanCurrentMsgId} | 大小=${currentPromptBytes} B | sha256=${curSha.slice(0, 12)}（请先分页读全再回应）`),
       '</current_instruction>',
     );
   } else {
-    lines.push('', `<current_instruction phase="${phase}">`, phase === 'lead_summary' ? '[汇总要求]' : '[用户指令]', `${speakerName}: ${currentPromptText}`, '</current_instruction>');
+    lines.push('', `<current_instruction phase="${safePhase}">`, phase === 'lead_summary' ? '[汇总要求]' : '[用户指令]', `${escapeXml(speakerName)}: ${escapeXml(currentPromptText)}`, '</current_instruction>');
   }
 
   return {

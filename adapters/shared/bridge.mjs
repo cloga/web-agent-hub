@@ -4127,7 +4127,8 @@ export class WebAgentHubBridge {
           const capAppendix = formatCapabilityPacksPromptAppendix(syncResults);
           if (capAppendix) {
             // Keep dynamic sync commit SHAs / cache status in the user turn so systemPrompt stays cache-stable.
-            capabilityPacksTurnPrefix = `<capability_packs_runtime_status>\n${capAppendix}\n</capability_packs_runtime_status>\n\n`;
+            const safeCapAppendix = String(capAppendix).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+            capabilityPacksTurnPrefix = `<capability_packs_runtime_status>\n${safeCapAppendix}\n</capability_packs_runtime_status>\n\n`;
           }
         } catch (capErr) {
           this.logger.warn('[web-agent-hub] capabilityPacks sync failed (degraded):', formatCapabilityPackSyncError(capErr));
