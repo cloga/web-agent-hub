@@ -1048,23 +1048,26 @@ test('last directory tier fits 98 blockers, five online capabilities, and live w
   const shared = sharedResponse.jsonBody;
   assert.ok(Buffer.byteLength(JSON.stringify(shared)) < 25000);
   assert.equal(shared.agentCapabilitiesCompacted, true);
-  assert.deepEqual(shared.updateBlockerReasons, [endpointReason]);
+  assert.equal(shared.offlineBlockedReasonsTruncated, true);
   assert.ok(shared.activeWorkOrders.some((entry) => entry.workOrderId === order.workOrderId));
   const byId = new Map(shared.agents.map((card) => [card.hostId, card]));
   assert.equal(byId.size, 103);
   for (const blocker of blockers) {
     const telemetry = byId.get(blocker.hostId).controlPlane;
     assert.equal(telemetry.autoUpdateBlocked, true);
-    assert.equal(telemetry.updateLastError ?? shared.updateBlockerReasons[telemetry.updateLastErrorRef], endpointReason);
+    assert.equal(telemetry.updateLastError, `error: ${endpointReason}`.slice(0, 40));
   }
   for (const card of online) assert.deepEqual(byId.get(card.hostId).mcpServers, [mcp, secondMcp]);
   t.diagnostic(`Directory HTTP 200 with distinct MCP check times: ${Buffer.byteLength(JSON.stringify(shared))} UTF-8 bytes`);
 
-  const distinctReasons = new Map(blockers.map(({ hostId }, i) => [
-    hostId, `dirty-worktree: ${String(i).padStart(2, '0')} `.padEnd(160, 'x'),
-  ]));
-  for (const [hostId, lastError] of distinctReasons) {
-    const snapshot = await store.upsertHost({ hostId, updateStatus: { lastResult: 'skipped', lastError } });
+  const distinctReasons = new Map(blockers.map(({ hostId }, i) => {
+    const lastResult = ['skipped', 'rolled-back', 'error'][i % 3];
+    const detail = `${String(i).padStart(2, '0')} `;
+    const lastError = `${lastResult === 'skipped' ? 'dirty-worktree: ' : ''}${detail}`.padEnd(160, '中');
+    return [hostId, { lastResult, lastError }];
+  }));
+  for (const [hostId, updateStatus] of distinctReasons) {
+    const snapshot = await store.upsertHost({ hostId, updateStatus });
     store.hosts.set(hostId, { ...snapshot, lastSeenAt: '2020-01-01T00:00:00Z' });
   }
   const distinctResponse = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
@@ -1073,16 +1076,20 @@ test('last directory tier fits 98 blockers, five online capabilities, and live w
   const distinctBytes = Buffer.byteLength(JSON.stringify(distinct));
   assert.ok(distinctBytes < 25000);
   assert.equal(distinct.offlineBlockedReasonsTruncated, true);
-  assert.equal(distinct.omittedOfflineBlockedAgentCount, undefined);
-  assert.equal(distinct.updateBlockerReasons, undefined);
   assert.deepEqual(distinct.activeWorkOrders, shared.activeWorkOrders);
   assert.deepEqual(distinct.agents.filter((card) => card.online), shared.agents.filter((card) => card.online));
-  assert.deepEqual(new Map(distinct.agents.filter((card) => !card.online).map(({ hostId, controlPlane }) => [
-    hostId, controlPlane,
-  ])), new Map([...distinctReasons].map(([hostId, lastError]) => [
-    hostId, { autoUpdateBlocked: true, updateLastError: lastError.slice(0, 40) },
-  ])));
-  t.diagnostic(`Directory HTTP 200: ${distinctBytes} UTF-8 bytes; 98 distinct long offline reasons`);
+  const distinctOffline = distinct.agents.filter((card) => !card.online);
+  assert.equal(distinct.offlineBlockedAgentsTruncated, undefined);
+  assert.equal(distinct.omittedOfflineBlockedAgentCount, undefined);
+  assert.deepEqual(distinctOffline.map(({ hostId }) => hostId), [...distinctReasons.keys()]);
+  for (const { hostId, controlPlane } of distinctOffline) {
+    const { lastError, lastResult } = distinctReasons.get(hostId);
+    assert.deepEqual(controlPlane, {
+      autoUpdateBlocked: true,
+      updateLastError: (lastResult === 'skipped' ? lastError : `${lastResult}: ${lastError}`).slice(0, 40),
+    });
+  }
+  t.diagnostic(`Directory HTTP 200: ${distinctBytes} UTF-8 bytes; ${distinctOffline.length}/98 distinct long offline reasons retained`);
 });
 
 test('directory summarizes offline blocker overflow without evicting online capabilities or pending work', () => {
@@ -1110,9 +1117,12 @@ test('directory summarizes offline blocker overflow without evicting online capa
   }
   assert.ok(compactSuperMasterDirectory(matchingPrefixes, new Set(['completed'])));
   assert.ok(Buffer.byteLength(JSON.stringify(matchingPrefixes)) < 25000);
-  assert.equal(matchingPrefixes.agents.length, offline.length + 1);
-  assert.equal(matchingPrefixes.omittedOfflineBlockedAgentCount, undefined);
-  assert.deepEqual(matchingPrefixes.updateBlockerReasons, [sharedPrefix]);
+  const matchingRetained = matchingPrefixes.agents.filter((agent) => !agent.online);
+  assert.ok(matchingRetained.length > 0);
+  assert.equal(matchingPrefixes.omittedOfflineBlockedAgentCount, offline.length - matchingRetained.length);
+  for (const { controlPlane } of matchingRetained) {
+    assert.deepEqual(controlPlane, { autoUpdateBlocked: true, updateLastError: sharedPrefix });
+  }
 
   assert.ok(compactSuperMasterDirectory(directory, new Set(['completed'])));
   assert.ok(Buffer.byteLength(JSON.stringify(directory)) < 25000);
@@ -1128,30 +1138,13 @@ test('directory summarizes offline blocker overflow without evicting online capa
     hostId, controlPlane: { autoUpdateBlocked: true, updateLastError: controlPlane.updateLastError.slice(0, 40) },
   })));
 
-  const indexed = {
-    agents: offline.map(({ hostId }, i) => ({
-      hostId: hostId.padEnd(25, 'x'), online: false, controlPlane: {
-        autoUpdateBlocked: true,
-        updateLastError: `${i < 20 ? `${String(Math.floor(i / 2)).padStart(2, '0')}${sharedPrefix.slice(2)}` : sharedPrefix}${i}`.padEnd(160, 'x'),
-      },
-    })),
-    activeWorkOrders: [], delegatedWorkOrders: [], pendingVerifications: [],
-    groups: [], referenceableSessions: [], scheduledTasks: [],
-  };
-  const hostIds = indexed.agents.map((agent) => agent.hostId);
-  assert.ok(compactSuperMasterDirectory(indexed, new Set()));
-  assert.ok(Buffer.byteLength(JSON.stringify(indexed)) < 25000);
-  assert.deepEqual(indexed.agents.map((agent) => agent.hostId), hostIds);
-  assert.equal(indexed.updateBlockerReasons[indexed.agents.at(-1).controlPlane.updateLastErrorRef], sharedPrefix);
-
   const orders = Array.from({ length: 180 }, (_, i) => ({
     workOrderId: `order-${i}`, roomId: 'r'.repeat(i === 0 ? 74 : 54), status: 'running', targetHostId: 'online',
   }));
   const noBlockerCardsFit = {
-    ...indexed, agents: structuredClone(offline.slice(0, 98)), activeWorkOrders: orders,
+    agents: structuredClone(offline.slice(0, 98)), activeWorkOrders: orders,
+    delegatedWorkOrders: [], pendingVerifications: [], groups: [], referenceableSessions: [], scheduledTasks: [],
   };
-  delete noBlockerCardsFit.updateBlockerReasons;
-  delete noBlockerCardsFit.offlineBlockedReasonsTruncated;
   assert.ok(compactSuperMasterDirectory(noBlockerCardsFit, new Set()));
   assert.equal(Buffer.byteLength(JSON.stringify(noBlockerCardsFit)), 24999);
   assert.deepEqual(noBlockerCardsFit.activeWorkOrders, orders);

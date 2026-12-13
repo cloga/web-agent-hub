@@ -3433,8 +3433,12 @@
 
   function renderDevicesUpdateBadge() {
     if (!els.devicesBtn) return;
-    const outdatedCount = state.hosts.filter((h) => h.updateAvailable).length;
-    const blockedCount = state.hosts.filter((h) => !h.updateAvailable && isHostAutoUpdateBlocked(h)).length;
+    let outdatedCount = 0;
+    let blockedCount = 0;
+    for (const host of state.hosts) {
+      if (isHostAutoUpdateBlocked(host)) blockedCount++;
+      else if (host.updateAvailable) outdatedCount++;
+    }
     const counts = [
       ...(outdatedCount ? [`${outdatedCount} 个宿主机节点可更新`] : []),
       ...(blockedCount ? [`${blockedCount} 个宿主机节点自动更新受阻`] : []),

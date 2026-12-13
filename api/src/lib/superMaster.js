@@ -978,15 +978,18 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
   const terminal = (order) => terminalStatuses.has(String(order.status).toLowerCase())
     && !['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
   const isOfflineBlocker = (agent) => !agent.online && agent.controlPlane.autoUpdateBlocked === true;
+  const offlineOutcomes = new Map();
   if (overBudget() && directory.agents.some(isOfflineBlocker)) {
-    directory.agents = directory.agents.map((agent) => isOfflineBlocker(agent) ? {
-      hostId: agent.hostId,
-      online: false,
-      controlPlane: {
-        autoUpdateBlocked: true,
-        updateLastError: agent.controlPlane.updateLastError || agent.controlPlane.updateLastResult,
-      },
-    } : agent);
+    directory.agents = directory.agents.map((agent) => {
+      if (!isOfflineBlocker(agent)) return agent;
+      const { updateLastError, updateLastResult } = agent.controlPlane;
+      offlineOutcomes.set(agent.hostId, updateLastResult);
+      return {
+        hostId: agent.hostId,
+        online: false,
+        controlPlane: { autoUpdateBlocked: true, updateLastError: updateLastError || updateLastResult },
+      };
+    });
     if (overBudget()) {
       // Only offline blockers omit the explicit online flag at this tier.
       directory.agents = directory.agents.map((agent) => isOfflineBlocker(agent) ? pick(agent, ['hostId', 'controlPlane']) : agent);
@@ -1112,53 +1115,24 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
   const agents = directory.agents;
   const offlineBlockers = agents.filter(isOfflineBlocker);
   if (!offlineBlockers.length) return false;
-  const setAgentsWithReasonTable = (cards) => {
-    const agentsByReason = new Map();
-    for (const agent of cards) {
-      const { updateLastError } = agent.controlPlane;
-      if (!isOfflineBlocker(agent) || !updateLastError) continue;
-      agentsByReason.set(updateLastError, (agentsByReason.get(updateLastError) || 0) + 1);
-    }
-    const reasons = [];
-    const reasonIndexes = new Map();
-    for (const [reason, count] of [...agentsByReason].sort((a, b) => b[1] - a[1])) {
-      if (count < 2) continue;
-      const inlineBytes = Buffer.byteLength(JSON.stringify({ updateLastError: reason }));
-      const refBytes = Buffer.byteLength(JSON.stringify({ updateLastErrorRef: reasons.length }));
-      const tableBytes = reasons.length ? Buffer.byteLength(JSON.stringify(reason)) + 1
-        : Buffer.byteLength(JSON.stringify({ updateBlockerReasons: [reason] }));
-      if (count * (inlineBytes - refBytes) <= tableBytes) continue;
-      reasonIndexes.set(reason, reasons.length);
-      reasons.push(reason);
-    }
-    directory.agents = reasons.length ? cards.map((agent) => {
-      if (!isOfflineBlocker(agent)) return agent;
-      const { updateLastError, ...controlPlane } = agent.controlPlane;
-      const ref = reasonIndexes.get(updateLastError);
-      return ref === undefined ? agent : { ...agent, controlPlane: { ...controlPlane, updateLastErrorRef: ref } };
-    }) : cards;
-    if (reasons.length) directory.updateBlockerReasons = reasons;
-    else delete directory.updateBlockerReasons;
-  };
-  setAgentsWithReasonTable(agents);
-  if (!overBudget()) return true;
-
   let firstShortened = -1;
-  for (const [index, { controlPlane }] of offlineBlockers.entries()) {
+  for (const [index, { hostId, controlPlane }] of offlineBlockers.entries()) {
     const reason = controlPlane.updateLastError;
     if (!reason) continue;
-    const prefix = Array.from(reason).slice(0, 40).join('');
+    const outcome = offlineOutcomes.get(hostId);
+    const detail = ['error', 'rolled-back'].includes(outcome)
+      && !/^(?:dirty-worktree|rolled-back|error)\b/i.test(reason) ? `${outcome}: ${reason}` : reason;
+    const prefix = Array.from(detail).slice(0, 40).join('');
     controlPlane.updateLastError = prefix;
-    if (prefix !== reason && firstShortened === -1) firstShortened = index;
+    if (prefix !== detail && firstShortened === -1) firstShortened = index;
   }
   if (firstShortened !== -1) directory.offlineBlockedReasonsTruncated = true;
-  setAgentsWithReasonTable(agents);
   if (!overBudget()) return true;
 
   directory.offlineBlockedAgentsTruncated = true;
   const keepOfflinePrefix = (count) => {
     let remaining = count;
-    setAgentsWithReasonTable(agents.filter((agent) => !isOfflineBlocker(agent) || remaining-- > 0));
+    directory.agents = agents.filter((agent) => !isOfflineBlocker(agent) || remaining-- > 0);
     directory.omittedOfflineBlockedAgentCount = offlineBlockers.length - count;
     if (firstShortened !== -1 && count > firstShortened) directory.offlineBlockedReasonsTruncated = true;
     else delete directory.offlineBlockedReasonsTruncated;
@@ -1324,8 +1298,8 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     '3. 直派解耦与能力优先路由：调用 dispatch_task 默认省略 roomId 直派（传 targetHostId + projectRepo 与可选 workspaceId），不污染项目群也不自动建永久群；仅用户明确指定项目群时才传 roomId。严禁跨项目/敏感域转发私密正文。选节点前先核查 controlPlane.toolchains（node/git/python/gh/az）与匹配工作区 git.pushHealth：capability-first routing — toolchains readiness, pushHealth and verified delivery history in the same repository take priority over idleness; prefer parallel isolated worktrees on one capable node to an idle node with an incomplete environment。写单不派给 pushHealth=blocked 节点；开 PR/跟 CI/合并优先选 canCreatePr=true 节点（仅 canGitPush=true 适合只读校验或显式移交）。',
     '4. 事实汇报与独立判断：汇报进度按可核验产物区分「开发中 / 已提 PR / 已合并 / 已部署 / 宿主已更新」。面对质疑时按证据独立判断——推理仍成立则说明依据并坚持，不确定则查证，错了则直接指出并修正。',
     '5. 进度节奏与低上下文可读性：复杂多步任务先用 1 句说明计划，长耗时工具链中在关键里程碑或约每 60 秒给 1 句简报，纯等待无变化时跳过。对外回复面向未看过工具调用的低上下文读者：区分内部排障记录与对外结论，首句给结论，不堆砌未请求的工单 ID、长串 SHA 或内部缩写。',
-    'Directory API contract: a navigation index under a strict 25,000-byte UTF-8 budget, not the Web task ledger. activeWorkOrders contains pointers with summaries of at most 60 characters; delegatedWorkOrders and pendingVerifications contain workOrderId references and optional verificationStatus, resolved through activeWorkOrders. Fetch full details using get_task_status. Live and pending/preparing/verifying orders and every online agent capability card are never evicted. On pressure, terminal history shrinks from 15 to 5 to 0, then work-order summaries and static policyActions are omitted, then groups/scheduledTasks/referenceableSessions metadata is trimmed, then agents enter compact mode without losing toolchains or workspace Git/PR readiness. In the tightest representation, mcpReadiness groups serverIds by identical status, authenticated and checkedAt values; an offline controlPlane.updateLastErrorRef is a zero-based index into updateBlockerReasons when a repeated reason is stored once. directoryMetadataTruncated and agentCapabilitiesCompacted flag compaction. Only an irreducible minimum index returns DIRECTORY_BUDGET_EXCEEDED, never a success with missing online nodes. The independent Member-authenticated GET /api/super-master/work-orders?limit=50&offset=0&status=all paginates complete Web summaries with total/hasMore and no AI byte budget; status also accepts active, pending_verification or terminal. Legacy view=ledger/compact=1 remain budgeted index aliases, not the Web ledger. Dispatch sessions are hidden unless includeDispatchSessions=1 is requested.',
-    'At the offline-only budget floor, offlineBlockedReasonsTruncated signals shortened blocker reasons. offlineBlockedAgentsTruncated and omittedOfflineBlockedAgentCount report omitted offline blocker cards; their absence from agents does not mean they are healthy.',
+    'Directory API contract: a navigation index under a strict 25,000-byte UTF-8 budget, not the Web task ledger. activeWorkOrders contains pointers with summaries of at most 60 characters; delegatedWorkOrders and pendingVerifications contain workOrderId references and optional verificationStatus, resolved through activeWorkOrders. Fetch full details using get_task_status. Live and pending/preparing/verifying orders and every online agent capability card are never evicted. On pressure, terminal history shrinks from 15 to 5 to 0, then work-order summaries and static policyActions are omitted, then groups/scheduledTasks/referenceableSessions metadata is trimmed, then agents enter compact mode without losing toolchains or workspace Git/PR readiness. In the tightest representation, mcpReadiness groups serverIds by identical status, authenticated and checkedAt values. directoryMetadataTruncated and agentCapabilitiesCompacted flag compaction. Only an irreducible minimum index returns DIRECTORY_BUDGET_EXCEEDED, never a success with missing online nodes. The independent Member-authenticated GET /api/super-master/work-orders?limit=50&offset=0&status=all paginates complete Web summaries with total/hasMore and no AI byte budget; status also accepts active, pending_verification or terminal. Legacy view=ledger/compact=1 remain budgeted index aliases, not the Web ledger. Dispatch sessions are hidden unless includeDispatchSessions=1 is requested.',
+    'At the offline-only budget floor, blocker reasons stay inline in controlPlane.updateLastError, bounded to 40 characters. offlineBlockedReasonsTruncated signals shortened reasons. offlineBlockedAgentsTruncated and omittedOfflineBlockedAgentCount report omitted offline blocker cards; their absence from agents does not mean they are healthy.',
   ];
 
   // Behavior policy constraints (localEditPolicy / delegationMode / verificationMode)
