@@ -5176,6 +5176,12 @@ body.msg-sheet-open {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-radius: var(--radius);
+  background: var(--surface);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
 }
 
 .queue-header {
@@ -5184,11 +5190,13 @@ body.msg-sheet-open {
   min-width: 0;
   gap: 6px;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 .queue-heading {
   flex-shrink: 0;
+  color: var(--text);
+  font-weight: 600;
   white-space: nowrap;
 }
 
@@ -5236,17 +5244,23 @@ body.msg-sheet-open {
   font-size: 12.5px;
 }
 
+.queue-item-single {
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+}
+
 .queue-item-text {
-  flex: 1;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   min-width: 0;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.4;
   color: var(--text);
 }
 
 .queue-item-badge {
-  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -5265,12 +5279,22 @@ body.msg-sheet-open {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text);
-  font-size: 11.5px;
+  font-size: inherit;
   white-space: nowrap;
 }
 
 .queue-mini-btn:hover:not(:disabled) {
   background: var(--surface-muted);
+}
+
+.queue-mini-btn-accent {
+  background: var(--surface-muted);
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  font-weight: 600;
+}
+
+.queue-mini-btn-accent:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 22%, var(--surface));
 }
 
 .queue-mini-btn:disabled {
@@ -5311,7 +5335,9 @@ body.msg-sheet-open {
 }
 
 .queue-item-editing .queue-item-text {
-  white-space: normal;
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
 }
 
 .queue-edit-input {
@@ -5349,10 +5375,20 @@ body.msg-sheet-open {
   gap: 4px;
 }
 
+@media (max-width: 768px) {
+  .queue-header,
+  .queue-item {
+    font-size: 12px;
+  }
+}
+
 @media (max-width: 639px) {
+  .queue-banner {
+    padding: 5px 7px;
+  }
+
   .queue-header {
     gap: 3px;
-    font-size: 10.5px;
   }
 
   .queue-header .queue-mini-btn {
@@ -5370,6 +5406,14 @@ body.msg-sheet-open {
 
   .queue-item-actions {
     grid-column: 3;
+  }
+
+  .queue-item-single {
+    grid-template-columns: 20px minmax(0, 1fr);
+  }
+
+  .queue-item-single .queue-item-actions {
+    grid-column: 2;
   }
 
   .queue-edit-input {
