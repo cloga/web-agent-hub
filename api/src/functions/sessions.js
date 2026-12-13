@@ -112,7 +112,8 @@ const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
-  closeIncompleteLeadTriage, leadContinuationAuthorized } = require('../lib/leadTriage');
+  LEAD_TRIAGE_INCOMPLETE, leadContinuationAuthorized, isLeadTriageHandbackMessage,
+  authorizeLeadTriageHandback } = require('../lib/leadTriage');
 const { canAccessContinuation, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
 
 const HOST_ONLINE_TTL_MS = 90 * 1000;
@@ -393,6 +394,7 @@ const {
   handleVerifyWorkOrder,
   returnVerifierRework,
   wakeTriage,
+  closeAndHandBackTriage,
   routeTriage,
 } = createSuperMasterVerificationHandlers({
   getStore,
@@ -974,7 +976,7 @@ async function handleListMessages(request) {
   }
   const page = await store.listMessagePage(sessionId, { limit: limitValue === null ? 150 : Number(limitValue), before, after });
   if (!page) return { status: 404, jsonBody: { error: 'Message cursor not found.' } };
-  const rawMessages = page.messages;
+  const rawMessages = page.messages.filter((message) => !isLeadTriageHandbackMessage(message));
   const dshFallbackSid = session.kind === 'room'
     ? `hub-${crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 32)}`
     : '';
@@ -1261,7 +1263,9 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     if (persisted.sourceMessageId) {
       const source = await store.getMessage(sessionId, persisted.sourceMessageId);
       const ref = source?.superMasterVerificationMeta;
-      if (ref?.roomId && ref.workOrderId) await reconcileSerialVerification(store, ref, sessionId, body.turnId);
+      if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(source)) {
+        await reconcileSerialVerification(store, ref, sessionId, body.turnId);
+      }
     }
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
@@ -1299,8 +1303,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         if (intent.result?.recorded) await wakeTriage(store, intent.workOrder);
         return { status: 201, jsonBody: { message } };
       } else {
-        await closeIncompleteLeadTriage(store, order, '自治分诊结束，但未返回可核验的排查结果。');
+        await closeAndHandBackTriage(store, order, '自治分诊结束，但未返回可核验的排查结果。');
       }
+    } else if (order?.triageWakeSessionId === sessionId && order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+      await wakeTriage(store, order);
     }
     await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
     return { status: 201, jsonBody: { message } };
@@ -3462,6 +3468,22 @@ async function authenticateWorkOrderActor(request, store, session, {
         error: '无法解析 Super Master 会话所属人类成员身份，已拒绝代调。',
       };
     }
+    if (isLeadTriageHandbackMessage(sourceMessage)) {
+      const meta = sourceMessage.superMasterVerificationMeta;
+      const deny = { ok: false, status: 403, code: 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED',
+        error: 'Handback delegation is limited to its bound work order and cannot grant explicit approval.' };
+      if (body.explicitApproval || !['read', 'append', 'verify', 'stop', 'dispatch'].includes(verifierAction)) return deny;
+      if (verifierAction === 'dispatch') {
+        let continuation;
+        try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim().slice(0, 6000)); }
+        catch (error) { return { ok: false, status: 400, code: 'INVALID_CONTINUATION', error: error.message }; }
+        if (!continuation || continuation.roomId !== meta.roomId || continuation.workOrderId !== meta.workOrderId) return deny;
+      } else if (session.sessionId !== meta.roomId || sanitizeId(request.params?.workOrderId) !== meta.workOrderId) {
+        return deny;
+      }
+      const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
+      if (!await authorizeLeadTriageHandback(store, superMasterSession, bound, meta, effectiveMember, nodeMap)) return deny;
+    }
   } else if (requireSourceMessage) {
     const sourceMessageId = String((body && body.sourceMessageId) || '').trim().slice(0, 80);
     if (!sourceMessageId) {
@@ -3922,6 +3944,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     requireSourceMessage: true,
     body,
     nodeMap,
+    verifierAction: 'dispatch',
   });
   if (!actor.ok) {
     return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
@@ -5734,6 +5757,7 @@ async function handleStopWorkOrder(request) {
     requireSourceMessage: true,
     body,
     nodeMap,
+    verifierAction: 'stop',
   });
   if (!actor.ok) {
     return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
