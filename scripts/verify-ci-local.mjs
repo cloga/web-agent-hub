@@ -77,7 +77,8 @@ if ([...selected].some((check) => ![
   process.exit(2);
 }
 const wants = (...checks) => !selection || checks.some((check) => selected.has(check));
-const testConcurrency = selection && !wants('browser') ? Math.min(4, os.availableParallelism()) : 1;
+const isFastNonBrowser = Boolean(selection && !wants('browser'));
+const testConcurrency = isFastNonBrowser ? Math.min(4, Math.max(1, Math.floor(os.availableParallelism() / 2))) : 1;
 const testArgs = ['--test', `--test-concurrency=${testConcurrency}`];
 const apiBrowserTest = 'chat-rendering.test.js';
 const apiWebContracts = [apiBrowserTest, 'passkey.test.js', 'queue-manager.test.js'];
@@ -157,7 +158,7 @@ let dshTestHome = '';
 let workerTestHome = '';
 let lock;
 try {
-  lock = await acquireLocalCiLock({ cwd: root, signal: controller.signal });
+  lock = await acquireLocalCiLock({ cwd: root, signal: controller.signal, pool: isFastNonBrowser ? 'fast' : 'browser' });
   controller.signal.throwIfAborted();
   const apiUnits = wants('api', 'api-web-contracts', 'api-page-context');
   if (apiUnits || wants('browser')) await stage(1, apiUnits ? 'API unit tests' : 'API browser test', async () => {
@@ -185,8 +186,21 @@ try {
   });
 
   if (wants('adapters')) await stage(2, 'Build & verify DSH plugin contract', async () => {
-    await runNode([path.join(root, 'adapters', 'dsh-plugin', 'scripts', 'build.mjs')]);
-    await runNode([path.join(root, 'adapters', 'dsh-plugin', 'scripts', 'verify-dsh-contract.mjs')]);
+    const plugin = path.join(root, 'adapters', 'dsh-plugin');
+    // Both pools can rebuild the same lib/ when invoked from one checkout.
+    const buildLock = await acquireLocalCiLock({
+      lockDir: path.join(plugin, 'node_modules', '.cache', 'wah-ci-dsh-build.lock'),
+      args: [],
+      env: {},
+      signal: controller.signal,
+      cwd: root,
+    });
+    try {
+      await runNode([path.join(plugin, 'scripts', 'build.mjs')]);
+      await runNode([path.join(plugin, 'scripts', 'verify-dsh-contract.mjs')]);
+    } finally {
+      buildLock.release();
+    }
   });
 
   // Default adapter workspace discovery must not read the operator's managed repositories.
@@ -222,7 +236,14 @@ try {
       return wants('web') || (wants('web-api-contracts') && webApiContracts.has(name));
     });
     if (wants('web')) tests.push(...listTests('web', '.test.mjs'));
-    if (tests.length) await runNode([...testArgs, ...tests]);
+    if (tests.length) {
+      // Harness tests launch their own CI runners with independent lock settings.
+      const testEnv = { ...ciEnv };
+      for (const key of Object.keys(testEnv)) {
+        if (key.toUpperCase().startsWith('HUB_LOCAL_CI_')) delete testEnv[key];
+      }
+      await runNode([...testArgs, ...tests], testEnv);
+    }
     if (wants('guardrails', 'repo-contract')) await runNode([path.join(root, 'scripts', 'verify-repo-guardrails.mjs')]);
   });
 

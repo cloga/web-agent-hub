@@ -5,7 +5,13 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const DEFAULT_LOCK_DIR = path.join(os.homedir(), '.web-agent-hub', 'locks', 'verify-ci-local.lock');
+const FAST_LOCK_DIR = path.join(path.dirname(DEFAULT_LOCK_DIR), 'verify-ci-local-fast.lock');
+const SHARED_CONCURRENCY = 'HUB_LOCAL_CI_CONCURRENCY';
 const STALE_MS = 30 * 60 * 1000;
+
+function nonBlank(value) {
+  return typeof value === 'string' && !value.trim() ? undefined : value;
+}
 
 function isAlive(pid) {
   try {
@@ -35,7 +41,7 @@ function reclaim(slot, now, staleMs, log) {
     if (!owners.length) {
       if (now - fs.statSync(slot).mtimeMs > staleMs) {
         fs.rmdirSync(slot);
-        log('[verify-ci-local] Reclaimed stale incomplete CI slot.');
+        log('Reclaimed stale incomplete CI slot.');
       }
       return;
     }
@@ -53,7 +59,7 @@ function reclaim(slot, now, staleMs, log) {
       const validPid = Number.isSafeInteger(metadata?.pid) && metadata.pid > 0;
       if ((validPid && !isAlive(metadata.pid)) || now - stat.mtimeMs > staleMs) {
         removeOwner(slot, owner);
-        log(`[verify-ci-local] Reclaimed abandoned CI slot (pid ${validPid ? metadata.pid : 'unknown'}).`);
+        log(`Reclaimed abandoned CI slot (pid ${validPid ? metadata.pid : 'unknown'}).`);
       }
     }
   } catch (error) {
@@ -63,16 +69,25 @@ function reclaim(slot, now, staleMs, log) {
 
 export async function acquireLocalCiLock({
   env = process.env, args = process.argv.slice(2), cwd = process.cwd(),
-  lockDir = DEFAULT_LOCK_DIR, pollMs = 1000, logIntervalMs = 30000,
+  pool, lockDir = pool === 'fast' ? FAST_LOCK_DIR : DEFAULT_LOCK_DIR,
+  pollMs = 1000, logIntervalMs = 30000,
   staleMs = STALE_MS, signal, log = console.log,
 } = {}) {
+  if (pool !== undefined && pool !== 'fast' && pool !== 'browser') {
+    throw new Error('Invalid CI lock pool; expected fast or browser.');
+  }
+  const prefix = pool === undefined ? '[verify-ci-local]' : `[verify-ci-local] [${pool}]`;
+  const report = (message) => log(`${prefix} ${message}`);
   if (args.includes('--no-lock') || env.HUB_LOCAL_CI_NO_LOCK === '1') {
-    log('[verify-ci-local] CI semaphore bypassed (--no-lock).');
+    report('CI semaphore bypassed (--no-lock).');
     return { release() {} };
   }
-  const slots = Number(env.HUB_LOCAL_CI_CONCURRENCY ?? 1);
+  const poolKey = pool === 'fast' ? 'HUB_LOCAL_CI_FAST_CONCURRENCY' : 'HUB_LOCAL_CI_BROWSER_CONCURRENCY';
+  const poolValue = pool === undefined ? undefined : nonBlank(env[poolKey]);
+  const sharedValue = pool === undefined ? env[SHARED_CONCURRENCY] : nonBlank(env[SHARED_CONCURRENCY]);
+  const slots = Number(poolValue ?? sharedValue ?? (pool === 'fast' ? 2 : 1));
   if (!Number.isSafeInteger(slots) || slots < 1 || slots > 32) {
-    throw new Error('HUB_LOCAL_CI_CONCURRENCY must be an integer in 1..32.');
+    throw new Error(`${poolValue == null ? SHARED_CONCURRENCY : poolKey} must be an integer in 1..32.`);
   }
   fs.mkdirSync(lockDir, { recursive: true });
   let nextLog = 0;
@@ -84,7 +99,17 @@ export async function acquireLocalCiLock({
         fs.mkdirSync(slot);
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        reclaim(slot, Date.now(), staleMs, log);
+        for (let retries = 3; ; retries -= 1) {
+          try {
+            reclaim(slot, Date.now(), staleMs, report);
+            break;
+          } catch (error) {
+            // Windows can deny an owner open while another process unlinks it.
+            if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code) ||
+                error.syscall !== 'open' || retries === 0) throw error;
+            await sleep(Math.min(pollMs, 50), undefined, { signal });
+          }
+        }
         continue;
       }
       const owner = `owner-${randomUUID()}.json`;
@@ -110,17 +135,17 @@ export async function acquireLocalCiLock({
           const now = new Date();
           fs.utimesSync(file, now, now);
         } catch (error) {
-          console.error('[verify-ci-local] CI lease renewal failed:', error.message);
+          console.error(`${prefix} CI lease renewal failed:`, error.message);
           process.exit(1);
         }
       }, Math.max(10, Math.min(10000, Math.floor(staleMs / 3))));
       heartbeat.unref();
       process.once('exit', release);
-      log(`[verify-ci-local] Acquired CI slot ${index + 1}/${slots} (pid ${process.pid}).`);
+      report(`Acquired CI slot ${index + 1}/${slots} (pid ${process.pid}).`);
       return { release };
     }
     if (Date.now() >= nextLog) {
-      log(`[verify-ci-local] Waiting for a CI slot (${slots} shared slot${slots === 1 ? '' : 's'}; ${lockDir}).`);
+      report(`Waiting for a CI slot (${slots} shared slot${slots === 1 ? '' : 's'}; ${lockDir}).`);
       nextLog = Date.now() + logIntervalMs;
     }
     await sleep(pollMs, undefined, { signal });
