@@ -583,7 +583,11 @@
     smSettingsHostHint: document.getElementById('sm-settings-host-hint'),
     smSettingsModelSelect: document.getElementById('sm-settings-model-select'),
     smSettingsModelHint: document.getElementById('sm-settings-model-hint'),
-    smBehaviorReasoningSelect: document.getElementById('sm-behavior-reasoning-select'),
+    smReasoningPicker: document.getElementById('sm-reasoning-picker'),
+    smReasoningBtn: document.getElementById('sm-reasoning-btn'),
+    smReasoningBtnLabel: document.getElementById('sm-reasoning-btn-label'),
+    smReasoningMenu: document.getElementById('sm-reasoning-menu'),
+    smReasoningOnceToggle: document.getElementById('sm-reasoning-once-toggle'),
     smBehaviorLocalEditSelect: document.getElementById('sm-behavior-local-edit-select'),
     smBehaviorDelegationSelect: document.getElementById('sm-behavior-delegation-select'),
     smBehaviorVerificationSelect: document.getElementById('sm-behavior-verification-select'),
@@ -8234,6 +8238,8 @@
     lastSyncAt: 0,
     syncing: false,
     inbox: null,
+    turnReasoningOverride: '',
+    reasoningSaving: false,
     delegatedWorkOrders: [],
     activeWorkOrders: [],
     pendingVerifications: [],
@@ -8301,6 +8307,132 @@
       const guards = Number(smPanelState.activeGuardCount || 0);
       els.smPolicyBadge.textContent = String(guards);
       els.smPolicyBadge.classList.toggle('hidden', guards <= 0);
+    }
+    renderSuperMasterReasoningPicker();
+  }
+
+  const SM_REASONING_LABELS = Object.freeze({
+    adaptive: '⚡ 动态',
+    xhigh: '🔒 极高',
+    high: '🔒 高',
+    medium: '🔒 中',
+    low: '🔒 低',
+    auto: '默认',
+  });
+
+  const SM_EFFORT_TIER_TEXT = Object.freeze({
+    xhigh: '极高',
+    high: '高',
+    medium: '中',
+    low: '低',
+    auto: '默认',
+  });
+
+  function formatReasoningBadge(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    const eff = String(meta.effectiveEffort || meta.requestedEffort || '').trim().toLowerCase();
+    if (!eff || !Object.hasOwn(SM_EFFORT_TIER_TEXT, eff)) return null;
+    const mode = String(meta.selectedMode || meta.policyMode || '').trim().toLowerCase();
+    const isAdaptive = mode === 'adaptive';
+    const isFallback = meta.effortFallback === true;
+    const isOnce = meta.isOneTurnOverride === true;
+    const prefix = isFallback || eff === 'auto' ? '' : (isAdaptive ? '⚡ ' : '🔒 ');
+    const core = `${prefix}${SM_EFFORT_TIER_TEXT[eff]}`;
+    const suffixes = [];
+    if (isOnce) suffixes.push('仅本轮');
+    if (isFallback) suffixes.push('已降级');
+    const text = suffixes.length ? `${core} · ${suffixes.join(' · ')}` : core;
+    const titleParts = [`实际生效推理深度：${SM_EFFORT_TIER_TEXT[eff]}`];
+    if (mode && SM_REASONING_LABELS[mode]) titleParts.push(`策略：${SM_REASONING_LABELS[mode]}`);
+    if (isOnce) titleParts.push('仅本轮覆写');
+    if (meta.classifiedTier && SM_EFFORT_TIER_TEXT[meta.classifiedTier]) {
+      titleParts.push(`分类器建议：${SM_EFFORT_TIER_TEXT[meta.classifiedTier]}`);
+    }
+    if (isFallback) titleParts.push('模型不支持该档位，已自动降级');
+    return { text, title: titleParts.join(' · ') };
+  }
+
+  function closeSuperMasterReasoningMenu() {
+    if (els.smReasoningMenu) els.smReasoningMenu.classList.add('hidden');
+    if (els.smReasoningBtn) els.smReasoningBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function renderSuperMasterReasoningPicker() {
+    if (!els.smReasoningPicker || !els.smReasoningBtn || !els.smReasoningBtnLabel) return;
+    const active = getActiveSession();
+    const isSm = Boolean(active && active.isSuperMaster && !(state.gameRoom && state.gameRoom.active));
+    els.smReasoningPicker.classList.toggle('hidden', !isSm);
+    if (!isSm) {
+      closeSuperMasterReasoningMenu();
+      return;
+    }
+    const policyEffort = (smPanelState.policy && smPanelState.policy.reasoningEffort) || 'high';
+    const override = smPanelState.turnReasoningOverride || '';
+    const current = override || policyEffort;
+    const baseLabel = SM_REASONING_LABELS[current] || SM_REASONING_LABELS.high;
+    els.smReasoningBtnLabel.textContent = override ? `${baseLabel} · 本轮` : baseLabel;
+    els.smReasoningBtn.classList.toggle('is-override', Boolean(override));
+    els.smReasoningBtn.disabled = Boolean(smPanelState.reasoningSaving);
+    els.smReasoningBtn.title = override
+      ? `仅本轮覆写：${baseLabel}（发后自动恢复持久化策略：${SM_REASONING_LABELS[policyEffort] || policyEffort}）`
+      : `Super Master 推理深度（持久化策略：${baseLabel}）`;
+    if (els.smReasoningOnceToggle) {
+      els.smReasoningOnceToggle.checked = Boolean(override) || els.smReasoningOnceToggle.checked;
+    }
+    if (els.smReasoningMenu) {
+      els.smReasoningMenu.querySelectorAll('.composer-reasoning-option').forEach((opt) => {
+        const val = opt.getAttribute('data-effort');
+        opt.setAttribute('aria-checked', String(val === current));
+      });
+    }
+  }
+
+  async function persistSuperMasterReasoningEffort(nextEffort) {
+    const valid = Object.hasOwn(SM_REASONING_LABELS, nextEffort);
+    if (!valid || smPanelState.reasoningSaving) return;
+    const prevPolicy = smPanelState.policy ? JSON.parse(JSON.stringify(smPanelState.policy)) : null;
+    const base = prevPolicy || {
+      reasoningEffort: 'high',
+      localEditPolicy: 'orchestrate_only',
+      delegationMode: 'strict',
+      verificationMode: 'strict',
+      actionRules: {},
+      customGuards: [],
+      capabilityPacks: [],
+    };
+    smPanelState.reasoningSaving = true;
+    smPanelState.turnReasoningOverride = '';
+    if (els.smReasoningOnceToggle) els.smReasoningOnceToggle.checked = false;
+    smPanelState.policy = { ...base, reasoningEffort: nextEffort };
+    if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = nextEffort;
+    renderSuperMasterReasoningPicker();
+    try {
+      const data = await api('/api/super-master/policy', {
+        method: 'PUT',
+        body: JSON.stringify({
+          reasoningEffort: nextEffort,
+          localEditPolicy: base.localEditPolicy || 'orchestrate_only',
+          delegationMode: base.delegationMode || 'strict',
+          verificationMode: base.verificationMode || 'strict',
+          actionRules: base.actionRules || {},
+          customGuards: Array.isArray(base.customGuards) ? base.customGuards : [],
+          capabilityPacks: Array.isArray(base.capabilityPacks) ? base.capabilityPacks : [],
+        }),
+      });
+      if (data && data.policy) {
+        smPanelState.policy = data.policy;
+        if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = data.policy.reasoningEffort;
+        smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
+      }
+    } catch (err) {
+      if (prevPolicy) {
+        smPanelState.policy = prevPolicy;
+        if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = prevPolicy.reasoningEffort;
+      }
+      showMsgActionToast((err && err.message) || '保存推理深度失败');
+    } finally {
+      smPanelState.reasoningSaving = false;
+      renderSuperMasterReasoningPicker();
     }
   }
 
@@ -8522,9 +8654,6 @@
   function renderSuperMasterPolicyForm() {
     if (!els.smPolicyActionsList || !els.smPolicyCustomList) return;
     const draft = smPanelState.draftPolicy || smPanelState.policy;
-    if (els.smBehaviorReasoningSelect) {
-      els.smBehaviorReasoningSelect.value = (draft && draft.reasoningEffort) || 'high';
-    }
     if (els.smBehaviorLocalEditSelect) {
       els.smBehaviorLocalEditSelect.value = (draft && draft.localEditPolicy) || 'orchestrate_only';
     }
@@ -8950,7 +9079,7 @@
       const data = await api('/api/super-master/policy', {
         method: 'PUT',
         body: JSON.stringify({
-          reasoningEffort: smPanelState.draftPolicy.reasoningEffort || 'high',
+          reasoningEffort: (smPanelState.policy && smPanelState.policy.reasoningEffort) || smPanelState.draftPolicy.reasoningEffort || 'high',
           localEditPolicy: smPanelState.draftPolicy.localEditPolicy || 'orchestrate_only',
           delegationMode: smPanelState.draftPolicy.delegationMode || 'strict',
           verificationMode: smPanelState.draftPolicy.verificationMode || 'strict',
@@ -9056,7 +9185,6 @@
       smPanelState.draftPolicy[key] = String(el.value || fallback).trim();
     });
   }
-  bindSuperMasterBehaviorSelect(els.smBehaviorReasoningSelect, 'reasoningEffort', 'high');
   bindSuperMasterBehaviorSelect(els.smBehaviorLocalEditSelect, 'localEditPolicy', 'orchestrate_only');
   bindSuperMasterBehaviorSelect(els.smBehaviorDelegationSelect, 'delegationMode', 'strict');
   bindSuperMasterBehaviorSelect(els.smBehaviorVerificationSelect, 'verificationMode', 'strict');
@@ -9071,7 +9199,7 @@
       smPanelState.draftPolicy = {
         version: 1,
         defaultDecision: 'allow',
-        reasoningEffort: 'high',
+        reasoningEffort: (smPanelState.policy && smPanelState.policy.reasoningEffort) || 'high',
         localEditPolicy: 'orchestrate_only',
         delegationMode: 'strict',
         verificationMode: 'strict',
@@ -10584,6 +10712,17 @@
         }
 
         if (!isUser) {
+          const activeSmForMeta = getActiveSession();
+          if (activeSmForMeta && activeSmForMeta.isSuperMaster && m.reasoningMeta) {
+            const badge = formatReasoningBadge(m.reasoningMeta);
+            if (badge) {
+              const badgeEl = document.createElement('span');
+              badgeEl.className = 'msg-reasoning-meta';
+              badgeEl.textContent = badge.text;
+              badgeEl.title = badge.title;
+              actions.appendChild(badgeEl);
+            }
+          }
           const durationMs = resolveMessageDurationMs(m, turnBundle);
           if (durationMs !== null) {
             const durText = formatTurnDuration(durationMs, { live: false });
@@ -16032,6 +16171,7 @@
     }
     const active = getActiveSession();
     const inRoom = isRoomSession(active);
+    renderSuperMasterReasoningPicker();
     if (els.roomSubviewTabs) {
       els.roomSubviewTabs.classList.toggle('hidden', !inRoom);
     }
@@ -17232,6 +17372,10 @@
       state.autoScrollPinned = true;
       renderMessages({ forceScroll: true });
 
+      const activeForTurn = state.sessions.find((s) => s.sessionId === targetSessionId);
+      const turnReasoningOverride = (activeForTurn && activeForTurn.isSuperMaster && smPanelState.turnReasoningOverride)
+        ? smPanelState.turnReasoningOverride
+        : '';
       const data = await api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
         method: 'POST',
         body: JSON.stringify({
@@ -17242,8 +17386,14 @@
           model: state.selectedModel || undefined,
           executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
           deliveryMode,
+          ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
         }),
       });
+      if (turnReasoningOverride) {
+        smPanelState.turnReasoningOverride = '';
+        if (els.smReasoningOnceToggle) els.smReasoningOnceToggle.checked = false;
+        renderSuperMasterReasoningPicker();
+      }
       if (data.session && data.session.isSuperMaster) {
         rememberSuperMasterTransition(data.session, data.previousSession);
         if (data.session.sessionId !== targetSessionId) {
@@ -20483,6 +20633,53 @@
       repCard.appendChild(rGrid);
       shell.appendChild(repCard);
     }
+  }
+
+  if (els.smReasoningBtn && els.smReasoningMenu) {
+    els.smReasoningBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = els.smReasoningMenu.classList.contains('hidden');
+      if (willOpen) {
+        renderSuperMasterReasoningPicker();
+        els.smReasoningMenu.classList.remove('hidden');
+        els.smReasoningBtn.setAttribute('aria-expanded', 'true');
+      } else {
+        closeSuperMasterReasoningMenu();
+      }
+    });
+    els.smReasoningMenu.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const opt = e.target.closest('.composer-reasoning-option');
+      if (!opt) return;
+      const nextEffort = String(opt.getAttribute('data-effort') || '').trim().toLowerCase();
+      if (!Object.hasOwn(SM_REASONING_LABELS, nextEffort)) return;
+      const onceOnly = Boolean(els.smReasoningOnceToggle && els.smReasoningOnceToggle.checked);
+      closeSuperMasterReasoningMenu();
+      if (onceOnly) {
+        smPanelState.turnReasoningOverride = nextEffort;
+        renderSuperMasterReasoningPicker();
+      } else {
+        persistSuperMasterReasoningEffort(nextEffort).catch(() => {});
+      }
+    });
+    if (els.smReasoningOnceToggle) {
+      els.smReasoningOnceToggle.addEventListener('change', () => {
+        if (!els.smReasoningOnceToggle.checked && smPanelState.turnReasoningOverride) {
+          smPanelState.turnReasoningOverride = '';
+          renderSuperMasterReasoningPicker();
+        }
+      });
+    }
+    document.addEventListener('click', () => {
+      if (!els.smReasoningMenu.classList.contains('hidden')) {
+        closeSuperMasterReasoningMenu();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !els.smReasoningMenu.classList.contains('hidden')) {
+        closeSuperMasterReasoningMenu();
+      }
+    });
   }
 
   startFrontendVersionChecks();

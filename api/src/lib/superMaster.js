@@ -353,8 +353,10 @@ const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$/;
 
 const SUPER_MASTER_POLICY_DECISIONS = Object.freeze(['allow', 'confirm', 'deny']);
 
-const SUPER_MASTER_REASONING_EFFORTS = Object.freeze(['auto', 'low', 'medium', 'high', 'xhigh', 'max']);
-const DEFAULT_SUPER_MASTER_REASONING_EFFORT = 'high';
+const {
+  SUPER_MASTER_REASONING_EFFORTS,
+  DEFAULT_SUPER_MASTER_REASONING_EFFORT,
+} = require('./superMasterReasoning');
 
 const LOW_EFFORT_PROMPT_RE = /^(?:(?:你好|在吗|嗨|哈喽|早|晚安|谢谢|收到|好的|ok|okay|hi|hello|ping)[!！。.？?~～\s]*|(?:帮我)?(?:查一下?|看看|看一下?|列出|列出一下|汇总一下?|同步一下?)?(?:全局)?(?:状态|进度|台账|列表|在线|节点|工单|任务|版本|有哪些|怎么样了?)[吗呢?？。.！!\s]*)$/iu;
 const HIGH_EFFORT_PROMPT_RE = /(?:架构|重构|设计方案|根因|排障|排查|调试|死锁|竞态|安全审计|性能瓶颈|派单|拆单|拆分|实现|改造|迁移|代码审查|评审|红队|refactor|architect|root[\s-]*cause|debug|dispatch|implement|migrat|security|audit|benchmark)/i;
@@ -1366,7 +1368,7 @@ function validateSuperMasterAskPayload(body = {}) {
     requiredMcp,
     projectRepo,
     workspaceId,
-    ...(reasoningEffort !== 'auto' ? { reasoningEffort } : {}),
+    ...(reasoningEffort !== 'auto' && reasoningEffort !== 'adaptive' ? { reasoningEffort } : {}),
     sourceDomain,
     targetDomain,
     timeoutMs,
@@ -1472,6 +1474,7 @@ function buildCollabRunSummary(run) {
     question: String(run.question || '').slice(0, 200),
     purpose: String(run.purpose || '').slice(0, 120),
     requiredMcp: run.requiredMcp || '',
+    ...(run.reasoningEffort ? { reasoningEffort: run.reasoningEffort } : {}),
     status: run.status || (unavailableSources.length === 0 ? 'completed' : 'partial'),
     ...(run.async && run.deadlineAt ? { deadlineAt: run.deadlineAt, overallTimeoutMs: run.overallTimeoutMs } : {}),
     checkedCount: results.length,

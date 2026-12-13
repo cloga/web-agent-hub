@@ -31,6 +31,10 @@ const {
 } = require('./hosts');
 const { matchWorkspaceForRepo } = require('../lib/groupChat');
 const {
+  resolveDerivedRoleReasoningEffort,
+  summarizeReasoningTelemetry,
+} = require('../lib/superMasterReasoning');
+const {
   SUPER_MASTER_POLICY_ACTIONS,
   buildCollabRunSummary,
   buildSuperMasterAskPrompt,
@@ -1315,6 +1319,12 @@ async function handleSuperMasterAsk(request, context = console) {
     };
   }
 
+  const resolvedAskEffort = resolveDerivedRoleReasoningEffort('ask_agents', {
+    requestedEffort: validated.reasoningEffort || '',
+    question: validated.question,
+    purpose: validated.purpose,
+  });
+
   const runRecord = await store.saveSuperMasterRun({
     runId,
     superMasterSessionId: smSession.sessionId,
@@ -1325,6 +1335,7 @@ async function handleSuperMasterAsk(request, context = console) {
     requiredMcp: validated.requiredMcp,
     ...(validated.projectRepo ? { projectRepo: validated.projectRepo } : {}),
     ...(validated.workspaceId ? { workspaceId: validated.workspaceId } : {}),
+    reasoningEffort: resolvedAskEffort,
     executionMode: 'readonly',
     allowWrite: false,
     targets: validated.targets,
@@ -1343,7 +1354,7 @@ async function handleSuperMasterAsk(request, context = console) {
     requiredMcp: validated.requiredMcp,
     timeoutMs: validated.timeoutMs,
     deadlineAt: runRecord.deadlineAt,
-    ...(validated.reasoningEffort ? { reasoningEffort: validated.reasoningEffort } : {}),
+    reasoningEffort: resolvedAskEffort,
   };
   if (validated.async) {
     const dispatchDeadline = Math.min(deadline, Date.now() + 3000);
@@ -1966,6 +1977,60 @@ app.http('superMasterRunReply', {
   handler: handleSuperMasterRunReply,
 });
 
+async function handleSuperMasterReasoningTelemetry(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) {
+    return { status: 401, jsonBody: { error: 'Unauthorized', code: 'UNAUTHORIZED' } };
+  }
+  const store = getStore();
+  const rawLimit = Number(request.query && typeof request.query.get === 'function' ? request.query.get('limit') : undefined);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+    : 100;
+
+  const sessions = await store.listSessionsForMember(member.memberId, false);
+  const smSessions = (sessions || [])
+    .filter((s) => s && s.memberId === member.memberId && s.isSuperMaster
+      && !s.hidden && !['super_master_verifier', 'super_master_lead_triage'].includes(s.sessionRole))
+    .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))
+    .slice(0, 4);
+
+  const collected = [];
+  let remaining = limit;
+  for (const sm of smSessions) {
+    if (remaining <= 0) break;
+    const msgs = typeof store.listMessagePage === 'function'
+      ? ((await store.listMessagePage(sm.sessionId, { limit: remaining }))?.messages || [])
+      : (typeof store.listMessages === 'function' ? await store.listMessages(sm.sessionId, remaining) : []);
+    if (msgs.length > 0) {
+      collected.push(...msgs);
+      remaining -= msgs.length;
+    }
+  }
+  const ordered = collected
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')))
+    .slice(-limit);
+  const summary = summarizeReasoningTelemetry(ordered);
+
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      ok: true,
+      sampleWindow: limit,
+      scannedMessages: ordered.length,
+      summary,
+    },
+  };
+}
+
+app.http('superMasterReasoningTelemetry', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'super-master/reasoning-telemetry',
+  handler: handleSuperMasterReasoningTelemetry,
+});
+
 app.http('superMasterRunGet', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -1987,6 +2052,7 @@ module.exports = {
   handleSuperMasterWorkOrdersBulkResolve,
   handleSuperMasterPolicyGet,
   handleSuperMasterPolicyPut,
+  handleSuperMasterReasoningTelemetry,
   handleSuperMasterAsk,
   handleSuperMasterRunReply,
   handleSuperMasterRunGet,

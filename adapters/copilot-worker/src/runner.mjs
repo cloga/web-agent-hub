@@ -136,11 +136,20 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {})
   return isToolAllowedUnderLocalEditPolicy(effectiveToolName, 'readonly') === true;
 }
 
-function createTurnTelemetryTracker(startedAt = Date.now()) {
+const TELEMETRY_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4 });
+
+function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = '' } = {}) {
   const deniedTools = [];
   const deniedToolSet = new Set();
   const deniedKinds = [];
   const deniedKindSet = new Set();
+  const normalizedReq = TELEMETRY_EFFORT_RANK[String(requestedEffort || '').trim().toLowerCase()]
+    ? String(requestedEffort).trim().toLowerCase()
+    : 'auto';
+  let effectiveEffort = normalizedReq;
+  let effortFallback = false;
+  let firstDeltaAt = null;
+  let delegatedMaxEffort = '';
   const counts = {
     toolCalls: 0,
     toolSuccesses: 0,
@@ -149,6 +158,28 @@ function createTurnTelemetryTracker(startedAt = Date.now()) {
     preToolUseDenials: 0,
   };
   return {
+    recordDelta(chunk) {
+      if (firstDeltaAt === null && String(chunk || '').length > 0) {
+        firstDeltaAt = Date.now();
+      }
+    },
+    setRequestedEffort(effort) {
+      const norm = TELEMETRY_EFFORT_RANK[String(effort || '').trim().toLowerCase()]
+        ? String(effort).trim().toLowerCase()
+        : 'auto';
+      if (!effortFallback) effectiveEffort = norm;
+    },
+    recordEffortFallback() {
+      effortFallback = true;
+      effectiveEffort = 'auto';
+    },
+    recordDelegatedEffort(effort) {
+      const norm = String(effort || '').trim().toLowerCase();
+      if (!TELEMETRY_EFFORT_RANK[norm]) return;
+      if (!delegatedMaxEffort || TELEMETRY_EFFORT_RANK[norm] > TELEMETRY_EFFORT_RANK[delegatedMaxEffort]) {
+        delegatedMaxEffort = norm;
+      }
+    },
     recordToolStart(toolName) {
       if (String(toolName || '').trim().toLowerCase() === 'report_intent') return;
       counts.toolCalls += 1;
@@ -175,6 +206,7 @@ function createTurnTelemetryTracker(startedAt = Date.now()) {
     },
     snapshot() {
       return {
+        ttftMs: firstDeltaAt === null ? null : Math.max(0, Math.round(firstDeltaAt - startedAt)),
         durationMs: Math.max(0, Math.round(Date.now() - startedAt)),
         toolCalls: counts.toolCalls,
         toolSuccesses: counts.toolSuccesses,
@@ -183,6 +215,10 @@ function createTurnTelemetryTracker(startedAt = Date.now()) {
         preToolUseDenials: counts.preToolUseDenials,
         deniedTools: [...deniedTools],
         deniedKinds: [...deniedKinds],
+        requestedEffort: normalizedReq,
+        effectiveEffort,
+        effortFallback,
+        ...(delegatedMaxEffort ? { delegatedMaxEffort } : {}),
       };
     },
   };
@@ -1337,7 +1373,11 @@ export function createCopilotRunner({
     let { client, configDirectory } = handle;
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
     const effectiveStartTimeoutMs = safeStartupTimeoutMs || lifecycleTimeoutMs;
-    const telemetry = createTurnTelemetryTracker(Date.now());
+    const initialRawEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
+    const initialEffort = ['low', 'medium', 'high', 'xhigh'].includes(initialRawEffort)
+      ? initialRawEffort
+      : (isAsk ? 'low' : 'auto');
+    const telemetry = createTurnTelemetryTracker(Date.now(), { requestedEffort: initialEffort });
     let askSession;
     let healthy = false;
     let reconnect = false;
@@ -1679,6 +1719,7 @@ export function createCopilotRunner({
           );
         } catch (err) {
           if (!askSignal?.aborted && opts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
+            telemetry.recordEffortFallback();
             logger.warn(`[copilot-worker] SDK createSession rejected reasoningEffort=${opts.reasoningEffort}, retrying without reasoningEffort:`, err && err.message ? err.message : err);
             const { reasoningEffort: _dropped, ...fallbackOpts } = opts;
             return await withBoundedTimeout(
@@ -1705,6 +1746,7 @@ export function createCopilotRunner({
           const resumeMsg = resumeErr && resumeErr.message ? resumeErr.message : String(resumeErr || '');
           if (isCopilotAuthError(resumeMsg)) throw resumeErr;
           if (sessionOpts.reasoningEffort && isReasoningEffortUnsupportedError(resumeErr)) {
+            telemetry.recordEffortFallback();
             logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) rejected reasoningEffort=${sessionOpts.reasoningEffort}, retrying without reasoningEffort:`, resumeMsg);
             const { reasoningEffort: _dropped, ...fallbackOpts } = sessionOpts;
             try {
@@ -1762,6 +1804,13 @@ export function createCopilotRunner({
       };
       const effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       const mcpMeta = { servers: new Map() };
+      const trackedCtx = {
+        ...ctx,
+        onDelta: (chunk) => {
+          telemetry.recordDelta(chunk);
+          if (typeof ctx.onDelta === 'function') ctx.onDelta(chunk);
+        },
+      };
       const unsub = typeof session.on === 'function'
         ? session.on((ev) => {
           lastActivity = Date.now();
@@ -1780,7 +1829,7 @@ export function createCopilotRunner({
             onMcpStatus: ctx.onMcpStatus,
             hubSessionId: ctx.hubSessionId || ctx.sessionId,
           });
-          processCopilotJsonlEvent(ev, state, ctx);
+          processCopilotJsonlEvent(ev, state, trackedCtx);
         })
         : null;
 
