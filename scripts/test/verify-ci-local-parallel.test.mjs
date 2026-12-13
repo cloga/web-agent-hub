@@ -56,9 +56,20 @@ function createFixtureWorkspace(t) {
 function isPidAlive(pid) {
   try {
     process.kill(pid, 0);
+    if (process.platform === 'linux') {
+      // An orphaned zombie has exited even if PID 1 has not reaped it yet.
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return !['Z', 'X'].includes(stat[stat.lastIndexOf(')') + 2]);
+    }
+    if (process.platform === 'darwin') {
+      const state = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'state='], { encoding: 'utf8' });
+      if (state.error) throw state.error;
+      return state.status === 0 && !state.stdout.trimStart().startsWith('Z');
+    }
     return true;
   } catch (error) {
-    return error.code !== 'ESRCH';
+    if (error.code === 'ESRCH' || error.code === 'ENOENT') return false;
+    throw error;
   }
 }
 
@@ -193,21 +204,29 @@ test('adapters parallelizes Stage 4 with Stage 2->3 while keeping Stage 3 strict
 test('failing parallel lane preserves original exit code and terminates sibling grandchildren before releasing lock', async (t) => {
   const { cwd, home, eventsDir, baseEnv, trackPid } = createFixtureWorkspace(t);
   const gcPidFile = path.join(eventsDir, 'sibling-gc.pid');
+  const pipePidFile = path.join(eventsDir, 'stdio-holder.pid');
   const lockDir = path.join(home, '.web-agent-hub', 'locks', 'verify-ci-local-fast.lock');
 
-  // Stage 1 spawns a detached grandchild and waits; Stage 5 fails with exit code 23 once grandchild is live.
+  // On Linux the sibling ignores SIGTERM, so cleanup must escalate before releasing the lock.
   fs.writeFileSync(path.join(cwd, 'api/test/slow.test.js'), `
     const { spawn } = require('node:child_process');
-    const fs = require('node:fs');
-    const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore', detached: true });
-    fs.writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid));
+    const childScript = ${JSON.stringify(`
+      if (process.platform === 'linux') process.on('SIGTERM', () => {});
+      require('node:fs').writeFileSync(${JSON.stringify(gcPidFile)}, String(process.pid));
+      setInterval(() => {}, 1000);
+    `)};
+    const gc = spawn(process.execPath, ['-e', childScript], { stdio: 'ignore', detached: true });
     gc.unref();
     setInterval(() => {}, 1000);
   `);
   fs.writeFileSync(path.join(cwd, 'scripts/verify-web-mobile.mjs'), `
     import fs from 'node:fs';
+    import { spawn } from 'node:child_process';
     import { setTimeout as delay } from 'node:timers/promises';
     for (let i = 0; i < 200 && !fs.existsSync(${JSON.stringify(gcPidFile)}); i += 1) await delay(25);
+    const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit', detached: true });
+    fs.writeFileSync(${JSON.stringify(pipePidFile)}, String(holder.pid));
+    holder.unref();
     process.exit(23);
   `);
   fs.writeFileSync(path.join(cwd, 'scripts/test/web-experience.test.mjs'), "setInterval(() => {}, 1000);");
@@ -218,10 +237,14 @@ test('failing parallel lane preserves original exit code and terminates sibling 
     { cwd, env: baseEnv, encoding: 'utf8', timeout: 30000 },
   );
   const gcPid = Number(fs.existsSync(gcPidFile) ? fs.readFileSync(gcPidFile, 'utf8').trim() : '0');
+  const pipePid = Number(fs.existsSync(pipePidFile) ? fs.readFileSync(pipePidFile, 'utf8').trim() : '0');
   trackPid(gcPid);
+  trackPid(pipePid);
   assert.equal(res.status, 23, `Expected original exit code 23, got ${res.status}\n${res.stdout}\n${res.stderr}`);
   assert.ok(gcPid > 0, 'Grandchild PID must have been recorded');
   assert.equal(isPidAlive(gcPid), false, `Sibling grandchild PID ${gcPid} must be dead before runner exits`);
+  assert.ok(pipePid > 0, 'Stdio holder PID must have been recorded');
+  assert.equal(isPidAlive(pipePid), false, 'A child holding the failed launcher’s pipes must be terminated');
   assert.deepEqual(fs.existsSync(lockDir) ? fs.readdirSync(lockDir) : [], [], 'Fast lock must be released after cleanup');
 });
 
@@ -287,11 +310,18 @@ test('orphaned grandchild whose launcher already exited is still terminated befo
     `);
     fs.writeFileSync(path.join(cwd, 'scripts/verify-web-mobile.mjs'), `
       import { spawn } from 'node:child_process';
+      import { fileURLToPath } from 'node:url';
+      spawn(process.execPath, [
+        fileURLToPath(new URL('./verify-ci-local.mjs', import.meta.url)), '--fast-stages=repo-contract',
+      ], { stdio: 'inherit', env: { ...process.env, HUB_LOCAL_CI_NO_LOCK: '1' } });
+    `);
+    fs.writeFileSync(path.join(cwd, 'scripts/verify-repo-guardrails.mjs'), `
+      import { spawn } from 'node:child_process';
       import fs from 'node:fs';
       const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore', detached: true });
       fs.writeFileSync(${JSON.stringify(gc2File)}, String(gc.pid));
       gc.unref();
-      setInterval(() => {}, 1000);
+      process.exit(0);
     `);
     fs.writeFileSync(path.join(cwd, 'scripts/test/web-experience.test.mjs'), 'setInterval(() => {}, 1000);');
 
@@ -316,7 +346,8 @@ test('orphaned grandchild whose launcher already exited is still terminated befo
     trackPid(gc2);
     assert.ok(gc1 > 0 && gc2 > 0, `Expected both grandchild PIDs, got gc1=${gc1}, gc2=${gc2}`);
 
-    child.send(signal);
+    if (process.platform === 'win32') child.send(signal);
+    else child.kill(signal);
     const [code] = await closed;
     assert.equal(code, signal === 'SIGINT' ? 130 : 143, output);
     assert.equal(isPidAlive(gc1), false, `${signal}: orphaned Lane 1 grandchild ${gc1} must be dead before exit`);

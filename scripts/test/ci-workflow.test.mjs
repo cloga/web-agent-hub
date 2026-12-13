@@ -77,8 +77,9 @@ test('npm and Chromium caches preserve pinned installs, skip redundant api ci, a
       '        run: |',
       '          set -euo pipefail',
     ].join('\n')), name);
-    assert.match(browser, /find "\$PLAYWRIGHT_BROWSERS_PATH"[\s\S]*chrome-headless-shell[\s\S]*headless_shell[\s\S]*chrome/, name);
-    assert.match(browser, /\[ -z "\$CHROME_BIN" \][\s\S]*ldd "\$CHROME_BIN"[\s\S]*grep -q 'not found'/, name);
+    assert.match(browser, /findExecutable\('chromium-headless-shell'\)\.executablePath\(\)/, name);
+    assert.match(browser, /\[ ! -f "\$CHROME_BIN" \] \|\| \[ ! -x "\$CHROME_BIN" \]; then[\s\S]*?mv -- "\$SHELL_DIR"[\s\S]*?install chromium --only-shell --with-deps\n {10}elif/, name);
+    assert.match(browser, /elif ! LDD_OUT="\$\(ldd "\$CHROME_BIN" 2>&1\)" \|\| \[ -z "\$LDD_OUT" \] \|\| \[\[ "\$LDD_OUT" == \*'not found'\* \]\]; then/, name);
     assert.match(browser, /node scripts\/ux-probe\/node_modules\/playwright\/cli\.js install-deps chromium/, name);
     assert.ok(browser.includes([
       '        env:', browserPath, "          HUB_LOCAL_CI_NO_LOCK: '1'",

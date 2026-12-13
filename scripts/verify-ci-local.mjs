@@ -14,7 +14,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { acquireLocalCiLock } from './lib/local-ci-lock.mjs';
@@ -112,6 +112,10 @@ const harnessTests = new Set([
 const activeChildren = new Set();
 const trackedRoots = new Map(); // pid -> startedAtMs (retained even if launcher exits before grandchildren)
 const ciTreeToken = `wah-ci-${process.pid}-${crypto.randomUUID()}`;
+const tokenKey = 'WAH_CI_TREE_TOKEN=';
+const tokenNeedle = `:${ciTreeToken}:`;
+const inheritedTokens = (process.env.WAH_CI_TREE_TOKEN ?? '').split(':').filter(Boolean);
+const childTreeTokens = `:${[...inheritedTokens, ciTreeToken].join(':')}:`;
 let trackedRootsVersion = 0;
 let lastCleanedVersion = -1;
 let stageExitCode;
@@ -121,19 +125,13 @@ let signalExitCode = 0;
 let activeCleanupPromise = null;
 
 function buildWindowsTreeStopScript(roots) {
-  const entries = roots
-    .filter((entry) => Number.isInteger(entry.pid) && entry.pid > 0 && Number.isFinite(entry.startedAtMs))
-    .map((entry) => `@{ Pid = ${entry.pid}; MinUtcMs = ${Math.max(0, Math.floor(entry.startedAtMs) - 2000)} }`)
-    .join(', ');
-  if (!entries) return '';
-  const safeToken = `WAH_CI_TREE_TOKEN=${ciTreeToken}`;
+  const cutoff = Math.min(...roots.map(({ startedAtMs }) => startedAtMs)) - 2000;
   const selfPid = process.pid;
   return [
-    `$roots = @(${entries})`,
-    `$tokenNeedle = '${safeToken}'`,
+    "$ErrorActionPreference = 'Stop'",
+    `$cutoffUtc = [DateTimeOffset]::FromUnixTimeMilliseconds(${cutoff}).UtcDateTime`,
+    `$tokenNeedle = '${tokenNeedle}'`,
     `$runnerPid = ${selfPid}`,
-    '$pebReady = $false',
-    'try {',
     '  Add-Type -TypeDefinition @"',
     'using System;',
     'using System.Runtime.InteropServices;',
@@ -142,11 +140,13 @@ function buildWindowsTreeStopScript(roots) {
     '  [StructLayout(LayoutKind.Sequential)] struct PBI { public IntPtr R1; public IntPtr PebBase; public IntPtr R2; public IntPtr R3; public IntPtr Pid; public IntPtr R4; }',
     '  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);',
     '  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);',
+    '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr h, uint exitCode);',
+    '  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint milliseconds);',
     '  [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, int size, out IntPtr read);',
     '  [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, ref PBI pbi, int len, out int retLen);',
-    '  public static bool HasToken(int pid, string needle) {',
+    '  public static bool StopTagged(int pid, string needle) {',
     '    if (IntPtr.Size != 8) return false;',
-    '    IntPtr h = OpenProcess(0x0410u, false, pid);',
+    '    IntPtr h = OpenProcess(0x100411u, false, pid);',
     '    if (h == IntPtr.Zero) return false;',
     '    try {',
     '      PBI pbi = new PBI(); int retLen;',
@@ -164,67 +164,32 @@ function buildWindowsTreeStopScript(roots) {
     '      if (size <= 0) return false;',
     '      byte[] envBuf = new byte[size];',
     '      if (!ReadProcessMemory(h, envPtr, envBuf, size, out n) || n.ToInt64() <= 0) return false;',
-    '      return Encoding.Unicode.GetString(envBuf, 0, (int)n.ToInt64()).Contains(needle);',
-    '    } catch { return false; } finally { CloseHandle(h); }',
+    '      foreach (string entry in Encoding.Unicode.GetString(envBuf, 0, (int)n.ToInt64()).Split((char)0)) {',
+    '        if (entry.StartsWith("WAH_CI_TREE_TOKEN=", StringComparison.Ordinal) && entry.IndexOf(needle, StringComparison.Ordinal) >= 0) {',
+    '          bool signalled = TerminateProcess(h, 1);',
+    '          int error = signalled ? 0 : Marshal.GetLastWin32Error();',
+    '          if (WaitForSingleObject(h, signalled ? 0xffffffffu : 2000u) != 0) throw new InvalidOperationException("Could not stop a tagged CI stage process (Win32 " + error + ").");',
+    '          return true;',
+    '        }',
+    '      }',
+    '      return false;',
+    '    } finally { CloseHandle(h); }',
     '  }',
     '}',
     '"@ -ErrorAction Stop',
-    '  $pebReady = $true',
-    '} catch { $pebReady = $false }',
-    '$seedPids = [System.Collections.Generic.HashSet[int]]::new()',
-    '$minUtcMs = [long]::MaxValue',
-    'foreach ($r in $roots) { [void]$seedPids.Add([int]$r.Pid); if ([long]$r.MinUtcMs -lt $minUtcMs) { $minUtcMs = [long]$r.MinUtcMs } }',
-    '$cutoffUtc = [DateTimeOffset]::FromUnixTimeMilliseconds($minUtcMs).UtcDateTime',
-    'for ($round = 0; $round -lt 8; $round++) {',
-    '  $procs = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CreationDate)',
-    '  $byParent = @{}; $liveById = @{}',
-    '  foreach ($p in $procs) {',
-    '    $id = [int]$p.ProcessId; $ppid = [int]$p.ParentProcessId',
-    '    $liveById[$id] = $p',
-    '    if (-not $byParent.ContainsKey($ppid)) { $byParent[$ppid] = [System.Collections.Generic.List[int]]::new() }',
-    '    $byParent[$ppid].Add($id)',
-    '  }',
-    '  if ($pebReady) {',
-    '    foreach ($p in $procs) {',
-    '      $id = [int]$p.ProcessId',
-    '      if ($id -eq $PID -or $id -eq $runnerPid) { continue }',
-    '      if ($null -ne $p.CreationDate -and $p.CreationDate.ToUniversalTime() -ge $cutoffUtc) {',
-    '        if ([WahPebEnv]::HasToken($id, $tokenNeedle)) { [void]$seedPids.Add($id) }',
-    '      }',
+    'if ([IntPtr]::Size -ne 8) { throw "Stage-tree cleanup requires 64-bit PowerShell." }',
+    '$emptyPasses = 0',
+    'for ($round = 0; $emptyPasses -lt 2; $round++) {',
+    '  $found = $false',
+    '  foreach ($p in (Get-CimInstance Win32_Process -ErrorAction Stop)) {',
+    '    $id = [int]$p.ProcessId',
+    '    if ($id -eq $PID -or $id -eq $runnerPid) { continue }',
+    '    if ($null -ne $p.CreationDate -and $p.CreationDate.ToUniversalTime() -ge $cutoffUtc) {',
+    '      if ([WahPebEnv]::StopTagged($id, $tokenNeedle)) { $found = $true }',
     '    }',
     '  }',
-    '  $queue = [System.Collections.Generic.Queue[int]]::new()',
-    '  $visited = [System.Collections.Generic.HashSet[int]]::new()',
-    '  foreach ($s in $seedPids) { if ($s -ne $PID -and $s -ne $runnerPid -and $visited.Add($s)) { $queue.Enqueue($s) } }',
-    '  $targets = [System.Collections.Generic.List[int]]::new()',
-    '  while ($queue.Count -gt 0) {',
-    '    $cur = $queue.Dequeue()',
-    '    if ($cur -eq $PID -or $cur -eq $runnerPid) { continue }',
-    '    if ($liveById.ContainsKey($cur)) {',
-    '      $proc = $liveById[$cur]',
-    '      if ($null -ne $proc.CreationDate -and $proc.CreationDate.ToUniversalTime() -ge $cutoffUtc) {',
-    '        $targets.Add($cur); [void]$seedPids.Add($cur)',
-    '      } else { continue }',
-    '    }',
-    '    if ($byParent.ContainsKey($cur)) {',
-    '      foreach ($childId in $byParent[$cur]) {',
-    '        if ($childId -eq $PID -or $childId -eq $runnerPid) { continue }',
-    '        $childProc = $liveById[$childId]',
-    '        if ($null -ne $childProc -and $null -ne $childProc.CreationDate -and $childProc.CreationDate.ToUniversalTime() -ge $cutoffUtc) {',
-    '          if ($visited.Add($childId)) { $queue.Enqueue($childId) }',
-    '        }',
-    '      }',
-    '    }',
-    '  }',
-    '  if ($targets.Count -eq 0) { break }',
-    '  foreach ($id in $targets) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }',
-    '  $deadline = [DateTime]::UtcNow.AddMilliseconds(2000)',
-    '  while ([DateTime]::UtcNow -lt $deadline) {',
-    '    $stillAlive = $false',
-    '    foreach ($id in $targets) { if (Get-Process -Id $id -ErrorAction SilentlyContinue) { $stillAlive = $true; break } }',
-    '    if (-not $stillAlive) { break }',
-    '    Start-Sleep -Milliseconds 30',
-    '  }',
+    '  if ($found) { $emptyPasses = 0 } else { $emptyPasses++ }',
+    '  if ($round -eq 12 -and $emptyPasses -lt 2) { [Console]::Error.WriteLine("Still waiting for CI stage trees; retaining the lock and temp directories.") }',
     '  Start-Sleep -Milliseconds 40',
     '}',
   ].join('\n');
@@ -232,28 +197,87 @@ function buildWindowsTreeStopScript(roots) {
 
 async function stopWindowsProcessTrees(roots) {
   const script = buildWindowsTreeStopScript(roots);
-  if (!script) return;
-  await new Promise((resolve) => {
-    let stderr = '';
+  await new Promise((resolve, reject) => {
     const stopper = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', 'ignore', 'inherit'],
       windowsHide: true,
     });
-    stopper.stderr.on('data', (chunk) => { stderr += chunk; });
-    stopper.on('error', (error) => {
-      console.error('[verify-ci-local] Could not stop CI stage tree:', error.message);
-      resolve();
-    });
-    stopper.on('close', (code) => {
-      if (code) console.error(`[verify-ci-local] Stage-tree cleanup exited with ${code}.${stderr ? ` ${stderr.trim()}` : ''}`);
-      resolve();
-    });
+    stopper.on('error', reject);
+    stopper.on('close', (code) => code === 0 ? resolve() : reject(new Error(`Windows stage-tree cleanup exited with ${code}.`)));
   });
+}
+
+function hasTreeToken(field) {
+  return field.startsWith(tokenKey) && field.includes(tokenNeedle);
+}
+
+function* liveLinuxTreeMembers(groups) {
+  for (const entry of fs.readdirSync('/proc')) {
+    if (!/^[1-9]\d*$/.test(entry) || Number(entry) === process.pid) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${entry}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      const [state, , group] = fields;
+      if (state === 'Z' || state === 'X') continue;
+      // A detached descendant has its own process group but inherits this run's token.
+      if (groups.has(Number(group)) || fs.readFileSync(`/proc/${entry}/environ`, 'utf8').split('\0').some(hasTreeToken)) {
+        yield { pid: Number(entry), identity: `${entry}:${fields[19]}` };
+      }
+    } catch (error) {
+      if (!['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    }
+  }
+}
+
+function* liveMacTreeMembers(groups) {
+  const result = spawnSync('/bin/ps', [
+    '-Eww', '-x', '-U', String(process.getuid()),
+    '-o', 'pid=', '-o', 'pgid=', '-o', 'state=', '-o', 'lstart=', '-o', 'command=',
+  ], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 16 * 1024 * 1024 });
+  if (result.error || result.status !== 0) {
+    throw new Error('Could not inspect macOS CI stage processes.', { cause: result.error });
+  }
+  for (const line of result.stdout.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const [, pid, group, state, started, command] = match;
+    if (Number(pid) === process.pid || state.startsWith('Z')) continue;
+    if (groups.has(Number(group)) || command.split(/\s+/).some(hasTreeToken)) {
+      yield { pid: Number(pid), identity: `${pid}:${started}` };
+    }
+  }
+}
+
+async function stopTaggedProcessTrees(groups, signal, liveMembers) {
+  const started = Date.now();
+  const sent = new Map();
+  let emptyPasses = 0;
+  let warned = false;
+  while (emptyPasses < 2) {
+    const sig = Date.now() - started < 2000 ? signal : 'SIGKILL';
+    const members = [...liveMembers(groups)];
+    for (const { pid, identity } of members) {
+      if (sent.get(identity) === sig) continue;
+      try { process.kill(pid, sig); } catch (error) {
+        if (error.code !== 'ESRCH') throw error;
+      }
+      sent.set(identity, sig);
+    }
+    // Rescan after an empty snapshot in case a descendant was being spawned.
+    emptyPasses = members.length ? 0 : emptyPasses + 1;
+    if (!warned && emptyPasses < 2 && Date.now() - started >= 5000) {
+      warned = true;
+      console.error('[verify-ci-local] Still waiting for CI stage trees; retaining the lock and temp directories.');
+    }
+    await sleep(30);
+  }
 }
 
 async function stopPosixProcessTrees(roots, signal) {
   const pids = roots.map((entry) => entry.pid).filter((pid) => Number.isInteger(pid) && pid > 0);
   if (!pids.length) return;
+  if (process.platform === 'linux') return stopTaggedProcessTrees(new Set(pids), signal, liveLinuxTreeMembers);
+  if (process.platform === 'darwin') return stopTaggedProcessTrees(new Set(pids), signal, liveMacTreeMembers);
   const sendToGroups = (sig) => {
     for (const pid of pids) {
       try { process.kill(-pid, sig); } catch (error) {
@@ -262,9 +286,10 @@ async function stopPosixProcessTrees(roots, signal) {
     }
   };
   sendToGroups(signal || 'SIGTERM');
-  const deadline = Date.now() + 5000;
+  const started = Date.now();
   let escalated = false;
-  while (Date.now() < deadline) {
+  let warned = false;
+  while (true) {
     let anyAlive = false;
     for (const pid of pids) {
       try {
@@ -275,9 +300,13 @@ async function stopPosixProcessTrees(roots, signal) {
       }
     }
     if (!anyAlive) return;
-    if (!escalated && Date.now() > deadline - 3000) {
+    if (!escalated && Date.now() - started >= 2000) {
       escalated = true;
       sendToGroups('SIGKILL');
+    }
+    if (!warned && Date.now() - started >= 5000) {
+      warned = true;
+      console.error('[verify-ci-local] Still waiting for CI stage trees; retaining the lock and temp directories.');
     }
     await sleep(30);
   }
@@ -295,7 +324,10 @@ function stopTrackedTrees(signal = 'SIGTERM') {
     if (process.platform === 'win32') await stopWindowsProcessTrees(roots);
     else await stopPosixProcessTrees(roots, signal);
   };
-  activeCleanupPromise = (activeCleanupPromise || Promise.resolve()).then(run, run);
+  activeCleanupPromise = (activeCleanupPromise || Promise.resolve()).then(run).catch((error) => {
+    fs.writeSync(2, `[verify-ci-local] Cleanup could not be verified; retaining the lock and temp directories: ${error.message}\n`);
+    process.exit(process.exitCode || signalExitCode || stageExitCode || 1);
+  });
   return activeCleanupPromise;
 }
 
@@ -387,7 +419,7 @@ async function runNode(args, env = ciEnv, stageNumber) {
     const startedAtMs = Date.now();
     const child = spawn(process.execPath, args, {
       cwd: root,
-      env: { ...env, WAH_CI_TREE_TOKEN: ciTreeToken },
+      env: { ...env, WAH_CI_TREE_TOKEN: childTreeTokens },
       stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit',
       detached: process.platform !== 'win32',
     });
@@ -407,15 +439,19 @@ async function runNode(args, env = ciEnv, stageNumber) {
       activeChildren.delete(child);
       reject(error);
     });
+    child.once('exit', (code) => {
+      if (code !== 0 && !signalExitCode && !abortTriggeredByFailure) {
+        stageExitCode = code;
+        abortTriggeredByFailure = true;
+        controller.abort();
+        // Descendants may hold the stdio pipes open after the launcher exits.
+        void stopTrackedTrees();
+      }
+    });
     child.once('close', (code, signal) => {
       activeChildren.delete(child);
       if (code === 0) resolve();
-      else {
-        if (stageExitCode === undefined && !signalExitCode && !abortTriggeredByFailure) {
-          stageExitCode = code;
-        }
-        reject(new Error(`CI command failed (${signal || code}): node ${args.join(' ')}`));
-      }
+      else reject(new Error(`CI command failed (${signal || code}): node ${args.join(' ')}`));
     });
   });
 }
