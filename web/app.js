@@ -4543,6 +4543,12 @@
     return actions;
   }
 
+  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'machines', 'rooms', 'game-room']);
+
+  function orderSidebarSections(sections) {
+    return SIDEBAR_SECTION_ORDER.map((key) => sections[key]);
+  }
+
   function renderSessions() {
     if (state.activeSidebarDrag) {
       state.pendingSessionRender = true;
@@ -4650,7 +4656,6 @@
     smCard.appendChild(smTop);
 
     smSec.appendChild(smCard);
-    els.sessionList.appendChild(smSec);
 
     // Top-level collapsible category: 「Agent 游戏房」 (contains individual game entities like 《谁是卧底》)
     const grState = state.gameRoom;
@@ -4842,7 +4847,6 @@
       gameEntityList.appendChild(group);
     }
     gameNavSec.appendChild(gameEntityList);
-    els.sessionList.appendChild(gameNavSec);
 
     const roomSessions = state.sessions
       .filter((s) => s.kind === 'room')
@@ -5000,7 +5004,6 @@
     if (!state.roomsCollapsed) {
       roomSec.appendChild(roomList);
     }
-    els.sessionList.appendChild(roomSec);
 
     const groupedHosts = hosts.filter((h) => h.online || Boolean(normalizeMachineKey(h.machine)));
     const unlinkedOfflineHosts = hosts.filter((h) => !h.online && !normalizeMachineKey(h.machine));
@@ -6142,7 +6145,14 @@
       }
       machinesSec.appendChild(machinesList);
     }
-    els.sessionList.appendChild(machinesSec);
+    for (const section of orderSidebarSections({
+      'super-master': smSec,
+      'game-room': gameNavSec,
+      rooms: roomSec,
+      machines: machinesSec,
+    })) {
+      els.sessionList.appendChild(section);
+    }
 
     if (unlinkedOfflineHosts.length > 0) {
       const offlineSection = document.createElement('div');
