@@ -1432,21 +1432,28 @@ test('24 live orders preserve every online capability card under heavy metadata 
   for (const [index, hostId] of hosts.entries()) {
     await store.saveAgentNode({ ...await store.getAgentNode(hostId), adapterType: index % 2 ? 'dsh' : 'copilot-cli',
       roles: ['verifier', 'ci'], mutedDefects: ['gh_unauth:alice'] });
-    await store.upsertHost({
-      hostId, adapterType: index % 2 ? 'dsh' : 'copilot-cli', activeTurnsCount: index % 3,
-      controlPlane: { sdkAvailable: true, scopedTools: true, autoUpdateEnabled: true,
-        toolchains: { node: '22.14', git: '2.47', python: '3.12', gh: 'auth:alice', dotnet: '10.0', playwright: '1.57' },
-        ghPrOwners: ['alice'], canCreatePr: true },
-      workspaceTree: Array.from({ length: 5 }, (_, i) => ({
-        workspaceId: `workspace-${i}`, title: 'Workspace', path: 'C:\\long\\'.repeat(30),
-        git: { repo: `alice/project-${i}`, remoteHost: 'github.com', canGitPush: true, pushHealth: 'ok', ghUser: 'alice' },
-      })),
-      models: Array.from({ length: 20 }, (_, i) => `model-${i}-${'x'.repeat(200)}`),
-      mcpServers: Array.from({ length: 20 }, (_, i) => ({
-        serverId: `server-${i}`, displayName: 'Connected MCP'.repeat(20), authenticated: true, status: 'connected',
-      })),
-      scheduledTasks: [{ taskId: `task-${hostId}`, title: 'Task', summary: 'metadata'.repeat(500) }],
-    });
+    const heartbeat = await handleHostHeartbeat(makeReq({
+      headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
+      body: {
+        hostId, adapterType: index % 2 ? 'dsh' : 'copilot-cli', activeTurnsCount: index % 3,
+        controlPlane: { sdkAvailable: true, scopedTools: true, autoUpdateEnabled: true,
+          toolchains: { node: '22.14', git: '2.47', python: '3.12', gh: 'auth:alice', dotnet: '10.0', playwright: '1.57' },
+          ghPrOwners: ['alice'], canCreatePr: true },
+        workspaceTree: Array.from({ length: 5 }, (_, i) => ({
+          workspaceId: `workspace-${i}`, title: 'Workspace', path: `/synthetic/workspace-${i}/${'long/'.repeat(40)}`,
+          git: { repo: `alice/project-${i}`, remoteHost: 'github.com', canGitPush: true, pushHealth: 'ok', ghUser: 'alice' },
+        })),
+        models: Array.from({ length: 20 }, (_, i) => `model-${i}-${'x'.repeat(200)}`),
+        mcpServers: Array.from({ length: 20 }, (_, i) => ({
+          serverId: `server-${i}`, displayName: 'Connected MCP'.repeat(20),
+          ...(index === 0 && i === 19
+            ? { authenticated: false, status: 'auth_required', checkedAt: '2026-02-28T12:00:00Z' }
+            : { authenticated: true, status: 'connected' }),
+        })),
+        scheduledTasks: [{ taskId: `task-${hostId}`, title: 'Task', summary: 'metadata'.repeat(500) }],
+      },
+    }));
+    assert.equal(heartbeat.status, 200);
   }
   for (let i = 0; i < 39; i++) {
     await store.createWorkOrder(session.sessionId, {
@@ -1461,9 +1468,10 @@ test('24 live orders preserve every online capability card under heavy metadata 
   assert.ok(Buffer.byteLength(JSON.stringify(response.jsonBody)) < 25000);
   assert.equal(response.jsonBody.agentCapabilitiesCompacted, true);
   assert.deepEqual(new Set(response.jsonBody.agents.map((agent) => agent.hostId)), new Set(hosts));
-  assert.equal(response.jsonBody.activeWorkOrders.length, 24);
+  const liveIds = Array.from({ length: 24 }, (_, i) => `pressure-${i}`);
+  assert.ok(liveIds.every((id) => response.jsonBody.activeWorkOrders.some((order) => order.workOrderId === id)));
   assert.equal(response.jsonBody.pendingVerifications.length, 12);
-  assert.equal(response.jsonBody.delegatedWorkOrders.length, 24);
+  assert.ok(liveIds.every((id) => response.jsonBody.delegatedWorkOrders.some((order) => order.workOrderId === id)));
   for (const card of response.jsonBody.agents) {
     assert.equal(card.online, true);
     assert.equal(card.sdkAvailable, true);
@@ -1476,7 +1484,21 @@ test('24 live orders preserve every online capability card under heavy metadata 
     assert.deepEqual(card.mutedDefects, ['gh_unauth:alice']);
     assert.equal(card.workspaces.length, 5);
     assert.ok(card.workspaces.every((ws) => ws.git.canGitPush && ws.git.canCreatePr));
-    assert.equal(card.mcpSummary.total, 20);
+    const readiness = card.mcpServers || card.mcpReadiness.flatMap(({ serverIds, ...health }) =>
+      serverIds.map((serverId) => ({ serverId, ...health })));
+    assert.equal(readiness.length, 20);
+    assert.deepEqual(readiness.map((server) => server.serverId), Array.from({ length: 20 }, (_, i) => `server-${i}`));
+    for (const [i, server] of readiness.entries()) {
+      if (card.hostId === hosts[0] && i === 19) {
+        assert.deepEqual(server, {
+          serverId: 'server-19', authenticated: false, status: 'auth_required', checkedAt: '2026-02-28T12:00:00.000Z',
+        });
+      } else {
+        assert.equal(server.authenticated, true);
+        assert.equal(server.status, 'connected');
+        assert.ok(Number.isFinite(Date.parse(server.checkedAt)));
+      }
+    }
     assert.equal(card.busy, card.activeTurnsCount > 0);
     assert.equal(Object.hasOwn(card, 'loadState'), false);
     assert.equal(Object.hasOwn(card, 'maxConcurrency'), false);
