@@ -66,6 +66,105 @@ function configuredTurnTimeoutMs() {
 const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|please run [`'"]?copilot login|unauthorized/i;
 const COPILOT_RUNTIME_BIN_RE = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i;
 const COPILOT_UNSUPPORTED_ACP_RE = /unsupported mode ['"]?--acp['"]?|only provides the SDK JSON-RPC server/i;
+const READONLY_EXCLUDED_TOOL_SET = new Set(READONLY_EXCLUDED_TOOLS.map((t) => String(t).toLowerCase()));
+const PRE_TOOL_USE_UNSAFE_RE = /(?:^|[-_.:/])(powershell|pwsh|bash|shell|cmd|exec|execute|terminal|write|edit|create|delete|remove|patch|apply|replace|insert|update|push|merge|upload|send|post|do_action)(?:$|[-_.:/])/i;
+const MAX_TELEMETRY_DENIED_ITEMS = 8;
+const MAX_TELEMETRY_TOOL_NAME_LEN = 64;
+const MAX_TELEMETRY_KIND_LEN = 32;
+
+function sanitizeTelemetryToken(value, maxLen = MAX_TELEMETRY_TOOL_NAME_LEN) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const withoutQuery = raw.split(/[?#]/, 1)[0];
+  const cleaned = withoutQuery.replace(/[^a-zA-Z0-9._:-]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned.slice(0, maxLen);
+}
+
+function isPreToolUseUnsafeReadonlyTool(toolName) {
+  const lower = String(toolName || '').trim().toLowerCase();
+  if (!lower) return false;
+  return READONLY_EXCLUDED_TOOL_SET.has(lower) || PRE_TOOL_USE_UNSAFE_RE.test(lower);
+}
+
+function extractHookMcpServerPrefix(toolName) {
+  const lower = String(toolName || '').trim().toLowerCase();
+  if (!lower) return '';
+  if (/^(?:github-mcp-server[-_.]|mcp__github-mcp-server__)/.test(lower)) return 'github-mcp-server';
+  if (/^(?:githubiq(?:$|[-_.])|mcp__githubiq__)/.test(lower)) return 'githubiq';
+  if (/^(?:github[-_.]|mcp__github__)/.test(lower)) return 'github-mcp-server';
+  const genericMcp = /^mcp__([^_]+(?:-[^_]+)*)__/.exec(lower);
+  return genericMcp ? genericMcp[1] : '';
+}
+
+function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {}) {
+  const reqToolName = String((req && req.toolName) || '').trim();
+  if (!reqToolName) return false;
+  if (req && (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true)) {
+    return false;
+  }
+  const lowerToolName = reqToolName.toLowerCase();
+  if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
+  if (isAsk) {
+    if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) return false;
+    const mcpPrefix = extractHookMcpServerPrefix(lowerToolName);
+    if (mcpPrefix && (!mcpScopeName || mcpPrefix !== String(mcpScopeName).trim().toLowerCase())) {
+      return false;
+    }
+  }
+  return isToolAllowedUnderLocalEditPolicy(reqToolName, 'readonly') === true;
+}
+
+function createTurnTelemetryTracker(startedAt = Date.now()) {
+  const deniedTools = [];
+  const deniedToolSet = new Set();
+  const deniedKinds = [];
+  const deniedKindSet = new Set();
+  const counts = {
+    toolCalls: 0,
+    toolSuccesses: 0,
+    toolFailures: 0,
+    permissionDenials: 0,
+    preToolUseDenials: 0,
+  };
+  return {
+    recordToolStart(toolName) {
+      if (String(toolName || '').trim().toLowerCase() === 'report_intent') return;
+      counts.toolCalls += 1;
+    },
+    recordToolComplete(toolName, success) {
+      const failed = success === false;
+      if (!failed && String(toolName || '').trim().toLowerCase() === 'report_intent') return;
+      if (failed) counts.toolFailures += 1;
+      else counts.toolSuccesses += 1;
+    },
+    recordDenial({ phase, kind, toolName }) {
+      counts.permissionDenials += 1;
+      if (phase === 'pre_tool_use') counts.preToolUseDenials += 1;
+      const safeTool = sanitizeTelemetryToken(toolName, MAX_TELEMETRY_TOOL_NAME_LEN);
+      if (safeTool && !deniedToolSet.has(safeTool) && deniedTools.length < MAX_TELEMETRY_DENIED_ITEMS) {
+        deniedToolSet.add(safeTool);
+        deniedTools.push(safeTool);
+      }
+      const safeKind = sanitizeTelemetryToken(kind, MAX_TELEMETRY_KIND_LEN);
+      if (safeKind && !deniedKindSet.has(safeKind) && deniedKinds.length < MAX_TELEMETRY_DENIED_ITEMS) {
+        deniedKindSet.add(safeKind);
+        deniedKinds.push(safeKind);
+      }
+    },
+    snapshot() {
+      return {
+        durationMs: Math.max(0, Math.round(Date.now() - startedAt)),
+        toolCalls: counts.toolCalls,
+        toolSuccesses: counts.toolSuccesses,
+        toolFailures: counts.toolFailures,
+        permissionDenials: counts.permissionDenials,
+        preToolUseDenials: counts.preToolUseDenials,
+        deniedTools: [...deniedTools],
+        deniedKinds: [...deniedKinds],
+      };
+    },
+  };
+}
 
 export function isCopilotAuthError(message) {
   return COPILOT_AUTH_ERROR_RE.test(String(message || ''));
@@ -1199,6 +1298,7 @@ export function createCopilotRunner({
     const handle = lease?.client || createClient();
     const { client, configDirectory } = handle;
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
+    const telemetry = createTurnTelemetryTracker(Date.now());
     let askSession;
     let healthy = false;
     let reconnect = false;
@@ -1269,6 +1369,23 @@ export function createCopilotRunner({
         message,
         interrupt: false,
       });
+      const existingSid = isAsk ? '' : ctx.externalSessionId || sessionMap.get(ctx.sessionId);
+      let isResumedSession = Boolean(existingSid);
+      const logAndRecordDenial = ({ phase, kind, toolName, reasonCode }) => {
+        const safeKind = sanitizeTelemetryToken(kind, MAX_TELEMETRY_KIND_LEN) || 'unknown';
+        const safeToolName = sanitizeTelemetryToken(toolName, MAX_TELEMETRY_TOOL_NAME_LEN) || 'unknown';
+        telemetry.recordDenial({ phase, kind: safeKind, toolName: safeToolName });
+        logger.warn('[copilot-worker] tool permission denied', {
+          sessionId: sanitizeTelemetryToken(ctx.hubSessionId || ctx.sessionId || '', 64),
+          turnId: sanitizeTelemetryToken(ctx.turnId || '', 64),
+          isAsk: Boolean(isAsk),
+          execMode: String(execMode || ''),
+          phase: String(phase || ''),
+          kind: safeKind,
+          toolName: safeToolName,
+          reasonCode: sanitizeTelemetryToken(reasonCode, 64) || 'denied',
+        });
+      };
       const sessionOpts = {
         ...(safeModel ? { model: safeModel } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -1285,11 +1402,48 @@ export function createCopilotRunner({
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
         ...((readonly || isNoTools) ? {
           hooks: {
-            onPreToolUse: ({ toolName }) => {
-              if (isNoTools) return { permissionDecision: 'deny', permissionDecisionReason: 'No-tools game isolation.' };
-              if (isAsk) return { permissionDecision: 'ask', permissionDecisionReason: 'Super Master asks require read-only permission classification.' };
-              if (isToolAllowedUnderLocalEditPolicy(toolName, 'readonly')) return;
-              // Force classification even if a resumed session remembers an earlier approval.
+            onPreToolUse: ({ toolName } = {}) => {
+              const rawToolName = String(toolName || '').trim();
+              const lowerToolName = rawToolName.toLowerCase();
+              if (isNoTools) {
+                logAndRecordDenial({
+                  phase: 'pre_tool_use',
+                  kind: 'pre_tool_use',
+                  toolName: rawToolName || 'tool',
+                  reasonCode: 'no_tools_isolation',
+                });
+                return { permissionDecision: 'deny', permissionDecisionReason: 'No-tools game isolation.' };
+              }
+              if (isAsk && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) {
+                logAndRecordDenial({
+                  phase: 'pre_tool_use',
+                  kind: 'pre_tool_use',
+                  toolName: rawToolName,
+                  reasonCode: 'ask_hub_orchestration_blocked',
+                });
+                return { permissionDecision: 'deny', permissionDecisionReason: 'Super Master ask cannot invoke Hub orchestration tools.' };
+              }
+              if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
+                if (isAsk) {
+                  logAndRecordDenial({
+                    phase: 'pre_tool_use',
+                    kind: 'pre_tool_use',
+                    toolName: rawToolName,
+                    reasonCode: 'readonly_unsafe_tool_blocked',
+                  });
+                  return { permissionDecision: 'deny', permissionDecisionReason: 'Read-only policy blocked write or execution tool.' };
+                }
+                // Non-ask readonly keeps 'ask' so onPermissionRequest emits a non-interrupting
+                // fail-closed denial (preserves existing copilot-worker.test.mjs contract).
+                return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
+              }
+              // Fresh isolated ask sessions have no remembered approvals; return undefined so
+              // Copilot SDK preserves native permission classification (read/url/mcp with serverName & readOnly).
+              if (isAsk) return;
+              if (isToolAllowedUnderLocalEditPolicy(rawToolName, 'readonly')) return;
+              // Fresh non-ask readonly sessions also have no historical approvals; preserve native kind:'mcp'.
+              if (!isResumedSession) return;
+              // Force classification on resumed sessions in case an earlier approval was remembered.
               return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
             },
           },
@@ -1303,22 +1457,55 @@ export function createCopilotRunner({
         ...(resolvedSkillDirs.length > 0 ? { skillDirectories: resolvedSkillDirs } : {}),
         onPermissionRequest: async (req) => {
           lastActivity = Date.now();
-          if (execMode === 'no_tools') {
-            return denyTool('No-tools game isolation: answer directly without calling tools.');
-          }
           const reqToolName = String((req && req.toolName) || '').trim();
           const reqKind = String((req && req.kind) || '').trim().toLowerCase();
           const toolName = reqToolName || reqKind || 'tool';
+          if (execMode === 'no_tools') {
+            logAndRecordDenial({
+              phase: 'permission_request',
+              kind: reqKind || 'unknown',
+              toolName,
+              reasonCode: 'no_tools_isolation',
+            });
+            return denyTool('No-tools game isolation: answer directly without calling tools.');
+          }
           if (readonly) {
+            if (reqKind === 'hook') {
+              const hookAllowed = isReadonlyHookPermissionAllowed(req, {
+                isAsk,
+                mcpScopeName: mcpScope?.name || '',
+              });
+              if (hookAllowed) return { kind: 'approve-once' };
+              logAndRecordDenial({
+                phase: 'permission_request',
+                kind: 'hook',
+                toolName,
+                reasonCode: isAsk ? 'ask_hook_denied' : 'readonly_hook_denied',
+              });
+              return denyTool(isAsk
+                ? 'Tool is outside the scoped Super Master ask.'
+                : 'Read-only policy denied this tool call. Continue with view/grep/glob/web_fetch or registered Hub orchestration tools; do not retry shell or file writes.');
+            }
             if (isAsk && (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(reqToolName.toLowerCase())
               || reqKind === 'custom-tool' || (reqKind === 'mcp'
               && (!mcpScope.name || String(req.serverName || '').toLowerCase() !== mcpScope.name.toLowerCase())))) {
+              logAndRecordDenial({
+                phase: 'permission_request',
+                kind: reqKind || 'unknown',
+                toolName,
+                reasonCode: 'ask_scope_denied',
+              });
               return denyTool('Tool is outside the scoped Super Master ask.');
             }
             const allowed = isPermissionAllowedUnderLocalEditPolicy(req, 'readonly');
-            return allowed
-              ? { kind: 'approve-once' }
-              : denyTool('Read-only policy denied this tool call. Continue with view/grep/glob/web_fetch or registered Hub orchestration tools; do not retry shell or file writes.');
+            if (allowed) return { kind: 'approve-once' };
+            logAndRecordDenial({
+              phase: 'permission_request',
+              kind: reqKind || 'unknown',
+              toolName,
+              reasonCode: 'readonly_policy_denied',
+            });
+            return denyTool('Read-only policy denied this tool call. Continue with view/grep/glob/web_fetch or registered Hub orchestration tools; do not retry shell or file writes.');
           }
           if (execMode === 'autopilot') {
             return { kind: 'approve-once' };
@@ -1327,11 +1514,19 @@ export function createCopilotRunner({
           awaitingApprovalCount += 1;
           try {
             const outcome = ctx.onApproval ? await ctx.onApproval({ toolName, summary }) : 'rejected';
-            return outcome === 'allowed-once'
-              ? { kind: 'approve-once', approvedInteractively: true }
-              : (outcome === 'cancelled'
-                ? { kind: 'cancelled', reason: 'Approval request cancelled.' }
-                : { kind: 'denied-interactively-by-user', feedback: 'Tool request declined. Continue using another approach.', forceReject: false });
+            if (outcome === 'allowed-once') {
+              return { kind: 'approve-once', approvedInteractively: true };
+            }
+            if (outcome === 'cancelled') {
+              return { kind: 'cancelled', reason: 'Approval request cancelled.' };
+            }
+            logAndRecordDenial({
+              phase: 'permission_request',
+              kind: reqKind || 'unknown',
+              toolName,
+              reasonCode: 'user_declined',
+            });
+            return { kind: 'denied-interactively-by-user', feedback: 'Tool request declined. Continue using another approach.', forceReject: false };
           } finally {
             awaitingApprovalCount = Math.max(0, awaitingApprovalCount - 1);
             lastActivity = Date.now();
@@ -1363,7 +1558,6 @@ export function createCopilotRunner({
           throw err;
         }
       };
-      const existingSid = isAsk ? '' : ctx.externalSessionId || sessionMap.get(ctx.sessionId);
       if (typeof ctx.onTool === 'function') {
         ctx.onTool(existingSid ? '正在加载会话上下文…' : '正在创建 Copilot 会话…');
       }
@@ -1392,15 +1586,18 @@ export function createCopilotRunner({
               if (isCopilotAuthError(retryMsg)) throw retryResumeErr;
               logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) fallback failed, creating new session:`, retryMsg);
               if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
+              isResumedSession = false;
               session = await createSdkSessionWithReasoningFallback(fallbackOpts);
             }
           } else {
             logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) failed, creating new session:`, resumeMsg);
             if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
+            isResumedSession = false;
             session = await createSdkSessionWithReasoningFallback(sessionOpts);
           }
         }
       } else {
+        isResumedSession = false;
         session = await createSdkSessionWithReasoningFallback(sessionOpts);
       }
 
@@ -1436,6 +1633,17 @@ export function createCopilotRunner({
       const unsub = typeof session.on === 'function'
         ? session.on((ev) => {
           lastActivity = Date.now();
+          const evType = ev && typeof ev === 'object' ? ev.type : '';
+          const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
+          if (evType === 'tool.execution_start') {
+            telemetry.recordToolStart(evData.toolName || evData.name || '');
+          } else if (evType === 'tool.execution_complete') {
+            const callId = getToolCallId(evData);
+            const completedName = String(evData.toolName || evData.name || '').trim()
+              || state.activeTools?.get(callId)?.toolName
+              || '';
+            telemetry.recordToolComplete(completedName, evData.success);
+          }
           handleSdkMcpEvent(ev, mcpMeta, {
             onMcpStatus: ctx.onMcpStatus,
             hubSessionId: ctx.hubSessionId || ctx.sessionId,
@@ -1504,9 +1712,11 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
+          telemetry: telemetry.snapshot(),
         };
       } catch (error) {
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
+        err.telemetry = telemetry.snapshot();
         // The SDK's own maximum-wait timer may win the race at the same deadline.
         if (!ctx.signal?.aborted && Date.now() - turnStartedAt >= maxTurnTimeoutMs) {
           err.timedOut = true;
@@ -1525,7 +1735,12 @@ export function createCopilotRunner({
     } catch (error) {
       reconnect = retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
         && /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i.test(error?.message || '');
-      if (!reconnect) throw error;
+      if (!reconnect) {
+        if (error && typeof error === 'object' && !error.telemetry) {
+          error.telemetry = telemetry.snapshot();
+        }
+        throw error;
+      }
     } finally {
       if (isAsk) {
         if (healthy && askSession) {
@@ -1639,6 +1854,9 @@ export function createCopilotRunner({
           }
           if (!err || !err.isSdkUnavailable) {
             const failure = err instanceof Error ? err : new Error(msg);
+            if (err && typeof err === 'object' && err.telemetry && !failure.telemetry) {
+              failure.telemetry = err.telemetry;
+            }
             failure.message = formatCopilotError(msg, copilotBin);
             throw failure;
           }

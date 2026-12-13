@@ -1,0 +1,485 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createCopilotRunner } from '../src/runner.mjs';
+
+/**
+ * Simulates the real Copilot SDK 1.0.124-3 permission pipeline:
+ * 1. Invokes sessionOpts.hooks.onPreToolUse({ toolName, toolArgs })
+ * 2. If 'deny' -> immediately rejected before onPermissionRequest
+ * 3. If 'ask'  -> synthesizes PermissionRequestHook { kind: 'hook', toolName }
+ *                 (stripping serverName and readOnly, matching SDK 1.0.124-3)
+ * 4. Otherwise -> forwards the native PermissionRequest (read / url / mcp / write / ...)
+ */
+async function simulateSdkToolGate(sessionOpts, {
+  toolName,
+  nativeRequest,
+  toolArgs = { secret: 'TOP_SECRET_VALUE', path: '/private/synthetic.txt?token=tok_synthetic_123' },
+}) {
+  const preResult = sessionOpts.hooks?.onPreToolUse
+    ? await sessionOpts.hooks.onPreToolUse(
+      { toolName, toolArgs, timestamp: new Date(), workingDirectory: '/workspace' },
+      { sessionId: 'sdk-sim-1' },
+    )
+    : undefined;
+  if (preResult?.permissionDecision === 'deny') {
+    return { phase: 'pre_tool_use', allowed: false, preResult, permReq: null, permResult: null };
+  }
+  const permReq = preResult?.permissionDecision === 'ask'
+    ? { kind: 'hook', toolName, hookMessage: preResult.permissionDecisionReason, toolArgs }
+    : nativeRequest;
+  const permResult = await sessionOpts.onPermissionRequest(permReq);
+  return {
+    phase: 'permission_request',
+    allowed: permResult?.kind === 'approve-once',
+    preResult,
+    permReq,
+    permResult,
+  };
+}
+
+function createMockSdkHarness(t, {
+  onSendAndWait,
+  resumeFails = false,
+  ...runnerOptions
+} = {}) {
+  const clients = [];
+  const warnLogs = [];
+  const logger = {
+    info() {},
+    warn(...args) { warnLogs.push(args); },
+    error() {},
+  };
+
+  class MockClient {
+    constructor(options) {
+      this.options = options;
+      this.sessions = [];
+      this.resumedSessions = [];
+      clients.push(this);
+    }
+    async start() { this.started = true; }
+    async stop() { this.stopped = true; }
+    async forceStop() { this.stopped = true; }
+    _makeSession(sessionId, options) {
+      let handler = null;
+      const emit = (ev) => { if (handler) handler(ev); };
+      return {
+        sessionId,
+        on(fn) {
+          handler = fn;
+          return () => { handler = null; };
+        },
+        abort: async () => { this.aborted = true; },
+        disconnect: async () => {},
+        sendAndWait: async (payload) => {
+          if (typeof onSendAndWait === 'function') {
+            return await onSendAndWait({ sessionId, options, payload, emit });
+          }
+          emit({ type: 'assistant.message', data: { messageId: 'm1', content: 'OK' } });
+          emit({ type: 'session.idle', data: {} });
+        },
+        rpc: {
+          mcp: {
+            listConfigured: async () => ({
+              servers: Object.keys(options.mcpServers || {}).map((name) => ({ name, enabled: true })),
+            }),
+          },
+        },
+      };
+    }
+    async createSession(options) {
+      this.sessions.push(options);
+      return this._makeSession(`sdk-new-${this.sessions.length}`, options);
+    }
+    async resumeSession(existingSid, options) {
+      this.resumedSessions.push({ existingSid, options });
+      if (resumeFails) throw new Error('Session not found');
+      return this._makeSession(existingSid, options);
+    }
+  }
+
+  const runner = createCopilotRunner({
+    copilotBin: 'copilot',
+    engine: 'sdk',
+    disableBuiltinMcps: false,
+    sessionMapPath: '',
+    logger,
+    sdkLoader: async () => ({ CopilotClient: MockClient }),
+    ...runnerOptions,
+  });
+  t.after(() => runner.stop());
+
+  return { runner, clients, warnLogs };
+}
+
+test('isAsk real SDK pipeline preserves native read/url/mcp kinds and approves scoped WorkIQ read-only tools', async (t) => {
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ask-perm-mcp-'));
+  t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(configDir, 'mcp-config.json'), JSON.stringify({
+    mcpServers: {
+      WorkIQ: { type: 'http', url: 'https://workiq.invalid/mcp', tools: ['*'] },
+    },
+  }));
+
+  const gateResults = [];
+  const { runner } = createMockSdkHarness(t, {
+    configDir,
+    onSendAndWait: async ({ options, emit }) => {
+      const checks = [
+        { toolName: 'view', nativeRequest: { kind: 'read', intention: 'Read README', path: 'README.md' } },
+        { toolName: 'glob', nativeRequest: { kind: 'read', intention: 'List files', path: '.' } },
+        { toolName: 'grep', nativeRequest: { kind: 'read', intention: 'Search code', path: 'src' } },
+        { toolName: 'web_fetch', nativeRequest: { kind: 'url', intention: 'Fetch docs', url: 'https://example.invalid/doc' } },
+        { toolName: 'workiq-list_meetings', nativeRequest: { kind: 'mcp', serverName: 'WorkIQ', toolName: 'list_meetings', toolTitle: 'List meetings', readOnly: true } },
+        { toolName: 'workiq-retrieve', nativeRequest: { kind: 'mcp', serverName: 'WorkIQ', toolName: 'retrieve', toolTitle: 'Retrieve', readOnly: true } },
+        { toolName: 'workiq-ask', nativeRequest: { kind: 'mcp', serverName: 'WorkIQ', toolName: 'ask', toolTitle: 'Ask WorkIQ', readOnly: true } },
+      ];
+      for (const check of checks) {
+        gateResults.push({ toolName: check.toolName, ...(await simulateSdkToolGate(options, check)) });
+      }
+      emit({ type: 'assistant.message', data: { messageId: 'm1', content: 'All read-only tools succeeded.' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+
+  const res = await runner.runTurn({
+    isSuperMasterAsk: true,
+    sessionId: 'ask-perm-1',
+    turnId: 'turn-1',
+    requiredMcp: 'WorkIQ',
+    prompt: 'Check meetings and README',
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+  });
+
+  assert.equal(res.text, 'All read-only tools succeeded.');
+  for (const r of gateResults) {
+    assert.equal(r.preResult, undefined, `onPreToolUse must return undefined for ${r.toolName} to avoid kind=hook downgrade`);
+    assert.notEqual(r.permReq.kind, 'hook', `${r.toolName} must keep native permission kind`);
+    assert.equal(r.allowed, true, `${r.toolName} should be approved`);
+  }
+  assert.equal(res.telemetry.permissionDenials, 0);
+  assert.equal(res.telemetry.preToolUseDenials, 0);
+});
+
+test('onPreToolUse fails closed on dangerous tools and Hub orchestration tools in isAsk without false positives', async (t) => {
+  const { runner, clients } = createMockSdkHarness(t);
+  await runner.runTurn({
+    isSuperMasterAsk: true,
+    sessionId: 'ask-pre-deny',
+    turnId: 'turn-pre',
+    prompt: 'OK',
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+  });
+  const opts = clients[0].sessions[0];
+
+  const mustDenyInPreToolUse = [
+    'dispatch_task',
+    'ask_agents',
+    'get_global_directory',
+    'PowerShell',
+    'bash',
+    'shell',
+    'cmd',
+    'exec',
+    'execute',
+    'terminal',
+    'pwsh',
+    'write_file',
+    'edit',
+    'create_meeting',
+    'delete_issue',
+    'remove_file',
+    'apply_patch',
+    'str_replace',
+    'insert_edit_into_file',
+    'update_pr',
+    'git_push',
+    'merge_pull_request',
+    'upload_artifact',
+    'send_email',
+    'post_comment',
+    'do_action',
+    'workiq-do_action',
+    'task',
+    'agent',
+    'sql',
+  ];
+  for (const toolName of mustDenyInPreToolUse) {
+    const pre = opts.hooks.onPreToolUse({ toolName });
+    assert.equal(pre?.permissionDecision, 'deny', `expected preToolUse deny for ${toolName}`);
+  }
+
+  const mustNotBeDeniedInPreToolUse = [
+    'view',
+    'read',
+    'glob',
+    'grep',
+    'web_fetch',
+    'web_search',
+    'lexical_code_search',
+    'semantic_code_search',
+    'list_issues',
+    'get_issue',
+    'search_code',
+    'retrieve',
+    'ask',
+    'fetch',
+    'actions_list',
+    'actions_get',
+  ];
+  for (const toolName of mustNotBeDeniedInPreToolUse) {
+    const pre = opts.hooks.onPreToolUse({ toolName });
+    assert.equal(pre, undefined, `legitimate readonly tool ${toolName} must not be denied or downgraded`);
+  }
+});
+
+test('non-ask readonly preserves native MCP on fresh sessions and forces ask only on resumed sessions', async (t) => {
+  // 1. Fresh readonly session -> workiq-retrieve returns undefined and gets approved via native kind:'mcp'
+  const freshHarness = createMockSdkHarness(t);
+  await freshHarness.runner.runTurn({
+    sessionId: 'ro-fresh',
+    executionMode: 'readonly',
+    localEditPolicy: 'orchestrate_only',
+    prompt: 'Check status',
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+  });
+  const freshOpts = freshHarness.clients[0].sessions[0];
+  const freshGate = await simulateSdkToolGate(freshOpts, {
+    toolName: 'workiq-retrieve',
+    nativeRequest: { kind: 'mcp', serverName: 'WorkIQ', toolName: 'retrieve', toolTitle: 'Retrieve', readOnly: true },
+  });
+  assert.equal(freshGate.preResult, undefined);
+  assert.equal(freshGate.permReq.kind, 'mcp');
+  assert.equal(freshGate.allowed, true);
+
+  // 2. Resumed readonly session -> non-whitelisted tool returns 'ask'; whitelisted tool returns undefined
+  const resumedHarness = createMockSdkHarness(t);
+  await resumedHarness.runner.runTurn({
+    sessionId: 'ro-resumed',
+    externalSessionId: 'existing-sdk-sid-1',
+    executionMode: 'readonly',
+    localEditPolicy: 'orchestrate_only',
+    prompt: 'Continue',
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+  });
+  const resumedOpts = resumedHarness.clients[0].resumedSessions[0].options;
+  assert.equal(resumedOpts.hooks.onPreToolUse({ toolName: 'view' }), undefined);
+  assert.equal(resumedOpts.hooks.onPreToolUse({ toolName: 'dispatch_task' }), undefined);
+  assert.equal(resumedOpts.hooks.onPreToolUse({ toolName: 'workiq-retrieve' })?.permissionDecision, 'ask');
+  const resumedEditGate = await simulateSdkToolGate(resumedOpts, {
+    toolName: 'edit_file',
+    nativeRequest: { kind: 'write', toolName: 'edit_file' },
+  });
+  assert.equal(resumedEditGate.preResult?.permissionDecision, 'ask');
+  assert.equal(resumedEditGate.allowed, false);
+
+  // 3. Resumed session fails and falls back to creating a new session -> treated as fresh (no 'ask' downgrade)
+  const fallbackHarness = createMockSdkHarness(t, { resumeFails: true });
+  await fallbackHarness.runner.runTurn({
+    sessionId: 'ro-fallback',
+    externalSessionId: 'stale-sdk-sid',
+    executionMode: 'readonly',
+    prompt: 'Retry',
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+  });
+  const fallbackOpts = fallbackHarness.clients[0].sessions[0];
+  assert.equal(fallbackOpts.hooks.onPreToolUse({ toolName: 'workiq-retrieve' }), undefined);
+});
+
+test('onPermissionRequest kind=hook defense-in-depth approves only strictly safe readonly tools and enforces MCP scope', async (t) => {
+  // Without github-mcp-server scope
+  const noMcpHarness = createMockSdkHarness(t);
+  await noMcpHarness.runner.runTurn({
+    isSuperMasterAsk: true,
+    sessionId: 'ask-hook-nomcp',
+    prompt: 'OK',
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+  });
+  const noMcpOpts = noMcpHarness.clients[0].sessions[0];
+
+  assert.equal((await noMcpOpts.onPermissionRequest({ kind: 'hook', toolName: 'view' })).kind, 'approve-once');
+  assert.equal((await noMcpOpts.onPermissionRequest({ kind: 'hook', toolName: 'grep' })).kind, 'approve-once');
+  assert.equal((await noMcpOpts.onPermissionRequest({ kind: 'hook', toolName: 'web_fetch' })).kind, 'approve-once');
+
+  const deniedCases = [
+    { kind: 'hook', toolName: '' },
+    { kind: 'hook', toolName: 'view', readOnly: false },
+    { kind: 'hook', toolName: 'view', managedApprovalRequired: true },
+    { kind: 'hook', toolName: 'view', requestSandboxBypass: true },
+    { kind: 'hook', toolName: 'edit' },
+    { kind: 'hook', toolName: 'dispatch_task' },
+    { kind: 'hook', toolName: 'unknown_tool' },
+    { kind: 'hook', toolName: 'workiq-list_meetings' },
+    { kind: 'hook', toolName: 'github-mcp-server-list_issues' },
+    { kind: 'hook', toolName: 'github_get_issue' },
+    { kind: 'hook', toolName: 'mcp__github__get_issue' },
+    { kind: 'hook', toolName: 'githubiq-search' },
+  ];
+  for (const req of deniedCases) {
+    const res = await noMcpOpts.onPermissionRequest(req);
+    assert.match(res.kind, /^denied/, `expected hook deny for ${JSON.stringify(req)}`);
+  }
+
+  // With explicit github-mcp-server scope
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ask-hook-gh-'));
+  t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(configDir, 'mcp-config.json'), JSON.stringify({
+    mcpServers: {
+      'github-mcp-server': { type: 'http', url: 'https://github-mcp.invalid/mcp', tools: ['*'] },
+    },
+  }));
+  const ghHarness = createMockSdkHarness(t, { configDir });
+  await ghHarness.runner.runTurn({
+    isSuperMasterAsk: true,
+    sessionId: 'ask-hook-gh',
+    requiredMcp: 'github-mcp-server',
+    prompt: 'OK',
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+  });
+  const ghOpts = ghHarness.clients[0].sessions[0];
+  assert.equal((await ghOpts.onPermissionRequest({ kind: 'hook', toolName: 'github-mcp-server-list_issues' })).kind, 'approve-once');
+  assert.match((await ghOpts.onPermissionRequest({ kind: 'hook', toolName: 'github-mcp-server-create_issue' })).kind, /^denied/);
+  assert.match((await ghOpts.onPermissionRequest({ kind: 'hook', toolName: 'githubiq-search' })).kind, /^denied/);
+});
+
+test('isNoTools remains fail-closed in onPreToolUse and onPermissionRequest', async (t) => {
+  const { runner, clients } = createMockSdkHarness(t);
+  await runner.runTurn({
+    sessionId: 'no-tools-1',
+    executionMode: 'no_tools',
+    prompt: 'Answer directly',
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+  });
+  const opts = clients[0].sessions[0];
+  assert.equal(opts.hooks.onPreToolUse({ toolName: 'view' })?.permissionDecision, 'deny');
+  assert.match((await opts.onPermissionRequest({ kind: 'read', toolName: 'view' })).kind, /^denied/);
+});
+
+test('structured sanitized denial logs and bounded turnTelemetry are returned on success and preserved on error', async (t) => {
+  const secretPrompt = 'SUPER_SECRET_PROMPT_DO_NOT_LOG';
+  const secretArg = 'SYNTHETIC_SECRET_TOKEN_999999';
+  const secretPath = '/synthetic/alice/vault/prod.env?api_key=SECRET_QUERY';
+
+  const { runner, warnLogs } = createMockSdkHarness(t, {
+    onSendAndWait: async ({ options, emit }) => {
+      // Pure display-only report_intent is excluded from toolCalls / toolSuccesses
+      emit({ type: 'tool.execution_start', data: { toolCallId: 'c0', toolName: 'report_intent', arguments: { intent: 'checking' } } });
+      emit({ type: 'tool.execution_complete', data: { toolCallId: 'c0', toolName: 'report_intent', success: true } });
+
+      // Two real tool calls: one succeeds, one fails
+      emit({ type: 'tool.execution_start', data: { toolCallId: 'c1', toolName: 'view', arguments: { path: secretPath } } });
+      emit({ type: 'tool.execution_complete', data: { toolCallId: 'c1', success: true } });
+      emit({ type: 'tool.execution_start', data: { toolCallId: 'c2', toolName: 'grep', arguments: { pattern: secretArg } } });
+      emit({ type: 'tool.execution_complete', data: { toolCallId: 'c2', toolName: 'grep', success: false } });
+
+      // Trigger > 8 unique denied tools (including an overly long name and query string) & > 8 unique denied kinds
+      for (let i = 0; i < 10; i++) {
+        await simulateSdkToolGate(options, {
+          toolName: i === 0 ? `${'x'.repeat(80)}_write_tool?token=${secretArg}` : `write_tool_${i}`,
+          nativeRequest: { kind: 'write', toolName: `write_tool_${i}` },
+          toolArgs: { token: secretArg, path: secretPath },
+        });
+      }
+      // Also trigger permission_request denials with distinct kinds
+      for (let k = 0; k < 10; k++) {
+        await options.onPermissionRequest({
+          kind: `custom_kind_${k}_${'z'.repeat(40)}`,
+          toolName: `perm_denied_${k}`,
+          path: secretPath,
+          args: { token: secretArg },
+        });
+      }
+
+      emit({ type: 'assistant.message', data: { messageId: 'm1', content: 'Done with telemetry' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+
+  const res = await runner.runTurn({
+    isSuperMasterAsk: true,
+    sessionId: 'ask-tel-1',
+    turnId: 'turn-tel-1',
+    prompt: secretPrompt,
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+
+  assert.equal(res.text, 'Done with telemetry');
+  assert.ok(res.telemetry && typeof res.telemetry === 'object');
+  assert.equal(Number.isInteger(res.telemetry.durationMs) && res.telemetry.durationMs >= 0, true);
+  assert.equal(res.telemetry.toolCalls, 2);
+  assert.equal(res.telemetry.toolSuccesses, 1);
+  assert.equal(res.telemetry.toolFailures, 1);
+  assert.equal(res.telemetry.preToolUseDenials, 10);
+  assert.equal(res.telemetry.permissionDenials, 20);
+  assert.equal(res.telemetry.deniedTools.length, 8);
+  assert.equal(res.telemetry.deniedKinds.length, 8);
+  assert.equal(new Set(res.telemetry.deniedTools).size, 8);
+  assert.equal(new Set(res.telemetry.deniedKinds).size, 8);
+  for (const name of res.telemetry.deniedTools) assert.ok(name.length <= 64);
+  for (const kind of res.telemetry.deniedKinds) assert.ok(kind.length <= 32);
+
+  // Verify structured sanitized logger.warn calls
+  const denialLogs = warnLogs.filter(([msg]) => msg === '[copilot-worker] tool permission denied');
+  assert.equal(denialLogs.length, 20);
+  const firstMeta = denialLogs[0][1];
+  assert.equal(firstMeta.sessionId, 'ask-tel-1');
+  assert.equal(firstMeta.turnId, 'turn-tel-1');
+  assert.equal(firstMeta.isAsk, true);
+  assert.equal(firstMeta.execMode, 'readonly');
+  assert.equal(firstMeta.phase, 'pre_tool_use');
+  assert.ok(firstMeta.reasonCode);
+
+  const serializedAll = JSON.stringify({ telemetry: res.telemetry, logs: denialLogs });
+  assert.equal(serializedAll.includes(secretPrompt), false);
+  assert.equal(serializedAll.includes(secretArg), false);
+  assert.equal(serializedAll.includes('SECRET_QUERY'), false);
+  assert.equal(serializedAll.includes('prod.env'), false);
+
+  // Verify err.telemetry + retainTurnContext on mid-turn failure
+  const errHarness = createMockSdkHarness(t, {
+    onSendAndWait: async ({ options, emit }) => {
+      emit({ type: 'tool.execution_start', data: { toolCallId: 'e1', toolName: 'view' } });
+      emit({ type: 'tool.execution_complete', data: { toolCallId: 'e1', toolName: 'view', success: true } });
+      await options.onPermissionRequest({ kind: 'write', toolName: 'edit_file' });
+      emit({ type: 'assistant.message_delta', data: { deltaContent: 'Partial output before crash' } });
+      throw new Error('Simulated SDK crash');
+    },
+  });
+
+  let caught = null;
+  try {
+    await errHarness.runner.runTurn({
+      isSuperMasterAsk: true,
+      sessionId: 'ask-tel-err',
+      turnId: 'turn-err-1',
+      prompt: 'Trigger error',
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+      onTool() {},
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught instanceof Error);
+  assert.match(caught.message, /Simulated SDK crash/);
+  assert.equal(caught.partialText, 'Partial output before crash');
+  assert.ok(caught.telemetry && typeof caught.telemetry === 'object');
+  assert.equal(caught.telemetry.toolCalls, 1);
+  assert.equal(caught.telemetry.toolSuccesses, 1);
+  assert.equal(caught.telemetry.permissionDenials, 1);
+  assert.deepEqual(caught.telemetry.deniedTools, ['edit_file']);
+  assert.deepEqual(caught.telemetry.deniedKinds, ['write']);
+});
