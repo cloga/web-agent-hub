@@ -69,7 +69,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.71',
+    version = '0.2.72',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -2561,7 +2561,7 @@ export class WebAgentHubBridge {
     return [
       {
         name: 'get_global_directory',
-        description: '查询当前人类用户有权访问的全局实时目录：Agent 能力名片（含在线/忙碌、挂载仓库、MCP/WorkIQ 实时登录态与检查时间）、已有 Group 与定时任务最新产物、近期工单状态与可引用会话元信息（不含私聊正文）。',
+        description: '查询全局实时导航索引（25 KB 预算内，含全部在线 Agent 能力名片/toolchains/Git pushHealth/MCP 登录态、已有 Group、定时任务产物、活跃工单摘要指针 ≤60 字与待验收索引；完整工单详情请调用 get_task_status）。',
         parameters: {
           type: 'object',
           properties: {},
@@ -2574,7 +2574,7 @@ export class WebAgentHubBridge {
       },
       {
         name: 'ask_agents',
-        description: '并行向 1~N 个在线且通过 ACL 校验的 Agent 发起只读询问（绝不改代码、发邮件或新建定时任务），自动收回带来源与时间戳的原始回执，并显式标出离线/未登录/超时来源。支持通过 projectRepo / workspaceId 路由到目标项目工作区，并支持内置只读 github-mcp-server 查询私有仓库。',
+        description: '并行向 1~N 个在线且通过 ACL 校验的 Agent 发起只读询问（不改代码、发邮件或新建定时任务），自动收回带来源与时间戳的原始回执，并显式标出离线/未登录/超时来源。支持通过 projectRepo / workspaceId 路由到目标项目工作区，并支持内置只读 github-mcp-server 查询私有仓库。',
         parameters: {
           type: 'object',
           properties: {
@@ -2583,11 +2583,11 @@ export class WebAgentHubBridge {
               items: { type: 'string' },
               description: '目标 Agent 的 hostId 列表（1~8 个）',
             },
-            question: { type: 'string', description: '只读查询问题（严禁夹带跨项目私密正文或写操作指令）' },
+            question: { type: 'string', description: '只读查询问题（不夹带跨项目私密正文或写操作指令）' },
             requiredMcp: { type: 'string', description: '可选：要求目标节点可用的 MCP 名称，支持内置只读 github-mcp-server（查私有/企业 GitHub 仓库文件、commits、PR、Issues、Actions）以及 workiq 等 MCP' },
             projectRepo: { type: 'string', description: '可选：目标项目仓库（如 "org/repo" 或仓库名），用于将只读询问路由到目标节点对应的本地工作区并绑定仓库级 GitHub profile' },
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID（当同一节点存在多个匹配仓库的工作区时用于消歧）' },
-            reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh'], description: '可选：目标查询推理深度，默认 low' },
+            reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: '可选：目标查询推理深度，默认 low' },
             purpose: { type: 'string', description: '可选：本次查询目的简述' },
             timeoutMs: { type: 'number', minimum: 5000, maximum: 120000, default: 75000, description: '可选：等待回执超时毫秒数，默认 75000，最高 120000' },
           },
@@ -2754,7 +2754,7 @@ export class WebAgentHubBridge {
       },
       {
         name: 'verify_task',
-        description: '对已完成/终态的工单记录正式验收结论（verified / rejected / escalated）及可核验证据。累计 2 次 rejected 将自动熔断为 escalated。直派工单省略 roomId 即可。',
+        description: '对已完成/终态工单记录正式验收结论（verified / rejected / escalated）及可核验证据。仅 status=completed 可标 verified（evidence 去空白 ≥24 字且含 SHA/PR/测试/链接/文件锚点）；累计 2 次 rejected 自动熔断（满足无损内部重构 5 条不变量与同设计标记的独立验收允许 1 次 Bounded Pivot）。直派工单省略 roomId。',
         parameters: {
           type: 'object',
           properties: {
@@ -2769,14 +2769,14 @@ export class WebAgentHubBridge {
             blockerCategory: {
               type: 'string',
               enum: ['interactive_auth', 'new_secret_or_credential', 'l3_human_approval', 'host_offline_unreachable', 'self_heal_exhausted'],
-              description: 'Optional: the verified blocker requiring escalation.',
+              description: '可选（escalated 时必填）：经核实的真实人类阻塞分类',
             },
             checkedControlPlanes: {
               type: 'array',
               items: { type: 'string' },
-              description: 'Optional: control planes already checked, such as source, auto-update channel, or online self-heal work orders.',
+              description: '可选（self_heal_exhausted 时必填，最多 8 项）：已核查的控制面（如 directory、source、auto-update、online-self-heal）',
             },
-            whyNotSelfHealable: { type: 'string', description: 'Optional: concise evidence explaining why remote self-healing cannot resolve this blocker.' },
+            whyNotSelfHealable: { type: 'string', description: '可选（self_heal_exhausted 时必填，最多 600 字）：无法远程自愈的具体事实与证据' },
           },
           required: ['workOrderId', 'verdict', 'evidence'],
           additionalProperties: false,
@@ -2823,6 +2823,78 @@ export class WebAgentHubBridge {
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
           });
+        },
+      },
+    ];
+  }
+
+  buildLeadTriageToolSpecs({ onDecision = null, onTool = null } = {}) {
+    const notify = (label) => {
+      if (typeof onTool === 'function') onTool(label);
+    };
+    return [
+      {
+        name: 'triage_reassign',
+        description: '请求 Hub 核验 ACL、仓库与权限后，将当前绑定工单改派给同仓库健康备选节点继续执行。',
+        parameters: {
+          type: 'object',
+          properties: {
+            reason: { type: 'string', description: '可选：建议改派的简短原因' },
+          },
+          required: [],
+          additionalProperties: false,
+        },
+        execute: async (args = {}) => {
+          notify('正在记录分诊改派决策…');
+          const decision = {
+            action: 'reassign',
+            ...(typeof args.reason === 'string' && args.reason.trim() ? { reason: args.reason.trim().slice(0, 240) } : {}),
+          };
+          if (typeof onDecision === 'function') onDecision(decision);
+          return { ok: true, recorded: 'reassign' };
+        },
+      },
+      {
+        name: 'triage_report_unresolved',
+        description: '在已实际排查且现有授权下确无可执行恢复路径时，提交结构化未恢复结论（若已通过其他工具启动恢复则不要调用）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            attemptedHostIds: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '已检查或尝试过的节点 ID 列表',
+            },
+            checkedControlPlanes: {
+              type: 'array',
+              items: { type: 'string' },
+              minItems: 1,
+              description: '已核查的控制面列表（至少 1 项，如 work-order-ledger、directory、source、auto-update）',
+            },
+            whyNotSelfHealable: {
+              type: 'string',
+              minLength: 30,
+              description: '至少 30 个非空白字符的具体未恢复原因与已核实证据',
+            },
+          },
+          required: ['attemptedHostIds', 'checkedControlPlanes', 'whyNotSelfHealable'],
+          additionalProperties: false,
+        },
+        execute: async (args = {}) => {
+          notify('正在记录分诊未恢复证据…');
+          const attemptedHostIds = Array.isArray(args.attemptedHostIds)
+            ? args.attemptedHostIds.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim().slice(0, 80)).slice(0, 8)
+            : [];
+          const checkedControlPlanes = Array.isArray(args.checkedControlPlanes)
+            ? args.checkedControlPlanes.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim().slice(0, 80)).slice(0, 8)
+            : [];
+          const whyNotSelfHealable = typeof args.whyNotSelfHealable === 'string' ? args.whyNotSelfHealable.trim().slice(0, 600) : '';
+          if (!checkedControlPlanes.length || whyNotSelfHealable.replace(/\s/g, '').length < 30) {
+            return { ok: false, error: 'checkedControlPlanes must be non-empty and whyNotSelfHealable must contain at least 30 non-whitespace characters.' };
+          }
+          const decision = { action: 'unresolved', attemptedHostIds, checkedControlPlanes, whyNotSelfHealable };
+          if (typeof onDecision === 'function') onDecision(decision);
+          return { ok: true, recorded: 'unresolved' };
         },
       },
     ];
@@ -2961,7 +3033,7 @@ export class WebAgentHubBridge {
     const askSessionId = `${askTurnId}_${this.hostId}`;
     const requiredMcp = typeof payload.requiredMcp === 'string' ? payload.requiredMcp.trim().toLowerCase() : '';
     const requestedEffort = String(payload.reasoningEffort || '').trim().toLowerCase();
-    const reasoningEffort = ['low', 'medium', 'high', 'xhigh'].includes(requestedEffort) ? requestedEffort : 'low';
+    const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(requestedEffort) ? requestedEffort : 'low';
     const now = Date.now();
     const timeoutMs = payload.timeoutMs;
     const relativeBudget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 120000) : 25000;
@@ -4019,7 +4091,7 @@ export class WebAgentHubBridge {
         ? String(payload.localEditPolicy || '').trim().toLowerCase()
         : '';
       const rawReasoningEffort = String(payload.reasoningEffort || '').trim().toLowerCase();
-      const reasoningEffort = ['low', 'medium', 'high', 'xhigh'].includes(rawReasoningEffort)
+      const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : '';
       // Peer messages are never human-authorized autopilot commands; enforce hitl/readonly approval gate.
@@ -4030,9 +4102,10 @@ export class WebAgentHubBridge {
           ? 'readonly'
           : baseExecMode);
       const beforeDeliverables = snapshotWorkspaceDeliverables(workspaceDir);
-      let superMasterSystemPrompt = (isSuperMasterTurn && payload.superMasterSystemPrompt)
+      const superMasterSystemPrompt = (isSuperMasterTurn && payload.superMasterSystemPrompt)
         ? String(payload.superMasterSystemPrompt).trim()
         : '';
+      let capabilityPacksTurnPrefix = '';
       if (isSuperMasterTurn && Array.isArray(payload.capabilityPacks) && payload.capabilityPacks.length > 0) {
         try {
           const syncResults = await syncCapabilityPacks({
@@ -4043,20 +4116,29 @@ export class WebAgentHubBridge {
           });
           const capAppendix = formatCapabilityPacksPromptAppendix(syncResults);
           if (capAppendix) {
-            superMasterSystemPrompt = superMasterSystemPrompt
-              ? `${superMasterSystemPrompt}\n\n${capAppendix}`
-              : capAppendix;
+            // Keep dynamic sync commit SHAs / cache status in the user turn so systemPrompt stays cache-stable.
+            capabilityPacksTurnPrefix = `<capability_packs_runtime_status>\n${capAppendix}\n</capability_packs_runtime_status>\n\n`;
           }
         } catch (capErr) {
           this.logger.warn('[web-agent-hub] capabilityPacks sync failed (degraded):', formatCapabilityPackSyncError(capErr));
         }
       }
+      let recordedTriageDecision = null;
+      const isLeadTriageTurn = isSuperMasterTurn && String(payload.sessionRole || '').trim() === 'super_master_lead_triage';
       const hubTools = isSuperMasterTurn
-        ? this.buildSuperMasterToolSpecs({
-          sessionId,
-          sourceMessageId: String(payload.sourceMessageId || '').trim(),
-          onTool: emitTool,
-        })
+        ? [
+          ...this.buildSuperMasterToolSpecs({
+            sessionId,
+            sourceMessageId: String(payload.sourceMessageId || '').trim(),
+            onTool: emitTool,
+          }),
+          ...(isLeadTriageTurn
+            ? this.buildLeadTriageToolSpecs({
+              onDecision: (decision) => { recordedTriageDecision = decision; },
+              onTool: emitTool,
+            })
+            : []),
+        ]
         : ((payload.isRoom && payload.isRoomLead)
           ? this.buildMasterToolSpecs({
             sessionId,
@@ -4066,13 +4148,14 @@ export class WebAgentHubBridge {
           : []);
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId);
       activeState.githubProfileId = githubContext?.profileId || '';
+      const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
         ...(participantId ? { participantId } : {}),
         turnId,
         externalSessionId: dshSessionId,
-        prompt: annotateGitHubPrompt(annotateAzurePrompt(promptText, payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions),
+        prompt: annotateGitHubPrompt(annotateAzurePrompt(turnPromptWithPacks, payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions),
         ...(githubContext && githubContext.profileId !== 'default' ? { githubConfigDir: githubContext.configDir } : {}),
         ...(payload.azureContext ? { azureConfigDir: resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir } : {}),
         ...(superMasterSystemPrompt ? { systemPrompt: superMasterSystemPrompt } : {}),
@@ -4205,6 +4288,7 @@ export class WebAgentHubBridge {
         content: finalText,
         attachments: outputAttachments,
         durationMs,
+        ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),
         ...(confirmedReadMessageIds.length > 0 ? { readMessageIds: confirmedReadMessageIds } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),

@@ -32,6 +32,7 @@ const {
 const {
   DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY,
   buildSuperMasterSystemPrompt,
+  classifySuperMasterTurnEffort,
   evaluateStrictDelegationGate,
   normalizeAcceptanceCriteria,
   normalizeSuperMasterPolicy,
@@ -110,7 +111,7 @@ const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
-const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseUnresolvedTriage,
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
   closeIncompleteLeadTriage, leadContinuationAuthorized } = require('../lib/leadTriage');
 const { canAccessContinuation, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
 
@@ -1276,18 +1277,18 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   if (session.sessionRole === LEAD_TRIAGE_ROLE && body.turnId === `t_${sessionId}`) {
     await store.ackPendingTurn(hostAuth.hostId, body.turnId);
     const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
-    const investigation = parseUnresolvedTriage(message.content);
+    const triageDecision = parseLeadTriageDecision(body.triageDecision, message.content);
     if (order?.triageWakeSessionId === sessionId && order.triageState === LEAD_TRIAGE && !session.archivedAt) {
       const assistantCompleted = message.role === 'assistant' && !['failed', 'cancelled', 'stopped'].includes(message.status);
       if (order.triageRecoverySessionId === sessionId) {
         await wakeTriage(store, order);
         return { status: 201, jsonBody: { message } };
       }
-      if (assistantCompleted && investigation) {
+      if (assistantCompleted && triageDecision?.kind === 'unresolved') {
         await routeTriage(store, order, `lead-result:${sessionId}`, '负责分诊的 Super Master 已排查，但未找到可执行的恢复路径。',
           (latest) => latest.triageWakeSessionId === sessionId && latest.verificationStatus === LEAD_TRIAGE,
-          { ...investigation, completedSessionId: sessionId });
-      } else if (assistantCompleted && String(message.content).trim() === '[LEAD_TRIAGE_REASSIGN]') {
+          { ...triageDecision.investigation, completedSessionId: sessionId });
+      } else if (assistantCompleted && triageDecision?.kind === 'reassign') {
         const intent = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
           latest.triageWakeSessionId === sessionId && latest.triageState === LEAD_TRIAGE
             && latest.verificationStatus === LEAD_TRIAGE && !latest.stoppedAt && !latest.supersededBy
@@ -2737,6 +2738,7 @@ async function submitDirectTurn({
   let superMasterCapabilityPacks = [];
   let superMasterLocalEditPolicy = DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
   let superMasterReasoningEffort = '';
+  let superMasterReasoningEffortSource = '';
   let effectiveSuperMasterModel = '';
   let superMasterModelFallbackNotice = '';
   if (isSuperMasterTurn) {
@@ -2750,9 +2752,20 @@ async function submitDirectTurn({
       ? normPolicy.capabilityPacks.filter((p) => p && p.enabled !== false)
       : [];
     superMasterLocalEditPolicy = normPolicy.localEditPolicy || DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
-    superMasterReasoningEffort = normPolicy.reasoningEffort && normPolicy.reasoningEffort !== 'auto'
-      ? normPolicy.reasoningEffort
-      : '';
+    if (normPolicy.reasoningEffort && normPolicy.reasoningEffort !== 'auto') {
+      superMasterReasoningEffort = normPolicy.reasoningEffort;
+      superMasterReasoningEffortSource = 'policy';
+    } else {
+      const classified = classifySuperMasterTurnEffort({
+        prompt: effectivePrompt,
+        attachments,
+        isVerification: session.sessionRole === VERIFIER_ROLE,
+        isTriage: session.sessionRole === LEAD_TRIAGE_ROLE,
+        pageContext,
+      });
+      superMasterReasoningEffort = classified.effort;
+      superMasterReasoningEffortSource = `auto:${classified.reason}`;
+    }
     const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
     effectiveSuperMasterModel = modelRes.effectiveModel;
     if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;
@@ -2786,6 +2799,7 @@ async function submitDirectTurn({
         superMasterSystemPrompt,
         localEditPolicy: superMasterLocalEditPolicy,
         ...(superMasterReasoningEffort ? { reasoningEffort: superMasterReasoningEffort } : {}),
+        ...(superMasterReasoningEffortSource ? { reasoningEffortSource: superMasterReasoningEffortSource } : {}),
         ...(superMasterCapabilityPacks.length > 0 ? { capabilityPacks: superMasterCapabilityPacks } : {}),
       } : {}),
     },

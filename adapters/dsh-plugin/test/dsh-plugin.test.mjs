@@ -4430,3 +4430,63 @@ test('WebAgentHubBridge: reapStaleTurns persists terminal timeout to cloud, wait
     fs.rmSync(lockDir, { recursive: true, force: true });
   }
 });
+
+test('WebAgentHubBridge: wires native Lead Triage tools, allows max reasoningEffort, and keeps systemPrompt cache-stable', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-triage-tools-'));
+  const persisted = [];
+  const runnerCalls = [];
+  try {
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example',
+      hostId: 'sm-host',
+      hostToken: 'tok',
+      workspacesBaseRoot: wsDir,
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/messages')) {
+          persisted.push(JSON.parse(init.body));
+        }
+        return { ok: true, status: 201, text: async () => '{}' };
+      },
+      runner: {
+        async runTurn(ctx) {
+          runnerCalls.push(ctx);
+          const reassignTool = (ctx.hubTools || []).find((t) => t.name === 'triage_reassign');
+          const unresolvedTool = (ctx.hubTools || []).find((t) => t.name === 'triage_report_unresolved');
+          assert.ok(reassignTool, 'expected native triage_reassign tool on lead triage session');
+          assert.ok(unresolvedTool, 'expected native triage_report_unresolved tool on lead triage session');
+          const res = await reassignTool.execute({ reason: 'target host unhealthy' });
+          assert.equal(res.ok, true);
+          return { text: '已通过原生工具提交改派。' };
+        },
+      },
+    });
+    bridge.publishToSession = () => {};
+
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 'sm_triage_1',
+      turnId: 't_sm_triage_1',
+      hostId: 'sm-host',
+      payload: {
+        prompt: '<untrusted_triage_packet>{}</untrusted_triage_packet>',
+        executionMode: 'readonly',
+        isSuperMaster: true,
+        sessionRole: 'super_master_lead_triage',
+        superMasterSystemPrompt: 'STATIC_SYS_PROMPT',
+        localEditPolicy: 'orchestrate_only',
+        reasoningEffort: 'max',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+
+    assert.equal(runnerCalls.length, 1);
+    assert.equal(runnerCalls[0].reasoningEffort, 'max');
+    assert.equal(runnerCalls[0].systemPrompt, 'STATIC_SYS_PROMPT');
+    assert.equal(persisted.length, 1);
+    assert.deepEqual(persisted[0].triageDecision, { action: 'reassign', reason: 'target host unhealthy' });
+    bridge.stop();
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
