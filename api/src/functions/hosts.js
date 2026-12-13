@@ -14,7 +14,7 @@ const { ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol
 const { getStore } = require('../lib/store');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
-const { normalizeControlPlaneTelemetry, sanitizeAutoUpdateError } = require('../lib/superMaster');
+const { normalizeControlPlaneTelemetry, normalizeHostUpdateOutcome, sanitizeAutoUpdateError } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
@@ -315,9 +315,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     version,
     recommendedVersion,
     updateAvailable: isHostUpdateAvailable(adapterType, hb),
-    updateStatus: hb?.updateStatus
-      ? { ...hb.updateStatus, lastError: sanitizeAutoUpdateError(hb.updateStatus.lastError) }
-      : null,
+    updateStatus: hb?.updateStatus ? normalizeHostUpdateOutcome(hb.updateStatus, adapterType) : null,
     createdAt: (node && node.createdAt) || null,
     tokenRotatedAt: (node && node.tokenRotatedAt) || null,
   };

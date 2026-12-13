@@ -740,6 +740,23 @@ function sanitizeAutoUpdateError(value) {
   return redact(text.trim(), 160).trimEnd();
 }
 
+function normalizeHostUpdateOutcome(raw, adapterType) {
+  const { lastResult, lastError } = raw;
+  const dshOutcomes = {
+    'deferred-busy': 'deferred',
+    'updated-draining': 'updated',
+    'shell-upgrade-required': 'error',
+    'skipped-failed': 'error',
+  };
+  const result = adapterType === 'dsh' && Object.hasOwn(dshOutcomes, lastResult)
+    ? dshOutcomes[lastResult] : lastResult;
+  return {
+    ...raw,
+    lastResult: UPDATE_RESULTS.has(result) ? result : '',
+    lastError: sanitizeAutoUpdateError(lastError) || (result === 'error' && lastResult !== result ? lastResult : ''),
+  };
+}
+
 function normalizeUpdateTelemetry(raw) {
   const telemetry = {};
   const lastResult = raw.updateLastResult;
@@ -823,7 +840,7 @@ function directoryControlPlane(controlPlane, updateStatus) {
   const telemetryChecked = Date.parse(updateLastCheckedAt);
   const telemetryIsNewer = updateLastResult && Number.isFinite(telemetryChecked)
     && (!Number.isFinite(legacyChecked) || telemetryChecked > legacyChecked);
-  const update = !updateStatus?.lastResult || telemetryIsNewer
+  const update = !current.updateLastResult || telemetryIsNewer
     ? { updateLastResult, updateLastError, updateLastCheckedAt, autoUpdateBlocked }
     : current;
   return update.autoUpdateBlocked === true ? {
@@ -940,7 +957,10 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     directory.agents = directory.agents.map((agent) => agent.online ? agent : ({
       hostId: agent.hostId,
       online: false,
-      controlPlane: pick(agent.controlPlane, ['autoUpdateBlocked', 'updateLastError']),
+      controlPlane: {
+        autoUpdateBlocked: true,
+        updateLastError: agent.controlPlane.updateLastError || agent.controlPlane.updateLastResult,
+      },
     }));
   }
   if (overBudget()) {
@@ -1545,6 +1565,7 @@ module.exports = {
   normalizeEscalationMeta,
   normalizeControlPlaneTelemetry,
   sanitizeAutoUpdateError,
+  normalizeHostUpdateOutcome,
   directoryControlPlane,
   compactSuperMasterDirectory,
   resolveReadonlyCapability,
