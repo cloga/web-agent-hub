@@ -3,10 +3,10 @@ import { WebAgentHubBridge, buildPeerMessagePrompt } from '../../shared/bridge.m
 import { withAbortSignal } from '../../shared/abortable.mjs';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
-import { mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
+import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.70';
+export const RUNTIME_VERSION = '0.2.71';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -903,14 +903,13 @@ export function createCordisRunner(ctx) {
 
 export function startRuntime(ctx, opts = {}) {
   const config = (opts && opts.config && typeof opts.config === 'object') ? opts.config : opts;
-  const env = (opts && opts.env)
-    ? opts.env
-    : (config && config.env
-      ? config.env
-      : mergeWindowsUserEnv(process.env, {
-          prefixes: ['DSH_HUB_', 'WEB_AGENT_HUB_'],
-          requiredKeys: ['DSH_HUB_HOST_TOKEN', 'WEB_AGENT_HUB_HOST_TOKEN'],
-        }));
+  const env = config.env
+    ? (opts.env || config.env)
+    : mergeWindowsUserEnv(opts.env || process.env, {
+        prefixes: ['DSH_HUB_', 'WEB_AGENT_HUB_', 'HUB_GITHUB_'],
+        requiredKeys: ['DSH_HUB_HOST_TOKEN', 'WEB_AGENT_HUB_HOST_TOKEN'],
+        requiredAllKeys: GITHUB_USER_ENV_KEYS,
+      });
   const hubUrl = String(opts.hubUrl || config.hubUrl || env.DSH_HUB_URL || env.WEB_AGENT_HUB_URL || '').trim();
   const hostId = opts.hostId || config.hostId || env.DSH_HUB_HOST_ID || env.WEB_AGENT_HUB_HOST_ID || 'home-pc';
   const hostToken = opts.hostToken || config.hostToken || env.DSH_HUB_HOST_TOKEN || env.WEB_AGENT_HUB_HOST_TOKEN || '';
@@ -980,6 +979,8 @@ export function startRuntime(ctx, opts = {}) {
     WebSocketImpl: opts.WebSocketImpl || config.WebSocketImpl,
     azureAuthController: opts.azureAuthController || config.azureAuthController,
     azureAuthOptions: opts.azureAuthOptions || config.azureAuthOptions,
+    githubAuthController: opts.githubAuthController || config.githubAuthController,
+    githubAuthOptions: { env, ...config.githubAuthOptions, ...opts.githubAuthOptions },
   });
 
   // Real-time App -> Web mirroring for sessions currently bound to a web session

@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const { sanitizeId } = require('./protocol');
 const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
-const { sanitizeGithubAuth, sanitizeGithubConfig } = require('./githubAuth');
+const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const { normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
@@ -1067,6 +1067,11 @@ class MemoryStore {
     const safe = sanitizeGithubConfig(config);
     this.githubConfigs.set(mid, safe);
     return sanitizeGithubConfig(safe);
+  }
+
+  async patchGithubConfig(memberId, patch) {
+    const mid = sanitizeId(memberId);
+    return this.saveGithubConfig(mid, { bindings: {}, ...this.githubConfigs.get(mid), ...patch });
   }
 
   createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
@@ -2609,7 +2614,7 @@ class AzureStorageStore {
     if (!mid) return null;
     try {
       const row = await this.sessionsTable.getEntity('github_config', mid);
-      return sanitizeGithubConfig(JSON.parse(row.payloadJson));
+      return sanitizeStoredGithubConfig(JSON.parse(row.payloadJson));
     } catch (error) {
       if (error.statusCode === 404) return null;
       throw error;
@@ -2625,6 +2630,28 @@ class AzureStorageStore {
       partitionKey: 'github_config', rowKey: mid, payloadJson: JSON.stringify(safe),
     }, 'Replace');
     return safe;
+  }
+
+  async patchGithubConfig(memberId, patch) {
+    await this._ensureInit();
+    const rowKey = sanitizeId(memberId), partitionKey = 'github_config';
+    if (!rowKey) throw new Error('Invalid memberId');
+    for (let attempt = 0; attempt < 8; attempt++) {
+      let row;
+      try { row = await this.sessionsTable.getEntity(partitionKey, rowKey); }
+      catch (error) { if (error.statusCode !== 404) throw error; }
+      const current = row ? sanitizeStoredGithubConfig(JSON.parse(row.payloadJson)) : { bindings: {} };
+      const saved = sanitizeGithubConfig({ ...current, ...patch });
+      const entity = { partitionKey, rowKey, payloadJson: JSON.stringify(saved) };
+      try {
+        if (row) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: row.etag });
+        else await this.sessionsTable.createEntity(entity);
+        return saved;
+      } catch (error) {
+        if (error.statusCode !== (row ? 412 : 409)) throw error;
+      }
+    }
+    throw new Error('Concurrent GitHub configuration update exceeded retries.');
   }
 
   async getAzureConfig(memberId) {

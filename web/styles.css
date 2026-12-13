@@ -207,7 +207,7 @@
   background: var(--surface);
 }
 .azure-auth-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
-.azure-auth-dialog a.auth-button { display: inline-flex; align-items: center; box-sizing: border-box; }
+:is(.auth-settings, .azure-auth-dialog) a.auth-button { display: inline-flex; align-items: center; box-sizing: border-box; text-decoration: none; }
 .azure-device-code { font-size: 26px; letter-spacing: 2px; overflow-wrap: anywhere; }
 .azure-auth-dialog [hidden] { display: none; }
 .github-settings-dialog .section-row h3 { margin: 0; }

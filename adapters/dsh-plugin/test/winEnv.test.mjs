@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeWindowsUserEnv, parseRegQueryEnvOutput } from '../../shared/winEnv.mjs';
+import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv, parseRegQueryEnvOutput } from '../../shared/winEnv.mjs';
 
 test('winEnv: parses reg.exe HKCU\\Environment output and merges missing prefixed vars without overwriting existing', () => {
   const sample = [
@@ -52,4 +52,31 @@ test('winEnv: parses reg.exe HKCU\\Environment output and merges missing prefixe
   );
   assert.equal(called, 1);
   assert.equal(fast.DSH_HUB_HOST_TOKEN, 'already_present');
+});
+
+test('winEnv: an inherited host token does not hide missing GitHub variables', () => {
+  for (const prefix of ['COPILOT_HUB_', 'DSH_HUB_']) {
+    const tokenKey = `${prefix}HOST_TOKEN`;
+    let scans = 0;
+    const options = {
+      prefixes: [prefix, 'HUB_GITHUB_'], requiredKeys: [tokenKey], requiredAllKeys: GITHUB_USER_ENV_KEYS,
+      platform: 'win32',
+      execFileSyncImpl() {
+        scans++;
+        return `    ${tokenKey}    REG_SZ    registry\n`
+          + '    hub_github_oauth_client_id    REG_SZ    Iv1.fromRegistry\n'
+          + '    HUB_GITHUB_REPO_PROFILES_JSON    REG_SZ    {"example/*":"work"}';
+      },
+    };
+    const base = { [tokenKey]: 'inherited' };
+    assert.deepEqual(mergeWindowsUserEnv(base, options), {
+      ...base, HUB_GITHUB_OAUTH_CLIENT_ID: 'Iv1.fromRegistry', HUB_GITHUB_REPO_PROFILES_JSON: '{"example/*":"work"}',
+    });
+    const withClient = { ...base, hub_github_oauth_client_id: 'Ov23liInherited' };
+    const complete = mergeWindowsUserEnv(withClient, options);
+    assert.equal(complete.HUB_GITHUB_OAUTH_CLIENT_ID, 'Ov23liInherited');
+    mergeWindowsUserEnv(complete, options);
+    mergeWindowsUserEnv(base, { ...options, platform: 'linux' });
+    assert.equal(scans, 2);
+  }
 });

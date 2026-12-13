@@ -528,6 +528,7 @@ test('bridge: sends copilot-cli heartbeat with models, workspaceTree, machine, a
       COPILOT_HUB_HOST_TOKEN: 'tok_123',
       COPILOT_HUB_DISPLAY_NAME: '个人 Copilot',
       COPILOT_HUB_MACHINE: 'WORKSTATION-01',
+      HUB_GITHUB_OAUTH_CLIENT_ID: 'Iv1.exampleApp',
       COPILOT_SESSION_STATE_ROOT: path.join(root, 'session-state'),
       COPILOT_HUB_WORKSPACES_ROOT: path.join(root, 'workspaces'),
       COPILOT_APP_DB_PATH: path.join(root, 'data.db'),
@@ -535,6 +536,7 @@ test('bridge: sends copilot-cli heartbeat with models, workspaceTree, machine, a
     {
       managedReposRoot: path.join(root, 'managed-repos'),
       azureAuthOptions: { homeDir: root, execute: async () => '[]' },
+      githubAuthOptions: { homeDir: root, execute: async () => '{"hosts":{}}' },
       fetchImpl: async (url, opts) => {
         requests.push({ url, body: JSON.parse(opts.body) });
         return { ok: true, json: async () => ({ ok: true }) };
@@ -551,6 +553,8 @@ test('bridge: sends copilot-cli heartbeat with models, workspaceTree, machine, a
   t.after(() => { bridge.stop(); isolated.stop(); });
   assert.equal(isolated.hostToken, '');
   assert.equal(isolated.hostId, 'copilot-pc');
+  assert.equal(bridge.githubAuth.getCached().deviceLoginConfigured, true);
+  assert.equal(bridge.githubAuth.getCached().supportsRemoteClientId, true);
 
   await bridge.sendHeartbeat();
   assert.equal(requests.length, 1);
