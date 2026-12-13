@@ -159,6 +159,9 @@ test('cache gate compares per-asset versions across unstaged, staged and committ
   git('add', '.');
   git('-c', 'user.name=Guardrail Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'baseline');
   const baseRef = git('rev-parse', 'HEAD');
+  for (const length of [40, 64]) {
+    assert.equal(verifyCacheBusting({ repoRoot: root, baseRef: '0'.repeat(length) }).reason, 'no comparable base commit');
+  }
   git('update-ref', 'refs/remotes/origin/main', baseRef);
   const check = (options = {}) => verifyCacheBusting({ repoRoot: root, baseRef, ...options });
   assert.deepEqual(check().checkedAssets, []);
@@ -185,6 +188,7 @@ test('cache gate compares per-asset versions across unstaged, staged and committ
   git('-c', 'user.name=Guardrail Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'update assets');
   assert.equal(check().checkedAssets.length, 6);
   assert.equal(check({ baseRef: '' }).baseRef, baseRef);
+  assert.equal(check({ baseRef: '0'.repeat(40) }).baseRef, baseRef);
   assert.throws(() => check({ baseRef: 'not-a-commit' }), /baseline is not a commit/);
   assert.equal(check({ git: path.join(root, 'nonexistent-git') }).reason, 'Git executable unavailable');
   git('update-ref', '-d', 'refs/remotes/origin/main');

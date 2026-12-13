@@ -71,7 +71,7 @@ test('PR CI is hosted and has no deployment trust', () => {
   const ci = read('.github/workflows/ci.yml');
   const runners = [...ci.matchAll(/^\s+runs-on:\s*(.+)$/gm)].map(([, runner]) => runner.trim());
   assert.ok(runners.length > 0);
-  assert.ok(runners.every((runner) => ['ubuntu-latest', 'windows-latest'].includes(runner)));
+  assert.ok(runners.every((runner) => ['ubuntu-24.04', 'windows-latest'].includes(runner)));
   assert.match(ci, /^\s+pull_request:$/m);
   assert.doesNotMatch(ci, /\b(?:pull_request_target|secrets|self-hosted|id-token|write)\b/);
   assert.doesNotMatch(ci, /^ {0,6}\S.*\brunner\./m, 'runner context is only available to steps');

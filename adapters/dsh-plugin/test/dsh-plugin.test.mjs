@@ -2829,8 +2829,9 @@ test('deliverables in git repos: skips clean/tracked repo docs (md/html/yml) upd
     // 2. Dirty tracked web/html source edit -> should NOT be auto-attached as a deliverable
     fs.writeFileSync(path.join(repoDir, 'web', 'index.html'), '<html>v2 edited</html>\n');
 
-    // 3. Dirty tracked binary deliverable -> SHOULD still be collected
+    // 3. Stage the tracked binary edit so Git reports it independently of worktree stat detection.
     fs.writeFileSync(path.join(repoDir, 'reports', 'deck.docx'), 'docx-v2-updated');
+    execFileSync('git', ['add', 'reports/deck.docx'], { cwd: repoDir, stdio: 'ignore' });
 
     // 4. Newly created untracked markdown report -> SHOULD be collected
     fs.mkdirSync(path.join(repoDir, 'output'), { recursive: true });

@@ -154,6 +154,7 @@ export function verifyCacheBusting({
   baseRef = process.env.REPO_GUARDRAILS_BASE || '',
   git = 'git',
 } = {}) {
+  if (/^0{40,64}$/.test(baseRef)) baseRef = '';
   const versions = cacheVersions(fs.readFileSync(path.join(repoRoot, 'web', 'index.html'), 'utf8'), true);
   const staticOnly = (reason) => ({ mode: 'static', reason, checkedAssets: [] });
   if (!fs.existsSync(path.join(repoRoot, '.git'))) return staticOnly('no Git metadata');

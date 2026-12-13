@@ -473,15 +473,20 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
 
 test('resolveGhExecutable finds Windows gh.exe in standard install locations even when PATH is empty', (t) => {
   const root = fixture(t);
+  // Translate simulated Windows paths at the fixture filesystem boundary.
+  const nativePath = (file) => path.normalize(file.replaceAll('\\', '/'));
+  const fsImpl = {
+    statSync: (file) => fs.statSync(nativePath(file)),
+    accessSync: (file, mode) => fs.accessSync(nativePath(file), mode),
+    readdirSync: (dir, options) => fs.readdirSync(nativePath(dir), options),
+  };
+  const resolveWindowsGh = (env) => resolveGhExecutable({ platform: 'win32', env, fsImpl });
   const progFiles = path.join(root, 'Program Files');
   const ghStandard = path.join(progFiles, 'GitHub CLI', 'gh.exe');
   fs.mkdirSync(path.dirname(ghStandard), { recursive: true });
   fs.writeFileSync(ghStandard, 'stub');
-  const foundStandard = resolveGhExecutable({
-    platform: 'win32',
-    env: { PATH: '', ProgramFiles: progFiles },
-  });
-  assert.equal(foundStandard.command.toLowerCase(), ghStandard.toLowerCase());
+  const foundStandard = resolveWindowsGh({ PATH: '', ProgramFiles: progFiles });
+  assert.equal(foundStandard.command, path.win32.normalize(ghStandard));
 
   const localAppData = path.join(root, 'LocalAppData');
   const olderBundled = path.join(localAppData, 'copilot-desktop-gh-2.60.0', 'gh.exe');
@@ -490,15 +495,11 @@ test('resolveGhExecutable finds Windows gh.exe in standard install locations eve
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, 'stub');
   }
-  const foundBundled = resolveGhExecutable({
-    platform: 'win32',
-    env: { PATH: '', LOCALAPPDATA: localAppData },
-  });
-  assert.equal(foundBundled.command.toLowerCase(), newerBundled.toLowerCase());
+  const foundBundled = resolveWindowsGh({ PATH: '', LOCALAPPDATA: localAppData });
+  assert.equal(foundBundled.command, path.win32.normalize(newerBundled));
 
-  const fallback = resolveGhExecutable({
-    platform: 'win32',
-    env: { PATH: '', ProgramFiles: path.join(root, 'empty'), LOCALAPPDATA: path.join(root, 'empty-local') },
+  const fallback = resolveWindowsGh({
+    PATH: '', ProgramFiles: path.join(root, 'empty'), LOCALAPPDATA: path.join(root, 'empty-local'),
   });
   assert.equal(fallback.command, 'gh.exe');
 });
