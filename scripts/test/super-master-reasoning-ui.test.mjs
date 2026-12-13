@@ -122,8 +122,14 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
             }],
           },
         }));
-        await page.route('**/api/me', (route) => route.fulfill({
-          json: { member: { memberId: 'owner-1', displayName: 'Owner', role: 'owner' } },
+        await page.route('**/api/auth/me', (route) => route.fulfill({
+          json: {
+            authenticated: true,
+            member: { memberId: 'owner-1', displayName: 'Owner', role: 'owner' },
+          },
+        }));
+        await page.route('**/api/sessions/sm-1/queue**', (route) => route.fulfill({
+          json: { queued: [], active: [] },
         }));
         await page.route('**/api/realtime/negotiate**', (route) => route.fulfill({
           status: 503,
