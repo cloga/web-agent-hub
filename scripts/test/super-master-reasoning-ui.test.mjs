@@ -32,18 +32,20 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
           status: 503,
           json: { error: 'disabled in ui test' },
         }));
-        await page.route('**/api/super-master/policy', async (route) => {
+        await page.route('**/api/super-master/**', async (route) => {
           const req = route.request();
-          if (req.method() === 'PUT') {
-            const body = req.postDataJSON();
-            policyPuts.push(body);
-            savedPolicy = { ...savedPolicy, ...body };
+          const url = new URL(req.url());
+          if (url.pathname.endsWith('/policy')) {
+            if (req.method() === 'PUT') {
+              const body = req.postDataJSON();
+              policyPuts.push(body);
+              savedPolicy = { ...savedPolicy, ...body };
+            }
+            await route.fulfill({ json: { ok: true, policy: savedPolicy, activeGuardCount: 0 } });
+            return;
           }
-          await route.fulfill({ json: { ok: true, policy: savedPolicy, activeGuardCount: 0 } });
+          await route.fulfill({ json: { ok: true, workOrders: [], items: [], policy: savedPolicy, tasks: [] } });
         });
-        await page.route('**/api/super-master/**', (route) => route.fulfill({
-          json: { ok: true, workOrders: [], items: [], policy: savedPolicy, tasks: [] },
-        }));
         await page.route('**/api/sessions/sm-1/queue**', (route) => route.fulfill({
           json: { queued: [], active: [] },
         }));
@@ -91,18 +93,21 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         assert.equal(await page.locator('#sm-reasoning-picker').evaluate((el) => el.classList.contains('hidden')), true);
 
         // 3. Add a Super Master session to uxFixture and click the sidebar .sm-entry-btn to select it
-        await page.evaluate(() => {
+        const diag = await page.evaluate(() => {
           const { state, renderSessions } = window.uxFixture;
+          state.member = { memberId: 'owner-1', displayName: 'Owner', role: 'owner' };
           state.hosts = [{
             hostId: 'host-1',
             displayName: 'Probe Copilot',
             adapterType: 'copilot-cli',
             online: true,
+            workspaceTree: [],
             models: [{ id: 'gpt-5', name: 'GPT-5' }],
           }];
           state.sessions.unshift({
             sessionId: 'sm-1',
             hostId: 'host-1',
+            memberId: 'owner-1',
             title: 'Super Master',
             kind: 'direct',
             isSuperMaster: true,
@@ -113,7 +118,15 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
           const entryBtn = document.querySelector('.sm-entry-btn');
           if (!entryBtn) throw new Error('Missing .sm-entry-btn in sidebar');
           entryBtn.click();
+          const picker = document.getElementById('sm-reasoning-picker');
+          return {
+            activeSessionId: state.activeSessionId,
+            pickerClass: picker ? picker.className : null,
+            composerClass: document.getElementById('composer-form')?.className || null,
+          };
         });
+        assert.equal(diag.activeSessionId, 'sm-1', `${width}px: expected activeSessionId=sm-1, got ${JSON.stringify(diag)} errors=${JSON.stringify(runtimeErrors)}`);
+        assert.equal(diag.pickerClass?.includes('hidden'), false, `${width}px: picker should not be hidden: ${JSON.stringify(diag)} errors=${JSON.stringify(runtimeErrors)}`);
 
         await page.locator('#sm-reasoning-picker:not(.hidden)').waitFor({ timeout: 8000 });
 
