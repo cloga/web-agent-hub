@@ -96,6 +96,22 @@ function extractHookMcpServerPrefix(toolName) {
   return genericMcp ? genericMcp[1] : '';
 }
 
+function normalizeScopedMcpServerName(serverName, mcpScopeName = '') {
+  const normalized = String(serverName || '').trim().toLowerCase();
+  const scope = String(mcpScopeName || '').trim().toLowerCase();
+  if (scope === 'github-mcp-server' && normalized === 'github') {
+    return 'github-mcp-server';
+  }
+  return normalized;
+}
+
+function isScopedMcpServerMatch(serverName, mcpScopeName = '') {
+  const scope = String(mcpScopeName || '').trim().toLowerCase();
+  if (!scope) return false;
+  const normalized = normalizeScopedMcpServerName(serverName, scope);
+  return Boolean(normalized) && normalized === scope;
+}
+
 function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {}) {
   const reqToolName = String((req && req.toolName) || '').trim();
   if (!reqToolName) return false;
@@ -106,12 +122,18 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {})
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
   if (isAsk) {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) return false;
+    if (req && req.serverName && !isScopedMcpServerMatch(req.serverName, mcpScopeName)) {
+      return false;
+    }
     const mcpPrefix = extractHookMcpServerPrefix(lowerToolName);
-    if (mcpPrefix && (!mcpScopeName || mcpPrefix !== String(mcpScopeName).trim().toLowerCase())) {
+    if (mcpPrefix && !isScopedMcpServerMatch(mcpPrefix, mcpScopeName)) {
       return false;
     }
   }
-  return isToolAllowedUnderLocalEditPolicy(reqToolName, 'readonly') === true;
+  const effectiveToolName = (req && req.serverName && !extractHookMcpServerPrefix(lowerToolName))
+    ? `${normalizeScopedMcpServerName(req.serverName, mcpScopeName)}-${reqToolName}`
+    : reqToolName;
+  return isToolAllowedUnderLocalEditPolicy(effectiveToolName, 'readonly') === true;
 }
 
 function createTurnTelemetryTracker(startedAt = Date.now()) {
@@ -1272,7 +1294,11 @@ export function createCopilotRunner({
       : readDisabledMcpServers(mcpController.settingsPath);
     const mcpConfigDir = path.resolve(configDir || process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'));
     const mcpScope = scoped ? resolveAskMcpScope(ctx, mcpConfigDir, disabledMcpServers) : null;
-    const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: scoped || disableBuiltinMcps, configDir });
+    if (scoped && mcpScope?.isBuiltin && disableBuiltinMcps) {
+      throw new Error(`Required built-in MCP "${mcpScope.name}" is disabled by host policy.`);
+    }
+    const effectiveDisableBuiltinMcps = disableBuiltinMcps || (scoped && !(mcpScope && mcpScope.isBuiltin));
+    const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: effectiveDisableBuiltinMcps, configDir });
     const env = (isAsk || ctx.azureConfigDir || ctx.githubConfigDir) ? taskEnvironment(ctx) : undefined;
     const createClient = () => {
       const client = new CopilotClient(buildCopilotClientOptions(mod, {
@@ -1289,7 +1315,7 @@ export function createCopilotRunner({
       return { client, configDirectory: isAsk ? fs.mkdtempSync(path.join(os.tmpdir(), 'hub-copilot-scope-')) : '' };
     };
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
-      copilotBin, mcpConfigDir, scoped || disableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
+      copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
       ctx.githubConfigDir, ctx.azureConfigDir,
       createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex'),
@@ -1488,7 +1514,7 @@ export function createCopilotRunner({
             }
             if (isAsk && (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(reqToolName.toLowerCase())
               || reqKind === 'custom-tool' || (reqKind === 'mcp'
-              && (!mcpScope.name || String(req.serverName || '').toLowerCase() !== mcpScope.name.toLowerCase())))) {
+              && !isScopedMcpServerMatch(req.serverName, mcpScope?.name)))) {
               logAndRecordDenial({
                 phase: 'permission_request',
                 kind: reqKind || 'unknown',
@@ -1609,10 +1635,10 @@ export function createCopilotRunner({
             lifecycleTimeoutMs,
             'Scoped Copilot MCP verification timed out',
           );
-          if (configured.servers.some(({ name, enabled }) => enabled && name !== mcpScope.name)) {
+          if (configured.servers.some(({ name, enabled }) => enabled && !isScopedMcpServerMatch(name, mcpScope.name))) {
             throw new Error('Copilot reported an enabled MCP server outside the requested scope.');
           }
-          if (mcpScope.name && !configured.servers.some(({ name, enabled }) => enabled && name === mcpScope.name)) {
+          if (mcpScope.name && !configured.servers.some(({ name, enabled }) => enabled && isScopedMcpServerMatch(name, mcpScope.name))) {
             throw new Error(`Required MCP "${mcpScope.name}" is not enabled in the Copilot session.`);
           }
         }
