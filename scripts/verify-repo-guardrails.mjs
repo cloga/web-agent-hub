@@ -178,7 +178,7 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
   const top = runGit('rev-parse', '--show-toplevel');
   if (top.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
   if (top.status !== 0) throw new Error(`Public root git rev-parse --show-toplevel failed: ${top.stderr.trim()}`);
-  const topLevel = top.stdout.trim();
+  const topLevel = top.stdout.replace(/\r?\n$/, '');
   if (!path.isAbsolute(topLevel) || path.relative(fs.realpathSync(workTree), fs.realpathSync(topLevel)) !== '') {
     throw new Error(`Public root Git worktree mismatch: expected ${workTree}, found ${topLevel}`);
   }
@@ -206,8 +206,36 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
     throw new Error('Public root HEAD commit is unreadable: HEAD must be a regular file');
   }
   const rawHead = fs.readFileSync(headPath, 'utf8').replace(/\r?\n$/, '');
-  const symbolic = /^ref: ([^\r\n]+)$/.exec(rawHead);
-  const name = symbolic?.[1];
+  const refFormat = runGit('rev-parse', '--show-ref-format');
+  if (refFormat.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+  const backend = refFormat.stdout.replace(/\r?\n$/, '');
+  if (refFormat.status !== 0 || (backend !== 'files' && backend !== 'reftable')) {
+    throw new Error('Public root HEAD commit is unreadable: cannot determine Git reference backend');
+  }
+
+  let name;
+  let detachedHead;
+  if (backend === 'reftable') {
+    // The on-disk HEAD is a placeholder; inspect the first hop stored in the table.
+    if (rawHead !== 'ref: refs/heads/.invalid') {
+      throw new Error('Public root HEAD commit is unreadable: invalid reftable HEAD placeholder');
+    }
+    const firstHop = runGit('symbolic-ref', '--quiet', '--no-recurse', 'HEAD');
+    if (firstHop.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+    if (firstHop.status === 0) {
+      name = firstHop.stdout.replace(/\r?\n$/, '');
+      if (!name) throw new Error('Public root HEAD commit is unreadable: empty reftable HEAD reference');
+    } else if (firstHop.status === 1) {
+      const oid = runGit('rev-parse', '--verify', '--quiet', 'HEAD');
+      if (oid.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+      if (oid.status === 0) detachedHead = oid.stdout.replace(/\r?\n$/, '');
+    } else {
+      throw new Error(`Public root HEAD commit is unreadable: cannot read reftable HEAD: ${firstHop.stderr.trim()}`);
+    }
+  } else {
+    name = /^ref: ([^\r\n]+)$/.exec(rawHead)?.[1];
+    detachedHead = rawHead;
+  }
   if (name) {
     if (!name.startsWith('refs/heads/')) {
       throw new Error(`Public root HEAD commit is unreadable: symbolic HEAD does not name a local branch (${name})`);
@@ -220,7 +248,7 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
     if (branch.status !== 0 || branch.stdout.replace(/\r?\n$/, '') !== name) {
       throw new Error(`Public root HEAD commit is unreadable: unexpected symbolic ref chain for ${name}`);
     }
-  } else if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(rawHead)) {
+  } else if (!detachedHead || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(detachedHead)) {
     throw new Error('Public root HEAD commit is unreadable: no valid detached HEAD SHA');
   }
 
@@ -229,7 +257,7 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
   if (head.status !== 0 && head.status !== 1) {
     throw new Error(`Public root git rev-parse HEAD^{commit} failed: ${head.stderr.trim()}`);
   }
-  if (!name && (head.status !== 0 || head.stdout.trim() !== rawHead.toLowerCase())) {
+  if (!name && (head.status !== 0 || head.stdout.replace(/\r?\n$/, '') !== detachedHead.toLowerCase())) {
     throw new Error('Public root HEAD commit is unreadable: detached HEAD does not identify a commit');
   }
   if (name && head.status === 1) {
