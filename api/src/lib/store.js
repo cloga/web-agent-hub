@@ -840,8 +840,8 @@ class MemoryStore {
         hostWatermarks: {},
         previousSessionId: sanitizeId(previousSessionId),
         handoverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
-        sessionRole: sessionRole === 'super_master_verifier' ? sessionRole : 'super_master',
-        ...(sessionRole === 'super_master_verifier' ? {
+        sessionRole: ['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? sessionRole : 'super_master',
+        ...(['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? {
           hidden: true, localEditPolicy: 'orchestrate_only',
           parentSuperMasterSessionId: sanitizeId(parentSuperMasterSessionId),
           targetWorkOrderId: sanitizeId(targetWorkOrderId),
@@ -939,7 +939,7 @@ class MemoryStore {
     return existed;
   }
 
-  async createWorkOrder(roomId, workOrder) {
+  async createWorkOrder(roomId, workOrder, { ifAbsent = false } = {}) {
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrder && workOrder.workOrderId) || `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
@@ -955,6 +955,7 @@ class MemoryStore {
       roomMap = new Map();
       this.workOrders.set(rid, roomMap);
     }
+    if (ifAbsent && roomMap.has(wid)) return null;
     roomMap.set(wid, JSON.parse(JSON.stringify(record)));
     return JSON.parse(JSON.stringify(record));
   }
@@ -2178,8 +2179,8 @@ class AzureStorageStore {
         hostWatermarks: {},
         previousSessionId: sanitizeId(previousSessionId),
         handoverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
-        sessionRole: sessionRole === 'super_master_verifier' ? sessionRole : 'super_master',
-        ...(sessionRole === 'super_master_verifier' ? {
+        sessionRole: ['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? sessionRole : 'super_master',
+        ...(['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? {
           hidden: true, localEditPolicy: 'orchestrate_only',
           parentSuperMasterSessionId: sanitizeId(parentSuperMasterSessionId),
           targetWorkOrderId: sanitizeId(targetWorkOrderId),
@@ -2368,7 +2369,7 @@ class AzureStorageStore {
     return JSON.parse(raw);
   }
 
-  async createWorkOrder(roomId, workOrder) {
+  async createWorkOrder(roomId, workOrder, { ifAbsent = false } = {}) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrder && workOrder.workOrderId) || `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -2380,13 +2381,19 @@ class AzureStorageStore {
       createdAt: (workOrder && workOrder.createdAt) || now,
       updatedAt: now,
     });
-    await this.sessionsTable.upsertEntity({
+    const entity = {
       partitionKey: `wo_${rid}`,
       rowKey: wid,
       roomId: rid,
       updatedAt: now,
       ...await this._packWorkOrderPayload(record),
-    }, 'Replace');
+    };
+    if (ifAbsent) {
+      try { await this.sessionsTable.createEntity(entity); } catch (error) {
+        if (error.statusCode === 409) return null;
+        throw error;
+      }
+    } else await this.sessionsTable.upsertEntity(entity, 'Replace');
     return record;
   }
 

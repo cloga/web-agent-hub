@@ -1,0 +1,35 @@
+# Work-order Lead Triage
+
+- verified_at: 2026-12-13
+- recheck_trigger: changing the work-order store, pending-turn durability, or human escalation policy
+- related_assets: `api/src/lib/humanBoundaryGate.js`, `api/src/lib/leadTriage.js`, Decision Inbox
+
+[Azure Table design patterns](https://docs.azure.cn/en-us/storage/tables/table-storage-design-patterns)
+describe the limits of partition-scoped writes. Reuse the work-order conditional
+mutation to claim each round and the existing pending-turn queue with a stable
+turn ID. An uncertain dispatch must never create a new round. Queue delivery
+does not count as an investigation: both exhaustion aliases require structured
+results bound to the completed lead turns, not verifier-supplied claims.
+An online original host vetoes an all-offline verdict even when its heartbeat
+omits the repository workspace. Previously recorded legacy human decisions,
+including escalated `reworkFailed` records without a tier, remain readable. A missing result
+or owner closes silently rather than
+creating an actionable card or leaving a permanent active badge.
+
+[AutoGen termination conditions](https://microsoft.github.io/autogen/stable/user-guide/agentchat-user-guide/tutorial/termination.html)
+separate failure events from termination policy. Here the ledger owns a two-round
+budget across turns; failing verification or trying a different host does not
+reset that budget. A recovery request can reassign only the current order,
+using the existing same-repository continuation, dispatch, and ACL gates, with
+one atomic reservation on the source order for both manual and automatic
+continuations, including cross-room dispatch. The destination row is create-only.
+Retries reuse its frozen session and turn IDs; a stored acknowledgement prevents
+redelivery. Timeout recovery follows the reserved child across rooms after
+durable delivery instead of generating another continuation.
+Before delivery and host queue claim, recheck the caller's and original
+creator's access to the frozen source and replacement nodes and workspaces.
+Keep the internal queue and human decision projection separate.
+
+The regression tests enforce the allowlist, directory proof, replay/concurrency
+ownership and the absence of an action card for internal triage. An external
+orchestrator, new table, and generic failure-to-alert fallback are out of scope.

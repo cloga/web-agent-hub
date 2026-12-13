@@ -45,6 +45,7 @@ const {
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
 const { scanSuperMasterProactive } = require('../lib/superMasterProactive');
 const {
   getSuperMasterCadence, setSuperMasterCadence,
@@ -155,6 +156,9 @@ async function resolveSuperMasterCaller(request, store, { body = null, requireSo
   if (sanitizeId(smSession.hostId) !== sanitizeId(hostAuth.hostId)) {
     return { ok: false, status: 403, code: 'HOST_MISMATCH', error: '调用宿主机与 Super Master 会话承载宿主不一致。' };
   }
+  if (smSession.sessionRole === LEAD_TRIAGE_ROLE) {
+    return { ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Lead triage is limited to its bound work order.' };
+  }
   if (smSession.sessionRole === VERIFIER_ROLE) {
     const bound = await store.getWorkOrder(smSession.targetWorkOrderRoomId, smSession.targetWorkOrderId);
     if (!allowVerifier || !bound || bound.verificationRunId !== smSession.verificationRunId
@@ -224,7 +228,7 @@ const PENDING_WORK_ORDER_VERIFICATIONS = new Set(['pending_verification', 'prepa
 async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions) {
   const sessions = allSessions || await store.listSessionsForMember(member.memberId, member.role === 'owner');
   const accessibleSessions = sessions.filter((session) => (
-    session.sessionRole !== VERIFIER_ROLE && canMemberAccessSessionRecord(member, session, nodeMap)
+    ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole) && canMemberAccessSessionRecord(member, session, nodeMap)
   ));
   const workOrdersByOwner = await Promise.all(
     accessibleSessions.filter((session) => session.kind === 'room' || session.isSuperMaster).map(async (ownerSession) => ({

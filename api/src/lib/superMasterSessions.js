@@ -35,7 +35,7 @@ async function withSuperMasterLease(store, sessionId, action, { waitMs = 0 } = {
 
 async function loadSuperMasterActiveWorkOrders(store, member, nodeMap) {
   const owners = (await store.listSessionsForMember(member.memberId, true)).filter((s) => (
-    (s.kind === 'room' || s.isSuperMaster) && s.sessionRole !== 'super_master_verifier'
+    (s.kind === 'room' || s.isSuperMaster) && !s.hidden && s.sessionRole !== 'super_master_verifier'
     && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
   ));
   const lists = await Promise.all(owners.map(async (owner) => (
@@ -197,7 +197,7 @@ async function failoverSuperMasterHost(store, session, member, hostMap, nodeMap,
 
 async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
   const authorized = (next) => next && next.memberId === member.memberId && next.isSuperMaster
-    && next.sessionRole !== 'super_master_verifier'
+    && !next.hidden && next.sessionRole !== 'super_master_verifier'
     && canMemberAccessSession(member, next, nodeMap.get(next.hostId) || null, nodeMap);
   const successorId = session.nextSessionId || session.rolloverTargetId;
   if (successorId) {

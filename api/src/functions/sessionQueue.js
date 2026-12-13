@@ -52,6 +52,26 @@ async function isReadonlyWatchSession(store, session) {
 
 async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false) {
   if (await isReadonlyWatchSession(store, session)) return null;
+  const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, canAccessLeadTriage,
+    leadContinuationAuthorized } = require('../lib/leadTriage');
+  const { canAccessContinuation } = require('../lib/workOrderContinuation');
+  let triageOrder = null;
+  let workOrder = null;
+  if (session.sessionRole === LEAD_TRIAGE_ROLE) {
+    if (session.archivedAt || !session.isSuperMaster || envelope?.turnId !== `t_${session.sessionId}`
+      || envelope?.payload?.executionMode !== 'readonly' || envelope.payload.autoApprove !== false
+      || envelope.payload.localEditPolicy !== 'orchestrate_only' || envelope.payload.isSuperMaster !== true) return null;
+    triageOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
+    if (triageOrder?.triageState !== LEAD_TRIAGE || triageOrder.verificationStatus !== LEAD_TRIAGE
+      || triageOrder.triageWakeSessionId !== session.sessionId || triageOrder.stoppedAt || triageOrder.humanResolvedAt
+      || triageOrder.supersededBy || triageOrder.pendingHumanApproval) return null;
+  }
+  if (session.workOrderRoomId && session.workOrderId && targetHostId) {
+    workOrder = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
+    if (!workOrder) return null;
+    if (workOrder?.automationMeta?.kind === LEAD_TRIAGE_CONTINUATION
+      && !await leadContinuationAuthorized(store, workOrder.automationMeta, targetHostId, workOrder)) return null;
+  }
   if (session.sessionRole === VERIFIER_ROLE) {
     if (!allowLiveVerifier || session.archivedAt || !session.isSuperMaster || !session.verificationRunId
       || envelope?.turnId !== sanitizeId(`t_${session.verificationRunId}`)
@@ -66,6 +86,14 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (!member) return null;
   const nodes = await store.listAgentNodes();
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  if (triageOrder && !await canAccessLeadTriage(store, member, session, triageOrder, nodeMap)) return null;
+  if (workOrder?.continuationOf) {
+    const snapshot = workOrder.configSnapshot?.nodes?.[targetHostId];
+    if (!snapshot || (session.workspaceId || '') !== (snapshot.workspaceId || '')
+      || (session.workspacePath || '') !== (snapshot.workspacePath || '')
+      || !await canAccessContinuation(store, member, workOrder.continuationOf, workOrder.pivotRoot,
+        { ...snapshot, kind: 'direct', hostId: targetHostId }, nodeMap, workOrder)) return null;
+  }
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) return null;
   if (targetHostId && !canMemberAccessSession(member, { ...session, kind: 'direct', hostId: targetHostId },
     nodeMap.get(targetHostId) || null, nodeMap)) return null;

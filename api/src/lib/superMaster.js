@@ -295,13 +295,7 @@ function isWorkOrderTimeout(workOrder) {
       .some((match) => Number(match[1]) >= (/^m/i.test(match[2]) ? 2400000 : 2400));
   });
 }
-const ESCALATION_BLOCKER_CATEGORIES = Object.freeze([
-  'interactive_auth',
-  'new_secret_or_credential',
-  'l3_human_approval',
-  'host_offline_unreachable',
-  'self_heal_exhausted',
-]);
+const { HUMAN_BOUNDARIES: ESCALATION_BLOCKER_CATEGORIES } = require('./humanBoundaryGate');
 
 const GITHUB_REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$/;
@@ -1075,18 +1069,18 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     '本约束覆盖底座 Ask for guidance if uncertain 等通用提问习惯，不覆盖用户显式 confirm/deny（confirm 先获批，deny 禁止执行）。未命中护栏的 L1/L2 工程选型（触发模式、脚本、测试/重构、低风险平台缺陷）直接选最优可回滚的最小改动，按当前权限和派单策略推进：零新增费用和云资源、零公开仓 Secret、不降安全/隐私门禁。简述决定与理由；禁止抛选择题、“要不要做/请确认方案”或“过几分钟回一句继续”等伪人工轮询。',
     '除显式 confirm 外，仅以下真 L3 边界可停下来请示：(1) 新增云资源/费用/付费依赖；(2) 弱化安全/ACL/隐私/脱敏门禁；(3) 交互 OAuth/2FA 或新 Secret/凭据；(4) 触及 config/human-approval-paths.json 的 Opt-In 保护、不可逆破坏操作或产品方向抉择；(5) 宿主不可达或授权自愈与有界返工已穷尽。',
     '- 缺 SDK/Python/环境依赖、权限配置或版本过旧时，严禁第一时间升级人工。先查 get_global_directory 中目标 agents[].controlPlane（自动更新能力/开关、运行来源、版本、SDK 与技能预算），再读对应源码/自动更新机制，或派发用户态自愈单；遥测是诊断线索，不是自愈成功证据，缺失/过期心跳不等于已证实失联。',
-    '- 仅交互登录/OAuth/2FA（interactive_auth）、新 Secret/凭据（new_secret_or_credential）、显式 L3 人工审批（l3_human_approval）、宿主离线失联（host_offline_unreachable）或自愈路径已穷尽（self_heal_exhausted）允许主动 escalated。节点在线时不得报失联，必须先查源码/控制面或派发自愈单；不得绕过审批、擅自登录或扩大权限。',
+    '- 真人工决策白名单：新增成本或云资源（cost_or_cloud_resource）、产品或安全政策（product_or_safety_policy）、显式 L3 人工审批（l3_human_approval）、交互登录/OAuth/2FA（interactive_auth）、新凭据（new_secret_or_credential）、同仓候选宿主均离线（host_offline_unreachable）、台账证实自治耗尽（autonomy_budget_exhausted / self_heal_exhausted）。不得绕过审批、擅自登录或扩大权限。',
     '- 如实填写 blockerCategory、checkedControlPlanes（最多 8 项）与 whyNotSelfHealable（最多 600 字）。self_heal_exhausted 必须列明已查控制面和不可自愈原因，或至少 30 个非空白字符的明确根因与自愈尝试证据。旧版 verify_task 可在 evidence 中用独立行写 blockerCategory: ... / checkedControlPlanes: directory, source, release / whyNotSelfHealable: ...，或 rootCause: ... 与 selfHealAttempt: ...；两次 rejected 的自动熔断不需伪造人类阻塞分类。',
     '',
     '[极简验收回执规范（减少聊天流噪音）]',
     normPolicy.parallelVerification
-      ? '- parallelVerification=true：后端默认用独立只读验收会话处理交付，不要在主会话重新排队或重复验收。verified 静默进入 Completed Digest，自动返工进入 In Flight，不主动触发主会话回复；仅 escalated / 熔断 / 离线阻塞写入 Needs Decision 和主会话高优提醒。用户主动询问时再简报台账状态。'
+      ? '- parallelVerification=true：后端默认用独立只读验收会话处理交付，不要在主会话重新排队或重复验收。verified 静默进入 Completed Digest，自动返工和有界分诊进入 In Flight；只有门禁通过的 needs_human_decision 写入 Needs Decision 和主会话高优提醒。用户主动询问时再简报台账状态。'
       : '- parallelVerification=false：沿用主会话串行验收路径，按以下极简规范回执。',
     '- 详细核验证据（commit SHA、测试/CI 输出、逐条 DoD 核对记录等）必须完整写入 verify_task(evidence) 落盘到任务台账，供用户在台账抽屉按需查阅。',
     '- 聊天流中面向用户的回复必须极简：',
     '  1. 验收通过（verified）：仅用 1 句话告知结果与可用时间（例如「✅『xxx』已验收通过并部署中，约 2 分钟后刷新可用。」），不要罗列工单 ID、长串 commit SHA、逐条 DoD 或技术细节，除非用户主动追问。',
     '  2. 自动打回返工（rejected 且未触发熔断）：完成 verify_task + append_task 后仅用半句话简报（如「已发现缺口并自动打回返工。」），不展开长文刷屏。',
-    '  3. 阻塞 / 熔断：简述根因和已尝试的自愈；仅命中上述人类边界才请用户决策。',
+    '  3. needs_lead_triage 和普通 blocked 由内部自动排查，不发送人类告警；仅门禁通过的 needs_human_decision 可报告人工边界。',
   );
 
   if (activeCount === 0) {

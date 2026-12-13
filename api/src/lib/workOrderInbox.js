@@ -1,15 +1,14 @@
 'use strict';
 
+const { hasHumanBoundary } = require('./humanBoundaryGate');
+const { LEAD_TRIAGE } = require('./leadTriage');
+
 const TERMINAL_STATUSES = new Set([
   'done', 'completed', 'partial', 'blocked', 'offline', 'timed_out', 'failed',
   'error', 'stopped', 'cancelled', 'canceled',
 ]);
 const BUCKETS = Object.freeze(['needs_decision', 'in_flight', 'completed_digest']);
 const COUNT_KEYS = { needs_decision: 'needsDecision', in_flight: 'inFlight', completed_digest: 'completedDigest' };
-const HUMAN_BLOCKERS = new Set([
-  'interactive_auth', 'new_secret_or_credential', 'l3_human_approval',
-  'host_offline_unreachable', 'self_heal_exhausted',
-]);
 const FAILURE_STATUSES = new Set(['failed', 'blocked', 'timed_out', 'error']);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -28,12 +27,6 @@ function hasLiveWork(order) {
   return isWorkOrderActive(order) || order.verificationReworkPending === true
     || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)
     || (order.humanDecisions || []).some((decision) => decision.status === 'pending');
-}
-
-function hasHumanBoundary(order) {
-  return order.pendingHumanApproval === true || HUMAN_BLOCKERS.has(order.escalationMeta?.blockerCategory)
-    || (order.verificationStatus === 'escalated' && (Number(order.verificationAttempts) >= 2
-      || order.verificationAlertPending === true || order.escalationMeta?.reworkFailed === true));
 }
 
 function failureReferenceTime(order) {
@@ -56,14 +49,7 @@ function failureReferenceTime(order) {
   return validTimes([order.failureReferenceAt, order.updatedAt, order.createdAt])[0] ?? NaN;
 }
 
-function isRecentFailure(order, now = Date.now()) {
-  const age = Number(now) - failureReferenceTime(order);
-  return FAILURE_STATUSES.has(order.status)
-    && (order.ownerKind === 'super_master' || order.origin === 'super_master' || !!order.dispatchedBySuperMasterSessionId)
-    && Number.isFinite(age) && age >= 0 && age <= DAY_MS;
-}
-
-function classifyWorkOrder(order, now = Date.now()) {
+function classifyWorkOrder(order) {
   const status = String(order.status || 'queued').toLowerCase();
   const verification = order.verificationStatus;
   const terminal = TERMINAL_STATUSES.has(status);
@@ -71,7 +57,9 @@ function classifyWorkOrder(order, now = Date.now()) {
   if (hasLiveWork(order)) return 'in_flight';
   if (order.supersededBy && terminal) return 'completed_digest';
   if (order.humanResolvedAt || order.autoArchivedReason === 'superseded') return 'completed_digest';
-  if (hasHumanBoundary(order) || isRecentFailure(order, now)) return 'needs_decision';
+  if (verification === 'verified' && !order.pendingHumanApproval) return 'completed_digest';
+  if (hasHumanBoundary(order)) return 'needs_decision';
+  if (order.triageState === LEAD_TRIAGE && verification !== 'verified') return 'in_flight';
   return terminal || verification === 'verified' ? 'completed_digest' : 'in_flight';
 }
 
@@ -105,7 +93,7 @@ function projectWorkOrderInbox(orders, now = Date.now()) {
     // Projection hints from an older broadcast must never outlive a new execution.
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionBrief, inboxLabel, ...raw } = order;
     const result = { ...raw };
-    const stopped = !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
+    const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
     if (stopped && isFailedHistory(raw)) {
       const successor = visible.filter((candidate) => {
         if (candidate === order || !(Date.parse(candidate.createdAt) > Date.parse(raw.createdAt))) return false;
@@ -124,6 +112,7 @@ function projectWorkOrderInbox(orders, now = Date.now()) {
     }
     result.bucket = classifyWorkOrder(result, now);
     result.staleEligible = stopped && !hasHumanBoundary(raw)
+      && !(raw.verificationStatus === 'escalated' && Number(raw.verificationAttempts) >= 2)
       && (result.autoArchivedReason === 'stale' || result.autoArchivedReason === 'superseded');
     if (result.autoArchivedReason === 'stale') result.inboxLabel = '历史记录已过期';
     if (result.bucket === 'needs_decision') result.decisionBrief = buildDecisionBrief(result);
@@ -144,11 +133,12 @@ function buildDecisionBrief(order) {
     && (order.escalationMeta?.reworkFailed === true
       || (order.verificationAlertPending === true && Number(order.verificationAttempts) < 2));
   let decisionKind = 'manual_review';
-  if (order.pendingHumanApproval || category === 'l3_human_approval') decisionKind = 'approval_or_choice';
+  if (order.pendingHumanApproval || ['l3_human_approval', 'cost_or_cloud_resource', 'product_or_safety_policy'].includes(category)) decisionKind = 'approval_or_choice';
   else if (['interactive_auth', 'new_secret_or_credential'].includes(category)) decisionKind = 'auth_or_credential';
   else if (category === 'host_offline_unreachable') decisionKind = 'host_offline';
   else if (reworkBlocked) decisionKind = 'timeout_retry';
-  else if (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2) decisionKind = 'circuit_breaker';
+  else if (category === 'autonomy_budget_exhausted'
+    || (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2)) decisionKind = 'circuit_breaker';
   else if (FAILURE_STATUSES.has(order.status) && category !== 'self_heal_exhausted') decisionKind = 'timeout_retry';
   const templates = {
     timeout_retry: ['执行中断', '执行在完成前中断，需要检查当前进度。', '系统无法确认本次执行是否可以安全继续，需要你决定是否重试。', '请先查看执行详情，再到会话中说明是否继续或重试。', 'chat_retry'],
@@ -192,6 +182,8 @@ function workOrderInboxState(order, now = Date.now(), projection = null) {
     staleEligible: projected?.staleEligible === true,
     failureReferenceAt: Number.isFinite(failureReferenceTime(order)) ? new Date(failureReferenceTime(order)).toISOString() : '',
     ...(projected?.decisionBrief ? { decisionBrief: projected.decisionBrief } : {}),
+    ...(projected?.bucket === 'in_flight' && order.triageState === LEAD_TRIAGE
+      ? { triageState: LEAD_TRIAGE, triageReason: order.triageReason || '' } : {}),
     pendingHumanDecision: pending ? {
       requestedByMemberId: pending.memberId, action: pending.action, note: pending.note,
       roomId: order.roomId, idempotencyKey: pending.id,

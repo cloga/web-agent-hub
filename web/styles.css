@@ -9066,6 +9066,7 @@ body.msg-sheet-open {
 .inbox-card.is-needs_decision { border-left: 3px solid var(--danger); }
 .inbox-card h4, .inbox-card p { margin: 0; }
 .inbox-card .sm-ledger-pill { max-width: 100%; white-space: normal; }
+.inbox-triage-badge { color: var(--text-muted); }
 .inbox-summary { color: var(--text); font-size: 13px; line-height: 1.6; }
 .inbox-brief { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 12px; margin: 8px 0; font-size: 13px; line-height: 1.6; }
 .inbox-brief dt { color: var(--text-muted); font-weight: 500; }

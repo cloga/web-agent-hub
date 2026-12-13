@@ -62,13 +62,15 @@ test('focused inbox follows the backend bucket and never labels archived escalat
     [{ bucket: 'completed_digest', autoArchivedReason: 'superseded' }, 'completed_digest', '已由新任务接替'],
     [{ bucket: 'completed_digest', humanResolvedAt: 'resolved' }, 'completed_digest', '人工归档'],
     [{ bucket: 'in_flight', status: 'running' }, 'in_flight', '执行中'],
+    [{ bucket: 'in_flight', triageState: 'needs_lead_triage' }, 'in_flight', '自治排障中'],
+    [{ bucket: 'needs_decision', triageState: 'needs_lead_triage' }, 'in_flight', '自治排障中'],
   ]) {
     inbox.render([{ ...base, ...patch }], { focusWorkOrderId: base.workOrderId });
     assert.equal(inbox.selected, bucket);
     const card = list.children.find((child) => child.dataset.ledgerWoId === base.workOrderId);
     assert.ok(card);
     assert.match(card.children[0].children[1].textContent, new RegExp(label));
-    if (bucket !== 'needs_decision') assert.doesNotMatch(card.children[0].textContent, /需要拍板|需你介入/);
+    if (bucket !== 'needs_decision') assert.doesNotMatch(card.textContent, /为何需你拍板|需要拍板|需你介入/);
     else assert.match(card.textContent, /自动返工.*无法启动/);
   }
 });
@@ -97,9 +99,10 @@ test('counts and rendered projection exclude internal and all recovered sessions
     { workOrderId: 'resolved', humanResolvedAt: 'now', bucket: 'needs_decision', status: 'failed' },
     { workOrderId: 'superseded', autoArchivedReason: 'superseded', supersededByWorkOrderId: 'new', bucket: 'needs_decision', status: 'failed' },
     { workOrderId: 'new', bucket: 'in_flight', status: 'running' },
+    { workOrderId: 'triage', bucket: 'needs_decision', status: 'failed', triageState: 'needs_lead_triage' },
   ];
   assert.deepEqual(JSON.parse(JSON.stringify(context.DecisionInboxCounts(orders))), {
-    needsDecision: 0, inFlight: 1, completedDigest: 2, total: 3,
+    needsDecision: 0, inFlight: 2, completedDigest: 2, total: 4,
   });
 });
 

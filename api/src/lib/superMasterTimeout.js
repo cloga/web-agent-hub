@@ -3,6 +3,9 @@
 const crypto = require('node:crypto');
 const { compareHostCapacity } = require('./hostCapacity');
 const { isWorkOrderTimeout, loadBoundedPivotRoot } = require('./superMaster');
+const { LEAD_TRIAGE, LEAD_TRIAGE_CONTINUATION, leadContinuationAuthorized } = require('./leadTriage');
+const { canMemberAccessSession } = require('./auth');
+const { canAccessContinuation } = require('./workOrderContinuation');
 
 const TIMEOUT_SUGGESTION = '自动超时续跑额度已用尽。任务体量可能过大，建议拆成 2 个独立 PR，先核查残留 worktree 与已交付证据，再处理剩余缺口。';
 const reference = (order) => ({ roomId: order.roomId, workOrderId: order.workOrderId });
@@ -10,13 +13,13 @@ const sameReference = (a, b) => a?.roomId === b?.roomId && a?.workOrderId === b?
 const active = (order) => ['running', 'queued', 'retrying'].includes(order.status)
   || (order.appends || []).some((append) => ['running', 'queued'].includes(append.status));
 
-async function retireTimeout(store, workOrder, replacement, nowMs) {
+async function retireTimeout(store, workOrder, replacement, nowMs, current) {
   const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
-    if (active(latest) || latest.supersededBy) return { abort: true };
+    if (active(latest) || latest.supersededBy || (current && !current(latest))) return { abort: true };
     return { patch: {
       supersededBy: reference(replacement), supersededAt: new Date(nowMs).toISOString(),
       archivedAt: new Date(nowMs).toISOString(), verificationStatus: 'superseded',
-      verificationAlertPending: false, verificationReworkPending: false,
+      verificationAlertPending: false, verificationReworkPending: false, triageState: '',
     } };
   });
   if (result.workOrder.verifierSessionId) {
@@ -26,10 +29,16 @@ async function retireTimeout(store, workOrder, replacement, nowMs) {
   return { handled: true, workOrder: result.workOrder, replacement };
 }
 
-async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member, hosts, dispatch, replacementOrders = [], nowMs = Date.now() }) {
+async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member, hosts, dispatch,
+  replacementOrders = [], nowMs = Date.now(), leadTriageSessionId = '' }) {
   workOrder = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
   if (!workOrder) throw new Error('Timeout continuation source is missing.');
-  if (!isWorkOrderTimeout(workOrder) || workOrder.sessionRole === 'super_master_verifier'
+  const field = leadTriageSessionId ? 'leadTriageContinuation' : 'timeoutContinuation';
+  const current = leadTriageSessionId ? (order) => order?.triageState === LEAD_TRIAGE
+    && order.verificationStatus === LEAD_TRIAGE && order.triageWakeSessionId === leadTriageSessionId
+    && !order.stoppedAt && !order.supersededBy && !order.humanResolvedAt && !order.pendingHumanApproval
+    : null;
+  if (!(current ? current(workOrder) : isWorkOrderTimeout(workOrder)) || workOrder.sessionRole === 'super_master_verifier'
     || ownerSession?.sessionRole === 'super_master_verifier'
     || !['', 'implementation'].includes(workOrder.taskType || workOrder.configSnapshot?.taskType || '')
     || workOrder.configSnapshot?.executionMode === 'readonly'
@@ -39,18 +48,41 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   if (workOrder.supersededBy) return { handled: true, workOrder };
   const root = await loadBoundedPivotRoot(store, workOrder);
   const source = reference(workOrder);
+  const kind = leadTriageSessionId ? LEAD_TRIAGE_CONTINUATION : 'timeout_continuation';
+  const dispatchKey = `${leadTriageSessionId ? 'leadtriage' : 'timeout'}_${crypto.createHash('sha256').update(`${root.roomId}/${root.workOrderId}`).digest('hex').slice(0, 40)}`;
+  const sharedReservation = workOrder.continuationReservation;
+  if (sharedReservation && sharedReservation.key !== `${kind}:${dispatchKey}`) {
+    const ref = sharedReservation.replacement;
+    const child = ref && await store.getWorkOrder(ref.roomId, ref.workOrderId);
+    const repo = workOrder.configSnapshot?.projectRepo?.repo;
+    if (child && sameReference(child, ref) && sameReference(child.continuationOf, source) && !child.stoppedAt && !child.supersededBy
+      && (active(child) || child.verificationStatus === 'verified') && child.configSnapshot?.projectRepo?.repo === repo
+      && (child.automationMeta ? child.automationDispatchComplete : child.continuationDispatchPending !== true)) {
+      const [room, nodes] = await Promise.all([store.getSession(ref.roomId), store.listAgentNodes()]);
+      const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+      const target = child.configSnapshot?.nodes?.[child.targetHostIds?.[0]];
+      if (target && canMemberAccessSession(member, room, nodeMap.get(room?.hostId), nodeMap)
+        && await canAccessContinuation(store, member, source, root, { ...target, kind: 'direct' }, nodeMap, child)) {
+        return retireTimeout(store, workOrder, child, nowMs, current);
+      }
+    }
+    return { handled: true, pending: Boolean(leadTriageSessionId), workOrder };
+  }
   // The caller supplies only ACL-authorized owner sessions and eligible project-scoped hosts.
   const orders = await store.listWorkOrders(workOrder.roomId, 200, { includeAll: true });
   const replacement = [...orders, ...replacementOrders].find((order) => !sameReference(order, source)
-    && sameReference(order.continuationOf, source));
-  if (replacement && root.timeoutContinuation?.state !== 'preparing') {
-    return retireTimeout(store, workOrder, replacement, nowMs);
+    && sameReference(order.continuationOf, source)
+    && (!leadTriageSessionId || (!order.stoppedAt && !order.supersededBy && (active(order) || order.verificationStatus === 'verified')
+      && order.configSnapshot?.projectRepo?.repo === workOrder.configSnapshot?.projectRepo?.repo
+      && (order.automationMeta?.kind !== LEAD_TRIAGE_CONTINUATION || order.automationDispatchComplete))));
+  if (replacement && root[field]?.state !== 'preparing') {
+    return retireTimeout(store, workOrder, replacement, nowMs, current);
   }
-  if (root.timeoutContinuation?.count && !sameReference(root.timeoutContinuation.source, source)) {
+  if (root[field]?.count && !sameReference(root[field].source, source)) {
     return { handled: false, exhausted: true, suggestion: TIMEOUT_SUGGESTION };
   }
-  if (root.timeoutContinuation?.state === 'blocked') {
-    return { handled: false, reason: root.timeoutContinuation.reason };
+  if (root[field]?.state === 'blocked') {
+    return { handled: false, reason: root[field].reason };
   }
   const candidates = hosts.filter((host) => host.online === true && !['failed', 'unhealthy'].includes(host.health)
     && host.sdkAvailable !== false && host.controlPlane?.sdkAvailable !== false
@@ -58,26 +90,30 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   const chosen = candidates.sort((a, b) => compareHostCapacity(a, b) || a.hostId.localeCompare(b.hostId))[0];
   if (!chosen) return { handled: false, reason: 'No healthy authorized project host is online.' };
   const leaseId = crypto.randomUUID();
-  const dispatchKey = `timeout_${crypto.createHash('sha256').update(`${root.roomId}/${root.workOrderId}`).digest('hex').slice(0, 40)}`;
   const claim = await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => {
     if (sameReference(latest, source) && (active(latest) || latest.supersededBy
-      || latest.humanResolvedAt || latest.pendingHumanApproval)) return { abort: true };
-    const previous = latest.timeoutContinuation;
+      || latest.humanResolvedAt || latest.pendingHumanApproval || (current && !current(latest)))) return { abort: true };
+    const previous = latest[field];
     if (previous?.count && (!sameReference(previous.source, source)
       || previous.state !== 'preparing' || previous.leaseUntil > nowMs)) return { abort: true };
-    return { patch: { timeoutContinuation: {
+    return { patch: { [field]: {
       count: 1, source, state: 'preparing', dispatchKey, leaseId, leaseUntil: nowMs + 180000,
       targetHostId: previous?.targetHostId || chosen.hostId,
+      ...(leadTriageSessionId ? { triageSessionId: leadTriageSessionId } : {}),
     } }, result: { claimed: true } };
   });
   if (!claim.result?.claimed) {
-    const current = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
-    return { handled: true, workOrder: current };
+    const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+    return { handled: true, pending: Boolean(current?.(latest)), workOrder: latest };
   }
-  const reservation = claim.workOrder.timeoutContinuation;
+  const reservation = claim.workOrder[field];
+  const automationMeta = { kind, root: reference(root), source,
+    ...(leadTriageSessionId ? { triageSessionId: leadTriageSessionId, dispatchKey } : {}) };
+  if (current && !await leadContinuationAuthorized(store, automationMeta, reservation.targetHostId)) return { handled: false };
   const previousNodes = Object.values(workOrder.configSnapshot?.nodes || workOrder.nodes || {});
   const prompt = [
-    '前次因 2400s 超时中断，请精简步骤、聚焦剩余缺口、优先小步闭环。先检查已完成的 commit/PR/测试，避免重做；必要时拆小步收口。',
+    leadTriageSessionId ? '内部自治分诊已改派同仓库健康节点。先检查已完成的 commit/PR/测试，只处理剩余缺口。'
+      : '前次因 2400s 超时中断，请精简步骤、聚焦剩余缺口、优先小步闭环。先检查已完成的 commit/PR/测试，避免重做；必要时拆小步收口。',
     '保留原仓库、DoD 和全部权限边界；不得扩大授权或绕过 L3 人类审批。不要重启宿主、申请新凭据或向外发送邮件/Teams。',
     `原节点 ${workOrder.targetHostIds?.join(', ') || ''} 可能留有 worktree；优先只读排查并在同一宿主可安全访问时复用，不跨主机假定路径存在。`,
     `原工作区提示：${previousNodes.map((node) => node.workspacePath || '').filter(Boolean).join(', ')}`,
@@ -90,8 +126,8 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   if (prompt.length > 24000) {
     const reason = 'Effective task history exceeds the continuation prompt budget; a human must preserve and narrow its boundaries.';
     await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => (
-      latest.timeoutContinuation?.leaseId === leaseId
-        ? { patch: { timeoutContinuation: { ...latest.timeoutContinuation, state: 'blocked', reason } } }
+      latest[field]?.leaseId === leaseId
+        ? { patch: { [field]: { ...latest[field], state: 'blocked', reason } } }
         : { abort: true }
     ));
     return { handled: false, reason };
@@ -99,7 +135,7 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   const response = await dispatch({
     store, ownerSession, member,
     body: {
-      title: `[超时续跑] ${workOrder.title || workOrder.workOrderId}`,
+      title: `[${leadTriageSessionId ? '自治改派' : '超时续跑'}] ${workOrder.title || workOrder.workOrderId}`,
       prompt, targetHostId: reservation.targetHostId,
       projectRepo: workOrder.configSnapshot?.projectRepo || null,
       executionMode: workOrder.configSnapshot?.executionMode || 'hitl',
@@ -107,26 +143,29 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
       riskActions: workOrder.configSnapshot?.detectedHighRiskActions || [],
       continuationOf: source, dispatchKey,
       superMasterSessionId: workOrder.dispatchedBySuperMasterSessionId,
-      automationMeta: { kind: 'timeout_continuation', root: reference(root), source },
+      automationMeta,
     },
   });
   const child = response.jsonBody?.workOrder;
-  if (response.status >= 400 || !child) {
+  if (response.jsonBody?.code === 'CONTINUATION_IN_PROGRESS') {
+    return { handled: true, pending: Boolean(leadTriageSessionId), workOrder: await store.getWorkOrder(source.roomId, source.workOrderId) };
+  }
+  if (response.status >= 400 || !child || (leadTriageSessionId && !active(child))) {
     const reason = `${response.jsonBody?.code || response.status}: ${response.jsonBody?.error || 'Continuation dispatch returned no work order.'}`;
     await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => (
-      latest.timeoutContinuation?.leaseId === leaseId
-        ? { patch: { timeoutContinuation: { ...latest.timeoutContinuation, state: 'blocked', reason } } }
+      latest[field]?.leaseId === leaseId
+        ? { patch: { [field]: { ...latest[field], state: 'blocked', reason } } }
         : { abort: true }
     ));
     return { handled: false, reason };
   }
   // Retire only after the replacement is durably recorded and its turn is recoverable.
   await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => (
-    latest.timeoutContinuation?.leaseId === leaseId
-      ? { patch: { timeoutContinuation: { ...latest.timeoutContinuation, state: 'dispatched', replacement: reference(child) } } }
+    latest[field]?.leaseId === leaseId
+      ? { patch: { [field]: { ...latest[field], state: 'dispatched', replacement: reference(child) } } }
       : { abort: true }
   ));
-  return retireTimeout(store, workOrder, child, nowMs);
+  return retireTimeout(store, workOrder, child, nowMs, current);
 }
 
 module.exports = { recoverTimedOutWorkOrder, TIMEOUT_SUGGESTION };
