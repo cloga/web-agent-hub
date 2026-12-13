@@ -295,7 +295,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     }
   }
   await service.settle(sessionId, turnIds, hostId, { priorOrphanTurnIds });
-  if (receipt && receipt.role === 'system' && receipt.status === 'failed' && parentTurnId) {
+  if (receipt && receipt.role === 'system' && receipt.status === 'failed' && parentTurnId && !isInternalHandbackTurn(parentTurnId)) {
     try {
       await service.applyFailureRecovery(sessionId, {
         turnId: parentTurnId,

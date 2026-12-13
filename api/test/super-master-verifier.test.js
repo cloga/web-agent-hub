@@ -1961,6 +1961,42 @@ test('revoked handback after lost claim response settles silently on idle recove
   assert.match(orphanNotice.content, /上一回合因宿主机重启或中断未返回结果/);
 });
 
+test('host-reported system failed receipt for internal handback does not pause Super Master human queue', async (t) => {
+  const f = await fixture(t, 'dsh');
+  const started = await f.start();
+  const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  assert.equal((await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+    params: { sessionId: child.sessionId },
+    body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status: 'failed', content: 'Runner stopped' },
+  }))).status, 201);
+  const handbackTurn = f.network.map(({ envelope }) => envelope).find((envelope) => envelope.turnId?.startsWith('t_triage_handback_'));
+  assert.ok(handbackTurn);
+  // Queue a pending human message behind the active internal handback turn.
+  await f.store.mutateSession(f.smSession.sessionId, (latest) => ({
+    patch: {
+      queuedTurns: [{
+        id: 'q_human_1', prompt: 'Follow up after internal handback.',
+        createdBy: f.smSession.memberId, createdAt: new Date().toISOString(),
+      }],
+    },
+  }));
+  // Host reports a system failed receipt for the internal handback turn.
+  const failedReceipt = await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': f.smSession.hostId },
+    params: { sessionId: f.smSession.sessionId },
+    body: {
+      messageId: 'm_handback_fail', turnId: handbackTurn.turnId,
+      role: 'system', status: 'failed', content: 'Internal handback runner error',
+    },
+  }));
+  assert.equal(failedReceipt.status, 201);
+  const parentAfter = await f.store.getSession(f.smSession.sessionId);
+  assert.equal(parentAfter.queuePaused || null, null, 'Failed internal handback must not pause human queue');
+  assert.equal(parentAfter.queuedTurns.length, 0, 'Queued human message must drain normally');
+});
+
 test('normalizeAcceptanceCriteria trims post-slice trailing space and continuation accepts legacy trailing-space criteria', async (t) => {
   const { normalizeAcceptanceCriteria, MAX_ACCEPTANCE_CRITERION_CHARS } = require('../src/lib/superMaster');
   const spacedAtLimit = `${'a'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 1)} tail-beyond-limit`;
