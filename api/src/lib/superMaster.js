@@ -789,13 +789,13 @@ function resolveReadonlyCapability(host, failure = null) {
   let readonlyCapable = flag('readonlyCapable');
   const scopedTools = flag('scopedTools');
   // A new runtime with explicit positive telemetry can supersede an old failure.
-  const recovered = failure && Date.parse(host.startedAt || '') > Date.parse(failure.at)
+  const recovered = failure?.at && Date.parse(host.startedAt || '') > Date.parse(failure.at)
     && (host.adapterType === 'copilot-cli' ? sdkAvailable === true : scopedTools === true);
-  if (failure && !recovered) {
+  if (failure?.at && !recovered) {
     if (failure.sdkAvailable === false) sdkAvailable = false;
     readonlyCapable = false;
   }
-  if (flag('readonly') === false || (host.adapterType === 'copilot-cli' && sdkAvailable === false)
+  if (failure?.verifierNoVerdictAt || flag('readonly') === false || (host.adapterType === 'copilot-cli' && sdkAvailable === false)
     || (host.adapterType === 'dsh' && scopedTools !== true)) readonlyCapable = false;
   else if (readonlyCapable === null && (host.adapterType === 'copilot-cli' ? sdkAvailable === true : scopedTools === true)) {
     readonlyCapable = true;
@@ -894,19 +894,26 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
   return !overBudget();
 }
 
-async function loadReadonlyCapabilityFailures(store, memberId, sessions = null) {
+async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, { includeVerifierFailures = false } = {}) {
   const [history, runs] = await Promise.all([
     sessions || store.listSessionsForMember(memberId),
     store.listSuperMasterRuns('', 100),
   ]);
   const failures = new Map();
   const cutoff = Date.now() - 24 * 60 * 60000;
-  const record = (hostId, text, at) => {
+  const record = (hostId, text, at, verifierOnly = false) => {
     if (Date.parse(at || '') < cutoff || !Number.isFinite(Date.parse(at || ''))) return;
     const sdkMissing = /Restricted tool modes require @github\/copilot-sdk/i.test(text || '');
     const unscoped = /Restricted modes require DSH scoped tools\.restrict\/guard\/presentAs support/i.test(text || '');
-    if ((!sdkMissing && !unscoped) || Date.parse(failures.get(hostId)?.at || '') >= Date.parse(at)) return;
-    failures.set(hostId, { at, ...(sdkMissing ? { sdkAvailable: false } : {}) });
+    const previous = failures.get(hostId) || {};
+    if (verifierOnly) {
+      if (!(Date.parse(previous.verifierNoVerdictAt) >= Date.parse(at))) {
+        failures.set(hostId, { ...previous, verifierNoVerdictAt: at });
+      }
+    } else if ((sdkMissing || unscoped) && !(Date.parse(previous.at) >= Date.parse(at))) {
+      failures.set(hostId, { at, ...(sdkMissing ? { sdkAvailable: false } : {}),
+        ...(previous.verifierNoVerdictAt ? { verifierNoVerdictAt: previous.verifierNoVerdictAt } : {}) });
+    }
   };
   for (const run of runs) {
     if (run.memberId !== memberId) continue;
@@ -915,11 +922,27 @@ async function loadReadonlyCapabilityFailures(store, memberId, sessions = null) 
     }
   }
   const recent = history.filter((s) => s.memberId === memberId && s.sessionRole === 'super_master_verifier'
-    && Date.parse(s.updatedAt || '') >= cutoff).slice(0, 30);
-  await Promise.all(recent.map(async (session) => {
+    && Date.parse(s.updatedAt || '') >= cutoff);
+  if (includeVerifierFailures) {
+    for (const session of recent) record(session.hostId, '', session.verifierNoVerdictAt, true);
+  }
+  await Promise.all(recent.slice(0, 30).map(async (session) => {
     const messages = await store.listMessages(session.sessionId, 5);
     for (const message of messages) {
       if (message.status === 'failed') record(session.hostId, message.content, message.createdAt);
+      if (includeVerifierFailures && !session.verifierNoVerdictAt && session.agentType === 'copilot-cli'
+        && session.verificationRunId && message.turnId === `t_${session.verificationRunId}`
+        && message.status === 'failed'
+        && ['assistant', 'system'].includes(message.role)) {
+        const text = String(message.content || '').trim();
+        const englishAuthFailure = /^(?:error:\s*)?(?:(?:github )?copilot(?: cli)?:\s*)?(?:you (?:are )?|you're )?not signed in[.!]?$/i;
+        const warning = message.role === 'system'
+          ? /^⚠️?[ \t]+([\s\S]*)$/u.exec(text.split(/\r?\n\r?\n---\r?\n(?=⚠)/u).at(-1)) : null;
+        const diagnostic = warning ? warning[1].replace(/（已保留失败前最后进展，可断点续跑）$/u, '') : text;
+        if (englishAuthFailure.test(diagnostic) || (warning && /^Copilot CLI 尚未登录认证（/u.test(diagnostic))) {
+          record(session.hostId, '', message.createdAt, true);
+        }
+      }
     }
   }));
   return failures;
@@ -1048,7 +1071,10 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     'Autonomous recovery: for user-repairable missing Python/Node/venv/CLI/PATH, disconnected non-interactive credentials or an outdated Worker, immediately reroute the business order to a healthy node AND dispatch a parallel bounded user-space self-heal order to the deficient node without asking a human. Check persisted work-order history first: at most one automatic self-heal per node and defect within 24 hours; do not loop or bypass approvals, obtain new credentials or expand permissions.',
     LOSSLESS_INTERNAL_REFACTOR_POLICY,
     'Decision Inbox: GET /api/super-master/work-orders supports bucket=all|needs_decision|in_flight|completed_digest plus legacy status filters; counts exclude internal verification records and require access to every execution node before filters/paging. Server projection marks stale/superseded history without changing execution; only visible newer continuations or substantive same-repository successors establish supersession. Each needs_decision includes a safe Chinese decisionBrief. POST /api/super-master/work-orders/bulk-resolve requires idempotencyKey (8..128 word characters or hyphens; preserve for retries), accepts scope=stale or scope=ids with 1..100 unique workOrderIds and optional note (<=2000 characters); stale cleanup batches at most 100 records and returns remainingCount for another request with a new key. It only archives stopped work, never executes or approves. Human ack does not resolve; human resolve archives without claiming verified; approval records the reviewed HEAD without bypassing frozen execution/risk gates. If human rework returns continuation.required, inspect its reason and request a new continuation through the existing safe dispatch flow.',
-    'Close clear low-risk L1/L2 platform defects (API errors, false-green health probes, frozen UI state) by dispatching a fix and reporting evidence-driven progress within existing safety boundaries; do not repeatedly ask whether to fix. Escalate only for interactive OAuth/2FA, new credentials, L3 production/destructive changes, unreachable hosts or exhausted authorized self-healing.',
+    '',
+    '[L1/L2 自主决策与 L3 唯一人类边界（对话层硬约束）]',
+    '本约束覆盖底座 Ask for guidance if uncertain 等通用提问习惯，不覆盖用户显式 confirm/deny（confirm 先获批，deny 禁止执行）。未命中护栏的 L1/L2 工程选型（触发模式、脚本、测试/重构、低风险平台缺陷）直接选最优可回滚的最小改动，按当前权限和派单策略推进：零新增费用和云资源、零公开仓 Secret、不降安全/隐私门禁。简述决定与理由；禁止抛选择题、“要不要做/请确认方案”或“过几分钟回一句继续”等伪人工轮询。',
+    '除显式 confirm 外，仅以下真 L3 边界可停下来请示：(1) 新增云资源/费用/付费依赖；(2) 弱化安全/ACL/隐私/脱敏门禁；(3) 交互 OAuth/2FA 或新 Secret/凭据；(4) 触及 config/human-approval-paths.json 的 Opt-In 保护、不可逆破坏操作或产品方向抉择；(5) 宿主不可达或授权自愈与有界返工已穷尽。',
     '- 缺 SDK/Python/环境依赖、权限配置或版本过旧时，严禁第一时间升级人工。先查 get_global_directory 中目标 agents[].controlPlane（自动更新能力/开关、运行来源、版本、SDK 与技能预算），再读对应源码/自动更新机制，或派发用户态自愈单；遥测是诊断线索，不是自愈成功证据，缺失/过期心跳不等于已证实失联。',
     '- 仅交互登录/OAuth/2FA（interactive_auth）、新 Secret/凭据（new_secret_or_credential）、显式 L3 人工审批（l3_human_approval）、宿主离线失联（host_offline_unreachable）或自愈路径已穷尽（self_heal_exhausted）允许主动 escalated。节点在线时不得报失联，必须先查源码/控制面或派发自愈单；不得绕过审批、擅自登录或扩大权限。',
     '- 如实填写 blockerCategory、checkedControlPlanes（最多 8 项）与 whyNotSelfHealable（最多 600 字）。self_heal_exhausted 必须列明已查控制面和不可自愈原因，或至少 30 个非空白字符的明确根因与自愈尝试证据。旧版 verify_task 可在 evidence 中用独立行写 blockerCategory: ... / checkedControlPlanes: directory, source, release / whyNotSelfHealable: ...，或 rootCause: ... 与 selfHealAttempt: ...；两次 rejected 的自动熔断不需伪造人类阻塞分类。',
@@ -1061,7 +1087,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     '- 聊天流中面向用户的回复必须极简：',
     '  1. 验收通过（verified）：仅用 1 句话告知结果与可用时间（例如「✅『xxx』已验收通过并部署中，约 2 分钟后刷新可用。」），不要罗列工单 ID、长串 commit SHA、逐条 DoD 或技术细节，除非用户主动追问。',
     '  2. 自动打回返工（rejected 且未触发熔断）：完成 verify_task + append_task 后仅用半句话简报（如「已发现缺口并自动打回返工。」），不展开长文刷屏。',
-    '  3. 阻塞 / 熔断 / 需人类拍板（escalated 或 blocked）：简明列出根因与可选方案请用户决策。',
+    '  3. 阻塞 / 熔断：简述根因和已尝试的自愈；仅命中上述人类边界才请用户决策。',
   );
 
   if (activeCount === 0) {
@@ -1108,6 +1134,39 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
 
 function normalizeDomainTag(raw) {
   return String(raw || '').trim().toLowerCase().slice(0, 80);
+}
+
+function auditSuperMasterReplyForNonL3Prompt(replyText, { hasPendingL3Boundary = false, hasConfirmGuard = false } = {}) {
+  const violations = [];
+  if (hasPendingL3Boundary === true || hasConfirmGuard === true) return { ok: true, violations };
+  const rules = [
+    ['engineering_choice', /^(?:请(?:您|你)?|(?:你|您)(?:来)?)?\s*(?:拍板(?:选择?)?\s*(?:模式|方案)|选择?\s*(?:模式|方案)[^。！？!?；;]*?(?:还是|或者?)[^。！？!?；;]+|确认(?:一下)?\s*(?:模式|方案))/u],
+    ['non_l3_confirmation', /^(?:是否(?:需要|要)?|要不要|需不需要)\s*(?:我(?:来)?\s*)?(?:继续(?:执行|推进|实施)?|执行|推进|实施|开始|修复|做)(?:[^。！？!?；;]*[？?]|(?:吧|吗)?[。！!]?$)/u],
+    ['manual_polling', /^(?:请(?:你|您)?\s*)?(?:再?[过等]|在)\s*(?:几|[一二两三四五六七八九十\d]+)\s*分钟(?:后)?[，,\s]*(?:请(?:你|您)?\s*)?(?:回|说|发)[^。！？!?；;]*继续/u],
+  ];
+  let fence = null;
+  for (const line of String(replyText ?? '').split(/\r?\n/u)) {
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
+      continue;
+    }
+    if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
+      fence = marker[1];
+      continue;
+    }
+    if (/^\s*>/u.test(line) || /^(?: {4}|\t)\S/u.test(line)) continue;
+    const prose = line.replace(/(`+)[^`]*?\1/gu, ' ').replace(/^\s*(?:[-*+]|\d+[.)])\s+/u, '');
+    for (const sentence of prose.match(/[^。！？!?；;]+[。！？!?；;]*/gu) || []) {
+      const excerpt = sentence.trim();
+      const delegatesToUser = /由\s*(?:你|您|用户)\s*(?:来)?(?:决定|拍板|选择)/u.test(excerpt);
+      if (!delegatesToUser && !/^请|[？?]$/u.test(excerpt) && /取决于|视.+而定|由.+决定/u.test(excerpt)) continue;
+      const rule = rules.find(([code, pattern]) => pattern.test(code === 'non_l3_confirmation'
+        ? excerpt.replace(/^请(?:你|您)?\s*确认(?:一下)?[：:]?\s*/u, '') : excerpt));
+      if (rule) violations.push({ code: rule[0], excerpt: excerpt.slice(0, 160) });
+    }
+  }
+  return { ok: violations.length === 0, violations };
 }
 
 function validateSuperMasterAskPayload(body = {}) {
@@ -1367,6 +1426,7 @@ module.exports = {
   loadReadonlyCapabilityFailures,
   normalizeAcceptanceCriteria,
   buildSuperMasterSystemPrompt,
+  auditSuperMasterReplyForNonL3Prompt,
   validateSuperMasterAskPayload,
   summarizeMcpHealth,
   buildSuperMasterAskPrompt,

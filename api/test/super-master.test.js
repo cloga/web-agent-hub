@@ -19,6 +19,7 @@ const {
   validateSuperMasterAskPayload,
   summarizeMcpHealth,
   buildSuperMasterSystemPrompt,
+  auditSuperMasterReplyForNonL3Prompt,
   normalizeSuperMasterAskResult,
   evaluateStrictDelegationGate,
   evaluateStrictVerificationGate,
@@ -1165,9 +1166,9 @@ test('system prompt requires capability-first routing and bounded parallel auton
     assert.match(prompt, /Python\/Node\/venv\/CLI\/PATH/);
     assert.match(prompt, /immediately reroute.*AND dispatch a parallel bounded user-space self-heal.*without asking a human/);
     assert.match(prompt, /persisted work-order history.*at most one.*per node and defect within 24 hours/);
-    assert.match(prompt, /low-risk L1\/L2 platform defects.*do not repeatedly ask whether to fix/);
+    assert.match(prompt, /L1\/L2 工程选型.*低风险平台缺陷.*按当前权限和派单策略推进/);
     assert.match(prompt, /do not loop or bypass approvals, obtain new credentials or expand permissions/);
-    assert.match(prompt, /OAuth\/2FA.*L3 production\/destructive changes/);
+    assert.match(prompt, /OAuth\/2FA.*不可逆破坏操作/);
   }
 });
 
@@ -2713,6 +2714,7 @@ test('Phase A: Opt-in permission guardrails (default-allow -> deny/confirm gates
     assert.match(verifyTurnEnv.payload.prompt, /请立即执行验收闭环/);
     assert.match(verifyTurnEnv.payload.prompt, /npm run test:ci 全绿/);
     assert.match(verifyTurnEnv.payload.prompt, /极简验收回执/);
+    assert.match(verifyTurnEnv.payload.prompt, /仅在命中真 L3 或显式 confirm 时请用户决策/);
 
     // Directory should expose delegatedWorkOrders & pendingVerifications
     const dirRes = await handleSuperMasterDirectory(
@@ -3737,4 +3739,36 @@ test('Super Master explicit roomId dispatch, completion receipt, and verify do n
     process.env = prevEnv;
     resetStoreForTest(null);
   }
+});
+
+test('Super Master autonomously decides non-L3 engineering tradeoffs without polling the user', () => {
+  const prompt = buildSuperMasterSystemPrompt();
+  assert.match(prompt, /\[L1\/L2 自主决策与 L3 唯一人类边界（对话层硬约束）\]/);
+  assert.match(prompt, /Ask for guidance if uncertain/);
+  assert.match(prompt, /禁止.*选择题.*伪.*轮询/);
+  assert.match(prompt, /新增云资源.*ACL.*OAuth.*human-approval-paths\.json.*穷尽/);
+  for (const [reply, code] of [
+    ['选模式 1 还是模式 2？', 'engineering_choice'],
+    ['请拍板选方案。', 'engineering_choice'],
+    ['请选择方案 A 或方案 B。', 'engineering_choice'],
+    ['请选择方案 A 或 B。', 'engineering_choice'],
+    ['你选择方案 A 还是 B，由你决定。', 'engineering_choice'],
+    ['是否需要我继续？', 'non_l3_confirmation'],
+    ['请确认：是否继续执行。', 'non_l3_confirmation'],
+    ['要不要我执行？', 'non_l3_confirmation'],
+    ['过几分钟请回一句继续。', 'manual_polling'],
+    ['请在几分钟后回复“继续”。', 'manual_polling'],
+  ]) {
+    assert.deepEqual(auditSuperMasterReplyForNonL3Prompt(reply), {
+      ok: false, violations: [{ code, excerpt: reply }],
+    });
+    for (const guards of [{ hasPendingL3Boundary: true }, { hasConfirmGuard: true }]) {
+      assert.deepEqual(auditSuperMasterReplyForNonL3Prompt(reply, guards), { ok: true, violations: [] });
+    }
+  }
+  const report = '已选模式 1，因为成本不变。不会再问是否需要我继续。是否需要我继续取决于 CI 结果。'
+    + '选择方案 A 还是方案 B 取决于 CI 结果。你选方案 A 还是 B 取决于 CI 结果。\n'
+    + '> 是否需要我继续？\n```js\n// 请拍板选方案。\n```\n日志里出现了 `要不要我执行？`。';
+  assert.deepEqual(auditSuperMasterReplyForNonL3Prompt(report), { ok: true, violations: [] });
+  assert.equal(auditSuperMasterReplyForNonL3Prompt('已对比两种方案。你选方案 A 还是 B？').ok, false);
 });

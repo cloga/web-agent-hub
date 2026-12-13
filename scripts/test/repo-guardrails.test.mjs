@@ -10,6 +10,7 @@ import {
   readReleaseIncludeFiles,
   verifyAdapterVersions,
   verifyCacheBusting,
+  verifyHumanApprovalPolicy,
   verifyReleaseBuild,
   verifyReleaseIncludes,
   verifyRepoGuardrails,
@@ -21,6 +22,25 @@ const SUPERVISOR = 'adapters/copilot-worker/src/supervisor.mjs';
 const BUILDER = 'adapters/copilot-worker/scripts/build-release.mjs';
 const BRIDGE = 'adapters/shared/bridge.mjs';
 const HOSTS = 'api/src/functions/hosts.js';
+
+test('approval guardrail checks the canonical protected paths and rejects invalid policy files', (t) => {
+  const root = fixture(t);
+  const file = 'config/human-approval-paths.json';
+  const policy = JSON.parse(fs.readFileSync(path.join(ROOT, file), 'utf8'));
+  assert.throws(() => verifyHumanApprovalPolicy(root), /human-approval-paths/);
+  write(root, file, '{');
+  assert.throws(() => verifyHumanApprovalPolicy(root), /human-approval-paths/);
+  write(root, file, JSON.stringify(policy));
+  assert.throws(() => verifyHumanApprovalPolicy(root), /missing/i);
+  for (const name of policy.groups.approval_policy_self.exact_paths.filter((name) => name !== file)) write(root, name, '');
+  assert.equal(verifyHumanApprovalPolicy(root).policy, 'opt-in');
+  policy.groups.approval_policy_self.exact_paths.pop();
+  write(root, file, JSON.stringify(policy));
+  assert.throws(() => verifyHumanApprovalPolicy(root), /self.protect/i);
+  policy.policy = 'opt-out';
+  write(root, file, JSON.stringify(policy));
+  assert.throws(() => verifyHumanApprovalPolicy(root), /opt-in/i);
+});
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-guardrails-test-'));
@@ -214,5 +234,5 @@ test('normal repository passes dependency, version, actual release build and cac
   assert.ok(result.runtimeFiles.includes(BRIDGE));
   assert.ok(result.release.sizeBytes > 0);
   assert.equal(result.release.version, result.versions['copilot-cli']);
-  assert.equal(output.length, 4);
+  assert.equal(output.length, 5);
 });

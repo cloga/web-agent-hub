@@ -121,11 +121,16 @@ async function notifyVerificationEscalation(store, workOrder, send) {
   if (!current || current.stoppedAt || current.supersededBy || current.verificationStatus !== 'escalated') return;
   workOrder = current;
   const smId = workOrder.dispatchedBySuperMasterSessionId;
-  if (!smId) return;
   if (workOrder.verifierSessionId) {
-    await store.updateSession(workOrder.verifierSessionId, { hidden: true, archivedAt: new Date().toISOString() });
+    const cooldown = workOrder.verificationCooldownRunId === workOrder.verificationRunId
+      ? workOrder.verificationCooldownAt : null;
+    await store.updateSession(workOrder.verifierSessionId, {
+      hidden: true, archivedAt: new Date().toISOString(),
+      ...(cooldown ? { verifierNoVerdictAt: cooldown } : {}),
+    });
     await store.deletePendingTurnsForSession(workOrder.verifierHostId, workOrder.verifierSessionId);
   }
+  if (!smId) return;
   const isCurrent = async () => {
     const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
     return latest && !latest.stoppedAt && latest.verificationStatus === 'escalated'
@@ -158,7 +163,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
-  const failures = await loadReadonlyCapabilityFailures(store, member.memberId);
+  const failures = await loadReadonlyCapabilityFailures(store, member.memberId, null, { includeVerifierFailures: true });
   hosts = hosts.map((h) => ({ ...h, ...resolveReadonlyCapability(h, failures.get(h.hostId)) }));
   const hostSnapshot = (workOrder.targetHostIds || Object.keys(workOrder.nodes || {})).map((id) => {
     const h = hosts.find((host) => host.hostId === id);
@@ -292,16 +297,18 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, nowMs =
   const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
     if (latest.stoppedAt || latest.verificationRunId !== workOrder.verificationRunId
       || !['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
+    const cooldown = endedWithoutVerdict
+      || (expired && !offline && host?.online === true && latest.verificationStatus === 'verifying');
     return { patch: {
       verificationStatus: 'escalated',
       verificationAlertPending: true,
+      ...(cooldown ? { verificationCooldownRunId: latest.verificationRunId,
+        verificationCooldownAt: new Date(nowMs).toISOString() } : {}),
       verificationEvidence: endedWithoutVerdict ? 'Isolated verifier ended without a verify_task verdict. Inspect the record and retry verification.'
         : offline ? 'Isolated verifier host is offline; verification did not complete.' : 'Isolated verification exceeded its 30-minute lifetime. Inspect the record before retrying.',
     }, result: { escalated: true } };
   });
   if (result.result?.escalated) {
-    await store.updateSession(workOrder.verifierSessionId, { hidden: true, archivedAt: new Date(nowMs).toISOString() });
-    await store.deletePendingTurnsForSession(workOrder.verifierHostId, workOrder.verifierSessionId);
     await notifyVerificationEscalation(store, result.workOrder, send);
   }
   return result.workOrder;

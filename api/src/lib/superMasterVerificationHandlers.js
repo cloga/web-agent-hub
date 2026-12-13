@@ -217,11 +217,11 @@ function createSuperMasterVerificationHandlers({
       '请立即执行验收闭环：',
       '1. 核查交付是否真实满足 DoD（不轻信口头“已完成”，按当前验收严格度核对实际改动/测试/CI/部署证据；如有需要可先用 get_task_status 或只读工具核实）。',
       '2. 必须调用 verify_task 记录验收结论（verdict: "verified" / "rejected" / "escalated"），并将完整可核验证据（commit SHA / 测试结果 / 逐条 DoD 核对）写入 verify_task(evidence) 落盘到任务台账。',
-      '3. 若验收不通过且未触发 2 次驳回熔断，调用 append_task 精准指出缺口要求返工；若已达熔断阈值或遇环境/权限阻塞，请标记 escalated。',
+      '3. 若验收不通过且未触发 2 次驳回熔断，调用 append_task 精准指出缺口要求返工；环境阻塞先用授权自愈或换健康节点，仅达熔断阈值或命中升级门禁时标记 escalated。',
       '4. 极简验收回执（聊天流禁刷屏）：',
       '   - 验收通过（verified）：仅用 1 句话告知用户结果与可用时间（例如「✅『xxx』已验收通过并部署中，约 2 分钟后刷新可用。」），不罗列工单 ID、长串 SHA、逐条 DoD 或技术细节；',
       '   - 自动打回返工（rejected 且未熔断）：完成 verify_task + append_task 后只用半句话简报，不展开长文；',
-      '   - 阻塞 / 熔断 / 需拍板（escalated 或 blocked）：简明列出根因与可选方案请用户拍板。',
+      '   - 阻塞 / 熔断（escalated 或 blocked）：简述根因和已尝试的自愈，仅在命中真 L3 或显式 confirm 时请用户决策；deny 不得执行。',
     ].join('\n');
 
     const displayContent = `工单「${workOrderTitle}」已交付（${markedWo.status}），正在自动核验…`;

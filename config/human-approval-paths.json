@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "policy": "opt-in",
+  "groups": {
+    "approval_policy_self": {
+      "exact_paths": [
+        "config/human-approval-paths.json",
+        "scripts/agent-risk-tier.mjs",
+        ".github/workflows/ci.yml",
+        ".github/workflows/deploy-swa.yml"
+      ],
+      "prefixes": []
+    },
+    "owner_protected": {
+      "exact_paths": [],
+      "prefixes": []
+    }
+  },
+  "dynamic_escalations": {
+    "workflow_secret_or_permission_keywords": ["permissions:", "secrets.", "pull_request_target"]
+  }
+}

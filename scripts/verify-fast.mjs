@@ -21,6 +21,9 @@ const checks = {
 const core = ['api', 'adapters', 'web', 'guardrails'];
 const webContracts = new Set(['web/app.js', 'web/queue-manager.js', 'web/qr.js', 'web/staticwebapp.config.json']);
 const apiContracts = new Set(['api/src/lib/supermaster.js', 'api/src/lib/gameengine.js', 'api/src/lib/workorderinbox.js']);
+const guardrailPaths = new Set([
+  'config/human-approval-paths.json', 'scripts/agent-risk-tier.mjs', 'scripts/verify-repo-guardrails.mjs',
+]);
 const browserSkip = 'Stage 5 Playwright browser checks skipped locally (enforced by GitHub Actions PR CI); pass --with-browser to run locally';
 
 function normalize(file) {
@@ -40,6 +43,10 @@ export function selectChecks(files, { fallback = false, browser = false } = {}) 
   const selected = new Set(fallback ? core : []);
   for (const file of files) {
     const name = normalize(file).toLowerCase();
+    if (guardrailPaths.has(name) || name.startsWith('scripts/test/')) {
+      selected.add('guardrails');
+      continue;
+    }
     if (name.endsWith('.md') || /^(docs|\.copilot)\//.test(name)) continue;
     if (name.startsWith('api/')) selected.add('api');
     else if (name.startsWith('adapters/')) {
