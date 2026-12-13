@@ -70,12 +70,46 @@ function contextPressurePatch(session, message) {
   };
 }
 
+function sanitizeRecoveryMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const interruptedTurnId = sanitizeId(raw.interruptedTurnId);
+  const sourceTurnId = sanitizeId(raw.sourceTurnId);
+  const sourceMessageId = sanitizeId(raw.sourceMessageId);
+  const reason = ['mid_turn', 'orphan', 'pre_start_retries_exhausted', 'pre_start_auto_retry'].includes(raw.reason)
+    ? raw.reason : '';
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(raw.failurePhase) ? raw.failurePhase : '';
+  if (!interruptedTurnId && !reason) return null;
+  return {
+    ...(interruptedTurnId ? { interruptedTurnId } : {}),
+    ...(sourceTurnId ? { sourceTurnId } : {}),
+    ...(sourceMessageId ? { sourceMessageId } : {}),
+    ...(reason ? { reason } : {}),
+    ...(failurePhase ? { failurePhase } : {}),
+    ...(typeof raw.zeroSideEffect === 'boolean' ? { zeroSideEffect: raw.zeroSideEffect } : {}),
+    ...(Number.isInteger(Number(raw.autoRetryCount)) && Number(raw.autoRetryCount) >= 0
+      ? { autoRetryCount: Math.min(10, Math.floor(Number(raw.autoRetryCount))) } : {}),
+    ...(typeof raw.canResume === 'boolean' ? { canResume: raw.canResume } : {}),
+    ...(typeof raw.paused === 'boolean' ? { paused: raw.paused } : {}),
+    ...(raw.notBeforeAt ? { notBeforeAt: String(raw.notBeforeAt).slice(0, 40) } : {}),
+    ...(raw.pausedAt ? { pausedAt: String(raw.pausedAt).slice(0, 40) } : {}),
+  };
+}
+
 function messageExecutionMeta(message) {
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(message.failurePhase)
+    ? message.failurePhase : '';
+  const recoveryMeta = sanitizeRecoveryMeta(message.recoveryMeta);
+  const executionMode = typeof message.executionMode === 'string' && message.executionMode.trim()
+    ? message.executionMode.trim().slice(0, 24) : '';
   return {
     ...(typeof message.durationMs === 'number' && Number.isFinite(message.durationMs)
       && message.durationMs >= 0 && message.durationMs <= 86400000
       ? { durationMs: Math.round(message.durationMs) } : {}),
     ...(typeof message.timedOut === 'boolean' ? { timedOut: message.timedOut } : {}),
+    ...(failurePhase ? { failurePhase } : {}),
+    ...(typeof message.zeroSideEffect === 'boolean' ? { zeroSideEffect: message.zeroSideEffect } : {}),
+    ...(recoveryMeta ? { recoveryMeta } : {}),
+    ...(executionMode ? { executionMode } : {}),
   };
 }
 

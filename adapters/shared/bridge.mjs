@@ -3789,6 +3789,7 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
+    failurePhase = '', zeroSideEffect,
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
@@ -3797,6 +3798,8 @@ export class WebAgentHubBridge {
     let tail = progress.slice(-Math.max(0, 1800 - suffix.length));
     // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
     if (/^[\uDC00-\uDFFF]/u.test(tail)) tail = tail.slice(1);
+    const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(failurePhase) ? failurePhase : '';
+    const safeZeroSideEffect = typeof zeroSideEffect === 'boolean' ? zeroSideEffect : undefined;
     await this._persistMessageWithRetry(sessionId, {
       turnId,
       role: 'system',
@@ -3804,6 +3807,8 @@ export class WebAgentHubBridge {
       error: safeMsg,
       content: progress ? tail + suffix : warning,
       timedOut: Boolean(timedOut),
+      ...(safeFailurePhase ? { failurePhase: safeFailurePhase } : {}),
+      ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
       ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}),
@@ -4228,16 +4233,30 @@ export class WebAgentHubBridge {
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();
       const timedOut = Boolean(err && err.timedOut);
       const durationMs = Math.max(0, Date.now() - startedAt);
+      const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
+        ? Number(err.telemetry.toolCalls)
+        : 0;
+      const zeroSideEffect = Boolean(err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0);
+      const failurePhase = zeroSideEffect && err && err.failurePhase === 'pre_start'
+        ? 'pre_start'
+        : (err && ['pre_start', 'mid_turn', 'orphan'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
         timedOut,
         durationMs,
+        failurePhase,
+        zeroSideEffect,
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(participantId ? { participantId } : {}),
       });
       if (payload.reportFailureToHub) {
         await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
-          partialText, externalSessionId: effectiveExternalSessionId, timedOut, durationMs,
+          partialText,
+          externalSessionId: effectiveExternalSessionId,
+          timedOut,
+          durationMs,
+          failurePhase,
+          zeroSideEffect,
         });
       }
     } finally {
