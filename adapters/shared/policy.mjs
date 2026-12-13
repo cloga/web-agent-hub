@@ -12,6 +12,8 @@ const SAFE_READ_TOOLS = new Set([
   'find',
   'web_search',
   'web_fetch',
+  'lexical_code_search',
+  'semantic_code_search',
   'search',
   'rg',
   'ls',
@@ -33,7 +35,9 @@ export const READONLY_EXCLUDED_TOOLS = Object.freeze([
 ]);
 
 const UNSAFE_READONLY_TOOL_RE = /(?:^|[-_.:/])(powershell|pwsh|bash|shell|cmd|exec|execute|terminal|write|edit|create|delete|remove|patch|apply|replace|insert|update|push|merge|upload|send|post)(?:$|[-_.:/])/i;
-const GITHUB_READ_TOOL_RE = /^(?:github-mcp-server[-_.]|github[-_.]|mcp__github(?:-mcp-server)?__)(?:get_|list_|search_|(?:issue|pull_request)_read$)/;
+const GITHUB_READ_TOOL_RE = /^(?:github-mcp-server[-_.]|github[-_.]|mcp__github(?:-mcp-server)?__)(?:get_|list_|search_|actions_(?:list|get)$|(?:issue|pull_request)_read$)/;
+const GITHUB_TOOL_PREFIX_RE = /^(?:github-mcp-server[-_.]|github[-_.]|mcp__github(?:-mcp-server)?__)/;
+const ACTIONS_MUTATION_RE = /(?:^|[-_.:/])(?:rerun|cancel|trigger|dispatch)(?:$|[-_.:/])/i;
 
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'get_global_directory',
@@ -56,7 +60,7 @@ export function isToolAllowedUnderLocalEditPolicy(toolName, localEditPolicy) {
   const name = String(toolName || '').trim().toLowerCase();
   if (!name) return false;
   if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return true;
-  if (UNSAFE_READONLY_TOOL_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name)) return false;
+  if (UNSAFE_READONLY_TOOL_RE.test(name) || ACTIONS_MUTATION_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name)) return false;
   if (SAFE_READ_TOOLS.has(name)) return true;
   return GITHUB_READ_TOOL_RE.test(name);
 }
@@ -80,14 +84,18 @@ export function toolPolicyPrompt({ executionMode, localEditPolicy } = {}) {
 export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolicy = 'readonly') {
   const kind = String(req.kind || '').trim().toLowerCase();
   const name = String(req.toolName || '').trim().toLowerCase();
-  if (req.managedApprovalRequired === true || req.requestSandboxBypass === true) return false;
+  if (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true) return false;
   if (UNSAFE_READONLY_TOOL_RE.test(kind) || READONLY_EXCLUDED_TOOLS.includes(kind)) return false;
   if (name && (UNSAFE_READONLY_TOOL_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name))) return false;
   if (kind === 'mcp') {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !req.serverName;
-    if (req.readOnly === false) return false;
-    const qualifiedName = req.serverName ? `${String(req.serverName).toLowerCase()}-${name}` : name;
-    return Boolean(name) && (req.readOnly === true || isToolAllowedUnderLocalEditPolicy(qualifiedName, localEditPolicy));
+    if (!name || ACTIONS_MUTATION_RE.test(name)) return false;
+    const serverName = String(req.serverName || '').trim().toLowerCase();
+    const qualifiedName = serverName && serverName !== name ? `${serverName}-${name}` : name;
+    if (GITHUB_TOOL_PREFIX_RE.test(qualifiedName) || GITHUB_TOOL_PREFIX_RE.test(name) || name.startsWith('actions_')) {
+      return isToolAllowedUnderLocalEditPolicy(qualifiedName, 'readonly');
+    }
+    return req.readOnly === true || isToolAllowedUnderLocalEditPolicy(qualifiedName, localEditPolicy);
   }
   if (kind === 'read' || kind === 'url') {
     return !name || isToolAllowedUnderLocalEditPolicy(name, localEditPolicy);

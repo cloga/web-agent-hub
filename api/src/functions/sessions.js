@@ -94,6 +94,8 @@ const {
   formatOfflineGraceDuration,
   deriveWorkOrderStatus,
   summarizeWorkOrder,
+  compactStoredWorkOrderForStatus,
+  isActiveWorkOrderForStatus,
   executionModeLabel,
   buildWorkOrderPrompt,
   buildWorkOrderAppendPrompt,
@@ -3743,23 +3745,50 @@ async function handleListWorkOrders(request) {
   }
   const member = actor.member;
 
-  const rawList = typeof store.listWorkOrders === 'function' ? await store.listWorkOrders(sessionId, 50) : [];
+  const query = request.query?.get ? request.query : new URL(request.url || 'http://localhost/').searchParams;
+  const compact = ['1', 'true'].includes(query.get('compact'));
+  const status = query.get('status') ?? 'all';
+  if (!['active', 'terminal', 'all'].includes(status)) {
+    return { status: 400, jsonBody: { error: 'status must be active, terminal, or all', code: 'INVALID_STATUS_FILTER' } };
+  }
+  const rawLimit = query.get('limit');
+  if (rawLimit != null && !/^(?:[1-9]|[1-4][0-9]|50)$/.test(rawLimit)) {
+    return { status: 400, jsonBody: { error: 'limit must be an integer from 1 to 50', code: 'INVALID_LIMIT' } };
+  }
+  const limit = rawLimit == null ? (compact ? 15 : 50) : Number(rawLimit);
+  const legacyView = rawLimit == null && !query.has('compact') && !query.has('status');
+  const rawList = typeof store.listWorkOrders === 'function' ? await store.listWorkOrders(sessionId, 50, { includeAll: true }) : [];
   const nowMs = Date.now();
   const workOrders = [];
+  const legacyOrders = legacyView ? [] : null;
   const seenWorkOrderIds = new Set();
   const seenExecSessionIds = new Set();
-  for (const wo of rawList) {
-    const reconciled = await reconcileWorkOrderLiveness(store, sessionId, wo, nowMs, { hostMap }).catch(() => wo);
+  const legacyWorkOrderIds = legacyView ? new Set() : seenWorkOrderIds;
+  const legacyExecSessionIds = legacyView ? new Set() : seenExecSessionIds;
+  for (const [index, wo] of rawList.entries()) {
+    const reconciled = status === 'all' && index >= 50
+      ? wo
+      : await reconcileWorkOrderLiveness(store, sessionId, wo, nowMs, { hostMap }).catch(() => wo);
     if (!reconciled) continue;
     workOrders.push(reconciled);
-    if (reconciled.workOrderId) seenWorkOrderIds.add(reconciled.workOrderId);
+    const legacyVisible = legacyOrders && index < 50;
+    if (legacyVisible) legacyOrders.push(reconciled);
+    if (reconciled.workOrderId) {
+      seenWorkOrderIds.add(reconciled.workOrderId);
+      if (legacyVisible) legacyWorkOrderIds.add(reconciled.workOrderId);
+    }
     if (reconciled.nodes && typeof reconciled.nodes === 'object') {
       for (const n of Object.values(reconciled.nodes)) {
-        if (n && n.execSessionId) seenExecSessionIds.add(n.execSessionId);
+        if (n && n.execSessionId) {
+          seenExecSessionIds.add(n.execSessionId);
+          if (legacyVisible) legacyExecSessionIds.add(n.execSessionId);
+        }
       }
     }
   }
 
+  let totalLegacyCount = workOrders.length;
+  const hasBackingOrder = (s, orderIds, execIds) => execIds.has(s.sessionId) || orderIds.has(s.workOrderId);
   // Fallback recovery: also include any persisted backing/dispatched sessions linked via
   // workOrderRoomId or sourceSessionId so room<->dispatch associations survive page refresh
   // even for legacy single-session dispatches or if a wo_ record was missing.
@@ -3769,8 +3798,7 @@ async function handleListWorkOrders(request) {
       s
       && s.kind !== 'room'
       && (s.workOrderRoomId === sessionId || s.sourceSessionId === sessionId)
-      && !seenExecSessionIds.has(s.sessionId)
-      && (!s.workOrderId || !seenWorkOrderIds.has(s.workOrderId))
+      && !hasBackingOrder(s, legacyWorkOrderIds, legacyExecSessionIds)
     ));
     const grouped = new Map();
     for (const s of linkedSessions) {
@@ -3807,7 +3835,10 @@ async function handleListWorkOrders(request) {
           error: '',
         };
       }
-      workOrders.push({
+      if (legacyOrders && groupSessions.some((s) => !hasBackingOrder(s, seenWorkOrderIds, seenExecSessionIds))) {
+        totalLegacyCount += 1;
+      }
+      (legacyOrders || workOrders).push({
         workOrderId: woId,
         roomId: sessionId,
         title: String(first.title || '派单任务').replace(/^\[派单\]\s*/, ''),
@@ -3831,11 +3862,23 @@ async function handleListWorkOrders(request) {
     }
   }
 
-  workOrders.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  const visible = legacyOrders || workOrders;
+  visible.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  const matches = status === 'all' ? visible : visible.filter(
+    (wo) => isActiveWorkOrderForStatus(wo) === (status === 'active'),
+  );
+  // Optionless clients historically receive the first 50 stored records plus legacy recoveries.
+  const page = legacyOrders ? matches : matches.slice(0, limit);
+  const totalCount = legacyOrders ? totalLegacyCount : matches.length;
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { workOrders },
+    jsonBody: {
+      workOrders: compact ? await Promise.all(page.map((wo) => compactStoredWorkOrderForStatus(store, wo))) : page,
+      totalCount,
+      truncated: totalCount > page.length,
+      compact,
+    },
   };
 }
 
@@ -5221,12 +5264,15 @@ async function handleGetWorkOrder(request) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
   }
   const reconciled = await reconcileWorkOrderLiveness(store, sessionId, existing, Date.now(), { hostMap }).catch(() => existing);
+  const query = request.query?.get ? request.query : new URL(request.url || 'http://localhost/').searchParams;
+  const compact = ['1', 'true'].includes(query.get('compact'));
+  const workOrder = compact ? await compactStoredWorkOrderForStatus(store, reconciled) : reconciled;
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
-      workOrder: reconciled,
-      summary: summarizeWorkOrder(reconciled),
+      workOrder,
+      summary: compact ? workOrder.summary : summarizeWorkOrder(workOrder),
     },
   };
 }

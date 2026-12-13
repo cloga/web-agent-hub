@@ -13,13 +13,15 @@ Module._load = function patchedLoad(request, parent, isMain) {
   return origLoad.apply(this, arguments);
 };
 
-const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { AzureStorageStore, MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const {
   computeDispatchKey,
   evaluateDispatchGate,
   findDuplicateWorkOrder,
   deriveWorkOrderStatus,
+  compactWorkOrderForStatus,
+  compactStoredWorkOrderForStatus,
   buildWorkOrderPrompt,
   buildWorkOrderAppendPrompt,
   formatWorkOrderCompletionSummary,
@@ -124,6 +126,249 @@ function makeReq({ headers = {}, body = {}, params = {}, query = {} } = {}) {
     },
   };
 }
+
+test('compact workOrder follows real message cursors beyond the first 100 rows', async () => {
+  const { store, order, originalAt } = await compactHistoryFixture();
+  await store.appendMessage('s_original', { role: 'assistant', turnId: 't_original', content: 'Delivery A', createdAt: originalAt });
+  for (let i = 0; i < 101; i++) {
+    await store.appendMessage('s_original', { role: 'assistant', turnId: 't_append', content: 'Append reply', createdAt: order.appends[0].completedAt });
+  }
+  assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, 'Delivery A');
+});
+
+test('compact workOrder ranks deliveries before the offline timestamp of a later append', async () => {
+  const { store, order, originalAt } = await compactHistoryFixture();
+  const node = order.nodes.a;
+  delete order.nodes.b;
+  Object.assign(node, { turnId: 't_interrupted', status: 'offline', error: 'Worker offline' });
+  order.appends = [
+    { turnId: 't_append', status: 'completed', completedAt: '2026-01-01T12:06:00Z', resultPreview: 'Latest append delivery' },
+    { turnId: 't_interrupted', status: 'running', startedAt: '2026-01-01T12:06:30Z' },
+  ];
+  await store.appendMessage(node.execSessionId, {
+    role: 'user', turnId: 't_original', content: buildWorkOrderPrompt({ workOrder: order }), createdAt: node.startedAt,
+  });
+  await store.appendMessage(node.execSessionId, {
+    role: 'assistant', turnId: 't_original', content: node.resultPreview, createdAt: originalAt,
+  });
+  let historyRead = false;
+  const listMessagePage = store.listMessagePage.bind(store);
+  store.listMessagePage = (...args) => {
+    historyRead = true;
+    return listMessagePage(...args);
+  };
+  const compact = await compactStoredWorkOrderForStatus(store, order);
+  assert.equal(compact.latestResultPreview, 'Latest append delivery');
+  assert.equal(compact.latestError, 'Worker offline');
+  assert.equal(historyRead, true);
+  assert.equal(compactWorkOrderForStatus(order).latestResultPreview, 'Latest append delivery');
+});
+
+test('compact workOrder locates a truncated Azure preview by original turn ID or persisted dispatch and receipt', async () => {
+  const { store, order, originalAt } = await compactHistoryFixture();
+  const content = `Delivery A ${'detail '.repeat(250)}`;
+  const storedPreview = `${content.slice(0, 120)}…`;
+  order.nodes.a.resultPreview = storedPreview;
+  await store.appendMessage('s_original', {
+    role: 'user', turnId: 't_original', content: buildWorkOrderPrompt({ workOrder: order }), createdAt: order.nodes.a.startedAt,
+  });
+  await store.appendMessage('s_original', { role: 'assistant', turnId: 't_original', content, createdAt: originalAt });
+  order.nodes.a.turnId = 't_append';
+  assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, storedPreview);
+  await store.appendMessage('s_original', {
+    role: 'assistant', turnId: 't_other', content: `${content.slice(0, 120)} different delivery`, createdAt: '2026-01-01T12:06:00Z',
+  });
+  order.nodes.b.completedAt = '2026-01-01T12:05:30Z';
+  assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, 'Delivery B');
+  order.nodes.b.completedAt = '2026-01-01T12:04:00Z';
+  order.nodes.a.turnId = 't_original';
+  assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, storedPreview);
+});
+
+test('compact workOrder tolerates deletion but propagates permission and storage errors', async () => {
+  const { store, order } = await compactHistoryFixture();
+  store.listMessagePage = async () => { throw new Error('Cannot read messages for a missing session.'); };
+  await assert.rejects(compactStoredWorkOrderForStatus(store, order), /missing session/);
+  const missingError = store.listMessagePage;
+  store.listMessagePage = async () => {
+    await store.deleteSession('s_original');
+    return missingError();
+  };
+  assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, 'Delivery B');
+  assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, 'Delivery B');
+  await store.createSession({ sessionId: 's_original', memberId: 'owner' });
+  for (const statusCode of [403, 404, 503]) {
+    const error = Object.assign(new Error('Message storage failed'), { statusCode });
+    store.listMessagePage = async () => { throw error; };
+    await assert.rejects(compactStoredWorkOrderForStatus(store, order), (caught) => caught === error);
+  }
+  store.listMessagePage = async () => {
+    await store.deleteSession('s_original');
+    throw Object.assign(new Error('Message row disappeared'), { statusCode: 404 });
+  };
+  assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, 'Delivery B');
+});
+
+test('compact workOrder survives deletion during Azure legacy message-count initialization', async () => {
+  const { order } = await compactHistoryFixture();
+  let session = { sessionId: 's_original', messageSeq: 0 };
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    getSession: async () => session,
+    messagesTable: { async *listEntities() {} },
+    mutateSession: async () => {
+      session = null;
+      return { session };
+    },
+  });
+  assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, 'Delivery B');
+});
+
+async function compactHistoryFixture() {
+  const store = new MemoryStore();
+  await store.createSession({ sessionId: 's_original', memberId: 'owner' });
+  const startedAt = '2026-01-01T12:00:00Z';
+  const originalAt = '2026-01-01T12:05:00Z';
+  const completedAt = '2026-01-01T12:07:00Z';
+  const order = {
+    appends: [{ turnId: 't_append', status: 'failed', completedAt }],
+    nodes: {
+      a: { execSessionId: 's_original', turnId: 't_original', startedAt, completedAt, resultPreview: 'Delivery A' },
+      b: { completedAt: '2026-01-01T12:04:00Z', resultPreview: 'Delivery B' },
+    },
+  };
+  return { store, order, originalAt };
+}
+
+test('workOrders status views filter before limiting and keep ledger text out of compact responses', async (t) => {
+  const env = { HUB_SESSION_SECRET: 'fixture-work-order-status', HUB_OWNER_GITHUB_LOGIN: 'example-owner' };
+  for (const [name, value] of Object.entries(env)) {
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  const { sessionId: roomId } = await store.createSession({ kind: 'room', memberId: 'owner' });
+  const headers = { cookie: buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0] };
+  const large = 'Long ledger body. '.repeat(4000);
+  const newest = new Date(Date.now() - 86400000).toISOString();
+  const recent = new Date(Date.now() - 60000).toISOString();
+  await store.createSession({ sessionId: 's_legacy', memberId: 'owner', hostId: 'worker', sourceSessionId: roomId });
+  await store.createSession({ sessionId: 's_old_exec', memberId: 'owner', hostId: 'worker', sourceSessionId: roomId,
+    workOrderId: 'wo_old_linked', workOrderRoomId: roomId });
+  await store.createWorkOrder(roomId, {
+    workOrderId: 'wo_old_linked', roomId, status: 'completed', createdAt: newest,
+    nodes: { worker: { status: 'completed', execSessionId: 's_old_exec' } },
+  });
+  const { sessionId: previewSession } = await store.createSession({ memberId: 'owner', hostId: 'worker' });
+  const originalDeliveryTime = new Date(Date.parse(recent) - 1000).toISOString();
+  await store.appendMessage(previewSession, {
+    role: 'user', turnId: 't_original', content: buildWorkOrderPrompt({ workOrder: {} }), createdAt: newest,
+  });
+  await store.appendMessage(previewSession, {
+    role: 'assistant', turnId: 't_original', content: 'Latest actual delivery', createdAt: originalDeliveryTime,
+  });
+  await store.createWorkOrder(roomId, {
+    workOrderId: 'wo_pending', roomId, status: 'completed', verificationStatus: 'verifying',
+    createdAt: newest, title: 'Pending verification', prompt: large, acceptanceCriteria: [large],
+    verificationHistory: [{ evidence: large }], configSnapshot: { executionMode: 'autopilot', instruction: large },
+    continuationOf: { roomId, workOrderId: 'wo_previous', context: large },
+    pivotRoot: { roomId, workOrderId: 'wo_root', context: large },
+    appends: [{ status: 'completed', completedAt: recent, content: large, resultPreview: large, error: large }],
+    nodes: { worker: { hostId: 'worker', status: 'completed', completedAt: newest, resultPreview: 'Older result', error: `Older error: ${large}` } },
+  });
+  for (const [workOrderId, status, extra] of [
+    ['wo_append', 'failed', { appends: [{ status: 'queued' }] }],
+    ['wo_resolved', 'completed', { verificationStatus: 'verifying', humanResolvedAt: newest }],
+    ['wo_stopped', 'stopped', { verificationStatus: 'reworking' }],
+    ['wo_running', 'running', {}],
+    ['wo_rework_pending', 'completed', { verificationStatus: 'rejected', verificationReworkPending: true }],
+    ...['partial', 'blocked', 'offline', 'timed_out'].map((status) => [`wo_${status}`, status, {}]),
+    ['wo_preview', 'partial', {
+      appends: [{ status: 'failed', completedAt: recent, error: 'Append failed' }],
+      nodes: {
+        first: { status: 'failed', startedAt: newest, completedAt: recent, resultPreview: 'Old delivery' },
+        second: { status: 'completed', completedAt: new Date(Date.parse(recent) - 1000).toISOString(), resultPreview: 'New delivery' },
+      },
+    }],
+    ['wo_preview_history', 'partial', {
+      appends: [{ status: 'failed', completedAt: recent, error: 'Append failed' }],
+      nodes: {
+        first: { status: 'failed', startedAt: newest, completedAt: recent, execSessionId: previewSession, resultPreview: 'Latest actual delivery' },
+        second: { status: 'completed', completedAt: new Date(Date.parse(recent) - 2000).toISOString(), resultPreview: 'Earlier delivery' },
+      },
+    }],
+  ]) {
+    await store.createWorkOrder(roomId, { workOrderId, roomId, status, createdAt: newest, ...extra });
+  }
+  for (let i = 0; i < 50; i++) {
+    await store.createWorkOrder(roomId, { workOrderId: `wo_done_${i}`, roomId, status: 'completed', createdAt: recent });
+  }
+  const request = (query = '', workOrderId) => ({
+    ...makeReq({ headers, params: { sessionId: roomId, workOrderId } }),
+    url: `http://localhost/work-orders?${query}`,
+  });
+  const list = async (query) => {
+    const response = await handleListWorkOrders(request(query));
+    assert.equal(response.status, 200);
+    return response.jsonBody;
+  };
+  const active = await list('compact=1&status=active');
+  assert.equal(active.totalCount, 4);
+  assert.equal(active.compact, true);
+  assert.equal(active.truncated, false);
+  assert.deepEqual(active.workOrders.map((wo) => wo.workOrderId).sort(), ['wo_append', 'wo_pending', 'wo_rework_pending', 'wo_running']);
+  const pending = active.workOrders.find((wo) => wo.workOrderId === 'wo_pending');
+  assert.equal(pending.executionMode, 'autopilot');
+  assert.equal(pending.summary.acceptanceCriteriaCount, 1);
+  assert.equal(pending.appendCount, 1);
+  assert.equal(pending.latestAppendStatus, 'completed');
+  assert.deepEqual(pending.continuationOf, { roomId, workOrderId: 'wo_previous' });
+  assert.deepEqual(pending.pivotRoot, { roomId, workOrderId: 'wo_root' });
+  assert.equal(pending.latestResultPreview, large.slice(0, 240));
+  assert.equal(pending.latestError, large.slice(0, 240));
+  assert.equal(pending.nodes.worker.error, `Older error: ${large}`.slice(0, 240));
+  assert.equal('resultPreview' in pending.nodes.worker, false);
+  assert.ok(JSON.stringify(pending).length < 2000);
+
+  const terminal = await list('compact=true&status=terminal&limit=1');
+  assert.equal(terminal.totalCount, 60);
+  assert.equal(terminal.truncated, true);
+  assert.deepEqual(terminal.workOrders.map((wo) => wo.workOrderId), ['legacy_s_legacy']);
+  assert.equal('configSnapshot' in terminal.workOrders[0], false);
+  const preview = await handleGetWorkOrder(request('compact=1', 'wo_preview'));
+  assert.equal(preview.jsonBody.workOrder.latestResultPreview, 'New delivery');
+  assert.equal(preview.jsonBody.workOrder.latestError, 'Append failed');
+  const recoveredPreview = await handleGetWorkOrder(request('compact=1', 'wo_preview_history'));
+  assert.equal(recoveredPreview.jsonBody.workOrder.latestResultPreview, 'Latest actual delivery');
+  assert.equal((await list('compact=1')).workOrders.length, 15);
+  const fullList = await list();
+  assert.equal(fullList.workOrders.length, 52);
+  assert.ok(fullList.workOrders.some((wo) => wo.workOrderId === 'legacy_s_legacy' && wo.recoveredFromSession));
+  assert.ok(fullList.workOrders.some((wo) => wo.workOrderId === 'wo_old_linked' && wo.recoveredFromSession));
+  assert.equal((await list('limit=50')).workOrders.length, 50);
+  assert.equal(fullList.compact, false);
+  assert.equal(fullList.totalCount, 64);
+  assert.equal((await list('status=active')).workOrders.find((wo) => wo.workOrderId === 'wo_pending').prompt, large);
+  for (const [query, code] of [
+    ['status=', 'INVALID_STATUS_FILTER'], ['status=running', 'INVALID_STATUS_FILTER'],
+    ...['', '0', '-1', '51', '1.5', '1e1'].map((value) => [`limit=${value}`, 'INVALID_LIMIT']),
+  ]) {
+    const response = await handleListWorkOrders(request(query));
+    assert.equal(response.status, 400, query);
+    assert.equal(response.jsonBody.code, code, query);
+  }
+  const full = await handleGetWorkOrder(request('', 'wo_pending'));
+  const compact = await handleGetWorkOrder(request('compact=1', 'wo_pending'));
+  assert.equal(full.jsonBody.workOrder.prompt, large);
+  assert.deepEqual(full.jsonBody.summary.acceptanceCriteria, [large]);
+  assert.deepEqual(compact.jsonBody, { workOrder: pending, summary: pending.summary });
+});
 
 test('workOrders pure helpers: derives aggregate status and builds frozen snapshot prompt', () => {
   assert.equal(deriveWorkOrderStatus({ a: { status: 'running' }, b: { status: 'completed' } }), 'running');
