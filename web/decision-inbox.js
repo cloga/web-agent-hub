@@ -29,11 +29,11 @@
     const reworkBlocked = order.verificationStatus === 'escalated'
       && (order.escalationMeta?.reworkFailed === true
         || (order.verificationAlertPending === true && Number(order.verificationAttempts) < 2));
-    const kind = order.pendingHumanApproval || category === 'l3_human_approval' ? 'approval_or_choice'
+    const kind = order.pendingHumanApproval || ['l3_human_approval', 'cost_or_cloud_resource', 'product_or_safety_policy'].includes(category) ? 'approval_or_choice'
       : ['interactive_auth', 'new_secret_or_credential'].includes(category) ? 'auth_or_credential'
         : category === 'host_offline_unreachable' ? 'host_offline'
           : reworkBlocked ? 'timeout_retry'
-            : order.verificationStatus === 'escalated' && order.verificationAttempts >= 2 ? 'circuit_breaker'
+            : category === 'autonomy_budget_exhausted' || (order.verificationStatus === 'escalated' && order.verificationAttempts >= 2) ? 'circuit_breaker'
               : category === 'self_heal_exhausted' ? 'manual_review'
                 : ['failed', 'blocked', 'timed_out', 'error'].includes(order.status) ? 'timeout_retry' : 'manual_review';
     const provided = order.decisionBrief;
@@ -64,8 +64,12 @@
       const active = ['running', 'queued', 'preparing', 'retrying'].includes(order.status)
         || order.verificationReworkPending
         || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
-      return !active && (order.humanResolvedAt || order.autoArchivedReason)
-        ? { ...order, bucket: 'completed_digest' } : order;
+      if (!active && (order.humanResolvedAt || order.autoArchivedReason)) return { ...order, bucket: 'completed_digest' };
+      if (order.triageState === 'needs_lead_triage' && !order.pendingHumanApproval && !order.stoppedAt
+        && !order.supersededBy && !['verified', 'stopped'].includes(order.verificationStatus)) {
+        return { ...order, bucket: 'in_flight' };
+      }
+      return order;
     });
   }
 
@@ -182,14 +186,15 @@
       const brief = briefFor(order);
       const safeTitle = String(order.title || '').replace(/\b(?:wo_|sm_verify_|legacy_sm_verify_)[\w-]*|\b[a-f0-9]{7,64}\b/gi, '').trim();
       head.append(element('h4', 'sm-ledger-item-title', safeTitle || '待处理任务'));
-      const label = order.bucket === 'needs_decision' ? brief.badgeLabel
+      const triaging = order.bucket === 'in_flight' && order.triageState === 'needs_lead_triage';
+      const label = triaging ? '自治排障中' : order.bucket === 'needs_decision' ? brief.badgeLabel
         : order.humanResolvedAt ? '人工归档 · 非自动验收'
           : order.autoArchivedReason === 'superseded' || order.supersededByWorkOrderId || order.supersededBy ? '已由新任务接替'
             : order.autoArchivedReason === 'stale' ? '历史异常（已过期）'
               : order.verificationStatus === 'escalated'
                 ? order.bucket === 'completed_digest' ? '已归档' : STATUS[order.status] || '系统自动推进中'
                 : STATUS[order.verificationStatus] || STATUS[order.status] || order.status;
-      head.append(element('span', 'sm-ledger-pill', label));
+      head.append(element('span', triaging ? 'sm-ledger-pill inbox-triage-badge' : 'sm-ledger-pill', label));
       card.append(head);
       card.append(element('p', 'sm-ledger-item-meta', [
         order.projectRepo || order.roomTitle || '独立工作区',

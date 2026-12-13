@@ -108,6 +108,9 @@ const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseUnresolvedTriage,
+  closeIncompleteLeadTriage, leadContinuationAuthorized } = require('../lib/leadTriage');
+const { canAccessContinuation, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
 
 const HOST_ONLINE_TTL_MS = 90 * 1000;
 const ROOM_TIMELINE_LIST_LIMIT = 500;
@@ -144,6 +147,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs 
         } } };
       });
     }
+    if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     await store.enqueuePendingTurn(safeHostId, turnId, envelope, { ttlMs });
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
@@ -382,8 +386,11 @@ const {
   loadSuperMasterPolicy,
   checkSuperMasterPolicyGate,
   triggerSuperMasterWorkOrderVerification,
+  reconcileSerialVerification,
   handleVerifyWorkOrder,
   returnVerifierRework,
+  wakeTriage,
+  routeTriage,
 } = createSuperMasterVerificationHandlers({
   getStore,
   sendToGroup,
@@ -420,6 +427,7 @@ const {
   reconcileWorkOrderLiveness: (...args) => reconcileWorkOrderLiveness(...args),
   triggerSuperMasterWorkOrderVerification,
   returnVerifierRework,
+  wakeTriage,
   roomTimelineListLimit: ROOM_TIMELINE_LIST_LIMIT,
 });
 
@@ -436,7 +444,7 @@ async function handleListSessions(request) {
   const nowMs = Date.now();
   const includeVerifiers = new URL(request.url || 'http://localhost/').searchParams.get('includeVerifierSessions') === '1';
   const accessible = allSessions.filter((s) =>
-    (includeVerifiers || s.sessionRole !== VERIFIER_ROLE)
+    s.sessionRole !== LEAD_TRIAGE_ROLE && (includeVerifiers || s.sessionRole !== VERIFIER_ROLE)
     && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap),
   );
   const sessions = [];
@@ -620,7 +628,7 @@ async function handleCreateSession(request) {
   if (isSuperMaster) {
     const existingList = await store.listSessionsForMember(member.memberId, true);
     const existingSm = existingList
-      .filter((s) => s && s.kind !== 'room' && s.isSuperMaster && !s.archivedAt && s.sessionRole !== VERIFIER_ROLE && s.memberId === member.memberId)
+      .filter((s) => s && s.kind !== 'room' && s.isSuperMaster && !s.archivedAt && !s.hidden && s.sessionRole !== VERIFIER_ROLE && s.memberId === member.memberId)
       .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0];
     if (existingSm) {
       const requestedHostId = sanitizeId(body.hostId || '');
@@ -1086,7 +1094,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   if (body.role && body.role !== 'assistant' && body.role !== 'system') {
     return { status: 400, jsonBody: { error: 'Host adapters may only persist assistant or system messages.' } };
   }
-  if (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE
+  if (session.sessionRole === LEAD_TRIAGE_ROLE && body.turnId !== `t_${sessionId}`) {
+    return { status: 409, jsonBody: { error: 'This lead triage turn is not bound to the session.', code: 'LEAD_TRIAGE_SCOPE_DENIED' } };
+  }
+  if (session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)
     && !session.queueActiveTurns?.[body.turnId]?.cancelRequestedAt
     && (session.archivedAt || (session.superMasterHostEpoch > 0
       && !session.superMasterActiveTurns?.[body.turnId]
@@ -1187,7 +1198,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ...senderMeta,
   };
   let message;
-  if (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE) {
+  if (session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     const persisted = await withSuperMasterLease(store, sessionId, async (latest) => {
       const cancelled = latest.queueActiveTurns?.[body.turnId];
       if (!latest.archivedAt && latest.hostId === hostAuth.hostId
@@ -1205,7 +1216,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         && completed.hostId === hostAuth.hostId && completed.epoch === (latest.superMasterHostEpoch || 0)
         && (completed.runnerEpoch || 1) === runnerEpoch(latest)) {
         const existing = await store.getMessage(sessionId, completed.messageId);
-        if (existing) return { status: 201, jsonBody: { message: existing } };
+        if (existing) return { status: 201, jsonBody: { message: existing }, sourceMessageId: completed.sourceMessageId };
       }
       if (latest.hostId !== hostAuth.hostId || latest.archivedAt || latest.rolloverTargetId
         || (latest.superMasterHostEpoch || 0) !== (session.superMasterHostEpoch || 0)
@@ -1216,6 +1227,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       }
       const saved = persistedMessage || await store.appendMessage(sessionId, entry);
       const active = { ...(latest.superMasterActiveTurns || {}) };
+      const sourceMessageId = active[body.turnId]?.sourceMessageId;
       for (const id of steeredTurnIds) {
         if (active[id]?.steerParentTurnId === body.turnId) delete active[id];
       }
@@ -1228,7 +1240,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       await store.updateSession(sessionId, {
         superMasterActiveTurns: active,
         superMasterCompletedTurns: Object.fromEntries([...Object.entries(latest.superMasterCompletedTurns || {}),
-          [body.turnId, { messageId: saved.messageId, hostId: hostAuth.hostId, epoch: latest.superMasterHostEpoch || 0,
+          [body.turnId, { messageId: saved.messageId, sourceMessageId, hostId: hostAuth.hostId, epoch: latest.superMasterHostEpoch || 0,
             runnerEpoch: runnerEpoch(latest) }]].slice(-50)),
         ...(saved.role === 'assistant' && saved.status !== 'failed' ? {
           hostWatermarks: advanceHostWatermark(latest, hostAuth.hostId, saved),
@@ -1236,17 +1248,56 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         } : {}),
       });
       await store.ackPendingTurn(hostAuth.hostId, body.turnId);
-      return { status: 201, jsonBody: { message: saved } };
+      return { status: 201, jsonBody: { message: saved }, sourceMessageId };
     }, { waitMs: 5000 });
     if (persisted.status !== 201) return persisted;
     message = persisted.jsonBody.message;
+    if (persisted.sourceMessageId) {
+      const source = await store.getMessage(sessionId, persisted.sourceMessageId);
+      const ref = source?.superMasterVerificationMeta;
+      if (ref?.roomId && ref.workOrderId) await reconcileSerialVerification(store, ref, sessionId, body.turnId);
+    }
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     if (workOrder && workOrder.verificationRunId === session.verificationRunId) {
-      await reconcileVerificationRun({ store, workOrder, hosts: [], send: sendToGroup, endedWithoutVerdict: true });
+      await reconcileVerificationRun({
+        store, workOrder, hosts: [], send: sendToGroup, endedWithoutVerdict: true,
+        wakeTriage: (order) => wakeTriage(store, order),
+      });
     }
     await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
+  }
+  if (session.sessionRole === LEAD_TRIAGE_ROLE && body.turnId === `t_${sessionId}`) {
+    await store.ackPendingTurn(hostAuth.hostId, body.turnId);
+    const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
+    const investigation = parseUnresolvedTriage(message.content);
+    if (order?.triageWakeSessionId === sessionId && order.triageState === LEAD_TRIAGE && !session.archivedAt) {
+      const assistantCompleted = message.role === 'assistant' && !['failed', 'cancelled', 'stopped'].includes(message.status);
+      if (order.triageRecoverySessionId === sessionId) {
+        await wakeTriage(store, order);
+        return { status: 201, jsonBody: { message } };
+      }
+      if (assistantCompleted && investigation) {
+        await routeTriage(store, order, `lead-result:${sessionId}`, '负责分诊的 Super Master 已排查，但未找到可执行的恢复路径。',
+          (latest) => latest.triageWakeSessionId === sessionId && latest.verificationStatus === LEAD_TRIAGE,
+          { ...investigation, completedSessionId: sessionId });
+      } else if (assistantCompleted && String(message.content).trim() === '[LEAD_TRIAGE_REASSIGN]') {
+        const intent = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
+          latest.triageWakeSessionId === sessionId && latest.triageState === LEAD_TRIAGE
+            && latest.verificationStatus === LEAD_TRIAGE && !latest.stoppedAt && !latest.supersededBy
+            && !latest.humanResolvedAt && !latest.pendingHumanApproval
+            ? { patch: { triageRecoverySessionId: sessionId }, result: { recorded: true } }
+            : { abort: true }
+        ));
+        if (intent.result?.recorded) await wakeTriage(store, intent.workOrder);
+        return { status: 201, jsonBody: { message } };
+      } else {
+        await closeIncompleteLeadTriage(store, order, '自治分诊结束，但未返回可核验的排查结果。');
+      }
+    }
+    await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
+    return { status: 201, jsonBody: { message } };
   }
 
   // Advance participant read cursor ONLY for messages confirmed fully delivered/read in this turn
@@ -2106,7 +2157,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const store = getStore();
   const session = await store.getSession(sessionId);
   if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
-  if (session.sessionRole === VERIFIER_ROLE) {
+  if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
   }
 
@@ -2139,7 +2190,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
 }
 
 async function submitTurnForMember(store, session, member, body, options = {}) {
-  if (session.sessionRole === VERIFIER_ROLE) {
+  if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
   }
   const sessionId = session.sessionId;
@@ -2975,7 +3026,7 @@ async function handleSuperMasterRollover(request) {
     || !canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
-  if (!session.isSuperMaster || session.sessionRole === VERIFIER_ROLE) {
+  if (!session.isSuperMaster || [VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     return { status: 400, jsonBody: { error: 'Only a primary Super Master can open a new phase.' } };
   }
   return withSuperMasterLease(store, session.sessionId, async (latest) => {
@@ -3316,6 +3367,16 @@ async function authenticateWorkOrderActor(request, store, session, {
       code: 'LEAD_ONLY_DELEGATION',
       error: '执行门禁拦截：仅本群群主（Master）或授权的 Super Master 可代调工单操作。',
     };
+  }
+  if (superMasterSession?.sessionRole === LEAD_TRIAGE_ROLE) {
+    const triage = superMasterSession;
+    const targetId = sanitizeId(request.params && request.params.workOrderId);
+    const bound = await store.getWorkOrder(triage.targetWorkOrderRoomId, triage.targetWorkOrderId);
+    if (!['read', 'append'].includes(verifierAction) || triage.archivedAt
+      || session.sessionId !== triage.targetWorkOrderRoomId || targetId !== triage.targetWorkOrderId
+      || bound?.triageState !== LEAD_TRIAGE || bound.triageWakeSessionId !== triage.sessionId) {
+      return { ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Triage is limited to reading or reworking its current bound work order.' };
+    }
   }
   if (superMasterSession && superMasterSession.sessionRole === VERIFIER_ROLE) {
     const verifier = superMasterSession;
@@ -3832,6 +3893,12 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   if (targetHostIds.length > 1) {
     return { status: 400, jsonBody: { error: '派单仅支持指定 1 位执行人。' } };
   }
+  const leadContinuation = automaticActor && body.automationMeta?.kind === LEAD_TRIAGE_CONTINUATION
+    ? body.automationMeta : null;
+  const continuationRevoked = { status: 409, jsonBody: {
+    code: 'LEAD_TRIAGE_CONTINUATION_REVOKED', error: 'The bound lead triage reservation is no longer active.',
+  } };
+  if (leadContinuation && !await leadContinuationAuthorized(store, leadContinuation, targetHostIds[0])) return continuationRevoked;
 
   const roomHostIds = session.kind === 'room' ? getRoomHostIds(session) : [];
   const roomParticipants = session.kind === 'room' && Array.isArray(session.participants) ? session.participants : [];
@@ -3892,10 +3959,10 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       console.warn('[super-master] Continuation lineage unavailable', error.message);
       return { status: 409, jsonBody: { code: 'CONTINUATION_LINEAGE_UNAVAILABLE', error: 'Cannot verify the original pivot budget. Restore the source record before continuing.' } };
     }
-    if (continuationSource.supersededBy) {
+    if (continuationSource.supersededBy && !continuationSource.continuationReservation) {
       return { status: 409, jsonBody: { code: 'CONTINUATION_SUPERSEDED', error: 'Continue the replacement work order instead.' } };
     }
-    if (continuationRoot.timeoutContinuation?.state === 'preparing'
+    if (!continuationSource.continuationReservation && continuationRoot.timeoutContinuation?.state === 'preparing'
       && !(automaticActor && body.automationMeta?.kind === 'timeout_continuation'
         && body.dispatchKey === continuationRoot.timeoutContinuation.dispatchKey)) {
       return { status: 409, jsonBody: { code: 'CONTINUATION_IN_PROGRESS', error: 'An automatic timeout continuation is already being dispatched.' } };
@@ -3995,7 +4062,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   });
 
   // Idempotency gate: re-sending the same work order must NOT spawn duplicate sessions/turns
-  if (dispatchKeyInfo.key && typeof store.listWorkOrders === 'function') {
+  if (!continuationOf && dispatchKeyInfo.key && typeof store.listWorkOrders === 'function') {
     const existingList = await store.listWorkOrders(sessionId, 50, { includeAll: Boolean(automaticActor) });
     const duplicate = findDuplicateWorkOrder(existingList, dispatchKeyInfo);
     if (duplicate) {
@@ -4018,7 +4085,48 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     member,
   });
 
-  const workOrderId = `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  let workOrderId = `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const continuationConflict = { status: 409, jsonBody: {
+    code: 'CONTINUATION_IN_PROGRESS', error: 'This source already has a reserved continuation. Continue from its replacement instead.',
+  } };
+  const continuationForbidden = { status: 403, jsonBody: {
+    code: 'FORBIDDEN', error: 'The caller and original work order must retain access to both execution routes.',
+  } };
+  const authorizeContinuation = async (target, replacement) => {
+    const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
+    return canAccessContinuation(store, member, continuationOf, continuationRoot,
+      { ...target, kind: 'direct' }, currentNodes, replacement);
+  };
+  const reserveChild = async () => {
+    const automationKind = automaticActor ? body.automationMeta?.kind : undefined;
+    const key = automationKind ? `${automationKind}:${body.dispatchKey}`
+      : `manual:${crypto.createHash('sha256').update(JSON.stringify([
+        sessionId, member.memberId, dispatchKeyInfo.key, targetHostIds, effectiveProjectRepo,
+        executionMode, prompt, acceptanceCriteria, workspaceOverrides, modelOverrides,
+      ])).digest('hex')}`;
+    const legacy = !continuationSource.continuationReservation
+      ? findDuplicateWorkOrder(
+        (await store.listWorkOrders(sessionId, 200, { includeAll: true }))
+          .filter((order) => sameOrder(order.continuationOf, continuationOf)
+            && order.automationMeta?.kind === automationKind
+            && (automaticActor || order.createdBy?.memberId === member.memberId)), dispatchKeyInfo,
+      ) : null;
+    if (legacy && !await authorizeContinuation(legacy.configSnapshot?.nodes?.[targetHostIds[0]] || {})) {
+      return continuationForbidden;
+    }
+    if (legacy) workOrderId = legacy.workOrderId;
+    const replacement = await reserveWorkOrderContinuation(store, continuationOf, key, { roomId: sessionId, workOrderId });
+    if (!replacement || replacement.roomId !== sessionId) return continuationConflict;
+    workOrderId = replacement.workOrderId;
+    let existing = await store.getWorkOrder(sessionId, workOrderId);
+    if (existing && !automaticActor) {
+      const resumed = await resumeManualContinuation(existing);
+      if (resumed.error) return resumed.error;
+      existing = resumed.workOrder;
+    }
+    return existing ? { status: 200, jsonBody: { workOrder: existing, deduplicated: true } } : null;
+  };
+  let continuationReserved = false;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const deadlineAt = '';
@@ -4037,6 +4145,81 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     approvalPolicy: member.approvalPolicy,
     systemPromptHint: member.systemPromptHint,
   };
+
+  async function resumeManualContinuation(order) {
+    const hostId = targetHostIds[0];
+    const snapshot = order.configSnapshot?.nodes?.[hostId];
+    if (!snapshot || !await authorizeContinuation(snapshot, order)) return { error: continuationForbidden };
+    if (order.continuationDispatchPending !== true) return { workOrder: order };
+    const leaseId = crypto.randomUUID();
+    const now = Date.now();
+    const update = (mutator) => store.mutateWorkOrder(order.roomId, order.workOrderId, mutator);
+    const claim = await update((latest) => {
+      if (!latest.continuationDispatchPending || latest.stoppedAt || latest.supersededBy
+        || latest.continuationDispatchLease?.until > now) return { abort: true };
+      return { patch: { continuationDispatchLease: { id: leaseId, until: now + 120000 } }, result: true };
+    });
+    if (!claim.result) return claim.workOrder?.continuationDispatchPending === false
+      ? { workOrder: claim.workOrder } : { error: continuationConflict };
+    let delivered = false;
+    let saved;
+    try {
+      const node = claim.workOrder.nodes?.[hostId];
+      const execution = node?.execSessionId && await store.getSession(node.execSessionId);
+      if (!node?.turnId || !execution || execution.archivedAt || execution.hostId !== hostId
+        || execution.workOrderId !== order.workOrderId || execution.workOrderRoomId !== order.roomId
+        || (execution.workspaceId || '') !== (snapshot.workspaceId || '')
+        || (execution.workspacePath || '') !== (snapshot.workspacePath || '')) return { error: continuationForbidden };
+      // Acknowledgement is persisted on the session before the pending turn is deleted.
+      if (node.status !== 'running' || await store.getPendingTurn(hostId, node.turnId)
+        || (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId]?.deliveredAt) {
+        delivered = true;
+      } else {
+        const authorizeDispatch = async () => {
+          const latest = await store.getWorkOrder(order.roomId, order.workOrderId);
+          return latest?.continuationDispatchLease?.id === leaseId && !latest.stoppedAt && !latest.supersededBy
+            && await authorizeContinuation(snapshot, latest);
+        };
+        const execPrompt = buildWorkOrderPrompt({
+          workOrder: claim.workOrder, nodeSnapshot: snapshot,
+          roomTitle: session.isSuperMaster ? 'Super Master 直派' : (session.title || 'Group Chat'),
+        });
+        await store.appendMessage(node.execSessionId, {
+          messageId: sanitizeId(`resume_${node.turnId}`), createdAt: order.createdAt, turnId: node.turnId,
+          role: 'user', content: execPrompt, senderType: 'member',
+          senderId: member.memberId, senderName: member.displayName || member.memberId,
+        });
+        const mode = order.configSnapshot.executionMode;
+        const result = await dispatchTurnStartReliably(store, hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
+          prompt: execPrompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
+          ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
+          requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
+          executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
+          reportFailureToHub: true, member: memberPayload,
+        }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
+        { authorizeDispatch, requireDurability: true });
+        delivered = result.reason !== 'already_delivered';
+        if (!delivered) return { error: continuationForbidden };
+      }
+    } finally {
+      saved = await update((latest) => latest.continuationDispatchLease?.id === leaseId ? {
+        patch: { continuationDispatchLease: null, ...(delivered ? { continuationDispatchPending: false } : {}) },
+        result: true,
+      } : { abort: true });
+    }
+    if (!saved.result) return { error: continuationConflict };
+    if (saved.workOrder.status === 'running' || saved.workOrder.verificationStatus === 'verified') {
+      await store.mutateWorkOrder(continuationOf.roomId, continuationOf.workOrderId, (latest) => {
+        if (latest.triageState !== LEAD_TRIAGE || latest.stoppedAt || latest.humanResolvedAt || latest.supersededBy
+          || latest.pendingHumanApproval || latest.pendingApproval
+          || !sameOrder(latest.continuationReservation?.replacement, order)) return { abort: true };
+        const replacement = { roomId: order.roomId, workOrderId: order.workOrderId };
+        return { patch: { supersededBy: replacement, supersededAt: nowIso, archivedAt: nowIso,
+          verificationStatus: 'superseded', verificationAlertPending: false, verificationReworkPending: false, triageState: '' } };
+      });
+    }
+    return { workOrder: saved.workOrder };
+  }
 
   for (const hid of targetHostIds) {
     const pInfo = participantInfos.find((p) => p.hostId === hid) || { hostId: hid, displayName: hid, adapterType: 'dsh' };
@@ -4121,6 +4304,13 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
           },
         };
       }
+    }
+    if (continuationOf) {
+      if (!await canAccessContinuation(store, member, continuationOf, continuationRoot,
+        { ...nodeSnap, kind: 'direct' }, nodeMap)) return continuationForbidden;
+      const conflict = await reserveChild();
+      if (conflict) return conflict;
+      continuationReserved = true;
     }
 
     if (!perm.allowed) {
@@ -4263,9 +4453,15 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       ...(continuationRoot.timeoutContinuation ? { timeoutContinuation: continuationRoot.timeoutContinuation } : {}),
       verificationAttempts: continuationSource.verificationAttempts || 0,
       verificationHistory: continuationSource.verificationHistory || [],
+      ...(continuationSource.triageAttempts ? {
+        triageAttempts: continuationSource.triageAttempts,
+        maxTriageAttempts: continuationSource.maxTriageAttempts,
+        triageHistory: continuationSource.triageHistory || [],
+      } : {}),
     } : {}),
     ownerKind,
     ...(automaticActor && body.automationMeta ? { automationMeta: body.automationMeta } : {}),
+    ...(continuationOf && !automaticActor && plannedDispatches.length ? { continuationDispatchPending: true } : {}),
     ...(dispatchKeyInfo.key ? { dispatchKey: dispatchKeyInfo.key } : {}),
     taskType,
     dispatchSource,
@@ -4300,6 +4496,25 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     summaryAttempt: allImmediatelyTerminal ? 1 : 0,
   };
 
+  if (continuationReserved) {
+    const discardExecutionSessions = async () => {
+      for (const item of plannedDispatches) await store.deleteSession(item.execSessionId);
+    };
+    if (!await authorizeContinuation(snapshotNodes[targetHostIds[0]], workOrder)) {
+      await discardExecutionSessions();
+      return continuationForbidden;
+    }
+    if (leadContinuation && !await leadContinuationAuthorized(store, leadContinuation, targetHostIds[0])) {
+      await discardExecutionSessions();
+      return continuationRevoked;
+    }
+    const saved = await store.createWorkOrder(sessionId, workOrder, { ifAbsent: true });
+    if (!saved) {
+      await discardExecutionSessions();
+      return continuationConflict;
+    }
+    workOrder = saved;
+  }
   const hostNames = targetHostIds.map((hid) => (nodes[hid] && nodes[hid].displayName) || hid);
   const summary = summarizeWorkOrder(workOrder);
   let noticeMessage = null;
@@ -4323,8 +4538,14 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       },
     });
     workOrder.noticeMessageId = noticeMessage.messageId;
+    if (continuationReserved) {
+      const { workOrder: updated } = await store.mutateWorkOrder(sessionId, workOrderId, () => ({
+        patch: { noticeMessageId: noticeMessage.messageId },
+      }));
+      workOrder = updated;
+    }
   }
-  workOrder = await store.createWorkOrder(sessionId, workOrder);
+  if (!continuationReserved) workOrder = await store.createWorkOrder(sessionId, workOrder);
 
   if (noticeMessage) {
     await sendToGroup({
@@ -4346,7 +4567,12 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     ),
   }).catch(() => {});
 
-  for (const item of automaticActor ? [] : plannedDispatches) {
+  if (!automaticActor && continuationOf && workOrder.continuationDispatchPending) {
+    const resumed = await resumeManualContinuation(workOrder);
+    if (resumed.error) return resumed.error;
+    workOrder = resumed.workOrder;
+  }
+  for (const item of automaticActor || continuationOf ? [] : plannedDispatches) {
     const execPrompt = buildWorkOrderPrompt({
       workOrder,
       nodeSnapshot: item.nodeSnap,
@@ -4438,6 +4664,18 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
   // Replay only frozen turn/session identifiers after a crash; the durable queue is idempotent by turnId.
   for (const node of Object.values(order.nodes || {})) {
     if (node.status !== 'running' || !node.execSessionId || !node.turnId) continue;
+    const authorizeDispatch = order.continuationOf ? async () => {
+      const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
+      return await canAccessContinuation(store, member, order.continuationOf, order.pivotRoot,
+        { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order)
+        && (order.automationMeta?.kind !== LEAD_TRIAGE_CONTINUATION
+          || await leadContinuationAuthorized(store, order.automationMeta, node.hostId, order));
+    } : undefined;
+    if (authorizeDispatch && !await authorizeDispatch()) return { status: 409, jsonBody: {
+      code: 'LEAD_TRIAGE_CONTINUATION_REVOKED', error: 'The bound lead triage reservation is no longer active.',
+    } };
+    if (await store.getPendingTurn(node.hostId, node.turnId)
+      || (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId]?.deliveredAt) continue;
     const snapshot = order.configSnapshot.nodes[node.hostId];
     const prompt = buildWorkOrderPrompt({ workOrder: order, nodeSnapshot: snapshot, roomTitle: ownerSession.title });
     await store.appendMessage(node.execSessionId, {
@@ -4445,7 +4683,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
       role: 'user', content: prompt, senderType: 'member', senderId: member.memberId,
       senderName: member.displayName || member.memberId,
     });
-    await dispatchTurnStartReliably(store, node.hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
+    const delivered = await dispatchTurnStartReliably(store, node.hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
       prompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
       ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
@@ -4456,7 +4694,10 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
         workspaceKey: member.workspaceKey, approvalPolicy: member.approvalPolicy, systemPromptHint: member.systemPromptHint,
       },
     }, { sessionId: node.execSessionId, turnId: node.turnId, hostId: node.hostId, sessionGroup: sessionGroup(node.execSessionId) }),
-    { requireDurability: true });
+    { requireDurability: true, authorizeDispatch });
+    if (authorizeDispatch && delivered.reason === 'already_delivered') return { status: 409, jsonBody: {
+      code: 'LEAD_TRIAGE_CONTINUATION_REVOKED', error: 'The bound lead triage reservation is no longer active.',
+    } };
   }
   const marked = await store.mutateWorkOrder(order.roomId, order.workOrderId, () => ({
     patch: { automationDispatchComplete: true },

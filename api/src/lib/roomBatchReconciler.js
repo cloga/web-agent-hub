@@ -12,6 +12,7 @@ const {
   sessionGroup,
 } = require('./protocol');
 const { isWorkOrderTimeout } = require('./superMaster');
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal } = require('./leadTriage');
 const {
   VERIFIER_ROLE,
   notifyVerificationEscalation,
@@ -61,6 +62,7 @@ function createRoomBatchReconciler({
   reconcileWorkOrderLiveness,
   triggerSuperMasterWorkOrderVerification,
   returnVerifierRework,
+  wakeTriage,
   roomTimelineListLimit = 500,
 }) {
   function pickRandomLeadHost(participants, hostMap, { excludeHostId = '', participantConfigs = {} } = {}) {
@@ -686,7 +688,8 @@ function createRoomBatchReconciler({
       const dMs = c.activeBatch.deadlineAt ? Date.parse(c.activeBatch.deadlineAt) : NaN;
       return Number.isFinite(dMs) && nowMs >= dMs;
     });
-    const rooms = allSessions.filter((s) => s && (s.kind === 'room' || (s.isSuperMaster && s.sessionRole !== VERIFIER_ROLE)));
+    const rooms = allSessions.filter((s) => s && (s.kind === 'room'
+      || (s.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(s.sessionRole))));
     let hostMap = null;
     let nodeMap = null;
     let workOrdersReconciled = 0;
@@ -702,6 +705,14 @@ function createRoomBatchReconciler({
             ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
             : wo;
           if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
+          if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
+            await wakeTriage(store, next);
+            continue;
+          }
+          if (hasAutonomyExhaustionSignal(next)) {
+            await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
+            continue;
+          }
           if (next.dispatchedBySuperMasterSessionId) {
             if (isWorkOrderTimeout(next) && !next.supersededBy
               && ['', 'implementation'].includes(next.taskType || next.configSnapshot?.taskType || '')
@@ -727,7 +738,7 @@ function createRoomBatchReconciler({
             } else if (['preparing', 'verifying'].includes(next.verificationStatus)) {
               await reconcileVerificationRun({
                 store, workOrder: next, hosts: Array.from(hostMap.values()).map((h) => ({ ...h, online: isHostOnline(h, nowMs) })),
-                send: sendToGroup, nowMs,
+                send: sendToGroup, nowMs, wakeTriage: (order) => wakeTriage(store, order),
               });
             }
           }

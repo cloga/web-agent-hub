@@ -46,7 +46,7 @@ test('failure age follows terminal completion rather than work-order creation or
     { updatedAt: recent },
   ]) {
     const projection = inbox.projectWorkOrderInbox([{ ...old, completedAt: '', ...patch }], NOW)[0];
-    assert.equal(projection.bucket, 'needs_decision', JSON.stringify(patch));
+    assert.equal(projection.bucket, 'completed_digest', JSON.stringify(patch));
     assert.equal(projection.staleEligible, false);
   }
   const expired = inbox.projectWorkOrderInbox([{ ...old, completedAt: old.createdAt, updatedAt: recent }], NOW)[0];
@@ -62,14 +62,17 @@ test('legacy ACK audit retains the pre-ACK failure window, including repeated ac
   ] };
   assert.equal(inbox.classifyWorkOrder(order, NOW), 'completed_digest');
   assert.equal(inbox.projectWorkOrderInbox([order], NOW)[0].staleEligible, true);
-  assert.equal(inbox.classifyWorkOrder({ ...order, nodes: { worker: { status: 'failed', completedAt: recent } } }, NOW), 'needs_decision',
-    'A fresh failed execution takes precedence over an old human audit');
+  const fresh = { ...order, nodes: { worker: { status: 'failed', completedAt: recent } } };
+  assert.equal(inbox.classifyWorkOrder(fresh, NOW), 'completed_digest');
+  assert.equal(inbox.projectWorkOrderInbox([fresh], NOW)[0].staleEligible, false,
+    'A fresh failed execution takes precedence over an old human audit for stale cleanup');
 });
 
 test('ACK API preserves the original fallback failure time instead of restarting its decision window', async (t) => {
   const f = await fixture(t);
   const failureAt = Date.now() - 23 * 60 * 60 * 1000;
-  await f.create({ ...old, workOrderId: 'age_ack', completedAt: '', nodes: {}, verificationStatus: '', verificationAttempts: 0 });
+  await f.create({ ...old, workOrderId: 'age_ack', completedAt: '', nodes: {}, verificationStatus: '', verificationAttempts: 0,
+    escalationMeta: { blockerCategory: 'interactive_auth' } });
   f.store.workOrders.get('sm').get('age_ack').updatedAt = new Date(failureAt).toISOString();
   for (let version = 0; version < 2; version++) {
     const current = await f.store.getWorkOrder('sm', 'age_ack');
@@ -81,7 +84,7 @@ test('ACK API preserves the original fallback failure time instead of restarting
   }
   const saved = await f.store.getWorkOrder('sm', 'age_ack');
   assert.equal(inbox.classifyWorkOrder(saved, failureAt + 86400000), 'needs_decision');
-  assert.equal(inbox.classifyWorkOrder(saved, failureAt + 86400001), 'completed_digest');
+  assert.equal(inbox.classifyWorkOrder(saved, failureAt + 86400001), 'needs_decision');
   assert.equal(saved.humanDecisions[1].reviewedFailureAt, new Date(failureAt).toISOString());
 });
 
@@ -101,7 +104,8 @@ test('decision boundary is deterministic and conservative', () => {
   for (const delta of [0, 1]) {
     const timestamp = new Date(NOW - 86400000 - delta).toISOString();
     const order = { ...old, createdAt: timestamp, completedAt: timestamp };
-    assert.equal(inbox.classifyWorkOrder(order, NOW), delta ? 'completed_digest' : 'needs_decision');
+    assert.equal(inbox.classifyWorkOrder(order, NOW), 'completed_digest');
+    assert.equal(inbox.projectWorkOrderInbox([order], NOW)[0].staleEligible, Boolean(delta));
   }
   assert.equal(inbox.classifyWorkOrder({ ...old, ownerKind: 'room', createdAt: new Date(NOW).toISOString() }, NOW), 'completed_digest');
   assert.equal(inbox.classifyWorkOrder({ status: 'completed', verificationStatus: 'escalated', verificationAttempts: 1 }, NOW), 'completed_digest');
@@ -131,12 +135,14 @@ test('supersession uses creation time, explicit lineage or substantive same-repo
   assert.equal(inbox.projectWorkOrderInbox([{ ...old, createdAt: '', completedAt: '' }], NOW)[0].staleEligible, false, 'Unknown failure time is not proven stale');
 });
 
-test('recent escalated failures stay actionable at either attempt, without reviving closed history', () => {
+test('recent escalated failures need an approved tier to remain actionable', () => {
   for (const status of ['failed', 'blocked', 'timed_out', 'error']) {
     for (const verificationAttempts of [1, 2]) {
       const source = { ...old, status, verificationStatus: 'escalated', verificationAttempts,
         completedAt: new Date(NOW - 1000).toISOString() };
-      const projected = inbox.projectWorkOrderInbox([source], NOW)[0];
+      assert.equal(inbox.classifyWorkOrder(source), 'completed_digest');
+      const approved = { ...source, escalationTier: 'needs_human_decision' };
+      const projected = inbox.projectWorkOrderInbox([approved], NOW)[0];
       assert.equal(projected.bucket, 'needs_decision');
       if (verificationAttempts === 1) assert.equal(projected.decisionBrief.decisionKind, 'timeout_retry');
       for (const closure of [{ humanResolvedAt: new Date(NOW).toISOString() }, { supersededBy: 'new' }]) {
@@ -151,12 +157,16 @@ test('recent escalated failures stay actionable at either attempt, without reviv
   }
 });
 
-test('blocked automatic rework is a durable human boundary, not a second-attempt circuit breaker', () => {
+test('historical failed rework remains actionable without allowing generic alerts or new triage', () => {
   for (const status of ['failed', 'completed']) {
     for (const verificationAttempts of [1, 2]) {
       for (const marker of [{ verificationAlertPending: true }, { escalationMeta: { reworkFailed: true } }]) {
         const source = { ...old, status, verificationStatus: 'escalated', verificationAttempts, ...marker };
-        const projected = inbox.projectWorkOrderInbox([source], NOW)[0];
+        assert.equal(inbox.classifyWorkOrder(source), marker.escalationMeta ? 'needs_decision' : 'completed_digest');
+        assert.equal(inbox.classifyWorkOrder({ ...source, escalationTier: '' }), 'completed_digest');
+        assert.equal(inbox.classifyWorkOrder({ ...source, triageState: 'needs_lead_triage' }), 'in_flight');
+        const approved = { ...source, escalationTier: 'needs_human_decision' };
+        const projected = inbox.projectWorkOrderInbox([approved], NOW)[0];
         assert.equal(projected.bucket, 'needs_decision');
         const blockedRework = marker.escalationMeta?.reworkFailed || verificationAttempts === 1;
         assert.equal(projected.decisionBrief.decisionKind, blockedRework ? 'timeout_retry' : 'circuit_breaker');
@@ -578,6 +588,8 @@ async function fixture(t, adapterType = 'copilot-cli') {
   await store.createSession({ sessionId: 'exec', hostId: 'worker', memberId: 'owner' });
   const create = (patch = {}) => store.createWorkOrder('sm', {
     workOrderId: 'order', roomId: 'sm', status: 'completed', verificationStatus: 'escalated', verificationAttempts: 2,
+    ...(patch.verificationStatus === undefined || patch.verificationStatus === 'escalated'
+      ? { escalationTier: 'needs_human_decision' } : {}),
     dispatchedBySuperMasterSessionId: 'sm', ownerKind: 'super_master', title: 'Review delivery',
     headSha: 'a'.repeat(40), verificationRunId: 'run_1', targetHostIds: ['worker'],
     verificationEvidence: 'Commit aaaaaaa needs internal redesign; preserve data and contracts.',
@@ -602,7 +614,7 @@ async function fixture(t, adapterType = 'copilot-cli') {
 test('bucket classifier handles human resolution, live verification and active versus stale rework', () => {
   for (const [order, expected] of [
     [{ status: 'blocked' }, 'completed_digest'], [{ status: 'failed' }, 'completed_digest'],
-    [{ status: 'completed', verificationStatus: 'escalated', verificationAttempts: 2 }, 'needs_decision'],
+    [{ status: 'completed', verificationStatus: 'escalated', verificationAttempts: 2 }, 'completed_digest'],
     [{ status: 'completed', pendingHumanApproval: true }, 'needs_decision'],
     [{ status: 'failed', humanAckAt: 'now', escalationMeta: { blockerCategory: 'interactive_auth' } }, 'needs_decision'],
     [{ status: 'failed', verificationReworkPending: true }, 'in_flight'],
@@ -633,25 +645,31 @@ test('ledger buckets and counts are ACL-scoped, pre-filter and pre-pagination wi
   await f.create({ workOrderId: 'live', status: 'running', verificationStatus: 'pending_delivery' });
   await f.create({ workOrderId: 'done', verificationStatus: 'verified' });
   await f.create({ workOrderId: 'resolved', status: 'blocked', humanResolvedAt: 'now' });
+  await f.create({ workOrderId: 'triage', status: 'failed', verificationStatus: 'needs_lead_triage',
+    triageState: 'needs_lead_triage', triageReason: '验收节点暂不可用' });
   await f.store.createSession({ sessionId: 'kid', memberId: 'kid', hostId: 'worker', isSuperMaster: true });
   await f.store.createWorkOrder('kid', { workOrderId: 'hidden', status: 'failed' });
-  for (const [bucket, expected] of [['needs_decision', 2], ['in_flight', 1], ['completed_digest', 2], ['all', 5]]) {
+  for (const [bucket, expected] of [['needs_decision', 1], ['in_flight', 2], ['completed_digest', 3], ['all', 6]]) {
     const result = await f.ledger(`bucket=${bucket}&limit=1`);
     assert.equal(result.status, 200);
     assert.equal(result.jsonBody.total, expected);
-    assert.deepEqual(result.jsonBody.counts, { needsDecision: 2, inFlight: 1, completedDigest: 2, total: 5 });
+    assert.deepEqual(result.jsonBody.counts, { needsDecision: 1, inFlight: 2, completedDigest: 3, total: 6 });
     assert.equal(result.jsonBody.workOrders.length, 1);
     if (bucket !== 'all') assert.equal(result.jsonBody.workOrders[0].bucket, bucket);
   }
   const filtered = await f.ledger('bucket=needs_decision&status=active');
   assert.equal(filtered.jsonBody.total, 0);
-  assert.equal(filtered.jsonBody.counts.total, 5);
+  assert.equal(filtered.jsonBody.counts.total, 6);
   assert.equal((await f.ledger('bucket=unknown')).status, 400);
   const kid = await f.ledger('', { cookie: cookie('kid') });
   assert.equal(kid.jsonBody.counts.total, 0, 'Denied execution session cannot contribute counts');
   const summary = (await f.ledger()).jsonBody.workOrders.find((order) => order.workOrderId === 'order');
   assert.equal(summary.verificationEvidence, f.order.verificationEvidence);
   assert.equal(summary.headSha, f.order.headSha);
+  const triage = (await f.ledger('bucket=in_flight')).jsonBody.workOrders.find((row) => row.workOrderId === 'triage');
+  assert.equal(triage.triageState, 'needs_lead_triage');
+  assert.equal(triage.triageReason, '验收节点暂不可用');
+  assert.equal(triage.decisionBrief, undefined);
 });
 
 test('ledger hasMore matches the returned page across filtered boundaries', async (t) => {
@@ -847,14 +865,14 @@ test('a transient durable enqueue failure recovers the same pending decision and
   assert.equal((await f.ledger()).jsonBody.workOrders[0].pendingHumanDecision, null);
 });
 
-test('ordinary room append clears previous human resolution and a subsequent real failure resurfaces', async (t) => {
+test('ordinary room append clears previous human resolution but a generic failure does not reopen it', async (t) => {
   const f = await fixture(t);
   await f.store.createSession({ sessionId: 'room', memberId: 'owner', kind: 'room', participants: ['worker'] });
   await f.store.updateSession('exec', { workOrderId: 'room_order', workOrderRoomId: 'room' });
   const order = await f.store.createWorkOrder('room', {
     workOrderId: 'room_order', status: 'blocked', targetHostIds: ['worker'],
     nodes: f.order.nodes, configSnapshot: f.order.configSnapshot, verificationStatus: 'escalated', verificationAttempts: 2,
-    ownerKind: 'super_master',
+    ownerKind: 'super_master', escalationTier: 'needs_human_decision',
   });
   const resolved = await f.decide(f.payload('resolve', { roomId: 'room', expectedUpdatedAt: order.updatedAt }), undefined, 'room_order');
   assert.equal(resolved.status, 200);
@@ -873,7 +891,7 @@ test('ordinary room append clears previous human resolution and a subsequent rea
   assert.equal(failed.status, 201, JSON.stringify(failed.jsonBody));
   const saved = await f.store.getWorkOrder('room', 'room_order');
   assert.equal(saved.status, 'failed');
-  assert.equal(classifyWorkOrder(saved), 'needs_decision');
+  assert.equal(classifyWorkOrder(saved), 'completed_digest');
 });
 
 test('ordinary room retry clears human decision fields even if the retry immediately fails offline', async (t) => {
@@ -894,7 +912,7 @@ test('ordinary room retry clears human decision fields even if the retry immedia
   const saved = await f.store.getWorkOrder('room', 'room_order');
   assert.equal(saved.humanResolvedAt, '');
   assert.equal(saved.humanDecisions.length, 1);
-  assert.equal(classifyWorkOrder(saved), 'needs_decision');
+  assert.equal(classifyWorkOrder(saved), 'completed_digest');
 });
 
 for (const action of ['retry', 'append']) {

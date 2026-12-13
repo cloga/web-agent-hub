@@ -8,6 +8,9 @@ const {
   buildSuperMasterSystemPrompt, normalizeSuperMasterPolicy, resolveSuperMasterEffectiveModel,
   resolveReadonlyCapability, loadReadonlyCapabilityFailures, loadBoundedPivotRoot,
 } = require('./superMaster');
+const { hasHumanBoundary } = require('./humanBoundaryGate');
+const { LEAD_TRIAGE, planLeadTriage, leadTriageFailureKey } = require('./leadTriage');
+const { buildDecisionBrief } = require('./workOrderInbox');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const LOSSLESS_REFACTOR_POLICY = 'Lossless internal refactoring is automatic rework, not a human decision. Apply all five Lossless Internal Refactor Boundary invariants and the at-most-one Bounded Pivot policy above. Verifier classification: [WORK_ORDER_BLOCKED] for internal row capacity or lock contention alone is internal_design_bottleneck, not a human blocker. Independently inspect the prior two Critic repair attempts and persisted pivot history, propose a concrete alternative internal architecture and return rejected with the complete evidence markers; never directly escalate this case before its eligible bounded pivot. Do not relax full local/cloud tests or independent readonly Critic VERDICT: PASS for final acceptance. After pivot failure or a genuine human boundary, record that specific cause and evidence. Never disguise an untried lossless redesign as self_heal_exhausted.';
@@ -112,15 +115,12 @@ function resetHumanDecisionState() {
   return {
     humanAckAt: '', humanAckNote: '', humanResolvedAt: '', resolutionNote: '',
     humanApprovedAt: '', approvedHeadSha: '', approvalNote: '', headSha: '',
-    pendingHumanApproval: false, pendingApproval: false,
+    pendingHumanApproval: false, pendingApproval: false, escalationTier: '', triageState: '', triageReason: '',
+    verifierInfraExhausted: false, autonomyBreakerReason: '',
   };
 }
 
-async function notifyVerificationEscalation(store, workOrder, send) {
-  const current = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
-  if (!current || current.stoppedAt || current.supersededBy || current.verificationStatus !== 'escalated') return;
-  workOrder = current;
-  const smId = workOrder.dispatchedBySuperMasterSessionId;
+async function archiveVerifierSession(store, workOrder) {
   if (workOrder.verifierSessionId) {
     const cooldown = workOrder.verificationCooldownRunId === workOrder.verificationRunId
       ? workOrder.verificationCooldownAt : null;
@@ -130,36 +130,59 @@ async function notifyVerificationEscalation(store, workOrder, send) {
     });
     await store.deletePendingTurnsForSession(workOrder.verifierHostId, workOrder.verifierSessionId);
   }
-  if (!smId) return;
-  const isCurrent = async () => {
-    const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
-    return latest && !latest.stoppedAt && latest.verificationStatus === 'escalated'
-      && latest.verificationRunId === workOrder.verificationRunId;
-  };
-  if (!await isCurrent()) return;
-  const messageId = `sm_alert_${crypto.createHash('sha256').update(`${workOrder.workOrderId}:${workOrder.verificationRunId || workOrder.verificationAttempts || 0}`).digest('hex').slice(0, 40)}`;
-  let message = await store.getMessage(smId, messageId);
-  if (!await isCurrent()) return;
-  if (!message) message = await store.appendMessage(smId, {
-    messageId, createdAt: workOrder.verificationStartedAt || workOrder.verifiedAt || workOrder.createdAt,
-    role: 'system', senderType: 'system', senderName: 'Super Master Verification',
-    content: `[Needs Decision] ${workOrder.title || workOrder.workOrderId}\n${workOrder.verificationEvidence || 'Verification requires human attention.'}\nheadSha: ${workOrder.headSha || 'unknown'}\n选项：核查证据后批准 / 解决 / 重新验收；节点离线时恢复节点或改派健康节点。`,
-    dispatchMeta: { kind: 'work_order_verification', verdict: 'escalated', workOrderId: workOrder.workOrderId, roomId: workOrder.roomId, priority: 'high' },
-  });
-  if (!await isCurrent()) return;
-  const sent = await send({ group: sessionGroup(smId), message: buildEnvelope('session.message', { message }, { sessionId: smId }) });
-  if (sent?.sent !== true) {
-    console.warn(`[super-master] Verification alert broadcast deferred (${sent?.status || sent?.reason || 'unconfirmed delivery'}); durable retry remains pending.`);
-    return sent;
-  }
-  await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => (
-    !latest.stoppedAt && latest.verificationRunId === workOrder.verificationRunId && latest.verificationStatus === 'escalated'
-      ? { patch: { verificationAlertPending: false, verificationAlertDeliveredAt: new Date().toISOString() } }
-      : { abort: true }
-  ));
 }
 
-async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, completedAppendIndex = 0 }) {
+async function notifyVerificationEscalation(store, workOrder, send) {
+  const ownerSessionId = (order) => order.dispatchedBySuperMasterSessionId || (order.ownerKind === 'super_master' ? order.roomId : '');
+  const eligible = (order) => order && !order.stoppedAt && !order.supersededBy && !order.humanResolvedAt
+    && order.verificationStatus === 'escalated' && order.verificationAlertPending && hasHumanBoundary(order);
+  const lease = { id: crypto.randomUUID(), until: Date.now() + 120000 };
+  const claim = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => (
+    eligible(latest) && ownerSessionId(latest) && latest.verificationRunId === workOrder.verificationRunId
+      && !(latest.verificationAlertLease?.until > Date.now())
+      ? { patch: { verificationAlertLease: lease }, result: { claimed: true } } : { abort: true }
+  ));
+  if (!claim.result?.claimed) return;
+  workOrder = claim.workOrder;
+  const smId = ownerSessionId(workOrder);
+  let delivered = false;
+  try {
+    await archiveVerifierSession(store, workOrder);
+    const isCurrent = async () => {
+      const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+      return eligible(latest) && latest.verificationAlertLease?.id === lease.id && lease.until > Date.now()
+        && latest.verificationRunId === workOrder.verificationRunId;
+    };
+    if (!await isCurrent()) return;
+    const messageId = `sm_alert_${crypto.createHash('sha256').update(`${workOrder.workOrderId}:${workOrder.verificationRunId || workOrder.verificationAttempts || 0}`).digest('hex').slice(0, 40)}`;
+    let message = await store.getMessage(smId, messageId);
+    if (!await isCurrent()) return;
+    const brief = buildDecisionBrief(workOrder);
+    if (!message) message = await store.appendMessage(smId, {
+      messageId, createdAt: workOrder.verificationStartedAt || workOrder.verifiedAt || workOrder.createdAt,
+      role: 'system', senderType: 'system', senderName: 'Super Master Verification',
+      content: `[Needs Decision] ${workOrder.title || workOrder.workOrderId}\n${brief.whatHappened}\n${brief.whyNeedYou}\n${brief.whatToDo}`,
+      dispatchMeta: { kind: 'work_order_verification', verdict: 'escalated', workOrderId: workOrder.workOrderId, roomId: workOrder.roomId, priority: 'high' },
+    });
+    if (!await isCurrent()) return;
+    const sent = await send({ group: sessionGroup(smId), message: buildEnvelope('session.message', { message }, { sessionId: smId }) });
+    if (sent?.sent !== true) {
+      console.warn(`[super-master] Verification alert broadcast deferred (${sent?.status || sent?.reason || 'unconfirmed delivery'}); durable retry remains pending.`);
+      return sent;
+    }
+    delivered = true;
+  } finally {
+    await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => (
+      latest.verificationAlertLease?.id === lease.id ? { patch: {
+        verificationAlertLease: null,
+        ...(delivered && eligible(latest) && latest.verificationRunId === workOrder.verificationRunId
+          ? { verificationAlertPending: false, verificationAlertDeliveredAt: new Date().toISOString() } : {}),
+      } } : { abort: true }
+    ));
+  }
+}
+
+async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage, completedAppendIndex = 0 }) {
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
@@ -192,12 +215,15 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       ? selectVerifierHost({ workOrder: latest, hosts: hosts.filter((h) => h.hostId === latest.verifierHostId) })
       : host;
     const precheck = runStage1DeterministicPrecheck({ ...latest, verificationHostSnapshot: hostSnapshot });
+    const reason = offlineExecution ? '执行节点离线，请检查同仓库的其他节点。' : '没有在线且具备授权的验收节点。';
+    const triage = routeHost ? null : planLeadTriage(latest, { failureKey: `verify-route:${deliveryKey}`, reason });
+    if (!routeHost && !triage) return { abort: true };
     return {
       patch: {
         ...(pivotRoot.workOrderId !== workOrder.workOrderId || pivotRoot.roomId !== roomId
           ? { boundedPivot: pivotRoot.boundedPivot || { count: 0 } } : {}),
-        verificationDeliveryKey: deliveryKey, verificationStatus: routeHost ? 'preparing' : 'escalated',
-        verificationAlertPending: !routeHost,
+        verificationDeliveryKey: deliveryKey, verificationStatus: 'preparing',
+        verificationAlertPending: false,
         verificationRunAttempt: ordinal, verificationRunId: runId, verifierSessionId: routeHost || recovering ? runId : '',
         verifierHostId: recovering ? latest.verifierHostId : (host?.hostId || ''),
         verifierHostName: recovering ? latest.verifierHostName : (host?.displayName || host?.hostId || ''),
@@ -206,9 +232,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verificationDeadlineAt: new Date(Date.now() + 30 * 60000).toISOString(),
         verificationPrecheck: precheck, verificationHostSnapshot: hostSnapshot,
         ...resetHumanDecisionState(), headSha: precheck.headSha,
-        ...(!routeHost ? { verificationEvidence: offlineExecution
-          ? 'Execution host is offline. Restore the host or redispatch to a healthy node before acceptance.'
-          : 'No healthy authorized Super Master verifier host is online.' } : {}),
+        ...triage,
       }, result: { claimed: true },
     };
   });
@@ -220,12 +244,13 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   }
   const marked = claim.workOrder;
   const packet = buildVerificationPacket({ workOrder: marked, stage1Precheck: marked.verificationPrecheck, hostSnapshot });
-  if (marked.verificationStatus === 'escalated') {
+  if (!marked.verifierSessionId || [LEAD_TRIAGE, 'escalated'].includes(marked.verificationStatus)) {
     if (marked.verifierSessionId) {
       await store.updateSession(marked.verifierSessionId, { hidden: true, archivedAt: now });
       await store.deletePendingTurnsForSession(marked.verifierHostId, marked.verifierSessionId);
     }
-    await notifyVerificationEscalation(store, marked, send);
+    if (marked.triageState === LEAD_TRIAGE) await wakeTriage?.(marked);
+    else await notifyVerificationEscalation(store, marked, send);
     return { workOrder: marked };
   }
   const chosenHost = hosts.find((h) => h.hostId === marked.verifierHostId);
@@ -287,7 +312,12 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   return { workOrder: result.workOrder, verifierSession: verifier, turnId: envelope.turnId, triggerMessageId: trigger.messageId };
 }
 
-async function reconcileVerificationRun({ store, workOrder, hosts, send, nowMs = Date.now(), endedWithoutVerdict = false }) {
+async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTriage, nowMs = Date.now(), endedWithoutVerdict = false }) {
+  if (!workOrder.stoppedAt && !workOrder.supersededBy && workOrder.triageState === LEAD_TRIAGE) {
+    await archiveVerifierSession(store, workOrder);
+    await wakeTriage?.(workOrder);
+    return workOrder;
+  }
   if (workOrder.stoppedAt || !['preparing', 'verifying'].includes(workOrder.verificationStatus)) return workOrder;
   const host = hosts.find((h) => h.hostId === workOrder.verifierHostId);
   const since = Date.parse(host?.lastSeenAt || workOrder.verificationStartedAt || '');
@@ -299,17 +329,19 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, nowMs =
       || !['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
     const cooldown = endedWithoutVerdict
       || (expired && !offline && host?.online === true && latest.verificationStatus === 'verifying');
-    return { patch: {
-      verificationStatus: 'escalated',
-      verificationAlertPending: true,
+    const reason = endedWithoutVerdict ? '独立验收退出但未记录结果。'
+      : offline ? '验收节点离线，未完成验收。' : '独立验收已超过 30 分钟，未完成验收。';
+    const patch = planLeadTriage(latest, { failureKey: leadTriageFailureKey(latest, 'verification-run'), reason });
+    return patch ? { patch: {
+      ...patch,
       ...(cooldown ? { verificationCooldownRunId: latest.verificationRunId,
         verificationCooldownAt: new Date(nowMs).toISOString() } : {}),
-      verificationEvidence: endedWithoutVerdict ? 'Isolated verifier ended without a verify_task verdict. Inspect the record and retry verification.'
-        : offline ? 'Isolated verifier host is offline; verification did not complete.' : 'Isolated verification exceeded its 30-minute lifetime. Inspect the record before retrying.',
-    }, result: { escalated: true } };
+    }, result: { routed: true } } : { abort: true };
   });
-  if (result.result?.escalated) {
-    await notifyVerificationEscalation(store, result.workOrder, send);
+  if (result.result?.routed) {
+    await archiveVerifierSession(store, result.workOrder);
+    if (result.workOrder.triageState === LEAD_TRIAGE) await wakeTriage?.(result.workOrder);
+    else await notifyVerificationEscalation(store, result.workOrder, send);
   }
   return result.workOrder;
 }
@@ -317,5 +349,5 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, nowMs =
 module.exports = {
   VERIFIER_ROLE, deliveryText, runStage1DeterministicPrecheck, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,
-  resetHumanDecisionState,
+  resetHumanDecisionState, archiveVerifierSession,
 };

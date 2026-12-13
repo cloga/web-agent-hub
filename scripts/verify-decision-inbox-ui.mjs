@@ -21,7 +21,8 @@ export async function verifyDecisionInboxUi(evaluate, viewport, capture = async 
     let orders = [
       { ...base, workOrderId: 'decision', status: 'blocked', verificationStatus: 'escalated', bucket: 'needs_decision' },
       { ...base, workOrderId: 'approval', status: 'completed', verificationStatus: 'escalated', pendingHumanApproval: true, bucket: 'needs_decision' },
-      { ...base, workOrderId: 'flight', status: 'running', verificationStatus: 'pending_delivery', bucket: 'in_flight' },
+      { ...base, workOrderId: 'flight', status: 'failed', verificationStatus: 'needs_lead_triage',
+        bucket: 'in_flight', triageState: 'needs_lead_triage', triageReason: '验收节点暂不可用' },
       { ...base, workOrderId: 'digest', status: 'completed', verificationStatus: 'verified', verifiedAt: base.updatedAt, bucket: 'completed_digest' },
     ];
     let fail = '', release, calls = [], navigated = 0, stopped = 0, retryPrompts = [], bulkCalls = 0, bulkKeys = [], confirmations = 0, allowBulk = false;
@@ -145,6 +146,9 @@ export async function verifyDecisionInboxUi(evaluate, viewport, capture = async 
     check(DecisionInboxCounts(orders).needsDecision === 0, 'resolve clears only outstanding human decisions');
     inbox.selected = 'in_flight';
     inbox.render(orders);
+    const triageCard = list.querySelector('[data-ledger-wo-id="flight"]');
+    check(triageCard?.querySelector('.inbox-triage-badge')?.textContent === '自治排障中', 'internal triage has a quiet badge');
+    check(!triageCard.querySelector('[data-decision-action]'), 'internal triage never renders a human action');
     const incoming = { ...base, workOrderId: 'new', status: 'failed', escalationMeta: null, error: 'Timed out after 2400s', bucket: 'needs_decision' };
     orders.push(incoming); inbox.render(orders);
     check(inbox.selected === 'needs_decision', 'new decision automatically surfaces when none was pending');

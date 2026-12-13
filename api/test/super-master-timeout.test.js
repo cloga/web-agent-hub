@@ -134,6 +134,27 @@ test('pre-existing manual replacement suppresses redispatch and retires the old 
   assert.equal((await f.store.getWorkOrder('sm', 'original')).supersededBy.workOrderId, 'manual');
 });
 
+test('timeout recovery waits for a reserved cross-room child, then retires its source', async () => {
+  const f = await fixture();
+  await f.store.createSession({ sessionId: 'other_sm', memberId: 'owner', hostId: 'old', isSuperMaster: true });
+  await f.store.upsertHost({ hostId: 'old', workspaceTree: [{ workspaceId: 'source', path: 'C:\\repo' }] });
+  const replacement = { roomId: 'other_sm', workOrderId: 'manual' };
+  await f.store.mutateWorkOrder('sm', 'original', () => ({
+    patch: { continuationReservation: { key: 'manual:request', replacement } },
+  }));
+  await f.store.createWorkOrder(replacement.roomId, {
+    ...replacement, status: 'running', continuationOf: f.workOrder.pivotRoot, continuationDispatchPending: true,
+    targetHostIds: ['healthy'], configSnapshot: { ...f.workOrder.configSnapshot,
+      nodes: { healthy: { hostId: 'healthy', workspaceId: 'repo', workspacePath: 'C:\\repo' } } },
+  });
+  assert.equal((await f.run()).workOrder.supersededBy, undefined);
+  await f.store.mutateWorkOrder(replacement.roomId, replacement.workOrderId, () => ({
+    patch: { continuationDispatchPending: false },
+  }));
+  assert.deepEqual((await f.run()).workOrder.supersededBy, replacement);
+  assert.equal(f.calls.length, 0);
+});
+
 test('a visible replacement in another authorized owner session also suppresses redispatch', async () => {
   const f = await fixture();
   const replacement = await f.store.createWorkOrder('other_sm', {

@@ -421,17 +421,23 @@ test('strict escalation gate requires genuine human blockers and explicit self-h
   assert.match(prompt, /两次 rejected.*自动熔断/);
 });
 
-test('escalation API enforces fresh target liveness, persists bounded metadata and preserves circuit breakers on both adapters', async (t) => {
+test('escalation API enforces repository-wide liveness, bounded metadata and internal circuit breaking on both adapters', async (t) => {
   for (const adapterType of ['dsh', 'copilot-cli']) {
     await t.test(adapterType, async (t) => {
       const { store, cookie, session } = await createAskFixture(t, ['sm', 'worker']);
       delete process.env.WEB_PUBSUB_CONNECTION_STRING;
       store.hosts.get('worker').adapterType = adapterType;
+      const projectRepo = { repo: 'cloga/web-agent-hub' };
+      const workspaceTree = [{ workspaceId: 'repo', path: 'C:\\repo', git: projectRepo }];
+      await store.upsertHost({ hostId: 'worker', workspaceTree });
+      store.hosts.get('worker').lastSeenAt = '2000-01-01T00:00:00Z';
+      await store.upsertHost({ hostId: 'sm', workspaceTree });
       const [source] = await store.listMessages(session.sessionId, 10);
       const order = await store.createWorkOrder(session.sessionId, {
         workOrderId: 'escalation_order', status: 'blocked', ownerKind: 'super_master',
         dispatchedBySuperMasterSessionId: session.sessionId,
         targetHostIds: ['worker'], nodes: { worker: { hostId: 'worker', status: 'blocked' } },
+        configSnapshot: { projectRepo },
       });
       const hostHeaders = { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'sm' };
       const verify = (extra = {}, owner = session, workOrder = order, headers = hostHeaders) => handleVerifyWorkOrder(makeReq({
@@ -441,58 +447,64 @@ test('escalation API enforces fresh target liveness, persists bounded metadata a
           verdict: 'escalated', evidence: 'Need human input', ...extra,
         },
       }));
-      const rejectWithoutWrite = async (extra, code, status) => {
-        const snapshot = await store.getWorkOrder(session.sessionId, order.workOrderId);
+      const downgrade = async (extra) => {
         const result = await verify(extra);
-        assert.equal(result.status, status);
-        assert.equal(result.jsonBody.code, code);
-        assert.deepEqual(await store.getWorkOrder(session.sessionId, order.workOrderId), snapshot);
+        assert.equal(result.status, 200);
+        assert.equal(result.jsonBody.verdict, 'needs_lead_triage');
+        assert.equal(result.jsonBody.downgradedFromEscalated, true);
+        assert.equal(result.jsonBody.workOrder.verificationAlertPending, false);
+        assert.equal(result.jsonBody.workOrder.triageAttempts, 1);
+        assert.ok(result.jsonBody.triageReason);
       };
       for (const blockerCategory of [undefined, 'not_a_human_blocker']) {
-        await rejectWithoutWrite({ blockerCategory }, 'ESCALATION_CATEGORY_REQUIRED', 400);
+        await downgrade({ blockerCategory });
       }
-      await rejectWithoutWrite({
+      await downgrade({
         blockerCategory: 'host_offline_unreachable', targetHostIds: ['spoofed-offline-host'],
-      }, 'ESCALATION_PREMATURE_HOST_ONLINE', 409);
-      for (const extra of [{}, { checkedControlPlanes: ['source'] }, { whyNotSelfHealable: 'Cannot repair' }]) {
-        await rejectWithoutWrite({ blockerCategory: 'self_heal_exhausted', ...extra }, 'ESCALATION_SELF_HEAL_EVIDENCE_REQUIRED', 400);
-      }
-      await rejectWithoutWrite({
-        evidence: 'blockerCategory: self_heal_exhausted;rootCause:;selfHealAttempt:;',
-      }, 'ESCALATION_SELF_HEAL_EVIDENCE_REQUIRED', 400);
-      const structured = await verify({
-        blockerCategory: 'self_heal_exhausted', checkedControlPlanes: Array.from({ length: 12 }, (_, i) => `plane-${i}`),
-        whyNotSelfHealable: '根因及不可自愈原因'.repeat(100),
       });
-      assert.equal(structured.status, 200);
-      assert.equal(structured.jsonBody.workOrder.escalationMeta.checkedControlPlanes.length, 8);
-      assert.equal(structured.jsonBody.workOrder.escalationMeta.whyNotSelfHealable.length, 600);
-      const legacy = await verify({
+      for (const extra of [{}, { checkedControlPlanes: ['source'] }, { whyNotSelfHealable: 'Cannot repair' }]) {
+        await downgrade({ blockerCategory: 'self_heal_exhausted', ...extra });
+      }
+      await downgrade({
+        evidence: 'blockerCategory: self_heal_exhausted;rootCause:;selfHealAttempt:;',
+      });
+      for (const blockerCategory of ['self_heal_exhausted', 'autonomy_budget_exhausted']) {
+        await downgrade({
+          blockerCategory, checkedControlPlanes: ['source', 'directory'],
+          whyNotSelfHealable: 'The only alternate node did not have an authorized workspace during the investigation.',
+        });
+      }
+      await downgrade({
         evidence: 'blockerCategory: self_heal_exhausted\ncheckedControlPlanes: directory, source, release\nwhyNotSelfHealable: Remote repair was attempted but denied by the current host policy.',
       });
-      assert.equal(legacy.status, 200);
-      assert.deepEqual(legacy.jsonBody.workOrder.escalationMeta.checkedControlPlanes, ['directory', 'source', 'release']);
-      assert.equal((await verify({
+      await downgrade({
         evidence: 'blockerCategory: self_heal_exhausted\nrootCause: Source inspection confirms the updater is blocked by host policy.\nselfHealAttempt: Published fix and dispatched user-mode remediation; policy still denies delivery.',
-      })).status, 200);
-      store.hosts.get('worker').lastSeenAt = new Date(Date.now() - ONLINE_TTL_MS - 1000).toISOString();
-      assert.equal((await verify({ blockerCategory: 'host_offline_unreachable' })).status, 200);
-      store.hosts.get('worker').lastSeenAt = new Date().toISOString();
-      await rejectWithoutWrite({
-        evidence: 'blockerCategory: host_offline_unreachable',
-      }, 'ESCALATION_PREMATURE_HOST_ONLINE', 409);
-      for (const blockerCategory of ['interactive_auth', 'new_secret_or_credential', 'l3_human_approval']) {
-        const result = await verify({ blockerCategory });
+      });
+      store.hosts.get('sm').lastSeenAt = '2000-01-01T00:00:00Z';
+      assert.equal((await verify({ blockerCategory: 'host_offline_unreachable' })).jsonBody.workOrder.escalationTier, 'needs_human_decision');
+      for (const blockerCategory of ['interactive_auth', 'new_secret_or_credential', 'l3_human_approval',
+        'cost_or_cloud_resource', 'product_or_safety_policy']) {
+        if (blockerCategory === 'l3_human_approval') {
+          await store.mutateWorkOrder(session.sessionId, order.workOrderId, (latest) => ({
+            patch: { configSnapshot: { ...latest.configSnapshot, detectedHighRiskActions: ['production_deploy'] } },
+          }));
+        }
+        const result = await verify({
+          blockerCategory, checkedControlPlanes: ['provider policy'],
+          whyNotSelfHealable: 'The provider requires the owner to authorize this change.',
+        });
         assert.equal(result.status, 200);
         assert.equal(result.jsonBody.workOrder.escalationMeta.blockerCategory, blockerCategory);
       }
-      await store.mutateWorkOrder(session.sessionId, order.workOrderId, () => ({ patch: { verificationAttempts: 0 } }));
+      await store.mutateWorkOrder(session.sessionId, order.workOrderId, () => ({
+        patch: { verificationAttempts: 0, verificationRunId: 'new-run', escalationTier: '' },
+      }));
       const firstReject = await verify({ verdict: 'rejected', evidence: '仍需返工' });
       const secondReject = await verify({ verdict: 'rejected', evidence: '重复缺口' });
       assert.equal(firstReject.status, 200);
       assert.equal(firstReject.jsonBody.verdict, 'rejected');
       assert.equal(secondReject.status, 200);
-      assert.equal(secondReject.jsonBody.verdict, 'escalated');
+      assert.equal(secondReject.jsonBody.verdict, 'needs_lead_triage');
       assert.equal(secondReject.jsonBody.escalatedByCircuitBreaker, true);
       assert.equal(secondReject.jsonBody.workOrder.escalationMeta, null, 'Automatic escalation must not reuse stale human-blocker metadata');
       await store.saveSuperMasterPolicy('owner', { verificationMode: 'light' });
@@ -504,22 +516,13 @@ test('escalation API enforces fresh target liveness, persists bounded metadata a
       });
       const ordinary = await store.createWorkOrder(room.sessionId, { workOrderId: 'ordinary', ownerKind: 'room', status: 'blocked' });
       assert.equal((await verify({}, room, ordinary, { cookie })).status, 200);
-      assert.equal((await verify({}, room, ordinary)).jsonBody.code, 'ESCALATION_CATEGORY_REQUIRED');
+      const ownerless = await verify({}, room, ordinary);
+      assert.equal(ownerless.jsonBody.verdict, 'lead_triage_incomplete');
+      assert.equal(ownerless.jsonBody.workOrder.verificationAlertPending, false);
       const delegated = await store.createWorkOrder(room.sessionId, {
         workOrderId: 'delegated', ownerKind: 'room', status: 'blocked', dispatchedBySuperMasterSessionId: session.sessionId, targetHostIds: ['worker'],
       });
-      assert.equal((await verify({}, room, delegated, { cookie })).jsonBody.code, 'ESCALATION_CATEGORY_REQUIRED');
-      const listHosts = store.listHosts.bind(store);
-      let reads = 0;
-      t.mock.method(store, 'listHosts', async () => {
-        reads += 1;
-        const hosts = await listHosts();
-        return hosts.map((host) => host.hostId === 'worker'
-          ? { ...host, lastSeenAt: reads === 1 ? '2000-01-01T00:00:00Z' : new Date().toISOString() }
-          : host);
-      });
-      await rejectWithoutWrite({ blockerCategory: 'host_offline_unreachable' }, 'ESCALATION_PREMATURE_HOST_ONLINE', 409);
-      assert.equal(reads, 2, 'Offline escalation must recheck the heartbeat inside the mutation, not trust the initial read');
+      assert.equal((await verify({}, room, delegated, { cookie })).jsonBody.verdict, 'needs_lead_triage');
     });
   }
 });
@@ -2771,7 +2774,7 @@ test('Phase A: Opt-in permission guardrails (default-allow -> deny/confirm gates
       { log() {} },
     );
     assert.equal(reject2.status, 200);
-    assert.equal(reject2.jsonBody.verdict, 'escalated');
+    assert.equal(reject2.jsonBody.verdict, 'needs_lead_triage');
     assert.equal(reject2.jsonBody.verificationAttempts, 2);
     assert.equal(reject2.jsonBody.escalatedByCircuitBreaker, true);
 
@@ -2953,8 +2956,9 @@ test('Workspace Git/Push health reporting in global directory & Work Order block
     const updatedWo = await store.getWorkOrder(room.sessionId, wo.workOrderId);
     assert.equal(updatedWo.status, 'blocked');
     assert.equal(updatedWo.nodes['host-proxy'].status, 'blocked');
-    assert.equal(updatedWo.verificationStatus, 'verifying');
-    assert.ok(updatedWo.verificationPrecheck.blockers.some((blocker) => blocker.includes('blocked')));
+    assert.equal(updatedWo.verificationStatus, 'needs_lead_triage');
+    assert.equal(updatedWo.verificationAlertPending, false);
+    assert.ok(updatedWo.triageWakeSessionId);
   } finally {
     process.env = prevEnv;
     resetStoreForTest(null);
