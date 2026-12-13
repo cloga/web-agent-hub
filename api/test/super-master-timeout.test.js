@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { MemoryStore } = require('../src/lib/store');
 const { isWorkOrderTimeout } = require('../src/lib/superMaster');
 const { recoverTimedOutWorkOrder } = require('../src/lib/superMasterTimeout');
+const { createSuperMasterVerificationHandlers } = require('../src/lib/superMasterVerificationHandlers');
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
 
 async function fixture() {
@@ -70,7 +71,8 @@ test('one automatic continuation retains scope and criteria, selects fewer activ
   assert.deepEqual(body.acceptanceCriteria, f.workOrder.acceptanceCriteria);
   assert.equal(body.executionMode, 'autopilot');
   assert.deepEqual(body.continuationOf, f.workOrder.pivotRoot);
-  assert.match(body.prompt, /2400s/);
+  assert.match(body.prompt, /前次执行因超时中断/);
+  assert.match(body.prompt, /commit\/PR/);
   assert.match(body.prompt, /worktree/);
   assert.match(body.prompt, /Fix only api/);
   const old = await f.store.getWorkOrder('sm', 'original');
@@ -259,4 +261,171 @@ test('internal verifier, pending approval, missing lineage, active append and no
       assert.equal(f.calls.length, 0, JSON.stringify(patch));
     }
   }
+});
+
+test('continuation prioritizes canCreatePr=true over idle canCreatePr=false on both timeout and leadTriage paths', async () => {
+  // 1. Timeout path: busy canCreatePr=true beats idle canCreatePr=false and avoids hardcoded 2400s copy
+  const f = await fixture();
+  await f.store.mutateWorkOrder('sm', 'original', () => ({
+    patch: {
+      status: 'timed_out',
+      error: 'Idle timeout after 600s',
+      nodes: { old: { status: 'timed_out', error: 'Idle timeout after 600s', workspacePath: 'C:\\repo' } },
+    },
+  }));
+  const timeoutResult = await f.run({
+    hosts: [
+      { hostId: 'idle-wrong-acct', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false, matchedWorkspaceCanGitPush: true },
+      { hostId: 'busy-pr-ready', online: true, activeTurnsCount: 4, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: true },
+      { hostId: 'idle-unknown', online: true, activeTurnsCount: 0 },
+    ],
+  });
+  assert.equal(timeoutResult.handled, true);
+  assert.equal(f.calls[0].targetHostId, 'busy-pr-ready');
+  assert.doesNotMatch(f.calls[0].prompt, /2400s/);
+  assert.match(f.calls[0].prompt, /前次执行因超时中断.*Idle timeout after 600s/);
+  assert.match(f.calls[0].prompt, /worktree/);
+
+  // 2. Same canCreatePr tier breaks ties by canGitPush before activeTurnsCount
+  const pushTie = await fixture();
+  await pushTie.run({
+    hosts: [
+      { hostId: 'pr-no-push', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: false },
+      { hostId: 'pr-and-push', online: true, activeTurnsCount: 3, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: true },
+    ],
+  });
+  assert.equal(pushTie.calls[0].targetHostId, 'pr-and-push');
+
+  // 3. Safe degradation when all online hosts have canCreatePr=false
+  const allFalse = await fixture();
+  const degraded = await allFalse.run({
+    hosts: [
+      { hostId: 'busy-false', online: true, activeTurnsCount: 2, matchedWorkspaceCanCreatePr: false },
+      { hostId: 'idle-false', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false },
+    ],
+  });
+  assert.equal(degraded.handled, true);
+  assert.equal(allFalse.calls[0].targetHostId, 'idle-false');
+
+  // 4. Lead triage path: busy canCreatePr=true beats idle canCreatePr=false
+  const triage = await fixture();
+  await triage.store.createSession({
+    sessionId: 'triage-child', memberId: 'owner', hostId: 'old',
+    sessionRole: 'super_master_lead_triage', parentSuperMasterSessionId: 'sm',
+  });
+  await triage.store.mutateWorkOrder('sm', 'original', () => ({
+    patch: {
+      triageState: 'needs_lead_triage',
+      verificationStatus: 'needs_lead_triage',
+      triageWakeSessionId: 'triage-child',
+    },
+  }));
+  const triageResult = await triage.run({
+    leadTriageSessionId: 'triage-child',
+    hosts: [
+      { hostId: 'japaneast0116', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false },
+      { hostId: 'pr-ready-node', online: true, activeTurnsCount: 4, matchedWorkspaceCanCreatePr: true },
+    ],
+  });
+  assert.equal(triageResult.handled, true);
+  assert.equal(triage.calls[0].targetHostId, 'pr-ready-node');
+});
+
+test('superMasterVerificationHandlers passes matched workspace canCreatePr metadata for both wakeLeadOnTerminal and recoverLeadTriage', async (t) => {
+  const prevMembersJson = process.env.HUB_MEMBERS_JSON;
+  const ownerMember = { memberId: 'owner', displayName: 'Owner', role: 'owner', allowedHosts: ['*'] };
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([ownerMember]);
+  t.after(() => {
+    if (prevMembersJson === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = prevMembersJson;
+  });
+
+  const runScenario = async ({ mode, gitByHost }) => {
+    const store = new MemoryStore();
+    await store.createSession({
+      sessionId: 'sm', memberId: ownerMember.memberId, hostId: 'old', isSuperMaster: true,
+    });
+    const baseOrder = {
+      workOrderId: 'wo_1',
+      taskType: 'implementation',
+      status: 'timed_out',
+      prompt: 'Fix routing only.',
+      acceptanceCriteria: ['Pass tests'],
+      targetHostIds: ['old'],
+      dispatchedBySuperMasterSessionId: 'sm',
+      configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' }, executionMode: 'autopilot' },
+      nodes: { old: { status: 'timed_out', error: 'SDK idle timeout', workspaceId: 'ws_repo', workspacePath: 'C:\\repo' } },
+      pivotRoot: { roomId: 'sm', workOrderId: 'wo_1' },
+    };
+    const workOrder = await store.createWorkOrder('sm', baseOrder);
+    if (mode === 'leadTriage') {
+      await store.createSession({
+        sessionId: 'triage_1', memberId: ownerMember.memberId, hostId: 'old',
+        isSuperMaster: true, sessionRole: 'super_master_lead_triage', parentSuperMasterSessionId: 'sm',
+        targetWorkOrderId: 'wo_1', targetWorkOrderRoomId: 'sm',
+      });
+      await store.mutateWorkOrder('sm', 'wo_1', () => ({
+        patch: {
+          triageState: 'needs_lead_triage',
+          verificationStatus: 'needs_lead_triage',
+          triageWakeSessionId: 'triage_1',
+          triageRecoverySessionId: 'triage_1',
+          lastTriagedAt: new Date().toISOString(),
+        },
+      }));
+    }
+    const hostMap = new Map([
+      ['idle-no-pr', { hostId: 'idle-no-pr', online: true, activeTurnsCount: 0 }],
+      ['busy-pr', { hostId: 'busy-pr', online: true, activeTurnsCount: 4 }],
+    ]);
+    const nodeMap = new Map([
+      ['old', { agentId: 'old', allowedMembers: [ownerMember.memberId] }],
+      ['idle-no-pr', { agentId: 'idle-no-pr', allowedMembers: [ownerMember.memberId] }],
+      ['busy-pr', { agentId: 'busy-pr', allowedMembers: [ownerMember.memberId] }],
+    ]);
+    const dispatched = [];
+    const handlers = createSuperMasterVerificationHandlers({
+      getStore: () => store,
+      sendToGroup: async () => {},
+      loadNodeAndHostMaps: async () => ({ hostMap, nodeMap }),
+      mergeAgentWithHeartbeat: (_node, host) => ({ ...host }),
+      isWorkOrderOwnerSession: (session) => Boolean(session?.isSuperMaster),
+      authenticateWorkOrderActor: async () => ({ ok: true, member: ownerMember }),
+      buildParticipantInfos: (hostIds) => hostIds.map((hostId) => ({ hostId })),
+      canMemberDispatchHost: () => ({ allowed: true }),
+      resolveWorkOrderNodeWorkspace: ({ hostId }) => ({
+        ready: true,
+        matchedGit: gitByHost[hostId],
+      }),
+      dispatchAutomaticWorkOrder: async ({ body }) => {
+        dispatched.push(body);
+        const child = await store.createWorkOrder('sm', {
+          ...body, workOrderId: 'wo_2', status: 'running',
+          continuationOf: body.continuationOf, pivotRoot: workOrder.pivotRoot,
+        });
+        return { status: 201, jsonBody: { workOrder: child } };
+      },
+      dispatchTurnStartReliably: async () => {},
+      appendWorkOrder: async () => ({ status: 200, jsonBody: {} }),
+    });
+    await handlers.triggerSuperMasterWorkOrderVerification(store, 'sm', workOrder);
+    return dispatched;
+  };
+
+  const gitCapabilities = {
+    'idle-no-pr': { canCreatePr: false, canGitPush: true, pushHealth: 'healthy' },
+    'busy-pr': { canCreatePr: true, canGitPush: true, pushHealth: 'healthy' },
+  };
+  const timeoutCalls = await runScenario({ mode: 'timeout', gitByHost: gitCapabilities });
+  assert.equal(timeoutCalls.length, 1);
+  assert.equal(timeoutCalls[0].targetHostId, 'busy-pr');
+
+  const triageCalls = await runScenario({ mode: 'leadTriage', gitByHost: gitCapabilities });
+  assert.equal(triageCalls.length, 1);
+  assert.equal(triageCalls[0].targetHostId, 'busy-pr');
+
+  // Legacy fixture without matchedGit falls back to compareHostCapacity (picks idle host)
+  const legacyCalls = await runScenario({ mode: 'timeout', gitByHost: {} });
+  assert.equal(legacyCalls.length, 1);
+  assert.equal(legacyCalls[0].targetHostId, 'idle-no-pr');
 });
