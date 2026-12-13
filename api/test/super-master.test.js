@@ -1036,6 +1036,24 @@ test('last directory tier fits 98 blockers, five online capabilities, and live w
     });
   }
   t.diagnostic(`Directory HTTP 200: ${bytes} UTF-8 bytes; 98 blockers, 5 online hosts, 1 live order`);
+  const secondMcp = { serverId: 'other', status: 'connected', authenticated: true, checkedAt: '2026-02-28T13:00:00.000Z' };
+  for (const card of online) await store.upsertHost({ hostId: card.hostId, mcpServers: [mcp, secondMcp] });
+  const sharedResponse = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(sharedResponse.status, 200);
+  const shared = sharedResponse.jsonBody;
+  assert.ok(Buffer.byteLength(JSON.stringify(shared)) < 25000);
+  assert.equal(shared.agentCapabilitiesCompacted, true);
+  assert.deepEqual(shared.updateBlockerReasons, [endpointReason]);
+  assert.ok(shared.activeWorkOrders.some((entry) => entry.workOrderId === order.workOrderId));
+  const byId = new Map(shared.agents.map((card) => [card.hostId, card]));
+  assert.equal(byId.size, 103);
+  for (const blocker of blockers) {
+    const telemetry = byId.get(blocker.hostId).controlPlane;
+    assert.equal(telemetry.autoUpdateBlocked, true);
+    assert.equal(telemetry.updateLastError ?? shared.updateBlockerReasons[telemetry.updateLastErrorRef], endpointReason);
+  }
+  for (const card of online) assert.deepEqual(byId.get(card.hostId).mcpServers, [mcp, secondMcp]);
+  t.diagnostic(`Directory HTTP 200 with distinct MCP check times: ${Buffer.byteLength(JSON.stringify(shared))} UTF-8 bytes`);
 });
 
 test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {
