@@ -1127,7 +1127,42 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     }
     if (reasons.length) directory.updateBlockerReasons = reasons;
   }
-  return !overBudget();
+  if (!overBudget()) return true;
+
+  const agents = directory.agents;
+  const offlineBlockers = agents.filter(isOfflineBlocker);
+  if (!offlineBlockers.length) return false;
+  for (const { controlPlane } of offlineBlockers) {
+    const reason = controlPlane.updateLastError ?? directory.updateBlockerReasons?.[controlPlane.updateLastErrorRef];
+    if (!reason) continue;
+    const prefix = Array.from(reason).slice(0, 40).join('');
+    controlPlane.updateLastError = prefix;
+    delete controlPlane.updateLastErrorRef;
+    if (prefix !== reason) directory.offlineBlockedReasonsTruncated = true;
+  }
+  delete directory.updateBlockerReasons;
+  if (!overBudget()) return true;
+
+  directory.offlineBlockedAgentsTruncated = true;
+  const keepOfflinePrefix = (count) => {
+    let remaining = count;
+    directory.agents = agents.filter((agent) => !isOfflineBlocker(agent) || remaining-- > 0);
+    directory.omittedOfflineBlockedAgentCount = offlineBlockers.length - count;
+  };
+  keepOfflinePrefix(0);
+  if (overBudget()) return false;
+
+  // Keep the largest ordered prefix that fits, including the JSON cost of the omission summary.
+  let low = 0;
+  let high = offlineBlockers.length;
+  while (low + 1 < high) {
+    const mid = Math.floor((low + high) / 2);
+    keepOfflinePrefix(mid);
+    if (overBudget()) high = mid;
+    else low = mid;
+  }
+  keepOfflinePrefix(low);
+  return true;
 }
 
 async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, { includeVerifierFailures = false } = {}) {
@@ -1276,6 +1311,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     '4. 事实汇报与独立判断：汇报进度按可核验产物区分「开发中 / 已提 PR / 已合并 / 已部署 / 宿主已更新」。面对质疑时按证据独立判断——推理仍成立则说明依据并坚持，不确定则查证，错了则直接指出并修正。',
     '5. 进度节奏与低上下文可读性：复杂多步任务先用 1 句说明计划，长耗时工具链中在关键里程碑或约每 60 秒给 1 句简报，纯等待无变化时跳过。对外回复面向未看过工具调用的低上下文读者：区分内部排障记录与对外结论，首句给结论，不堆砌未请求的工单 ID、长串 SHA 或内部缩写。',
     'Directory API contract: a navigation index under a strict 25,000-byte UTF-8 budget, not the Web task ledger. activeWorkOrders contains pointers with summaries of at most 60 characters; delegatedWorkOrders and pendingVerifications contain workOrderId references and optional verificationStatus, resolved through activeWorkOrders. Fetch full details using get_task_status. Live and pending/preparing/verifying orders and every online agent capability card are never evicted. On pressure, terminal history shrinks from 15 to 5 to 0, then work-order summaries and static policyActions are omitted, then groups/scheduledTasks/referenceableSessions metadata is trimmed, then agents enter compact mode without losing toolchains or workspace Git/PR readiness. In the tightest representation, mcpReadiness groups serverIds by identical status, authenticated and checkedAt values; an offline controlPlane.updateLastErrorRef is a zero-based index into updateBlockerReasons when a repeated reason is stored once. directoryMetadataTruncated and agentCapabilitiesCompacted flag compaction. Only an irreducible minimum index returns DIRECTORY_BUDGET_EXCEEDED, never a success with missing online nodes. The independent Member-authenticated GET /api/super-master/work-orders?limit=50&offset=0&status=all paginates complete Web summaries with total/hasMore and no AI byte budget; status also accepts active, pending_verification or terminal. Legacy view=ledger/compact=1 remain budgeted index aliases, not the Web ledger. Dispatch sessions are hidden unless includeDispatchSessions=1 is requested.',
+    'At the offline-only budget floor, offlineBlockedReasonsTruncated signals shortened blocker reasons. offlineBlockedAgentsTruncated and omittedOfflineBlockedAgentCount report omitted offline blocker cards; their absence from agents does not mean they are healthy.',
   ];
 
   // Behavior policy constraints (localEditPolicy / delegationMode / verificationMode)

@@ -1054,6 +1054,63 @@ test('last directory tier fits 98 blockers, five online capabilities, and live w
   }
   for (const card of online) assert.deepEqual(byId.get(card.hostId).mcpServers, [mcp, secondMcp]);
   t.diagnostic(`Directory HTTP 200 with distinct MCP check times: ${Buffer.byteLength(JSON.stringify(shared))} UTF-8 bytes`);
+
+  const distinctReasons = new Map(blockers.map(({ hostId }, i) => [
+    hostId, `dirty-worktree: ${String(i).padStart(2, '0')} `.padEnd(160, 'x'),
+  ]));
+  for (const [hostId, lastError] of distinctReasons) {
+    const snapshot = await store.upsertHost({ hostId, updateStatus: { lastResult: 'skipped', lastError } });
+    store.hosts.set(hostId, { ...snapshot, lastSeenAt: '2020-01-01T00:00:00Z' });
+  }
+  const distinctResponse = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(distinctResponse.status, 200, JSON.stringify(distinctResponse.jsonBody));
+  const distinct = distinctResponse.jsonBody;
+  const distinctBytes = Buffer.byteLength(JSON.stringify(distinct));
+  assert.ok(distinctBytes < 25000);
+  assert.equal(distinct.offlineBlockedReasonsTruncated, true);
+  assert.equal(distinct.omittedOfflineBlockedAgentCount, undefined);
+  assert.equal(distinct.updateBlockerReasons, undefined);
+  assert.deepEqual(distinct.activeWorkOrders, shared.activeWorkOrders);
+  assert.deepEqual(distinct.agents.filter((card) => card.online), shared.agents.filter((card) => card.online));
+  assert.deepEqual(new Map(distinct.agents.filter((card) => !card.online).map(({ hostId, controlPlane }) => [
+    hostId, controlPlane,
+  ])), new Map([...distinctReasons].map(([hostId, lastError]) => [
+    hostId, { autoUpdateBlocked: true, updateLastError: lastError.slice(0, 40) },
+  ])));
+  t.diagnostic(`Directory HTTP 200: ${distinctBytes} UTF-8 bytes; 98 distinct long offline reasons`);
+});
+
+test('directory summarizes offline blocker overflow without evicting online capabilities or pending work', () => {
+  const offline = Array.from({ length: 230 }, (_, i) => ({
+    hostId: `blocked-${i}`, online: false, controlPlane: {
+      autoUpdateBlocked: true,
+      updateLastError: `dirty-worktree: ${i} ${'中'.repeat(80)}`,
+    },
+  }));
+  const online = {
+    hostId: 'live', online: true, controlPlane: { toolchains: { gh: 'auth:alice' } },
+    mcpServers: [{ serverId: 'mcp', status: 'connected', authenticated: true, checkedAt: '2026-02-28T12:00:00.000Z' }],
+    workspaces: [{ workspaceId: 'ws', git: { repo: 'alice/repo', canGitPush: true, canCreatePr: true } }],
+  };
+  const active = { workOrderId: 'active', roomId: 'room', status: 'running', targetHostId: 'live' };
+  const pending = { workOrderId: 'pending', roomId: 'room', status: 'completed', verificationStatus: 'pending_verification' };
+  const directory = {
+    agents: [...offline, online], activeWorkOrders: [active, pending], delegatedWorkOrders: [],
+    pendingVerifications: [{ workOrderId: 'pending' }], groups: [], referenceableSessions: [], scheduledTasks: [],
+  };
+  assert.ok(compactSuperMasterDirectory(directory, new Set(['completed'])));
+  assert.ok(Buffer.byteLength(JSON.stringify(directory)) < 25000);
+  assert.equal(directory.offlineBlockedAgentsTruncated, true);
+  assert.equal(directory.offlineBlockedReasonsTruncated, true);
+  assert.deepEqual(directory.activeWorkOrders, [active, pending]);
+  assert.deepEqual(directory.pendingVerifications, [{ workOrderId: 'pending' }]);
+  assert.deepEqual(directory.agents.filter((agent) => agent.online), [online]);
+  const retained = directory.agents.filter((agent) => !agent.online);
+  assert.ok(retained.length > 0 && retained.length < offline.length);
+  assert.equal(directory.omittedOfflineBlockedAgentCount, offline.length - retained.length);
+  assert.deepEqual(retained, offline.slice(0, retained.length).map(({ hostId, controlPlane }) => ({
+    hostId, controlPlane: { autoUpdateBlocked: true, updateLastError: controlPlane.updateLastError.slice(0, 40) },
+  })));
 });
 
 test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {
