@@ -2482,6 +2482,8 @@ export class WebAgentHubBridge {
     question = '',
     targets = [],
     requiredMcp = '',
+    projectRepo = '',
+    workspaceId = '',
     reasoningEffort = '',
     purpose = '',
     sourceDomain = '',
@@ -2502,6 +2504,8 @@ export class WebAgentHubBridge {
       async: true,
       overallTimeoutMs,
       ...(requiredMcp ? { requiredMcp: String(requiredMcp).trim() } : {}),
+      ...(projectRepo ? { projectRepo: String(projectRepo).trim() } : {}),
+      ...(workspaceId ? { workspaceId: String(workspaceId).trim() } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(purpose ? { purpose: String(purpose).trim() } : {}),
       ...(sourceDomain ? { sourceDomain: String(sourceDomain).trim() } : {}),
@@ -2570,7 +2574,7 @@ export class WebAgentHubBridge {
       },
       {
         name: 'ask_agents',
-        description: '并行向 1~N 个在线且通过 ACL 校验的 Agent 发起只读询问（绝不改代码、发邮件或新建定时任务），自动收回带来源与时间戳的原始回执，并显式标出离线/未登录/超时来源。',
+        description: '并行向 1~N 个在线且通过 ACL 校验的 Agent 发起只读询问（绝不改代码、发邮件或新建定时任务），自动收回带来源与时间戳的原始回执，并显式标出离线/未登录/超时来源。支持通过 projectRepo / workspaceId 路由到目标项目工作区，并支持内置只读 github-mcp-server 查询私有仓库。',
         parameters: {
           type: 'object',
           properties: {
@@ -2580,7 +2584,9 @@ export class WebAgentHubBridge {
               description: '目标 Agent 的 hostId 列表（1~8 个）',
             },
             question: { type: 'string', description: '只读查询问题（严禁夹带跨项目私密正文或写操作指令）' },
-            requiredMcp: { type: 'string', description: '可选：要求目标节点已登录可用的 MCP 名称，如 workiq' },
+            requiredMcp: { type: 'string', description: '可选：要求目标节点可用的 MCP 名称，支持内置只读 github-mcp-server（查私有/企业 GitHub 仓库文件、commits、PR、Issues、Actions）以及 workiq 等 MCP' },
+            projectRepo: { type: 'string', description: '可选：目标项目仓库（如 "org/repo" 或仓库名），用于将只读询问路由到目标节点对应的本地工作区并绑定仓库级 GitHub profile' },
+            workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID（当同一节点存在多个匹配仓库的工作区时用于消歧）' },
             reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh'], description: '可选：目标查询推理深度，默认 low' },
             purpose: { type: 'string', description: '可选：本次查询目的简述' },
             timeoutMs: { type: 'number', minimum: 5000, maximum: 120000, default: 75000, description: '可选：等待回执超时毫秒数，默认 75000，最高 120000' },
@@ -2597,6 +2603,8 @@ export class WebAgentHubBridge {
             targets: list,
             question: args.question || '',
             requiredMcp: args.requiredMcp || '',
+            projectRepo: args.projectRepo || '',
+            workspaceId: args.workspaceId || '',
             reasoningEffort: args.reasoningEffort || '',
             purpose: args.purpose || '',
             timeoutMs: args.timeoutMs,
@@ -2828,16 +2836,125 @@ export class WebAgentHubBridge {
 
     const checkedAt = new Date().toISOString();
     const member = payload.member || { memberId: 'owner', role: 'owner', workspaceKey: 'owner' };
+    const requestedWorkspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId.trim() : '';
+    const requestedWorkspacePath = typeof payload.workspacePath === 'string' ? payload.workspacePath.trim() : '';
+    const requestedProjectRepo = typeof payload.projectRepo === 'string'
+      ? payload.projectRepo.trim()
+      : (payload.projectRepo && typeof payload.projectRepo.repo === 'string' ? payload.projectRepo.repo.trim() : '');
+    const hasWorkspaceRequest = Boolean(requestedWorkspaceId || requestedWorkspacePath || requestedProjectRepo);
     let workspaceDir = '';
-    try {
-      workspaceDir = resolveMemberWorkspace(
-        (member && (member.workspaceKey || member.memberId)) || 'owner',
-        this.workspacesMap,
-        this.workspacesBaseRoot,
-      );
-      if (workspaceDir) ensureWorkspaceDir(workspaceDir);
-    } catch {
-      workspaceDir = this.workspacesBaseRoot || os.tmpdir();
+    let resolvedWorkspaceId = '';
+    if (hasWorkspaceRequest) {
+      try {
+        let registeredTree = [];
+        if (typeof this.getWorkspaceTree === 'function') {
+          try {
+            const tree = await Promise.resolve(this.getWorkspaceTree());
+            if (Array.isArray(tree)) {
+              registeredTree = tree.filter((ws) => ws && typeof ws.path === 'string' && ws.path.trim());
+            }
+          } catch {}
+        }
+        const allowedPaths = [];
+        try {
+          allowedPaths.push(resolveMemberWorkspace(
+            (member && (member.workspaceKey || member.memberId)) || 'owner',
+            this.workspacesMap,
+            this.workspacesBaseRoot,
+          ));
+        } catch {}
+        for (const ws of registeredTree) allowedPaths.push(ws.path);
+        const normPath = (p) => {
+          let out;
+          try { out = fs.realpathSync(path.resolve(p)); } catch { out = path.resolve(p); }
+          return process.platform === 'win32' ? out.toLowerCase() : out;
+        };
+        const samePath = (a, b) => normPath(a) === normPath(b);
+        const matchesRepo = (ws, repo) => {
+          const repoKey = String(repo || '').trim().toLowerCase();
+          if (!repoKey || !ws) return false;
+          const wsRepo = String(ws.git && ws.git.repo ? ws.git.repo : '').trim().toLowerCase();
+          if (repoKey.includes('/')) {
+            if (wsRepo) return wsRepo === repoKey;
+            return String(ws.workspaceId || '').trim().toLowerCase() === repoKey
+              || String(ws.title || '').trim().toLowerCase() === repoKey;
+          }
+          if (wsRepo) return wsRepo === repoKey || wsRepo.split('/').pop() === repoKey;
+          return String(ws.workspaceId || '').trim().toLowerCase() === repoKey
+            || String(ws.title || '').trim().toLowerCase() === repoKey;
+        };
+        let candidatePath = '';
+        if (requestedWorkspaceId) {
+          if (registeredTree.length > 0) {
+            const ws = registeredTree.find((item) => String(item.workspaceId || '').trim() === requestedWorkspaceId);
+            if (!ws) {
+              throw new Error(`未在本机已注册工作区中找到指定工作区「${requestedWorkspaceId}」，已拦截静默回退。`);
+            }
+            if (requestedProjectRepo && !matchesRepo(ws, requestedProjectRepo)) {
+              throw new Error(`指定工作区「${requestedWorkspaceId}」与项目仓库「${requestedProjectRepo}」不匹配，已拦截静默回退。`);
+            }
+            if (requestedWorkspacePath && !samePath(ws.path, requestedWorkspacePath)) {
+              throw new Error('请求的工作区路径与本机已注册工作区不一致，已拦截静默回退。');
+            }
+            candidatePath = ws.path;
+            resolvedWorkspaceId = String(ws.workspaceId || '').trim();
+          } else if (requestedWorkspacePath) {
+            candidatePath = requestedWorkspacePath;
+            resolvedWorkspaceId = requestedWorkspaceId;
+          } else {
+            throw new Error(`未在本机已注册工作区中找到指定工作区「${requestedWorkspaceId}」，已拦截静默回退。`);
+          }
+        } else if (requestedProjectRepo) {
+          const matches = registeredTree.filter((ws) => matchesRepo(ws, requestedProjectRepo));
+          if (matches.length === 1) {
+            if (requestedWorkspacePath && !samePath(matches[0].path, requestedWorkspacePath)) {
+              throw new Error('请求的工作区路径与本机匹配仓库工作区不一致，已拦截静默回退。');
+            }
+            candidatePath = matches[0].path;
+            resolvedWorkspaceId = String(matches[0].workspaceId || '').trim();
+          } else if (matches.length > 1) {
+            const byPath = requestedWorkspacePath ? matches.filter((ws) => samePath(ws.path, requestedWorkspacePath)) : [];
+            if (byPath.length === 1) {
+              candidatePath = byPath[0].path;
+              resolvedWorkspaceId = String(byPath[0].workspaceId || '').trim();
+            } else {
+              throw new Error(`本机存在多个匹配仓库「${requestedProjectRepo}」的工作区，请补充 workspaceId 精确指定。`);
+            }
+          } else if (registeredTree.length === 0 && requestedWorkspacePath) {
+            candidatePath = requestedWorkspacePath;
+          } else {
+            throw new Error(`未在本机已注册工作区中找到匹配项目仓库「${requestedProjectRepo}」的工作区，已拦截静默回退。`);
+          }
+        } else {
+          const byPath = registeredTree.find((ws) => samePath(ws.path, requestedWorkspacePath));
+          if (byPath) resolvedWorkspaceId = String(byPath.workspaceId || '').trim();
+          candidatePath = requestedWorkspacePath;
+        }
+        workspaceDir = validateRequestedWorkspacePath(candidatePath, {
+          role: member && member.role ? member.role : 'family',
+          allowedWorkspacePaths: allowedPaths,
+        });
+      } catch (err) {
+        await this._hubApiRequest('POST', `/api/super-master/runs/${encodeURIComponent(runId)}/reply`, {
+          status: 'failed',
+          deadlineBound: true,
+          answer: '',
+          error: err && err.message ? String(err.message).slice(0, 240) : '工作区路径校验失败',
+          checkedAt,
+        }).catch(() => this.logger.warn('[web-agent-hub] Super Master ask reply failed.'));
+        return;
+      }
+    } else {
+      try {
+        workspaceDir = resolveMemberWorkspace(
+          (member && (member.workspaceKey || member.memberId)) || 'owner',
+          this.workspacesMap,
+          this.workspacesBaseRoot,
+        );
+        if (workspaceDir) ensureWorkspaceDir(workspaceDir);
+      } catch {
+        workspaceDir = this.workspacesBaseRoot || os.tmpdir();
+      }
     }
 
     const askTurnId = `smask_${runId}_${crypto.randomBytes(3).toString('hex')}`;
@@ -2862,7 +2979,7 @@ export class WebAgentHubBridge {
     let answerText = '';
     try {
       if (isExpired()) return;
-      const githubContext = await this._githubContextForTurn(payload, workspaceDir, '', askTurnId);
+      const githubContext = await this._githubContextForTurn(payload, workspaceDir, resolvedWorkspaceId, askTurnId);
       if (isExpired()) return;
       const result = await this.runner.runTurn({
         sessionId: askSessionId,

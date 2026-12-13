@@ -29,6 +29,7 @@ const {
   mergeAgentWithHeartbeat,
   loadGithubReadinessBindings,
 } = require('./hosts');
+const { matchWorkspaceForRepo } = require('../lib/groupChat');
 const {
   SUPER_MASTER_POLICY_ACTIONS,
   buildCollabRunSummary,
@@ -69,6 +70,80 @@ function notifyRunWaiters(runId) {
       fn();
     } catch {}
   }
+}
+
+function askWorkspaceMatchesRepo(ws, projectRepo) {
+  const repoKey = String(projectRepo || '').trim().toLowerCase();
+  if (!repoKey || !ws) return false;
+  const wsRepo = String(ws.git && ws.git.repo ? ws.git.repo : '').trim().toLowerCase();
+  if (repoKey.includes('/')) {
+    if (wsRepo) return wsRepo === repoKey;
+    return String(ws.workspaceId || '').trim().toLowerCase() === repoKey
+      || String(ws.title || '').trim().toLowerCase() === repoKey;
+  }
+  if (wsRepo) return wsRepo === repoKey || wsRepo.split('/').pop() === repoKey;
+  return String(ws.workspaceId || '').trim().toLowerCase() === repoKey
+    || String(ws.title || '').trim().toLowerCase() === repoKey;
+}
+
+function resolveAskTargetWorkspace(merged, { projectRepo = '', workspaceId = '' } = {}) {
+  const tree = Array.isArray(merged?.workspaceTree)
+    ? merged.workspaceTree
+    : (Array.isArray(merged?.workspaces) ? merged.workspaces : []);
+  const displayName = merged?.displayName || merged?.hostId || '目标节点';
+  if (workspaceId && projectRepo) {
+    const ws = tree.find((item) => item && String(item.workspaceId) === workspaceId
+      && typeof item.path === 'string' && item.path.trim());
+    if (!ws || !askWorkspaceMatchesRepo(ws, projectRepo)) {
+      return {
+        ok: false,
+        error: `目标节点 ${displayName} 未找到与指定工作区「${workspaceId}」及仓库「${projectRepo}」匹配且有权访问的工作区，已拦截静默回退。`,
+      };
+    }
+    return { ok: true, workspace: ws };
+  }
+  if (workspaceId) {
+    const ws = tree.find((item) => item && String(item.workspaceId) === workspaceId
+      && typeof item.path === 'string' && item.path.trim());
+    if (!ws) {
+      return {
+        ok: false,
+        error: `目标节点 ${displayName} 未找到指定工作区「${workspaceId}」或当前用户无权访问，已拦截静默回退。`,
+      };
+    }
+    return { ok: true, workspace: ws };
+  }
+  if (projectRepo) {
+    if (projectRepo.includes('/')) {
+      const match = matchWorkspaceForRepo(tree, projectRepo);
+      if (match.status === 'ready' && match.matched) return { ok: true, workspace: match.matched };
+      if (match.status === 'ambiguous') {
+        return {
+          ok: false,
+          error: `目标节点 ${displayName} 存在多个匹配项目仓库「${projectRepo}」的工作区，请补充 workspaceId 精确指定。`,
+        };
+      }
+      return {
+        ok: false,
+        error: `目标节点 ${displayName} 未找到匹配项目仓库「${projectRepo}」的本地工作区，已拦截静默回退。`,
+      };
+    }
+    const candidates = tree.filter((item) => item && item.workspaceId
+      && typeof item.path === 'string' && item.path.trim()
+      && askWorkspaceMatchesRepo(item, projectRepo));
+    if (candidates.length === 1) return { ok: true, workspace: candidates[0] };
+    if (candidates.length > 1) {
+      return {
+        ok: false,
+        error: `目标节点 ${displayName} 存在多个匹配项目仓库「${projectRepo}」的工作区，请补充 workspaceId 精确指定。`,
+      };
+    }
+    return {
+      ok: false,
+      error: `目标节点 ${displayName} 未找到匹配项目仓库「${projectRepo}」的本地工作区，已拦截静默回退。`,
+    };
+  }
+  return { ok: true, workspace: null };
 }
 
 function canMemberAccessSessionRecord(member, session, nodeMap) {
@@ -1178,7 +1253,7 @@ async function handleSuperMasterAsk(request, context = console) {
     }
 
     if (validated.requiredMcp) {
-      const mcpCheck = summarizeMcpHealth(merged.mcpServers, validated.requiredMcp);
+      const mcpCheck = summarizeMcpHealth(merged.mcpServers, validated.requiredMcp, merged);
       if (!mcpCheck.ok) {
         results.push({
           hostId: targetHostId,
@@ -1194,6 +1269,20 @@ async function handleSuperMasterAsk(request, context = console) {
       }
     }
 
+    let matchedWorkspace = null;
+    if (validated.projectRepo || validated.workspaceId) {
+      const wsCheck = resolveAskTargetWorkspace(merged, validated);
+      if (!wsCheck.ok) {
+        results.push(normalizeSuperMasterAskResult({
+          status: 'failed',
+          error: wsCheck.error,
+          checkedAt: nowIso,
+        }, { hostId: targetHostId, displayName: merged.displayName }));
+        continue;
+      }
+      matchedWorkspace = wsCheck.workspace;
+    }
+
     results.push({
       hostId: targetHostId,
       displayName: merged.displayName,
@@ -1203,7 +1292,15 @@ async function handleSuperMasterAsk(request, context = console) {
       error: '',
       checkedAt: nowIso,
     });
-    toDispatch.push({ hostId: targetHostId, displayName: merged.displayName });
+    toDispatch.push({
+      hostId: targetHostId,
+      displayName: merged.displayName,
+      ...(matchedWorkspace ? {
+        workspaceId: String(matchedWorkspace.workspaceId),
+        workspacePath: String(matchedWorkspace.path).trim(),
+        projectRepo: validated.projectRepo || (matchedWorkspace.git && matchedWorkspace.git.repo) || '',
+      } : {}),
+    });
   }
 
   // If every requested target was forbidden by ACL, return 403 explicitly
@@ -1226,6 +1323,8 @@ async function handleSuperMasterAsk(request, context = console) {
     question: validated.question,
     purpose: validated.purpose,
     requiredMcp: validated.requiredMcp,
+    ...(validated.projectRepo ? { projectRepo: validated.projectRepo } : {}),
+    ...(validated.workspaceId ? { workspaceId: validated.workspaceId } : {}),
     executionMode: 'readonly',
     allowWrite: false,
     targets: validated.targets,
@@ -1261,6 +1360,9 @@ async function handleSuperMasterAsk(request, context = console) {
             prompt: buildSuperMasterAskPrompt(validated),
             purpose: validated.purpose,
             ...askBudget,
+            ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
+            ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
+            ...(target.projectRepo ? { projectRepo: target.projectRepo } : {}),
             executionMode: 'readonly',
             allowWrite: false,
             disableSkills: true,
@@ -1313,6 +1415,9 @@ async function handleSuperMasterAsk(request, context = console) {
                   prompt: askPrompt,
                   purpose: validated.purpose,
                   ...askBudget,
+                  ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
+                  ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
+                  ...(target.projectRepo ? { projectRepo: target.projectRepo } : {}),
                   executionMode: 'readonly',
                   allowWrite: false,
                   disableSkills: true,

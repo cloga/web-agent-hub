@@ -202,6 +202,8 @@ function selectSuperMasterHost(hosts, excludedIds = []) {
 
 const MAX_ASK_TARGETS = 8;
 const MAX_ASK_QUESTION_CHARS = 2000;
+const MAX_ASK_PROJECT_REPO_CHARS = 128;
+const MAX_ASK_WORKSPACE_ID_CHARS = 128;
 const DEFAULT_ASK_TIMEOUT_MS = 25000;
 const MAX_ASK_TIMEOUT_MS = 25000;
 const DEFAULT_ASYNC_ASK_TIMEOUT_MS = 75000;
@@ -298,6 +300,7 @@ function isWorkOrderTimeout(workOrder) {
 const { HUMAN_BOUNDARIES: ESCALATION_BLOCKER_CATEGORIES } = require('./humanBoundaryGate');
 
 const GITHUB_REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const ASK_PROJECT_REPO_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?$/;
 const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$/;
 
 const SUPER_MASTER_POLICY_DECISIONS = Object.freeze(['allow', 'confirm', 'deny']);
@@ -1129,6 +1132,22 @@ function normalizeDomainTag(raw) {
   return String(raw || '').trim().toLowerCase().slice(0, 80);
 }
 
+function normalizeAskProjectRepo(raw) {
+  if (raw === undefined || raw === null || raw === '') return { ok: true, value: '' };
+  const source = (typeof raw === 'object' && !Array.isArray(raw) && typeof raw.repo === 'string') ? raw.repo : raw;
+  if (typeof source !== 'string') return { ok: false, value: '' };
+  let s = source.trim();
+  if (!s) return { ok: true, value: '' };
+  s = s.replace(/^https?:\/\/(?:www\.)?github\.com\//i, '');
+  s = s.replace(/^git@github\.com:/i, '');
+  s = s.replace(/\.git$/i, '');
+  s = s.replace(/^\/+|\/+$/g, '');
+  if (!s || s.length > MAX_ASK_PROJECT_REPO_CHARS || s.includes('..') || !ASK_PROJECT_REPO_RE.test(s)) {
+    return { ok: false, value: '' };
+  }
+  return { ok: true, value: s };
+}
+
 function auditSuperMasterReplyForNonL3Prompt(replyText, { hasPendingL3Boundary = false, hasConfirmGuard = false } = {}) {
   const violations = [];
   if (hasPendingL3Boundary === true || hasConfirmGuard === true) return { ok: true, violations };
@@ -1220,6 +1239,36 @@ function validateSuperMasterAskPayload(body = {}) {
     return { ok: false, status: 400, code: 'MISSING_TARGETS', error: '请至少指定 1 个目标 Agent（targets）。' };
   }
   const requiredMcp = String(body.requiredMcp || '').trim().toLowerCase().slice(0, 64);
+  const parsedProjectRepo = normalizeAskProjectRepo(body.projectRepo);
+  if (!parsedProjectRepo.ok) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_PROJECT_REPO',
+      error: `projectRepo 格式无效（仅支持合法仓库名或 owner/repo，上限 ${MAX_ASK_PROJECT_REPO_CHARS} 字符）。`,
+    };
+  }
+  const projectRepo = parsedProjectRepo.value;
+  let workspaceId = '';
+  if (body.workspaceId !== undefined && body.workspaceId !== null && body.workspaceId !== '') {
+    if (typeof body.workspaceId !== 'string') {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_WORKSPACE_ID',
+        error: `workspaceId 格式无效（上限 ${MAX_ASK_WORKSPACE_ID_CHARS} 字符）。`,
+      };
+    }
+    workspaceId = body.workspaceId.trim();
+    if (workspaceId.length > MAX_ASK_WORKSPACE_ID_CHARS || /[\0\r\n]/.test(workspaceId)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_WORKSPACE_ID',
+        error: `workspaceId 格式无效（上限 ${MAX_ASK_WORKSPACE_ID_CHARS} 字符）。`,
+      };
+    }
+  }
   const reasoningEffort = String(body.reasoningEffort ?? 'auto').trim().toLowerCase();
   if (!SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
     return { ok: false, status: 400, code: 'INVALID_REASONING_EFFORT', error: 'Invalid Super Master ask reasoningEffort.' };
@@ -1235,6 +1284,8 @@ function validateSuperMasterAskPayload(body = {}) {
     question,
     targets,
     requiredMcp,
+    projectRepo,
+    workspaceId,
     ...(reasoningEffort !== 'auto' ? { reasoningEffort } : {}),
     sourceDomain,
     targetDomain,
@@ -1244,12 +1295,19 @@ function validateSuperMasterAskPayload(body = {}) {
   };
 }
 
-function summarizeMcpHealth(mcpServers = [], requiredMcp = '') {
+function summarizeMcpHealth(mcpServers = [], requiredMcp = '', node = null) {
   const list = Array.isArray(mcpServers) ? mcpServers : [];
   if (!requiredMcp) return { ok: true, server: null };
   const target = requiredMcp.trim().toLowerCase();
   const match = list.find((s) => s && String(s.serverId || '').toLowerCase() === target);
   if (!match) {
+    if (target === 'github-mcp-server' && node && typeof node === 'object'
+      && node.online !== false && node.adapterType === 'copilot-cli') {
+      const cap = resolveReadonlyCapability(node);
+      if (cap.sdkAvailable === true && cap.readonlyCapable !== false) {
+        return { ok: true, status: 'builtin', server: null };
+      }
+    }
     return {
       ok: false,
       status: 'not_configured',
@@ -1274,13 +1332,14 @@ function summarizeMcpHealth(mcpServers = [], requiredMcp = '') {
   };
 }
 
-function buildSuperMasterAskPrompt({ question = '', purpose = '', requiredMcp = '' } = {}) {
+function buildSuperMasterAskPrompt({ question = '', purpose = '', requiredMcp = '', projectRepo = '' } = {}) {
   return [
     '[Super Master 跨来源只读询问 / Read-Only Query]',
     'Lightweight query: answer directly using only the required tools; do not load unrelated skills or delegate additional work.',
     '严格约束：本轮仅执行只读信息查询与汇总，严禁修改任何代码/文件、严禁发送邮件/消息、严禁创建或修改定时任务、严禁执行写命令或扩大权限。',
     '输出要求：请直接给出带时间与来源证据的简洁结论；若所需 MCP（如 WorkIQ）未登录、不可用或权限受限，请如实明确说明“未查到及原因”，严禁编造或笼统回复“无紧急事项”。',
     ...(purpose ? [`查询目的：${purpose}`] : []),
+    ...(projectRepo ? [`目标项目仓库：${projectRepo}`] : []),
     ...(requiredMcp ? [`要求核验的能力/MCP：${requiredMcp}`] : []),
     '',
     `问题：${String(question || '').trim()}`,
