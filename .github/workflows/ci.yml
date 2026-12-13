@@ -13,9 +13,29 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  test:
+  api-unit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: api/package-lock.json
+      - name: Install pinned API dependencies
+        run: npm --prefix api ci --no-audit --no-fund
+      - name: Run API unit tests
+        env:
+          HUB_LOCAL_CI_NO_LOCK: '1'
+        run: node scripts/verify-ci-local.mjs --fast-stages=api
+
+  adapters-guardrails:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     env:
       REPO_GUARDRAILS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
@@ -26,14 +46,46 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Install pinned API and browser dependencies
+      - name: Run adapter, static Web, and repository checks
         env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
+          HUB_LOCAL_CI_NO_LOCK: '1'
+        run: node scripts/verify-ci-local.mjs --fast-stages=adapters,web,guardrails,repo-contract,web-api-contracts
+
+  browser-ux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            api/package-lock.json
+            scripts/ux-probe/package-lock.json
+      - name: Cache Playwright Chromium binaries
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wah-ux-browsers
+          key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}
+      - name: Install pinned API and browser dependencies
         run: |
           npm --prefix api ci --no-audit --no-fund
           npm --prefix scripts/ux-probe ci --no-audit --no-fund
-          node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
-      - name: Run all six CI stages (including desktop and mobile Playwright)
+      - name: Install Chromium and system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
-        run: node scripts/verify-ci-local.mjs
+        run: node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
+      - name: Install system dependencies for cached Chromium
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: node scripts/ux-probe/node_modules/playwright/cli.js install-deps chromium
+      - name: Run browser tests and desktop/mobile UX probes
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
+          HUB_LOCAL_CI_NO_LOCK: '1'
+        run: node scripts/verify-ci-local.mjs --fast-stages=browser
