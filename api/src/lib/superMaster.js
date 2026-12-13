@@ -754,7 +754,9 @@ function normalizeUpdateTelemetry(raw) {
     telemetry.updateLastCheckedAt = new Date(checkedAt).toISOString();
   }
   if (isAutoUpdateBlockedStatus({ lastResult, lastError })) telemetry.autoUpdateBlocked = true;
-  else if (typeof raw.autoUpdateBlocked === 'boolean') telemetry.autoUpdateBlocked = raw.autoUpdateBlocked;
+  else if (typeof raw.autoUpdateBlocked === 'boolean') {
+    telemetry.autoUpdateBlocked = telemetry.updateLastResult ? false : raw.autoUpdateBlocked;
+  }
   return telemetry;
 }
 
@@ -817,9 +819,13 @@ function directoryControlPlane(controlPlane, updateStatus) {
     updateLastError: updateStatus?.lastError,
     updateLastCheckedAt: updateStatus?.lastCheckedAt,
   });
-  const update = updateStatus?.lastResult
-    ? current
-    : { updateLastResult, updateLastError, updateLastCheckedAt, autoUpdateBlocked };
+  const legacyChecked = Date.parse(current.updateLastCheckedAt);
+  const telemetryChecked = Date.parse(updateLastCheckedAt);
+  const telemetryIsNewer = updateLastResult && Number.isFinite(telemetryChecked)
+    && (!Number.isFinite(legacyChecked) || telemetryChecked > legacyChecked);
+  const update = !updateStatus?.lastResult || telemetryIsNewer
+    ? { updateLastResult, updateLastError, updateLastCheckedAt, autoUpdateBlocked }
+    : current;
   return update.autoUpdateBlocked === true ? {
     ...base,
     autoUpdateBlocked: true,
@@ -931,6 +937,11 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     for (const agent of directory.agents) {
       agent.workspaces = agent.workspaces.map((ws) => pick(ws, ['workspaceId', 'git']));
     }
+    directory.agents = directory.agents.map((agent) => agent.online ? agent : ({
+      hostId: agent.hostId,
+      online: false,
+      controlPlane: pick(agent.controlPlane, ['autoUpdateBlocked', 'updateLastError']),
+    }));
   }
   if (overBudget()) {
     directory.activeWorkOrders = directory.activeWorkOrders.map((order) => pick(order, [
