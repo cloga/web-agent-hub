@@ -123,7 +123,7 @@ test('global Client ID settings refresh both login surfaces and keep legacy/offl
         await hosts.nth(1).getByText(/等待适配器热更新/).waitFor();
         const visibleOverflow = await field.evaluate((element) => {
           const bounds = element.closest('form').getBoundingClientRect();
-          return [element, ...element.closest('form').querySelectorAll('button')].some((control) => {
+          return [element, ...element.closest('form').querySelectorAll('button, a[href]')].some((control) => {
             const rect = control.getBoundingClientRect();
             return rect.left < bounds.left || rect.right > bounds.right || rect.height < 30;
           });
@@ -469,7 +469,7 @@ test('Owner auth settings use bounded cards, compact forms and keyboard shortcut
             };
           }, theme);
           assert.deepEqual(metrics, { overflow: false, centered: true, cards: true, layered: true, buttons: true, lowContrast: [],
-            badges: [['在线', '未登录'], ['在线', '已登录', '未登录', '离线']], columns: [2, 2] }, `${theme}/${width}`);
+            badges: [['未配置', '在线', '未登录'], ['在线', '已登录', '未登录', '离线']], columns: [2, 2] }, `${theme}/${width}`);
           if (process.env.GITHUB_SCREENSHOT_DIR) {
             await fs.mkdir(process.env.GITHUB_SCREENSHOT_DIR, { recursive: true });
             await page.screenshot({ path: path.join(process.env.GITHUB_SCREENSHOT_DIR, `github-settings-${theme}-${width}.png`) });

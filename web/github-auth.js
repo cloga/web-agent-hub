@@ -348,18 +348,17 @@
       const hint = node('p', INVALID_CLIENT_ID, 'settings-hint');
       hint.id = 'github-oauth-public-id-hint';
       const guide = node('ol', '', 'settings-hint');
-      const first = node('li', '在 GitHub 创建 ');
-      const link = node('a', 'OAuth App');
+      const link = node('a', '打开 GitHub 开发者设置 ↗', 'auth-button');
       link.href = 'https://github.com/settings/developers';
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
-      first.append(link, '（首页和回调 URL 可填此 Hub 地址；设备流不走回调）。');
-      guide.append(first, node('li', '在该 App 设置中启用 Device Flow。'), node('li', '复制公开 Client ID 到这里并保存。'));
+      guide.append(node('li', '在 GitHub 开发者设置创建 OAuth App（首页和回调 URL 可填此 Hub 地址；设备流不走回调）。'),
+        node('li', '在该 App 设置中启用 Device Flow。'), node('li', '复制公开 Client ID 到这里并保存。'));
       const actions = node('div', '', 'azure-actions');
       this.oauthSave = node('button', '保存 Client ID', 'auth-button');
       this.oauthSave.type = 'submit';
       this.oauthClear = button('清除 Client ID', () => this.saveOauthClient(''));
-      actions.append(this.oauthSave, this.oauthClear);
+      actions.append(this.oauthSave, this.oauthClear, link);
       form.append(this.oauthBadge, hint, guide, actions);
       form.addEventListener('submit', (event) => {
         event.preventDefault();
