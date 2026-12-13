@@ -1150,7 +1150,7 @@ async function publishSuperMasterRun(store, run, { createCard = true, context = 
         senderType: 'system',
         senderName: 'Super Master 协作核查',
         content: summary.unavailableCount > 0
-          ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个离线/未登录/超时）。`
+          ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个正常返回，${summary.unavailableCount} 个未完整核查）。`
           : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`,
         superMasterRun: summary,
       });
@@ -1478,7 +1478,7 @@ async function handleSuperMasterAsk(request, context = console) {
 
   // Persist a lightweight collaboration card message in the Super Master session and push live update
   const cardText = summary.unavailableCount > 0
-    ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个离线/未登录/超时）。`
+    ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个正常返回，${summary.unavailableCount} 个未完整核查）。`
     : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`;
 
   const notifications = await Promise.allSettled([
@@ -1558,7 +1558,8 @@ async function handleSuperMasterRunReply(request) {
     status: body.status === undefined ? 'ok' : body.status === 'pending' ? 'failed' : body.status,
     checkedAt: body.checkedAt || new Date().toISOString(),
   }, existingResults[idx]), receiptId };
-  const deadlineBound = body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
+  const hasQueryResult = ['ok', 'permission_blocked', 'degraded'].includes(receipt.status);
+  const deadlineBound = body.deadlineBound === true || (!hasQueryResult && Boolean(run.deadlineAt));
   const replyExpired = (latest) => {
     const deadline = Date.parse(latest?.deadlineAt || '');
     return !Number.isFinite(deadline) || deadline <= Date.now();
@@ -1594,8 +1595,8 @@ async function handleSuperMasterRunReply(request) {
       ? (r) => !replyExpired(latest) && ownsReservation(r) && r.pendingReply.receipt?.receiptId === receiptId
       : (r) => isTarget(r) && !r.pendingReply && !r.receiptId && (
         r.status === 'pending'
-        // Pre-deadline-aware hosts can still backfill a successful answer after an API timeout.
-        || (receipt.status === 'ok' && r.status === 'timeout' && [
+        // Pre-deadline-aware hosts can still backfill a query result after an API timeout.
+        || (hasQueryResult && r.status === 'timeout' && [
           'Super Master overall query deadline exceeded.',
           'Super Master synchronous wait deadline exceeded.',
         ].includes(r.error))

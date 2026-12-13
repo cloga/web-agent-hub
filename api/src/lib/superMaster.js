@@ -1346,13 +1346,52 @@ function buildSuperMasterAskPrompt({ question = '', purpose = '', requiredMcp = 
   ].join('\n');
 }
 
+function sanitizeAskTelemetry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) return null;
+  const count = (value, max = 100000) => Number.isFinite(value) ? Math.min(max, Math.max(0, Math.trunc(value))) : 0;
+  const tokens = (values, maxLength) => {
+    const safe = new Set();
+    if (Array.isArray(values)) {
+      for (const value of values) {
+        if (typeof value !== 'string') continue;
+        const token = value.split(/[?#]/, 1)[0].trim();
+        if (!/^[a-zA-Z0-9._:-]+$/.test(token) || /^(?:gh[pousr]_|github_pat_|sk-)/i.test(token)) continue;
+        safe.add(token.slice(0, maxLength));
+        if (safe.size >= 8) break;
+      }
+    }
+    return [...safe];
+  };
+  return {
+    durationMs: count(raw.durationMs, 86400000),
+    toolCalls: count(raw.toolCalls),
+    toolSuccesses: count(raw.toolSuccesses),
+    toolFailures: count(raw.toolFailures),
+    permissionDenials: count(raw.permissionDenials),
+    preToolUseDenials: count(raw.preToolUseDenials),
+    deniedTools: tokens(raw.deniedTools, 64),
+    deniedKinds: tokens(raw.deniedKinds, 32),
+  };
+}
+
 function normalizeSuperMasterAskResult(result, target) {
   const valid = result && typeof result === 'object' && !Array.isArray(result);
   const answer = valid && typeof result.answer === 'string' ? result.answer.trim().slice(0, 4000) : '';
   const rawStatus = valid ? result.status : '';
-  const allowed = ['pending', 'ok', 'failed', 'timeout', 'offline', 'forbidden', 'mcp_unavailable'];
-  const status = allowed.includes(rawStatus) ? rawStatus : 'failed';
+  const allowed = ['pending', 'ok', 'failed', 'timeout', 'offline', 'forbidden', 'mcp_unavailable', 'permission_blocked', 'degraded'];
+  const telemetry = sanitizeAskTelemetry(valid ? result.telemetry : null);
+  let status = allowed.includes(rawStatus) ? rawStatus : 'failed';
+  if (status === 'ok' && telemetry?.permissionDenials > 0) {
+    status = telemetry.toolSuccesses === 0 ? 'permission_blocked' : 'degraded';
+  }
   const error = valid && typeof result.error === 'string' ? result.error.trim().slice(0, 240) : '';
+  const defaultError = {
+    failed: 'Target returned an invalid response or execution error.',
+    permission_blocked: '工具调用被权限策略拦截，未查到可核实的结果。',
+    degraded: '部分工具调用被权限策略拦截，核查结果可能不完整。',
+  }[status] || '';
   const emptyAnswer = status === 'ok' && !answer;
   return {
     hostId: target.hostId,
@@ -1362,15 +1401,19 @@ function normalizeSuperMasterAskResult(result, target) {
     sources: valid && Array.isArray(result.sources)
       ? result.sources.filter((s) => typeof s === 'string').map((s) => s.trim().slice(0, 120)).filter(Boolean).slice(0, 10)
       : [],
-    error: emptyAnswer ? 'Target returned an empty or invalid answer.'
-      : error || (status === 'failed' ? 'Target returned an invalid response or execution error.' : ''),
+    error: emptyAnswer ? 'Target returned an empty or invalid answer.' : error || defaultError,
     checkedAt: valid && typeof result.checkedAt === 'string' ? result.checkedAt.slice(0, 40) : '',
+    ...(telemetry ? { telemetry } : {}),
   };
 }
 
 function buildCollabRunSummary(run) {
   const results = Array.isArray(run && run.results)
-    ? run.results.filter((r) => r && typeof r === 'object' && !Array.isArray(r))
+    ? run.results.filter((r) => r && typeof r === 'object' && !Array.isArray(r)).map((r) => {
+      const { telemetry, ...result } = r;
+      const safe = sanitizeAskTelemetry(telemetry);
+      return { ...result, ...(safe ? { telemetry: safe } : {}) };
+    })
     : [];
   const unavailableSources = results
     .filter((r) => r && r.status !== 'ok')
@@ -1380,6 +1423,7 @@ function buildCollabRunSummary(run) {
       status: r.status,
       error: r.error || '',
       checkedAt: r.checkedAt || run.completedAt || run.updatedAt || '',
+      ...(r.telemetry ? { telemetry: r.telemetry } : {}),
     }));
   const okCount = results.filter((r) => r && r.status === 'ok').length;
   return {
@@ -1401,6 +1445,7 @@ function buildCollabRunSummary(run) {
       sources: Array.isArray(r.sources) ? r.sources.slice(0, 10) : [],
       error: String(r.error || '').slice(0, 200),
       checkedAt: r.checkedAt || '',
+      ...(r.telemetry ? { telemetry: r.telemetry } : {}),
     })),
     relatedWorkOrders: Array.isArray(run.relatedWorkOrders) ? run.relatedWorkOrders.slice(0, 10) : [],
     createdAt: run.createdAt || '',
@@ -1440,6 +1485,7 @@ module.exports = {
   DEFAULT_ASK_TIMEOUT_MS,
   MAX_ASK_TIMEOUT_MS,
   MIN_ASK_TIMEOUT_MS,
+  sanitizeAskTelemetry,
   normalizeSuperMasterAskResult,
   MAX_CUSTOM_GUARDS,
   MAX_CUSTOM_GUARD_CHARS,

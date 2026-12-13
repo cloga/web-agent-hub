@@ -9997,6 +9997,20 @@ body.msg-sheet-open {
   min-width: 0;
 }
 
+.sm-source-quote.is-warn {
+  border-left-color: var(--attention);
+}
+
+.sm-source-quote.is-err {
+  border-left-color: var(--danger);
+}
+
+.sm-source-telemetry {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 .sm-source-quote > :first-child {
   margin-top: 0;
 }

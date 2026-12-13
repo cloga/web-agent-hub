@@ -9179,6 +9179,8 @@
   function formatSuperMasterSourceStatus(status) {
     const s = String(status || '').toLowerCase();
     if (s === 'ok') return { label: '正常回执', cls: 'is-ok' };
+    if (s === 'permission_blocked') return { label: '权限受限（未查到）', cls: 'is-err' };
+    if (s === 'degraded') return { label: '部分权限受限', cls: 'is-warn' };
     if (s === 'offline') return { label: '离线', cls: 'is-warn' };
     if (s === 'mcp_unavailable') return { label: 'MCP 未登录', cls: 'is-warn' };
     if (s === 'timeout') return { label: '超时未回执', cls: 'is-warn' };
@@ -9535,6 +9537,14 @@
     return row;
   }
 
+  function formatSuperMasterCheckedAt(value) {
+    const raw = String(value);
+    const date = new Date(raw);
+    if (!Number.isFinite(date.getTime())) return raw;
+    const pad = (part) => String(part).padStart(2, '0');
+    return `${String(date.getFullYear()).padStart(4, '0')}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
   function buildSuperMasterRunCard(run) {
     const row = document.createElement('div');
     row.className = 'sm-collab-row';
@@ -9546,9 +9556,13 @@
     const summary = document.createElement('summary');
     summary.className = 'sm-collab-summary';
 
-    const checkedCount = Number(run.checkedCount || (Array.isArray(run.results) ? run.results.length : 0));
-    const okCount = Number(run.okCount || 0);
-    const unavailableCount = Number(run.unavailableCount || (Array.isArray(run.unavailableSources) ? run.unavailableSources.length : 0));
+    const results = Array.isArray(run.results) ? run.results : [];
+    const checkedCount = Number(run.checkedCount || results.length);
+    const okCount = Number(run.okCount ?? results.filter((item) => item.status === 'ok').length);
+    const unavailableCount = Math.max(Number(run.unavailableCount || 0),
+      Array.isArray(run.unavailableSources) ? run.unavailableSources.length : 0,
+      results.filter((item) => item.status !== 'ok').length);
+    const allOk = results.length > 0 && results.length === checkedCount && unavailableCount === 0;
 
     const titleEl = document.createElement('span');
     titleEl.className = 'sm-collab-title';
@@ -9556,10 +9570,10 @@
     summary.appendChild(titleEl);
 
     const statusPill = document.createElement('span');
-    statusPill.className = `sm-pill ${unavailableCount > 0 ? 'is-warn' : 'is-ok'}`;
+    statusPill.className = `sm-pill ${allOk ? 'is-ok' : 'is-warn'}`;
     statusPill.textContent = unavailableCount > 0
-      ? `${unavailableCount} 项未查到/离线`
-      : '全部来源已回执';
+      ? `${unavailableCount} 项未完整核查`
+      : (allOk ? '全部来源已回执' : '暂无完整回执');
     summary.appendChild(statusPill);
 
     details.appendChild(summary);
@@ -9577,7 +9591,6 @@
       body.appendChild(warnBox);
     }
 
-    const results = Array.isArray(run.results) ? run.results : [];
     if (results.length > 0) {
       const list = document.createElement('div');
       list.className = 'sm-source-list';
@@ -9602,16 +9615,19 @@
         if (item.checkedAt) {
           const timeEl = document.createElement('span');
           timeEl.className = 'sm-source-time';
-          timeEl.textContent = String(item.checkedAt).replace('T', ' ').slice(0, 19);
+          timeEl.textContent = formatSuperMasterCheckedAt(item.checkedAt);
+          timeEl.title = String(item.checkedAt);
           head.appendChild(timeEl);
         }
         itemEl.appendChild(head);
 
-        const answerText = item.status === 'ok' ? String(item.answer || '').trim() : '';
-        if (item.status === 'ok' && answerText) {
+        const permissionLimited = item.status === 'permission_blocked' || item.status === 'degraded';
+        const answerText = (item.status === 'ok' || permissionLimited) ? String(item.answer || '').trim() : '';
+        if (answerText || permissionLimited) {
           const quoteEl = document.createElement('div');
-          quoteEl.className = 'sm-source-quote md-body';
-          renderMarkdownToElement(quoteEl, answerText, []);
+          quoteEl.className = `sm-source-quote md-body${permissionLimited ? ` ${st.cls}` : ''}`;
+          if (answerText) renderMarkdownToElement(quoteEl, answerText, []);
+          else quoteEl.textContent = item.error || st.label;
           itemEl.appendChild(quoteEl);
         } else {
           const emptyEl = document.createElement('div');
@@ -9620,6 +9636,14 @@
             ? '（节点返回空内容）'
             : (item.error || '未能获取该节点回执');
           itemEl.appendChild(emptyEl);
+        }
+
+        if (item.telemetry?.permissionDenials > 0) {
+          const note = document.createElement('div');
+          note.className = 'sm-source-telemetry';
+          const tools = item.telemetry.deniedTools?.join('、');
+          note.textContent = `本轮拦截 ${item.telemetry.permissionDenials} 次工具调用${tools ? `：${tools}` : ''}`;
+          itemEl.appendChild(note);
         }
 
         list.appendChild(itemEl);

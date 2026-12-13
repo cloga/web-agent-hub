@@ -39,6 +39,36 @@ function summarizeToolLabel(label) {
     .replace(/[\uD800-\uDBFF]$/, '');
 }
 
+function sanitizeTurnTelemetry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) return null;
+  const count = (value, max = 100000) => Number.isFinite(value) ? Math.min(max, Math.max(0, Math.trunc(value))) : 0;
+  const tokens = (values, maxLength) => {
+    const safe = new Set();
+    if (Array.isArray(values)) {
+      for (const value of values) {
+        if (typeof value !== 'string') continue;
+        const token = value.split(/[?#]/, 1)[0].trim();
+        if (!/^[a-zA-Z0-9._:-]+$/.test(token) || /^(?:gh[pousr]_|github_pat_|sk-)/i.test(token)) continue;
+        safe.add(token.slice(0, maxLength));
+        if (safe.size >= 8) break;
+      }
+    }
+    return [...safe];
+  };
+  return {
+    durationMs: count(raw.durationMs, 86400000),
+    toolCalls: count(raw.toolCalls),
+    toolSuccesses: count(raw.toolSuccesses),
+    toolFailures: count(raw.toolFailures),
+    permissionDenials: count(raw.permissionDenials),
+    preToolUseDenials: count(raw.preToolUseDenials),
+    deniedTools: tokens(raw.deniedTools, 64),
+    deniedKinds: tokens(raw.deniedKinds, 32),
+  };
+}
+
 export function buildPeerMessagePrompt({ fromSessionId = '', fromSessionTitle = '', fromHostId = '', peerMessageId = '', text = '' } = {}) {
   const safeFromId = String(fromSessionId || '').trim();
   const safeTitle = String(fromSessionTitle || safeFromId || '其他会话').trim();
@@ -3010,21 +3040,30 @@ export class WebAgentHubBridge {
       });
       if (isExpired()) return;
       const finalAnswer = String((result && result.text) || answerText || '').trim();
+      const telemetry = sanitizeTurnTelemetry(result?.telemetry);
+      const status = telemetry?.permissionDenials > 0
+        ? (telemetry.toolSuccesses === 0 ? 'permission_blocked' : 'degraded')
+        : 'ok';
       await this._hubApiRequest('POST', `/api/super-master/runs/${encodeURIComponent(runId)}/reply`, {
-        status: 'ok',
+        status,
         deadlineBound: true,
         answer: finalAnswer,
         checkedAt: new Date().toISOString(),
         sources: [this.displayName || this.hostId],
+        ...(status === 'permission_blocked' ? { error: '工具调用被权限策略拦截，未查到可核实的结果。' } : {}),
+        ...(status === 'degraded' ? { error: '部分工具调用被权限策略拦截，核查结果可能不完整。' } : {}),
+        ...(telemetry ? { telemetry } : {}),
       }, { signal: abortController.signal });
     } catch (err) {
       if (isExpired()) return;
+      const telemetry = sanitizeTurnTelemetry(err?.telemetry);
       await this._hubApiRequest('POST', `/api/super-master/runs/${encodeURIComponent(runId)}/reply`, {
         status: 'error',
         deadlineBound: true,
         answer: answerText.trim(),
         error: err && err.message ? String(err.message).slice(0, 240) : '只读查询执行失败',
         checkedAt: checkedAt,
+        ...(telemetry ? { telemetry } : {}),
       }, { signal: abortController.signal }).catch(() => this.logger.warn('[web-agent-hub] Super Master ask reply failed.'));
     } finally {
       clearTimeout(timer);
@@ -4209,10 +4248,17 @@ export class WebAgentHubBridge {
         modelConfirmed,
       });
 
+      const telemetry = sanitizeTurnTelemetry(result?.telemetry);
+      if (telemetry?.permissionDenials > 0) {
+        const warning = `⚠️ 本轮有 ${telemetry.permissionDenials} 次工具调用被权限策略拦截，结果可能不完整。`;
+        this.logger.warn(`[web-agent-hub] ${warning}`);
+        emitTool(warning);
+      }
       this.publishToSession(sessionId, 'turn.done', turnId, {
         length: finalText.length,
         attachments: outputAttachments,
         durationMs,
+        ...(telemetry ? { telemetry } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
@@ -4228,10 +4274,12 @@ export class WebAgentHubBridge {
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();
       const timedOut = Boolean(err && err.timedOut);
       const durationMs = Math.max(0, Date.now() - startedAt);
+      const telemetry = sanitizeTurnTelemetry(err?.telemetry);
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
         timedOut,
         durationMs,
+        ...(telemetry ? { telemetry } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(participantId ? { participantId } : {}),
       });
