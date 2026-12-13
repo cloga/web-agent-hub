@@ -20,6 +20,7 @@ import {
   readDshSessionHistory,
   toDshSessionId,
 } from '../src/index.mjs';
+import { startRuntime } from '../src/runtime.mjs';
 import {
   collectNewDeliverables,
   extractReferencedDeliverables,
@@ -35,6 +36,22 @@ import {
   buildSleepInhibitorSpec,
   shouldPreventSleep,
 } from '../../shared/sleepInhibitor.mjs';
+
+test('DSH runtime passes resolved GitHub environment through config and runtime auth options', (t) => {
+  const env = { HUB_GITHUB_OAUTH_CLIENT_ID: 'Iv1.exampleApp', HUB_GITHUB_REPO_PROFILES_JSON: '{"example/*":"work"}' };
+  const runtime = startRuntime(createFakeCordisContext(), {
+    env, hubUrl: 'https://hub.example.test', hostToken: 'fixture', preventSleep: false,
+    config: { env, preventSleep: false, githubAuthOptions: { homeDir: 'isolated' } },
+    githubAuthOptions: { execute: async () => '{"hosts":{}}' },
+    fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+    azureAuthOptions: { execute: async () => '[]' },
+  });
+  t.after(() => runtime.stop());
+  assert.equal(runtime.bridge.githubAuth.getCached().deviceLoginConfigured, true);
+  assert.equal(runtime.bridge.githubAuth.getCached().supportsRemoteClientId, true);
+  assert.equal(runtime.bridge.githubPromptOptions.env, env);
+  assert.equal(runtime.bridge.githubPromptOptions.homeDir, 'isolated');
+});
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`askAgents ${adapterType}: polls async runs and preserves partial timeout results`, async (t) => {

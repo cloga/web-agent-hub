@@ -1,4 +1,4 @@
-import { mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
+import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import {
   RUNTIME_VERSION,
   SleepInhibitor,
@@ -23,7 +23,7 @@ import {
 
 export const name = 'web-agent-hub';
 export const inject = ['agents', 'sessions'];
-export const SHELL_VERSION = '0.2.70';
+export const SHELL_VERSION = '0.2.71';
 
 let activeUpdater = null;
 
@@ -31,8 +31,9 @@ export function apply(ctx, config = {}) {
   const env = config.env
     ? config.env
     : mergeWindowsUserEnv(process.env, {
-        prefixes: ['DSH_HUB_', 'WEB_AGENT_HUB_'],
+        prefixes: ['DSH_HUB_', 'WEB_AGENT_HUB_', 'HUB_GITHUB_'],
         requiredKeys: ['DSH_HUB_HOST_TOKEN', 'WEB_AGENT_HUB_HOST_TOKEN'],
+        requiredAllKeys: GITHUB_USER_ENV_KEYS,
       });
   const hubUrl = String(config.hubUrl || env.DSH_HUB_URL || env.WEB_AGENT_HUB_URL || '').trim();
   const hostToken = config.hostToken || env.DSH_HUB_HOST_TOKEN || env.WEB_AGENT_HUB_HOST_TOKEN || '';

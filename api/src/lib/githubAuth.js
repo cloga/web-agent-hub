@@ -39,6 +39,7 @@ function sanitizeGithubAuth(raw) {
   }
   return { cliAvailable: raw.cliAvailable === true,
     ...(typeof raw.deviceLoginConfigured === 'boolean' ? { deviceLoginConfigured: raw.deviceLoginConfigured } : {}),
+    ...(typeof raw.supportsRemoteClientId === 'boolean' ? { supportsRemoteClientId: raw.supportsRemoteClientId } : {}),
     checkedAt: timestamp(raw.checkedAt), profiles };
 }
 function githubDirectorySummary(raw) {
@@ -53,6 +54,11 @@ function normalizeRepo(raw, wildcard = false) {
   return /^[a-z0-9._-]{1,100}$/.test(parts[1]) && !['.', '..'].includes(parts[1])
     && !parts[1].endsWith('.git') ? value : '';
 }
+function isValidOauthClientId(value) {
+  if (typeof value !== 'string') return false;
+  const id = value.trim();
+  return /^[a-zA-Z0-9._-]{8,80}$/.test(id) && !/^(?:gh[pousr]_|github_pat_|[a-f0-9]{40}$)/i.test(id);
+}
 function sanitizeGithubConfig(raw) {
   const invalid = () => { throw Object.assign(new Error('Invalid GitHub configuration.'), { code: 'invalid_github_config' }); };
   if (!isObject(raw) || !isObject(raw.bindings) || Object.keys(raw.bindings).length > 64) return invalid();
@@ -62,7 +68,10 @@ function sanitizeGithubConfig(raw) {
     if (!repo || !isObject(value) || !isValidProfileId(value.profileId) || Object.hasOwn(bindings, repo)) return invalid();
     bindings[repo] = { profileId: value.profileId };
   }
-  return { bindings };
+  const id = raw.oauthClientId;
+  if (id === undefined || (typeof id === 'string' && !id.trim())) return { bindings };
+  if (!isValidOauthClientId(id)) return invalid();
+  return { bindings, oauthClientId: id.trim() };
 }
 function resolveGithubBindingForRepo(raw, name) {
   const repo = normalizeRepo(name);
@@ -100,7 +109,7 @@ function safeOperationStatus(raw, record) {
 }
 
 module.exports = {
-  isObject, uuid, display, isValidProfileId, timestamp, normalizeRepo,
+  isObject, uuid, display, isValidProfileId, isValidOauthClientId, timestamp, normalizeRepo,
   safeLogin: login,
   sanitizeGithubAuth, githubDirectorySummary, sanitizeGithubConfig, resolveGithubBindingForRepo,
   PROFILE_STATUSES, OPERATION_STATUSES, TERMINAL, safeOperationStatus,

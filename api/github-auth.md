@@ -1,6 +1,7 @@
 # GitHub authentication cloud contract
 
-verified_at: 2026-12-12  
+verified_at: 2026-12-14
+
 recheck_trigger: GitHub device-flow, host profile isolation, or Azure Tables concurrency changes.  
 related_assets: `src/lib/githubAuth.js`, `src/lib/githubOperations.js`, `test/github-auth.test.js`.
 
@@ -10,6 +11,8 @@ related_assets: `src/lib/githubAuth.js`, `src/lib/githubOperations.js`, `test/gi
   isolated `GH_CONFIG_DIR` is required on hosts; environment tokens can override stored credentials.
 - [GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow):
   only the user-facing `user_code` may reach the owner UI, never `device_code`.
+- [RFC 8628 §3](https://www.rfc-editor.org/rfc/rfc8628.html#section-3) separates the
+  public client identifier from the user approval and host-side token exchange.
 - [Azure entity-group transactions](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions):
   profile slots and operation records share one partition with ETag-conditional transactions.
 
@@ -21,9 +24,17 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
 - Owner-only config/bindings/login/action/cancel/poll; host tokens must match route hosts.
   Sessions must belong to the current owner and exact host; disabled nodes fail closed.
 - Bindings normalize `owner/repo` or `owner/*`, exact wins; `default`/`native` are reserved.
-- Inventory is allowlisted to `{cliAvailable,checkedAt,profiles:[{profileId,status,login,host,checkedAt}]}`;
+- In **GitHub 多账号治理**, save the public Client ID from a GitHub OAuth App with Device
+  Flow enabled. `PUT /api/github-auth/oauth-client` accepts `{oauthClientId}` (empty
+  clears the saved value). The owner config takes precedence over the Hub
+  `HUB_GITHUB_OAUTH_CLIENT_ID`; clearing it reveals that fallback if configured. GitHub token
+  prefixes and legacy 40-hex secrets are rejected. Azure uses ETags so a concurrent binding
+  save cannot erase the OAuth setting, or vice versa.
+- Inventory is allowlisted to `{cliAvailable,checkedAt,deviceLoginConfigured?,supportsRemoteClientId?,profiles:[{profileId,status,login,host,checkedAt}]}`;
   at most 16 profiles, GitHub.com only. Optional inventory yields to live heartbeat/directory state.
-- Login commands carry `{hostId,operationId,profileId,expiresAt,sessionId?,repo?}`; actions add
+- Login commands carry `{hostId,operationId,profileId,expiresAt,sessionId?,repo?,clientId?}`.
+  Only a host advertising `supportsRemoteClientId: true` receives the validated public ID, never
+  a browser-supplied ID. Without a dispatched ID the host may use its own local setting. Actions add
   `action: refresh|logout`. Operations expire after ten minutes; late/replayed terminal updates fail.
 - Only owner polling exposes `code_ready` with `https://github.com/login/device` and `ABCD-1234`
   shaped codes. Login success requires matching authenticated profile metadata and a valid login.

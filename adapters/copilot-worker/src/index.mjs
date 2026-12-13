@@ -14,7 +14,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.71';
+  return '0.2.72';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
@@ -26,7 +26,7 @@ export function sendActiveSessionsSnapshot(snapshot) {
   } catch {}
 }
 import { defaultManagedReposRoot } from '../../shared/gitRepo.mjs';
-import { mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
+import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { DEFAULT_COPILOT_MODELS } from './models.mjs';
 import {
   checkCopilotCliAuth,
@@ -52,7 +52,7 @@ export function defaultWorkspacesBaseRoot(env = process.env, homeDir = os.homedi
 export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const env = rawEnv === process.env
     ? mergeWindowsUserEnv(rawEnv, {
-        prefixes: ['COPILOT_HUB_', 'WEB_AGENT_HUB_', 'COPILOT_WORKER_', 'COPILOT_CLI_'],
+        prefixes: ['COPILOT_HUB_', 'WEB_AGENT_HUB_', 'COPILOT_WORKER_', 'COPILOT_CLI_', 'HUB_GITHUB_'],
       })
     : rawEnv;
   const hubUrl = String(env.COPILOT_HUB_URL || env.WEB_AGENT_HUB_URL || '').trim();
@@ -268,6 +268,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     onSessionBound,
     runner,
     ...overrides,
+    githubAuthOptions: { env, ...overrides.githubAuthOptions },
     // The shared bridge allowlists telemetry; enrich only this adapter's heartbeat.
     fetchImpl: (url, options) => {
       if (url === `${hubUrl.replace(/\/+$/, '')}/api/hosts/heartbeat` && options?.method === 'POST') {
@@ -324,8 +325,9 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop());
 if (isMain && process.env.NODE_ENV !== 'test') {
   const resolvedEnv = mergeWindowsUserEnv(process.env, {
-    prefixes: ['COPILOT_HUB_', 'WEB_AGENT_HUB_', 'COPILOT_WORKER_'],
+    prefixes: ['COPILOT_HUB_', 'WEB_AGENT_HUB_', 'COPILOT_WORKER_', 'COPILOT_CLI_', 'HUB_GITHUB_'],
     requiredKeys: ['COPILOT_HUB_HOST_TOKEN'],
+    requiredAllKeys: GITHUB_USER_ENV_KEYS,
   });
   if (!resolvedEnv.COPILOT_HUB_URL && !resolvedEnv.WEB_AGENT_HUB_URL) {
     console.error('[copilot-worker] COPILOT_HUB_URL (or WEB_AGENT_HUB_URL) is not set. Set it to your Hub URL or run: node scripts/pair-copilot-worker.mjs --hub <url> --code <pairingCode>');

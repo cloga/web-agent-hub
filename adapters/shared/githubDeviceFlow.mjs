@@ -4,7 +4,11 @@ const VERIFY_URI = 'https://github.com/login/device';
 const SETUP_ERRORS = ['device_flow_disabled', 'incorrect_client_credentials'];
 const validSeconds = (value) => Number.isSafeInteger(value) && value > 0;
 const failure = (code) => Object.assign(new Error('GitHub device authorization failed.'), { code });
-export const isGitHubDeviceLoginConfigured = (clientId) => /^[a-zA-Z0-9_]{8,80}$/.test(clientId || '');
+export function isGitHubDeviceLoginConfigured(value) {
+  if (typeof value !== 'string') return false;
+  const id = value.trim();
+  return /^[a-zA-Z0-9._-]{8,80}$/.test(id) && !/^(?:gh[pousr]_|github_pat_|[a-f0-9]{40}$)/i.test(id);
+}
 
 export async function authorizeGitHubDevice({
   clientId, signal, expiresAt, onCode, fetchImpl = globalThis.fetch, wait = sleep,
@@ -25,7 +29,7 @@ export async function authorizeGitHubDevice({
   const post = async (url, params, oauthErrors = []) => {
     const body = await request(url, {
       method: 'POST', headers: { Accept: 'application/json' },
-      body: new URLSearchParams({ client_id: clientId, ...params }),
+      body: new URLSearchParams({ client_id: clientId.trim(), ...params }),
     }, oauthErrors.length ? oauthErrors : SETUP_ERRORS);
     if (SETUP_ERRORS.includes(body?.error)) throw failure('device_login_unconfigured');
     return body;

@@ -9,9 +9,10 @@
   const LABELS = { auth_required: '需要登录 GitHub', pending: '等待宿主机响应…',
     code_ready: '输入设备码完成授权', succeeded: '操作成功', failed: '操作失败',
     cancel_pending: '正在取消，等待送达…', cancelled: '已取消', timed_out: '操作超时，请重试' };
-  const LOGIN_SETUP = '请升级宿主适配器，并在宿主上为已启用 Device Flow 的 OAuth 应用设置 HUB_GITHUB_OAUTH_CLIENT_ID。';
+  const LOGIN_SETUP = '请先在 GitHub 多账号治理中配置已启用 Device Flow 的 OAuth App Client ID。';
+  const WAIT_FOR_UPDATE = 'Hub 已配置 Client ID；此宿主尚不支持远程下发，请等待适配器热更新后刷新。';
+  const INVALID_CLIENT_ID = '请输入 8–80 位公开 Client ID；不要粘贴 Token、PAT 或 Client Secret。';
   const statusError = (error) => String(error || '').includes('device_login_unconfigured') ? LOGIN_SETUP : error;
-  const canDeviceLogin = (host) => host?.githubAuth?.deviceLoginConfigured === true;
   function node(tag, text = '', className = '') {
     const element = document.createElement(tag);
     element.textContent = text;
@@ -59,6 +60,14 @@
     }
     key(entry) { return JSON.stringify([entry.sessionId || '', entry.hostId, entry.profileId]); }
     hostFor(entry) { return this.hosts?.find((host) => host.hostId === entry.hostId); }
+    canDeviceLogin(host) {
+      return host?.online === true && (host.githubAuth?.deviceLoginConfigured === true
+        || (this.hubDeviceLoginConfigured && host.githubAuth?.supportsRemoteClientId === true));
+    }
+    loginHint(host) {
+      if (!host.online) return '宿主离线，恢复在线后可重试。';
+      return this.hubDeviceLoginConfigured ? WAIT_FOR_UPDATE : LOGIN_SETUP;
+    }
     loadCardHosts() {
       if (this.cardHostsPending) return;
       const pending = this.cardHostsPending = this.load();
@@ -172,8 +181,8 @@
         } else if (entry.status !== 'succeeded') {
           const login = button('登录 GitHub', () => this.begin(entry, 'login'), true);
           const host = this.hostFor(entry);
-          login.disabled = Boolean(entry.submitting) || !canDeviceLogin(host);
-          if (host && !canDeviceLogin(host)) card.append(node('p', LOGIN_SETUP, 'settings-hint'));
+          login.disabled = Boolean(entry.submitting) || !this.canDeviceLogin(host);
+          if (host && !this.canDeviceLogin(host)) card.append(node('p', this.loginHint(host), 'settings-hint'));
           actions.append(button('刷新宿主状态', () => this.loadCardHosts()));
           actions.append(login);
         }
@@ -196,7 +205,7 @@
     }
     async begin(entry, action) {
       if (!this.isOwner() || entry.active || entry.submitting) return;
-      if (action === 'login' && !canDeviceLogin(this.hostFor(entry))) return;
+      if (action === 'login' && !this.canDeviceLogin(this.hostFor(entry))) return;
       const generation = this.generation;
       entry.submitting = true;
       entry.status = 'pending';
@@ -324,9 +333,91 @@
         save.disabled = false;
       });
       this.root.append(heading, node('p', '凭据仅保留在宿主机隔离 profile；无需提前登录。精确仓库绑定优先于 owner/*。', 'settings-hint'),
-        this.panelError, this.hostList, node('h4', '仓库 → GitHub profile'),
+        this.buildOauthForm(), this.panelError, this.hostList, node('h4', '仓库 → GitHub profile'),
         node('p', '绑定后，对应仓库的 gh 和 PR 操作会使用此隔离账号。', 'settings-hint'), this.bindingList, form);
       this.buildDialog();
+    }
+    buildOauthForm() {
+      const form = node('form', '', 'azure-form github-auth-form');
+      this.oauthInput = input(form, '全局 GitHub OAuth App Client ID（一次配置、全节点通用）', 80);
+      this.oauthInput.required = false;
+      this.oauthInput.removeAttribute('maxlength');
+      this.oauthInput.setAttribute('aria-describedby', 'github-oauth-public-id-hint');
+      this.oauthBadge = badge('', false);
+      this.oauthBadge.setAttribute('role', 'status');
+      const hint = node('p', INVALID_CLIENT_ID, 'settings-hint');
+      hint.id = 'github-oauth-public-id-hint';
+      const guide = node('ol', '', 'settings-hint');
+      const first = node('li', '在 GitHub 创建 ');
+      const link = node('a', 'OAuth App');
+      link.href = 'https://github.com/settings/developers';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      first.append(link, '（首页和回调 URL 可填此 Hub 地址；设备流不走回调）。');
+      guide.append(first, node('li', '在该 App 设置中启用 Device Flow。'), node('li', '复制公开 Client ID 到这里并保存。'));
+      const actions = node('div', '', 'azure-actions');
+      this.oauthSave = node('button', '保存 Client ID', 'auth-button');
+      this.oauthSave.type = 'submit';
+      this.oauthClear = button('清除 Client ID', () => this.saveOauthClient(''));
+      actions.append(this.oauthSave, this.oauthClear);
+      form.append(this.oauthBadge, hint, guide, actions);
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const value = this.oauthInput.value.trim();
+        if (!/^[a-zA-Z0-9._-]{8,80}$/.test(value) || /^(?:gh[pousr]_|github_pat_|[a-f0-9]{40}$)/i.test(value)) {
+          this.panelError.textContent = INVALID_CLIENT_ID;
+          return;
+        }
+        void this.saveOauthClient(value);
+      });
+      this.renderOauthClient();
+      return form;
+    }
+    applyOauthClient(data) {
+      const previous = this.oauthClientId || '';
+      this.oauthClientId = data.oauthClientId || '';
+      this.oauthClientIdSource = data.oauthClientIdSource;
+      this.hubDeviceLoginConfigured = data.hubDeviceLoginConfigured === true;
+      if (this.oauthInput?.value === previous) this.oauthInput.value = this.oauthClientId;
+      this.renderOauthClient();
+    }
+    renderOauthClient() {
+      if (!this.oauthBadge) return;
+      this.oauthBadge.textContent = this.hubDeviceLoginConfigured
+        ? (this.oauthClientIdSource === 'hub_env' ? '已配置 · Hub 环境变量' : '已配置 · 网页设置')
+        : '未配置';
+      if (this.hubDeviceLoginConfigured) this.oauthBadge.dataset.state = 'positive';
+      else delete this.oauthBadge.dataset.state;
+      this.oauthSave.disabled = Boolean(this.oauthSaving);
+      this.oauthClear.disabled = Boolean(this.oauthSaving) || !this.oauthClientId;
+    }
+    async saveOauthClient(oauthClientId) {
+      if (!this.isOwner() || this.oauthSaving) return;
+      const generation = this.generation;
+      this.oauthSaving = true;
+      this.renderOauthClient();
+      try {
+        const data = await this.api('/api/github-auth/oauth-client', {
+          method: 'PUT', body: JSON.stringify({ oauthClientId }), timeoutMs: 12000,
+        });
+        if (generation !== this.generation || !this.isOwner()) return;
+        this.oauthRevision = (this.oauthRevision || 0) + 1;
+        this.applyOauthClient(data);
+        this.oauthInput.value = this.oauthClientId;
+        this.panelError.textContent = oauthClientId ? 'Client ID 已保存' : '已清除网页保存的 Client ID';
+        this.renderHosts();
+        this.renderDialog();
+        this.changed();
+      } catch (error) {
+        if (generation === this.generation && this.isOwner()) {
+          this.panelError.textContent = String(error.message).includes('invalid_oauth_client_id') ? INVALID_CLIENT_ID : error.message;
+        }
+      } finally {
+        if (generation === this.generation) {
+          this.oauthSaving = false;
+          this.renderOauthClient();
+        }
+      }
     }
     buildDialog() {
       const dialog = this.dialog = node('dialog', '', 'azure-auth-dialog github-settings-dialog');
@@ -338,7 +429,7 @@
       const form = this.dialogForm = node('form', '', 'azure-form auth-login-form');
       this.newProfile = input(form, '账号 profile', 48, PROFILE.source);
       this.newProfile.placeholder = '如 example-owner';
-      const submit = node('button', '开始设备码登录', 'btn-primary');
+      const submit = this.dialogSubmit = node('button', '开始设备码登录', 'btn-primary');
       submit.type = 'submit';
       form.append(submit);
       form.addEventListener('submit', (event) => {
@@ -394,7 +485,10 @@
       const hideCancel = Boolean(entry && !entry.active);
       if ((!hasCode && this.dialogDevices.contains(document.activeElement))
           || ((hideCancel || entry?.cancelling) && document.activeElement === this.dialogCancel)) this.dialogClose.focus();
-      const status = entry && [LABELS[entry.status], entry.notice, entry.error].filter(Boolean).join(' · ');
+      const host = this.hosts?.find(({ hostId }) => hostId === this.dialogTarget?.hostId);
+      this.dialogSubmit.disabled = !this.canDeviceLogin(host);
+      const status = entry ? [LABELS[entry.status], entry.notice, entry.error].filter(Boolean).join(' · ')
+        : host && !this.canDeviceLogin(host) ? this.loginHint(host) : '';
       if (this.dialogStatus.textContent !== (status || '')) this.dialogStatus.textContent = status || '';
       this.dialogForm.hidden = Boolean(entry);
       this.dialogDevices.hidden = !hasCode;
@@ -420,9 +514,10 @@
       else this.newProfile.focus();
     }
     startSettingsOperation(host, profileId, action) {
-      if (!this.isOwner() || !this.dialog.open || !host.online || !validProfile(profileId)) return;
-      if (action === 'login' && !canDeviceLogin(host)) {
-        this.dialogStatus.textContent = LOGIN_SETUP;
+      const currentHost = this.hosts?.find(({ hostId }) => hostId === host?.hostId);
+      if (!this.isOwner() || !this.dialog.open || !currentHost?.online || !validProfile(profileId)) return;
+      if (action === 'login' && !this.canDeviceLogin(currentHost)) {
+        this.dialogStatus.textContent = this.loginHint(currentHost);
         return;
       }
       const entry = this.dialogEntry = { settings: true, hostId: host.hostId, profileId };
@@ -452,15 +547,18 @@
     async load() {
       if (!this.isOwner()) return;
       const generation = this.generation, sequence = this.loadSequence = (this.loadSequence || 0) + 1;
+      const oauthRevision = this.oauthRevision;
       try {
         const data = await this.api('/api/github-auth/config', { cache: 'no-store', timeoutMs: 12000 });
         if (generation !== this.generation || sequence !== this.loadSequence || !this.isOwner()) return;
         this.bindings = data.bindings || {};
         this.hosts = data.hosts || [];
+        if (oauthRevision === this.oauthRevision) this.applyOauthClient(data);
         if (this.panelBuilt) {
           this.panelError.textContent = '';
           this.renderHosts();
           this.renderBindings();
+          this.renderDialog();
         }
       } catch (error) {
         if (generation !== this.generation || !this.isOwner()) return;
@@ -481,7 +579,7 @@
       this.hostList.textContent = '';
       this.hostAddButtons = new Map();
       const profiles = new Set(), signedIn = new Map();
-      for (const host of this.hosts) {
+      for (const host of this.hosts || []) {
         const signedInHere = new Set();
         for (const profile of host.githubAuth?.profiles || []) {
           if (!validProfile(profile.profileId)) continue;
@@ -501,7 +599,7 @@
         add.setAttribute('aria-describedby', title.id);
         add.classList.add('auth-host-action');
         if (!host.online) add.dataset.offline = 'true';
-        if (!canDeviceLogin(host)) add.dataset.loginUnconfigured = 'true';
+        if (!this.canDeviceLogin(host)) add.dataset.loginUnconfigured = 'true';
         this.hostAddButtons.set(host.hostId, add);
         const accounts = host.githubAuth?.profiles || [];
         const shared = accounts.filter((item) => item.status === 'authenticated' && signedIn.get(item.profileId) > 1)
@@ -509,7 +607,7 @@
         const cli = host.githubAuth ? `GitHub CLI ${host.githubAuth.cliAvailable ? '可用' : '不可用'}` : '尚无 GitHub CLI 状态。';
         head.append(title, badge(host.online ? '在线' : '离线', host.online), add,
           node('p', [cli, shared.length && `其他节点也登录了同名档位：${shared.join('、')}`].filter(Boolean).join(' · '), 'settings-hint'));
-        if (!canDeviceLogin(host)) head.append(node('p', LOGIN_SETUP, 'settings-hint'));
+        if (host.online && !this.canDeviceLogin(host)) head.append(node('p', this.loginHint(host), 'settings-hint'));
         const notice = node('p', '', 'settings-hint github-host-notice');
         notice.setAttribute('role', 'status');
         section.append(head, notice);
@@ -526,7 +624,7 @@
                 this.openSettingsDialog(host, event.currentTarget, item.profileId, action);
               }
             });
-            control.disabled = !host.online || !validProfile(item.profileId) || (action === 'login' && !canDeviceLogin(host));
+            control.disabled = !host.online || !validProfile(item.profileId) || (action === 'login' && !this.canDeviceLogin(host));
             if (!control.disabled) control.dataset.profileAction = '';
             actions.append(control);
           }
@@ -573,6 +671,9 @@
       this.hostAddButtons?.clear();
       this.bindings = {};
       this.hosts = [];
+      this.oauthClientId = this.oauthClientIdSource = '';
+      this.hubDeviceLoginConfigured = this.oauthSaving = false;
+      this.oauthInput = this.oauthBadge = null;
       this.cardHostsPending = null;
       if (this.root) { this.root.textContent = ''; this.root.classList.add('hidden'); }
       this.panelBuilt = false;

@@ -1069,6 +1069,11 @@ class MemoryStore {
     return sanitizeGithubConfig(safe);
   }
 
+  async patchGithubConfig(memberId, patch) {
+    const mid = sanitizeId(memberId);
+    return this.saveGithubConfig(mid, { bindings: {}, ...this.githubConfigs.get(mid), ...patch });
+  }
+
   createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
   getGithubOperation(id) { return githubOperations.getGithubOperation(this, id); }
   updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
@@ -2625,6 +2630,28 @@ class AzureStorageStore {
       partitionKey: 'github_config', rowKey: mid, payloadJson: JSON.stringify(safe),
     }, 'Replace');
     return safe;
+  }
+
+  async patchGithubConfig(memberId, patch) {
+    await this._ensureInit();
+    const rowKey = sanitizeId(memberId), partitionKey = 'github_config';
+    if (!rowKey) throw new Error('Invalid memberId');
+    for (let attempt = 0; attempt < 8; attempt++) {
+      let row;
+      try { row = await this.sessionsTable.getEntity(partitionKey, rowKey); }
+      catch (error) { if (error.statusCode !== 404) throw error; }
+      const current = row ? sanitizeGithubConfig(JSON.parse(row.payloadJson)) : { bindings: {} };
+      const saved = sanitizeGithubConfig({ ...current, ...patch });
+      const entity = { partitionKey, rowKey, payloadJson: JSON.stringify(saved) };
+      try {
+        if (row) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: row.etag });
+        else await this.sessionsTable.createEntity(entity);
+        return saved;
+      } catch (error) {
+        if (error.statusCode !== (row ? 412 : 409)) throw error;
+      }
+    }
+    throw new Error('Concurrent GitHub configuration update exceeded retries.');
   }
 
   async getAzureConfig(memberId) {

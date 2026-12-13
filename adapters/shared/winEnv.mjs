@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
 
+export const GITHUB_USER_ENV_KEYS = ['HUB_GITHUB_OAUTH_CLIENT_ID', 'HUB_GITHUB_REPO_PROFILES_JSON'];
+
 /**
  * Parses `reg.exe query HKCU\Environment` output into a key->value map.
  * Supports REG_SZ and REG_EXPAND_SZ entries with spaces in values.
@@ -23,7 +25,8 @@ export function parseRegQueryEnvOutput(stdout) {
  * restarted from an older parent process often inherit a stale environment block
  * missing newly set User-scope `DSH_HUB_*` / `COPILOT_HUB_*` variables.
  *
- * When `requiredKeys` are all absent from `baseEnv`, falls back once to reading
+ * If no `requiredKeys` alternative is present or any `requiredAllKeys` entry is
+ * absent (or neither list is supplied), falls back once to reading
  * `HKCU\Environment` via `reg.exe` and merges matching `prefixes` without
  * overwriting any variable already present in `baseEnv`.
  */
@@ -32,6 +35,7 @@ export function mergeWindowsUserEnv(
   {
     prefixes = ['DSH_HUB_', 'WEB_AGENT_HUB_'],
     requiredKeys = [],
+    requiredAllKeys = [],
     platform = process.platform,
     execFileSyncImpl = execFileSync,
   } = {},
@@ -39,8 +43,18 @@ export function mergeWindowsUserEnv(
   const env = baseEnv && typeof baseEnv === 'object' ? { ...baseEnv } : {};
   if (platform !== 'win32') return env;
 
-  const keysToCheck = Array.isArray(requiredKeys) ? requiredKeys : [];
-  if (keysToCheck.length > 0 && keysToCheck.some((k) => Boolean(String(env[k] || '').trim()))) {
+  const allowedPrefixes = Array.isArray(prefixes) ? prefixes : [];
+  const allowed = (key) => allowedPrefixes.length === 0 || allowedPrefixes.some((prefix) => key.startsWith(prefix));
+  for (const key of Object.keys(env)) {
+    const canonical = key.toUpperCase();
+    if (key !== canonical && allowed(canonical)) {
+      if (!Object.hasOwn(env, canonical)) env[canonical] = env[key];
+      delete env[key];
+    }
+  }
+  const hasValue = (key) => Boolean(String(env[key] || '').trim());
+  if ((requiredKeys.length || requiredAllKeys.length)
+    && (!requiredKeys.length || requiredKeys.some(hasValue)) && requiredAllKeys.every(hasValue)) {
     return env;
   }
 
@@ -57,14 +71,9 @@ export function mergeWindowsUserEnv(
   }
 
   const regVars = parseRegQueryEnvOutput(stdout);
-  const allowedPrefixes = Array.isArray(prefixes) ? prefixes : [];
-  for (const [k, v] of Object.entries(regVars)) {
-    if (allowedPrefixes.length > 0 && !allowedPrefixes.some((p) => k.startsWith(p))) {
-      continue;
-    }
-    if (!String(env[k] || '').trim()) {
-      env[k] = v;
-    }
+  for (const [name, value] of Object.entries(regVars)) {
+    const key = name.toUpperCase();
+    if (allowed(key) && !Object.hasOwn(env, key)) env[key] = value;
   }
   return env;
 }
