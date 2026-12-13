@@ -166,7 +166,7 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
     if (/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|SHALLOW_FILE|GRAFT_FILE|NAMESPACE)$/i.test(key)) delete env[key];
   }
   const runGit = (...args) => gitResult(workTree, git, [
-    '--no-replace-objects', `--git-dir=${gitDir}`, `--work-tree=${workTree}`, ...args,
+    '--no-replace-objects', '--git-dir=.git', `--work-tree=${workTree}`, ...args,
   ], env);
 
   const shallow = runGit('rev-parse', '--is-shallow-repository');
@@ -185,16 +185,16 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
   }
 
   const resolvedDir = runGit('rev-parse', '--absolute-git-dir');
-  const commonDir = runGit('rev-parse', '--path-format=absolute', '--git-common-dir');
+  const commonDir = runGit('rev-parse', '--git-common-dir');
   if ([resolvedDir, commonDir].some((result) => result.error?.code === 'ENOENT')) {
     return staticOnly('Git executable unavailable');
   }
   const dirs = [resolvedDir, commonDir].map((result) => {
     const dir = result.stdout.replace(/\r?\n$/, '');
-    if (result.status !== 0 || !path.isAbsolute(dir)) {
+    if (result.status !== 0 || !dir) {
       throw new Error(`Public root cannot resolve the Git metadata directory: ${result.stderr.trim()}`);
     }
-    return dir;
+    return path.resolve(workTree, dir);
   });
   for (const dir of new Set(dirs)) {
     if (fs.lstatSync(path.join(dir, 'info', 'grafts'), { throwIfNoEntry: false })) {
@@ -272,9 +272,9 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
     throw new Error('Public root HEAD commit is unreadable: detached HEAD does not identify a commit');
   }
   if (name && head.status === 1) {
-    const ref = runGit('show-ref', '--exists', name);
+    const ref = runGit('show-ref', '--verify', '--quiet', '--', name);
     if (ref.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
-    if (ref.status === 2) {
+    if (ref.status === 1 && !ref.stderr) {
       const refs = runGit('for-each-ref', '--count=1', '--format=%(refname)');
       if (refs.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
       if (refs.status === 0 && !refs.stdout && !refs.stderr) {

@@ -25,16 +25,14 @@ const BUILDER = 'adapters/copilot-worker/scripts/build-release.mjs';
 const BRIDGE = 'adapters/shared/bridge.mjs';
 const HOSTS = 'api/src/functions/hosts.js';
 
-let fixtureConfig;
+let fixtureHome;
 let supportsRefFormat;
 before((t) => {
   const initHelp = spawnSync('git', ['init', '-h'], { encoding: 'utf8' });
   if (initHelp.error) throw initHelp.error;
   supportsRefFormat = `${initHelp.stdout}\n${initHelp.stderr}`.includes('--ref-format');
-  fixtureConfig = path.join(fixture(t), 'gitconfig');
-  fs.writeFileSync(fixtureConfig, `
-[init]
-  defaultBranch = main
+  fixtureHome = fixture(t);
+  fs.writeFileSync(path.join(fixtureHome, '.gitconfig'), `
 [user]
   name = Guardrail Test
   email = test@example.invalid
@@ -48,15 +46,17 @@ before((t) => {
 function test(name, fn) {
   return nodeTest(name, async (t) => {
     // Isolate fixture Git commands, including subprocesses started by the guardrails.
-    const inherited = Object.entries(process.env).filter(([key]) => /^GIT_/i.test(key));
+    const inherited = Object.entries(process.env).filter(([key]) => /^(?:GIT_|HOME$|XDG_CONFIG_HOME$)/i.test(key));
     for (const [key] of inherited) delete process.env[key];
+    process.env.HOME = fixtureHome;
+    process.env.XDG_CONFIG_HOME = fixtureHome;
     process.env.GIT_CONFIG_NOSYSTEM = '1';
-    process.env.GIT_CONFIG_GLOBAL = fixtureConfig;
     try {
       await fn(t);
     } finally {
       delete process.env.GIT_CONFIG_NOSYSTEM;
-      delete process.env.GIT_CONFIG_GLOBAL;
+      delete process.env.HOME;
+      delete process.env.XDG_CONFIG_HOME;
       for (const [key, value] of inherited) process.env[key] = value;
     }
   });
@@ -276,6 +276,7 @@ function commit(root, message) {
 
 function historyFixture(t, { root = fixture(t), refFormat = 'files' } = {}) {
   runGit(root, 'init', '--quiet', ...(supportsRefFormat ? [`--ref-format=${refFormat}`] : []));
+  runGit(root, 'symbolic-ref', 'HEAD', 'refs/heads/main');
   const expectedRoot = commit(root, 'public root');
   commit(root, 'public tip');
   return { repoRoot: root, expectedRoot };
@@ -288,6 +289,18 @@ test('public root gate verifies the only root, not the current tip', (t) => {
   };
   assert.deepEqual(verifyPublicRootCommit(options), verified);
   assert.deepEqual(verifyPublicRootCommit({ ...options, expectedRoot: options.expectedRoot.toUpperCase() }), verified);
+});
+
+test('public root gate resolves Git metadata without the Git 2.31 path-format option', (t) => {
+  const source = fs.readFileSync(path.join(ROOT, 'scripts', 'verify-repo-guardrails.mjs'), 'utf8');
+  assert.doesNotMatch(source, /--path-format\b/);
+  const options = historyFixture(t);
+  const { repoRoot } = options;
+  assert.equal(runGit(repoRoot, 'rev-parse', '--git-dir'), '.git');
+  assert.equal(runGit(repoRoot, 'rev-parse', '--git-common-dir'), '.git');
+  assert.equal(verifyPublicRootCommit(options).mode, 'verified');
+  write(repoRoot, '.git/info/grafts', '');
+  assert.throws(() => verifyPublicRootCommit(options), /Public root.*grafts/i);
 });
 
 test('public root gate preserves trailing Unicode whitespace in a valid branch name', (t) => {
@@ -401,7 +414,7 @@ test('public root gate rejects grafts in either Git directory of a linked worktr
   const worktree = fixture(t);
   runGit(repoRoot, 'worktree', 'add', '--quiet', '--detach', worktree, 'HEAD');
   const gitDir = runGit(worktree, 'rev-parse', '--absolute-git-dir');
-  const gitCommonDir = runGit(worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  const gitCommonDir = path.resolve(worktree, runGit(worktree, 'rev-parse', '--git-common-dir'));
   for (const dir of [gitDir, gitCommonDir]) {
     write(dir, 'info/grafts', `${runGit(worktree, 'rev-parse', 'HEAD')}\n`);
     assert.throws(() => verifyPublicRootCommit({ repoRoot: worktree, expectedRoot }), /Public root.*grafts/i);
@@ -418,6 +431,14 @@ test('public root gate degrades to static without Git metadata, Git, or a HEAD c
     mode: 'static', reason: 'Git executable unavailable', roots: [],
   });
   assert.deepEqual(check(), { mode: 'static', reason: 'no comparable HEAD commit', roots: [] });
+});
+
+test('public root gate does not treat a dangling packed HEAD branch as an empty repository', (t) => {
+  const repoRoot = fixture(t);
+  runGit(repoRoot, 'init', '--quiet');
+  const ref = runGit(repoRoot, 'symbolic-ref', 'HEAD');
+  write(repoRoot, '.git/packed-refs', `${'a'.repeat(40)} ${ref}\n`);
+  assert.throws(() => verifyPublicRootCommit({ repoRoot }), /public root.*HEAD.*unreadable/i);
 });
 
 test('public root gate rejects invalid expected SHAs and broken Git metadata', (t) => {
