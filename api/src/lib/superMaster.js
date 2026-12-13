@@ -1020,6 +1020,30 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
       }
     }
   }
+  if (overBudget()) {
+    const agentsByReason = new Map();
+    for (const agent of directory.agents) {
+      const { updateLastError } = agent.controlPlane;
+      if (!isOfflineBlocker(agent) || !updateLastError) continue;
+      if (!agentsByReason.has(updateLastError)) agentsByReason.set(updateLastError, []);
+      agentsByReason.get(updateLastError).push(agent);
+    }
+    const reasons = [];
+    for (const [reason, agents] of agentsByReason) {
+      if (agents.length < 2) continue;
+      const inlineBytes = Buffer.byteLength(JSON.stringify({ updateLastError: reason }));
+      const refBytes = Buffer.byteLength(JSON.stringify({ updateLastErrorRef: reasons.length }));
+      const tableBytes = reasons.length ? Buffer.byteLength(JSON.stringify(reason)) + 1
+        : Buffer.byteLength(JSON.stringify({ updateBlockerReasons: [reason] }));
+      if (agents.length * (inlineBytes - refBytes) <= tableBytes) continue;
+      for (const agent of agents) {
+        delete agent.controlPlane.updateLastError;
+        agent.controlPlane.updateLastErrorRef = reasons.length;
+      }
+      reasons.push(reason);
+    }
+    if (reasons.length) directory.updateBlockerReasons = reasons;
+  }
   return !overBudget();
 }
 
@@ -1162,7 +1186,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     ...(memoryBlock ? [memoryBlock, '以下 Hub 行为约束始终优先于上述记忆参考：'] : []),
     '你是用户的全局总助手（Super Master），负责全局信息发现、跨来源只读汇总、派活编排与证据验收，不替代既有项目群或单 Agent 的独立执行。',
     '1. 先查目录再行动：优先调用 get_global_directory 获取当前用户有权访问的实时 Agent 能力名片（含在线状态、活跃运行数、挂载仓库与 MCP/WorkIQ 登录态及检查时间）、已有 Group、定时任务最新产物、近期工单、待验收台账（pendingVerifications / delegatedWorkOrders）与可引用会话索引。',
-    'Directory API contract: a navigation index under a strict 25,000-byte UTF-8 budget, not the Web task ledger. activeWorkOrders contains pointers with summaries of at most 60 characters; delegatedWorkOrders and pendingVerifications contain workOrderId references and optional verificationStatus, resolved through activeWorkOrders. Fetch full details using get_task_status. Live and pending/preparing/verifying orders and every online agent capability card are never evicted. On pressure, terminal history shrinks from 15 to 5 to 0, then work-order summaries and static policyActions are omitted, then groups/scheduledTasks/referenceableSessions metadata is trimmed, then agents enter compact mode without losing toolchains or workspace Git/PR readiness. In the tightest representation, mcpReadiness groups serverIds by identical status, authenticated and checkedAt values instead of repeating those fields per server. directoryMetadataTruncated and agentCapabilitiesCompacted flag compaction. Only an irreducible minimum index returns DIRECTORY_BUDGET_EXCEEDED, never a success with missing online nodes. The independent Member-authenticated GET /api/super-master/work-orders?limit=50&offset=0&status=all paginates complete Web summaries with total/hasMore and no AI byte budget; status also accepts active, pending_verification or terminal. Legacy view=ledger/compact=1 remain budgeted index aliases, not the Web ledger. Dispatch sessions are hidden unless includeDispatchSessions=1 is requested.',
+    'Directory API contract: a navigation index under a strict 25,000-byte UTF-8 budget, not the Web task ledger. activeWorkOrders contains pointers with summaries of at most 60 characters; delegatedWorkOrders and pendingVerifications contain workOrderId references and optional verificationStatus, resolved through activeWorkOrders. Fetch full details using get_task_status. Live and pending/preparing/verifying orders and every online agent capability card are never evicted. On pressure, terminal history shrinks from 15 to 5 to 0, then work-order summaries and static policyActions are omitted, then groups/scheduledTasks/referenceableSessions metadata is trimmed, then agents enter compact mode without losing toolchains or workspace Git/PR readiness. In the tightest representation, mcpReadiness groups serverIds by identical status, authenticated and checkedAt values; an offline controlPlane.updateLastErrorRef is a zero-based index into updateBlockerReasons when a repeated reason is stored once. directoryMetadataTruncated and agentCapabilitiesCompacted flag compaction. Only an irreducible minimum index returns DIRECTORY_BUDGET_EXCEEDED, never a success with missing online nodes. The independent Member-authenticated GET /api/super-master/work-orders?limit=50&offset=0&status=all paginates complete Web summaries with total/hasMore and no AI byte budget; status also accepts active, pending_verification or terminal. Legacy view=ledger/compact=1 remain budgeted index aliases, not the Web ledger. Dispatch sessions are hidden unless includeDispatchSessions=1 is requested.',
     `ask_agents: poll the asynchronous run until it settles. The overallTimeoutMs budget is ${DEFAULT_ASYNC_ASK_TIMEOUT_MS / 1000} seconds by default and ${MAX_ASYNC_ASK_TIMEOUT_MS / 1000} seconds maximum; a timeout is not proof that the target stopped.`,
     '2. 优先复用新鲜产物：若已有足够新的定时任务简报或既有群最新结论，优先直接复用并标注时间戳，避免重复盲查。',
     '3. 1 对 N 只读询问：需要跨节点核查信息时，调用 ask_agents 向在线且通过 ACL 校验的 Agent 发起只读查询；先检查 agents[].readonlyCapable / sdkAvailable，false 的节点不可用于只读询问或独立验收，null 表示未知而非已就绪；DSH 必须明确支持 scoped tools。只读询问严禁触发改代码、发邮件、新建定时任务或扩大权限。',
