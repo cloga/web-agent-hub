@@ -800,7 +800,7 @@ test('directory preserves toolchains instead of evicting online capability cards
 });
 
 test('directory retains blocked update reasons through tight compaction but omits healthy update fields', async (t) => {
-  const { store, cookie } = await createAskFixture(t, ['dirty', 'busy', 'rollback']);
+  const { store, cookie } = await createAskFixture(t, ['dirty', 'busy', 'rollback', 'dsh-shell']);
   const dirty = await store.getAgentNode('dirty');
   store.agentNodes.set('dirty', { ...dirty, displayName: '中'.repeat(9000) });
   await store.upsertHost({
@@ -815,7 +815,14 @@ test('directory retains blocked update reasons through tight compaction but omit
   });
   await store.upsertHost({
     hostId: 'rollback', lastSeenAt: '2020-01-01T00:00:00Z',
+    updateStatus: { lastResult: 'invalid-newer', lastCheckedAt: '2026-01-02T03:04:06Z' },
     controlPlane: { updateLastResult: 'rolled-back', updateLastError: 'rollback\n reason' },
+  });
+  const dsh = await store.getAgentNode('dsh-shell');
+  store.agentNodes.set('dsh-shell', { ...dsh, adapterType: 'dsh' });
+  await store.upsertHost({
+    hostId: 'dsh-shell', lastSeenAt: new Date().toISOString(), version: RECOMMENDED_ADAPTER_VERSIONS.dsh,
+    updateStatus: { lastResult: 'shell-upgrade-required' },
   });
   const response = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   assert.equal(response.status, 200);
@@ -825,6 +832,8 @@ test('directory retains blocked update reasons through tight compaction but omit
   assert.equal(byId.dirty.controlPlane.autoUpdateBlocked, true);
   assert.equal(byId.dirty.controlPlane.updateLastError, 'dirty-worktree');
   assert.equal(byId.rollback.controlPlane.updateLastError, 'rollback reason');
+  assert.equal(byId['dsh-shell'].controlPlane.updateLastResult, 'error');
+  assert.equal(byId['dsh-shell'].controlPlane.updateLastError, 'shell-upgrade-required');
   assert.equal(byId.busy.controlPlane.autoUpdateBlocked, undefined);
   assert.equal(byId.busy.controlPlane.updateLastResult, undefined);
 });
@@ -861,15 +870,20 @@ test('tightest directory trims offline blocker cards before dropping their reaso
     activeWorkOrders: [], delegatedWorkOrders: [], groups: [], referenceableSessions: [], scheduledTasks: [],
     agents: Array.from({ length: 130 }, (_, i) => ({
       hostId: `blocked-${i}`, displayName: `offline ${'中'.repeat(60)}`, adapterType: 'copilot-cli', online: false,
-      controlPlane: { autoUpdateBlocked: true, updateLastResult: 'skipped', updateLastError: 'dirty-worktree' },
+      controlPlane: i === 129
+        ? { autoUpdateBlocked: true, updateLastResult: 'rolled-back', updateLastError: '' }
+        : { autoUpdateBlocked: true, updateLastResult: 'skipped', updateLastError: 'dirty-worktree' },
       mcpServers: [], workspaces: [],
     })),
   };
   assert.equal(compactSuperMasterDirectory(directory, new Set()), true);
   assert.ok(Buffer.byteLength(JSON.stringify(directory)) < 25000);
   assert.equal(directory.agents.length, 130);
+  assert.deepEqual(directory.agents.at(-2), {
+    hostId: 'blocked-128', online: false, controlPlane: { autoUpdateBlocked: true, updateLastError: 'dirty-worktree' },
+  });
   assert.deepEqual(directory.agents.at(-1), {
-    hostId: 'blocked-129', online: false, controlPlane: { autoUpdateBlocked: true, updateLastError: 'dirty-worktree' },
+    hostId: 'blocked-129', online: false, controlPlane: { autoUpdateBlocked: true, updateLastError: 'rolled-back' },
   });
 });
 

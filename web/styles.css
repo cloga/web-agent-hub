@@ -3773,6 +3773,11 @@ body.is-resizing-sidebar {
   background: var(--accent);
 }
 
+.footer-icon-btn.has-update-blocked::after,
+.sidebar-more-btn.has-update-blocked::after {
+  background: var(--attention);
+}
+
 .machine-group-header:hover .sidebar-more-btn,
 .machine-group-header:focus-within .sidebar-more-btn,
 .agent-header:hover .sidebar-more-btn,

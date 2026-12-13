@@ -3440,6 +3440,7 @@
       ...(blockedCount ? [`${blockedCount} 个宿主机节点自动更新受阻`] : []),
     ];
     els.devicesBtn.classList.toggle('has-update', counts.length > 0);
+    els.devicesBtn.classList.toggle('has-update-blocked', blockedCount > 0);
     els.devicesBtn.title = counts.length ? `设置与管理（${counts.join('，')}）` : '设置';
   }
 
@@ -3591,22 +3592,26 @@
       'busy-or-stopped': '升级检查进行中',
       'error': '更新检查或安装出错',
       'rolled-back': '新版本已回滚',
+      'shell-upgrade-required': '需要先升级 DSH 薄壳',
+      'skipped-failed': '新版本曾安装失败，已暂缓重试',
     };
     return Object.hasOwn(labels, text) ? labels[text] : (text.length > 180 ? `${text.slice(0, 179)}…` : text);
   }
 
   function getHostUpdateOutcome(host) {
+    const knownResults = ['idle', 'up-to-date', 'updated', 'updating', 'skipped', 'deferred', 'error', 'rolled-back', 'unmanaged', 'unknown'];
     const legacy = host?.updateStatus;
     const telemetry = host?.controlPlane;
+    const lastResult = knownResults.includes(telemetry?.updateLastResult) ? telemetry.updateLastResult : undefined;
     const legacyChecked = Date.parse(legacy?.lastCheckedAt);
     const telemetryChecked = Date.parse(telemetry?.updateLastCheckedAt);
-    const telemetryIsNewer = telemetry?.updateLastResult && Number.isFinite(telemetryChecked)
+    const telemetryIsNewer = lastResult && Number.isFinite(telemetryChecked)
       && (!Number.isFinite(legacyChecked) || telemetryChecked > legacyChecked);
-    if (legacy?.lastResult && !telemetryIsNewer) return legacy;
+    if (knownResults.includes(legacy?.lastResult) && !telemetryIsNewer) return legacy;
     return {
-      lastResult: telemetry?.updateLastResult,
+      lastResult,
       lastError: telemetry?.updateLastError,
-      blockedWithoutResult: !telemetry?.updateLastResult && telemetry?.autoUpdateBlocked === true,
+      blockedWithoutResult: !lastResult && telemetry?.autoUpdateBlocked === true,
     };
   }
 
@@ -4579,10 +4584,11 @@
     activeSidebarMenu = { menuEl, triggerEl, onDocClick, onKeyDown };
   }
 
-  function createSidebarMoreButton({ label, hasUpdate = false, onOpen }) {
+  function createSidebarMoreButton({ label, hasUpdate = false, updateBlocked = false, onOpen }) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `sidebar-more-btn${hasUpdate ? ' has-update' : ''}`;
+    btn.classList.toggle('has-update-blocked', updateBlocked);
     btn.title = label;
     btn.setAttribute('aria-label', label);
     btn.setAttribute('aria-haspopup', 'menu');
@@ -5284,11 +5290,13 @@
       inner.appendChild(badge);
 
       row.appendChild(inner);
-      const hasHostUpdate = host.updateAvailable || isHostAutoUpdateBlocked(host);
+      const updateBlocked = isHostAutoUpdateBlocked(host);
+      const hasHostUpdate = host.updateAvailable || updateBlocked;
       if ((reorderCtx && reorderCtx.enabled) || hasHostUpdate) {
         const moreBtn = createSidebarMoreButton({
           label: `${host.displayName || host.hostId} 更多操作`,
           hasUpdate: Boolean(hasHostUpdate),
+          updateBlocked,
           onOpen: (btn) => {
             const menuItems = [];
             if (hasHostUpdate) menuItems.push(hostUpdateMenuItem(host));
@@ -5476,6 +5484,7 @@
           const moreBtn = createSidebarMoreButton({
             label: `${mGroup.label} 更多操作${updSummary}`,
             hasUpdate: updatableHosts.length > 0 || blockedHosts.length > 0,
+            updateBlocked: blockedHosts.length > 0,
             onOpen: (btn) => {
               const menuItems = [];
               for (const host of blockedHosts) {
@@ -5702,6 +5711,7 @@
         const moreBtn = createSidebarMoreButton({
           label: `${fullHostName} 更多操作${updateBlocked ? '（自动更新受阻）' : (host.updateAvailable ? '（有可用更新）' : '')}`,
           hasUpdate: Boolean(hasHostUpdate),
+          updateBlocked,
           onOpen: (btn) => {
             const menuItems = [];
             if (hasHostUpdate) menuItems.push(hostUpdateMenuItem(host));
