@@ -16,7 +16,7 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       ] },
     }));
     hosts.push({ hostId: 'offline', displayName: '离线宿主', online: false });
-    const panel = new AzureAuthPanel({ root, isOwner: () => owner, api: async (path, options = {}) => {
+    const panel = new AzureAuthPanel({ root, hostTooltip: layoutFixture.hostTooltip, isOwner: () => owner, api: async (path, options = {}) => {
       calls.push({ path, body: options.body && JSON.parse(options.body) });
       if (path === '/api/azure/config') return { hosts, bindings };
       if (path === '/api/azure/bindings') { bindings = JSON.parse(options.body).bindings; return { bindings }; }
@@ -31,6 +31,11 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
     document.querySelectorAll('.tab-panel').forEach((el) => { if (el.id !== 'tab-panel-agents') el.classList.add('hidden'); });
     await panel.load();
     check(root.querySelectorAll('.azure-host').length === 3, 'both adapters and offline host render');
+    const sameName = root.querySelector('.auth-host-head h5');
+    const offline = root.querySelector('.azure-host:last-child .auth-host-head');
+    check(sameName.title === 'dsh', 'same-name Azure host ID appears once');
+    check(offline.title.includes('offline') && offline.querySelector('h5').title === offline.title
+      && !offline.textContent.includes('offline'), 'distinct Azure host ID is tooltip-only');
     check([...root.querySelectorAll('.azure-host:last-child button')].every((el) => el.disabled), 'offline actions disabled');
     for (const profile of root.querySelectorAll('.azure-profile')) {
       if (profile.querySelector('strong').textContent.startsWith('default')) {

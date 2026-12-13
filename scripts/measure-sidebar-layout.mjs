@@ -112,7 +112,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
     if (azureJs) await evaluate(azureJs);
     if (inboxJs) await evaluate(inboxJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
-      state, renderSessions, renderHosts, hostCapacityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
+      state, renderSessions, renderHosts, hostTooltip, hostCapacityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
       renderMessages, handleHubEvent, upsertSessionStream, loadMessages, loadEarlierMessages, boundMessageWindow,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
       renderHostUpdateBanner,
@@ -140,15 +140,15 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       const updatedAt = new Date(Date.now() - 13 * 60000).toISOString();
       const title = '[派单] 收紧侧边栏多级嵌套缩进并优化 Session 悬浮操作不挤标题';
       state.hosts = ['dsh', 'copilot-cli'].map((adapterType, i) => ({
-        hostId: 'host-' + i, displayName: '完整 Agent 标题 ' + adapterType,
-        adapterType, machine: 'machine-' + i, online: true,
+        hostId: 'host-' + i, displayName: i ? ' HOST-1 ' : '完整 Agent 标题 ' + adapterType,
+        adapterType, machine: 'machine-' + i, online: true, activeTurnsCount: 1,
         workspaceTree: [{ workspaceId: 'repo', title: '完整仓库名称 web-agent-hub',
           path: 'repo', sessions: [
             { sessionId: 'native-' + i, title, updatedAt },
             { sessionId: 'unlinked-' + i, title, updatedAt, busy: true },
           ] }],
       }));
-      state.hosts.push({ hostId: 'offline', displayName: '完整离线 Agent 标题', online: false });
+      state.hosts.push({ hostId: 'offline', displayName: 42, online: false });
       state.sessions = state.hosts.slice(0, 2).flatMap((host) => [
         { sessionId: host.hostId + '-web', hostId: host.hostId, workspaceId: 'repo', title, updatedAt },
         { sessionId: host.hostId + '-linked', hostId: host.hostId, dshSessionId: 'native-' + host.hostId.slice(-1), title, updatedAt },
@@ -180,6 +180,22 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       // Exercise the real drawer width on phones, not a smaller synthetic sidebar.
       const metrics = await evaluate(`(() => {
         const q = (selector) => document.querySelector(selector);
+        const { state, hostCapacityLabel } = layoutFixture;
+        for (const host of state.hosts) {
+          const name = [...document.querySelectorAll('.agent-name')].find((el) => el.textContent === String(host.displayName));
+          const row = name.closest('.agent-header');
+          const toggle = row.querySelector('button.agent-toggle');
+          const add = row.querySelector('.tree-action-btn');
+          const hints = [name.title, row.title, ...(toggle ? [toggle.title, row.querySelector('.agent-status-badge').title] : []),
+            ...(add ? [add.title, add.getAttribute('aria-label')] : [])];
+          if (hints.some((hint) => hint.toLowerCase().split(host.hostId).length !== 2)) {
+            throw new Error('Sidebar tooltips must identify ' + host.hostId + ' exactly once');
+          }
+          const secondary = [...name.parentElement.children].slice(1);
+          if (host.online ? secondary.length !== 1 || secondary[0].textContent !== hostCapacityLabel(host) : secondary.length) {
+            throw new Error('Host tooltips must not change the original capacity row or add an offline row');
+          }
+        }
         const rows = [...document.querySelectorAll('.workspace-sessions .tree-session-row')];
         const title = rows[0].querySelector('.tree-session-title');
         const icon = q('.sidebar-section-icon').getBoundingClientRect();
@@ -203,7 +219,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
           overflow: [...document.querySelectorAll('.session-list, .machine-list, .machine-children, .agent-children, .workspace-sessions, .tree-session-item, .tree-session-row')]
             .some((el) => el.scrollWidth > el.clientWidth + 1),
           tooltips: [...document.querySelectorAll('.agent-name, .workspace-title, .tree-session-row')]
-            .every((el) => (el.title || '').includes(el.querySelector('.tree-session-title')?.textContent || el.textContent)),
+            .every((el) => (el.title || '').includes((el.querySelector('.tree-session-title')?.textContent || el.textContent).trim())),
           actionTargets: [...document.querySelectorAll('.tree-session-item button:not(.tree-session-row)')]
             .map((el) => ({ width: el.getBoundingClientRect().width, height: el.getBoundingClientRect().height })),
           idleActions: q('.tree-session-actions') ? getComputedStyle(q('.tree-session-actions')).opacity : null,

@@ -42,12 +42,13 @@
       && /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(state.userCode || '');
   }
   class GitHubAuthController {
-    constructor({ root, api, isOwner, onChange = () => {}, hostName = (id) => id }) {
+    constructor({ root, api, isOwner, hostTooltip, onChange = () => {}, hostName = (id) => id }) {
       this.root = root;
       this.api = api;
       this.isOwner = isOwner;
       this.onChange = onChange;
       this.hostName = hostName;
+      this.hostTooltip = hostTooltip;
       this.entries = new Map();
       this.settingsEntries = new Map();
       this.bindings = {};
@@ -126,8 +127,10 @@
           ? `已登录 ${entry.login}` : LABELS[entry.status] || LABELS.auth_required, 'mcp-auth-card-title');
         title.setAttribute('role', 'status');
         title.setAttribute('aria-live', 'polite');
-        const subtitle = node('p', `${entry.displayName || this.hostName(entry.hostId)} · ${entry.profileId}${entry.repo ? ` · ${entry.repo}` : ''}`,
+        const displayName = entry.displayName || this.hostName(entry.hostId);
+        const subtitle = node('p', `${displayName} · ${entry.profileId}${entry.repo ? ` · ${entry.repo}` : ''}`,
           'mcp-auth-card-subtitle');
+        subtitle.title = this.hostTooltip({ hostId: entry.hostId, displayName });
         meta.append(title, subtitle);
         identity.append(icon, meta);
         head.append(identity);
@@ -385,6 +388,7 @@
       this.dialogTarget = host;
       this.dialogEntry = previous;
       this.dialogHost.textContent = [host.displayName || host.hostId, previous?.profileId].filter(Boolean).join(' · ');
+      this.dialogHost.title = this.hostTooltip(host);
       this.newProfile.value = '';
       this.dialog.showModal();
       this.renderDialog();
@@ -464,6 +468,7 @@
         const section = node('section', '', 'azure-host');
         const head = node('header', '', 'auth-host-head');
         const title = node('h5', host.displayName || host.hostId);
+        head.title = title.title = this.hostTooltip(host);
         title.id = `github-auth-host-${host.hostId}`;
         const add = button('+ 添加账号', (event) => this.openSettingsDialog(host, event.currentTarget));
         add.setAttribute('aria-describedby', title.id);

@@ -13,7 +13,7 @@ const ENTRY_POINTS = [
   'adapters/copilot-worker/src/supervisor.mjs',
 ];
 const RELEASE_SCRIPT = 'adapters/copilot-worker/scripts/build-release.mjs';
-const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
+const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
 
 export function collectRuntimeModules(repoRoot = ROOT, entryPoints = ENTRY_POINTS) {
   // V8 parses static imports/re-exports without linking or executing adapter code.

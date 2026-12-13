@@ -42,9 +42,11 @@ function writeVersions(root, { worker = '1.2.3', bridge = '4.5.6', recommendedWo
   write(root, HOSTS, `const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({ dsh: '${recommendedDsh}', 'copilot-cli': '${recommendedWorker}' });\n`);
 }
 
-function html({ css = '1', queue = '1', azure = '1', inbox = '1', app = '1', qr = '1' } = {}) {
-  return `<link href="/styles.css?v=${css}"><script src="/queue-manager.js?v=${queue}"></script><script src="/azure-auth.js?v=${azure}"></script><script src="/decision-inbox.js?v=${inbox}"></script><script src="/app.js?v=${app}"></script><script src="/qr.js?v=${qr}"></script>`;
+function html({ css = '1', queue = '1', azure = '1', github = '1', inbox = '1', app = '1', qr = '1' } = {}) {
+  return `<link href="/styles.css?v=${css}"><script src="/queue-manager.js?v=${queue}"></script><script src="/azure-auth.js?v=${azure}"></script><script src="/github-auth.js?v=${github}"></script><script src="/decision-inbox.js?v=${inbox}"></script><script src="/app.js?v=${app}"></script><script src="/qr.js?v=${qr}"></script>`;
 }
+
+const assets = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
 
 test('release dependency scan follows both entry points, multiline re-exports, side effects, shared modules and cycles without executing code', (t) => {
   const root = fixture(t);
@@ -138,11 +140,11 @@ for (const fail of [false, true]) {
   });
 }
 
-test('cache gate validates all five asset URLs even without Git metadata', (t) => {
+test('cache gate validates tracked asset URLs even without Git metadata', (t) => {
   const root = fixture(t);
   write(root, 'web/index.html', html());
   assert.equal(verifyCacheBusting({ repoRoot: root, baseRef: '' }).mode, 'static');
-  for (const asset of ['styles.css', 'queue-manager.js', 'azure-auth.js', 'decision-inbox.js', 'app.js', 'qr.js']) {
+  for (const asset of assets) {
     write(root, 'web/index.html', html().replace(`${asset}?v=1`, asset));
     assert.throws(() => verifyCacheBusting({ repoRoot: root, baseRef: '' }), /valid cache-busting/);
   }
@@ -155,7 +157,7 @@ test('cache gate compares per-asset versions across unstaged, staged and committ
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '--quiet');
   write(root, 'web/index.html', html());
-  for (const asset of ['styles.css', 'queue-manager.js', 'azure-auth.js', 'decision-inbox.js', 'app.js', 'qr.js']) write(root, `web/${asset}`, 'original');
+  for (const asset of assets) write(root, `web/${asset}`, 'original');
   git('add', '.');
   git('-c', 'user.name=Guardrail Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'baseline');
   const baseRef = git('rev-parse', 'HEAD');
@@ -166,9 +168,9 @@ test('cache gate compares per-asset versions across unstaged, staged and committ
   const check = (options = {}) => verifyCacheBusting({ repoRoot: root, baseRef, ...options });
   assert.deepEqual(check().checkedAssets, []);
 
-  for (const asset of ['styles.css', 'queue-manager.js', 'azure-auth.js', 'decision-inbox.js', 'app.js', 'qr.js']) write(root, `web/${asset}`, 'changed');
+  for (const asset of assets) write(root, `web/${asset}`, 'changed');
   assert.throws(() => check(), (error) => {
-    for (const asset of ['styles.css', 'queue-manager.js', 'azure-auth.js', 'decision-inbox.js', 'app.js', 'qr.js']) assert.ok(error.message.includes(`web/${asset}`));
+    for (const asset of assets) assert.ok(error.message.includes(`web/${asset}`));
     return true;
   });
   write(root, 'web/index.html', `${html()}\n<!-- unrelated HTML edit -->`);
@@ -182,11 +184,13 @@ test('cache gate compares per-asset versions across unstaged, staged and committ
   write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', app: '2', qr: '2' }));
   assert.throws(() => check(), /web\/decision-inbox\.js/);
   write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', inbox: '2', app: '2', qr: '2' }));
-  assert.equal(check().checkedAssets.length, 6);
+  assert.throws(() => check(), /web\/github-auth\.js/);
+  write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', github: '2', inbox: '2', app: '2', qr: '2' }));
+  assert.equal(check().checkedAssets.length, assets.length);
   git('add', '.');
-  assert.equal(check().checkedAssets.length, 6);
+  assert.equal(check().checkedAssets.length, assets.length);
   git('-c', 'user.name=Guardrail Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'update assets');
-  assert.equal(check().checkedAssets.length, 6);
+  assert.equal(check().checkedAssets.length, assets.length);
   assert.equal(check({ baseRef: '' }).baseRef, baseRef);
   assert.equal(check({ baseRef: '0'.repeat(40) }).baseRef, baseRef);
   assert.throws(() => check({ baseRef: 'not-a-commit' }), /baseline is not a commit/);
