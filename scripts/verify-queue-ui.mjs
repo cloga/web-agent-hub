@@ -139,7 +139,7 @@ export async function verifyQueueUi(evaluate, viewport) {
         && q('.queue-preview').textContent.includes('1 个附件'), 'next message context');
       const collapse = requests.slice(beforeCollapse).at(-1);
       check(collapse?.method === 'PATCH' && collapse.url === queuePath
-        && collapse.body?.queueCollapsed === true, 'collapse saved on server');
+        && collapse.body?.queueCollapsed === true && Object.keys(collapse.body).length === 1, 'collapse saved on server');
       renderQueueBanner();
       check(q('.queue-list').hidden, 'collapse survives rerender');
       await click('展开队列');
