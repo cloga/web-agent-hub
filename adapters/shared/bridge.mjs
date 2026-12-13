@@ -3936,9 +3936,10 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
-    failurePhase = '', zeroSideEffect,
+    failurePhase = '', zeroSideEffect, permissionWarning = '',
   } = {}) {
-    const safeMsg = String(errMessage || '执行失败').slice(0, 400);
+    const suffixText = permissionWarning ? `\n${permissionWarning}` : '';
+    const safeMsg = String(errMessage || '执行失败').slice(0, 400 - suffixText.length) + suffixText;
     const progress = String(partialText || '').trim();
     const warning = `⚠️ ${safeMsg}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`;
     const suffix = `\n\n---\n${warning}`;
@@ -4128,10 +4129,11 @@ export class WebAgentHubBridge {
       });
     };
     const warnAboutDenials = (telemetry) => {
-      if (!(telemetry?.permissionDenials > 0)) return;
-      const warning = `⚠️ 本轮有 ${telemetry.permissionDenials} 次工具调用被权限策略拦截，结果可能不完整。`;
-      this.logger.warn(`[web-agent-hub] ${warning}`);
-      emitTool(warning);
+      if (!(telemetry?.permissionDenials > 0)) return '';
+      const warning = `本轮有 ${telemetry.permissionDenials} 次工具调用被权限策略拦截，结果可能不完整。`;
+      this.logger.warn(`[web-agent-hub] ⚠️ ${warning}`);
+      emitTool(`⚠️ ${warning}`);
+      return warning;
     };
 
     let runnerTelemetry = null;
@@ -4441,7 +4443,8 @@ export class WebAgentHubBridge {
       const timedOut = Boolean(err && err.timedOut);
       const durationMs = Math.max(0, Date.now() - startedAt);
       const telemetry = runnerTelemetry ?? sanitizeTurnTelemetry(err?.telemetry);
-      warnAboutDenials(telemetry);
+      const permissionWarning = warnAboutDenials(telemetry);
+      const failureMessage = permissionWarning ? `${msg}\n${permissionWarning}` : msg;
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)
         : 0;
@@ -4450,7 +4453,7 @@ export class WebAgentHubBridge {
         ? 'pre_start'
         : (err && ['pre_start', 'mid_turn', 'orphan'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
       this.publishToSession(sessionId, 'turn.error', turnId, {
-        message: msg,
+        message: failureMessage,
         timedOut,
         durationMs,
         ...(telemetry ? { telemetry } : {}),
@@ -4467,6 +4470,7 @@ export class WebAgentHubBridge {
           durationMs,
           failurePhase,
           zeroSideEffect,
+          permissionWarning,
         });
       }
     } finally {

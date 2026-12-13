@@ -75,19 +75,23 @@ test('ordinary completion warns before turn.done, and failed turns carry safe te
 
 test('assistant persistence failure retains the runner permission warning and telemetry', async (t) => {
   const { bridge, dir, events, warnings } = setup(t, async () => ({ text: 'answer', telemetry }));
-  bridge._persistMessageWithRetry = async () => {
-    throw new Error('assistant message write failed');
+  const receipts = [];
+  bridge._persistMessageWithRetry = async (_sessionId, message) => {
+    if (message.role === 'assistant') throw new Error('assistant message write failed');
+    receipts.push(message);
   };
   await bridge._runTurn({
     sessionId: 'session', turnId: 'persist-failure',
-    payload: { prompt: 'answer', workspacePath: dir, member: { role: 'owner' } },
+    payload: { prompt: 'answer', workspacePath: dir, member: { role: 'owner' }, reportFailureToHub: true },
   });
   const warning = events.findIndex(({ body }) => JSON.stringify(body).includes('本轮有 4 次工具调用被权限策略拦截'));
   const failed = events.findIndex(({ type }) => type === 'turn.error');
   assert.ok(warning >= 0 && warning < failed);
   assert.match(JSON.stringify(warnings), /权限策略拦截/);
   assert.equal(events.some(({ type }) => type === 'turn.done'), false);
-  assert.equal(events[failed].body.message, 'assistant message write failed');
+  assert.match(events[failed].body.message, /^assistant message write failed\n本轮有 4 次工具调用被权限策略拦截/);
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].error, events[failed].body.message);
   assert.deepEqual(events[failed].body.telemetry, {
     durationMs: 86400000, toolCalls: 100000, toolSuccesses: 0, toolFailures: 0,
     permissionDenials: 4, preToolUseDenials: 2, deniedTools: ['search'], deniedKinds: ['hook'],
