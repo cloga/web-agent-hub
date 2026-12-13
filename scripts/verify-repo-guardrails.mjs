@@ -15,6 +15,7 @@ const ENTRY_POINTS = [
 ];
 const RELEASE_SCRIPT = 'adapters/copilot-worker/scripts/build-release.mjs';
 const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
+export const PUBLIC_ROOT_COMMIT = '9e0a70a3f472e38c0f36276d7166b467cacdb1c6';
 
 export function collectRuntimeModules(repoRoot = ROOT, entryPoints = ENTRY_POINTS) {
   // V8 parses static imports/re-exports without linking or executing adapter code.
@@ -142,12 +143,120 @@ function cacheVersions(html, strict) {
   return versions;
 }
 
-function gitResult(repoRoot, git, args) {
+function gitResult(repoRoot, git, args, env = process.env) {
   const result = spawnSync(git, args, {
-    cwd: repoRoot, encoding: 'utf8', windowsHide: true, timeout: 30000,
+    cwd: repoRoot, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
   });
   if (result.error && result.error.code !== 'ENOENT') throw result.error;
   return result;
+}
+
+export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_ROOT_COMMIT, git = 'git' } = {}) {
+  if (typeof expectedRoot !== 'string' || !/^[0-9a-f]{40,64}$/i.test(expectedRoot)) {
+    throw new Error('Public root expectedRoot must be a 40-64 character hexadecimal SHA');
+  }
+  expectedRoot = expectedRoot.toLowerCase();
+  const staticOnly = (reason) => ({ mode: 'static', reason, roots: [] });
+  const workTree = path.resolve(repoRoot);
+  const gitDir = path.join(workTree, '.git');
+  if (!fs.lstatSync(gitDir, { throwIfNoEntry: false })) return staticOnly('no Git metadata');
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|SHALLOW_FILE|GRAFT_FILE|NAMESPACE)$/i.test(key)) delete env[key];
+  }
+  const runGit = (...args) => gitResult(workTree, git, [
+    '--no-replace-objects', `--git-dir=${gitDir}`, `--work-tree=${workTree}`, ...args,
+  ], env);
+
+  const shallow = runGit('rev-parse', '--is-shallow-repository');
+  if (shallow.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+  if (shallow.status !== 0) throw new Error(`Public root git rev-parse --is-shallow-repository failed: ${shallow.stderr.trim()}`);
+  const shallowState = shallow.stdout.trim();
+  if (shallowState !== 'true' && shallowState !== 'false') {
+    throw new Error(`Public root git rev-parse --is-shallow-repository returned an invalid state: ${JSON.stringify(shallowState)}`);
+  }
+  const top = runGit('rev-parse', '--show-toplevel');
+  if (top.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+  if (top.status !== 0) throw new Error(`Public root git rev-parse --show-toplevel failed: ${top.stderr.trim()}`);
+  const topLevel = top.stdout.trim();
+  if (!path.isAbsolute(topLevel) || path.relative(fs.realpathSync(workTree), fs.realpathSync(topLevel)) !== '') {
+    throw new Error(`Public root Git worktree mismatch: expected ${workTree}, found ${topLevel}`);
+  }
+
+  const resolvedDir = runGit('rev-parse', '--absolute-git-dir');
+  const commonDir = runGit('rev-parse', '--path-format=absolute', '--git-common-dir');
+  if ([resolvedDir, commonDir].some((result) => result.error?.code === 'ENOENT')) {
+    return staticOnly('Git executable unavailable');
+  }
+  const dirs = [resolvedDir, commonDir].map((result) => {
+    const dir = result.stdout.replace(/\r?\n$/, '');
+    if (result.status !== 0 || !path.isAbsolute(dir)) {
+      throw new Error(`Public root cannot resolve the Git metadata directory: ${result.stderr.trim()}`);
+    }
+    return dir;
+  });
+  for (const dir of new Set(dirs)) {
+    if (fs.lstatSync(path.join(dir, 'info', 'grafts'), { throwIfNoEntry: false })) {
+      throw new Error('Public root cannot verify history with Git info/grafts present');
+    }
+  }
+
+  const headPath = path.join(dirs[0], 'HEAD');
+  if (!fs.lstatSync(headPath).isFile()) {
+    throw new Error('Public root HEAD commit is unreadable: HEAD must be a regular file');
+  }
+  const rawHead = fs.readFileSync(headPath, 'utf8').replace(/\r?\n$/, '');
+  const symbolic = /^ref: ([^\r\n]+)$/.exec(rawHead);
+  const name = symbolic?.[1];
+  if (name) {
+    if (!name.startsWith('refs/heads/')) {
+      throw new Error(`Public root HEAD commit is unreadable: symbolic HEAD does not name a local branch (${name})`);
+    }
+    const format = runGit('check-ref-format', name);
+    if (format.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+    if (format.status !== 0) throw new Error(`Public root HEAD commit is unreadable: invalid branch ref (${name})`);
+    const branch = runGit('symbolic-ref', '--quiet', 'HEAD');
+    if (branch.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+    if (branch.status !== 0 || branch.stdout.replace(/\r?\n$/, '') !== name) {
+      throw new Error(`Public root HEAD commit is unreadable: unexpected symbolic ref chain for ${name}`);
+    }
+  } else if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(rawHead)) {
+    throw new Error('Public root HEAD commit is unreadable: no valid detached HEAD SHA');
+  }
+
+  const head = runGit('rev-parse', '--verify', '--quiet', 'HEAD^{commit}');
+  if (head.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+  if (head.status !== 0 && head.status !== 1) {
+    throw new Error(`Public root git rev-parse HEAD^{commit} failed: ${head.stderr.trim()}`);
+  }
+  if (!name && (head.status !== 0 || head.stdout.trim() !== rawHead.toLowerCase())) {
+    throw new Error('Public root HEAD commit is unreadable: detached HEAD does not identify a commit');
+  }
+  if (name && head.status === 1) {
+    const ref = runGit('show-ref', '--exists', name);
+    if (ref.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+    if (ref.status === 2) return staticOnly('no comparable HEAD commit');
+    throw new Error(`Public root HEAD commit is unreadable for ${name}${ref.stderr.trim() ? `: ${ref.stderr.trim()}` : ''}`);
+  }
+  if (name) {
+    const type = runGit('cat-file', '-t', name);
+    if (type.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+    if (type.status !== 0 || type.stdout.trim() !== 'commit') {
+      throw new Error(`Public root HEAD commit is unreadable: ${name} does not identify a commit`);
+    }
+  }
+  if (shallowState === 'true') {
+    return { mode: 'shallow', reason: 'shallow repository cannot verify full root history', roots: [] };
+  }
+
+  const history = runGit('-c', 'core.commitGraph=false', 'rev-list', '--max-parents=0', 'HEAD');
+  if (history.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
+  if (history.status !== 0) throw new Error(`Public root git rev-list failed: ${history.stderr.trim()}`);
+  const roots = history.stdout.trim().split(/\r?\n/).filter(Boolean);
+  if (roots.length !== 1 || roots[0] !== expectedRoot) {
+    throw new Error(`Public root mismatch: expected exactly one root (${expectedRoot}), found ${roots.length}: ${roots.join(', ') || '(none)'}`);
+  }
+  return { mode: 'verified', expectedRoot, roots };
 }
 
 export function verifyCacheBusting({
@@ -200,7 +309,9 @@ export function verifyHumanApprovalPolicy(repoRoot = ROOT) {
   return policy;
 }
 
-export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, log = console.log } = {}) {
+export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedRoot, log = console.log } = {}) {
+  const publicRoot = verifyPublicRootCommit({ repoRoot, expectedRoot });
+  log(`[verify-repo-guardrails] OK: public root commit ${publicRoot.mode === 'verified' ? publicRoot.expectedRoot : `not verified (${publicRoot.mode}: ${publicRoot.reason})`}.`);
   verifyHumanApprovalPolicy(repoRoot);
   log('[verify-repo-guardrails] OK: Opt-In approval policy and self-protected files.');
   const runtimeFiles = verifyReleaseIncludes(repoRoot);
@@ -211,7 +322,7 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, log = con
   log(`[verify-repo-guardrails] OK: temporary release built (${release.sizeBytes} bytes) and cleaned.`);
   const cache = verifyCacheBusting({ repoRoot, baseRef });
   log(`[verify-repo-guardrails] OK: ${CACHE_ASSETS.join('/')} cache-busting; ${cache.mode === 'diff' ? `base ${cache.baseRef}, ${cache.checkedAssets.length} changed assets` : `static only (${cache.reason})`}.`);
-  return { runtimeFiles, versions, release, cache };
+  return { runtimeFiles, versions, release, cache, publicRoot };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
