@@ -96,6 +96,44 @@ test('Python falls back past Windows Store stubs and nonzero exits, accepting on
   assert.equal(python3.python, '3.11');
 });
 
+test('stale Windows PATH finds gh and Python without changing inherited PATH or probing relative directories', () => {
+  const win = path.win32;
+  const home = 'C:\\repo', local = 'C:\\local', current = 'C:\\bin';
+  const pythonRoot = win.join(local, 'Programs', 'Python');
+  const gh = win.join(home, '.web-agent-hub', 'bin', 'gh.exe');
+  const py = win.join(pythonRoot, 'Python312', 'python.exe');
+  const nativePy = win.join(current, 'python.exe');
+  const env = { Path: `relative;"${current}"`, LocalAppData: local, USERPROFILE: home };
+  const missing = () => Object.assign(new Error('missing'), { code: 'ENOENT' });
+  const calls = [];
+  const result = probeHostToolchains({
+    env, platform: 'win32', cacheTtlMs: 0, playwrightSearchRoots: [],
+    fsImpl: {
+      statSync(file) {
+        assert.match(file, /^[A-Z]:\\/i);
+        if (![gh, py, nativePy].includes(file)) throw missing();
+        return { isFile: () => true };
+      },
+      accessSync() {},
+      readdirSync(dir) {
+        if (dir !== pythonRoot) throw missing();
+        return [{ name: 'Python312', isDirectory: () => true }];
+      },
+    },
+    execFileSyncImpl(binary, args, options) {
+      calls.push(binary);
+      assert.equal(options.env.Path, env.Path);
+      if (binary === nativePy) return 'Windows Store alias';
+      if (binary === py) return 'Python 3.12.8';
+      if (binary === gh) return args[0] === '--version' ? 'gh version 2.107.0' : 'example-owner';
+      throw missing();
+    },
+  });
+  assert.equal(result.gh, 'auth:example-owner');
+  assert.equal(result.python, '3.12');
+  assert.ok(calls.indexOf(nativePy) < calls.indexOf(py));
+});
+
 test('toolchains distinguishes missing gh, unauthenticated gh, timeouts and sanitized active identities', () => {
   for (const [options, expected] of [
     [{ installedGh: false }, null],
@@ -221,6 +259,7 @@ test('isolated GitHub profiles contribute authenticated owners even if the defau
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
   const configDir = path.join(homeDir, '.web-agent-hub', 'gh-profiles', 'example-owner');
   fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
   const { exec } = fakeExec();
   const result = probeHostToolchains({
     homeDir, env: { GH_TOKEN: 'fixture', GITHUB_TOKEN: 'fixture' },
@@ -243,6 +282,7 @@ test('a full account display still probes isolated profiles for workspace readin
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
   const configDir = path.join(homeDir, '.web-agent-hub', 'gh-profiles', 'example-owner');
   fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
   const accounts = ['primary', 'example-owner', 'three', 'four', 'five', 'six', 'seven', 'eight'];
   const { exec } = fakeExec({ login: 'primary', accounts: accounts.join('\n') });
   const result = probeHostToolchains({

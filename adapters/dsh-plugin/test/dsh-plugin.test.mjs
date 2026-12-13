@@ -2299,7 +2299,8 @@ test('shared heartbeats separate SSH Git push and GitHub PR readiness on both ad
         githubBindings: { 'example-owner/*': 'example-owner' },
         getToolchains: () => ({ node: '22.14', git: '2.47', gh: activeLogin, ghPrOwners, ghActiveProfiles }),
         getWorkspaceTree: () => [{ workspaceId: 'repo', git: {
-          repo: 'example-owner/project', remoteHost: 'github.com', canGitPush: true, pushHealth: 'ok', pushTransport: 'ssh',
+          repo: 'example-owner/project', remoteHost: 'github.com', canGitPush: true, pushHealth: 'ok',
+          pushTransport: 'ssh', sshIdentityVerified: true,
         } }],
         fetchImpl: async (_url, opts) => { payloads.push(JSON.parse(opts.body)); return { ok: true }; },
       });
@@ -2315,6 +2316,45 @@ test('shared heartbeats separate SSH Git push and GitHub PR readiness on both ad
       assert.equal(git.canCreatePr, ghPrOwners.includes('example-owner') && ghActiveProfiles?.['example-owner'] !== null);
       if (!git.canCreatePr) assert.match(git.pushHealthReason, /ssh_push_only_no_gh_pr/);
     }
+  }
+});
+
+test('both adapters refresh PR readiness on an unchanged workspace tree after named login', async (t) => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    let payload;
+    const snapshot = { cliAvailable: true, checkedAt: new Date(5000).toISOString(), profiles: [] };
+    const git = { repo: 'example-owner/project', remoteHost: 'github.com', pushTransport: 'ssh',
+      canGitPush: true, pushHealth: 'ok', sshIdentityVerified: true,
+      pushHealthReason: 'ssh_push_only_no_gh_pr; ssh_push_only_no_gh_pr' };
+    const bridge = new WebAgentHubBridge({
+      adapterType, hubUrl: 'https://hub.example', hostId: 'test', hostToken: 'test-token',
+      githubBindings: { 'example-owner/*': 'release' },
+      githubAuthController: { getCached: () => snapshot, dispose() {} },
+      azureAuthController: { getCached: () => ({}), dispose() {} },
+      getToolchains: () => ({ gh: 'unauth', ghPrOwners: [], ghActiveProfiles: { release: null }, githubCheckedAt: 6000 }),
+      getWorkspaceTree: () => [{ workspaceId: 'repo', git }],
+      fetchImpl: async (_url, init) => { payload = JSON.parse(init.body); return { ok: true }; },
+    });
+    t.after(() => bridge.stop());
+    await bridge.sendHeartbeat();
+    assert.equal(payload.workspaceTree[0].git.canCreatePr, false);
+    assert.equal(payload.workspaceTree[0].git.pushHealthReason, 'ssh_push_only_no_gh_pr');
+    snapshot.checkedAt = new Date(7000).toISOString();
+    snapshot.profiles.push({ profileId: 'release', status: 'authenticated', login: 'example-owner', host: 'github.com' });
+    await bridge.sendHeartbeat();
+    assert.equal(payload.controlPlane.toolchains.gh, 'auth:example-owner');
+    assert.equal(payload.controlPlane.canCreatePr, true);
+    assert.equal(payload.workspaceTree[0].git.canCreatePr, true);
+    assert.equal(payload.workspaceTree[0].git.pushHealthReason, undefined);
+    assert.equal(git.canCreatePr, undefined);
+
+    snapshot.profiles[0] = { profileId: 'release', status: 'auth_required', host: 'github.com' };
+    snapshot.checkedAt = new Date(8000).toISOString();
+    bridge.heartbeatCollectTimeoutMs = 100;
+    bridge.getWorkspaceTree = () => new Promise(() => {});
+    await bridge.sendHeartbeat();
+    assert.equal(payload.controlPlane.canCreatePr, false);
+    assert.deepEqual(payload.workspaceTree, [{ workspaceId: 'repo' }], 'keep the workspace but discard stale Git readiness');
   }
 });
 
@@ -2478,7 +2518,7 @@ test('gitRepo & bridge: validates repo URLs, inspects local git metadata without
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
 
     // This fixture checks returned metadata, not the production inspection deadline.
-    const inspectOpts = { timeoutMs: 15_000, cacheTtlMs: 0 };
+    const inspectOpts = { timeoutMs: 15_000, cacheTtlMs: 0, env: {}, probeSsh: async () => '' };
     const cleanMeta = await inspectGitWorkspace(repoDir, inspectOpts);
     assert.ok(cleanMeta, 'expected Git metadata for the clean fixture');
     assert.equal(cleanMeta.repo, 'example-owner/demo-repo');
@@ -2519,7 +2559,7 @@ test('gitRepo & bridge: validates repo URLs, inspects local git metadata without
       const health = await inspectGitWorkspace(repoDir, {
         cacheTtlMs: 0, execFileSyncImpl: makeMockExec({ remoteUrl }),
       });
-      assert.equal(health.pushHealth, remoteUrl.startsWith('https:') ? 'warning' : 'ok');
+      assert.equal(health.pushHealth, 'warning');
       if (remoteUrl.startsWith('https:')) assert.match(health.pushHealthReason, /gh.*github\.com.*HTTPS/);
     }
 

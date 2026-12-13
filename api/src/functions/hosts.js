@@ -54,8 +54,8 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.69',
-  'copilot-cli': '0.2.70',
+  dsh: '0.2.70',
+  'copilot-cli': '0.2.71',
 });
 
 function parseSemverTuple(raw) {
@@ -124,6 +124,8 @@ function sanitizeWorkspaceTree(raw) {
       const rawPushHealth = String(ws.git.pushHealth || '').trim().toLowerCase();
       const pushHealth = ['ok', 'warning', 'blocked', 'unknown'].includes(rawPushHealth) ? rawPushHealth : '';
       const pushHealthReason = String(ws.git.pushHealthReason || '').trim().slice(0, 160);
+      const pushTransport = ['ssh', 'https', 'http', 'mixed', 'other', 'unknown'].includes(ws.git.pushTransport)
+        ? ws.git.pushTransport : '';
       if (repo || branch || commit) {
         git = {
           ...(repo ? { repo } : {}),
@@ -134,6 +136,8 @@ function sanitizeWorkspaceTree(raw) {
           ...(ghUser ? { ghUser } : {}),
           ...(pushHealth ? { pushHealth } : {}),
           ...(pushHealthReason ? { pushHealthReason } : {}),
+          ...(pushTransport ? { pushTransport } : {}),
+          ...(typeof ws.git.sshIdentityVerified === 'boolean' ? { sshIdentityVerified: ws.git.sshIdentityVerified } : {}),
           ...(typeof ws.git.canGitPush === 'boolean' ? { canGitPush: ws.git.canGitPush } : {}),
           ...(typeof ws.git.canCreatePr === 'boolean' ? { canCreatePr: ws.git.canCreatePr } : {}),
           ...(typeof ws.git.githubProfileReady === 'boolean' ? { githubProfileReady: ws.git.githubProfileReady } : {}),
@@ -251,6 +255,14 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     .map((ws) => {
       if (!ws.git) return ws;
       const git = { ...ws.git };
+      const githubSsh = ['github.com', 'ssh.github.com'].includes(git.remoteHost) && git.pushTransport === 'ssh';
+      if (git.pushTransport === 'ssh' && git.sshIdentityVerified !== true) {
+        git.canGitPush = false;
+        if (git.pushHealth === 'ok') {
+          git.pushHealth = 'warning';
+          git.pushHealthReason = 'ssh_identity_unverified';
+        }
+      }
       git.canGitPush = git.pushHealth !== 'blocked'
         && (typeof git.canGitPush === 'boolean' ? git.canGitPush : git.pushHealth === 'ok');
       const owner = /^([^/]+)\/[^/]+$/.exec(String(git.repo || ''))?.[1].toLowerCase();
@@ -262,9 +274,10 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
         && git.remoteHost === 'github.com'
         && profileReady
         && controlPlane.ghPrOwners.some((login) => login.toLowerCase() === owner);
-      if (git.canGitPush && !git.canCreatePr) {
-        git.pushHealthReason = [git.pushHealthReason, 'ssh_push_only_no_gh_pr'].filter(Boolean).join('; ').slice(-160);
-      }
+      const reasons = (git.pushHealthReason || '').split('; ').filter((r) => r && r !== 'ssh_push_only_no_gh_pr');
+      if (githubSsh && git.canGitPush && !git.canCreatePr) reasons.push('ssh_push_only_no_gh_pr');
+      if (reasons.length) git.pushHealthReason = reasons.join('; ').slice(-160);
+      else delete git.pushHealthReason;
       return { ...ws, git };
     });
   const adapterType = (node && node.adapterType) || (hb && hb.adapterType) || 'dsh';

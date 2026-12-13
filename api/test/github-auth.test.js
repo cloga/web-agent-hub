@@ -47,7 +47,8 @@ function hostRequest(body = {}, hostId = 'pc', params = {}) {
   ]), json: async () => body };
 }
 async function start(store, body = {}, memberId = 'owner') {
-  await store.upsertHost({ hostId: 'pc' });
+  const previous = (await store.listHosts()).find((host) => host.hostId === 'pc');
+  await store.upsertHost({ hostId: 'pc', githubAuth: { ...previous?.githubAuth, deviceLoginConfigured: true } });
   return handlers.handleGithubLogin(request({ profileId: 'work', ...body }, memberId, { hostId: 'pc' }));
 }
 const opRequest = (operationId, body = {}, hostId = 'pc') => hostRequest({ profileId: 'work', ...body }, hostId, { opId: operationId });
@@ -149,9 +150,28 @@ test('operation protocol is durable, host/owner bound, sanitized and code-ready 
   assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'failed' }))).status, 409);
 });
 
+test('only configured hosts receive login; a hidden expired code can still finalize', async (t) => {
+  const { store, messages } = setup(t);
+  for (const deviceLoginConfigured of [undefined, false]) {
+    await store.upsertHost({ hostId: 'pc', githubAuth: { deviceLoginConfigured } });
+    const result = await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', { hostId: 'pc' }));
+    assert.equal(result.jsonBody.error, 'device_login_unconfigured');
+  }
+  assert.equal(messages.length, 0);
+  const { operationId } = (await start(store)).jsonBody;
+  const expiresAt = new Date(Date.now() - 1000).toISOString();
+  await handlers.handleUpdateGithubOperation(opRequest(operationId, { status: 'awaiting_device_login',
+    verificationUri: 'https://github.com/login/device', userCode: 'ABCD-1234', expiresAt }));
+  const hidden = await handlers.handleGetGithubOperation(request({}, 'owner', { opId: operationId }));
+  assert.equal(hidden.jsonBody.status, 'pending');
+  assert.equal(hidden.jsonBody.userCode, undefined);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(operationId, { status: 'succeeded', profile: profile() }))).status, 200);
+  assert.equal((await store.listHosts())[0].githubAuth.deviceLoginConfigured, true);
+});
+
 test('real host wire updates omit body IDs and normalize explicit host failure states', async (t) => {
   const { store, messages } = setup(t);
-  for (const status of ['login_failed', 'cli_unavailable', 'auth_required']) {
+  for (const status of ['login_failed', 'cli_unavailable', 'auth_required', 'device_login_unconfigured']) {
     const operationId = (await start(store)).jsonBody.operationId;
     const updated = await handlers.handleUpdateGithubOperation(hostRequest({ status }, 'pc', { opId: operationId }));
     assert.equal(updated.status, 200);
@@ -160,9 +180,15 @@ test('real host wire updates omit body IDs and normalize explicit host failure s
     assert.equal(record.state.error, status);
   }
   const operationId = (await start(store)).jsonBody.operationId;
-  assert.equal((await handlers.handleUpdateGithubOperation(hostRequest({ status: 'awaiting_device_login',
-    verificationUri: 'https://github.com/login/device', userCode: 'ABCD-1234' }, 'pc', { opId: operationId }))).status, 200);
-  assert.equal((await store.getGithubOperation(operationId)).state.status, 'code_ready');
+  const expiresAt = new Date(Date.now() + 60000).toISOString();
+  const code = { status: 'awaiting_device_login', expiresAt,
+    verificationUri: 'https://github.com/login/device', userCode: 'ABCD-1234' };
+  for (const update of [{ status: 'pending' }, code, code, { status: 'pending' }]) {
+    assert.equal((await handlers.handleUpdateGithubOperation(opRequest(operationId, update))).status, 200);
+  }
+  const { state } = await store.getGithubOperation(operationId);
+  assert.equal(state.status, 'code_ready');
+  assert.equal(state.expiresAt, expiresAt);
   assert.equal((await handlers.handleUpdateGithubOperation(hostRequest({ status: 'succeeded',
     profile: profile() }, 'pc', { opId: operationId }))).status, 200);
   const action = await handlers.handleGithubAction(request({ profileId: 'work', action: 'refresh' }, 'owner', { hostId: 'pc' }));
@@ -268,9 +294,25 @@ test('cancel is immediately terminal even if transport fails and rejects late su
   assert.equal((await handlers.handleCancelGithubOperation(request({}, 'owner', { hostId: 'pc', opId: id }))).status, 503);
   assert.equal((await store.getGithubOperation(id)).state.status, 'cancelled');
   assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded', profile: profile() }))).status, 409);
-  globalThis.fetch = async () => ({ ok: true, status: 202 });
-  assert.equal((await handlers.handleCancelGithubOperation(request({}, 'owner', { hostId: 'pc', opId: id }))).status, 202);
-  assert.equal((await handlers.handleCancelGithubOperation(request({}, 'owner', { hostId: 'pc', opId: id }))).status, 409);
+  let dispatches = 0, entered, release;
+  const dispatchEntered = new Promise((resolve) => { entered = resolve; });
+  const finishDispatch = new Promise((resolve) => { release = resolve; });
+  globalThis.fetch = async (_url, { signal }) => {
+    assert.ok(signal instanceof AbortSignal && !signal.aborted);
+    dispatches++; entered(); await finishDispatch; return { ok: true, status: 202 };
+  };
+  const cancel = () => handlers.handleCancelGithubOperation(request({}, 'owner', { hostId: 'pc', opId: id }));
+  const first = cancel();
+  await dispatchEntered;
+  try {
+    const pending = await cancel();
+    assert.equal(pending.status, 202);
+    assert.equal(pending.jsonBody.cancelDelivered, false);
+    assert.equal(dispatches, 1);
+  } finally { release(); }
+  assert.equal((await first).jsonBody.cancelDelivered, true);
+  assert.equal((await cancel()).jsonBody.cancelDelivered, true);
+  assert.equal(dispatches, 1);
 });
 
 test('immutable success repairs interrupted inventory/session projection through host retry or owner poll', async (t) => {
@@ -298,7 +340,7 @@ test('immutable success repairs interrupted inventory/session projection through
       const snapshot = (await store.getSession('mine')).githubAuthStatuses[0];
       assert.equal(snapshot.payload.status, 'authenticated');
       assert.equal(snapshot.payload.login, 'octocat', 'repair cannot replace the original terminal outcome');
-      assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, body))).status, 409);
+      assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, body))).status, 200);
       assert.equal((await start(store)).status, 202);
     }
   }

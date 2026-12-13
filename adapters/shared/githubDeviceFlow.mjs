@@ -1,0 +1,63 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const VERIFY_URI = 'https://github.com/login/device';
+const SETUP_ERRORS = ['device_flow_disabled', 'incorrect_client_credentials'];
+const validSeconds = (value) => Number.isSafeInteger(value) && value > 0;
+const failure = (code) => Object.assign(new Error('GitHub device authorization failed.'), { code });
+export const isGitHubDeviceLoginConfigured = (clientId) => /^[a-zA-Z0-9_]{8,80}$/.test(clientId || '');
+
+export async function authorizeGitHubDevice({
+  clientId, signal, expiresAt, onCode, fetchImpl = globalThis.fetch, wait = sleep,
+}) {
+  if (!isGitHubDeviceLoginConfigured(clientId)) throw failure('device_login_unconfigured');
+  const request = async (url, init, oauthErrors = []) => {
+    const response = await fetchImpl(url, {
+      ...init, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    });
+    if (response.ok) return response.json();
+    if (oauthErrors.length) {
+      const body = await response.json().catch(() => null);
+      if (SETUP_ERRORS.includes(body?.error)
+        || ([400, 401, 403, 404].includes(response.status) && oauthErrors.includes(body?.error))) return body;
+    }
+    throw failure('login_failed');
+  };
+  const post = async (url, params, oauthErrors = []) => {
+    const body = await request(url, {
+      method: 'POST', headers: { Accept: 'application/json' },
+      body: new URLSearchParams({ client_id: clientId, ...params }),
+    }, oauthErrors.length ? oauthErrors : SETUP_ERRORS);
+    if (SETUP_ERRORS.includes(body?.error)) throw failure('device_login_unconfigured');
+    return body;
+  };
+  const device = await post('https://github.com/login/device/code', { scope: 'repo' });
+  if (device?.verification_uri !== VERIFY_URI || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(device?.user_code || '')
+    || !/^[a-zA-Z0-9]{40}$/.test(device?.device_code || '') || !validSeconds(device.interval)
+    || !validSeconds(device.expires_in)) throw failure('login_failed');
+  const deadline = Math.min(expiresAt, Date.now() + device.expires_in * 1000);
+  if (deadline <= Date.now()) throw failure('timeout');
+  onCode({ verificationUri: VERIFY_URI, userCode: device.user_code, expiresAt: new Date(deadline).toISOString() });
+  let interval = device.interval;
+  for (;;) {
+    await wait(Math.max(0, Math.min(interval * 1000, deadline - Date.now())), undefined, { signal });
+    signal.throwIfAborted();
+    if (Date.now() >= deadline) throw failure('timeout');
+    const result = await post('https://github.com/login/oauth/access_token', {
+      device_code: device.device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+    }, ['authorization_pending', 'slow_down', 'expired_token', 'access_denied']);
+    if (result?.error === 'authorization_pending') continue;
+    if (result?.error === 'slow_down') {
+      interval = Math.max(interval + 5, validSeconds(result.interval) ? result.interval : 0);
+      continue;
+    }
+    if (result?.error === 'expired_token') throw failure('timeout');
+    if (result?.error === 'access_denied') throw failure('cancelled');
+    if (result?.token_type !== 'bearer' || !/^[a-zA-Z0-9_]{20,255}$/.test(result.access_token || '')) {
+      throw failure('login_failed');
+    }
+    const user = await request('https://api.github.com/user', {
+      headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${result.access_token}` },
+    });
+    return { login: user?.login, token: result.access_token };
+  }
+}
