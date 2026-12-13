@@ -99,6 +99,6 @@ test('the shards preserve all six stages and the single API browser test file', 
   assert.match(stage6, /if \(harnessTests\.has\(name\)\) return wants\('guardrails'\)/);
   assert.match(stage6, /return wants\('web'\) \|\| \(wants\('web-api-contracts'\) && webApiContracts\.has\(name\)\)/);
   assert.match(stage6, /if \(wants\('web'\)\) tests\.push\(\.\.\.listTests\('web', '\.test\.mjs'\)\)/);
-  assert.match(stage6, /^    if \(tests\.length\) await runNode\(\[\.\.\.testArgs, \.\.\.tests\]\);$/m);
+  assert.match(stage6, /^      await runNode\(\[\.\.\.testArgs, \.\.\.tests\], testEnv\);$/m);
   assert.match(stage6, /if \(wants\('guardrails', 'repo-contract'\)\) await runNode\(\[path\.join\(root, 'scripts', 'verify-repo-guardrails\.mjs'\)\]\)/);
 });
