@@ -16,6 +16,7 @@ const ENTRY_POINTS = [
 const RELEASE_SCRIPT = 'adapters/copilot-worker/scripts/build-release.mjs';
 const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
 export const PUBLIC_ROOT_COMMIT = '9e0a70a3f472e38c0f36276d7166b467cacdb1c6';
+const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 export function collectRuntimeModules(repoRoot = ROOT, entryPoints = ENTRY_POINTS) {
   // V8 parses static imports/re-exports without linking or executing adapter code.
@@ -250,7 +251,15 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
     if (branch.status !== 0 || branch.stdout.replace(/\r?\n$/, '') !== name) {
       throw new Error(`Public root HEAD commit is unreadable: unexpected symbolic ref chain for ${name}`);
     }
-  } else if (!detachedHead || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(detachedHead)) {
+    if (backend === 'files') {
+      const looseRefPath = path.join(dirs[1], name);
+      const looseRef = fs.lstatSync(looseRefPath, { throwIfNoEntry: false });
+      if (looseRef && (!looseRef.isFile()
+        || !GIT_OBJECT_ID.test(fs.readFileSync(looseRefPath, 'utf8').replace(/\r?\n$/, '')))) {
+        throw new Error(`Public root HEAD commit is unreadable: malformed loose branch ref (${name})`);
+      }
+    }
+  } else if (!detachedHead || !GIT_OBJECT_ID.test(detachedHead)) {
     throw new Error('Public root HEAD commit is unreadable: no valid detached HEAD SHA');
   }
 

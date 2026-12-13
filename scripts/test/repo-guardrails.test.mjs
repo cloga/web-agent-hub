@@ -466,6 +466,16 @@ test('public root gate does not mistake a malformed branch ref for unborn HEAD',
   assert.throws(() => verifyPublicRootCommit(options), /public root.*HEAD.*unreadable/i);
 });
 
+test('public root gate accepts a packed branch but rejects a loose override with trailing junk', (t) => {
+  const options = historyFixture(t);
+  const { repoRoot } = options;
+  const tip = runGit(repoRoot, 'rev-parse', 'HEAD');
+  runGit(repoRoot, 'pack-refs', '--all');
+  assert.equal(verifyPublicRootCommit(options).mode, 'verified');
+  write(repoRoot, '.git/refs/heads/main', `${tip} trailing-junk\n`);
+  assert.throws(() => verifyPublicRootCommit(options), /public root.*HEAD.*unreadable/i);
+});
+
 test('public root gate rejects symbolic HEAD pointing to a tag, whether present or absent', (t) => {
   const options = historyFixture(t);
   write(options.repoRoot, '.git/HEAD', 'ref: refs/tags/missing\n');
