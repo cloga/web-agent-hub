@@ -2,6 +2,13 @@
 
 const { isDeployed, allowDevDefaults } = require('./deploymentEnvironment');
 const crypto = require('node:crypto');
+function copilotAuthRevision(previous, next) {
+  if (next.adapterType !== 'copilot-cli' || next.copilotAuthProbe !== true) return null;
+  const gap = Date.parse(next.lastSeenAt) - Date.parse(previous.lastSeenAt);
+  return previous.adapterType === next.adapterType && previous.startedAt === next.startedAt
+    && previous.copilotAuthProbe === true && gap >= 0 && gap <= 90000 && previous.copilotAuthRevision
+    ? previous.copilotAuthRevision : crypto.randomUUID();
+}
 const { sanitizeId } = require('./protocol');
 const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
@@ -702,6 +709,7 @@ class MemoryStore {
       updatedAt: now,
       lastSeenAt: now,
     };
+    merged.copilotAuthRevision = copilotAuthRevision(existing, merged);
     const record = fitHostRecordToBudget(omitLegacyHostLimits(merged));
     this.hosts.set(host.hostId, record);
     return record;
@@ -1647,6 +1655,7 @@ class MemoryStore {
     const prev = this.agentNodes.get(id);
     const record = {
       agentId: id,
+      authRevision: crypto.randomUUID(),
       enabled: enabled === undefined ? !(prev && prev.enabled === false) : enabled === true,
       displayName: String(displayName || id).slice(0, 60),
       adapterType: String(adapterType || 'dsh').slice(0, 30),
@@ -1830,7 +1839,7 @@ class AzureStorageStore {
       const capacity = hasCapacityInput ? normalizeHostCapacity(host) : normalizeHostCapacity(parsed);
       const updateStatus = Object.hasOwn(host, 'updateStatus') ? host.updateStatus : parsed.updateStatus;
       const startedAtSource = Object.hasOwn(host, 'startedAt') ? host.startedAt : parsed.startedAt;
-      const record = fitHostRecordToBudget({
+      const next = {
         hostId: safeHostId,
         displayName: String(host.displayName || parsed.displayName || host.hostId).slice(0, 60),
         adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
@@ -1852,7 +1861,9 @@ class AzureStorageStore {
         ...(updateStatus ? { updateStatus } : {}),
         lastSeenAt: now,
         updatedAt: now,
-      });
+      };
+      next.copilotAuthRevision = copilotAuthRevision(parsed, next);
+      const record = fitHostRecordToBudget(next);
       return {
         record,
         entity: {
@@ -3738,6 +3749,7 @@ class AzureStorageStore {
     const prev = await this.getAgentNode(id);
     const record = {
       agentId: id,
+      authRevision: crypto.randomUUID(),
       enabled: enabled === undefined ? !(prev && prev.enabled === false) : enabled === true,
       displayName: String(displayName || id).slice(0, 60),
       adapterType: String(adapterType || 'dsh').slice(0, 30),
@@ -3762,12 +3774,13 @@ class AzureStorageStore {
     return record;
   }
 
-  async getAgentNode(agentId) {
+  async getAgentNode(agentId, { strict = false } = {}) {
     await this._ensureInit();
     try {
       const entity = await this.authTable.getEntity('agent', sanitizeId(agentId));
       return JSON.parse(entity.payloadJson);
-    } catch {
+    } catch (error) {
+      if (strict && error.statusCode !== 404) throw error;
       return null;
     }
   }

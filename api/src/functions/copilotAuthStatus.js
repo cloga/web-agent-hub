@@ -18,11 +18,13 @@ const error = (status, code) => reply(status, { error: code });
 const expired = (record) => Date.parse(record.expiresAt) <= Date.now();
 const open = (record) => !expired(record) && record.state.status === 'pending';
 const online = ({ heartbeat }) => Date.now() - Date.parse(heartbeat.lastSeenAt) <= 90000;
+const witnessWindowMs = 5000;
 const capable = ({ node, heartbeat }) => (node?.adapterType || heartbeat.adapterType) === 'copilot-cli'
   && heartbeat.adapterType === 'copilot-cli' && heartbeat.copilotAuthProbe === true
-  && Number.isFinite(Date.parse(heartbeat.startedAt));
+  && Boolean(heartbeat.copilotAuthRevision) && Number.isFinite(Date.parse(heartbeat.startedAt));
 const sameWorker = (host, record) => host.heartbeat.startedAt === record.startedAt
-  && (host.node?.updatedAt ?? null) === record.nodeRevision;
+  && (host.node?.authRevision ?? host.node?.updatedAt ?? null) === record.nodeRevision
+  && host.heartbeat.copilotAuthRevision === record.heartbeatRevision;
 const committedInTime = (record) => Date.parse(record.committedAt) < Date.parse(record.expiresAt);
 const project = (record) => ({
   operationId: record.operationId, expiresAt: record.expiresAt,
@@ -41,12 +43,28 @@ const owner = (request) => {
 
 async function target(store, member, hostId) {
   if (!member || member.role !== 'owner' || !/^[a-zA-Z0-9._-]{1,64}$/.test(hostId || '')) return null;
-  const [node, hosts] = await Promise.all([store.getAgentNode(hostId), store.listHosts()]);
+  const [node, hosts] = await Promise.all([store.getAgentNode(hostId, { strict: true }), store.listHosts()]);
   const heartbeat = hosts.find((record) => record.hostId === hostId);
   if (!heartbeat || node?.enabled === false || node?.disabled === true
     || !canMemberAccessAgentNode(member, hostId, node)) return null;
   return { node, heartbeat };
 }
+
+async function witness(store, record, member) {
+  const beganAt = Date.now();
+  const host = await target(store, member, record.hostId);
+  if (!host || !online(host) || !capable(host) || !sameWorker(host, record)
+    || findMemberById(record.memberId)?.role !== 'owner') return null;
+  return {
+    version: JSON.stringify([host.node?.authRevision ?? null, host.heartbeat.copilotAuthRevision]),
+    deadline: Math.min(beganAt + witnessWindowMs, Date.parse(host.heartbeat.lastSeenAt) + 90000, Date.parse(record.expiresAt)),
+  };
+}
+
+const sameWitness = (before, after) => before && after && before.version === after.version && Date.now() < before.deadline;
+const phaseVersion = (record) => record && JSON.stringify([
+  record.claimed, record.claimConfirmed, record.committedAt, record.state.status,
+]);
 
 async function parseBody(request) {
   try {
@@ -70,7 +88,8 @@ async function startProbe(request) {
   const record = {
     hostId, memberId: member.memberId, profileId: 'worker',
     startedAt: host.heartbeat.startedAt,
-    nodeRevision: host.node?.updatedAt ?? null,
+    nodeRevision: host.node?.authRevision ?? host.node?.updatedAt ?? null,
+    heartbeatRevision: host.heartbeat.copilotAuthRevision,
     operationId: randomUUID(), expiresAt: new Date(Date.now() + 45000).toISOString(),
     claimed: false, state: { status: 'pending' },
   };
@@ -104,17 +123,36 @@ async function ownerProbe(request, cancel) {
     return error(403, 'Forbidden');
   }
   if (!owned) return error(404, 'probe_not_found');
-  const host = await target(store, member, record.hostId);
+  const before = await witness(store, record, member);
   const currentMember = authenticateMemberRequest(request);
   if (currentMember?.memberId !== record.memberId || currentMember?.role !== 'owner') {
     await revoke(store, record);
     return error(currentMember ? 403 : 401, currentMember ? 'Forbidden' : 'Unauthorized');
   }
-  if (!host || !online(host) || !sameWorker(host, record) || !capable(host)) {
+  if (!before) {
     await revoke(store, record);
     return error(404, 'probe_not_found');
   }
-  if (!cancel) return reply(200, project(record));
+  if (!cancel) {
+    const current = await getAzureOperation(store, record.operationId, scope);
+    if (!current) return error(404, 'probe_not_found');
+    const after = await witness(store, record, currentMember);
+    if (!sameWitness(before, after) || (results.has(current.state.status) && current.resultWitness !== before.version)) {
+      if (expired(current)) return reply(200, project(current));
+      await revoke(store, record);
+      return error(404, 'probe_not_found');
+    }
+    const final = await getAzureOperation(store, record.operationId, scope);
+    const finalMember = authenticateMemberRequest(request);
+    if (finalMember?.memberId !== record.memberId || finalMember.role !== 'owner') {
+      await revoke(store, record);
+      return error(finalMember ? 403 : 401, finalMember ? 'Forbidden' : 'Unauthorized');
+    }
+    if (!final || phaseVersion(final) !== phaseVersion(current) || Date.now() >= before.deadline) {
+      return error(409, 'probe_unavailable');
+    }
+    return reply(200, project(final));
+  }
   const updated = await change(store, record, (current) => open(current)
     ? { ...current, state: { status: 'cancelled' } } : null);
   return updated ? reply(200, project(updated)) : error(409, 'probe_unavailable');
@@ -130,36 +168,31 @@ async function hostProbe(request, complete) {
   if (!record || record.hostId !== auth.hostId || body.startedAt !== record.startedAt) {
     return error(404, 'probe_not_found');
   }
-  const checkTarget = async () => {
-    const host = await target(store, findMemberById(record.memberId), auth.hostId);
-    if (host && online(host) && capable(host) && sameWorker(host, record)
-      && findMemberById(record.memberId)?.role === 'owner') return true;
+  const readWitness = () => witness(store, record, findMemberById(record.memberId));
+  const before = await readWitness();
+  if (!before) {
     await revoke(store, record);
-    return false;
-  };
-  if (!await checkTarget()) {
     return error(404, 'probe_not_found');
   }
   if (complete && (!record.claimConfirmed || !committedInTime(record))) return error(409, 'probe_unavailable');
+  const transitionId = randomUUID();
   const updated = await change(store, record, (current) => {
-    if (!open(current) || (complete ? !current.claimConfirmed : current.claimed)) return null;
-    return complete ? { ...current, state: { status: body.status } } : { ...current, claimed: true };
+    if (Date.now() >= before.deadline || !open(current) || (complete ? !current.claimConfirmed : current.claimed)) return null;
+    return complete
+      ? { ...current, transitionId, state: { status: body.status }, resultWitness: before.version }
+      : { ...current, transitionId, claimed: true, claimConfirmed: true };
   });
   if (!updated) return error(409, 'probe_unavailable');
   const committed = await getAzureOperation(store, record.operationId, scope);
-  if (!committed || !await checkTarget() || !committed.claimed || !committedInTime(committed)
-    || expired(committed) || (complete ? committed.state.status !== body.status : !open(committed))) {
+  if (!sameWitness(before, await readWitness())) {
+    await revoke(store, record);
     return error(409, 'probe_unavailable');
   }
-  if (complete) return reply(200, project(committed));
-
-  // Serialize the execution grant with cancellation after checking eligibility.
-  const confirmed = await change(store, record, (current) => open(current) && current.claimed && !current.claimConfirmed
-    ? { ...current, claimConfirmed: true } : null);
-  if (!confirmed) return error(409, 'probe_unavailable');
-  const grant = await getAzureOperation(store, record.operationId, scope);
-  if (!grant?.claimConfirmed || !open(grant) || !committedInTime(grant)) return error(409, 'probe_unavailable');
-  return reply(200, project(grant));
+  const current = await getAzureOperation(store, record.operationId, scope);
+  if (!current?.claimConfirmed || current.transitionId !== transitionId || phaseVersion(current) !== phaseVersion(committed)
+    || !committedInTime(current) || Date.now() >= before.deadline
+    || (complete ? current.state.status !== body.status : !open(current))) return error(409, 'probe_unavailable');
+  return reply(200, project(current));
 }
 
 const getProbe = (request) => ownerProbe(request, false);

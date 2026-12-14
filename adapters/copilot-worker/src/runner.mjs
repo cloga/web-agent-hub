@@ -40,7 +40,6 @@ import {
 } from '../../shared/policy.mjs';
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
-import { probeCopilotAuth } from './copilotAuthStatus.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
 import { BUILTIN_GITHUB_MCP, resolveAskMcpScope, verifyBuiltinGitHubMcp } from './ask-mcp-scope.mjs';
 import { parseCopilotVersion, compareCopilotVersion } from './copilotVersion.mjs';
@@ -2126,17 +2125,6 @@ export function createCopilotRunner({
     },
     disposeMcpSessions() {
       return mcpController.disposeAll();
-    },
-    checkWorkerAuth(mod, workspaceDir, signal) {
-      const CopilotClient = mod?.CopilotClient;
-      if (typeof CopilotClient !== 'function' || typeof CopilotClient.prototype?.getAuthStatus !== 'function') {
-        return 'unsupported';
-      }
-      return probeCopilotAuth(() => new CopilotClient(buildCopilotClientOptions(mod, {
-        copilotBin, cwd: workspaceDir,
-        cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps: true, configDir }),
-        env: taskEnvironment({}),
-      })), signal);
     },
     stop() {
       return Promise.all([askPool.stop(), mcpController.disposeAll()]);

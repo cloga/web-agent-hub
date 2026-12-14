@@ -5,7 +5,8 @@ export async function probeCopilotAuth(createClient, signal = AbortSignal.timeou
   try {
     if (signal.aborted) return 'indeterminate';
     client = createClient();
-    if (typeof client?.getAuthStatus !== 'function') return 'unsupported';
+    if (typeof client?.start !== 'function' || typeof client.getAuthStatus !== 'function') return 'unsupported';
+    await withAbortSignal(() => client.start(), signal);
     const status = await withAbortSignal(() => client.getAuthStatus(), signal);
     if (typeof status?.isAuthenticated !== 'boolean') return 'indeterminate';
     if (status.authType && status.authType !== 'user') {

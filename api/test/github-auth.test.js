@@ -102,6 +102,7 @@ test('Copilot management round trip needs neither a live model nor alternate ada
       return { status: result.status, ok: result.status === 200, json: async () => result.jsonBody };
     },
     check: (signal) => probeCopilotAuth(() => ({
+      start() {},
       async getAuthStatus() {
         probes++;
         return { isAuthenticated: false, statusMessage: 'private-config-sentinel' };
@@ -669,6 +670,23 @@ for (const backend of ['memory', 'azure']) {
   });
 }
 
+test('Copilot Azure: disabling the target during execution grant prevents acknowledgment', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  const table = store.sessionsTable = tableMock();
+  store._ensureInit = async () => {};
+  const { jsonBody: { operationId } } = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  const update = table.updateEntity;
+  table.updateEntity = async (row, mode, options) => {
+    if (JSON.parse(row.payloadJson).state.status === 'pending' && JSON.parse(row.payloadJson).claimConfirmed) {
+      await store.saveAgentNode({ agentId: 'pc', enabled: false });
+    }
+    return update({ ...row, timestamp: new Date().toISOString() }, mode, options);
+  };
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 409);
+});
+
 test('Copilot Azure: cancellation wins an ETag conflict at execution grant', async (t) => {
   const { store } = setup(t);
   const startedAt = new Date().toISOString();
@@ -766,8 +784,23 @@ test('Copilot claim is denied if the target loses eligibility during the storage
   const { operationId } = start.jsonBody;
   assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 409);
   await store.upsertHost({ hostId: 'pc', copilotAuthProbe: true });
-  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 409);
-  assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).jsonBody.status, 'revoked');
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 404);
+  assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).status, 404);
+  assert.ok([...table.rows.values()].some((row) => row.payloadJson
+    && JSON.parse(row.payloadJson).state.status === 'revoked'));
+});
+
+test('Copilot eligibility version survives ordinary heartbeats but not capability loss and restoration', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  const heartbeat = { hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true };
+  await store.upsertHost(heartbeat);
+  const { jsonBody: { operationId } } = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  await store.upsertHost({ ...heartbeat, models: ['synthetic'] });
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 200);
+  await store.upsertHost({ ...heartbeat, copilotAuthProbe: false });
+  await store.upsertHost(heartbeat);
+  assert.equal((await copilotAuth.finishProbe(hostRequest({ operationId, startedAt, status: 'not_authenticated' }))).status, 404);
 });
 
 test('Azure config patches preserve both fields when two tabs write concurrently', async () => {
