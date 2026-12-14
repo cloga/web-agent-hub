@@ -648,9 +648,10 @@
                     </button>
                     <div id="sm-reasoning-menu" class="composer-menu composer-menu-end hidden" role="menu" aria-labelledby="sm-reasoning-status">
                       <div id="sm-reasoning-status" class="composer-menu-title">推理深度</div>
-                      <button id="sm-reasoning-unavailable" type="button" class="composer-menu-option hidden" role="menuitem" tabindex="-1" aria-disabled="true">当前会话不能调整推理深度；使用运行时既有设置。</button>
-                      <div id="sm-reasoning-options" role="group" aria-label="Super Master 旧策略">
-                      <button id="sm-reasoning-once-toggle" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false">仅本轮覆写</button>
+                      <button id="sm-reasoning-unavailable" type="button" class="composer-menu-option hidden" role="menuitem" tabindex="-1" aria-disabled="true">当前会话不能调整推理深度。</button>
+                      <div id="sm-reasoning-options" role="group" aria-label="会话推理偏好">
+                      <div class="composer-menu-title">会话偏好不改变全局策略；尚未核验的档位仅保存。</div>
+                      <button id="sm-reasoning-once-toggle" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false">仅本轮覆写（旧版即时发送）</button>
                       <button type="button" class="composer-menu-option composer-reasoning-option" role="menuitemradio" tabindex="-1" data-effort="adaptive" aria-checked="false">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <path d="M3 5h18M3 12h18M3 19h18M8 3v4m8 3v4m-6 3v4"/>
@@ -687,9 +688,10 @@
                       <button type="button" class="composer-menu-option composer-reasoning-option" role="menuitemradio" tabindex="-1" data-effort="auto" aria-checked="false">
                         <span class="composer-mode-option-text">
                           <strong>模型默认</strong>
-                          <small>跟随模型默认推理策略</small>
+                          <small>不显式指定推理档位</small>
                         </span>
                       </button>
+                      <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-effort="inherit" aria-checked="false">恢复原设置</button>
                       </div>
                     </div>
                   </div>
@@ -1258,11 +1260,6 @@
             <div class="sm-policy-section-title">承载宿主（Agent 节点）</div>
             <select id="sm-settings-host-select" class="sm-settings-host-select" aria-label="选择 Super Master 承载宿主"></select>
             <p id="sm-settings-host-hint" class="mcp-settings-hint">默认自动选择在线节点；修改后点击「保存配置」即切换到指定宿主继续对话。</p>
-          </div>
-          <div class="sm-settings-section sm-settings-model-section">
-            <div class="sm-policy-section-title">首选模型（Model）</div>
-            <select id="sm-settings-model-select" class="sm-settings-host-select" aria-label="选择 Super Master 首选模型"></select>
-            <p id="sm-settings-model-hint" class="mcp-settings-hint">留空则跟随当前承载宿主默认模型；切宿主时若新宿主不支持原模型会自动降级默认并保留原偏好。</p>
           </div>
           <div class="sm-settings-divider"></div>
           <div class="sm-settings-section">

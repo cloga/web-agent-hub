@@ -709,8 +709,6 @@
     smPolicyModal: document.getElementById('sm-policy-modal'),
     smSettingsHostSelect: document.getElementById('sm-settings-host-select'),
     smSettingsHostHint: document.getElementById('sm-settings-host-hint'),
-    smSettingsModelSelect: document.getElementById('sm-settings-model-select'),
-    smSettingsModelHint: document.getElementById('sm-settings-model-hint'),
     smReasoningPicker: document.getElementById('sm-reasoning-picker'),
     smReasoningBtn: document.getElementById('sm-reasoning-btn'),
     smReasoningMenu: document.getElementById('sm-reasoning-menu'),
@@ -1053,7 +1051,7 @@
     embedState.emptyReason = data.emptyReason || '';
     embedState.emptyReasonCode = data.emptyReasonCode || '';
     state.hosts = data.agents || [];
-    state.sessions = data.sessions || [];
+    state.sessions = mergeSessionList(data.sessions || []);
     if (!state.hosts.some((host) => host.hostId === state.selectedHostId)) {
       state.selectedHostId = data.site.defaultHostId || '';
     }
@@ -3858,10 +3856,107 @@
     els.hostUpdateBanner.classList.remove('hidden');
   }
 
+  const savingComposerPreferences = new Set();
+  const composerReasoningOverrides = new Map();
+
+  function canEditComposerPreferences(session) {
+    return Boolean(session && state.member && session.memberId === state.member.memberId
+      && !isRoomSession(session) && !session.dshSessionId && !session.archivedAt && !session.rolloverTargetId
+      && !session.hidden && !session.workOrderId && !session.targetWorkOrderId
+      && !['super_master_verifier', 'super_master_lead_triage'].includes(session.sessionRole)
+      && !isReadonlyWatchSession(session));
+  }
+
+  function canEditComposerReasoning(session) {
+    if (!canEditComposerPreferences(session)) return false;
+    if (session.isSuperMaster) return true;
+    const adapter = String(getHostInfo(session.hostId)?.adapterType || session.agentType || '').trim().toLowerCase();
+    return (!session.sessionRole || session.sessionRole === 'direct') && DIRECT_REASONING_ADAPTERS.has(adapter);
+  }
+
+  function getComposerReasoningOverride(session) {
+    if (!session || !canEditComposerReasoning(session)) return null;
+    const once = composerReasoningOverrides.get(session.sessionId);
+    return once && once.hostId === session.hostId && once.workspaceId === session.workspaceId ? once : null;
+  }
+
+  function clearComposerReasoningOverride(sessionId, override) {
+    if (override?.effort && composerReasoningOverrides.get(sessionId) === override) {
+      composerReasoningOverrides.delete(sessionId);
+      renderSuperMasterReasoningPicker();
+    }
+  }
+
+  function refreshComposerPreferences() {
+    const active = getActiveSession();
+    if (!isRoomSession(active) && !state.gameRoom?.active) {
+      const hostId = active?.hostId || state.selectedHostId;
+      renderModels(state.hosts.find((host) => host.hostId === hostId));
+    }
+    renderSuperMasterReasoningPicker();
+  }
+
+  function preserveNewerChatPreferences(incoming, previous) {
+    if (!previous?.chatPreferences) return incoming;
+    const chatPreferences = { ...incoming.chatPreferences };
+    for (const [field, record] of Object.entries(previous.chatPreferences)) {
+      if (record.revision > (chatPreferences[field]?.revision ?? 0)) chatPreferences[field] = record;
+    }
+    return { ...incoming, chatPreferences };
+  }
+
+  async function saveComposerPreference(session, field, value) {
+    if (!canEditComposerPreferences(session)) return;
+    const key = `${session.sessionId}:${field}`;
+    if (savingComposerPreferences.has(key)) return;
+    const expectedRevision = session.chatPreferences?.[field]?.revision ?? 0;
+    savingComposerPreferences.add(key);
+    refreshComposerPreferences();
+    try {
+      const { session: saved } = await api(`/api/sessions/${encodeURIComponent(session.sessionId)}`, {
+        method: 'PATCH',
+        timeoutMs: 15000,
+        body: JSON.stringify({ chatPreferences: { [field]: { expectedRevision, value } } }),
+      });
+      const record = saved?.chatPreferences?.[field];
+      if (saved?.sessionId !== session.sessionId || record?.revision !== expectedRevision + 1) {
+        throw new Error('服务器未确认会话偏好。');
+      }
+      const current = state.sessions.find((item) => item.sessionId === session.sessionId);
+      if (current && record.revision > (current.chatPreferences?.[field]?.revision ?? 0)) {
+        current.chatPreferences = { ...current.chatPreferences, [field]: record };
+      }
+    } catch (error) {
+      showMsgActionToast(`会话偏好保存失败：${error.message}`);
+      if (error.code === 'CHAT_PREFERENCES_CONFLICT') {
+        try {
+          await loadSessions('', { skipAutoSelect: true });
+        } catch (refreshError) {
+          showMsgActionToast(`会话偏好刷新失败：${refreshError.message}`);
+        }
+      }
+    } finally {
+      savingComposerPreferences.delete(key);
+      refreshComposerPreferences();
+    }
+  }
+
   function renderModels(host) {
-    const models = (host && Array.isArray(host.models)) ? host.models : [];
+    const session = getActiveSession();
+    const editable = canEditComposerPreferences(session);
+    const models = host?.online !== false && Array.isArray(host?.models)
+      ? host.models.filter((id) => typeof id === 'string' && id && (!editable || id !== 'auto')) : [];
+    const pref = editable ? session.chatPreferences?.model?.value : null;
+    let legacyModel = '';
+    if (host) {
+      try { legacyModel = localStorage.getItem(`web_agent_hub_model:${host.hostId}`) || ''; } catch {}
+    }
+    const legacySmModel = session?.isSuperMaster ? session.preferredModel || '' : '';
+    const automatic = pref?.mode === 'automatic' && !legacySmModel;
+    const saved = editable ? (automatic ? '' : legacySmModel || legacyModel) : state.selectedModel || legacyModel;
     els.modelSelect.textContent = '';
-    if (models.length === 0) {
+    if (!editable && models.length === 0) {
+      state.selectedModel = '';
       els.modelSelect.disabled = true;
       const label = host && host.online === false ? '宿主机离线' : '模型列表不可用';
       els.modelSelect.appendChild(new Option(label, ''));
@@ -3869,15 +3964,14 @@
       updateModelSelectLabel();
       return;
     }
-    els.modelSelect.disabled = false;
-    const hostKey = `web_agent_hub_model:${host.hostId}`;
-    let saved = state.selectedModel;
-    if (!saved) {
-      try { saved = localStorage.getItem(hostKey) || ''; } catch {}
-    }
-    const defOpt = document.createElement('option');
-    defOpt.value = '';
-    defOpt.textContent = '默认模型';
+    els.modelSelect.disabled = editable && savingComposerPreferences.has(`${session.sessionId}:model`);
+    const defaultPending = pref?.mode === 'automatic' && !automatic;
+    const defOpt = new Option(defaultPending ? '未启用 · 宿主默认' : editable ? '宿主默认' : '默认模型', '');
+    defOpt.dataset.modelMode = 'automatic';
+    const inheritLabel = legacySmModel || legacyModel;
+    const inheritOpt = new Option(inheritLabel || '沿用原设置', inheritLabel);
+    inheritOpt.dataset.modelMode = 'inherit';
+    if (editable) els.modelSelect.appendChild(inheritOpt);
     els.modelSelect.appendChild(defOpt);
 
     // Group by explicit provider prefix (e.g. "deepseek/...", "github-copilot/...") only when present.
@@ -3898,7 +3992,7 @@
     for (const item of ungrouped) {
       const opt = document.createElement('option');
       opt.value = item.value;
-      opt.textContent = item.label;
+      opt.textContent = editable ? `偏好 · ${item.label}` : item.label;
       els.modelSelect.appendChild(opt);
     }
     for (const [provider, items] of byProvider.entries()) {
@@ -3906,7 +4000,7 @@
         for (const item of items) {
           const opt = document.createElement('option');
           opt.value = item.value;
-          opt.textContent = item.label;
+          opt.textContent = editable ? `偏好 · ${item.label}` : item.label;
           els.modelSelect.appendChild(opt);
         }
         continue;
@@ -3916,18 +4010,41 @@
       for (const item of items) {
         const opt = document.createElement('option');
         opt.value = item.value;
-        opt.textContent = item.label;
+        opt.textContent = editable ? `偏好 · ${item.label}` : item.label;
         grp.appendChild(opt);
       }
       els.modelSelect.appendChild(grp);
     }
 
-    if (saved && models.includes(saved)) {
-      state.selectedModel = saved;
-      els.modelSelect.value = saved;
+    if (editable) {
+      // The server already reads the legacy Super Master model. Do not copy it into a new explicit request.
+      const legacyAutomatic = saved === 'auto' && host?.online !== false && Array.isArray(host?.models)
+        && host.models.includes('auto');
+      state.selectedModel = !legacySmModel && (models.includes(saved) || legacyAutomatic) ? saved : '';
+      if (pref?.mode === 'pinned') {
+        let option = [...els.modelSelect.options].find((item) => !item.dataset.modelMode && item.value === pref.id);
+        if (!option) {
+          option = new Option(`未启用 · ${pref.id}`, pref.id);
+          option.disabled = true;
+          els.modelSelect.appendChild(option);
+        }
+        option.textContent = option.textContent.replace(/^偏好 · /, '未启用 · ');
+        option.selected = true;
+        const unavailable = host?.online === false ? '宿主机离线'
+          : models.length === 0 ? '模型列表不可用'
+          : !models.includes(pref.id) ? '当前宿主未上报该模型' : '未验证目标账号能力';
+        els.modelSelect.dataset.preferenceStatus = `${unavailable}；已保存，执行沿用原设置`;
+      } else {
+        (pref?.mode === 'automatic' ? defOpt : inheritOpt).selected = true;
+        els.modelSelect.dataset.preferenceStatus = defaultPending
+          ? '已保存，执行仍沿用旧会话模型'
+          : !pref && inheritLabel && !models.includes(inheritLabel) ? '原模型未在宿主上报名录中'
+          : !models.length ? (host?.online === false ? '宿主机离线' : '模型列表不可用') : '';
+      }
     } else {
-      state.selectedModel = '';
-      els.modelSelect.value = '';
+      delete els.modelSelect.dataset.preferenceStatus;
+      state.selectedModel = models.includes(saved) ? saved : '';
+      els.modelSelect.value = state.selectedModel;
     }
     els.modelSelect.classList.remove('hidden');
     updateModelSelectLabel();
@@ -3936,7 +4053,8 @@
   function updateModelSelectLabel() {
     const option = els.modelSelect.selectedOptions[0];
     if (!option) return;
-    const label = `当前 Agent 模型：${option.value || option.textContent}`;
+    const status = els.modelSelect.dataset.preferenceStatus;
+    const label = `当前 Agent 模型：${option.value || option.textContent}${status ? ` · ${status}` : ''}`;
     els.modelSelect.setAttribute('aria-label', label);
     els.modelSelect.title = label;
   }
@@ -9169,8 +9287,6 @@
     lastSyncAt: 0,
     syncing: false,
     inbox: null,
-    turnReasoningOverride: '',
-    reasoningSaving: false,
     delegatedWorkOrders: [],
     activeWorkOrders: [],
     pendingVerifications: [],
@@ -9284,199 +9400,40 @@
     return { text, title: titleParts.join(' · '), showAdaptiveIcon: showMode && isAdaptive };
   }
 
-  const DIRECT_REASONING_EFFORTS = new Set(['xhigh', 'high', 'medium', 'low', 'auto']);
   const DIRECT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
-  const directTurnReasoningOverrides = new Map();
-  const directReasoningSavingSessions = new Set();
-
-  function resolveSessionReasoningCapability(session) {
-    if (!session || isRoomSession(session) || state.gameRoom?.active) {
-      return { kind: 'none', editable: false };
-    }
-    if (session.isSuperMaster) {
-      return { kind: 'super_master', editable: true };
-    }
-    const host = getHostInfo(session.hostId);
-    const adapterType = String((host && host.adapterType) || session.agentType || '').trim().toLowerCase();
-    const isOwner = Boolean(state.member && session.memberId === state.member.memberId);
-    const isEditableDirect = isOwner
-      && !session.dshSessionId
-      && !isReadonlyWatchSession(session)
-      && !session.archivedAt
-      && !session.rolloverTargetId
-      && !session.workOrderId
-      && !session.targetWorkOrderId
-      && (!session.sessionRole || session.sessionRole === 'direct');
-    if (isEditableDirect && DIRECT_REASONING_ADAPTERS.has(adapterType)) {
-      const pref = session.chatPreferences && session.chatPreferences.reasoning;
-      const val = pref && pref.value;
-      const currentEffort = (val && val.mode === 'pinned' && DIRECT_REASONING_EFFORTS.has(val.effort))
-        ? val.effort
-        : 'auto';
-      const revision = Number.isSafeInteger(Number(pref && pref.revision)) && Number(pref.revision) >= 0
-        ? Number(pref.revision)
-        : 0;
-      return { kind: 'direct', editable: true, currentEffort, revision };
-    }
-    return {
-      kind: 'unavailable',
-      editable: false,
-      reason: '当前会话不能调整推理深度；使用运行时既有设置。',
-    };
-  }
-
-  function getActiveTurnReasoningOverride(session) {
-    if (!session) return '';
-    if (session.isSuperMaster) return smPanelState.turnReasoningOverride || '';
-    const cap = resolveSessionReasoningCapability(session);
-    if (cap.kind !== 'direct') return '';
-    return directTurnReasoningOverrides.get(session.sessionId) || '';
-  }
 
   function renderSuperMasterReasoningPicker() {
     const active = getActiveSession();
-    const cap = resolveSessionReasoningCapability(active);
-    const inChat = cap.kind !== 'none';
+    const inChat = Boolean(active && !isRoomSession(active) && !state.gameRoom?.active);
     els.smReasoningPicker.classList.toggle('hidden', !inChat);
-    if (!inChat) {
-      closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
-      return;
+    if (!inChat) closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
+    const editable = inChat && canEditComposerReasoning(active);
+    const isSm = editable && active.isSuperMaster;
+    const once = editable ? getComposerReasoningOverride(active) : null;
+    const pref = editable ? active.chatPreferences?.reasoning?.value : null;
+    const current = pref?.mode === 'model-default' ? 'auto' : pref?.mode === 'adaptive' && isSm ? 'adaptive' : pref?.effort;
+    let label = '推理深度：当前会话不可调整';
+    if (once?.effort) {
+      label = `推理深度：${SM_REASONING_LABELS[once.effort]} · 仅本轮${isSm ? '（旧版；故障切换时不复验档位）' : ''}`;
+    } else if (isSm) {
+      const inherited = `Super Master 策略：${SM_REASONING_LABELS[smPanelState.policy?.reasoningEffort] || '未读取'}`;
+      label = `推理深度：${current ? `${SM_REASONING_LABELS[current]} · 已保存，执行仍用` : ''}${inherited}`;
+    } else if (editable) {
+      label = `推理深度：${SM_REASONING_LABELS[current] || SM_REASONING_LABELS.auto} · 当前会话`;
     }
-    const isSm = cap.kind === 'super_master';
-    const isDirect = cap.kind === 'direct';
-    const editable = cap.editable;
     els.smReasoningOptions.classList.toggle('hidden', !editable);
     els.smReasoningUnavailable.classList.toggle('hidden', editable);
-    if (!editable && cap.reason) {
-      els.smReasoningUnavailable.textContent = cap.reason;
-    }
-    els.smReasoningOptions.setAttribute('aria-label', isSm ? 'Super Master 旧策略' : '当前会话推理深度');
-    const adaptiveOpt = els.smReasoningOptions.querySelector('[data-effort="adaptive"]');
-    if (adaptiveOpt) adaptiveOpt.classList.toggle('hidden', !isSm);
-
-    const baseEffort = isSm
-      ? ((smPanelState.policy && smPanelState.policy.reasoningEffort) || 'high')
-      : (isDirect ? cap.currentEffort : 'auto');
-    const override = isSm
-      ? smPanelState.turnReasoningOverride
-      : (isDirect ? (directTurnReasoningOverrides.get(active.sessionId) || '') : '');
-    const current = override || baseEffort;
-    const baseLabel = SM_REASONING_LABELS[current] || SM_REASONING_LABELS.auto;
-    const label = !editable
-      ? '推理深度：当前会话不可调整'
-      : isSm
-        ? `推理深度：${baseLabel} · ${override ? '仅本轮' : 'Super Master 策略'}`
-        : `推理深度：${baseLabel} · ${override ? '仅本轮' : '当前会话'}`;
+    els.smReasoningOnceToggle.textContent = isSm ? '仅本轮覆写（旧版即时发送）' : '仅本轮覆写';
+    els.smReasoningOnceToggle.setAttribute('aria-checked', String(Boolean(once)));
     els.smReasoningStatus.textContent = label;
     els.smReasoningBtn.setAttribute('aria-label', label);
-    els.smReasoningBtn.classList.toggle('is-override', Boolean(override));
-    const isSaving = isSm ? smPanelState.reasoningSaving : (isDirect && directReasoningSavingSessions.has(active.sessionId));
-    els.smReasoningBtn.setAttribute('aria-disabled', String(editable && isSaving));
-    if (override) els.smReasoningOnceToggle.setAttribute('aria-checked', 'true');
+    els.smReasoningBtn.classList.toggle('is-override', Boolean(once?.effort));
+    els.smReasoningBtn.setAttribute('aria-disabled', String(editable && savingComposerPreferences.has(`${active.sessionId}:reasoning`)));
     for (const opt of els.smReasoningOptions.querySelectorAll('[data-effort]')) {
-      opt.setAttribute('aria-checked', String(editable && opt.dataset.effort === current));
-    }
-  }
-
-  async function persistDirectChatReasoningEffort(sessionId, nextEffort) {
-    if (!sessionId || !DIRECT_REASONING_EFFORTS.has(nextEffort) || directReasoningSavingSessions.has(sessionId)) return;
-    const target = state.sessions.find((s) => s.sessionId === sessionId);
-    const cap = resolveSessionReasoningCapability(target);
-    if (!target || cap.kind !== 'direct') return;
-    const prevPrefs = target.chatPreferences ? JSON.parse(JSON.stringify(target.chatPreferences)) : undefined;
-    const value = nextEffort === 'auto'
-      ? { mode: 'model-default' }
-      : { mode: 'pinned', effort: nextEffort };
-    directReasoningSavingSessions.add(sessionId);
-    directTurnReasoningOverrides.delete(sessionId);
-    if (state.activeSessionId === sessionId) {
-      els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
-    }
-    target.chatPreferences = {
-      ...(prevPrefs || {}),
-      reasoning: { revision: cap.revision + 1, value },
-    };
-    renderSuperMasterReasoningPicker();
-    try {
-      const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          chatPreferences: {
-            reasoning: {
-              expectedRevision: cap.revision,
-              value,
-            },
-          },
-        }),
-      });
-      const latestTarget = state.sessions.find((s) => s.sessionId === sessionId);
-      if (latestTarget && data && data.session && Object.hasOwn(data.session, 'chatPreferences')) {
-        latestTarget.chatPreferences = data.session.chatPreferences;
-      }
-    } catch (err) {
-      const latestTarget = state.sessions.find((s) => s.sessionId === sessionId);
-      if (latestTarget) {
-        if (prevPrefs === undefined) delete latestTarget.chatPreferences;
-        else latestTarget.chatPreferences = prevPrefs;
-      }
-      if (err && (err.status === 409 || err.code === 'CHAT_PREFERENCES_CONFLICT')) {
-        await loadSessions('', { skipAutoSelect: true }).catch(() => {});
-        showMsgActionToast('推理深度已在其他窗口更新，已刷新最新设置，请重试。');
-      } else {
-        showMsgActionToast((err && err.message) || '保存推理深度失败');
-      }
-    } finally {
-      directReasoningSavingSessions.delete(sessionId);
-      renderSuperMasterReasoningPicker();
-    }
-  }
-
-  async function persistSuperMasterReasoningEffort(nextEffort) {
-    const valid = Object.hasOwn(SM_REASONING_LABELS, nextEffort);
-    if (!valid || smPanelState.reasoningSaving) return;
-    const prevPolicy = smPanelState.policy ? JSON.parse(JSON.stringify(smPanelState.policy)) : null;
-    const base = prevPolicy || {
-      reasoningEffort: 'high',
-      localEditPolicy: 'orchestrate_only',
-      delegationMode: 'strict',
-      verificationMode: 'strict',
-      actionRules: {},
-      customGuards: [],
-      capabilityPacks: [],
-    };
-    smPanelState.reasoningSaving = true;
-    smPanelState.turnReasoningOverride = '';
-    els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
-    smPanelState.policy = { ...base, reasoningEffort: nextEffort };
-    if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = nextEffort;
-    renderSuperMasterReasoningPicker();
-    try {
-      const data = await api('/api/super-master/policy', {
-        method: 'PUT',
-        body: JSON.stringify({
-          reasoningEffort: nextEffort,
-          localEditPolicy: base.localEditPolicy || 'orchestrate_only',
-          delegationMode: base.delegationMode || 'strict',
-          verificationMode: base.verificationMode || 'strict',
-          actionRules: base.actionRules || {},
-          customGuards: Array.isArray(base.customGuards) ? base.customGuards : [],
-          capabilityPacks: Array.isArray(base.capabilityPacks) ? base.capabilityPacks : [],
-        }),
-      });
-      if (data && data.policy) {
-        smPanelState.policy = data.policy;
-        if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = data.policy.reasoningEffort;
-        smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
-      }
-    } catch (err) {
-      if (prevPolicy) {
-        smPanelState.policy = prevPolicy;
-        if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = prevPolicy.reasoningEffort;
-      }
-      showMsgActionToast((err && err.message) || '保存推理深度失败');
-    } finally {
-      smPanelState.reasoningSaving = false;
-      renderSuperMasterReasoningPicker();
+      const effort = opt.dataset.effort;
+      opt.classList.toggle('hidden', (!isSm && effort === 'adaptive')
+        || Boolean(once && (effort === 'inherit' || (isSm && effort === 'auto'))));
+      opt.setAttribute('aria-checked', String(editable && effort === (once ? once.effort : current || 'inherit')));
     }
   }
 
@@ -9841,67 +9798,6 @@
     }
   }
 
-  function getHostModelIds(host) {
-    if (!host || !Array.isArray(host.models)) return [];
-    return host.models
-      .map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim()))
-      .filter(Boolean);
-  }
-
-  function renderSuperMasterModelSelect(selectedHostIdOverride) {
-    if (!els.smSettingsModelSelect) return;
-    const hosts = Array.isArray(state.hosts) ? state.hosts : [];
-    const activeSm = getActiveSession();
-    const chosenHostId = selectedHostIdOverride !== undefined
-      ? selectedHostIdOverride
-      : ((els.smSettingsHostSelect && els.smSettingsHostSelect.value)
-        || (activeSm && activeSm.isSuperMaster && activeSm.hostId)
-        || '');
-    const targetHost = hosts.find((h) => h.hostId === chosenHostId)
-      || hosts.find((h) => h.online)
-      || hosts[0]
-      || null;
-    const modelIds = getHostModelIds(targetHost);
-    const savedPref = String((activeSm && activeSm.isSuperMaster && activeSm.preferredModel) || '').trim();
-    const currentSelected = (selectedHostIdOverride !== undefined && els.smSettingsModelSelect.value !== undefined)
-      ? String(els.smSettingsModelSelect.value || '').trim()
-      : savedPref;
-
-    els.smSettingsModelSelect.replaceChildren();
-    const defaultOpt = document.createElement('option');
-    defaultOpt.value = '';
-    defaultOpt.textContent = '跟随宿主默认模型';
-    els.smSettingsModelSelect.appendChild(defaultOpt);
-
-    const incompatiblePref = Boolean(currentSelected && modelIds.length > 0 && !modelIds.includes(currentSelected));
-    if (incompatiblePref) {
-      const keepOpt = document.createElement('option');
-      keepOpt.value = currentSelected;
-      keepOpt.textContent = `${currentSelected}（当前宿主不支持，将降级默认）`;
-      els.smSettingsModelSelect.appendChild(keepOpt);
-    }
-    for (const mid of modelIds) {
-      const opt = document.createElement('option');
-      opt.value = mid;
-      opt.textContent = mid;
-      els.smSettingsModelSelect.appendChild(opt);
-    }
-    els.smSettingsModelSelect.value = currentSelected;
-
-    if (els.smSettingsModelHint) {
-      els.smSettingsModelHint.classList.toggle('sm-settings-warn', incompatiblePref);
-      if (incompatiblePref) {
-        const hostName = (targetHost && (targetHost.displayName || targetHost.hostId)) || '所选宿主';
-        els.smSettingsModelHint.textContent = `⚠️ ${hostName} 不支持原首选模型「${currentSelected}」，执行时将自动降级为该宿主默认模型（原偏好保留，切回支持的宿主后自动恢复）。`;
-      } else if (modelIds.length === 0) {
-        els.smSettingsModelHint.textContent = '所选宿主暂未上报模型列表，将跟随宿主默认模型。';
-      } else {
-        const hostName = (targetHost && (targetHost.displayName || targetHost.hostId)) || '当前宿主';
-        els.smSettingsModelHint.textContent = `已列出「${hostName}」支持的 ${modelIds.length} 个模型；留空则跟随宿主默认。`;
-      }
-    }
-  }
-
   function renderSuperMasterCapabilityPacks() {
     if (!els.smCapList) return;
     const draft = smPanelState.draftPolicy || smPanelState.policy;
@@ -10026,7 +9922,6 @@
       els.smSettingsHostHint.textContent = `当前承载宿主：${hostLabel}。切换后点击「保存配置」生效。`;
       els.smSettingsHostHint.title = activeHost ? hostTooltip(activeHost) : currentSmHostId;
     }
-    renderSuperMasterModelSelect();
   }
 
   const smMemory = {
@@ -10202,42 +10097,24 @@
         smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
       }
       let hostSwitched = false;
-      let modelFallbackNotice = '';
       const activeSm = getActiveSession();
       const nextHostId = els.smSettingsHostSelect ? (els.smSettingsHostSelect.value || '') : '';
-      const nextPreferredModel = els.smSettingsModelSelect ? String(els.smSettingsModelSelect.value || '').trim() : '';
       const prevHostId = (activeSm && activeSm.isSuperMaster && activeSm.hostId) || '';
-      const prevPreferredModel = String((activeSm && activeSm.isSuperMaster && activeSm.preferredModel) || '').trim();
       if (els.smSettingsHostSelect) {
         state.superMasterHostId = nextHostId;
       }
       if (nextHostId && nextHostId !== prevHostId) {
-        const switched = await createSuperMasterSession({ hostId: nextHostId, preferredModel: nextPreferredModel });
+        await createSuperMasterSession({ hostId: nextHostId });
         hostSwitched = true;
-        if (switched && switched.modelFallbackNotice) modelFallbackNotice = switched.modelFallbackNotice;
-      } else if (activeSm && activeSm.isSuperMaster && nextPreferredModel !== prevPreferredModel) {
-        const patchRes = await api(`/api/sessions/${encodeURIComponent(activeSm.sessionId)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ preferredModel: nextPreferredModel }),
-        });
-        if (patchRes && patchRes.session) {
-          const idx = state.sessions.findIndex((s) => s && s.sessionId === patchRes.session.sessionId);
-          if (idx >= 0) state.sessions[idx] = patchRes.session;
-          if (patchRes.session.modelFallbackNotice) modelFallbackNotice = patchRes.session.modelFallbackNotice;
-        }
       }
       renderSuperMasterHostSelect();
       renderSuperMasterPolicyForm();
       renderSuperMasterCapabilityPacks();
       renderSuperMasterTopbarBadges();
       if (els.smPolicyStatus) {
-        if (modelFallbackNotice) {
-          els.smPolicyStatus.textContent = `配置已保存；${modelFallbackNotice}`;
-        } else {
-          els.smPolicyStatus.textContent = hostSwitched
-            ? '配置已生效（承载宿主已切换，模型/能力包/护栏下一轮生效）'
-            : '配置已生效（下一轮对话即时注入）';
-        }
+        els.smPolicyStatus.textContent = hostSwitched
+          ? '配置已生效（承载宿主已切换，能力包/护栏下一轮生效）'
+          : '配置已生效（下一轮对话即时注入）';
       }
     } catch (err) {
       if (els.smPolicyError) {
@@ -10325,7 +10202,6 @@
   if (els.smSettingsHostSelect) {
     els.smSettingsHostSelect.addEventListener('change', () => {
       els.smSettingsHostSelect.title = els.smSettingsHostSelect.selectedOptions[0]?.title || '';
-      renderSuperMasterModelSelect(els.smSettingsHostSelect.value || '');
     });
   }
   if (els.smCapAddBtn) {
@@ -10396,7 +10272,7 @@
     const currentById = new Map(state.sessions.map((session) => [session.sessionId, session]));
     return incoming.map((session) => {
       const current = currentById.get(session.sessionId);
-      return isOlderRunnerSnapshot(session, current) ? current : session;
+      return isOlderRunnerSnapshot(session, current) ? current : preserveNewerChatPreferences(session, current);
     });
   }
 
@@ -10412,7 +10288,7 @@
           if (record.sessionId === state.activeSessionId) applyActiveStreamSnapshot(record.sessionId);
         }
       }
-      if (index >= 0) state.sessions[index] = record;
+      if (index >= 0) state.sessions[index] = preserveNewerChatPreferences(record, state.sessions[index]);
       else state.sessions.unshift(record);
     }
     if (previousSession && session.sessionId !== previousSession.sessionId) {
@@ -10534,14 +10410,13 @@
     }
   }
 
-  async function createSuperMasterSession({ hostId = '', preferredModel = undefined } = {}) {
+  async function createSuperMasterSession({ hostId = '' } = {}) {
     try {
       const payload = {
         isSuperMaster: true,
         sessionRole: 'super_master',
         title: 'Super Master',
         ...(hostId ? { hostId } : {}),
-        ...(typeof preferredModel === 'string' ? { preferredModel } : {}),
       };
       const res = await api('/api/sessions', {
         method: 'POST',
@@ -15384,6 +15259,7 @@
     }
     const data = await fetchSidebarSessions();
     if (!data) return;
+    const previous = getActiveSession();
     const incoming = Array.isArray(data.sessions) ? data.sessions : [];
     state.sessions = mergeSessionList(incoming);
     if (state.activeSessionId) {
@@ -15391,6 +15267,11 @@
       if (active) {
         markSessionRead(active.sessionId, { dshSessionId: active.dshSessionId || '', updatedAt: active.updatedAt, clearErrorAttention: false });
       }
+    }
+    const active = getActiveSession();
+    if (active?.preferredModel !== previous?.preferredModel || active?.hostId !== previous?.hostId
+      || ['model', 'reasoning'].some((field) => active?.chatPreferences?.[field]?.revision !== previous?.chatPreferences?.[field]?.revision)) {
+      refreshComposerPreferences();
     }
     renderSessions();
   }
@@ -15413,7 +15294,7 @@
       seedSessionReadBaseline(state.sessions, 'sessions');
     }
     renderSessions();
-    renderSuperMasterReasoningPicker();
+    if (state.activeSessionId) refreshComposerPreferences();
     if (!embedMode && state.gameRoom && !state.gameRoom.gamesLoaded) {
       loadGameRoomList({ silent: true }).catch(() => {});
     }
@@ -15470,10 +15351,6 @@
     }
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
-    if (els.smReasoningOnceToggle) {
-      const nextSession = state.sessions.find((s) => s.sessionId === sessionId);
-      els.smReasoningOnceToggle.setAttribute('aria-checked', String(Boolean(getActiveTurnReasoningOverride(nextSession))));
-    }
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
       throw new Error('此会话不属于当前站点仓库。');
     }
@@ -16915,6 +16792,7 @@
     els.sessionList.replaceChildren();
     state.authMethod = null;
     state.sessions = [];
+    composerReasoningOverrides.clear();
     state.activeSessionId = null;
     state.messages = [];
     if (els.promptInput) {
@@ -16956,6 +16834,15 @@
   }
 
   els.modelSelect.addEventListener('change', () => {
+    const active = getActiveSession();
+    if (canEditComposerPreferences(active)) {
+      const option = els.modelSelect.selectedOptions[0];
+      if (!option || option.disabled) return;
+      const mode = option.dataset.modelMode;
+      const value = mode === 'inherit' ? null : mode === 'automatic' ? { mode } : { mode: 'pinned', id: option.value };
+      void saveComposerPreference(active, 'model', value);
+      return;
+    }
     state.selectedModel = els.modelSelect.value;
     updateModelSelectLabel();
     try {
@@ -18740,11 +18627,8 @@
       const handoff = activeForTurn?.isSuperMaster && Boolean(activeForTurn.lastSuperMasterHostId
         && activeForTurn.lastSuperMasterHostId !== activeForTurn.hostId);
       const handoffLabel = '正在准备交接上下文…';
-      const turnReasoningOverride = typeof getActiveTurnReasoningOverride === 'function'
-        ? getActiveTurnReasoningOverride(activeForTurn)
-        : ((activeForTurn && activeForTurn.isSuperMaster && typeof smPanelState !== 'undefined' && smPanelState.turnReasoningOverride)
-          ? smPanelState.turnReasoningOverride
-          : '');
+      const turnReasoningOverride = !retrySteerBody && (!activeForTurn?.isSuperMaster || deliveryMode === 'normal')
+        ? getComposerReasoningOverride(activeForTurn) : null;
       const body = retrySteerBody || {
         prompt,
         ...(pageContext ? { pageContext } : {}),
@@ -18753,7 +18637,7 @@
         model: state.selectedModel || undefined,
         executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
         deliveryMode,
-        ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
+        ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       };
       if (retrySteerBody || (deliveryMode === 'steer' && activeForTurn?.isSuperMaster
         && !isRoomSession(activeForTurn) && !activeForTurn.hidden && !activeForTurn.archivedAt
@@ -18793,21 +18677,7 @@
       if (queuedSteerBody && state.pendingComposerSteer?.sessionId === targetSessionId) {
         state.pendingComposerSteer = null;
       }
-      if (body.reasoningEffort) {
-        if (activeForTurn?.isSuperMaster && typeof smPanelState !== 'undefined' && smPanelState.turnReasoningOverride === body.reasoningEffort) {
-          smPanelState.turnReasoningOverride = '';
-          if (state.activeSessionId === targetSessionId && els.smReasoningOnceToggle) {
-            els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
-          }
-          if (typeof renderSuperMasterReasoningPicker === 'function') renderSuperMasterReasoningPicker();
-        } else if (!activeForTurn?.isSuperMaster && typeof directTurnReasoningOverrides !== 'undefined' && directTurnReasoningOverrides.get(targetSessionId) === body.reasoningEffort) {
-          directTurnReasoningOverrides.delete(targetSessionId);
-          if (state.activeSessionId === targetSessionId && els.smReasoningOnceToggle) {
-            els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
-          }
-          if (typeof renderSuperMasterReasoningPicker === 'function') renderSuperMasterReasoningPicker();
-        }
-      }
+      if (turnReasoningOverride?.effort) clearComposerReasoningOverride(targetSessionId, turnReasoningOverride);
       if (data.queued) {
         serverQueue.accept(data, targetSessionId);
         if (state.activeSessionId === targetSessionId) {
@@ -19002,9 +18872,22 @@
     return { prompt, attachments, replyTo, pageContext: snapshotPageContext() };
   }
 
+  function isComposerPreferenceSavePending() {
+    const sessionId = state.activeSessionId;
+    if (!savingComposerPreferences.has(`${sessionId}:model`) && !savingComposerPreferences.has(`${sessionId}:reasoning`)) return false;
+    showMsgActionToast('正在保存会话偏好，请稍后发送。');
+    return true;
+  }
+
   async function enqueueComposerDraft() {
     const sessionId = state.activeSessionId;
-    if (!sessionId || isReadonlyWatchSession(getActiveSession())) return;
+    const activeSession = getActiveSession();
+    if (!sessionId || isReadonlyWatchSession(activeSession)) return;
+    const turnReasoningOverride = getComposerReasoningOverride(activeSession);
+    if (activeSession?.isSuperMaster && turnReasoningOverride?.effort) {
+      showMsgActionToast('旧版仅本轮推理不支持排队，请关闭覆写后加入队列。');
+      return;
+    }
     const raw = els.promptInput.value;
     const attachments = state.pendingAttachments.slice();
     const replyTo = state.pendingReplyTo;
@@ -19013,29 +18896,15 @@
       return;
     }
     if (!raw.trim() && !attachments.length) return;
-    const activeSession = getActiveSession();
-    const turnReasoningOverride = typeof getActiveTurnReasoningOverride === 'function'
-      ? getActiveTurnReasoningOverride(activeSession)
-      : '';
     try {
       await serverQueue.append(sessionId, {
         prompt: raw.trim(), attachments, replyTo: replyTo || null,
         pageContext: snapshotPageContext(),
         model: state.selectedModel || null,
         executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot',
-        ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
+        ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       });
-      if (turnReasoningOverride) {
-        if (activeSession?.isSuperMaster && typeof smPanelState !== 'undefined' && smPanelState.turnReasoningOverride === turnReasoningOverride) {
-          smPanelState.turnReasoningOverride = '';
-        } else if (!activeSession?.isSuperMaster && typeof directTurnReasoningOverrides !== 'undefined' && directTurnReasoningOverrides.get(sessionId) === turnReasoningOverride) {
-          directTurnReasoningOverrides.delete(sessionId);
-        }
-        if (state.activeSessionId === sessionId && els.smReasoningOnceToggle) {
-          els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
-        }
-        if (typeof renderSuperMasterReasoningPicker === 'function') renderSuperMasterReasoningPicker();
-      }
+      if (turnReasoningOverride?.effort) clearComposerReasoningOverride(sessionId, turnReasoningOverride);
       if (state.activeSessionId === sessionId && els.promptInput.value === raw
         && state.pendingReplyTo === replyTo && state.pendingAttachments.length === attachments.length
         && attachments.every((item, index) => state.pendingAttachments[index] === item)) {
@@ -19045,6 +18914,12 @@
   }
 
   async function submitComposerDraft(deliveryMode) {
+    if (isComposerPreferenceSavePending()) return;
+    const session = getActiveSession();
+    if (deliveryMode === 'steer' && session?.isSuperMaster && getComposerReasoningOverride(session)?.effort) {
+      showMsgActionToast('旧版仅本轮推理不支持插队，请先关闭覆写。');
+      return;
+    }
     let retrySteerBody = null;
     const retry = state.pendingComposerSteer;
     if (retry && retry.sessionId === state.activeSessionId) {
@@ -19344,39 +19219,27 @@
   bindComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
   els.smReasoningMenu.addEventListener('click', (e) => {
     const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
-    if (!Object.hasOwn(SM_REASONING_LABELS, nextEffort)) return;
-    const active = getActiveSession();
-    const cap = resolveSessionReasoningCapability(active);
-    if (!cap.editable) return;
-    const onceOnly = els.smReasoningOnceToggle.getAttribute('aria-checked') === 'true';
+    const session = getActiveSession();
+    if (!canEditComposerReasoning(session) || (nextEffort !== 'inherit' && !Object.hasOwn(SM_REASONING_LABELS, nextEffort))
+      || (!session.isSuperMaster && nextEffort === 'adaptive')) return;
+    const once = getComposerReasoningOverride(session);
+    if (once && (nextEffort === 'inherit' || (session.isSuperMaster && nextEffort === 'auto'))) return;
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu, true);
-    if (cap.kind === 'super_master') {
-      if (onceOnly) {
-        smPanelState.turnReasoningOverride = nextEffort;
-        renderSuperMasterReasoningPicker();
-      } else {
-        persistSuperMasterReasoningEffort(nextEffort).catch(() => {});
-      }
-    } else if (cap.kind === 'direct' && DIRECT_REASONING_EFFORTS.has(nextEffort)) {
-      if (onceOnly) {
-        directTurnReasoningOverrides.set(active.sessionId, nextEffort);
-        renderSuperMasterReasoningPicker();
-      } else {
-        persistDirectChatReasoningEffort(active.sessionId, nextEffort).catch(() => {});
-      }
+    if (once) {
+      composerReasoningOverrides.set(session.sessionId, { ...once, effort: nextEffort });
+      renderSuperMasterReasoningPicker();
+    } else {
+      const value = nextEffort === 'inherit' ? null : nextEffort === 'adaptive' ? { mode: 'adaptive' }
+        : nextEffort === 'auto' ? { mode: 'model-default' } : { mode: 'pinned', effort: nextEffort };
+      void saveComposerPreference(session, 'reasoning', value);
     }
   });
   els.smReasoningOnceToggle.addEventListener('click', () => {
-    const active = getActiveSession();
-    const cap = resolveSessionReasoningCapability(active);
-    if (!cap.editable) return;
-    const checked = els.smReasoningOnceToggle.getAttribute('aria-checked') !== 'true';
-    els.smReasoningOnceToggle.setAttribute('aria-checked', String(checked));
-    if (!checked) {
-      if (cap.kind === 'super_master') smPanelState.turnReasoningOverride = '';
-      else if (cap.kind === 'direct') directTurnReasoningOverrides.delete(active.sessionId);
-      renderSuperMasterReasoningPicker();
-    }
+    const session = getActiveSession();
+    if (!canEditComposerReasoning(session)) return;
+    if (getComposerReasoningOverride(session)) composerReasoningOverrides.delete(session.sessionId);
+    else composerReasoningOverrides.set(session.sessionId, { hostId: session.hostId, workspaceId: session.workspaceId });
+    renderSuperMasterReasoningPicker();
   });
 
   startFrontendVersionChecks();

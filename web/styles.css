@@ -5982,6 +5982,10 @@ body.msg-sheet-open {
   inset-inline-end: 0;
 }
 
+#sm-reasoning-menu {
+  max-height: min(27rem, 55dvh);
+}
+
 .composer-menu-group {
   margin-block-start: 4px;
   padding-block-start: 4px;
@@ -10474,10 +10478,6 @@ body.msg-sheet-open {
   min-width: 0;
 }
 
-.sm-settings-model-section {
-  margin-top: 10px;
-}
-
 .sm-settings-host-select {
   width: 100%;
   min-height: 36px;
@@ -10487,10 +10487,6 @@ body.msg-sheet-open {
   background: var(--bg);
   color: var(--text);
   font-size: 13px;
-}
-
-.sm-settings-warn {
-  color: var(--danger);
 }
 
 .sm-cap-header-row {

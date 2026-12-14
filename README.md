@@ -158,9 +158,9 @@ These controls apply equally to DSH and Copilot sessions without adapter updates
 The chat toolbar keeps one-tap file attachment and moves folder upload, MCP
 Settings, and execution mode into **More**. Its badge identifies the selected
 execution mode. The reasoning icon names the current choice on focus and in
-its menu. Single chat still follows its runtime settings; Super Master keeps
-its existing reasoning policy and one-turn override until target-capability
-and queue integration are available. Menu buttons support Enter/Space, arrow
+its menu. Edit conversation model and reasoning preferences in the composer;
+Super Master settings still manage the host, orchestration, and authorization.
+Menu buttons support Enter/Space, arrow
 navigation, and Escape to return focus without interrupting an active turn.
 
 ### Live turn progress
@@ -227,10 +227,19 @@ applying any field in the patch. A `null` value clears the override, not its
 revision. Model intent can be `automatic` or `pinned`; reasoning intent can be
 `adaptive`, `model-default`, or `pinned` with an `effort`.
 
-This is a storage contract, not a capability catalog or a dispatch override.
-It leaves the current composer, legacy preferences, queued/running turns and
-background policy unchanged. Activating these preferences and adding one-turn
-overrides depend on target validation and queue integration (see #91).
+The composer saves these fields without writing global reasoning policy or
+per-host model defaults. A missing or cleared field inherits the existing
+choice, including the legacy Super Master model and reasoning policy. Selecting
+the host default omits the model override on new messages where there is no
+legacy Super Master model to supersede, and on new items in the existing queue.
+Ordinary chat's model-default reasoning does not add an effort argument.
+
+The host-reported model list is not account authorization. Pinned model intent
+and custom reasoning intent are saved but marked not applied until target
+validation and dispatch support land (#58 and #44). This does not change model
+routing, adapter versions, queued/running turns, or background policy. The
+legacy Super Master reasoning override remains session-local for immediate
+sends; queue and steer explicitly reject it before clearing the draft.
 
 ## Agent Games
 
