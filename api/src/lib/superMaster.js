@@ -3,6 +3,7 @@
 const { sanitizeId } = require('./protocol');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { sourceFailureReason, sourceMcpFailureMessage } = require('./superMasterSourceFailure');
+const { askElapsed } = require('./superMasterSourceAttempt');
 
 const SUPER_MASTER_COMPACT_MESSAGES = 40;
 const SUPER_MASTER_COMPACT_BYTES = 80 * 1024;
@@ -1132,7 +1133,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     '[Super Master 总助手行为约束]',
     '你是用户的全局总助手（Super Master），负责全局发现、跨来源只读汇总、派活编排与证据验收，不替代既有项目群或单 Agent 的独立执行。',
     '1. 先查目录再行动：优先调用 get_global_directory 获取实时目录（在线 Agent 能力名片、controlPlane/toolchains、MCP/WorkIQ 登录态、已有 Group、定时任务产物与待验收索引）；需要完整工单详情时调用 get_task_status。优先复用足够新的定时简报或群结论并标注时间戳。',
-    `2. 1 对 N 只读询问（ask_agents）：仅向在线且 readonlyCapable / sdkAvailable 非 false 的节点发起只读查询（null 表示未知，DSH 需支持 scoped tools），严禁借此修改代码、发消息或扩权。ask_agents: poll async runs until settled (overallTimeoutMs: ${DEFAULT_ASYNC_ASK_TIMEOUT_MS / 1000} seconds by default, ${MAX_ASYNC_ASK_TIMEOUT_MS / 1000} seconds maximum; a timeout is not proof that the target stopped). 任何节点离线、MCP 未登录或超时都应显式披露来源与原因，避免把“未查到”表述为“无异常”。`,
+    `2. 1 对 N 只读询问（ask_agents）：仅向在线且具备只读能力的节点发起，禁止写入、发消息或扩权。简单查询最多前台等待 25 秒；多步骤只读查证用 waitMode=background 和明确的 projectRepo/workspaceId。执行截止独立（默认 ${DEFAULT_ASYNC_ASK_TIMEOUT_MS / 1000} 秒，最高 ${MAX_ASYNC_ASK_TIMEOUT_MS / 1000} 秒）。先交还已有结果，不阻塞下一轮；仅 waitOutcome=handoff_confirmed 才说明有来源已提交执行，逐项说明未知或未返回的原因。用同一批 receiptRunId 回查，不重新派发、不在本轮持续轮询。等待超时不证明执行停止，缺乏证据不等于无异常。`,
     '3. 直派解耦与能力优先路由：调用 dispatch_task 默认省略 roomId 直派（传 targetHostId + projectRepo 与可选 workspaceId），不污染项目群也不自动建永久群；仅用户明确指定项目群时才传 roomId。严禁跨项目/敏感域转发私密正文。选节点前先核查 controlPlane.toolchains（node/git/python/gh/az）与匹配工作区 git.pushHealth：capability-first routing — toolchains readiness, pushHealth and verified delivery history in the same repository take priority over idleness; prefer parallel isolated worktrees on one capable node to an idle node with an incomplete environment。写单不派给 pushHealth=blocked 节点；开 PR/跟 CI/合并优先选 canCreatePr=true 节点（仅 canGitPush=true 适合只读校验或显式移交）。',
     '4. 事实汇报与独立判断：汇报进度按可核验产物区分「开发中 / 已提 PR / 已合并 / 已部署 / 宿主已更新」。面对质疑时按证据独立判断——推理仍成立则说明依据并坚持，不确定则查证，错了则直接指出并修正。',
     '5. 进度节奏与低上下文可读性：复杂多步任务先用 1 句说明计划，长耗时工具链中在关键里程碑或约每 60 秒给 1 句简报，纯等待无变化时跳过。对外回复面向未看过工具调用的低上下文读者：区分内部排障记录与对外结论，首句给结论，不堆砌未请求的工单 ID、长串 SHA 或内部缩写。',
@@ -1375,6 +1376,10 @@ function validateSuperMasterAskPayload(body = {}) {
     return { ok: false, status: 400, code: 'INVALID_REASONING_EFFORT', error: 'Invalid Super Master ask reasoningEffort.' };
   }
   const asyncMode = body.async === true;
+  const waitMode = body.waitMode;
+  if (waitMode !== undefined && (!asyncMode || !['fast', 'background'].includes(waitMode))) {
+    return { ok: false, status: 400, code: 'INVALID_ASK_WAIT_MODE', error: 'Invalid asynchronous ask wait mode.' };
+  }
   const rawTimeout = Number(asyncMode ? body.overallTimeoutMs ?? body.timeoutMs : body.timeoutMs);
   const timeoutMs = Number.isFinite(rawTimeout)
     ? Math.max(MIN_ASK_TIMEOUT_MS, Math.min(asyncMode ? MAX_ASYNC_ASK_TIMEOUT_MS : MAX_ASK_TIMEOUT_MS, Math.floor(rawTimeout)))
@@ -1391,6 +1396,7 @@ function validateSuperMasterAskPayload(body = {}) {
     sourceDomain,
     targetDomain,
     timeoutMs,
+    ...(waitMode ? { waitMode } : {}),
     ...(asyncMode ? { async: true, overallTimeoutMs: timeoutMs } : {}),
     purpose: String(body.purpose || '').trim().slice(0, 120),
   };
@@ -1473,10 +1479,23 @@ function buildCollabRunSummary(run) {
     ? run.results.filter((r) => r && typeof r === 'object' && !Array.isArray(r))
     : [];
   const errorFor = (r) => {
+    if (r.status === 'timeout') return '等待截止前未收到有效回执。';
     if (run.requiredMcp) {
       if (r.status === 'mcp_unavailable') return sourceMcpFailureMessage(r.mcpStatus);
-      if (sourceFailureReason(r) === 'unknown') return '回执未记录可核验的故障类型。';
+      if (r.status === 'failed' && sourceFailureReason(r) === 'unknown' && !r.preflightFailure && !r.stages?.dispatch) {
+        return '回执未记录可核验的故障类型。';
+      }
     }
+    if (run.askWaitMode) {
+      if (r.status === 'offline') return '目标在派发时离线。';
+      if (r.status === 'forbidden') return '当前用户无权访问此来源。';
+      if (r.status === 'mcp_unavailable') return sourceMcpFailureMessage(r.mcpStatus);
+      if (r.status !== 'failed') return '';
+      if (r.preflightFailure === 'bounded_unsupported') return '目标不支持有界只读回执。';
+      if (r.stages?.dispatch === 'unconfirmed') return '未能确认询问已送达目标。';
+      return '目标未返回有效结果。';
+    }
+    if (run.requiredMcp && sourceFailureReason(r) === 'unknown') return '回执未记录可核验的故障类型。';
     return r.error || '';
   };
   const unavailableSources = results
@@ -1485,10 +1504,29 @@ function buildCollabRunSummary(run) {
       hostId: r.hostId,
       displayName: r.displayName || r.hostId,
       status: r.status,
-      error: errorFor(r),
+      error: r.status === 'timeout' || run.askWaitMode ? '' : errorFor(r),
       checkedAt: r.checkedAt || run.completedAt || run.updatedAt || '',
     }));
   const okCount = results.filter((r) => r && r.status === 'ok').length;
+  const statusCounts = Object.fromEntries(['ok', 'pending', 'timeout', 'offline', 'mcp_unavailable', 'forbidden', 'failed']
+    .map((status) => [status, results.filter((r) => r.status === status).length]));
+  const observed = (r) => {
+    const attempt = run.sourceAttempts?.find((a) => a.hostId === r.hostId);
+    if (!run.askWaitMode && !attempt) return {};
+    const terminal = attempt?.terminal;
+    return {
+      executionState: terminal ? 'confirmed_stopped'
+        : attempt?.startedMs !== undefined && r.status === 'pending' && Date.now() < Date.parse(run.deadlineAt)
+          ? 'still_running' : 'unknown',
+      ...(terminal ? { terminalOutcome: terminal.outcome } : {}),
+      ...(run.askWaitMode ? { stages: {
+        dispatch: 'unknown', reply: 'unknown', ...r.stages,
+        ...(attempt?.receivedMs !== undefined ? { receivedMs: attempt.receivedMs } : {}),
+        ...(attempt?.startedMs !== undefined ? { startedMs: attempt.startedMs } : {}),
+        ...(terminal ? { terminalMs: askElapsed(run, Date.parse(terminal.observedAt)) } : {}),
+      } } : {}),
+    };
+  };
   return {
     runId: run.runId,
     question: String(run.question || '').slice(0, 200),
@@ -1499,12 +1537,15 @@ function buildCollabRunSummary(run) {
     ...(run.async && run.deadlineAt ? { deadlineAt: run.deadlineAt, overallTimeoutMs: run.overallTimeoutMs } : {}),
     checkedCount: results.length,
     okCount,
+    statusCounts,
+    ...(run.askWaitMode ? { elapsedMs: askElapsed(run, Date.parse(run.completedAt) || Date.now()) } : {}),
     unavailableCount: unavailableSources.length,
     unavailableSources,
     results: results.map((r) => ({
       hostId: r.hostId,
       displayName: r.displayName || r.hostId,
       status: r.status,
+      ...observed(r),
       ...(run.requiredMcp && !['ok', 'pending', 'running'].includes(r.status)
         ? { failureReason: sourceFailureReason(r) } : {}),
       answer: String(r.answer || '').slice(0, 1200),

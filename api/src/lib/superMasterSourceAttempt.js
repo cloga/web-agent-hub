@@ -6,6 +6,7 @@ const TERMINAL_WINDOW_MS = 120000;
 const uuid = (value) => typeof value === 'string'
   && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const hashSourceValue = (value) => createHash('sha256').update(value).digest('hex');
+const askElapsed = (run, now = Date.now()) => Math.min(240000, Math.max(0, now - run.askStartedAt));
 
 function createSourceAttempt(target, workspace, runtimeId, requiredMcp) {
   const repo = String(workspace?.git?.repo || '').toLowerCase();
@@ -40,8 +41,9 @@ function acceptsSourceReply(run, hostId, witness, status) {
 
 async function recordSourceAttemptEvent(store, runId, hostId, body, authorizeClaim) {
   const claim = body.kind === 'attempt.claim';
+  const started = body.kind === 'attempt.started';
   if (claim ? typeof body.resolvedPathHash !== 'string' || !/^[0-9a-f]{64}$/.test(body.resolvedPathHash)
-    : !['not_started', 'completed', 'failed', 'cancelled'].includes(body.outcome)) {
+    : !started && !['not_started', 'completed', 'failed', 'cancelled'].includes(body.outcome)) {
     return { status: 400, jsonBody: { code: 'INVALID_ATTEMPT_EVENT', error: 'Invalid source attempt evidence.' } };
   }
   const claimId = claim ? randomUUID() : null;
@@ -55,9 +57,15 @@ async function recordSourceAttemptEvent(store, runId, hostId, body, authorizeCla
     if (claim) {
       if (now >= deadline || attempt.claimId || !run.results.some((r) => r.hostId === hostId && r.status === 'pending')) return null;
       if (!await authorizeClaim(run, attempt) || Date.now() >= deadline) return null;
-      patch = { claimId, resolvedPathHash: body.resolvedPathHash };
+      patch = { claimId, resolvedPathHash: body.resolvedPathHash,
+        ...(run.askWaitMode ? { receivedMs: askElapsed(run, now) } : {}) };
+    } else if (started) {
+      if (!run.askWaitMode || now >= deadline || !acceptsSourceReply(run, hostId, body.attempt)
+        || attempt.terminal || attempt.startedMs !== undefined) return null;
+      patch = { startedMs: askElapsed(run, now) };
     } else {
       if (!acceptsSourceReply(run, hostId, body.attempt) || attempt.terminal || now >= deadline + TERMINAL_WINDOW_MS
+        || (attempt.startedMs !== undefined && body.outcome === 'not_started')
         || (body.outcome !== 'completed' && run.results.some((r) => r.hostId === hostId && r.status === 'ok'))) return null;
       patch = { terminal: { outcome: body.outcome, observedAt: new Date(now).toISOString() } };
     }
@@ -66,10 +74,12 @@ async function recordSourceAttemptEvent(store, runId, hostId, body, authorizeCla
   const attempt = updated && findSourceAttempt(updated, hostId);
   const accepted = matchAttempt(attempt, body.attempt) && (claim
     ? attempt.claimId === claimId && await authorizeClaim(updated, attempt) && Date.now() < Date.parse(updated.deadlineAt)
-    : acceptsSourceReply(updated, hostId, body.attempt) && attempt.terminal?.outcome === body.outcome);
+    : acceptsSourceReply(updated, hostId, body.attempt) && (started
+      ? attempt.startedMs !== undefined && !attempt.terminal && Date.now() < Date.parse(updated.deadlineAt)
+      : attempt.terminal?.outcome === body.outcome));
   return accepted
     ? { status: 200, jsonBody: { ok: true, ...(claim ? { claimId } : {}) } }
     : { status: 409, jsonBody: { code: 'ASK_ATTEMPT_CONFLICT', error: 'The source attempt is no longer accepting this event.' } };
 }
 
-module.exports = { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, isAskRuntimeId: uuid };
+module.exports = { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed, TERMINAL_WINDOW_MS, isAskRuntimeId: uuid };

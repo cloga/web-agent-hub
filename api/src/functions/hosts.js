@@ -54,8 +54,8 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.80',
-  'copilot-cli': '0.2.81',
+  dsh: '0.2.81',
+  'copilot-cli': '0.2.82',
 });
 
 function parseSemverTuple(raw) {
@@ -80,6 +80,11 @@ function isHostUpdateAvailable(adapterType, hb) {
   const current = String(hb.version || '').trim();
   if (!current) return true;
   return compareSemver(current, recommended) < 0;
+}
+
+function supportsBoundedAskReplies(adapterType, hb) {
+  const minimum = { dsh: '0.2.81', 'copilot-cli': '0.2.82' }[adapterType];
+  return Boolean(minimum && compareSemver(hb?.version, minimum) >= 0);
 }
 
 function sanitizeIsoTimestamp(raw) {
@@ -987,6 +992,7 @@ module.exports = {
   sanitizeAzureAuth,
   ONLINE_TTL_MS,
   RECOMMENDED_ADAPTER_VERSIONS,
+  supportsBoundedAskReplies,
   getOnboardingDocUrl,
   getHubRepoSlug,
   filterWorkspaceTreeForMember,

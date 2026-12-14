@@ -2947,8 +2947,8 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
       ],
     );
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
-    const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask'));
-    assert.ok(askCall, 'Copilot ask_agents must call POST /api/super-master/ask');
+    const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask-bounded'));
+    assert.ok(askCall, 'Copilot ask_agents must call POST /api/super-master/ask-bounded');
     assert.equal(askCall.body.superMasterSessionId, 's_cp_super_master_1');
     assert.equal(askCall.body.sourceMessageId, 'msg_cp_sm_human_1');
   } finally {

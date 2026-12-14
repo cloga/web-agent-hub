@@ -6,7 +6,7 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.80';
+export const RUNTIME_VERSION = '0.2.81';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -778,6 +778,7 @@ export function createCordisRunner(ctx) {
 
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
           if (!session || session.id !== effectiveSessionId || !event) return;
+          if (event.type === 'turn/start') askLifecycle?.started?.();
           if (event.type === 'tool/call' && event.data && event.data.name) {
             onTool(`正在调用 ${event.data.name}…`, {
               id: event.data.callId, phase: 'start', name: event.data.name, at: event.time,

@@ -41,7 +41,10 @@ function fixture(t, { phase = '', mcpForSession, onSdkAbort, ...options } = {}) 
         disconnect: async () => { this.disconnected.push(sessionId); },
         sendAndWait: async () => {
           this.sends = (this.sends || 0) + 1;
-          if (onSdkAbort) listener?.({ type: 'assistant.turn_start' });
+          if (onSdkAbort) {
+            listener?.({ type: 'assistant.turn_start', agentId: 'subagent' });
+            listener?.({ type: 'assistant.turn_start' });
+          }
           await stall('send');
         },
         rpc: { mcp: mcpForSession ? mcpForSession(options) : {
@@ -270,6 +273,7 @@ for (const phase of ['start', 'create', 'send']) {
       const signal = new AbortController();
       const pending = ask({ signal: signal.signal, onTool() {}, askLifecycle: {
         submitted() { observations.push('sent'); },
+        started() { observations.push('started'); },
         terminal(outcome) { observations.push(outcome); },
       } });
       await entered;
@@ -279,7 +283,7 @@ for (const phase of ['start', 'create', 'send']) {
         signal.abort(new Error('deadline'));
         await assert.rejects(pending, /deadline/);
       } finally { clearTimeout(watchdog); }
-      assert.deepEqual(observations, confirmed ? ['sent', 'cancelled'] : ['sent']);
+      assert.deepEqual(observations, confirmed ? ['sent', 'started', 'cancelled'] : ['sent', 'started']);
     }
   });
 
