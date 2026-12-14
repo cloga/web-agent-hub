@@ -91,23 +91,25 @@ test('real browser: live activity announces its source without moving or clippin
           await page.evaluate(renderLocalState, 'idle');
           for (const mode of ['single', 'super-master', 'room']) {
             for (const [scenario, suffix] of [['anchored', ''], ['followup', ' · 后台自动跟进'],
-              ['paged', ' · 较早消息触发'], ['unknown', ' · 来源暂不明确']]) {
+              ['triage', ' · 后台自动处理'], ['paged', ' · 较早消息触发'], ['unknown', ' · 来源暂不明确'],
+              ...(mode === 'room' ? [['summary', ' · 后台自动处理']] : [])]) {
               await page.evaluate(({ mode, scenario, earlier }) => {
                 const { state, handleHubEvent, renderMessages } = window.uxFixture;
-                const rootId = scenario === 'unknown' ? 't_q_0123456789abcdef01234567' : earlier.turnId;
+                const rootId = ['summary', 'unknown'].includes(scenario) ? 't_q_0123456789abcdef01234567' : earlier.turnId;
                 const turnId = scenario === 'followup' ? 't_followup_batch_f00d'
-                  : mode === 'room' ? 't_1767225601000_2345bcde' : rootId;
+                  : scenario === 'triage' ? 't_triage_handback_f00d'
+                    : mode === 'room' ? 't_1767225601000_2345bcde' : rootId;
                 const sessionId = 'chat';
                 const hostId = 'host-0';
                 state.sessions[0] = { ...state.sessions[0], kind: mode === 'room' ? 'room' : 'direct',
                   isSuperMaster: mode === 'super-master', participants: [hostId],
-                  turnRoots: scenario === 'followup' ? {} : { [turnId]: rootId } };
+                  turnRoots: ['followup', 'triage', 'summary'].includes(scenario) ? {} : { [turnId]: rootId } };
                 Object.assign(state, {
                   messages: [...(scenario === 'anchored' ? [earlier] : []), {
                     messageId: 'latest', role: 'user', turnId: 'latest', content: 'Later prompt',
                     createdAt: '2026-01-01T00:00:00.000Z', seq: 2,
                   }],
-                  messagePaging: { hasMore: ['paged', 'unknown'].includes(scenario), nextBeforeCursor: 'earlier-cursor' },
+                  messagePaging: { hasMore: ['paged', 'summary', 'unknown'].includes(scenario), nextBeforeCursor: 'earlier-cursor' },
                   roomStreams: new Map(), sessionStreams: new Map(), streamingTurnId: null,
                 });
                 const event = (type, payload) => handleHubEvent({
@@ -118,6 +120,8 @@ test('real browser: live activity announces its source without moving or clippin
                   if (mode !== 'room') state.sessionStreams.set(sessionId, { turnId, awaiting: true, text: '', tools: [] });
                   event('turn.tool', { queued: true });
                 } else {
+                  if (scenario === 'summary') event('room.handoff', { fromHostId: 'system', phase: 'lead_summary',
+                    nextTurnId: turnId, replyToTurnId: rootId, toHostId: hostId, toParticipantId: hostId });
                   event('turn.state', { active: true, startedAt: Date.now() - 4000,
                     text: 'Live progress', textEpoch: 0, textEnd: 13, totalCount: 1, traceRevision: 1,
                     tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'Reading' }] });
@@ -129,10 +133,12 @@ test('real browser: live activity announces its source without moving or clippin
               const status = row.getByRole('status');
               await status.waitFor({ state: 'visible' });
               const fixture = `${width}px ${mode}/${scenario}`;
-              assert.equal(await status.textContent(), expected, fixture);
               if (scenario !== 'unknown') {
-                assert.equal(await row.locator('[data-live-stream-bubble]').textContent(), 'Live progress', fixture);
+                const bubble = row.locator('[data-live-stream-bubble]');
+                await bubble.waitFor({ state: 'visible' });
+                assert.equal(await bubble.textContent(), 'Live progress', fixture);
               }
+              assert.equal(await status.textContent(), expected, fixture);
               assert.equal(await row.evaluate((el) => el.previousElementSibling?.dataset.messageId),
                 scenario === 'anchored' ? 'earlier' : 'latest', fixture);
               assert.ok(await status.evaluate((el) => {
