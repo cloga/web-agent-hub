@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { reconcileMissedHandoffs } = require('./missedHandoffs');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadMembers } = require('./auth');
 const {
@@ -697,6 +698,12 @@ function createRoomBatchReconciler({
     if (typeof store.listWorkOrders === 'function') {
       for (const room of rooms) {
         const wos = await store.listWorkOrders(room.sessionId, 200, { includeAll: true });
+        try {
+          await reconcileMissedHandoffs({ store, room, orders: wos, nowMs, loadNodeAndHostMaps, wakeTriage,
+            resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup });
+        } catch (error) {
+          console.warn('[handoff] Page deferred', error.name);
+        }
         for (const wo of wos) {
           if (!wo || wo.stoppedAt || wo.verificationStatus === 'stopped') continue;
           if (!hostMap) {
@@ -738,11 +745,10 @@ function createRoomBatchReconciler({
                 ok: true, actorType: 'host', member, hostId: next.verifierHostId,
                 delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: next.verifierHostId,
               });
-            } else if ((!['running', 'queued', 'retrying'].includes(next.status)
-              && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus))
-              || (next.verificationStatus === 'preparing' && Date.parse(next.verificationLeaseUntil || '') <= nowMs)) {
+            } else if (!['running', 'queued', 'retrying'].includes(next.status)
+              && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus)) {
               await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
-            } else if (['preparing', 'verifying'].includes(next.verificationStatus)) {
+            } else if (next.verificationStatus === 'verifying') {
               await reconcileVerificationRun({
                 store, workOrder: next, hosts: Array.from(hostMap.values()).map((h) => ({ ...h, online: isHostOnline(h, nowMs) })),
                 send: sendToGroup, nowMs, wakeTriage: (order) => wakeTriage(store, order),

@@ -4930,6 +4930,7 @@ async function repairSuperMasterFinding({ store, finding, member, nowMs = Date.n
         || !(verificationProgressAt(latest, activeVerifier?.updatedAt) <= nowMs - 30 * 60000)) return { abort: true };
       return { patch: {
         verificationAutoRestartPending: true, verificationRestartOfRunId: latest.verificationRunId,
+        verificationRestartDispatchKey: finding.dispatchKey || '',
         verificationRestartHostId: latest.verifierHostId, verificationRestartSessionId: latest.verifierSessionId,
         verificationDeliveryKey: '', verificationStatus: 'pending_verification',
         verificationAlertPending: false,
@@ -4945,6 +4946,10 @@ async function repairSuperMasterFinding({ store, finding, member, nowMs = Date.n
       order = await store.getWorkOrder(order.roomId, order.workOrderId);
       if (order.verificationRunId !== order.verificationRestartOfRunId
         && order.verificationStatus === 'verifying') {
+        if (!order.verificationAutoRestartPending && (!finding.dispatchKey
+          || order.proactiveRepairReceipt?.dispatchKey === finding.dispatchKey)) {
+          return { status: 200, jsonBody: { workOrder: order } };
+        }
         const marked = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
           latest.verificationRunId === order.verificationRunId
             ? { patch: {

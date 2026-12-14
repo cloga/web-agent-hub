@@ -223,6 +223,7 @@ function createSuperMasterVerificationHandlers({
 
   async function wakeLeadOnTerminal(store, roomId, workOrder, opts = {}) {
     if (workOrder?.workOrderId) workOrder = await store.getWorkOrder(roomId, workOrder.workOrderId);
+    if (opts.preparationGuard && !opts.preparationGuard(workOrder)) return { workOrder };
     if (!workOrder || workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
     if (hasAutonomyExhaustionSignal(workOrder)) {
       return { workOrder: await routeTriage(store, workOrder, 'autonomy-exhaustion',
@@ -311,6 +312,7 @@ function createSuperMasterVerificationHandlers({
         dispatch: (s, h, envelope, options) => dispatchTurnStartReliably(s, h, envelope, { ...options, requireDurability: true }), send: sendToGroup,
         wakeTriage: (order) => wakeTriage(store, order),
         completedAppendIndex: Number(opts.completedAppendIndex || 0),
+        preparationGuard: opts.preparationGuard,
       });
     }
     const visited = new Set();
