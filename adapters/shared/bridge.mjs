@@ -70,7 +70,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.78',
+    version = '0.2.79',
     machine = '',
     startedAt = '',
     workspacesMap = {},
