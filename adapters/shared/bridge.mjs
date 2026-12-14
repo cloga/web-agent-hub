@@ -7,7 +7,9 @@ import { DeltaBatcher } from './deltaBatcher.mjs';
 import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
 import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
-import { clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
+import {
+  clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, GITHUB_PUSH_AUTH_TIMEOUT_MS, inspectGitWorkspace, normalizeGitRepoInput,
+} from './gitRepo.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -108,7 +110,7 @@ export class WebAgentHubBridge {
     logger = console,
     deltaIntervalMs = 120,
     heartbeatIntervalMs = 30000,
-    heartbeatCollectTimeoutMs = 8000,
+    heartbeatCollectTimeoutMs,
     heartbeatTimeoutMs = 10000,
     httpTimeoutMs = 15000,
     ackTimeoutMs = 8000,
@@ -160,7 +162,12 @@ export class WebAgentHubBridge {
     this.logger = logger;
     this.deltaIntervalMs = deltaIntervalMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
-    this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
+    const collectTimeoutMs = Number(heartbeatCollectTimeoutMs);
+    this.heartbeatCollectTimeoutMs = Math.max(100, collectTimeoutMs || 8000);
+    // Keep the local workspace discovery budget separate from the network auth probe.
+    this.workspaceTreeCollectTimeoutMs = collectTimeoutMs
+      ? this.heartbeatCollectTimeoutMs
+      : this.heartbeatCollectTimeoutMs + GITHUB_PUSH_AUTH_TIMEOUT_MS;
     this.heartbeatTimeoutMs = Math.max(50, Number(heartbeatTimeoutMs) || 10000);
     this.httpTimeoutMs = Math.max(50, Number(httpTimeoutMs) || 15000);
     this.interactiveQueueGraceMs = interactiveQueueGraceMs === undefined ? undefined : Number(interactiveQueueGraceMs);
@@ -346,7 +353,7 @@ export class WebAgentHubBridge {
         this.getWorkspaceTree
           ? this._withTimeout(
             Promise.resolve().then(() => this.getWorkspaceTree()).catch(() => []),
-            this.heartbeatCollectTimeoutMs,
+            this.workspaceTreeCollectTimeoutMs,
             TIMEOUT,
           )
           : [],
@@ -513,7 +520,7 @@ export class WebAgentHubBridge {
 
       if (treeResult === TIMEOUT) {
         this.logger.warn(
-          `[web-agent-hub] getWorkspaceTree timed out after ${this.heartbeatCollectTimeoutMs}ms; sending keepalive heartbeat`,
+          `[web-agent-hub] getWorkspaceTree timed out after ${this.workspaceTreeCollectTimeoutMs}ms; sending keepalive heartbeat`,
         );
         if (Array.isArray(this._lastWorkspaceTree)) {
           payload.workspaceTree = this._lastWorkspaceTree;

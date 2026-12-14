@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { PassThrough } from 'node:stream';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -411,19 +412,38 @@ test('workspace gh auth reports transient errors as unknown and retries within s
   t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
   const dir = temporary(t);
   const otherDir = temporary(t);
+  let execute;
+  const originalExecFile = childProcess.execFile;
+  childProcess.execFile = (_binary, args, options, done) => {
+    let stdout;
+    try {
+      stdout = execute(args[0] === '-C' ? 'git' : 'gh', args, options);
+    } catch (error) {
+      done(error);
+      return;
+    }
+    done(null, { stdout });
+  };
+  syncBuiltinESMExports();
+  // Capture the subprocess stub in a separate module instance with the real workspace cache enabled.
+  const cachedProbe = await import('../../shared/gitRepo.mjs?workspace-cache').finally(() => {
+    childProcess.execFile = originalExecFile;
+    syncBuiltinESMExports();
+  });
   for (const failure of [
     { code: 'ETIMEDOUT' },
     { killed: true, signal: 'SIGTERM', stdout: ghLoginStatus },
     { code: 1, stderr: 'Timeout trying to log in to github.com account example-owner' },
     { code: 1, stderr: 'Failed to log in to github.com account example-owner\n  - Error: HTTP 503: unavailable' },
   ]) {
+    cachedProbe.clearGitInspectCache();
     let calls = 0;
-    const opts = { execFileSyncImpl: mockGitHubHttpsWorkspace(() => {
+    execute = mockGitHubHttpsWorkspace(() => {
       if (++calls === 1) throw Object.assign(new Error('probe failed'), failure);
       return ghLoginStatus;
-    }) };
+    });
     for (const workspace of [dir, otherDir]) {
-      const result = await inspectGitWorkspace(workspace, opts);
+      const result = await cachedProbe.inspectGitWorkspace(workspace);
       assert.equal(result.pushHealth, 'unknown');
       assert.equal(result.canGitPush, false);
       assert.equal(result.ghUser, undefined);
@@ -431,11 +451,30 @@ test('workspace gh auth reports transient errors as unknown and retries within s
     }
     assert.equal(calls, 1);
     t.mock.timers.tick(4999);
-    assert.equal((await inspectGitWorkspace(dir, opts)).pushHealth, 'unknown');
+    assert.equal((await cachedProbe.inspectGitWorkspace(dir)).pushHealth, 'unknown');
     assert.equal(calls, 1);
     t.mock.timers.tick(1);
-    assert.equal((await inspectGitWorkspace(dir, opts)).pushHealth, 'ok');
+    assert.equal((await cachedProbe.inspectGitWorkspace(dir)).pushHealth, 'ok');
     assert.equal(calls, 2);
+  }
+});
+
+test('workspace gh auth skips non-GitHub and blocked effective push destinations', async (t) => {
+  const dir = temporary(t);
+  for (const [pushUrl, health] of [
+    ['https://gitlab.com/example-owner/project.git', 'ok'],
+    ['https://ghproxy.example/example-owner/project.git', 'blocked'],
+  ]) {
+    let ghCalls = 0;
+    const execute = mockGitHubHttpsWorkspace(() => {
+      ghCalls++;
+      throw Object.assign(new Error('probe timed out'), { code: 'ETIMEDOUT' });
+    });
+    const result = await inspectGitWorkspace(dir, {
+      execFileSyncImpl: (binary, args, options) => args.includes('--push') ? pushUrl : execute(binary, args, options),
+    });
+    assert.equal(result.pushHealth, health);
+    assert.equal(ghCalls, 0);
   }
 });
 

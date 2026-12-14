@@ -10,6 +10,7 @@ import { resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/;
 const SAFE_HOST_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,120}[a-zA-Z0-9])?$/;
 const SAFE_REF_RE = /^[a-zA-Z0-9._/-]{1,120}$/;
+export const GITHUB_PUSH_AUTH_TIMEOUT_MS = 8000;
 const execFileAsync = promisify(execFile);
 const githubSshCaches = new Map();
 const windowsGitSshLookup =
@@ -260,7 +261,7 @@ async function probeGhAuthUser(execFileSyncImpl) {
     const out = await runInspectionCommand(execFileSyncImpl, gh, [
       'auth', 'status', '--no-refresh', '--active', '--hostname', 'github.com',
     ], {
-      timeout: 8000,
+      timeout: GITHUB_PUSH_AUTH_TIMEOUT_MS,
       windowsHide: true,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -560,10 +561,8 @@ export async function inspectGitWorkspace(dirPath, {
     }
     let sshIdentityVerified = false;
     const webPush = pushTransport === 'https' || pushTransport === 'http';
-    const githubWebPush = webPush && (remoteHost === 'github.com'
-      || pushUrls.some((url) => extractRemoteHost(url) === 'github.com'));
-    const ghUser = githubWebPush ? await detectGhAuthUser(execFileSyncImpl) : '';
 
+    let ghUser = '';
     let pushHealth = 'unknown';
     let pushHealthReason = '';
     if (!remoteUrl) {
@@ -583,17 +582,22 @@ export async function inspectGitWorkspace(dirPath, {
       pushHealthReason = '推送远端使用多种协议，无法确认所有目标均可推送';
     } else if (pushTransport === 'unknown' || pushTransport === 'other') {
       pushHealthReason = '无法确认推送远端可用性';
-    } else if (githubWebPush && ghUser === null) {
-      pushHealthReason = '暂时无法确认 gh 在 github.com 的认证状态';
-    } else if (githubWebPush && !ghUser) {
-      pushHealth = 'warning';
-      pushHealthReason = 'gh 未安装或未登录 github.com，HTTPS 推送与 PR 操作可能受阻';
-    } else if (webPush && !githubWebPush && classifyPushUrl(remoteUrl) === 'ssh') {
+    } else if (webPush && pushUrls.some((url) => extractRemoteHost(url) === 'github.com')) {
+      ghUser = await detectGhAuthUser(execFileSyncImpl);
+      if (ghUser === null) {
+        pushHealthReason = '暂时无法确认 gh 在 github.com 的认证状态';
+      } else if (!ghUser) {
+        pushHealth = 'warning';
+        pushHealthReason = 'gh 未安装或未登录 github.com，HTTPS 推送与 PR 操作可能受阻';
+      } else if (remoteHost === 'github.com' && repoOwner && ghUser.toLowerCase() !== repoOwner.toLowerCase()) {
+        pushHealth = 'warning';
+        pushHealthReason = `gh 当前登录账号 (${ghUser}) 与仓库所有者 (${repoOwner}) 不一致，派写单前需确认推送权限`;
+      } else if (remoteHost) {
+        pushHealth = 'ok';
+      }
+    } else if (webPush && classifyPushUrl(remoteUrl) === 'ssh') {
       pushHealth = 'warning';
       pushHealthReason = '拉取使用 SSH，无法确认 HTTP(S) 推送凭据';
-    } else if (remoteHost === 'github.com' && ghUser && repoOwner && ghUser.toLowerCase() !== repoOwner.toLowerCase()) {
-      pushHealth = 'warning';
-      pushHealthReason = `gh 当前登录账号 (${ghUser}) 与仓库所有者 (${repoOwner}) 不一致，派写单前需确认推送权限`;
     } else if (githubSsh) {
       const standardTarget = repoOwner && remoteHost === 'github.com' && pushUrls.length === 1 && pushUrls.every((url) => {
         const target = /^(?:git@github\.com:|(?:git\+)?ssh:\/\/git@github\.com\/)([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)$/.exec(url);
@@ -635,7 +639,7 @@ export async function inspectGitWorkspace(dirPath, {
       ...(pushHealthReason ? { pushHealthReason: pushHealthReason.slice(0, 160) } : {}),
     };
     // Do not let the workspace cache outlive the host's short auth retry interval.
-    return ghUser === null && pushHealth === 'unknown' ? result : storeCache(result);
+    return ghUser === null ? result : storeCache(result);
   })();
 
   if (!useSharedCache) return inspectTask;

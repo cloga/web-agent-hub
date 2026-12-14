@@ -2498,11 +2498,37 @@ test('both adapters refresh PR readiness on an unchanged workspace tree after na
 
     snapshot.profiles[0] = { profileId: 'release', status: 'auth_required', host: 'github.com' };
     snapshot.checkedAt = new Date(8000).toISOString();
-    bridge.heartbeatCollectTimeoutMs = 100;
+    bridge.workspaceTreeCollectTimeoutMs = 100;
     bridge.getWorkspaceTree = () => new Promise(() => {});
     await bridge.sendHeartbeat();
     assert.equal(payload.controlPlane.canCreatePr, false);
     assert.deepEqual(payload.workspaceTree, [{ workspaceId: 'repo' }], 'keep the workspace but discard stale Git readiness');
+  }
+});
+
+test('both adapters publish unknown push health after a full gh auth timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    const collecting = Promise.withResolvers();
+    let payload;
+    const bridge = new WebAgentHubBridge({
+      adapterType, hubUrl: 'https://hub.example', hostId: 'test', hostToken: 'test-token',
+      getToolchains: null,
+      githubAuthController: { getCached: () => ({ profiles: [] }), dispose() {} },
+      azureAuthController: { getCached: () => ({}), dispose() {} },
+      logger: { warn() {} },
+      getWorkspaceTree: () => new Promise((resolve) => {
+        setTimeout(() => resolve([{ workspaceId: 'repo', git: { pushHealth: 'unknown', canGitPush: false } }]), 9000);
+        collecting.resolve();
+      }),
+      fetchImpl: async (_url, init) => { payload = JSON.parse(init.body); return { ok: true }; },
+    });
+    t.after(() => bridge.stop());
+    const sent = bridge.sendHeartbeat();
+    await collecting.promise;
+    t.mock.timers.tick(9000);
+    await sent;
+    assert.equal(payload.workspaceTree?.[0]?.git?.pushHealth, 'unknown', adapterType);
   }
 });
 
