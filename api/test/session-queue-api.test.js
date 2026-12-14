@@ -256,13 +256,17 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
           probeFinished.resolve();
           await closeForeground.promise;
           if (mode === 'dispatch') {
-            await tool('dispatch_task')({ ...research, followup });
-            await assert.rejects(tool('dispatch_task')({ ...research, followup }), /confirmed unavailable/);
+            const first = await tool('dispatch_task')({ ...research, followup });
+            assert.equal(first.ok, true);
+            const retry = await tool('dispatch_task')({ ...research, followup });
+            assert.equal(retry.deduplicated, true);
+            assert.equal(retry.workOrder.workOrderId, first.workOrder.workOrderId);
           } else {
             const args = { workOrderId: orderId, action: 'register', ...followup };
             if (mode === 'registration failure') args.precondition = { kind: 'pr_merged' };
-            await tool('manage_task_followup')(args);
-            await assert.rejects(tool('manage_task_followup')(args), /confirmed unavailable/);
+            const result = await tool('manage_task_followup')(args);
+            assert.equal(result.ok, mode !== 'registration failure');
+            if (result.ok) assert.equal(result.receipt.persisted, true);
           }
           return { text: 'A: source cannot run an isolated read; log contents remain unknown.' };
         },
@@ -296,7 +300,7 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     const c = starts('home-pc').at(-1);
     await deliver(c);
     assert.deepEqual(timeline, ['start A', 'finish A', 'start B', 'finish B', 'start C', 'finish C']);
-    assert.deepEqual(transportCalls, { probe: 1, dispatch: mode === 'dispatch' ? 1 : 0, register: mode === 'dispatch' ? 0 : 1 });
+    assert.deepEqual(transportCalls, { probe: 1, dispatch: mode === 'dispatch' ? 2 : 0, register: mode === 'dispatch' ? 0 : 1 });
     assert.equal(starts('researcher').length, 1);
     const inFlight = await store.getWorkOrder('s', orderId);
     assert.equal(inFlight.status, 'running');
