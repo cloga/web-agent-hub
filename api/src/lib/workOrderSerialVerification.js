@@ -8,6 +8,7 @@ const serialDeliveryParts = (order) => [Number(order.batchAttempt || 1), deliver
 function serialSource(actor) {
   const source = actor.sourceMessage;
   return !actor.verifierSession && !actor.reworkIntent && source?.superMasterVerificationMeta && !isLeadTriageHandbackMessage(source)
+    && !require('./workOrderFollowup').isFollowupWakeMessage(source)
     ? source : null;
 }
 
