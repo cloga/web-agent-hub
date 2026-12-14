@@ -14,7 +14,7 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
     first.seq = 3;
     first.superMasterRun.unavailableSources = first.superMasterRun.results;
     delete first.superMasterRun.results;
-    const second = batch('second', 'completed', { status: 'ok', answer: 'Second batch reply',
+    const second = batch('second', 'completed', { status: 'ok', answer: 'Second batch reply [source](https://example.com/source)',
       checkedAt: '2026-01-01T00:00:00Z' });
     second.seq = 4;
     second.superMasterRun.relatedWorkOrders = [{ roomId: 'group', targetSessionId: 'execution' }];
@@ -75,6 +75,12 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
       const late = card.open && document.activeElement === link && link.isConnected
         && card.querySelectorAll('.sm-collab-body')[1] === secondBatch && card.textContent.includes('Late reply')
         && summary.querySelector('.is-ok') && state.messages.length === 2;
+      const answerLink = secondBatch.querySelector('a[href]');
+      answerLink.focus();
+      emit({ ...second.superMasterRun, completedAt: '2026-01-01T00:01:00Z',
+        results: [...second.superMasterRun.results, { hostId: 'other-node', status: 'ok', answer: 'Another node' }] });
+      const answerFocus = document.activeElement.matches('.sm-source-quote a[href]')
+        && document.activeElement.getAttribute('href') === answerLink.getAttribute('href');
       state.messagePaging.hasMore = true;
       state.messagePaging.nextBeforeCursor = first.messageId;
       const restore = app.setSuperMasterTestHooks({ api: async () => ({ messages: [
@@ -95,14 +101,21 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
           ...state.messages, { messageId: 'barrier', seq: 3.5, role: 'assistant', turnId: 'turn', content: 'Between batches' },
         ] } });
         const split = document.querySelectorAll('.sm-collab-card');
-        return { late: Boolean(late), page, split: split.length === 2 && split[1].open
-          && document.activeElement === split[1].querySelector('.sm-jump-btn') };
+        const splitFocus = split.length === 2 && split[1].open
+          && document.activeElement === split[1].querySelector('.sm-jump-btn');
+        split[0].open = false;
+        split[1].querySelector('summary').focus();
+        state.messages = state.messages.filter((message) => message.messageId !== 'barrier');
+        app.renderMessages();
+        const merged = document.querySelector('.sm-collab-card');
+        return { late: Boolean(late), answerFocus, page, split: splitFocus,
+          merged: merged === card && merged.open && document.activeElement === summary };
       } finally {
         restore();
       }
     })()`);
-    assert.deepEqual(updated, { late: true, page: { open: true, same: true, focus: true, batches: 3, fresh: true, messages: 4 },
-      split: true });
+    assert.deepEqual(updated, { late: true, answerFocus: true, page: { open: true, same: true, focus: true, batches: 3, fresh: true, messages: 4 },
+      split: true, merged: true });
     assert.equal(await evaluate(`(() => {
       const card = document.querySelector('.sm-collab-card');
       card.querySelector('summary').click();
