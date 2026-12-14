@@ -274,6 +274,8 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               await delay(120);
               check(liveRow.querySelector('.trace-step-text')?.textContent === 'read · 失败 · 120ms',
                 'Room updates must settle the same row');
+              handleHubEvent({ type: 'turn.done', sessionId, turnId: 'unobserved-room-turn', hostId: 'host-0', payload: {} });
+              check(state.roomStreams.get(turnId)?.tools.length === 1, 'Another turn on the same host must not clear this trace');
             }
             state.completedExecutionTraces.clear();
             state.messages.push({ messageId: 'persisted-trace', turnId: 'persisted-trace', role: 'assistant',

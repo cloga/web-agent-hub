@@ -522,6 +522,15 @@ test('runner (SDK -> ACP fallback): streams ACP chunks and relays interactive pe
           thisPromptId = msg.id;
         } else if (msg.id === 99 && msg.result) {
           assert.equal(msg.result.outcome.optionId, 'opt-allow');
+          for (const update of [
+            { sessionUpdate: 'tool_call', toolCallId: 'read-1', status: 'pending', kind: 'read' },
+            { sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'completed' },
+            { sessionUpdate: 'tool_call', toolCallId: 'think-1', status: 'pending', kind: 'think' },
+            { sessionUpdate: 'tool_call_update', toolCallId: 'think-1', status: 'in_progress' },
+            { sessionUpdate: 'tool_call_update', toolCallId: 'think-1', status: 'completed' },
+          ]) {
+            child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update } })}\n`);
+          }
           child.stdout.write(`${JSON.stringify({
             jsonrpc: '2.0',
             method: 'session/update',
@@ -545,6 +554,7 @@ test('runner (SDK -> ACP fallback): streams ACP chunks and relays interactive pe
   });
 
   const deltas = [];
+  const lifecycle = [];
   const res = await runner.runTurn({
     sessionId: 'hub-acp-1',
     externalSessionId: 'acp-s1',
@@ -552,13 +562,18 @@ test('runner (SDK -> ACP fallback): streams ACP chunks and relays interactive pe
     member: { memberId: 'owner', role: 'owner' },
     workspaceDir: os.tmpdir(),
     onDelta: (c) => deltas.push(c),
-    onTool: () => {},
+    onTool: (_label, event) => { if (event) lifecycle.push(event); },
     onApproval: async () => 'allowed-once',
   });
 
   assert.equal(res.text, 'ACP 回复成功');
   assert.ok(!res.text.includes('OLD_REPLAYED_HISTORY'));
   assert.deepEqual(deltas, ['ACP 回复成功']);
+  assert.deepEqual(lifecycle.map(({ id, phase, name }) => [id, phase, name]), [
+    ['read-1', 'finish', 'read'],
+    ['think-1', 'start', 'report_intent'],
+    ['think-1', 'finish', 'report_intent'],
+  ]);
   assert.deepEqual(
     buildAcpPermissionResponse([{ optionId: 'r1', kind: 'reject_once' }], 'rejected'),
     { outcome: { outcome: 'selected', optionId: 'r1' } },

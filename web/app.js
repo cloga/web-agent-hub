@@ -2045,18 +2045,14 @@
     return removed;
   }
 
-  function removeRoomStream(sessionId, turnId, hostId = '') {
+  function removeRoomStream(sessionId, turnId, hostId = '', participantId = '') {
     let removed = false;
-    if (turnId && state.roomStreams.has(turnId)) {
-      state.roomStreams.delete(turnId);
-      removed = true;
-    } else if (hostId) {
-      for (const [k, entry] of state.roomStreams.entries()) {
-        if (entry && entry.sessionId === sessionId && entry.hostId === hostId) {
-          state.roomStreams.delete(k);
-          removed = true;
-        }
-      }
+    if (turnId) {
+      if (state.roomStreams.get(turnId)?.sessionId === sessionId) removed = state.roomStreams.delete(turnId);
+    } else if (participantId || hostId) {
+      const matches = [...state.roomStreams].filter(([, entry]) => entry?.sessionId === sessionId
+        && (participantId ? entry.participantId === participantId : entry.hostId === hostId));
+      if (matches.length === 1) removed = state.roomStreams.delete(matches[0][0]);
     }
     if (sessionId) {
       const remaining = countLiveRoomStreams(sessionId);
@@ -13964,7 +13960,7 @@
         } else {
           clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId, terminal: terminalTrace });
         }
-        removeRoomStream(targetSid, env.turnId, env.hostId);
+        removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
         if (targetSid) {
           state.sessionAttention.delete(targetSid);
           markSessionUnread(targetSid);
@@ -13972,7 +13968,7 @@
         sidebarDirty = true;
       } else if (env.type === 'turn.error') {
         clearSessionStream(targetSid, { expectedTurnId: env.turnId });
-        removeRoomStream(targetSid, env.turnId, env.hostId);
+        removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
         if (targetSid) {
           state.sessionAttention.set(targetSid, { kind: 'error', label: '执行出错，需关注' });
           markSessionUnread(targetSid);
@@ -14322,7 +14318,7 @@
       if (activeIsRoom) {
         retireTraceTurn(targetSid, env.turnId);
         rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), terminalTrace);
-        removeRoomStream(targetSid, env.turnId, env.hostId);
+        removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
       } else {
         clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId, terminal: terminalTrace });
       }
@@ -14350,7 +14346,7 @@
         : null;
       if (activeIsRoom) {
         retireTraceTurn(targetSid, env.turnId);
-        removeRoomStream(targetSid, env.turnId, env.hostId);
+        removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
       } else {
         clearSessionStream(targetSid, { expectedTurnId: env.turnId });
       }

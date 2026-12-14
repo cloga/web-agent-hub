@@ -1,5 +1,5 @@
 const TRACE_LIMIT = 80;
-const ID_LIMIT = 4096;
+export const TOOL_TRACE_ID_LIMIT = 4096;
 
 function eventTime(value) {
   const at = typeof value === 'string' && value ? Date.parse(value) : value;
@@ -18,7 +18,7 @@ export class ToolTrace {
     const { id, phase, success } = event;
     const name = typeof event.name === 'string' && /^[\w.:-]{1,80}$/.test(event.name) ? event.name : '';
     let row = this.#calls.get(id);
-    if (!row && (typeof id !== 'string' || !id.trim() || id.length > 256 || this.#calls.size >= ID_LIMIT)) {
+    if (!row && (typeof id !== 'string' || !id.trim() || id.length > 256 || this.#calls.size >= TOOL_TRACE_ID_LIMIT)) {
       if (name !== 'report_intent' && !this.#incomplete) {
         this.#incomplete = true;
         this.#revision++;

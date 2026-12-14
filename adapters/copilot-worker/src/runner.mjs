@@ -18,6 +18,7 @@ import { withAbortSignal } from '../../shared/abortable.mjs';
 import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
+import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -941,6 +942,7 @@ export function createCopilotRunner({
     let acceptingPromptOutput = false;
     let sawToolSinceLastText = false;
     let lastAcpThoughtHintAt = 0;
+    const acpToolNames = new Map();
 
     if (typeof onTool === 'function') onTool('正在启动 Copilot CLI…');
 
@@ -1039,10 +1041,14 @@ export function createCopilotRunner({
           const title = sanitizeRelayText(u.title || u.kind || '工具', 120);
           const status = String(u.status || '').toLowerCase();
           if (title) {
+            const id = getToolCallId({ toolCallId: u.toolCallId });
+            const candidate = u.kind === 'think' ? 'report_intent' : u.name || u.kind;
+            const name = acpToolNames.get(id)
+              || (typeof candidate === 'string' && /^[\w.:-]{1,80}$/.test(candidate) ? candidate : undefined);
+            if (id && name && acpToolNames.size < TOOL_TRACE_ID_LIMIT) acpToolNames.set(id, name);
             const terminal = status === 'completed' || status === 'failed';
             const lifecycle = terminal || status === 'in_progress'
-              ? { id: u.toolCallId, phase: terminal ? 'finish' : 'start',
-                name: u.kind === 'think' ? 'report_intent' : u.name || u.kind,
+              ? { id, phase: terminal ? 'finish' : 'start', name,
                 ...(terminal ? { success: status === 'completed' } : {}) } : undefined;
             if (status === 'completed') onTool(`${title} 完成，正在分析结果…`, lifecycle);
             else if (status === 'failed') onTool(`${title} 执行失败，正在调整…`, lifecycle);
