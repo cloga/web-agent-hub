@@ -121,8 +121,9 @@ test('Copilot management round trip needs neither a live model nor alternate ada
   const priorMembers = process.env.HUB_MEMBERS_JSON;
   process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'family' }]);
   try { await probeReceiver.receive(messages[1].body); } finally { process.env.HUB_MEMBERS_JSON = priorMembers; }
+  await probeReceiver.receive(messages[1].body);
   assert.equal(probes, 1);
-  assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId: next.jsonBody.operationId }))).jsonBody.status, 'pending');
+  assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId: next.jsonBody.operationId }))).jsonBody.status, 'revoked');
   await store.saveAgentNode({ agentId: 'pc', adapterType: 'dsh' });
   assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId: next.jsonBody.operationId }))).status, 404);
 });
@@ -572,6 +573,29 @@ test('Copilot result committed by storage after expiry is not published', async 
   const result = await copilotAuth.finishProbe(hostRequest({ operationId, startedAt, status: 'reported_authenticated' }));
   assert.equal(result.status, 409);
   assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).jsonBody.status, 'expired');
+});
+
+test('Copilot claim is denied if the target loses eligibility during the storage write', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  store.sessionsTable = tableMock();
+  store._ensureInit = async () => {};
+  const table = store.sessionsTable;
+  const originalUpdate = table.updateEntity;
+  table.updateEntity = async (row, mode, options) => {
+    const record = JSON.parse(row.payloadJson);
+    if (record.claimed && record.state.status === 'pending') {
+      await store.upsertHost({ hostId: 'pc', copilotAuthProbe: false });
+    }
+    return originalUpdate(row, mode, options);
+  };
+  const start = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  const { operationId } = start.jsonBody;
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 409);
+  await store.upsertHost({ hostId: 'pc', copilotAuthProbe: true });
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 409);
+  assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).jsonBody.status, 'revoked');
 });
 
 test('Azure config patches preserve both fields when two tabs write concurrently', async () => {
