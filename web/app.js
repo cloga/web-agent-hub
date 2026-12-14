@@ -583,7 +583,11 @@
     smSettingsHostHint: document.getElementById('sm-settings-host-hint'),
     smSettingsModelSelect: document.getElementById('sm-settings-model-select'),
     smSettingsModelHint: document.getElementById('sm-settings-model-hint'),
-    smBehaviorReasoningSelect: document.getElementById('sm-behavior-reasoning-select'),
+    smReasoningPicker: document.getElementById('sm-reasoning-picker'),
+    smReasoningBtn: document.getElementById('sm-reasoning-btn'),
+    smReasoningBtnLabel: document.getElementById('sm-reasoning-btn-label'),
+    smReasoningMenu: document.getElementById('sm-reasoning-menu'),
+    smReasoningOnceToggle: document.getElementById('sm-reasoning-once-toggle'),
     smBehaviorLocalEditSelect: document.getElementById('sm-behavior-local-edit-select'),
     smBehaviorDelegationSelect: document.getElementById('sm-behavior-delegation-select'),
     smBehaviorVerificationSelect: document.getElementById('sm-behavior-verification-select'),
@@ -3353,6 +3357,7 @@
       }
       if (els.smLedgerBtn) els.smLedgerBtn.classList.add('hidden');
       if (els.smPolicyBtn) els.smPolicyBtn.classList.add('hidden');
+      renderSuperMasterReasoningPicker();
       renderHostUpdateBanner(null);
       renderDevicesUpdateBadge();
       if (els.modelSelect) { els.modelSelect.classList.add('hidden'); els.modelSelect.textContent = ''; }
@@ -3375,6 +3380,7 @@
     if (els.roomMembersBtn) els.roomMembersBtn.classList.add('hidden');
     if (els.smLedgerBtn) els.smLedgerBtn.classList.toggle('hidden', !isSmActive);
     if (els.smPolicyBtn) els.smPolicyBtn.classList.toggle('hidden', !isSmActive);
+    renderSuperMasterReasoningPicker();
     renderRoomContextBanner(null);
     renderRoomBatchBanner(null);
 
@@ -4543,6 +4549,12 @@
     return actions;
   }
 
+  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'machines', 'rooms', 'game-room']);
+
+  function orderSidebarSections(sections) {
+    return SIDEBAR_SECTION_ORDER.map((key) => sections[key]);
+  }
+
   function renderSessions() {
     if (state.activeSidebarDrag) {
       state.pendingSessionRender = true;
@@ -4650,7 +4662,6 @@
     smCard.appendChild(smTop);
 
     smSec.appendChild(smCard);
-    els.sessionList.appendChild(smSec);
 
     // Top-level collapsible category: 「Agent 游戏房」 (contains individual game entities like 《谁是卧底》)
     const grState = state.gameRoom;
@@ -4842,7 +4853,6 @@
       gameEntityList.appendChild(group);
     }
     gameNavSec.appendChild(gameEntityList);
-    els.sessionList.appendChild(gameNavSec);
 
     const roomSessions = state.sessions
       .filter((s) => s.kind === 'room')
@@ -5000,7 +5010,6 @@
     if (!state.roomsCollapsed) {
       roomSec.appendChild(roomList);
     }
-    els.sessionList.appendChild(roomSec);
 
     const groupedHosts = hosts.filter((h) => h.online || Boolean(normalizeMachineKey(h.machine)));
     const unlinkedOfflineHosts = hosts.filter((h) => !h.online && !normalizeMachineKey(h.machine));
@@ -6142,7 +6151,14 @@
       }
       machinesSec.appendChild(machinesList);
     }
-    els.sessionList.appendChild(machinesSec);
+    for (const section of orderSidebarSections({
+      'super-master': smSec,
+      'game-room': gameNavSec,
+      rooms: roomSec,
+      machines: machinesSec,
+    })) {
+      els.sessionList.appendChild(section);
+    }
 
     if (unlinkedOfflineHosts.length > 0) {
       const offlineSection = document.createElement('div');
@@ -8224,6 +8240,8 @@
     lastSyncAt: 0,
     syncing: false,
     inbox: null,
+    turnReasoningOverride: '',
+    reasoningSaving: false,
     delegatedWorkOrders: [],
     activeWorkOrders: [],
     pendingVerifications: [],
@@ -8292,6 +8310,157 @@
       els.smPolicyBadge.textContent = String(guards);
       els.smPolicyBadge.classList.toggle('hidden', guards <= 0);
     }
+    renderSuperMasterReasoningPicker();
+  }
+
+  const SM_REASONING_LABELS = Object.freeze({
+    adaptive: '⚡ 动态',
+    xhigh: '🔒 极高',
+    high: '🔒 高',
+    medium: '🔒 中',
+    low: '🔒 低',
+    auto: '默认',
+  });
+
+  const SM_EFFORT_TIER_TEXT = Object.freeze({
+    xhigh: '极高',
+    high: '高',
+    medium: '中',
+    low: '低',
+    auto: '默认',
+  });
+
+  function formatReasoningBadge(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    const eff = String(meta.effectiveEffort || meta.requestedEffort || '').trim().toLowerCase();
+    if (!eff || !Object.hasOwn(SM_EFFORT_TIER_TEXT, eff)) return null;
+    const mode = String(meta.selectedMode || meta.policyMode || '').trim().toLowerCase();
+    const isAdaptive = mode === 'adaptive';
+    const isFallback = meta.effortFallback === true;
+    const isOnce = meta.isOneTurnOverride === true;
+    const prefix = isFallback || eff === 'auto' ? '' : (isAdaptive ? '⚡ ' : '🔒 ');
+    const core = `${prefix}${SM_EFFORT_TIER_TEXT[eff]}`;
+    const suffixes = [];
+    if (isOnce) suffixes.push('仅本轮');
+    if (isFallback) suffixes.push('已降级');
+    const text = suffixes.length ? `${core} · ${suffixes.join(' · ')}` : core;
+    const titleParts = [`实际生效推理深度：${SM_EFFORT_TIER_TEXT[eff]}`];
+    if (mode && SM_REASONING_LABELS[mode]) titleParts.push(`策略：${SM_REASONING_LABELS[mode]}`);
+    if (isOnce) titleParts.push('仅本轮覆写');
+    if (meta.classifiedTier && SM_EFFORT_TIER_TEXT[meta.classifiedTier]) {
+      titleParts.push(`分类器建议：${SM_EFFORT_TIER_TEXT[meta.classifiedTier]}`);
+    }
+    if (isFallback) titleParts.push('模型不支持该档位，已自动降级');
+    return { text, title: titleParts.join(' · ') };
+  }
+
+  function closeSuperMasterReasoningMenu() {
+    if (els.smReasoningMenu) els.smReasoningMenu.classList.add('hidden');
+    if (els.smReasoningBtn) els.smReasoningBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function renderSuperMasterReasoningPicker() {
+    if (!els.smReasoningPicker || !els.smReasoningBtn || !els.smReasoningBtnLabel) return;
+    const active = getActiveSession();
+    const isSm = Boolean(active && active.isSuperMaster && !(state.gameRoom && state.gameRoom.active));
+    els.smReasoningPicker.classList.toggle('hidden', !isSm);
+    if (!isSm) {
+      closeSuperMasterReasoningMenu();
+      return;
+    }
+    const policyEffort = (smPanelState.policy && smPanelState.policy.reasoningEffort) || 'high';
+    const override = smPanelState.turnReasoningOverride || '';
+    const current = override || policyEffort;
+    const baseLabel = SM_REASONING_LABELS[current] || SM_REASONING_LABELS.high;
+    els.smReasoningBtnLabel.textContent = override ? `${baseLabel} · 本轮` : baseLabel;
+    els.smReasoningBtn.classList.toggle('is-override', Boolean(override));
+    els.smReasoningBtn.disabled = Boolean(smPanelState.reasoningSaving);
+    els.smReasoningBtn.title = override
+      ? `仅本轮覆写：${baseLabel}（发后自动恢复持久化策略：${SM_REASONING_LABELS[policyEffort] || policyEffort}）`
+      : `Super Master 推理深度（持久化策略：${baseLabel}）`;
+    if (els.smReasoningOnceToggle) {
+      els.smReasoningOnceToggle.checked = Boolean(override) || els.smReasoningOnceToggle.checked;
+    }
+    if (els.smReasoningMenu) {
+      els.smReasoningMenu.querySelectorAll('.composer-reasoning-option').forEach((opt) => {
+        const val = opt.getAttribute('data-effort');
+        opt.setAttribute('aria-checked', String(val === current));
+      });
+    }
+  }
+
+  async function persistSuperMasterReasoningEffort(nextEffort) {
+    const valid = Object.hasOwn(SM_REASONING_LABELS, nextEffort);
+    if (!valid || smPanelState.reasoningSaving) return;
+    const prevPolicy = smPanelState.policy ? JSON.parse(JSON.stringify(smPanelState.policy)) : null;
+    const base = prevPolicy || {
+      reasoningEffort: 'high',
+      localEditPolicy: 'orchestrate_only',
+      delegationMode: 'strict',
+      verificationMode: 'strict',
+      actionRules: {},
+      customGuards: [],
+      capabilityPacks: [],
+    };
+    smPanelState.reasoningSaving = true;
+    smPanelState.turnReasoningOverride = '';
+    if (els.smReasoningOnceToggle) els.smReasoningOnceToggle.checked = false;
+    smPanelState.policy = { ...base, reasoningEffort: nextEffort };
+    if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = nextEffort;
+    renderSuperMasterReasoningPicker();
+    try {
+      const data = await api('/api/super-master/policy', {
+        method: 'PUT',
+        body: JSON.stringify({
+          reasoningEffort: nextEffort,
+          localEditPolicy: base.localEditPolicy || 'orchestrate_only',
+          delegationMode: base.delegationMode || 'strict',
+          verificationMode: base.verificationMode || 'strict',
+          actionRules: base.actionRules || {},
+          customGuards: Array.isArray(base.customGuards) ? base.customGuards : [],
+          capabilityPacks: Array.isArray(base.capabilityPacks) ? base.capabilityPacks : [],
+        }),
+      });
+      if (data && data.policy) {
+        smPanelState.policy = data.policy;
+        if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = data.policy.reasoningEffort;
+        smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
+      }
+    } catch (err) {
+      if (prevPolicy) {
+        smPanelState.policy = prevPolicy;
+        if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = prevPolicy.reasoningEffort;
+      }
+      showMsgActionToast((err && err.message) || '保存推理深度失败');
+    } finally {
+      smPanelState.reasoningSaving = false;
+      renderSuperMasterReasoningPicker();
+    }
+  }
+
+  async function loadSuperMasterPolicy() {
+    if (smPanelState.policyLoading) return smPanelState.policyLoadPromise;
+    smPanelState.policyLoading = true;
+    smPanelState.policyLoadPromise = (async () => {
+      try {
+        const data = await api('/api/super-master/policy');
+        if (data && data.policy) {
+          smPanelState.policy = data.policy;
+          if (!smPanelState.draftPolicy) {
+            smPanelState.draftPolicy = JSON.parse(JSON.stringify(data.policy));
+          } else {
+            smPanelState.draftPolicy.reasoningEffort = data.policy.reasoningEffort;
+          }
+          if (data.activeGuardCount !== undefined) {
+            smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
+          }
+          renderSuperMasterTopbarBadges();
+        }
+      } finally {
+        smPanelState.policyLoading = false;
+      }
+    })();
+    return smPanelState.policyLoadPromise;
   }
 
   async function loadSuperMasterPanelState({ afterBulk = false } = {}) {
@@ -8512,9 +8681,6 @@
   function renderSuperMasterPolicyForm() {
     if (!els.smPolicyActionsList || !els.smPolicyCustomList) return;
     const draft = smPanelState.draftPolicy || smPanelState.policy;
-    if (els.smBehaviorReasoningSelect) {
-      els.smBehaviorReasoningSelect.value = (draft && draft.reasoningEffort) || 'high';
-    }
     if (els.smBehaviorLocalEditSelect) {
       els.smBehaviorLocalEditSelect.value = (draft && draft.localEditPolicy) || 'orchestrate_only';
     }
@@ -8940,7 +9106,7 @@
       const data = await api('/api/super-master/policy', {
         method: 'PUT',
         body: JSON.stringify({
-          reasoningEffort: smPanelState.draftPolicy.reasoningEffort || 'high',
+          reasoningEffort: (smPanelState.policy && smPanelState.policy.reasoningEffort) || smPanelState.draftPolicy.reasoningEffort || 'high',
           localEditPolicy: smPanelState.draftPolicy.localEditPolicy || 'orchestrate_only',
           delegationMode: smPanelState.draftPolicy.delegationMode || 'strict',
           verificationMode: smPanelState.draftPolicy.verificationMode || 'strict',
@@ -9046,7 +9212,6 @@
       smPanelState.draftPolicy[key] = String(el.value || fallback).trim();
     });
   }
-  bindSuperMasterBehaviorSelect(els.smBehaviorReasoningSelect, 'reasoningEffort', 'high');
   bindSuperMasterBehaviorSelect(els.smBehaviorLocalEditSelect, 'localEditPolicy', 'orchestrate_only');
   bindSuperMasterBehaviorSelect(els.smBehaviorDelegationSelect, 'delegationMode', 'strict');
   bindSuperMasterBehaviorSelect(els.smBehaviorVerificationSelect, 'verificationMode', 'strict');
@@ -9061,7 +9226,7 @@
       smPanelState.draftPolicy = {
         version: 1,
         defaultDecision: 'allow',
-        reasoningEffort: 'high',
+        reasoningEffort: (smPanelState.policy && smPanelState.policy.reasoningEffort) || 'high',
         localEditPolicy: 'orchestrate_only',
         delegationMode: 'strict',
         verificationMode: 'strict',
@@ -9532,6 +9697,45 @@
     textEl.textContent = String((msg && msg.content) || '').trim();
     strip.appendChild(textEl);
     row.appendChild(strip);
+
+    const activeSessionId = state.activeSessionId;
+    const readonly = isReadonlyWatchSession(getActiveSession());
+    const paused = state.queuePausedMap?.get(activeSessionId) || null;
+    const isFailedSystem = Boolean(msg && msg.role === 'system' && msg.status === 'failed' && msg.turnId);
+    const meta = msg && msg.recoveryMeta && typeof msg.recoveryMeta === 'object' ? msg.recoveryMeta : null;
+    const matchesPaused = Boolean(paused && paused.interruptedTurnId && paused.interruptedTurnId === msg.turnId);
+    const showResume = isFailedSystem && !readonly
+      && (matchesPaused || (meta && meta.canResume !== false && meta.reason !== 'pre_start_auto_retry'));
+    if (showResume) {
+      const actions = document.createElement('div');
+      actions.className = 'system-event-actions';
+      const recovering = Boolean(state.queueRecovering?.has(activeSessionId));
+      const resumeBtn = document.createElement('button');
+      resumeBtn.type = 'button';
+      resumeBtn.className = 'queue-recover-btn queue-recover-btn-primary';
+      resumeBtn.dataset.queueRecover = 'resume_interrupted';
+      resumeBtn.textContent = recovering ? '正在恢复…' : '继续刚才那条';
+      resumeBtn.disabled = recovering;
+      resumeBtn.addEventListener('click', () => {
+        recoverSessionQueue(activeSessionId, 'resume_interrupted', msg.turnId);
+      });
+      actions.appendChild(resumeBtn);
+
+      const hasQueued = state.queuedTurns.some((q) => q.sessionId === activeSessionId);
+      if (matchesPaused || (meta?.paused && hasQueued)) {
+        const skipBtn = document.createElement('button');
+        skipBtn.type = 'button';
+        skipBtn.className = 'queue-recover-btn';
+        skipBtn.dataset.queueRecover = 'skip_and_continue';
+        skipBtn.textContent = '跳过并继续后续队列';
+        skipBtn.disabled = recovering;
+        skipBtn.addEventListener('click', () => {
+          recoverSessionQueue(activeSessionId, 'skip_and_continue', msg.turnId);
+        });
+        actions.appendChild(skipBtn);
+      }
+      row.appendChild(actions);
+    }
     return row;
   }
 
@@ -10535,6 +10739,17 @@
         }
 
         if (!isUser) {
+          const activeSmForMeta = getActiveSession();
+          if (activeSmForMeta && activeSmForMeta.isSuperMaster && m.reasoningMeta) {
+            const badge = formatReasoningBadge(m.reasoningMeta);
+            if (badge) {
+              const badgeEl = document.createElement('span');
+              badgeEl.className = 'msg-reasoning-meta';
+              badgeEl.textContent = badge.text;
+              badgeEl.title = badge.title;
+              actions.appendChild(badgeEl);
+            }
+          }
           const durationMs = resolveMessageDurationMs(m, turnBundle);
           if (durationMs !== null) {
             const durText = formatTurnDuration(durationMs, { live: false });
@@ -10933,7 +11148,11 @@
 
   function applyQueueSnapshot(snapshot) {
     state.queueLocks ||= new Map();
+    state.queuePausedMap ||= new Map();
+    const prevPaused = state.queuePausedMap.get(snapshot.sessionId) || null;
+    const nextPaused = snapshot.queuePaused || null;
     state.queueLocks.set(snapshot.sessionId, snapshot.editLock);
+    state.queuePausedMap.set(snapshot.sessionId, nextPaused);
     state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId)
       .concat(snapshot.queuedTurns.map((item) => ({ ...item, sessionId: snapshot.sessionId })));
     if (snapshot.sessionId !== state.activeSessionId) return;
@@ -10947,8 +11166,38 @@
       }
     }
     renderQueueBanner();
+    if (JSON.stringify(prevPaused) !== JSON.stringify(nextPaused) && typeof renderMessages === 'function') {
+      renderMessages();
+    }
     if (snapshot.queueError) queueEditError(`队列暂停：${typeof snapshot.queueError === 'string'
       ? snapshot.queueError : snapshot.queueError.message || '宿主机暂不可用，请稍后重试。'}`);
+  }
+
+  async function recoverSessionQueue(sessionId, action, turnId = '') {
+    if (!sessionId) return;
+    const session = state.sessions.find((item) => item.sessionId === sessionId);
+    if (isReadonlyWatchSession(session)) {
+      queueEditError('只读观战会话不能恢复或修改队列。');
+      return;
+    }
+    state.queueRecovering ||= new Set();
+    if (state.queueRecovering.has(sessionId)) return;
+    state.queueRecovering.add(sessionId);
+    renderQueueBanner();
+    renderMessages();
+    try {
+      await serverQueue.recover(sessionId, action, { turnId });
+      await refreshQueue(sessionId);
+      if (state.activeSessionId === sessionId) {
+        await loadMessages(sessionId, { isPoll: true }).catch(() => {});
+      }
+    } catch (err) {
+      queueEditError(`恢复队列失败：${err && err.message ? err.message : '请稍后重试'}`);
+    } finally {
+      state.queueRecovering.delete(sessionId);
+      renderQueueBanner();
+      renderMessages();
+    }
   }
 
   function queueEditError(message) {
@@ -11062,18 +11311,21 @@
     draggedQueueItem = null;
     const list = state.queuedTurns.filter((q) => q.sessionId === state.activeSessionId);
     const readonly = isReadonlyWatchSession(getActiveSession());
+    const queuePaused = state.queuePausedMap?.get(state.activeSessionId) || null;
+    const recovering = Boolean(state.queueRecovering?.has(state.activeSessionId));
     const lock = state.queueLocks?.get(state.activeSessionId);
     const remotelyEditing = lock && lock.lockToken !== serverQueue.lockToken
       && new Date(lock.expiresAt).getTime() > Date.now() && !queueEdit;
     if (queueEdit?.sessionId === state.activeSessionId && !list.some((item) => item.id === queueEdit.itemId)) {
       list.push(queueEdit.item);
     }
+    const singleItem = list.length === 1;
     const oldEditor = els.queueBanner.querySelector('.queue-edit-input');
     const restoreFocus = oldEditor && document.activeElement === oldEditor;
     const selection = restoreFocus ? [oldEditor.selectionStart, oldEditor.selectionEnd] : null;
     const scrollTop = els.queueBanner.querySelector('.queue-list')?.scrollTop || 0;
     const editing = QueueManager.isQueueEditing(list, state.activeSessionId, state.editingQueueItemId);
-    const collapsed = state.queueCollapsed && !editing;
+    const collapsed = state.queueCollapsed && !editing && !queuePaused;
     const editingIndex = list.findIndex((item) => item.id === state.editingQueueItemId);
     const oldRow = oldEditor?.closest('.queue-item');
     const preservedRow = editing && oldRow?.dataset.queueId === state.editingQueueItemId ? oldRow : null;
@@ -11081,12 +11333,13 @@
     if (preservedRow) {
       // Keep the live editor attached so polling cannot interrupt IME composition or undo.
       els.queueBanner.querySelector('.queue-header')?.remove();
+      els.queueBanner.querySelector('.queue-paused-bar')?.remove();
       Array.from(oldContainer.children).forEach((row) => { if (row !== preservedRow) row.remove(); });
     } else {
       els.queueBanner.textContent = '';
     }
     els.queueBanner.classList.toggle('queue-collapsed', collapsed);
-    els.queueBanner.classList.toggle('queue-paused', editing);
+    els.queueBanner.classList.toggle('queue-paused', editing || Boolean(queuePaused));
     if (list.length === 0) {
       els.queueBanner.classList.add('hidden');
       return;
@@ -11105,6 +11358,19 @@
       return btn;
     }
 
+    function steerButton(item, idx, label) {
+      const btn = button(label, `立即插队第 ${idx + 1} 条`, async () => {
+        try {
+          await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
+          await refreshQueue(item.sessionId);
+          if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
+        } catch (err) { alert(`插队发送失败：${err.message}`); }
+      });
+      btn.classList.add('queue-mini-btn-accent');
+      btn.disabled ||= editing;
+      return btn;
+    }
+
     const header = document.createElement('div');
     header.className = 'queue-header';
     const heading = document.createElement('span');
@@ -11113,11 +11379,14 @@
     const preview = document.createElement('span');
     preview.className = 'queue-preview';
     preview.textContent = editing ? '编辑中已暂停自动发送'
+      : queuePaused ? QueueManager.formatQueuePausedReason(queuePaused)
       : remotelyEditing ? '其他窗口正在编辑，已暂停自动发送' : `#1 ${QueueManager.summarizeQueuedTurn(list[0])}`;
     preview.title = preview.textContent;
     preview.setAttribute('role', 'status');
     header.append(heading, preview);
-    if (list.length >= 2) {
+    if (collapsed) {
+      header.appendChild(steerButton(list[0], 0, '⚡ 插队'));
+    } else if (list.length >= 2) {
       header.appendChild(button('清空', '清空当前会话队列', async () => {
         if (!confirm(`清空当前会话的 ${list.length} 条排队消息？`)) return;
         const sessionId = state.activeSessionId;
@@ -11142,32 +11411,68 @@
     toggle.setAttribute('aria-controls', 'queue-list');
     header.appendChild(toggle);
     els.queueBanner.insertBefore(header, els.queueBanner.firstChild);
+    if (queuePaused) {
+      const pausedBar = document.createElement('div');
+      pausedBar.className = 'queue-paused-bar';
+      pausedBar.setAttribute('role', 'status');
+      const info = document.createElement('span');
+      info.className = 'queue-paused-info';
+      const baseReason = QueueManager.formatQueuePausedReason(queuePaused);
+      info.textContent = queuePaused.errorSummary
+        ? `${baseReason}（${queuePaused.errorSummary.slice(0, 90)}）`
+        : baseReason;
+      pausedBar.appendChild(info);
+      if (!readonly) {
+        const actions = document.createElement('div');
+        actions.className = 'queue-paused-actions';
+        const resumeBtn = document.createElement('button');
+        resumeBtn.type = 'button';
+        resumeBtn.className = 'queue-recover-btn queue-recover-btn-primary';
+        resumeBtn.dataset.queueRecover = 'resume_interrupted';
+        resumeBtn.textContent = recovering ? '正在恢复…' : '继续刚才那条';
+        resumeBtn.disabled = recovering || editing || remotelyEditing;
+        resumeBtn.addEventListener('click', () => {
+          recoverSessionQueue(state.activeSessionId, 'resume_interrupted', queuePaused.interruptedTurnId || '');
+        });
+        const skipBtn = document.createElement('button');
+        skipBtn.type = 'button';
+        skipBtn.className = 'queue-recover-btn';
+        skipBtn.dataset.queueRecover = 'skip_and_continue';
+        skipBtn.textContent = '跳过并继续后续队列';
+        skipBtn.disabled = recovering || editing || remotelyEditing;
+        skipBtn.addEventListener('click', () => {
+          recoverSessionQueue(state.activeSessionId, 'skip_and_continue', queuePaused.interruptedTurnId || '');
+        });
+        actions.append(resumeBtn, skipBtn);
+        pausedBar.appendChild(actions);
+      }
+      header.after(pausedBar);
+    }
     const container = oldContainer || document.createElement('div');
     container.id = 'queue-list';
     container.className = 'queue-list';
     container.hidden = collapsed;
     if (!oldContainer) els.queueBanner.appendChild(container);
-    list.forEach((item, idx) => {
-      if (preservedRow && item.id === state.editingQueueItemId) {
-        preservedRow.querySelector('.queue-item-badge').textContent = `#${idx + 1}`;
-        oldEditor.setAttribute('aria-label', `编辑排队消息 #${idx + 1}`);
-        preservedRow.querySelectorAll('.queue-item-actions button').forEach((btn) => {
-          btn.title = btn.title.replace(/第 \d+ 条/, `第 ${idx + 1} 条`);
-          btn.setAttribute('aria-label', btn.title);
-        });
-        return;
-      }
-      const row = document.createElement('div');
-      row.className = 'queue-item';
-      row.dataset.queueId = item.id;
-      row.tabIndex = -1;
-      const isEditing = state.editingQueueItemId === item.id;
+
+    function addQueueSorting(row, actions, item, idx) {
       const handle = document.createElement('span');
       handle.className = 'queue-drag-handle';
       handle.textContent = '⋮⋮';
       handle.title = editing ? '编辑时暂停拖拽' : '拖拽排序；也可使用上移和下移按钮';
       handle.draggable = !editing && !readonly && !remotelyEditing;
       handle.setAttribute('aria-hidden', 'true');
+      row.prepend(handle);
+      const sortButtons = [
+        button('↑', `上移第 ${idx + 1} 条`, () => moveQueueItem(item, idx - 1)),
+        button('↓', `下移第 ${idx + 1} 条`, () => moveQueueItem(item, idx + 1)),
+        button('⇡', `置顶第 ${idx + 1} 条`, () => moveQueueItem(item, 0)),
+      ];
+      sortButtons.forEach((btn, index) => {
+        btn.classList.add('queue-sort-btn');
+        btn.disabled ||= editing || (index === 1 ? idx === list.length - 1 : idx === 0);
+      });
+      actions.prepend(...sortButtons);
+      if (!handle.draggable) return;
       handle.addEventListener('dragstart', (event) => {
         if (editing || readonly || remotelyEditing) { event.preventDefault(); return; }
         draggedQueueItem = { id: item.id, sessionId: item.sessionId };
@@ -11208,6 +11513,29 @@
         draggedQueueItem = null;
         moveQueueItem(moved, target);
       });
+    }
+
+    list.forEach((item, idx) => {
+      if (preservedRow && item.id === state.editingQueueItemId) {
+        if (preservedRow.classList.toggle('queue-item-single', singleItem)) {
+          preservedRow.querySelectorAll('.queue-drag-handle, .queue-sort-btn').forEach((el) => el.remove());
+        } else if (!preservedRow.querySelector('.queue-drag-handle')) {
+          addQueueSorting(preservedRow, preservedRow.querySelector('.queue-item-actions'), item, idx);
+        }
+        preservedRow.querySelector('.queue-item-badge').textContent = `#${idx + 1}`;
+        oldEditor.setAttribute('aria-label', `编辑排队消息 #${idx + 1}`);
+        preservedRow.querySelectorAll('.queue-item-actions button').forEach((btn) => {
+          btn.title = btn.title.replace(/第 \d+ 条/, `第 ${idx + 1} 条`);
+          btn.setAttribute('aria-label', btn.title);
+        });
+        return;
+      }
+      const row = document.createElement('div');
+      row.className = 'queue-item';
+      row.classList.toggle('queue-item-single', singleItem);
+      row.dataset.queueId = item.id;
+      row.tabIndex = -1;
+      const isEditing = state.editingQueueItemId === item.id;
 
       const badge = document.createElement('span');
       badge.className = 'queue-item-badge';
@@ -11220,22 +11548,8 @@
 
       const actions = document.createElement('div');
       actions.className = 'queue-item-actions';
-      const up = button('↑', `上移第 ${idx + 1} 条`, () => moveQueueItem(item, idx - 1));
-      up.disabled = idx === 0 || editing || readonly || remotelyEditing;
-      const down = button('↓', `下移第 ${idx + 1} 条`, () => moveQueueItem(item, idx + 1));
-      down.disabled = idx === list.length - 1 || editing || readonly || remotelyEditing;
-      const top = button('⇡', `置顶第 ${idx + 1} 条`, () => moveQueueItem(item, 0));
-      top.disabled = idx === 0 || editing || readonly || remotelyEditing;
       const edit = button('编辑', `编辑第 ${idx + 1} 条`, () => beginQueueEdit(item));
       edit.disabled = editing || readonly || remotelyEditing;
-      const steerNowBtn = button('⚡ 立即插队', `立即插队第 ${idx + 1} 条`, async () => {
-        try {
-          await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
-          await refreshQueue(item.sessionId);
-          if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
-        } catch (err) { alert(`插队发送失败：${err.message}`); }
-      });
-      steerNowBtn.disabled = editing || readonly || remotelyEditing;
       const cancelBtn = button('×', `移出队列第 ${idx + 1} 条`, async () => {
         const edit = queueEdit;
         try {
@@ -11248,8 +11562,9 @@
         }
       });
 
-      actions.append(up, down, top, edit, steerNowBtn, cancelBtn);
-      row.append(handle, badge, text, actions);
+      actions.append(edit, steerButton(item, idx, '⚡ 立即插队'), cancelBtn);
+      row.append(badge, text, actions);
+      if (!singleItem) addQueueSorting(row, actions, item, idx);
       if (isEditing) {
         row.classList.add('queue-item-editing');
         text.textContent = '';
@@ -12980,6 +13295,21 @@
     if (target.role !== 'system' && source.role === 'system') {
       ensureNext().role = 'system';
     }
+    if (!target.messageId && source.messageId) {
+      ensureNext().messageId = source.messageId;
+    }
+    if (!target.status && source.status) {
+      ensureNext().status = source.status;
+    }
+    if (!target.failurePhase && source.failurePhase) {
+      ensureNext().failurePhase = source.failurePhase;
+    }
+    if (typeof target.zeroSideEffect !== 'boolean' && typeof source.zeroSideEffect === 'boolean') {
+      ensureNext().zeroSideEffect = source.zeroSideEffect;
+    }
+    if (!target.recoveryMeta && source.recoveryMeta && typeof source.recoveryMeta === 'object') {
+      ensureNext().recoveryMeta = source.recoveryMeta;
+    }
     return next || target;
   }
 
@@ -13632,10 +13962,13 @@
         }
         const dupIdx = state.messages.findIndex(
           (m, idx) => (msg.messageId && m.messageId === msg.messageId)
+            || (msg.role === 'system' && msg.turnId && m.role === 'system' && m.turnId === msg.turnId)
             || (idx >= state.messages.length - 3 && isSameMessage(m, msg)),
         );
         if (dupIdx >= 0) {
-          state.messages[dupIdx] = mergeAttachmentFields(state.messages[dupIdx], msg);
+          state.messages[dupIdx] = msg.messageId && !state.messages[dupIdx].messageId
+            ? mergeAttachmentFields(msg, state.messages[dupIdx])
+            : mergeAttachmentFields(state.messages[dupIdx], msg);
         } else {
           const overlap = findTailAssistantOverlap(state.messages, msg);
           if (overlap.covered) {
@@ -13649,8 +13982,8 @@
             state.messages.push(msg);
           }
         }
-        if (msg.role === 'assistant') {
-          clearSessionStream(targetSid, { preserveTrace: true });
+        if (msg.role === 'assistant' || (msg.role === 'system' && msg.status === 'failed')) {
+          clearSessionStream(targetSid, { preserveTrace: msg.role === 'assistant' });
           renderStreamingControls();
           if (targetSid === state.activeSessionId) {
             refreshQueue(state.activeSessionId);
@@ -13954,13 +14287,16 @@
       const baseName = (errHost && errHost.displayName) || (errStream && errStream.displayName) || errHostId || 'Agent';
       const machineTag = errHost && errHost.machine ? ` · ${errHost.machine}` : '';
       const errAdapter = (errHost && errHost.adapterType) || (errStream && errStream.adapterType) || '';
-      state.messages.push({
-        role: 'assistant',
+      state.messages = QueueManager.upsertTurnErrorMessage(state.messages, {
+        role: 'system',
+        status: 'failed',
         turnId: env.turnId || '',
         ...(errHostId ? { senderId: errHostId } : {}),
         senderName: `${baseName}${machineTag}`,
         ...(errAdapter ? { senderAdapterType: errAdapter } : {}),
         ...(errStream && errStream.replyToTurnId ? { replyToTurnId: errStream.replyToTurnId } : {}),
+        ...(env.payload && env.payload.failurePhase ? { failurePhase: env.payload.failurePhase } : {}),
+        ...(env.payload && typeof env.payload.zeroSideEffect === 'boolean' ? { zeroSideEffect: env.payload.zeroSideEffect } : {}),
         content: `⚠️ ${(env.payload && env.payload.message) || '执行出错，请稍后重试。'}`,
       });
       renderMessages();
@@ -14181,6 +14517,7 @@
       loadRoomWorkOrders(sessionId).catch(() => {});
     } else if (known && known.isSuperMaster) {
       loadSuperMasterPanelState().catch(() => {});
+      loadSuperMasterPolicy().catch(() => {});
     }
     await connectRealtime();
     const activeAfterConnect = state.sessions.find((s) => s.sessionId === sessionId);
@@ -14306,7 +14643,7 @@
     if (data.session?.queuedTurns) serverQueue.accept({
       sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
       queueVersion: data.session.queueVersion, queueCollapsed: data.session.queueCollapsed,
-      queueError: data.session.queueError,
+      queueError: data.session.queueError, queuePaused: data.session.queuePaused || null,
     }, sessionId);
     if (
       requestSeq !== state.loadMessagesSeq
@@ -15862,6 +16199,7 @@
     }
     const active = getActiveSession();
     const inRoom = isRoomSession(active);
+    renderSuperMasterReasoningPicker();
     if (els.roomSubviewTabs) {
       els.roomSubviewTabs.classList.toggle('hidden', !inRoom);
     }
@@ -17062,6 +17400,10 @@
       state.autoScrollPinned = true;
       renderMessages({ forceScroll: true });
 
+      const activeForTurn = state.sessions.find((s) => s.sessionId === targetSessionId);
+      const turnReasoningOverride = (activeForTurn && activeForTurn.isSuperMaster && smPanelState.turnReasoningOverride)
+        ? smPanelState.turnReasoningOverride
+        : '';
       const data = await api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
         method: 'POST',
         body: JSON.stringify({
@@ -17072,8 +17414,14 @@
           model: state.selectedModel || undefined,
           executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
           deliveryMode,
+          ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
         }),
       });
+      if (turnReasoningOverride) {
+        smPanelState.turnReasoningOverride = '';
+        if (els.smReasoningOnceToggle) els.smReasoningOnceToggle.checked = false;
+        renderSuperMasterReasoningPicker();
+      }
       if (data.session && data.session.isSuperMaster) {
         rememberSuperMasterTransition(data.session, data.previousSession);
         if (data.session.sessionId !== targetSessionId) {
@@ -20313,6 +20661,53 @@
       repCard.appendChild(rGrid);
       shell.appendChild(repCard);
     }
+  }
+
+  if (els.smReasoningBtn && els.smReasoningMenu) {
+    els.smReasoningBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = els.smReasoningMenu.classList.contains('hidden');
+      if (willOpen) {
+        renderSuperMasterReasoningPicker();
+        els.smReasoningMenu.classList.remove('hidden');
+        els.smReasoningBtn.setAttribute('aria-expanded', 'true');
+      } else {
+        closeSuperMasterReasoningMenu();
+      }
+    });
+    els.smReasoningMenu.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const opt = e.target.closest('.composer-reasoning-option');
+      if (!opt) return;
+      const nextEffort = String(opt.getAttribute('data-effort') || '').trim().toLowerCase();
+      if (!Object.hasOwn(SM_REASONING_LABELS, nextEffort)) return;
+      const onceOnly = Boolean(els.smReasoningOnceToggle && els.smReasoningOnceToggle.checked);
+      closeSuperMasterReasoningMenu();
+      if (onceOnly) {
+        smPanelState.turnReasoningOverride = nextEffort;
+        renderSuperMasterReasoningPicker();
+      } else {
+        persistSuperMasterReasoningEffort(nextEffort).catch(() => {});
+      }
+    });
+    if (els.smReasoningOnceToggle) {
+      els.smReasoningOnceToggle.addEventListener('change', () => {
+        if (!els.smReasoningOnceToggle.checked && smPanelState.turnReasoningOverride) {
+          smPanelState.turnReasoningOverride = '';
+          renderSuperMasterReasoningPicker();
+        }
+      });
+    }
+    document.addEventListener('click', () => {
+      if (!els.smReasoningMenu.classList.contains('hidden')) {
+        closeSuperMasterReasoningMenu();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !els.smReasoningMenu.classList.contains('hidden')) {
+        closeSuperMasterReasoningMenu();
+      }
+    });
   }
 
   startFrontendVersionChecks();

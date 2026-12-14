@@ -65,11 +65,12 @@ for (const [kind, build] of promptBuilders) {
       configSnapshot: { executionMode: 'autopilot' },
       acceptanceCriteria: ['Preserve the application-specific behavior'],
     });
-    assert.match(prompt, /\[通用交付基线\]/);
+    assert.match(prompt, /<delivery_baseline>/);
     assert.match(prompt, /基于最新 origin\/main 在同仓隔离 worktree 开发/);
     assert.match(prompt, /不改主工作区或全局 `\.gitconfig`/);
     assert.match(prompt, /git fetch origin && git rebase origin\/main/);
-    assert.match(prompt, /node scripts\/verify-ci-local\.mjs/);
+    assert.match(prompt, /npm run verify:fast/);
+    assert.doesNotMatch(prompt, /node scripts\/verify-ci-local\.mjs/);
     assert.match(prompt, /可核验 commit\/PR、测试与部署证据/);
     assert.match(prompt, /核验云端 CI 与部署后清理临时 worktree 与分支/);
     if (kind === 'dispatch') assert.match(prompt, /1\. Preserve the application-specific behavior/);
@@ -78,7 +79,7 @@ for (const [kind, build] of promptBuilders) {
   for (const taskType of ['research', 'review']) {
     test(`workOrders ${kind} prompt: ${taskType} gets read-only evidence discipline`, () => {
       const prompt = build({ taskType, configSnapshot: { executionMode: 'autopilot' } });
-      assert.match(prompt, /\[通用交付基线\]\n只读交付/);
+      assert.match(prompt, /<delivery_baseline>\n只读交付/);
       assert.match(prompt, /严禁写源码或远端推送/);
       assert.match(prompt, /已核实事实、第三方报告与未知项/);
       assert.match(prompt, /文件路径或行号证据/);

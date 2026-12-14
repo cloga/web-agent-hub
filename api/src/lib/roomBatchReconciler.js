@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { reconcileMissedHandoffs } = require('./missedHandoffs');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadMembers } = require('./auth');
 const {
@@ -12,7 +13,8 @@ const {
   sessionGroup,
 } = require('./protocol');
 const { isWorkOrderTimeout } = require('./superMaster');
-const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal } = require('./leadTriage');
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, hasLeadTriageHandbackIntent,
+  hasAutonomyExhaustionSignal } = require('./leadTriage');
 const {
   VERIFIER_ROLE,
   notifyVerificationEscalation,
@@ -63,6 +65,7 @@ function createRoomBatchReconciler({
   triggerSuperMasterWorkOrderVerification,
   returnVerifierRework,
   wakeTriage,
+  reconcileFollowup,
   roomTimelineListLimit = 500,
 }) {
   function pickRandomLeadHost(participants, hostMap, { excludeHostId = '', participantConfigs = {} } = {}) {
@@ -696,6 +699,12 @@ function createRoomBatchReconciler({
     if (typeof store.listWorkOrders === 'function') {
       for (const room of rooms) {
         const wos = await store.listWorkOrders(room.sessionId, 200, { includeAll: true });
+        try {
+          await reconcileMissedHandoffs({ store, room, orders: wos, nowMs, loadNodeAndHostMaps, wakeTriage,
+            resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup });
+        } catch (error) {
+          console.warn('[handoff] Page deferred', error.name);
+        }
         for (const wo of wos) {
           if (!wo || wo.stoppedAt || wo.verificationStatus === 'stopped') continue;
           if (!hostMap) {
@@ -704,9 +713,22 @@ function createRoomBatchReconciler({
           const next = wo.status === 'running'
             ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
             : wo;
+          const runFollowupReconcile = async (targetOrder) => {
+            if (typeof reconcileFollowup === 'function' && targetOrder?.followupHook
+              && !['disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
+              await reconcileFollowup(store, targetOrder, nowMs);
+            }
+          };
           if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
           if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
             await wakeTriage(store, next);
+            continue;
+          }
+          if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+            // Only retry handbacks recorded by this flow; legacy rows are scan-only.
+            if (hasLeadTriageHandbackIntent(next) && next.triageParentHandbackLeaseUntil <= nowMs
+              && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')) await wakeTriage(store, next);
+            else await runFollowupReconcile(next);
             continue;
           }
           if (hasAutonomyExhaustionSignal(next)) {
@@ -715,7 +737,7 @@ function createRoomBatchReconciler({
           }
           if (next.dispatchedBySuperMasterSessionId) {
             if (isWorkOrderTimeout(next) && !next.supersededBy
-              && ['', 'implementation'].includes(next.taskType || next.configSnapshot?.taskType || '')
+              && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
               && next.configSnapshot?.executionMode !== 'readonly'
               && !(next.appends || []).some((append) => ['running', 'queued'].includes(append.status))) {
               await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
@@ -731,17 +753,17 @@ function createRoomBatchReconciler({
                 ok: true, actorType: 'host', member, hostId: next.verifierHostId,
                 delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: next.verifierHostId,
               });
-            } else if ((!['running', 'queued', 'retrying'].includes(next.status)
-              && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus))
-              || (next.verificationStatus === 'preparing' && Date.parse(next.verificationLeaseUntil || '') <= nowMs)) {
+            } else if (!['running', 'queued', 'retrying'].includes(next.status)
+              && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus)) {
               await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
-            } else if (['preparing', 'verifying'].includes(next.verificationStatus)) {
+            } else if (next.verificationStatus === 'verifying') {
               await reconcileVerificationRun({
                 store, workOrder: next, hosts: Array.from(hostMap.values()).map((h) => ({ ...h, online: isHostOnline(h, nowMs) })),
                 send: sendToGroup, nowMs, wakeTriage: (order) => wakeTriage(store, order),
               });
             }
           }
+          await runFollowupReconcile(next);
         }
       }
     }

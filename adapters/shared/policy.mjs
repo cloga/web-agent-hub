@@ -48,6 +48,9 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'stop_task',
   'verify_task',
   'read_session_reference',
+  'manage_task_followup',
+  'triage_reassign',
+  'triage_report_unresolved',
 ]);
 
 export function isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) {

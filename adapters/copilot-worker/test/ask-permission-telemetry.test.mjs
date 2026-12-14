@@ -83,8 +83,14 @@ function createMockSdkHarness(t, {
         },
         rpc: {
           mcp: {
+            listTools: async () => ({ tools: [{ name: 'list_issues' }] }),
             listConfigured: async () => ({
-              servers: Object.keys(options.mcpServers || {}).map((name) => ({ name, enabled: true })),
+              servers: [
+                ...Object.keys(options.mcpServers || {}),
+                ...(!this.options.cliArgs?.includes('--disable-builtin-mcps')
+                  ? ['github-mcp-server', 'githubiq'].filter((name) => !(options.disabledMcpServers || []).includes(name))
+                  : []),
+              ].map((name) => ({ name, enabled: true, source: 'builtin', live: { status: 'connected' } })),
             }),
           },
         },

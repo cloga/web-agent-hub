@@ -14,9 +14,14 @@ const ENTRY_POINTS = [
   'adapters/copilot-worker/src/supervisor.mjs',
 ];
 const RELEASE_SCRIPT = 'adapters/copilot-worker/scripts/build-release.mjs';
+const DSH_PACKAGE_FILE = 'adapters/dsh-plugin/package.json';
+const COPILOT_PACKAGE_FILE = 'adapters/copilot-worker/package.json';
+const BRIDGE_FILE = 'adapters/shared/bridge.mjs';
+const DSH_PATCH_FILE = 'adapters/dsh-plugin/cordis.patch.yml';
 const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
 export const PUBLIC_ROOT_COMMIT = '9e0a70a3f472e38c0f36276d7166b467cacdb1c6';
 const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?(?:\+([\w.-]+))?$/;
 
 export function collectRuntimeModules(repoRoot = ROOT, entryPoints = ENTRY_POINTS) {
   // V8 parses static imports/re-exports without linking or executing adapter code.
@@ -105,7 +110,7 @@ export function verifyAdapterVersions(repoRoot = ROOT) {
   for (const group of groups) {
     const packageVersion = JSON.parse(read(group.packageFile)).version;
     const values = [packageVersion, group.runtimeVersion, group.recommendedVersion];
-    if (values.some((value) => typeof value !== 'string' || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(value))
+    if (values.some((value) => typeof value !== 'string' || !SEMVER_RE.test(value))
       || new Set(values).size !== 1) {
       errors.push(`${group.adapter} version mismatch: ${group.packageFile}=${packageVersion}; ${group.runtimeFile}=${group.runtimeVersion}; ${hostsFile} RECOMMENDED_ADAPTER_VERSIONS[${group.adapter}]=${group.recommendedVersion}`);
     }
@@ -113,6 +118,210 @@ export function verifyAdapterVersions(repoRoot = ROOT) {
   }
   if (errors.length) throw new Error(errors.join('\n'));
   return versions;
+}
+
+function compareSemver(a, b) {
+  const ma = SEMVER_RE.exec(String(a || '').trim());
+  const mb = SEMVER_RE.exec(String(b || '').trim());
+  if (!ma || !mb) throw new Error(`Invalid semver comparison: ${a} vs ${b}`);
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(ma[i]) - Number(mb[i]);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  const preA = ma[4] || '';
+  const preB = mb[4] || '';
+  if (preA === preB) return 0;
+  if (!preA) return 1;
+  if (!preB) return -1;
+  const partsA = preA.split('.');
+  const partsB = preB.split('.');
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= partsA.length) return -1;
+    if (i >= partsB.length) return 1;
+    const pa = partsA[i];
+    const pb = partsB[i];
+    if (pa === pb) continue;
+    const na = /^\d+$/.test(pa);
+    const nb = /^\d+$/.test(pb);
+    if (na && nb) return Number(pa) > Number(pb) ? 1 : -1;
+    if (na !== nb) return na ? -1 : 1;
+    return pa > pb ? 1 : -1;
+  }
+  return 0;
+}
+
+function canonicalJsonWithoutVersion(raw) {
+  const sortKeys = (value) => {
+    if (Array.isArray(value)) return value.map(sortKeys);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.keys(value).sort().map((k) => [k, sortKeys(value[k])]));
+    }
+    return value;
+  };
+  const parsed = JSON.parse(raw);
+  delete parsed.version;
+  return JSON.stringify(sortKeys(parsed));
+}
+
+function normalizeLineEndings(text) {
+  return String(text || '').replace(/\r\n/g, '\n');
+}
+
+function isVersionMetadataOnlyChange(file, baselineText, currentText) {
+  if (baselineText === null || currentText === null) return false;
+  if (file === COPILOT_PACKAGE_FILE || file === DSH_PACKAGE_FILE) {
+    try {
+      return canonicalJsonWithoutVersion(baselineText) === canonicalJsonWithoutVersion(currentText);
+    } catch {
+      return false;
+    }
+  }
+  if (file === BRIDGE_FILE) {
+    const mask = (src) => normalizeLineEndings(src).replace(/\bversion\s*=\s*['"][^'"]+['"]/, "version = '__VERSION__'");
+    return mask(baselineText) === mask(currentText);
+  }
+  if (file === ENTRY_POINTS[0]) {
+    const mask = (src) => normalizeLineEndings(src).replace(
+      /(function readWorkerPackageVersion\(\)\s*\{[\s\S]*?\breturn\s+)(['"][^'"]+['"])(\s*;[\s\S]*?\n\})/,
+      "$1'__VERSION__'$3",
+    );
+    return mask(baselineText) === mask(currentText);
+  }
+  if (file === 'adapters/dsh-plugin/src/index.mjs') {
+    const mask = (src) => normalizeLineEndings(src).replace(/\bSHELL_VERSION\s*=\s*['"][^'"]+['"]/, "SHELL_VERSION = '__VERSION__'");
+    return mask(baselineText) === mask(currentText);
+  }
+  if (file === 'adapters/dsh-plugin/src/runtime.mjs') {
+    const mask = (src) => normalizeLineEndings(src).replace(/\bRUNTIME_VERSION\s*=\s*['"][^'"]+['"]/, "RUNTIME_VERSION = '__VERSION__'");
+    return mask(baselineText) === mask(currentText);
+  }
+  return false;
+}
+
+function collectDshPackagingFiles(repoRoot) {
+  const files = new Set([DSH_PACKAGE_FILE, DSH_PATCH_FILE]);
+  for (const relDir of ['adapters/dsh-plugin/src', 'adapters/shared']) {
+    const absDir = path.join(repoRoot, relDir);
+    if (!fs.existsSync(absDir)) continue;
+    for (const entry of fs.readdirSync(absDir)) {
+      if (entry.endsWith('.mjs')) files.add(`${relDir}/${entry}`);
+    }
+  }
+  return files;
+}
+
+function resolveRequiredBaseline(repoRoot, baseRef, git) {
+  if (/^0{40,64}$/.test(baseRef)) baseRef = '';
+  if (!fs.existsSync(path.join(repoRoot, '.git'))) {
+    throw new Error('Adapter version bump gate requires Git metadata and a comparable baseline commit.');
+  }
+  const head = gitResult(repoRoot, git, ['rev-parse', '--verify', 'HEAD']);
+  if (head.error?.code === 'ENOENT') {
+    throw new Error('Adapter version bump gate requires a readable Git executable.');
+  }
+  if (head.status !== 0) {
+    throw new Error('Adapter version bump gate requires a comparable HEAD commit.');
+  }
+  let baseline = baseRef;
+  if (!baseline) {
+    const mergeBase = gitResult(repoRoot, git, ['merge-base', 'origin/main', 'HEAD']);
+    baseline = mergeBase.status === 0 ? mergeBase.stdout.trim() : 'HEAD^';
+  }
+  const resolved = gitResult(repoRoot, git, ['rev-parse', '--verify', '--end-of-options', `${baseline}^{commit}`]);
+  if (resolved.status !== 0) {
+    throw new Error(`Adapter version bump baseline is not a valid commit: ${baseRef || baseline}`);
+  }
+  return resolved.stdout.trim();
+}
+
+export function verifyAdapterVersionBumps({
+  repoRoot = ROOT,
+  baseRef = process.env.REPO_GUARDRAILS_BASE || '',
+  git = 'git',
+} = {}) {
+  const currentVersions = verifyAdapterVersions(repoRoot);
+  const baseline = resolveRequiredBaseline(repoRoot, baseRef, git);
+
+  const readBaselineFile = (file) => {
+    const res = gitResult(repoRoot, git, ['show', `${baseline}:${file}`]);
+    return res.status === 0 ? res.stdout : null;
+  };
+  const readBaselineVersion = (file, adapter) => {
+    const raw = readBaselineFile(file);
+    if (raw === null) {
+      throw new Error(`Adapter version bump baseline ${baseline} is missing ${file} for ${adapter}`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(`Adapter version bump baseline ${baseline} has invalid JSON in ${file}`);
+    }
+    if (typeof parsed?.version !== 'string' || !SEMVER_RE.test(parsed.version)) {
+      throw new Error(`Adapter version bump baseline ${baseline} has invalid version in ${file}: ${parsed?.version}`);
+    }
+    return parsed.version;
+  };
+
+  const baseVersions = {
+    'copilot-cli': readBaselineVersion(COPILOT_PACKAGE_FILE, 'copilot-cli'),
+    dsh: readBaselineVersion(DSH_PACKAGE_FILE, 'dsh'),
+  };
+
+  const diff = gitResult(repoRoot, git, ['diff', '--name-only', baseline, '--', 'adapters/']);
+  if (diff.status !== 0) {
+    throw new Error(`Adapter version bump git diff failed: ${diff.stderr.trim()}`);
+  }
+  const untracked = gitResult(repoRoot, git, ['ls-files', '--others', '--exclude-standard', '--', 'adapters/']);
+  if (untracked.status !== 0) {
+    throw new Error(`Adapter version bump git ls-files failed: ${untracked.stderr.trim()}`);
+  }
+  const changedFiles = [...new Set([
+    ...diff.stdout.split(/\r?\n/),
+    ...untracked.stdout.split(/\r?\n/),
+  ].map((line) => line.trim().replaceAll('\\', '/')).filter(Boolean))].sort();
+
+  const copilotInputs = new Set([
+    ...readReleaseIncludeFiles(repoRoot),
+    ...collectRuntimeModules(repoRoot),
+  ]);
+  const dshInputs = collectDshPackagingFiles(repoRoot);
+
+  const triggers = { 'copilot-cli': [], dsh: [] };
+  for (const file of changedFiles) {
+    const isSharedMjs = file.startsWith('adapters/shared/') && file.endsWith('.mjs');
+    const affectsCopilot = copilotInputs.has(file)
+      || (file.startsWith('adapters/copilot-worker/src/') && file.endsWith('.mjs'))
+      || isSharedMjs;
+    const affectsDsh = dshInputs.has(file)
+      || (file.startsWith('adapters/dsh-plugin/src/') && file.endsWith('.mjs'))
+      || file === DSH_PATCH_FILE
+      || isSharedMjs;
+    if (!affectsCopilot && !affectsDsh) continue;
+
+    const absPath = path.join(repoRoot, file);
+    const currentText = fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : null;
+    const baselineText = readBaselineFile(file);
+    if (isVersionMetadataOnlyChange(file, baselineText, currentText)) continue;
+
+    if (affectsCopilot) triggers['copilot-cli'].push(file);
+    if (affectsDsh) triggers.dsh.push(file);
+  }
+
+  const errors = [];
+  for (const adapter of ['copilot-cli', 'dsh']) {
+    const cmp = compareSemver(currentVersions[adapter], baseVersions[adapter]);
+    if (cmp < 0) {
+      errors.push(`${adapter} version downgrade detected: baseline ${baseVersions[adapter]} -> current ${currentVersions[adapter]} (version must not decrease).`);
+    } else if (triggers[adapter].length > 0 && cmp <= 0) {
+      errors.push(`${adapter} version bump required (baseline ${baseVersions[adapter]} -> current ${currentVersions[adapter]}) for packaging input changes: ${triggers[adapter].join(', ')}`);
+    }
+  }
+  if (errors.length) throw new Error(errors.join('\n'));
+
+  const requiredAdapters = ['copilot-cli', 'dsh'].filter((adapter) => triggers[adapter].length > 0);
+  return { baseRef: baseline, baseVersions, currentVersions, requiredAdapters, triggers };
 }
 
 export async function verifyReleaseBuild(repoRoot = ROOT) {
@@ -369,11 +578,13 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: ${runtimeFiles.length} runtime .mjs files registered in INCLUDE_FILES.`);
   const versions = verifyAdapterVersions(repoRoot);
   log(`[verify-repo-guardrails] OK: adapter versions match (copilot-cli ${versions['copilot-cli']}, dsh ${versions.dsh}).`);
+  const versionBumps = verifyAdapterVersionBumps({ repoRoot, baseRef });
+  log(`[verify-repo-guardrails] OK: adapter version bumps verified against ${versionBumps.baseRef.slice(0, 12)} (required: ${versionBumps.requiredAdapters.join(', ') || 'none'}).`);
   const release = await verifyReleaseBuild(repoRoot);
   log(`[verify-repo-guardrails] OK: temporary release built (${release.sizeBytes} bytes) and cleaned.`);
   const cache = verifyCacheBusting({ repoRoot, baseRef });
   log(`[verify-repo-guardrails] OK: ${CACHE_ASSETS.join('/')} cache-busting; ${cache.mode === 'diff' ? `base ${cache.baseRef}, ${cache.checkedAssets.length} changed assets` : `static only (${cache.reason})`}.`);
-  return { runtimeFiles, versions, release, cache, publicRoot };
+  return { runtimeFiles, versions, versionBumps, release, cache, publicRoot };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {

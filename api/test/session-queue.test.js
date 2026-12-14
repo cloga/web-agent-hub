@@ -74,6 +74,28 @@ test('queue edits, reorder, delete and collapse are persisted without dropping m
   assert.equal((await f.store.getSession('s')).queuedTurns.length, 1);
 });
 
+test('new appends expand the queue across windows but retries preserve a later collapse', async () => {
+  const f = await fixture();
+  await f.add('first');
+  const setCollapsed = () => f.service.mutate('s', f.member, 'PATCH', '', { queueCollapsed: true });
+  await setCollapsed();
+
+  const added = await f.add('second');
+  assert.equal(added.queueCollapsed, false);
+  assert.deepEqual(added.queuedTurns.map((item) => item.prompt), ['first', 'second']);
+  assert.deepEqual(f.events.at(-1), added);
+  assert.equal(queueSnapshot(await f.store.getSession('s')).queueCollapsed, false);
+
+  const folded = await setCollapsed();
+  const broadcasts = f.events.length;
+  assert.deepEqual(await f.add('second'), folded);
+  assert.equal(f.events.length, broadcasts);
+
+  const cleared = await f.service.mutate('s', f.member, 'DELETE', '');
+  assert.deepEqual(cleared.queuedTurns, []);
+  assert.equal(cleared.queueCollapsed, false);
+});
+
 test('count and serialized document budgets reject growth before storage fails', async () => {
   const f = await fixture();
   for (let i = 0; i < 20; i++) await f.add(`item${i}`);

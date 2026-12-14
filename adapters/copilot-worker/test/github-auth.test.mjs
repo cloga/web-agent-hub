@@ -22,16 +22,17 @@ const deviceCode = { device_code: '1'.repeat(40), verification_uri: 'https://git
 const response = (body) => ({ ok: true, json: async () => body });
 const fixtureToken = 'TEST_CREDENTIAL_MATERIAL_12345';
 
-function fixtureDeviceFetch(result = { access_token: fixtureToken, token_type: 'bearer' }) {
+function fixtureDeviceFetch(result = { access_token: fixtureToken, token_type: 'bearer' }, clientId = appEnv.HUB_GITHUB_OAUTH_CLIENT_ID) {
   return async (url, init) => {
     assert.equal(init.redirect, 'error');
     assert.ok(init.signal instanceof AbortSignal);
     if (url === 'https://github.com/login/device/code') {
-      assert.equal(init.body.get('client_id'), appEnv.HUB_GITHUB_OAUTH_CLIENT_ID);
+      assert.equal(init.body.get('client_id'), clientId);
       assert.equal(init.body.get('scope'), 'repo');
       return response(deviceCode);
     }
     if (url === 'https://github.com/login/oauth/access_token') {
+      assert.equal(init.body.get('client_id'), clientId);
       assert.equal(init.body.get('device_code'), deviceCode.device_code);
       return response(result);
     }
@@ -356,6 +357,28 @@ test('pre-cancellation and missing device client configuration start no authoriz
   t.after(() => failed.dispose());
   await failed.startDeviceCodeLogin({ operationId, profileId: 'example-owner' });
   assert.equal(reports.at(-1).status, 'device_login_unconfigured');
+});
+
+test('authoritative remote Client ID works without a host Client ID; invalid overrides never fall back', async (t) => {
+  const reports = [], clientId = 'Iv1.exampleApp';
+  const noLocal = createGitHubAuthController({
+    homeDir: fixture(t), env: {}, execute: async () => summary(),
+    deviceFetch: fixtureDeviceFetch(undefined, clientId), deviceWait: async () => {},
+    emit: (state) => reports.push(state),
+  });
+  const local = createGitHubAuthController({
+    homeDir: fixture(t), env: appEnv, emit: (state) => reports.push(state),
+    deviceFetch() { assert.fail('invalid overrides must not reach GitHub'); },
+  });
+  t.after(() => { noLocal.dispose(); local.dispose(); });
+  assert.equal(noLocal.getCached().supportsRemoteClientId, true);
+  assert.equal(noLocal.getCached().deviceLoginConfigured, false);
+  await noLocal.startDeviceCodeLogin({ operationId, profileId: 'work', clientId: ` ${clientId} ` });
+  assert.equal(reports.at(-1).status, 'succeeded');
+  for (const [index, value] of [null, '', 'GhP_example', 'gho_example', 'ghu_example', 'ghs_example', 'ghr_example', 'GitHub_PAT_example'].entries()) {
+    await local.startDeviceCodeLogin({ operationId: `invalid-${index}`, profileId: 'work', clientId: value });
+    assert.equal(reports.at(-1).status, 'device_login_unconfigured');
+  }
 });
 
 test('OAuth setup failures are reported from either endpoint on non-success HTTP responses', async (t) => {

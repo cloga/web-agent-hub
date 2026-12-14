@@ -13,7 +13,7 @@ const PROJECT_REPO = 'example-org/web-agent-hub';
 const required = { type: 'github.auth_status', hostId: 'host-0', sessionId: 'chat',
   payload: { profileId: PROFILE_ID, status: 'auth_required', repo: PROJECT_REPO, displayName: 'Dev PC' } };
 
-async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false, deviceLoginConfigured = true) {
+async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false, deviceLoginConfigured = true, remote = false) {
   const site = await serveLocalSite();
   const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
   const page = await context.newPage();
@@ -21,7 +21,9 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
   let state = 'code_ready', failure = false, verificationUri = 'https://github.com/login/device', expiryMs = 60000;
   let cancelFailures = 0, pendingCancellations = 0;
   const operations = new Map(), hostStates = new Map(), profiles = new Map();
-  let bindings = {};
+  let bindings = {}, oauthClientId = '';
+  const oauthStatus = () => ({ oauthClientId, hubDeviceLoginConfigured: Boolean(oauthClientId),
+    oauthClientIdSource: oauthClientId ? 'hub_config' : '' });
   const hosts = multiHost ? ['Dev PC', 'Home DSH', ' HOST-2 '] : ['Dev PC'];
   profiles.set('host-0', { [profileId]: { profileId, status: 'auth_required', host: 'github.com' } });
   page.on('pageerror', (error) => errors.push(error.message));
@@ -42,12 +44,14 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
     const match = path.match(/\/hosts\/([^/]+)/);
     calls.push({ path, method: request.method(), body });
     let response = {}, status = 200;
-    if (path.endsWith('/config')) response = { bindings, hosts: hosts.map((displayName, index) => {
+    if (path.endsWith('/config')) response = { bindings, ...oauthStatus(), hosts: hosts.map((displayName, index) => {
       const hostId = `host-${index}`;
       return { hostId, displayName, online: index !== 2,
-        githubAuth: { cliAvailable: true, deviceLoginConfigured, profiles: Object.values(profiles.get(hostId) || {}) } };
+        githubAuth: { cliAvailable: true, deviceLoginConfigured, supportsRemoteClientId: remote && index !== 1,
+          profiles: Object.values(profiles.get(hostId) || {}) } };
     }) };
     else if (path.endsWith('/bindings')) { bindings = body.bindings; response = { bindings }; }
+    else if (path.endsWith('/oauth-client')) { oauthClientId = body.oauthClientId; response = oauthStatus(); }
     else if (path.endsWith('/cancel')) {
       if (multiHost) hostStates.set(match[1], 'cancelled');
       else state = 'cancelled';
@@ -81,12 +85,77 @@ async function fixture(browser, width, profileId = PROFILE_ID, multiHost = false
   await page.evaluate(() => { window.uxFixture.state.member.role = 'owner'; });
   return { page, calls, errors, site, setState: (value, hostId) => { if (hostId) hostStates.set(hostId, value); else state = value; },
     setDeviceLoginConfigured: (value) => { deviceLoginConfigured = value; },
+    setOauthClientId: (value) => { oauthClientId = value; },
     setUri: (value) => { verificationUri = value; }, setExpiry: (value) => { expiryMs = value; },
     failCancel: (count) => { cancelFailures = count; },
     deferCancel: (count) => { pendingCancellations = count; },
     fail: () => { failure = true; },
     close: async () => { await context.close(); await site.close(); } };
 }
+
+test('global Client ID settings refresh both login surfaces and keep legacy/offline nodes disabled', async () => {
+  const browser = await launchBrowser();
+  try {
+    for (const width of [360, 390, 1280]) {
+      const f = await fixture(browser, width, PROFILE_ID, true, false, true), { page } = f;
+      try {
+        await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+        const chatLogin = page.locator('#messages .github-auth-card').getByRole('button', { name: '登录 GitHub', exact: true });
+        await chatLogin.waitFor();
+        assert.equal(await chatLogin.isDisabled(), true);
+        await page.evaluate(() => document.getElementById('devices-btn').click());
+        await page.locator('#tab-btn-agents').click();
+        const panel = page.locator('#github-auth-panel');
+        const hosts = panel.locator('.azure-host');
+        const field = panel.getByLabel('全局 GitHub OAuth App Client ID（一次配置、全节点通用）');
+        const save = panel.getByRole('button', { name: '保存 Client ID' });
+        const add = hosts.getByRole('button', { name: '+ 添加账号' });
+        assert.equal(await add.nth(0).isDisabled(), true);
+        await field.fill('ghp_fixture');
+        await save.click();
+        assert.equal(f.calls.filter(({ path }) => path.endsWith('/oauth-client')).length, 0);
+        await field.fill('Ov23liExample');
+        await save.click();
+        await panel.getByText('已配置 · 网页设置', { exact: true }).waitFor();
+        assert.equal(await chatLogin.isEnabled(), true);
+        assert.equal(await add.nth(0).isEnabled(), true);
+        assert.equal(await add.nth(1).isDisabled(), true);
+        assert.equal(await add.nth(2).isDisabled(), true);
+        await hosts.nth(1).getByText(/等待适配器热更新/).waitFor();
+        const visibleOverflow = await field.evaluate((element) => {
+          const bounds = element.closest('form').getBoundingClientRect();
+          return [element, ...element.closest('form').querySelectorAll('button, a[href]')].some((control) => {
+            const rect = control.getBoundingClientRect();
+            return rect.left < bounds.left || rect.right > bounds.right || rect.height < 30;
+          });
+        });
+        assert.equal(visibleOverflow, false, `${width}px global settings`);
+        await panel.getByRole('button', { name: '清除 Client ID' }).click();
+        await panel.getByText('未配置', { exact: true }).waitFor();
+        assert.equal(await chatLogin.isDisabled(), true);
+        assert.equal(await add.nth(0).isDisabled(), true);
+        assert.deepEqual(f.calls.filter(({ path }) => path.endsWith('/oauth-client')).map(({ body }) => body),
+          [{ oauthClientId: 'Ov23liExample' }, { oauthClientId: '' }]);
+        assert.deepEqual(f.errors, []);
+      } finally { await f.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
+test('settings show the saved Client ID when a chat card loaded it first', async () => {
+  const browser = await launchBrowser(), f = await fixture(browser, 390, PROFILE_ID, false, false, true), { page } = f;
+  try {
+    f.setOauthClientId('Ov23liExample');
+    await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+    await page.locator('.github-auth-card').getByRole('button', { name: '登录 GitHub', exact: true })
+      .and(page.locator('button:enabled')).waitFor();
+    await page.evaluate(() => document.getElementById('devices-btn').click());
+    await page.locator('#tab-btn-agents').click();
+    const panel = page.locator('#github-auth-panel');
+    await panel.getByText('已配置 · 网页设置', { exact: true }).waitFor();
+    assert.equal(await panel.getByLabel('全局 GitHub OAuth App Client ID（一次配置、全节点通用）').inputValue(), 'Ov23liExample');
+  } finally { await f.close(); await browser.close(); }
+});
 
 test('Host controls in dispatch, Super Master, MCP and rooms do not add visible IDs', async () => {
   const browser = await launchBrowser(), f = await fixture(browser, 390), { page } = f;
@@ -211,7 +280,7 @@ test('Owner settings and session cards require device configuration without disa
       try {
         await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
         const card = page.locator('#messages .github-auth-card');
-        await card.getByText(/HUB_GITHUB_OAUTH_CLIENT_ID/).waitFor();
+        await card.getByText(/配置已启用 Device Flow/).waitFor();
         const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
         assert.equal(await login.isDisabled(), true);
         f.setDeviceLoginConfigured(true);
@@ -223,7 +292,7 @@ test('Owner settings and session cards require device configuration without disa
         await page.evaluate(() => document.getElementById('devices-btn').click());
         await page.locator('#tab-btn-agents').click();
         const host = page.locator('#github-auth-panel .azure-host');
-        await host.getByText(/HUB_GITHUB_OAUTH_CLIENT_ID/).waitFor();
+        await host.getByText(/配置已启用 Device Flow/).waitFor();
         assert.equal(await host.getByRole('button', { name: '+ 添加账号', exact: true }).isDisabled(), true);
         assert.equal(await host.getByRole('button', { name: '登录', exact: true }).isDisabled(), true);
         assert.equal(await host.getByRole('button', { name: '刷新', exact: true }).isEnabled(), true);
@@ -416,7 +485,7 @@ test('Owner auth settings use bounded cards, compact forms and keyboard shortcut
             };
           }, theme);
           assert.deepEqual(metrics, { overflow: false, centered: true, cards: true, layered: true, buttons: true, lowContrast: [],
-            badges: [['在线', '未登录'], ['在线', '已登录', '未登录', '离线']], columns: [2, 2] }, `${theme}/${width}`);
+            badges: [['未配置', '在线', '未登录'], ['在线', '已登录', '未登录', '离线']], columns: [2, 2] }, `${theme}/${width}`);
           if (process.env.GITHUB_SCREENSHOT_DIR) {
             await fs.mkdir(process.env.GITHUB_SCREENSHOT_DIR, { recursive: true });
             await page.screenshot({ path: path.join(process.env.GITHUB_SCREENSHOT_DIR, `github-settings-${theme}-${width}.png`) });

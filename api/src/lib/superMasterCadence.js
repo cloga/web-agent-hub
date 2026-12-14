@@ -6,6 +6,7 @@ const { compareHostCapacity } = require('./hostCapacity');
 const { sanitizeId } = require('./protocol');
 const { scanSuperMasterProactive, loadProactiveScope, DAY_MS } = require('./superMasterProactive');
 const { resolveReadonlyCapability } = require('./superMaster');
+const { summarizeReasoningTelemetry, compactReasoningTelemetryForDreaming } = require('./superMasterReasoning');
 
 const LEASE_MS = 5 * 60000;
 const MAX_ACTIONS = 3;
@@ -145,18 +146,25 @@ function routeReadonly(scope, project = '') {
   throw new Error('No healthy ACL-visible readonly Super Master route with a matching project is available.');
 }
 
-function readonlyBody(scope, finding, dreaming = false) {
+function readonlyBody(scope, finding, dreaming = false, reasoningTelemetry = null) {
   const route = routeReadonly(scope, finding.projectRepo);
   const metadata = dreaming ? {
     sessions: scope.accessibleSessions.slice(0, 4).map((s) => ({
       sessionId: s.sessionId, hostId: s.hostId || '', kind: s.kind || 'direct',
     })),
+    ...(reasoningTelemetry ? { reasoningTelemetry } : {}),
     purpose: 'Readonly weekly Dreaming: synthesize operational patterns and bounded recommendations.',
   } : {
     subjectHostId: finding.targetHostId, defect: finding.defect, projectRepo: finding.projectRepo || '',
     summary: finding.summary,
   };
-  const prompt = `${READONLY_BOUNDARY}\n${JSON.stringify(metadata)}`;
+  let prompt = `${READONLY_BOUNDARY}\n${JSON.stringify(metadata)}`;
+  if (dreaming && prompt.length > 1800 && Array.isArray(metadata.sessions)) {
+    while (prompt.length > 1800 && metadata.sessions.length > 0) {
+      metadata.sessions.pop();
+      prompt = `${READONLY_BOUNDARY}\n${JSON.stringify(metadata)}`;
+    }
+  }
   if (prompt.length > 1800) throw new Error('Readonly cadence prompt exceeds its bounded metadata budget.');
   return {
     title: dreaming ? 'Weekly readonly Dreaming' : `Readonly diagnosis: ${finding.defect}`,
@@ -221,9 +229,9 @@ async function finishAction(store, ownerSession, reservation, nowMs) {
   if (!session || !result) throw new Error('Cadence action completion lost its persistent CAS fence.');
 }
 
-async function executeAction({ store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair }) {
+async function executeAction({ store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair, reasoningTelemetry = null }) {
   const isRepair = finding.autoFixable && ['timeout_recovery', 'verification_reconcile'].includes(finding.repairOperation);
-  const body = isRepair ? null : () => readonlyBody(scope, finding, def.taskId === 'weekly_dreaming');
+  const body = isRepair ? null : () => readonlyBody(scope, finding, def.taskId === 'weekly_dreaming', reasoningTelemetry);
   const reservation = await reserveAction(store, ownerSession, def, token, finding, body, nowMs);
   if (!reservation) return null;
   const planned = reservation.record;
@@ -296,11 +304,22 @@ async function runSuperMasterCadence({
         .sort((a, b) => Number(b.autoFixable) - Number(a.autoFixable) || a.dedupeKey.localeCompare(b.dedupeKey))
         : [{ targetHostId: ownerSession.hostId, defect: 'weekly_dreaming', dedupeKey: `dreaming_${hash(member.memberId)}` }];
       const candidates = [...pending, ...fresh];
+      let reasoningTelemetry = null;
+      if (!daily) {
+        try {
+          const recentMessages = typeof store.listMessagePage === 'function'
+            ? ((await store.listMessagePage(ownerSession.sessionId, { limit: 100 }))?.messages || [])
+            : (typeof store.listMessages === 'function' ? await store.listMessages(ownerSession.sessionId, 100) : []);
+          reasoningTelemetry = compactReasoningTelemetryForDreaming(summarizeReasoningTelemetry(recentMessages));
+        } catch {
+          reasoningTelemetry = null;
+        }
+      }
       let actions = 0;
       for (const finding of candidates) {
         if (actions >= (daily ? MAX_ACTIONS : 1)) break;
         const action = await executeAction({
-          store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair,
+          store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair, reasoningTelemetry,
         });
         if (action) { outcome[action]++; actions++; }
       }

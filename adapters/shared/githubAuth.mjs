@@ -298,8 +298,8 @@ Never change the parent process environment, global Git configuration, default G
 
 export function createGitHubAuthController(options = {}) {
   const cache = {}, active = new Map(), seen = new Set(), cancellations = new Map(), processes = new Set(), unsafeDirs = new Set();
-  const clientId = (options.env || process.env).HUB_GITHUB_OAUTH_CLIENT_ID;
-  const deviceLoginConfigured = isGitHubDeviceLoginConfigured(clientId);
+  const localClientId = (options.env || process.env).HUB_GITHUB_OAUTH_CLIENT_ID;
+  const deviceLoginConfigured = isGitHubDeviceLoginConfigured(localClientId);
   let disposed = false, scheduled = false;
   const launch = (args, settings) => {
     const proc = (options.launch || launchGitHubProcess)(args, settings);
@@ -337,6 +337,10 @@ export function createGitHubAuthController(options = {}) {
       if (cache.pending) await cache.pending;
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
       if (action === 'login') {
+        const clientId = request.clientId === undefined ? localClientId : request.clientId;
+        if (!isGitHubDeviceLoginConfigured(clientId)) {
+          throw Object.assign(new Error('GitHub device login is not configured.'), { code: 'device_login_unconfigured' });
+        }
         const timeoutMs = Math.max(1, Math.min(options.loginTimeoutMs ?? 8 * 60000, 15 * 60000));
         const expiresAt = Math.min(Date.now() + timeoutMs, Date.parse(request.expiresAt) || Infinity);
         const timeout = AbortSignal.timeout(Math.max(1, expiresAt - Date.now()));
@@ -423,7 +427,7 @@ export function createGitHubAuthController(options = {}) {
           });
         }).unref?.();
       }
-      return { ...(cache.value || { cliAvailable: false, checkedAt: '', profiles: [] }), deviceLoginConfigured };
+      return { ...(cache.value || { cliAvailable: false, checkedAt: '', profiles: [] }), deviceLoginConfigured, supportsRemoteClientId: true };
     },
     dispose() {
       disposed = true;

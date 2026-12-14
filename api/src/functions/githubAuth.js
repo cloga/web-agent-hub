@@ -8,7 +8,7 @@ const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup } = require('../lib/protocol');
 const { sendToGroup } = require('../lib/webPubSub');
 const {
-  isObject, display, isValidProfileId, normalizeRepo, sanitizeGithubAuth, sanitizeGithubConfig,
+  isObject, display, isValidProfileId, isValidOauthClientId, normalizeRepo, sanitizeGithubAuth, sanitizeGithubConfig,
   PROFILE_STATUSES, OPERATION_STATUSES, TERMINAL, safeOperationStatus, safeLogin,
 } = require('../lib/githubAuth');
 
@@ -75,6 +75,16 @@ async function dispatch(record, type, payload, signal) {
   return result.sent === true;
 }
 
+function resolveHubOauthClientId(config, env = process.env) {
+  if (isValidOauthClientId(config?.oauthClientId)) return { clientId: config.oauthClientId.trim(), source: 'hub_config' };
+  if (isValidOauthClientId(env.HUB_GITHUB_OAUTH_CLIENT_ID)) return { clientId: env.HUB_GITHUB_OAUTH_CLIENT_ID.trim(), source: 'hub_env' };
+  return { clientId: '', source: '' };
+}
+function oauthClientStatus(config) {
+  const resolved = resolveHubOauthClientId(config);
+  return { oauthClientId: config?.oauthClientId || '', hubDeviceLoginConfigured: Boolean(resolved.clientId),
+    oauthClientIdSource: resolved.source };
+}
 async function handleGetGithubConfig(request) {
   const caller = owner(request);
   if (caller.error) return caller.error;
@@ -94,7 +104,7 @@ async function handleGetGithubConfig(request) {
       online: online(hb), githubAuth: sanitizeGithubAuth(hb?.githubAuth),
     });
   }
-  return response(200, { bindings: config?.bindings || {}, hosts });
+  return response(200, { bindings: config?.bindings || {}, ...oauthClientStatus(config), hosts });
 }
 async function handlePutGithubBindings(request) {
   const caller = owner(request);
@@ -103,8 +113,18 @@ async function handlePutGithubBindings(request) {
   let config;
   try { config = sanitizeGithubConfig(body); }
   catch { return response(400, { error: 'invalid_github_config' }); }
-  const saved = await getStore().saveGithubConfig(caller.member.memberId, config);
+  const saved = await getStore().patchGithubConfig(caller.member.memberId, {
+    bindings: config.bindings, ...(Object.hasOwn(body, 'oauthClientId') ? { oauthClientId: config.oauthClientId || '' } : {}),
+  });
   return response(200, { bindings: saved.bindings });
+}
+async function handlePutGithubOauthClient(request) {
+  const caller = owner(request);
+  if (caller.error) return caller.error;
+  const id = (await bodyOf(request))?.oauthClientId;
+  if (typeof id !== 'string' || (id.trim() && !isValidOauthClientId(id))) return response(400, { error: 'invalid_oauth_client_id' });
+  const saved = await getStore().patchGithubConfig(caller.member.memberId, { oauthClientId: id.trim() });
+  return response(200, oauthClientStatus(saved));
 }
 async function startOperation(request, login) {
   const caller = owner(request);
@@ -122,14 +142,21 @@ async function startOperation(request, login) {
   if (body.sessionId !== undefined && !await sessionForOwner(store, caller.member, body.sessionId, hostId)) {
     return response(404, { error: 'session_not_found' });
   }
-  if (login && host.hb?.githubAuth?.deviceLoginConfigured !== true) {
-    return response(409, { error: 'device_login_unconfigured' });
+  let clientId = '';
+  if (login) {
+    const config = await store.getGithubConfig(caller.member.memberId);
+    const hubClientId = resolveHubOauthClientId(config).clientId;
+    if (host.hb.githubAuth?.supportsRemoteClientId === true) clientId = hubClientId;
+    if (!clientId && host.hb.githubAuth?.deviceLoginConfigured !== true) {
+      return response(409, { error: 'device_login_unconfigured' });
+    }
   }
   const operationId = crypto.randomUUID(), expiresAt = new Date(Date.now() + 10 * 60000).toISOString();
   const payload = {
     operationId, profileId: body.profileId, expiresAt,
     ...(body.sessionId ? { sessionId: body.sessionId } : {}), ...(repo ? { repo } : {}),
     ...(!login ? { action } : {}),
+    ...(clientId ? { clientId } : {}),
   };
   const record = {
     operationId, hostId, memberId: caller.member.memberId, profileId: body.profileId, action, expiresAt,
@@ -325,6 +352,7 @@ async function handleGithubStatus(request) {
 for (const [name, methods, route, handler] of [
   ['githubConfig', ['GET'], 'github-auth/config', handleGetGithubConfig],
   ['githubBindings', ['PUT'], 'github-auth/bindings', handlePutGithubBindings],
+  ['githubOauthClient', ['PUT'], 'github-auth/oauth-client', handlePutGithubOauthClient],
   ['githubLogin', ['POST'], 'github-auth/hosts/{hostId}/login', handleGithubLogin],
   ['githubAction', ['POST'], 'github-auth/hosts/{hostId}/action', handleGithubAction],
   ['githubCancel', ['POST'], 'github-auth/hosts/{hostId}/operations/{opId}/cancel', handleCancelGithubOperation],
@@ -334,6 +362,6 @@ for (const [name, methods, route, handler] of [
 ]) app.http(name, { methods, authLevel: 'anonymous', route, handler });
 
 module.exports = {
-  handleGetGithubConfig, handlePutGithubBindings, handleGithubLogin, handleGithubAction,
+  handleGetGithubConfig, handlePutGithubBindings, handlePutGithubOauthClient, handleGithubLogin, handleGithubAction,
   handleGetGithubOperation, handleCancelGithubOperation, handleUpdateGithubOperation, handleGithubStatus,
 };

@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const { TERMINAL_STATUSES } = require('./workOrderInbox');
+const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 
 const DEFAULT_WORK_ORDER_TIMEOUT_MS = 10 * 60 * 1000;
 const MIN_WORK_ORDER_TIMEOUT_MS = 30 * 1000;
@@ -144,6 +145,7 @@ function summarizeWorkOrder(workOrder) {
     ...(Array.isArray(workOrder.acceptanceCriteria) && workOrder.acceptanceCriteria.length > 0 ? { acceptanceCriteria: workOrder.acceptanceCriteria } : {}),
     ...(workOrder.verificationStatus ? { verificationStatus: workOrder.verificationStatus } : {}),
     ...(Number.isFinite(Number(workOrder.verificationAttempts)) ? { verificationAttempts: Number(workOrder.verificationAttempts) } : {}),
+    ...(workOrder.followupHook ? { followup: summarizeFollowupHook(workOrder.followupHook) } : {}),
     ...counts,
   };
 }
@@ -155,7 +157,8 @@ function isActiveWorkOrderForStatus(wo) {
       || ['pending_delivery', 'pending_verification', 'preparing', 'verifying', 'reworking'].includes(wo.verificationStatus)))
     || (Array.isArray(wo.appends) && wo.appends.some(
       (append) => append && [WORK_ORDER_APPEND_STATUSES.QUEUED, WORK_ORDER_APPEND_STATUSES.RUNNING].includes(append.status),
-    ));
+    ))
+    || Boolean(wo.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(wo.followupHook.status));
 }
 
 function appendResultOrdering(appends) {
@@ -208,6 +211,7 @@ function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
     pendingHumanApproval: wo.pendingHumanApproval === true,
     humanResolvedAt: wo.humanResolvedAt,
     ...(wo.continuationOf ? { continuationOf: ref(wo.continuationOf) } : {}),
+    ...(wo.followupHook ? { followup: summarizeFollowupHook(wo.followupHook) } : {}),
     ...(wo.pivotRoot ? { pivotRoot: ref(wo.pivotRoot) } : {}),
     summary: { ...summary, title, status, executionMode, acceptanceCriteriaCount: acceptanceCriteria?.length || 0 },
     appendCount: summary.appendCount,
@@ -308,21 +312,29 @@ function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
 function workOrderDeliveryBaseline(workOrder, execMode) {
   const taskType = String((workOrder && workOrder.taskType) || '').trim().toLowerCase();
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
-    return '只读交付：严禁写源码或远端推送；结论严格区分已核实事实、第三方报告与未知项，并附文件路径或行号证据。';
+    return '只读交付：严禁写源码或远端推送；结论区分已核实事实、第三方报告与未知项，并附文件路径或行号证据。';
+  }
+  if (taskType === 'refactor') {
+    return '重构交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。';
   }
   if (!taskType || taskType === 'implementation') {
-    return '实现交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；合入/推送前 git fetch origin && git rebase origin/main 并跑通仓库本地 CI（本仓为 node scripts/verify-ci-local.mjs）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因）；合并/推送并核验云端 CI 与部署后清理临时 worktree 与分支。';
+    return '实现交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。';
   }
   return '';
 }
 
-const WORK_ORDER_BLOCKED_PROTOCOL = '[阻塞上报协议] 先核查事实与根因并尝试本机授权范围内的自愈；仅在真正需要人工介入（OAuth/2FA 登录、新 Secret/凭据、显式 L3 人工审批、目标机不可达）或本机可自愈路径已穷尽时，才在回复首行标注 `[WORK_ORDER_BLOCKED]`。须简明列出：① 已核查的事实与根因；② 已尝试的自愈及为何无法在本机授权范围内解决；③ 最小解除条件/可选方案。不得绕过权限或以“已完成”口吻结束。';
+const WORK_ORDER_EXECUTION_GUIDANCE = [
+  '遇阻换路：遇到普通技术障碍（命令报错、超时、锁文件、工具返回空结果）时，先诊断根因并在当前任务范围与已有权限内切换方案继续推进，不要过早停下。',
+  '进度播报：开始前用 1 句话说明执行计划；长耗时操作中每完成关键阶段或约 60 秒给出 1 句简报（说明已有结果与下一步），纯等待无变化时跳过例行播报。',
+  '阻塞上报：先核查事实与根因并尝试本机授权范围内的自愈；仅在真正需要人工介入（OAuth/2FA 登录、新 Secret/凭据、显式 L3 人工审批、目标机不可达）或本机可自愈路径已穷尽时，才在回复首行标注 `[WORK_ORDER_BLOCKED]`，并简明列出：① 已核查的事实与根因；② 已尝试的自愈及为何无法在本机授权范围内解决；③ 最小解除条件/可选方案。不得绕过权限或以“已完成”口吻结束。',
+].join('\n');
 
 function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
   const snap = (workOrder && workOrder.configSnapshot) || {};
   const execMode = snap.executionMode || 'hitl';
   const lines = [
     WORK_ORDER_DISPATCH_HEADER,
+    '<work_order_context>',
     `来源群聊：${roomTitle || 'Group Chat'}`,
     `派单标题：${(workOrder && workOrder.title) || '派单任务'}`,
     `执行模式：${executionModeLabel(execMode)}`,
@@ -342,24 +354,26 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
       : '';
     lines.push(`锁定工作区：${nodeSnapshot.workspacePath}${gitMeta ? `（${gitMeta}）` : ''}`);
   }
+  lines.push('</work_order_context>');
 
   if (nodeSnapshot && nodeSnapshot.rolePrompt) {
-    lines.push('', '[本群角色职责（已冻结快照）]', String(nodeSnapshot.rolePrompt).trim());
+    lines.push('', '<frozen_role>', String(nodeSnapshot.rolePrompt).trim(), '</frozen_role>');
   }
 
-  lines.push('', workOrderPermissionBoundary(workOrder, execMode));
-
-  lines.push('', '[任务指令]', String((workOrder && workOrder.prompt) || '').trim());
+  lines.push('', '<permission_boundary>', workOrderPermissionBoundary(workOrder, execMode), '</permission_boundary>');
   const baseline = workOrderDeliveryBaseline(workOrder, execMode);
-  if (baseline) lines.push('', '[通用交付基线]', baseline);
+  if (baseline) lines.push('', '<delivery_baseline>', baseline, '</delivery_baseline>');
+  lines.push('', '<execution_guidance>', WORK_ORDER_EXECUTION_GUIDANCE, '</execution_guidance>');
+
   const criteria = Array.isArray(workOrder && workOrder.acceptanceCriteria)
     ? workOrder.acceptanceCriteria.map((c) => String(c || '').trim()).filter(Boolean)
     : [];
   if (criteria.length > 0) {
-    lines.push('', '[验收标准 (DoD) — 完成后请逐项给出可核验证据（文件/commit/测试结果/部署状态）]');
+    lines.push('', '<acceptance_criteria note="完成后请逐项给出可核验证据（文件/commit/测试结果/部署状态）">');
     criteria.forEach((c, idx) => lines.push(`${idx + 1}. ${c}`));
+    lines.push('</acceptance_criteria>');
   }
-  lines.push('', WORK_ORDER_BLOCKED_PROTOCOL);
+  lines.push('', '<task_instruction>', String((workOrder && workOrder.prompt) || '').trim(), '</task_instruction>');
   return lines.join('\n');
 }
 
@@ -629,6 +643,7 @@ function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSn
   const execMode = snap.executionMode || 'hitl';
   const lines = [
     `[群聊工单追加指令 #${appendIndex}]`,
+    '<work_order_context>',
     `来源群聊：${roomTitle || 'Group Chat'}`,
     `原派单标题：${(workOrder && workOrder.title) || '派单任务'}`,
     `工单 ID：${(workOrder && workOrder.workOrderId) || ''}`,
@@ -637,11 +652,12 @@ function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSn
   if (nodeSnapshot && nodeSnapshot.workspacePath) {
     lines.push(`锁定工作区：${nodeSnapshot.workspacePath}`);
   }
-  lines.push('', workOrderPermissionBoundary(workOrder, execMode, true));
-  lines.push('', '[追加需求内容]', String((append && append.content) || '').trim());
+  lines.push('</work_order_context>');
+  lines.push('', '<permission_boundary>', workOrderPermissionBoundary(workOrder, execMode, true), '</permission_boundary>');
   const baseline = workOrderDeliveryBaseline(workOrder, execMode);
-  if (baseline) lines.push('', '[通用交付基线]', baseline);
-  lines.push('', WORK_ORDER_BLOCKED_PROTOCOL);
+  if (baseline) lines.push('', '<delivery_baseline>', baseline, '</delivery_baseline>');
+  lines.push('', '<execution_guidance>', WORK_ORDER_EXECUTION_GUIDANCE, '</execution_guidance>');
+  lines.push('', '<append_instruction>', String((append && append.content) || '').trim(), '</append_instruction>');
   return lines.join('\n');
 }
 

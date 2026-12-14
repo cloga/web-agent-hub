@@ -43,8 +43,22 @@ test('headlessGitEnvironment: injects help.format=man on win32 without mutating 
   assert.equal(linuxEnv.PATH, input.PATH);
 });
 
-test('copilot-worker runner: passes headless Git help.format=man env to SDK and CLI child processes on Windows', async () => {
+function assertHasHeadlessGitHelpFormat(env, label) {
+  assert.ok(env, `expected ${label} to receive child env on win32`);
+  const count = Number(env.GIT_CONFIG_COUNT || 0);
+  assert.ok(count >= 1, `expected ${label} GIT_CONFIG_COUNT >= 1`);
+  let found = false;
+  for (let i = 0; i < count; i += 1) {
+    if (env[`GIT_CONFIG_KEY_${i}`] === 'help.format' && env[`GIT_CONFIG_VALUE_${i}`] === 'man') {
+      found = true;
+    }
+  }
+  assert.equal(found, true, `expected ${label} env to set help.format=man`);
+}
+
+test('copilot-worker runner: passes headless Git help.format=man env to SDK, CLI, and ACP child processes on Windows', async () => {
   if (process.platform !== 'win32') return;
+  const priorProcessGitConfigCount = process.env.GIT_CONFIG_COUNT;
 
   // 1. SDK engine
   let capturedSdkEnv = null;
@@ -80,16 +94,7 @@ test('copilot-worker runner: passes headless Git help.format=man env to SDK and 
     onDelta: () => {},
     onTool: () => {},
   });
-  assert.ok(capturedSdkEnv, 'expected SDK CopilotClient to receive child env on win32');
-  const sdkCount = Number(capturedSdkEnv.GIT_CONFIG_COUNT || 0);
-  assert.ok(sdkCount >= 1);
-  let foundSdkHelpFormat = false;
-  for (let i = 0; i < sdkCount; i += 1) {
-    if (capturedSdkEnv[`GIT_CONFIG_KEY_${i}`] === 'help.format' && capturedSdkEnv[`GIT_CONFIG_VALUE_${i}`] === 'man') {
-      foundSdkHelpFormat = true;
-    }
-  }
-  assert.equal(foundSdkHelpFormat, true);
+  assertHasHeadlessGitHelpFormat(capturedSdkEnv, 'SDK CopilotClient');
 
   // 2. CLI engine
   let capturedCliEnv = null;
@@ -120,14 +125,48 @@ test('copilot-worker runner: passes headless Git help.format=man env to SDK and 
     onDelta: () => {},
     onTool: () => {},
   });
-  assert.ok(capturedCliEnv, 'expected CLI spawn to receive child env on win32');
-  const cliCount = Number(capturedCliEnv.GIT_CONFIG_COUNT || 0);
-  assert.ok(cliCount >= 1);
-  let foundCliHelpFormat = false;
-  for (let i = 0; i < cliCount; i += 1) {
-    if (capturedCliEnv[`GIT_CONFIG_KEY_${i}`] === 'help.format' && capturedCliEnv[`GIT_CONFIG_VALUE_${i}`] === 'man') {
-      foundCliHelpFormat = true;
-    }
-  }
-  assert.equal(foundCliHelpFormat, true);
+  assertHasHeadlessGitHelpFormat(capturedCliEnv, 'CLI spawn');
+
+  // 3. ACP engine
+  let capturedAcpEnv = null;
+  const fakeAcpSpawn = (_bin, _args, opts) => {
+    capturedAcpEnv = opts.env;
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    child.stdin.on('data', (chunk) => {
+      for (const line of String(chunk).split('\n').filter(Boolean)) {
+        const req = JSON.parse(line);
+        if (req.method === 'initialize') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`);
+        } else if (req.method === 'session/new') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 'acp-headless-git' } })}\n`);
+        } else if (req.method === 'session/prompt') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`);
+          setImmediate(() => child.emit('close', 0, null));
+        }
+      }
+    });
+    return child;
+  };
+  const acpRunner = createCopilotRunner({
+    engine: 'acp',
+    copilotBin: 'fake-acp-cli',
+    ownerOnly: true,
+    sessionMapPath: '',
+    spawnImpl: fakeAcpSpawn,
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  await acpRunner.runTurn({
+    sessionId: 'hub-headless-acp',
+    prompt: 'check git acp',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: os.tmpdir(),
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assertHasHeadlessGitHelpFormat(capturedAcpEnv, 'ACP spawn');
+  assert.equal(process.env.GIT_CONFIG_COUNT, priorProcessGitConfigCount);
 });

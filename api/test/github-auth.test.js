@@ -56,7 +56,7 @@ const opRequest = (operationId, body = {}, hostId = 'pc') => hostRequest({ profi
 test('all GitHub owner routes reject unauthenticated and non-owner callers', async (t) => {
   setup(t);
   for (const handler of [handlers.handleGetGithubConfig, handlers.handlePutGithubBindings, handlers.handleGithubLogin,
-    handlers.handleGithubAction, handlers.handleGetGithubOperation, handlers.handleCancelGithubOperation]) {
+    handlers.handlePutGithubOauthClient, handlers.handleGithubAction, handlers.handleGetGithubOperation, handlers.handleCancelGithubOperation]) {
     for (const [memberId, status] of [[null, 401], ['family', 403]]) {
       const result = await handler(request({}, memberId));
       assert.equal(result.status, status);
@@ -66,6 +66,51 @@ test('all GitHub owner routes reject unauthenticated and non-owner callers', asy
   for (const handler of [handlers.handleUpdateGithubOperation, handlers.handleGithubStatus]) {
     assert.equal((await handler(request())).status, 401);
   }
+});
+
+test('Owner OAuth client configuration rejects tokens, preserves bindings, and falls back to server environment on clear', async (t) => {
+  setup(t);
+  const key = 'HUB_GITHUB_OAUTH_CLIENT_ID', previous = process.env[key];
+  t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  process.env[key] = 'Iv1.exampleEnv';
+  const put = (value) => handlers.handlePutGithubOauthClient(request({ oauthClientId: value }));
+  for (const prefix of ['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_']) {
+    assert.deepEqual((await put(` ${prefix.toUpperCase()}example `)).jsonBody, { error: 'invalid_oauth_client_id' });
+  }
+  for (const value of [null, undefined, 12345678, 'a/b:cdef', 'a'.repeat(81), 'f'.repeat(40)]) assert.equal((await put(value)).status, 400);
+  await handlers.handlePutGithubBindings(request({ bindings: { 'example/*': { profileId: 'work' } } }));
+  assert.deepEqual((await put(' Ov23liExample ')).jsonBody, {
+    oauthClientId: 'Ov23liExample', hubDeviceLoginConfigured: true, oauthClientIdSource: 'hub_config',
+  });
+  const get = (memberId) => handlers.handleGetGithubConfig(request({}, memberId));
+  assert.deepEqual((await get()).jsonBody.bindings, { 'example/*': { profileId: 'work' } });
+  assert.equal((await get('owner2')).jsonBody.oauthClientId, '');
+  await handlers.handlePutGithubBindings(request({ bindings: { 'example/repo': { profileId: 'work' } } }));
+  assert.equal((await get()).jsonBody.oauthClientId, 'Ov23liExample');
+  const explicit = await handlers.handlePutGithubBindings(request({
+    bindings: { 'example/repo': { profileId: 'work' } }, oauthClientId: 'Iv1.explicitApp',
+  }));
+  assert.equal(explicit.status, 200);
+  assert.equal((await get()).jsonBody.oauthClientId, 'Iv1.explicitApp');
+  assert.deepEqual((await put('')).jsonBody, {
+    oauthClientId: '', hubDeviceLoginConfigured: true, oauthClientIdSource: 'hub_env',
+  });
+});
+
+test('login dispatches only the authoritative client ID and only to capable hosts', async (t) => {
+  const { store, messages } = setup(t);
+  await store.saveGithubConfig('owner', { bindings: {}, oauthClientId: '0123456789abcdef0123' });
+  for (const [hostId, githubAuth, status] of [
+    ['modern', { supportsRemoteClientId: true }, 202],
+    ['legacy', { deviceLoginConfigured: true }, 202],
+    ['unconfigured', {}, 409],
+  ]) {
+    await store.upsertHost({ hostId, githubAuth });
+    const result = await handlers.handleGithubLogin(request({ profileId: 'work', clientId: 'untrustedExample' }, 'owner', { hostId }));
+    assert.equal(result.status, status);
+    assert.equal(result.jsonBody.clientId, undefined);
+  }
+  assert.deepEqual(messages.map(({ body }) => body.payload.clientId), ['0123456789abcdef0123', undefined]);
 });
 
 test('bindings normalize names, prefer exact repositories and prohibit paths/native isolation escapes', async (t) => {
@@ -421,6 +466,30 @@ function tableMock() {
     async upsertEntity(row) { rows.set(keyOf(row), { ...row, etag: String(++version) }); },
   };
 }
+test('Azure config patches preserve both fields when two tabs write concurrently', async () => {
+  const sessionsTable = tableMock();
+  const [first, second] = [0, 1].map(() =>
+    Object.assign(Object.create(AzureStorageStore.prototype), { sessionsTable, _ensureInit: async () => {} }));
+  const bindings = { 'example/*': { profileId: 'work' } };
+  const oauthClientId = 'Iv1.exampleApp';
+  await Promise.all([first.patchGithubConfig('owner', { bindings }), second.patchGithubConfig('owner', { oauthClientId })]);
+  assert.deepEqual(await first.getGithubConfig('owner'), { bindings, oauthClientId });
+  await Promise.all([first.patchGithubConfig('owner', { oauthClientId: '' }), second.patchGithubConfig('owner', { bindings: {} })]);
+  assert.deepEqual(await second.getGithubConfig('owner'), { bindings: {} });
+});
+
+test('Azure ignores an invalid stored Client ID and can replace it without losing bindings', async () => {
+  const sessionsTable = tableMock();
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), { sessionsTable, _ensureInit: async () => {} });
+  const bindings = { 'example/*': { profileId: 'work' } };
+  await sessionsTable.createEntity({
+    partitionKey: 'github_config', rowKey: 'owner', payloadJson: JSON.stringify({ bindings, oauthClientId: 'invalid/id' }),
+  });
+  assert.deepEqual(await store.getGithubConfig('owner'), { bindings });
+  const oauthClientId = 'Iv1.exampleApp';
+  assert.deepEqual(await store.patchGithubConfig('owner', { oauthClientId }), { bindings, oauthClientId });
+});
+
 test('Azure storage operations and status dedup use ETags across instances, not process maps', async (t) => {
   setup(t);
   const table = tableMock();

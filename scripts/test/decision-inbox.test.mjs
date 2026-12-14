@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 
-const { buildDecisionBrief } = createRequire(import.meta.url)('../../api/src/lib/superMaster.js');
+const { buildDecisionBrief, normalizeReleaseStatus } = createRequire(import.meta.url)('../../api/src/lib/superMaster.js');
 const source = fs.readFileSync(new URL('../../web/decision-inbox.js', import.meta.url), 'utf8');
 const context = vm.createContext({});
 vm.runInContext(source, context);
@@ -115,4 +115,76 @@ test('untrusted or incomplete server briefs fall back to safe human text', () =>
     assert.equal(brief.decisionKind, 'timeout_retry');
     assert.doesNotMatch(brief.whatHappened, /wo_/);
   }
+});
+
+test('release status distinguishes merged, deployed, and hostUpdated without inferring from CI or verification pass', () => {
+  const ciOnlyOrder = {
+    workOrderId: 'wo_ci_only',
+    status: 'completed',
+    verificationStatus: 'verified',
+    ciPassed: true,
+    summary: 'CI passed and PR opened.',
+  };
+  const normalized = normalizeReleaseStatus(ciOnlyOrder);
+  assert.equal(normalized.merged.status, 'unconfirmed');
+  assert.equal(normalized.deployed.status, 'unconfirmed');
+  assert.equal(normalized.hostUpdated.status, 'unconfirmed');
+
+  const stages = context.DecisionInboxReleaseStages({ ...ciOnlyOrder, releaseStatus: normalized });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(stages.map((s) => [s.key, s.status, s.label]))),
+    [
+      ['merged', 'unconfirmed', '合并：未确认'],
+      ['deployed', 'unconfirmed', '部署：未确认'],
+      ['hostUpdated', 'unconfirmed', '宿主更新：未确认'],
+    ],
+  );
+});
+
+test('release status renders verified evidence per stage and leaves missing stages unconfirmed in ledger cards', () => {
+  class Element {
+    children = [];
+    dataset = {};
+    classList = { add() {} };
+    set textContent(value) { this.text = value; this.children = []; }
+    get textContent() { return this.text || this.children.map((child) => child.textContent).join(''); }
+    append(...children) { this.children.push(...children); }
+    setAttribute() {}
+    addEventListener() {}
+  }
+  const browser = vm.createContext({ document: { createElement: () => new Element(), activeElement: null } });
+  vm.runInContext(source, browser);
+  const tabs = new Element(), list = new Element();
+  const inbox = new browser.DecisionInbox({ tabs, list });
+
+  const partialOrder = {
+    roomId: 'sm',
+    workOrderId: 'wo_release_partial',
+    title: 'Dual adapter release',
+    status: 'completed',
+    verificationStatus: 'verified',
+    bucket: 'completed_digest',
+    releaseEvidence: {
+      merged: { status: 'confirmed', prNumber: 39, sha: 'abc123456789' },
+      deployed: { status: 'confirmed', version: '0.2.73', commit: 'abc123456789' },
+    },
+  };
+  const releaseStatus = normalizeReleaseStatus(partialOrder);
+  assert.equal(releaseStatus.merged.status, 'confirmed');
+  assert.equal(releaseStatus.deployed.status, 'confirmed');
+  assert.equal(releaseStatus.hostUpdated.status, 'unconfirmed');
+
+  inbox.render([{ ...partialOrder, releaseStatus }], { focusWorkOrderId: partialOrder.workOrderId });
+  const card = list.children.find((child) => child.dataset.ledgerWoId === partialOrder.workOrderId);
+  assert.ok(card);
+  assert.match(card.textContent, /合并：已合并 \(PR #39 · abc1234\)/);
+  assert.match(card.textContent, /部署：已部署 \(v0\.2\.73 · abc1234\)/);
+  assert.match(card.textContent, /宿主更新：未确认/);
+
+  const cloudOnly = normalizeReleaseStatus({
+    releaseEvidence: { hostUpdated: { status: 'not_applicable' } },
+  });
+  assert.equal(cloudOnly.hostUpdated.status, 'not_applicable');
+  const cloudStages = browser.DecisionInboxReleaseStages({ status: 'completed', releaseStatus: cloudOnly });
+  assert.equal(cloudStages[2].label, '宿主更新：无需更新');
 });

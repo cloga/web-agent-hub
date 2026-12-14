@@ -635,3 +635,112 @@ test('real connectRealtime requires joinGroup ACK, handles WS error, and closes 
   assert.equal(reconcileStarted, reconcileBeforeTimeout, 'must never mark healthy without join ACK');
   assert.ok(fallbackStarted > fallbackBeforeTimeout);
 });
+
+test('upsertTurnErrorMessage deduplicates local turn.error and persisted role=system message by turnId', () => {
+  const initial = [{ messageId: 'm_u1', role: 'user', turnId: 't_err_1', content: 'run job' }];
+  const afterRealtime = QueueManager.upsertTurnErrorMessage(initial, {
+    role: 'assistant', // even if caller passed assistant, helper normalizes to system
+    turnId: 't_err_1',
+    content: '⚠️ Copilot SDK 启动超时',
+    failurePhase: 'pre_start',
+    zeroSideEffect: true,
+  });
+  assert.equal(afterRealtime.length, 2);
+  assert.equal(afterRealtime[1].role, 'system');
+  assert.equal(afterRealtime[1].status, 'failed');
+
+  const afterPersisted = QueueManager.upsertTurnErrorMessage(afterRealtime, {
+    messageId: 'm_sys_1',
+    role: 'system',
+    status: 'failed',
+    turnId: 't_err_1',
+    content: '⚠️ Copilot SDK 启动超时',
+    recoveryMeta: { interruptedTurnId: 't_err_1', reason: 'pre_start_retries_exhausted', canResume: true },
+  });
+  assert.equal(afterPersisted.length, 2, 'must merge into a single system message without double rendering');
+  assert.equal(afterPersisted[1].messageId, 'm_sys_1');
+  assert.equal(afterPersisted[1].recoveryMeta.reason, 'pre_start_retries_exhausted');
+
+  // Reverse order: persisted arrives first, late turn.error arrives second -> still single message, keeps persisted messageId/recoveryMeta
+  const reverse1 = QueueManager.upsertTurnErrorMessage(initial, {
+    messageId: 'm_sys_2',
+    role: 'system',
+    status: 'failed',
+    turnId: 't_err_2',
+    content: '⚠️ persisted error',
+    recoveryMeta: { interruptedTurnId: 't_err_2', reason: 'mid_turn', canResume: true },
+  });
+  const reverse2 = QueueManager.upsertTurnErrorMessage(reverse1, {
+    role: 'system',
+    turnId: 't_err_2',
+    content: '⚠️ late realtime error',
+  });
+  assert.equal(reverse2.length, 2);
+  assert.equal(reverse2[1].messageId, 'm_sys_2');
+  assert.equal(reverse2[1].content, '⚠️ persisted error');
+  assert.equal(reverse2[1].recoveryMeta.reason, 'mid_turn');
+});
+
+test('serverQueue.recover posts to /queue/recover and formatQueuePausedReason formats all pause reasons', async () => {
+  const calls = [];
+  const snapshots = [];
+  const queue = controller(async (url, options) => {
+    calls.push({ url, method: options.method, body: JSON.parse(options.body) });
+    return snapshot('s_rec', calls.length, [], { queuePaused: null });
+  }, (snap) => snapshots.push(snap));
+
+  await queue.recover('s_rec', 'resume_interrupted', { turnId: 't_interrupted' });
+  await queue.recover('s_rec', 'skip_and_continue');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, '/api/sessions/s_rec/queue/recover');
+  assert.equal(calls[0].method, 'POST');
+  assert.deepEqual(calls[0].body, { action: 'resume_interrupted', turnId: 't_interrupted' });
+  assert.deepEqual(calls[1].body, { action: 'skip_and_continue' });
+  assert.equal(snapshots.length, 2);
+
+  assert.match(QueueManager.formatQueuePausedReason({ reason: 'pre_start_retries_exhausted' }), /重试已达上限/);
+  assert.match(QueueManager.formatQueuePausedReason({ reason: 'orphan' }), /宿主机中断/);
+  assert.match(QueueManager.formatQueuePausedReason({ reason: 'mid_turn' }), /中途中断/);
+});
+
+test('real recoverSessionQueue helper prevents double-click and blocks readonly watch sessions', async () => {
+  let resolveRecover;
+  const calls = [];
+  const errors = [];
+  let readonlyFlag = false;
+  const state = {
+    activeSessionId: 's_ui',
+    sessions: [{ sessionId: 's_ui', hostId: 'h1' }],
+    queueRecovering: new Set(),
+  };
+  const context = actualFunctions(['recoverSessionQueue'], {
+    state,
+    isReadonlyWatchSession: () => readonlyFlag,
+    queueEditError: (msg) => errors.push(msg),
+    renderQueueBanner() {},
+    renderMessages() {},
+    refreshQueue: async () => {},
+    loadMessages: async () => {},
+    serverQueue: {
+      recover: (sid, action, opts) => {
+        calls.push({ sid, action, opts });
+        return new Promise((resolve) => { resolveRecover = resolve; });
+      },
+    },
+  });
+
+  // Double-click while in flight -> only 1 API call
+  const p1 = context.recoverSessionQueue('s_ui', 'resume_interrupted', 't_1');
+  const p2 = context.recoverSessionQueue('s_ui', 'resume_interrupted', 't_1');
+  assert.equal(calls.length, 1);
+  resolveRecover({});
+  await Promise.all([p1, p2]);
+  assert.equal(state.queueRecovering.has('s_ui'), false);
+
+  // Readonly watch session -> blocked without API call
+  readonlyFlag = true;
+  await context.recoverSessionQueue('s_ui', 'skip_and_continue', 't_1');
+  assert.equal(calls.length, 1);
+  assert.match(errors[0], /只读观战/);
+});
+
