@@ -71,6 +71,7 @@ async function loadProactiveScope(store, member, nowMs) {
   const hosts = heartbeats.filter((h) => allowedHost(h.hostId))
     .map((h) => ({
       ...mergeAgentWithHeartbeat(nodeMap.get(h.hostId), h, nowMs, member, githubConfig),
+      targetModelPreflight: h.targetModelPreflight === true,
       readonlyFailure: readonlyFailures.get(h.hostId) || null,
     }));
   const hostMap = new Map(hosts.map((h) => [h.hostId, h]));

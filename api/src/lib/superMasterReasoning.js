@@ -253,11 +253,38 @@ function resolveDerivedRoleReasoningEffort(role, context = {}) {
   return requested || 'high';
 }
 
-function resolveRoleModelIntent({ role, requestedModel, preferredModel, frozen, classifiedTier, reasoningEffort } = {}) {
-  if (frozen || requestedModel || (preferredModel && preferredModel !== 'auto')) return '';
+function resolveRoleModelIntent({ role, requestedModel, preferredModel, automatic = false, classifiedTier, reasoningEffort } = {}) {
+  const model = requestedModel || preferredModel;
+  if (role === 'conversation' && !automatic && model && model !== 'auto') return '';
+  if (!['conversation', 'dispatch_task', 'patrol', 'summary', 'ask_agents', 'verifier', 'lead_triage'].includes(role)) return '';
   const strong = [classifiedTier, reasoningEffort].some((effort) => EFFORT_RANK[effort] >= EFFORT_RANK.xhigh);
-  if (role === 'lead_triage' || strong) return 'strong';
-  return ['conversation', 'dispatch_task', 'patrol', 'summary'].includes(role) ? 'routine' : '';
+  return role === 'lead_triage' || strong ? 'strong' : 'routine';
+}
+
+function roleModelRequirements(role, context = {}) {
+  const roleModelIntent = resolveRoleModelIntent({ role, ...context });
+  if (!roleModelIntent) return {};
+  const floor = roleModelIntent === 'strong' ? 'xhigh' : 'medium';
+  return {
+    roleModelIntent,
+    reasoningEffort: maxReasoningEffort(context.reasoningEffort, maxReasoningEffort(context.reasoningFloor, floor)),
+  };
+}
+
+function requiresRoleModelPreflight(payload) {
+  return payload?.roleModelIntent === 'routine' || payload?.roleModelIntent === 'strong'
+    || Boolean(payload?.autoWakeModelRouting);
+}
+
+function sanitizeModelPreflight(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.kind !== 'soft') return null;
+  const { estimatedPromptTokens, promptTokenLimit, referenceMultiplier, maxAiCredits, reasoningEffort } = raw;
+  const validTokens = (n) => Number.isSafeInteger(n) && n > 0 && n <= 100_000_000;
+  const boundedPositive = (n, limit) => Number.isFinite(n) && n > 0 && n <= limit;
+  if (!validTokens(estimatedPromptTokens) || !validTokens(promptTokenLimit) || estimatedPromptTokens > promptTokenLimit
+    || !Number.isFinite(referenceMultiplier) || referenceMultiplier < 0 || referenceMultiplier > 1000
+    || !boundedPositive(maxAiCredits, 1000) || !CONCRETE_REASONING_EFFORTS.includes(reasoningEffort)) return null;
+  return { kind: 'soft', estimatedPromptTokens, promptTokenLimit, referenceMultiplier, maxAiCredits, reasoningEffort };
 }
 
 function boundedInt(value, max = 86400000) {
@@ -521,6 +548,9 @@ module.exports = {
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
   resolveRoleModelIntent,
+  roleModelRequirements,
+  requiresRoleModelPreflight,
+  sanitizeModelPreflight,
   sanitizeTurnTelemetry,
   buildMessageReasoningMeta,
   summarizeReasoningTelemetry,

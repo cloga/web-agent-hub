@@ -21,6 +21,7 @@ const {
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
   resolveRoleModelIntent,
+  roleModelRequirements,
   sanitizeTurnTelemetry,
   buildMessageReasoningMeta,
   summarizeReasoningTelemetry,
@@ -40,15 +41,24 @@ const { runSuperMasterCadence } = require('../src/lib/superMasterCadence');
 
 const TEST_SECRET = 'test-reasoning-secret-0123456789abcdef';
 
-test('role model routing respects model overrides, frozen work, and existing reasoning floors', () => {
+test('automatic role routing retains intent independently of exact model locks', () => {
   assert.equal(resolveRoleModelIntent({ role: 'conversation', classifiedTier: 'medium' }), 'routine');
   assert.equal(resolveRoleModelIntent({ role: 'dispatch_task', reasoningEffort: 'high' }), 'routine');
   assert.equal(resolveRoleModelIntent({ role: 'conversation', classifiedTier: 'xhigh' }), 'strong');
   assert.equal(resolveRoleModelIntent({ role: 'verifier', reasoningEffort: 'xhigh' }), 'strong');
-  assert.equal(resolveRoleModelIntent({ role: 'verifier', reasoningEffort: 'high' }), '');
+  assert.equal(resolveRoleModelIntent({ role: 'verifier', reasoningEffort: 'high' }), 'routine');
   assert.equal(resolveRoleModelIntent({ role: 'conversation', preferredModel: 'gpt-6.2-sol' }), '');
-  assert.equal(resolveRoleModelIntent({ role: 'conversation', requestedModel: 'auto' }), '');
-  assert.equal(resolveRoleModelIntent({ role: 'dispatch_task', frozen: true }), '');
+  assert.equal(resolveRoleModelIntent({ role: 'conversation', requestedModel: 'auto' }), 'routine');
+  assert.equal(resolveRoleModelIntent({ role: 'conversation', requestedModel: 'provider/exact', automatic: true }), 'routine');
+  assert.equal(resolveRoleModelIntent({ role: 'dispatch_task', frozen: true, requestedModel: 'provider/exact' }), 'routine');
+  assert.equal(resolveRoleModelIntent({ role: 'lead_triage', preferredModel: 'provider/exact' }), 'strong');
+  assert.equal(resolveRoleModelIntent({ role: 'ask_agents', requestedModel: 'provider/exact' }), 'routine');
+  assert.deepEqual(roleModelRequirements('ask_agents', { reasoningEffort: 'low' }), {
+    roleModelIntent: 'routine', reasoningEffort: 'medium',
+  });
+  assert.deepEqual(roleModelRequirements('lead_triage', { reasoningEffort: 'high' }), {
+    roleModelIntent: 'strong', reasoningEffort: 'xhigh',
+  });
 });
 
 function makeMemberHeader(member = { memberId: 'owner-1', displayName: 'Owner', role: 'owner', workspaceKey: 'ws-1' }) {
@@ -471,6 +481,7 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
   await store.upsertHost({
     hostId,
     displayName: 'SM Host',
+    targetModelPreflight: true,
     adapterType: 'copilot-cli',
     online: true,
     lastSeenAt: new Date().toISOString(),
@@ -525,6 +536,10 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
       role: 'assistant',
       content: '已完成架构评估。',
       durationMs: 5200,
+      selectedModel: 'Provider/Exact',
+      effectiveModel: 'Provider/Observed',
+      modelPreflight: { kind: 'soft', estimatedPromptTokens: 200, promptTokenLimit: 16000,
+        referenceMultiplier: 0, maxAiCredits: 1, reasoningEffort: 'xhigh', account: { login: 'private' } },
       turnTelemetry: {
         ttftMs: 840,
         durationMs: 5200,
@@ -538,6 +553,11 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
     }),
   }, { authenticatedHost: { hostId } });
   assert.equal(appendRes.status, 201);
+  const savedReceipt = await store.getMessage(smSession.sessionId, appendRes.jsonBody.message.messageId);
+  assert.equal(savedReceipt.selectedModel, 'Provider/Exact');
+  assert.equal(savedReceipt.effectiveModel, 'Provider/Observed');
+  assert.deepEqual(savedReceipt.modelPreflight, { kind: 'soft', estimatedPromptTokens: 200, promptTokenLimit: 16000,
+    referenceMultiplier: 0, maxAiCredits: 1, reasoningEffort: 'xhigh' });
   const savedMeta = appendRes.jsonBody.message.reasoningMeta;
   assert.equal(savedMeta.policyMode, 'low');
   assert.equal(savedMeta.isOneTurnOverride, true);
@@ -625,7 +645,7 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
     authorizeRunner: async () => true,
   });
   assert.equal(triageEnvelopes.length, 1);
-  assert.equal(triageEnvelopes[0].payload.reasoningEffort, 'high');
+  assert.equal(triageEnvelopes[0].payload.reasoningEffort, 'xhigh');
 
   // 7. ask_agents: code/log diagnosis auto-elevates to medium; pure status stays low
   const hostHeaders = {
@@ -664,7 +684,7 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
   });
   assert.equal(askSimple.status, 200);
   const askSimpleEnv = published.find((p) => p.message?.type === 'super_master.ask')?.message;
-  assert.equal(askSimpleEnv.payload.reasoningEffort, 'low');
+  assert.equal(askSimpleEnv.payload.reasoningEffort, 'medium');
 
   // 8. Weekly Dreaming includes compact reasoningTelemetry and strictly keeps prompt.length <= 1800
   const dreamingDispatches = [];

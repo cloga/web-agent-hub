@@ -954,6 +954,7 @@ async function wakeWorkOrderFollowup({
       ...superMasterRunnerPayload(runner),
       ...(modelRouting.requestedModel ? { model: modelRouting.requestedModel } : {}),
       roleModelIntent: modelRouting.intent,
+      reasoningEffort: modelRouting.intent === 'strong' ? 'xhigh' : 'medium',
       autoWakeModelRouting: modelRouting,
       workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true,

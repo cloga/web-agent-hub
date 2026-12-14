@@ -410,6 +410,33 @@ test('patrol does not replace a sent batch without a receipt, and reconciles a l
       precondition: { kind: 'verified' }, nextGoal: 'Run after model capability verification',
       ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: now,
     });
+
+    test('batch refunds a definite pre-enqueue refusal, but not a failed push with a pollable row', async () => {
+      const { store, sm, orders } = await seedMultiOrderFixture(2);
+      const nowMs = Date.now();
+      for (const order of orders) {
+        await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+          precondition: { kind: 'verified' }, nextGoal: 'Follow up after durable admission',
+          ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs,
+        });
+      }
+      const current = () => Promise.all(orders.map((order) => store.getWorkOrder(sm.sessionId, order.workOrderId)));
+      const run = async (dispatch) => flushCoalescedFollowupBatches({
+        store, orders: await current(), nowMs: nowMs + FOLLOWUP_BATCH_WINDOW_MS, dispatch,
+        authorizeRunner: async () => true,
+        buildRunnerContext: async () => ({ member: { memberId: 'owner', role: 'owner' }, policy: {} }),
+      });
+      const refused = await run(async () => ({ sent: false, definiteNoSend: true, reason: 'model_pending' }));
+      assert.equal(refused.dispatchedItems, 0);
+      assert.ok((await current()).every(({ followupHook: hook }) => hook.wakeAttempts === 0 && !hook.wakeTurnId));
+      const pollable = await run(async (s, hostId, envelope) => {
+        await s.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+        return { sent: false, pollable: true };
+      });
+      assert.equal(pollable.dispatchedItems, 2);
+      assert.ok((await current()).every(({ followupHook: hook }) => hook.wakeAttempts === 1 && hook.wakeTurnId));
+      assert.equal((await store.listPendingTurns(sm.hostId)).length, 1);
+    });
   }
   const opts = {
     store, dispatch: makeDispatchRecorder(store, sent), authorizeRunner: async () => true,

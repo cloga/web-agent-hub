@@ -780,11 +780,13 @@ test('SDK warmup never blocks startup or heartbeats and reports readiness withou
   await bridge.start();
   assert.equal(loads, 1, 'warm up only once across repeated starts');
   assert.ok(heartbeats.every((body) => body.controlPlane.sdkAvailable === false && body.controlPlane.readonlyCapable === false));
+  assert.ok(heartbeats.every((body) => body.targetModelPreflight === false));
   finish({ CopilotClient: class {} });
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(heartbeats.at(-1).controlPlane.sdkAvailable, true, 'SDK warmup completion triggers an immediate follow-up heartbeat');
   assert.equal(heartbeats.at(-1).controlPlane.readonlyCapable, true);
+  assert.equal(heartbeats.at(-1).targetModelPreflight, true);
 });
 
 test('SDK warmup resolving while initial heartbeat is in-flight queues an immediate ready heartbeat', { timeout: 5000 }, async (t) => {
@@ -830,9 +832,10 @@ test('SDK warmup resolving while initial heartbeat is in-flight queues an immedi
 
 for (const env of [{ NODE_ENV: 'test' }, { COPILOT_WORKER_ENGINE: 'acp' }, { COPILOT_WORKER_ENGINE: 'cli' }]) {
   test(`SDK warmup is disabled for ${JSON.stringify(env)}`, async (t) => {
-    const { bridge } = warmupBridge(t, env, { sdkLoader: () => assert.fail('must not warm SDK') });
+    const { bridge, heartbeats } = warmupBridge(t, env, { sdkLoader: () => assert.fail('must not warm SDK') });
     await bridge.start();
     await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(heartbeats.at(-1).targetModelPreflight, false);
   });
 }
 

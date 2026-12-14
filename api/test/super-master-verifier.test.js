@@ -154,7 +154,7 @@ async function fixture(t, adapterType = 'copilot-cli') {
   for (const hostId of ['sm-host', 'worker', 'reviewer']) {
     const hostAdapterType = hostId === 'reviewer' ? 'copilot-cli' : adapterType;
     await store.saveAgentNode({ agentId: hostId, displayName: hostId, adapterType: hostAdapterType, allowedMembers: ['owner'], tokenHash });
-    await store.upsertHost({ hostId, displayName: hostId, adapterType: hostAdapterType });
+    await store.upsertHost({ hostId, displayName: hostId, adapterType: hostAdapterType, targetModelPreflight: true });
   }
   const smSession = await store.createSession({
     sessionId: 'sm_parent', hostId: 'sm-host', memberId: 'owner', isSuperMaster: true, title: 'Parent',

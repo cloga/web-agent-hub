@@ -37,6 +37,7 @@ const {
 const { matchWorkspaceForRepo } = require('../lib/groupChat');
 const {
   resolveDerivedRoleReasoningEffort,
+  roleModelRequirements,
   summarizeReasoningTelemetry,
 } = require('../lib/superMasterReasoning');
 const {
@@ -1446,7 +1447,8 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
 
   const scopeIdentity = [member.memberId, smSession.sessionId, validated.question, validated.requiredMcp];
   const requestKey = waitMode ? hashSourceValue(JSON.stringify([smSession.sessionId, auth.sourceMessageId,
-    validated.question, [...validated.targets].sort(), validated.requiredMcp, validated.projectRepo, validated.workspaceId])) : '';
+    validated.question, [...validated.targets].sort(), validated.requiredMcp, validated.projectRepo, validated.workspaceId,
+    ...(validated.model ? [validated.model] : [])])) : '';
   const runId = waitMode
     ? `smr_${requestKey.slice(0, 60)}`
     : `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -1564,6 +1566,13 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       results.at(-1).preflightFailure = boundedCapable === false ? 'bounded_version_unsupported' : 'bounded_unconfirmed';
       continue;
     }
+    if (hbMap.get(targetHostId)?.targetModelPreflight !== true) {
+      Object.assign(results.at(-1), {
+        status: 'failed', preflightFailure: 'model_pending', failurePhase: 'model_pending', zeroSideEffect: true,
+        error: '目标节点不支持自动角色模型准入，未派发只读查询。',
+      });
+      continue;
+    }
     toDispatch.push(attempt ? { ...target, attempt } : target);
   }
 
@@ -1579,11 +1588,11 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     };
   }
 
-  const resolvedAskEffort = resolveDerivedRoleReasoningEffort('ask_agents', {
+  const askRole = roleModelRequirements('ask_agents', { reasoningEffort: resolveDerivedRoleReasoningEffort('ask_agents', {
     requestedEffort: validated.reasoningEffort || '',
     question: validated.question,
     purpose: validated.purpose,
-  });
+  }) });
   const deadlineAt = new Date(deadline).toISOString();
   const prompt = buildSuperMasterAskPrompt(validated);
   const dispatches = new Map(toDispatch.map((target) => {
@@ -1598,7 +1607,8 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       timeoutMs: validated.timeoutMs,
       deadlineAt,
       ...(waitMode ? { boundedAsk: true, answerReceiptTelemetry: true } : {}),
-      reasoningEffort: resolvedAskEffort,
+      ...askRole,
+      ...(validated.model ? { model: validated.model } : {}),
       ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
       ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
       ...(target.projectRepo ? { projectRepo: target.projectRepo } : {}),
@@ -1634,7 +1644,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     requiredMcp: validated.requiredMcp,
     ...(validated.projectRepo ? { projectRepo: validated.projectRepo } : {}),
     ...(validated.workspaceId ? { workspaceId: validated.workspaceId } : {}),
-    reasoningEffort: resolvedAskEffort,
+    reasoningEffort: askRole.reasoningEffort,
     executionMode: 'readonly',
     allowWrite: false,
     targets: validated.targets,

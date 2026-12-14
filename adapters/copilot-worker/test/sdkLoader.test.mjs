@@ -363,7 +363,7 @@ test('npm is executed through Node with fixed argument array, no shell and a bou
       assert.deepEqual(args.slice(1), [
         'install', '--no-audit', '--no-fund', '--omit=dev', '--global=false',
         '--prefix', opts.root, '--workspaces=false',
-        '@github/copilot-sdk@^1.0.34',
+        '@github/copilot-sdk@1.0.34',
       ]);
       assert.equal(options.shell, undefined);
       assert.equal(options.timeout, 90000);

@@ -186,8 +186,9 @@ function formatFailoverReason(reason) {
   return code.slice(0, 60);
 }
 
-async function failoverSuperMasterHost(store, session, member, hostMap, nodeMap, { reason = '' } = {}) {
-  const hosts = eligibleSuperMasterHosts(member, hostMap, nodeMap);
+async function failoverSuperMasterHost(store, session, member, hostMap, nodeMap, { reason = '', modelPreflight = false } = {}) {
+  const hosts = eligibleSuperMasterHosts(member, hostMap, nodeMap)
+    .filter((host) => !modelPreflight || host.targetModelPreflight === true);
   const target = selectSuperMasterHost(hosts, [session.hostId]);
   const reasonLabel = formatFailoverReason(reason);
   const reasonSuffix = reasonLabel ? `（${reasonLabel}）` : '';

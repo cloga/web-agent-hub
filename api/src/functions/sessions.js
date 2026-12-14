@@ -59,7 +59,9 @@ const {
   CONCRETE_REASONING_EFFORTS,
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
-  resolveRoleModelIntent,
+  roleModelRequirements,
+  requiresRoleModelPreflight,
+  sanitizeModelPreflight,
   buildMessageReasoningMeta,
 } = require('../lib/superMasterReasoning');
 const { mergeAgentWithHeartbeat } = require('./hosts');
@@ -152,19 +154,32 @@ const HOST_ONLINE_TTL_MS = 90 * 1000;
 const ROOM_TIMELINE_LIST_LIMIT = 500;
 const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 
+function targetModelPending(hostId) {
+  return { status: 409, jsonBody: { code: 'TARGET_MODEL_PREFLIGHT_UNSUPPORTED',
+    error: 'The target host cannot verify automatic role model requirements before execution.', hostId } };
+}
+
 async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend,
   dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '',
 } = {}) {
   const safeHostId = sanitizeId(targetHostId);
-  envelope = await prepareHostEnvelope(store, safeHostId, envelope);
   const turnId = envelope && envelope.turnId ? String(envelope.turnId) : '';
   if (requireDurability && (!safeHostId || !turnId || typeof store?.enqueuePendingTurn !== 'function')) {
     throw new Error('Verification dispatch requires a valid durable pending-turn queue.');
   }
+  if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
+  if (requiresRoleModelPreflight(envelope.payload)) {
+    const host = await store.getHost(safeHostId);
+    if (host?.targetModelPreflight !== true) {
+      if (turnId && await store.getPendingTurn(safeHostId, turnId)) return { sent: false, pollable: true };
+      return { sent: false, definiteNoSend: true, reason: 'model_pending', failurePhase: 'model_pending', zeroSideEffect: true };
+    }
+  }
+  envelope = await prepareHostEnvelope(store, safeHostId, envelope);
   const fenced = Number(dispatchLeaseUntil) > 0 || Number(dispatchLeaseSeq) > 0;
+  let pollable = false;
   if (store && typeof store.enqueuePendingTurn === 'function' && safeHostId && turnId) {
-    if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     if (registerActive) {
       const savedBinding = envelope.payload?.queueBinding;
       const { result: registered } = await store.mutateSession(envelope.sessionId, async (latest) => {
@@ -195,17 +210,19 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
     const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, {
       ttlMs, dispatchLeaseUntil, dispatchLeaseSeq, dispatchLeaseToken,
     });
+    pollable = Boolean(pending);
     if (fenced) {
       if (!pending) return { sent: false, reason: 'already_delivered' };
       envelope = pending.envelope;
     }
   }
-  if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
-  if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };
+  if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered', ...(pollable ? { pollable } : {}) };
+  if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered', ...(pollable ? { pollable } : {}) };
   const delivery = envelope.payload?.queuePressure
     ? sendToUser({ userId: `host:${safeHostId}`, message: envelope })
     : sendToGroup({ group: hostGroup(safeHostId), message: envelope });
-  return delivery.catch(() => ({ sent: false, reason: 'dispatch_exception' }));
+  const result = await delivery.catch(() => ({ sent: false, reason: 'dispatch_exception' }));
+  return pollable ? { ...result, pollable } : result;
 }
 
 function buildGroupTimelinePayload(ctx, participantId) {
@@ -1279,6 +1296,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ? Math.round(rawDurationMs)
     : null;
   const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context', 'model_pending'].includes(body.failurePhase) ? body.failurePhase : '';
+  const modelPreflight = sanitizeModelPreflight(body.modelPreflight);
   const entry = {
     messageId: body.messageId,
     turnId: body.turnId,
@@ -1297,6 +1315,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 129) } : {}),
     ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 129) } : {}),
     ...(body.selectedModel ? { selectedModel: String(body.selectedModel).slice(0, 129) } : {}),
+    ...(modelPreflight ? { modelPreflight } : {}),
     ...(typeof body.modelConfirmed === 'boolean' ? { modelConfirmed: body.modelConfirmed } : {}),
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
@@ -1354,7 +1373,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         && body.nativeContext === true && typeof body.externalSessionId === 'string'
         && /^[\w.-]{1,128}$/.test(body.externalSessionId) ? body.externalSessionId : '';
       const previousNativeContextId = latest.nativeContextSessionId || '';
-      const modelPreflightRefused = failurePhase === 'model_pending' && body.zeroSideEffect === true;
+        const modelPreflightRefused = failurePhase === 'model_pending' && body.zeroSideEffect === true;
       const contextLost = latest.nativeContextNeedsCheckpoint === true || failurePhase === 'native_context'
         || Boolean(!modelPreflightRefused && previousNativeContextId && previousNativeContextId !== observedNativeContextId);
       await store.updateSession(sessionId, {
@@ -1379,11 +1398,23 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     if (persisted.sourceMessageId) {
       const source = await store.getMessage(sessionId, persisted.sourceMessageId);
       const ref = source?.superMasterVerificationMeta;
-      if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(source)) {
-        if (isFollowupWakeMessage(source)) {
+      if (ref?.roomId && ref.workOrderId) {
+        if (isLeadTriageHandbackMessage(source)) {
+          if (message.role === 'system' && message.status === 'failed'
+            && message.failurePhase === 'model_pending' && message.zeroSideEffect === true) {
+            await store.mutateWorkOrder(ref.roomId, ref.workOrderId, (latest) => {
+              const recoveryCount = Number(latest.handoffRecovery?.count || 0);
+              if (latest.verificationStatus !== LEAD_TRIAGE_INCOMPLETE || latest.triageParentTurnId !== body.turnId
+                || latest.triageParentSessionId !== sessionId || latest.triageParentHostId !== hostAuth.hostId
+                || latest.triageParentDelivery !== ref.delivery || recoveryCount !== Number(ref.recoveryCount || 0)) return { abort: true };
+              return { patch: { verificationStatus: 'model_pending',
+                ...(recoveryCount ? { handoffRecovery: { count: recoveryCount - 1 } } : {}) } };
+            });
+          }
+        } else if (isFollowupWakeMessage(source)) {
           await reconcileFollowupTurnCompleted(store, ref, sessionId, body.turnId, message);
         } else {
-          await reconcileSerialVerification(store, ref, sessionId, body.turnId);
+          await reconcileSerialVerification(store, ref, sessionId, body.turnId, message);
         }
       }
     }
@@ -1408,6 +1439,17 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     const triageDecision = parseLeadTriageDecision(body.triageDecision, message.content);
     if (order?.triageWakeSessionId === sessionId && order.triageState === LEAD_TRIAGE && !session.archivedAt) {
+      if (message.role === 'system' && message.status === 'failed'
+        && message.failurePhase === 'model_pending' && message.zeroSideEffect === true) {
+        await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) =>
+          latest.triageWakeSessionId === sessionId && latest.triageState === LEAD_TRIAGE
+            && latest.verificationStatus === LEAD_TRIAGE && !latest.stoppedAt && !latest.supersededBy
+            ? { patch: { triageState: '', verificationStatus: 'model_pending',
+              triageWakeLeaseUntil: 0, triageWakeLeaseToken: '',
+              verificationEvidence: 'The triage runner could not admit the required model.' } } : { abort: true });
+        await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
+        return { status: 201, jsonBody: { message } };
+      }
       const assistantCompleted = message.role === 'assistant' && !['failed', 'cancelled', 'stopped'].includes(message.status);
       if (order.triageRecoverySessionId === sessionId) {
         await wakeTriage(store, order);
@@ -2043,6 +2085,9 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         if (node.status !== WORK_ORDER_NODE_STATUSES.RUNNING && !canHealOffline) {
           return { abort: true };
         }
+        const modelNotAdmitted = node.gatedModel === true && body.turnId === node.turnId
+          && message.role === 'system' && message.status === 'failed'
+          && message.failurePhase === 'model_pending' && message.zeroSideEffect === true;
 
         const appends = Array.isArray(latest.appends) ? [...latest.appends] : [];
         const nextQueuedIdx = appends.findIndex((a) => a && a.status === WORK_ORDER_APPEND_STATUSES.QUEUED
@@ -2067,6 +2112,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           effectiveModel: body.effectiveModel ? String(body.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
           resultPreview: isFailureReply ? '' : content.trim().slice(0, 2400),
           error: terminalError,
+          ...(modelNotAdmitted && node.retryAttemptCharged ? { attempt: Math.max(1, Number(node.attempt || 1) - 1) } : {}),
+          ...(node.retryAttemptCharged ? { retryAttemptCharged: false } : {}),
         };
         nodes[hostAuth.hostId] = nextNode;
         const targetIds = Array.isArray(latest.targetHostIds) ? latest.targetHostIds : Object.keys(nodes);
@@ -2079,9 +2126,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
             nodes,
             ...(appends.length > 0 ? { appends } : {}),
             status: nextStatus,
+            ...(modelNotAdmitted ? { verificationStatus: 'model_pending', verificationEvidence: terminalError } : {}),
             ...(shouldPostSummary ? { summaryAttempt: batchAttempt } : {}),
           },
-          result: { shouldPostSummary },
+          result: { shouldPostSummary, modelNotAdmitted },
         };
       },
     );
@@ -2110,6 +2158,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       }
       if (
         updatedWo.dispatchedBySuperMasterSessionId
+        && !woResult?.modelNotAdmitted
         && updatedWo.status !== WORK_ORDER_NODE_STATUSES.RUNNING
       ) {
         await triggerSuperMasterWorkOrderVerification(store, session.workOrderRoomId, updatedWo, {
@@ -2739,6 +2788,10 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         }
         let notice = null;
         const host = hostMap.get(target.hostId);
+        const modelPreflight = isOrdinarySuperMaster(target) && Boolean(roleModelRequirements('conversation', {
+          requestedModel: typeof body.model === 'string' ? body.model.trim() : '',
+          preferredModel: target.preferredModel,
+        }).roleModelIntent);
         const capability = host ? resolveReadonlyCapability(host) : {};
         let failoverReason = '';
         if (!isHostOnline(host)) failoverReason = 'offline';
@@ -2747,8 +2800,9 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         else if (capability.sdkAvailable === false) failoverReason = 'sdk_unavailable';
         else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
           || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
+        else if (modelPreflight && host?.targetModelPreflight !== true) failoverReason = 'model_pending';
         if (failoverReason) {
-          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, { reason: failoverReason });
+          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, { reason: failoverReason, modelPreflight });
           target = failover.session;
           notice = failover.notice;
         }
@@ -2884,11 +2938,11 @@ async function submitDirectTurn({
     && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
   const effectiveExecutionMode = superMasterRestrictedEdit ? 'readonly' : executionMode;
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (preferredSuperMasterModel || undefined) : undefined);
-  const roleModelIntent = isOrdinarySuperMaster(session) ? resolveRoleModelIntent({
-    role: 'conversation', requestedModel: explicitTurnModel, preferredModel: session.preferredModel,
-    frozen: session.modelLocked === true, classifiedTier: superMasterReasoningRouting?.classifiedTier,
+  const roleModel = isOrdinarySuperMaster(session) ? roleModelRequirements('conversation', {
+    requestedModel: explicitTurnModel, preferredModel: session.preferredModel,
+    classifiedTier: superMasterReasoningRouting?.classifiedTier,
     reasoningEffort: superMasterReasoningEffort,
-  }) : '';
+  }) : {};
   const handover = isSuperMasterTurn
     ? await prepareSuperMasterHandover(store, session, member, nodeMap, history) : '';
   let envelope = buildEnvelope(
@@ -2897,8 +2951,7 @@ async function submitDirectTurn({
       prompt: buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
       ...(pageContext ? { sourceMessageId: userMessage.messageId } : {}),
       attachments,
-      model: roleModelIntent && resolvedTurnModel === 'auto' ? undefined : resolvedTurnModel,
-      ...(roleModelIntent ? { roleModelIntent } : {}),
+      model: resolvedTurnModel,
       executionMode: effectiveExecutionMode,
       deliveryMode,
       reportFailureToHub: true,
@@ -2919,6 +2972,7 @@ async function submitDirectTurn({
         ...(superMasterReasoningEffortSource ? { reasoningEffortSource: superMasterReasoningEffortSource } : {}),
         ...(superMasterCapabilityPacks.length > 0 ? { capabilityPacks: superMasterCapabilityPacks } : {}),
       } : {}),
+      ...roleModel,
     },
     {
       sessionId,
@@ -2937,15 +2991,16 @@ async function submitDirectTurn({
   });
   if (options.afterPreparation) {
     const delivered = await options.afterPreparation({ status: 202, jsonBody: { turnId, message: userMessage } });
-    dispatch = { sent: delivered.jsonBody.realtimeDispatched };
+    dispatch = { sent: delivered.jsonBody.realtimeDispatched, pollable: delivered.jsonBody.durablyDispatched,
+      ...(delivered.jsonBody.dispatchFailure ? { definiteNoSend: true, failurePhase: delivered.jsonBody.dispatchFailure } : {}) };
   }
   const systemMessages = compactNotice ? [compactNotice] : [];
-  if (isSuperMasterTurn && !dispatch.sent && dispatch.reason !== 'pubsub_not_configured') {
+  if (isSuperMasterTurn && !dispatch.sent && !dispatch.pollable && dispatch.reason !== 'pubsub_not_configured') {
     const currentHost = (await store.listHosts()).find((h) => h.hostId === session.hostId);
     if (!isHostOnline(currentHost) || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.status)
       || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {
       const moved = await failoverSuperMasterHost(store, await store.getSession(sessionId), member, hostMap, nodeMap, {
-        reason: 'dispatch_unreachable',
+        reason: 'dispatch_unreachable', modelPreflight: Boolean(roleModel.roleModelIntent),
       });
       systemMessages.push(moved.notice);
       if (moved.session.hostId !== session.hostId) {
@@ -2954,7 +3009,7 @@ async function submitDirectTurn({
         const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId));
         envelope = { ...envelope, hostId: session.hostId, payload: {
           ...envelope.payload, ...superMasterRunnerPayload(session),
-          model: explicitTurnModel || (roleModelIntent && modelRes.preferredModel === 'auto' ? undefined : modelRes.preferredModel || undefined),
+          model: roleModel.roleModelIntent ? envelope.payload.model : explicitTurnModel || modelRes.preferredModel || undefined,
           prompt: buildPromptWithPageContext([context, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
         } };
         dispatch = await dispatchTurnStartReliably(store, session.hostId, envelope, {
@@ -2971,6 +3026,7 @@ async function submitDirectTurn({
       turnId,
       message: userMessage,
       realtimeDispatched: Boolean(dispatch && dispatch.sent),
+      ...(dispatch?.definiteNoSend && dispatch.failurePhase === 'model_pending' ? { dispatchFailure: 'model_pending' } : {}),
       ...(isSuperMasterTurn ? { session: await store.getSession(sessionId) } : {}),
       ...(systemMessages.length ? { systemMessages } : {}),
       ...(isSuperMasterTurn && envelope.payload.model ? { requestedModel: envelope.payload.model } : {}),
@@ -4536,15 +4592,17 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         const mode = order.configSnapshot.executionMode;
         const contEffort = order.reasoningEffort || order.configSnapshot?.reasoningEffort || '';
         const result = await dispatchTurnStartReliably(store, hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
-          prompt: execPrompt, attachments: [], ...(snapshot.model ? { model: snapshot.model, strictModelObservation: true } : {}),
+          prompt: execPrompt, attachments: [], ...(snapshot.model ? { model: snapshot.model, strictModelObservation: snapshot.model !== 'auto' } : {}),
           ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
           ...(contEffort ? { reasoningEffort: contEffort } : {}),
+          ...roleModelRequirements('dispatch_task', { reasoningEffort: contEffort || 'xhigh' }),
           reportFailureToHub: true, member: memberPayload,
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
-        delivered = result.reason !== 'already_delivered';
+        if (result.definiteNoSend && result.failurePhase === 'model_pending') return { error: targetModelPending(hostId) };
+        delivered = result.reason !== 'already_delivered' || result.pollable;
         if (!delivered) return { error: continuationForbidden };
       }
     } finally {
@@ -4587,15 +4645,19 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       inferredCommit = String(wsCheck.matchedGit.commit).slice(0, 64);
     }
 
-    const overrideModel = typeof modelOverrides[hid] === 'string'
-      ? modelOverrides[hid].trim().slice(0, 120)
-      : '';
+    const overrideModel = typeof modelOverrides[hid] === 'string' ? modelOverrides[hid].trim() : '';
+    if (overrideModel.length > 129 || /[\0\r\n]/.test(overrideModel)) {
+      return { status: 400, jsonBody: { code: 'INVALID_MODEL', error: 'Invalid work order model.' } };
+    }
+    const previousNodes = continuationSource?.configSnapshot?.nodes || continuationSource?.nodes || {};
+    const priorModels = [...new Set(Object.values(previousNodes).map((prior) => prior.model).filter((model) => model && model !== 'auto'))];
+    const frozenModel = previousNodes[hid]?.model || (priorModels.length === 1 ? priorModels[0] : '');
     const nodeSnap = {
       hostId: hid,
       displayName: pInfo.displayName || hid,
       adapterType: pInfo.adapterType || 'dsh',
       machine: pInfo.machine || '',
-      model: overrideModel || pInfo.model || '',
+      model: overrideModel || frozenModel || pInfo.model || '',
       rolePrompt: pInfo.rolePrompt || '',
       workspaceId: wsCheck.workspaceId,
       workspaceTitle: wsCheck.workspaceTitle,
@@ -4654,6 +4716,10 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     if (continuationOf) {
       if (!await canAccessContinuation(store, member, continuationOf, continuationRoot,
         { ...nodeSnap, kind: 'direct' }, nodeMap)) return continuationForbidden;
+    }
+    if ((actor.actorType === 'host' || continuationOf) && perm.allowed && online && wsCheck.ready
+      && hostRecord?.targetModelPreflight !== true) return targetModelPending(hid);
+    if (continuationOf) {
       const conflict = await reserveChild();
       if (conflict) return conflict;
       continuationReserved = true;
@@ -4772,6 +4838,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       workspaceTitle: nodeSnap.workspaceTitle,
       workspacePath: nodeSnap.workspacePath,
       execSessionId: execSession.sessionId,
+      ...((actor.actorType === 'host' || continuationOf) ? { gatedModel: true } : {}),
       turnId,
       attempt: 1,
       status: WORK_ORDER_NODE_STATUSES.RUNNING,
@@ -4985,13 +5052,14 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       {
         prompt: execPrompt,
         attachments: [],
-        ...(item.nodeSnap.model ? { model: item.nodeSnap.model, strictModelObservation: true } : {}),
+        ...(item.nodeSnap.model ? { model: item.nodeSnap.model, strictModelObservation: item.nodeSnap.model !== 'auto' } : {}),
         ...(item.nodeSnap.workspacePath ? { workspacePath: item.nodeSnap.workspacePath } : {}),
         ...(item.nodeSnap.workspacePath || (effectiveProjectRepo && effectiveProjectRepo.repo) ? { requireWorkspacePath: true } : {}),
         executionMode,
         deliveryMode: 'normal',
         autoApprove: executionMode === 'autopilot',
         ...(workOrderReasoningEffort ? { reasoningEffort: workOrderReasoningEffort } : {}),
+        ...(actor.actorType === 'host' ? roleModelRequirements('dispatch_task', { reasoningEffort: workOrderReasoningEffort }) : {}),
         reportFailureToHub: true,
         member: memberPayload,
       },
@@ -5103,20 +5171,22 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
       senderName: member.displayName || member.memberId,
     });
     const delivered = await dispatchTurnStartReliably(store, node.hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
-      prompt, attachments: [], ...(snapshot.model ? { model: snapshot.model, strictModelObservation: true } : {}),
+      prompt, attachments: [], ...(snapshot.model ? { model: snapshot.model, strictModelObservation: snapshot.model !== 'auto' } : {}),
       ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
       executionMode: order.configSnapshot.executionMode, deliveryMode: 'queue',
       autoApprove: order.configSnapshot.executionMode === 'autopilot', reportFailureToHub: true,
       ...(order.reasoningEffort || order.configSnapshot?.reasoningEffort
         ? { reasoningEffort: order.reasoningEffort || order.configSnapshot.reasoningEffort } : {}),
+      ...roleModelRequirements('dispatch_task', { reasoningEffort: order.reasoningEffort || order.configSnapshot?.reasoningEffort || 'high' }),
       member: {
         memberId: member.memberId, displayName: member.displayName, role: member.role,
         workspaceKey: member.workspaceKey, approvalPolicy: member.approvalPolicy, systemPromptHint: member.systemPromptHint,
       },
     }, { sessionId: node.execSessionId, turnId: node.turnId, hostId: node.hostId, sessionGroup: sessionGroup(node.execSessionId) }),
     { requireDurability: true, authorizeDispatch });
-    if (authorizeDispatch && delivered.reason === 'already_delivered') return { status: 409, jsonBody: {
+    if (delivered.definiteNoSend && delivered.failurePhase === 'model_pending') return targetModelPending(node.hostId);
+    if (authorizeDispatch && delivered.reason === 'already_delivered' && !delivered.pollable) return { status: 409, jsonBody: {
       code: 'LEAD_TRIAGE_CONTINUATION_REVOKED', error: 'The bound lead triage reservation is no longer active.',
     } };
   }
@@ -5297,6 +5367,7 @@ async function handleRetryWorkOrder(request) {
   }
 
   const snap = existing.configSnapshot || {};
+  const gatedRetry = Boolean(existing.dispatchedBySuperMasterSessionId || existing.automationMeta || existing.continuationOf);
   const executionMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   const frozenProjectRepo = snap.projectRepo || null;
   const nowMs = Date.now();
@@ -5370,6 +5441,7 @@ async function handleRetryWorkOrder(request) {
       };
       continue;
     }
+    if (gatedRetry && hostRecord?.targetModelPreflight !== true) return targetModelPending(hid);
 
     const effectiveSnap = {
       ...frozenNode,
@@ -5428,6 +5500,7 @@ async function handleRetryWorkOrder(request) {
           workspaceTitle: plan.workspaceTitle || prev.workspaceTitle,
           workspacePath: plan.workspacePath || prev.workspacePath,
           attempt: Number(prev.attempt || 1) + 1,
+          ...(gatedRetry ? { gatedModel: true, retryAttemptCharged: true } : {}),
           status: WORK_ORDER_NODE_STATUSES.RUNNING,
           startedAt: nowIso,
           deadlineAt,
@@ -5499,7 +5572,7 @@ async function handleRetryWorkOrder(request) {
       {
         prompt: execPrompt,
         attachments: [],
-        ...(item.nodeSnap.model ? { model: item.nodeSnap.model, strictModelObservation: true } : {}),
+        ...(item.nodeSnap.model ? { model: item.nodeSnap.model, strictModelObservation: item.nodeSnap.model !== 'auto' } : {}),
         ...(item.nodeSnap.workspacePath ? { workspacePath: item.nodeSnap.workspacePath } : {}),
         ...(item.nodeSnap.workspacePath || (frozenProjectRepo && frozenProjectRepo.repo) ? { requireWorkspacePath: true } : {}),
         executionMode,
@@ -5507,6 +5580,9 @@ async function handleRetryWorkOrder(request) {
         autoApprove: executionMode === 'autopilot',
         ...(updatedWo.reasoningEffort || updatedWo.configSnapshot?.reasoningEffort
           ? { reasoningEffort: updatedWo.reasoningEffort || updatedWo.configSnapshot.reasoningEffort } : {}),
+        ...(gatedRetry ? roleModelRequirements('dispatch_task', {
+          reasoningEffort: updatedWo.reasoningEffort || updatedWo.configSnapshot?.reasoningEffort || 'high',
+        }) : {}),
         reportFailureToHub: true,
         member: memberPayload,
       },
@@ -5517,11 +5593,25 @@ async function handleRetryWorkOrder(request) {
         sessionGroup: sessionGroup(item.execSessionId),
       },
     );
-    await dispatchTurnStartReliably(store, item.hostId, env, {
+    const delivery = await dispatchTurnStartReliably(store, item.hostId, env, {
       authorizeDispatch: () => authorizeWorkOrderTurnDispatch(store, updatedWo, item, (latest) =>
         latest.nodes?.[item.hostId]?.turnId === item.turnId
         && latest.nodes[item.hostId].execSessionId === item.execSessionId),
     });
+    if (delivery.definiteNoSend && delivery.failurePhase === 'model_pending') {
+      await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+        const node = latest.nodes?.[item.hostId];
+        if (node?.turnId !== item.turnId || node.execSessionId !== item.execSessionId
+          || node.status !== WORK_ORDER_NODE_STATUSES.RUNNING || !node.retryAttemptCharged) return { abort: true };
+        const nodes = { ...latest.nodes, [item.hostId]: { ...node,
+          status: WORK_ORDER_NODE_STATUSES.FAILED, attempt: Math.max(1, Number(node.attempt) - 1),
+          retryAttemptCharged: false, completedAt: new Date().toISOString(),
+          error: 'The target host cannot verify automatic role model requirements before execution.',
+        } };
+        return { patch: { nodes, status: deriveWorkOrderStatus(nodes, targetIds, latest.appends), verificationStatus: 'model_pending' } };
+      });
+      return targetModelPending(item.hostId);
+    }
   }
 
   if (mutResult && mutResult.allTerminal) {
@@ -5866,6 +5956,8 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       },
     };
   }
+  if ((actor.actorType === 'host' || reworkActor || serialTrigger)
+    && hostRecord?.targetModelPreflight !== true) return targetModelPending(targetHostId);
 
   const hasActiveAppend = existingAppends.some(
     (a) => a && (a.status === WORK_ORDER_APPEND_STATUSES.QUEUED || a.status === WORK_ORDER_APPEND_STATUSES.RUNNING),
@@ -6106,13 +6198,15 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     {
       prompt: execPrompt,
       attachments: [],
-      ...(nodeSnap.model ? { model: nodeSnap.model, strictModelObservation: true } : {}),
+      ...(nodeSnap.model ? { model: nodeSnap.model, strictModelObservation: nodeSnap.model !== 'auto' } : {}),
       ...(nodeSnap.workspacePath ? { workspacePath: nodeSnap.workspacePath } : {}),
       ...(nodeSnap.workspacePath || (snap.projectRepo && snap.projectRepo.repo) ? { requireWorkspacePath: true } : {}),
       executionMode: frozenExecMode,
       deliveryMode: append.route === 'queue' ? 'queue' : 'normal',
       autoApprove: frozenExecMode === 'autopilot',
       ...(appendReasoningEffort ? { reasoningEffort: appendReasoningEffort } : {}),
+      ...(append.requestedBy?.actorType === 'host' || append.rework
+        ? roleModelRequirements('dispatch_task', { reasoningEffort: appendReasoningEffort }) : {}),
       reportFailureToHub: true,
       workOrderAppendId: append.appendId,
       member: memberPayload,
@@ -6127,6 +6221,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   const delivery = await dispatchTurnStartReliably(store, targetHostId, env, {
     requireDurability: Boolean(append.dispatchStatus), authorizeDispatch,
   });
+  if (delivery.definiteNoSend && delivery.failurePhase === 'model_pending') return readLatest();
   if (delivery.reason === 'already_delivered') return readLatest();
   if (!append.dispatchStatus) return { workOrder };
   const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {

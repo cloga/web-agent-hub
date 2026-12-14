@@ -65,6 +65,11 @@ function isInteractiveSuperMaster(payload) {
     && (!payload.sessionRole || payload.sessionRole === 'super_master') && !payload.isPeerMessage;
 }
 
+function steeringRequest(envelope, running, prompt) {
+  const { model, roleModelIntent, autoWakeModelRouting, reasoningEffort } = envelope.payload || {};
+  return { prompt, turnId: envelope.turnId, runningTurnId: running.turnId, model, roleModelIntent, autoWakeModelRouting, reasoningEffort };
+}
+
 export function resolveTurnQueueKey(sessionId, participantId) {
   const pid = participantId ? String(participantId).trim().slice(0, 80) : '';
   return pid ? `${sessionId}#p:${pid}` : sessionId;
@@ -1995,11 +2000,11 @@ export class WebAgentHubBridge {
           const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, env.sessionId, env.turnId);
           if (this.activeSessionTurns.get(queueKey) !== running) return;
           const steerPrompt = annotateGitHubPrompt(annotateAzurePrompt(String((env.payload && env.payload.prompt) || '').trim(), env.payload?.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
-          if (this.runner && typeof this.runner.steer === 'function' && steerPrompt
+          if (this.runner && typeof this.runner.steer === 'function' && steerPrompt && !env.payload?.attachments?.length
             && (running.azureProfileId || '') === (env.payload?.azureContext?.profileId || '')
             && (running.githubProfileId || '') === (githubContext?.profileId || '')) {
             const steered = await Promise.resolve(
-              this.runner.steer(queueKey, { prompt: steerPrompt, turnId: env.turnId }),
+              this.runner.steer(queueKey, steeringRequest(env, running, steerPrompt)),
             ).catch(() => false);
             if (steered) {
               if (env.turnId) {
@@ -2182,10 +2187,11 @@ export class WebAgentHubBridge {
           if (!running) return this._queueSteeredTurn(env);
           const steerPrompt = annotateGitHubPrompt(annotateAzurePrompt(String((env.payload && env.payload.prompt) || '').trim(), env.payload?.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
           if (running === originalRunning && this.runner && typeof this.runner.steer === 'function' && steerPrompt
+            && !env.payload?.attachments?.length
             && (running.azureProfileId || '') === (env.payload?.azureContext?.profileId || '')
             && (running.githubProfileId || '') === (githubContext?.profileId || '')) {
             const steered = await Promise.resolve(
-              this.runner.steer(queueKey, { prompt: steerPrompt, turnId: env.turnId }),
+              this.runner.steer(queueKey, steeringRequest(env, running, steerPrompt)),
             ).catch(() => false);
             if (steered) {
               if (env.turnId) {
@@ -3430,7 +3436,8 @@ export class WebAgentHubBridge {
     const askTurnId = `smask_${runId}_${crypto.randomBytes(3).toString('hex')}`;
     const askSessionId = `${askTurnId}_${this.hostId}`;
     const requestedEffort = String(payload.reasoningEffort || '').trim().toLowerCase();
-    const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(requestedEffort) ? requestedEffort : 'low';
+    const reasoningEffort = payload.roleModelIntent || ['low', 'medium', 'high', 'xhigh', 'max'].includes(requestedEffort)
+      ? requestedEffort : 'low';
     const now = Date.now();
     const timeoutMs = payload.timeoutMs;
     const relativeBudget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 120000) : 25000;
@@ -3481,6 +3488,8 @@ export class WebAgentHubBridge {
         autoApprove: false,
         isSuperMasterAsk: true,
         ...(requiredMcp ? { requiredMcp } : { disableMcp: true }),
+        ...(payload.roleModelIntent ? { roleModelIntent: payload.roleModelIntent, strictModelObservation: true } : {}),
+        ...(payload.model ? { model: payload.model } : {}),
         reasoningEffort,
         member,
         workspaceDir,
@@ -3520,6 +3529,10 @@ export class WebAgentHubBridge {
         answer: finalAnswer,
         checkedAt: new Date().toISOString(),
         sources: [this.displayName || this.hostId],
+        ...(payload.model ? { requestedModel: String(payload.model).slice(0, 129) } : {}),
+        ...(result?.selectedModel ? { selectedModel: String(result.selectedModel).slice(0, 129) } : {}),
+        ...(result?.effectiveModel && result.modelConfirmed === true ? { effectiveModel: String(result.effectiveModel).slice(0, 129), modelConfirmed: true } : {}),
+        ...(result?.modelPreflight ? { modelPreflight: result.modelPreflight } : {}),
       };
     } catch (err) {
       if (isExpired()) return;
@@ -3531,6 +3544,8 @@ export class WebAgentHubBridge {
         answer: answerText.trim(),
         error: err && err.message ? String(err.message).slice(0, 240) : '只读查询执行失败',
         checkedAt: checkedAt,
+        ...(!submitted && err?.failurePhase === 'model_pending' && err.zeroSideEffect === true
+          ? { failurePhase: 'model_pending', zeroSideEffect: true } : {}),
       };
     } finally {
       let observation;
@@ -4311,7 +4326,7 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
-    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
+    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, selectedModel, modelPreflight,
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
@@ -4337,6 +4352,8 @@ export class WebAgentHubBridge {
       ...(turnTelemetry ? { turnTelemetry } : {}),
       ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}),
       ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 129), modelConfirmed: false } : {}),
+      ...(selectedModel ? { selectedModel: String(selectedModel).slice(0, 129), modelConfirmed: false } : {}),
+      ...(modelPreflight ? { modelPreflight } : {}),
     }, { maxAttempts: 2, baseDelayMs: 300 }).catch((err) => {
       this.logger.warn('[web-agent-hub] failed to persist turn failure:', err && err.message ? err.message : err);
     });
@@ -4532,6 +4549,11 @@ export class WebAgentHubBridge {
         emitTool('宿主机已收到，正在准备执行…');
       }
       const downloaded = await this._materializeAttachments(rawAttachments, workspaceDir, turnId);
+      if ((payload.roleModelIntent || payload.autoWakeModelRouting) && downloaded.length !== rawAttachments.length) {
+        throw Object.assign(new Error('Could not verify every attachment before role model preflight.'), {
+          failurePhase: 'model_pending', zeroSideEffect: true,
+        });
+      }
       touchActivity();
       const timelineHydration = await this._hydrateGroupTimeline({
         sessionId,
@@ -4562,7 +4584,8 @@ export class WebAgentHubBridge {
         ? String(payload.localEditPolicy || '').trim().toLowerCase()
         : '';
       const rawReasoningEffort = String(payload.reasoningEffort || '').trim().toLowerCase();
-      const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
+      const reasoningEffort = payload.roleModelIntent || payload.autoWakeModelRouting
+        || ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : '';
       // Peer messages are never human-authorized autopilot commands; enforce hitl/readonly approval gate.
@@ -4777,6 +4800,13 @@ export class WebAgentHubBridge {
       const requestedModel = String(payload.model || '').slice(0, 129);
       const selectedModel = String(result?.selectedModel || '').slice(0, 129);
       const modelConfirmed = Boolean(confirmedModel);
+      const modelEvidence = {
+        ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
+        ...(requestedModel ? { requestedModel } : {}),
+        ...(selectedModel ? { selectedModel } : {}),
+        ...(result?.modelPreflight ? { modelPreflight: result.modelPreflight } : {}),
+        modelConfirmed,
+      };
 
       const steeredTurnIds = Array.isArray(activeState.steeredTurnIds) ? activeState.steeredTurnIds.slice(0, 10) : [];
       const durationMs = Math.max(0, Date.now() - (activeState.startedAt || Date.now()));
@@ -4798,7 +4828,7 @@ export class WebAgentHubBridge {
         ...(toolTrace.traceIncomplete ? {} : { toolCalls: toolTrace.totalCount }),
         toolFailures: rawTel && Number.isFinite(rawTel.toolFailures) ? Math.max(0, Math.round(rawTel.toolFailures)) : 0,
         requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
-        effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
+        effectiveEffort: result?.modelPreflight?.reasoningEffort || (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
         ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
@@ -4820,10 +4850,7 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(nativeContextEligible && result?.nativeContext === true ? { nativeContext: true } : {}),
-        ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
-        ...(requestedModel ? { requestedModel } : {}),
-        ...(selectedModel ? { selectedModel } : {}),
-        modelConfirmed,
+        ...modelEvidence,
       });
 
       this.publishToSession(sessionId, 'turn.done', turnId, {
@@ -4835,10 +4862,7 @@ export class WebAgentHubBridge {
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
-        ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
-        ...(requestedModel ? { requestedModel } : {}),
-        ...(selectedModel ? { selectedModel } : {}),
-        modelConfirmed,
+        ...modelEvidence,
       });
     } catch (err) {
       interactiveWrap?.stop();
@@ -4877,6 +4901,8 @@ export class WebAgentHubBridge {
           zeroSideEffect,
           handoffStatus: interactiveWrap?.handoffStatus,
           turnTelemetry,
+          selectedModel: err?.selectedModel,
+          modelPreflight: err?.modelPreflight,
         });
       }
     } finally {

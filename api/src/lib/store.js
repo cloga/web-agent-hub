@@ -11,6 +11,7 @@ const issueLinks = require('./workOrderIssueLinks');
 const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
+const { sanitizeModelPreflight } = require('./superMasterReasoning');
 const {
   MESSAGE_TABLE_CHUNK_CHARS, MESSAGE_TABLE_MAX_CHUNKS,
   packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable,
@@ -120,6 +121,7 @@ function messageExecutionMeta(message) {
   const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context', 'model_pending'].includes(message.failurePhase)
     ? message.failurePhase : '';
   const recoveryMeta = sanitizeRecoveryMeta(message.recoveryMeta);
+  const modelPreflight = sanitizeModelPreflight(message.modelPreflight);
   const executionMode = typeof message.executionMode === 'string' && message.executionMode.trim()
     ? message.executionMode.trim().slice(0, 24) : '';
   return {
@@ -131,6 +133,7 @@ function messageExecutionMeta(message) {
     ...(typeof message.zeroSideEffect === 'boolean' ? { zeroSideEffect: message.zeroSideEffect } : {}),
     ...(recoveryMeta ? { recoveryMeta } : {}),
     ...(executionMode ? { executionMode } : {}),
+    ...(modelPreflight ? { modelPreflight } : {}),
   };
 }
 

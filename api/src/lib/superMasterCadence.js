@@ -125,6 +125,7 @@ async function completeTask(store, ownerSession, def, token, result, nowMs) {
 
 function routeReadonly(scope, project = '') {
   const candidates = scope.hosts.filter((host) => host.online
+    && host.targetModelPreflight === true
     && ['copilot-cli', 'dsh'].includes(host.adapterType)
     && !host.readonlyFailure
     && ![host, host.capabilities || {}, host.controlPlane || {}].some((signals) =>

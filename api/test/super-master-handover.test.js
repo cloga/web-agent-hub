@@ -44,6 +44,7 @@ async function fixture(t) {
   for (const hostId of ['a', 'b', 'c']) {
     await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'], tokenHash });
     await store.upsertHost({ hostId, displayName: `Host ${hostId}`, adapterType: 'copilot-cli',
+      targetModelPreflight: true,
       controlPlane: { sdkAvailable: true, readonlyCapable: true } });
   }
   const session = await store.createSession({
@@ -277,7 +278,7 @@ test('all-hosts-offline retains the instruction and exposes an honest recovery n
   assert.equal((await store.listPendingTurns('a')).length, 1);
 });
 
-test('realtime failure fails over only when current health also becomes unreachable, not on shared PubSub fallback', async (t) => {
+test('a realtime failure on a pollable turn does not replay it on a backup host', async (t) => {
   const { store, submit } = await fixture(t);
   globalThis.fetch = async (_url, options) => {
     const event = JSON.parse(options.body);
@@ -287,9 +288,10 @@ test('realtime failure fails over only when current health also becomes unreacha
     }
     return { ok: true, status: 202 };
   };
-  const moved = await submit('Dispatch during host failure');
-  assert.equal(moved.jsonBody.session.hostId, 'b');
-  assert.equal((await store.listPendingTurns('a')).length, 0);
+  const first = await submit('Dispatch during host failure');
+  assert.equal(first.jsonBody.session.hostId, 'a');
+  assert.equal((await store.listPendingTurns('a')).length, 1);
+  assert.equal((await store.listPendingTurns('b')).length, 0);
   assert.equal((await store.listMessages('sm')).filter((m) => m.role === 'user').length, 1);
   delete process.env.WEB_PUBSUB_CONNECTION_STRING;
   const stayed = await submit('Storage fallback');

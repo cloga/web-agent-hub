@@ -217,8 +217,16 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
 
 async function filterQueuePendingTurns(store, records) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
+  const { requiresRoleModelPreflight } = require('../lib/superMasterReasoning');
   const allowed = [];
+  const modelCapability = new Map();
   for (const record of records) {
+    if (requiresRoleModelPreflight(record.envelope?.payload)) {
+      if (!modelCapability.has(record.hostId)) {
+        modelCapability.set(record.hostId, (await store.getHost(record.hostId))?.targetModelPreflight === true);
+      }
+      if (!modelCapability.get(record.hostId)) continue;
+    }
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
     if (session?.isSuperMaster && record.turnId?.startsWith('t_verify_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
