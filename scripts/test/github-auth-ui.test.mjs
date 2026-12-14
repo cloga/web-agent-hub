@@ -129,7 +129,7 @@ test('Copilot Worker management runs only a targeted model-free status check on 
         const { page } = f;
         const hits = [];
         await page.route('**/api/agents/manage', (route) => route.fulfill({ json: { agents: [
-          { agentId: 'pc-a', displayName: 'Dev PC', adapterType: 'copilot-cli', online: true, controlPlane: { copilotAuthProbe: true } },
+          { agentId: 'pc-a', displayName: 'Dev PC', adapterType: 'copilot-cli', online: true, copilotAuthProbe: true },
           { agentId: 'pc-b', displayName: 'Old PC', adapterType: 'copilot-cli', online: true },
           { agentId: 'pc-c', displayName: 'DSH PC', adapterType: 'dsh', online: true },
         ] } }));

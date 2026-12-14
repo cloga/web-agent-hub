@@ -230,6 +230,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const authProbe = /^https:\/\//i.test(hubUrl) && engine === 'sdk' && typeof runner.checkWorkerAuth === 'function'
     ? createCopilotProbeReceiver({
       hubUrl, hostId, hostToken, fetchImpl, logger,
+      getStartedAt: () => bridge.startedAt,
       check: (signal) => runner.checkWorkerAuth(loadedSdk, workspacesBaseRoot, signal),
     }) : null;
   bridge = new WebAgentHubBridge({
@@ -282,8 +283,8 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       if (url === `${hubUrl.replace(/\/+$/, '')}/api/hosts/heartbeat` && options?.method === 'POST') {
         const body = JSON.parse(options.body);
         lastHeartbeatSdkAvailable = sdkAvailable;
-        body.controlPlane = { ...body.controlPlane, sdkAvailable, readonlyCapable: sdkAvailable,
-          copilotAuthProbe: Boolean(authProbe) && typeof loadedSdk?.CopilotClient?.prototype?.getAuthStatus === 'function' };
+        body.controlPlane = { ...body.controlPlane, sdkAvailable, readonlyCapable: sdkAvailable };
+        body.copilotAuthProbe = Boolean(authProbe) && typeof loadedSdk?.CopilotClient?.prototype?.getAuthStatus === 'function';
         return fetchImpl(url, { ...options, body: JSON.stringify(body) });
       }
       return fetchImpl(url, options);
