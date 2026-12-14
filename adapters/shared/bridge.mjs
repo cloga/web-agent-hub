@@ -70,7 +70,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.81',
+    version = '0.2.82',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -2219,6 +2219,7 @@ export class WebAgentHubBridge {
     const controller = Number.isFinite(effectiveTimeout) && effectiveTimeout > 0 ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), effectiveTimeout) : null;
     if (timer && typeof timer.unref === 'function') timer.unref();
+    let responseStatus = 0;
     try {
       const requestSignal = controller && signal ? AbortSignal.any([controller.signal, signal]) : (controller?.signal || signal);
       requestSignal?.throwIfAborted();
@@ -2231,7 +2232,7 @@ export class WebAgentHubBridge {
         opts.body = JSON.stringify(body);
       }
       const res = await this.fetchImpl(`${this.hubUrl}${apiPath}`, opts);
-      const httpStatus = res && typeof res.status === 'number' ? res.status : 0;
+      const httpStatus = responseStatus = res && typeof res.status === 'number' ? res.status : 0;
       let data = {};
       if (res && typeof res.json === 'function') {
         try { data = await res.json(); } catch (err) {
@@ -2250,11 +2251,37 @@ export class WebAgentHubBridge {
         ok: false,
         httpStatus: 0,
         data: {},
+        responseStatus,
+        timedOut: controller?.signal.aborted === true,
         error: err && err.message ? err.message : String(err),
       };
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  async _postSuperMasterAnswer(replyPath, body, { signal, isExpired, telemetry } = {}) {
+    const started = performance.now();
+    let res;
+    try {
+      res = await this._hubApiRequest('POST', replyPath, body, { signal });
+    } catch {
+      // A lost confirmation is not proof the Hub did not store the answer.
+    }
+    const status = res?.httpStatus || res?.responseStatus;
+    const result = status === 409 ? (res.code === 'ASK_TIMEOUT' ? 'deadline_rejected' : 'conflict')
+      : status >= 300 ? 'http_failure'
+        : status >= 200 && status < 300 && res?.ok && res.data?.ok === true ? 'http_acknowledged'
+          : res?.timedOut || isExpired?.() ? 'request_timeout' : 'confirmation_unknown';
+    const observation = { result, postMs: Math.min(240000, Math.round(performance.now() - started)) };
+    for (const [target, source] of [['runnerDurationMs', 'durationMs'], ['runnerTtftMs', 'ttftMs']]) {
+      const value = telemetry?.[source];
+      if (Number.isFinite(value) && value >= 0 && value <= 240000) observation[target] = Math.round(value);
+    }
+    const message = '[web-agent-hub] Super Master answer receipt';
+    if (result === 'http_acknowledged') this.logger.info?.(message, observation);
+    else this.logger.warn(message, observation);
+    return observation;
   }
 
   async listRoomAgents({ sessionId, sourceMessageId = '' } = {}) {
@@ -3195,6 +3222,13 @@ export class WebAgentHubBridge {
       this._seenBoundedAsks.set(runId, expires);
     }
     const replyPath = `/api/super-master/runs/${encodeURIComponent(runId)}/reply`;
+    const reportAnswerReceipt = async (observation, witness) => {
+      if (!observation || payload.boundedAsk !== true || payload.answerReceiptTelemetry !== true) return;
+      const report = await this._hubApiRequest('POST', replyPath, {
+        kind: 'answer.receipt', observation, ...(witness ? { attempt: witness } : {}),
+      }, { timeoutMs: 2000 });
+      if (!report.ok) this.logger.warn('[web-agent-hub] Super Master answer receipt telemetry not confirmed.');
+    };
     const hasWorkspaceRequest = Boolean(requestedWorkspaceId || requestedWorkspacePath || requestedProjectRepo);
     let workspaceDir = '';
     let resolvedWorkspaceId = '';
@@ -3297,13 +3331,14 @@ export class WebAgentHubBridge {
           this.logger.warn('[web-agent-hub] Super Master source scope could not be verified.');
           return;
         }
-        await this._hubApiRequest('POST', replyPath, {
+        const observation = await this._postSuperMasterAnswer(replyPath, {
           status: 'failed',
           deadlineBound: true,
           answer: '',
           error: err && err.message ? String(err.message).slice(0, 240) : '工作区路径校验失败',
           checkedAt,
-        }).catch(() => this.logger.warn('[web-agent-hub] Super Master ask reply failed.'));
+        });
+        await reportAnswerReceipt(observation);
         return;
       }
     } else {
@@ -3342,6 +3377,7 @@ export class WebAgentHubBridge {
     let submitted = false;
     let startReported = false;
     let outcome = '';
+    let observation;
     try {
       if (isExpired()) return;
       if (attempt) {
@@ -3402,24 +3438,24 @@ export class WebAgentHubBridge {
       });
       if (isExpired()) return;
       const finalAnswer = String((result && result.text) || answerText || '').trim();
-      await this._hubApiRequest('POST', replyPath, {
+      observation = await this._postSuperMasterAnswer(replyPath, {
         status: 'ok',
         ...(witness ? { attempt: witness } : {}),
         deadlineBound: true,
         answer: finalAnswer,
         checkedAt: new Date().toISOString(),
         sources: [this.displayName || this.hostId],
-      }, { signal: abortController.signal });
+      }, { signal: abortController.signal, isExpired, telemetry: result?.telemetry });
     } catch (err) {
       if (isExpired()) return;
-      await this._hubApiRequest('POST', replyPath, {
+      observation = await this._postSuperMasterAnswer(replyPath, {
         status: 'error',
         ...(witness ? { attempt: witness } : {}),
         deadlineBound: true,
         answer: answerText.trim(),
         error: err && err.message ? String(err.message).slice(0, 240) : '只读查询执行失败',
         checkedAt: checkedAt,
-      }, { signal: abortController.signal }).catch(() => this.logger.warn('[web-agent-hub] Super Master ask reply failed.'));
+      }, { signal: abortController.signal, isExpired, telemetry: err?.telemetry });
     } finally {
       clearTimeout(timer);
       if (witness && (!submitted || outcome)) {
@@ -3430,6 +3466,7 @@ export class WebAgentHubBridge {
         }
         if (!report.ok) this.logger.warn('[web-agent-hub] Super Master source termination not confirmed by Hub.');
       }
+      await reportAnswerReceipt(observation, witness);
     }
   }
 

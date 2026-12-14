@@ -415,7 +415,8 @@ function materializeAskReplies(run, committedAt) {
     if (!run.askWaitMode) return accepted ? pendingReply.receipt : target;
     const stages = { ...target.stages, reply: accepted ? 'stored' : 'storage_deadline' };
     if (accepted) stages.storedMs = askElapsed(run, committed);
-    return accepted ? { ...pendingReply.receipt, stages } : { ...target, stages };
+    return accepted ? { ...pendingReply.receipt, stages,
+      ...(target.answerDelivery ? { answerDelivery: target.answerDelivery } : {}) } : { ...target, stages };
   });
   if (!run.async || results.some((r) => r.status === 'pending')) return { ...run, results };
   return {
@@ -737,6 +738,10 @@ class MemoryStore {
     const record = fitHostRecordToBudget(omitLegacyHostLimits(merged));
     this.hosts.set(host.hostId, record);
     return record;
+  }
+
+  async getHost(hostId) {
+    return this.hosts.get(sanitizeId(hostId)) || null;
   }
 
   async listHosts() {
@@ -1983,6 +1988,17 @@ class AzureStorageStore {
       }
     }
     throw new Error(`Host update concurrency conflict for ${safeHostId}`);
+  }
+
+  async getHost(hostId) {
+    await this._ensureInit();
+    try {
+      const entity = await this.hostsTable.getEntity('host', sanitizeId(hostId));
+      return readPersistedHost(JSON.parse(entity.payloadJson));
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
   }
 
   async listHosts() {
@@ -3893,12 +3909,13 @@ class AzureStorageStore {
     return record;
   }
 
-  async getAgentNode(agentId) {
+  async getAgentNode(agentId, { strict = false } = {}) {
     await this._ensureInit();
     try {
       const entity = await this.authTable.getEntity('agent', sanitizeId(agentId));
       return JSON.parse(entity.payloadJson);
-    } catch {
+    } catch (error) {
+      if (strict && error.statusCode !== 404) throw error;
       return null;
     }
   }

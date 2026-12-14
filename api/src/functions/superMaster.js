@@ -57,6 +57,7 @@ const {
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
+const { recordAnswerReceipt, summarizeAskTelemetry } = require('../lib/superMasterAskTelemetry');
 const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
 const { scanSuperMasterProactive } = require('../lib/superMasterProactive');
 const {
@@ -1324,25 +1325,31 @@ function collaborationCardText(summary) {
   return `Super Master 只读核查：${counts.join('，')}。`;
 }
 
+function collaborationCardId(runId) {
+  return sanitizeId(`smrun_${runId}`);
+}
+
 async function canReadBoundedRun(store, run, member, onlyHostId) {
   if (!member || member.memberId !== run.memberId) return false;
   const sources = run.results.filter((r) => !(r.status === 'forbidden' && r.stages?.dispatch === 'not_sent')
     && (!onlyHostId || onlyHostId === r.hostId));
   const routes = (run.sourceRoutes || []).filter((r) => !onlyHostId || onlyHostId === r.hostId);
-  const [session, hosts, nodes] = await Promise.all([
-    store.getSession(run.superMasterSessionId),
-    routes.length ? store.listHosts() : [],
-    store.listAgentNodes(),
-  ]);
-  const nodeMap = new Map(nodes.map((n) => [n.agentId, n]));
-  if (!session?.isSuperMaster || session.memberId !== member.memberId
-    || !canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap)) return false;
+  const session = await store.getSession(run.superMasterSessionId);
+  if (!session?.isSuperMaster || session.memberId !== member.memberId) return false;
+  const nodeIds = new Set([session.hostId, ...sources.map((r) => r.hostId)]);
+  if (session.kind === 'room' && Array.isArray(session.participants)) {
+    for (const pid of session.participants) nodeIds.add(String(session.participantConfigs?.[pid]?.hostId || pid));
+  }
+  const nodeMap = new Map(await Promise.all([...nodeIds].filter(Boolean)
+    .map(async (id) => [id, await store.getAgentNode(id, { strict: true })])));
+  if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap)) return false;
+  const hosts = new Map(await Promise.all(routes.map(async ({ hostId }) => [hostId, await store.getHost(hostId)])));
   return sources.every((source) => {
     const node = nodeMap.get(source.hostId);
     if (!canMemberAccessAgentNode(member, source.hostId, node)) return false;
     const route = routes.find((r) => r.hostId === source.hostId);
     if (!route) return true;
-    const hb = hosts.find((h) => h.hostId === source.hostId);
+    const hb = hosts.get(source.hostId);
     const tree = filterWorkspaceTreeForMember(hb?.workspaceTree || [], member, node);
     const { workspace } = resolveAskTargetWorkspace({ workspaceTree: tree }, route);
     return Boolean(workspace && hashSourceValue(workspace.path.trim()) === route.pathHash);
@@ -1355,7 +1362,7 @@ async function publishSuperMasterRun(store, run, { createCard = true, context = 
   const deadline = Date.now() + 2000;
   const notifications = await Promise.allSettled([
     withAskDeadline(async () => {
-      const messageId = `smrun_${run.runId}`;
+      const messageId = collaborationCardId(run.runId);
       const existing = await store.getMessage(run.superMasterSessionId, messageId)
         || (!run.async && (await store.listMessages(run.superMasterSessionId, 200))
           .find((m) => m.superMasterRun?.runId === run.runId));
@@ -1579,7 +1586,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       requiredMcp: validated.requiredMcp,
       timeoutMs: validated.timeoutMs,
       deadlineAt,
-      ...(waitMode ? { boundedAsk: true } : {}),
+      ...(waitMode ? { boundedAsk: true, answerReceiptTelemetry: true } : {}),
       reasoningEffort: resolvedAskEffort,
       ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
       ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
@@ -1626,7 +1633,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     createdAt: nowIso,
     completedAt: toDispatch.length > 0 ? '' : nowIso,
     deadlineAt,
-    ...(waitMode ? { askWaitMode: waitMode, askStartedAt: startedAt, askRequestKey: requestKey,
+    ...(waitMode ? { askWaitMode: waitMode, askStartedAt: startedAt, askRequestKey: requestKey, answerReceiptTelemetry: true,
       sourceRoutes: toDispatch.filter((target) => target.workspaceId).map((target) => ({
         hostId: target.hostId, workspaceId: target.workspaceId, projectRepo: target.projectRepo,
         pathHash: hashSourceValue(target.workspacePath),
@@ -1865,6 +1872,15 @@ async function handleSuperMasterRunReply(request) {
     return recordSourceAttemptEvent(store, runId, hostId, body,
       (latest, attempt) => authorizeSourceClaim(store, latest, attempt));
   }
+  if (body.kind === 'answer.receipt') {
+    if (!run.askWaitMode || run.answerReceiptTelemetry !== true) {
+      return { status: 409, jsonBody: { code: 'ANSWER_RECEIPT_CONFLICT', error: 'This run does not accept answer observations.' } };
+    }
+    if (!await canReadBoundedRun(store, run, findMemberById(run.memberId), hostId)) {
+      return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    }
+    return recordAnswerReceipt(store, run, hostId, body);
+  }
   if (body.kind !== undefined) {
     return { status: 400, jsonBody: { code: 'INVALID_ATTEMPT_EVENT', error: 'Invalid source attempt event.' } };
   }
@@ -2017,7 +2033,8 @@ async function handleSuperMasterRunGet(request) {
     return next === current ? null : next;
   });
   const pending = latest.results.some((r) => r.status === 'pending');
-  const warnings = !pending && latest.superMasterSessionId && (!run.askWaitMode || settled !== run)
+  const warnings = !pending && latest.superMasterSessionId && (!run.askWaitMode
+    || !await store.getMessage(latest.superMasterSessionId, collaborationCardId(latest.runId)))
     ? await publishSuperMasterRun(store, latest)
     : [];
   if (warnings.includes('receipt_scope_changed')) {
@@ -2028,6 +2045,24 @@ async function handleSuperMasterRunGet(request) {
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: { ok: true, pending, ...(scope === null ? {} : { receiptScopeVerified: true }),
       run: buildCollabRunSummary(latest), ...(warnings.length ? { warnings } : {}) },
+  };
+}
+
+async function handleSuperMasterAskTelemetry(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  const ids = new URL(request.url || 'http://localhost/', 'http://localhost').searchParams.getAll('runId');
+  if (!ids.length || ids.length > 8 || ids.some((id) => !/^smr_[0-9a-f]{60}$/.test(id))) {
+    return { status: 400, jsonBody: { error: 'Specify one to eight bounded ask run IDs.' } };
+  }
+  const store = getStore();
+  const runs = await Promise.all([...new Set(ids)].map((id) => store.getSuperMasterRun(id)));
+  const allowed = await Promise.all(runs.map((run) => run?.askWaitMode && canReadBoundedRun(store, run, member)));
+  if (allowed.some((access) => !access)) return { status: 404, jsonBody: { error: 'Run not found' } };
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: { ok: true, ...summarizeAskTelemetry(runs) },
   };
 }
 
@@ -2422,6 +2457,13 @@ app.http('superMasterRunGet', {
   handler: handleSuperMasterRunGet,
 });
 
+app.http('superMasterAskTelemetry', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'super-master/ask-telemetry',
+  handler: handleSuperMasterAskTelemetry,
+});
+
 module.exports = {
   handleSuperMasterProactiveScan,
   handleSuperMasterCadenceGet,
@@ -2440,6 +2482,7 @@ module.exports = {
   handleSuperMasterPolicyPut,
   handleSuperMasterReasoningTelemetry,
   handleSuperMasterAsk,
+  handleSuperMasterAskTelemetry,
   handleSuperMasterRunReply,
   handleSuperMasterRunGet,
 };

@@ -6,6 +6,75 @@ import path from 'node:path';
 import test from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 
+test('answer receipt telemetry separates the POST outcome from model execution on both adapters', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cases = [
+    [200, { ok: true }, 'http_acknowledged'],
+    [200, {}, 'confirmation_unknown'],
+    [409, { code: 'ASK_TIMEOUT' }, 'deadline_rejected'],
+    [409, { code: 'ASK_ATTEMPT_CONFLICT' }, 'conflict'],
+    [502, null, 'http_failure'],
+    [0, null, 'confirmation_unknown'],
+    [-1, null, 'request_timeout'],
+  ];
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    for (const [status, data, expected] of cases) {
+      const requests = [];
+      const logs = [];
+      let executions = 0;
+      const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+        adapterType, hostId: 'source', hubUrl: 'https://example.test', httpTimeoutMs: 100,
+        workspacesMap: {}, workspacesBaseRoot: os.tmpdir(),
+        _seenBoundedAsks: new Map(),
+        _authHeaders: () => ({}),
+        _githubContextForTurn: async () => null,
+        logger: { info: (...args) => logs.push(args), warn: (...args) => logs.push(args) },
+        runner: { runTurn: async () => {
+          executions++;
+          const telemetry = { ttftMs: 15, durationMs: 20, deniedTools: ['private/tool'], customMs: 1 };
+          if (status === 502) throw Object.assign(new Error('private runner error'), { telemetry });
+          return { text: 'Synthetic private answer', telemetry };
+        } },
+        fetchImpl: async (_url, options) => {
+          const body = JSON.parse(options.body);
+          requests.push(body);
+          if (body.kind === 'answer.receipt') return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          if (status === 0) throw new Error('private network error');
+          if (status === -1) return new Promise((_, reject) => {
+            options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+          });
+          return { ok: status === 200, status, json: async () => {
+            if (!data) throw new Error('private invalid response');
+            return data;
+          } };
+        },
+      });
+      const env = { hostId: 'source', payload: {
+        runId: 'synthetic', question: 'Status?', boundedAsk: true, answerReceiptTelemetry: true,
+        deadlineAt: new Date(Date.now() + 60000).toISOString(),
+      } };
+      const pending = bridge._handleSuperMasterAsk(env);
+      if (status === -1) {
+        await new Promise(setImmediate);
+        t.mock.timers.tick(100);
+      }
+      await pending;
+      await bridge._handleSuperMasterAsk(env);
+      assert.equal(executions, 1);
+      assert.equal(requests.length, 2);
+      assert.equal(requests[0].status, status === 502 ? 'error' : 'ok');
+      assert.equal(requests[0].telemetry, undefined);
+      const [, { kind, observation }] = requests;
+      assert.equal(kind, 'answer.receipt');
+      assert.equal(observation.result, expected);
+      assert.equal(observation.runnerDurationMs, 20);
+      assert.equal(observation.runnerTtftMs, 15);
+      assert.ok(Number.isInteger(observation.postMs));
+      assert.doesNotMatch(JSON.stringify([requests[1], logs]), /private|customMs|deniedTools|synthetic/i);
+    }
+  }
+});
+
 test('negotiated source runs require a durable claim and report only attested outcomes across delivery loss', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-attempt-ws-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
