@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply } = require('./workOrders');
+const { classifyTrustedDeliveryState, isTrustedInFlightWaitPayload } = require('./criticAcceptance');
 
 const isActiveAppend = (append) => ['queued', 'running'].includes(append?.status);
 
@@ -51,6 +52,7 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
     ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
   const append = findBoundAppend(order, hostId, sessionId, message.turnId);
   if (!append) return persisted || store.appendMessage(sessionId, message);
+  if (isTrustedInFlightWaitPayload(message)) return persisted || store.appendMessage(sessionId, message);
   const prior = await findStoredAppendReceipt(store, order, append);
   const receiptId = appendReceiptId(message.turnId);
   if (prior?.messageId === receiptId) return prior;
@@ -92,10 +94,33 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
   const appends = [...order.appends];
   const nodes = { ...order.nodes };
   const node = nodes[hostId];
-  const outcome = readAppendOutcome(message);
+  const trustedState = classifyTrustedDeliveryState(message, {
+    nowMs: Date.parse(message?.createdAt || '') || Date.now(),
+    priorWaitState: targetAppend.backgroundWait || null,
+    seenEventIds: targetAppend.seenDeliveryEventIds || [],
+  });
+  if (trustedState.phase === 'in_flight') {
+    if (trustedState.isDuplicate) return { abort: true };
+    appends[index] = {
+      ...targetAppend,
+      status: 'running',
+      deliveryPhase: 'in_flight',
+      backgroundWait: trustedState.backgroundWait,
+      seenDeliveryEventIds: trustedState.seenEventIds,
+    };
+    return { patch: { appends, status: deriveWorkOrderStatus(nodes, order.targetHostIds, appends) }, result: { inFlightWait: true } };
+  }
+  if (trustedState.isDuplicate) return { abort: true };
+  const effectiveMessage = trustedState.reason === 'background_wait_deadline_exceeded'
+    ? { ...message, role: 'system', status: 'failed', executionError: '后台等待（Critic/CI）超过最大时限，已转入有界恢复。' }
+    : message;
+  const outcome = readAppendOutcome(effectiveMessage);
   const acceptedDelivery = verifiedDelivery(order);
   const isolatedFailure = Boolean(acceptedDelivery && outcome.status !== 'completed' && !targetAppend.rework);
-  appends[index] = { ...targetAppend, ...outcome, ...(isolatedFailure ? { isolatedFailure: true } : {}) };
+  appends[index] = {
+    ...targetAppend, ...outcome, deliveryPhase: trustedState.phase, backgroundWait: null,
+    seenDeliveryEventIds: trustedState.seenEventIds, ...(isolatedFailure ? { isolatedFailure: true } : {}),
+  };
 
   const sameExecution = (a) => a && appendTarget(order, a).sessionId === sessionId;
   const queued = appends.findIndex((a) => sameExecution(a) && a.status === 'queued');

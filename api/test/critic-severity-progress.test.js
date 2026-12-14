@@ -1,0 +1,645 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const { createHash } = require('node:crypto');
+
+const originalLoad = Module._load;
+Module._load = function loadWithAzureStub(request) {
+  if (request === '@azure/functions') return { app: { http() {} } };
+  return originalLoad.apply(this, arguments);
+};
+let storeModule, auth, verifier, sessions;
+try {
+  storeModule = require('../src/lib/store');
+  auth = require('../src/lib/auth');
+  verifier = require('../src/lib/superMasterVerifier');
+  sessions = require('../src/functions/sessions');
+  require('../src/functions/sessionQueue');
+} finally {
+  Module._load = originalLoad;
+}
+
+const {
+  MAX_PROGRESS_CHECKPOINTS,
+  DEFAULT_BACKGROUND_WAIT_MAX_MS,
+  classifyTrustedDeliveryState,
+  evaluateCriticSeverity,
+  evaluateProgressCheckpoint,
+  computeCriteriaDigest,
+  evaluateTrustedCriticEvidenceReuse,
+} = require('../src/lib/criticAcceptance');
+
+const SHA_A = '1111111111111111111111111111111111111111';
+const SHA_B = '2222222222222222222222222222222222222222';
+const HOST_TOKEN = 'wave2-critic-test-host-token';
+
+function makeReq({ headers = {}, body = {}, params = {}, url = 'http://localhost/api/test' } = {}) {
+  return { headers, params, url, query: {}, async json() { return body; } };
+}
+
+function ownerCookie() {
+  return auth.buildSessionCookie(auth.signSessionToken('owner'), { secure: false }).split(';')[0];
+}
+
+async function createIntegrationFixture(t) {
+  const prevEnv = { ...process.env };
+  process.env.NODE_ENV = 'test';
+  process.env.HUB_SESSION_SECRET = 'wave2-critic-test-secret';
+  process.env.HUB_OWNER_GITHUB_LOGIN = 'example-owner';
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{
+    memberId: 'owner', displayName: 'Owner', role: 'owner',
+    allowedHosts: ['*'],
+  }]);
+  const store = new storeModule.MemoryStore();
+  storeModule.resetStoreForTest(store);
+  t.after(() => {
+    storeModule.resetStoreForTest(null);
+    process.env = prevEnv;
+  });
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202, async text() { return ''; } }));
+
+  const nowIso = new Date().toISOString();
+  const tokenHash = `sha256:${createHash('sha256').update(HOST_TOKEN).digest('hex')}`;
+  for (const hostId of ['worker', 'reviewer']) {
+    await store.saveAgentNode({ agentId: hostId, displayName: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'], tokenHash });
+    await store.upsertHost({
+      hostId, displayName: hostId, adapterType: 'copilot-cli',
+      online: true, lastSeenAt: nowIso, capabilities: { readonly: true, github: true, superMaster: true },
+    });
+  }
+  const smSession = await store.createSession({
+    sessionId: 'sm_wave2', hostId: 'reviewer', memberId: 'owner', isSuperMaster: true, title: 'Super Master',
+  });
+  const execSession = await store.createSession({
+    sessionId: 'exec_wave2', hostId: 'worker', memberId: 'owner',
+    workOrderRoomId: smSession.sessionId, workOrderId: 'wo_wave2',
+  });
+  const workOrder = await store.createWorkOrder(smSession.sessionId, {
+    workOrderId: 'wo_wave2',
+    roomId: smSession.sessionId,
+    title: 'Wave 2 test order',
+    prompt: 'Implement Critic severity and progress awareness.',
+    acceptanceCriteria: ['Prevent premature acceptance', 'Classify P0/P1/P2 severity'],
+    status: 'running',
+    targetHostIds: ['worker'],
+    batchAttempt: 1,
+    dispatchedBySuperMasterSessionId: smSession.sessionId,
+    ownerKind: 'super_master',
+    verificationStatus: 'pending_delivery',
+    nodes: {
+      worker: {
+        hostId: 'worker',
+        displayName: 'Worker',
+        status: 'running',
+        turnId: 't_exec_1',
+        execSessionId: execSession.sessionId,
+        startedAt: nowIso,
+      },
+    },
+  });
+  return { store, smSession, execSession, workOrder };
+}
+
+test('trusted delivery state: structured in_flight wait is recognized, prose-only wait is not', () => {
+  const nowMs = Date.parse('2026-12-14T02:00:00Z');
+  const trusted = classifyTrustedDeliveryState({
+    role: 'assistant',
+    status: 'completed',
+    turnId: 't_1',
+    content: 'Waiting for background Critic subagent to finish.',
+    deliveryState: 'in_flight',
+    backgroundWait: {
+      kind: 'critic',
+      ref: 'critic-run-42',
+      status: 'in_progress',
+      eventId: 'evt-wait-1',
+    },
+  }, { nowMs });
+
+  assert.equal(trusted.phase, 'in_flight');
+  assert.equal(trusted.isDuplicate, false);
+  assert.equal(trusted.backgroundWait.kind, 'critic');
+  assert.equal(trusted.backgroundWait.ref, 'critic-run-42');
+  assert.equal(trusted.backgroundWait.heartbeatCount, 1);
+  assert.equal(Date.parse(trusted.backgroundWait.deadlineAt), nowMs + DEFAULT_BACKGROUND_WAIT_MAX_MS);
+
+  const proseOnly = classifyTrustedDeliveryState({
+    role: 'assistant',
+    status: 'completed',
+    turnId: 't_1',
+    content: 'Still waiting for background Critic and CI checks to complete, please do not verify yet.',
+  }, { nowMs });
+  assert.equal(proseOnly.phase, 'has_result');
+  assert.equal(proseOnly.backgroundWait, null);
+});
+
+test('trusted delivery state: duplicate wait events do not double-count and hard cap blocks unlimited heartbeats', () => {
+  const t0 = Date.parse('2026-12-14T02:00:00Z');
+  const first = classifyTrustedDeliveryState({
+    role: 'assistant',
+    turnId: 't_1',
+    deliveryState: 'in_flight',
+    backgroundWait: { kind: 'ci', ref: 'run-999', status: 'in_progress', eventId: 'evt-ci-1' },
+  }, { nowMs: t0 });
+
+  const duplicate = classifyTrustedDeliveryState({
+    role: 'assistant',
+    turnId: 't_1',
+    deliveryState: 'in_flight',
+    backgroundWait: { kind: 'ci', ref: 'run-999', status: 'in_progress', eventId: 'evt-ci-1' },
+  }, { nowMs: t0 + 15000, priorWaitState: first.backgroundWait, seenEventIds: first.seenEventIds });
+
+  assert.equal(duplicate.phase, 'in_flight');
+  assert.equal(duplicate.isDuplicate, true);
+  assert.equal(duplicate.backgroundWait.heartbeatCount, 1);
+  assert.equal(duplicate.backgroundWait.deadlineAt, first.backgroundWait.deadlineAt);
+
+  const second = classifyTrustedDeliveryState({
+    role: 'assistant',
+    turnId: 't_1',
+    deliveryState: 'in_flight',
+    backgroundWait: { kind: 'ci', ref: 'run-999', status: 'in_progress', eventId: 'evt-ci-2' },
+  }, { nowMs: t0 + 60000, priorWaitState: first.backgroundWait, seenEventIds: first.seenEventIds });
+
+  assert.equal(second.phase, 'in_flight');
+  assert.equal(second.isDuplicate, false);
+  assert.equal(second.backgroundWait.heartbeatCount, 2);
+  assert.equal(second.backgroundWait.deadlineAt, first.backgroundWait.deadlineAt);
+
+  const expired = classifyTrustedDeliveryState({
+    role: 'assistant',
+    turnId: 't_1',
+    deliveryState: 'in_flight',
+    backgroundWait: { kind: 'ci', ref: 'run-999', status: 'in_progress', eventId: 'evt-ci-3' },
+  }, {
+    nowMs: t0 + DEFAULT_BACKGROUND_WAIT_MAX_MS + 1000,
+    priorWaitState: second.backgroundWait,
+    seenEventIds: second.seenEventIds,
+  });
+
+  assert.equal(expired.phase, 'failed_or_timed_out');
+  assert.equal(expired.reason, 'background_wait_deadline_exceeded');
+});
+
+test('critic severity: P0/P1 blocks verified, pure P2 does not hard-block or auto-approve, explicit requirement/gate failure never downgrades', () => {
+  const completedOrder = {
+    status: 'completed',
+    acceptanceCriteria: ['All unit tests pass', 'Preserve ACL boundaries'],
+    verificationPrecheck: { passed: true, blockers: [] },
+  };
+
+  const p1OnVerified = evaluateCriticSeverity({
+    verdict: 'verified',
+    evidence: `Commit ${SHA_A}; verify:fast passed.`,
+    findings: [{ severity: 'P1', message: 'Missing error handling on timeout path' }],
+    workOrder: completedOrder,
+  });
+  assert.equal(p1OnVerified.allowed, false);
+  assert.equal(p1OnVerified.code, 'CRITIC_BLOCKING_SEVERITY');
+  assert.equal(p1OnVerified.effectiveSeverity, 'P1');
+
+  const p2OnVerified = evaluateCriticSeverity({
+    verdict: 'verified',
+    evidence: `Commit ${SHA_A}; verify:fast 826 passed.`,
+    findings: [{ severity: 'P2', category: 'style', advisory: true, message: 'Consider renaming helper variable for readability' }],
+    workOrder: completedOrder,
+  });
+  assert.equal(p2OnVerified.allowed, true);
+  assert.equal(p2OnVerified.effectiveSeverity, 'P2');
+  assert.equal(p2OnVerified.blocking, false);
+  assert.equal(p2OnVerified.advisoryFindings.length, 1);
+
+  const p2OnRejected = evaluateCriticSeverity({
+    verdict: 'rejected',
+    evidence: `Commit ${SHA_A}; minor naming suggestion only.`,
+    findings: [{ severity: 'P2', category: 'style', advisory: true, message: 'Rename local variable foo to bar' }],
+    workOrder: completedOrder,
+  });
+  assert.equal(p2OnRejected.allowed, false);
+  assert.equal(p2OnRejected.code, 'ADVISORY_P2_NON_BLOCKING');
+  assert.equal(p2OnRejected.consumesRejectionBudget, false);
+
+  const explicitReqDowngradeAttempt = evaluateCriticSeverity({
+    verdict: 'rejected',
+    evidence: `Commit ${SHA_A}; acceptance criterion #2 not implemented.`,
+    findings: [{ severity: 'P2', explicitRequirement: true, message: 'Criterion #2 ACL check missing' }],
+    workOrder: completedOrder,
+  });
+  assert.equal(explicitReqDowngradeAttempt.allowed, true);
+  assert.equal(explicitReqDowngradeAttempt.effectiveSeverity, 'P1');
+  assert.equal(explicitReqDowngradeAttempt.blocking, true);
+  assert.equal(explicitReqDowngradeAttempt.consumesRejectionBudget, true);
+
+  const gateFailDowngradeAttempt = evaluateCriticSeverity({
+    verdict: 'verified',
+    evidence: `Commit ${SHA_A}; 1 test failed in CI.`,
+    findings: [{ severity: 'P2', gateFailure: true, message: 'CI api-unit failed' }],
+    workOrder: completedOrder,
+  });
+  assert.equal(gateFailDowngradeAttempt.allowed, false);
+  assert.equal(gateFailDowngradeAttempt.code, 'CRITIC_BLOCKING_SEVERITY');
+  assert.equal(gateFailDowngradeAttempt.effectiveSeverity, 'P0');
+});
+
+test('progress-aware budget: max 5 non-rejection checkpoints with new objective evidence, dedupes repeats, rejects no-progress', () => {
+  assert.equal(MAX_PROGRESS_CHECKPOINTS, 5);
+  let state = null;
+  for (let i = 1; i <= 5; i += 1) {
+    const res = evaluateProgressCheckpoint({
+      priorState: state,
+      eventId: `prog-${i}`,
+      objectiveEvidence: { headSha: `${String(i).repeat(40)}`, runId: `run-${i}` },
+      nowMs: Date.parse('2026-12-14T02:00:00Z') + i * 60000,
+    });
+    assert.equal(res.accepted, true);
+    assert.equal(res.state.count, i);
+    state = res.state;
+  }
+
+  const dup = evaluateProgressCheckpoint({
+    priorState: state,
+    eventId: 'prog-5',
+    objectiveEvidence: { headSha: '5'.repeat(40), runId: 'run-5' },
+    nowMs: Date.parse('2026-12-14T02:06:00Z'),
+  });
+  assert.equal(dup.accepted, true);
+  assert.equal(dup.isDuplicate, true);
+  assert.equal(dup.state.count, 5);
+
+  const sixth = evaluateProgressCheckpoint({
+    priorState: state,
+    eventId: 'prog-6',
+    objectiveEvidence: { headSha: '6'.repeat(40), runId: 'run-6' },
+    nowMs: Date.parse('2026-12-14T02:07:00Z'),
+  });
+  assert.equal(sixth.accepted, false);
+  assert.equal(sixth.code, 'PROGRESS_BUDGET_EXHAUSTED');
+  assert.equal(sixth.state.count, 5);
+
+  const first = evaluateProgressCheckpoint({
+    priorState: null,
+    eventId: 'np-1',
+    objectiveEvidence: { headSha: SHA_A },
+    nowMs: Date.parse('2026-12-14T02:00:00Z'),
+  });
+  const noProgress = evaluateProgressCheckpoint({
+    priorState: first.state,
+    eventId: 'np-2',
+    objectiveEvidence: { headSha: SHA_A },
+    nowMs: Date.parse('2026-12-14T02:01:00Z'),
+  });
+  assert.equal(noProgress.accepted, false);
+  assert.equal(noProgress.code, 'NO_OBJECTIVE_PROGRESS');
+  assert.equal(noProgress.state.count, 1);
+  assert.equal(noProgress.state.noProgressCount, 1);
+});
+
+test('trusted Critic evidence reuse: requires exact SHA, criteria digest, scope coverage, no conflict, non-L3, and never auto-approves', () => {
+  const criteria = ['Prevent premature acceptance', 'Classify P0/P1/P2 severity'];
+  const criteriaDigest = computeCriteriaDigest(criteria);
+  const workOrder = {
+    acceptanceCriteria: criteria,
+    verificationPrecheck: { passed: true, blockers: [] },
+    verificationHistory: [],
+  };
+  const validCandidate = {
+    trusted: true,
+    isolatedReadonly: true,
+    verdict: 'PASS',
+    headSha: SHA_A,
+    criteriaDigest,
+    coveredPaths: ['api/src/lib/criticAcceptance.js', 'api/test/'],
+  };
+
+  const ok = evaluateTrustedCriticEvidenceReuse({
+    workOrder,
+    candidateEvidence: validCandidate,
+    currentHeadSha: SHA_A,
+    changedFiles: ['api/src/lib/criticAcceptance.js', 'api/test/critic-severity-progress.test.js'],
+    riskTier: 'L2',
+  });
+  assert.equal(ok.reusable, true);
+  assert.equal(ok.autoApprove, false);
+  assert.equal(ok.requiresIndependentAcceptance, true);
+
+  assert.equal(evaluateTrustedCriticEvidenceReuse({
+    workOrder, candidateEvidence: validCandidate, currentHeadSha: SHA_B,
+    changedFiles: ['api/src/lib/criticAcceptance.js'], riskTier: 'L2',
+  }).reason, 'HEAD_SHA_MISMATCH');
+
+  assert.equal(evaluateTrustedCriticEvidenceReuse({
+    workOrder: { ...workOrder, acceptanceCriteria: [...criteria, 'Extra criterion'] },
+    candidateEvidence: validCandidate, currentHeadSha: SHA_A,
+    changedFiles: ['api/src/lib/criticAcceptance.js'], riskTier: 'L2',
+  }).reason, 'CRITERIA_MISMATCH');
+
+  assert.equal(evaluateTrustedCriticEvidenceReuse({
+    workOrder, candidateEvidence: validCandidate, currentHeadSha: SHA_A,
+    changedFiles: ['api/src/lib/criticAcceptance.js', 'api/src/functions/sessions.js'], riskTier: 'L2',
+  }).reason, 'SCOPE_UNCOVERED');
+
+  assert.equal(evaluateTrustedCriticEvidenceReuse({
+    workOrder, candidateEvidence: validCandidate, currentHeadSha: SHA_A,
+    changedFiles: ['api/src/lib/criticAcceptance.js'], riskTier: 'L3',
+  }).reason, 'HIGH_RISK_INDEPENDENT_REQUIRED');
+
+  assert.equal(evaluateTrustedCriticEvidenceReuse({
+    workOrder,
+    candidateEvidence: { ...validCandidate, coveredPaths: ['.github/workflows/ci.yml'] },
+    currentHeadSha: SHA_A,
+    changedFiles: ['.github/workflows/ci.yml'],
+    riskTier: 'L2',
+  }).reason, 'HIGH_RISK_INDEPENDENT_REQUIRED');
+
+  assert.equal(evaluateTrustedCriticEvidenceReuse({
+    workOrder: {
+      ...workOrder,
+      verificationHistory: [{ verdict: 'rejected', headSha: SHA_A, effectiveSeverity: 'P1' }],
+    },
+    candidateEvidence: validCandidate, currentHeadSha: SHA_A,
+    changedFiles: ['api/src/lib/criticAcceptance.js'], riskTier: 'L2',
+  }).reason, 'CONFLICTING_FINDINGS');
+
+  assert.equal(evaluateTrustedCriticEvidenceReuse({
+    workOrder,
+    candidateEvidence: { ...validCandidate, trusted: false },
+    currentHeadSha: SHA_A,
+    changedFiles: ['api/src/lib/criticAcceptance.js'],
+    riskTier: 'L2',
+  }).reason, 'UNTRUSTED_EVIDENCE');
+});
+
+test('integration: in_flight background wait prevents premature acceptance, blocks budget burn, dedupes repeats, and recovers on disconnect/deadline', async (t) => {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  const hostHeaders = { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'worker' };
+
+  // 1. Host ends turn with trusted in_flight wait for background Critic
+  const waitRes = await sessions.handleAppendMessage(makeReq({
+    headers: hostHeaders,
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId: 't_exec_1',
+      role: 'assistant',
+      status: 'completed',
+      content: 'Waiting for background Critic subagent.',
+      deliveryState: 'in_flight',
+      backgroundWait: { kind: 'critic', ref: 'critic-101', status: 'in_progress', eventId: 'evt-w1' },
+    },
+  }));
+  assert.equal(waitRes.status, 201);
+  let order = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  assert.equal(order.status, 'running');
+  assert.equal(order.verificationStatus, 'pending_delivery');
+  assert.equal(order.nodes.worker.deliveryPhase, 'in_flight');
+  assert.equal(order.nodes.worker.backgroundWait.heartbeatCount, 1);
+
+  // 2. Duplicate wait event does not double-count heartbeatCount
+  await sessions.handleAppendMessage(makeReq({
+    headers: hostHeaders,
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId: 't_exec_1',
+      role: 'assistant',
+      status: 'completed',
+      content: 'Waiting for background Critic subagent.',
+      deliveryState: 'in_flight',
+      backgroundWait: { kind: 'critic', ref: 'critic-101', status: 'in_progress', eventId: 'evt-w1' },
+    },
+  }));
+  order = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  assert.equal(order.nodes.worker.backgroundWait.heartbeatCount, 1);
+
+  // 3. Premature verify_task(rejected) while in_flight is blocked and does NOT deduct verificationAttempts
+  const prematureReject = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+    body: { verdict: 'rejected', evidence: `Premature rejection while Critic is still running at ${SHA_A}.` },
+  }));
+  assert.equal(prematureReject.status, 409);
+  assert.equal(prematureReject.jsonBody.code, 'DELIVERY_IN_FLIGHT');
+  order = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  assert.equal(Number(order.verificationAttempts || 0), 0);
+
+  // 4. Bounded recovery when wait exceeds absolute deadline even if host is still online
+  const deadlineMs = Date.parse(order.nodes.worker.backgroundWait.deadlineAt);
+  const hostMap = new Map([['worker', { hostId: 'worker', online: true, lastSeenAt: new Date(deadlineMs + 500).toISOString() }]]);
+  const recovered = await sessions.reconcileWorkOrderLiveness(store, smSession.sessionId, order, deadlineMs + 1000, { hostMap });
+  assert.equal(recovered.status, 'timed_out');
+  assert.equal(recovered.nodes.worker.status, 'timed_out');
+  assert.equal(recovered.nodes.worker.deliveryPhase, 'failed_or_timed_out');
+  assert.equal(recovered.nodes.worker.backgroundWait, null);
+});
+
+test('integration: disconnect during in_flight recovers to offline within grace', async (t) => {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  const hostHeaders = { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'worker' };
+  await sessions.handleAppendMessage(makeReq({
+    headers: hostHeaders,
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId: 't_exec_1',
+      role: 'assistant',
+      status: 'completed',
+      content: 'Waiting for background CI.',
+      deliveryState: 'in_flight',
+      backgroundWait: { kind: 'ci', ref: 'run-55', status: 'in_progress', eventId: 'evt-disc-1' },
+    },
+  }));
+  const order = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  const startedMs = Date.parse(order.nodes.worker.backgroundWait.startedAt);
+  const offlineHostMap = new Map([['worker', { hostId: 'worker', online: false, lastSeenAt: new Date(startedMs).toISOString() }]]);
+  const recovered = await sessions.reconcileWorkOrderLiveness(store, smSession.sessionId, order, startedMs + 10 * 60000, { hostMap: offlineHostMap });
+  assert.equal(recovered.status, 'offline');
+  assert.equal(recovered.nodes.worker.status, 'offline');
+  assert.equal(recovered.nodes.worker.deliveryPhase, 'failed_or_timed_out');
+});
+
+test('integration: handleVerifyWorkOrder enforces severity P0/P1/P2, progress cap 5 without rework, event dedupe, and packet evidence reuse', async (t) => {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: false, verificationMode: 'strict' });
+  const hostHeaders = { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'worker' };
+
+  // Complete delivery with real anchors
+  const doneRes = await sessions.handleAppendMessage(makeReq({
+    headers: hostHeaders,
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId: 't_exec_1',
+      role: 'assistant',
+      status: 'completed',
+      content: `Implemented Wave 2 at commit ${SHA_A}; api/src/lib/criticAcceptance.js PASSED 10/10.`,
+    },
+  }));
+  assert.equal(doneRes.status, 201);
+
+  // Progress-aware non-rejection checkpoints: up to 5 with new objective evidence, zero rejection budget consumed
+  for (let i = 1; i <= 5; i += 1) {
+    const res = await sessions.handleVerifyWorkOrder(makeReq({
+      headers: { cookie: ownerCookie() },
+      params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+      body: {
+        verdict: 'in_progress',
+        evidence: `Observed CI progress #${i} at commit ${String(i).repeat(40)}`,
+        eventId: `prog-int-${i}`,
+        objectiveEvidence: { headSha: String(i).repeat(40), runId: `ci-${i}` },
+      },
+    }));
+    assert.equal(res.status, 200);
+    assert.equal(res.jsonBody.progressAwareness.count, i);
+    assert.equal(res.jsonBody.verificationAttempts, 0);
+  }
+  // 6th progress checkpoint -> 409 PROGRESS_BUDGET_EXHAUSTED, still 0 rejection attempts
+  const sixth = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+    body: {
+      verdict: 'in_progress',
+      evidence: `Observed CI progress #6 at commit ${'6'.repeat(40)}`,
+      eventId: 'prog-int-6',
+      objectiveEvidence: { headSha: '6'.repeat(40), runId: 'ci-6' },
+    },
+  }));
+  assert.equal(sixth.status, 409);
+  assert.equal(sixth.jsonBody.code, 'PROGRESS_BUDGET_EXHAUSTED');
+
+  // Pure advisory P2 with rejected -> 409 ADVISORY_P2_NON_BLOCKING (no rejection budget spent, no auto-approve)
+  const p2Reject = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+    body: {
+      verdict: 'rejected',
+      evidence: `Commit ${SHA_A}; minor style nit only.`,
+      findings: [{ severity: 'P2', category: 'style', advisory: true, message: 'Prefer const over let' }],
+    },
+  }));
+  assert.equal(p2Reject.status, 409);
+  assert.equal(p2Reject.jsonBody.code, 'ADVISORY_P2_NON_BLOCKING');
+  assert.equal(Number((await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId)).verificationAttempts || 0), 0);
+
+  // Explicit requirement tagged as P2 with verified -> blocked (never downgraded!)
+  const p2ExplicitVerified = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+    body: {
+      verdict: 'verified',
+      evidence: `Commit ${SHA_A}; tests PASSED.`,
+      findings: [{ severity: 'P2', explicitRequirement: true, message: 'Missing DoD #2 check' }],
+    },
+  }));
+  assert.equal(p2ExplicitVerified.status, 409);
+  assert.equal(p2ExplicitVerified.jsonBody.code, 'CRITIC_BLOCKING_SEVERITY');
+
+  // Pure advisory P2 with verified -> succeeds and preserves advisoryFindings; duplicate eventId is idempotent
+  const verifiedRes = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+    body: {
+      verdict: 'verified',
+      eventId: 'verify-final-1',
+      evidence: `Independently verified commit ${SHA_A}; api/test/critic-severity-progress.test.js PASSED.`,
+      findings: [{ severity: 'P2', category: 'style', advisory: true, message: 'Optional comment cleanup' }],
+    },
+  }));
+  assert.equal(verifiedRes.status, 200);
+  assert.equal(verifiedRes.jsonBody.verdict, 'verified');
+  assert.equal(verifiedRes.jsonBody.workOrder.verificationAdvisoryFindings.length, 1);
+
+  const duplicateVerify = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+    body: {
+      verdict: 'verified',
+      eventId: 'verify-final-1',
+      evidence: `Independently verified commit ${SHA_A}; api/test/critic-severity-progress.test.js PASSED.`,
+    },
+  }));
+  assert.equal(duplicateVerify.status, 200);
+  assert.equal(duplicateVerify.jsonBody.verificationAttempts, 0);
+
+  // Packet builds criticEvidenceReuse with autoApprove: false
+  const orderWithEvidence = {
+    ...(await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId)),
+    changedFiles: ['api/src/lib/criticAcceptance.js'],
+    trustedCriticEvidence: {
+      trusted: true,
+      isolatedReadonly: true,
+      verdict: 'PASS',
+      headSha: SHA_A,
+      criteriaDigest: computeCriteriaDigest(['Prevent premature acceptance', 'Classify P0/P1/P2 severity']),
+      coveredPaths: ['api/src/lib/criticAcceptance.js'],
+    },
+  };
+  const packet = verifier.buildVerificationPacket({ workOrder: orderWithEvidence });
+  assert.equal(packet.criticEvidenceReuse.reusable, true);
+  assert.equal(packet.criticEvidenceReuse.autoApprove, false);
+  assert.equal(packet.criticEvidenceReuse.requiresIndependentAcceptance, true);
+  assert.equal(packet.progressAwareness.count, 5);
+});
+
+test('integration: bound append in_flight wait does not persist a premature terminal receipt and settles cleanly on has_result', async (t) => {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: false, verificationMode: 'strict' });
+  const hostHeaders = { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'worker' };
+
+  // First complete and verify original delivery
+  await sessions.handleAppendMessage(makeReq({
+    headers: hostHeaders,
+    params: { sessionId: execSession.sessionId },
+    body: { turnId: 't_exec_1', role: 'assistant', status: 'completed', content: `Commit ${SHA_A}; tests PASSED.` },
+  }));
+  await store.mutateWorkOrder(smSession.sessionId, workOrder.workOrderId, () => ({
+    patch: { verificationStatus: 'verified', headSha: SHA_A, verificationEvidence: `Verified ${SHA_A}` },
+  }));
+
+  // Append a new requirement
+  const appended = await sessions.handleAppendWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+    body: { content: 'Add follow-up check.', idempotencyKey: 'append-wait-1' },
+  }));
+  assert.equal(appended.status, 200);
+  const appendTurnId = appended.jsonBody.append.turnId;
+
+  // Host sends in_flight wait for the bound append
+  const waitRes = await sessions.handleAppendMessage(makeReq({
+    headers: hostHeaders,
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId: appendTurnId,
+      role: 'assistant',
+      status: 'completed',
+      content: 'Waiting for background CI on append.',
+      deliveryState: 'in_flight',
+      backgroundWait: { kind: 'ci', ref: 'run-append-1', status: 'in_progress', eventId: 'evt-app-w1' },
+    },
+  }));
+  assert.equal(waitRes.status, 201);
+  let order = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  assert.equal(order.status, 'running');
+  assert.equal(order.appends.at(-1).status, 'running');
+  assert.equal(order.appends.at(-1).deliveryPhase, 'in_flight');
+  assert.equal(order.acceptedDelivery.headSha, SHA_A);
+
+  // Subsequent terminal has_result settles the append cleanly
+  const doneRes = await sessions.handleAppendMessage(makeReq({
+    headers: hostHeaders,
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId: appendTurnId,
+      role: 'assistant',
+      status: 'completed',
+      content: `Follow-up commit ${SHA_B}; tests PASSED.`,
+      eventId: 'evt-app-done-1',
+    },
+  }));
+  assert.equal(doneRes.status, 201);
+  order = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  assert.equal(order.status, 'completed');
+  assert.equal(order.appends.at(-1).status, 'completed');
+  assert.equal(order.appends.at(-1).deliveryPhase, 'has_result');
+  assert.equal(order.appends.at(-1).backgroundWait, null);
+});
+

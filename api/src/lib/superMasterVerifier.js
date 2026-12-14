@@ -14,6 +14,7 @@ const { LEAD_TRIAGE, planLeadTriage, leadTriageFailureKey } = require('./leadTri
 const { buildDecisionBrief } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const { deliveryAppends, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
+const { evaluateTrustedCriticEvidenceReuse } = require('./criticAcceptance');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const VERIFIER_BOUNDARY_NOTE = [
@@ -31,6 +32,7 @@ function buildVerifierSystemPrompt(policy = null, memoryBlock = '') {
     '1. A Stage-1 precheck pass or failure is diagnostic input, not approval; independently validate every DoD item against verifiable evidence (commit SHA, PR, test/CI output, deployed artifact or file:line).',
     '2. Record complete, self-contained evidence via verify_task before ending the turn. Rejected work is automatically returned for rework; do not append it twice. Verified and rejected outcomes stay silent in the parent chat; only verified human boundaries escalate to the Decision Inbox.',
     '3. Judge claims independently on evidence: if delivery claims completion without verifiable proof, reject with specific gaps.',
+    '4. Severity & evidence reuse: P0/P1 substantive or gate defects must block (never downgrade explicit requirements or gate failures to P2); pure advisory P2 notes must not hard-block. Reusable trusted Critic evidence is supporting input only (never auto-approve); re-verify uncovered scope, conflicts, or high-risk changes independently.',
     '',
     '[Lossless Refactor & Bounded Pivot Protocol]',
     LOSSLESS_INTERNAL_REFACTOR_POLICY,
@@ -104,10 +106,24 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot }) {
   const precheck = stage1Precheck || runStage1DeterministicPrecheck(workOrder, { hostSnapshot });
   const config = workOrder.configSnapshot || {};
   const appendEvidence = pendingAppendEvidence(workOrder);
+  const criticEvidenceReuse = workOrder.trustedCriticEvidence
+    ? evaluateTrustedCriticEvidenceReuse({
+      workOrder: { ...workOrder, verificationPrecheck: precheck },
+      candidateEvidence: workOrder.trustedCriticEvidence,
+      currentHeadSha: precheck.headSha,
+      changedFiles: workOrder.changedFiles || precheck.detectedAnchors.files,
+      riskTier: workOrder.riskTier || 'L2',
+    })
+    : null;
   return {
     workOrderId: workOrder.workOrderId, roomId: workOrder.roomId,
     title: workOrder.title || '', objective: String(workOrder.prompt || '').slice(0, 6000),
     ...(appendEvidence.length ? { appendEvidence } : {}),
+    ...(criticEvidenceReuse ? { criticEvidenceReuse } : {}),
+    ...(workOrder.progressAwareness ? { progressAwareness: {
+      count: workOrder.progressAwareness.count, maxCount: workOrder.progressAwareness.maxCount,
+      noProgressCount: workOrder.progressAwareness.noProgressCount,
+    } } : {}),
     acceptanceCriteria: (workOrder.acceptanceCriteria || []).slice(0, 20).map((criterion) => String(criterion).slice(0, 1000)),
     projectRepo: (config.projectRepo && config.projectRepo.repo) || '',
     baselineCommit: config.baselineCommit || '', baselineRef: config.baselineRef || '',

@@ -59,6 +59,11 @@ const {
   wakeWorkOrderFollowup,
   reconcileWorkOrderFollowup,
 } = require('./workOrderFollowup');
+const {
+  isWorkOrderDeliveryInFlight,
+  evaluateCriticSeverity,
+  evaluateProgressCheckpoint,
+} = require('./criticAcceptance');
 
 async function loadSuperMasterPolicy(store, member) {
   const raw = typeof store.getSuperMasterPolicy === 'function'
@@ -627,11 +632,11 @@ function createSuperMasterVerificationHandlers({
     }
 
     const rawVerdict = String(body.verdict || '').trim().toLowerCase();
-    if (!['verified', 'rejected', 'escalated'].includes(rawVerdict)) {
+    if (!['verified', 'rejected', 'escalated', 'in_progress'].includes(rawVerdict)) {
       return {
         status: 400,
         jsonBody: {
-          error: 'verdict 必须为 verified、rejected 或 escalated。',
+          error: 'verdict 必须为 verified、rejected、escalated 或 in_progress。',
           code: 'INVALID_VERDICT',
         },
       };
@@ -665,6 +670,37 @@ function createSuperMasterVerificationHandlers({
       return { status: 409, jsonBody: { code: staleSerialTrigger.code, error: staleSerialTrigger.error } };
     }
 
+    if (rawVerdict === 'in_progress') {
+      const checkpointRes = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+        if (latest.stoppedAt || latest.verificationStatus === 'stopped') {
+          return { abort: true, result: { status: 409, code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot record progress.' } };
+        }
+        const evalRes = evaluateProgressCheckpoint({
+          priorState: latest.progressAwareness || null,
+          eventId: body.eventId,
+          objectiveEvidence: body.objectiveEvidence || {
+            headSha: body.headSha, runId: body.runId, prNumber: body.prNumber, artifactDigest: body.artifactDigest,
+          },
+          nowMs: Date.now(),
+        });
+        if (!evalRes.accepted) {
+          return {
+            patch: { progressAwareness: evalRes.state },
+            result: { status: 409, code: evalRes.code, error: evalRes.error, progressAwareness: evalRes.state },
+          };
+        }
+        if (evalRes.isDuplicate) {
+          return { abort: true, result: { status: 200, deduplicated: true, progressAwareness: evalRes.state } };
+        }
+        return { patch: { progressAwareness: evalRes.state }, result: { status: 200, deduplicated: false, progressAwareness: evalRes.state } };
+      });
+      const resMeta = checkpointRes.result || { status: 404, code: 'NOT_FOUND', error: '派单记录不存在。' };
+      if (resMeta.status >= 400) return { status: resMeta.status, jsonBody: { code: resMeta.code, error: resMeta.error, progressAwareness: resMeta.progressAwareness } };
+      return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
+        workOrder: checkpointRes.workOrder, verdict: 'in_progress', deduplicated: Boolean(resMeta.deduplicated),
+        progressAwareness: resMeta.progressAwareness, verificationAttempts: Number(checkpointRes.workOrder?.verificationAttempts || 0),
+      } };
+    }
     const superMasterPolicy = (session.isSuperMaster || actor.delegatedBySuperMaster
       || existing.dispatchedBySuperMasterSessionId || existing.ownerKind === 'super_master')
       ? await loadSuperMasterPolicy(store, actor.member)
@@ -701,6 +737,24 @@ function createSuperMasterVerificationHandlers({
           error: 'The bound isolated verifier already owns this acceptance run.',
         } } };
       }
+      if (rawVerdict !== 'escalated' && isWorkOrderDeliveryInFlight(latest)) {
+        return { abort: true, result: { strictGate: {
+          allowed: false, status: 409, code: 'DELIVERY_IN_FLIGHT',
+          error: '交付仍处于受信任的后台等待（in_flight）状态，不触发过早验收且不扣减拒绝预算。',
+        } } };
+      }
+      const verifyEventId = String(body.eventId || '').trim().slice(0, 120);
+      if (verifyEventId && Array.isArray(latest.verificationEventIds) && latest.verificationEventIds.includes(verifyEventId)) {
+        return { abort: true, result: { duplicate: true, effectiveVerdict: latest.verificationStatus, nextAttempts: Number(latest.verificationAttempts || 0) } };
+      }
+      const severityEval = evaluateCriticSeverity({
+        verdict: rawVerdict,
+        evidence,
+        severity: body.severity,
+        findings: body.findings,
+        workOrder: latest,
+      });
+      if (!severityEval.allowed) return { abort: true, result: { strictGate: severityEval } };
       let directoryEvidence = {};
       if (rawVerdict === 'escalated' && escalationMeta.blockerCategory === 'host_offline_unreachable') {
         directoryEvidence = await listRepositoryEvidence(store, actor.member,
@@ -811,6 +865,10 @@ function createSuperMasterVerificationHandlers({
           escalationMeta: null,
           ...routing,
           verifiedAt: nowIso,
+          ...(verifyEventId ? { verificationEventIds: [...(latest.verificationEventIds || []), verifyEventId].slice(-32) } : {}),
+          ...(severityEval.advisoryFindings.length > 0 && effectiveVerdict === 'verified'
+            ? { verificationAdvisoryFindings: severityEval.advisoryFindings }
+            : {}),
           verificationSerialRework: serialTrigger && effectiveVerdict === 'rejected'
             ? { sourceMessageId: serialTrigger.messageId, turnId: latest.verificationSerial.turnId } : null,
           ...(effectiveVerdict === 'verified' ? { acceptedDelivery: verifiedDelivery({
@@ -829,6 +887,9 @@ function createSuperMasterVerificationHandlers({
             verdict: effectiveVerdict, evidence: evidence.slice(0, 600), attempt: nextAttempts,
             verificationRunId: latest.verificationRunId || '', at: nowIso,
             isolatedVerifier: Boolean(actor.verifierSession),
+            ...(latest.headSha || latest.verificationPrecheck?.headSha ? { headSha: latest.headSha || latest.verificationPrecheck.headSha } : {}),
+            ...(severityEval.effectiveSeverity ? { effectiveSeverity: severityEval.effectiveSeverity } : {}),
+            ...(severityEval.advisoryFindings.length > 0 ? { advisoryFindings: severityEval.advisoryFindings } : {}),
             ...(internalDesignReview ? { internalDesignReview } : {}),
             ...(boundedPivot ? { boundedPivot: true } : {}),
           }].slice(-4),
