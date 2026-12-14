@@ -126,6 +126,44 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
     await check(`document.querySelectorAll('${visible}').length === 8`, 'show eight by default');
     await check(`document.querySelector('.super-master-section').nextElementSibling.matches('.favorites-section')
       && document.querySelector('.favorites-section').nextElementSibling.matches('.machines-section')`, 'Favorites precedes Machines');
+    await evaluate(`(() => {
+      const list = document.getElementById('session-list');
+      const root = document.documentElement;
+      const originalTheme = root.getAttribute('data-theme');
+      const favorites = list.querySelector('.favorites-section');
+      const machines = favorites.nextElementSibling;
+      try {
+        for (const embed of [false, true]) {
+          document.body.classList.toggle('embed-mode', embed);
+          if (embed) favorites.remove(); // The renderer omits Favorites in embed mode.
+          const expected = embed ? ['machines', 'room'] : ['super-master', 'favorites', 'machines', 'room', 'game-room-nav'];
+          for (const theme of ['business', 'tech', 'playful']) {
+            root.dataset.theme = theme;
+            const dividerColor = getComputedStyle(list.querySelector('.sm-pinned-card')).borderTopColor;
+            const sections = [...list.querySelectorAll(':scope > .sidebar-section')].filter((el) => el.getClientRects().length);
+            const context = '${viewport}px / ' + theme + (embed ? ' / embed' : '');
+            if (sections.length !== expected.length) throw new Error(context + ': unexpected visible sidebar sections');
+            sections.forEach((section, index) => {
+              const next = sections[index + 1];
+              const style = getComputedStyle(section);
+              const gap = next ? next.getBoundingClientRect().top - section.getBoundingClientRect().bottom : 0;
+              if (!section.classList.contains(expected[index] + '-section') ||
+                style.borderBottomWidth !== (next ? '1px' : '0px') ||
+                (next && (style.borderBottomStyle !== 'solid' || style.borderBottomColor !== dividerColor || Math.abs(gap - 8) > 0.5)) ||
+                style.paddingBottom !== (next ? '8px' : '0px') || (!next && style.marginBottom !== '0px') ||
+                section.scrollWidth > section.clientWidth + 1) {
+                throw new Error(context + ': inconsistent divider, spacing or width for ' + expected[index]);
+              }
+            });
+          }
+        }
+      } finally {
+        document.body.classList.remove('embed-mode');
+        list.insertBefore(favorites, machines);
+        if (originalTheme === null) root.removeAttribute('data-theme');
+        else root.setAttribute('data-theme', originalTheme);
+      }
+    })()`);
     await activate(disclosure, viewport > 390);
     await check(`!document.querySelector('${visible}')`, 'collapse works');
     await activate(disclosure);

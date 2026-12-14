@@ -6091,8 +6091,7 @@ body.msg-sheet-open {
   min-width: 0;
 }
 
-.machines-section,
-.room-section {
+#session-list > .sidebar-section:has(~ .sidebar-section:not(.hidden, body.embed-mode :is(.super-master-section, .game-room-nav-section))) {
   padding-bottom: 8px;
   margin-bottom: 2px;
   border-bottom: 1px solid var(--border);
@@ -10013,12 +10012,6 @@ body.msg-sheet-open {
 }
 
 /* Super Master pinned sidebar entry & inline expandable collaboration card */
-.super-master-section {
-  margin-bottom: 10px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--border);
-}
-
 .sm-pinned-card {
   display: flex;
   flex-direction: column;
@@ -12027,12 +12020,6 @@ body.embed-mode .topbar-right > :not(.embed-only),
 body.embed-mode .chat-title-row > .title-edit-btn,
 body.embed-mode #boot-login-btn {
   display: none;
-}
-
-body.embed-mode .room-section {
-  border-bottom: 0;
-  padding-bottom: 0;
-  margin-bottom: 0;
 }
 
 body.embed-mode #menu-btn,
