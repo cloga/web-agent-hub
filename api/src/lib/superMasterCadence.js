@@ -146,6 +146,15 @@ function routeReadonly(scope, project = '') {
   throw new Error('No healthy ACL-visible readonly Super Master route with a matching project is available.');
 }
 
+function hasReadonlyRoute(scope, project = '') {
+  try {
+    routeReadonly(scope, project);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function readonlyBody(scope, finding, dreaming = false, reasoningTelemetry = null) {
   const route = routeReadonly(scope, finding.projectRepo);
   const metadata = dreaming ? {
@@ -230,7 +239,7 @@ async function finishAction(store, ownerSession, reservation, nowMs) {
 }
 
 async function executeAction({ store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair, reasoningTelemetry = null }) {
-  const isRepair = finding.autoFixable && ['timeout_recovery', 'verification_reconcile'].includes(finding.repairOperation);
+  const isRepair = finding.autoFixable && ['timeout_recovery', 'verification_reconcile', 'triage_handback_wake'].includes(finding.repairOperation);
   const body = isRepair ? null : () => readonlyBody(scope, finding, def.taskId === 'weekly_dreaming', reasoningTelemetry);
   const reservation = await reserveAction(store, ownerSession, def, token, finding, body, nowMs);
   if (!reservation) return null;
@@ -291,17 +300,23 @@ async function runSuperMasterCadence({
     for (const def of DEFINITIONS) {
       const token = await claimTask(store, ownerSession, def, nowMs);
       if (!token) continue;
-      const scan = await scanSuperMasterProactive({ store, member, nowMs });
       const scope = await loadProactiveScope(store, member, nowMs);
+      const scan = await scanSuperMasterProactive({ store, member, nowMs, scope });
       const daily = def.taskId === 'daily_proactive';
       const current = await store.getSession(ownerSession.sessionId);
       if (!current) throw new Error('Cadence owner disappeared during action reconciliation.');
       const pending = Object.values(stateOf(current).actions).filter((record) => !record.doneAt
         && (record.taskId || (record.finding.defect === 'weekly_dreaming' ? 'weekly_dreaming' : 'daily_proactive')) === def.taskId)
         .map((record) => record.finding);
-      const fresh = daily ? scan.findings.filter((f) =>
-        !f.recentlyDispatched && (f.autoFixable || f.category === 'unhealthy_host'))
-        .sort((a, b) => Number(b.autoFixable) - Number(a.autoFixable) || a.dedupeKey.localeCompare(b.dedupeKey))
+      const deferredUnroutable = [];
+      const fresh = daily ? scan.findings.filter((f) => {
+        if (f.recentlyDispatched || !(f.autoFixable || f.category === 'unhealthy_host')) return false;
+        if (!f.autoFixable && f.category === 'unhealthy_host' && !hasReadonlyRoute(scope, f.projectRepo)) {
+          deferredUnroutable.push({ targetHostId: f.targetHostId, defect: f.defect, projectRepo: f.projectRepo || '' });
+          return false;
+        }
+        return true;
+      }).sort((a, b) => Number(b.autoFixable) - Number(a.autoFixable) || a.dedupeKey.localeCompare(b.dedupeKey))
         : [{ targetHostId: ownerSession.hostId, defect: 'weekly_dreaming', dedupeKey: `dreaming_${hash(member.memberId)}` }];
       const candidates = [...pending, ...fresh];
       let reasoningTelemetry = null;
@@ -331,6 +346,7 @@ async function runSuperMasterCadence({
       const result = {
         generatedAt: scan.generatedAt, findings: scan.findings.slice(0, 8),
         totalFindings: scan.findings.length, truncated: scan.findings.length > 8, actions,
+        ...(deferredUnroutable.length ? { deferredUnroutable: deferredUnroutable.slice(0, 8) } : {}),
       };
       if (await completeTask(store, ownerSession, def, token, result, nowMs)) outcome.completed++;
     }

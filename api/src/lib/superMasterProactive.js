@@ -4,8 +4,8 @@ const { createHash } = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
 const { isWorkOrderTimeout, resolveReadonlyCapability, loadReadonlyCapabilityFailures } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
-const { LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, needsLeadTriageHandback, resolveLeadTriageParent,
-  canAccessLeadTriage } = require('./leadTriage');
+const { LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, needsLeadTriageHandback, hasLeadTriageHandbackIntent,
+  resolveLeadTriageParent, canAccessLeadTriage } = require('./leadTriage');
 
 const DAY_MS = 86400000;
 const time = (value) => Date.parse(value || '') || 0;
@@ -102,10 +102,10 @@ async function loadProactiveScope(store, member, nowMs) {
   return { accessibleSessions, orders, hosts, hostMap, nodeMap, allowedHost, verifierProgress };
 }
 
-async function scanSuperMasterProactive({ store, member, nowMs = Date.now() }) {
+async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), scope: providedScope = null }) {
   if (!member?.memberId) throw new Error('A resolved Super Master member is required.');
   if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
-  const scope = await loadProactiveScope(store, member, nowMs);
+  const scope = providedScope || await loadProactiveScope(store, member, nowMs);
   const findings = [];
   const signalKeys = new Set();
   const add = (category, hostId, defect, summary, suggestedAction, {
@@ -178,10 +178,17 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now() }) {
         const parent = await resolveLeadTriageParent(store, order);
         if (parent?.memberId === member.memberId && scope.accessibleSessions.some((s) => s.sessionId === parent.sessionId)
           && await canAccessLeadTriage(store, member, parent, order, scope.nodeMap)) {
+          const safeHandbackWake = hasLeadTriageHandbackIntent(order)
+            && Number(order.triageParentHandbackLeaseUntil || 0) <= nowMs
+            && !order.pendingHumanApproval && !order.pendingApproval && !order.humanResolvedAt
+            && order.escalationTier !== 'needs_human_decision';
           add('stalled_triage', parent.hostId, LEAD_TRIAGE_INCOMPLETE, 'Lead triage ended without a recorded parent handback.',
-            'Inspect the handback and work-order ledger read-only; do not dispatch from this finding.',
+            safeHandbackWake
+              ? 'Autonomously wake the authorized parent Super Master handback while preserving all ACL and human-boundary gates.'
+              : 'Inspect the handback and work-order ledger read-only; do not dispatch from this finding.',
             { project, scopeId: `${session.sessionId}:${order.workOrderId}`,
-              ref: { roomId: session.sessionId, workOrderId: order.workOrderId } });
+              autoFixable: safeHandbackWake,
+              ref: { roomId: session.sessionId, workOrderId: order.workOrderId, ...(safeHandbackWake ? { operation: 'triage_handback_wake' } : {}) } });
         }
       }
       continue;
@@ -195,8 +202,11 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now() }) {
           'Inspect verifier liveness and evidence read-only; preserve the existing verification gate.',
           {
             project, scopeId: `${project}:${session.sessionId}:${order.workOrderId}`,
-            autoFixable: !order.pendingHumanApproval && (order.verificationAutoRestartPending === true
-              || ['preparing', 'verifying'].includes(order.verificationStatus)),
+            autoFixable: !order.pendingHumanApproval && !order.pendingApproval
+              && !order.humanResolvedAt && order.escalationTier !== 'needs_human_decision'
+              && !['running', 'queued', 'retrying'].includes(order.status)
+              && (order.verificationAutoRestartPending === true
+                || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)),
             ref: { roomId: session.sessionId, workOrderId: order.workOrderId, operation: 'verification_reconcile' },
           });
       }

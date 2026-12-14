@@ -2,7 +2,7 @@
 
 const { inspectVerifierExit, reconcileVerificationRun } = require('./superMasterVerifier');
 const { hasHandbackBoundary, isIncompleteForHandback, resolveLeadTriageParent, canAccessLeadTriage,
-  handbackIds, handbackDelivery, isLeadTriageHandbackMessage } = require('./leadTriage');
+  handbackIds, handbackDelivery, handbackAttempt, isLeadTriageHandbackMessage } = require('./leadTriage');
 const { loadMembers } = require('./auth');
 
 const INTERVAL = 15 * 60000;
@@ -25,11 +25,31 @@ function missedExit(order, nowMs) {
     && !order.verificationHistory?.some(h => h.verificationRunId === order.verificationRunId && h.verdict);
 }
 
-function dueHandback(order, nowMs) {
-  return eligible(order) && isIncompleteForHandback(order) && order.triageAttempts && !order.handoffRecovery?.pendingAttempt
-    && order.triageParentHandbackAttempt === order.triageAttempts && order.triageParentHandbackLeaseUntil === 0
+function isDeliveredHandbackDue(order, nowMs) {
+  const attempt = handbackAttempt(order);
+  return typeof order.triageParentHandbackLeaseUntil === 'number'
+    && order.triageParentHandbackAttempt === attempt
+    && order.triageParentHandbackLeaseUntil <= nowMs
     && order.triageParentDelivery === handbackDelivery(order)
-    && !order.handoffRecovery?.exhaustedAt && Date.parse(order.triageParentHandbackAt) + 2 * INTERVAL <= nowMs;
+    && Date.parse(order.triageParentHandbackAt) + 2 * INTERVAL <= nowMs;
+}
+
+function isUndeliveredHandbackDue(order, nowMs) {
+  const attempt = handbackAttempt(order);
+  if (typeof order.triageParentHandbackLeaseUntil !== 'number') return false;
+  const leaseUntil = order.triageParentHandbackLeaseUntil;
+  if (leaseUntil > nowMs) return false;
+  const neverDelivered = Number(order.triageParentHandbackAttempt || 0) < attempt;
+  if (!neverDelivered) return false;
+  if (leaseUntil > 0 && leaseUntil <= nowMs) return true;
+  const anchorMs = Date.parse(order.lastTriagedAt || order.updatedAt || order.createdAt || '');
+  return Number.isFinite(anchorMs) && anchorMs + INTERVAL <= nowMs;
+}
+
+function dueHandback(order, nowMs) {
+  return Boolean(eligible(order) && isIncompleteForHandback(order) && handbackAttempt(order) > 0
+    && !order.handoffRecovery?.pendingAttempt && !order.handoffRecovery?.exhaustedAt
+    && (isDeliveredHandbackDue(order, nowMs) || isUndeliveredHandbackDue(order, nowMs)));
 }
 
 async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, resumePreparation, send }) {
@@ -66,6 +86,24 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
   if ((order.triageParentSessionId && parent.sessionId !== order.triageParentSessionId)
     || (order.triageParentTurnId && order.triageParentTurnId !== turnId)
     || parent.queueActiveTurns?.[turnId] || parent.superMasterActiveTurns?.[turnId]) return;
+  const attempt = handbackAttempt(order);
+  if (isUndeliveredHandbackDue(order, nowMs)) {
+    if (await store.getPendingTurn(parent.hostId, turnId) || !await authorized(parent)) return;
+    const at = new Date(nowMs).toISOString();
+    const claim = await store.mutateWorkOrder(order.roomId, order.workOrderId, latest => {
+      if (!isUndeliveredHandbackDue(latest, nowMs) || !dueHandback(latest, nowMs)
+        || handbackIds(latest).turnId !== turnId || handbackAttempt(latest) !== attempt) return { abort: true };
+      const count = latest.handoffRecovery?.count ?? 0;
+      if (count >= 3) return { patch: { triageParentHandbackLeaseUntil: 0,
+        handoffRecovery: { count, exhaustedAt: at },
+        triageReason: 'Parent handback unresolved after three recovery attempts.' } };
+      return { patch: { triageParentHandbackLeaseUntil: 0,
+        handoffRecovery: { count: count + 1, reservedAt: at, pendingAttempt: attempt } },
+        result: true };
+    });
+    if (claim.result) await wakeTriage(store, claim.workOrder);
+    return;
+  }
   const completed = parent.superMasterCompletedTurns?.[turnId];
   const retired = parent.superMasterRetiredTurns?.find(t => t.turnId === turnId);
   const hostId = completed?.hostId || retired?.hostId;
@@ -74,15 +112,15 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
   const source = await store.getMessage(parent.sessionId, messageId);
   const meta = source?.superMasterVerificationMeta;
   if (!isLeadTriageHandbackMessage(source) || meta.roomId !== order.roomId || meta.workOrderId !== order.workOrderId
-    || meta.delivery !== order.triageParentDelivery || meta.triageAttempts !== order.triageAttempts || !await authorized(parent)) return;
+    || meta.delivery !== order.triageParentDelivery || meta.triageAttempts !== attempt || !await authorized(parent)) return;
   const at = new Date(nowMs).toISOString();
   const claim = await store.mutateWorkOrder(order.roomId, order.workOrderId, latest => {
     if (!dueHandback(latest, nowMs) || handbackIds(latest).turnId !== turnId
-      || latest.triageAttempts !== order.triageAttempts || latest.triageParentDelivery !== order.triageParentDelivery) return { abort: true };
+      || handbackAttempt(latest) !== attempt || latest.triageParentDelivery !== order.triageParentDelivery) return { abort: true };
     const count = latest.handoffRecovery?.count ?? 0;
-    if (count >= 3) return { patch: { handoffRecovery: { count, exhaustedAt: at },
+    if (count >= 3) return { patch: { triageParentHandbackLeaseUntil: 0, handoffRecovery: { count, exhaustedAt: at },
       triageReason: 'Parent handback unresolved after three recovery attempts.' } };
-    return { patch: { handoffRecovery: { count: count + 1, reservedAt: at, pendingAttempt: latest.triageAttempts } },
+    return { patch: { triageParentHandbackLeaseUntil: 0, handoffRecovery: { count: count + 1, reservedAt: at, pendingAttempt: attempt } },
       result: true };
   });
   if (claim.result) await wakeTriage(store, claim.workOrder);

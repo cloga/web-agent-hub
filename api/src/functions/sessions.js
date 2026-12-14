@@ -147,7 +147,8 @@ const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHan
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
   LEAD_TRIAGE_INCOMPLETE, leadContinuationAuthorized, isLeadTriageHandbackMessage,
-  authorizeLeadTriageHandback } = require('../lib/leadTriage');
+  authorizeLeadTriageHandback, needsLeadTriageHandback, resolveLeadTriageParent,
+  canAccessLeadTriage } = require('../lib/leadTriage');
 const { canAccessContinuation, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
 
 const HOST_ONLINE_TTL_MS = 90 * 1000;
@@ -5298,13 +5299,18 @@ async function repairSuperMasterFinding({ store, finding, member, nowMs = Date.n
   const restartingTarget = order?.verificationAutoRestartPending
     && finding.targetHostId === order.verificationRestartHostId;
   const verifierTarget = finding.defect === 'stalled_verification'
+    && (['preparing', 'verifying'].includes(order?.verificationStatus) || restartingTarget)
     && (finding.targetHostId === order?.verifierHostId || restartingTarget);
+  const resolvedVerifierTarget = finding.defect === 'stalled_verification'
+    && (order?.verificationStatus === 'verified' || Boolean(order?.supersededBy))
+    && finding.targetHostId === order?.verifierHostId;
   const verifierSession = verifierTarget && await store.getSession(
     restartingTarget ? order.verificationRestartSessionId : order.verifierSessionId,
   );
   if (!order || targets.some((id) => !canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
     || (finding.targetHostId && !canMemberAccessAgentNode(member, finding.targetHostId, nodeMap.get(finding.targetHostId)))
-    || (finding.targetHostId && !targets.includes(finding.targetHostId) && !verifierTarget && !replay)
+    || (finding.targetHostId && !targets.includes(finding.targetHostId) && !verifierTarget && !resolvedVerifierTarget
+      && finding.defect !== LEAD_TRIAGE_INCOMPLETE && !replay)
     || (!replay && verifierTarget && (!verifierSession
       || verifierSession.sessionRole !== VERIFIER_ROLE || verifierSession.hostId !== finding.targetHostId
       || verifierSession.targetWorkOrderId !== order.workOrderId
@@ -5319,6 +5325,30 @@ async function repairSuperMasterFinding({ store, finding, member, nowMs = Date.n
   }
   if (replay && finding.defect === 'stalled_verification') {
     return { status: 200, jsonBody: { workOrder: order, deduplicated: true } };
+  }
+  if (finding.defect === LEAD_TRIAGE_INCOMPLETE) {
+    if (!needsLeadTriageHandback(order)) {
+      return { status: 200, jsonBody: { workOrder: order, alreadyResolved: true } };
+    }
+    if (order.pendingHumanApproval || order.pendingApproval || order.escalationTier === 'needs_human_decision') {
+      return { status: 409, jsonBody: { code: 'HUMAN_APPROVAL_REQUIRED', error: 'Human boundary orders cannot be auto-woken.' } };
+    }
+    const parent = await resolveLeadTriageParent(store, order);
+    if (!parent || (finding.targetHostId && parent.hostId !== finding.targetHostId)
+      || !await canAccessLeadTriage(store, member, parent, order, nodeMap)) {
+      return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Authorized parent Super Master access is required.' } };
+    }
+    if (Number(order.triageParentHandbackLeaseUntil || 0) > 0 && Number(order.triageParentHandbackLeaseUntil) <= nowMs) {
+      const cleared = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
+        Number(latest.triageParentHandbackLeaseUntil || 0) > 0 && Number(latest.triageParentHandbackLeaseUntil) <= nowMs
+          ? { patch: { triageParentHandbackLeaseUntil: 0 } }
+          : { abort: true }
+      ));
+      if (cleared.workOrder) order = cleared.workOrder;
+    }
+    const woken = await wakeTriage(store, order);
+    const latest = (await store.getWorkOrder(order.roomId, order.workOrderId)) || woken || order;
+    return { status: 200, jsonBody: { workOrder: latest } };
   }
   if (finding.defect === 'orphan_timeout' && isWorkOrderTimeout(order)) {
     const result = await triggerSuperMasterWorkOrderVerification(store, order.roomId, order);
@@ -5339,6 +5369,19 @@ async function repairSuperMasterFinding({ store, finding, member, nowMs = Date.n
     } };
   }
   if (finding.defect === 'stalled_verification') {
+    if (order.verificationStatus === 'verified' || order.supersededBy) {
+      return { status: 200, jsonBody: { workOrder: order, alreadyResolved: true } };
+    }
+    if (order.verificationStatus === 'pending_verification' && !order.verificationAutoRestartPending
+      && !order.pendingHumanApproval && !order.pendingApproval
+      && !order.humanResolvedAt && order.escalationTier !== 'needs_human_decision'
+      && !['running', 'queued', 'retrying'].includes(order.status)) {
+      await triggerSuperMasterWorkOrderVerification(store, order.roomId, order);
+      const updated = await store.getWorkOrder(order.roomId, order.workOrderId);
+      if (updated && updated.verificationStatus !== 'pending_verification') {
+        return { status: 200, jsonBody: { workOrder: updated } };
+      }
+    }
     const activeVerifier = order.verifierSessionId && await store.getSession(order.verifierSessionId);
     const { verificationProgressAt } = require('../lib/superMasterProactive');
     const restarted = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
