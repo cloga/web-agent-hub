@@ -4890,10 +4890,7 @@
       .sort((a, b) => roomEpochMs(b) - roomEpochMs(a));
     const getRoomBusyCount = (room) => {
       if (!room || !room.sessionId) return 0;
-      let liveCount = 0;
-      for (const entry of state.roomStreams.values()) {
-        if (entry && entry.sessionId === room.sessionId) liveCount += 1;
-      }
+      const liveCount = countLiveRoomStreams(room.sessionId);
       if (liveCount > 0) return liveCount;
       const serverCount = Number(room.activeTurnCount || 0);
       if (serverCount > 0) return serverCount;
@@ -13955,7 +13952,8 @@
         setSessionSyncing(false);
         if (!existed || wasUnsynced) renderStreamingControls();
         scheduleLiveStreamRender({ isRoom: true, turnId: key });
-      } else if (!existed || wasUnsynced) renderSessions();
+      }
+      if (!existed || wasUnsynced) renderSessions();
       return true;
     }
     return false;
@@ -14028,7 +14026,10 @@
   }
 
   function isDesktopMirrorTurn(session, turnId) {
-    return Boolean(session?.dshSessionId && turnId === `app_${session.dshSessionId}`);
+    if (!session || isRoomSession(session)) return false;
+    if (session.dshSessionId) return turnId === `app_${session.dshSessionId}`;
+    // The DSH bridge can bind a web-created session before the session has a desktop ID.
+    return /^app_hub-[a-f0-9]{32}$/.test(turnId || '');
   }
 
   function clearSessionStream(sessionId, { preserveTrace = false, expectedTurnId = '', terminal = null } = {}) {
@@ -14127,7 +14128,8 @@
           setSessionSyncing(false);
           if (!existed || wasUnsynced) renderStreamingControls();
           scheduleLiveStreamRender({ isRoom: true, turnId: key });
-        } else if (!existed || wasUnsynced) renderSessions();
+        }
+        if (!existed || wasUnsynced) renderSessions();
         return;
       }
       if (p.queued) {

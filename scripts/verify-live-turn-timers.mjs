@@ -140,8 +140,9 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             roomSnapshot = { ...state.sessions[0], busy: false, activeTurnCount: 0, turnRoots: { [turnId]: root, [otherTurn]: root } };
             await new Promise((resolve) => setTimeout(resolve, 5));
             await loadMessages(sessionId, { isPoll: true });
-            check(status().includes('待同步') && !row().querySelector('[data-turn-started-at]'),
-              'new room idle snapshot suspends the timer without inventing a terminal result');
+            check(status().includes('待同步') && !row().querySelector('[data-turn-started-at]')
+              && !document.querySelector('.room-list .tree-session-row.state-active'),
+              'new room idle snapshot suspends timer and busy badge without inventing a terminal result');
             roomSnapshot = undefined;
             event('turn.state', { ...stale, text: '', textEpoch: 1, textEnd: 0 }, turnId, 2);
             event('turn.delta', { delta: '', textEpoch: 1, textEnd: 0 }, otherTurn, 2);
@@ -181,15 +182,16 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
               'scoped failure removes the second timer and displays the actual failure');
           }
           if (mode === 'single' && adapter === 'dsh') {
-            state.sessions[0].dshSessionId = 'synthetic-desktop';
+            const mirrorId = 'app_hub-' + 'a'.repeat(32);
             for (let i = 0; i < 2; i++) {
               const text = 'Native desktop reply ' + i;
-              event('turn.delta', { delta: text }, 'app_synthetic-desktop', 20 + i * 2);
+              event('turn.delta', { delta: text }, mirrorId, 20 + i * 3);
               await settle();
               check(row()?.querySelector('[data-live-stream-bubble]')?.textContent === text, 'reused desktop stream ID starts another preview');
               event('session.message', { message: { role: 'assistant', messageId: 'native-' + i,
-                content: text, createdAt: at(21 + i * 2) } }, '', 21 + i * 2);
+                content: text, createdAt: at(21 + i * 3) } }, '', 21 + i * 3);
               check(!row() && bubbles(text).length === 1, 'mirrored reply ends its preview without retiring the desktop session');
+              event('turn.state', { active: false }, '', 22 + i * 3);
             }
           }
           await dispatchTurn({ prompt: 'Acknowledged prompt' });
