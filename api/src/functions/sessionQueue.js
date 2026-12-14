@@ -227,16 +227,19 @@ async function filterQueuePendingTurns(store, records) {
       if (order?.verificationStatus !== 'pending_verification' || order.verificationSerial?.turnId !== record.turnId
         || !matchesSerialSource(order, { superMasterSessionId: session.sessionId }, source)) continue;
     }
-    if (record.envelope?.payload?.workOrderAppendId && session?.workOrderId && session.workOrderRoomId) {
+    if (session?.workOrderId && session.workOrderRoomId) {
       const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
-      const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
-      if (append?.appendId !== record.envelope.payload.workOrderAppendId || !isActiveAppend(append)) {
-        await store.ackPendingTurn(record.hostId, record.turnId);
-        continue;
+      const appendId = record.envelope?.payload?.workOrderAppendId;
+      if (appendId || order?.appends?.some((item) => item?.turnId === record.turnId)) {
+        const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
+        if (!isActiveAppend(append) || (appendId && append.appendId !== appendId)) {
+          await store.ackPendingTurn(record.hostId, record.turnId);
+          continue;
+        }
+        if (await findStoredAppendReceipt(store, order, append)) continue;
+        if (append.dispatchGeneration !== undefined && (append.dispatchStatus === 'pending'
+          || session.queueActiveTurns?.[record.turnId]?.deliveredAt)) continue;
       }
-      if (await findStoredAppendReceipt(store, order, append)) continue;
-      if (append.dispatchGeneration !== undefined && (append.dispatchStatus === 'pending'
-        || session.queueActiveTurns?.[record.turnId]?.deliveredAt)) continue;
     }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
@@ -485,8 +488,7 @@ async function recoverHostQueues(store, hostId, {
         const activeForHost = Object.entries(session.queueActiveTurns || {}).filter(([, turn]) => turn.hostId === hostId);
         const order = activeForHost.length && session.workOrderRoomId && session.workOrderId
           ? await store.getWorkOrder(session.workOrderRoomId, session.workOrderId) : null;
-        const hasOrdinaryAppends = order?.appends?.some((append) => !append?.rework && isActiveAppend(append)
-          && findBoundAppend(order, hostId, session.sessionId, append.turnId) === append);
+        const orderNode = order?.nodes?.[hostId];
         for (const [turnId, turn] of activeForHost) {
           if (turn.idleObservedAt && (!sessionIdle || activeTurnSet?.has(turnId))) {
             await store.mutateSession(session.sessionId, (latest) => {
@@ -562,8 +564,8 @@ async function recoverHostQueues(store, hostId, {
           if (receipts.has(turnId) || turn.cancelRequestedAt || turn.parentTurnIds?.length) continue;
           if (outboxTurnIds.has(turnId)) continue;
           if (activeTurnSet && activeTurnSet.has(turnId)) continue;
-          if (hasOrdinaryAppends && (order.nodes?.[hostId]?.turnId === turnId
-            || findBoundAppend(order, hostId, session.sessionId, turnId))) continue;
+          if ((orderNode?.execSessionId === session.sessionId && orderNode.turnId === turnId)
+            || findBoundAppend(order, hostId, session.sessionId, turnId)) continue;
           if (await store.getPendingTurn(hostId, turnId)) continue;
           const delivered = Date.parse(turn.deliveredAt || '');
           const turnTs = Number.isFinite(delivered) ? delivered : resolveActiveTurnCreationMs(turnId, turn);

@@ -109,7 +109,7 @@ function deriveWorkOrderStatus(nodes = {}, targetHostIds = [], appends = []) {
 
 function deliveryAppends(appends = []) {
   return Array.isArray(appends)
-    ? appends.filter((a) => a && !a.isolatedFailure && ['completed', 'blocked', 'failed'].includes(a.status))
+    ? appends.filter((a) => a && !a.isolatedFailure && !a.supersededByRetry && ['completed', 'blocked', 'failed'].includes(a.status))
     : [];
 }
 

@@ -11,7 +11,12 @@ function appendTarget(order, append) {
 }
 
 function currentAppendGeneration(order, append) {
-  return append.dispatchGeneration === undefined || append.dispatchGeneration === Number(order.batchAttempt || 1);
+  return !append.supersededByRetry
+    && (append.dispatchGeneration === undefined || append.dispatchGeneration === Number(order.batchAttempt || 1));
+}
+
+function mayHaveDispatchedAppend(append) {
+  return append.dispatchGeneration === undefined || append.dispatchStatus !== 'pending';
 }
 
 function findBoundAppend(order, hostId, sessionId, turnId) {
@@ -35,7 +40,7 @@ function nextQueuedAppend(order, appends, hostId, sessionId, nodeSettled = false
 function promoteQueuedAppend(order, appends, hostId, sessionId, startedAt, { nodeSettled = false, confirmedTurnId } = {}) {
   const queued = nextQueuedAppend(order, appends, hostId, sessionId, nodeSettled);
   if (!queued || queued.dispatchStatus === 'pending') return null;
-  if (queued.execSessionId && !queued.rework && queued.turnId !== confirmedTurnId) return null;
+  if (!queued.rework && queued.turnId !== confirmedTurnId) return null;
   const running = { ...queued, status: 'running', startedAt: queued.startedAt || startedAt };
   appends[appends.indexOf(queued)] = running;
   return running;
@@ -73,7 +78,7 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
   const order = knownOrder !== undefined ? knownOrder : (workOrderRoomId && workOrderId && message.turnId
     ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null);
   const append = findBoundAppend(order, hostId, sessionId, message.turnId);
-  if (!append || (append.dispatchGeneration !== undefined && append.dispatchStatus !== 'queued')) {
+  if (!append || (!append.cancelRequestedAt && append.dispatchGeneration !== undefined && append.dispatchStatus !== 'queued')) {
     return persisted || store.appendMessage(sessionId, message);
   }
   const prior = await findStoredAppendReceipt(store, order, append);
@@ -159,5 +164,5 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, { dispatc
 
 module.exports = {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
-  nextQueuedAppend, persistExecutionReceipt, promoteQueuedAppend, settleAppend, verifiedDelivery,
+  mayHaveDispatchedAppend, nextQueuedAppend, persistExecutionReceipt, promoteQueuedAppend, settleAppend, verifiedDelivery,
 };

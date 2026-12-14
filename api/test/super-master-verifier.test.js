@@ -1861,23 +1861,30 @@ async function appendDispatchFixture(t) {
   return { ...f, append, fail, action, readOrder: () => f.store.getWorkOrder(roomId, workOrderId) };
 }
 
+function failAppendRegistration(t, f, permanent = false) {
+  const mutate = f.store.mutateSession.bind(f.store);
+  let failures = 0;
+  return t.mock.method(f.store, 'mutateSession', (id, mutator, options) => mutate(id, async (session) => {
+    const result = await mutator(session);
+    if (id === f.execution.sessionId && result?.patch?.queueActiveTurns && (!failures || permanent)) {
+      const b = (await f.readOrder()).appends.find(({ idempotencyKey }) => idempotencyKey === 'b');
+      if (b && !session.queueActiveTurns?.[b.turnId] && result.patch.queueActiveTurns[b.turnId]) {
+        failures += 1;
+        throw new Error('injected before pending write');
+      }
+    }
+    return result;
+  }, options));
+}
+
 for (const permanent of [false, true]) {
   test(`queued append ${permanent ? 'fails visibly and advances' : 'retries the same turn'} after pre-dispatch failure`, async (t) => {
     const f = await appendDispatchFixture(t);
     const a = (await f.append('a')).jsonBody.append;
-    const enqueue = f.store.enqueuePendingTurn.bind(f.store);
-    let bTurnId;
-    const bSends = () => f.network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === bTurnId);
-    t.mock.method(f.store, 'enqueuePendingTurn', async (hostId, turnId, envelope, options) => {
-      if (envelope.payload.prompt.includes('Follow-up b') && (!bTurnId || permanent)) {
-        bTurnId = turnId;
-        throw new Error('injected before pending write');
-      }
-      return enqueue(hostId, turnId, envelope, options);
-    });
+    failAppendRegistration(t, f, permanent);
     await assert.rejects(f.append('b'), /injected before pending write/);
-    const b = (await f.readOrder()).appends[1];
-    assert.equal(b.turnId, bTurnId);
+    const { turnId: bTurnId } = (await f.readOrder()).appends[1];
+    const bSends = () => f.network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === bTurnId);
     assert.equal(await f.store.getPendingTurn('worker', bTurnId), null);
     assert.equal(bSends().length, 0);
     const c = (await f.append('c')).jsonBody.append;
@@ -1923,7 +1930,7 @@ test('a committed append pending write with a lost response is not redelivered o
 test('stale heartbeat cannot stand in for the preceding append receipt', async (t) => {
   const f = await appendDispatchFixture(t);
   const a = (await f.append('a')).jsonBody.append;
-  const enqueue = t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('injected before pending write'); });
+  const enqueue = failAppendRegistration(t, f);
   await assert.rejects(f.append('b'), /injected before pending write/);
   enqueue.mock.restore();
   f.store.hosts.get('worker').lastSeenAt = '2000-01-01T00:00:00Z';
@@ -1945,7 +1952,7 @@ for (const legacy of [false, true]) {
     const { roomId, workOrderId } = f.workOrder;
     if (legacy) {
       await f.store.mutateWorkOrder(roomId, workOrderId, (order) => {
-        const { dispatchGeneration, dispatchStatus, ...legacyAppend } = order.appends[1];
+        const { dispatchGeneration, dispatchStatus, dispatchWriteStarted, execSessionId, ...legacyAppend } = order.appends[1];
         return { patch: { appends: [order.appends[0], legacyAppend] } };
       });
     }
@@ -1961,7 +1968,31 @@ for (const legacy of [false, true]) {
   });
 }
 
-test('explicit retry retires superseded live appends without recording execution failure', async (t) => {
+test('a pending write with no confirmation cannot be replayed after its delivery row expires', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const a = (await f.append('a')).jsonBody.append;
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  const outage = t.mock.method(f.store, 'mutateWorkOrder', (roomId, workOrderId, cb, options) => mutate(
+    roomId, workOrderId, async (order) => {
+      const result = await cb(order);
+      if (result?.patch?.appends?.some((append) => append.idempotencyKey === 'b' && append.dispatchStatus === 'queued')) {
+        throw new Error('injected confirmation write failure');
+      }
+      return result;
+    }, options,
+  ));
+  await assert.rejects(f.append('b'), /injected confirmation write failure/);
+  outage.mock.restore();
+  const b = (await f.readOrder()).appends[1];
+  assert.ok(await f.store.getPendingTurn('worker', b.turnId));
+  f.store.pendingTurns.get('worker').get(b.turnId).expiresAt = '2000-01-01T00:00:00Z';
+  assert.equal((await f.fail(a.turnId)).status, 201);
+  assert.match((await f.readOrder()).appends[1].error, /delivery unconfirmed.*Stop/i);
+  assert.equal(await f.store.getPendingTurn('worker', b.turnId), null);
+  assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === b.turnId), false);
+});
+
+test('explicit retry waits for append cancellation and does not inherit failed append outcomes', async (t) => {
   const f = await appendDispatchFixture(t);
   const a = (await f.append('a')).jsonBody.append;
   const b = (await f.append('b')).jsonBody.append;
@@ -1971,15 +2002,23 @@ test('explicit retry retires superseded live appends without recording execution
   await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
     nodes: { worker: { ...order.nodes.worker, status: 'failed' } }, configSnapshot: { executionMode: 'autopilot' },
   } }));
+  assert.equal((await f.action(sessions.handleRetryWorkOrder)).status, 409);
+  assert.equal((await f.action(sessions.handleStopWorkOrder)).status, 200);
+  assert.equal((await f.action(sessions.handleRetryWorkOrder)).status, 409);
+  assert.equal((await f.fail(b.turnId)).status, 201);
   assert.equal((await f.action(sessions.handleRetryWorkOrder)).status, 202);
   const retried = await f.readOrder();
   assert.equal(retried.batchAttempt, 2);
   assert.equal(retried.nodes.worker.status, 'running');
-  assert.equal(retried.appends[1].status, 'blocked');
-  assert.equal(retried.appends[1].receiptMessageId, undefined);
+  assert.equal(retried.appends[1].status, 'failed');
   assert.equal((await f.fail(b.turnId)).status, 201);
-  assert.equal((await f.fail(retried.nodes.worker.turnId, retried.nodes.worker.execSessionId)).status, 201);
-  assert.equal((await f.readOrder()).status, 'failed');
+  assert.equal((await f.readOrder()).status, 'running');
+  assert.equal((await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+    params: { sessionId: retried.nodes.worker.execSessionId },
+    body: { turnId: retried.nodes.worker.turnId, role: 'assistant', content: 'Generation two succeeded.' },
+  }))).status, 201);
+  assert.equal((await f.readOrder()).status, 'completed');
 });
 
 for (const fence of ['same', 'generation', 'binding']) {
