@@ -2926,7 +2926,7 @@ class AzureStorageStore {
     const finishReply = async (entry) => {
       await this.mutateSession(sessionId, (latest) => ({ patch: {
         ...(Number.isInteger(latest.messageCount) ? { messageCount: latest.messageCount + 1 } : {}),
-        ...(!hidden && entry.seq > (latest.lastMessagePreviewSeq ?? 0)
+        ...(!entry.hidden && entry.seq > (latest.lastMessagePreviewSeq ?? 0)
           ? { lastMessagePreview: entry.content.slice(0, 100), lastMessagePreviewSeq: entry.seq } : {}),
         ...contextPressurePatch(latest, entry),
       } }), { replyReceiptId: entry.messageId });
