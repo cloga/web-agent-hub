@@ -9766,8 +9766,7 @@
       const identity = run.runId && JSON.stringify([nextSession, run.runId]);
       if (identity && seen.has(identity)) continue;
       if (identity) seen.add(identity);
-      const previousTurn = previousMessage?.turnId || previousMessage?.superMasterRun.turnId;
-      const legacyGap = (!previousTurn || !nextTurn) && originalMessages !== messages
+      const legacyGap = (!previousMessage?.turnId || !message.turnId) && originalMessages !== messages
         && originalIndex.get(message) !== originalIndex.get(previousMessage) + 1;
       if (!group || message._unplacedCollab || legacyGap || nextSession !== groupSession || (group.turnId && nextTurn && group.turnId !== nextTurn)) {
         group = { ...message, turnId: nextTurn, _collabRuns: [run] };
@@ -10257,9 +10256,6 @@
               }
               if (!rootId && msg.turnId && userTurnIds.has(msg.turnId)) {
                 rootId = msg.turnId;
-              }
-              if (!rootId && msg.superMasterRun?.turnId && userTurnIds.has(msg.superMasterRun.turnId)) {
-                rootId = msg.superMasterRun.turnId;
               }
             }
           }
@@ -13447,7 +13443,7 @@
   }
 
   function mergeSuperMasterRunMessage(previous, incoming) {
-    const turnId = previous.turnId || incoming.turnId || previous.superMasterRun.turnId || incoming.superMasterRun.turnId;
+    const turnId = previous.turnId || incoming.turnId;
     const merged = {
       ...previous, ...incoming,
       ...(turnId ? { turnId } : {}),
@@ -14308,13 +14304,13 @@
       if (run?.runId && targetSid === state.activeSessionId) {
         const index = state.messages.findIndex((m) => m?.superMasterRun?.runId === run.runId);
         const existing = state.messages[index];
-        const turnId = env.turnId || run.turnId;
+        const turnId = env.turnId;
         if (existing) {
           const update = mergeSuperMasterRunMessage(existing, { superMasterRun: run, ...(turnId ? { turnId } : {}) });
           if (computeMessagesRenderSignature([existing]) === computeMessagesRenderSignature([update])) return;
           state.messages[index] = update;
           const row = Array.from(els.messages.children).find((el) => el._collabRuns?.some((batch) => batch.runId === run.runId));
-          const reparent = (existing.turnId || existing.superMasterRun.turnId) !== (update.turnId || update.superMasterRun.turnId);
+          const reparent = existing.turnId !== update.turnId || existing.superMasterRun.turnId !== update.superMasterRun.turnId;
           if (row && !reparent && !hasActiveSelectionInMessages()) {
             const runs = row._collabRuns.map((batch) => batch.runId === run.runId ? update.superMasterRun : batch);
             const candidate = buildSuperMasterRunCard(runs);

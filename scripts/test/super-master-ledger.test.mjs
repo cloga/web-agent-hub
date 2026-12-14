@@ -316,6 +316,10 @@ test('late collaboration events patch the matching batch and reject stale live o
   assert.equal(merged.length, 2);
   assert.equal(merged[0].superMasterRun, run);
   assert.equal(merged[0].turnId, 'turn');
+  const legacy = { role: 'system', superMasterRun: { ...run, turnId: 'nested' } };
+  const replayed = c.mergePagedMessages([legacy], [legacy]);
+  assert.equal(replayed[0].turnId, undefined);
+  assert.equal(replayed[0].superMasterRun.turnId, 'nested');
   emit({ runId: 'new' });
   assert.equal(c.state.messages.length, 3);
   assert.equal(calls.messages, 1);
@@ -412,6 +416,9 @@ test('legacy collaboration runs cannot bridge a known turn, message or session b
   const placed = c.groupSuperMasterMessages([one, two, legacy, other], 'sm', [one, other, legacy, two]);
   assert.equal(JSON.stringify(placed.map((m) => m._collabRuns?.map((run) => run.runId) || m.role)),
     JSON.stringify([['one', 'two'], ['legacy'], 'assistant']));
+  const nested = { ...legacy, superMasterRun: { ...legacy.superMasterRun, turnId: 'a' } };
+  const nestedPlaced = c.groupSuperMasterMessages([one, nested, other], 'sm', [one, other, nested]);
+  assert.equal(nestedPlaced.length, 3);
 });
 
 test('ledger failures remain visible until retry succeeds, with one request shared by concurrent refreshes', async () => {
