@@ -138,7 +138,9 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs 
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     if (registerActive) {
       const savedBinding = envelope.payload?.queueBinding;
-      await store.mutateSession(envelope.sessionId, (latest) => {
+      const { result: registered } = await store.mutateSession(envelope.sessionId, async (latest) => {
+        if (dispatchLeaseUntil && (latest.archivedAt || latest.superMasterCompletedTurns?.[turnId]
+          || Date.now() >= dispatchLeaseUntil || !await authorizeDispatch())) return { abort: true };
         envelope = { ...envelope, payload: {
           ...envelope.payload, queueManaged: true,
           queueBinding: savedBinding || require('../lib/sessionQueue').queueRoutingBinding(latest, envelope),
@@ -155,8 +157,9 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs 
             createdAt: latest.queueActiveTurns?.[turnId]?.createdAt || new Date().toISOString(),
             ...(serverVerifierRunId ? { serverVerifierRunId } : {}),
           },
-        } } };
+        } }, result: true };
       });
+      if (dispatchLeaseUntil && !registered) return { sent: false, reason: 'already_delivered' };
     }
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, { ttlMs, dispatchLeaseUntil });

@@ -3,7 +3,6 @@
 const crypto = require('node:crypto');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadMembers } = require('./auth');
-const { redact } = require('./anomalyInbox');
 const {
   EVENT_TYPES,
   buildEnvelope,
@@ -33,8 +32,9 @@ const {
 const MAX_LEAD_SUMMARY_FAILOVERS = 2;
 
 function reportSweepFailure(stage, roomId, error, workOrderId = '') {
-  const safe = (value) => redact(value, 200).replace(/\s+/g, ' ');
-  console.error('[room.batch] Sweep item failed.', stage, safe(roomId), safe(workOrderId), safe(error?.message || error));
+  const status = error?.statusCode;
+  console.error('[room.batch] Sweep item failed.', stage, sanitizeId(roomId), sanitizeId(workOrderId),
+    Number.isInteger(status) && status >= 400 && status <= 599 ? status : 'unknown-status');
 }
 
 function resolveLeadSummaryTimeoutMs(batchTimeoutMs = resolveBatchTimeoutMs()) {

@@ -255,6 +255,7 @@ async function prepareSuperMasterHandover(store, session, member, nodeMap, messa
 
 async function recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, reasoningOrOpts = null) {
   const registerQueueActive = Boolean(reasoningOrOpts && typeof reasoningOrOpts === 'object' && reasoningOrOpts.registerQueueActive === true);
+  const requireLease = reasoningOrOpts?.requireSessionLease === true;
   const reasoningRouting = reasoningOrOpts && typeof reasoningOrOpts === 'object'
     ? (reasoningOrOpts.policyMode || reasoningOrOpts.classifiedTier ? reasoningOrOpts : (reasoningOrOpts.reasoning || null))
     : null;
@@ -268,7 +269,10 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
       requestedEffort: reasoningRouting.requestedEffort || '',
     }
     : null;
-  await store.mutateSession(session.sessionId, (latest) => ({
+  const { result } = await store.mutateSession(session.sessionId, (latest) => (
+    requireLease && (!latest.superMasterLease?.token || latest.superMasterLease.token !== session.superMasterLease?.token
+      || !(latest.superMasterLease.expiresAt > Date.now()) || latest.superMasterCompletedTurns?.[turnId])
+      ? { abort: true } : {
     patch: {
       runnerEpoch: runnerEpoch(session),
       activeRunner: { hostId: session.hostId, runnerEpoch: runnerEpoch(session) },
@@ -291,7 +295,9 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
         },
       },
     },
+    result: true,
   }));
+  return Boolean(result);
 }
 
 module.exports = {

@@ -7,6 +7,7 @@ const { LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal, parseUnresolvedTriage, pl
 const { classifyWorkOrder, countWorkOrderBuckets } = require('../src/lib/workOrderInbox');
 const { MemoryStore } = require('../src/lib/store');
 const { canAccessContinuation } = require('../src/lib/workOrderContinuation');
+const { recordSuperMasterDelivery } = require('../src/lib/superMasterSessions');
 const Module = require('node:module');
 const originalLoad = Module._load;
 Module._load = function (name) {
@@ -206,6 +207,39 @@ test('a late pending write from an expired dispatcher cannot replace the winning
   const pending = await store.getPendingTurn('host', `t_${winner.triageWakeSessionId}`);
   assert.equal(pending.envelope.payload.testLeaseOwner, 'B');
   assert.equal(pending.dispatchLeaseUntil, winner.triageDeliveredLeaseUntil);
+});
+
+test('a late handback activation cannot reopen a turn completed under a replacement session lease', async (t) => {
+  const store = new MemoryStore();
+  await store.createSession({ sessionId: 'sm', hostId: 'host', memberId: 'owner', isSuperMaster: true });
+  const now = Date.now();
+  await store.updateSession('sm', { superMasterLease: { token: 'A', expiresAt: now + 10000 } });
+  const a = await store.getSession('sm');
+  const turnId = 't_triage_handback_test';
+  const trigger = { hidden: true, messageId: 'm_triage_handback_test' };
+  const opts = { registerQueueActive: true, requireSessionLease: true };
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const mutate = store.mutateSession.bind(store);
+  const mock = t.mock.method(store, 'mutateSession', async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return mutate(...args);
+  });
+  const stale = recordSuperMasterDelivery(store, a, trigger, turnId, 'queue', opts);
+  await Promise.race([stale, entered.promise]);
+  mock.mock.restore();
+  await store.updateSession('sm', { superMasterLease: { token: 'B', expiresAt: now + 20000 } });
+  const b = await store.getSession('sm');
+  assert.equal(await recordSuperMasterDelivery(store, b, trigger, turnId, 'queue', opts), true);
+  await store.updateSession('sm', { queueActiveTurns: {}, superMasterActiveTurns: {},
+    superMasterCompletedTurns: { [turnId]: { completedAt: new Date().toISOString() } } });
+  release.resolve();
+  assert.equal(await stale, false);
+  assert.equal(await recordSuperMasterDelivery(store, b, trigger, turnId, 'queue', opts), false);
+  const finished = await store.getSession('sm');
+  assert.deepEqual(finished.queueActiveTurns, {});
+  assert.deepEqual(finished.superMasterActiveTurns, {});
 });
 
 test('ownerless or expired triage closes without reporting active work or raising an alert', async () => {

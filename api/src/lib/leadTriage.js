@@ -285,7 +285,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     if (runner.superMasterCompletedTurns?.[turnId]) return { saved: await recordDelivery() };
     const activate = async (trigger, enqueuedLease) => {
       if (!await authorizeDispatch()) return null;
-      await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
+      if (!await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', {
+        registerQueueActive: true, requireSessionLease: true,
+      })) return null;
       return recordDelivery(enqueuedLease);
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);

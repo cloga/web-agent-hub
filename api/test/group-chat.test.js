@@ -877,7 +877,7 @@ test('groupChat V1.5: lead orchestration, parallel Fan-In, @all auto-summary, ti
     store.mutateWorkOrder = async (roomId, id, ...args) => {
       if (id === 'wo_fixed_failure') {
         failedAttempts++;
-        throw new Error('Rejected write: token=synthetic-secret');
+        throw Object.assign(new Error('Rejected write: AccountKey=synthetic-secret'), { statusCode: 503 });
       }
       return mutateOrder(roomId, id, ...args);
     };
@@ -891,7 +891,7 @@ test('groupChat V1.5: lead orchestration, parallel Fan-In, @all auto-summary, ti
       store.mutateWorkOrder = mutateOrder;
     }
     assert.equal(failedAttempts, 1);
-    assert.ok(errors.some((line) => line.includes('wo_fixed_failure') && line.includes('[redacted]')));
+    assert.ok(errors.some((line) => line.includes('wo_fixed_failure') && line.includes('503')));
     assert.ok(errors.every((line) => !line.includes('synthetic-secret')));
     assert.equal((await store.getWorkOrder(room.sessionId, 'wo_still_reconciles')).nodes['worker-off'].status, 'offline');
     assert.equal(sweepRes.triggered, 2);
