@@ -16,7 +16,13 @@ const {
 const { signSessionToken } = require('../src/lib/auth');
 const { VERIFIER_ROLE } = require('../src/lib/superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('../src/lib/leadTriage');
-const { handleSessionQueue } = require('../src/functions/sessionQueue');
+require('../src/functions/sessions');
+const {
+  handleSessionQueue,
+  settleSessionQueue,
+  drainSessionQueue,
+  recoverHostQueues,
+} = require('../src/functions/sessionQueue');
 Module._load = originalLoad;
 
 function makeFixture(overrides = {}) {
@@ -401,3 +407,367 @@ test('POST /api/sessions/{sessionId}/queue/recover enforces ACL, readonly watch,
     else process.env.HUB_MEMBERS_JSON = prevMembers;
   }
 });
+
+async function setupInteractiveSessionForSettle(store, { sessionId = 's_atomic', hostId = 'h1', turnId = 't_active', now = Date.parse('2026-12-14T00:00:00.000Z') } = {}) {
+  await store.upsertHost({
+    hostId,
+    adapterType: 'copilot-cli',
+    status: 'online',
+    workspaceTree: [],
+  });
+  await store.createSession({ sessionId, memberId: 'owner', hostId });
+  await store.appendMessage(sessionId, {
+    messageId: `m_user_${turnId}`,
+    turnId,
+    role: 'user',
+    content: 'primary task',
+    senderId: 'owner',
+  });
+  await store.updateSession(sessionId, {
+    queuedTurns: [{
+      id: 'q_follow',
+      sessionId,
+      prompt: 'follow-up task must not dispatch before recovery',
+      attachments: [],
+      replyTo: null,
+      model: '',
+      clientItemId: 'c_follow',
+      createdBy: 'owner',
+      createdAt: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString(),
+    }],
+    queueActiveTurns: {
+      [turnId]: { hostId, memberId: 'owner', createdAt: new Date(now).toISOString() },
+    },
+  });
+  return { sessionId, hostId, turnId, now };
+}
+
+function withTestMembers(fn) {
+  return async () => {
+    const prevSecret = process.env.HUB_SESSION_SECRET;
+    const prevMembers = process.env.HUB_MEMBERS_JSON;
+    process.env.HUB_SESSION_SECRET = 'test-secret-for-atomic-recovery';
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([
+      { memberId: 'owner', role: 'owner', allowedHosts: ['*'], displayName: 'Owner' },
+    ]);
+    try {
+      await fn();
+    } finally {
+      resetStoreForTest();
+      if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
+      else process.env.HUB_SESSION_SECRET = prevSecret;
+      if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+      else process.env.HUB_MEMBERS_JSON = prevMembers;
+    }
+  };
+}
+
+test('Atomic settle: concurrent drain racing settleSessionQueue dispatches zero follow-up turns', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store, { sessionId: 's_race' });
+  const receipt = await store.appendMessage(sessionId, {
+    messageId: 'm_fail_race',
+    turnId,
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'mid_turn',
+    zeroSideEffect: false,
+    content: 'mid-turn timeout',
+  });
+
+  const origMutate = store.mutateSession.bind(store);
+  let mutateCalls = 0;
+  let raceDrained = false;
+  store.mutateSession = async (sid, mutator, opts) => {
+    const res = await origMutate(sid, mutator, opts);
+    mutateCalls += 1;
+    if (sid === sessionId && mutateCalls === 1 && !raceDrained) {
+      raceDrained = true;
+      await drainSessionQueue(store, sessionId, { now });
+    }
+    return res;
+  };
+
+  await settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now });
+
+  const pending = await store.listPendingTurns(hostId);
+  assert.equal(pending.length, 0, 'racing drain must dispatch zero follow-up turns');
+  const after = await store.getSession(sessionId);
+  assert.equal(Object.keys(after.queueActiveTurns || {}).length, 0);
+  assert.equal(after.queuePaused?.reason, 'mid_turn');
+  assert.equal(after.queuedTurns.length, 1);
+  assert.equal(after.queuedTurns[0].id, 'q_follow');
+}));
+
+test('Atomic settle: commit failure keeps active turn and skips drain; retry after recovery commits once without follow-up dispatch', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store, { sessionId: 's_commit_fail' });
+  const receipt = await store.appendMessage(sessionId, {
+    messageId: 'm_fail_commit',
+    turnId,
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'mid_turn',
+    zeroSideEffect: false,
+    content: 'mid-turn crash',
+  });
+
+  const origMutate = store.mutateSession.bind(store);
+  let failWrites = true;
+  store.mutateSession = async (sid, mutator, opts) => {
+    if (sid === sessionId && failWrites) {
+      throw new Error('Injected Table 503 commit failure');
+    }
+    return origMutate(sid, mutator, opts);
+  };
+
+  await assert.rejects(
+    () => settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now }),
+    /Injected Table 503 commit failure/,
+  );
+
+  failWrites = false;
+  const duringFailure = await store.getSession(sessionId);
+  assert.ok(duringFailure.queueActiveTurns[turnId], 'active turn must remain when atomic settle fails');
+  assert.equal(await drainSessionQueue(store, sessionId, { now }), null);
+  assert.equal((await store.listPendingTurns(hostId)).length, 0);
+
+  await recoverHostQueues(store, hostId, { idle: true, now: now + 1000 });
+  assert.equal((await store.listPendingTurns(hostId)).length, 0);
+  const after = await store.getSession(sessionId);
+  assert.equal(Object.keys(after.queueActiveTurns || {}).length, 0);
+  assert.equal(after.queuePaused?.reason, 'mid_turn');
+  assert.equal(after.queuedTurns.length, 1);
+  assert.equal(after.queuedTurns[0].id, 'q_follow');
+}));
+
+test('Atomic settle: dropped response after commit commits pause/retry atomically, skips drain, and retry does not replay', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store, { sessionId: 's_drop_resp' });
+  const receipt = await store.appendMessage(sessionId, {
+    messageId: 'm_fail_drop',
+    turnId,
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'pre_start',
+    zeroSideEffect: true,
+    content: 'SDK startup timeout',
+  });
+
+  const origMutate = store.mutateSession.bind(store);
+  let dropNextResponse = true;
+  store.mutateSession = async (sid, mutator, opts) => {
+    const res = await origMutate(sid, mutator, opts);
+    if (sid === sessionId && dropNextResponse) {
+      dropNextResponse = false;
+      throw new Error('ECONNRESET: dropped response after server commit');
+    }
+    return res;
+  };
+
+  await assert.rejects(
+    () => settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now }),
+    /dropped response after server commit/,
+  );
+
+  const mid = await store.getSession(sessionId);
+  assert.equal(Object.keys(mid.queueActiveTurns || {}).length, 0);
+  assert.equal(mid.queuedTurns.length, 2, 'retry item must be committed atomically with active removal');
+  assert.equal(mid.queuedTurns[0].retryOfTurnId, turnId);
+  assert.equal(mid.queuedTurns[1].id, 'q_follow');
+  assert.equal((await store.listPendingTurns(hostId)).length, 0, 'must not drain after unconfirmed settle');
+
+  await settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now: now + 1000 });
+  const afterReplay = await store.getSession(sessionId);
+  assert.equal(afterReplay.queuedTurns.length, 2);
+  assert.equal(afterReplay.queuedTurns.filter((q) => q.retryOfTurnId === turnId).length, 1);
+  assert.equal((await store.listPendingTurns(hostId)).length, 0, 'notBeforeAt still blocks dispatch');
+
+  await drainSessionQueue(store, sessionId, { now: now + 5000 });
+  await drainSessionQueue(store, sessionId, { now: now + 6000 });
+  const pending = await store.listPendingTurns(hostId);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].envelope.payload.prompt, 'primary task');
+}));
+
+test('Recover actions (resume_interrupted and skip_and_continue) never replay on stale turnId or concurrent calls', async () => {
+  const f = makeFixture();
+  await f.store.createSession({ sessionId: 's_noreplay', memberId: 'owner', hostId: 'h1' });
+  await f.store.appendMessage('s_noreplay', {
+    messageId: 'm_u1',
+    turnId: 't_1',
+    role: 'user',
+    content: 'first task',
+    senderId: 'owner',
+  });
+  await f.service.mutate('s_noreplay', f.member, 'POST', '', { prompt: 'second task', clientItemId: 'c_2' });
+  await f.store.updateSession('s_noreplay', {
+    queueActiveTurns: { t_1: { hostId: 'h1', memberId: 'owner' } },
+  });
+  const fail1 = await f.store.appendMessage('s_noreplay', {
+    messageId: 'm_f1',
+    turnId: 't_1',
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'mid_turn',
+    zeroSideEffect: false,
+    content: 'interrupted 1',
+  });
+  await f.service.settle('s_noreplay', ['t_1'], 'h1', {
+    failureRecovery: { turnId: 't_1', receipt: fail1, activeTurn: { hostId: 'h1', memberId: 'owner' } },
+  });
+
+  await Promise.all([
+    f.service.recover('s_noreplay', f.member, { action: 'resume_interrupted', turnId: 't_1' }),
+    f.service.recover('s_noreplay', f.member, { action: 'resume_interrupted', turnId: 't_1' }),
+  ]);
+  assert.equal(f.sent.length, 1, 'concurrent resume_interrupted must not double-dispatch');
+
+  const resumedTurnId = f.sent[0].envelope.turnId;
+  const fail2 = await f.store.appendMessage('s_noreplay', {
+    messageId: 'm_f2',
+    turnId: resumedTurnId,
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'mid_turn',
+    zeroSideEffect: false,
+    content: 'interrupted 2',
+  });
+  await f.service.settle('s_noreplay', [resumedTurnId], 'h1', {
+    failureRecovery: { turnId: resumedTurnId, receipt: fail2 },
+  });
+  assert.equal((await f.store.getSession('s_noreplay')).queuePaused?.interruptedTurnId, resumedTurnId);
+
+  await f.service.recover('s_noreplay', f.member, { action: 'resume_interrupted', turnId: 't_1' });
+  const afterStale = await f.store.getSession('s_noreplay');
+  assert.equal(afterStale.queuePaused?.interruptedTurnId, resumedTurnId, 'stale recover must not clear later pause');
+  assert.equal(afterStale.queuedTurns.length, 1);
+  assert.equal(afterStale.queuedTurns[0].prompt, 'second task');
+  assert.equal(f.sent.length, 1, 'stale recover must not replay t_1');
+
+  await Promise.all([
+    f.service.recover('s_noreplay', f.member, { action: 'skip_and_continue' }),
+    f.service.recover('s_noreplay', f.member, { action: 'skip_and_continue' }),
+  ]);
+  assert.equal(f.sent.length, 2, 'concurrent skip_and_continue must dispatch next task exactly once');
+  assert.equal(f.sent[1].envelope.payload.prompt, 'second task');
+});
+
+test('Atomic settle: pre_start zeroSideEffect near MAX_QUEUE_CHARS falls back to Tier 2 pause without wedging settle or heartbeat', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const now = Date.parse('2026-12-14T00:00:00.000Z');
+  const sessionId = 's_budget_pause';
+  const hostId = 'h1';
+  const turnId = 't_big_prestart';
+  await store.upsertHost({ hostId, adapterType: 'copilot-cli', status: 'online', workspaceTree: [] });
+  await store.createSession({ sessionId, memberId: 'owner', hostId });
+  await store.appendMessage(sessionId, {
+    messageId: 'm_u_big',
+    turnId,
+    role: 'user',
+    content: 'A'.repeat(4000),
+    senderId: 'owner',
+  });
+  const bigQueued = Array.from({ length: 4 }, (_, idx) => ({
+    id: `q_big_${idx}`,
+    sessionId,
+    prompt: 'B'.repeat(6800),
+    attachments: [],
+    replyTo: null,
+    model: '',
+    clientItemId: `c_big_${idx}`,
+    createdBy: 'owner',
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+  }));
+  await store.updateSession(sessionId, {
+    queuedTurns: bigQueued,
+    queueActiveTurns: { [turnId]: { hostId, memberId: 'owner', createdAt: new Date(now).toISOString() } },
+  });
+  const receipt = await store.appendMessage(sessionId, {
+    messageId: 'm_err_big',
+    turnId,
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'pre_start',
+    zeroSideEffect: true,
+    content: 'SDK startup timeout near queue budget',
+  });
+
+  // Must not throw 413 or wedge; must atomically remove active and pause with zeroSideEffect=true
+  await settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now });
+  const after = await store.getSession(sessionId);
+  assert.equal(Object.keys(after.queueActiveTurns || {}).length, 0);
+  assert.equal(after.queuedTurns.length, 4, 'queuedTurns must stay within MAX_QUEUE_CHARS');
+  assert.equal(after.queuePaused?.zeroSideEffect, true);
+  assert.equal(after.queuePaused?.failurePhase, 'pre_start');
+  assert.equal((await store.listPendingTurns(hostId)).length, 0, 'must dispatch zero follow-up turns');
+
+  // Heartbeat recovery does not wedge or dispatch follow-up turns
+  await recoverHostQueues(store, hostId, { idle: true, now: now + 1000 });
+  assert.equal((await store.listPendingTurns(hostId)).length, 0);
+}));
+
+test('Atomic settle: session at or above MAX_SESSION_CHARS still pauses on pre_start fallback and mid_turn without 413 wedge', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const now = Date.parse('2026-12-14T00:00:00.000Z');
+  const hostId = 'h1';
+  await store.upsertHost({ hostId, adapterType: 'copilot-cli', status: 'online', workspaceTree: [] });
+
+  for (const [sessionId, failurePhase, zeroSideEffect] of [
+    ['s_max_sess_pre', 'pre_start', true],
+    ['s_max_sess_mid', 'mid_turn', false],
+  ]) {
+    const turnId = `t_${sessionId}`;
+    await store.createSession({ sessionId, memberId: 'owner', hostId });
+    await store.appendMessage(sessionId, {
+      messageId: `m_u_${sessionId}`,
+      turnId,
+      role: 'user',
+      content: 'task prompt',
+      senderId: 'owner',
+    });
+    await store.updateSession(sessionId, {
+      largeNonQueueMetadata: 'X'.repeat(281000),
+      queuedTurns: [{
+        id: `q_${sessionId}`,
+        sessionId,
+        prompt: 'follow-up must wait',
+        attachments: [],
+        replyTo: null,
+        model: '',
+        clientItemId: `c_${sessionId}`,
+        createdBy: 'owner',
+        createdAt: new Date(now).toISOString(),
+        updatedAt: new Date(now).toISOString(),
+      }],
+      queueActiveTurns: { [turnId]: { hostId, memberId: 'owner', createdAt: new Date(now).toISOString() } },
+    });
+    const receipt = await store.appendMessage(sessionId, {
+      messageId: `m_err_${sessionId}`,
+      turnId,
+      role: 'system',
+      status: 'failed',
+      failurePhase,
+      zeroSideEffect,
+      content: 'failure on oversized session',
+    });
+
+    await settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now });
+    const after = await store.getSession(sessionId);
+    assert.equal(Object.keys(after.queueActiveTurns || {}).length, 0);
+    assert.equal(after.queuePaused?.interruptedTurnId, turnId);
+    assert.equal(after.queuePaused?.zeroSideEffect, zeroSideEffect);
+    assert.equal(after.queuedTurns.length, 1);
+    assert.equal((await store.listPendingTurns(hostId)).length, 0);
+  }
+
+  await recoverHostQueues(store, hostId, { idle: true, now: now + 1000 });
+  assert.equal((await store.listPendingTurns(hostId)).length, 0);
+}));
