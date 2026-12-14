@@ -324,7 +324,7 @@ async function dispatchBatchBucket({
   const ownsLease = (h, order) => h?.status === FOLLOWUP_STATUSES.WAKE_PENDING
     && h.followupId === order.followupHook.followupId && h.wakeEventKey === order.followupHook.wakeEventKey
     && h.wakeLeaseUntil === leaseUntil;
-  let wakeRunnerEpoch = runnerEpoch(parent);
+  let wakeRunnerEpoch;
   const authorizeDispatch = async () => {
     if (Date.now() >= leaseUntil) return false;
     for (const order of claimedOrders) {
@@ -335,7 +335,7 @@ async function dispatchBatchBucket({
         || (Number(order.followupHook.wakeAttempts || 0) > 0 && hasFollowupRecoveryBoundary(current))) return false;
       const resolved = await resolveFollowupOwnerSession(store, current);
       if (resolved?.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
-        || runnerEpoch(resolved) !== wakeRunnerEpoch
+        || (wakeRunnerEpoch !== undefined && runnerEpoch(resolved) !== wakeRunnerEpoch)
         || !await authorizeRunner(resolved, current)) return false;
     }
     return Date.now() < leaseUntil;
