@@ -275,6 +275,8 @@ test('runner native context resumes after restart and fences older queued envelo
   let initialized = 0;
   let sent = 0;
   let outcome = 'ok';
+  let metadataReads = 0;
+  let journalReads = 0;
   class Client {
     async start() {}
     async stop() {}
@@ -291,10 +293,14 @@ test('runner native context resumes after restart and fences older queued envelo
     }
     session() {
       return {
-        sessionId: 'native-existing',
+        sessionId: outcome === 'forked' ? 'different-sdk-session' : 'native-existing',
         rpc: {
           metadata: { contextInfo: async (params) => {
             assert.equal(params.resolveOutputTokenLimit, false);
+            if (outcome === 'transient') {
+              if (metadataReads++ === 0) throw new Error('RPC timed out');
+              if (metadataReads === 2) return { contextInfo: { compactionThreshold: 0, promptTokenLimit: 100_000 } };
+            }
             return { contextInfo: outcome === 'unknown' ? null : {
               compactionThreshold: outcome === 'ignored-config' ? 80_000 : 81_000,
               promptTokenLimit: 100_000,
@@ -302,17 +308,23 @@ test('runner native context resumes after restart and fences older queued envelo
           } },
           eventLog: { read: async ({ max }) => {
             assert.equal(max, 1);
+            if (outcome === 'transient' && journalReads++ === 0) throw new Error('RPC timed out');
             return { cursorStatus: 'ok', events: outcome === 'late-failure'
               ? [{ type: 'session.compaction_complete', data: { success: false } }] : [] };
           } },
         },
         on(cb) {
           this.emit = cb;
-          if (outcome === 'start-during-read') {
+          if (outcome === 'start-during-read' || outcome === 'transient') {
             const read = this.rpc.eventLog.read;
+            let reads = 0;
             this.rpc.eventLog.read = async (args) => {
               const staleSnapshot = await read(args);
-              this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'running' } });
+              if (outcome === 'start-during-read' || ++reads === 1) {
+                this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'running' } });
+              } else if (reads === 2) {
+                this.emit({ type: 'session.compaction_complete', data: { compactionAttemptId: 'running', success: true } });
+              }
               return staleSnapshot;
             };
           }
@@ -338,6 +350,10 @@ test('runner native context resumes after restart and fences older queued envelo
   };
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
+  outcome = 'transient';
+  assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
+  outcome = 'ok';
+  assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   const resumed = { ...turn, nativeContextSessionId: 'native-existing' };
   for (outcome of ['unknown', 'ignored-config', 'compaction-failed', 'compaction-pending']) {
     assert.equal((await makeRunner().runTurn({ ...resumed, sessionId: outcome })).nativeContext, undefined);
@@ -349,10 +365,13 @@ test('runner native context resumes after restart and fences older queued envelo
   await assert.rejects(makeRunner().runTurn(turn), { failurePhase: 'native_context', zeroSideEffect: true });
   outcome = 'ok';
   await assert.rejects(replacement.runTurn(turn), /needs a context checkpoint/);
-  outcome = 'missing';
-  await assert.rejects(makeRunner().runTurn({ ...resumed, sessionId: 'missing' }), { failurePhase: 'native_context' });
+  for (outcome of ['missing', 'forked']) {
+    await assert.rejects(makeRunner().runTurn({ ...resumed, sessionId: outcome }), {
+      failurePhase: 'native_context', zeroSideEffect: true,
+    });
+  }
   assert.equal(initialized, 1);
-  assert.equal(sent, 6);
+  assert.equal(sent, 8);
 });
 
 test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {

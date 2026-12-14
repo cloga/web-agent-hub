@@ -21,7 +21,8 @@ const {
   STALE_ACTIVE_TURN_TTL_MS,
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
-const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
+const { isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch } = require('../lib/superMaster');
+const { runnerTransitionPatch } = require('../lib/superMasterSessions');
 
 const GLOBAL_BLOB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const STALE_OUTBOX_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -169,6 +170,23 @@ function serviceFor(store, overrides = {}) {
   return createQueueService({
     store,
     resolveMember: (...args) => resolveQueueMember(store, ...args),
+    prepareNativeCheckpoint: async (session, member, retireTurnId = '') => {
+      if (runnerEpoch(session) >= MAX_RUNNER_EPOCH || session.queueDispatch
+        || Object.keys(session.queueActiveTurns || {}).some((id) => id !== retireTurnId)
+        || Object.keys(session.superMasterActiveTurns || {}).some((id) => id !== retireTurnId)
+        || (session.queueOutbox || []).some((entry) => entry.turnId !== retireTurnId)) return null;
+      const { sessionId, hostId } = session;
+      const [pending, agentNodes, history] = await Promise.all([
+        store.listPendingTurns(hostId, { sessionId, limit: 2 }),
+        store.listAgentNodes(),
+        store.listMessagePage(sessionId, { limit: 80 }),
+      ]);
+      if (pending.some(({ turnId }) => turnId !== retireTurnId)) return null;
+      const nodeMap = new Map(agentNodes.map((node) => [node.agentId, node]));
+      if (retireTurnId && nodeMap.get(hostId)?.adapterType !== 'copilot-cli') return null;
+      if (!canMemberAccessSession(member, session, nodeMap.get(hostId) || null, nodeMap)) return null;
+      return runnerTransitionPatch(store, session, session, member, nodeMap, history.messages);
+    },
     publish: broadcastQueue,
     publishPressure: (session) => Promise.all(Object.entries(session.queueActiveTurns || {})
       .filter(([, turn]) => turn.interactivePressure)
@@ -291,6 +309,19 @@ async function drainSessionQueue(store, sessionId, options = {}) {
   return serviceFor(store).drain(sessionId, options);
 }
 
+async function recoverNativeContextTurn(store, session, turnId, hostId) {
+  return serviceFor(store).recoverNativeContext(session, turnId, hostId);
+}
+
+async function continueNativeContextReplay(store, sessionId, hostId, turnId, completedOutboxId) {
+  await store.ackPendingTurn(hostId, turnId);
+  try {
+    await serviceFor(store).continueNativeContextReplay(sessionId, completedOutboxId);
+  } catch (error) {
+    console.error('[session.queue] Native context replay retained for heartbeat recovery.', sessionId, turnId, error.message);
+  }
+}
+
 async function submitSessionTurn(store, sessionId, member, body, options) {
   try {
     return await serviceFor(store).submitImmediate(sessionId, member, body, options);
@@ -334,6 +365,8 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   if (preStartRetryDelaysMs !== undefined) overrides.preStartRetryDelaysMs = preStartRetryDelaysMs;
   const service = serviceFor(store, overrides);
   const parentTurnId = turnIds[0];
+  const nativeContextStop = receipt?.role === 'system' && receipt.status === 'failed'
+    && receipt.failurePhase === 'native_context' && receipt.zeroSideEffect === true;
   const priorOrphanTurnIds = [];
   let activeTurnSnapshot = null;
   if (parentTurnId && hostId) {
@@ -341,7 +374,8 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     if (current?.queueActiveTurns?.[parentTurnId]) {
       activeTurnSnapshot = { ...current.queueActiveTurns[parentTurnId] };
     }
-    if (current && current.kind !== 'room' && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
+    const keepSiblingTurns = current && nativeContextStop && isInteractiveSuperMasterSession(current);
+    if (!keepSiblingTurns && current && current.kind !== 'room' && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
       const outboxSet = new Set(
         (current.queueOutbox || []).filter((entry) => entry.hostId === hostId).map((entry) => entry.turnId),
@@ -808,5 +842,5 @@ app.http('sessionQueueRecover', {
 
 module.exports = {
   handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, settleSessionQueue, recoverHostQueues,
-  filterQueuePendingTurns, resolveQueueMember,
+  filterQueuePendingTurns, resolveQueueMember, recoverNativeContextTurn, continueNativeContextReplay,
 };

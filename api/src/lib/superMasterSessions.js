@@ -303,5 +303,5 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
 module.exports = {
   withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice,
   switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
-  rolloverSuperMaster, compactSuperMaster, prepareSuperMasterHandover, recordSuperMasterDelivery,
+  rolloverSuperMaster, compactSuperMaster, runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery,
 };

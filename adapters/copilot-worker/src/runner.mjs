@@ -1925,8 +1925,10 @@ export function createCopilotRunner({
       };
       const effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       let nativeCompactionFailed = false;
+      const pendingCompactions = new Set();
       const readNativeCompactionState = async () => {
         if (typeof session.rpc?.eventLog?.read !== 'function') return false;
+        const pendingAtRead = new Set(pendingCompactions);
         try {
           const { events, cursorStatus } = await withBoundedTimeout(session.rpc.eventLog.read({
             direction: 'backward', max: 1, agentScope: 'primary',
@@ -1934,13 +1936,50 @@ export function createCopilotRunner({
           }), Math.min(lifecycleTimeoutMs, 2000), 'SDK compaction journal read timed out.');
           if (cursorStatus !== 'ok' || !Array.isArray(events)) return false;
           const last = events.at(-1);
+          if (last?.type === 'session.compaction_complete') {
+            if (last.data?.success !== true) nativeCompactionFailed = true;
+            else if (last.data.compactionAttemptId && pendingAtRead.has(last.data.compactionAttemptId)) {
+              pendingCompactions.delete(last.data.compactionAttemptId);
+            }
+          }
           return !last || (last.type === 'session.compaction_complete' && last.data?.success === true);
         } catch (error) {
           logger.warn('[copilot-worker] SDK compaction journal could not be verified:', error.message);
           return false;
         }
       };
-      const pendingCompactions = new Set();
+      const verifyNativeContext = async ({ verifyThreshold = false } = {}) => {
+        if (typeof session.rpc?.eventLog?.read !== 'function'
+          || (verifyThreshold && typeof session.rpc?.metadata?.contextInfo !== 'function')) return false;
+        let thresholdVerified = !verifyThreshold;
+        // The journal and live events can straddle background compaction. Retry
+        // missing evidence, but never override a known failure in this session.
+        for (let attempt = 0; attempt < 3 && !nativeCompactionFailed && !ctx.signal?.aborted; attempt++) {
+          if (!thresholdVerified) {
+            try {
+              const { contextInfo } = await withBoundedTimeout(
+                session.rpc.metadata.contextInfo({ promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false }),
+                Math.min(lifecycleTimeoutMs, 2000),
+                'SDK context info timed out.',
+              );
+              const { compactionThreshold, promptTokenLimit } = contextInfo || {};
+              if (Number.isFinite(promptTokenLimit) && promptTokenLimit > 0
+                && Number.isFinite(compactionThreshold) && compactionThreshold > 0) {
+                if (Math.abs(compactionThreshold - promptTokenLimit * nativeCompactionRatio) > 1) return false;
+                thresholdVerified = true;
+              }
+            } catch (error) {
+              logger.warn('[copilot-worker] SDK native context could not be verified:', error.message);
+            }
+          }
+          if (thresholdVerified && await readNativeCompactionState()
+            && !nativeCompactionFailed && pendingCompactions.size === 0) return true;
+          if (attempt < 2 && !nativeCompactionFailed && !ctx.signal?.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+        }
+        return false;
+      };
       const mcpMeta = { servers: new Map() };
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
@@ -2025,8 +2064,8 @@ export function createCopilotRunner({
           .filter((a) => a && a.localPath)
           .map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
         if (typeof ctx.onTool === 'function') ctx.onTool('正在思考…');
-        if (nativeContextSessionId && (!await readNativeCompactionState()
-          || nativeCompactionFailed || pendingCompactions.size > 0)) {
+        if (nativeContextSessionId && !await verifyNativeContext()) {
+          if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
           throw Object.assign(new Error('SDK compaction is pending, failed, or unverified; a checkpoint is needed.'), {
             failurePhase: 'native_context', zeroSideEffect: true,
           });
@@ -2059,25 +2098,8 @@ export function createCopilotRunner({
         const observedModel = (state.observedModel && state.observedModel !== 'auto')
           ? state.observedModel
           : (eventsModel || state.observedModel || '');
-        let nativeContext = false;
-        if (nativeContextEligible && session.sessionId && !nativeCompactionFailed
-          && typeof session.rpc?.metadata?.contextInfo === 'function') {
-          try {
-            const { contextInfo } = await withBoundedTimeout(
-              session.rpc.metadata.contextInfo({ promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false }),
-              Math.min(lifecycleTimeoutMs, 2000),
-              'SDK context info timed out.',
-            );
-            const { compactionThreshold, promptTokenLimit } = contextInfo || {};
-            nativeContext = Number.isFinite(promptTokenLimit) && promptTokenLimit > 0
-              && Number.isFinite(compactionThreshold)
-              && Math.abs(compactionThreshold - promptTokenLimit * nativeCompactionRatio) <= 1
-              && await readNativeCompactionState()
-              && !nativeCompactionFailed && pendingCompactions.size === 0;
-          } catch (error) {
-            logger.warn('[copilot-worker] SDK native context could not be verified:', error.message);
-          }
-        }
+        const nativeContext = nativeContextEligible && session.sessionId
+          && await verifyNativeContext({ verifyThreshold: true });
         healthy = true;
         return {
           text: state.fullText,

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 
+let nativeReplayQueueVersion = 0;
+
 export async function verifySuperMasterCollaboration(evaluate, viewport, { capture, pressEnter }) {
   const saved = await evaluate(`(() => {
     const { state, renderMessages } = layoutFixture;
@@ -404,6 +406,21 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         ] } });
       check(state.messages.map((message) => message.messageId).join(',') === 'hub-1,hub-2,hub-3',
         'native aliases reconcile one-to-one without duplicating or collapsing canonical durable messages');
+      app.handleHubEvent({ type: 'turn.error', sessionId: old.sessionId, hostId: old.hostId, turnId: 'native-rejected',
+        payload: { participantId: 'sm_epoch_2', message: 'A checkpoint is needed', failurePhase: 'native_context', zeroSideEffect: true } });
+      check(!state.messages.some((message) => message.turnId === 'native-rejected'), 'recovering native context has no error bubble');
+      app.handleHubEvent({ type: 'session.queue.updated', sessionId: old.sessionId, payload: {
+        sessionId: old.sessionId, queueVersion: ${++nativeReplayQueueVersion}, queuedTurns: [],
+        activeRunner: { hostId: old.hostId, runnerEpoch: 3 },
+      } });
+      await app.loadMessages(old.sessionId, { isPoll: true });
+      app.handleHubEvent({ type: 'turn.delta', sessionId: old.sessionId, hostId: old.hostId, turnId: 'native-rejected',
+        payload: { participantId: 'sm_epoch_2', delta: 'Obsolete epoch output' } });
+      check(!state.sessionStreams.has(old.sessionId), 'stale history cannot reopen the rejected runner epoch');
+      app.handleHubEvent({ type: 'turn.delta', sessionId: old.sessionId, hostId: old.hostId, turnId: 'native-replay',
+        payload: { participantId: 'sm_epoch_3', delta: 'Replayed response' } });
+      check(state.sessionStreams.get(old.sessionId)?.turnId === 'native-replay', 'the replay streams on the accepted runner epoch');
+      state.sessionStreams.clear(); state.streamingTurnId = null;
       const originalQueueRequest = app.serverQueue.request;
       const queueReleases = new Map();
       let releaseHistory;
