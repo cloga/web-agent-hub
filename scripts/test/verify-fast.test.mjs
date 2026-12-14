@@ -6,12 +6,104 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { isDocsDiff } from '../ci-docs-only.mjs';
 import { detectChanges, runFast, selectChecks } from '../verify-fast.mjs';
 import { shouldExcludeRelPath, transformExportedFile } from '../export-opensource-repo.mjs';
 import { hasUnresolvedApiLoader } from '../lib/local-ci-api-loader.mjs';
 import { apiGitStatus, apiPlanSnapshot, apiPlanStamp, readApiPlanInputs } from '../lib/local-ci-api-receipt.mjs';
 
 const core = ['api', 'adapters', 'web', 'guardrails'];
+
+test('only known documentation paths and regular non-executable additions or edits qualify', () => {
+  const zero = '0'.repeat(40);
+  const oid = 'a'.repeat(40);
+  const add = (file) => `:000000 100644 ${zero} ${oid} A\0${file}\0`;
+  const docs = ['README.MD', 'docs/with space.md', 'docs/format.adoc', 'web/README.md'];
+  assert.deepEqual(selectChecks(docs, { browser: 'auto' }), [], 'cloud docs must also be local docs');
+  assert.equal(isDocsDiff(docs.map(add).join('')), true);
+  for (const file of [
+    'web/app.js', '.github/workflows/ci.yml', 'package-lock.json', '.copilot/settings.txt', 'scripts/test/README.md',
+    ...['run.sh', 'runtime.mjs', 'page.html', 'theme.css', 'config.json', 'config.yaml', 'tool.toml', 'unknown']
+      .map((name) => `docs/${name}`),
+  ]) {
+    assert.equal(isDocsDiff(add(file)), false, file);
+    assert.equal(isDocsDiff(add(docs[0]) + add(file)), false, `mixed: ${file}`);
+  }
+  for (const raw of [
+    null, '', add(docs[0]).slice(0, -1), 'unrecognized\0docs/old.md\0',
+    `:100644 000000 ${oid} ${zero} D\0docs/old.md\0`, // Also covers one side of a rename.
+    `:100644 100755 ${oid} ${oid} M\0docs/executable.md\0`,
+    `:000000 120000 ${zero} ${oid} A\0docs/symlink.md\0`,
+  ]) {
+    assert.equal(isDocsDiff(raw), false, JSON.stringify(raw));
+  }
+});
+
+test('cloud docs fast path requires a complete, docs-only PR diff', (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'wah-cloud-docs-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const classifier = readFileSync(new URL('../ci-docs-only.mjs', import.meta.url), 'utf8');
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' }).trim();
+  const write = (name, value = name) => writeFileSync(path.join(cwd, name), value);
+  const commit = (message) => {
+    git('commit', '--allow-empty', '-m', message);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-b', 'main');
+  for (const dir of ['docs', 'web']) mkdirSync(path.join(cwd, dir));
+  write('docs/old.md');
+  write('web/app.js');
+  git('add', '.');
+  const base = commit('base');
+  const classify = (head, prBase) => {
+    git('switch', '--quiet', '--detach', git('commit-tree', `${head}^{tree}`, '-p', prBase, '-p', head, '-m', 'test merge'));
+    return (overrides = {}) => {
+      const result = spawnSync(process.execPath, ['--input-type=module'], {
+        cwd, encoding: 'utf8', input: classifier,
+        env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', PR_BASE_SHA: prBase, PR_HEAD_SHA: head, ...overrides },
+      });
+      assert.ifError(result.error);
+      return result;
+    };
+  };
+  write('README.MD');
+  write('docs/old.md', 'updated documentation');
+  git('add', '.');
+  const docHead = commit('add and edit docs');
+  const classifyDocs = classify(docHead, base);
+  const positive = classifyDocs();
+  assert.equal(positive.status, 0, positive.stderr);
+  assert.match(positive.stdout, /Docs-only PR/);
+  for (const overrides of [
+    { GITHUB_EVENT_NAME: 'push' },
+    { GITHUB_EVENT_NAME: 'workflow_dispatch' },
+    { PR_BASE_SHA: '' },
+    { PR_BASE_SHA: '0'.repeat(40) },
+    { PR_HEAD_SHA: base },
+  ]) {
+    const result = classifyDocs(overrides);
+    assert.equal(result.status, 1, JSON.stringify(overrides));
+    assert.match(result.stdout, /Running browser shards/);
+  }
+
+  git('switch', '--quiet', '--detach', docHead);
+  git('mv', 'docs/old.md', 'docs/new.md');
+  const rename = classify(commit('rename docs'), docHead)();
+  assert.equal(rename.status, 1);
+  assert.match(rename.stdout, /Running browser shards/);
+  git('switch', '--quiet', '--detach', base);
+  write('web/app.js', 'parallel code change');
+  git('add', '.');
+  const advancedBase = commit('base changes code');
+  git('switch', '--quiet', '--detach', base);
+  write('web/app.js', 'parallel code change');
+  write('docs/parallel.md');
+  git('add', '.');
+  const divergent = classify(commit('PR changes the same code plus docs'), advancedBase)();
+  assert.equal(divergent.status, 1, 'a direct base-to-head comparison would miss the PR code change');
+  assert.match(divergent.stdout, /Running browser shards/);
+});
 
 test('routes changed paths, deduplicating in execution order', () => {
   for (const [files, expected] of [
