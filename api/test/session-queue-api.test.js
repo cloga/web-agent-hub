@@ -256,9 +256,11 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
           probeFinished.resolve();
           await closeForeground.promise;
           if (mode === 'dispatch') {
-            const first = await tool('dispatch_task')({ ...research, followup });
+            const [first, retry] = await Promise.all([
+              tool('dispatch_task')({ ...research, followup }),
+              tool('dispatch_task')({ ...research, prompt: `${research.prompt} `, followup }),
+            ]);
             assert.equal(first.ok, true);
-            const retry = await tool('dispatch_task')({ ...research, followup });
             assert.equal(retry.deduplicated, true);
             assert.equal(retry.workOrder.workOrderId, first.workOrder.workOrderId);
           } else {

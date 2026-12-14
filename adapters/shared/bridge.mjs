@@ -2401,6 +2401,7 @@ export class WebAgentHubBridge {
     modelOverride = '',
     reasoningEffort = '',
     idempotencyKey = '',
+    submitDispatch,
     followup = null,
     followupOf = null,
     wakeOnTerminal = false,
@@ -2436,7 +2437,8 @@ export class WebAgentHubBridge {
       ...(followupOf && typeof followupOf === 'object' ? { followupOf } : {}),
       ...(wakeOnTerminal === true ? { wakeOnTerminal: true } : {}),
     };
-    const res = await this._hubApiRequest('POST', `/api/sessions/${encodeURIComponent(sid)}/work-orders`, body);
+    const send = (requestBody) => this._hubApiRequest('POST', `/api/sessions/${encodeURIComponent(sid)}/work-orders`, requestBody);
+    const res = await (submitDispatch ? submitDispatch(sid, body, send) : send(body));
     return {
       ok: res.ok,
       httpStatus: res.httpStatus,
@@ -2822,7 +2824,7 @@ export class WebAgentHubBridge {
     };
   }
 
-  buildSuperMasterToolSpecs({ sessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null } = {}) {
+  buildSuperMasterToolSpecs({ sessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null, submitDispatch } = {}) {
     const smSid = String(sessionId || '').trim();
     const srcMsgId = String(sourceMessageId || '').trim();
     const notify = (label) => {
@@ -2981,6 +2983,7 @@ export class WebAgentHubBridge {
             modelOverride: args.modelOverride || '',
             reasoningEffort: args.reasoningEffort || '',
             idempotencyKey: args.idempotencyKey || '',
+            submitDispatch,
             followup: args.followup || null,
             followupOf: args.followupOf || null,
             wakeOnTerminal: Boolean(args.wakeOnTerminal),
@@ -4533,6 +4536,7 @@ export class WebAgentHubBridge {
     const startedAt = Date.now();
     const interactiveWrap = isInteractiveSuperMaster(env.payload) ? createInteractiveWrap({
       turnId: env.turnId,
+      sessionId: env.sessionId,
       signal: abortController.signal,
       queueGraceMs: this.interactiveQueueGraceMs,
       onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
@@ -4768,6 +4772,7 @@ export class WebAgentHubBridge {
         ? [
           ...this.buildSuperMasterToolSpecs({
             sessionId,
+            submitDispatch: interactiveWrap?.submitDispatch,
             sourceMessageId: String(payload.sourceMessageId || '').trim(),
             onTool: emitTool,
             onDelegatedEffort: recordDelegatedEffort,

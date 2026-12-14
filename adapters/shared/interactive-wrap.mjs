@@ -90,7 +90,7 @@ export function newerQueuePressure(previousVersion, snapshot) {
   return { queuedTurns: snapshot.queuedTurns, queueVersion: snapshot.queueVersion };
 }
 
-export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs = DEFAULT_QUEUE_GRACE_MS }) {
+export function createInteractiveWrap({ turnId, sessionId = '', signal, onRequest, queueGraceMs = DEFAULT_QUEUE_GRACE_MS }) {
   if (!Number.isSafeInteger(queueGraceMs) || queueGraceMs < 1 || queueGraceMs >= WRAP_MS) {
     throw new RangeError('Interactive queue grace must be a positive integer below 150000 ms.');
   }
@@ -111,6 +111,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
   const receipts = new Map();
   const closedReceipts = new Map();
   const unavailable = new Set();
+  const mutations = new Map();
   let probeCircuitBroken = false;
 
   const pressureInstruction = (count) => `${count} queued ${count === 1 ? 'message is' : 'messages are'} waiting for this turn (advisory only). Wrap up promptly, avoid unnecessary synchronous polling, and prefer an authorized background handoff. Necessary checks and authorized tools remain available.`;
@@ -157,6 +158,17 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     return notices.length ? notices.join('\n\n') : undefined;
   };
   const inactive = () => !timer || stopped || signal.aborted;
+  const serialize = (key, execute) => {
+    const result = Promise.resolve(mutations.get(key)).then(() => {
+      if (inactive()) throw new Error(INACTIVE_TURN);
+      return execute();
+    });
+    const settled = result.then(() => {}, () => {});
+    mutations.set(key, settled);
+    return result.finally(() => {
+      if (mutations.get(key) === settled) mutations.delete(key);
+    });
+  };
 
   return {
     turnId,
@@ -185,6 +197,13 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     },
     stop,
     takeNotice,
+    submitDispatch(roomId, body, send) {
+      const payload = { ...body, idempotencyKey: undefined, explicitApproval: undefined };
+      const idempotencyKey = body.idempotencyKey || `interactive-wrap-${stableHash([turnId, roomId, payload])}`;
+      // Forward each retry to the service for authorization and durable deduplication.
+      return serialize(JSON.stringify(['dispatch', roomId, idempotencyKey.slice(0, 120)]),
+        () => send({ ...body, idempotencyKey }));
+    },
     denyTool(name, registeredHubTool = false, args) {
       if (inactive()) return INACTIVE_TURN;
       if (unavailable.has(probeKey(name, args, registeredHubTool))) return PROBE_INSTRUCTION;
@@ -205,7 +224,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     },
     wrapTool(spec) {
       const { name, execute } = spec;
-      return {
+      const wrapped = {
         ...spec,
         async execute(args = {}) {
           if (inactive()) throw new Error(INACTIVE_TURN);
@@ -217,10 +236,6 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
           const workOrderId = typeof args.workOrderId === 'string' ? receiptId(args.workOrderId.trim()) : '';
           const probe = probeKey(name, args, true);
           if (unavailable.has(probe)) throw new Error(PROBE_INSTRUCTION);
-          if (dispatch && !args.idempotencyKey) {
-            const payload = { ...args, idempotencyKey: undefined, explicitApproval: undefined };
-            args = { ...args, idempotencyKey: `interactive-wrap-${stableHash([turnId, payload])}` };
-          }
           inFlight++;
           if (handoffWrite) pendingHandoffs++;
           let result;
@@ -276,6 +291,16 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
           if (!notice) return result;
           const text = typeof result === 'string' ? result : JSON.stringify(result);
           return [text, handoffWrite ? summarizeHandoffs() : '', notice].filter(Boolean).join('\n\n');
+        },
+      };
+      if (name !== 'manage_task_followup') return wrapped;
+      return {
+        ...wrapped,
+        execute(args = {}) {
+          if (String(args.action || '').trim().toLowerCase() !== 'register') return wrapped.execute(args);
+          const roomId = String(args.roomId || sessionId).trim();
+          const workOrderId = String(args.workOrderId || '').trim();
+          return serialize(JSON.stringify(['followup', roomId, workOrderId]), () => wrapped.execute(args));
         },
       };
     },

@@ -422,23 +422,18 @@ test('150-second advisory preserves reads and authorized concurrent handoffs', a
   assert.match(wrap.takeNotice(), /150 seconds.*advisory/s);
   assert.equal(wrap.takeNotice(), undefined);
   const args = { targetHostId: 'worker', prompt: 'Implement the approved fix', explicitApproval: true };
+  const second = { ...args, prompt: 'Implement another approved fix', idempotencyKey: 'approved-dispatch' };
   const registered = { action: 'register', workOrderId: 'wo_other', nextGoal: 'Report the evidence', replace: true };
   const submitted = dispatch.execute(args);
-  const duplicate = dispatch.execute({ prompt: args.prompt, explicitApproval: true, targetHostId: 'worker' });
-  const distinct = dispatch.execute({ ...args, prompt: 'Implement another approved fix' });
-  const callerKey = dispatch.execute({ ...args, idempotencyKey: 'approved-dispatch' });
+  const distinct = dispatch.execute(second);
   assert.deepEqual(await poll.execute(), { ok: true });
   await followup.execute(registered);
   assert.match(wrap.handoffStatus, /回执：fu_final/);
   pending.resolve({ ok: true, workOrder: { workOrderId: 'wo_final' } });
-  for (const result of await Promise.all([submitted, duplicate, distinct, callerKey])) {
+  for (const result of await Promise.all([submitted, distinct])) {
     assert.equal(result.workOrder.workOrderId, 'wo_final');
   }
-  assert.ok(seen[0].idempotencyKey);
-  assert.equal(seen[0].idempotencyKey, seen[1].idempotencyKey);
-  assert.notEqual(seen[0].idempotencyKey, seen[2].idempotencyKey);
-  assert.equal(seen[3].idempotencyKey, 'approved-dispatch');
-  assert.ok(seen.every((input) => input.explicitApproval === true));
+  assert.deepEqual(seen, [args, second]);
 });
 
 for (const name of ['append_task', 'verify_task']) {
@@ -523,6 +518,33 @@ test('cancellation during a dispatch never confirms a late follow-up receipt', a
   assert.match(wrap.handoffStatus, /未确认持久交接回执/);
   assert.doesNotMatch(wrap.handoffStatus, /fu_late/);
   await assert.rejects(dispatch.execute(args), /no longer active/);
+});
+
+test('concurrent follow-up replacements record receipts in submission order', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({ turnId: 'ordered', signal: new AbortController().signal, onRequest() {} });
+  t.after(wrap.stop);
+  const pending = Promise.withResolvers();
+  const calls = [];
+  const followup = wrap.wrapTool({
+    name: 'manage_task_followup',
+    async execute({ nextGoal }) {
+      calls.push(nextGoal);
+      if (nextGoal === 'first') await pending.promise;
+      return { ok: true, receipt: { persisted: true, registered: true, status: 'registered', followupId: `fu_${nextGoal}` } };
+    },
+  });
+  wrap.start();
+  t.mock.timers.tick(150_000);
+  const args = { action: 'register', workOrderId: 'wo_followup' };
+  const first = followup.execute({ ...args, nextGoal: 'first' });
+  const replacement = followup.execute({ ...args, nextGoal: 'second', replace: true });
+  await nextTurn();
+  pending.resolve();
+  await Promise.all([first, replacement]);
+  assert.deepEqual(calls, ['first', 'second']);
+  assert.match(wrap.handoffStatus, /已替换（回执：fu_first）/);
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_second）/);
 });
 
 test('soft wrap distinguishes cancelled, blocked and consumed receipts from another active handoff', async (t) => {
