@@ -19,6 +19,8 @@ const {
   MAX_HOST_PAYLOAD_CHARS,
 } = require('../src/lib/store');
 const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
+const { handleAppendMessage } = require('../src/functions/sessions');
+const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 
 function createMockTableClient({ supportsCas = true } = {}) {
   const rows = new Map();
@@ -76,6 +78,11 @@ function createMockTableClient({ supportsCas = true } = {}) {
 function createMockBlobContainer() {
   const blobs = new Map();
   return {
+    async *listBlobsFlat({ prefix = '' } = {}) {
+      for (const name of blobs.keys()) {
+        if (name.startsWith(prefix)) yield { name };
+      }
+    },
     getBlockBlobClient(key) {
       return {
         async uploadData(buf) {
@@ -110,6 +117,144 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+function prReady(headSha = 'a'.repeat(40)) {
+  return {
+    state: 'pr_ready', repo: 'cloga/web-agent-hub', prNumber: 145,
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/145', headSha, riskTier: 'L2',
+    requiredChecks: ['API'],
+    checkRuns: [{ name: 'API', headSha, status: 'completed', conclusion: 'success' }],
+  };
+}
+
+test('delivery evidence round-trips through MemoryStore and Azure Table/Blob, including budget trimming', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const original = prReady();
+    const followup = prReady('b'.repeat(40));
+    const prompt = 'Work order context. '.repeat(2000);
+    await store.createWorkOrder('room', {
+      workOrderId: 'evidence', prompt, deliveryEvidence: original,
+      appends: [{ appendId: 'followup', deliveryEvidence: followup }],
+    });
+    const fromTable = await store.getWorkOrder('room', 'evidence');
+    if (store instanceof AzureStorageStore) {
+      assert.ok(fromTable.prompt.length < prompt.length);
+      assert.ok((await store.sessionsTable.getEntity('wo_room', 'evidence')).payloadJson);
+    }
+    assert.deepEqual(fromTable.deliveryEvidence, original);
+    assert.deepEqual(fromTable.appends[0].deliveryEvidence, followup);
+
+    await store.mutateWorkOrder('room', 'evidence', (order) => ({
+      patch: { appends: [{ ...order.appends[0], content: 'x'.repeat(340_000) }] },
+    }));
+    if (store instanceof AzureStorageStore) {
+      assert.ok((await store.sessionsTable.getEntity('wo_room', 'evidence')).payloadBlobKey);
+    }
+    const fromBlob = await store.getWorkOrder('room', 'evidence');
+    assert.deepEqual(fromBlob.deliveryEvidence, original);
+    assert.deepEqual(fromBlob.appends[0].deliveryEvidence, followup);
+  }
+});
+
+async function startEvidenceOrder(store, { append = false } = {}) {
+  await store.createSession({
+    sessionId: 'execution', memberId: 'owner', hostId: 'worker',
+    workOrderId: 'evidence', workOrderRoomId: 'room',
+  });
+  await store.createWorkOrder('room', {
+    workOrderId: 'evidence', status: 'running', verificationStrategy: 'hub_unified_premerge',
+    configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+    targetHostIds: ['worker'],
+    nodes: { worker: { status: 'running', turnId: 'original', execSessionId: 'execution' } },
+    appends: append ? [{
+      appendId: 'followup', status: 'queued', turnId: 'followup',
+      targetHostId: 'worker', execSessionId: 'execution',
+    }] : [],
+  });
+  return async (turnId, fields) => {
+    const response = await handleAppendMessage({
+      params: { sessionId: 'execution' },
+      json: async () => ({ role: 'assistant', status: 'completed', turnId, ...fields }),
+    }, { authenticatedHost: { hostId: 'worker' }, store });
+    assert.equal(response.status, 201);
+    return store.getWorkOrder('room', 'evidence');
+  };
+}
+
+test('long original and append callbacks persist exact-SHA evidence for Stage-1 on both stores', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const complete = await startEvidenceOrder(store);
+    const original = prReady();
+    const longReply = 'Implementation notes.\n'.repeat(150);
+    const order = await complete('original', {
+      content: `${longReply}\`\`\`json\n${JSON.stringify(original)}\n\`\`\``,
+    });
+    assert.ok(!order.nodes.worker.resultPreview.includes('pr_ready'));
+    assert.deepEqual(order.deliveryEvidence, original);
+    const originalPrecheck = runStage1DeterministicPrecheck(order);
+    assert.equal(originalPrecheck.passed, true, originalPrecheck.blockers.join('\n'));
+
+    await store.mutateWorkOrder('room', 'evidence', () => ({
+      patch: { appends: [{
+        appendId: 'followup', status: 'running', turnId: 'followup',
+        targetHostId: 'worker', execSessionId: 'execution',
+      }] },
+    }));
+    const followup = prReady('b'.repeat(40));
+    const { state, ...fields } = followup;
+    const afterAppend = await complete('followup', {
+      content: longReply,
+      result: `${longReply}~~~json\n${JSON.stringify({ ...fields, status: state })}\n~~~`,
+    });
+    assert.deepEqual(afterAppend.deliveryEvidence, original);
+    assert.ok(!afterAppend.appends[0].resultPreview.includes('pr_ready'));
+    assert.deepEqual(afterAppend.appends[0].deliveryEvidence, followup);
+    const appendPrecheck = runStage1DeterministicPrecheck(afterAppend);
+    assert.equal(appendPrecheck.passed, true, appendPrecheck.blockers.join('\n'));
+    assert.equal(appendPrecheck.headSha, followup.headSha);
+  }
+});
+
+test('explicit evidence and fenced evidence must agree on PR identity and exact-head required conclusions', async () => {
+  const explicit = prReady();
+  for (const [label, change, accepted] of [
+    ['optional failure', {
+      checkRuns: [...explicit.checkRuns, { name: 'optional', headSha: explicit.headSha, status: 'completed', conclusion: 'failure' }],
+    }, true],
+    ['old SHA failure', {
+      checkRuns: [...explicit.checkRuns, { ...explicit.checkRuns[0], headSha: 'b'.repeat(40), conclusion: 'failure' }],
+    }, true],
+    ['required failure', { checkRuns: [{ ...explicit.checkRuns[0], conclusion: 'failure' }] }, false],
+    ['conflicting head', { headSha: 'b'.repeat(40) }, false],
+    ['wrong PR number in URL', { prUrl: 'https://github.com/cloga/web-agent-hub/pull/146' }, false],
+    ['wrong bound repo', { repo: 'cloga/other', prUrl: 'https://github.com/cloga/other/pull/145' }, false],
+  ]) {
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const content = `\`\`\`json\n${JSON.stringify({ ...explicit, ...change })}\n\`\`\``;
+    const order = await complete('original', { deliveryEvidence: explicit, content });
+    assert.deepEqual(order.deliveryEvidence ?? null, accepted ? explicit : null, label);
+  }
+});
+
+test('original and append callbacks do not persist PR evidence for unsuccessful or invalid receipts', async () => {
+  const evidence = prReady();
+  for (const invalid of [
+    { status: undefined }, { status: 'aborted' }, { status: 'blocked' }, { status: 'cancelled' },
+    { status: 'timed_out' }, { role: 'system' }, { timedOut: true },
+    { error: 'execution error' }, { executionError: 'execution error' },
+    { result: `${'long reply\n'.repeat(250)}[WORK_ORDER_BLOCKED]` },
+    { deliveryEvidence: { ...evidence, headSha: 'bad-sha' } },
+  ]) {
+    const store = new MemoryStore();
+    const complete = await startEvidenceOrder(store, { append: true });
+    const fields = { deliveryEvidence: evidence, content: 'Implementation notes', ...invalid };
+    const order = await complete('original', fields);
+    assert.equal(order.deliveryEvidence ?? null, null);
+    const afterAppend = await complete('followup', fields);
+    assert.notEqual(afterAppend.appends[0].status, 'running');
+    assert.equal(afterAppend.appends[0].deliveryEvidence ?? null, null);
+  }
+});
 
 for (const { name, create } of STORE_FACTORIES) {
   test(`store parity [${name}]: host upsert/get/list round-trip preserves capabilities, controlPlane, workspaceTree, version and recommendedVersion`, async () => {

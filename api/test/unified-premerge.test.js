@@ -356,6 +356,25 @@ test('Stage-1 precheck for hub_unified_premerge enforces exact-SHA PR CI fail-cl
   }).passed, false);
 });
 
+test('Stage-1 considers only required checks bound to the delivered SHA', () => {
+  const order = makeUnifiedOrder();
+  const evidence = order.deliveryEvidence;
+  evidence.checkRuns.push(
+    { name: 'Optional', status: 'queued', headSha: SHA_A },
+    { name: 'Optional failure', status: 'completed', conclusion: 'failure', headSha: SHA_A },
+    { ...evidence.checkRuns[0], status: 'in_progress', conclusion: '', headSha: SHA_B },
+  );
+  const result = verifier.runStage1DeterministicPrecheck(order);
+  assert.equal(result.inFlight, false);
+  assert.equal(result.passed, true, result.blockers.join('\n'));
+
+  evidence.checkRuns[0] = { ...evidence.checkRuns[0], headSha: undefined };
+  const missingSha = verifier.runStage1DeterministicPrecheck(order);
+  assert.equal(missingSha.inFlight, false);
+  assert.equal(missingSha.passed, false);
+  assert.match(missingSha.blockers.join('\n'), /has not passed for headSha/);
+});
+
 test('P0/P1/P2 findings grading blocks on P0/P1 and allows advisory-only P2', () => {
   const p0 = verifier.evaluatePremergeFindings({ findings: [{ severity: 'P0', detail: 'SQLi' }] });
   assert.equal(p0.hasBlockingFindings, true);

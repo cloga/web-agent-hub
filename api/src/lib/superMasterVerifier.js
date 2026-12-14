@@ -191,8 +191,17 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   const warnings = [];
   const activeOrderStatus = ['running', 'queued', 'retrying'].includes(workOrder.status)
     || Boolean(workOrder.appends?.some((append) => append && ['running', 'queued'].includes(append.status)));
-  const checkRuns = Array.isArray(structured?.checkRuns) ? structured.checkRuns
+  const reportedChecks = Array.isArray(structured?.checkRuns) ? structured.checkRuns
     : (Array.isArray(structured?.checks) ? structured.checks : []);
+  const unified = isUnifiedPremergeOrder(workOrder);
+  const prReady = unified ? normalizePrReadyEvidence(workOrder) : null;
+  const requiredNames = new Set(prReady?.requiredChecks.map((name) => name.toLowerCase()));
+  const checkRuns = !unified ? reportedChecks : reportedChecks.filter((check) => {
+    const reportedSha = check?.headSha || check?.head_sha || check?.commitSha;
+    const checkSha = typeof reportedSha === 'string' && reportedSha.length === 40 ? normalizeFullSha(reportedSha) : '';
+    return checkSha && checkSha === prReady?.headSha
+      && (!requiredNames.size || requiredNames.has(String(check?.name || '').trim().toLowerCase()));
+  });
   const failedChecks = checkRuns.filter((check) => {
     if (!check || typeof check !== 'object') return false;
     const status = String(check.status || '').trim().toLowerCase();
@@ -205,8 +214,6 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   });
   const structuredCiStatus = String(structured?.ciStatus || '').trim().toLowerCase();
   const structuredState = String(structured?.state || structured?.status || '').trim().toLowerCase();
-  const unified = isUnifiedPremergeOrder(workOrder);
-  const prReady = unified ? normalizePrReadyEvidence(workOrder) : null;
   let unifiedPendingRequired = false;
   if (unified) {
     if (!prReady) {
@@ -227,14 +234,6 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
       for (const check of checkRuns) {
         if (!check || typeof check !== 'object') continue;
         const name = String(check.name || '').trim();
-        const rawCheckSha = String(check.headSha || check.head_sha || check.commitSha || '').trim();
-        if (rawCheckSha) {
-          const checkSha = normalizeFullSha(rawCheckSha);
-          if (!checkSha || (prReady.headSha && checkSha !== prReady.headSha)) {
-            blockers.push(`CI check ${name || 'unknown'} head SHA ${rawCheckSha.slice(0, 12)} does not match ${prReady.headSha.slice(0, 7) || 'headSha'}.`);
-            continue;
-          }
-        }
         const status = String(check.status || '').trim().toLowerCase();
         const conclusion = String(check.conclusion || '').trim().toLowerCase();
         if (IN_FLIGHT_CI_STATUSES.has(status)) {
@@ -246,7 +245,7 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
         }
       }
       if (checkRuns.length === 0 && structuredState !== 'in_flight' && !IN_FLIGHT_CI_STATUSES.has(structuredCiStatus)) {
-        blockers.push('Unified pre-merge delivery is missing PR CI check runs for headSha.');
+        blockers.push('Unified pre-merge delivery is missing PR CI check runs for the exact head SHA.');
       }
       for (const reqName of prReady.requiredChecks) {
         const key = reqName.toLowerCase();

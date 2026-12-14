@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply } = require('./workOrders');
 const { classifyTrustedDeliveryState, isTrustedInFlightWaitPayload } = require('./criticAcceptance');
+const { extractWorkOrderDeliveryEvidence } = require('./workOrderDeliveryEvidence');
 
 const isActiveAppend = (append) => ['queued', 'running'].includes(append?.status);
 
@@ -76,17 +77,21 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
   return store.appendMessage(sessionId, { ...(prior || persisted || message), messageId: receiptId }, { insertOnly: true });
 }
 
-function readAppendOutcome(message) {
+function readAppendOutcome(message, receipt, order) {
   const content = String(message.content || '');
   const failed = message.role === 'system' || ['failed', 'cancelled', 'stopped'].includes(message.status);
   const blocked = failed ? null : detectBlockedWorkOrderReply(content, message.status);
+  const status = failed ? 'failed' : blocked?.blocked ? 'blocked' : 'completed';
+  const deliveryEvidence = status === 'completed' && message.status === 'completed' && !message.executionError
+    ? extractWorkOrderDeliveryEvidence(receipt, order) : null;
   return {
-    status: failed ? 'failed' : blocked?.blocked ? 'blocked' : 'completed',
+    status,
     completedAt: message.createdAt,
     resultPreview: failed ? '' : content.trim().slice(0, 2400),
     error: failed ? (message.executionError || content || 'Execution failed.').slice(0, 400)
       : blocked?.blocked ? (blocked.reason || content || 'Execution blocked.').slice(0, 400) : '',
     receiptMessageId: message.messageId,
+    deliveryEvidence,
   };
 }
 
@@ -105,7 +110,7 @@ function deliveryKey(order) {
   return `${Number(order.batchAttempt || 1)}:${deliveryAppends(order.appends).length}`;
 }
 
-function settleAppend(order, targetAppend, message, hostId, sessionId) {
+function settleAppend(order, targetAppend, message, hostId, sessionId, receipt = message) {
   if (!isActiveAppend(targetAppend)) return { abort: true };
   const index = order.appends.indexOf(targetAppend);
   const appends = [...order.appends];
@@ -142,7 +147,7 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
     ...(trustedState.reason === 'background_wait_deadline_exceeded'
       ? { executionError: '后台等待（Critic/CI）超过最大时限，已转入有界恢复。' } : {}),
   } : message;
-  const outcome = readAppendOutcome(effectiveMessage);
+  const outcome = readAppendOutcome(effectiveMessage, receipt, order);
   const acceptedDelivery = verifiedDelivery(order);
   const isolatedFailure = Boolean(acceptedDelivery && outcome.status !== 'completed' && !targetAppend.rework);
   appends[index] = {
