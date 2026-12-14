@@ -2749,7 +2749,7 @@ test('Phase A: Opt-in permission guardrails (default-allow -> deny/confirm gates
     assert.equal(dirRes.jsonBody.pendingVerifications.length, 1);
     assert.equal(dirRes.jsonBody.pendingVerifications[0].workOrderId, wo.workOrderId);
 
-    // 5. Super Master calls verify_task using triggerMsg.messageId: 1st reject -> rejected, 2nd reject -> auto-escalated
+    // 5. Two rejected deliveries consume the budget; replaying the first trigger does not.
     const reject1 = await handleVerifyWorkOrder(
       makeReq({
         headers: { authorization: `Bearer ${smRawToken}`, 'x-hub-host-id': 'host-sm' },
@@ -2768,13 +2768,42 @@ test('Phase A: Opt-in permission guardrails (default-allow -> deny/confirm gates
     assert.equal(reject1.jsonBody.verificationAttempts, 1);
     assert.equal(reject1.jsonBody.escalatedByCircuitBreaker, false);
 
+    const replay = await handleVerifyWorkOrder(
+      makeReq({
+        headers: { authorization: `Bearer ${smRawToken}`, 'x-hub-host-id': 'host-sm' },
+        params: { sessionId: room.sessionId, workOrderId: wo.workOrderId },
+        body: { superMasterSessionId: smSessionId, sourceMessageId: verifyTriggerMsg.messageId,
+          verdict: 'rejected', evidence: 'Repeated result for the first delivery.' },
+      }),
+    );
+    assert.equal(replay.status, 409);
+    const nextDelivery = async (idempotencyKey, content) => {
+      const append = await handleAppendWorkOrder(makeReq({
+        headers: { cookie: ownerCookie }, params: { sessionId: room.sessionId, workOrderId: wo.workOrderId },
+        body: { idempotencyKey, content: 'Repair the delivery and verify the acceptance criteria.' },
+      }));
+      assert.equal(append.status, 200);
+      const finished = await handleAppendMessage(makeReq({
+        headers: { authorization: `Bearer ${devRawToken}`, 'x-hub-host-id': 'host-dev' },
+        params: { sessionId: devNode.execSessionId },
+        body: { turnId: append.jsonBody.append.turnId, content },
+      }));
+      assert.equal(finished.status, 201);
+      const order = await store.getWorkOrder(room.sessionId, wo.workOrderId);
+      const trigger = (await store.listMessages(smSessionId, 50)).find((message) =>
+        message.superMasterVerificationMeta?.deliveryKey === order.verificationNotifiedDeliveryKey);
+      assert.ok(trigger);
+      return trigger.messageId;
+    };
+    const reworkTriggerId = await nextDelivery('phase-a-rework', 'Reworked commit def1234; tests passed.');
+    assert.notEqual(reworkTriggerId, verifyTriggerMsg.messageId);
     const reject2 = await handleVerifyWorkOrder(
       makeReq({
         headers: { authorization: `Bearer ${smRawToken}`, 'x-hub-host-id': 'host-sm' },
         params: { sessionId: room.sessionId, workOrderId: wo.workOrderId },
         body: {
           superMasterSessionId: smSessionId,
-          sourceMessageId: verifyTriggerMsg.messageId,
+          sourceMessageId: reworkTriggerId,
           verdict: 'rejected',
           evidence: '二次返工仍无 origin/main push 记录',
         },
@@ -2786,14 +2815,15 @@ test('Phase A: Opt-in permission guardrails (default-allow -> deny/confirm gates
     assert.equal(reject2.jsonBody.verificationAttempts, 2);
     assert.equal(reject2.jsonBody.escalatedByCircuitBreaker, true);
 
-    // 6. Verified verdict persists evidence & clears pendingVerifications
+    // 6. A fresh delivery can be verified and clears pendingVerifications.
+    const finalTriggerId = await nextDelivery('phase-a-final-rework', 'Reworked commit abc1234; tests passed.');
     const passRes = await handleVerifyWorkOrder(
       makeReq({
         headers: { authorization: `Bearer ${smRawToken}`, 'x-hub-host-id': 'host-sm' },
         params: { sessionId: room.sessionId, workOrderId: wo.workOrderId },
         body: {
           superMasterSessionId: smSessionId,
-          sourceMessageId: verifyTriggerMsg.messageId,
+          sourceMessageId: finalTriggerId,
           verdict: 'verified',
           evidence: '已核验 origin/main commit abc1234 且 npm run test:ci 全绿',
         },
