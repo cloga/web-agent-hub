@@ -775,9 +775,24 @@ export function createCordisRunner(ctx) {
         let lastReasoningHintAt = 0;
         let submittedPromptId;
         let openNativeTurn;
+        let claimedNativeTurn;
         let ownNativeTurn;
         let ownAttemptId;
         let nativeEnded = false;
+        const removePendingPrompt = () => {
+          if (!submittedPromptId || ownNativeTurn !== undefined) return;
+          try {
+            agent.inbox.remove(submittedPromptId);
+          } catch (error) {
+            turnError = new Error('DSH could not remove the unadmitted interactive prompt.', { cause: error });
+          }
+        };
+        const unsubClaim = interactiveWrap ? ctx.on('agent/inbox/claimed', ({ agent: evAgent, message, turn } = {}) => {
+          if (evAgent !== agent || !submittedPromptId || message?.id !== submittedPromptId
+            || !Number.isInteger(turn) || nativeEnded) return;
+          claimedNativeTurn = turn;
+          if (signal.aborted) onAbort();
+        }) : null;
 
         const unsubStream = ctx.on('agent/assistant-stream', ({ agent: evAgent, frame } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
@@ -809,6 +824,12 @@ export function createCordisRunner(ctx) {
               ownNativeTurn = openNativeTurn;
               if (signal.aborted) onAbort();
               else interactiveWrap.start();
+            }
+            if (event.type === 'turn/end' && claimedNativeTurn !== undefined && event.data?.turn === claimedNativeTurn
+              && ownNativeTurn === undefined) {
+              nativeEnded = true;
+              // The driver returns unopened claims before this event, then may wake again.
+              removePendingPrompt();
             }
             if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
           }
@@ -856,14 +877,9 @@ export function createCordisRunner(ctx) {
         });
 
         const onAbort = () => {
-          if (interactiveWrap && (ownNativeTurn === undefined || nativeEnded)) {
-            if (submittedPromptId && !nativeEnded) {
-              try {
-                agent.inbox?.remove?.(submittedPromptId);
-              } catch {
-                console.warn('[dsh-web-agent-hub] Failed to remove the pending interactive prompt.');
-              }
-            }
+          if (interactiveWrap && nativeEnded) return;
+          if (interactiveWrap && claimedNativeTurn === undefined && ownNativeTurn === undefined) {
+            removePendingPrompt();
             return;
           }
           if (typeof agent.cancel === 'function') {
@@ -925,6 +941,9 @@ export function createCordisRunner(ctx) {
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
           if (interactiveWrap) {
+            if (typeof agent.inbox?.remove !== 'function' || typeof agent.whenIdle !== 'function') {
+              throw new Error('DSH interactive turns require targeted inbox removal and native settlement. Update DSH before retrying.');
+            }
             signal.throwIfAborted();
             submittedPromptId = message.id;
           }
@@ -948,6 +967,8 @@ export function createCordisRunner(ctx) {
             }
           }
           interactiveWrap?.stop();
+          if (interactiveWrap && !nativeEnded) removePendingPrompt();
+          if (interactiveWrap && turnError) throw turnError;
           if (signal.aborted) throw new Error('DSH turn cancelled.');
           if (interactiveWrap && ownNativeTurn === undefined) throw new Error('DSH did not confirm admission of the interactive prompt.');
           if (interactiveWrap && !nativeEnded) throw new Error('DSH did not confirm settlement of the interactive prompt.');
@@ -976,6 +997,7 @@ export function createCordisRunner(ctx) {
           if (typeof unsubStream === 'function') unsubStream();
           if (typeof unsubSessionEvent === 'function') unsubSessionEvent();
           if (typeof unsubError === 'function') unsubError();
+          if (typeof unsubClaim === 'function') unsubClaim();
           const releaseTools = () => {
             for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
           };

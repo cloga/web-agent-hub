@@ -248,7 +248,7 @@ for (const persisted of [true, false]) {
       name: 'manage_task_followup',
       async execute(args) {
         seen.push(args);
-        return { ok: true, receipt: { registered: true, persisted, followupId: 'fu_reuse' } };
+        return { ok: true, receipt: { registered: true, persisted, followupId: 'fu_reuse', status: 'registered' } };
       },
     });
     wrap.start();
@@ -262,6 +262,29 @@ for (const persisted of [true, false]) {
     wrap.stop();
   });
 }
+
+test('soft wrap distinguishes a cancelled receipt from another active handoff', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({ turnId: 'cancel-receipt', signal: new AbortController().signal, onRequest() {} });
+  const followup = wrap.wrapTool({
+    name: 'manage_task_followup',
+    async execute({ action, workOrderId }) {
+      const followupId = `fu_${workOrderId}`;
+      if (action === 'cancel') return { ok: true, followup: { followupId, status: 'cancelled' } };
+      return { ok: true, receipt: { registered: true, persisted: true, followupId, status: 'registered' } };
+    },
+  });
+  wrap.start();
+  for (const workOrderId of ['active', 'withdrawn']) {
+    await followup.execute({ action: 'register', workOrderId, nextGoal: 'Report the evidence' });
+  }
+  await followup.execute({ action: 'cancel', workOrderId: 'withdrawn' });
+  t.mock.timers.tick(150000);
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_active）/);
+  assert.match(wrap.handoffStatus, /已取消（回执：fu_withdrawn）/);
+  assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_withdrawn）/);
+  wrap.stop();
+});
 
 test('SDK reads environment budgets and clamps the maximum to the base lease', async (t) => {
   const previousSoft = process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS;
