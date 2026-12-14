@@ -15729,7 +15729,10 @@
         && Boolean(message._nativeHistory) !== Boolean(merged[index]._nativeHistory)) {
         const hub = message._nativeHistory ? merged[index] : message;
         const native = message._nativeHistory ? message : merged[index];
-        merged[index] = { ...mergeAttachmentFields(hub, native), _nativeUserMessageId: native.messageId };
+        const canonical = mergeAttachmentFields(hub, native);
+        const nativeId = native.messageId;
+        merged[index] = nativeId && nativeId !== canonical.messageId && nativeId !== canonical._nativeUserMessageId
+          ? { ...canonical, _nativeUserMessageId: nativeId } : canonical;
       } else {
         const previous = merged[index];
         merged[index] = mergeAttachmentFields(previous._nativeUserMessageId
@@ -15924,8 +15927,8 @@
       paging.hasMore = Boolean(data.hasMore);
       paging.nextBeforeCursor = data.nextBeforeCursor;
     }
-    const active = getActiveSession();
-    state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: !isRoomSession(active) && !active?.isSuperMaster });
+    const active = data.session || state.sessions.find((session) => session.sessionId === sessionId);
+    state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster });
     boundMessageWindow();
     if (data.session) {
       if (state.member?.role === 'owner' && data.session.githubAuthStatuses?.length) getGithubAuth().restoreSession(data.session);

@@ -53,7 +53,7 @@ test('completed traces honor non-empty reply and steered turn IDs on non-optimis
 const hostGitHubSuffix = [
   '[Host GitHub task context - command scoping required; not a security sandbox]',
   'Profile: example; hostname: github.com; expected login: example.',
-  'Active GH_CONFIG_DIR="C:\\\\example\\\\gh". Set this on EACH gh/Git credential-helper child command; remove GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN in that child only.',
+  'Active GH_CONFIG_DIR="/example/gh". Set this on EACH gh/Git credential-helper child command; remove GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN in that child only.',
   'Verify gh api user --jq .login matches the expected login before any GitHub write. Missing authentication does not block read-only conversation.',
   'Never change the parent process environment, global Git configuration, default GitHub credentials, or another profile. Never print tokens, raw authentication output, or credential files.',
   '[/Host GitHub task context]',
@@ -75,7 +75,7 @@ test('issue-117: native user cleanup recognizes the host suffix but preserves ex
   ];
   for (const suffix of [hostGitHubSuffix, hostGitHubSuffix.replace(/\n/g, '\r\n'),
     hostGitHubSuffix.slice(0, hostGitHubSuffix.indexOf('Missing authentication') + 8),
-    hostGitHubSuffix.slice(0, hostGitHubSuffix.indexOf('example\\\\gh'))]) {
+    hostGitHubSuffix.slice(0, hostGitHubSuffix.indexOf('example/gh'))]) {
     const raw = { role: 'user', content: `${prompt}\n\n${suffix}`, attachments: [{ name: 'file.txt' }] };
     const cleaned = clean(raw);
     assert.equal(cleaned.content, prompt);
