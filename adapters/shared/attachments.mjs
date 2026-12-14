@@ -466,13 +466,10 @@ function inspectGitTrackedState(realRoot, { execFileSyncImpl = execFileSync, tim
       tracked.add(raw.replace(/\\/g, '/'));
     }
 
-    const topRaw = String(execFileSyncImpl('git', ['-C', realRoot, 'rev-parse', '--show-toplevel'], gitOpts) || '').trim();
-    let realRepoRoot = topRaw ? path.resolve(topRaw) : realRoot;
-    try {
-      realRepoRoot = fs.realpathSync(realRepoRoot);
-    } catch {
-      // keep resolved path
-    }
+    // Keep both paths in Git's namespace: absolute Windows paths may use different 8.3 aliases.
+    const workspacePrefix = String(
+      execFileSyncImpl('git', ['-C', realRoot, 'rev-parse', '--show-prefix'], gitOpts) || '',
+    ).replace(/\r?\n$/, '');
 
     const statusOut = String(
       execFileSyncImpl('git', ['-C', realRoot, 'status', '--porcelain', '-z', '--untracked-files=no'], gitOpts) || '',
@@ -489,8 +486,7 @@ function inspectGitTrackedState(realRoot, { execFileSyncImpl = execFileSync, tim
         i += 1; // skip paired original path in -z porcelain output
       }
       if (!entryPath) continue;
-      const absPath = path.resolve(realRepoRoot, entryPath);
-      const rel = path.relative(realRoot, absPath).replace(/\\/g, '/');
+      const rel = path.relative(workspacePrefix, entryPath).replace(/\\/g, '/');
       if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
         dirtyTracked.add(rel);
       }
