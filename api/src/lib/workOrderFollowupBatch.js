@@ -361,7 +361,12 @@ async function dispatchBatchBucket({
 
   const { saved } = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!(await authorizeDispatch())) return { saved: false };
-    const { policy, handoverContext, ...runnerContext } = contextPreview;
+    const context = runner.nativeContextNeedsCheckpoint || runner.nativeContextSessionId
+      ? await buildRunnerContext(runner, { prepareCheckpoint: true })
+      : contextPreview;
+    if (!context) return { saved: false };
+    const { runnerSession, policy, handoverContext, ...runnerContext } = context;
+    runner = runnerSession || runner;
     const trigger = await store.getMessage(parent.sessionId, messageId) || await store.appendMessage(parent.sessionId, {
       messageId,
       role: 'system',

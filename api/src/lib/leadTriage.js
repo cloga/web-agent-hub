@@ -318,7 +318,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
     if (existingTrigger && await store.getPendingTurn(parent.hostId, turnId)) return { saved: await activate(existingTrigger) };
-    const context = await buildRunnerContext(runner);
+    const context = await buildRunnerContext(runner, { prepareCheckpoint: true });
     if (!context || !await authorizeDispatch()) return {};
     const { runnerSession, policy, recoveryCandidates, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;
