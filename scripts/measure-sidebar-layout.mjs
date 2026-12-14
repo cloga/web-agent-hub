@@ -365,7 +365,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
           const originalFetch = window.fetch;
           try {
             for (const isSuperMaster of [false, true]) {
-              const sessionId = 'provenance-' + isSuperMaster;
+              const sessionId = 'provenance-${viewport}-' + isSuperMaster;
               const turnId = 'reply-turn';
               const reply = { messageId: 'reply', turnId, role: 'assistant', content: 'Fixture reply',
                 executionNode: 'node-0123456789', modelConfirmed: true, effectiveModel: 'gpt-6.3-astra',
@@ -423,6 +423,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
               state.messages = [];
               await loadMessages(sessionId, { isPoll: true });
               check(JSON.stringify(inspect()) === JSON.stringify(live), 'history differs after reconnect or host switch');
+              check(document.querySelector('.reply-provenance').open, 'refresh lost the expanded disclosure');
               state.sessions[0].kind = 'room';
               renderMessages();
               check(!document.querySelector('.reply-provenance'), 'room rendered a direct-chat footer');
