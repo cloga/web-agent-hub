@@ -10042,10 +10042,11 @@
               ? '等待查询回执已超时。' : (item.error || (['pending', 'running'].includes(item.status) ? '正在等待节点回执' : '未能获取该节点回执'));
           itemEl.appendChild(emptyEl);
         }
-        if (item.status === 'timeout') {
+        if (item.status === 'timeout' || item.executionState) {
           const execution = document.createElement('div');
           execution.className = 'sm-source-empty';
-          execution.textContent = '执行状态未知';
+          execution.textContent = item.executionState === 'confirmed_stopped' ? '执行状态：已确认停止'
+            : item.executionState === 'still_running' ? '执行状态：已报告启动，未确认停止' : '执行状态未知';
           itemEl.appendChild(execution);
         }
 
@@ -13623,6 +13624,9 @@
       Number(!running(run)), run.okCount ?? run.results?.filter((result) => result.status === 'ok').length ?? 0,
       -(run.results?.filter((result) => result.status === 'pending').length || 0),
       Number(run.status === 'completed'), version(run),
+      // Attempt evidence can arrive after the answer deadline without changing receipt timestamps.
+      run.results?.filter((result) => result.executionState === 'confirmed_stopped').length || 0,
+      run.results?.filter((result) => result.executionState === 'still_running').length || 0,
     ];
     const before = progress(previous);
     const after = progress(incoming);

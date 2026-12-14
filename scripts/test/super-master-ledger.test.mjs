@@ -464,6 +464,17 @@ test('a newly published receipt stays after intervening messages despite its ear
     JSON.stringify(['reply', 'smrun_run']));
 });
 
+test('attempt evidence can arrive after a timeout without changing the answer or timestamp', () => {
+  const c = vm.createContext({});
+  load(c, 'preferSuperMasterRun');
+  const timeout = { status: 'partial', completedAt: '2026-01-01T00:01:00Z', results: [
+    { hostId: 'source', status: 'timeout', checkedAt: '2026-01-01T00:01:00Z', executionState: 'unknown' },
+  ] };
+  const terminal = { ...timeout, results: [{ ...timeout.results[0], executionState: 'confirmed_stopped' }] };
+  assert.equal(c.preferSuperMasterRun(timeout, terminal), terminal);
+  assert.equal(c.preferSuperMasterRun(terminal, timeout), terminal);
+});
+
 test('legacy collaboration runs cannot bridge a known turn, message or session boundary', () => {
   const c = vm.createContext({});
   load(c, 'groupSuperMasterMessages');

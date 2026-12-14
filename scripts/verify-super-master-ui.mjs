@@ -183,11 +183,14 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
         { status: 'failed', error: 'Super Master synchronous wait deadline exceeded.' },
         { status: 'failed', failureReason: 'timeout' },
         { status: 'offline' }, { status: 'forbidden' }, { status: 'mcp_unavailable' }, { status: 'failed' },
+        { status: 'timeout', executionState: 'confirmed_stopped', stages: { reply: 'storage_deadline' } },
+        { status: 'pending', executionState: 'still_running' },
       ] }]).textContent;
       if (buildSuperMasterRunCard([success]).firstElementChild.open) throw new Error('Successful run should start collapsed');
       if (buildSuperMasterRunCard([empty]).textContent.includes('全部已回执')) throw new Error('Empty run must not claim success');
       if (!/离线/.test(statuses) || !/无权限/.test(statuses) || !/MCP 不可用/.test(statuses) || !/执行失败/.test(statuses)
-          || (statuses.match(/等待查询回执已超时/g) || []).length !== 2 || /deadline exceeded/.test(statuses)) {
+          || (statuses.match(/等待查询回执已超时/g) || []).length !== 3 || /deadline exceeded|storage_deadline/.test(statuses)
+          || !statuses.includes('执行状态：已确认停止') || !statuses.includes('执行状态：已报告启动，未确认停止')) {
         throw new Error('Failure types must be distinct and legacy and structured deadline reasons localized once each');
       }
       const [first, second] = state.messages.filter((msg) => msg.superMasterRun).slice(-2);
