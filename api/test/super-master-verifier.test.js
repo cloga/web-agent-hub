@@ -793,7 +793,7 @@ test('no eligible verifier records internal triage and never alerts the parent',
   assert.equal((await f.store.listPendingTurns('sm-host')).length, 0);
 });
 
-test('policy trigger routes isolated verification instead of a parent turn, including stage-1 failures', async (t) => {
+test('policy trigger short-circuits stage-1 failures to bounded rework with zero verifier or parent turns (#85)', async (t) => {
   const f = await fixture(t);
   await f.store.saveSuperMasterPolicy('owner', { parallelVerification: true, verificationMode: 'light' });
   f.store.hosts.get('sm-host').activeTurnsCount = 1;
@@ -802,12 +802,14 @@ test('policy trigger routes isolated verification instead of a parent turn, incl
   }));
   const order = await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId);
   const result = await sessions.triggerSuperMasterWorkOrderVerification(f.store, order.roomId, order);
-  assert.ok(result.verifierSession);
-  assert.equal(result.workOrder.verificationPrecheck.passed, false, 'Stage-1 failure is evidence, never automatic approval');
+  assert.equal(result.verifierSession, undefined, 'Stage-1 mechanical failure must not spawn an LLM verifier session');
+  assert.equal(result.stage1ShortCircuited, true);
+  assert.equal(result.workOrder.verificationHistory.at(-1).stage1ShortCircuit, true);
+  assert.equal(result.workOrder.verificationStatus, 'pending_delivery');
+  assert.equal(result.workOrder.verificationAttempts, 1);
   const turns = f.network.filter((entry) => entry.envelope.type === 'turn.start');
   assert.equal(turns.length, 1);
-  assert.equal(turns[0].envelope.sessionId, result.verifierSession.sessionId);
-  assert.equal(turns[0].envelope.payload.executionMode, 'readonly');
+  assert.equal(turns[0].envelope.sessionId, f.execution.sessionId, 'Only the bounded auto-rework turn runs on the execution session');
   assert.doesNotMatch(JSON.stringify(turns), new RegExp(PRIVATE_HISTORY));
   assert.equal((await f.store.listMessages(f.smSession.sessionId, 20)).length, 1);
   assert.equal((await f.store.listPendingTurns('sm-host')).length, 0);
@@ -844,12 +846,13 @@ function observeVerificationCounts(t, f) {
 test('isolated verification synthetic count baseline (#85)', async (t) => {
   const passingClaim = `Commit ${SHA}; Run #123 PASSED.`;
   const cases = [
-    ['completed delivery claims failed tests', { resultPreview: `Commit ${SHA}\nFAIL regression` }],
-    ['persisted execution failure at the direct entry', { status: 'failed', error: 'Synthetic execution error' }],
-    ['persisted execution still running', { status: 'running', verificationStatus: 'pending_delivery' }],
+    ['completed delivery claims failed tests', { resultPreview: `Commit ${SHA}\nFAIL regression` }, 'short_circuit'],
+    ['persisted execution failure at the direct entry', { status: 'failed', error: 'Synthetic execution error' }, 'short_circuit'],
+    ['persisted execution still running', { status: 'running', verificationStatus: 'pending_delivery' }, 'in_flight'],
+    ['structured CI pending stays in_flight', { resultPreview: passingClaim, deliveryEvidence: { headSha: SHA, ciStatus: 'in_progress' } }, 'in_flight'],
     ['completed delivery claims CI is pending', { resultPreview: `Commit ${SHA}; Run #123 is queued.` }],
     ['completed delivery claims success', { resultPreview: passingClaim }, 'verify'],
-    ['completed delivery lacks evidence', { resultPreview: 'Looks good.' }, 'insufficient'],
+    ['completed delivery lacks evidence', { resultPreview: 'Looks good.' }, 'short_circuit'],
     ['identical delivery and rejection replay', { resultPreview: passingClaim }, 'replay'],
   ];
   for (const adapterType of ['copilot-cli', 'dsh']) {
@@ -867,20 +870,27 @@ test('isolated verification synthetic count baseline (#85)', async (t) => {
           sessions.dispatchTurnStartReliably(store, hostId, envelope, { ...options, requireDurability: true }) });
         const started = await start();
         const initial = await observe('after trigger');
-        // Current dispatch and pending counts are observations, not required costs.
         assert.equal(initial.accepted, false, 'Delivery claims must not auto-approve');
-        assert.equal(initial.rejectionAttempts, 0, 'A trigger alone must not charge the rejection budget');
-
-        if (action === 'insufficient' && started?.verifierSession) {
-          const result = await f.verify(started, { evidence: 'looks good' });
-          assert.equal(result.jsonBody.code, 'STRICT_VERIFICATION_EVIDENCE_INSUFFICIENT');
-          assert.deepEqual(await observe('after insufficient verdict'), initial);
+        if (action === 'short_circuit') {
+          assert.equal(initial.verifierSessions, 0, 'Stage-1 mechanical blocker must spawn zero verifier sessions');
+          assert.equal(initial.dispatches.verifier, 0, 'Stage-1 mechanical blocker must dispatch zero verifier turns');
+          assert.equal(initial.stage1Passed, false);
+          assert.equal(initial.rejectionAttempts, 1);
+          assert.equal(await start(), null, 'Replaying the same short-circuited delivery must be deduped');
+          assert.deepEqual(await observe('after short-circuit replay'), initial);
+        } else if (action === 'in_flight') {
+          assert.equal(started, null);
+          assert.equal(initial.verifierSessions, 0);
+          assert.equal(initial.dispatches.verifier, 0);
+          assert.equal(initial.rejectionAttempts, 0, 'Trusted in_flight must not charge rejection budget');
         } else if (action === 'verify') {
+          assert.equal(initial.rejectionAttempts, 0);
           assert.ok(started?.verifierSession);
           const result = await f.verify(started);
           assert.equal(result.status, 200);
           assert.equal((await observe('after explicit synthetic verdict')).accepted, true);
         } else if (action === 'replay') {
+          assert.equal(initial.rejectionAttempts, 0);
           assert.ok(started?.verifierSession);
           await start();
           assert.deepEqual(await observe('after in-flight delivery replay'), initial);
@@ -2607,8 +2617,10 @@ test('attempt-one failed orders whose automatic rework cannot append route to le
           nodes: { worker: { ...f.workOrder.nodes.worker, status: 'failed' } } },
       }));
       const started = await f.start({ workOrder: failed.workOrder });
-      const result = await f.verify(started, { verdict: 'rejected', evidence: 'Execution failed before delivering the fix.' });
-      assert.equal(result.status, 200);
+      assert.equal(started.stage1ShortCircuited, true);
+      assert.equal(started.verifierSession, undefined, 'Failed execution short-circuits without spawning an LLM verifier');
+      assert.equal(f.dispatched.length, 0);
+      await sessions.reconcileAllExpiredRoomBatches(f.store);
       const saved = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
       assert.equal(saved.status, 'failed');
       assert.equal(saved.verificationStatus, 'needs_lead_triage');
@@ -3402,4 +3414,168 @@ test('Azure ambiguous update error after server commit preserves its referenced 
   assert.equal(loaded.verificationEvidence, EVIDENCE);
   assert.deepEqual(loaded.verificationHistory, [...initial.verificationHistory, { verdict: 'verified', evidence: note }]);
   assert.deepEqual(await store.listWorkOrders(initial.roomId, 200, { includeAll: true }), [loaded]);
+});
+
+test('Stage-1 trusted in_flight waits without charging budget, then verifies once CI completes green (#85)', async (t) => {
+  const f = await fixture(t);
+  await f.store.mutateWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId, () => ({
+    patch: {
+      deliveryEvidence: {
+        headSha: SHA,
+        checkRuns: [{ name: 'api-unit', status: 'in_progress', conclusion: null }],
+      },
+    },
+  }));
+  let current = await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId);
+  assert.equal(await f.start({ workOrder: current }), null);
+  assert.equal(f.dispatched.length, 0);
+  current = await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId);
+  assert.equal(Number(current.verificationAttempts || 0), 0);
+  assert.equal(current.verificationDeliveryKey || '', '', 'in_flight must not burn the deliveryKey');
+
+  // Completed check with non-passing conclusion is a Stage-1 blocker (zero LLM turns)
+  await f.store.mutateWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId, () => ({
+    patch: {
+      deliveryEvidence: {
+        headSha: SHA,
+        checkRuns: [{ name: 'api-unit', status: 'completed', conclusion: 'failure' }],
+      },
+    },
+  }));
+  current = await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId);
+  const blocked = await f.start({ workOrder: current });
+  assert.equal(blocked.stage1ShortCircuited, true);
+  assert.equal(f.dispatched.length, 0);
+  assert.equal(blocked.workOrder.verificationAttempts, 1);
+  // Replay same delivery does not charge a second rejection
+  assert.equal(await f.start({ workOrder: blocked.workOrder }), null);
+  assert.equal((await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId)).verificationAttempts, 1);
+
+  // Second consecutive mechanical blocker trips circuit breaker to needs_lead_triage with zero LLM turns
+  await f.store.mutateWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId, () => ({
+    patch: {
+      batchAttempt: 2,
+      verificationReworkPending: false,
+      deliveryEvidence: { headSha: NEXT_SHA, ciStatus: 'failure' },
+    },
+  }));
+  current = await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId);
+  const tripped = await f.start({ workOrder: current });
+  assert.equal(tripped.stage1ShortCircuited, true);
+  assert.equal(tripped.workOrder.verificationStatus, 'needs_lead_triage');
+  assert.equal(tripped.workOrder.verificationAttempts, 2);
+  assert.equal(f.dispatched.length, 0);
+});
+
+test('L1 docs/tests-only Stage-1-passing delivery caps verifier reasoningEffort at medium (#85)', async (t) => {
+  const f = await fixture(t);
+  await f.store.mutateWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId, () => ({
+    patch: {
+      title: 'Update docs',
+      deliveryEvidence: { headSha: SHA, riskTier: 'L1', changedFiles: ['README.md', 'api/test/super-master-verifier.test.js'] },
+    },
+  }));
+  const current = await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId);
+  const started = await f.start({ workOrder: current });
+  assert.ok(started?.verifierSession);
+  assert.equal(f.dispatched.length, 1);
+  assert.equal(f.dispatched[0].envelope.payload.reasoningEffort, 'medium');
+
+  // Prose-matched pure-test title mentioning a production file in delivery must fail closed to 'high'
+  const prodOrder = await f.store.createWorkOrder(f.smSession.sessionId, delivery({
+    workOrderId: 'wo_prose_prod_file',
+    title: '纯测试补齐回归',
+    resultPreview: `Commit ${SHA}; updated api/src/lib/workOrders.js; PASSED`,
+    dispatchedBySuperMasterSessionId: f.smSession.sessionId,
+    ownerKind: 'super_master',
+    nodes: { worker: { hostId: 'worker', displayName: 'Worker', status: 'completed', execSessionId: f.execution.sessionId } },
+    verificationStatus: 'pending_verification',
+  }));
+  const prodStarted = await f.start({ workOrder: prodOrder });
+  assert.ok(prodStarted?.verifierSession);
+  assert.equal(f.dispatched.at(-1).envelope.payload.reasoningEffort, 'high');
+});
+
+test('rework append without append.deliveryEvidence ignores stale attempt-1 workOrder.deliveryEvidence (#85)', async (t) => {
+  const f = await fixture(t);
+  await f.store.mutateWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId, () => ({
+    patch: { deliveryEvidence: { headSha: SHA, ciStatus: 'failure' } },
+  }));
+  const first = await f.start({ workOrder: await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId) });
+  assert.equal(first.stage1ShortCircuited, true);
+  assert.equal(f.dispatched.length, 0);
+
+  // Rework append completes with a new passing SHA and no append.deliveryEvidence
+  await f.store.mutateWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId, () => ({
+    patch: {
+      status: 'completed',
+      verificationReworkPending: false,
+      appends: [{ appendId: 'app_rework_1', status: 'completed', resultPreview: `Commit ${NEXT_SHA}; PASSED` }],
+    },
+  }));
+  const second = await f.start({ workOrder: await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId) });
+  assert.ok(second?.verifierSession, 'Passing rework append must not be poisoned by stale attempt-1 deliveryEvidence');
+  assert.equal(second.workOrder.headSha, NEXT_SHA);
+  assert.equal(f.dispatched.length, 1);
+});
+
+test('priorReviewedSha incremental re-review requires persisted baseline + verified ancestry and fails closed otherwise (#85)', async (t) => {
+  const f = await fixture(t);
+  const first = await f.start();
+  const rej = await f.verify(first, { verdict: 'rejected', evidence: `Gap at commit ${SHA}; add missing test.` });
+  assert.equal(rej.status, 200);
+  let saved = await f.store.getWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId);
+  assert.equal(saved.verificationHistory.at(-1).reviewedSha, SHA, 'Rejection must persist reviewedSha');
+
+  // Complete rework with NEXT_SHA
+  await f.store.mutateWorkOrder(saved.roomId, saved.workOrderId, (latest) => ({
+    patch: {
+      status: 'completed',
+      nodes: { worker: { ...latest.nodes.worker, status: 'completed' } },
+      appends: latest.appends.map((a) => ({ ...a, status: 'completed', resultPreview: `Reworked commit ${NEXT_SHA}; PASSED` })),
+    },
+  }));
+  saved = await f.store.getWorkOrder(saved.roomId, saved.workOrderId);
+
+  // 1. No ancestry verifier / proof -> fail-closed full review
+  const unverifiable = verifier.buildVerificationPacket({ workOrder: saved });
+  assert.equal(unverifiable.reviewScope.mode, 'full');
+  assert.equal(unverifiable.reviewScope.fallbackReason, 'ancestry_unverifiable');
+  assert.equal(unverifiable.priorReviewedSha, undefined);
+
+  // 2. Non-ancestor (e.g. force-push/rebase) -> fail-closed full review
+  const nonAncestor = verifier.buildVerificationPacket({ workOrder: saved, isAncestor: () => false });
+  assert.equal(nonAncestor.reviewScope.mode, 'full');
+  assert.equal(nonAncestor.reviewScope.fallbackReason, 'not_ancestor');
+  assert.equal(nonAncestor.priorReviewedSha, undefined);
+
+  // 3. Tampered priorReviewedSha -> fail-closed full review
+  const tampered = verifier.buildVerificationPacket({
+    workOrder: { ...saved, priorReviewedSha: 'ffffffffffffffffffffffffffffffffffffffff' },
+    isAncestor: () => true,
+  });
+  assert.equal(tampered.reviewScope.mode, 'full');
+  assert.equal(tampered.reviewScope.fallbackReason, 'baseline_mismatch');
+  assert.equal(tampered.priorReviewedSha, undefined);
+
+  // 4. Stage-1-only rejection (no AI review) -> fail-closed full review
+  const stage1Only = verifier.buildVerificationPacket({
+    workOrder: {
+      ...saved,
+      verificationHistory: [{ verdict: 'rejected', isolatedVerifier: false, stage1ShortCircuit: true, reviewedSha: SHA, evidence: 'Stage-1 failed' }],
+    },
+    isAncestor: () => true,
+  });
+  assert.equal(stage1Only.reviewScope.mode, 'full');
+  assert.equal(stage1Only.reviewScope.fallbackReason, 'missing_persisted_baseline');
+
+  // 5. Verified ancestry -> incremental delta review priorReviewedSha..headSha
+  const second = await f.start({ workOrder: saved, isAncestor: (prior, head) => prior === SHA && head === NEXT_SHA });
+  assert.ok(second?.verifierSession);
+  const envPrompt = f.dispatched.at(-1).envelope.payload.prompt;
+  assert.ok(envPrompt.includes(`${SHA}..${NEXT_SHA}`));
+  const packetMsg = (await f.store.listMessages(second.verifierSession.sessionId, 5))[0];
+  const packet = JSON.parse(packetMsg.content);
+  assert.equal(packet.priorReviewedSha, SHA);
+  assert.deepEqual(packet.reviewScope, { mode: 'incremental', diffRange: `${SHA}..${NEXT_SHA}` });
 });

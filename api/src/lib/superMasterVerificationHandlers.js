@@ -41,6 +41,7 @@ const {
 } = require('./superMasterSessions');
 const {
   VERIFIER_ROLE,
+  normalizeFullSha,
   startIsolatedVerification,
   notifyVerificationEscalation,
   archiveVerifierSession,
@@ -340,6 +341,10 @@ function createSuperMasterVerificationHandlers({
         store, roomId, workOrder, smSession, policy, hosts, member,
         dispatch: (s, h, envelope, options) => dispatchTurnStartReliably(s, h, envelope, { ...options, requireDurability: true }), send: sendToGroup,
         wakeTriage: (order) => wakeTriage(store, order),
+        triggerRework: (order) => returnVerifierRework(store, order, {
+          ok: true, actorType: 'host', member, hostId: smSession.hostId,
+          delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: smSession.hostId,
+        }),
         preparationGuard: opts.preparationGuard,
       });
     }
@@ -819,6 +824,7 @@ function createSuperMasterVerificationHandlers({
       if (isStaleSerialTrigger(latest)) {
         return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
       }
+      const reviewedSha = normalizeFullSha(latest.headSha || latest.verificationPrecheck?.headSha || '');
       return {
         patch: {
           verificationStatus: effectiveVerdict,
@@ -846,6 +852,7 @@ function createSuperMasterVerificationHandlers({
             verdict: effectiveVerdict, evidence: evidence.slice(0, 600), attempt: nextAttempts,
             verificationRunId: latest.verificationRunId || '', at: nowIso,
             isolatedVerifier: Boolean(actor.verifierSession),
+            ...(reviewedSha ? { reviewedSha } : {}),
             ...(internalDesignReview ? { internalDesignReview } : {}),
             ...(boundedPivot ? { boundedPivot: true } : {}),
           }].slice(-4),

@@ -26,6 +26,8 @@ const QUICK_ACK_RE = /^(?:好|好的|收到|确认|谢谢|多谢|行|可以|继�
 
 const PURE_DOCS_TWEAK_RE = /(?:纯文档|仅文档|文档微调|文案微调|改错别字|错别字|typo|copy\s*tweak|docs?\s*only|readme\s*only)/i;
 const NON_DOC_WORK_RE = /(?:代码|接口|api\b|函数|测试|test\b|重构|架构|安全|acl\b|认证|权限|部署|发布|deploy|migration|scheduler|runner|bridge)/i;
+const PURE_TESTS_ONLY_RE = /(?:纯测试|仅测试|仅补单测|补单测|tests?\s*[- ]?only|only\s+tests?|unit\s+tests?\s+only)/i;
+const NON_TEST_PROD_WORK_RE = /(?:api\/src|web\/app|adapters\/[^/\s]+\/src|生产代码|业务逻辑|接口|重构|架构|安全|acl\b|认证|权限|部署|发布|deploy|migration|scheduler|runner|bridge)/i;
 
 const ASK_MEDIUM_RE = /(?:代码|源码|分析|日志|根因|报错|排查|异常|堆栈|对比|比对|跨仓|方案|核查|审查|diff\b|commit|pr\s*#?\d+|error|log\b|stack|root\s*cause|compare|review|diagnos|investigat)/i;
 
@@ -55,6 +57,14 @@ function maxReasoningEffort(a, b) {
   if (!ea) return eb;
   if (!eb) return ea;
   return EFFORT_RANK[ea] >= EFFORT_RANK[eb] ? ea : eb;
+}
+
+function minReasoningEffort(a, b) {
+  const ea = normalizeConcreteEffort(a);
+  const eb = normalizeConcreteEffort(b);
+  if (!ea) return eb;
+  if (!eb) return ea;
+  return EFFORT_RANK[ea] <= EFFORT_RANK[eb] ? ea : eb;
 }
 
 function classifySuperMasterTurnEffort(input = {}) {
@@ -157,6 +167,42 @@ function hasHighRiskWorkOrderSignals(text, context = {}) {
   return false;
 }
 
+function isL1DocOrTestPath(rawPath) {
+  const norm = String(rawPath || '').trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
+  if (!norm || norm.startsWith('/') || /^[a-z]:/i.test(norm) || norm.includes('..')
+    || norm.startsWith('.github/workflows/') || norm === 'config/human-approval-paths.json') {
+    return false;
+  }
+  if (/\.md$/i.test(norm)) return true;
+  if (/^docs\//i.test(norm) && !/\.(?:[cm]?[jt]sx?|sh|ps1|bat|cmd|py|rb|go|rs|yml|yaml|json)$/i.test(norm)) return true;
+  if (/^web\/[^/]+\.test\.[cm]?js$/i.test(norm)) return true;
+  if (/^(?:(?:api|scripts)\/test|adapters\/[^/]+\/test)\//i.test(norm)) return true;
+  if (/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(norm)) return true;
+  return false;
+}
+
+function isL1DocsOrTestsOnly(combinedText, context = {}) {
+  if (context.stage1Passed !== true) return false;
+  if (context.requiresHumanApproval === true || context.pendingHumanApproval === true) return false;
+  if (hasHighRiskWorkOrderSignals(combinedText, context)) return false;
+  const tier = String(context.riskTier || '').trim().toUpperCase();
+  if (tier && tier !== 'L1') return false;
+  const changedFiles = Array.isArray(context.changedFiles)
+    ? context.changedFiles.map((f) => String(f || '').trim()).filter(Boolean)
+    : [];
+  if (changedFiles.length > 0) return changedFiles.every(isL1DocOrTestPath);
+  const detectedFiles = Array.isArray(context.detectedFiles)
+    ? context.detectedFiles.map((f) => String(f || '').trim()).filter(Boolean)
+    : [];
+  if (detectedFiles.some((file) => !isL1DocOrTestPath(file))) return false;
+  if (tier === 'L1') return true;
+  const isPureDocs = context.pureDocsTweak === true
+    || (PURE_DOCS_TWEAK_RE.test(combinedText) && !NON_DOC_WORK_RE.test(combinedText));
+  const isPureTests = context.pureTestsOnly === true
+    || (PURE_TESTS_ONLY_RE.test(combinedText) && !NON_TEST_PROD_WORK_RE.test(combinedText));
+  return isPureDocs || isPureTests;
+}
+
 function resolveDerivedRoleReasoningEffort(role, context = {}) {
   const normalizedRole = String(role || '').trim().toLowerCase();
   const requested = normalizeConcreteEffort(context.requestedEffort);
@@ -185,7 +231,13 @@ function resolveDerivedRoleReasoningEffort(role, context = {}) {
 
   if (normalizedRole === 'verifier') {
     const reReview = Number(context.verificationAttempts || 0) >= 1;
-    const floor = (reReview || hasHighRiskWorkOrderSignals(combinedText, context)) ? 'xhigh' : 'high';
+    if (reReview || hasHighRiskWorkOrderSignals(combinedText, context)) {
+      return maxReasoningEffort(requested, 'xhigh');
+    }
+    if (isL1DocsOrTestsOnly(combinedText, context)) {
+      return minReasoningEffort(requested || 'medium', 'medium');
+    }
+    const floor = 'high';
     return maxReasoningEffort(requested, floor);
   }
 
@@ -453,6 +505,9 @@ module.exports = {
   CONCRETE_REASONING_EFFORTS,
   EFFORT_RANK,
   maxReasoningEffort,
+  minReasoningEffort,
+  isL1DocOrTestPath,
+  isL1DocsOrTestsOnly,
   normalizeConcreteEffort,
   normalizeSuperMasterEffort,
   classifySuperMasterTurnEffort,
