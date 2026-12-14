@@ -75,7 +75,9 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const a = starts().at(-1);
     assert.equal(a.payload.turnProfile, 'super_master_interactive');
     assert.equal((await handleSessionQueue(request({ body: { prompt: 'B', clientItemId: 'b' } }))).status, 201);
-    const steer = await send({ prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', reasoningEffort: 'high' });
+    const steerInput = { prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', reasoningEffort: 'high' };
+    await send(steerInput); // The write committed, but the client did not see its response.
+    const steer = await send(steerInput);
     assert.equal(steer.status, 202);
     assert.equal(steer.jsonBody.queued, true);
     const session = await store.getSession('s');

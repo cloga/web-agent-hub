@@ -98,6 +98,14 @@ export function createInteractiveWrap({ turnId, signal, onRequest }) {
               const closed = CLOSED_FOLLOWUP_LABELS.get(hook?.status);
               const closedId = receiptId(hook?.followupId);
               if (result?.ok === true && closed && closedId) closedReceipts.set(closedId, closed);
+              if (dispatch && result?.ok === true && args.followupOf) {
+                const disposition = result.followupDisposition;
+                const predecessorId = receiptId(disposition?.followupId ?? order?.followupOf?.followupId ?? args.followupOf.followupId);
+                const label = CLOSED_FOLLOWUP_LABELS.get(disposition?.status);
+                if (predecessorId && (label || !closedReceipts.has(predecessorId))) {
+                  closedReceipts.set(predecessorId, label || '状态未确认');
+                }
+              }
               if (handoffWrite) {
                 pendingHandoffs--;
                 const receipt = result?.receipt;
