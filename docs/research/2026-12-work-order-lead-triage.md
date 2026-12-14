@@ -52,4 +52,8 @@ to fence the triage attempt and lease expiry. Verify live ownership again after
 ACL checks and before dispatch, and require it in the delivery/close mutation.
 Replacement workers reuse the same child and turn IDs. `group-chat.test.js`
 injects a fixed write failure before two expired rooms; `lead-triage.test.js`
-checks takeover without stale authorization or receipt writes.
+checks takeover without stale authorization or receipt writes. Pending records
+also use conditional writes ordered by lease expiry, and polling exposes a
+fenced record only once its generation is adopted by a durable delivery receipt.
+`session-outbox.test.js` delays an Azure ETag write across takeover and checks
+that neither the winner's pending record nor its overflow Blob can be replaced.

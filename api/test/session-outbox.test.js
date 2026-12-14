@@ -66,6 +66,36 @@ function azureFixture() {
   return { store, rows, blobs, blobTimes, conflicts: () => conflicts };
 }
 
+test('Azure fences a delayed pending turn write and leaves the winner Blob intact', async (t) => {
+  const { store, blobs, conflicts } = azureFixture();
+  const envelope = (label) => ({ sessionId: 's1', turnId: 't1', payload: { prompt: label.repeat(350000) } });
+  const start = Date.now();
+  const clock = t.mock.method(Date, 'now', () => start);
+  await store.enqueuePendingTurn('host', 't1', { sessionId: 's1', turnId: 't1' });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const update = store.messagesTable.updateEntity.bind(store.messagesTable);
+  t.mock.method(store.messagesTable, 'updateEntity', async (entity, ...args) => {
+    if (entity.dispatchLeaseUntil === start + 10) {
+      entered.resolve();
+      await release.promise;
+    }
+    return update(entity, ...args);
+  });
+  const stale = store.enqueuePendingTurn('host', 't1', envelope('A'), { dispatchLeaseUntil: start + 10 });
+  await Promise.race([stale, entered.promise]);
+  clock.mock.mockImplementation(() => start + 11);
+  try {
+    assert.ok(await store.enqueuePendingTurn('host', 't1', envelope('B'), { dispatchLeaseUntil: start + 20 }));
+  } finally {
+    release.resolve();
+  }
+  assert.equal(await stale, null);
+  assert.equal(conflicts(), 1);
+  assert.equal((await store.getPendingTurn('host', 't1')).envelope.payload.prompt[0], 'B');
+  assert.equal(blobs.size, 1);
+});
+
 for (const size of [16384, 40000, 350000]) {
   test(`immutable Azure outbox round-trips ${size} characters with bounded Table properties and cleans payloads`, async () => {
     const { store, rows, blobs } = azureFixture();

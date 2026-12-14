@@ -266,9 +266,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const turnId = `t_triage_handback_${hash}`;
   const ownsLease = (current) => pending(current)
     && current.triageParentHandbackLeaseUntil === leaseUntil && Date.now() < leaseUntil;
-  const recordDelivery = () => store.mutateWorkOrder(roomId, workOrderId, (current) => ownsLease(current)
+  const recordDelivery = (enqueuedLease = leaseUntil) => store.mutateWorkOrder(roomId, workOrderId, (current) => ownsLease(current)
     ? { patch: { triageParentHandbackAttempt: attempt, triageParentHandbackAt: new Date().toISOString(),
-      triageParentHandbackLeaseUntil: 0 }, result: true } : { abort: true });
+      triageParentHandbackDeliveredLeaseUntil: enqueuedLease, triageParentHandbackLeaseUntil: 0 }, result: true } : { abort: true });
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current)) return false;
@@ -283,13 +283,14 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const { saved: delivered } = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!await authorizeDispatch()) return {};
     if (runner.superMasterCompletedTurns?.[turnId]) return { saved: await recordDelivery() };
-    const activate = async (trigger) => {
+    const activate = async (trigger, enqueuedLease) => {
       if (!await authorizeDispatch()) return null;
       await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
-      return recordDelivery();
+      return recordDelivery(enqueuedLease);
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
-    if (existingTrigger && await store.getPendingTurn(parent.hostId, turnId)) return { saved: await activate(existingTrigger) };
+    const existingPending = existingTrigger && await store.getPendingTurn(parent.hostId, turnId);
+    if (existingPending) return { saved: await activate(existingTrigger, existingPending.dispatchLeaseUntil) };
     const context = await buildRunnerContext(runner);
     if (!context || !await authorizeDispatch()) return {};
     const { policy, recoveryCandidates, handoverContext, ...runnerContext } = context;
@@ -314,6 +315,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     envelope.payload.queueBinding = queueRoutingBinding(runner, envelope);
     let saved;
     const delivery = await dispatch(store, parent.hostId, envelope, { requireDurability: true, authorizeDispatch, registerActive: false,
+      dispatchLeaseUntil: leaseUntil,
       beforeSend: async () => {
         saved = await activate(trigger);
         return Boolean(saved?.result);
@@ -423,9 +425,9 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
       targetWorkOrderRoomId: order.roomId, verificationRunId: sessionId, ifNotExists: true,
     });
   }
-  const markDelivered = () => store.mutateWorkOrder(roomId, workOrderId, (latest) => (
+  const markDelivered = (enqueuedLease = leaseUntil) => store.mutateWorkOrder(roomId, workOrderId, (latest) => (
     ownsLease(latest)
-      ? { patch: { triageDeliveredAttempt: attempt, triageWakeLeaseUntil: 0 } } : { abort: true }
+      ? { patch: { triageDeliveredAttempt: attempt, triageDeliveredLeaseUntil: enqueuedLease, triageWakeLeaseUntil: 0 } } : { abort: true }
   ));
   if (child.archivedAt) {
     return close('自治分诊会话已结束，但没有可核验结果。');
@@ -484,8 +486,10 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   }, { sessionId, turnId, hostId: child.hostId, sessionGroup: sessionGroup(sessionId) });
   const pendingTurn = await store.getPendingTurn(child.hostId, turnId);
   if (!await authorizeDispatch()) return readOrder();
-  const delivery = pendingTurn || await dispatch(store, child.hostId, envelope, { requireDurability: true, authorizeDispatch });
-  if (delivery?.reason !== 'already_delivered' && await authorizeDispatch()) await markDelivered();
+  const delivery = pendingTurn || await dispatch(store, child.hostId, envelope, {
+    requireDurability: true, authorizeDispatch, dispatchLeaseUntil: leaseUntil,
+  });
+  if (delivery?.reason !== 'already_delivered' && await authorizeDispatch()) await markDelivered(pendingTurn?.dispatchLeaseUntil);
   return readOrder();
 }
 

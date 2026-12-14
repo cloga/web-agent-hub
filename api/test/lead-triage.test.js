@@ -7,6 +7,14 @@ const { LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal, parseUnresolvedTriage, pl
 const { classifyWorkOrder, countWorkOrderBuckets } = require('../src/lib/workOrderInbox');
 const { MemoryStore } = require('../src/lib/store');
 const { canAccessContinuation } = require('../src/lib/workOrderContinuation');
+const Module = require('node:module');
+const originalLoad = Module._load;
+Module._load = function (name) {
+  if (name === '@azure/functions') return { app: { http() {} } };
+  return originalLoad.apply(this, arguments);
+};
+const { dispatchTurnStartReliably } = require('../src/functions/sessions');
+Module._load = originalLoad;
 
 test('delivery and additional failures do not replace completed investigations', () => {
   let order = { status: 'failed', roomId: 'sm', workOrderId: 'wo', targetHostIds: ['host-a'] };
@@ -158,6 +166,46 @@ test('only the replacement lease can authorize dispatch or record delivery', asy
   assert.equal(current.triageWakeLeaseUntil, replacement.triageWakeLeaseUntil);
   assert.equal(current.triageDeliveredAttempt || 0, 0);
   assert.equal((await store.getWorkOrder(owner.sessionId, order.workOrderId)).triageDeliveredAttempt, 1);
+});
+
+test('a late pending write from an expired dispatcher cannot replace the winning envelope', async (t) => {
+  const store = new MemoryStore();
+  await store.createSession({ sessionId: 'sm', hostId: 'host', memberId: 'owner', isSuperMaster: true });
+  const order = await store.createWorkOrder('sm', {
+    workOrderId: 'wo_delayed', status: 'failed', dispatchedBySuperMasterSessionId: 'sm',
+  });
+  const { workOrder } = await recordLeadTriage(store, order, { failureKey: 'delay', reason: 'Retry triage.' });
+  const time = Date.parse(workOrder.lastTriagedAt);
+  const clock = t.mock.method(Date, 'now', () => time);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const enqueue = store.enqueuePendingTurn.bind(store);
+  t.mock.method(store, 'enqueuePendingTurn', async (hostId, turnId, envelope, opts) => {
+    if (envelope.payload.testLeaseOwner === 'A') {
+      entered.resolve();
+      await release.promise;
+    }
+    return enqueue(hostId, turnId, envelope, opts);
+  });
+  const wake = (label) => wakeLeadTriage({
+    store, order: workOrder, authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ testLeaseOwner: label }), dispatch: dispatchTurnStartReliably,
+  });
+  const a = wake('A');
+  await Promise.race([a, entered.promise]);
+  clock.mock.mockImplementation(() => time + 120001);
+  let winner;
+  try {
+    winner = await wake('B');
+  } finally {
+    release.resolve();
+  }
+  await a;
+  assert.equal(winner.triageDeliveredAttempt, 1);
+  const pending = await store.getPendingTurn('host', `t_${winner.triageWakeSessionId}`);
+  assert.equal(pending.envelope.payload.testLeaseOwner, 'B');
+  assert.equal(pending.dispatchLeaseUntil, winner.triageDeliveredLeaseUntil);
 });
 
 test('ownerless or expired triage closes without reporting active work or raising an alert', async () => {

@@ -737,7 +737,7 @@ class MemoryStore {
 
   async cleanupQueueOutboxBlobs() {}
 
-  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000 } = {}) {
+  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000, dispatchLeaseUntil = 0 } = {}) {
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId || (envelope && envelope.turnId));
     if (!safeHostId || !safeTurnId || !envelope || typeof envelope !== 'object') return null;
@@ -750,12 +750,18 @@ class MemoryStore {
       sessionId: sanitizeId(envelope.sessionId || ''),
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + boundedTtl).toISOString(),
+      ...(dispatchLeaseUntil ? { dispatchLeaseUntil } : {}),
       envelope,
     };
     let bucket = this.pendingTurns.get(safeHostId);
     if (!bucket) {
       bucket = new Map();
       this.pendingTurns.set(safeHostId, bucket);
+    }
+    if (dispatchLeaseUntil) {
+      const current = bucket.get(safeTurnId);
+      if (now >= dispatchLeaseUntil || (current?.dispatchLeaseUntil || 0) > dispatchLeaseUntil) return null;
+      if (current?.dispatchLeaseUntil === dispatchLeaseUntil) return structuredClone(current);
     }
     bucket.set(safeTurnId, record);
     return { ...record };
@@ -2027,7 +2033,7 @@ class AzureStorageStore {
     }
   }
 
-  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000 } = {}) {
+  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000, dispatchLeaseUntil = 0 } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId || (envelope && envelope.turnId));
@@ -2041,6 +2047,7 @@ class AzureStorageStore {
       sessionId: sanitizeId(envelope.sessionId || ''),
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + boundedTtl).toISOString(),
+      ...(dispatchLeaseUntil ? { dispatchLeaseUntil } : {}),
       envelope,
     };
     const rawJson = JSON.stringify(record);
@@ -2051,10 +2058,12 @@ class AzureStorageStore {
       sessionId: record.sessionId,
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
+      ...(dispatchLeaseUntil ? { dispatchLeaseUntil } : {}),
       ...packed.fields,
     };
     if (packed.mode === 'blob') {
-      const blobKey = `pending-turns/${safeHostId}/${safeTurnId}.json`;
+      const suffix = dispatchLeaseUntil ? `-${dispatchLeaseUntil}-${crypto.randomUUID()}` : '';
+      const blobKey = `pending-turns/${safeHostId}/${safeTurnId}${suffix}.json`;
       const blockBlob = this.blobContainer.getBlockBlobClient(blobKey);
       const buf = Buffer.from(rawJson, 'utf8');
       await blockBlob.uploadData(buf, {
@@ -2062,8 +2071,38 @@ class AzureStorageStore {
       });
       entity.payloadBlobKey = blobKey;
     }
-    await this.messagesTable.upsertEntity(entity, 'Replace');
-    return record;
+    if (!dispatchLeaseUntil) {
+      await this.messagesTable.upsertEntity(entity, 'Replace');
+      return record;
+    }
+    // The pending row has its own ETag: a checked but delayed enqueue cannot replace a newer lease.
+    let matchedLease = false;
+    for (let attempt = 0; attempt < 8 && Date.now() < dispatchLeaseUntil; attempt++) {
+      let existing;
+      try {
+        existing = await this.messagesTable.getEntity(entity.partitionKey, entity.rowKey);
+      } catch (error) {
+        if (error.statusCode !== 404) throw error;
+      }
+      if (Date.now() >= dispatchLeaseUntil || Number(existing?.dispatchLeaseUntil || 0) > dispatchLeaseUntil) break;
+      if (Number(existing?.dispatchLeaseUntil || 0) === dispatchLeaseUntil) {
+        matchedLease = true;
+        break;
+      }
+      try {
+        if (existing) await this.messagesTable.updateEntity(entity, 'Replace', { etag: existing.etag });
+        else await this.messagesTable.createEntity(entity);
+        return record;
+      } catch (error) {
+        if (![409, 412, 404].includes(error.statusCode)) throw error;
+      }
+    }
+    if (entity.payloadBlobKey) await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+    if (Date.now() >= dispatchLeaseUntil) return null;
+    const winner = await this.getPendingTurn(safeHostId, safeTurnId);
+    if (matchedLease) return winner?.dispatchLeaseUntil === dispatchLeaseUntil ? winner : null;
+    if (Number(winner?.dispatchLeaseUntil || 0) > dispatchLeaseUntil) return null;
+    throw new Error('Concurrent pending turn update conflict exceeded retries.');
   }
 
   async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '' } = {}) {

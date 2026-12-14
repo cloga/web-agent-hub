@@ -127,7 +127,7 @@ const HOST_ONLINE_TTL_MS = 90 * 1000;
 const ROOM_TIMELINE_LIST_LIMIT = 500;
 const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 
-async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend } = {}) {
+async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend, dispatchLeaseUntil = 0 } = {}) {
   const safeHostId = sanitizeId(targetHostId);
   envelope = await prepareHostEnvelope(store, safeHostId, envelope);
   const turnId = envelope && envelope.turnId ? String(envelope.turnId) : '';
@@ -159,7 +159,11 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs 
       });
     }
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
-    await store.enqueuePendingTurn(safeHostId, turnId, envelope, { ttlMs });
+    const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, { ttlMs, dispatchLeaseUntil });
+    if (dispatchLeaseUntil) {
+      if (!pending) return { sent: false, reason: 'already_delivered' };
+      envelope = pending.envelope;
+    }
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
   if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };

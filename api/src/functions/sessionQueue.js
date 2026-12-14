@@ -175,10 +175,14 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
 }
 
 async function filterQueuePendingTurns(store, records) {
-  const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
+  const { isLeadTriageHandbackMessage, needsLeadTriageHandback, LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
   const allowed = [];
   for (const record of records) {
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
+    if (session?.sessionRole === LEAD_TRIAGE_ROLE && record.dispatchLeaseUntil) {
+      const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
+      if (order && order.triageDeliveredLeaseUntil !== record.dispatchLeaseUntil) continue;
+    }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
       if (isLeadTriageHandbackMessage(source)) {
@@ -186,6 +190,8 @@ async function filterQueuePendingTurns(store, records) {
         const order = await store.getWorkOrder(meta.roomId, meta.workOrderId);
         // Do not let polling acknowledge an enqueue before the durable handback receipt exists.
         if (needsLeadTriageHandback(order) && Number(order.triageAttempts || 1) === meta.triageAttempts) continue;
+        if (order && record.dispatchLeaseUntil
+          && order.triageParentHandbackDeliveredLeaseUntil !== record.dispatchLeaseUntil) continue;
       }
     }
     const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
