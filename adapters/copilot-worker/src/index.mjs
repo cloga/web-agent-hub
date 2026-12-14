@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { loadCopilotSdk } from './sdkLoader.mjs';
+import { createCopilotProbeReceiver } from './copilotAuthStatus.mjs';
 import { sanitizeRelayText } from './sanitize.mjs';
 
 function readWorkerPackageVersion() {
@@ -14,7 +15,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.79';
+  return '0.2.80';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
@@ -89,6 +90,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const logger = overrides.logger || console;
   const fetchImpl = overrides.fetchImpl || globalThis.fetch;
   let sdkAvailable = false;
+  let loadedSdk;
   let lastHeartbeatSdkAvailable = null;
   let sdkHeartbeatPending = false;
   let bridge = null;
@@ -97,6 +99,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       env, logger, copilotBin: resolvedCopilotBin, workerVersion: COPILOT_WORKER_VERSION,
     });
     if (typeof mod?.CopilotClient !== 'function') throw new Error('Copilot SDK does not export CopilotClient');
+    loadedSdk = mod;
     const becameAvailable = !sdkAvailable;
     sdkAvailable = true;
     if (becameAvailable && bridge && !bridge.stopped) {
@@ -224,6 +227,11 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     ? String(env.COPILOT_WORKER_SESSION_LOCK_DIR || '')
     : (env.NODE_ENV === 'test' ? '' : path.join(os.homedir(), '.copilot', 'web-agent-hub-session-locks'));
 
+  const authProbe = /^https:\/\//i.test(hubUrl) && engine === 'sdk' && typeof runner.checkWorkerAuth === 'function'
+    ? createCopilotProbeReceiver({
+      hubUrl, hostId, hostToken, fetchImpl, logger,
+      check: (signal) => runner.checkWorkerAuth(loadedSdk, workspacesBaseRoot, signal),
+    }) : null;
   bridge = new WebAgentHubBridge({
     hubUrl,
     hostId,
@@ -274,12 +282,18 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       if (url === `${hubUrl.replace(/\/+$/, '')}/api/hosts/heartbeat` && options?.method === 'POST') {
         const body = JSON.parse(options.body);
         lastHeartbeatSdkAvailable = sdkAvailable;
-        body.controlPlane = { ...body.controlPlane, sdkAvailable, readonlyCapable: sdkAvailable };
+        body.controlPlane = { ...body.controlPlane, sdkAvailable, readonlyCapable: sdkAvailable,
+          copilotAuthProbe: Boolean(authProbe) && typeof loadedSdk?.CopilotClient?.prototype?.getAuthStatus === 'function' };
         return fetchImpl(url, { ...options, body: JSON.stringify(body) });
       }
       return fetchImpl(url, options);
     },
   });
+  const handleEnvelope = bridge.handleEnvelope.bind(bridge);
+  bridge.handleEnvelope = async (envelope) => {
+    if (envelope?.type !== 'copilot.auth_probe') return handleEnvelope(envelope);
+    if (!bridge.stopped && !bridge.draining) return authProbe?.receive(envelope);
+  };
   const origSendHeartbeat = bridge.sendHeartbeat.bind(bridge);
   bridge.sendHeartbeat = async (...args) => {
     await origSendHeartbeat(...args);
@@ -304,6 +318,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
 
   const origStop = bridge.stop.bind(bridge);
   bridge.stop = () => {
+    authProbe?.stop();
     stopWatcher();
     origStop();
     return Promise.resolve(runner.stop?.() ?? runner.disposeMcpSessions?.())
