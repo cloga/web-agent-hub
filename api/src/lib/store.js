@@ -16,6 +16,25 @@ const {
   packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable,
 } = require('./tablePayload');
 
+function hasPendingLeaseFence(record) {
+  return Number(record?.dispatchLeaseUntil || 0) > 0 || Number(record?.dispatchLeaseSeq || 0) > 0;
+}
+
+function pendingLeaseCompare(existing, fence) {
+  const exSeq = Number(existing?.dispatchLeaseSeq || 0);
+  const fSeq = Number(fence?.dispatchLeaseSeq || 0);
+  if (exSeq > 0 || fSeq > 0) {
+    if (exSeq !== fSeq) return exSeq > fSeq ? 1 : -1;
+  }
+  const exUntil = Number(existing?.dispatchLeaseUntil || 0);
+  const fUntil = Number(fence?.dispatchLeaseUntil || 0);
+  if (exUntil !== fUntil) return exUntil > fUntil ? 1 : -1;
+  const exTok = String(existing?.dispatchLeaseToken || '');
+  const fTok = String(fence?.dispatchLeaseToken || '');
+  if (exTok && fTok && exTok !== fTok) return 1;
+  return 0;
+}
+
 function omitLegacyHostLimits({ maxRecommendedConcurrency, maxConcurrency, maxConcurrentTurns, loadState, ...host }) {
   return host;
 }
@@ -741,25 +760,46 @@ class MemoryStore {
 
   async cleanupQueueOutboxBlobs() {}
 
-  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000 } = {}) {
+  async enqueuePendingTurn(hostId, turnId, envelope, {
+    ttlMs = 15 * 60 * 1000, dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '',
+  } = {}) {
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId || (envelope && envelope.turnId));
     if (!safeHostId || !safeTurnId || !envelope || typeof envelope !== 'object') return null;
     envelope = await require('./authRouting').prepareHostEnvelope(this, safeHostId, envelope);
     const now = Date.now();
     const boundedTtl = Math.max(30 * 1000, Math.min(7 * 86400000, Number(ttlMs) || 15 * 60 * 1000));
+    const fenced = Number(dispatchLeaseUntil) > 0 || Number(dispatchLeaseSeq) > 0;
     const record = {
       hostId: safeHostId,
       turnId: safeTurnId,
       sessionId: sanitizeId(envelope.sessionId || ''),
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + boundedTtl).toISOString(),
+      ...(Number(dispatchLeaseUntil) > 0 ? { dispatchLeaseUntil: Number(dispatchLeaseUntil) } : {}),
+      ...(Number(dispatchLeaseSeq) > 0 ? { dispatchLeaseSeq: Number(dispatchLeaseSeq) } : {}),
+      ...(dispatchLeaseToken ? { dispatchLeaseToken: String(dispatchLeaseToken) } : {}),
       envelope,
     };
     let bucket = this.pendingTurns.get(safeHostId);
     if (!bucket) {
       bucket = new Map();
       this.pendingTurns.set(safeHostId, bucket);
+    }
+    if (fenced) {
+      const fence = {
+        dispatchLeaseUntil: Number(dispatchLeaseUntil) || 0,
+        dispatchLeaseSeq: Number(dispatchLeaseSeq) || 0,
+        dispatchLeaseToken: String(dispatchLeaseToken || ''),
+      };
+      if (fence.dispatchLeaseUntil > 0 && now >= fence.dispatchLeaseUntil) return null;
+      const current = bucket.get(safeTurnId);
+      if (current) {
+        if (current.ackedAt) return null;
+        const cmp = pendingLeaseCompare(current, fence);
+        if (cmp > 0) return null;
+        if (cmp === 0) return structuredClone(current);
+      }
     }
     bucket.set(safeTurnId, record);
     return { ...record };
@@ -777,6 +817,7 @@ class MemoryStore {
         bucket.delete(tid);
         continue;
       }
+      if (rec.ackedAt) continue;
       if (!sessionId || rec.sessionId === sessionId) out.push({ ...rec });
     }
     out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
@@ -787,7 +828,7 @@ class MemoryStore {
   async getPendingTurn(hostId, turnId) {
     const bucket = this.pendingTurns.get(sanitizeId(hostId));
     const record = bucket && bucket.get(sanitizeId(turnId));
-    return record && Date.parse(record.expiresAt) > Date.now() ? structuredClone(record) : null;
+    return record && !record.ackedAt && Date.parse(record.expiresAt) > Date.now() ? structuredClone(record) : null;
   }
 
   async ackPendingTurn(hostId, turnId) {
@@ -796,6 +837,22 @@ class MemoryStore {
     if (!safeHostId || !safeTurnId) return false;
     const bucket = this.pendingTurns.get(safeHostId);
     if (!bucket) return false;
+    const existing = bucket.get(safeTurnId);
+    if (!existing || existing.ackedAt) return false;
+    if (hasPendingLeaseFence(existing)) {
+      bucket.set(safeTurnId, {
+        hostId: safeHostId,
+        turnId: safeTurnId,
+        sessionId: '',
+        createdAt: existing.createdAt,
+        expiresAt: existing.expiresAt,
+        ...(Number(existing.dispatchLeaseUntil || 0) > 0 ? { dispatchLeaseUntil: Number(existing.dispatchLeaseUntil) } : {}),
+        ...(Number(existing.dispatchLeaseSeq || 0) > 0 ? { dispatchLeaseSeq: Number(existing.dispatchLeaseSeq) } : {}),
+        ...(existing.dispatchLeaseToken ? { dispatchLeaseToken: String(existing.dispatchLeaseToken) } : {}),
+        ackedAt: new Date().toISOString(),
+      });
+      return true;
+    }
     return bucket.delete(safeTurnId);
   }
 
@@ -2088,7 +2145,21 @@ class AzureStorageStore {
     }
   }
 
-  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000 } = {}) {
+  async _readPendingTurnEntity(entity) {
+    if (!entity || entity.ackedAt || !(Date.parse(entity.expiresAt) > Date.now())) return null;
+    const packed = unpackMessagePayloadFromTable(entity);
+    let json = packed.json;
+    if (packed.mode === 'blob' && packed.blobKey) {
+      json = (await this.blobContainer.getBlockBlobClient(packed.blobKey).downloadToBuffer()).toString('utf8');
+    }
+    if (!json) return null;
+    const record = JSON.parse(json);
+    return Date.parse(record.expiresAt) > Date.now() ? record : null;
+  }
+
+  async enqueuePendingTurn(hostId, turnId, envelope, {
+    ttlMs = 15 * 60 * 1000, dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '',
+  } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId || (envelope && envelope.turnId));
@@ -2096,12 +2167,21 @@ class AzureStorageStore {
     envelope = await require('./authRouting').prepareHostEnvelope(this, safeHostId, envelope);
     const now = Date.now();
     const boundedTtl = Math.max(30 * 1000, Math.min(7 * 86400000, Number(ttlMs) || 15 * 60 * 1000));
+    const fence = {
+      dispatchLeaseUntil: Number(dispatchLeaseUntil) || 0,
+      dispatchLeaseSeq: Number(dispatchLeaseSeq) || 0,
+      dispatchLeaseToken: String(dispatchLeaseToken || ''),
+    };
+    const fenced = hasPendingLeaseFence(fence);
     const record = {
       hostId: safeHostId,
       turnId: safeTurnId,
       sessionId: sanitizeId(envelope.sessionId || ''),
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + boundedTtl).toISOString(),
+      ...(fence.dispatchLeaseUntil > 0 ? { dispatchLeaseUntil: fence.dispatchLeaseUntil } : {}),
+      ...(fence.dispatchLeaseSeq > 0 ? { dispatchLeaseSeq: fence.dispatchLeaseSeq } : {}),
+      ...(fence.dispatchLeaseToken ? { dispatchLeaseToken: fence.dispatchLeaseToken } : {}),
       envelope,
     };
     const rawJson = JSON.stringify(record);
@@ -2112,10 +2192,14 @@ class AzureStorageStore {
       sessionId: record.sessionId,
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
+      ...(fence.dispatchLeaseUntil > 0 ? { dispatchLeaseUntil: fence.dispatchLeaseUntil } : {}),
+      ...(fence.dispatchLeaseSeq > 0 ? { dispatchLeaseSeq: fence.dispatchLeaseSeq } : {}),
+      ...(fence.dispatchLeaseToken ? { dispatchLeaseToken: fence.dispatchLeaseToken } : {}),
       ...packed.fields,
     };
     if (packed.mode === 'blob') {
-      const blobKey = `pending-turns/${safeHostId}/${safeTurnId}.json`;
+      const suffix = fenced ? `-${fence.dispatchLeaseSeq || fence.dispatchLeaseUntil}-${crypto.randomUUID()}` : '';
+      const blobKey = `pending-turns/${safeHostId}/${safeTurnId}${suffix}.json`;
       const blockBlob = this.blobContainer.getBlockBlobClient(blobKey);
       const buf = Buffer.from(rawJson, 'utf8');
       await blockBlob.uploadData(buf, {
@@ -2123,8 +2207,74 @@ class AzureStorageStore {
       });
       entity.payloadBlobKey = blobKey;
     }
-    await this.messagesTable.upsertEntity(entity, 'Replace');
-    return record;
+    if (!fenced) {
+      await this.messagesTable.upsertEntity(entity, 'Replace');
+      return record;
+    }
+    const leaseExpired = () => fence.dispatchLeaseUntil > 0 && Date.now() >= fence.dispatchLeaseUntil;
+    let matchedLease = false;
+    for (let attempt = 0; attempt < 8 && !leaseExpired(); attempt++) {
+      let existing;
+      try {
+        existing = await this.messagesTable.getEntity(entity.partitionKey, entity.rowKey);
+      } catch (error) {
+        if (error.statusCode !== 404) throw error;
+      }
+      if (leaseExpired()) break;
+      if (existing) {
+        if (existing.ackedAt) break;
+        const cmp = pendingLeaseCompare(existing, fence);
+        if (cmp > 0) break;
+        if (cmp === 0) {
+          matchedLease = true;
+          break;
+        }
+      }
+      try {
+        if (existing) await this.messagesTable.updateEntity(entity, 'Replace', { etag: existing.etag });
+        else await this.messagesTable.createEntity(entity);
+        return record;
+      } catch (error) {
+        if ([409, 412, 404].includes(error.statusCode)) continue;
+        let current = null;
+        let readOk = false;
+        try {
+          current = await this.messagesTable.getEntity(entity.partitionKey, entity.rowKey);
+          readOk = true;
+        } catch (readErr) {
+          if (readErr.statusCode === 404) readOk = true;
+        }
+        if (readOk && current && pendingLeaseCompare(current, fence) === 0) {
+          if (entity.payloadBlobKey && current.payloadBlobKey !== entity.payloadBlobKey) {
+            await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists().catch(() => {});
+          }
+          if (current.ackedAt) return null;
+          return (await this._readPendingTurnEntity(current)) || record;
+        }
+        if (readOk && entity.payloadBlobKey && current?.payloadBlobKey !== entity.payloadBlobKey) {
+          await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists().catch(() => {});
+        }
+        throw error;
+      }
+    }
+    let latestEntity = null;
+    let latestReadOk = false;
+    try {
+      latestEntity = await this.messagesTable.getEntity(entity.partitionKey, entity.rowKey);
+      latestReadOk = true;
+    } catch (readErr) {
+      if (readErr.statusCode === 404) latestReadOk = true;
+    }
+    if (entity.payloadBlobKey && latestReadOk && latestEntity?.payloadBlobKey !== entity.payloadBlobKey) {
+      await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists().catch(() => {});
+    }
+    if (matchedLease) {
+      if (!latestEntity || latestEntity.ackedAt || pendingLeaseCompare(latestEntity, fence) !== 0) return null;
+      return this._readPendingTurnEntity(latestEntity);
+    }
+    if (leaseExpired()) return null;
+    if (latestEntity && (latestEntity.ackedAt || pendingLeaseCompare(latestEntity, fence) > 0)) return null;
+    throw new Error('Concurrent pending turn update conflict exceeded retries.');
   }
 
   async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '' } = {}) {
@@ -2142,6 +2292,7 @@ class AzureStorageStore {
         expiredRowKeys.push(entity.rowKey);
         continue;
       }
+      if (entity.ackedAt) continue;
       try {
         const unpacked = unpackMessagePayloadFromTable(entity);
         let raw = unpacked.json;
@@ -2177,15 +2328,7 @@ class AzureStorageStore {
       if (error.statusCode === 404) return null;
       throw error;
     }
-    if (!(Date.parse(entity.expiresAt) > Date.now())) return null;
-    const packed = unpackMessagePayloadFromTable(entity);
-    let json = packed.json;
-    if (packed.mode === 'blob') {
-      json = (await this.blobContainer.getBlockBlobClient(packed.blobKey).downloadToBuffer()).toString('utf8');
-    }
-    if (!json) return null;
-    const record = JSON.parse(json);
-    return Date.parse(record.expiresAt) > Date.now() ? record : null;
+    return this._readPendingTurnEntity(entity);
   }
 
   async ackPendingTurn(hostId, turnId) {
@@ -2193,13 +2336,49 @@ class AzureStorageStore {
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId);
     if (!safeHostId || !safeTurnId) return false;
-    try {
-      await this.messagesTable.deleteEntity(`pendingTurn:${safeHostId}`, safeTurnId);
-      return true;
-    } catch (error) {
-      if (error.statusCode === 404) return false;
-      throw error;
+    const pk = `pendingTurn:${safeHostId}`;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      let existing;
+      try {
+        existing = await this.messagesTable.getEntity(pk, safeTurnId);
+      } catch (error) {
+        if (error.statusCode === 404) return false;
+        throw error;
+      }
+      if (existing.ackedAt) return false;
+      if (hasPendingLeaseFence(existing)) {
+        const tombstone = {
+          partitionKey: pk,
+          rowKey: safeTurnId,
+          sessionId: '',
+          createdAt: existing.createdAt || new Date().toISOString(),
+          expiresAt: existing.expiresAt || new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+          ...(Number(existing.dispatchLeaseUntil || 0) > 0 ? { dispatchLeaseUntil: Number(existing.dispatchLeaseUntil) } : {}),
+          ...(Number(existing.dispatchLeaseSeq || 0) > 0 ? { dispatchLeaseSeq: Number(existing.dispatchLeaseSeq) } : {}),
+          ...(existing.dispatchLeaseToken ? { dispatchLeaseToken: String(existing.dispatchLeaseToken) } : {}),
+          ackedAt: new Date().toISOString(),
+        };
+        try {
+          await this.messagesTable.updateEntity(tombstone, 'Replace', { etag: existing.etag });
+          if (existing.payloadBlobKey) {
+            await this.blobContainer.getBlockBlobClient(existing.payloadBlobKey).deleteIfExists().catch(() => {});
+          }
+          return true;
+        } catch (error) {
+          if (error.statusCode === 404) return false;
+          if (error.statusCode === 412) continue;
+          throw error;
+        }
+      }
+      try {
+        await this.messagesTable.deleteEntity(pk, safeTurnId);
+        return true;
+      } catch (error) {
+        if (error.statusCode === 404) return false;
+        throw error;
+      }
     }
+    throw new Error('Concurrent pending turn ack conflict exceeded retries.');
   }
 
   async deletePendingTurnsForSession(hostId, sessionId) {

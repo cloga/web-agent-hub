@@ -151,18 +151,25 @@ const HOST_ONLINE_TTL_MS = 90 * 1000;
 const ROOM_TIMELINE_LIST_LIMIT = 500;
 const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 
-async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend } = {}) {
+async function dispatchTurnStartReliably(store, targetHostId, envelope, {
+  ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend,
+  dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '',
+} = {}) {
   const safeHostId = sanitizeId(targetHostId);
   envelope = await prepareHostEnvelope(store, safeHostId, envelope);
   const turnId = envelope && envelope.turnId ? String(envelope.turnId) : '';
   if (requireDurability && (!safeHostId || !turnId || typeof store?.enqueuePendingTurn !== 'function')) {
     throw new Error('Verification dispatch requires a valid durable pending-turn queue.');
   }
+  const fenced = Number(dispatchLeaseUntil) > 0 || Number(dispatchLeaseSeq) > 0;
   if (store && typeof store.enqueuePendingTurn === 'function' && safeHostId && turnId) {
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     if (registerActive) {
       const savedBinding = envelope.payload?.queueBinding;
-      await store.mutateSession(envelope.sessionId, (latest) => {
+      const { result: registered } = await store.mutateSession(envelope.sessionId, async (latest) => {
+        if (fenced && (latest.archivedAt || latest.superMasterCompletedTurns?.[turnId]
+          || (Number(dispatchLeaseUntil) > 0 && Date.now() >= Number(dispatchLeaseUntil))
+          || (authorizeDispatch && await authorizeDispatch() === false))) return { abort: true };
         envelope = { ...envelope, payload: {
           ...envelope.payload, queueManaged: true,
           queueBinding: savedBinding || require('../lib/sessionQueue').queueRoutingBinding(latest, envelope),
@@ -179,11 +186,18 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs 
             createdAt: latest.queueActiveTurns?.[turnId]?.createdAt || new Date().toISOString(),
             ...(serverVerifierRunId ? { serverVerifierRunId } : {}),
           },
-        } } };
+        } }, result: true };
       });
+      if (fenced && !registered) return { sent: false, reason: 'already_delivered' };
     }
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
-    await store.enqueuePendingTurn(safeHostId, turnId, envelope, { ttlMs });
+    const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, {
+      ttlMs, dispatchLeaseUntil, dispatchLeaseSeq, dispatchLeaseToken,
+    });
+    if (fenced) {
+      if (!pending) return { sent: false, reason: 'already_delivered' };
+      envelope = pending.envelope;
+    }
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
   if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };

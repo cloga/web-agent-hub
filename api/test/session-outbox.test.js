@@ -121,9 +121,13 @@ for (const size of [16384, 40000, 350000]) {
 
 test('Azure outbox never converts unavailable storage or missing Blob payloads into a successful read', async () => {
   const { store } = azureFixture();
+  const origGetEntity = store.messagesTable.getEntity.bind(store.messagesTable);
   store.messagesTable.getEntity = async () => { throw Object.assign(new Error('unavailable'), { statusCode: 503 }); };
   await assert.rejects(store.getQueueOutbox('s', 'out'), /unavailable/);
   await assert.rejects(store.deleteQueueOutbox('s', 'out'), /unavailable/);
+  await assert.rejects(store.ackPendingTurn('host', 'turn'), /unavailable/);
+  store.messagesTable.getEntity = origGetEntity;
+  await store.enqueuePendingTurn('host', 'turn', { sessionId: 's', turnId: 'turn', payload: {} });
   store.messagesTable.deleteEntity = async () => { throw Object.assign(new Error('pending delete unavailable'), { statusCode: 503 }); };
   await assert.rejects(store.ackPendingTurn('host', 'turn'), /pending delete unavailable/);
 });
@@ -475,4 +479,3 @@ test('recoverHostQueues throttles global blob cleanup and skips idle stale sessi
   assert.equal(globalBlobCleanups, 2);
   assert.equal(sessionListOutboxCalls, 2);
 });
-

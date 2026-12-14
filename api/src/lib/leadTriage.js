@@ -431,12 +431,17 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
       || latest.triageAttempts !== attempt
       || latest.stoppedAt || latest.humanResolvedAt || latest.supersededBy || latest.pendingHumanApproval
       || latest.triageDeliveredAttempt >= attempt || Number(latest.triageWakeLeaseUntil) > now) return { abort: true };
+    const leaseSeq = Number(latest.triageWakeLeaseSeq || 0) + 1;
     return {
-      patch: { triageWakeLeaseUntil: leaseUntil, triageWakeLeaseToken: leaseToken, triageWakeSessionId: sessionId },
-      result: { claimed: true },
+      patch: {
+        triageWakeLeaseUntil: leaseUntil, triageWakeLeaseSeq: leaseSeq,
+        triageWakeLeaseToken: leaseToken, triageWakeSessionId: sessionId,
+      },
+      result: { claimed: true, leaseSeq },
     };
   });
   if (!claimed.result?.claimed) return claimed.workOrder;
+  const leaseSeq = claimed.result.leaseSeq;
 
   const leaseStillValid = () => Date.now() < leaseUntil;
   const ownsLease = (latest) => Boolean(
@@ -446,6 +451,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     && latest.triageAttempts === attempt
     && latest.triageWakeSessionId === sessionId
     && latest.triageWakeLeaseUntil === leaseUntil
+    && Number(latest.triageWakeLeaseSeq || 0) === leaseSeq
     && latest.triageWakeLeaseToken === leaseToken
     && !(Number(latest.triageDeliveredAttempt) >= attempt)
     && !latest.stoppedAt && !latest.humanResolvedAt && !latest.supersededBy
@@ -466,7 +472,8 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
       : { abort: true }
   ));
   const releaseLease = () => store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
-    latest?.triageWakeLeaseUntil === leaseUntil && latest?.triageWakeLeaseToken === leaseToken
+    latest?.triageWakeLeaseUntil === leaseUntil && Number(latest?.triageWakeLeaseSeq || 0) === leaseSeq
+      && latest?.triageWakeLeaseToken === leaseToken
       ? { patch: { triageWakeLeaseUntil: 0, triageWakeLeaseToken: '' } }
       : { abort: true }
   ));
@@ -553,7 +560,10 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     }
     const existingPending = await store.getPendingTurn(child.hostId, turnId);
     const delivery = existingPending
-      || await dispatch(store, child.hostId, envelope, { requireDurability: true, authorizeDispatch });
+      || await dispatch(store, child.hostId, envelope, {
+        requireDurability: true, authorizeDispatch,
+        dispatchLeaseUntil: leaseUntil, dispatchLeaseSeq: leaseSeq, dispatchLeaseToken: leaseToken,
+      });
     if (delivery?.reason !== 'already_delivered' && delivery?.reason !== 'unauthorized') {
       const marked = await markDelivered();
       delivered = Boolean(marked?.result);
