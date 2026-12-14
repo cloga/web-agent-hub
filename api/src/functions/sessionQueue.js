@@ -304,7 +304,7 @@ async function submitSessionTurn(store, sessionId, member, body, options) {
 
 const TURN_ID_EPOCH_RE = /^t_(\d{13})_/;
 
-function resolveActiveTurnTimestampMs(turnId, turn) {
+function resolveActiveTurnCreationMs(turnId, turn) {
   const created = turn?.createdAt ? Date.parse(turn.createdAt) : NaN;
   if (Number.isFinite(created)) return created;
   const match = TURN_ID_EPOCH_RE.exec(String(turnId || ''));
@@ -315,8 +315,8 @@ function isPriorDirectOrphan(otherTurnId, otherTurn, parentTurnId, parentTurn) {
   if (!otherTurn || !parentTurn) return false;
   if (otherTurn.cancelRequestedAt) return false;
   if (otherTurn.parentTurnIds?.includes(parentTurnId)) return false;
-  const otherTs = resolveActiveTurnTimestampMs(otherTurnId, otherTurn);
-  const parentTs = resolveActiveTurnTimestampMs(parentTurnId, parentTurn);
+  const otherTs = resolveActiveTurnCreationMs(otherTurnId, otherTurn);
+  const parentTs = resolveActiveTurnCreationMs(parentTurnId, parentTurn);
   if (Number.isFinite(otherTs) && Number.isFinite(parentTs)) {
     return otherTs < parentTs;
   }
@@ -483,6 +483,10 @@ async function recoverHostQueues(store, hostId, {
         const sessionListedActive = activeSessionSet !== null && activeSessionSet.has(session.sessionId);
         const sessionIdle = activeSessionSet !== null ? !sessionListedActive : Boolean(idle);
         const activeForHost = Object.entries(session.queueActiveTurns || {}).filter(([, turn]) => turn.hostId === hostId);
+        const order = activeForHost.length && session.workOrderRoomId && session.workOrderId
+          ? await store.getWorkOrder(session.workOrderRoomId, session.workOrderId) : null;
+        const hasOrdinaryAppends = order?.appends?.some((append) => !append?.rework && isActiveAppend(append)
+          && findBoundAppend(order, hostId, session.sessionId, append.turnId) === append);
         for (const [turnId, turn] of activeForHost) {
           if (turn.idleObservedAt && (!sessionIdle || activeTurnSet?.has(turnId))) {
             await store.mutateSession(session.sessionId, (latest) => {
@@ -558,8 +562,11 @@ async function recoverHostQueues(store, hostId, {
           if (receipts.has(turnId) || turn.cancelRequestedAt || turn.parentTurnIds?.length) continue;
           if (outboxTurnIds.has(turnId)) continue;
           if (activeTurnSet && activeTurnSet.has(turnId)) continue;
+          if (hasOrdinaryAppends && (order.nodes?.[hostId]?.turnId === turnId
+            || findBoundAppend(order, hostId, session.sessionId, turnId))) continue;
           if (await store.getPendingTurn(hostId, turnId)) continue;
-          const turnTs = resolveActiveTurnTimestampMs(turnId, turn);
+          const delivered = Date.parse(turn.deliveredAt || '');
+          const turnTs = Number.isFinite(delivered) ? delivered : resolveActiveTurnCreationMs(turnId, turn);
           const idleConfirmed = sessionIdle && (
             !Number.isFinite(turnTs) || (now - turnTs) >= orphanIdleGraceMs
           );

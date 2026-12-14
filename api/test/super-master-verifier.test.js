@@ -1857,7 +1857,8 @@ async function appendDispatchFixture(t) {
     params: { sessionId },
     body: { turnId, role: 'system', status: 'failed', content: 'Synthetic runner failure.' },
   }));
-  return { ...f, append, fail, readOrder: () => f.store.getWorkOrder(roomId, workOrderId) };
+  const action = (handler) => handler(request({ headers: { cookie: cookie() }, params: { sessionId: roomId, workOrderId } }));
+  return { ...f, append, fail, action, readOrder: () => f.store.getWorkOrder(roomId, workOrderId) };
 }
 
 for (const permanent of [false, true]) {
@@ -1917,6 +1918,68 @@ test('a committed append pending write with a lost response is not redelivered o
   assert.equal((await f.fail(a.turnId)).status, 201);
   assert.equal((await f.readOrder()).appends[1].status, 'running');
   assert.deepEqual(visibleBeforeConfirmation, [[]]);
+});
+
+test('stale heartbeat cannot stand in for the preceding append receipt', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const a = (await f.append('a')).jsonBody.append;
+  const enqueue = t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('injected before pending write'); });
+  await assert.rejects(f.append('b'), /injected before pending write/);
+  enqueue.mock.restore();
+  f.store.hosts.get('worker').lastSeenAt = '2000-01-01T00:00:00Z';
+  assert.equal((await f.action(sessions.handleGetWorkOrder)).status, 200);
+  await sessionQueue.recoverHostQueues(f.store, 'worker', { idle: true, now: Date.now() + 10 ** 10 });
+  const before = await f.readOrder();
+  assert.deepEqual(before.appends.map(({ status }) => status), ['running', 'queued']);
+  assert.equal((await f.store.listMessages(f.execution.sessionId, 20))
+    .some((message) => message.turnId === a.turnId && ['assistant', 'system'].includes(message.role)), false);
+  assert.equal((await f.fail(a.turnId)).status, 201);
+  assert.equal((await f.readOrder()).appends[1].status, 'running');
+});
+
+for (const legacy of [false, true]) {
+  test(`ambiguous ${legacy ? 'legacy' : 'expired'} pending delivery cannot be promoted or replayed`, async (t) => {
+    const f = await appendDispatchFixture(t);
+    const a = (await f.append('a')).jsonBody.append;
+    const b = (await f.append('b')).jsonBody.append;
+    const { roomId, workOrderId } = f.workOrder;
+    if (legacy) {
+      await f.store.mutateWorkOrder(roomId, workOrderId, (order) => {
+        const { dispatchGeneration, dispatchStatus, ...legacyAppend } = order.appends[1];
+        return { patch: { appends: [order.appends[0], legacyAppend] } };
+      });
+    }
+    f.store.pendingTurns.get('worker').get(b.turnId).expiresAt = '2000-01-01T00:00:00Z';
+    const sends = () => f.network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === b.turnId).length;
+    assert.equal((await f.fail(a.turnId)).status, 201);
+    const after = await f.readOrder();
+    assert.equal(after.appends[1].status, 'queued');
+    assert.match(after.appends[1].error, /delivery unconfirmed.*Stop/i);
+    assert.equal(sends(), 1);
+    assert.equal((await f.fail(b.turnId)).status, 201);
+    assert.equal((await f.readOrder()).appends[1].status, 'failed');
+  });
+}
+
+test('explicit retry retires superseded live appends without recording execution failure', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const a = (await f.append('a')).jsonBody.append;
+  const b = (await f.append('b')).jsonBody.append;
+  assert.equal((await f.fail(a.turnId)).status, 201);
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.updateSession(roomId, { kind: 'room', isSuperMaster: false, participants: ['worker'] });
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+    nodes: { worker: { ...order.nodes.worker, status: 'failed' } }, configSnapshot: { executionMode: 'autopilot' },
+  } }));
+  assert.equal((await f.action(sessions.handleRetryWorkOrder)).status, 202);
+  const retried = await f.readOrder();
+  assert.equal(retried.batchAttempt, 2);
+  assert.equal(retried.nodes.worker.status, 'running');
+  assert.equal(retried.appends[1].status, 'blocked');
+  assert.equal(retried.appends[1].receiptMessageId, undefined);
+  assert.equal((await f.fail(b.turnId)).status, 201);
+  assert.equal((await f.fail(retried.nodes.worker.turnId, retried.nodes.worker.execSessionId)).status, 201);
+  assert.equal((await f.readOrder()).status, 'failed');
 });
 
 for (const fence of ['same', 'generation', 'binding']) {

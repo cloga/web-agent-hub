@@ -26,14 +26,16 @@ function nextQueuedAppend(order, appends, hostId, sessionId, nodeSettled = false
   const sameExecution = (a) => a && currentAppendGeneration(order, a)
     && appendTarget(order, a).hostId === hostId && appendTarget(order, a).sessionId === sessionId;
   const queued = appends.find((a) => sameExecution(a) && a.status === 'queued');
+  const nodeStatus = order.nodes[hostId]?.status;
   if (!queued || appends.some((a) => sameExecution(a) && a.status === 'running')
-    || (!nodeSettled && order.nodes[hostId]?.status === 'running')) return null;
+    || (!nodeSettled && (nodeStatus === 'running' || (!queued.rework && ['offline', 'timed_out'].includes(nodeStatus))))) return null;
   return queued;
 }
 
-function promoteQueuedAppend(order, appends, hostId, sessionId, startedAt, nodeSettled = false) {
+function promoteQueuedAppend(order, appends, hostId, sessionId, startedAt, { nodeSettled = false, confirmedTurnId } = {}) {
   const queued = nextQueuedAppend(order, appends, hostId, sessionId, nodeSettled);
-  if (!queued || (queued.dispatchStatus !== 'queued' && (queued.execSessionId || queued.dispatchStatus))) return null;
+  if (!queued || queued.dispatchStatus === 'pending') return null;
+  if (queued.execSessionId && !queued.rework && queued.turnId !== confirmedTurnId) return null;
   const running = { ...queued, status: 'running', startedAt: queued.startedAt || startedAt };
   appends[appends.indexOf(queued)] = running;
   return running;
@@ -121,7 +123,7 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, { dispatc
   const isolatedFailure = Boolean(acceptedDelivery && outcome.status !== 'completed' && !targetAppend.rework);
   appends[index] = { ...targetAppend, ...outcome, ...(isolatedFailure ? { isolatedFailure: true } : {}),
     ...(dispatchFailed ? { dispatchStatus: 'failed' } : {}) };
-  const running = promoteQueuedAppend(order, appends, hostId, sessionId, message.createdAt, !targetAppend.execSessionId)
+  const running = promoteQueuedAppend(order, appends, hostId, sessionId, message.createdAt, { nodeSettled: !targetAppend.execSessionId })
     || appends.find((a) => a?.status === 'running' && a === findBoundAppend(order, hostId, sessionId, a.turnId));
   // Rows dispatched before append identity was stored still encode the active turn on the node.
   if (!targetAppend.execSessionId && !isolatedFailure) {
