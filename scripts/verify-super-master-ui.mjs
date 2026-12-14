@@ -21,7 +21,8 @@ export async function verifyMcpSourceFailureUi(evaluate, viewport) {
     try {
       check(row.querySelector('.sm-source-quote').textContent.includes('First answer retained'), 'success receipt preserved');
       check(row.textContent.includes('Failed host') && row.textContent.includes('synthetic-service')
-        && !row.textContent.includes('sign-in required'), 'structured failure, not free text, identifies the failed source');
+        && row.textContent.includes('MCP 不可用') && !/sign-in required|未登录/.test(row.textContent),
+        'missing inventory renders no claim that login is required');
       const hint = row.querySelector('.sm-source-diagnosis button');
       check(row.querySelectorAll('button').length === 1 && hint.offsetHeight >= 36, 'only a touch-sized local action');
       check(row.scrollWidth <= row.clientWidth + 1, 'MCP source card fits viewport');

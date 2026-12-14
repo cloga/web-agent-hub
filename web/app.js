@@ -9360,7 +9360,7 @@
     const s = String(status || '').toLowerCase();
     if (s === 'ok') return { label: '正常回执', cls: 'is-ok' };
     if (s === 'offline') return { label: '离线', cls: 'is-warn' };
-    if (s === 'mcp_unavailable') return { label: 'MCP 未登录', cls: 'is-warn' };
+    if (s === 'mcp_unavailable') return { label: 'MCP 不可用', cls: 'is-warn' };
     if (s === 'timeout') return { label: '超时未回执', cls: 'is-warn' };
     if (s === 'forbidden') return { label: '无权限', cls: 'is-err' };
     return { label: '异常', cls: 'is-err' };
