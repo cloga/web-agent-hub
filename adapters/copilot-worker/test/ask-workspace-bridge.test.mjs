@@ -89,7 +89,7 @@ test('_handleSuperMasterAsk resolves registered workspace, forwards workspaceId 
   await t.test('multi-repository scoped ask isolates sessions and suppresses partial answers after revocation', async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-scoped-ask-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const workspaceTree = Array.from({ length: 8 }, (_unused, i) => `repo-${i}-${'x'.repeat(70)}`).map((name) => {
+    const workspaceTree = Array.from({ length: 8 }, (_unused, i) => `repo-${i}-${'x'.repeat(96)}`).map((name) => {
       const workspace = path.join(root, name);
       fs.mkdirSync(workspace);
       fs.writeFileSync(path.join(workspace, 'data.txt'), name);
@@ -122,17 +122,20 @@ test('_handleSuperMasterAsk resolves registered workspace, forwards workspaceId 
     const payload = {
       runId: 'scoped-run', deadlineAt: new Date(Date.now() + 20000).toISOString(),
       allowWrite: false, member: { memberId: 'owner', role: 'owner' },
-      workspaceScopes: workspaceTree.map(({ workspaceId, path: workspace }) => ({
-        workspaceId, paths: ['data.txt'], prompt: workspaceId,
-        fingerprint: crypto.createHash('sha256').update(JSON.stringify([workspaceId, workspace, ''])).digest('hex'),
-      })),
+      workspaceScopes: workspaceTree.map(({ workspaceId, path: workspace }) => {
+        const catalogId = workspaceId.slice(0, 80);
+        return {
+          workspaceId: catalogId, paths: ['data.txt'], prompt: workspaceId,
+          fingerprint: crypto.createHash('sha256').update(JSON.stringify([catalogId, workspace, ''])).digest('hex'),
+        };
+      }),
     };
     await bridge._handleSuperMasterAsk({ payload });
     assert.equal(replies.at(-1).status, 'ok');
     assert.equal(new Set(calls.map(({ sessionId }) => sessionId)).size, 8);
     assert.deepEqual(calls.map(({ workspaceDir }) => workspaceDir), workspaceTree.map((ws) => ws.path));
     assert.ok(replies.at(-1).answer.length <= 1200);
-    assert.deepEqual(replies.at(-1).answer.split('\n\n').map((line) => line.split(':')[0]), workspaceTree.map((ws) => ws.workspaceId));
+    assert.deepEqual(replies.at(-1).answer.split('\n\n').map((line) => line.split(':')[0]), workspaceTree.map((ws) => ws.workspaceId.slice(0, 80)));
     allowedRequests = 1;
     await bridge._handleSuperMasterAsk({ payload });
     assert.equal(calls.length, 9);

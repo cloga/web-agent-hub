@@ -414,14 +414,14 @@ test('automatic multi-repository dispatch sends isolated prompts and rejects rev
   assert.equal((await handleSuperMasterRunScope(hostRequest())).status, 200);
   const mutate = store.mutateSuperMasterRun.bind(store);
   let revoked = false;
-  t.mock.method(store, 'mutateSuperMasterRun', async (...args) => {
-    const result = await mutate(...args);
-    if (!revoked && result?.results.some((r) => r.status === 'pending' && r.pendingReply?.receipt)) {
+  t.mock.method(store, 'mutateSuperMasterRun', (runId, mutator, options) => mutate(runId, async (current) => {
+    const next = await mutator(current);
+    if (!revoked && next?.results.some((r) => r.status === 'pending' && r.pendingReply?.promote)) {
       revoked = true;
       await store.saveAgentNode({ ...node, hiddenWorkspaces: { kid: ['first', 'hidden'] } });
     }
-    return result;
-  });
+    return next;
+  }, options));
   const reply = await handleSuperMasterRunReply(hostRequest({ status: 'ok', answer: 'synthetic private answer' }));
   assert.equal(revoked, true);
   assert.equal(reply.jsonBody.status, 'failed');
@@ -429,4 +429,5 @@ test('automatic multi-repository dispatch sends isolated prompts and rejects rev
   const run = await store.getSuperMasterRun(dispatched.jsonBody.runId);
   assert.equal(run.results[0].status, 'failed');
   assert.equal(run.results[0].answer, '');
+  assert.doesNotMatch(JSON.stringify(dispatchedEnvelopes), /synthetic private answer/);
 });

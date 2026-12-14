@@ -3122,10 +3122,11 @@ export class WebAgentHubBridge {
         const access = await this._hubApiRequest('GET', `${url}/scope`, null, { signal });
         if (!access.ok || access.data?.ok !== true) throw new Error('The authorized ask workspace scope is no longer available.');
         const tree = await this.getWorkspaceTree?.();
-        const matches = Array.isArray(tree) ? tree.filter((ws) => String(ws.workspaceId) === scope.workspaceId) : [];
+        const catalogId = (ws) => String(ws?.workspaceId || '').trim().slice(0, 80);
+        const matches = Array.isArray(tree) ? tree.filter((ws) => catalogId(ws) === scope.workspaceId) : [];
         const ws = matches.length === 1 ? matches[0] : null;
         const fingerprint = ws && crypto.createHash('sha256')
-          .update(JSON.stringify([String(ws.workspaceId), ws.path, String(ws.git?.repo || '').toLowerCase()])).digest('hex');
+          .update(JSON.stringify([catalogId(ws), ws.path, String(ws.git?.repo || '').toLowerCase()])).digest('hex');
         if (!ws?.path || fingerprint !== scope.fingerprint || !scope.prompt) {
           throw new Error('The registered workspace no longer matches the authorized ask scope.');
         }

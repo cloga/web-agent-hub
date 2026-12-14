@@ -1139,7 +1139,7 @@ function settleSuperMasterRun(run) {
 }
 
 async function publishSuperMasterRun(store, run, { createCard = true, context = console } = {}) {
-  const summary = buildCollabRunSummary(run);
+  const summary = buildCollabRunSummary(await projectAuthorizedAskResults(store, run));
   const deadline = Date.now() + 2000;
   const notifications = await Promise.allSettled([
     withAskDeadline(async () => {
@@ -1468,10 +1468,11 @@ async function handleSuperMasterAsk(request, context = console) {
       }
     }));
     const failures = new Map(dispatched.filter(Boolean).map((r) => [r.hostId, r]));
-    const latest = await store.mutateSuperMasterRun(runId, (run) => settleSuperMasterRun({
+    const saved = await store.mutateSuperMasterRun(runId, (run) => settleSuperMasterRun({
       ...run,
       results: run.results.map((r) => r.status === 'pending' ? failures.get(r.hostId) || r : r),
     }));
+    const latest = await projectAuthorizedAskResults(store, saved);
     const pending = latest.status === 'running';
     const warnings = pending ? [] : await publishSuperMasterRun(store, latest, { context });
     return {
@@ -1553,12 +1554,12 @@ async function handleSuperMasterAsk(request, context = console) {
     ...runRecord,
     results,
   });
-  let summary = buildCollabRunSummary(finalRecord);
+  let summary = buildCollabRunSummary(await projectAuthorizedAskResults(store, finalRecord));
   const finalizationDeadline = Date.now() + 2000;
   try {
     const updated = await withAskDeadline(() => store.mutateSuperMasterRun(runId, finalize), finalizationDeadline);
     if (!updated) throw new Error('Collaboration run not found during finalization.');
-    summary = buildCollabRunSummary(updated);
+    summary = buildCollabRunSummary(await projectAuthorizedAskResults(store, updated));
   } catch (error) {
     (context.error || context.log).call(context, 'Super Master run persistence failed', error);
     return { status: 503, jsonBody: { error: 'Unable to persist collaboration results.', code: 'RUN_PERSIST_FAILED', run: summary } };
@@ -1608,12 +1609,19 @@ async function handleSuperMasterAsk(request, context = console) {
   };
 }
 
-async function hasCurrentAskWorkspaceAccess(store, run, hostId) {
+const ASK_ACCESS_LOST = 'The authorized ask workspace scope is no longer available.';
+
+function redactAskWorkspaceReceipt(receipt) {
+  return { ...receipt, status: 'failed', answer: '', sources: [], error: ASK_ACCESS_LOST };
+}
+
+async function hasCurrentAskWorkspaceAccess(store, run, hostId, { checkDeadline = true, maps } = {}) {
   const bindings = run.workspaceScopeBindings?.[hostId];
-  if (!Array.isArray(bindings) || !bindings.length || !(Date.parse(run.deadlineAt) > Date.now())) return false;
+  if (!Array.isArray(bindings) || !bindings.length
+    || (checkDeadline && !(Date.parse(run.deadlineAt) > Date.now()))) return false;
   const member = findMemberById(run.memberId);
   if (!member) return false;
-  const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
+  const { hbMap, nodeMap } = maps || await loadHostAndNodeMaps(store);
   const node = nodeMap.get(hostId);
   const hb = hbMap.get(hostId);
   if (!hb || hb.askWorkspaceScope !== 1 || !canMemberAccessAgentNode(member, hostId, node)) return false;
@@ -1624,6 +1632,17 @@ async function hasCurrentAskWorkspaceAccess(store, run, hostId) {
   });
 }
 
+async function projectAuthorizedAskResults(store, run) {
+  const isScopedSuccess = (r) => r.status === 'ok' && Object.hasOwn(run.workspaceScopeBindings || {}, r.hostId);
+  if (!run.results.some(isScopedSuccess)) return run;
+  // Run and ACL rows have independent ETags. Never expose a committed answer using the pre-commit ACL snapshot.
+  const maps = await loadHostAndNodeMaps(store);
+  const results = await Promise.all(run.results.map(async (r) =>
+    isScopedSuccess(r) && !await hasCurrentAskWorkspaceAccess(store, run, r.hostId, { checkDeadline: false, maps })
+      ? redactAskWorkspaceReceipt(r) : r));
+  return results.every((r, i) => r === run.results[i]) ? run : settleSuperMasterRun({ ...run, results });
+}
+
 async function handleSuperMasterRunScope(request) {
   const store = getStore();
   const host = await authenticateHostRequestAsync(request, store);
@@ -1631,7 +1650,7 @@ async function handleSuperMasterRunScope(request) {
   const run = await store.getSuperMasterRun(sanitizeId(request.params?.runId));
   if (!run?.results.some((r) => r.hostId === host.hostId && r.status === 'pending')
     || !await hasCurrentAskWorkspaceAccess(store, run, host.hostId)) {
-    return { status: 403, jsonBody: { error: 'The authorized ask workspace scope is no longer available.' } };
+    return { status: 403, jsonBody: { error: ASK_ACCESS_LOST } };
   }
   return { status: 200, jsonBody: { ok: true }, headers: { 'Cache-Control': 'no-store' } };
 }
@@ -1670,7 +1689,7 @@ async function handleSuperMasterRunReply(request) {
   const scopedReply = Object.hasOwn(run.workspaceScopeBindings || {}, hostId);
   if (scopedReply && (body.status === undefined || body.status === 'ok')
     && !await hasCurrentAskWorkspaceAccess(store, run, hostId)) {
-    body = { status: 'failed', answer: '', error: 'The authorized ask workspace scope is no longer available.' };
+    body = redactAskWorkspaceReceipt(body);
   }
 
   const receiptId = crypto.randomUUID();
@@ -1723,7 +1742,7 @@ async function handleSuperMasterRunReply(request) {
       );
     if (!latest.results.some(canAccept)) return null;
     const acceptedReceipt = scopedReply && receipt.status === 'ok' && !await hasCurrentAskWorkspaceAccess(store, latest, hostId)
-      ? { ...receipt, status: 'failed', answer: '', sources: [], error: 'The authorized ask workspace scope is no longer available.' }
+      ? redactAskWorkspaceReceipt(receipt)
       : receipt;
     const next = {
       ...latest,
@@ -1733,12 +1752,19 @@ async function handleSuperMasterRunReply(request) {
     if (!latest.async && !latest.completedAt) return next;
     return settleSuperMasterRun({ ...next, completedAt: '' });
   });
-  const accepted = updated?.results.find((r) => isTarget(r) && r.receiptId === receiptId);
+  const projected = updated && await projectAuthorizedAskResults(store, updated);
+  const accepted = projected?.results.find((r) => isTarget(r) && r.receiptId === receiptId);
   if (!accepted) return conflict(updated);
+  if (accepted.status === 'failed' && updated.results.some((r) => r.receiptId === receiptId && r.status === 'ok')) {
+    await store.mutateSuperMasterRun(runId, (latest) => settleSuperMasterRun({
+      ...latest,
+      results: latest.results.map((r) => r.receiptId === receiptId ? accepted : r),
+    }));
+  }
 
   notifyRunWaiters(runId);
   const warnings = (run.async || run.completedAt) && run.superMasterSessionId
-    ? await publishSuperMasterRun(store, updated, { createCard: updated.status !== 'running' })
+    ? await publishSuperMasterRun(store, projected, { createCard: projected.status !== 'running' })
     : [];
 
   return {
@@ -1770,7 +1796,8 @@ async function handleSuperMasterRunGet(request) {
   if (run.memberId !== member.memberId && member.role !== 'owner') {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
-  const latest = await store.mutateSuperMasterRun(runId, (current) => settleSuperMasterRun(current));
+  const saved = await store.mutateSuperMasterRun(runId, (current) => settleSuperMasterRun(current));
+  const latest = await projectAuthorizedAskResults(store, saved);
   const pending = latest.results.some((r) => r.status === 'pending');
   const warnings = !pending && latest.superMasterSessionId
     ? await publishSuperMasterRun(store, latest)
