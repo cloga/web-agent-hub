@@ -274,7 +274,8 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
       requestedEffort: reasoningRouting.requestedEffort || '',
     }
     : null;
-  await store.mutateSession(session.sessionId, (latest) => ({
+  const { result } = await store.mutateSession(session.sessionId, (latest) => reasoningOrOpts?.guard && !reasoningOrOpts.guard(latest)
+    ? { abort: true } : ({
     patch: {
       runnerEpoch: runnerEpoch(session),
       activeRunner: { hostId: session.hostId, runnerEpoch: runnerEpoch(session) },
@@ -297,7 +298,9 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
         },
       },
     },
+    result: true,
   }));
+  return Boolean(result);
 }
 
 module.exports = {

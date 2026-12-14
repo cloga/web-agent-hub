@@ -44,6 +44,7 @@ const {
 } = require('../src/lib/workOrderFollowup');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
 const { FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
+const { handleListPendingTurns } = require('../src/functions/hosts');
 
 async function sweepFixture(t, adapterType, model = 'fixture-model') {
   const env = { ...process.env };
@@ -90,16 +91,18 @@ async function sweepFixture(t, adapterType, model = 'fixture-model') {
   const logs = [];
   const sweep = () => timers.get('roomBatchTimeoutSweep')({}, { log: (_message, stats) => logs.push(stats) });
   const read = (id) => store.getWorkOrder(sm.sessionId, id);
+  const headers = { authorization: `Bearer ${token}`, 'x-hub-host-id': hostId };
+  const poll = async () => (await handleListPendingTurns({ headers })).jsonBody.pendingTurns;
   const complete = async (turnId, overrides = {}, sessionId = sm.sessionId) => {
     const body = { turnId, role: 'assistant', status: 'completed', content: 'Checked; no disposition.', ...overrides };
     const result = await handleAppendMessage({
-      params: { sessionId }, headers: { authorization: `Bearer ${token}`, 'x-hub-host-id': hostId },
+      params: { sessionId }, headers,
       async json() { return body; },
     });
     assert.equal(result.status, 201);
     return result.jsonBody.message;
   };
-  return { store, sm, hostId, starts, logs, makeOrder, sweep, read, complete };
+  return { store, sm, hostId, starts, logs, makeOrder, sweep, read, poll, complete };
 }
 
 test('registered followup sweep does not replace a still pending batch after its cooldown', async (t) => {
@@ -218,19 +221,19 @@ test('registered followup sweep releases an undispatched partial batch after a c
   const mutate = f.store.mutateWorkOrder.bind(f.store);
   const fault = t.mock.method(f.store, 'mutateWorkOrder', (room, id, mutation, opts) => mutate(room, id, (latest) => {
     const next = mutation(latest);
-    if (id === 'batch_b' && next?.patch?.followupHook?.wakeBatchPrepare) throw new Error('Crash during batch prepare');
+    if (id === 'batch_b' && next?.patch?.followupHook?.wakePrepare) throw new Error('Crash during batch prepare');
     return next;
   }, opts));
   t.mock.timers.tick(60_000);
   await assert.rejects(f.sweep(), /Crash during batch prepare/);
   fault.mock.restore();
-  assert.ok((await f.read('batch_a')).followupHook.wakeBatchPrepare);
+  assert.ok((await f.read('batch_a')).followupHook.wakePrepare);
   assert.equal((await f.read('batch_a')).followupHook.wakeAttempts, 0);
   assert.equal(f.starts.length, 0);
   await cancelWorkOrderFollowup(f.store, f.sm.sessionId, 'batch_b');
   t.mock.timers.tick(180_000);
   await f.sweep();
-  assert.equal((await f.read('batch_a')).followupHook.wakeBatchPrepare, undefined);
+  assert.equal((await f.read('batch_a')).followupHook.wakePrepare, undefined);
   t.mock.timers.tick(60_000);
   await f.sweep();
   assert.equal((await f.read('batch_a')).followupHook.wakeAttempts, 1);
@@ -314,8 +317,9 @@ test('registered followup sweep fences a crashed enqueue across owner generation
   await assert.rejects(f.sweep(), /Crash after durable enqueue/);
   fault.mock.restore();
   const crashed = (await f.read('crashed')).followupHook;
-  assert.equal(crashed.wakeAttempts, 1);
-  assert.ok(await f.store.getPendingTurn(f.hostId, crashed.wakeTurnId));
+  assert.equal(crashed.wakeAttempts, 0);
+  assert.ok(await f.store.getPendingTurn(f.hostId, crashed.wakePrepare.wakeTurnId));
+  assert.deepEqual(await f.poll(), [], 'Host polling must not see a pending row before the hook is bound');
 
   const next = await f.store.createSession({ sessionId: 'sm_next', isSuperMaster: true, memberId: 'owner', hostId: f.hostId });
   await f.store.updateSession(next.sessionId, { superMasterCadence: (await f.store.getSession(f.sm.sessionId)).superMasterCadence });
@@ -324,8 +328,8 @@ test('registered followup sweep fences a crashed enqueue across owner generation
   });
   t.mock.timers.tick(FOLLOWUP_MISSED_CHECK_MS + 60_000);
   await f.sweep();
-  assert.equal((await f.read('crashed')).followupHook.recoveryWaitReason, 'turn_outcome_unknown');
-  assert.equal((await f.read('crashed')).followupHook.wakeSessionId, f.sm.sessionId);
+  assert.equal((await f.read('crashed')).followupHook.recoveryWaitReason, 'wake_intent_unknown');
+  assert.equal((await f.read('crashed')).followupHook.wakePrepare.wakeSessionId, f.sm.sessionId);
 
   // A different pre-start failure with proven zero side effects still needs current ACL.
   const order = await f.makeOrder('revoked', false);
@@ -342,6 +346,114 @@ test('registered followup sweep fences a crashed enqueue across owner generation
   assert.equal((await f.read('revoked')).followupHook.wakeAttempts, 1);
   assert.equal(f.starts.length, 1);
 });
+
+test('registered followup sweep resumes the same staged turn after failures before and after queue durability', async (t) => {
+  const f = await sweepFixture(t, 'dsh');
+  await f.makeOrder('batch_a', true);
+  await f.makeOrder('batch_b', true);
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  const firstFault = t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('Before queue write'); });
+  t.mock.timers.tick(60_000);
+  await assert.rejects(f.sweep(), /Before queue write/);
+  firstFault.mock.restore();
+  const intent = (await f.read('batch_a')).followupHook.wakePrepare;
+  assert.equal((await f.read('batch_a')).followupHook.wakeAttempts, 0);
+  assert.deepEqual(await f.poll(), []);
+  t.mock.timers.tick(180_000);
+  await f.sweep();
+  assert.equal((await f.read('batch_a')).followupHook.wakePrepare, undefined);
+  const secondFault = t.mock.method(f.store, 'enqueuePendingTurn', async (...args) => {
+    await enqueue(...args);
+    throw new Error('After queue write');
+  });
+  t.mock.timers.tick(60_000);
+  await assert.rejects(f.sweep(), /After queue write/);
+  secondFault.mock.restore();
+  assert.equal((await f.read('batch_a')).followupHook.wakePrepare.wakeTurnId, intent.wakeTurnId);
+  assert.deepEqual(await f.poll(), []);
+  assert.ok(await f.store.getPendingTurn(f.hostId, intent.wakeTurnId));
+  t.mock.timers.tick(180_000);
+  await Promise.all([f.sweep(), f.sweep()]);
+  assert.deepEqual((await f.poll()).map((record) => record.turnId), [intent.wakeTurnId]);
+  for (const id of ['batch_a', 'batch_b']) assert.equal((await f.read(id)).followupHook.wakeAttempts, 1);
+  assert.equal(f.starts.length, 0, 'Resuming a durable staged row uses normal host polling, not another PubSub push');
+});
+
+test('registered followup sweep resumes a partially bound batch without charging its first item twice', async (t) => {
+  const f = await sweepFixture(t, 'dsh');
+  await f.makeOrder('batch_a', true);
+  await f.makeOrder('batch_b', true);
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  const fault = t.mock.method(f.store, 'mutateWorkOrder', (room, id, mutation, opts) => mutate(room, id, (latest) => {
+    const next = mutation(latest);
+    if (id === 'batch_b' && next?.patch?.followupHook?.status === 'enqueued') throw new Error('Crash during batch bind');
+    return next;
+  }, opts));
+  t.mock.timers.tick(60_000);
+  await assert.rejects(f.sweep(), /Crash during batch bind/);
+  fault.mock.restore();
+  const bound = (await f.read('batch_a')).followupHook;
+  assert.equal(bound.wakeAttempts, 1);
+  assert.equal((await f.read('batch_b')).followupHook.wakeAttempts, 0);
+  assert.deepEqual(await f.poll(), []);
+  t.mock.timers.tick(180_000);
+  await Promise.all([f.sweep(), f.sweep()]);
+  assert.deepEqual((await f.poll()).map((record) => record.turnId), [bound.wakeTurnId]);
+  for (const id of ['batch_a', 'batch_b']) assert.equal((await f.read(id)).followupHook.wakeAttempts, 1);
+});
+
+test('registered followup sweep does not charge a single wake before its pending write or bypass a changed model lock', async (t) => {
+  const f = await sweepFixture(t, 'copilot-cli');
+  await f.makeOrder('single', false);
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  const firstFault = t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('Before single queue write'); });
+  await assert.rejects(f.sweep(), /Before single queue write/);
+  firstFault.mock.restore();
+  const intent = (await f.read('single')).followupHook.wakePrepare;
+  assert.equal((await f.read('single')).followupHook.wakeAttempts, 0);
+  t.mock.timers.tick(180_000);
+  await f.sweep();
+  const lockChange = t.mock.method(f.store, 'enqueuePendingTurn', async (...args) => {
+    const pending = await enqueue(...args);
+    await f.store.updateSession(f.sm.sessionId, { preferredModel: 'other-locked-model', modelLocked: true });
+    return pending;
+  });
+  await f.sweep();
+  lockChange.mock.restore();
+  t.mock.timers.tick(180_000);
+  await f.sweep();
+  const waiting = (await f.read('single')).followupHook;
+  assert.equal(waiting.wakePrepare.wakeTurnId, intent.wakeTurnId);
+  assert.equal(waiting.wakeAttempts, 0);
+  assert.equal(waiting.recoveryWaitReason, 'wake_publication_pending');
+  assert.deepEqual(await f.poll(), []);
+  assert.equal(f.starts.length, 0);
+});
+
+for (const wakeOnTerminal of [false, true]) {
+  test(`registered followup sweep fences a superseded source round during ${wakeOnTerminal ? 'batch' : 'single'} publication`, async (t) => {
+    const f = await sweepFixture(t, wakeOnTerminal ? 'dsh' : 'copilot-cli');
+    await f.makeOrder('source_round', wakeOnTerminal);
+    t.mock.timers.tick(60_000);
+    await f.sweep();
+    await f.complete((await f.read('source_round')).followupHook.wakeTurnId);
+    const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+    t.mock.method(f.store, 'enqueuePendingTurn', async (...args) => {
+      const pending = await enqueue(...args);
+      await f.store.mutateWorkOrder(f.sm.sessionId, 'source_round', () => ({ patch: { batchAttempt: 2 } }));
+      return pending;
+    });
+    t.mock.timers.tick((wakeOnTerminal ? FOLLOWUP_REDELIVERY_COOLDOWN_MS : FOLLOWUP_MISSED_CHECK_MS) + 60_000);
+    await f.sweep();
+    t.mock.timers.tick(180_000);
+    await f.sweep();
+    const result = await f.read('source_round');
+    assert.equal(result.followupHook.recoveryWaitReason, 'source_round_changed');
+    assert.equal(result.followupHook.wakeAttempts, 1);
+    assert.equal(f.starts.length, 1);
+    assert.deepEqual(await f.poll(), []);
+  });
+}
 
 async function seedFixture() {
   const store = new MemoryStore();

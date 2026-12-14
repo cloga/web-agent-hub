@@ -31,11 +31,14 @@ does not guarantee automatic redelivery. None of these mechanisms prove that an 
   wake receipts per room per tick; freeze each rotation's upper ID and advance in process memory,
   not by recency or offset. No cursor writes. The timer logs
   scanned count, oldest outstanding age, errors and successful scan time, without order or member details.
-- Persist the bound attempt before exposing it to host polling. Check the original session/turn
+- Stage the same turn ID, durably enqueue it out of sight of host polling, then bind the attempt
+  and publish the session's active turn. A source message is not queue evidence. Resume a staged
+  cohort using the same pending row and current owner, runner, lock and source round; expired
+  unexposed preparation without a pending row can release without charging an attempt.
+- Check the original session/turn
   even after rollover; never acknowledge pending work in recovery. An unmatched, missing or unsafe
   terminal receipt stays unresolved with a reason; a known model rejection stays parked for explicit
-  route correction (#81), not a retry of the same model. An uncommitted partial batch has no wake
-  source and can release its preparation after lease expiry without spending an attempt.
+  route correction (#81), not a retry of the same model.
 - A bound completed or zero-side-effect pre-start receipt can rearm once after the existing single
   15-minute / batch 30-minute cooldown, within the same three-attempt budget. A reserved successor
   is linked without a model only if its persisted provenance and current ACL match; no link is

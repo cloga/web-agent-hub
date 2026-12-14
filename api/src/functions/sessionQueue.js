@@ -210,6 +210,8 @@ async function filterQueuePendingTurns(store, records) {
     }
     const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
     const active = session?.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
+    // Follow-up rows are staged before the source hook and session bindings are published.
+    if (record.envelope?.payload?.followupStaged && !active) continue;
     const managed = record.envelope?.payload?.queueManaged || ref || active;
     if (managed) {
       const { result: authorized } = await store.mutateSession(record.sessionId, async (current) => {

@@ -34,8 +34,9 @@ const MAX_LEAD_SUMMARY_FAILOVERS = 2;
 const FOLLOWUP_SWEEP_PAGE_SIZE = 32;
 
 function hasUndisposedWake(order) {
+  const hook = order?.followupHook;
   return !order?.stoppedAt && order?.verificationStatus !== 'stopped'
-    && (order?.followupHook?.wakeBatchPrepare || ['enqueued', 'received'].includes(order?.followupHook?.status));
+    && (['enqueued', 'received'].includes(hook?.status) || (hook?.status === 'wake_pending' && hook.wakePrepare));
 }
 
 function pageUndisposedWakes(cursors, roomId, orders, nowMs) {
@@ -739,7 +740,7 @@ function createRoomBatchReconciler({
         const outstanding = wos.filter(hasUndisposedWake);
         followupSweep.outstanding += outstanding.length;
         for (const { followupHook: hook } of outstanding) {
-          const since = Date.parse(hook.firstReceivedAt || hook.receivedAt || hook.enqueuedAt || '');
+          const since = Date.parse(hook.firstReceivedAt || hook.receivedAt || hook.enqueuedAt || hook.wakePrepare?.enqueuedAt || '');
           if (Number.isFinite(since)) {
             followupSweep.oldestUndisposedAgeMs = Math.max(followupSweep.oldestUndisposedAgeMs || 0, nowMs - since);
           }

@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
 const { redact } = require('./anomalyInbox');
-const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
+const { withSuperMasterLease } = require('./superMasterSessions');
 const { runnerEpoch, superMasterRunnerPayload } = require('./superMaster');
 const { queueRoutingBinding } = require('./sessionQueue');
 const {
@@ -12,6 +12,7 @@ const {
   FOLLOWUP_MESSAGE_KIND,
   FOLLOWUP_LEASE_MS,
   MAX_FOLLOWUP_WAKE_ATTEMPTS,
+  MAX_FOLLOWUP_BATCH_ITEMS,
   isOrderStoppedOrSuperseded,
   shouldDeferToLeadTriage,
   evaluateAuthoritativeTrigger,
@@ -19,9 +20,12 @@ const {
   disposeWorkOrderFollowup,
   cancelWorkOrderFollowup,
   hasFollowupRecoveryBoundary,
+  hasFollowupRoundChanged,
+  matchesFollowupRunner,
+  publishFollowupDelivery,
   resolveFollowupOwnerSession,
   recoverFollowupWake,
-  settleBatchPreparation,
+  settleWakePreparation,
 } = require('./workOrderFollowup');
 
 const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
@@ -290,8 +294,9 @@ async function dispatchBatchBucket({
       const h = cur.followupHook;
       if (h?.status !== FOLLOWUP_STATUSES.WAKE_PENDING
         || h.followupId !== order.followupHook.followupId || h.wakeEventKey !== order.followupHook.wakeEventKey
-        || h.wakeBatchPrepare
+        || h.wakePrepare
         || isOrderStoppedOrSuperseded(cur) || shouldDeferToLeadTriage(cur)
+        || originRoundKeyOf(cur) !== originRoundKeyOf(order)
         || (Number(h.wakeAttempts || 0) > 0 && hasFollowupRecoveryBoundary(cur))
         || Number(h.wakeLeaseUntil || 0) > nowMs || Number(h.wakeAttempts || 0) >= maxAttempts) {
         return { abort: true };
@@ -324,7 +329,7 @@ async function dispatchBatchBucket({
   const ownsLease = (h, order) => h?.status === FOLLOWUP_STATUSES.WAKE_PENDING
     && h.followupId === order.followupHook.followupId && h.wakeEventKey === order.followupHook.wakeEventKey
     && h.wakeLeaseUntil === leaseUntil;
-  let wakeRunnerEpoch;
+  let leaseRunner;
   const authorizeDispatch = async () => {
     if (Date.now() >= leaseUntil) return false;
     for (const order of claimedOrders) {
@@ -332,10 +337,11 @@ async function dispatchBatchBucket({
       const h = current?.followupHook;
       if ((!ownsLease(h, order) && !(h?.status === FOLLOWUP_STATUSES.ENQUEUED && h.wakeTurnId === turnId))
         || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current)
+        || originRoundKeyOf(current) !== originRoundKeyOf(order)
         || (Number(order.followupHook.wakeAttempts || 0) > 0 && hasFollowupRecoveryBoundary(current))) return false;
       const resolved = await resolveFollowupOwnerSession(store, current);
       if (resolved?.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
-        || (wakeRunnerEpoch !== undefined && runnerEpoch(resolved) !== wakeRunnerEpoch)
+        || (leaseRunner && !matchesFollowupRunner(resolved, leaseRunner, modelRouting.confirmedModel))
         || !await authorizeRunner(resolved, current)) return false;
     }
     return Date.now() < leaseUntil;
@@ -349,14 +355,15 @@ async function dispatchBatchBucket({
       const res = await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => {
         const h = cur.followupHook;
         if (!ownsLease(h, order) || isOrderStoppedOrSuperseded(cur) || shouldDeferToLeadTriage(cur)
+          || originRoundKeyOf(cur) !== originRoundKeyOf(order)
           || (nextAttempt > 1 && hasFollowupRecoveryBoundary(cur))) return { abort: true };
         return {
           patch: {
             followupHook: {
               ...h,
-              wakeBatchPrepare: {
+              wakePrepare: {
                 wakeTurnId: turnId, wakeMessageId: messageId, wakeSessionId: parent.sessionId, wakeHostId: parent.hostId,
-                wakeRunnerEpoch, enqueuedAt, modelRouting, originRoundKey: originRoundKeyOf(cur),
+                wakeRunnerEpoch: runnerEpoch(leaseRunner), enqueuedAt, modelRouting, originRoundKey: originRoundKeyOf(cur),
                 redeliveryCooldownUntil: nowMs + FOLLOWUP_REDELIVERY_COOLDOWN_MS,
               },
             },
@@ -376,13 +383,13 @@ async function dispatchBatchBucket({
     if (!context) return { saved: false };
     const { runnerSession, policy, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;
-    wakeRunnerEpoch = runnerEpoch(runner);
+    leaseRunner = runner;
     const prepared = await prepareBatch();
     if (prepared.length !== claimedOrders.length || !await authorizeDispatch()) {
-      for (const order of prepared) await settleBatchPreparation(store, order, false);
+      for (const order of prepared) await settleWakePreparation(store, order, false);
       return { saved: false };
     }
-    // The immutable source is the intent witness, written only after all items are prepared.
+    // The source binds the prepared cohort, not proof of queue publication.
     const trigger = await store.getMessage(parent.sessionId, messageId) || await store.appendMessage(parent.sessionId, {
       messageId,
       createdAt: new Date(nowMs).toISOString(),
@@ -435,6 +442,7 @@ async function dispatchBatchBucket({
       sourceMessageId: trigger.messageId,
       reportFailureToHub: true,
       queueManaged: true,
+      followupStaged: true,
       executionMode: 'readonly',
       deliveryMode: 'queue',
       autoApprove: false,
@@ -460,24 +468,28 @@ async function dispatchBatchBucket({
     });
     envelope.payload.queueBinding = queueRoutingBinding(runner, envelope);
 
-    let bound = 0;
-    for (const order of prepared) {
-      if ((await settleBatchPreparation(store, order, true)).result) bound += 1;
-    }
-    if (bound !== claimedOrders.length || !await authorizeDispatch()) return { saved: false };
-    await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
+    let published = false;
     await dispatch(store, parent.hostId, envelope, {
       requireDurability: true,
       authorizeDispatch,
       registerActive: false,
+      beforeSend: async () => {
+        if (!await authorizeDispatch()) return false;
+        for (const order of prepared) {
+          if (!(await settleWakePreparation(store, order, true)).result) return false;
+        }
+        if (!await authorizeDispatch()) return false;
+        published = await publishFollowupDelivery(store, runner, trigger, turnId, modelRouting.confirmedModel);
+        return published;
+      },
     });
-    return { saved: true };
+    return { saved: published };
   }, { waitMs: 5000 });
 
   if (!saved) {
     for (const order of claimedOrders) {
       await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => (
-        ownsLease(cur.followupHook, order)
+        ownsLease(cur.followupHook, order) && !cur.followupHook.wakePrepare
           ? { patch: { followupHook: { ...cur.followupHook, wakeLeaseUntil: 0 } } }
           : { abort: true }
       ));
@@ -514,7 +526,9 @@ async function flushCoalescedFollowupBatches({
       }
       const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId, { nowMs });
       if (marked.triggered && marked.workOrder) pendingOrders.push(marked.workOrder);
-    } else if (hook.status === FOLLOWUP_STATUSES.WAKE_PENDING && !hook.wakeBatchPrepare && !(Number(hook.wakeLeaseUntil || 0) > nowMs)) {
+    } else if (hook.status === FOLLOWUP_STATUSES.WAKE_PENDING && hasFollowupRoundChanged(order)) {
+      await recoverFollowupWake({ store, order, nowMs, authorizeRunner });
+    } else if (hook.status === FOLLOWUP_STATUSES.WAKE_PENDING && !hook.wakePrepare && !(Number(hook.wakeLeaseUntil || 0) > nowMs)) {
       pendingOrders.push(order);
     }
   }
@@ -531,15 +545,21 @@ async function flushCoalescedFollowupBatches({
     target.get(key).push(order);
   }
 
+  const dispatchBucket = async (bucket, urgent) => {
+    for (let start = 0; start < bucket.length; start += MAX_FOLLOWUP_BATCH_ITEMS) {
+      const res = await dispatchBatchBucket({
+        store, bucketOrders: bucket.slice(start, start + MAX_FOLLOWUP_BATCH_ITEMS),
+        urgent, nowMs, dispatch, authorizeRunner, buildRunnerContext, candidateHosts,
+      });
+      if (res.dispatched) {
+        dispatchedBatches += 1;
+        dispatchedItems += res.count;
+      }
+    }
+  };
   // Urgent L3 / ledger waves bypass the 60s window immediately
   for (const bucket of urgentBuckets.values()) {
-    const res = await dispatchBatchBucket({
-      store, bucketOrders: bucket, urgent: true, nowMs, dispatch, authorizeRunner, buildRunnerContext, candidateHosts,
-    });
-    if (res.dispatched) {
-      dispatchedBatches += 1;
-      dispatchedItems += res.count;
-    }
+    await dispatchBucket(bucket, true);
   }
 
   // Normal buckets flush once fixed 60s window anchored to first item's arrival elapses (starvation-free)
@@ -548,13 +568,7 @@ async function flushCoalescedFollowupBatches({
       Number(o.followupHook.wakeQueuedAtMs) || Date.parse(o.followupHook.updatedAt || '') || nowMs
     )));
     if (nowMs < firstQueuedAtMs + FOLLOWUP_BATCH_WINDOW_MS) continue;
-    const res = await dispatchBatchBucket({
-      store, bucketOrders: bucket, urgent: false, nowMs, dispatch, authorizeRunner, buildRunnerContext, candidateHosts,
-    });
-    if (res.dispatched) {
-      dispatchedBatches += 1;
-      dispatchedItems += res.count;
-    }
+    await dispatchBucket(bucket, false);
   }
 
   return { dispatchedBatches, dispatchedItems };
@@ -579,7 +593,7 @@ async function detectAndRedeliverMissedFollowups({
   for (const order of orders) {
     const hook = order?.followupHook;
     if (!hook || TERMINAL_FOLLOWUP_STATUSES.has(hook.status)) continue;
-    if (hook.wakeBatchPrepare || [FOLLOWUP_STATUSES.ENQUEUED, FOLLOWUP_STATUSES.RECEIVED].includes(hook.status)) {
+    if (hook.wakePrepare || [FOLLOWUP_STATUSES.ENQUEUED, FOLLOWUP_STATUSES.RECEIVED].includes(hook.status)) {
       try {
         const recovery = await recoverFollowupWake({
           store, order, nowMs, cooldownMs: FOLLOWUP_REDELIVERY_COOLDOWN_MS, authorizeRunner,
