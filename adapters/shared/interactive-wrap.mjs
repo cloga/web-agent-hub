@@ -55,7 +55,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest }) {
       return {
         ...spec,
         async execute(args = {}) {
-          if (stopped || signal.aborted) throw new Error('This interactive turn is no longer active.');
+          if (!timer || stopped || signal.aborted) throw new Error('This interactive turn is no longer active.');
           const dispatch = name === 'dispatch_task';
           const registration = name === 'manage_task_followup' && args.action === 'register';
           const handoff = (dispatch && hasGoal(args.followup)) || (registration && hasGoal(args));

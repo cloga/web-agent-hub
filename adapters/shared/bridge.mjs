@@ -71,7 +71,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.80',
+    version = '0.2.81',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -4115,11 +4115,12 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
-    failurePhase = '', zeroSideEffect,
+    failurePhase = '', zeroSideEffect, handoffStatus = '',
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
-    const warning = `⚠️ ${safeMsg}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`;
+    const warning = [`⚠️ ${safeMsg}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`, handoffStatus]
+      .filter(Boolean).join('\n\n');
     const suffix = `\n\n---\n${warning}`;
     let tail = progress.slice(-Math.max(0, 1800 - suffix.length));
     // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
@@ -4415,7 +4416,7 @@ export class WebAgentHubBridge {
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
       if (payload.turnProfile === 'super_master_interactive' && isSuperMasterTurn && payload.sourceMessageId
         && (!payload.sessionRole || payload.sessionRole === 'super_master')
-        && !payload.isPeerMessage && payload.deliveryMode !== 'steer') {
+        && !payload.isPeerMessage) {
         interactiveWrap = createInteractiveWrap({
           turnId, signal: abortController.signal, onRequest: emitTool,
         });
@@ -4650,6 +4651,7 @@ export class WebAgentHubBridge {
           durationMs,
           failurePhase,
           zeroSideEffect,
+          handoffStatus: interactiveWrap?.handoffStatus,
         });
       }
     } finally {

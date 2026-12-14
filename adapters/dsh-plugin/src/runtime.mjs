@@ -513,7 +513,7 @@ export function createCordisRunner(ctx) {
     }
   }
 
-  async function openAgent(dshSessionId, workspaceDir, requestedModel, hubTools = [], ephemeral = false, turnBound = false) {
+  async function openAgent(dshSessionId, workspaceDir, requestedModel, hubTools = [], ephemeral = false, interactiveSignal) {
     const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
     const defaultModelSvc = getService('agentDefaultModel');
     const defaultSelection = defaultModelSvc && typeof defaultModelSvc.currentSelection === 'function'
@@ -526,7 +526,11 @@ export function createCordisRunner(ctx) {
     }
 
     const live = !ephemeral && typeof ctx.agents.get === 'function' ? ctx.agents.get(dshSessionId) : undefined;
+    const turnBound = Boolean(interactiveSignal);
     if (live) {
+      if (turnBound && typeof live.whenIdle === 'function') {
+        await withAbortSignal(() => live.whenIdle(), interactiveSignal);
+      }
       const liveTools = (live.ctx && live.ctx.tools) || live.tools || null;
       registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound);
       if (requestedModel && effectiveSelection && live.model && typeof live.model.select === 'function') {
@@ -696,7 +700,8 @@ export function createCordisRunner(ctx) {
         return cleanup;
       };
       const open = async () => {
-        const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk, Boolean(interactiveWrap));
+        const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk,
+          interactiveWrap ? signal : undefined);
         if (!isSuperMasterAsk) return opened;
         askHandle = opened;
         if (typeof askHandle.dispose !== 'function') throw new Error('DSH ask requires a disposable AgentHandle.');
@@ -768,9 +773,20 @@ export function createCordisRunner(ctx) {
         let turnError = null;
         let partialText = '';
         let lastReasoningHintAt = 0;
+        let submittedPromptId;
+        let openNativeTurn;
+        let ownNativeTurn;
+        let ownAttemptId;
+        let nativeEnded = false;
 
         const unsubStream = ctx.on('agent/assistant-stream', ({ agent: evAgent, frame } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
+          if (interactiveWrap) {
+            if (evAgent !== agent || ownNativeTurn === undefined || nativeEnded) return;
+            if (frame?.type === 'start' && frame.turn === ownNativeTurn) ownAttemptId = frame.attemptId;
+            if (!ownAttemptId || frame?.attemptId !== ownAttemptId) return;
+            if (frame.type === 'end') ownAttemptId = undefined;
+          }
           if (frame && frame.type === 'chunk' && frame.chunk) {
             if (frame.chunk.type === 'text-delta' && frame.chunk.text) {
               partialText += frame.chunk.text;
@@ -784,6 +800,18 @@ export function createCordisRunner(ctx) {
 
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
           if (!session || session.id !== effectiveSessionId || !event) return;
+          if (interactiveWrap) {
+            if (session !== agent.session || !submittedPromptId || nativeEnded) return;
+            if (event.type === 'turn/start') openNativeTurn = event.data?.turn;
+            if (event.type === 'turn/end' && event.data?.turn === openNativeTurn) openNativeTurn = undefined;
+            if (event.type === 'user/message' && event.data?.id === submittedPromptId
+              && ownNativeTurn === undefined && Number.isInteger(openNativeTurn)) {
+              ownNativeTurn = openNativeTurn;
+              if (signal.aborted) onAbort();
+              else interactiveWrap.start();
+            }
+            if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
+          }
           if (event.type === 'tool/call' && event.data && event.data.name) {
             onTool(`正在调用 ${event.data.name}…`, {
               id: event.data.callId, phase: 'start', name: event.data.name, at: event.time,
@@ -812,6 +840,8 @@ export function createCordisRunner(ctx) {
             }
           } else if (event.type === 'turn/end' && event.data?.reason) {
             const reason = event.data.reason;
+            nativeEnded = true;
+            interactiveWrap?.stop();
             if (askLifecycle) askEndKind = reason.kind;
             if (['aborted', 'blocked', 'error'].includes(reason.kind)) {
               turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
@@ -819,14 +849,28 @@ export function createCordisRunner(ctx) {
           }
         });
 
-        const unsubError = ctx.on('agent/error', ({ agent: evAgent, error } = {}) => {
+        const unsubError = ctx.on('agent/error', ({ agent: evAgent, turn, error } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
+          if (interactiveWrap && (evAgent !== agent || nativeEnded || ownNativeTurn === undefined || turn !== ownNativeTurn)) return;
           turnError = error instanceof Error ? error : new Error(String(error || 'DSH agent error'));
         });
 
         const onAbort = () => {
+          if (interactiveWrap && (ownNativeTurn === undefined || nativeEnded)) {
+            if (submittedPromptId && !nativeEnded) {
+              try {
+                agent.inbox?.remove?.(submittedPromptId);
+              } catch {
+                console.warn('[dsh-web-agent-hub] Failed to remove the pending interactive prompt.');
+              }
+            }
+            return;
+          }
           if (typeof agent.cancel === 'function') {
-            Promise.resolve().then(() => agent.cancel({ kind: 'user' })).catch(() => {
+            Promise.resolve().then(() => {
+              if (!interactiveWrap) return agent.cancel({ kind: 'user' });
+              if (!nativeEnded) return agent.cancel({ kind: 'user' }, { keepInbox: true });
+            }).catch(() => {
               console.warn('[dsh-web-agent-hub] Failed to cancel DSH agent turn.');
             });
           }
@@ -880,13 +924,15 @@ export function createCordisRunner(ctx) {
           }
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
+          if (interactiveWrap) {
+            signal.throwIfAborted();
+            submittedPromptId = message.id;
+          }
           if (typeof agent.followup === 'function') {
             askLifecycle?.submitted();
-            interactiveWrap?.start();
             agent.followup(message);
           } else if (typeof agent.send === 'function') {
             askLifecycle?.submitted();
-            interactiveWrap?.start();
             agent.send(message, 'next-turn', true);
           } else {
             throw new Error('DSH Agent does not expose followup() or send().');
@@ -903,6 +949,8 @@ export function createCordisRunner(ctx) {
           }
           interactiveWrap?.stop();
           if (signal.aborted) throw new Error('DSH turn cancelled.');
+          if (interactiveWrap && ownNativeTurn === undefined) throw new Error('DSH did not confirm admission of the interactive prompt.');
+          if (interactiveWrap && !nativeEnded) throw new Error('DSH did not confirm settlement of the interactive prompt.');
           if (turnError) throw turnError;
           let effectiveModel = String(model || '');
           try {
