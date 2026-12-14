@@ -17,12 +17,15 @@ const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed',
 const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
 const HUB_READ_TOOLS = new Set(['get_global_directory', 'get_task_status', 'read_session_reference', 'ask_agents', 'manage_task_followup']);
 const UNAVAILABLE_CODES = new Set(['UNKNOWN_TOOL', 'HOST_UNSUPPORTED', 'TOOL_CONTEXT_UNAVAILABLE', -32601]);
-const UNAVAILABLE_PREFLIGHT = new Set(['readonly_unsupported', 'bounded_unsupported']);
+const UNAVAILABLE_PREFLIGHT = new Set(['readonly_unsupported', 'bounded_version_unsupported']);
 const PROBE_VIEW_OPTIONS = new Set(['page', 'perPage', 'per_page', 'pageSize', 'page_size', 'limit', 'offset', 'cursor']);
+const GITHUB_LIST_CURSORS = new Set(['after', 'before', 'first', 'last']);
 
 function probeKey(name, args, hub) {
+  const github = !hub && /^(?:github[-_.]|mcp__github)/.test(name);
+  const githubList = github && /[-_.]list_/.test(name);
   if (hub ? !HUB_READ_TOOLS.has(name) : !isBuiltinReadTool(name)
-    && !(/^(?:github[-_.]|mcp__github)/.test(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly'))) return;
+    && !(github && isToolAllowedUnderLocalEditPolicy(name, 'readonly'))) return;
   if (!args || typeof args !== 'object') return;
   if (name === 'manage_task_followup' && args.action !== 'get') return;
   const normalize = (value) => typeof value === 'string' ? value.trim() : '';
@@ -30,7 +33,9 @@ function probeKey(name, args, hub) {
     ? [Array.isArray(args.targets) ? [...new Set(args.targets.map(normalize))].sort() : [],
       normalize(args.projectRepo).toLowerCase(), normalize(args.workspaceId),
       normalize(args.requiredMcp).toLowerCase(), normalize(args.receiptRunId), args.waitMode === 'background']
-    : Object.fromEntries(Object.entries(args).filter(([key]) => !PROBE_VIEW_OPTIONS.has(key)));
+    : Object.fromEntries(Object.entries(args)
+      .filter(([key]) => !PROBE_VIEW_OPTIONS.has(key) && !(githubList && GITHUB_LIST_CURSORS.has(key)))
+      .map(([key, value]) => [key, github && (key === 'owner' || key === 'repo') ? normalize(value).toLowerCase() : value]));
   const serialized = JSON.stringify(target, (_key, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]])) : value);
@@ -98,7 +103,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     unavailable.clear();
     signal.removeEventListener('abort', stop);
   };
-  const takeNotice = () => {
+  const takeNotice = (repeatProbe = false) => {
     if (stopped || inFlight > 0) return;
     const notices = [];
     if (!pressureCount && pressureReady()) {
@@ -110,7 +115,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
       noticeTaken = true;
       notices.push(WRAP_INSTRUCTION);
     }
-    if (probeCircuitBroken && !probeNoticed) {
+    if (probeCircuitBroken && (!probeNoticed || repeatProbe)) {
       probeNoticed = true;
       notices.push(PROBE_INSTRUCTION);
     }
@@ -145,7 +150,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     takeNotice,
     denyTool(name, registeredHubTool = false, args) {
       if (!timer || stopped) return;
-      if (unavailable.has(probeKey(name, args, registeredHubTool))) return takeNotice() || PROBE_INSTRUCTION;
+      if (unavailable.has(probeKey(name, args, registeredHubTool))) return takeNotice(true) || PROBE_INSTRUCTION;
       if (!(registeredHubTool && isHandoffTool(name)) && finishReason()) {
         if (requested && !pressureReady()) return WRAP_INSTRUCTION;
         return takeNotice() || finishReason();
@@ -177,7 +182,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
           const handoff = (dispatch && hasGoal(args.followup)) || (registration && hasGoal(args));
           const handoffWrite = handoff || ((dispatch || registration) && args.wakeOnTerminal === true);
           const probe = probeKey(name, args, true);
-          if (unavailable.has(probe)) throw new Error(PROBE_INSTRUCTION);
+          if (unavailable.has(probe)) throw new Error(takeNotice(true) || PROBE_INSTRUCTION);
           const finish = finishReason();
           if (finish || (probeCircuitBroken && isHandoffTool(name) && action !== 'get')) {
             const allowed = handoff && !inFlight && !finalHandoffStarted

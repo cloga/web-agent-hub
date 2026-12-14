@@ -524,10 +524,16 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const b = h.start('B', epoch, payload);
     await until(() => starts.length === 2);
     starts[1].admit?.();
-    const nativeProbe = { owner: 'demo', repo: 'sample', operation: 'logs' };
-    assert.match(await starts[1].boundary('github-get_log', nativeProbe, 'UNKNOWN_TOOL'), /confirmed unavailable/);
-    assert.match(starts[1].deny('github-get_log', { ...nativeProbe, page: 2 }), /Do not retry/);
-    assert.equal(starts[1].deny('github-get_log', { ...nativeProbe, repo: 'other' }), undefined);
+    const nativeProbe = { owner: 'demo', repo: 'sample' };
+    const nativeFailure = await starts[1].boundary('github-list_issues', nativeProbe, 'UNKNOWN_TOOL');
+    if (adapterType === 'dsh') {
+      assert.match(nativeFailure, /confirmed unavailable/);
+      assert.match(starts[1].deny('github-list_issues', { ...nativeProbe, owner: 'DEMO', after: 'next', page: 2 }), /Do not retry/);
+      assert.equal(starts[1].deny('github-list_issues', { ...nativeProbe, repo: 'other', after: 'next' }), undefined);
+    } else {
+      assert.equal(nativeFailure, undefined, 'SDK failure text is not a confirmed transport error');
+      assert.equal(starts[1].deny('github-list_issues', nativeProbe), undefined);
+    }
     t.mock.timers.tick(75_000);
     await signal('A', 2, 99);
     await signal('B', 2, 99, 'wrong-host');
@@ -535,7 +541,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.deepEqual(nudges().map((event) => event.turnId), ['A']);
     await signal('B', 2, 6);
     await signal('B', 2, 6);
-    assert.match(await starts[1].boundary(), /2 queued messages/);
+    assert.match(await starts[1].boundary('view', {}, 'TRANSIENT'), /2 queued messages/);
     assert.deepEqual(nudges().map((event) => event.turnId), ['A', 'B']);
     await h.start('C', epoch, { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 10 } });
     await signal('C', 0, 11);
@@ -549,7 +555,51 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     starts[2].finish();
     await until(() => !h.bridge.hasActiveWork());
     assert.deepEqual(saves.map((body) =>
-      [body.turnTelemetry.queuePressure, body.turnTelemetry.probeCircuitBroken]), [[1, false], [2, true], [0, false]]);
+      [body.turnTelemetry.queuePressure, body.turnTelemetry.probeCircuitBroken]),
+    [[1, false], [2, adapterType === 'dsh'], [0, false]]);
+  });
+
+  test(`${adapterType}: a clear arriving before pending-turn recovery supersedes the older start snapshot`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const starts = [];
+    t.after(() => starts.forEach((turn) => turn.finish()));
+    const requested = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    const h = harness(t, adapterType, {
+      runner: interactiveRunner(adapterType, (turn) => starts.push(turn)),
+      logger: { info() {}, warn: assert.fail, error: assert.fail },
+      fetchImpl: async (url) => {
+        if (url.endsWith('/pending-turns')) {
+          requested.resolve();
+          return response.promise;
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    });
+    const pending = h.bridge.pullPendingTurns();
+    await requested.promise;
+    const scope = { hostId: 'host', sessionId: 'room', turnId: 'recovered' };
+    const signal = (partialScope, queuedTurns, queueVersion) => h.bridge.handleEnvelope({
+      type: 'turn.queue_pressure', ...scope, ...partialScope, payload: { queuedTurns, queueVersion },
+    });
+    await signal({}, 0, 11);
+    await signal({}, 1, 10);
+    await signal({ sessionId: 'wrong-room' }, 2, 12);
+    await signal({ hostId: 'wrong-host' }, 3, 13);
+    response.resolve({ ok: true, json: async () => ({ pendingTurns: [{ envelope: {
+      type: 'turn.start', ...scope, payload: {
+        prompt: 'Recover', participantId: 'sm_epoch_3', sourceMessageId: 'human',
+        isSuperMaster: true, sessionRole: 'super_master', turnProfile: 'super_master_interactive',
+        member: { role: 'owner', workspaceKey: 'family' }, queuePressure: { queuedTurns: 1, queueVersion: 10 },
+      },
+    } }] }) });
+    assert.equal(await pending, 1);
+    await until(() => starts.length === 1);
+    starts[0].admit?.();
+    t.mock.timers.tick(75_000);
+    assert.equal(await starts[0].boundary(), undefined);
+    starts[0].finish();
+    await until(() => !h.bridge.hasActiveWork());
   });
 }
 

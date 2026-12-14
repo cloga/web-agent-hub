@@ -32,7 +32,7 @@ const {
   mergeAgentWithHeartbeat,
   loadGithubReadinessBindings,
   filterWorkspaceTreeForMember,
-  supportsBoundedAskReplies,
+  resolveBoundedAskCapability,
 } = require('./hosts');
 const { matchWorkspaceForRepo } = require('../lib/groupChat');
 const {
@@ -1557,11 +1557,11 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     const attempt = smSession.sessionRole !== VERIFIER_ROLE
       ? createSourceAttempt(target, matchedWorkspace, hbMap.get(targetHostId)?.askRuntimeId, validated.requiredMcp)
       : null;
-    const boundedCapable = waitMode && supportsBoundedAskReplies(merged.adapterType, hbMap.get(targetHostId));
+    const boundedCapable = waitMode && resolveBoundedAskCapability(merged.adapterType, hbMap.get(targetHostId));
     if ((waitMode === 'fast' && !attempt && !boundedCapable)
       || (waitMode === 'background' && (!attempt || !boundedCapable))) {
       results.at(-1).status = 'failed';
-      results.at(-1).preflightFailure = 'bounded_unsupported';
+      results.at(-1).preflightFailure = boundedCapable === false ? 'bounded_version_unsupported' : 'bounded_unconfirmed';
       continue;
     }
     toDispatch.push(attempt ? { ...target, attempt } : target);

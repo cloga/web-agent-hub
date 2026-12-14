@@ -32,6 +32,8 @@ import { ToolTrace } from './tool-trace.mjs';
 import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 
 const TOOL_SUMMARY_LIMIT = 160;
+const PRESTART_PRESSURE_TTL_MS = 30_000;
+const MAX_PRESTART_PRESSURE = 256;
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -213,6 +215,7 @@ export class WebAgentHubBridge {
     this._heartbeatInFlight = false;
     this._pullPendingInFlight = false;
     this._seenTurnIds = new Map(); // turnId -> seenAtMs (idempotent deduplication across WS + Outbox pull)
+    this._prestartQueuePressure = new Map();
     this._lastWorkspaceTree = null;
     this._mcpServerCache = new Map(); // serverId -> { serverId, displayName, status, authenticated, checkedAt, error }
     this._lastHeartbeatOkAt = 0;
@@ -1189,6 +1192,7 @@ export class WebAgentHubBridge {
 
   stop() {
     this.stopped = true;
+    this._prestartQueuePressure.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
     if (this.heartbeatTimer) {
@@ -1820,7 +1824,8 @@ export class WebAgentHubBridge {
     if (this.stopped || !env || typeof env !== 'object') return;
 
     if (env.type === 'turn.queue_pressure') {
-      if (env.hostId !== this.hostId || !env.turnId || !env.sessionId) return;
+      if (env.hostId !== this.hostId || typeof env.turnId !== 'string' || !env.turnId
+        || typeof env.sessionId !== 'string' || !env.sessionId) return;
       const active = this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId);
       if (active) {
         if (active.sessionId === env.sessionId) active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
@@ -1834,7 +1839,21 @@ export class WebAgentHubBridge {
           const queuePressure = newerQueuePressure(turn.payload.queuePressure?.queueVersion ?? -1, env.payload);
           if (queuePressure) queue[index] = { ...turn, payload: { ...turn.payload, queuePressure } };
         }
-        break;
+        return;
+      }
+      if (!this.draining && !this._seenTurnIds.has(env.turnId)) {
+        // A live update can beat turn.start, including an in-flight outbox response.
+        const key = JSON.stringify([env.sessionId, env.turnId]);
+        const now = Date.now();
+        const previous = this._prestartQueuePressure.get(key);
+        const snapshot = newerQueuePressure(previous?.expiresAt > now ? previous.snapshot.queueVersion : -1, env.payload);
+        if (snapshot) {
+          this._prestartQueuePressure.delete(key);
+          if (this._prestartQueuePressure.size >= MAX_PRESTART_PRESSURE) {
+            this._prestartQueuePressure.delete(this._prestartQueuePressure.keys().next().value);
+          }
+          this._prestartQueuePressure.set(key, { snapshot, expiresAt: now + PRESTART_PRESSURE_TTL_MS });
+        }
       }
       return;
     }
@@ -1923,6 +1942,7 @@ export class WebAgentHubBridge {
     }
 
     if (env.type === 'turn.cancel') {
+      if (env.sessionId && env.turnId) this._prestartQueuePressure.delete(JSON.stringify([env.sessionId, env.turnId]));
       const active = env.turnId ? this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId) : null;
       if (active && typeof active.cancel === 'function') {
         active.cancel();
@@ -2101,6 +2121,14 @@ export class WebAgentHubBridge {
         }
         this._markTurnSeen(env.turnId);
         this._ackPendingTurn(env.turnId);
+        const key = JSON.stringify([sid, env.turnId]);
+        const pendingPressure = this._prestartQueuePressure.get(key);
+        this._prestartQueuePressure.delete(key);
+        if (pendingPressure?.expiresAt > Date.now() && (!env.hostId || env.hostId === this.hostId)
+          && isInteractiveSuperMaster(env.payload)) {
+          const queuePressure = newerQueuePressure(env.payload.queuePressure?.queueVersion ?? -1, pendingPressure.snapshot);
+          if (queuePressure) env = { ...env, payload: { ...env.payload, queuePressure } };
+        }
       }
       const rawPrompt = String((env.payload && env.payload.prompt) || '').trim();
       const peerCmdMatch = !env.payload?.isPeerMessage

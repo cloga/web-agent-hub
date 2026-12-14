@@ -1705,13 +1705,8 @@ export function createCopilotRunner({
             },
             ...(interactiveWrap ? {
               onPostToolUse: wrapAtToolBoundary,
-              onPostToolUseFailure: ({ toolName, toolArgs, error } = {}) => {
-                // The SDK exposes only the stringified failure, not a structured error code.
-                if (typeof error === 'string' && /^(?:Error: )?MCP error -32601\b/i.test(error)) {
-                  interactiveWrap.observeNativeFailure(toolName, toolArgs, -32601);
-                }
-                return wrapAtToolBoundary();
-              },
+              // The SDK failure hook's text may come from tool output, not the transport.
+              onPostToolUseFailure: wrapAtToolBoundary,
             } : {}),
           },
         } : {}),
