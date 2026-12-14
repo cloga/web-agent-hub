@@ -73,8 +73,7 @@ function isTrustedInFlightWaitPayload(body) {
   }
   const deliveryState = String(body.deliveryState || body.executionState?.phase || '').trim().toLowerCase();
   const wait = body.backgroundWait && typeof body.backgroundWait === 'object' ? body.backgroundWait : null;
-  if (deliveryState !== 'in_flight' && !wait) return false;
-  if (!wait) return false;
+  if (deliveryState !== 'in_flight' || !wait) return false;
   const kind = String(wait.kind || '').trim().toLowerCase();
   const ref = String(wait.ref || wait.runId || wait.jobId || wait.checkId || '').trim();
   const waitStatus = String(wait.status || 'in_progress').trim().toLowerCase();
@@ -253,13 +252,13 @@ function evaluateCriticSeverity({ verdict, evidence, severity, findings, workOrd
   const gateFailureDetected = evidenceIndicatesGateFailure(evidence, workOrder);
 
   const normalizedFindings = [...rawFindings];
-  if (normalizedFindings.length === 0 && declaredSeverity) {
+  if (declaredSeverity && !normalizedFindings.some((f) => severityRank(f.severity) <= severityRank(declaredSeverity))) {
     normalizedFindings.push(normalizeCriticFinding({
       severity: declaredSeverity,
       message: String(evidence || '').trim().slice(0, 200),
-      gateFailure: gateFailureDetected,
     }));
-  } else if (gateFailureDetected && !normalizedFindings.some((f) => f.severity === 'P0' || f.gateFailure)) {
+  }
+  if (gateFailureDetected && !normalizedFindings.some((f) => f.severity === 'P0' || f.gateFailure)) {
     normalizedFindings.push({
       severity: 'P0',
       category: 'gate_failure',
@@ -379,7 +378,7 @@ function evaluateProgressCheckpoint({
   }
 
   const fingerprint = computeObjectiveProgressFingerprint(objectiveEvidence);
-  if (!fingerprint || fingerprint === base.lastFingerprint) {
+  if (!fingerprint || fingerprint === base.lastFingerprint || base.checkpoints.some((entry) => entry.fingerprint === fingerprint)) {
     const nextState = {
       ...base,
       noProgressCount: base.noProgressCount + 1,

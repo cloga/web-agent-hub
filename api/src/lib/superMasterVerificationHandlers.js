@@ -359,7 +359,8 @@ function createSuperMasterVerificationHandlers({
           ok: true, actorType: 'host', member, hostId: smSession.hostId,
           delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: smSession.hostId,
         }),
-        preparationGuard: opts.preparationGuard,
+        preparationGuard: (latest) => (!opts.preparationGuard || opts.preparationGuard(latest))
+          && (!routeBlockedToIsolatedVerifier || isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })),
       });
     }
     const visited = new Set();
@@ -713,7 +714,7 @@ function createSuperMasterVerificationHandlers({
       if (latest.supersededBy || latest.verificationStatus === 'superseded') {
         return { status: 409, code: 'WORK_ORDER_SUPERSEDED', error: 'Verify the replacement delivery, not the superseded timeout.' };
       }
-      if (actor.actorType === 'host' && !actor.verifierSession && superMasterPolicy?.parallelVerification
+      if (actor.actorType === 'host' && !actor.verifierSession
         && latest.verificationRunId && ['preparing', 'verifying'].includes(latest.verificationStatus)) {
         return {
           status: 409, code: 'VERIFICATION_IN_FLIGHT',

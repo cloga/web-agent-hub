@@ -265,10 +265,15 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   if (structured?.tests?.passed === false) {
     blockers.push('Structured test evidence reports failure.');
   }
+  const latestAppend = latestDeliveryAppend(workOrder.appends);
   const deliveryErrors = [
     workOrder.error,
-    ...Object.values(workOrder.nodes || {}).map((node) => node.error),
-    latestDeliveryAppend(workOrder.appends)?.error,
+    ...Object.entries(workOrder.nodes || {}).flatMap(([hostId, node]) => {
+      const current = latestDeliveryAppend(workOrder.appends,
+        (a) => a.targetHostId === hostId && a.execSessionId === node.execSessionId);
+      return current?.status === 'completed' ? [] : [node.error];
+    }),
+    latestAppend?.error,
   ].filter(Boolean);
   if (deliveryErrors.length) blockers.push(`Delivery reports an error: ${deliveryErrors.join('; ').slice(0, 500)}`);
   if (/\[WORK_ORDER_BLOCKED\]/i.test(text)) blockers.push('Delivery explicitly reports [WORK_ORDER_BLOCKED].');

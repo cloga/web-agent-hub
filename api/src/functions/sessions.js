@@ -1470,8 +1470,11 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       }
     }
   } else if (!isRoom && session.workOrderId && session.workOrderRoomId) {
+    const executionPhase = classifyTrustedDeliveryState(body).phase;
     message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
+      ...(executionPhase === 'failed_or_timed_out' && !['failed', 'timed_out', 'cancelled', 'stopped'].includes(entry.status)
+        ? { status: 'failed' } : {}),
       ...(body.deliveryState ? { deliveryState: body.deliveryState } : {}),
       ...(body.executionState ? { executionState: body.executionState } : {}),
       ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
@@ -2170,8 +2173,12 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         const promotedAppend = nextQueuedIdx >= 0 ? appends[nextQueuedIdx] : null;
         const legacyPromotion = promotedAppend && !promotedAppend.execSessionId;
         const waitExpired = trustedState.reason === 'background_wait_deadline_exceeded';
-        const resolvedNodeStatus = waitExpired ? WORK_ORDER_NODE_STATUSES.TIMED_OUT : terminalNodeStatus;
-        const resolvedNodeError = waitExpired ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。' : terminalError;
+        const executionFailed = trustedState.phase === 'failed_or_timed_out';
+        const resolvedNodeStatus = waitExpired || trustedState.reason === 'execution_timed_out'
+          ? WORK_ORDER_NODE_STATUSES.TIMED_OUT
+          : executionFailed ? WORK_ORDER_NODE_STATUSES.FAILED : terminalNodeStatus;
+        const resolvedNodeError = waitExpired ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。'
+          : executionFailed ? String(body.error || content || '执行失败').slice(0, 400) : terminalError;
         const nextNode = {
           ...node,
           status: legacyPromotion
@@ -2184,7 +2191,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           activeAppendId: legacyPromotion ? promotedAppend.appendId : '',
           completedAt: nowIso,
           effectiveModel: body.effectiveModel ? String(body.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
-          resultPreview: (isFailureReply || waitExpired) ? '' : content.trim().slice(0, 2400),
+          resultPreview: executionFailed ? '' : content.trim().slice(0, 2400),
           error: resolvedNodeError,
         };
         nodes[hostAuth.hostId] = nextNode;
@@ -3844,7 +3851,8 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
     const receipt = await findStoredAppendReceipt(store, workOrder, append);
     const waitExpired = Boolean(append.backgroundWait?.deadlineAt && nowMs >= Date.parse(append.backgroundWait.deadlineAt));
     const livenessAnchor = append.backgroundWait?.lastHeartbeatAt || append.backgroundWait?.startedAt || append.startedAt || append.createdAt;
-    const offline = append.execSessionId && isHostOfflineBeyondGrace(hostMap.get(hostId), livenessAnchor, nowMs, graceMs);
+    const offline = (append.execSessionId || append.backgroundWait)
+      && isHostOfflineBeyondGrace(hostMap.get(hostId), livenessAnchor, nowMs, graceMs);
     if (!receipt && !offline && !waitExpired) continue;
     const result = await handleAppendMessage({ params: { sessionId }, json: async () => receipt || {
       turnId: append.turnId, role: 'system', status: 'failed',

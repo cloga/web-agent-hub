@@ -33,7 +33,11 @@
    - Prose-only self-claims, ordinary `blocked`/`failed`/`offline` deliveries, and stock orders without persisted prior isolated-verifier evidence remain on `routeTriage` (`needs_lead_triage` → `lead_triage_incomplete` handback receipt preserved; never silently closed, never delegated to the parent main session to sign or forge a bounded pivot).
    - **Safe recovery entry for stock blocked orders without real prior isolated-verifier proof**: inspect the preserved `lead_triage_incomplete` handback receipt and either dispatch an authorized same-repo continuation or submit a fresh verifiable delivery through normal isolated verification; hard gates (`canUseBoundedPivot`, root ledger CAS, 5 lossless invariants, ACL) remain unchanged.
 
-## 3. Executable Regression Command
+## 3. Production Integration Gap
+
+The regression tests exercise the API, not the production runner transport. The shared DSH/Copilot bridge does not yet transmit Critic findings or progress checkpoints through `verify_task`, publish observed background lifecycle events, or supply an independently bound Critic record. A host-authenticated payload alone corroborates the sender, not the claimed downstream CI or Critic state. The remaining production contract needs a runtime-observed, delivery-bound start/result/failure source for each adapter (or an explicit unsupported-source fallback) and end-to-end coverage. Do not promote prose, arbitrary run IDs, or generic host heartbeats to trusted evidence.
+
+## 4. Executable Regression Command
 
 ```bash
 node api/test/critic-severity-progress.test.js

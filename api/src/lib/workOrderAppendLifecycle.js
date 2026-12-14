@@ -115,9 +115,12 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
     return { patch: { appends, status: deriveWorkOrderStatus(nodes, order.targetHostIds, appends) }, result: { inFlightWait: true } };
   }
   if (trustedState.isDuplicate) return { abort: true };
-  const effectiveMessage = trustedState.reason === 'background_wait_deadline_exceeded'
-    ? { ...message, role: 'system', status: 'failed', executionError: '后台等待（Critic/CI）超过最大时限，已转入有界恢复。' }
-    : message;
+  const effectiveMessage = trustedState.phase === 'failed_or_timed_out' ? {
+    ...message,
+    status: 'failed',
+    ...(trustedState.reason === 'background_wait_deadline_exceeded'
+      ? { executionError: '后台等待（Critic/CI）超过最大时限，已转入有界恢复。' } : {}),
+  } : message;
   const outcome = readAppendOutcome(effectiveMessage);
   const acceptedDelivery = verifiedDelivery(order);
   const isolatedFailure = Boolean(acceptedDelivery && outcome.status !== 'completed' && !targetAppend.rework);

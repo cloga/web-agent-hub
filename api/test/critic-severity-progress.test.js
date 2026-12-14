@@ -213,6 +213,13 @@ test('critic severity: P0/P1 blocks verified, pure P2 does not hard-block or aut
   assert.equal(p2OnVerified.effectiveSeverity, 'P2');
   assert.equal(p2OnVerified.blocking, false);
   assert.equal(p2OnVerified.advisoryFindings.length, 1);
+  const declaredBlocker = evaluateCriticSeverity({
+    verdict: 'verified', severity: 'P1', evidence: `Commit ${SHA_A}.`,
+    findings: [{ severity: 'P2', category: 'style', message: 'Optional cleanup' }],
+    workOrder: completedOrder,
+  });
+  assert.equal(declaredBlocker.code, 'CRITIC_BLOCKING_SEVERITY');
+  assert.equal(declaredBlocker.effectiveSeverity, 'P1');
 
   const p2OnRejected = evaluateCriticSeverity({
     verdict: 'rejected',
@@ -297,6 +304,10 @@ test('progress-aware budget: max 5 non-rejection checkpoints with new objective 
   assert.equal(noProgress.code, 'NO_OBJECTIVE_PROGRESS');
   assert.equal(noProgress.state.count, 1);
   assert.equal(noProgress.state.noProgressCount, 1);
+  const second = evaluateProgressCheckpoint({ priorState: first.state, objectiveEvidence: { headSha: SHA_B } });
+  const replay = evaluateProgressCheckpoint({ priorState: second.state, objectiveEvidence: { headSha: SHA_A } });
+  assert.equal(replay.code, 'NO_OBJECTIVE_PROGRESS');
+  assert.equal(replay.state.count, 2);
 });
 
 test('trusted Critic evidence reuse: requires exact SHA, criteria digest, scope coverage, no conflict, non-L3, and never auto-approves', () => {
@@ -696,6 +707,10 @@ test('progress is fenced by isolated verifier ownership and rechecked inside the
   const parent = await sessions.handleVerifyWorkOrder(request(sessionId, humanSource.messageId));
   assert.equal(parent.status, 409);
   assert.equal(parent.jsonBody.code, 'VERIFICATION_IN_FLIGHT');
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: false, verificationMode: 'strict' });
+  const parentAfterPolicyChange = await sessions.handleVerifyWorkOrder(request(sessionId, humanSource.messageId));
+  assert.equal(parentAfterPolicyChange.status, 409);
+  assert.equal(parentAfterPolicyChange.jsonBody.code, 'VERIFICATION_IN_FLIGHT');
   const isolated = request(routed.verifierSession.sessionId, routed.triggerMessageId);
   const active = await sessions.handleVerifyWorkOrder(isolated);
   assert.equal(active.status, 200);
@@ -775,6 +790,70 @@ test('a failed latest delivery append goes to triage even if the original node w
   assert.equal(routed.verifierSession, undefined);
   assert.equal(routed.workOrder.verificationAttempts, 1);
   assert.equal(routed.workOrder.boundedPivot?.count || 0, 0);
+});
+
+test('a disconnected host fails its legacy background wait before the absolute deadline', async (t) => {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  const turnId = 't_legacy_offline';
+  await store.mutateWorkOrder(smSession.sessionId, workOrder.workOrderId, (latest) => ({
+    patch: {
+      nodes: { worker: { ...latest.nodes.worker, turnId } },
+      appends: [{ appendId: 'legacy', turnId, status: 'running' }],
+    },
+  }));
+  await sessions.handleAppendMessage(makeReq({
+    headers: { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'worker' },
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId, role: 'assistant', content: 'Waiting for CI.', deliveryState: 'in_flight',
+      backgroundWait: { kind: 'ci', ref: 'ci-legacy' },
+    },
+  }));
+  const waiting = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  const hostMap = new Map([['worker', { lastSeenAt: '2000-01-01T00:00:00Z' }]]);
+  const reconciled = await sessions.reconcileWorkOrderLiveness(store, smSession.sessionId, waiting, Date.now(), { hostMap });
+  assert.equal(reconciled.appends[0].status, 'failed');
+  assert.equal(reconciled.appends[0].deliveryPhase, 'failed_or_timed_out');
+});
+
+test('a successful rework append is prechecked against the current delivery, not the original error', () => {
+  const workOrder = {
+    status: 'completed',
+    nodes: { worker: { status: 'blocked', execSessionId: 'exec_rework', error: 'Original delivery was blocked' } },
+    appends: [{
+      status: 'completed', rework: true, targetHostId: 'worker', execSessionId: 'exec_rework',
+      resultPreview: `Commit ${SHA_B}; tests passed.`,
+    }],
+  };
+  const verificationPrecheck = verifier.runStage1DeterministicPrecheck(workOrder);
+  assert.equal(verificationPrecheck.passed, true);
+  assert.equal(evaluateCriticSeverity({
+    verdict: 'verified', evidence: `Commit ${SHA_B}; tests passed.`,
+    workOrder: { ...workOrder, verificationPrecheck },
+  }).allowed, true);
+});
+
+test('structured terminal failure is persisted and cannot complete a node or append', async (t) => {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  const submitFailure = (turnId) => sessions.handleAppendMessage(makeReq({
+    headers: { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'worker' },
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId, role: 'assistant', status: 'completed', content: 'Background work did not finish.',
+      deliveryState: 'failed_or_timed_out',
+    },
+  }));
+  const failed = await submitFailure('t_exec_1');
+  assert.equal(failed.jsonBody.message.status, 'failed');
+  let order = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  assert.equal(order.nodes.worker.status, 'failed');
+  await store.mutateWorkOrder(smSession.sessionId, workOrder.workOrderId, () => ({
+    patch: { appends: [{ appendId: 'legacy', turnId: 't_failed_append', status: 'running' }] },
+  }));
+  await submitFailure('t_failed_append');
+  order = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  assert.equal(order.appends[0].status, 'failed');
+  assert.equal(order.status, 'failed');
 });
 
 test('integration: blocked internal_design_bottleneck after persisted isolated rejection routes to isolated verifier (never parent) and preserves bounded pivot gates; untrusted/stock/serial stay on triage', async (t) => {
