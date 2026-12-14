@@ -283,17 +283,15 @@ async function runSuperMasterCadence({
     ? (await store.listAgentNodes()).find((n) => n.agentId === triggerHostId) : null;
   const outcome = { completed: 0, dispatched: 0, repaired: 0, mode: 'active' };
   for (const member of members) {
-    if (triggerHostId === undefined) {
-      try {
-        await reconcileDeliveryPlans(store, member, nowMs);
-      } catch (error) {
-        console.warn('[delivery-plans] Cadence scan unavailable.', error.statusCode || error.name);
-      }
-    }
     const sessions = await store.listSessionsForMember(member.memberId, false);
     if (triggerHostId && (!canMemberAccessAgentNode(member, triggerHostId, triggerNode)
       || !sessions.some((s) => s.memberId === member.memberId && s.isSuperMaster
         && !s.hidden && s.sessionRole !== 'super_master_verifier' && s.hostId === triggerHostId))) continue;
+    try {
+      await reconcileDeliveryPlans(store, member, nowMs);
+    } catch (error) {
+      console.warn('[delivery-plans] Cadence scan unavailable.', error.statusCode || error.name);
+    }
     const ownerSession = await authoritativeSession(store, member, sessions);
     if (!ownerSession) continue;
     for (const def of DEFINITIONS) {

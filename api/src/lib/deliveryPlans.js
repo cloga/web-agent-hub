@@ -6,6 +6,8 @@ const { sameOrder, canAccessWorkOrderTargets } = require('./workOrderContinuatio
 const { deliveryAppends } = require('./workOrders');
 
 const IMMEDIATE = '1970-01-01T00:00:00.000Z';
+const SWEEP_CURSOR = '!sweep';
+const TICK_INTERVAL_MS = 60_000;
 const SWEEP_INTERVAL_MS = 15 * 60_000;
 const SWEEP_LIMIT = 8;
 const validId = (id) => typeof id === 'string' && /^[\w-]{1,64}$/.test(id);
@@ -81,6 +83,7 @@ function parsePlanBinding(body) {
 
 const ref = ({ roomId, workOrderId, createdAt }) => ({ roomId, workOrderId, createdAt });
 const sameReference = (a, b) => sameOrder(a, b) && a.createdAt === b.createdAt;
+const consumptionKey = (plan, step, generation) => digest([plan.ownerMemberId, plan.planId, step.stepId, generation]);
 
 async function loadBindingSource(store, member, input, nodeMap) {
   const lineage = [];
@@ -120,6 +123,8 @@ async function bindDeliveryPlanStep(store, member, planId, stepId, input) {
   if (!available(order) || identity?.deliveryKey !== input.deliveryKey
     || (step.binding && (!sameReference(step.binding.root, root)
       || !lineage.some((ancestor) => sameReference(ancestor, step.binding))))) return { status: 409 };
+  if (order.deliveryPlanConsumption?.generation === identity.generation
+    && order.deliveryPlanConsumption.key !== consumptionKey(plan, step, identity.generation)) return { status: 409 };
   if (step.binding?.generation === identity.generation) return { status: 200, plan };
   if (step.phase === 'accepted' || plan.revision !== input.expectedRevision
     || plan.steps.some((other) => other !== step && sameReference(other.binding?.root, root))) return { status: 409 };
@@ -129,10 +134,9 @@ async function bindDeliveryPlanStep(store, member, planId, stepId, input) {
     ? { status: 200, plan: next } : { status: 409 };
 }
 
-function readAcceptance(member, binding, source) {
-  const order = source?.order;
-  if (!sameReference(binding, order) || !sameReference(binding.root, source.root) || !available(order)
-    || order.status !== 'completed' || order.verificationStatus !== 'verified') return null;
+function readAcceptance(member, binding, order) {
+  if (!sameReference(binding, order) || !available(order) || order.status !== 'completed'
+    || order.verificationStatus !== 'verified') return null;
   const receipt = order.deliveryPlanVerification;
   if (!receipt || receipt.memberId !== member.memberId || receipt.generation !== binding.generation
     || receipt.generation !== deliveryIdentity(order)?.generation || receipt.deliveryKey !== binding.deliveryKey
@@ -142,15 +146,37 @@ function readAcceptance(member, binding, source) {
   return { runId: receipt.runId, verifiedAt: receipt.verifiedAt };
 }
 
+async function consumeAcceptance(store, member, plan, step, nodeMap) {
+  const { binding } = step;
+  const source = await loadBindingSource(store, member, binding, nodeMap);
+  if (!sameReference(binding, source?.order) || !sameReference(binding.root, source.root)) return null;
+  const key = consumptionKey(plan, step, binding.generation);
+  if (source.order.deliveryPlanConsumption?.key === key) return source.order.deliveryPlanConsumption.acceptance;
+  if (!readAcceptance(member, binding, source.order)) return null;
+  // The work-order CAS linearizes consumption against stop/replace, before the independent plan write.
+  const { result } = await store.mutateWorkOrder(binding.roomId, binding.workOrderId, (current) => {
+    const existing = current.deliveryPlanConsumption;
+    if (sameReference(binding, current) && existing?.generation === binding.generation) {
+      return { abort: true, result: existing.key === key ? existing.acceptance : null };
+    }
+    const acceptance = readAcceptance(member, binding, current);
+    return acceptance ? {
+      patch: { deliveryPlanConsumption: { key, generation: binding.generation, acceptance } }, result: acceptance,
+    } : { abort: true };
+  });
+  return result || null;
+}
+
 async function reconcilePlan(store, member, plan, nodeMap, now) {
-  const accepted = new Set();
+  const persisted = new Set(plan.steps.filter((step) => step.phase === 'accepted').map((step) => step.stepId));
+  const accepted = new Set(persisted);
   const steps = [];
   for (const step of plan.steps) {
     let updated = step;
     if (step.phase !== 'accepted') {
       const ready = step.dependsOn.every((id) => accepted.has(id));
-      const acceptance = ready && step.binding
-        ? readAcceptance(member, step.binding, await loadBindingSource(store, member, step.binding, nodeMap)) : null;
+      const acceptance = step.binding && step.dependsOn.every((id) => persisted.has(id))
+        ? await consumeAcceptance(store, member, plan, step, nodeMap) : null;
       updated = { ...step,
         phase: acceptance ? 'accepted' : ready ? 'ready' : 'blocked',
         attentionSince: !acceptance && step.nextCheckAt <= now ? step.nextCheckAt : null,
@@ -160,7 +186,7 @@ async function reconcilePlan(store, member, plan, nodeMap, now) {
     if (updated.phase === 'accepted') accepted.add(step.stepId);
     steps.push(updated);
   }
-  const nextSweepAt = accepted.size === steps.length ? '' : [
+  const nextSweepAt = accepted.size === steps.length ? '' : accepted.size > persisted.size ? now : [
     new Date(Date.parse(now) + SWEEP_INTERVAL_MS).toISOString(),
     ...steps.filter((step) => step.phase !== 'accepted' && step.nextCheckAt > now).map((step) => step.nextCheckAt),
   ].sort()[0];
@@ -171,7 +197,19 @@ async function reconcilePlan(store, member, plan, nodeMap, now) {
 
 async function reconcileDeliveryPlans(store, member, nowMs) {
   const now = new Date(nowMs).toISOString();
-  const plans = await store.listDueDeliveryPlans(member.memberId, now, SWEEP_LIMIT);
+  const memberId = member.memberId;
+  const cursor = await store.getDeliveryPlan(memberId, SWEEP_CURSOR);
+  if (cursor?.nextTickMs > nowMs) return;
+  const after = cursor?.after || '';
+  let plans = await store.listDueDeliveryPlans(memberId, now, SWEEP_LIMIT, after);
+  if (after && !plans.length) plans = await store.listDueDeliveryPlans(memberId, now, SWEEP_LIMIT);
+  if (!cursor && !plans.length) return;
+  const next = { planId: SWEEP_CURSOR, ownerMemberId: memberId, nextSweepAt: '',
+    revision: (cursor?.revision || 0) + 1, after: plans.at(-1)?.planId || '',
+    nextTickMs: nowMs + (plans.length ? TICK_INTERVAL_MS : SWEEP_INTERVAL_MS) };
+  const claimed = cursor ? await store.updateDeliveryPlan(memberId, cursor.revision, next)
+    : await store.createDeliveryPlan(memberId, next);
+  if (!claimed) return;
   if (!plans.length) return;
   const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
   for (const plan of plans) {

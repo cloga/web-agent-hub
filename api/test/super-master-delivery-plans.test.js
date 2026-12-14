@@ -58,7 +58,7 @@ async function fixture(t) {
     return route.handler({ method, params: { planId, stepId }, headers: { cookie }, json: async () => body });
   };
   const dispatch = () => assert.fail('Delivery plans must not dispatch');
-  const tick = (nowMs) => runSuperMasterCadence({ store, nowMs, members: [member], dispatch, repair: dispatch });
+  const tick = (nowMs, triggerHostId) => runSuperMasterCadence({ store, nowMs, triggerHostId, members: [member], dispatch, repair: dispatch });
   const order = (id, patch = {}, roomId = 'sm_original') => store.createWorkOrder(roomId, {
     workOrderId: id, createdAt: new Date(NOW).toISOString(), status: 'completed',
     batchAttempt: 1, nodes: { worker: { execSessionId: `exec_${id}`, turnId: `turn_${id}` } },
@@ -123,9 +123,20 @@ test('cadence records overdue metadata but ignores completed and unbound legacy 
   assert.deepEqual([order.verificationAttempts, order.boundedPivot.count, order.maxTriageAttempts], [2, 1, 2]);
 });
 
-test('a cadence tick takes only a bounded batch and later ticks reach the rest', async (t) => {
+test('authorized heartbeat drives SLA attention and an unrelated host cannot trigger it', async (t) => {
   const f = await fixture(t);
-  const plans = Array.from({ length: 10 }, (_, n) => `goal_${n}`);
+  await f.store.saveAgentNode({ agentId: 'hub', allowedMembers: ['owner'] });
+  await f.store.saveAgentNode({ agentId: 'foreign', allowedMembers: ['other'] });
+  await f.call('PUT', definition);
+  await f.tick(NOW, 'foreign');
+  assert.equal((await f.read()).steps[0].attentionSince, undefined);
+  await f.tick(NOW, 'hub');
+  assert.equal((await f.read()).steps[0].attentionSince, nextCheckAt);
+});
+
+test('cadence scans a bounded batch and reaches the tail beyond one revisit window', async (t) => {
+  const f = await fixture(t);
+  const plans = Array.from({ length: 121 }, (_, n) => `goal_${String(n).padStart(3, '0')}`);
   for (const planId of plans) assert.equal((await f.call('PUT', definition, { planId })).status, 201);
   const checked = async () => {
     const records = await Promise.all(plans.map((planId) => f.call('GET', null, { planId })));
@@ -133,8 +144,8 @@ test('a cadence tick takes only a bounded batch and later ticks reach the rest',
   };
   await f.tick(NOW);
   assert.equal(await checked(), 8);
-  await f.tick(NOW + 60_000);
-  assert.equal(await checked(), 10);
+  for (let minute = 1; minute <= 15; minute++) await f.tick(NOW + minute * 60_000);
+  assert.equal(await checked(), 121);
 });
 
 async function verifierRequestFactory(f) {
@@ -184,6 +195,30 @@ test('a verifier opened before an execution binding change cannot approve the ne
   assert.equal((await f.read()).steps.find((step) => step.stepId === 'audit').phase, 'ready');
 });
 
+test('a stop that wins the work-order write fences consumption after an earlier receipt read', async (t) => {
+  const f = await fixture(t);
+  const request = await verifierRequestFactory(f);
+  const order = await f.order('wo_audit', { resultPreview: 'Commit 1234567890abcdef1234567890abcdef12345678; tests PASSED.' });
+  await f.call('PUT', definition);
+  await f.bind('audit', orderRef(order.workOrderId));
+  assert.equal((await verifyOrder(await request(order))).status, 200);
+  const read = f.store.getWorkOrder.bind(f.store);
+  let interleaved = false;
+  t.mock.method(f.store, 'getWorkOrder', async (...args) => {
+    const snapshot = await read(...args);
+    if (!interleaved && snapshot?.workOrderId === order.workOrderId) {
+      interleaved = true;
+      await f.store.mutateWorkOrder(order.roomId, order.workOrderId, () => ({ patch: {
+        status: 'stopped', verificationStatus: 'stopped', stoppedAt: new Date(NOW).toISOString(),
+      } }));
+    }
+    return snapshot;
+  });
+  await f.tick(NOW);
+  assert.equal(interleaved, true);
+  assert.equal((await f.read()).steps.find((step) => step.stepId === 'audit').phase, 'ready');
+});
+
 test('only persisted isolated acceptance unlocks each step once across fault, stale generation and tick replay', async (t) => {
   const f = await fixture(t);
   const request = await verifierRequestFactory(f);
@@ -225,14 +260,25 @@ test('only persisted isolated acceptance unlocks each step once across fault, st
   assert.equal((await step('audit')).phase, 'ready', 'Old acceptance must not bind to a successor');
 
   await verify(replacement);
-  const fault = t.mock.method(f.store, 'updateDeliveryPlan', async () => { throw new Error('injected goal write failure'); });
+  const update = f.store.updateDeliveryPlan.bind(f.store);
+  const fault = t.mock.method(f.store, 'updateDeliveryPlan', async (...args) => {
+    if (args[2].planId === 'p1') throw new Error('injected goal write failure');
+    return update(...args);
+  });
   await f.tick(NOW + 3 * interval);
   fault.mock.restore();
   assert.equal((await step('audit')).phase, 'ready', 'A failed CAS does not consume durable evidence');
+  const claimed = await f.store.getWorkOrder(replacement.roomId, replacement.workOrderId);
+  assert.ok(claimed.deliveryPlanConsumption, 'The work-order half of the commit is already durable');
   const revision = (await f.read()).revision;
-  await Promise.all(Array.from({ length: 5 }, () => f.tick(NOW + 3 * interval)));
+  const retryAt = NOW + 3 * interval + 60_000;
+  await Promise.all(Array.from({ length: 5 }, () => f.tick(retryAt, 'hub')));
+  const advanced = await f.read();
+  assert.equal(advanced.revision, revision + 1);
+  assert.deepEqual(advanced.steps.map(({ phase }) => phase), ['accepted', 'ready']);
+  await f.tick(retryAt + 60_000, 'hub');
   const accepted = await f.read();
-  assert.equal(accepted.revision, revision + 1);
+  assert.equal(accepted.revision, revision + 2);
   assert.deepEqual(accepted.steps.map(({ phase }) => phase), ['accepted', 'accepted']);
   await f.tick(NOW + 4 * interval);
   assert.deepEqual(await f.read(), accepted);
@@ -267,12 +313,13 @@ test('Azure plan rows use conditional replacement and survive a new store instan
       entities.set(id, { ...row, etag: String(++etag) });
     },
     listEntities({ queryOptions: { filter } }) {
-      const match = /^PartitionKey eq '([^']+)' and nextSweepAt gt '' and nextSweepAt le '([^']+)'$/.exec(filter);
+      const match = /^PartitionKey eq '([^']+)' and RowKey gt '([^']*)' and nextSweepAt gt '' and nextSweepAt le '([^']+)'$/.exec(filter);
       assert.ok(match, 'Scan is restricted to the member partition and due records');
       return { async *byPage({ maxPageSize }) {
         assert.equal(maxPageSize, 8);
-        const [, partitionKey, now] = match;
-        yield [...entities.values()].filter((row) => row.partitionKey === partitionKey && row.nextSweepAt && row.nextSweepAt <= now);
+        const [, partitionKey, after, now] = match;
+        yield [...entities.values()].filter((row) => row.partitionKey === partitionKey && row.rowKey > after
+          && row.nextSweepAt && row.nextSweepAt <= now);
       } };
     },
   };

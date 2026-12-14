@@ -1102,13 +1102,12 @@ class MemoryStore {
     return true;
   }
 
-  async listDueDeliveryPlans(memberId, now, limit) {
-    const due = [];
-    for (const plan of this.deliveryPlans?.get(memberId)?.values() || []) {
-      if (plan.nextSweepAt && plan.nextSweepAt <= now) due.push(structuredClone(plan));
-      if (due.length === limit) break;
-    }
-    return due;
+  async listDueDeliveryPlans(memberId, now, limit, after = '') {
+    const records = this.deliveryPlans?.get(memberId);
+    return structuredClone([...records?.keys() || []].sort().filter((id) => {
+      const { nextSweepAt } = records.get(id);
+      return id > after && nextSweepAt && nextSweepAt <= now;
+    }).slice(0, limit).map((id) => records.get(id)));
   }
 
   async reserveBulkResolveRequest(memberId, key, request) {
@@ -2671,11 +2670,12 @@ class AzureStorageStore {
     }
   }
 
-  async listDueDeliveryPlans(memberId, now, limit) {
+  async listDueDeliveryPlans(memberId, now, limit, after = '') {
     await this._ensureInit();
     const due = [];
     const pages = this.sessionsTable.listEntities({
-      queryOptions: { filter: `PartitionKey eq '${deliveryPlanPartition(memberId)}' and nextSweepAt gt '' and nextSweepAt le '${escapeOdata(now)}'` },
+      queryOptions: { filter: `PartitionKey eq '${deliveryPlanPartition(memberId)}' and RowKey gt '${escapeOdata(after)}'`
+        + ` and nextSweepAt gt '' and nextSweepAt le '${escapeOdata(now)}'` },
     }).byPage({ maxPageSize: limit });
     for await (const page of pages) {
       for (const row of page) {
