@@ -131,8 +131,9 @@ These controls apply equally to DSH and Copilot sessions without adapter updates
 
 ### Session chat preference storage
 
-The session author can save requested preferences on an editable direct session
-(single chat or ordinary Super Master) through `PATCH /api/sessions/{sessionId}`:
+The session author can save requested preferences on an editable Hub-created
+direct session (single chat or ordinary Super Master, not an imported session)
+through `PATCH /api/sessions/{sessionId}`:
 
 ```json
 {

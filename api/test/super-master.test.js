@@ -3151,6 +3151,8 @@ test('chat preferences reject mixed, invalid and non-interactive writes', async 
     await create(config.sessionId, config);
     assert.equal((await update(config.sessionId, preferences)).status, 403, config.sessionId);
   }
+  await store.upsertHost({ hostId: 'worker', workspaceTree: [] });
+  assert.equal((await update('watch', preferences)).status, 403, 'a persisted import stays outside the editable scope after discovery drops it');
   await store.updateSession('other-chat', { archivedAt: '2026-01-01T00:00:00Z' });
   assert.equal((await update('other-chat', preferences)).status, 403);
   assert.equal((await update('single', preferences, 'other')).status, 403);
@@ -3162,6 +3164,7 @@ test('chat preferences reject mixed, invalid and non-interactive writes', async 
     { reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'auto' } } },
     { reasoning: { expectedRevision: 0, value: { mode: 'model-default', effort: 'low' } } },
   ]) assert.equal((await update('single', bad)).status, 400);
+  assert.equal((await update('single!', preferences)).status, 400, 'never write to a normalized alias');
   assert.equal((await store.getSession('single')).chatPreferences, undefined);
   assert.equal((await store.getSession('sm')).preferredModel, 'Legacy/Manual');
 });

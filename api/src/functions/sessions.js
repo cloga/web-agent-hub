@@ -840,7 +840,8 @@ async function updateSessionChatPreferences(store, sessionId, member, body) {
   const { isInteractiveHumanSession } = require('../lib/sessionQueue');
   const { resolveQueueMember } = require('./sessionQueue');
   const { session, result } = await store.mutateSession(sessionId, async (latest) => {
-    if (latest.memberId !== member.memberId || latest.kind === 'room' || latest.archivedAt
+    // Imported bindings persist even when the host no longer advertises the session.
+    if (latest.memberId !== member.memberId || latest.kind === 'room' || latest.dshSessionId || latest.archivedAt
       || latest.rolloverTargetId || !isInteractiveHumanSession(latest)
       || !await resolveQueueMember(store, member.memberId, latest)) {
       return { abort: true, result: 403 };
@@ -887,6 +888,9 @@ async function handleUpdateSession(request) {
     return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
   }
   if (Object.hasOwn(body, 'chatPreferences')) {
+    if (sessionId !== request.params.sessionId) {
+      return { status: 400, jsonBody: { error: 'chatPreferences requires the exact sessionId.' } };
+    }
     return updateSessionChatPreferences(store, sessionId, member, body);
   }
 
