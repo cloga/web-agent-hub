@@ -1,7 +1,7 @@
 'use strict';
 
 const { hasHumanBoundary } = require('./humanBoundaryGate');
-const { LEAD_TRIAGE } = require('./leadTriage');
+const { LEAD_TRIAGE, isPendingTriageRecovery } = require('./leadTriage');
 
 const TERMINAL_STATUSES = new Set([
   'done', 'completed', 'partial', 'blocked', 'offline', 'timed_out', 'failed',
@@ -59,6 +59,7 @@ function classifyWorkOrder(order) {
   if (order.humanResolvedAt || order.autoArchivedReason === 'superseded') return 'completed_digest';
   if (verification === 'verified' && !order.pendingHumanApproval) return 'completed_digest';
   if (hasHumanBoundary(order)) return 'needs_decision';
+  if (isPendingTriageRecovery(order) || verification === 'evidence_pending') return 'in_flight';
   if (order.triageState === LEAD_TRIAGE && verification !== 'verified') return 'in_flight';
   return terminal || verification === 'verified' ? 'completed_digest' : 'in_flight';
 }
@@ -93,7 +94,8 @@ function projectWorkOrderInbox(orders, now = Date.now()) {
     // Projection hints from an older broadcast must never outlive a new execution.
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionBrief, inboxLabel, ...raw } = order;
     const result = { ...raw };
-    const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
+    const stopped = raw.triageState !== LEAD_TRIAGE && !isPendingTriageRecovery(raw)
+      && raw.verificationStatus !== 'evidence_pending' && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
     if (stopped && isFailedHistory(raw)) {
       const successor = visible.filter((candidate) => {
         if (candidate === order || !(Date.parse(candidate.createdAt) > Date.parse(raw.createdAt))) return false;

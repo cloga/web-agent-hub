@@ -14,6 +14,7 @@ const { LEAD_TRIAGE, planLeadTriage, leadTriageFailureKey } = require('./leadTri
 const { buildDecisionBrief } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const { deliveryAppends, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
+const { verificationReceiptSources, evidencePendingPatch } = require('./workOrderAppendLifecycle');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const VERIFIER_BOUNDARY_NOTE = [
@@ -29,6 +30,7 @@ function buildVerifierSystemPrompt(policy = null, memoryBlock = '') {
     'Tools: use readonly inspection tools plus get_task_status, verify_task and append_task; always pass the packet roomId explicitly.',
     'Verification rules:',
     '1. A Stage-1 precheck pass or failure is diagnostic input, not approval; independently validate every DoD item against verifiable evidence (commit SHA, PR, test/CI output, deployed artifact or file:line).',
+    'If deliveryEvidence is truncated, use bound get_task_status with the exact roomId and workOrderId (non-compact) to recover the redacted tail. Unavailable or incomplete receipts are not a verdict; do not reject, approve, or start rework based on missing material.',
     '2. Record complete, self-contained evidence via verify_task before ending the turn. Rejected work is automatically returned for rework; do not append it twice. Verified and rejected outcomes stay silent in the parent chat; only verified human boundaries escalate to the Decision Inbox.',
     '3. Judge claims independently on evidence: if delivery claims completion without verifiable proof, reject with specific gaps.',
     '',
@@ -62,6 +64,7 @@ function deliveryText(workOrder) {
 
 function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.verificationHostSnapshot || [] } = {}) {
   const text = deliveryText(workOrder);
+  const truncated = verificationReceiptSources(workOrder).length > 0;
   const matches = (regex) => Array.from(new Set(text.match(regex) || [])).slice(0, 10).map((value) => value.slice(0, 240));
   const detectedAnchors = {
     commits: matches(/\b[a-f0-9]{7,40}\b/gi),
@@ -84,16 +87,18 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   if (/(?:^|\n)\s*(?:error:|fatal:|FAIL\b)|\b[1-9]\d*\s+(?:tests?\s+)?failed\b|测试失败/i.test(text)) {
     blockers.push('Delivery contains an explicit error or failing test result.');
   }
-  if (!Object.values(detectedAnchors).some((anchors) => anchors.length)) blockers.push('No verifiable commit, PR, URL, test result or file anchor in delivery.');
+  if (!truncated && !Object.values(detectedAnchors).some((anchors) => anchors.length)) blockers.push('No verifiable commit, PR, URL, test result or file anchor in delivery.');
   const snapshots = Array.isArray(hostSnapshot) ? hostSnapshot : hostSnapshot ? [hostSnapshot] : [];
   for (const host of snapshots) {
     if (host.online === false) blockers.push(`Execution host ${host.hostId || 'unknown'} is offline.`);
     else if (host.online !== true) warnings.push(`Execution host ${host.hostId || 'unknown'} heartbeat is unknown.`);
   }
   if (!snapshots.length) warnings.push('Execution heartbeat has not been supplied.');
-  if (!detectedAnchors.tests.length) warnings.push('No explicit passing test result in delivery; inspect recorded evidence.');
+  if (truncated) warnings.push('Delivery preview was clipped; inspect the bound receipt before drawing a conclusion.');
+  else if (!detectedAnchors.tests.length) warnings.push('No explicit passing test result in delivery; inspect recorded evidence.');
   return {
-    passed: blockers.length === 0, warnings, blockers, detectedAnchors,
+    passed: truncated ? null : blockers.length === 0, warnings, blockers, detectedAnchors,
+    ...(truncated ? { deliveryEvidence: 'truncated' } : {}),
     headSha: ['running', 'queued', 'retrying'].includes(workOrder.status) ? ''
       : (text.match(/\b(?:head(?:sha)?|commit)\s*[:=]?\s*([a-f0-9]{40})\b/i)?.[1]
         || detectedAnchors.commits.find((sha) => sha.length === 40) || detectedAnchors.commits[0] || ''),
@@ -255,7 +260,9 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
     if (latest.supersededBy || latest.verificationStatus === 'superseded') return { abort: true };
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
-    if (latest.verificationStatus === 'verified') return { abort: true };
+    if (latest.pendingHumanApproval || latest.pendingApproval || latest.humanResolvedAt || latest.humanApprovedAt
+      || ['verified', 'evidence_pending'].includes(latest.verificationStatus)
+      || (latest.verificationStatus === 'escalated' && hasHumanBoundary(latest))) return { abort: true };
     const deliveryKey = `${Number(latest.batchAttempt || 1)}:${deliveryAppends(latest.appends).length}`;
     if (latest.verificationDeliveryKey === deliveryKey) {
       if (latest.verificationStatus !== 'preparing' || Date.parse(latest.verificationLeaseUntil || '') > Date.now()) return { abort: true };
@@ -420,6 +427,11 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
   const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
     if (!guard(latest) || latest.stoppedAt || latest.verificationRunId !== workOrder.verificationRunId
       || !['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
+    const evidence = latest.verificationPrecheck?.deliveryEvidence;
+    if (['truncated', 'unavailable', 'incomplete'].includes(evidence)
+      && !latest.pendingHumanApproval && !latest.pendingApproval && !latest.humanResolvedAt) {
+      return { patch: evidencePendingPatch(latest, evidence), result: { routed: true } };
+    }
     const cooldown = endedWithoutVerdict
       || (expired && !offline && host?.online === true && latest.verificationStatus === 'verifying');
     const reason = endedWithoutVerdict ? '独立验收退出但未记录结果。'

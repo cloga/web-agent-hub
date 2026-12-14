@@ -62,3 +62,18 @@ and pending rework still requires access to the frozen target workspace. A seria
 must match the current delivery and issuing session and arrive before its
 deadline; a late or repeated verdict cannot spend the rejection budget. Only
 the still-bound rejection can start one serial rework append.
+
+### 2026-12-14: Receipt tails and same-order recovery
+
+Recheck if receipt storage or the bounded handback protocol changes. The
+[Google SRE alerting guidance](https://sre.google/sre-book/monitoring-distributed-systems/)
+reserves alerts for actionable human problems; [Azure Retry](https://learn.microsoft.com/en-us/azure/architecture/patterns/retry)
+requires bounded, idempotent recovery. The 2400-character ledger preview is
+not proof. The current verifier may read the redacted tail of a matching
+receipt through non-compact `get_task_status`; list, packet and alert payloads
+do not carry the tail. Missing evidence remains in flight and spends no
+rework. Two unsuccessful triage rounds do not establish human exhaustion
+while the ledger still supports an authorized same-order append. Reuse one
+readonly handback and verify the resulting delivery in a fresh isolated run.
+The synthetic `114:` regressions exercise binding, privacy and replay; no new
+retry service or automatic authorization is added.

@@ -21,6 +21,9 @@ function evaluateHumanBoundaryGate({
     return deny('目录未证实同仓库的全部候选节点均离线；请检查在线节点或改派。');
   }
   if (['autonomy_budget_exhausted', 'self_heal_exhausted'].includes(blockerCategory)) {
+    if (order?.verificationStatus === 'lead_triage_incomplete' && order.triageInternalRecovery) {
+      return deny('同单恢复尚未完成；分诊轮次用尽不是人工决策边界。');
+    }
     const investigations = new Set(triageHistory.filter((entry) => entry.completedSessionId
       && entry.completedAt && entry.checkedControlPlanes?.some((plane) => plane.trim())
       && String(entry.investigationEvidence || '').replace(/\s/g, '').length >= 30)

@@ -2,8 +2,9 @@
 
 const {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
+  deliveryPreview, readVerificationReceipts, verificationReceiptSources, verificationReceiptKey,
 } = require('../lib/workOrderAppendLifecycle');
-const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
+const { matchesSerialSource, serialSource, isCurrentVerificationReader } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy } = require('../lib/hostCapacity');
 
 const crypto = require('node:crypto');
@@ -144,7 +145,8 @@ const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHan
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
   LEAD_TRIAGE_INCOMPLETE, leadContinuationAuthorized, isLeadTriageHandbackMessage,
-  authorizeLeadTriageHandback } = require('../lib/leadTriage');
+  authorizeLeadTriageHandback, canAccessLeadTriage, isCurrentLeadTriage, isPendingTriageRecovery,
+  handbackDelivery } = require('../lib/leadTriage');
 const { canAccessContinuation, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
 
 const HOST_ONLINE_TTL_MS = 90 * 1000;
@@ -1389,7 +1391,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     await store.ackPendingTurn(hostAuth.hostId, body.turnId);
     const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     const triageDecision = parseLeadTriageDecision(body.triageDecision, message.content);
-    if (order?.triageWakeSessionId === sessionId && order.triageState === LEAD_TRIAGE && !session.archivedAt) {
+    if (isCurrentLeadTriage(order, sessionId) && !session.archivedAt) {
       const assistantCompleted = message.role === 'assistant' && !['failed', 'cancelled', 'stopped'].includes(message.status);
       if (order.triageRecoverySessionId === sessionId) {
         await wakeTriage(store, order);
@@ -1397,7 +1399,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       }
       if (assistantCompleted && triageDecision?.kind === 'unresolved') {
         await routeTriage(store, order, `lead-result:${sessionId}`, '负责分诊的 Super Master 已排查，但未找到可执行的恢复路径。',
-          (latest) => latest.triageWakeSessionId === sessionId && latest.verificationStatus === LEAD_TRIAGE,
+          (latest) => isCurrentLeadTriage(latest, sessionId),
           { ...triageDecision.investigation, completedSessionId: sessionId });
       } else if (assistantCompleted && triageDecision?.kind === 'reassign') {
         const intent = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
@@ -2047,7 +2049,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           activeAppendId: legacyPromotion ? promotedAppend.appendId : '',
           completedAt: nowIso,
           effectiveModel: body.effectiveModel ? String(body.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
-          resultPreview: isFailureReply ? '' : content.trim().slice(0, 2400),
+          ...(isFailureReply ? { resultPreview: '' } : deliveryPreview(message)),
           error: terminalError,
         };
         nodes[hostAuth.hostId] = nextNode;
@@ -3487,7 +3489,7 @@ async function authenticateWorkOrderActor(request, store, session, {
     const bound = await store.getWorkOrder(triage.targetWorkOrderRoomId, triage.targetWorkOrderId);
     if (!['read', 'append'].includes(verifierAction) || triage.archivedAt
       || session.sessionId !== triage.targetWorkOrderRoomId || targetId !== triage.targetWorkOrderId
-      || bound?.triageState !== LEAD_TRIAGE || bound.triageWakeSessionId !== triage.sessionId) {
+      || !isCurrentLeadTriage(bound, triage.sessionId)) {
       return { ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Triage is limited to reading or reworking its current bound work order.' };
     }
   }
@@ -3559,6 +3561,17 @@ async function authenticateWorkOrderActor(request, store, session, {
         error: '无法解析 Super Master 会话所属人类成员身份，已拒绝代调。',
       };
     }
+    if (superMasterSession.sessionRole === LEAD_TRIAGE_ROLE) {
+      const triage = superMasterSession;
+      const bound = await store.getWorkOrder(triage.targetWorkOrderRoomId, triage.targetWorkOrderId);
+      const meta = sourceMessage?.superMasterVerificationMeta;
+      const packetMatches = sourceMessage?.role === 'system' && sourceMessage.messageId === `packet_${triage.sessionId}`
+        && meta?.roomId === bound?.roomId && meta?.workOrderId === bound?.workOrderId;
+      if (!isCurrentLeadTriage(bound, triage.sessionId) || (sourceMessage && !packetMatches)
+        || !await canAccessLeadTriage(store, effectiveMember, triage, bound, nodeMap)) {
+        return { ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Triage is limited to its current bound work order.' };
+      }
+    }
     if (isLeadTriageHandbackMessage(sourceMessage)) {
       const meta = sourceMessage.superMasterVerificationMeta;
       const deny = { ok: false, status: 403, code: 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED',
@@ -3574,6 +3587,8 @@ async function authenticateWorkOrderActor(request, store, session, {
       }
       const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
       if (!await authorizeLeadTriageHandback(store, superMasterSession, bound, meta, effectiveMember, nodeMap)) return deny;
+      if (isPendingTriageRecovery(bound) && (!['read', 'append'].includes(verifierAction)
+        || bound.triageParentDelivery !== meta.delivery || bound.triageParentSessionId !== superMasterSession.sessionId)) return deny;
     }
     if (isFollowupWakeMessage(sourceMessage)) {
       const meta = sourceMessage.superMasterVerificationMeta;
@@ -3679,6 +3694,7 @@ async function authenticateWorkOrderActor(request, store, session, {
     delegatedBySuperMaster,
     superMasterSessionId: superMasterSession ? superMasterSession.sessionId : '',
     verifierSession: superMasterSession && superMasterSession.sessionRole === VERIFIER_ROLE ? superMasterSession : null,
+    leadTriageSession: superMasterSession?.sessionRole === LEAD_TRIAGE_ROLE ? superMasterSession : null,
     sourceMessage,
   };
 }
@@ -5624,12 +5640,27 @@ async function handleGetWorkOrder(request) {
   const query = request.query?.get ? request.query : new URL(request.url || 'http://localhost/').searchParams;
   const compact = ['1', 'true'].includes(query.get('compact'));
   const workOrder = compact ? await compactStoredWorkOrderForStatus(store, reconciled) : reconciled;
+  let deliveryEvidence;
+  if (!compact && isCurrentVerificationReader(reconciled, actor) && verificationReceiptSources(reconciled).length) {
+    deliveryEvidence = await readVerificationReceipts(store, reconciled, actor.member, nodeMap);
+    const current = (order) => order && isCurrentVerificationReader(order, actor)
+      && verificationReceiptKey(order) === verificationReceiptKey(reconciled);
+    const observed = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+      if (!current(latest)) return { abort: true };
+      if (latest.verificationPrecheck?.deliveryEvidence === deliveryEvidence.status) return { abort: true, result: true };
+      return { patch: { verificationPrecheck: { ...latest.verificationPrecheck, deliveryEvidence: deliveryEvidence.status } }, result: true };
+    });
+    if (!observed.result) {
+      return { status: 409, jsonBody: { code: 'STALE_VERIFICATION_RUN', error: 'The delivery changed while reading evidence.' } };
+    }
+  }
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       workOrder,
       summary: compact ? workOrder.summary : summarizeWorkOrder(workOrder),
+      ...(deliveryEvidence ? { deliveryEvidence } : {}),
     },
   };
 }
@@ -5709,6 +5740,16 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     appendId: existing.verificationReworkAppendId, turnId: existing.verificationReworkTurnId,
   } : null);
   const serialTrigger = serialSource(actor);
+  const handback = isLeadTriageHandbackMessage(actor.sourceMessage) && isPendingTriageRecovery(existing)
+    ? actor.sourceMessage.superMasterVerificationMeta : null;
+  const scopedRecovery = actor.leadTriageSession || handback;
+  if (scopedRecovery && (!hostMap.has(actor.hostId)
+    || resolveReadonlyCapability(hostMap.get(actor.hostId), null, { explicitOnly: true }).readonlyCapable === false)) {
+    return { status: 403, jsonBody: { code: 'READONLY_HOST_UNAVAILABLE', error: 'This recovery requires a readonly-capable runner.' } };
+  }
+  const currentRecovery = (order) => actor.leadTriageSession
+    ? isCurrentLeadTriage(order, actor.leadTriageSession.sessionId)
+    : isPendingTriageRecovery(order) && handback.delivery === handbackDelivery(order);
   const canStartSerialRework = (order) => order.verificationStatus === 'rejected'
     && order.verificationSerialRework?.sourceMessageId === serialTrigger.messageId
     && order.verificationSerialRework.turnId === order.verificationSerial?.turnId
@@ -5772,7 +5813,9 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   const sourceMessageId = String(body.sourceMessageId || '').trim().slice(0, 80);
   const appendKeyInfo = computeAppendKey({
     workOrderId,
-    idempotencyKey: serialTrigger ? `serial_rework_${existing.verificationSerial.turnId}` : body.idempotencyKey,
+    idempotencyKey: serialTrigger ? `serial_rework_${existing.verificationSerial.turnId}`
+      : actor.leadTriageSession ? `triage_${actor.leadTriageSession.sessionId}`
+        : handback ? `triage_recovery_${handback.delivery.slice(0, 32)}` : body.idempotencyKey,
     sourceMessageId,
     content,
   });
@@ -5854,7 +5897,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     turnId,
     targetHostId,
     execSessionId: node.execSessionId,
-    ...(reworkActor || actor.verifierSession || serialTrigger ? { rework: true } : {}),
+    ...(reworkActor || actor.verifierSession || serialTrigger || scopedRecovery ? { rework: true } : {}),
     content,
     sourceMessageId,
     idempotencyKey: appendKeyInfo.key,
@@ -5863,7 +5906,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     completedAt: '',
     status: initialAppendStatus,
     route,
-    ...(reworkActor || actor.verifierSession || serialTrigger ? { dispatchStatus: 'pending' } : {}),
+    ...(reworkActor || actor.verifierSession || serialTrigger || scopedRecovery ? { dispatchStatus: 'pending' } : {}),
     resultPreview: '',
     error: '',
     requestedBy: {
@@ -5875,7 +5918,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   };
 
   let appendIndex = existingAppends.length + 1;
-  const { workOrder: updatedWo, result: mutRes } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+  const { workOrder: updatedWo, result: mutRes } = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
     if ((latest.stoppedAt || latest.verificationStatus === 'stopped')
       && (actor.actorType !== 'member' || actor.delegatedBySuperMaster || reworkIntent
         || (latest.stoppedAt || '') !== (existing.stoppedAt || ''))) {
@@ -5900,6 +5943,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     if (raceDup) {
       return { abort: true, result: { deduplicated: true, append: raceDup } };
     }
+    if (scopedRecovery && !currentRecovery(latest)) return { abort: true, result: { staleRecovery: true } };
     if (serialTrigger && !canStartSerialRework(latest)) return { abort: true, result: { staleSerialRework: true } };
     const nextNodes = latest.nodes || {};
     const latestNode = nextNodes[targetHostId];
@@ -5907,6 +5951,9 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       || [WORK_ORDER_NODE_STATUSES.FAILED, WORK_ORDER_NODE_STATUSES.TIMED_OUT,
         WORK_ORDER_NODE_STATUSES.OFFLINE].includes(latestNode.status)) {
       return { abort: true, result: { staleExecution: true } };
+    }
+    if (scopedRecovery && !await canDeliverWorkOrderAppend(store, latest, appendRecord, member)) {
+      return { abort: true, result: { accessDenied: true } };
     }
     const busy = latestNode.status === WORK_ORDER_NODE_STATUSES.RUNNING || latestAppends.some(isActiveAppend);
     const added = {
@@ -5924,6 +5971,8 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
         ...(acceptedDelivery ? { acceptedDelivery } : {}),
         ...resetHumanDecisionState(),
         ...(serialTrigger ? { verificationSerialRework: null } : {}),
+        ...(!reworkIntent && latest.verificationReworkPending ? { verificationReworkPending: false } : {}),
+        ...(scopedRecovery || isPendingTriageRecovery(latest) ? { verificationIsolatedAppendId: added.appendId } : {}),
         verificationStatus: latest.dispatchedBySuperMasterSessionId || reworkActor?.humanDecision || acceptedDelivery ? 'pending_delivery' : '',
         verificationPrecheck: null,
       },
@@ -5938,6 +5987,10 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     code: 'STALE_HUMAN_DECISION', error: 'Delivery changed before human rework could start. Create a continuation after reviewing the new evidence.',
   } };
   if (mutRes?.superseded) return { status: 200, jsonBody: { workOrder: updatedWo, superseded: true } };
+  if (mutRes?.accessDenied) return appendAccessDenied();
+  if (mutRes?.staleRecovery) return { status: 409, jsonBody: {
+    code: 'STALE_TRIAGE_RECOVERY', error: 'The bound delivery changed before recovery could start.',
+  } };
   if (mutRes?.staleSerialRework) return staleSerialRework();
   if (mutRes?.staleExecution) return { status: 409, jsonBody: {
     code: 'WORK_ORDER_NOT_APPENDABLE', error: 'The execution node changed before the append was saved.',
@@ -6008,6 +6061,10 @@ async function canDeliverWorkOrderAppend(store, workOrder, append, member) {
   if (!target || target.archivedAt || node?.execSessionId !== sessionId || target.hostId !== hostId
     || (target.workOrderId && target.workOrderId !== workOrder.workOrderId)
     || (target.workOrderRoomId && target.workOrderRoomId !== workOrder.roomId)) return false;
+  if (workOrder.configSnapshot?.executionMode === 'readonly') {
+    const host = (await store.listHosts()).find((entry) => entry.hostId === hostId);
+    if (!host || resolveReadonlyCapability(host, null, { explicitOnly: true }).readonlyCapable === false) return false;
+  }
   const workspacePath = workOrder.configSnapshot?.nodes?.[hostId]?.workspacePath || node.workspacePath || '';
   return Boolean(await require('./sessionQueue').resolveQueueMember(store, member.memberId, target, hostId, {
     turnId: append.turnId, payload: { workspacePath },

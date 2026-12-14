@@ -1709,6 +1709,189 @@ test('two bound lead rounds run silently before exhaustion reaches the human inb
   assert.equal((await parentAlerts()).length, 1);
 });
 
+test('114: only a bound verifier can retrieve the redacted tail of the current delivery', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  const params = { sessionId: roomId, workOrderId };
+  const load = () => f.store.getWorkOrder(roomId, workOrderId);
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: true });
+  await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: roomId, workOrderId });
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+    status: 'running', verificationStatus: 'pending_delivery',
+    nodes: { worker: { ...order.nodes.worker, status: 'running', turnId: 'original_114' } },
+  } }));
+  const credentials = (hostId) => ({ authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId });
+  const receipt = (turnId, sha) => sessions.handleAppendMessage(request({
+    headers: credentials('worker'), params: { sessionId: f.execution.sessionId },
+    body: { messageId: `receipt_${turnId}`, turnId, role: 'assistant', status: 'completed',
+      content: `${'x'.repeat(2400)}\nCommit ${sha}; tail criterion independently confirmed. token=fixture-tail-secret` },
+  }));
+  const verifyDelivery = async (sha, prior = '') => {
+    const order = await load();
+    assert.equal(order.verificationStatus, 'verifying');
+    const active = { verifierSession: await f.store.getSession(order.verifierSessionId),
+      triggerMessageId: `packet_${order.verificationRunId}` };
+    const identity = { superMasterSessionId: active.verifierSession.sessionId, sourceMessageId: active.triggerMessageId };
+    const get = (extra = {}) => sessions.handleGetWorkOrder(request({
+      headers: credentials(active.verifierSession.hostId), params,
+      url: `http://localhost/api/test?${new URLSearchParams({ ...identity, ...extra })}`,
+    }));
+    const status = await get();
+    assert.equal(status.status, 200);
+    assert.equal(status.jsonBody.deliveryEvidence.status, 'recovered');
+    const restored = JSON.stringify(status.jsonBody.deliveryEvidence);
+    assert.ok(restored.includes(sha));
+    assert.match(restored, /tail criterion independently confirmed/);
+    assert.doesNotMatch(restored, /fixture-tail-secret|x{200}/);
+    if (prior) assert.ok(!restored.includes(prior));
+    assert.equal((await get({ compact: '1' })).jsonBody.deliveryEvidence, undefined);
+    const ordinary = await sessions.handleGetWorkOrder(request({ headers: { cookie: cookie() }, params }));
+    assert.equal(ordinary.jsonBody.deliveryEvidence, undefined);
+    assert.ok(!JSON.stringify(await load()).includes('tail criterion'));
+    assert.ok(!JSON.stringify(f.network).includes('tail criterion'));
+    return { active, get };
+  };
+  assert.equal((await receipt('original_114', SHA)).status, 201);
+  assert.equal((await load()).nodes.worker.resultPreview.length, 2400);
+  const first = await verifyDelivery(SHA);
+  const added = await sessions.handleAppendWorkOrder(request({
+    headers: { cookie: cookie() }, params, body: { content: 'Verify the corrected evidence.' },
+  }));
+  assert.equal(added.status, 200);
+  assert.equal((await receipt(added.jsonBody.append.turnId, NEXT_SHA)).status, 201);
+  assert.equal((await load()).appends.at(-1).resultPreview.length, 2400);
+  assert.equal((await first.get()).status, 403);
+  const latest = await verifyDelivery(NEXT_SHA, SHA);
+  const getMessage = f.store.getMessage.bind(f.store);
+  const receiptId = (await load()).appends.at(-1).receiptMessageId;
+  const altered = t.mock.method(f.store, 'getMessage', async (sid, id) => {
+    const message = await getMessage(sid, id);
+    return id === receiptId ? { ...message, turnId: 'other_turn' } : message;
+  });
+  assert.equal((await latest.get()).jsonBody.deliveryEvidence.status, 'incomplete');
+  altered.mock.restore();
+  const node = (await f.store.listAgentNodes()).find((entry) => entry.agentId === 'worker');
+  const revoked = t.mock.method(f.store, 'getMessage', async (sid, id) => {
+    const message = await getMessage(sid, id);
+    if (id === receiptId) await f.store.saveAgentNode({ ...node, enabled: false });
+    return message;
+  });
+  assert.deepEqual((await latest.get()).jsonBody.deliveryEvidence, { status: 'unavailable' });
+  revoked.mock.restore();
+  await f.store.saveAgentNode({ ...node, enabled: true });
+  t.mock.method(f.store, 'getMessage', (sid, id) => id === receiptId ? null : getMessage(sid, id));
+  assert.equal((await latest.get()).jsonBody.deliveryEvidence.status, 'unavailable');
+  const before = (await load()).verificationAttempts || 0;
+  const rejected = await f.verify(latest.active, { verdict: 'rejected' });
+  assert.equal(rejected.jsonBody.code, 'VERIFICATION_EVIDENCE_UNAVAILABLE');
+  assert.equal((await load()).verificationAttempts || 0, before);
+  assert.equal((await load()).verificationAlertPending, false);
+});
+
+test('114: a complete receipt of exactly 2400 characters does not request tail recovery', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: roomId, workOrderId });
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+    status: 'running', verificationStatus: 'pending_delivery',
+    nodes: { worker: { ...order.nodes.worker, status: 'running', turnId: 'exact_114' } },
+  } }));
+  const receipt = await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+    params: { sessionId: f.execution.sessionId },
+    body: { messageId: 'exact_receipt_114', turnId: 'exact_114', role: 'assistant', status: 'completed', content: EVIDENCE.padEnd(2400, 'x') },
+  }));
+  assert.equal(receipt.status, 201);
+  const row = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(row.verificationStatus, 'verifying');
+  assert.equal(row.nodes.worker.resultPreview.length, 2400);
+  assert.equal(row.verificationPrecheck.deliveryEvidence, undefined);
+});
+
+test('114: a current triage packet can append without borrowing serial acceptance authority', async (t) => {
+  const f = await fixture(t);
+  await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId });
+  const started = await f.start();
+  const result = await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' });
+  const order = result.jsonBody.workOrder;
+  const child = await f.store.getSession(order.triageWakeSessionId);
+  const authorization = { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId };
+  const body = { superMasterSessionId: child.sessionId, sourceMessageId: `packet_${child.sessionId}`, content: 'Correct the missing evidence.' };
+  const append = () => sessions.handleAppendWorkOrder(request({
+    headers: authorization, params: { sessionId: order.roomId, workOrderId: order.workOrderId }, body,
+  }));
+  const responses = await Promise.all([append(), append()]);
+  assert.ok(responses.some((response) => response.status === 200), JSON.stringify(responses));
+  const saved = await f.store.getWorkOrder(order.roomId, order.workOrderId);
+  assert.equal(saved.appends.length, 1);
+  assert.equal(saved.verificationStatus, 'pending_delivery');
+  assert.equal((await append()).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
+});
+
+test('114: two unresolved rounds with a bound same-order recovery trigger one silent readonly handback', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: roomId, workOrderId });
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+  const started = await f.start();
+  await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' });
+  const load = () => f.store.getWorkOrder(roomId, workOrderId);
+  let finish;
+  for (const attempt of [1, 2]) {
+    const active = await load();
+    assert.equal(active.triageAttempts, attempt);
+    const child = await f.store.getSession(active.triageWakeSessionId);
+    finish = () => sessions.handleAppendMessage(request({
+      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+      params: { sessionId: child.sessionId },
+      body: { messageId: `triage_114_${attempt}`, turnId: `t_${child.sessionId}`, role: 'assistant', status: 'completed',
+        triageDecision: { action: 'unresolved', checkedControlPlanes: ['work-order-ledger'], attemptedHostIds: ['worker'],
+          whyNotSelfHealable: 'The same bound coordination call did not launch an actual append.' } },
+    }));
+    await Promise.all([finish(), finish()]);
+  }
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  const internal = await load();
+  assert.equal(internal.verificationStatus, 'lead_triage_incomplete');
+  assert.equal(internal.verificationAlertPending, false);
+  assert.equal(internal.triageHistory.filter((entry) => entry.completedSessionId).length, 2);
+  assert.deepEqual(require('../src/lib/workOrderInbox').countWorkOrderBuckets([internal]),
+    { needsDecision: 0, completedDigest: 0, inFlight: 1, total: 1 });
+  const turns = () => f.network.map(({ envelope }) => envelope).filter((envelope) => envelope.type === 'turn.start');
+  const handbacks = turns().filter((envelope) => envelope.turnId.startsWith('t_triage_handback_'));
+  assert.equal(handbacks.length, 1);
+  assert.equal(handbacks[0].payload.executionMode, 'readonly');
+  const submit = () => sessions.handleAppendWorkOrder(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': handbacks[0].hostId },
+    params: { sessionId: roomId, workOrderId },
+    body: { superMasterSessionId: handbacks[0].sessionId, sourceMessageId: handbacks[0].payload.sourceMessageId,
+      content: 'Supply the missing independently verifiable evidence.' },
+  }));
+  const handbackHost = (await f.store.listHosts()).find((host) => host.hostId === handbacks[0].hostId);
+  await f.store.upsertHost({ ...handbackHost, controlPlane: { readonlyCapable: false } });
+  assert.equal(await sessionQueue.resolveQueueMember(f.store, 'owner', f.smSession, handbackHost.hostId, handbacks[0]), null);
+  assert.equal((await submit()).jsonBody.code, 'READONLY_HOST_UNAVAILABLE');
+  assert.equal((await load()).appends?.length || 0, 0);
+  await f.store.upsertHost({ ...handbackHost, controlPlane: { readonlyCapable: true } });
+  const append = await submit();
+  assert.equal(append.status, 200);
+  const before = turns().filter((envelope) => envelope.sessionId.startsWith('sm_verify_')).length;
+  const complete = () => sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+    params: { sessionId: f.execution.sessionId },
+    body: { turnId: append.jsonBody.append.turnId, role: 'assistant', status: 'completed', content: EVIDENCE },
+  }));
+  await Promise.all([complete(), complete(), finish()]);
+  const latest = await load();
+  assert.equal(latest.verificationStatus, 'verifying');
+  assert.notEqual(latest.verificationRunId, started.workOrder.verificationRunId);
+  assert.equal(turns().filter((envelope) => envelope.sessionId.startsWith('sm_verify_')).length, before + 1);
+  assert.equal(latest.triageAttempts, 2);
+  assert.deepEqual(latest.triageHistory, internal.triageHistory);
+  assert.equal((await f.store.listMessages(f.smSession.sessionId, 25)).filter((message) => message.dispatchMeta?.priority === 'high').length, 0);
+  assert.equal((await f.verify(started, { verdict: 'rejected' })).status, 403);
+});
+
 test('ordinary blocked delivery stays internal and serial terminal replay cannot reopen a verdict', async (t) => {
   for (const [parallelVerification, status] of [[true, 'blocked'], [false, 'blocked'], [false, 'completed']]) {
     await t.test(`${parallelVerification ? 'parallel' : 'serial'} ${status}`, async (t) => {

@@ -1,9 +1,25 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply } = require('./workOrders');
+const { deliveryAppends, latestDeliveryAppend, deriveWorkOrderStatus, detectBlockedWorkOrderReply } = require('./workOrders');
+const { canMemberAccessSession } = require('./auth');
+const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
+const { redact } = require('./anomalyInbox');
 
 const isActiveAppend = (append) => ['queued', 'running'].includes(append?.status);
+const PREVIEW_LIMIT = 2400;
+const RECEIPT_LIMIT = 12000;
+const receiptDigest = (text) => createHash('sha256').update(text).digest('hex');
+
+function deliveryPreview(message) {
+  const text = String(message.content || '').trim();
+  const truncated = text.length > PREVIEW_LIMIT;
+  return {
+    resultPreview: text.slice(0, PREVIEW_LIMIT), resultPreviewTruncated: truncated,
+    receiptMessageId: message.messageId,
+    ...(truncated ? { receiptCreatedAt: message.createdAt, receiptDigest: receiptDigest(text) } : {}),
+  };
+}
 
 function appendTarget(order, append) {
   const hostId = append.targetHostId || (order.targetHostIds || Object.keys(order.nodes || {}))[0];
@@ -64,11 +80,80 @@ function readAppendOutcome(message) {
   return {
     status: failed ? 'failed' : blocked?.blocked ? 'blocked' : 'completed',
     completedAt: message.createdAt,
-    resultPreview: failed ? '' : content.trim().slice(0, 2400),
+    ...(failed ? { resultPreview: '', receiptMessageId: message.messageId } : deliveryPreview(message)),
     error: failed ? (message.executionError || content || 'Execution failed.').slice(0, 400)
       : blocked?.blocked ? (blocked.reason || content || 'Execution blocked.').slice(0, 400) : '',
-    receiptMessageId: message.messageId,
   };
+}
+
+function verificationReceiptSources(order) {
+  const latest = latestDeliveryAppend(order.appends);
+  const sources = latest
+    ? [{ ...appendTarget(order, latest), row: latest }]
+    : Object.entries(order.nodes || {}).map(([hostId, row]) => ({ hostId, sessionId: row.execSessionId, row }));
+  const clipped = (row) => row?.status === 'completed' && (row.resultPreviewTruncated === true
+    || (row.resultPreviewTruncated === undefined && row.resultPreview?.length >= PREVIEW_LIMIT));
+  const needed = sources.filter(({ row }) => clipped(row));
+  if (!latest && !sources.some(({ row }) => row.resultPreview)
+    && clipped({ status: order.status, resultPreview: order.resultPreview })) needed.push({ row: {} });
+  return needed;
+}
+
+function verificationReceiptKey(order) {
+  return JSON.stringify([deliveryKey(order), order.status, order.verificationRunId, order.verificationStatus,
+    verificationReceiptSources(order).map(({ hostId, sessionId, row }) =>
+      [hostId, sessionId, row.appendId, row.turnId, row.receiptMessageId, row.receiptCreatedAt, row.receiptDigest, row.resultPreview])]);
+}
+
+function evidencePendingPatch(order, status) {
+  return { verificationStatus: 'evidence_pending', verificationAlertPending: false,
+    verificationPrecheck: { ...order.verificationPrecheck, passed: null, deliveryEvidence: status } };
+}
+
+async function readVerificationReceipts(store, order, member, nodeMap) {
+  const sources = verificationReceiptSources(order);
+  if (!sources.length) return { status: 'complete' };
+  if (sources.length > 4) return { status: 'incomplete' };
+  if (!await canAccessWorkOrderTargets(store, member, order, nodeMap)) return { status: 'unavailable' };
+  const excerpts = [];
+  const allowed = (session, hostId, nodes) => session && session.hostId === hostId && nodes.get(hostId)?.enabled !== false
+    && session.workOrderId === order.workOrderId && session.workOrderRoomId === order.roomId
+    && canMemberAccessSession(member, session, nodes.get(hostId), nodes);
+  for (const { hostId, sessionId, row } of sources) {
+    if (!sessionId || !row.turnId || !row.receiptMessageId || nodeMap.get(hostId)?.enabled === false) {
+      return { status: 'unavailable' };
+    }
+    const session = await store.getSession(sessionId);
+    if (!allowed(session, hostId, nodeMap)) return { status: 'unavailable' };
+    let message;
+    try {
+      message = row.appendId && row.receiptMessageId === appendReceiptId(row.turnId)
+        ? await getAppendReceipt(store, sessionId, row.turnId)
+        : await store.getMessage(sessionId, row.receiptMessageId, { createdAt: row.receiptCreatedAt });
+    } catch (error) {
+      console.warn('[work-order] Verification receipt read failed.', error.name);
+      return { status: 'unavailable' };
+    }
+    if (!message) return { status: 'unavailable' };
+    const text = String(message.content || '').trim();
+    if (message.sessionId !== sessionId || message.turnId !== row.turnId || message.role !== 'assistant'
+      || message.messageId !== row.receiptMessageId || ['failed', 'cancelled', 'stopped'].includes(message.status)
+      || (row.receiptCreatedAt && message.createdAt !== row.receiptCreatedAt)
+      || !text.startsWith(row.resultPreview) || (row.receiptDigest && receiptDigest(text) !== row.receiptDigest)
+      || text.length > RECEIPT_LIMIT || (row.resultPreviewTruncated && text.length <= PREVIEW_LIMIT)) {
+      return { status: 'incomplete' };
+    }
+    const redacted = redact(text, RECEIPT_LIMIT);
+    const redactedPrefix = redact(row.resultPreview, PREVIEW_LIMIT);
+    // Do not return the preview again or expose the remainder of a redaction that crossed its boundary.
+    if (!redacted.startsWith(redactedPrefix)) return { status: 'incomplete' };
+    excerpts.push({ hostId, ...(row.appendId ? { appendId: row.appendId } : {}), tail: redacted.slice(redactedPrefix.length) });
+  }
+  const currentNodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+  for (const { hostId, sessionId } of sources) {
+    if (!allowed(await store.getSession(sessionId), hostId, currentNodes)) return { status: 'unavailable' };
+  }
+  return { status: 'recovered', excerpts };
 }
 
 function verifiedDelivery(order) {
@@ -138,5 +223,6 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
 
 module.exports = {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
-  persistExecutionReceipt, settleAppend, verifiedDelivery,
+  persistExecutionReceipt, settleAppend, verifiedDelivery, deliveryPreview,
+  readVerificationReceipts, verificationReceiptSources, verificationReceiptKey, evidencePendingPatch,
 };

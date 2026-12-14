@@ -21,7 +21,7 @@ const {
   STALE_ACTIVE_TURN_TTL_MS,
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
-const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
+const { isInteractiveSuperMasterSession, resolveReadonlyCapability } = require('../lib/superMaster');
 
 const GLOBAL_BLOB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const STALE_OUTBOX_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -135,6 +135,9 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
     const host = (await store.listHosts()).find((host) => host.hostId === targetHostId);
     const node = nodeMap.get(targetHostId);
     if (!host || node?.enabled === false) return null;
+    if ((triageOrder || session.sessionRole === VERIFIER_ROLE || envelope?.turnId?.startsWith('t_triage_handback_')
+      || (workOrder && envelope?.payload?.executionMode === 'readonly'))
+      && resolveReadonlyCapability(host, null, { explicitOnly: true }).readonlyCapable === false) return null;
     const pid = envelope?.payload?.participantId;
     const target = session.kind === 'room' ? session.participantConfigs?.[pid] || {} : session;
     if (session.kind === 'room' && (!pid || !session.participants?.includes(pid)
