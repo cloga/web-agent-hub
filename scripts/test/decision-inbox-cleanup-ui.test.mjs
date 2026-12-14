@@ -32,6 +32,15 @@ test('Issue ledger links an order, finds two sources and shows independent evide
             }] },
           }));
           let saved = false;
+          let patrolUnavailable = false;
+          await page.route(url => url.pathname === '/api/super-master/work-orders/pr-governance', route => {
+            assert.equal(route.request().method(), 'GET');
+            if (!new URL(route.request().url()).searchParams.get('repo')) return route.fulfill({ json: { repositories: [repo] } });
+            const health = { status: patrolUnavailable ? 'permission' : 'complete', lastAttemptAt: Date.now(),
+              lastCompleteAt: Date.now(), nextCheckAt: Date.now() + 900000 };
+            const pulls = patrolUnavailable ? [] : [{ number: 44, draft: true, flags: ['verify_link'], gateStatus: 'draft' }];
+            return route.fulfill({ json: { repo, health, pulls, page: 1, total: pulls.length, openTotal: patrolUnavailable ? undefined : 1 } });
+          });
           await page.route('**/api/super-master/work-orders?*', (route) => route.fulfill({
             json: { offset: 0, total: workOrders.length, hasMore: false, workOrders },
           }));
@@ -90,6 +99,18 @@ test('Issue ledger links an order, finds two sources and shows independent evide
           await panel.getByRole('button', { name: '查看 Issue 关联' }).click();
           assert.equal(await panel.getByRole('link', { name: issue.key }).getAttribute('href'), issue.url);
           assert.equal(legacyRoomRequests, 0, 'Historical source navigation does not invoke liveness routes');
+          await panel.getByRole('button', { name: '返回任务看板' }).click();
+          await page.getByRole('button', { name: 'PR 巡检', exact: true }).click();
+          await panel.getByRole('button', { name: repo }).click();
+          const draft = panel.getByRole('link', { name: 'PR #44 · Draft' });
+          assert.equal(await draft.getAttribute('href'), `https://github.com/${repo}/pull/44`);
+          await panel.getByText('未见台账关联；请核对，不自动认领').waitFor();
+          assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth
+            && document.documentElement.scrollWidth <= innerWidth));
+          patrolUnavailable = true;
+          await panel.getByRole('button', { name: '刷新记录' }).click();
+          await panel.getByText('权限不足或仓库不可读').waitFor();
+          assert.equal(await draft.count(), 0);
         } finally {
           await context.close();
         }

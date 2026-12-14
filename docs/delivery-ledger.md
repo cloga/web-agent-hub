@@ -15,3 +15,39 @@ The work order needs a frozen GitHub repository binding. A project room must sti
 | Deployment | GitHub deployment records and their statuses for that exact merge commit. A successful staging deployment does not imply production deployment. |
 
 Rate limits, missing, or incomplete evidence do not imply success. An empty, successful GitHub Deployments response means no deployment **recorded there**, not that a separate publisher never deployed. Phase 1 does not infer releases from tags, workflow names, or task text. Live evidence is paged at four PRs and up to four deployments per PR; incomplete evidence remains unknown and does not remove source links.
+
+## Open PR patrol (P0 discovery, #98 / #124)
+
+In the Decision Inbox, owners can select **PR 巡检** and a currently bound project
+repository. The panel reads an existing snapshot; visiting or refreshing it does
+not start a scan. It lists all observed open PRs, including Drafts, and separately
+flags ledger links not in the open inventory. “No visible link” means **verify
+the association**, never “unowned” or permission to claim, dispatch, or close.
+Public repositories only; current member/project access and public GitHub
+visibility are checked again on reads. Private or unreadable results are not shown.
+
+The existing server automation tick (authenticated host heartbeats on managed
+SWA, also the existing minute timer on compatible Functions hosts) claims one
+15-minute window per repository. If no server trigger is running, the next
+snapshot becomes unknown; the browser is not a fallback scheduler. The scan
+persists coverage, the last attempt and last complete time separately. A short
+page budget resumes long listings across windows without a PR count cap.
+Observed CI and conflict checks rotate through the inventory and are unknown
+when not observed; "CI passed" is not "Ready". No model, source ledger mutation,
+GitHub write, alert fan-out, or business dispatch is involved.
+
+An explicit source link plus the absence of valid takeover in the readable
+ledger can start a loss clock at the first reliable observation. Comments,
+heartbeats, unchanged delivery records and empty running labels are not new
+takeover evidence. An unknown gap breaks continuity. The report calls out
+handoff verification at 2h, continuation review at 24h, and an overdue
+disposition at 48h. A durable reciprocal continuation linked to a different
+open PR can prove replacement. Arbitrary notes, a generic resolution, and a PR
+missing from the listing cannot prove a freeze or an authorized closure.
+
+The classifier tests the 30-minute Ready threshold given positive same-head
+merge-gate proof. The public reader does **not** establish all applicable
+branch rules, approvals, and independent review requirements, so production
+Ready remains **unknown** rather than starting from green observed checks.
+The next integration needs a scoped, exact-head gate receipt from an
+authorized read-only source; no new credential or infrastructure is introduced.

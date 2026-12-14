@@ -12,7 +12,23 @@
   const merge = { merged: '已合并', not_merged: '未合并' };
   const deploy = { success: '部署成功', pending: '待部署', queued: '待部署', in_progress: '部署中', inactive: '已停用',
     failure: '部署失败', error: '部署失败', not_observed: '未记录部署' };
+  const patrolHealth = { complete: '开放 PR 清单完整', partial: '分页续扫中，本轮判定未知',
+    scanning: '扫描中，本轮判定未知', permission: '权限不足或仓库不可读', unknown: '本轮判定未知' };
+  const patrolReasons = { rate_limit: 'GitHub 限流', github_unavailable: 'GitHub 暂不可读',
+    invalid_response: 'GitHub 响应不完整', inventory_changed: '分页期间清单变动', ledger_unavailable: '台账暂不可读',
+    not_current: '暂无当前周期的完整记录' };
+  const patrolFindings = {
+    p0: 'P0 异常', verify_link: '未见台账关联；请核对，不自动认领', source_unknown: '来源或接管证据未知',
+    handoff_missing: '工单已结束，未见交接；请补核交接记录', ci_failed: '观测到 CI 失败；请核对同一提交',
+    critic_blocked: '独审阻塞；请核对验收结论', conflict: '存在冲突；请核对合入条件',
+    ready_overdue: 'Ready 超过 30 分钟无处置；请核对合入或暂停',
+    check_handoff: '失管满 2 小时；请核对交接或真实执行',
+    review_continuation: '失管满 24 小时；请评估是否续跑',
+    disposition_overdue: '失管满 48 小时；请补继续、冻结及解除条件、替代或授权关闭证据',
+    verify_missing: '关联 PR 不在开放清单内；请核对，不推断关闭或合并',
+  };
   const label = (labels, value) => Object.hasOwn(labels, value) ? labels[value] : '未知';
+  const patrolTime = value => Number.isFinite(value) ? new Date(value).toLocaleString() : '未确认';
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -58,6 +74,7 @@
         event.preventDefault();
         this.lookup(this.query.value.trim());
       });
+      search.append(button('PR 巡检', () => this.openPatrol()));
     }
 
     reset() {
@@ -266,6 +283,54 @@
         this.panel.append(card);
       }
       if (focusPrs) prTitle.focus();
+    }
+
+    async openPatrol(repo = '', page = 1, focus = true) {
+      const token = this.begin(() => this.openPatrol(repo, page, false), focus);
+      try {
+        const query = repo ? `?repo=${encodeURIComponent(repo)}&page=${page}` : '';
+        const data = await this.api(`${endpoint}/pr-governance${query}`, { timeoutMs: 12000 });
+        if (token !== this.epoch) return;
+        this.frame();
+        this.panel.append(element('h4', repo ? `PR 巡检 · ${repo}` : 'PR 巡检'));
+        if (!repo) {
+          if (!Array.isArray(data?.repositories)) throw new Error('Invalid repository list');
+          if (!data.repositories.length) this.panel.append(element('p', '没有当前绑定的项目仓库。'));
+          for (const repository of data.repositories) this.panel.append(button(repository, () => this.openPatrol(repository)));
+          return;
+        }
+        if (data?.repo !== repo || !data.health || !Array.isArray(data.pulls)) throw new Error('Invalid patrol snapshot');
+        const { health, pulls } = data;
+        this.panel.append(button('返回仓库', () => this.openPatrol()), button('刷新记录', () => this.openPatrol(repo, data.page)),
+          element('p', label(patrolHealth, health.status)),
+          element('p', `最近尝试：${patrolTime(health.lastAttemptAt)} · 最近完整：${patrolTime(health.lastCompleteAt)}`),
+          element('p', `预计复查：${patrolTime(health.nextCheckAt)}`));
+        if (Object.hasOwn(patrolReasons, health.reason)) this.panel.append(element('p', patrolReasons[health.reason]));
+        if (data.openTotal !== undefined) this.panel.append(element('p', `开放 PR：${data.openTotal}（含 Draft）`));
+        for (const pr of pulls) {
+          const card = element('article', '', 'ledger-issue-card');
+          const heading = element('h4');
+          heading.append(evidenceLink(`PR #${pr.number}${pr.draft ? ' · Draft' : ''}`, `https://github.com/${repo}/pull/${pr.number}`));
+          card.append(heading);
+          if (pr.state === 'active') card.append(element('p', '台账有同工单、同会话的近期送达证据'));
+          if (pr.replacement) card.append(stage('已替代', '台账有双向接续关联', `PR #${pr.replacement}`,
+            `https://github.com/${repo}/pull/${pr.replacement}`));
+          for (const issue of pr.issues || []) card.append(button(`台账证据 #${issue}`, () => this.lookup(`${repo}#${issue}`)));
+          if (pr.sha) card.append(stage('同提交 CI', label({ observed_pass: '观测通过（不等于可合入）', failed: '失败' }, pr.ci),
+            pr.sha.slice(0, 7), `https://github.com/${repo}/commit/${pr.sha}/checks`));
+          if (pr.gateStatus === 'unknown') card.append(element('p', '完整 Ready 门禁证据未知'));
+          if (pr.lostSince != null) card.append(element('p', `台账未见有效接管，自 ${patrolTime(pr.lostSince)} 起`));
+          for (const finding of pr.flags) card.append(element('p', label(patrolFindings, finding)));
+          this.panel.append(card);
+        }
+        if (data.page > 1) this.panel.append(button('上一页', () => this.openPatrol(repo, data.page - 1)));
+        if (data.hasNext) this.panel.append(button('下一页', () => this.openPatrol(repo, data.page + 1)));
+      } catch (error) {
+        if (token !== this.epoch) return;
+        this.frame();
+        this.panel.append(element('p', error.status === 403 ? 'PR 巡检仅向台账管理员开放。' : '暂时无法读取 PR 巡检记录。',
+          'error-text'));
+      }
     }
   }
 

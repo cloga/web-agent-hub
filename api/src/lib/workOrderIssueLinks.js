@@ -40,6 +40,21 @@ async function* listAzureLinks(table, { repo, number }) {
   }
 }
 
+async function* listPublishedRepositoryLinks(store, repo) {
+  if (!store.sessionsTable) {
+    for (const [key, link] of store.workOrderIssueLinks.get(repo) || []) {
+      if (key.startsWith('order_')) yield structuredClone(link);
+    }
+    return;
+  }
+  await store._ensureInit();
+  const filter = `PartitionKey eq '${partition(repo)}' and RowKey ge 'order_' and RowKey lt 'order_~'`;
+  for await (const row of store.sessionsTable.listEntities({ queryOptions: { filter, select: ['payloadJson'] } })) {
+    const link = publishedLink(row);
+    if (link) yield link;
+  }
+}
+
 async function saveAzureLink(table, input, authorize) {
   const partitionKey = partition(input.issue.repo);
   const rowKey = orderKey(input.roomId, input.workOrderId);
@@ -111,4 +126,5 @@ async function saveMemoryLink(partitions, input, authorize) {
 
 module.exports = {
   MAX_PRS_PER_ORDER, getAzureLink, listAzureLinks, saveAzureLink, getMemoryLink, listMemoryLinks, saveMemoryLink,
+  listPublishedRepositoryLinks,
 };

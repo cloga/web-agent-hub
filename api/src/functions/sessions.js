@@ -5205,10 +5205,15 @@ async function repairSuperMasterFinding({ store, finding, member, nowMs = Date.n
 }
 
 async function runSuperMasterAutomationTick({ store = getStore(), triggerHostId, nowMs = Date.now() } = {}) {
-  return require('../lib/superMasterCadence').runSuperMasterCadence({
+  const cadence = require('../lib/superMasterCadence').runSuperMasterCadence({
     store, triggerHostId, nowMs, dispatch: dispatchAutomaticWorkOrder,
     repair: ({ finding, member }) => repairSuperMasterFinding({ store, finding, member, nowMs }),
   });
+  const governance = require('../lib/prGovernanceRuntime').runPrGovernanceSweep(store, nowMs).catch(error => {
+    console.warn('[pr-governance] Sweep deferred.', error.name);
+  });
+  const [result] = await Promise.all([cadence, governance]);
+  return result;
 }
 
 async function handleRetryWorkOrder(request) {

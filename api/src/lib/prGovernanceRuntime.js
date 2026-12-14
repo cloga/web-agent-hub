@@ -1,0 +1,69 @@
+'use strict';
+
+const { createPullInventory } = require('./prGovernanceGitHub');
+const { INTERVAL, advanceRepository } = require('./prGovernance');
+const { repositoryEvidence, scopeFor } = require('./prGovernanceSources');
+const { repositoryState } = require('./prGovernanceState');
+
+const localRuns = new WeakMap();
+
+async function sweep(store, now, readerFor, scope) {
+  const { repos } = await scope();
+  const due = [];
+  for (const repo of repos) {
+    const storage = repositoryState(store, repo);
+    try {
+      const { value } = await storage.load();
+      if (value?.retryAt > now) return;
+      if (!(value?.slot >= Math.floor(now / INTERVAL))) due.push({ repo, storage, lastAttemptAt: value?.lastAttemptAt ?? -1 });
+    } catch (error) {
+      console.warn('[pr-governance] Snapshot read deferred.', error.name);
+    }
+  }
+  due.sort((a, b) => a.lastAttemptAt - b.lastAttemptAt || a.repo.localeCompare(b.repo));
+  const deadline = Date.now() + 6000;
+  for (const { repo, storage } of due) {
+    if (Date.now() >= deadline) break;
+    try {
+      const state = await advanceRepository({
+        storage, reader: readerFor(repo), now, hasTime: () => Date.now() < deadline,
+        loadEvidence: (pulls, observedAt) => repositoryEvidence(store, repo, pulls, observedAt, scope),
+      });
+      if (state?.retryAt > now) break;
+    } catch (error) {
+      console.warn('[pr-governance] Repository observation deferred.', error.name);
+    }
+  }
+}
+
+function runPrGovernanceSweep(store, now, { readerFor = createPullInventory, scope = () => scopeFor(store) } = {}) {
+  const slot = Math.floor(now / INTERVAL);
+  const previous = localRuns.get(store);
+  if (previous?.slot >= slot) return previous.promise;
+  const promise = sweep(store, now, readerFor, scope).catch(error => {
+    if (localRuns.get(store)?.promise === promise) localRuns.delete(store);
+    throw error;
+  });
+  localRuns.set(store, { slot, promise });
+  return promise;
+}
+
+function projectSnapshot(value, now, page) {
+  const status = !value || (value.status === 'complete' && now >= value.lastCompleteAt + INTERVAL + 2 * 60000)
+    ? 'unknown' : value.status;
+  const health = {
+    status, reason: value?.status === status ? value.reason : 'not_current',
+    lastAttemptAt: value?.lastAttemptAt ?? null, lastCompleteAt: value?.lastCompleteAt ?? null,
+    nextCheckAt: value?.nextCheckAt ?? (Math.floor(now / INTERVAL) + 1) * INTERVAL,
+  };
+  if (status !== 'complete') return { health, pulls: [], total: null, page: 1 };
+  const pulls = [...value.pulls, ...value.missingFromList.map(number => ({
+    number, flags: ['verify_missing'], state: 'linked', observedAt: value.lastCompleteAt,
+  }))];
+  const pageSize = 25;
+  const shown = Math.min(page, Math.max(1, Math.ceil(pulls.length / pageSize)));
+  return { health, total: pulls.length, openTotal: value.pulls.length, page: shown, hasNext: shown * pageSize < pulls.length,
+    pulls: pulls.slice((shown - 1) * pageSize, shown * pageSize) };
+}
+
+module.exports = { runPrGovernanceSweep, projectSnapshot };
