@@ -74,6 +74,7 @@ const {
   hasTrustedPrMergedEvidence,
   buildInitialFollowupHook,
   registerWorkOrderFollowup,
+  readVerifiedFollowupReceipt,
   cancelWorkOrderFollowup,
   disposeWorkOrderFollowup,
   reserveFollowupSuccessor,
@@ -6247,6 +6248,7 @@ async function handleGetWorkOrderFollowup(request) {
       workOrderId,
       followup: existing.followupHook || null,
       summary: summarizeFollowupHook(existing.followupHook),
+      receipt: await readVerifiedFollowupReceipt(store, sessionId, workOrderId),
     },
   };
 }
@@ -6272,12 +6274,28 @@ async function handleUpsertWorkOrderFollowup(request) {
     return { status: 403, jsonBody: { error: '无权操作该工单的重点跟进。', code: 'FORBIDDEN' } };
   }
   if (String(body.action || '').trim().toLowerCase() === 'dispose') {
+    if (body.successorWorkOrder && body.successorWorkOrder.roomId && body.successorWorkOrder.workOrderId) {
+      const sRoom = sanitizeId(body.successorWorkOrder.roomId);
+      const sWo = sanitizeId(body.successorWorkOrder.workOrderId);
+      const [succRoom, succOrder] = await Promise.all([
+        store.getSession(sRoom),
+        store.getWorkOrder(sRoom, sWo),
+      ]);
+      if (!succRoom || !succOrder) {
+        return { status: 404, jsonBody: { error: 'Referenced successor work order not found.', code: 'SUCCESSOR_NOT_FOUND' } };
+      }
+      if (!canMemberAccessSession(actor.member, succRoom, nodeMap.get(succRoom.hostId) || null, nodeMap)
+        || !await canAccessWorkOrderTargets(store, actor.member, succOrder, nodeMap)) {
+        return { status: 403, jsonBody: { error: '无权关联该后继工单。', code: 'FORBIDDEN' } };
+      }
+    }
     const disposed = await disposeWorkOrderFollowup(store, sessionId, workOrderId, {
       disposition: body.disposition,
       successorWorkOrder: body.successorWorkOrder || null,
       note: body.note || '',
       evidence: body.evidence || '',
       prMergedEvidence: body.prMergedEvidence || null,
+      verifySuccessorExists: Boolean(body.successorWorkOrder),
     });
     if (!disposed.ok) return { status: disposed.status || 400, jsonBody: { error: disposed.error, code: disposed.code, followup: disposed.followup || null } };
     return {
@@ -6327,6 +6345,7 @@ async function handleUpsertWorkOrderFollowup(request) {
       created: Boolean(reg.created),
       followup: finalOrder?.followupHook || reg.followup,
       summary: summarizeFollowupHook(finalOrder?.followupHook || reg.followup),
+      receipt: await readVerifiedFollowupReceipt(store, sessionId, workOrderId, reg.followup?.followupId),
       workOrder: finalOrder,
     },
   };
