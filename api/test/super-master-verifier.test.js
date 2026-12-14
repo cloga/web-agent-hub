@@ -2503,6 +2503,23 @@ test('sweeper reconciles offline and 30-minute expired verifier runs without sta
   }
 });
 
+test('expired preparation before durable enqueue cannot record a restart receipt', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t);
+  await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({ patch: {
+    verificationAutoRestartPending: true, verificationRestartOfRunId: 'old', verificationRestartDispatchKey: 'repair',
+  } }));
+  await f.start({ preparationGuard: () => true, dispatch: async (store, host, envelope, options) => {
+    t.mock.timers.tick(120001);
+    return sessions.dispatchTurnStartReliably(store, host, envelope, { ...options, requireDurability: true });
+  } });
+  const order = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+  assert.equal(order.verificationStatus, 'preparing');
+  assert.equal(order.verificationAutoRestartPending, true);
+  assert.equal(order.proactiveRepairReceipt, undefined);
+  assert.equal(await f.store.getPendingTurn(order.verifierHostId, `t_${order.verificationRunId}`), null);
+});
+
 test('sweeper declines preparation when a continuation wins the claim race', async t => {
   const f = await fixture(t);
   await f.store.saveSuperMasterPolicy('owner', { parallelVerification: true });

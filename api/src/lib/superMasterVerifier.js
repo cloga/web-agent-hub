@@ -373,9 +373,13 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     return current.verificationStatus === 'preparing';
   };
   if (!await authorizeDispatch()) return { workOrder: await store.getWorkOrder(roomId, marked.workOrderId) };
-  await dispatch(store, marked.verifierHostId, envelope, { authorizeDispatch });
+  const delivery = await dispatch(store, marked.verifierHostId, envelope, { authorizeDispatch });
+  if (delivery?.reason === 'already_delivered') {
+    return { workOrder: await store.getWorkOrder(roomId, marked.workOrderId) };
+  }
   const result = await store.mutateWorkOrder(roomId, marked.workOrderId, (latest) => {
-    if (preparationGuard && !preparationGuard(latest, marked.verificationLeaseUntil)) return { abort: true };
+    if (preparationGuard && (!preparationGuard(latest, marked.verificationLeaseUntil)
+      || Date.parse(marked.verificationLeaseUntil) <= Date.now())) return { abort: true };
     if (latest.stoppedAt || latest.verificationRunId !== marked.verificationRunId
       || latest.verificationStatus !== 'preparing') return { abort: true };
     const verificationDispatchedAt = new Date().toISOString();
