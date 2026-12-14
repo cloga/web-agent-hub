@@ -468,9 +468,10 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   const hasLiveLease = (latest) => ownsLease(latest) && leaseStillValid() && !expired(latest);
   const matchesParent = (parent) => parent?.sessionId === session.sessionId
     && parent.hostId === session.hostId && parent.memberId === session.memberId;
-  const authorizeParent = async (latest) => {
+  const authorizeParent = async (latest, checkChild) => {
     const parent = await resolveLeadTriageParent(store, latest);
     return matchesParent(parent) && await authorizeRunner(parent, latest)
+      && (!checkChild || await checkChild(latest))
       && matchesParent(await resolveLeadTriageParent(store, latest));
   };
   let child;
@@ -483,7 +484,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     return matchesChild(runner) && await authorizeRunner(runner, latest)
       && matchesChild(await store.getSession(child.sessionId));
   };
-  const authorizeWrite = async (latest) => await authorizeChild(latest) && await authorizeParent(latest);
+  const authorizeWrite = (latest) => authorizeParent(latest, authorizeChild);
   const mutateOwned = (patch, authorize = authorizeWrite) => store.mutateWorkOrder(
     order.roomId, order.workOrderId, async (latest) => (
       hasLiveLease(latest) && await authorize(latest) && hasLiveLease(latest)
@@ -522,7 +523,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
       if (!hasLiveLease(latest) || !await authorizeParent(latest)) return false;
       if (!await authorizeChild(latest)) {
         // Child denial can only be recorded by the still-authorized parent.
-        await closeOwned(accessDenied, async (current) => !await authorizeChild(current) && await authorizeParent(current));
+        await closeOwned(accessDenied, (current) => authorizeParent(current, async (bound) => !await authorizeChild(bound)));
         return false;
       }
       return hasLiveLease(await store.getWorkOrder(order.roomId, order.workOrderId));

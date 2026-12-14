@@ -447,15 +447,19 @@ async function makeWakeWriteFixture() {
   return { store, parent, read, wake, rollParent };
 }
 
-for (const loss of ['parent rollover', 'parent ACL', 'child ACL', 'child deletion', 'expiry during authorization']) {
+for (const loss of ['parent rollover', 'parent ACL', 'child ACL', 'child deletion',
+  'child deletion during parent authorization', 'expiry during authorization']) {
   test(`lead triage cannot mark a durable delivery after ${loss}`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const { parent, read, wake, rollParent } = await makeWakeWriteFixture();
+    const { store, parent, read, wake, rollParent } = await makeWakeWriteFixture();
     let revoked = false;
     let claimed;
     await wake({
       authorizeRunner: async (runner) => {
         if (loss === 'expiry during authorization' && claimed) t.mock.timers.setTime(claimed.triageWakeLeaseUntil);
+        if (loss === 'child deletion during parent authorization' && claimed && runner.sessionId === parent.sessionId) {
+          await store.deleteSession(claimed.triageWakeSessionId);
+        }
         return !revoked || (loss === 'child ACL'
           ? runner.sessionRole !== LEAD_TRIAGE_ROLE : runner.sessionId !== parent.sessionId);
       },
