@@ -121,9 +121,9 @@
   }
 
   class DecisionInbox {
-    constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled = () => {},
+    constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkSettled = () => {},
       confirm = (message) => root.confirm(message), getMemberId = () => '' }) {
-      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled, confirm, getMemberId });
+      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkSettled, confirm, getMemberId });
       this.selected = '';
       this.orders = [];
       this.drafts = new Map();
@@ -378,6 +378,7 @@
       };
       if (order.targetSessionId) nav('打开执行会话', () => this.navigate(order.targetSessionId));
       if (order.ownerKind !== 'super_master' && order.roomTitle) nav('跳转项目群', () => this.navigate(order.roomId, true));
+      if (this.openIssue && order.roomId) nav('GitHub Issue', () => this.openIssue(order));
       if (['running', 'queued', 'retrying'].includes(order.status)) nav('急停', () => this.stop(order));
       card.append(navigation);
       card.append(details);

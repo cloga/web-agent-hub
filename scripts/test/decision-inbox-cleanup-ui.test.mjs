@@ -3,6 +3,99 @@ import test from 'node:test';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
 
+test('Issue ledger links an order, finds two sources and shows independent evidence at 1280 and 375px', async () => {
+  const site = await serveLocalSite();
+  try {
+    const browser = await launchBrowser();
+    try {
+      for (const width of [1280, 375]) {
+        const context = await browser.newContext({
+          viewport: { width, height: 900 }, isMobile: width < 768, hasTouch: width < 768, serviceWorkers: 'block',
+        });
+        try {
+          const page = await context.newPage();
+          const repo = 'fixture/project';
+          const issue = { key: `${repo}#98`, state: 'closed', url: `https://github.com/${repo}/issues/98`,
+            priority: { status: 'P1', source: 'github_issue_labels' } };
+          const workOrders = [
+            { roomId: 'sm', workOrderId: 'order-a', title: 'Synthetic setup', ownerKind: 'super_master', status: 'completed',
+              bucket: 'completed_digest', execution: { status: 'completed' }, acceptance: { status: 'verified' }, prNumbers: [11] },
+            { roomId: 'team', workOrderId: 'order-b', title: 'Synthetic fix', ownerKind: 'room', status: 'blocked',
+              bucket: 'needs_decision', execution: { status: 'blocked' }, acceptance: { status: 'unknown' }, prNumbers: [12] },
+          ];
+          const pullRequests = [11, 12].map((number) => ({
+            number, url: `https://github.com/${repo}/pull/${number}`,
+            ci: { status: 'passed' }, merge: { status: 'merged' },
+            deployments: { status: 'recorded', records: [{
+              id: number + 20, status: number === 11 ? 'pending' : 'success', environment: 'production',
+              url: `https://api.github.com/repos/${repo}/deployments/${number + 20}/statuses`,
+            }] },
+          }));
+          let saved = false;
+          await page.route('**/api/super-master/work-orders?*', (route) => route.fulfill({
+            json: { offset: 0, total: workOrders.length, hasMore: false, workOrders },
+          }));
+          await page.route('**/api/super-master/work-orders/sm/order-a/github-issue', async (route) => {
+            if (route.request().method() === 'PUT') {
+              assert.deepEqual(route.request().postDataJSON(), { issue: 'Fixture/Project#00098', prNumbers: [11] });
+              saved = true;
+            }
+            await route.fulfill({ json: { repo, link: saved ? { issue, prNumbers: [11] } : null } });
+          });
+          await page.route('**/api/super-master/work-orders/github-issue?*', (route) => {
+            assert.equal(new URL(route.request().url()).searchParams.get('issue'), issue.key);
+            return route.fulfill({ json: { issue, workOrders, pullRequests } });
+          });
+          await page.route('**/api/pubsub/negotiate', (route) => route.fulfill({ json: { mode: 'polling' } }));
+          await page.route('**/api/sessions/team/**', (route) => route.fulfill({
+            json: { messages: [], workOrders: [workOrders[1]], queuedTurns: [] },
+          }));
+          const openLedger = async () => {
+            await page.evaluate(renderLocalState, 'idle');
+            await page.evaluate(() => window.uxFixture.state.sessions.push({ sessionId: 'team', kind: 'room', title: 'Synthetic room' }));
+            await page.locator('#sm-ledger-btn').evaluate((button) => button.classList.remove('hidden'));
+            await page.locator('#sm-ledger-btn').click();
+          };
+          await page.goto(site.url);
+          await openLedger();
+          await page.locator('#inbox-tab-completed_digest').getByText('1', { exact: true }).click({ timeout: 5000 });
+          await page.locator('[data-ledger-wo-id="order-a"]').getByRole('button', { name: 'GitHub Issue' }).click({ timeout: 4000 });
+          const panel = page.locator('#sm-ledger-issue-panel');
+          await panel.getByLabel('Issue 编号').fill('Fixture/Project#00098');
+          await panel.getByLabel('关联 PR（可选）').fill('11');
+          await panel.getByRole('button', { name: '保存关联' }).click();
+          assert.equal(await panel.getByRole('link', { name: issue.key }).getAttribute('href'), issue.url);
+          await panel.getByRole('button', { name: '反查此 Issue' }).click();
+          await panel.getByText('Synthetic fix', { exact: true }).waitFor();
+          const text = await panel.innerText();
+          for (const expected of ['P1', 'Issue 已关闭', '执行：受阻', '验收：已验收', '验收：未知',
+            'CI：通过', '合并：已合并', '待部署', '部署成功']) assert.ok(text.includes(expected), expected);
+          assert.equal(await panel.getByRole('button', { name: '打开来源工单' }).count(), 2);
+          assert.equal(await panel.locator('a[href$="/statuses"]').count(), 2);
+          assert.ok(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth
+            && document.documentElement.scrollWidth <= innerWidth));
+          await page.reload();
+          await openLedger();
+          await page.getByLabel('按 GitHub Issue 反查').fill(issue.key);
+          await page.getByRole('button', { name: '反查', exact: true }).click();
+          await panel.getByText('Synthetic setup', { exact: true }).waitFor();
+          assert.equal(saved, true);
+          await panel.locator('article').filter({ hasText: 'Synthetic fix' }).getByRole('button', { name: '打开来源工单' }).click();
+          await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 'team'
+            && window.uxFixture.state.activeWorkOrderId === 'order-b');
+          assert.equal(await page.locator('#sm-ledger-modal').isVisible(), false);
+        } finally {
+          await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await site.close();
+  }
+});
+
 test('cleanup stays recognizable and refreshes through ledger drift on desktop and mobile', async () => {
   const site = await serveLocalSite();
   try {

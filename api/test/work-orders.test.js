@@ -128,6 +128,204 @@ function makeReq({ headers = {}, body = {}, params = {}, query = {} } = {}) {
   };
 }
 
+test('Issue ledger persists scoped links and keeps verification and delivery evidence independent', async (t) => {
+  const { handleLedgerOrderIssue, handleLedgerIssueLookup } = require('../src/functions/superMaster');
+  const env = { HUB_SESSION_SECRET: 'fixture-issue-ledger', HUB_MEMBERS_JSON: JSON.stringify([
+    { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    { memberId: 'member-a', role: 'family', allowedHosts: ['node-a'] },
+    { memberId: 'member-b', role: 'family', allowedHosts: ['node-a'] },
+  ]) };
+  for (const [name, value] of Object.entries(env)) {
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  const repo = 'fixture/project';
+  const issue = `${repo}#98`;
+  const ownerCookie = buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0];
+  const orderRequest = (roomId, workOrderId, body, cookie = ownerCookie) => Object.assign(
+    makeReq({ params: { roomId, workOrderId }, body, headers: { cookie } }),
+    { method: body ? 'PUT' : 'GET' },
+  );
+  const lookup = (key, cookie = ownerCookie) => handleLedgerIssueLookup({
+    headers: { cookie }, url: `http://localhost/?issue=${encodeURIComponent(key)}`,
+  });
+  for (const [roomId, workOrderId, status, verificationStatus, slug] of [
+    ['room_a', 'wo_a', 'completed', 'verified', repo],
+    ['room_b', 'wo_b', 'blocked', '', repo],
+    ['room_b', 'wo_legacy', 'completed', '', repo],
+    ['room_c', 'wo_c', 'completed', '', 'fixture/other'],
+  ]) {
+    await store.createSession({ sessionId: roomId, memberId: roomId === 'room_a' ? 'member-a' : 'owner',
+      kind: 'room', projectRepo: { repo: slug }, ...(roomId === 'room_a' ? { participants: ['node-a'] } : {}) });
+    await store.createWorkOrder(roomId, {
+      workOrderId, title: `Synthetic ${workOrderId}`, status, verificationStatus,
+      ...(verificationStatus ? { verifiedAt: '2026-12-14T01:00:00Z' } : {}),
+      ...(workOrderId === 'wo_legacy' ? {} : { configSnapshot: { projectRepo: { repo: slug },
+        nodes: { 'node-a': { workspaceId: 'workspace-a' } } } }),
+      ...(roomId === 'room_a' ? { targetHostIds: ['node-a'] } : {}),
+      summary: 'P0, CI passed, merged, deployed',
+    });
+  }
+  const sha = (n) => String(n).repeat(40);
+  let privateIssue = false, failDeployments = false, emptyDeployments = false;
+  const githubCalls = [];
+  t.mock.method(globalThis, 'fetch', async (rawUrl, options) => {
+    const url = new URL(rawUrl);
+    githubCalls.push(url.pathname);
+    assert.equal(url.origin, 'https://api.github.com');
+    assert.equal(options.method, 'GET');
+    assert.equal(options.redirect, 'manual');
+    const path = url.pathname.replace(`/repos/${repo}`, '');
+    const json = (value) => Response.json(value);
+    if (path === '/issues/98') return privateIssue ? new Response(null, { status: 404 }) : json({
+      number: 98, state: 'closed', labels: [{ name: 'P1' }], html_url: `https://github.com/${repo}/issues/98`,
+    });
+    if (path === '/issues/11') return json({ number: 11, pull_request: {} });
+    if (/^\/pulls\/(11|12)$/.test(path)) {
+      const number = Number(path.split('/').at(-1));
+      const n = number - 10;
+      return json({
+        number, html_url: `https://github.com/${repo}/pull/${number}`, base: { repo: { full_name: repo } },
+        head: { sha: sha(n) }, merged: true, merge_commit_sha: sha(n + 2), merged_at: '2026-12-14T01:30:00Z',
+      });
+    }
+    if (path.endsWith('/check-runs')) return json({ total_count: 1, check_runs: [{ status: 'completed', conclusion: 'success' }] });
+    if (path === '/deployments') {
+      if (failDeployments) return new Response(null, { status: 503 });
+      if (emptyDeployments) return json([]);
+      const commit = url.searchParams.get('sha');
+      return json([{ id: commit === sha(3) ? 31 : 32, sha: commit, environment: 'production' }]);
+    }
+    if (/^\/deployments\/(31|32)\/statuses$/.test(path)) {
+      return json([{ state: path.includes('31') ? 'pending' : 'success', created_at: '2026-12-14T02:00:00Z' }]);
+    }
+    throw new Error(`Unexpected GitHub path ${path}`);
+  });
+  const save = (roomId, workOrderId, input, prNumbers = []) => handleLedgerOrderIssue(
+    orderRequest(roomId, workOrderId, { issue: input, prNumbers }),
+  );
+  assert.equal((await lookup(issue)).status, 404);
+  assert.deepEqual(githubCalls, [], 'An inaccessible or absent link must not query GitHub');
+  assert.equal((await handleLedgerOrderIssue(orderRequest('room_b', 'wo_legacy'))).jsonBody.link, null);
+  assert.equal((await save('room_c', 'wo_c', issue)).status, 404);
+  assert.equal((await save('room_a', 'wo_a', `${repo}#11`)).status, 404, 'PRs are not issues');
+  const duplicates = await Promise.all(Array.from({ length: 4 }, () => save('room_a', 'wo_a', ' Fixture/Project#00098 ', [11])));
+  assert.ok(duplicates.every((r) => r.status === 200 && r.jsonBody.link.issue.key === issue));
+  assert.equal((await save('room_b', 'wo_b', issue, [12])).status, 200);
+  const matches = (await lookup('FIXTURE/PROJECT#98')).jsonBody;
+  assert.equal(matches.issue.state, 'closed');
+  assert.equal(matches.issue.priority.status, 'P1');
+  assert.equal(matches.workOrders.length, 2);
+  const [accepted, blocked] = ['wo_a', 'wo_b'].map((id) => matches.workOrders.find((o) => o.workOrderId === id));
+  assert.equal(accepted.acceptance.status, 'verified');
+  assert.equal(blocked.execution.status, 'blocked');
+  assert.equal(blocked.acceptance.status, 'unknown', 'Issue closure and free text do not prove acceptance');
+  assert.deepEqual(matches.pullRequests.map((pr) => [pr.number, pr.ci.status, pr.merge.status, pr.deployments.records[0].status]), [
+    [11, 'passed', 'merged', 'pending'], [12, 'passed', 'merged', 'success'],
+  ]);
+  const forward = await handleLedgerOrderIssue(orderRequest('room_b', 'wo_b'));
+  assert.equal(forward.jsonBody.link.issue.key, issue);
+  assert.deepEqual(forward.jsonBody.link.prNumbers, [12]);
+  const cookieFor = (id) => buildSessionCookie(signSessionToken(id), { secure: false }).split(';')[0];
+  assert.deepEqual((await lookup(issue, cookieFor('member-a'))).jsonBody.pullRequests.map((pr) => pr.number), [11]);
+  const countBeforeDenied = githubCalls.length;
+  assert.deepEqual(await lookup(issue, cookieFor('member-b')), await lookup(`${repo}#99`, cookieFor('member-b')));
+  assert.equal(githubCalls.length, countBeforeDenied);
+  await store.saveAgentNode({ agentId: 'node-a', allowedMembers: ['member-a'], hiddenWorkspaces: { 'member-a': ['workspace-a'] } });
+  assert.equal((await lookup(issue, cookieFor('member-a'))).status, 404);
+  assert.equal((await handleLedgerOrderIssue(orderRequest('room_a', 'wo_a', null, cookieFor('member-a')))).status, 404);
+  await store.saveAgentNode({ agentId: 'node-a', allowedMembers: ['member-a'], hiddenWorkspaces: {} });
+  assert.ok((await lookup(issue, cookieFor('member-a'))).jsonBody.workOrders.some((row) => row.workOrderId === 'wo_a'));
+  emptyDeployments = true;
+  assert.equal((await lookup(issue)).jsonBody.pullRequests[0].deployments.status, 'not_observed');
+  failDeployments = true;
+  assert.equal((await lookup(issue)).jsonBody.pullRequests[0].deployments.status, 'unknown');
+  await store.updateSession('room_b', { projectRepo: { repo: 'fixture/other' } });
+  assert.deepEqual((await lookup(issue)).jsonBody.workOrders.map((order) => order.workOrderId), ['wo_a']);
+  assert.equal((await handleLedgerOrderIssue(orderRequest('room_b', 'wo_b'))).status, 404);
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
+  assert.equal((await lookup(issue, cookieFor('member-a'))).status, 401);
+  privateIssue = true;
+  assert.equal((await handleLedgerOrderIssue(orderRequest('room_a', 'wo_a'))).status, 404);
+  assert.equal((await lookup(issue)).status, 404);
+  privateIssue = false;
+  t.mock.method(store, 'saveWorkOrderIssueLink', async () => { throw new Error('synthetic storage failure'); });
+  const failed = await save('room_a', 'wo_a', issue, [12]);
+  assert.equal(failed.status, 503);
+  assert.deepEqual((await handleLedgerOrderIssue(orderRequest('room_a', 'wo_a'))).jsonBody.link.prNumbers, [11]);
+});
+
+test('Azure Issue ledger atomically indexes concurrent writes and keeps other Issue and repository keys separate', async () => {
+  const entities = new Map();
+  let transactionFailure = false, etag = 0, batches = 0;
+  const statusError = (statusCode) => Object.assign(new Error(`Test storage response ${statusCode}`), { statusCode });
+  const key = ({ partitionKey, rowKey }) => `${partitionKey}/${rowKey}`;
+  const table = {
+    async getEntity(partitionKey, rowKey) {
+      const item = entities.get(key({ partitionKey, rowKey }));
+      if (!item) throw statusError(404);
+      return { ...item };
+    },
+    async submitTransaction(actions) {
+      batches++;
+      assert.deepEqual(actions.map(([action]) => action), ['create', 'create']);
+      const rows = actions.map(([, row]) => row);
+      assert.equal(rows[0].partitionKey, rows[1].partitionKey);
+      if (transactionFailure) throw statusError(500);
+      if (rows.some((row) => entities.has(key(row)))) throw statusError(409);
+      for (const row of rows) entities.set(key(row), { ...row, etag: String(++etag) });
+    },
+    async updateEntity(row, mode, condition) {
+      assert.equal(mode, 'Replace');
+      if (entities.get(key(row)).etag !== condition.etag) throw statusError(412);
+      entities.set(key(row), { ...row, etag: String(++etag) });
+    },
+    async *listEntities({ queryOptions: { filter } }) {
+      const match = /^PartitionKey eq '([^']+)' and RowKey ge '([^']+)' and RowKey lt '([^']+)'$/.exec(filter);
+      assert.ok(match, 'Reverse lookup must use partition and row key range');
+      for (const row of entities.values()) {
+        if (row.partitionKey === match[1] && row.rowKey >= match[2] && row.rowKey < match[3]) yield row;
+      }
+    },
+  };
+  const open = () => Object.assign(Object.create(AzureStorageStore.prototype), { sessionsTable: table, _ensureInit: async () => {} });
+  const record = (repo, number, prNumbers, workOrderId = 'synthetic-order') => ({
+    issue: { repo, number, key: `${repo}#${number}` }, roomId: 'synthetic-room', workOrderId, sourceCreatedAt: 'synthetic-date', prNumbers,
+  });
+  const list = async (repo, number) => {
+    const links = [];
+    for await (const link of open().listWorkOrderIssueLinks({ repo, number })) links.push(link);
+    return links;
+  };
+  const save = (input, authorize = async () => true) => open().saveWorkOrderIssueLink(input, authorize);
+  const repo = 'fixture/project';
+  const concurrent = await Promise.all([11, 12, 13, 13].map((n) => save(record(repo, 9, [n]))));
+  assert.ok(concurrent.every((result) => result.link));
+  assert.equal(entities.size, 2);
+  assert.deepEqual((await open().getWorkOrderIssueLink(repo, 'synthetic-room', 'synthetic-order')).prNumbers, [11, 12, 13]);
+  assert.deepEqual((await list(repo, 9)).map(({ prNumbers }) => prNumbers), [[11, 12, 13]]);
+  assert.deepEqual(await save(record(repo, 8, [11])), { conflict: true });
+  assert.deepEqual(await save(record(repo, 90, [], 'another-order'), async () => false), { denied: true });
+  const afterConcurrent = batches;
+  await save(record(repo, 9, [13]));
+  assert.equal(batches, afterConcurrent);
+  await save(record(repo, 90, [], 'another-order'));
+  await save(record('fixture/other', 9, [31]));
+  assert.equal((await list(repo, 9)).length, 1);
+  assert.deepEqual((await list('fixture/other', 9))[0].prNumbers, [31]);
+  transactionFailure = true;
+  await assert.rejects(save(record(repo, 10, [], 'failed-order')), { statusCode: 500 });
+  assert.equal(await open().getWorkOrderIssueLink(repo, 'synthetic-room', 'failed-order'), null);
+  assert.deepEqual(await list(repo, 10), []);
+});
+
 test('compact workOrder follows real message cursors beyond the first 100 rows', async () => {
   const { store, order, originalAt } = await compactHistoryFixture();
   await store.appendMessage('s_original', { role: 'assistant', turnId: 't_original', content: 'Delivery A', createdAt: originalAt });
