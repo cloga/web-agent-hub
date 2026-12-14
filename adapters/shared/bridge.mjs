@@ -3169,12 +3169,15 @@ export class WebAgentHubBridge {
         });
         const answer = String(result?.text || text).trim();
         if (denied || !hasEvidence || !answer) throw new Error('The scoped ask did not produce verified local read evidence.');
-        sources.push(repo || scope.workspaceId);
-        answers.push(`${repo || scope.workspaceId}: ${answer.slice(0, Math.floor(1100 / scopes.length))}`);
+        sources.push((repo || scope.workspaceId).slice(0, 120));
+        answers.push(answer);
       }
       signal.throwIfAborted();
+      const labels = sources.map((source) => `${source}: `);
+      const answerLimit = Math.floor((1200 - labels.join('\n\n').length) / answers.length);
       const reply = await this._hubApiRequest('POST', `${url}/reply`, {
-        status: 'ok', deadlineBound: true, answer: answers.join('\n\n'), sources,
+        status: 'ok', deadlineBound: true, sources,
+        answer: answers.map((answer, i) => `${labels[i]}${answer.slice(0, answerLimit).replace(/[\uD800-\uDBFF]$/, '')}`).join('\n\n'),
       }, { signal });
       if (!reply.ok) this.logger.warn('[web-agent-hub] Scoped ask reply was not accepted.');
     } catch (error) {

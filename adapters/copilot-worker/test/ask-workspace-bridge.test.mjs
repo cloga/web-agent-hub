@@ -89,7 +89,7 @@ test('_handleSuperMasterAsk resolves registered workspace, forwards workspaceId 
   await t.test('multi-repository scoped ask isolates sessions and suppresses partial answers after revocation', async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-scoped-ask-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const workspaceTree = ['alpha', 'beta'].map((name) => {
+    const workspaceTree = Array.from({ length: 8 }, (_unused, i) => `repo-${i}-${'x'.repeat(70)}`).map((name) => {
       const workspace = path.join(root, name);
       fs.mkdirSync(workspace);
       fs.writeFileSync(path.join(workspace, 'data.txt'), name);
@@ -97,7 +97,7 @@ test('_handleSuperMasterAsk resolves registered workspace, forwards workspaceId 
     });
     const calls = [];
     const replies = [];
-    let allowedRequests = 2;
+    let allowedRequests = 8;
     const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
       getWorkspaceTree: async () => workspaceTree,
       githubPromptOptions: { env: {} },
@@ -115,7 +115,7 @@ test('_handleSuperMasterAsk resolves registered workspace, forwards workspaceId 
           assert.equal(ctx.autoApprove, false);
           const evidence = await ctx.askReadTools.find(({ name }) => name === 'ask_read_file').execute({ path: 'data.txt' });
           assert.equal(evidence.text, ctx.prompt);
-          return evidence;
+          return { text: `${evidence.text}: ${'x'.repeat(300)}` };
         },
       },
     });
@@ -129,11 +129,13 @@ test('_handleSuperMasterAsk resolves registered workspace, forwards workspaceId 
     };
     await bridge._handleSuperMasterAsk({ payload });
     assert.equal(replies.at(-1).status, 'ok');
-    assert.notEqual(calls[0].sessionId, calls[1].sessionId);
+    assert.equal(new Set(calls.map(({ sessionId }) => sessionId)).size, 8);
     assert.deepEqual(calls.map(({ workspaceDir }) => workspaceDir), workspaceTree.map((ws) => ws.path));
+    assert.ok(replies.at(-1).answer.length <= 1200);
+    assert.deepEqual(replies.at(-1).answer.split('\n\n').map((line) => line.split(':')[0]), workspaceTree.map((ws) => ws.workspaceId));
     allowedRequests = 1;
     await bridge._handleSuperMasterAsk({ payload });
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 9);
     assert.equal(replies.at(-1).status, 'failed');
     assert.equal(replies.at(-1).answer, '');
   });

@@ -179,7 +179,7 @@ test('workspace asks expose only request-owned read tools, without native file o
     disableMcp: true, askReadTools: [tool], member: { memberId: 'owner', role: 'owner' }, onDelta() {},
   });
   const opts = clients[0].sessions[0];
-  assert.deepEqual(opts.availableTools, []);
+  assert.deepEqual(opts.availableTools, ['ask_read_file']);
   assert.deepEqual(opts.tools.map(({ name }) => name), ['ask_read_file']);
   assert.equal(await opts.tools[0].handler({ path: 'example.txt' }), '{"text":"synthetic"}');
   for (const [toolName, kind] of [['view', 'read'], ['powershell', 'shell'], ['github-get_file_contents', 'mcp']]) {

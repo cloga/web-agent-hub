@@ -1210,8 +1210,9 @@ async function handleSuperMasterAsk(request, context = console) {
     return { status: validated.status, jsonBody: { error: validated.error, code: validated.code } };
   }
   const scoped = validateWorkspaceQueries(body);
-  if (!scoped.ok || (!validated.targets.length && body.targets != null
-    && (!Array.isArray(body.targets) || body.targets.length))) {
+  if (!scoped.ok || (scoped.queries.length && body.targets != null
+    && (!Array.isArray(body.targets) || body.targets.length > 8
+      || body.targets.some((id) => typeof id !== 'string' || !id || sanitizeId(id) !== id)))) {
     return { status: 400, jsonBody: { error: 'Invalid workspace queries or unsupported combination with MCP or legacy bindings.', code: 'INVALID_WORKSPACE_QUERIES' } };
   }
   for (const query of scoped.queries) {
@@ -1666,7 +1667,8 @@ async function handleSuperMasterRunReply(request) {
   if (idx < 0) {
     return { status: 403, jsonBody: { error: '该宿主机不在本次 Super Master 询问目标列表中。' } };
   }
-  if (Object.hasOwn(run.workspaceScopeBindings || {}, hostId) && (body.status === undefined || body.status === 'ok')
+  const scopedReply = Object.hasOwn(run.workspaceScopeBindings || {}, hostId);
+  if (scopedReply && (body.status === undefined || body.status === 'ok')
     && !await hasCurrentAskWorkspaceAccess(store, run, hostId)) {
     body = { status: 'failed', answer: '', error: 'The authorized ask workspace scope is no longer available.' };
   }
@@ -1677,7 +1679,7 @@ async function handleSuperMasterRunReply(request) {
     status: body.status === undefined ? 'ok' : body.status === 'pending' ? 'failed' : body.status,
     checkedAt: body.checkedAt || new Date().toISOString(),
   }, existingResults[idx]), receiptId };
-  const deadlineBound = body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
+  const deadlineBound = scopedReply || body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
   const replyExpired = (latest) => {
     const deadline = Date.parse(latest?.deadlineAt || '');
     return !Number.isFinite(deadline) || deadline <= Date.now();
@@ -1708,7 +1710,7 @@ async function handleSuperMasterRunReply(request) {
       return conflict(staged);
     }
   }
-  const updated = await store.mutateSuperMasterRun(runId, (latest) => {
+  const updated = await store.mutateSuperMasterRun(runId, async (latest) => {
     const canAccept = deadlineBound
       ? (r) => !replyExpired(latest) && ownsReservation(r) && r.pendingReply.receipt?.receiptId === receiptId
       : (r) => isTarget(r) && !r.pendingReply && !r.receiptId && (
@@ -1720,15 +1722,19 @@ async function handleSuperMasterRunReply(request) {
         ].includes(r.error))
       );
     if (!latest.results.some(canAccept)) return null;
+    const acceptedReceipt = scopedReply && receipt.status === 'ok' && !await hasCurrentAskWorkspaceAccess(store, latest, hostId)
+      ? { ...receipt, status: 'failed', answer: '', sources: [], error: 'The authorized ask workspace scope is no longer available.' }
+      : receipt;
     const next = {
       ...latest,
       results: latest.results.map((r) => !canAccept(r) ? r
-        : deadlineBound ? { ...r, pendingReply: { ...r.pendingReply, promote: true } } : receipt),
+        : deadlineBound ? { ...r, pendingReply: { ...r.pendingReply, receipt: acceptedReceipt, promote: true } } : acceptedReceipt),
     };
     if (!latest.async && !latest.completedAt) return next;
     return settleSuperMasterRun({ ...next, completedAt: '' });
   });
-  if (!updated?.results.some((r) => isTarget(r) && r.receiptId === receiptId)) return conflict(updated);
+  const accepted = updated?.results.find((r) => isTarget(r) && r.receiptId === receiptId);
+  if (!accepted) return conflict(updated);
 
   notifyRunWaiters(runId);
   const warnings = (run.async || run.completedAt) && run.superMasterSessionId
@@ -1738,7 +1744,7 @@ async function handleSuperMasterRunReply(request) {
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { ok: true, runId, hostId, status: receipt.status, ...(warnings.length ? { warnings } : {}) },
+    jsonBody: { ok: true, runId, hostId, status: accepted.status, ...(warnings.length ? { warnings } : {}) },
   };
 }
 

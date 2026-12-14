@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 
 const dispatchedEnvelopes = [];
+let failAskDelivery = false;
 const origLoad = Module._load;
 Module._load = function patchedLoad(request, parent, isMain) {
   if (request === '@azure/functions') {
@@ -16,6 +17,7 @@ Module._load = function patchedLoad(request, parent, isMain) {
       ...mod,
       sendToGroup: async ({ group, message }) => {
         dispatchedEnvelopes.push({ group, message });
+        if (failAskDelivery && message.type === 'super_master.ask') return { sent: false, error: 'Synthetic dispatch failure' };
         return { sent: true };
       },
     };
@@ -376,15 +378,25 @@ test('automatic multi-repository dispatch sends isolated prompts and rejects rev
   const session = await store.createSession({ memberId: 'kid', hostId: 'host-a', isSuperMaster: true });
   const source = await store.appendMessage(session.sessionId, { role: 'user', senderType: 'member', content: 'Compare.' });
   const query = (repo) => ({ projectRepo: `org/${repo}`, question: `Read ${repo} evidence only`, paths: ['src'] });
-  const ask = (workspaceQueries) => handleSuperMasterAsk(makeReq({
+  const ask = (workspaceQueries, async = true) => handleSuperMasterAsk(makeReq({
     headers: { cookie: memberCookie('kid') },
     body: {
       superMasterSessionId: session.sessionId, sourceMessageId: source.messageId,
-      question: 'Compare.', workspaceQueries, async: true, overallTimeoutMs: 20000,
+      question: 'Compare.', workspaceQueries, async, overallTimeoutMs: 20000,
     },
   }));
   assert.equal((await ask([query('first'), query('hidden')])).jsonBody.code, 'ASK_WORKSPACE_UNAVAILABLE');
   assert.equal(dispatchedEnvelopes.length, 0);
+  failAskDelivery = true;
+  try {
+    const failed = await ask([query('first')], false);
+    assert.equal(failed.status, 200);
+    assert.equal(failed.jsonBody.ok, false);
+    assert.equal(failed.jsonBody.run.results[0].status, 'failed');
+  } finally {
+    failAskDelivery = false;
+    dispatchedEnvelopes.length = 0;
+  }
   const dispatched = await ask([query('first'), query('second')]);
   assert.equal(dispatched.status, 200);
   assert.equal(dispatched.jsonBody.pending, true);
@@ -400,9 +412,20 @@ test('automatic multi-repository dispatch sends isolated prompts and rejects rev
     params: { runId: dispatched.jsonBody.runId },
   });
   assert.equal((await handleSuperMasterRunScope(hostRequest())).status, 200);
-  await store.saveAgentNode({ ...node, hiddenWorkspaces: { kid: ['first', 'hidden'] } });
+  const mutate = store.mutateSuperMasterRun.bind(store);
+  let revoked = false;
+  t.mock.method(store, 'mutateSuperMasterRun', async (...args) => {
+    const result = await mutate(...args);
+    if (!revoked && result?.results.some((r) => r.status === 'pending' && r.pendingReply?.receipt)) {
+      revoked = true;
+      await store.saveAgentNode({ ...node, hiddenWorkspaces: { kid: ['first', 'hidden'] } });
+    }
+    return result;
+  });
+  const reply = await handleSuperMasterRunReply(hostRequest({ status: 'ok', answer: 'synthetic private answer' }));
+  assert.equal(revoked, true);
+  assert.equal(reply.jsonBody.status, 'failed');
   assert.equal((await handleSuperMasterRunScope(hostRequest())).status, 403);
-  await handleSuperMasterRunReply(hostRequest({ status: 'ok', answer: 'synthetic private answer' }));
   const run = await store.getSuperMasterRun(dispatched.jsonBody.runId);
   assert.equal(run.results[0].status, 'failed');
   assert.equal(run.results[0].answer, '');

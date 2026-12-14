@@ -1574,7 +1574,7 @@ export function createCopilotRunner({
           disabledMcpServers: mcpScope.disabledMcpServers,
           ...(scopedBuiltinGitHub ? { githubMcpToolConfig: { enableAllTools: false } } : {}),
         } : disabledMcpServers.length > 0 ? { disabledMcpServers } : {}),
-        ...(isNoTools || workspaceTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
+        ...(isNoTools || workspaceTools ? { availableTools: [...workspaceToolNames], includedBuiltinAgents: [] } : {}),
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
         ...((readonly || isNoTools) ? {
           hooks: {
