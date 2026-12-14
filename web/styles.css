@@ -4696,6 +4696,11 @@ body.msg-sheet-open {
   color: var(--text-muted);
 }
 
+.activity-trace-hint {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
 .activity-trace summary {
   cursor: pointer;
   user-select: none;

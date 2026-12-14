@@ -71,14 +71,15 @@ export async function verifyExperienceUi(evaluate, viewport) {
       const list = trace.querySelector('ol');
       check(list.firstElementChild.value === 96 && list.lastElementChild.value === 17, 'reverse absolute window numbering');
       check(list.firstElementChild.querySelector('.trace-step-text').textContent === 'Final step', 'latest text first');
-      list.scrollTop = list.scrollHeight;
+      list.scrollTo({ top: list.scrollHeight, behavior: 'instant' });
+      const scrolled = list.scrollTop;
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {
         active: true, turnId: traceTurn, traceRevision: 999, totalCount: 999,
         tools: Array.from({ length: 80 }, (_, i) => row(i + 920, 'long-path/'.repeat(20))),
       } });
       updateLiveSingleStreamRowInPlace();
       check(list.firstElementChild.value === 999 && list.lastElementChild.value === 920, 'snapshot keeps absolute ordinals');
-      check(list.scrollTop === 0, 'changed trace returns to newest step');
+      check(scrolled > 0 && list.scrollTop === scrolled, 'changed trace preserves the reader scroll position');
       for (const theme of ['tech', 'business', 'playful']) {
         document.documentElement.setAttribute('data-theme', theme);
         const host = { ...state.hosts[0], updateAvailable: true, recommendedVersion: '0.2.53',

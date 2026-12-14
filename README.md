@@ -137,6 +137,20 @@ its existing reasoning policy and one-turn override until target-capability
 and queue integration are available. Menu buttons support Enter/Space, arrow
 navigation, and Escape to return focus without interrupting an active turn.
 
+### Live turn progress
+
+Single chat, Super Master, and Group Chat show a live turn beneath its latest
+owned reply. A tool's completion belongs in the execution trace, not the turn
+status. Running-tool counts appear only when all calls in the trace are
+accounted for. Group Chat still shows each participant separately; Super Master
+collaboration receipts remain separate from chat execution.
+
+On reconnect, unkeyed native history can follow a direct turn only within a
+visible, timestamped prompt window. Unattributed progress is not assigned to
+the latest prompt. The live timer is not an accessibility announcement.
+These rules address the gaps identified on 2026-12-14 using [AI SDK request status](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot#status)
+and [WCAG 2.2 status messages](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html).
+
 ### Session chat preference storage
 
 The session author can save requested preferences on an editable Hub-created

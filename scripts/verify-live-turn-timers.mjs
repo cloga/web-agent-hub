@@ -1,5 +1,178 @@
 import assert from 'node:assert/strict';
 
+export async function verifyLiveTurnProgress(evaluate, viewport) {
+  const failures = await evaluate(`(async () => {
+    const { state, renderMessages, renderSessions, handleHubEvent, upsertSessionStream, loadMessages } = layoutFixture;
+    const failures = [];
+    const restore = Object.fromEntries(['member', 'activeSessionId', 'autoScrollPinned', 'loadingSession',
+      'pendingApproval', 'pendingQuestion', 'syncingSessionState', 'streamingTurnId', 'streamingText',
+      'streamingTool', 'streamingTools', 'streamingToolTotalCount', 'messagePaging', 'sessions',
+      'messages', 'sessionStreams', 'roomStreams', 'roomActiveTab', 'pendingReplyPollUntil',
+    ].map((key) => [key, state[key]]));
+    for (const adapter of ['copilot-cli', 'dsh']) {
+      for (const mode of ['single', 'super-master', 'room']) {
+        const room = mode === 'room';
+        const sessionId = [adapter, mode, innerWidth].join('-');
+        const turnId = sessionId + '-a';
+        const otherTurn = sessionId + '-b';
+        const root = room ? sessionId + '-prompt' : turnId;
+        const now = Date.now();
+        const at = (offset) => new Date(now + offset).toISOString();
+        const check = (condition, message) => { if (!condition) failures.push(adapter + '/' + mode + ': ' + message); };
+        const event = (type, payload, id = turnId, offset = 0) => handleHubEvent({
+          type, sessionId, turnId: id, hostId: 'host-0', ts: at(offset),
+          payload: { ...(room ? { participantId: id === otherTurn ? 'agent-b' : 'agent-a' } : {}), ...payload },
+        });
+        const history = (messages) => event('session.history', { messages }, '');
+        const row = (id = turnId) => document.querySelector(room
+          ? '[data-live-room-stream-turn-id="' + id + '"]' : '[data-live-single-stream]');
+        const bubbles = (text) => [...document.querySelectorAll('.msg-bubble')].filter((item) => item.textContent === text);
+        const bubble = (text) => bubbles(text).at(-1);
+        const status = (id) => row(id)?.querySelector('[role="status"]')?.textContent || '';
+        const before = (a, b) => Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+        const settle = async () => {
+          while (state.liveStreamRenderTimer !== null) await new Promise((resolve) => requestAnimationFrame(resolve));
+        };
+        Object.assign(state, {
+          member: null, activeSessionId: sessionId, autoScrollPinned: false, loadingSession: false,
+          pendingApproval: null, pendingQuestion: null, syncingSessionState: false,
+          sessionStreams: new Map(), roomStreams: new Map(), roomActiveTab: 'discussion', pendingReplyPollUntil: 0,
+          streamingTurnId: null, streamingText: '', streamingTool: '', streamingTools: [],
+          messagePaging: { viewingOlder: false, hasMore: false },
+          sessions: [{ sessionId, kind: room ? 'room' : 'direct', hostId: 'host-0',
+            isSuperMaster: mode === 'super-master', leadHostId: 'agent-a',
+            participants: ['agent-a', 'agent-b'], participantConfigs: {
+              'agent-a': { hostId: 'host-0', displayName: 'agent-a' },
+              'agent-b': { hostId: 'host-0', displayName: 'agent-b' },
+            } }],
+          messages: [{ messageId: 'root', role: 'user', turnId: root, createdAt: at(-5000), content: 'Synthetic prompt' }],
+        });
+        const fetch = window.fetch;
+        window.fetch = async (url) => {
+          if (url === '/api/sessions/' + sessionId + '/queue') return {
+            ok: true, json: async () => ({ sessionId, queueVersion: Date.now(), queuedTurns: [] }),
+          };
+          if (url !== '/api/sessions/' + sessionId + '/messages?limit=60') throw new Error('Unexpected request: ' + url);
+          return { ok: true, json: async () => ({ messages: [] }) };
+        };
+        try {
+          if (room) {
+            for (const [id, participant] of [[turnId, 'agent-a'], [otherTurn, 'agent-b']]) {
+              event('room.handoff', { nextTurnId: id, replyToTurnId: root, toHostId: 'host-0',
+                toParticipantId: participant, toDisplayName: participant, toAdapterType: adapter, sameHostShared: true }, id);
+            }
+          } else {
+            upsertSessionStream(sessionId, () => ({ turnId, awaiting: true, text: '', tools: [] }));
+            renderMessages();
+          }
+          check(status().includes('等待宿主机') && !row()?.querySelector('.turn-elapsed'), 'waiting for host is not running');
+          event('turn.tool', { queued: true, label: 'Waiting in queue' });
+          await settle();
+          check(status() === '排队中' && !row()?.querySelector('.turn-elapsed'), 'queued turn does not start a timer');
+          const first = { messageId: 'progress-1', role: 'assistant', content: 'Checked the first sample.', createdAt: at(-3000),
+            ...(room ? { turnId, replyToTurnId: root, senderId: 'agent-a' } : {}) };
+          const second = { ...first, messageId: 'progress-2', content: 'Checking the second sample.', createdAt: at(-2000) };
+          const old = { messageId: 'old-reply', role: 'assistant', content: first.content, createdAt: at(-6000) };
+          history([old, first]);
+          event('turn.state', { active: true, startedAt: now - 4000, traceStartedAt: now - 4000, text: '', textEpoch: 0, textEnd: 0 });
+          event('turn.delta', { delta: second.content, textEpoch: 0, textEnd: second.content.length });
+          await settle();
+          history([old, first, second]);
+          check(bubbles(second.content).length === 1, 'replayed streaming text is shown once');
+          event('turn.delta', { delta: '', textEpoch: 1, textEnd: 0 });
+          for (const [ordinal, revision, status, label] of [[1, 1, 'running', 'read'], [2, 2, 'running', 'read'],
+            [1, 3, 'success', 'read complete (one still running)']]) {
+            event('turn.tool', { traceRevision: revision, totalCount: Math.min(revision, 2), traceIncomplete: false,
+              label, step: { ordinal, revision, status, label: 'read' } });
+          }
+          await settle();
+          const live = row();
+          check(before(bubble(first.content), live) && before(bubble(second.content), live),
+            'both progress replies must precede their live row (present: ' + !!live + ')');
+          check(bubbles(first.content).length === 2, 'identical text in old history is not collapsed into this turn');
+          check(status().includes('进行中') && status().includes('1 项运行中') && !status().includes('complete'),
+            'one of two same-name calls is still running; observed: ' + status());
+          check(live?.querySelectorAll('details.activity-trace').length === 1
+            && live?.querySelectorAll('.turn-elapsed.is-live').length === 1, 'one trace and one live timer');
+          check(!room || (row(otherTurn)?.textContent.includes('agent-b') && live?.querySelector('.msg-lead-badge')
+            && live?.querySelector('.msg-same-host-badge')), 'same-host room participants retain their identity and badges');
+          check(document.documentElement.scrollWidth <= innerWidth, 'no horizontal overflow');
+          if (!live) continue;
+
+          const trace = live.querySelector('details');
+          trace.open = true;
+          trace.querySelector('summary').focus({ preventScroll: true });
+          const stale = { active: true, startedAt: now - 4000, traceRevision: 2, totalCount: 2,
+            tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'read' }],
+            text: second.content, textEpoch: 0, textEnd: second.content.length };
+          event('turn.state', stale, turnId, -10);
+          await settle();
+          check(!row().querySelector('[data-live-stream-bubble]') && status().includes('1 项运行中'),
+            'delayed snapshot cannot restore a previous text epoch or completed step');
+          event('turn.state', { active: false }, room ? '' : turnId, -10);
+          check(row() === live, 'an older idle snapshot cannot close this turn');
+          history([{ messageId: 'later', role: 'user', turnId: 'later-question', content: 'Later question', createdAt: at(1) }]);
+          check(before(row(), bubble('Later question')), 'the live row does not move below the next question');
+          check(trace.open && document.activeElement === trace.querySelector('summary'), 'history replay retains open trace and focus');
+          if (!room) {
+            event('turn.tool', { queued: true }, 'later-question');
+            event('turn.tool', { label: 'Steering', steeredTurnId: 'later-question', traceRevision: 3, totalCount: 2 });
+            await settle();
+            check(before(bubble('Later question'), row()) && row() === live && trace.open
+              && document.activeElement === trace.querySelector('summary'), 'explicit steer moves the same live row and disclosure');
+          } else {
+            event('turn.delta', { delta: 'Other participant reply', textEpoch: 0, textEnd: 23 }, otherTurn);
+            event('turn.approval_request', { approvalId: 'synthetic-approval' }, otherTurn);
+            await settle();
+            check(status(otherTurn) === '等待审批' && status().includes('1 项运行中'), 'approval is participant-scoped');
+          }
+          const observed = room ? state.roomStreams.get(turnId) : state.sessionStreams.get(sessionId);
+          if (room) state.roomStreams.delete(turnId);
+          else {
+            state.sessionStreams.delete(sessionId);
+            state.streamingTurnId = null;
+          }
+          event('turn.state', { ...stale, text: '', textEpoch: 1, textEnd: 0,
+            tools: observed.tools, traceRevision: 3 });
+          await settle();
+          check(status().includes('1 项运行中') && row().querySelector('[data-turn-started-at]')?.dataset.turnStartedAt === String(now - 4000)
+            && (room ? before(bubble(second.content), row()) : before(bubble('Later question'), row())),
+          'reconstructed stream recovers the clock, trace, and last known anchor');
+          const terminal = { role: 'assistant', messageId: 'final', turnId, content: 'Synthetic final answer',
+            createdAt: at(10), toolCallCount: 2,
+            ...(room ? { replyToTurnId: root, senderId: 'agent-a' } : { steeredTurnIds: ['later-question'] }) };
+          event('session.message', { message: terminal });
+          if (room) {
+            event('turn.done', { traceRevision: 3, totalCount: 2, traceIncomplete: false });
+            await loadMessages(sessionId, { isPoll: true });
+          }
+          event('turn.delta', { delta: 'Late text' });
+          event('turn.state', stale);
+          await settle();
+          check(!row() && bubbles(terminal.content).length === 1
+            && document.querySelectorAll('[data-completed-trace-turn-id="' + turnId + '"]').length === 1,
+          'terminal answer and trace appear once, and late events do not resurrect the live row');
+          if (room) {
+            check(status(otherTurn) === '等待审批', 'completing one participant does not complete another');
+            event('turn.error', { message: 'Synthetic failure' }, otherTurn);
+            check(!row(otherTurn) && document.getElementById('messages').textContent.includes('Synthetic failure'),
+              'scoped failure removes the second timer and displays the actual failure');
+          }
+        } finally {
+          await settle();
+          window.fetch = fetch;
+        }
+      }
+    }
+    Object.assign(state, restore);
+    renderSessions();
+    renderMessages();
+    return failures;
+  })()`);
+  assert.deepEqual(failures, [], `Live progress regression at ${viewport}px`);
+  console.log(`[verify-web-mobile] Live progress ${viewport}px: both adapters, all three chat modes.`);
+}
+
 async function withIntervalClock(run) {
   const { setInterval, clearInterval } = window;
   const dateNow = Date.now;
@@ -92,7 +265,7 @@ export async function verifyLiveTurnTimers(evaluate) {
             text: '', tool: 'Thinking', queued: true,
           });
         } else {
-          upsertSessionStream(sessionId, () => ({ turnId, startedAt, text: '', tools: ['Thinking'] }));
+          upsertSessionStream(sessionId, () => ({ turnId, startedAt, traceStartedAt: startedAt, text: '', tools: ['Thinking'] }));
         }
         renderMessages();
         const row = document.querySelector(room ? '[data-live-room-stream-turn-id]' : '[data-live-single-stream]');
@@ -114,14 +287,12 @@ export async function verifyLiveTurnTimers(evaluate) {
         const timer = row.querySelector('.turn-elapsed.is-live');
         check(timer && row.querySelectorAll('.turn-elapsed.is-live').length === 1, 'Exactly one live timer per row');
         check(timer.dataset.turnStartedAt === String(startedAt), 'Stage transition must preserve the turn start');
-        if (!room) {
-          check(timer.parentElement.matches('details.activity-trace > summary'), 'Trace must own the transferred timer');
-          check(!row.querySelector('[data-live-stream-status] .turn-elapsed.is-live'), 'Status must relinquish its timer');
-          // Repair a missing trace timer through the existingTrace path.
-          timer.remove();
-          updateLiveSingleStreamRowInPlace();
-          check(row.querySelectorAll('summary .turn-elapsed.is-live').length === 1, 'Existing trace must restore its timer');
-        }
+        check(timer.parentElement.matches('[data-live-stream-status]'), 'Status must own the timer in all modes');
+        check(!row.querySelector('[role="status"] .turn-elapsed.is-live'), 'Timer ticks must not change the live announcement');
+        timer.remove();
+        if (room) updateLiveRoomStreamRowInPlace(turnId);
+        else updateLiveSingleStreamRowInPlace();
+        check(row.querySelectorAll('[data-live-stream-status] .turn-elapsed.is-live').length === 1, 'In-place update restores a missing timer');
         const liveTimer = row.querySelector('.turn-elapsed.is-live');
         const before = liveTimer.textContent;
         const interval = layoutFixture.liveTurnTimerInterval;
