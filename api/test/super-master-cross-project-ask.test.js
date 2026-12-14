@@ -6,6 +6,7 @@ const Module = require('node:module');
 
 const dispatchedEnvelopes = [];
 let failAskDelivery = false;
+let onAskDelivery;
 const origLoad = Module._load;
 Module._load = function patchedLoad(request, parent, isMain) {
   if (request === '@azure/functions') {
@@ -18,6 +19,7 @@ Module._load = function patchedLoad(request, parent, isMain) {
       sendToGroup: async ({ group, message }) => {
         dispatchedEnvelopes.push({ group, message });
         if (failAskDelivery && message.type === 'super_master.ask') return { sent: false, error: 'Synthetic dispatch failure' };
+        if (message.type === 'super_master.ask' && onAskDelivery) await onAskDelivery(message.payload);
         return { sent: true };
       },
     };
@@ -384,7 +386,7 @@ test('automatic multi-repository dispatch sends isolated prompts and rejects rev
       superMasterSessionId: session.sessionId, sourceMessageId: source.messageId,
       question: 'Compare.', workspaceQueries, async, overallTimeoutMs: 20000,
     },
-  }));
+  }), { log() {}, warn() {}, error() {} });
   assert.equal((await ask([query('first'), query('hidden')])).jsonBody.code, 'ASK_WORKSPACE_UNAVAILABLE');
   assert.equal(dispatchedEnvelopes.length, 0);
   failAskDelivery = true;
@@ -448,4 +450,29 @@ test('automatic multi-repository dispatch sends isolated prompts and rejects rev
   assert.equal(run.results[0].status, 'failed');
   assert.equal(run.results[0].answer, '');
   assert.doesNotMatch(JSON.stringify(dispatchedEnvelopes), /synthetic private answer/);
+  t.mock.restoreAll();
+
+  let replied = false;
+  t.mock.method(store, 'mutateSuperMasterRun', (runId, mutator, options) => {
+    if (!replied) return mutate(runId, mutator, options);
+    return store.saveAgentNode({ ...node, hiddenWorkspaces: { kid: ['second', 'hidden'] } })
+      .then(() => { throw new Error('Synthetic finalization write failure'); });
+  });
+  onAskDelivery = async ({ runId }) => {
+    const request = {
+      ...hostRequest({ status: 'ok', answer: 'synthetic synchronous evidence' }),
+      params: { runId },
+    };
+    assert.equal((await handleSuperMasterRunReply(request)).jsonBody.status, 'ok');
+    replied = true;
+  };
+  try {
+    const failedPersistence = await ask([query('second')], false);
+    assert.equal(failedPersistence.status, 503);
+    assert.equal(failedPersistence.jsonBody.code, 'RUN_PERSIST_FAILED');
+    assert.equal(failedPersistence.jsonBody.run.results[0].answer, '');
+    assert.doesNotMatch(JSON.stringify(failedPersistence), /synthetic synchronous evidence/);
+  } finally {
+    onAskDelivery = undefined;
+  }
 });

@@ -1564,7 +1564,14 @@ async function handleSuperMasterAsk(request, context = console) {
     summary = buildCollabRunSummary(await projectAuthorizedAskResults(store, updated));
   } catch (error) {
     (context.error || context.log).call(context, 'Super Master run persistence failed', error);
-    return { status: 503, jsonBody: { error: 'Unable to persist collaboration results.', code: 'RUN_PERSIST_FAILED', run: summary } };
+    return {
+      status: 503,
+      jsonBody: {
+        error: 'Unable to persist collaboration results.',
+        code: 'RUN_PERSIST_FAILED',
+        run: redactScopedAskCard(summary, workspaceScopeRequired),
+      },
+    };
   }
 
   // Persist a lightweight collaboration card message in the Super Master session and push live update
