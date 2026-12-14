@@ -11,8 +11,7 @@ test('cleanup stays recognizable and refreshes through ledger drift on desktop a
       for (const width of [1280, 360, 390]) {
         const context = await browser.newContext({
           viewport: { width, height: 900 }, isMobile: width < 768, hasTouch: width < 768, serviceWorkers: 'block',
-        });
-        try {
+        });        try {
           const page = await context.newPage();
           await page.route((url) => url.pathname === '/app.js', async (route) => {
             const response = await route.fetch();
@@ -99,6 +98,81 @@ test('cleanup stays recognizable and refreshes through ledger drift on desktop a
           assert.equal(posts, 1);
           assert.deepEqual(requests, [[100, 0], [100, 100], [100, 0], [100, 100], [100, 200]]);
           console.log(`[decision-inbox-cleanup] ${width}px: three themes and POST → drift → refresh passed`);
+        } finally {
+          await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await site.close();
+  }
+});
+
+test('commitments mark a source, show a failed write, and reload across sessions without work-order counts', async () => {
+  const site = await serveLocalSite();
+  try {
+    const browser = await launchBrowser();
+    try {
+      for (const width of [1280, 360, 390]) {
+        const context = await browser.newContext({ viewport: { width, height: 900 }, isMobile: width < 768,
+          hasTouch: width < 768, serviceWorkers: 'block' });
+        try {
+          const page = await context.newPage();
+          let saved;
+          let rejectWrite = true;
+          await page.route('**/api/super-master/work-orders?*', (route) =>
+            route.fulfill({ json: { workOrders: [], offset: 0, total: 0, hasMore: false } }));
+          await page.route('**/api/super-master/commitments?*', (route) => route.fulfill({ json: { ok: true, items: saved ? [saved] : [] } }));
+          await page.route('**/api/super-master/commitments', async (route) => {
+            const body = route.request().postDataJSON();
+            assert.equal(body.superMasterSessionId, 'chat');
+            assert.equal(body.sourceMessageId, 'one');
+            assert.deepEqual(body.acceptance, ['Release evidence']);
+            if (rejectWrite) return route.fulfill({ status: 503, json: { ok: false, error: 'Synthetic storage failure' } });
+            saved = { ...body, id: 'cm_' + '1'.repeat(32), status: 'open', due: true, updatedAt: '2026-01-03T00:00:00Z',
+              source: { sessionId: body.superMasterSessionId, messageId: body.sourceMessageId } };
+            await route.fulfill({ json: { ok: true, item: saved } });
+          });
+          await page.goto(site.url);
+          await page.evaluate(renderLocalState, 'idle');
+          await page.evaluate(() => {
+            const { state, renderMessages } = window.uxFixture;
+            state.sessions[0].isSuperMaster = true;
+            state.messages[0].senderId = state.member.memberId;
+            renderMessages();
+          });
+          await page.getByRole('button', { name: '标记待跟进' }).click();
+          const dialog = page.getByRole('dialog', { name: '从消息登记待跟进' });
+          assert.equal(await dialog.getByLabel('事项').inputValue(), 'Please inspect the mobile layout.');
+          await dialog.getByLabel('项目').fill('example/project');
+          await dialog.getByLabel('下一步').fill('Inspect accepted delivery');
+          await dialog.getByLabel('验收条件（每行一条）').fill('Release evidence');
+          assert.ok(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth
+            && node.getBoundingClientRect().right <= innerWidth && getComputedStyle(node.querySelector('input')).fontSize === '16px'));
+          await dialog.getByRole('button', { name: '确认' }).click();
+          await dialog.getByRole('alert').filter({ hasText: 'Synthetic storage failure' }).waitFor();
+          assert.equal(saved, undefined);
+          rejectWrite = false;
+          await dialog.getByRole('button', { name: '确认' }).click();
+          await page.getByRole('heading', { name: 'Please inspect the mobile layout.' }).waitFor();
+          const tab = page.getByRole('tab', { name: '待跟进', exact: true });
+          assert.equal(await tab.getAttribute('aria-selected'), 'true');
+          assert.equal(await tab.locator('.inbox-count').count(), 0);
+          assert.ok(await page.locator('#sm-ledger-filters, #sm-ledger-list, .commitment-card')
+            .evaluateAll((nodes) => nodes.every((node) => node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= innerWidth)));
+          await page.reload();
+          await page.evaluate(renderLocalState, 'idle');
+          await page.evaluate(() => { window.uxFixture.state.activeSessionId = 'watch'; });
+          await page.locator('#sm-ledger-btn').evaluate((button) => button.classList.remove('hidden'));
+          await page.locator('#sm-ledger-btn').click();
+          await tab.click();
+          await page.getByText('下一步：Inspect accepted delivery').waitFor();
+          const source = new URL(await page.getByRole('link', { name: '原消息' }).getAttribute('href'));
+          assert.equal(source.searchParams.get('session'), 'chat');
+          assert.equal(source.searchParams.get('msg'), 'one');
+          console.log(`[commitments] ${width}px: failed write, stable receipt, separate tab and cross-session reload passed`);
         } finally {
           await context.close();
         }

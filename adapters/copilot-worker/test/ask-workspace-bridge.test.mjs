@@ -40,6 +40,30 @@ test('ask_agents tool schema exposes projectRepo/workspaceId and forwards them i
   assert.equal(Object.hasOwn(requests[1].body, 'workspaceId'), false);
 });
 
+test('commitment tools bind trusted turn context and do not fabricate a receipt on failure', async () => {
+  const calls = [];
+  const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+    _hubApiRequest: async (...args) => {
+      calls.push(args);
+      return args[0] === 'POST'
+        ? { ok: false, code: 'COMMITMENTS_UNAVAILABLE', error: 'Write failed' }
+        : { ok: true, data: { items: [], next: '' } };
+    },
+  });
+  const context = { sessionId: 'session-b', sourceMessageId: 'message-b' };
+  const tools = bridge.buildSuperMasterToolSpecs(context);
+  const propose = tools.find(({ name }) => name === 'propose_commitment');
+  const result = await propose.execute({ superMasterSessionId: 'other', sourceMessageId: 'other', itemKey: 'first' });
+  assert.deepEqual(result, { ok: false, code: 'COMMITMENTS_UNAVAILABLE', error: 'Write failed' });
+  assert.equal(calls[0][2].superMasterSessionId, 'session-b');
+  assert.equal(calls[0][2].sourceMessageId, 'message-b');
+  await tools.find(({ name }) => name === 'list_commitments').execute();
+  assert.match(calls[1][1], /superMasterSessionId=session-b&sourceMessageId=message-b/);
+  for (const options of [{ ...context, commitments: false }, { sessionId: 'session-b' }]) {
+    assert.ok(bridge.buildSuperMasterToolSpecs(options).every(({ name }) => !name.includes('commitment')));
+  }
+});
+
 test('_handleSuperMasterAsk resolves registered workspace, forwards workspaceId to _githubContextForTurn, and fails closed on invalid paths or ACL', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ask-ws-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

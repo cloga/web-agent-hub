@@ -31,6 +31,11 @@ function superMasterMemoryPartition(memberId) {
   return `sm_memory:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
 }
 
+function commitmentPartition(memberId) {
+  if (typeof memberId !== 'string' || !memberId) throw new Error('Invalid memberId');
+  return `sm_commitment:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
+}
+
 const TABLES = Object.freeze({
   HOSTS: 'WebAgentHubHosts',
   SESSIONS: 'WebAgentHubSessions',
@@ -1075,6 +1080,29 @@ class MemoryStore {
   async listSuperMasterMemory(memberId) {
     const items = this.superMasterMemory.get(superMasterMemoryPartition(memberId)) || [];
     return structuredClone(items);
+  }
+
+  commitments = new Map();
+
+  async listCommitmentPage(memberId, { after, history, limit }) {
+    const rows = [...(this.commitments.get(commitmentPartition(memberId)) || new Map()).values()];
+    return structuredClone(rows.filter((item) => item.id > after && (history || !item.closedAt))
+      .sort((a, b) => a.id.localeCompare(b.id)).slice(0, limit));
+  }
+
+  async mutateCommitment(memberId, id, mutate) {
+    const partition = commitmentPartition(memberId);
+    if (!this.commitments.has(partition)) this.commitments.set(partition, new Map());
+    const rows = this.commitments.get(partition);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const current = rows.get(id);
+      const snapshot = current ? structuredClone(current) : null;
+      const next = await mutate(snapshot);
+      if (current !== rows.get(id)) continue;
+      if (next !== snapshot) rows.set(id, structuredClone(next));
+      return structuredClone(rows.get(id));
+    }
+    throw new Error('Concurrent commitment update exceeded retries.');
   }
 
   async mutateSuperMasterMemory(memberId, mutator) {
@@ -2598,6 +2626,47 @@ class AzureStorageStore {
       if (entity.rowKey.startsWith('item:')) items.push(JSON.parse(entity.payloadJson));
     }
     return items;
+  }
+
+  async listCommitmentPage(memberId, { after, history, limit }) {
+    await this._ensureInit();
+    const filter = `PartitionKey eq '${commitmentPartition(memberId)}' and RowKey gt '${escapeOdata(after)}'`
+      + (history ? '' : ' and active eq true');
+    const items = [];
+    for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter } }).byPage({ maxPageSize: limit })) {
+      for (const row of entity) {
+        items.push(JSON.parse(row.payloadJson));
+        if (items.length >= limit) return items;
+      }
+    }
+    return items;
+  }
+
+  async mutateCommitment(memberId, id, mutate) {
+    await this._ensureInit();
+    const partitionKey = commitmentPartition(memberId);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      let row;
+      try {
+        row = await this.sessionsTable.getEntity(partitionKey, id);
+      } catch (error) {
+        if (error.statusCode !== 404) throw error;
+      }
+      const current = row ? JSON.parse(row.payloadJson) : null;
+      const next = await mutate(current);
+      if (next === current) return current;
+      const entity = { partitionKey, rowKey: id, active: !next.closedAt, payloadJson: JSON.stringify(next) };
+      try {
+        if (row) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: row.etag });
+        else await this.sessionsTable.createEntity(entity);
+      } catch (error) {
+        if (error.statusCode !== 409 && error.statusCode !== 412) throw error;
+        continue;
+      }
+      const saved = await this.sessionsTable.getEntity(partitionKey, id);
+      return JSON.parse(saved.payloadJson);
+    }
+    throw new Error('Concurrent commitment update exceeded retries.');
   }
 
   async mutateSuperMasterMemory(memberId, mutator) {
