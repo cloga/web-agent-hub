@@ -156,6 +156,19 @@ The live timer is not an accessibility announcement.
 These rules address the gaps identified on 2026-12-14 using [AI SDK request status](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot#status)
 and [WCAG 2.2 status messages](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html).
 
+**2026-12-14 — Shared timeline interactions.** The [shared embed engine](docs/research/2026-12-12-shared-embed-engine.md)
+and [session queue](docs/research/2026-12-session-queue.md) contracts still apply:
+rendered messages are not execution context ([AI SDK UIMessage](https://ai-sdk.dev/docs/reference/ai-sdk-core/ui-message)),
+and equivalent chat entry points share interaction semantics ([VS Code chat](https://code.visualstudio.com/docs/chat/chat-overview)).
+All three modes use the same timeline ownership for whole-turn copy and the same
+copy control for visible live output. Only a stable message can be quoted.
+Without an owning prompt, a reply still has its individual actions but is not
+included in a nearby turn's copy or timing estimate. An explicit steer may
+move the display anchor without redefining when execution began. Room routing,
+participants and mentions, Super Master receipts, and direct host controls stay
+mode-specific. The browser fixture replays the same DSH and Copilot events in
+all three modes; no execution inputs or transport are changed.
+
 ### Session chat preference storage
 
 The session author can save requested preferences on an editable Hub-created
