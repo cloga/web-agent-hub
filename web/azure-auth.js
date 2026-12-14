@@ -3,8 +3,10 @@
   const PROFILE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
   const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
   const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
-  const STATUS = { pending: '等待宿主机响应…', code_ready: '请打开 Microsoft 登录页并输入设备代码',
+  const STATUS = { pending: '等待操作状态…', code_ready: '请打开 Microsoft 登录页并输入设备代码',
     succeeded: '操作成功', failed: '操作失败', cancelled: '已取消', timed_out: '操作超时' };
+  const ACTION = { login: '登录', refresh: '刷新探测', logout: '登出', 'set-subscription': '切换订阅' };
+  const localTime = (value) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '等待探测';
   function node(tag, text = '', className = '') {
     const el = document.createElement(tag);
     el.textContent = text;
@@ -58,8 +60,10 @@
       this.hostList = node('div');
       this.bindingList = node('div');
       const heading = node('div', '', 'section-row');
-      heading.append(node('h4', 'Azure CLI 多账号'), button('刷新视图', () => this.load()));
-      this.root.append(heading, node('p', '仅 Owner 可见；凭据留在宿主。default 只读，远程操作使用命名隔离档位。', 'settings-hint'),
+      this.resumeButton = button('查看本页 Azure 操作', () => this.resume());
+      this.resumeButton.hidden = true;
+      heading.append(node('h4', 'Azure CLI 多账号'), button('刷新视图', () => this.load()), this.resumeButton);
+      this.root.append(heading, node('p', '仅 Owner 可见；凭据留在宿主。原生 default 只读，远程登录使用命名隔离档位。Azure CLI 可用不代表已登录。', 'settings-hint'),
         this.error, this.hostList, node('h4', '仓库 → Azure 档位'), this.bindingList);
       this.buildBindingForm();
       this.buildDialog();
@@ -125,19 +129,40 @@
       this.status = node('p', '', 'settings-hint');
       this.status.setAttribute('role', 'status');
       this.status.setAttribute('aria-live', 'polite');
+      this.target = node('p', '', 'settings-hint');
+      this.notice = node('p', '', 'settings-hint');
+      this.loginSteps = node('div');
       this.link = node('a', '打开 Microsoft 登录页 ↗', 'auth-button');
       this.link.target = '_blank';
       this.link.rel = 'noopener noreferrer';
+      this.link.addEventListener('click', (event) => {
+        if (!this.canUseCode()) { event.preventDefault(); this.clearCode(); }
+      });
       this.code = node('code', '', 'azure-device-code');
       this.copy = button('复制设备代码', async () => {
-        try { await navigator.clipboard.writeText(this.code.textContent); this.status.textContent = '代码已复制，请仅输入到 Microsoft 登录页面。'; }
-        catch { this.status.textContent = '复制失败，请手动选择代码。'; }
+        if (!this.canUseCode()) { this.clearCode(); return; }
+        const active = this.active, code = this.code.textContent;
+        let message = '代码已复制，请仅输入到 Microsoft 登录页面。';
+        try { await navigator.clipboard.writeText(code); }
+        catch { message = '复制失败，请手动选择代码。'; }
+        if (this.active === active && this.canUseCode() && this.code.textContent === code) this.status.textContent = message;
       });
       this.cancelButton = button('取消当前操作', () => this.cancel());
+      this.retryButton = button('重新查询状态', () => this.poll());
+      this.forgetButton = button('停止跟踪此操作', () => {
+        if (!this.active?.paused || Date.now() < this.active.deadline) return;
+        this.active = null;
+        this.resumeButton.hidden = true;
+        this.dialog.close();
+      });
+      this.retryButton.hidden = this.forgetButton.hidden = true;
       const actions = node('div', '', 'azure-actions');
-      actions.append(this.code, this.copy);
-      this.dialog.append(heading, this.form, this.status, this.link, actions,
-        node('p', '请自行完成 Microsoft 登录与 MFA。关闭弹窗不会取消；取消需等待宿主确认。', 'settings-hint'), this.cancelButton);
+      actions.append(this.code, this.copy, this.link);
+      this.loginSteps.append(actions, node('p', '请本人完成 Microsoft 登录与 MFA，仅在 Microsoft 登录页输入设备代码。', 'settings-hint'));
+      const operationActions = node('div', '', 'azure-actions');
+      operationActions.append(this.cancelButton, this.retryButton, this.forgetButton);
+      this.dialog.append(heading, this.target, this.form, this.status, this.loginSteps, this.notice, operationActions);
+      this.dialog.addEventListener('close', () => { if (!this.dialog.open) this.clearCode(); });
       document.body.append(this.dialog);
       this.clearCode();
     }
@@ -164,7 +189,7 @@
         const title = node('h5', host.displayName || host.hostId);
         head.title = title.title = this.hostTooltip(host);
         head.append(title, badge(host.online ? '在线' : '离线', host.online),
-          node('p', auth ? `Azure CLI ${auth.cliAvailable ? '可用' : '未检测到'} · ${auth.checkedAt || '等待探测'}`
+          node('p', auth ? `Azure CLI ${auth.cliAvailable ? '可用' : '未检测到'} · 探测：${localTime(auth.checkedAt)}`
             : '尚无 Azure 状态，请更新宿主适配器。', 'settings-hint'));
         card.append(head);
         const actions = node('div', '', 'azure-actions');
@@ -248,16 +273,38 @@
       finally { this.savingBindings = false; }
     }
     clearCode() {
+      this.loginSteps.hidden = true;
       this.code.textContent = '';
       this.link.removeAttribute('href');
-      this.link.hidden = this.copy.hidden = true;
+    }
+    canUseCode() {
+      const active = this.active;
+      return this.isOwner() && this.dialog.open && !this.loginSteps.hidden && active?.action === 'login'
+        && !active.terminal && !active.cancellation && Date.now() < active.deadline;
+    }
+    describe({ hostId, profileId, action, expiresAt, startedAt }) {
+      const host = this.hosts.find((item) => item.hostId === hostId);
+      this.target.textContent = [`宿主：${host?.displayName || hostId}`, `档位：${profileId}`, `操作：${ACTION[action]}`,
+        ...(expiresAt ? [`操作期限：${localTime(expiresAt)}（非设备码有效期）`] : []),
+        ...(startedAt ? [`已等待 ${Math.floor(Math.max(0, Date.now() - startedAt) / 1000)} 秒`] : [])].join(' · ');
+    }
+    resume() {
+      if (!this.active || !this.isOwner()) return;
+      this.clearCode();
+      if (!this.dialog.open) this.dialog.showModal();
+      if (!this.active.paused) void this.poll();
+    }
+    hasOtherOperation(hostId, profileId, action) {
+      const active = this.active;
+      if (!active || active.terminal) return false;
+      if (active.hostId === hostId && active.profileId === profileId && active.action === action) this.resume();
+      else this.error.textContent = '未发起新操作。本页已有 Azure 操作，请通过「查看本页 Azure 操作」返回。';
+      return true;
     }
     openLogin(hostId, profileId) {
-      if (!this.isOwner()) return;
-      if (this.submitting || (this.active && !this.active.terminal)) {
-        if (!this.dialog.open) this.dialog.showModal();
-        return;
-      }
+      if (!this.isOwner() || this.hasOtherOperation(hostId, profileId, 'login')) return;
+      this.active = null;
+      this.resumeButton.hidden = true;
       this.hostId = hostId;
       this.profile.value = profileId;
       this.profile.setCustomValidity('');
@@ -268,62 +315,96 @@
         const option = node('option'); option.value = profile.profileId; this.options.append(option);
       }
       this.fields.hidden = false;
-      this.cancelButton.disabled = true;
-      this.status.textContent = `宿主：${hostId}；创建命名档位，不修改原生 default。`;
+      this.cancelButton.hidden = this.retryButton.hidden = this.forgetButton.hidden = true;
+      this.describe({ hostId, profileId, action: 'login' });
+      this.notice.textContent = '';
+      this.status.textContent = '使用命名隔离档位，不修改原生 default。';
       this.clearCode();
       if (!this.dialog.open) this.dialog.showModal();
     }
     async begin(hostId, profileId, action, extra = {}) {
-      if (!this.isOwner() || this.submitting || (this.active && !this.active.terminal)) return;
-      this.submitting = true;
-      this.submit.disabled = true;
-      const generation = this.generation;
+      if (!this.isOwner() || this.hasOtherOperation(hostId, profileId, action)) return;
+      const active = this.active = { hostId, profileId, action, startedAt: Date.now() };
       this.clearCode();
       this.fields.hidden = true;
-      this.cancelButton.disabled = true;
+      this.cancelButton.hidden = this.retryButton.hidden = this.forgetButton.hidden = true;
+      this.resumeButton.hidden = false;
+      this.error.textContent = '';
+      this.describe(active);
+      this.notice.textContent = '关闭不会取消。可从设置页的「查看本页 Azure 操作」返回。';
       this.status.textContent = '正在发送请求…';
       if (!this.dialog.open) this.dialog.showModal();
+      let operation, startError;
       try {
-        const operation = await this.api(`/api/azure/hosts/${encodeURIComponent(hostId)}/${action === 'login' ? 'login/start' : 'action'}`, {
+        operation = await this.api(`/api/azure/hosts/${encodeURIComponent(hostId)}/${action === 'login' ? 'login/start' : 'action'}`, {
           method: 'POST', body: JSON.stringify({ profileId, ...(action === 'login' ? {} : { action }), ...extra }), timeoutMs: 12000,
         });
-        if (generation !== this.generation || !this.isOwner()) return;
-        this.active = { operationId: operation.operationId, expiresAt: operation.expiresAt, hostId, profileId, terminal: false };
-        this.cancelButton.disabled = false;
-        await this.poll();
       } catch (error) {
-        if (generation === this.generation) {
-          this.status.textContent = error.message;
-          this.fields.hidden = action !== 'login';
-          if (UUID.test(error.data?.operationId || '') && error.data.expiresAt) {
-            this.active = { operationId: error.data.operationId, expiresAt: error.data.expiresAt, hostId, profileId, terminal: false };
-            this.fields.hidden = true;
-            await this.poll();
-          }
+        startError = error;
+        operation = error.data;
+      }
+      if (!this.isCurrent(active)) return;
+      const deadline = Date.parse(operation?.expiresAt);
+      if (typeof operation?.operationId !== 'string' || !UUID.test(operation.operationId) || !Number.isFinite(deadline)) {
+        active.terminal = true;
+        this.notice.textContent = '';
+        this.status.textContent = `未取得操作回执（${startError?.message || '响应无效'}）。请关闭并刷新视图核实；未自动重发。`;
+        return;
+      }
+      Object.assign(active, { operationId: operation.operationId, expiresAt: operation.expiresAt, deadline });
+      this.deadlineTimer = setTimeout(() => {
+        if (!this.isCurrent(active) || active.terminal) return;
+        this.clearCode();
+        this.cancelButton.disabled = true;
+        if (active.paused) {
+          this.forgetButton.hidden = false;
+          this.status.textContent = '已到本次操作期限，状态未确认；自动查询已停止。';
+        } else {
+          this.status.textContent = '已到本次操作期限，正在核对最终状态…';
+          void this.poll();
         }
-      } finally { this.submitting = false; this.submit.disabled = false; }
+      }, Math.max(0, deadline - Date.now()));
+      this.cancelButton.hidden = false;
+      await this.poll();
+    }
+    isCurrent(active) {
+      return this.active === active && this.isOwner();
+    }
+    pause(active, message) {
+      active.paused = true;
+      this.retryButton.hidden = false;
+      this.forgetButton.hidden = Date.now() < active.deadline;
+      this.status.textContent = `${message}；自动查询已停止，可重新查询状态。`;
     }
     async poll() {
-      clearTimeout(this.timer);
       const active = this.active;
-      if (!active || active.terminal || !this.isOwner()) return;
+      if (!active?.operationId || active.terminal || active.polling || !this.isOwner()) return;
+      clearTimeout(this.timer);
+      this.timer = null;
+      if (active.paused) this.status.textContent = '正在重新查询状态…';
+      active.paused = false;
+      active.polling = true;
+      this.retryButton.hidden = this.forgetButton.hidden = true;
+      const cancellation = active.cancellation;
       try {
         const state = await this.api(`/api/azure/operations/${encodeURIComponent(active.operationId)}`, { cache: 'no-store', timeoutMs: 12000 });
-        if (this.active !== active || !this.isOwner()) return;
-        this.clearCode();
-        this.status.textContent = [STATUS[state.status] || '等待状态…', state.error,
-          state.profile?.user, state.profile?.subscriptionName].filter(Boolean).join(' · ');
-        const uri = deviceUri(state.verificationUri);
-        if (state.status === 'code_ready' && uri && /^[A-Z0-9-]{6,20}$/.test(state.userCode || '')) {
-          this.code.textContent = state.userCode;
-          this.link.href = uri;
-          this.link.hidden = this.copy.hidden = false;
+        if (!this.isCurrent(active)) return;
+        if (state?.operationId !== active.operationId || state.hostId !== active.hostId || state.profileId !== active.profileId
+          || Date.parse(state.expiresAt) !== active.deadline || !Object.hasOwn(STATUS, state.status)) {
+          throw new Error('状态响应无效或与本次操作不匹配');
         }
+        // A nonterminal read begun before cancellation cannot describe its progress.
+        if (cancellation !== active.cancellation && !TERMINAL.has(state.status)) return;
+        this.describe(active);
         active.terminal = TERMINAL.has(state.status);
-        this.cancelButton.disabled = active.terminal;
         if (active.terminal) {
+          this.clearCode();
+          clearTimeout(this.deadlineTimer);
+          this.cancelButton.hidden = true;
+          this.notice.textContent = '';
+          this.status.textContent = [STATUS[state.status], state.error].filter(Boolean).join(' · ');
           await this.load();
-          if (this.active === active && this.isOwner() && state.status === 'succeeded' && state.profile?.profileId === active.profileId) {
+          if (this.isCurrent(active) && state.status === 'succeeded' && state.profile?.profileId === active.profileId) {
             const host = this.hosts.find((item) => item.hostId === active.hostId);
             if (host) {
               host.azureAuth ||= { profiles: [] };
@@ -331,31 +412,89 @@
               this.renderHosts();
             }
           }
+          return;
+        }
+        if (Date.now() >= active.deadline) {
+          this.clearCode();
+          this.cancelButton.disabled = true;
+          this.pause(active, '已到本次操作期限，未取得服务端最终状态');
+          return;
+        }
+        if (state.phase === 'cancelling' && !active.cancellation) active.cancellation = 'accepted';
+        this.cancelButton.disabled = ['sending', 'accepted'].includes(active.cancellation);
+        if (active.cancellation) {
+          this.clearCode();
+          this.showCancellation(active);
+          return;
+        }
+        if (state.status === 'code_ready') {
+          const uri = typeof state.verificationUri === 'string' && deviceUri(state.verificationUri);
+          if (active.action !== 'login') throw new Error('状态响应与本次操作不匹配');
+          if (state.phase !== undefined || !uri || typeof state.userCode !== 'string' || !/^[A-Z0-9][A-Z0-9-]{5,19}$/.test(state.userCode)) {
+            throw new Error('收到无效的设备代码或登录地址');
+          }
+          if (this.dialog.open) {
+            this.code.textContent = state.userCode;
+            this.link.href = uri;
+            this.loginSteps.hidden = false;
+          }
+          this.status.textContent = STATUS.code_ready;
+        } else {
+          this.clearCode();
+          this.status.textContent = state.phase === 'awaiting_host' ? '等待宿主机领取…'
+            : state.phase === 'host_claimed' ? (active.action === 'login' ? '宿主机已领取，等待设备代码…' : '宿主机已领取，等待操作结果…')
+              : STATUS.pending;
         }
       } catch (error) {
-        if (this.active !== active) return;
-        this.status.textContent = `${error.message}；将重试查询。`;
-        if (Date.now() > Date.parse(active.expiresAt) + 15000 || [401, 403, 404].includes(error.status)) {
-          active.terminal = true;
-          this.cancelButton.disabled = true;
-          this.clearCode();
-        }
+        if (!this.isCurrent(active) || active.terminal || cancellation !== active.cancellation) return;
+        this.clearCode();
+        const message = ({ 401: '会话已失效，请重新登录 Agent Hub', 403: '当前无权查询此操作',
+          404: '找不到此操作或已无法访问目标宿主' })[error.status] || `无法查询状态：${error.message}`;
+        if (Date.now() >= active.deadline || [401, 403, 404].includes(error.status)) {
+          this.pause(active, Date.now() >= active.deadline ? `已到本次操作期限；${message}` : message);
+        } else this.status.textContent = `${message}；将重试查询。`;
       } finally {
-        if (this.active === active && !active.terminal && this.isOwner()) this.timer = setTimeout(() => this.poll(), 2000);
+        active.polling = false;
+        if (this.isCurrent(active) && !active.terminal && !active.paused) {
+          this.timer = setTimeout(() => this.poll(), 2000);
+        }
       }
+    }
+    showCancellation(active) {
+      this.status.textContent = active.cancellation === 'sending' ? '正在发送取消请求…'
+        : active.cancellation === 'failed' ? '未确认取消请求已送达，可重试取消；最终结果以服务端为准。'
+          : '已请求取消，等待宿主确认…';
     }
     async cancel() {
       const active = this.active;
-      if (!active || active.terminal || !this.isOwner()) return;
+      if (!active?.operationId || active.terminal || !this.isOwner() || Date.now() >= active.deadline
+        || ['sending', 'accepted'].includes(active.cancellation)) return;
+      active.cancellation = 'sending';
+      this.clearCode();
+      this.cancelButton.disabled = true;
+      this.showCancellation(active);
       try {
-        await this.api(`/api/azure/operations/${encodeURIComponent(active.operationId)}/cancel`, { method: 'POST', body: '{}', timeoutMs: 12000 });
-        if (this.active === active) this.status.textContent = '已请求取消，等待宿主确认…';
-      } catch (error) { if (this.active === active) this.status.textContent = error.message; }
+        const receipt = await this.api(`/api/azure/operations/${encodeURIComponent(active.operationId)}/cancel`, {
+          method: 'POST', body: '{}', timeoutMs: 12000,
+        });
+        if (!this.isCurrent(active) || active.terminal) return;
+        active.cancellation = receipt?.operationId === active.operationId && receipt.cancelRequested === true ? 'accepted' : 'failed';
+      } catch {
+        if (!this.isCurrent(active) || active.terminal) return;
+        active.cancellation = 'failed';
+      }
+      if (Date.now() < active.deadline) {
+        this.cancelButton.disabled = active.cancellation === 'accepted';
+        this.showCancellation(active);
+      }
+      await this.poll();
     }
     destroy() {
       this.generation++;
       clearTimeout(this.timer);
+      clearTimeout(this.deadlineTimer);
       this.active = null;
+      this.resumeButton.hidden = true;
       this.bindings = {};
       this.hosts = [];
       this.clearCode();
