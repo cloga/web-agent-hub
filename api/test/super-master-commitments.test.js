@@ -18,7 +18,7 @@ Module._load = originalLoad;
 const input = {
   superMasterSessionId: 'session-a', sourceMessageId: 'message-a', itemKey: 'collaboration',
   title: 'Improve collaboration receipts', project: 'example/project', nextAction: 'Review receipt shape',
-  acceptance: ['Tests pass', 'Deployment confirmed'],
+  acceptance: ['Tests pass at https://ci.example/results?buildId=25', 'Deployment confirmed'],
 };
 
 test('commitment survives another session, deduplicates replay and waits for full evidence', async () => {
@@ -35,6 +35,10 @@ test('commitment survives another session, deduplicates replay and waits for ful
     registerCommitment(store, memberId, input, access, { proposed: true })));
   assert.equal(new Set(items.map((item) => item.id)).size, 1);
   const [{ id }] = items;
+  assert.equal(items[0].acceptance[0], input.acceptance[0]);
+  await assert.rejects(registerCommitment(store, memberId, { ...input, acceptance: [
+    input.acceptance[0].replace('buildId=25', 'buildId=26'), input.acceptance[1],
+  ] }, access), { code: 'COMMITMENT_KEY_CONFLICT' });
   await assert.rejects(registerCommitment(store, memberId, { ...input, nextAction: 'Review a different receipt' }, access),
     { code: 'COMMITMENT_KEY_CONFLICT' });
   await registerCommitment(store, memberId, { ...input, itemKey: 'second-item', nextAction: 'Review a different receipt' }, access);

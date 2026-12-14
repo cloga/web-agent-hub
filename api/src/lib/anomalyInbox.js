@@ -5,11 +5,11 @@ const CATEGORIES = ['api_5xx', 'work_order_failure', 'ask_agents_error', 'host_u
 const TTL_MS = 7 * 86400000;
 const MAX_RECORDS = 500;
 
-function redact(value, limit = 800) {
+function redact(value, limit = 800, sanitizeUrl = (url) => url.split('?')[0]) {
   return String(value ?? '').slice(0, Math.max(2048, limit * 2))
     .replace(/(?:Bearer\s+)[^\s"',;]+/gi, 'Bearer [redacted]')
     .replace(/((?:token|password|secret|api[_-]?key|authorization|cookie|sig)\s*["']?\s*[:=]\s*["']?)[^\s"',;&}]+/gi, '$1[redacted]')
-    .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => url.split('?')[0])
+    .replace(/https?:\/\/[^\s"'<>]+/gi, sanitizeUrl)
     .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[email]')
     .slice(0, limit);
 }
