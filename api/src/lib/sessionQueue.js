@@ -64,7 +64,7 @@ function buildRecoveredQueueItem(userMsg, {
   const replyTo = userMsg.replyToMeta && typeof userMsg.replyToMeta === 'object'
     ? { messageId: userMsg.replyToMessageId || userMsg.replyToMeta.messageId || '', ...userMsg.replyToMeta }
     : (userMsg.replyToMessageId ? { messageId: userMsg.replyToMessageId } : null);
-  const model = String(userMsg.requestedModel || '').slice(0, 100);
+  const model = String(userMsg.requestedModel || '').slice(0, 129);
   const executionMode = typeof userMsg.executionMode === 'string' && EXECUTION_MODES.includes(userMsg.executionMode)
     ? userMsg.executionMode : '';
   let pageContext;
@@ -216,9 +216,11 @@ function createQueueService({
         if (reasoningEffort && !SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
           throw new QueueError(400, 'Invalid Super Master reasoning effort.');
         }
+        const model = String(body.model || '').trim();
+        if (model.length > 129) throw new QueueError(400, 'Model identifier exceeds 129 characters.');
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments,
-          replyTo: body.replyTo || null, model: String(body.model || '').slice(0, 100),
+          replyTo: body.replyTo || null, model,
           ...(pageContext ? { pageContext } : {}),
           ...(body.executionMode ? { executionMode: body.executionMode } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),

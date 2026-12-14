@@ -4772,7 +4772,7 @@ export class WebAgentHubBridge {
       const effectiveExternalSessionId = (result && result.externalSessionId)
         ? String(result.externalSessionId)
         : (dshSessionId || '');
-      const observedModel = String(result?.effectiveModel || '').slice(0, 80);
+      const observedModel = String(result?.effectiveModel || '').slice(0, 129);
       const confirmedModel = observedModel !== 'auto' && result?.modelConfirmed !== false ? observedModel : '';
       const requestedModel = String(payload.model || '').slice(0, 129);
       const selectedModel = String(result?.selectedModel || '').slice(0, 129);

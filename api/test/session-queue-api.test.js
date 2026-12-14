@@ -161,6 +161,37 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   });
 }
 
+test('Copilot turn preserves distinct provider-qualified model IDs through dispatch and receipt', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  const prefix = `${'provider'.repeat(8)}/${'model'.repeat(12)}`;
+  const requestedModel = `${prefix}-req`;
+  const selectedModel = `${prefix}-sel`;
+  const effectiveModel = `${prefix}-eff`;
+  const invalidModel = { prompt: 'Do not dispatch', model: `${requestedModel}x` };
+  assert.equal((await handleSubmitTurn(request({ body: invalidModel }))).status, 400);
+  assert.equal((await handleSessionQueue(request({ body: { ...invalidModel, clientItemId: 'invalid-model' } }))).status, 400);
+  assert.equal(events.filter((event) => event.type === 'turn.start').length, 0);
+  assert.deepEqual((await store.getSession('s')).queuedTurns || [], []);
+
+  const submitted = await handleSubmitTurn(request({ body: { prompt: 'Check the fixture', model: requestedModel } }));
+  assert.equal(submitted.status, 202);
+  const start = events.find((event) => event.type === 'turn.start');
+  assert.equal(start.payload.model, requestedModel);
+
+  const saved = await handleAppendMessage(request({ host: 'home-pc', body: {
+    turnId: start.turnId, content: 'Done', requestedModel, selectedModel, effectiveModel, modelConfirmed: true,
+  } }));
+  assert.equal(saved.status, 201);
+  const messages = await store.listMessages('s', 10);
+  assert.equal(messages.find(({ role }) => role === 'user').requestedModel, requestedModel);
+  const receipt = messages.find(({ role }) => role === 'assistant');
+  assert.deepEqual(
+    [receipt.requestedModel, receipt.selectedModel, receipt.effectiveModel, receipt.modelConfirmed],
+    [requestedModel, selectedModel, effectiveModel, true],
+  );
+});
+
 for (const mode of ['dispatch', 'reuse', 'registration failure']) {
   test(`slow interactive investigation: ${mode}, FIFO, and durable wake only after terminal evidence`, async (t) => {
     const adapterType = mode === 'reuse' ? 'copilot-cli' : 'dsh';
@@ -171,6 +202,9 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-slow-research-'));
     t.after(() => fs.rmSync(root, { force: true, recursive: true }));
     await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+    if (adapterType === 'copilot-cli') {
+      await store.upsertHost({ hostId: 'home-pc', targetModelPreflight: true });
+    }
     await store.saveSuperMasterPolicy('owner', { parallelVerification: false });
     await store.upsertHost({
       hostId: 'researcher', adapterType, lastSeen: new Date().toISOString(),
@@ -322,12 +356,18 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     assert.equal(terminal.status, 'completed');
     if (mode === 'registration failure') {
       assert.equal(Boolean(terminal.followupHook?.wakeTurnId), false);
+    } else if (adapterType === 'dsh') {
+      assert.equal(terminal.followupHook.wakeAttempts, 0);
+      assert.equal(terminal.followupHook.modelRouting.code, 'TARGET_PREFLIGHT_UNSUPPORTED');
+      assert.equal(terminal.followupHook.wakeTurnId, '');
+      assert.equal(starts('home-pc').filter(({ payload }) => payload.autoWakeModelRouting).length, 0);
     } else {
       assert.equal(terminal.followupHook.wakeAttempts, 1, JSON.stringify({
         hook: terminal.followupHook, verificationStatus: terminal.verificationStatus,
       }));
       const wake = terminal.followupHook.wakeTurnId;
       assert.equal(starts('home-pc').filter((event) => event.turnId === wake).length, 1);
+      assert.equal(starts('home-pc').find((event) => event.turnId === wake).payload.roleModelIntent, 'routine');
       assert.ok(await store.getPendingTurn('home-pc', wake));
     }
   });

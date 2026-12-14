@@ -679,8 +679,8 @@ async function handleCreateSession(request) {
       const needsHostSwitch = Boolean(requestedHostId && requestedHostId !== existingSm.hostId);
       const hasModelInput = typeof body.preferredModel === 'string';
       const nextPreferredModel = hasModelInput
-        ? String(body.preferredModel).trim().slice(0, 100)
-        : String(existingSm.preferredModel || '').trim().slice(0, 100);
+        ? String(body.preferredModel).trim().slice(0, 129)
+        : String(existingSm.preferredModel || '').trim().slice(0, 129);
       let reusable = existingSm;
       if (needsHostSwitch || hasModelInput) {
         const nextAdapterType = (agentNode && agentNode.adapterType)
@@ -758,7 +758,7 @@ async function handleCreateSession(request) {
       isSuperMaster: true,
       sessionRole: 'super_master',
       ...(typeof body.preferredModel === 'string' && body.preferredModel.trim()
-        ? { preferredModel: String(body.preferredModel).trim().slice(0, 100) }
+        ? { preferredModel: String(body.preferredModel).trim().slice(0, 129) }
         : {}),
     } : {}),
     workspaceKey: member.workspaceKey,
@@ -911,7 +911,7 @@ async function handleUpdateSession(request) {
     ).slice(0, 50);
   }
   if (session.isSuperMaster && typeof body.preferredModel === 'string') {
-    patch.preferredModel = String(body.preferredModel).trim().slice(0, 100);
+    patch.preferredModel = String(body.preferredModel).trim().slice(0, 129);
   }
   if (session.kind === 'room') {
     const rawConfigsForAcl = body.participantConfigs !== undefined ? body.participantConfigs : (session.participantConfigs || {});
@@ -1280,8 +1280,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ...(failurePhase ? { failurePhase } : {}),
     ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
     ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
-    ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),
-    ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 80) } : {}),
+    ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 129) } : {}),
+    ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 129) } : {}),
     ...(body.selectedModel ? { selectedModel: String(body.selectedModel).slice(0, 129) } : {}),
     ...(typeof body.modelConfirmed === 'boolean' ? { modelConfirmed: body.modelConfirmed } : {}),
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
@@ -1512,8 +1512,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           totalBytes: isFailureReply ? 0 : utf8ByteLength(content),
           contentPreview: isFailureReply ? '' : content.replace(/\s+/g, ' ').trim().slice(0, 600),
           error: isFailureReply ? String(body.error || content || '执行失败').slice(0, 300) : '',
-          effectiveModel: body.effectiveModel ? String(body.effectiveModel).slice(0, 80) : '',
-          requestedModel: body.requestedModel ? String(body.requestedModel).slice(0, 80) : '',
+          effectiveModel: entry.effectiveModel || '',
+          requestedModel: entry.requestedModel || '',
           ...(typeof body.modelConfirmed === 'boolean' ? { modelConfirmed: body.modelConfirmed } : {}),
           completedAt: nowIso,
         };
@@ -2780,6 +2780,10 @@ async function submitDirectTurn({
     : null;
   const replyToMessageId = replyCtx ? replyCtx.messageId : '';
   const effectivePrompt = buildPromptWithReplyQuote(prompt, replyCtx);
+  const explicitTurnModel = body.model ? String(body.model).trim() : '';
+  if (explicitTurnModel.length > 129) {
+    return { status: 400, jsonBody: { error: 'Model identifier exceeds 129 characters.', code: 'INVALID_MODEL_ID' } };
+  }
   const userMessage = await store.appendMessage(sessionId, {
     ...messageIdentity,
     turnId,
@@ -2787,7 +2791,7 @@ async function submitDirectTurn({
     content: prompt,
     attachments,
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
-    ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
+    ...(explicitTurnModel ? { requestedModel: explicitTurnModel } : {}),
     ...(executionMode ? { executionMode } : {}),
   });
 
@@ -2864,7 +2868,6 @@ async function submitDirectTurn({
   const superMasterRestrictedEdit = isSuperMasterTurn
     && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
   const effectiveExecutionMode = superMasterRestrictedEdit ? 'readonly' : executionMode;
-  const explicitTurnModel = body.model ? String(body.model).trim().slice(0, 80) : '';
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (preferredSuperMasterModel || undefined) : undefined);
   const roleModelIntent = isOrdinarySuperMaster(session) ? resolveRoleModelIntent({
     role: 'conversation', requestedModel: explicitTurnModel, preferredModel: session.preferredModel,
