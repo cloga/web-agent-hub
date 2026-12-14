@@ -19,58 +19,14 @@ const {
   disposeWorkOrderFollowup,
   cancelWorkOrderFollowup,
   resolveFollowupOwnerSession,
-  reconcileFollowupTurnCompleted,
+  reconcileRecordedFollowupWake,
+  isUrgentFollowupTrigger,
+  classifyFollowupRiskClass,
+  resolveAutoWakeModelRouting,
 } = require('./workOrderFollowup');
 
 const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
 const FOLLOWUP_REDELIVERY_COOLDOWN_MS = 30 * 60 * 1000;
-
-function isUrgentFollowupTrigger(order, hook) {
-  if (!order || !hook) return false;
-  if (hook.urgent === true) return true;
-  if (order.automationMeta?.kind === 'ledger_wave') return true;
-  if (order.escalationTier === 'needs_human_decision'
-    || order.pendingHumanApproval === true
-    || order.pendingApproval === true
-    || order.verificationStatus === 'escalated') {
-    return true;
-  }
-  return false;
-}
-
-function classifyFollowupRiskClass(order, hook) {
-  if (!order || !hook) return 'low';
-  if (hook.riskClass === 'high' || isUrgentFollowupTrigger(order, hook)) return 'high';
-  if (['blocked_handback', 'triage_incomplete_handback', 'terminal_blocked'].includes(hook.wakeTrigger)) return 'high';
-  if (['escalated', 'lead_triage_incomplete'].includes(order.verificationStatus)) return 'high';
-  if (Number(order.verificationAttempts || 0) >= 1) return 'high';
-  if (hook.precondition?.kind === 'pr_merged') return 'high';
-  return 'low';
-}
-
-function resolveAutoWakeModelRouting({
-  riskClass = 'low',
-  hostRecord = null,
-  session = {},
-  policy = {},
-} = {}) {
-  const requestedModel = String(
-    (session?.modelLocked && session?.preferredModel)
-    || policy?.lockedAutoWakeModel
-    || (session?.preferredModel !== 'auto' && session?.preferredModel)
-    || '',
-  ).trim();
-  const allowed = hostRecord?.targetModelPreflight === true;
-  return {
-    allowed,
-    riskClass,
-    requestedModel,
-    intent: riskClass === 'high' ? 'strong' : 'routine',
-    source: requestedModel ? 'explicit_request' : 'target_preflight',
-    code: allowed ? 'TARGET_PREFLIGHT_REQUIRED' : 'TARGET_PREFLIGHT_UNSUPPORTED',
-    ...(!allowed ? { reason: 'The target host cannot verify model requirements before execution.' } : {}),
-  };
-}
 
 function computeFollowupQuietNotificationPolicy({
   isRealL3 = false,
@@ -494,24 +450,16 @@ async function detectAndRedeliverMissedFollowups({
       }
     }
 
-    if (![FOLLOWUP_STATUSES.ENQUEUED, FOLLOWUP_STATUSES.RECEIVED].includes(hook.status)) continue;
+    if (hook.status === FOLLOWUP_STATUSES.ENQUEUED) {
+      await reconcileRecordedFollowupWake(store, order);
+      continue;
+    }
+    if (hook.status !== FOLLOWUP_STATUSES.RECEIVED) continue;
 
     // Enforce shared 30-minute cooldown before any no-progress redelivery
     const cooldownUntil = Number(hook.redeliveryCooldownUntil || 0)
       || ((Date.parse(hook.enqueuedAt || hook.receivedAt || '') || 0) + FOLLOWUP_REDELIVERY_COOLDOWN_MS);
     if (nowMs < cooldownUntil) continue;
-
-    if (hook.status === FOLLOWUP_STATUSES.ENQUEUED && hook.wakeSessionId && hook.wakeTurnId) {
-      const sm = await store.getSession(hook.wakeSessionId);
-      if (sm?.superMasterCompletedTurns?.[hook.wakeTurnId]) {
-        const done = sm.superMasterCompletedTurns[hook.wakeTurnId];
-        await reconcileFollowupTurnCompleted(store, {
-          roomId: order.roomId, workOrderId: order.workOrderId, followupId: hook.followupId,
-        }, sm.sessionId, hook.wakeTurnId, { messageId: done.messageId, status: 'completed' });
-      } else if (hook.wakeHostId && typeof store.ackPendingTurn === 'function') {
-        await store.ackPendingTurn(hook.wakeHostId, hook.wakeTurnId).catch(() => {});
-      }
-    }
 
     const maxAttempts = Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
     if (Number(hook.wakeAttempts || 0) >= maxAttempts) {
@@ -523,10 +471,10 @@ async function detectAndRedeliverMissedFollowups({
       continue;
     }
 
-    const trigger = hook.status === FOLLOWUP_STATUSES.RECEIVED ? 'received_without_disposition' : 'missed_enqueue_recovery';
     const rearmed = await markFollowupWakePending(store, order.roomId, order.workOrderId, {
-      trigger,
+      trigger: 'received_without_disposition',
       eventKey: `${originRoundKeyOf(order)}:patrol:${Number(hook.wakeAttempts || 0) + 1}`,
+      expectedWakeTurnId: hook.wakeTurnId,
       reason: '巡检检测到跟进超时无处置且已过 30 分钟冷却，执行幂等补发。',
       nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS, // ready for immediate patrol flush
     });

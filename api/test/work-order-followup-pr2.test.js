@@ -360,3 +360,40 @@ test('PR2-AC4 reusable 15m patrol entry: enforces 30m cooldown and shared max 3 
   assert.equal(finalWo.followupHook.status, FOLLOWUP_STATUSES.BLOCKED);
   assert.equal(sent.length, 3);
 });
+
+test('patrol does not replace a sent batch without a receipt, and reconciles a late model refusal once', async () => {
+  const { store, sm, orders } = await seedMultiOrderFixture(2);
+  const now = Date.now();
+  const sent = [];
+  for (const order of orders) {
+    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      precondition: { kind: 'verified' }, nextGoal: 'Run after model capability verification',
+      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: now,
+    });
+  }
+  const opts = {
+    store, dispatch: makeDispatchRecorder(store, sent), authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ member: { memberId: 'owner', role: 'owner' }, policy: {} }),
+  };
+  const current = () => Promise.all(orders.map((order) => store.getWorkOrder(sm.sessionId, order.workOrderId)));
+  await flushCoalescedFollowupBatches({ ...opts, orders: await current(), nowMs: now + FOLLOWUP_BATCH_WINDOW_MS });
+  assert.equal(sent.length, 1);
+  const turnId = sent[0].envelope.turnId;
+  await store.ackPendingTurn(sm.hostId, turnId);
+  const patrolTime = now + FOLLOWUP_BATCH_WINDOW_MS + FOLLOWUP_REDELIVERY_COOLDOWN_MS + 1000;
+  await detectAndRedeliverMissedFollowups({ ...opts, orders: await current(), nowMs: patrolTime });
+  assert.equal(sent.length, 1);
+  assert.ok((await current()).every(({ followupHook: h }) => h.wakeTurnId === turnId && h.wakeAttempts === 1));
+
+  const receipt = await store.appendMessage(sm.sessionId, {
+    turnId, messageId: 'm_batch_no_send', role: 'system', content: 'No verified model',
+    status: 'failed', failurePhase: 'model_pending', zeroSideEffect: true,
+  });
+  await store.updateSession(sm.sessionId, {
+    superMasterCompletedTurns: { [turnId]: { messageId: receipt.messageId, hostId: sm.hostId } },
+  });
+  const stale = await current();
+  await Promise.all([1, 2].map(() => detectAndRedeliverMissedFollowups({ ...opts, orders: stale, nowMs: patrolTime })));
+  assert.equal(sent.length, 1);
+  assert.ok((await current()).every(({ followupHook: h }) => h.status === 'model_pending' && h.wakeAttempts === 0));
+});

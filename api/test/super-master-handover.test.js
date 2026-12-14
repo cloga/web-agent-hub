@@ -346,6 +346,25 @@ test('native context loss rotates at the next idle turn without redispatching th
   assert.match(starts.at(-1).payload.prompt, /Recover this instruction/);
 });
 
+test('a model preflight refusal before send does not retire a verified native context', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  const initial = await submit('Start the runner');
+  await reply(initial.jsonBody.turnId, 'a', 'Ready', 'sm', {
+    nativeContext: true, externalSessionId: 'native-session',
+  });
+  const stalled = await submit('Needs a verified model');
+  const receipt = await reply(stalled.jsonBody.turnId, 'a', 'Model pending', 'sm', {
+    role: 'system', status: 'failed', failurePhase: 'model_pending', zeroSideEffect: true,
+  });
+  assert.equal(receipt.status, 201);
+  assert.equal((await store.getSession('sm')).nativeContextSessionId, 'native-session');
+  await submit('Next instruction');
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.equal(starts.length, 3);
+  assert.equal(starts.at(-1).payload.runnerEpoch, 1);
+  assert.equal(starts.at(-1).payload.nativeContextSessionId, 'native-session');
+});
+
 test('native context retains a separate hub safety ceiling', () => {
   const native = { nativeContext: true };
   assert.equal(contextPressure({ contextMessages: 999, contextBytes: 2 * 1024 * 1024 - 1 }, [], native), false);
