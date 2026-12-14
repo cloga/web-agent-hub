@@ -393,11 +393,17 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     t.after(() => starts.forEach((turn) => turn.finish()));
     const saves = [];
     let dispatches = 0;
+    let dispatchKey;
     const h = harness(t, adapterType, {
       runner,
       fetchImpl: async (url, init) => {
         if (url.endsWith('/work-orders')) {
-          assert.equal(JSON.parse(init.body).executionMode, 'readonly');
+          const body = JSON.parse(init.body);
+          assert.equal(body.executionMode, 'readonly');
+          if (dispatchKey && body.idempotencyKey === dispatchKey) return { ok: true, status: 200, json: async () => ({
+            workOrder: { workOrderId: 'wo_background', followupHook: { followupId: 'fu_A', status: 'registered' } },
+          }) };
+          dispatchKey = body.idempotencyKey;
           dispatches++;
           timeline.push('dispatch');
           return { ok: true, status: 201, json: () => new Promise((resolve) => { receipt = resolve; }) };
@@ -437,15 +443,16 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(a.deny('view'), undefined);
     t.mock.timers.tick(1);
     assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A']);
-    assert.match(a.deny('view'), /150 seconds/);
+    assert.equal(a.deny('view'), undefined);
     assert.equal(await a.boundary(), undefined, 'no wrap context while an atomic tool is in flight');
     assert.equal(h.events.some((e) => /^turn\.(done|error)$/.test(e.type)), false);
     await h.start('B', '', payload);
     await h.start('C', '', { ...payload, deliveryMode: 'steer' });
     assert.equal(starts.length, 1);
     receipt({ workOrder: { workOrderId: 'wo_background', followupHook: { followupId: 'fu_A', status: 'registered' } } });
-    assert.match(await handoff, /fu_A/);
-    await assert.rejects(async () => dispatch(args), /150 seconds/);
+    assert.match(await handoff, /fu_A[\s\S]*150 seconds/);
+    assert.ok(dispatchKey);
+    assert.match(JSON.stringify(await dispatch(args)), /wo_background/);
     assert.equal(dispatches, 1);
     a.finish();
     await start;
@@ -456,7 +463,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     starts[1].admit?.();
     assert.equal(starts[1].deny('view'), undefined);
     assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A']);
-    await assert.rejects(async () => dispatch(args), /no longer active|150 seconds/);
+    await assert.rejects(async () => dispatch(args), /no longer active/);
     starts[1].finish();
     await until(() => starts.length === 3);
     starts[2].admit?.();
@@ -536,7 +543,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await enteredAtomic.promise;
     t.mock.timers.tick(1);
     assert.equal(await starts[0].boundary(), undefined);
-    assert.deepEqual(nudges(), []);
+    assert.deepEqual(nudges().map((event) => event.turnId), ['A']);
     releaseAtomic.resolve();
     assert.match(await atomic, /1 queued message/);
     await signal('A', 3, 5);
@@ -545,7 +552,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     t.mock.timers.tick(74_999);
     assert.equal(starts[0].deny('view'), undefined);
     t.mock.timers.tick(1);
-    assert.match(starts[0].deny('get_task_status'), /150 seconds/);
+    assert.equal(starts[0].deny('get_task_status'), undefined);
+    assert.match(await starts[0].boundary(), /150 seconds.*advisory/s);
     const append = { workOrderId: 'wo_existing', content: 'Add the requested coverage', idempotencyKey: 'append-once' };
     assert.equal(starts[0].deny('append_task', append), undefined);
     assert.match(JSON.stringify(await starts[0].tool('append_task')(append)), /app_final/);
