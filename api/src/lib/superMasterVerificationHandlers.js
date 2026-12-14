@@ -116,15 +116,19 @@ function createSuperMasterVerificationHandlers({
   const handbackOptions = (store) => ({
     dispatch: dispatchTurnStartReliably,
     authorizeRunner: (session, bound) => authorizeTriageRunner(store, session, bound),
-    buildRunnerContext: async (session) => {
+    buildRunnerContext: async (session, { prepareCheckpoint = false } = {}) => {
       const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
       if (!member) return null;
-      const [policy, memory, { nodeMap }, history] = await Promise.all([
+      const [policy, memory, { nodeMap, hostMap }, history] = await Promise.all([
         loadSuperMasterPolicy(store, member), loadSuperMasterMemoryBlock(store, member.memberId),
         loadNodeAndHostMaps(store), store.listMessagePage(session.sessionId, { limit: 80 }),
       ]);
-      return { member: toPublicMember(member), policy, superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy, memory),
-        handoverContext: await prepareSuperMasterHandover(store, session, member, nodeMap, history.messages) };
+      const { session: runnerSession } = prepareCheckpoint && (session.nativeContextNeedsCheckpoint || session.nativeContextSessionId)
+        ? await compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic: true, messages: history.messages })
+        : { session };
+      if (prepareCheckpoint && runnerSession.nativeContextNeedsCheckpoint) return null;
+      return { runnerSession, member: toPublicMember(member), policy, superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy, memory),
+        handoverContext: await prepareSuperMasterHandover(store, runnerSession, member, nodeMap, history.messages) };
     },
   });
 

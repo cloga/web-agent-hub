@@ -551,6 +551,7 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.equal(getRes.jsonBody.followup.followupId, fuId);
 
     // Verify A -> triggers durable pendingTurn wake on host_sm with zero new user message / browser closed
+    await store.updateSession(sm.sessionId, { nativeContextNeedsCheckpoint: true });
     await store.mutateWorkOrder(sm.sessionId, woAId, () => ({
       patch: { status: 'completed', nodes: { host_worker: { hostId: 'host_worker', status: 'completed', resultPreview: 'A done' } } },
     }));
@@ -561,6 +562,8 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.equal(verifyA.status, 200);
     const pendingOnSm = await store.listPendingTurns('host_sm');
     assert.equal(pendingOnSm.length, 1, 'Verified A must enqueue real Super Master wake turn');
+    assert.equal(pendingOnSm[0].envelope.payload.runnerEpoch, 2, 'The wake must use the recovered runner epoch');
+    assert.equal((await store.getSession(sm.sessionId)).nativeContextNeedsCheckpoint, false);
     assert.equal(verifyA.jsonBody.workOrder.followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
 
     // Reconciler tick during active enqueue produces zero duplicate wakes

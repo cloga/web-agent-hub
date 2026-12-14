@@ -13,7 +13,7 @@
 // - Activity lease (3600s base / 3600s cap) + idle timeout (600s) + cancellation
 
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { withAbortSignal } from '../../shared/abortable.mjs';
 import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
@@ -832,6 +832,36 @@ export function createCopilotRunner({
       logger.warn('[copilot-worker] failed to persist session map:', err && err.message ? err.message : err);
     }
   };
+  const nativeBindingPath = (runnerKey) => path.join(`${sessionMapPath}.native-context`, createHash('sha256').update(runnerKey).digest('hex'));
+  const blockedNativeBindings = new Set();
+  const readNativeBinding = (runnerKey) => {
+    if (blockedNativeBindings.has(runnerKey)) return '!checkpoint';
+    if (!sessionMapPath) return '';
+    try {
+      return fs.readFileSync(nativeBindingPath(runnerKey), 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    }
+  };
+  const writeNativeBinding = (runnerKey, value) => {
+    if (value === '!checkpoint') blockedNativeBindings.add(runnerKey);
+    if (!sessionMapPath) return false;
+    const file = nativeBindingPath(runnerKey);
+    const temp = `${file}.${randomUUID()}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(temp, value, 'utf8');
+      fs.renameSync(temp, file);
+      return true;
+    } catch (error) {
+      logger.warn('[copilot-worker] failed to persist native context binding:', error.message);
+      try { fs.rmSync(temp, { force: true }); } catch (cleanupError) {
+        logger.warn('[copilot-worker] failed to remove temporary native binding:', cleanupError.message);
+      }
+      return false;
+    }
+  };
   const activeSdkSessions = new Map(); // runner/queue key -> live CopilotSession (native steer & live MCP RPC)
   let skillBudgetInfo = null;
   const mcpController = createMcpController({
@@ -1551,7 +1581,9 @@ export function createCopilotRunner({
         message,
         interrupt: false,
       });
-      const existingSid = isAsk ? '' : ctx.externalSessionId || sessionMap.get(ctx.sessionId);
+      const nativeContextEligible = !isAsk && !isNoTools && ctx.nativeContextEligible === true;
+      const nativeContextSessionId = nativeContextEligible ? ctx.nativeContextSessionId : '';
+      const existingSid = isAsk ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
       let isResumedSession = Boolean(existingSid);
       const logAndRecordDenial = ({ phase, kind, toolName, reasonCode }) => {
         const safeKind = sanitizeTelemetryToken(kind, MAX_TELEMETRY_KIND_LEN) || 'unknown';
@@ -1568,7 +1600,12 @@ export function createCopilotRunner({
           reasonCode: sanitizeTelemetryToken(reasonCode, 64) || 'denied',
         });
       };
+      // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
+      const nativeCompactionRatio = 0.81;
       const sessionOpts = {
+        ...(nativeContextEligible ? {
+          infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
+        } : {}),
         ...(safeModel ? { model: safeModel } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(scoped ? {
@@ -1768,13 +1805,14 @@ export function createCopilotRunner({
               );
             } catch (retryResumeErr) {
               const retryMsg = retryResumeErr && retryResumeErr.message ? retryResumeErr.message : String(retryResumeErr || '');
-              if (isCopilotAuthError(retryMsg)) throw retryResumeErr;
+              if (isCopilotAuthError(retryMsg) || nativeContextSessionId) throw retryResumeErr;
               logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) fallback failed, creating new session:`, retryMsg);
               if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
               isResumedSession = false;
               session = await createSdkSessionWithReasoningFallback(fallbackOpts);
             }
           } else {
+            if (nativeContextSessionId) throw resumeErr;
             logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) failed, creating new session:`, resumeMsg);
             if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
             isResumedSession = false;
@@ -1782,8 +1820,12 @@ export function createCopilotRunner({
           }
         }
       } else {
+        if (nativeContextSessionId) throw new Error('SDK cannot resume the verified native context.');
         isResumedSession = false;
         session = await createSdkSessionWithReasoningFallback(sessionOpts);
+      }
+      if (nativeContextSessionId && session.sessionId !== nativeContextSessionId) {
+        throw new Error('SDK resumed a different session than the verified native context.');
       }
 
       if (scoped) {
@@ -1816,6 +1858,23 @@ export function createCopilotRunner({
         lastReasoningHintAt: 0,
       };
       const effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
+      let nativeCompactionFailed = false;
+      const readNativeCompactionState = async () => {
+        if (typeof session.rpc?.eventLog?.read !== 'function') return false;
+        try {
+          const { events, cursorStatus } = await withBoundedTimeout(session.rpc.eventLog.read({
+            direction: 'backward', max: 1, agentScope: 'primary',
+            types: ['session.compaction_start', 'session.compaction_complete'],
+          }), Math.min(lifecycleTimeoutMs, 2000), 'SDK compaction journal read timed out.');
+          if (cursorStatus !== 'ok' || !Array.isArray(events)) return false;
+          const last = events.at(-1);
+          return !last || (last.type === 'session.compaction_complete' && last.data?.success === true);
+        } catch (error) {
+          logger.warn('[copilot-worker] SDK compaction journal could not be verified:', error.message);
+          return false;
+        }
+      };
+      const pendingCompactions = new Set();
       const mcpMeta = { servers: new Map() };
       const trackedCtx = {
         ...ctx,
@@ -1829,6 +1888,13 @@ export function createCopilotRunner({
           lastActivity = Date.now();
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
+          if (!ev?.agentId && !ev?.checkpoint) {
+            if (evType === 'session.compaction_start') pendingCompactions.add(evData.compactionAttemptId || '');
+            if (evType === 'session.compaction_complete') {
+              pendingCompactions.delete(evData.compactionAttemptId || '');
+              if (evData.success !== true) nativeCompactionFailed = true;
+            }
+          }
           if (evType === 'tool.execution_start') {
             telemetry.recordToolStart(evData.toolName || evData.name || '');
           } else if (evType === 'tool.execution_complete') {
@@ -1880,6 +1946,14 @@ export function createCopilotRunner({
           .filter((a) => a && a.localPath)
           .map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
         if (typeof ctx.onTool === 'function') ctx.onTool('正在思考…');
+        if (nativeContextSessionId && (!await readNativeCompactionState()
+          || nativeCompactionFailed || pendingCompactions.size > 0)) {
+          throw Object.assign(new Error('SDK compaction is pending, failed, or unverified; a checkpoint is needed.'), {
+            failurePhase: 'native_context', zeroSideEffect: true,
+          });
+        }
+        if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
+        if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         enteredSendAndWait = true;
         const sendPromise = Promise.resolve(
           session.sendAndWait(
@@ -1902,14 +1976,35 @@ export function createCopilotRunner({
         const observedModel = (state.observedModel && state.observedModel !== 'auto')
           ? state.observedModel
           : (eventsModel || state.observedModel || '');
+        let nativeContext = false;
+        if (nativeContextEligible && session.sessionId && !nativeCompactionFailed
+          && typeof session.rpc?.metadata?.contextInfo === 'function') {
+          try {
+            const { contextInfo } = await withBoundedTimeout(
+              session.rpc.metadata.contextInfo({ promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false }),
+              Math.min(lifecycleTimeoutMs, 2000),
+              'SDK context info timed out.',
+            );
+            const { compactionThreshold, promptTokenLimit } = contextInfo || {};
+            nativeContext = Number.isFinite(promptTokenLimit) && promptTokenLimit > 0
+              && Number.isFinite(compactionThreshold)
+              && Math.abs(compactionThreshold - promptTokenLimit * nativeCompactionRatio) <= 1
+              && await readNativeCompactionState()
+              && !nativeCompactionFailed && pendingCompactions.size === 0;
+          } catch (error) {
+            logger.warn('[copilot-worker] SDK native context could not be verified:', error.message);
+          }
+        }
         healthy = true;
         return {
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
+          ...(nativeContext ? { nativeContext: true } : {}),
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
+        if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
         err.telemetry = telemetry.snapshot();
         err.failurePhase = 'mid_turn';
@@ -2046,14 +2141,51 @@ export function createCopilotRunner({
         return { ...res, modelConfirmed: confirmed };
       };
       const restricted = isRestrictedToolMode(effectiveCtx) || effectiveCtx.disableMcp === true || Boolean(effectiveCtx.requiredMcp);
+      const nativeEligible = !effectiveCtx.isSuperMasterAsk && effectiveCtx.nativeContextEligible === true;
+      // Re-read the epoch binding: a replacement worker can start before its predecessor drains.
+      const bindingKey = effectiveCtx.sessionId;
+      const nativeFailure = (message) => Object.assign(new Error(message), { failurePhase: 'native_context', zeroSideEffect: true });
+      const getNativeBinding = () => {
+        try {
+          return readNativeBinding(bindingKey);
+        } catch (error) {
+          throw nativeFailure(`Could not read the native context binding: ${error.message}`);
+        }
+      };
+      const localBinding = nativeEligible ? getNativeBinding() : '';
+      if (nativeEligible && (effectiveCtx.nativeContextNeedsCheckpoint || localBinding === '!checkpoint')) {
+        throw nativeFailure('This Super Master runner needs a context checkpoint before it can continue.');
+      }
+      if (nativeEligible && localBinding) effectiveCtx.nativeContextSessionId ||= localBinding;
+      if (nativeEligible) effectiveCtx.assertNativeContextBinding = (openedId) => {
+        const latestBinding = getNativeBinding();
+        if (latestBinding && latestBinding !== openedId) {
+          throw nativeFailure('This Super Master runner needs a context checkpoint before it can continue.');
+        }
+      };
+      const needsNativeResume = nativeEligible && Boolean(effectiveCtx.nativeContextSessionId);
+      if (needsNativeResume && engine !== 'sdk' && !restricted) {
+        writeNativeBinding(bindingKey, '!checkpoint');
+        throw nativeFailure('The active Super Master context requires the Copilot SDK; a checkpoint is needed before continuing.');
+      }
       if (engine === 'sdk' || restricted) {
         try {
-          return attachModel(await runViaSdk(effectiveCtx));
+          const result = await runViaSdk(effectiveCtx);
+          if (nativeEligible && result.nativeContext) {
+            if (!writeNativeBinding(bindingKey, result.externalSessionId)) delete result.nativeContext;
+          } else if (needsNativeResume) writeNativeBinding(bindingKey, '!checkpoint');
+          return attachModel(result);
         } catch (err) {
           if (effectiveCtx.signal && effectiveCtx.signal.aborted) {
             throw err;
           }
           const msg = err && err.message ? err.message : String(err || '');
+          if (needsNativeResume) {
+            writeNativeBinding(bindingKey, '!checkpoint');
+            if (err?.failurePhase !== 'mid_turn') {
+              throw nativeFailure(formatCopilotError(msg, copilotBin));
+            }
+          }
           if (isCopilotAuthError(msg)) {
             err.message = formatCopilotError(msg, copilotBin);
             throw err;
@@ -2070,6 +2202,7 @@ export function createCopilotRunner({
             failure.message = formatCopilotError(msg, copilotBin);
             throw failure;
           }
+          if (needsNativeResume) throw err;
           if (restricted) {
             throw new Error('Restricted tool modes require @github/copilot-sdk; ACP/CLI cannot enforce session tool visibility. Install the SDK before retrying.');
           }

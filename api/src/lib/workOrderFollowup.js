@@ -843,9 +843,10 @@ async function wakeWorkOrderFollowup({
     if (existingTrigger && await store.getPendingTurn(parent.hostId, turnId)) {
       return { saved: await activate(existingTrigger) };
     }
-    const context = await buildRunnerContext(runner);
+    const context = await buildRunnerContext(runner, { prepareCheckpoint: true });
     if (!context || !(await authorizeDispatch())) return {};
-    const { policy, handoverContext, ...runnerContext } = context;
+    const { runnerSession, policy, handoverContext, ...runnerContext } = context;
+    runner = runnerSession || runner;
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current)) return {};
     const curHook = current.followupHook;

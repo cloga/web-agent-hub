@@ -69,7 +69,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.76',
+    version = '0.2.77',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -4071,7 +4071,7 @@ export class WebAgentHubBridge {
     let tail = progress.slice(-Math.max(0, 1800 - suffix.length));
     // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
     if (/^[\uDC00-\uDFFF]/u.test(tail)) tail = tail.slice(1);
-    const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(failurePhase) ? failurePhase : '';
+    const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(failurePhase) ? failurePhase : '';
     const safeZeroSideEffect = typeof zeroSideEffect === 'boolean' ? zeroSideEffect : undefined;
     await this._persistMessageWithRetry(sessionId, {
       turnId,
@@ -4362,6 +4362,7 @@ export class WebAgentHubBridge {
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId);
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
+      const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
@@ -4375,6 +4376,10 @@ export class WebAgentHubBridge {
         attachments: downloaded,
         groupTimeline: payload.groupTimeline || null,
         model: payload.model,
+        ...(nativeContextEligible ? {
+          nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
+          nativeContextNeedsCheckpoint: payload.nativeContextNeedsCheckpoint,
+        } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
         ...(localEditPolicy ? { localEditPolicy } : {}),
@@ -4531,6 +4536,7 @@ export class WebAgentHubBridge {
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
+        ...(nativeContextEligible && result?.nativeContext === true ? { nativeContext: true } : {}),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
@@ -4562,7 +4568,7 @@ export class WebAgentHubBridge {
       const zeroSideEffect = Boolean(err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0);
       const failurePhase = zeroSideEffect && err && err.failurePhase === 'pre_start'
         ? 'pre_start'
-        : (err && ['pre_start', 'mid_turn', 'orphan'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
+        : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
         timedOut,

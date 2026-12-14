@@ -75,9 +75,9 @@ function sanitizeRecoveryMeta(raw) {
   const interruptedTurnId = sanitizeId(raw.interruptedTurnId);
   const sourceTurnId = sanitizeId(raw.sourceTurnId);
   const sourceMessageId = sanitizeId(raw.sourceMessageId);
-  const reason = ['mid_turn', 'orphan', 'pre_start_retries_exhausted', 'pre_start_auto_retry'].includes(raw.reason)
+  const reason = ['mid_turn', 'orphan', 'pre_start_retries_exhausted', 'pre_start_auto_retry', 'native_context'].includes(raw.reason)
     ? raw.reason : '';
-  const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(raw.failurePhase) ? raw.failurePhase : '';
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(raw.failurePhase) ? raw.failurePhase : '';
   if (!interruptedTurnId && !reason) return null;
   return {
     ...(interruptedTurnId ? { interruptedTurnId } : {}),
@@ -96,7 +96,7 @@ function sanitizeRecoveryMeta(raw) {
 }
 
 function messageExecutionMeta(message) {
-  const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(message.failurePhase)
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(message.failurePhase)
     ? message.failurePhase : '';
   const recoveryMeta = sanitizeRecoveryMeta(message.recoveryMeta);
   const executionMode = typeof message.executionMode === 'string' && message.executionMode.trim()
