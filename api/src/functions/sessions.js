@@ -2874,7 +2874,7 @@ async function submitDirectTurn({
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,
         ...superMasterRunnerPayload(session),
-        ...(isOrdinarySuperMaster(session) && !session.workOrderId && deliveryMode !== 'steer'
+        ...(isOrdinarySuperMaster(session) && !session.workOrderId
           ? { turnProfile: 'super_master_interactive' } : {}),
         reportFailureToHub: true,
         sourceMessageId: userMessage.messageId,
