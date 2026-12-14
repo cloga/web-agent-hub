@@ -274,9 +274,9 @@ test('interactive pressure honors revisions and releases a single notice after a
     turnId: 'live', signal: new AbortController().signal, onRequest: (label) => requests.push(label),
   });
   const work = Promise.withResolvers();
-  const verify = wrap.wrapTool({ name: 'verify_task', execute: () => work.promise });
+  const status = wrap.wrapTool({ name: 'get_task_status', execute: () => work.promise });
   wrap.start();
-  const pending = verify.execute();
+  const pending = status.execute();
   wrap.updateQueuePressure('live', { queuedTurns: 1, queueVersion: 1 });
   wrap.updateQueuePressure('live', { queuedTurns: 0, queueVersion: 2 });
   wrap.updateQueuePressure('live', { queuedTurns: 1, queueVersion: 1 });
@@ -286,10 +286,14 @@ test('interactive pressure honors revisions and releases a single notice after a
   assert.equal(requests.length, 0);
   wrap.updateQueuePressure('live', { queuedTurns: 2, queueVersion: 3 });
   assert.equal(wrap.takeNotice(), undefined);
-  assert.equal(requests.length, 0);
+  assert.equal(requests.length, 1, 'status is immediate even while the model notice is deferred');
+  const read = wrap.wrapTool({ name: 'get_global_directory', execute: () => ({ ok: true }) });
+  assert.equal(wrap.denyTool('get_global_directory', true, {}), undefined);
+  assert.deepEqual(await read.execute(), { ok: true });
   work.resolve({ ok: true });
   assert.match(await pending, /2 queued messages/);
   assert.equal(requests.length, 1);
+  assert.equal(wrap.denyTool('view'), undefined, 'the queue nudge does not revoke tool access');
   wrap.updateQueuePressure('live', { queuedTurns: 3, queueVersion: 4 });
   assert.equal(wrap.takeNotice(), undefined);
   assert.equal(wrap.telemetry.queuePressure, 2);
@@ -351,7 +355,7 @@ test('ask probe circuit uses the API-normalized repository and only the first ei
   assert.equal((await ask.execute({ ...input, targets: ['reachable', ...targets] })).ok, true);
 });
 
-test('disappearing pressure after grace but before the first tool boundary sends no nudge', (t) => {
+test('disappearing pressure after grace suppresses stale model context', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const requests = [];
   const wrap = createInteractiveWrap({
@@ -364,8 +368,8 @@ test('disappearing pressure after grace but before the first tool boundary sends
   wrap.updateQueuePressure('live', { queuedTurns: 0, queueVersion: 2 });
   assert.equal(wrap.denyTool('view'), undefined);
   assert.equal(wrap.takeNotice(), undefined);
-  assert.equal(wrap.telemetry.queuePressure, 0);
-  assert.deepEqual(requests, []);
+  assert.equal(wrap.telemetry.queuePressure, 1);
+  assert.equal(requests.length, 1);
   wrap.stop();
 });
 
@@ -378,20 +382,178 @@ for (const persisted of [true, false]) {
       name: 'manage_task_followup',
       async execute(args) {
         seen.push(args);
+        if (args.action === 'get') return { ok: true };
         return { ok: true, receipt: { registered: true, persisted, followupId: 'fu_reuse', status: 'registered' } };
       },
     });
     wrap.start();
     t.mock.timers.tick(150000);
-    await assert.rejects(register.execute({ action: 'get', workOrderId: 'existing' }), /150 seconds/);
+    const get = { action: 'get', workOrderId: 'existing' };
+    assert.match(await register.execute(get), /150 seconds.*advisory/s);
     const args = { action: 'register', workOrderId: 'existing', nextGoal: 'Report the evidence' };
     await register.execute(args);
     assert.match(wrap.handoffStatus, persisted ? /回执：fu_reuse/ : /未确认持久交接回执/);
-    await assert.rejects(register.execute(args), /150 seconds/);
-    assert.deepEqual(seen, [args]);
+    assert.deepEqual(seen, [get, args]);
     wrap.stop();
   });
 }
+
+test('150-second advisory preserves reads and authorized concurrent handoffs', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({ turnId: 'final', signal: new AbortController().signal, onRequest() {} });
+  t.after(wrap.stop);
+  const pending = Promise.withResolvers();
+  const seen = [];
+  const dispatch = wrap.wrapTool({ name: 'dispatch_task', execute(args) {
+    seen.push(args);
+    return pending.promise;
+  } });
+  const poll = wrap.wrapTool({ name: 'get_task_status', execute: () => ({ ok: true }) });
+  const followup = wrap.wrapTool({ name: 'manage_task_followup', execute: () => ({
+    ok: true, receipt: { persisted: true, registered: true, status: 'registered', followupId: 'fu_final' },
+  }) });
+  wrap.start();
+  t.mock.timers.tick(149_999);
+  assert.equal(wrap.denyTool('view'), undefined);
+  t.mock.timers.tick(1);
+  for (const name of ['view', 'grep', 'glob', 'get_task_status', 'dispatch_task', 'stop_task']) {
+    assert.equal(wrap.denyTool(name), undefined, name);
+  }
+  assert.match(wrap.takeNotice(), /150 seconds.*advisory/s);
+  assert.equal(wrap.takeNotice(), undefined);
+  const args = { targetHostId: 'worker', prompt: 'Implement the approved fix', explicitApproval: true };
+  const second = { ...args, prompt: 'Implement another approved fix', idempotencyKey: 'approved-dispatch' };
+  const registered = { action: 'register', workOrderId: 'wo_other', nextGoal: 'Report the evidence', replace: true };
+  const submitted = dispatch.execute(args);
+  const distinct = dispatch.execute(second);
+  assert.deepEqual(await poll.execute(), { ok: true });
+  await followup.execute(registered);
+  assert.match(wrap.handoffStatus, /回执：fu_final/);
+  pending.resolve({ ok: true, workOrder: { workOrderId: 'wo_final' } });
+  for (const result of await Promise.all([submitted, distinct])) {
+    assert.equal(result.workOrder.workOrderId, 'wo_final');
+  }
+  assert.deepEqual(seen, [args, second]);
+});
+
+for (const name of ['append_task', 'verify_task']) {
+  test(`${name} forwards service receipts and policy rejections across the advisory threshold`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const controller = new AbortController();
+    const wrap = createInteractiveWrap({ turnId: 'rejected', signal: controller.signal, onRequest() {} });
+    t.after(wrap.stop);
+    const args = { workOrderId: 'wo_final', ...(name === 'append_task'
+      ? { content: 'Add the required test', idempotencyKey: 'approved-append' }
+      : { verdict: 'verified', evidence: 'Test and commit evidence from the verifier' }) };
+    const rejection = { ok: false, code: 'POLICY_DENIED', error: 'The service did not authorize this action.' };
+    const receipt = { ok: true, workOrder: { workOrderId: 'wo_before' },
+      ...(name === 'append_task' ? { append: { appendId: 'append_confirmed' } } : { verdict: 'verified' }) };
+    const seen = [];
+    const tool = wrap.wrapTool({ name, execute(input) {
+      seen.push(input);
+      return input.workOrderId === 'wo_before' ? receipt : rejection;
+    } });
+    wrap.start();
+    t.mock.timers.tick(149_999);
+    await tool.execute({ ...args, workOrderId: 'wo_before' });
+    t.mock.timers.tick(1);
+    assert.match(wrap.takeNotice(), /advisory/);
+    assert.deepEqual(await tool.execute({ ...args, workOrderId: 'wo_before' }), receipt);
+    assert.match(JSON.stringify(await tool.execute(args)), /POLICY_DENIED/);
+    controller.abort();
+    await assert.rejects(tool.execute({ ...args, workOrderId: 'wo_new' }), /no longer active/);
+    assert.deepEqual(seen, [{ ...args, workOrderId: 'wo_before' }, { ...args, workOrderId: 'wo_before' }, args]);
+    assert.equal(wrap.handoffStatus, '');
+  });
+}
+
+test('probe circuit denies only the same probe, not authorized handoffs', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const makeWrap = (turnId) => {
+    const wrap = createInteractiveWrap({ turnId, signal: new AbortController().signal, onRequest() {} });
+    t.after(wrap.stop);
+    wrap.start();
+    return wrap;
+  };
+  const args = { targetHostId: 'worker', prompt: 'Implement the approved fix' };
+  const tripped = makeWrap('probe');
+  tripped.observeNativeFailure('view', { path: 'example' }, 'UNKNOWN_TOOL');
+  assert.match(tripped.denyTool('view', false, { path: 'example' }), /confirmed unavailable/);
+  assert.equal(tripped.denyTool('view', false, { path: 'other' }), undefined);
+  const dispatch = tripped.wrapTool({ name: 'dispatch_task', execute: () => ({
+    ok: true, workOrder: { workOrderId: 'wo_confirmed' },
+  }) });
+  const register = tripped.wrapTool({ name: 'manage_task_followup', execute: () => ({
+    ok: true, receipt: { persisted: true, registered: true, status: 'registered', followupId: 'fu_confirmed' },
+  }) });
+  const result = await dispatch.execute(args);
+  assert.match(JSON.stringify(result), /wo_confirmed/);
+  await register.execute({ action: 'register', workOrderId: 'wo_other', nextGoal: 'Review', replace: true });
+  assert.match(tripped.handoffStatus, /回执：fu_confirmed/);
+  const wrap = makeWrap('missing');
+  t.mock.timers.tick(150_000);
+  const missing = wrap.wrapTool({ name: 'dispatch_task', execute: () => ({ ok: true }) });
+  await assert.rejects(missing.execute({ ...args, followup: { nextGoal: 'Review' } }), /Work-order receipt was not confirmed/);
+  assert.match(wrap.handoffStatus, /未确认持久交接回执/);
+});
+
+test('cancellation during a dispatch never confirms a late follow-up receipt', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const controller = new AbortController();
+  const wrap = createInteractiveWrap({ turnId: 'stopped', signal: controller.signal, onRequest() {} });
+  const completion = Promise.withResolvers();
+  const dispatch = wrap.wrapTool({ name: 'dispatch_task', execute: () => completion.promise });
+  assert.match(wrap.denyTool('view'), /no longer active/);
+  await assert.rejects(dispatch.execute(), /no longer active/);
+  wrap.start();
+  t.mock.timers.tick(150_000);
+  const args = { targetHostId: 'worker', prompt: 'Implement', followup: { nextGoal: 'Report' } };
+  const submitted = dispatch.execute(args);
+  controller.abort();
+  assert.match(wrap.denyTool('view'), /no longer active/);
+  completion.resolve({ ok: true, workOrder: {
+    workOrderId: 'wo_stopped', followupHook: { followupId: 'fu_late', status: 'registered' },
+  } });
+  await submitted;
+  assert.match(wrap.handoffStatus, /未确认持久交接回执/);
+  assert.doesNotMatch(wrap.handoffStatus, /fu_late/);
+  await assert.rejects(dispatch.execute(args), /no longer active/);
+});
+
+test('concurrent follow-up replacements use canonical IDs and reactivate a verified receipt', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({
+    turnId: 'ordered', sessionId: 'room', signal: new AbortController().signal, onRequest() {},
+  });
+  t.after(wrap.stop);
+  const pending = Promise.withResolvers();
+  const calls = [];
+  const followup = wrap.wrapTool({
+    name: 'manage_task_followup',
+    async execute({ nextGoal }) {
+      calls.push(nextGoal);
+      if (calls.length === 1) await pending.promise;
+      return { ok: true, receipt: { persisted: true, registered: true, status: 'registered', followupId: `fu_${nextGoal}` } };
+    },
+  });
+  wrap.start();
+  t.mock.timers.tick(150_000);
+  const args = { action: 'register', workOrderId: 'wo_followup' };
+  const first = followup.execute({ ...args, nextGoal: 'first' });
+  const replacement = followup.execute({
+    ...args, roomId: 'room!', workOrderId: 'wo_followup!', nextGoal: 'second', replace: true,
+  });
+  await nextTurn();
+  pending.resolve();
+  await Promise.all([first, replacement]);
+  assert.deepEqual(calls, ['first', 'second']);
+  assert.match(wrap.handoffStatus, /已替换（回执：fu_first）/);
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_second）/);
+  await followup.execute({ ...args, nextGoal: 'first', replace: true });
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_first）/);
+  assert.match(wrap.handoffStatus, /已替换（回执：fu_second）/);
+  assert.equal(wrap.telemetry.handoff, 'registered');
+});
 
 test('soft wrap distinguishes cancelled, blocked and consumed receipts from another active handoff', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -430,6 +592,79 @@ test('soft wrap distinguishes cancelled, blocked and consumed receipts from anot
   assert.match(wrap.handoffStatus, /已处置（回执：fu_consumed）/);
   assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_consumed）/);
   wrap.stop();
+});
+
+test('stale follow-up read cannot overwrite a newer reactivated receipt, while a fresh read can', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({
+    turnId: 'stale-read', sessionId: 'room', signal: new AbortController().signal, onRequest() {},
+  });
+  t.after(wrap.stop);
+  const staleReadGate = Promise.withResolvers();
+  let getCalls = 0;
+  const followup = wrap.wrapTool({
+    name: 'manage_task_followup',
+    async execute({ action, nextGoal }) {
+      if (action === 'get') {
+        getCalls++;
+        if (getCalls === 1) await staleReadGate.promise;
+        return { ok: true, followup: { followupId: 'fu_same', workOrderId: 'wo_1', status: 'cancelled' } };
+      }
+      if (action === 'cancel') return { ok: true, followup: { followupId: 'fu_same', workOrderId: 'wo_1', status: 'cancelled' } };
+      return { ok: true, receipt: { persisted: true, registered: true, status: 'registered', followupId: 'fu_same', workOrderId: 'wo_1', nextGoal } };
+    },
+  });
+  wrap.start();
+  await followup.execute({ action: 'register', workOrderId: 'wo_1', nextGoal: 'initial' });
+  await followup.execute({ action: 'cancel', workOrderId: 'wo_1' });
+  assert.match(wrap.handoffStatus, /已取消（回执：fu_same）/);
+  const staleRead = followup.execute({ action: 'get', workOrderId: 'wo_1!' });
+  await followup.execute({ action: 'register', workOrderId: 'wo_1', nextGoal: 'reactivated', replace: true });
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_same）/);
+  staleReadGate.resolve();
+  await staleRead;
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_same）/, 'stale read must not overwrite newer registration');
+  assert.equal(wrap.telemetry.handoff, 'registered');
+  await followup.execute({ action: 'get', workOrderId: 'wo_1' });
+  assert.match(wrap.handoffStatus, /已取消（回执：fu_same）/);
+  assert.equal(wrap.telemetry.handoff, 'closed');
+});
+
+test('append_task and verify_task compare canonical workOrderId on receipts', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({
+    turnId: 'canonical-wo-id', sessionId: 'room', signal: new AbortController().signal, onRequest() {},
+  });
+  t.after(wrap.stop);
+  const append = wrap.wrapTool({
+    name: 'append_task',
+    execute: ({ workOrderId }) => ({
+      ok: true,
+      workOrder: { workOrderId: workOrderId.includes('999') ? 'wo_other' : 'wo_123' },
+      append: { appendId: 'app_1' },
+    }),
+  });
+  const verify = wrap.wrapTool({
+    name: 'verify_task',
+    execute: ({ workOrderId }) => ({
+      ok: true,
+      workOrder: { workOrderId: workOrderId.includes('999') ? 'wo_other' : 'wo_123' },
+      verdict: 'verified',
+    }),
+  });
+  wrap.start();
+  const appendRes = await append.execute({ workOrderId: ' wo_123! ', content: 'Add check' });
+  assert.equal(appendRes.ok, true);
+  const verifyRes = await verify.execute({ workOrderId: ' wo_123! ', verdict: 'verified' });
+  assert.equal(verifyRes.ok, true);
+  await assert.rejects(
+    append.execute({ workOrderId: 'wo_999', content: 'Mismatch' }),
+    (err) => err?.code === 'WORK_ORDER_RECEIPT_UNCONFIRMED' && /not confirmed/.test(err.message),
+  );
+  await assert.rejects(
+    verify.execute({ workOrderId: 'wo_999', verdict: 'verified' }),
+    (err) => err?.code === 'WORK_ORDER_RECEIPT_UNCONFIRMED' && /not confirmed/.test(err.message),
+  );
 });
 
 test('SDK reads environment budgets and clamps the maximum to the base lease', async (t) => {

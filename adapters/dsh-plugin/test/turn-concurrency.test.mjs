@@ -393,11 +393,17 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     t.after(() => starts.forEach((turn) => turn.finish()));
     const saves = [];
     let dispatches = 0;
+    let dispatchKey;
     const h = harness(t, adapterType, {
       runner,
       fetchImpl: async (url, init) => {
         if (url.endsWith('/work-orders')) {
-          assert.equal(JSON.parse(init.body).executionMode, 'readonly');
+          const body = JSON.parse(init.body);
+          assert.equal(body.executionMode, 'readonly');
+          if (dispatchKey && body.idempotencyKey === dispatchKey) return { ok: true, status: 200, json: async () => ({
+            workOrder: { workOrderId: 'wo_background', followupHook: { followupId: 'fu_A', status: 'registered' } },
+          }) };
+          dispatchKey = body.idempotencyKey;
           dispatches++;
           timeline.push('dispatch');
           return { ok: true, status: 201, json: () => new Promise((resolve) => { receipt = resolve; }) };
@@ -428,6 +434,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const dispatch = a.tool('dispatch_task');
     const args = {
       targetHostId: 'worker', prompt: 'Investigate', taskType: 'research', executionMode: 'readonly',
+      idempotencyKey: 'same-investigation',
       followup: { nextGoal: 'Report the evidence', precondition: { kind: 'terminal' } },
     };
     const handoff = dispatch(args);
@@ -435,17 +442,21 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     t.mock.timers.tick(149999);
     assert.equal(wrapRequests().length, 0);
     assert.equal(a.deny('view'), undefined);
+    const lastActivity = h.bridge.activeTurns.get('A').lastActivityAt;
     t.mock.timers.tick(1);
     assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A']);
-    assert.match(a.deny('view'), /150 seconds/);
+    assert.equal(h.bridge.activeTurns.get('A').lastActivityAt, lastActivity, '150s advisory is not activity');
+    assert.equal(h.bridge.activeSessionTurns.get('room').lastActivityAt, lastActivity);
+    assert.equal(a.deny('view'), undefined);
     assert.equal(await a.boundary(), undefined, 'no wrap context while an atomic tool is in flight');
     assert.equal(h.events.some((e) => /^turn\.(done|error)$/.test(e.type)), false);
     await h.start('B', '', payload);
     await h.start('C', '', { ...payload, deliveryMode: 'steer' });
     assert.equal(starts.length, 1);
     receipt({ workOrder: { workOrderId: 'wo_background', followupHook: { followupId: 'fu_A', status: 'registered' } } });
-    assert.match(await handoff, /fu_A/);
-    await assert.rejects(async () => dispatch(args), /150 seconds/);
+    assert.match(await handoff, /fu_A[\s\S]*150 seconds/);
+    assert.equal(dispatchKey, args.idempotencyKey);
+    assert.match(JSON.stringify(await dispatch(args)), /wo_background/);
     assert.equal(dispatches, 1);
     a.finish();
     await start;
@@ -456,7 +467,10 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     starts[1].admit?.();
     assert.equal(starts[1].deny('view'), undefined);
     assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A']);
-    await assert.rejects(async () => dispatch(args), /no longer active|150 seconds/);
+    const staleDispatch = JSON.parse(await dispatch(args));
+    assert.equal(staleDispatch.ok, false);
+    assert.equal(staleDispatch.code, 'TURN_INACTIVE');
+    assert.match(staleDispatch.error, /no longer active/);
     starts[1].finish();
     await until(() => starts.length === 3);
     starts[2].admit?.();
@@ -492,6 +506,9 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
           persisted: true, registered: true, status: 'registered', followupId: 'fu_atomic',
         } }) };
       }
+      if (url.endsWith('/append')) return { ok: true, status: 202, json: async () => ({
+        workOrder: { workOrderId: 'wo_existing' }, append: { appendId: 'app_final' },
+      }) };
       if (url.endsWith('/messages')) saves.push(JSON.parse(init.body));
       return { ok: true, status: 200, json: async () => ({}) };
     } });
@@ -531,13 +548,25 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       workOrderId: 'wo_existing', action: 'register', nextGoal: 'Report the evidence',
     });
     await enteredAtomic.promise;
+    const lastActivity = h.bridge.activeTurns.get('A').lastActivityAt;
     t.mock.timers.tick(1);
     assert.equal(await starts[0].boundary(), undefined);
-    assert.deepEqual(nudges(), []);
+    assert.deepEqual(nudges().map((event) => event.turnId), ['A']);
+    assert.equal(h.bridge.activeTurns.get('A').lastActivityAt, lastActivity, '75s advisory is not activity');
+    assert.equal(h.bridge.activeSessionTurns.get(`room#p:${epoch}`).lastActivityAt, lastActivity);
     releaseAtomic.resolve();
     assert.match(await atomic, /1 queued message/);
     await signal('A', 3, 5);
     assert.equal(await starts[0].boundary(), undefined);
+    assert.equal(starts[0].deny('view'), undefined, 'queue pressure alone is not a tool denial');
+    t.mock.timers.tick(74_999);
+    assert.equal(starts[0].deny('view'), undefined);
+    t.mock.timers.tick(1);
+    assert.equal(starts[0].deny('get_task_status'), undefined);
+    assert.match(await starts[0].boundary(), /150 seconds.*advisory/s);
+    const append = { workOrderId: 'wo_existing', content: 'Add the requested coverage', idempotencyKey: 'append-once' };
+    assert.equal(starts[0].deny('append_task', append), undefined);
+    assert.match(JSON.stringify(await starts[0].tool('append_task')(append)), /app_final/);
     starts[0].finish();
     await a;
 
@@ -744,3 +773,66 @@ for (const pending of [false, true]) {
     assert.match(saves[0].content, /未确认持久交接回执/);
   });
 }
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: Hub tool wrapper returns structured { ok: false, code, error } instead of throwing`, async (t) => {
+    const starts = [];
+    const runner = interactiveRunner(adapterType, (turn) => starts.push(turn));
+    t.after(() => starts.forEach((turn) => turn.finish()));
+    const h = harness(t, adapterType, {
+      runner,
+      fetchImpl: async (url) => {
+        if (url.endsWith('/work-orders')) {
+          return { ok: true, status: 201, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    const start = h.start('structured-err', '', {
+      isSuperMaster: true, sessionRole: 'super_master', turnProfile: 'super_master_interactive',
+      sourceMessageId: 'human', member: { role: 'owner', workspaceKey: 'family' }, reportFailureToHub: true,
+    });
+    await until(() => starts.length === 1);
+    const turn = starts[0];
+    turn.admit?.();
+    const dispatch = turn.tool('dispatch_task');
+    const raw = await dispatch({ targetHostId: 'worker', prompt: 'Check receipt' });
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, 'WORK_ORDER_RECEIPT_UNCONFIRMED');
+    assert.match(parsed.error, /Work-order receipt was not confirmed/);
+    turn.finish();
+    await start;
+  });
+}
+
+test('dsh: readonly policy denial on a Hub tool returns structured JSON instead of throwing', async (t) => {
+  const starts = [];
+  const runner = interactiveRunner('dsh', (turn) => starts.push(turn));
+  t.after(() => starts.forEach((turn) => turn.finish()));
+  const customTool = { name: 'write', execute: async () => ({ ok: true }) };
+  const turn1 = runner.runTurn({
+    sessionId: 'room-ro', hubSessionId: 'room-ro', externalSessionId: 'native', turnId: 't1', executionMode: 'autopilot',
+    prompt: 'register', hubTools: [customTool], signal: new AbortController().signal,
+    onDelta() {}, onTool() {},
+  });
+  await until(() => starts.length === 1);
+  starts[0].admit?.();
+  const registeredTool = starts[0].tool('write');
+  starts[0].finish();
+  await turn1;
+
+  const turn2 = runner.runTurn({
+    sessionId: 'room-ro', hubSessionId: 'room-ro', externalSessionId: 'native', turnId: 't2', executionMode: 'autopilot', localEditPolicy: 'readonly',
+    prompt: 'blocked', hubTools: [], signal: new AbortController().signal,
+    onDelta() {}, onTool() {},
+  });
+  await until(() => starts.length === 2);
+  starts[1].admit?.();
+  const denied = JSON.parse(await registeredTool({}));
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, 'READONLY_POLICY_DENIED');
+  assert.match(denied.error, /Read-only policy denied/);
+  starts[1].finish();
+  await turn2;
+});

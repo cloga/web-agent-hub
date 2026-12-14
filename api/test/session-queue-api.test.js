@@ -256,13 +256,20 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
           probeFinished.resolve();
           await closeForeground.promise;
           if (mode === 'dispatch') {
-            await tool('dispatch_task')({ ...research, followup });
-            await assert.rejects(tool('dispatch_task')({ ...research, followup }), /confirmed unavailable/);
+            const [first, retry] = await Promise.all([
+              tool('dispatch_task')({ ...research, followup }),
+              tool('dispatch_task')({ ...research, title: '派单任务', prompt: `${research.prompt} `,
+                targetHostId: `${research.targetHostId}!`, followup }),
+            ]);
+            assert.equal(first.ok, true);
+            assert.equal(retry.deduplicated, true);
+            assert.equal(retry.workOrder.workOrderId, first.workOrder.workOrderId);
           } else {
             const args = { workOrderId: orderId, action: 'register', ...followup };
             if (mode === 'registration failure') args.precondition = { kind: 'pr_merged' };
-            await tool('manage_task_followup')(args);
-            await assert.rejects(tool('manage_task_followup')(args), /confirmed unavailable/);
+            const result = await tool('manage_task_followup')(args);
+            assert.equal(result.ok, mode !== 'registration failure');
+            if (result.ok) assert.equal(result.receipt.persisted, true);
           }
           return { text: 'A: source cannot run an isolated read; log contents remain unknown.' };
         },
@@ -295,8 +302,8 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     await deliver(b);
     const c = starts('home-pc').at(-1);
     await deliver(c);
-    assert.deepEqual(timeline, ['start A', 'finish A', 'start B', 'finish B', 'start C', 'finish C']);
-    assert.deepEqual(transportCalls, { probe: 1, dispatch: mode === 'dispatch' ? 1 : 0, register: mode === 'dispatch' ? 0 : 1 });
+    assert.deepEqual(timeline, ['start A', 'finish A', 'start B', 'finish B', 'start C', 'finish C'], turnError);
+    assert.deepEqual(transportCalls, { probe: 1, dispatch: mode === 'dispatch' ? 2 : 0, register: mode === 'dispatch' ? 0 : 1 });
     assert.equal(starts('researcher').length, 1);
     const inFlight = await store.getWorkOrder('s', orderId);
     assert.equal(inFlight.status, 'running');
@@ -332,6 +339,105 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     }
   });
 }
+
+test('createWorkOrder runs strict delegation policy before dedup, atomically blocks in-flight timeout replays, and releases failed reservations', async (t) => {
+  const { store, events } = await fixture(t, 'dsh');
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'home-pc': 'host-dev-token', researcher: 'fixture-worker-token' });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-atomic-dedup-'));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  await store.saveSuperMasterPolicy('owner', {
+    strictDelegation: true,
+    requireAcceptanceCriteria: true,
+    parallelVerification: false,
+  });
+  await store.upsertHost({
+    hostId: 'researcher', adapterType: 'dsh', lastSeen: new Date().toISOString(),
+    workspaceTree: [{ workspaceId: 'fixture', path: root, git: { repo: 'sample/research' } }],
+  });
+  assert.equal((await handleSubmitTurn(request({ body: { prompt: 'Authorize strict dispatch' } }))).status, 202);
+  const humanStart = events.filter((event) => event.type === 'turn.start' && event.hostId === 'home-pc').at(-1);
+  const sourceMessageId = humanStart.payload.sourceMessageId;
+
+  // 1. In-flight HTTP timeout replay: pause Request 1 inside createSession (after atomic reservation, before createWorkOrder).
+  const origCreateSession = store.createSession.bind(store);
+  const inFlightEntered = Promise.withResolvers();
+  const releaseInFlight = Promise.withResolvers();
+  let interceptOnce = true;
+  store.createSession = async (...args) => {
+    if (interceptOnce) {
+      interceptOnce = false;
+      inFlightEntered.resolve();
+      await releaseInFlight.promise;
+    }
+    return origCreateSession(...args);
+  };
+  const baseBody = {
+    targetHostId: 'researcher',
+    projectRepo: 'sample/research',
+    taskType: 'implementation',
+    executionMode: 'autopilot',
+    prompt: 'Implement atomic dedup check',
+    acceptanceCriteria: ['Verify single work order created'],
+    superMasterSessionId: 's',
+    sourceMessageId,
+  };
+  const req1Promise = handleCreateWorkOrder(request({ host: 'home-pc', body: baseBody }));
+  await Promise.race([
+    inFlightEntered.promise,
+    req1Promise.then((res) => assert.fail(`req1 exited before createSession: ${JSON.stringify(res)}`)),
+  ]);
+  const req2 = await handleCreateWorkOrder(request({
+    host: 'home-pc',
+    body: { ...baseBody, title: '派单任务', prompt: `${baseBody.prompt} `, targetHostId: 'researcher!' },
+  }));
+  assert.equal(req2.status, 409);
+  assert.equal(req2.jsonBody.code, 'WORK_ORDER_DISPATCH_IN_PROGRESS');
+
+  releaseInFlight.resolve();
+  const req1 = await req1Promise;
+  assert.equal(req1.status, 201);
+  const req3 = await handleCreateWorkOrder(request({
+    host: 'home-pc',
+    body: { ...baseBody, title: '派单任务', prompt: `${baseBody.prompt} `, targetHostId: 'researcher!' },
+  }));
+  assert.equal(req3.status, 200);
+  assert.equal(req3.jsonBody.deduplicated, true);
+  assert.equal(req3.jsonBody.workOrder.workOrderId, req1.jsonBody.workOrder.workOrderId);
+  assert.equal((await store.listWorkOrders('s', 50)).length, 1);
+
+  // 2. Strict delegation policy MUST run BEFORE deduplication early-return.
+  const keyedBody = {
+    ...baseBody,
+    idempotencyKey: 'strict-policy-key-1',
+    prompt: 'Keyed strict dispatch',
+  };
+  const keyed1 = await handleCreateWorkOrder(request({ host: 'home-pc', body: keyedBody }));
+  assert.equal(keyed1.status, 201);
+  const keyedViolation = await handleCreateWorkOrder(request({
+    host: 'home-pc',
+    body: { ...keyedBody, acceptanceCriteria: [] },
+  }));
+  assert.notEqual(keyedViolation.status, 200, 'strict delegation gate must not be bypassed by deduplication');
+  assert.ok(keyedViolation.status >= 400 && keyedViolation.status < 500);
+
+  // 3. Pre-persist failure releases atomic reservation so a retry succeeds.
+  let failOnce = true;
+  store.createSession = async (...args) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('transient session storage error');
+    }
+    return origCreateSession(...args);
+  };
+  const retryBody = { ...baseBody, idempotencyKey: 'release-on-failure-1', prompt: 'Retry after pre-persist failure' };
+  await assert.rejects(
+    handleCreateWorkOrder(request({ host: 'home-pc', body: retryBody })),
+    /transient session storage error/,
+  );
+  const recovered = await handleCreateWorkOrder(request({ host: 'home-pc', body: retryBody }));
+  assert.equal(recovered.status, 201);
+});
 
 test('imported ungrouped DSH sessions continue without a workspace-tree entry and still honor ACL', async (t) => {
   const { store, events } = await fixture(t);
@@ -1511,4 +1617,3 @@ test('handleStopSession directly removes foreign-host orphaned queueActiveTurns 
   assert.equal(after.queueOutbox.length, 1);
   assert.equal(after.queueOutbox[0].outboxId, 'ob_current');
 });
-

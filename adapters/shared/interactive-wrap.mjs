@@ -1,17 +1,31 @@
 import { createHash } from 'node:crypto';
 import { isBuiltinReadTool, isToolAllowedUnderLocalEditPolicy } from './policy.mjs';
 
-export const INTERACTIVE_WRAP_LABEL = '已到 150 秒软收尾点；等待在途操作安全结束。';
+export const INTERACTIVE_WRAP_LABEL = '已到 150 秒软收尾提醒；建议尽快汇总或交接，不限制合规工具。';
 const WRAP_MS = 150_000;
 const DEFAULT_QUEUE_GRACE_MS = 75_000;
-const FINISH_INSTRUCTION = 'Stop synchronous investigation and polling. Report verified findings and unknowns now. Do not retry failed probes or dispatches, wait for background work, or ask for a commit or PR. If needed and authorized, reuse an existing work order via manage_task_followup (register), or use dispatch_task once for readonly research with a durable followup. Claim a handoff only on a persisted receipt; otherwise report that it was not confirmed.';
-const WRAP_INSTRUCTION = `The 150 seconds interactive budget has elapsed. ${FINISH_INSTRUCTION}`;
-const PROBE_INSTRUCTION = `This read-only probe is confirmed unavailable for this target. Do not retry it. ${FINISH_INSTRUCTION}`;
-const START_INSTRUCTION = `This interactive turn has a soft investigation budget of 150 seconds from prompt submission. Keep synchronous probes short; don't repeat unavailable paths or wait for slow background work. At the budget boundary, finish the operation already in flight and follow this policy: ${WRAP_INSTRUCTION}`;
+const INACTIVE_TURN = 'This interactive turn is no longer active.';
+const RECEIPT_INSTRUCTION = 'Report verified findings and unknowns. Do not retry failed calls, wait for background work, or ask for a commit or PR. Claim an operation or follow-up only on its persisted receipt.';
+const WRAP_INSTRUCTION = `The 150 seconds interactive budget has elapsed (advisory only). Wrap up promptly, stop unnecessary synchronous polling, and prefer an authorized background handoff when work remains. Necessary checks and authorized tools remain available. ${RECEIPT_INSTRUCTION}`;
+const PROBE_INSTRUCTION = 'This read-only probe is confirmed unavailable for this target. Do not retry it. Other authorized probes and handoffs remain available; report only verified findings and persisted receipts.';
+const START_INSTRUCTION = `This interactive turn uses advisory reminders for queue pressure and at 150 seconds from prompt submission. They do not restrict authorized tool use. Keep synchronous probes short, avoid repeating unavailable paths, and prefer an authorized background handoff for slow work. ${RECEIPT_INSTRUCTION}`;
 
-const isHandoffTool = (name) => name === 'dispatch_task' || name === 'manage_task_followup';
+const isWorkOrderEdit = (name) => name === 'append_task' || name === 'verify_task';
 const hasGoal = (spec) => typeof spec?.nextGoal === 'string' && spec.nextGoal.trim().length > 0;
 const receiptId = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:-]{1,128}$/.test(value) ? value : '';
+const canonicalHubId = (value) => String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
+const followupTarget = (roomId, workOrderId) => JSON.stringify(['followup', canonicalHubId(roomId), canonicalHubId(workOrderId)]);
+const codedError = (code, message) => Object.assign(new Error(message), { code });
+
+export function formatHubToolError(err, fallbackCode = 'TOOL_EXECUTION_ERROR') {
+  const code = typeof err?.code === 'string' && err.code.trim()
+    ? err.code.trim().slice(0, 64)
+    : fallbackCode;
+  const message = typeof err?.message === 'string' && err.message.trim()
+    ? err.message.trim()
+    : String(err || 'Tool execution failed');
+  return JSON.stringify({ ok: false, code, error: message });
+}
 const LIVE_FOLLOWUP_STATES = new Set(['registered', 'wake_pending', 'enqueued', 'received']);
 const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed', '已处置'], ['blocked', '已阻塞']]);
 const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
@@ -29,8 +43,7 @@ export function askProjectRepoInput(raw) {
 
 // Keep in sync with validateSuperMasterAskPayload: cap the effective targets before sorting.
 export function canonicalAskScope({ targets, projectRepo, workspaceId, requiredMcp }) {
-  const ids = (Array.isArray(targets) ? targets : []).map((value) =>
-    String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64));
+  const ids = (Array.isArray(targets) ? targets : []).map(canonicalHubId);
   const repoInput = askProjectRepoInput(projectRepo);
   const repo = repoInput.replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
     .replace(/^git@github\.com:/i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
@@ -41,6 +54,13 @@ export function canonicalAskScope({ targets, projectRepo, workspaceId, requiredM
     workspaceId: String(workspaceId || '').trim(),
     requiredMcp: String(requiredMcp || '').trim().toLowerCase().slice(0, 64),
   };
+}
+
+function stableHash(input) {
+  const serialized = JSON.stringify(input, (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]])) : value);
+  return createHash('sha256').update(serialized).digest('hex');
 }
 
 function probeKey(name, args, hub) {
@@ -65,10 +85,7 @@ function probeKey(name, args, hub) {
       .filter(([key]) => !PROBE_VIEW_OPTIONS.has(key) && !(githubList && GITHUB_LIST_CURSORS.has(key)))
       .map(([key, value]) => [key, github && (key === 'owner' || key === 'repo') ? normalize(value).toLowerCase() : value]));
   }
-  const serialized = JSON.stringify(target, (_key, value) =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]])) : value);
-  return `${hub ? 'hub:' : 'native:'}${name}:${createHash('sha256').update(serialized).digest('hex')}`;
+  return `${hub ? 'hub:' : 'native:'}${name}:${stableHash(target)}`;
 }
 
 function unavailableHubProbe(name, result) {
@@ -85,7 +102,7 @@ export function newerQueuePressure(previousVersion, snapshot) {
   return { queuedTurns: snapshot.queuedTurns, queueVersion: snapshot.queueVersion };
 }
 
-export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs = DEFAULT_QUEUE_GRACE_MS }) {
+export function createInteractiveWrap({ turnId, sessionId = '', signal, onRequest, queueGraceMs = DEFAULT_QUEUE_GRACE_MS }) {
   if (!Number.isSafeInteger(queueGraceMs) || queueGraceMs < 1 || queueGraceMs >= WRAP_MS) {
     throw new RangeError('Interactive queue grace must be a positive integer below 150000 ms.');
   }
@@ -97,21 +114,27 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
   let graceElapsed = false;
   let queuePressure;
   let pressureCount = 0;
+  let pressureNoticeTaken = false;
   let probeNoticed = false;
   let inFlight = 0;
-  let dispatched = false;
-  let registered = false;
-  let finalHandoffStarted = false;
   let pendingHandoffs = 0;
   let unconfirmedHandoff = false;
   let finalStatus;
   const receipts = new Map();
   const closedReceipts = new Map();
+  let receiptSeq = 0;
+  const receiptRevision = new Map();
+  const targetRevision = new Map();
   const unavailable = new Set();
+  const mutations = new Map();
   let probeCircuitBroken = false;
 
-  const pressureInstruction = () => `${pressureCount} queued ${pressureCount === 1 ? 'message is' : 'messages are'} waiting for this turn. ${FINISH_INSTRUCTION}`;
-  const pressureReady = () => graceElapsed && !inFlight && queuePressure?.queuedTurns > 0;
+  const pressureInstruction = (count) => `${count} queued ${count === 1 ? 'message is' : 'messages are'} waiting for this turn (advisory only). Wrap up promptly, avoid unnecessary synchronous polling, and prefer an authorized background handoff. Necessary checks and authorized tools remain available.`;
+  const requestPressure = () => {
+    if (stopped || signal.aborted || pressureCount || !graceElapsed || !queuePressure?.queuedTurns) return;
+    pressureCount = queuePressure.queuedTurns;
+    onRequest(`有 ${pressureCount} 条消息排队；仅作提醒，建议尽快汇总或交接。`);
+  };
   const markUnavailable = (key) => {
     if (!key || stopped) return;
     unavailable.add(key);
@@ -132,25 +155,35 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     unavailable.clear();
     signal.removeEventListener('abort', stop);
   };
-  const takeNotice = (repeatProbe = false) => {
+  const takeNotice = () => {
     if (stopped || inFlight > 0) return;
     const notices = [];
-    if (!pressureCount && pressureReady()) {
-      pressureCount = queuePressure.queuedTurns;
-      onRequest(`有 ${pressureCount} 条消息排队；本轮将尽快安全收尾。`);
-      notices.push(pressureInstruction());
+    if (pressureCount && !pressureNoticeTaken && queuePressure?.queuedTurns) {
+      pressureNoticeTaken = true;
+      notices.push(pressureInstruction(queuePressure.queuedTurns));
     }
     if (requested && !noticeTaken) {
       noticeTaken = true;
       notices.push(WRAP_INSTRUCTION);
     }
-    if (probeCircuitBroken && (!probeNoticed || repeatProbe)) {
+    if (probeCircuitBroken && !probeNoticed) {
       probeNoticed = true;
       notices.push(PROBE_INSTRUCTION);
     }
     return notices.length ? notices.join('\n\n') : undefined;
   };
-  const finishReason = () => requested ? WRAP_INSTRUCTION : pressureCount || pressureReady() ? FINISH_INSTRUCTION : undefined;
+  const inactive = () => !timer || stopped || signal.aborted;
+  const serialize = (key, execute) => {
+    const result = Promise.resolve(mutations.get(key)).then(() => {
+      if (inactive()) throw codedError('TURN_INACTIVE', INACTIVE_TURN);
+      return execute();
+    });
+    const settled = result.then(() => {}, () => {});
+    mutations.set(key, settled);
+    return result.finally(() => {
+      if (mutations.get(key) === settled) mutations.delete(key);
+    });
+  };
 
   return {
     turnId,
@@ -161,6 +194,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
       if (supportsQueuePressure) {
         pressureTimer = setTimeout(() => {
           graceElapsed = true;
+          requestPressure();
         }, queueGraceMs);
         pressureTimer.unref?.();
       }
@@ -174,16 +208,21 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     updateQueuePressure(activeTurnId, snapshot) {
       if (activeTurnId !== turnId || stopped || signal.aborted) return;
       queuePressure = newerQueuePressure(queuePressure?.queueVersion ?? -1, snapshot) || queuePressure;
+      requestPressure();
     },
     stop,
     takeNotice,
+    submitDispatch(roomId, body, send) {
+      const room = canonicalHubId(roomId);
+      // Unkeyed requests that could deduplicate share a lane; the API owns the full canonical identity.
+      const lane = body.idempotencyKey
+        ? ['dispatch-key', room, body.idempotencyKey.slice(0, 120)]
+        : ['dispatch', room, canonicalHubId(body.targetHostId), body.prompt.slice(0, 6000).trim()];
+      return serialize(JSON.stringify(lane), () => send(body));
+    },
     denyTool(name, registeredHubTool = false, args) {
-      if (!timer || stopped) return;
-      if (unavailable.has(probeKey(name, args, registeredHubTool))) return takeNotice(true) || PROBE_INSTRUCTION;
-      if (!(registeredHubTool && isHandoffTool(name)) && finishReason()) {
-        if (requested && !pressureReady()) return WRAP_INSTRUCTION;
-        return takeNotice() || finishReason();
-      }
+      if (inactive()) return INACTIVE_TURN;
+      if (unavailable.has(probeKey(name, args, registeredHubTool))) return PROBE_INSTRUCTION;
     },
     observeNativeFailure(name, args, code) {
       if (timer && UNAVAILABLE_CODES.has(code)) markUnavailable(probeKey(name, args, false));
@@ -201,29 +240,21 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     },
     wrapTool(spec) {
       const { name, execute } = spec;
-      return {
+      const wrapped = {
         ...spec,
         async execute(args = {}) {
-          if (!timer || stopped || signal.aborted) throw new Error('This interactive turn is no longer active.');
+          if (inactive()) throw codedError('TURN_INACTIVE', INACTIVE_TURN);
+          const startSeq = ++receiptSeq;
           const dispatch = name === 'dispatch_task';
           const action = name === 'manage_task_followup' ? String(args.action || '').trim().toLowerCase() : '';
           const registration = action === 'register';
           const handoff = (dispatch && hasGoal(args.followup)) || (registration && hasGoal(args));
           const handoffWrite = handoff || ((dispatch || registration) && args.wakeOnTerminal === true);
+          const isFollowupMutation = (dispatch && (handoffWrite || Boolean(args.followupOf)))
+            || (name === 'manage_task_followup' && action !== 'get');
+          const expectedWorkOrderId = canonicalHubId(args.workOrderId);
           const probe = probeKey(name, args, true);
-          if (unavailable.has(probe)) throw new Error(takeNotice(true) || PROBE_INSTRUCTION);
-          const finish = finishReason();
-          if (finish || (probeCircuitBroken && isHandoffTool(name) && action !== 'get')) {
-            const allowed = handoff && !inFlight && !finalHandoffStarted
-              && (dispatch
-                ? !dispatched && !registered && !args.followupOf && args.taskType === 'research' && args.executionMode === 'readonly'
-                : !registered && !args.replace);
-            if (!allowed) throw new Error(takeNotice() || finish || PROBE_INSTRUCTION);
-            finalHandoffStarted = true;
-            if (dispatch && !args.idempotencyKey) args = { ...args, idempotencyKey: `interactive-wrap-${turnId}` };
-          }
-          dispatched ||= dispatch;
-          registered ||= registration;
+          if (unavailable.has(probe)) throw codedError('PROBE_UNAVAILABLE', PROBE_INSTRUCTION);
           inFlight++;
           if (handoffWrite) pendingHandoffs++;
           let result;
@@ -237,13 +268,30 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
               const hook = order?.followupHook || result?.followup;
               const closed = CLOSED_FOLLOWUP_LABELS.get(hook?.status);
               const closedId = receiptId(hook?.followupId);
-              if (result?.ok === true && closed && closedId) closedReceipts.set(closedId, closed);
+              const hookTarget = followupTarget(
+                order?.roomId || hook?.roomId || args.roomId || sessionId,
+                order?.workOrderId || hook?.workOrderId || args.workOrderId,
+              );
+              if (result?.ok === true && closed && closedId) {
+                if (isFollowupMutation) {
+                  const commitSeq = ++receiptSeq;
+                  closedReceipts.set(closedId, closed);
+                  receiptRevision.set(closedId, commitSeq);
+                  targetRevision.set(hookTarget, commitSeq);
+                } else if (startSeq > (receiptRevision.get(closedId) ?? 0)
+                  && startSeq > (targetRevision.get(hookTarget) ?? 0)) {
+                  closedReceipts.set(closedId, closed);
+                }
+              }
               if (dispatch && result?.ok === true && args.followupOf) {
                 const disposition = result.followupDisposition;
                 const predecessorId = receiptId(disposition?.followupId ?? order?.followupOf?.followupId ?? args.followupOf.followupId);
                 const label = CLOSED_FOLLOWUP_LABELS.get(disposition?.status);
                 if (predecessorId && (label || !closedReceipts.has(predecessorId))) {
+                  const commitSeq = ++receiptSeq;
                   closedReceipts.set(predecessorId, label || '状态未确认');
+                  receiptRevision.set(predecessorId, commitSeq);
+                  targetRevision.set(followupTarget(args.followupOf.roomId || sessionId, args.followupOf.workOrderId), commitSeq);
                 }
               }
               if (handoffWrite) {
@@ -254,25 +302,46 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
                   : receipt?.persisted === true && receipt.registered === true
                     && LIVE_FOLLOWUP_STATES.has(receipt.status) && receiptId(receipt.followupId));
                 if (id) {
-                  const workOrderId = order?.workOrderId || receipt?.workOrderId || args.workOrderId;
-                  if (registration && args.replace && workOrderId) {
-                    for (const [previous, target] of receipts) {
-                      if (target === workOrderId && previous !== id && !closedReceipts.has(previous)) {
+                  const commitSeq = ++receiptSeq;
+                  const room = order?.roomId || receipt?.roomId || args.roomId || sessionId;
+                  const target = followupTarget(room, order?.workOrderId || receipt?.workOrderId || args.workOrderId);
+                  if (registration && args.replace) {
+                    for (const [previous, previousTarget] of receipts) {
+                      if (previousTarget === target && previous !== id && !closedReceipts.has(previous)) {
                         closedReceipts.set(previous, '已替换');
+                        receiptRevision.set(previous, commitSeq);
                       }
                     }
                   }
-                  receipts.set(id, workOrderId);
+                  closedReceipts.delete(id);
+                  receipts.set(id, target);
+                  receiptRevision.set(id, commitSeq);
+                  targetRevision.set(target, commitSeq);
                 } else {
                   unconfirmedHandoff = true;
                 }
               }
             }
           }
+          if (!stopped && (dispatch || isWorkOrderEdit(name)) && result?.ok !== false) {
+            const orderId = receiptId(result?.workOrder?.workOrderId);
+            const confirmed = result?.ok === true && orderId && (dispatch || (expectedWorkOrderId && canonicalHubId(orderId) === expectedWorkOrderId
+              && (name === 'append_task' ? receiptId(result.append?.appendId) : Boolean(result.verdict))));
+            if (!confirmed) throw codedError('WORK_ORDER_RECEIPT_UNCONFIRMED', 'Work-order receipt was not confirmed. Do not retry this action.');
+          }
           const notice = takeNotice();
           if (!notice) return result;
           const text = typeof result === 'string' ? result : JSON.stringify(result);
           return [text, handoffWrite ? summarizeHandoffs() : '', notice].filter(Boolean).join('\n\n');
+        },
+      };
+      if (name !== 'manage_task_followup') return wrapped;
+      return {
+        ...wrapped,
+        execute(args = {}) {
+          const action = String(args.action || 'get').trim().toLowerCase();
+          if (action === 'get') return wrapped.execute(args);
+          return serialize(followupTarget(args.roomId || sessionId, args.workOrderId), () => wrapped.execute(args));
         },
       };
     },

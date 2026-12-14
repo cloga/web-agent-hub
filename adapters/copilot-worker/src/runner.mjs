@@ -18,6 +18,7 @@ import { withAbortSignal } from '../../shared/abortable.mjs';
 import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
+import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1624,8 +1625,12 @@ export function createCopilotRunner({
           skipPermission: true,
           defer: 'never',
           handler: async (args) => {
-            const res = await spec.execute(args || {});
-            return typeof res === 'string' ? res : JSON.stringify(res);
+            try {
+              const res = await spec.execute(args || {});
+              return typeof res === 'string' ? res : JSON.stringify(res);
+            } catch (err) {
+              return formatHubToolError(err);
+            }
           },
         }))
         : [];

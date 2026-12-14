@@ -81,7 +81,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.87',
+    version = '0.2.88',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -2401,6 +2401,7 @@ export class WebAgentHubBridge {
     modelOverride = '',
     reasoningEffort = '',
     idempotencyKey = '',
+    submitDispatch,
     followup = null,
     followupOf = null,
     wakeOnTerminal = false,
@@ -2436,7 +2437,8 @@ export class WebAgentHubBridge {
       ...(followupOf && typeof followupOf === 'object' ? { followupOf } : {}),
       ...(wakeOnTerminal === true ? { wakeOnTerminal: true } : {}),
     };
-    const res = await this._hubApiRequest('POST', `/api/sessions/${encodeURIComponent(sid)}/work-orders`, body);
+    const send = (requestBody) => this._hubApiRequest('POST', `/api/sessions/${encodeURIComponent(sid)}/work-orders`, requestBody);
+    const res = await (submitDispatch ? submitDispatch(sid, body, send) : send(body));
     return {
       ok: res.ok,
       httpStatus: res.httpStatus,
@@ -2822,7 +2824,7 @@ export class WebAgentHubBridge {
     };
   }
 
-  buildSuperMasterToolSpecs({ sessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null } = {}) {
+  buildSuperMasterToolSpecs({ sessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null, submitDispatch } = {}) {
     const smSid = String(sessionId || '').trim();
     const srcMsgId = String(sourceMessageId || '').trim();
     const notify = (label) => {
@@ -2981,6 +2983,7 @@ export class WebAgentHubBridge {
             modelOverride: args.modelOverride || '',
             reasoningEffort: args.reasoningEffort || '',
             idempotencyKey: args.idempotencyKey || '',
+            submitDispatch,
             followup: args.followup || null,
             followupOf: args.followupOf || null,
             wakeOnTerminal: Boolean(args.wakeOnTerminal),
@@ -4499,7 +4502,7 @@ export class WebAgentHubBridge {
     });
   }
 
-  _publishToolProgress(sessionId, turnId, label, metadata = {}, lifecycle) {
+  _publishToolProgress(sessionId, turnId, label, metadata = {}, lifecycle, { recordActivity = true } = {}) {
     const text = summarizeToolLabel(label);
     if (!text) return;
     let running = metadata && metadata.participantId
@@ -4517,9 +4520,11 @@ export class WebAgentHubBridge {
     let trace = { traceRevision: 0 };
     if (running && running.turnId === turnId) {
       running.tool = text;
-      running.lastActivityAt = Date.now();
-      const activeTurn = this.activeTurns.get(turnId);
-      if (activeTurn) activeTurn.lastActivityAt = running.lastActivityAt;
+      if (recordActivity) {
+        running.lastActivityAt = Date.now();
+        const activeTurn = this.activeTurns.get(turnId);
+        if (activeTurn) activeTurn.lastActivityAt = running.lastActivityAt;
+      }
       const step = running.trace.record(lifecycle);
       trace = { ...running.trace.summary(), traceStartedAt: running.startedAt, ...(step ? { step } : {}) };
     }
@@ -4533,10 +4538,11 @@ export class WebAgentHubBridge {
     const startedAt = Date.now();
     const interactiveWrap = isInteractiveSuperMaster(env.payload) ? createInteractiveWrap({
       turnId: env.turnId,
+      sessionId: env.sessionId,
       signal: abortController.signal,
       queueGraceMs: this.interactiveQueueGraceMs,
       onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
-        participantId ? { participantId } : {}),
+        participantId ? { participantId } : {}, undefined, { recordActivity: false }),
     }) : undefined;
     const acceptsQueuePressure = env[TRUSTED_PRESSURE_START] === true;
     if (acceptsQueuePressure) interactiveWrap?.updateQueuePressure(env.turnId, env.payload.queuePressure);
@@ -4768,6 +4774,7 @@ export class WebAgentHubBridge {
         ? [
           ...this.buildSuperMasterToolSpecs({
             sessionId,
+            submitDispatch: interactiveWrap?.submitDispatch,
             sourceMessageId: String(payload.sourceMessageId || '').trim(),
             onTool: emitTool,
             onDelegatedEffort: recordDelegatedEffort,

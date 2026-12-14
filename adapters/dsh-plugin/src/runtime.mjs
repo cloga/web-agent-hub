@@ -4,9 +4,10 @@ import { withAbortSignal } from '../../shared/abortable.mjs';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
+import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.87';
+export const RUNTIME_VERSION = '0.2.88';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -497,13 +498,21 @@ export function createCordisRunner(ctx) {
             const active = activeByDshSession.get(dshSessionId);
             if (active && isRestrictedToolMode(active)
               && (active.executionMode === 'no_tools' || !isToolAllowedUnderLocalEditPolicy(toolName, 'readonly'))) {
-              throw new Error('Read-only policy denied this tool. Continue using read-only tools.');
+              return JSON.stringify({
+                ok: false,
+                code: 'READONLY_POLICY_DENIED',
+                error: 'Read-only policy denied this tool. Continue using read-only tools.',
+              });
             }
             const liveSpec = (!turnBound && active && Array.isArray(active.hubTools)
               ? active.hubTools.find((t) => t && t.name === toolName)
               : null) || spec;
-            const res = await liveSpec.execute(args || {});
-            return typeof res === 'string' ? res : JSON.stringify(res);
+            try {
+              const res = await liveSpec.execute(args || {});
+              return typeof res === 'string' ? res : JSON.stringify(res);
+            } catch (err) {
+              return formatHubToolError(err);
+            }
           },
         });
         registered.set(toolName, { dispose, turnBound });
