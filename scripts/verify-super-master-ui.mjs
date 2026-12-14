@@ -51,7 +51,7 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
     const initial = await evaluate(`(() => {
       const card = document.querySelector('.sm-collab-card');
       return { summaries: document.querySelectorAll('.sm-collab-summary').length, open: card.open,
-        legacyErrors: (card.textContent.match(/Super Master overall query deadline exceeded\\./g) || []).length,
+        legacyErrors: card.textContent.split('Super Master overall query deadline exceeded.').length - 1,
         timeoutReasons: card.querySelectorAll('.sm-source-empty.is-err').length,
         unknown: card.textContent.includes('执行状态未知'),
         offline: card.textContent.includes('离线'),
