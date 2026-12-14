@@ -104,6 +104,7 @@ function messageExecutionMeta(message) {
   return {
     ...(message.role === 'assistant' && /^node-[a-f0-9]{10}$/.test(message.executionNode)
       ? { executionNode: message.executionNode } : {}),
+    ...(message.executionReportedModel ? { executionReportedModel: message.executionReportedModel } : {}),
     ...(typeof message.durationMs === 'number' && Number.isFinite(message.durationMs)
       && message.durationMs >= 0 && message.durationMs <= 86400000
       ? { durationMs: Math.round(message.durationMs) } : {}),

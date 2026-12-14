@@ -113,7 +113,7 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
       turnId: legacyRunner?.turnId || node.turnId,
       activeAppendId: legacyRunner?.appendId || '',
       completedAt: legacyRunner ? node.completedAt : outcome.completedAt,
-      effectiveModel: message.effectiveModel || node.effectiveModel || '',
+      effectiveModel: message.executionReportedModel || message.effectiveModel || node.effectiveModel || '',
       latestAppendPreview: outcome.resultPreview,
       error: legacyRunner ? '' : outcome.error,
     };

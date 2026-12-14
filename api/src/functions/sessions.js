@@ -1352,6 +1352,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   } else if (!isRoom && session.workOrderId && session.workOrderRoomId) {
     message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
+      executionReportedModel: modelId(body.effectiveModel),
     }, persistedMessage, immutableReplyOptions);
     if (immutableReplyOptions.insertOnly && message.messageId === messageId && !matchesRecordedReply(message)) {
       return recordedReplyConflict;
