@@ -14,6 +14,7 @@ const {
   sessionGroup,
 } = require('./protocol');
 const { isWorkOrderTimeout } = require('./superMaster');
+const { reopenRefusedTimeoutContinuation } = require('./superMasterTimeout');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, hasLeadTriageHandbackIntent,
   hasAutonomyExhaustionSignal } = require('./leadTriage');
 const {
@@ -772,7 +773,9 @@ function createRoomBatchReconciler({
               }
             };
             if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
-            if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
+            if (next.continuationModelRefusal && next.verificationStatus === 'model_pending') {
+              await reopenRefusedTimeoutContinuation(store, next);
+            } else if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
               await wakeTriage(store, next);
             } else if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
               // Only retry handbacks recorded by this flow; legacy rows are scan-only.

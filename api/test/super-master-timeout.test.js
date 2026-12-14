@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { MemoryStore } = require('../src/lib/store');
 const { isWorkOrderTimeout } = require('../src/lib/superMaster');
-const { recoverTimedOutWorkOrder } = require('../src/lib/superMasterTimeout');
+const { recoverTimedOutWorkOrder, reopenRefusedTimeoutContinuation } = require('../src/lib/superMasterTimeout');
 const { createSuperMasterVerificationHandlers } = require('../src/lib/superMasterVerificationHandlers');
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
 
@@ -109,6 +109,44 @@ test('concurrent sweeps consume one durable root budget and dispatch once', asyn
   const f = await fixture();
   await Promise.all([f.run(), f.run(), f.run()]);
   assert.equal(f.calls.length, 1);
+});
+
+test('a descendant timeout refund repairs a partial root/source write without charging or reopening twice', async (t) => {
+  const { store, workOrder } = await fixture();
+  const root = { roomId: 'sm', workOrderId: 'original' };
+  const source = { roomId: 'sm', workOrderId: 'source' };
+  const replacement = { roomId: 'sm', workOrderId: 'replacement' };
+  const dispatchKey = 'timeout_bound';
+  const targetHostId = 'healthy';
+  const archivedAt = new Date().toISOString();
+  await store.mutateWorkOrder(root.roomId, root.workOrderId, () => ({ patch: {
+    timeoutContinuation: { source, replacement, dispatchKey, targetHostId, count: 1, state: 'dispatched' },
+  } }));
+  await store.createWorkOrder(source.roomId, {
+    ...workOrder, ...source, pivotRoot: root, continuationOf: root, supersededBy: replacement,
+    archivedAt, supersededAt: archivedAt, verificationStatus: 'superseded',
+    continuationReservation: { key: `timeout_continuation:${dispatchKey}`, replacement },
+  });
+  const child = await store.createWorkOrder(replacement.roomId, {
+    ...replacement, status: 'failed', verificationStatus: 'model_pending', continuationOf: source,
+    automationMeta: { kind: 'timeout_continuation', source, root, dispatchKey },
+    nodes: { healthy: { hostId: targetHostId, status: 'failed', execSessionId: 'execution', turnId: 'refused' } },
+    continuationModelRefusal: { hostId: targetHostId, sessionId: 'execution', turnId: 'refused' },
+  });
+  const mutate = store.mutateWorkOrder.bind(store);
+  let interrupted = false;
+  t.mock.method(store, 'mutateWorkOrder', (...args) => {
+    if (args[1] === source.workOrderId && !interrupted) {
+      interrupted = true;
+      throw new Error('injected source write interruption');
+    }
+    return mutate(...args);
+  });
+  await assert.rejects(reopenRefusedTimeoutContinuation(store, child), /source write interruption/);
+  assert.equal((await store.getWorkOrder(root.roomId, root.workOrderId)).timeoutContinuation.count, 0);
+  assert.deepEqual((await store.getWorkOrder(source.roomId, source.workOrderId)).supersededBy, replacement);
+  assert.equal((await reopenRefusedTimeoutContinuation(store, child)).supersededBy, null);
+  assert.equal(await reopenRefusedTimeoutContinuation(store, child), null);
 });
 
 test('timeout continuation skips unsupported hosts and reselects only after proven pre-enqueue refusal', async () => {

@@ -168,7 +168,7 @@ async function fixture(t, adapterType = 'copilot-cli') {
   }));
   const hosts = ['sm-host', 'worker', 'reviewer'].map((hostId) => ({
     hostId, displayName: hostId, adapterType: hostId === 'reviewer' ? 'copilot-cli' : adapterType,
-    online: true, activeTurnsCount: hostId === 'sm-host' ? 1 : 0,
+    online: true, targetModelPreflight: true, activeTurnsCount: hostId === 'sm-host' ? 1 : 0,
   }));
   const dispatched = [], sent = [];
   const start = (overrides = {}) => verifier.startIsolatedVerification({
@@ -476,10 +476,29 @@ test('verification packet uses latest terminal append, bounded rejection evidenc
   assert.ok(!JSON.stringify(packet).includes(PRIVATE_HISTORY));
 });
 
+test('fresh verifier selection skips an incapable heartbeat, but an ambiguous run stays pinned', async (t) => {
+  const f = await fixture(t);
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: true });
+  await f.store.upsertHost({ hostId: 'reviewer', targetModelPreflight: false, activeTurnsCount: 0 });
+  await f.store.upsertHost({ hostId: 'sm-host', targetModelPreflight: true, activeTurnsCount: 3 });
+  const original = await sessions.triggerSuperMasterWorkOrderVerification(f.store, f.workOrder.roomId, f.workOrder);
+  assert.equal(original.verifierSession?.hostId, 'sm-host');
+  await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+    patch: { verificationStatus: 'preparing', verificationLeaseUntil: new Date(0).toISOString() },
+  }));
+  await f.store.upsertHost({ hostId: 'reviewer', targetModelPreflight: true });
+  await f.store.upsertHost({ hostId: 'sm-host', targetModelPreflight: false });
+  await sessions.triggerSuperMasterWorkOrderVerification(f.store, f.workOrder.roomId, f.workOrder);
+  const pending = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+  assert.equal(pending.verifierSessionId, original.verifierSession.sessionId);
+  assert.equal(pending.verifierHostId, 'sm-host');
+  assert.equal(pending.verificationStatus, 'preparing');
+});
+
 test('host selection prioritizes idle independent hosts, with healthy authorized fallback only', () => {
-  const worker = { hostId: 'worker', adapterType: 'copilot-cli', online: true };
-  const parent = { hostId: 'parent', adapterType: 'copilot-cli', online: true, busy: true };
-  const independent = { hostId: 'independent', adapterType: 'copilot-cli', online: true };
+  const worker = { hostId: 'worker', adapterType: 'copilot-cli', online: true, targetModelPreflight: true };
+  const parent = { hostId: 'parent', adapterType: 'copilot-cli', online: true, targetModelPreflight: true, busy: true };
+  const independent = { hostId: 'independent', adapterType: 'copilot-cli', online: true, targetModelPreflight: true };
   const choose = (hosts, preferredHostId = 'parent') => verifier.selectVerifierHost({ workOrder: delivery(), hosts, preferredHostId });
   assert.equal(choose([worker, parent, independent]).hostId, 'independent');
   assert.equal(choose([worker, parent]).hostId, 'parent', 'The parent host is a fallback, not an idle-independent winner');
@@ -493,7 +512,7 @@ test('host selection prioritizes idle independent hosts, with healthy authorized
   ]).hostId, 'parent', 'Different host IDs on the execution machine do not provide isolation');
   for (const patch of [
     { online: false }, { adapterType: 'unknown' }, { capabilities: { readonly: false } },
-    { capabilities: { github: false } }, { health: 'unhealthy' }, { health: 'failed' },
+    { capabilities: { github: false } }, { health: 'unhealthy' }, { health: 'failed' }, { targetModelPreflight: false },
   ]) {
     assert.equal(choose([{ ...independent, ...patch }]), null, JSON.stringify(patch));
   }
@@ -501,9 +520,9 @@ test('host selection prioritizes idle independent hosts, with healthy authorized
 });
 
 test('host selection skips idle preferred DSH hosts without explicit Super Master capability', () => {
-  const copilot = { hostId: 'copilot', adapterType: 'copilot-cli', online: true, activeTurnsCount: 1 };
+  const copilot = { hostId: 'copilot', adapterType: 'copilot-cli', online: true, targetModelPreflight: true, activeTurnsCount: 1 };
   for (const capabilities of [undefined, {}, { superMaster: false }, { superMaster: 'true' }, { superMaster: 1 }]) {
-    const dsh = { hostId: 'example-desktop', adapterType: 'dsh', online: true, activeTurnsCount: 0, capabilities };
+    const dsh = { hostId: 'example-desktop', adapterType: 'dsh', online: true, targetModelPreflight: true, activeTurnsCount: 0, capabilities };
     const choose = (hosts) => verifier.selectVerifierHost({ workOrder: delivery(), hosts, preferredHostId: dsh.hostId });
     assert.equal(choose([dsh, copilot]).hostId, copilot.hostId, `capabilities: ${JSON.stringify(capabilities)}`);
     assert.equal(choose([dsh]), null, 'An unsupported DSH host must not be used as a fallback');
@@ -512,7 +531,7 @@ test('host selection skips idle preferred DSH hosts without explicit Super Maste
 
 test('verifier preserves isolation and capability gates while ranking capacity before host affinity', () => {
   const host = (hostId, activeTurnsCount, maxRecommendedConcurrency) => ({
-    hostId, adapterType: 'copilot-cli', online: true, activeTurnsCount, maxRecommendedConcurrency,
+    hostId, adapterType: 'copilot-cli', online: true, targetModelPreflight: true, activeTurnsCount, maxRecommendedConcurrency,
   });
   const hosts = [host('executor', 0, 4), host('small', 1, 4), host('large', 2, 16), host('full', 4, 4)];
   const choose = (list) => verifier.selectVerifierHost({
@@ -528,17 +547,17 @@ test('verifier preserves isolation and capability gates while ranking capacity b
 
 test('host selection allows DSH hosts only with explicit Super Master capability', () => {
   const dsh = {
-    hostId: 'example-desktop', adapterType: 'dsh', online: true, activeTurnsCount: 0,
+    hostId: 'example-desktop', adapterType: 'dsh', online: true, targetModelPreflight: true, activeTurnsCount: 0,
     capabilities: { superMaster: true, scopedTools: true },
   };
-  const copilot = { hostId: 'copilot', adapterType: 'copilot-cli', online: true, activeTurnsCount: 1 };
+  const copilot = { hostId: 'copilot', adapterType: 'copilot-cli', online: true, targetModelPreflight: true, activeTurnsCount: 1 };
   const choose = (hosts) => verifier.selectVerifierHost({ workOrder: delivery(), hosts, preferredHostId: copilot.hostId });
   assert.equal(choose([dsh, copilot]).hostId, dsh.hostId);
   assert.equal(choose([dsh]).hostId, dsh.hostId);
 });
 
 test('verifiers exclude known missing SDK and unscoped DSH nodes, including fallback', () => {
-  const base = { hostId: 'example-desktop', adapterType: 'copilot-cli', online: true };
+  const base = { hostId: 'example-desktop', adapterType: 'copilot-cli', online: true, targetModelPreflight: true };
   const healthy = { ...base, hostId: 'sdk-host', busy: true, controlPlane: { sdkStatus: 'available' } };
   for (const patch of [
     { sdkAvailable: false }, { readonlyCapable: false },
@@ -1092,6 +1111,51 @@ test('actual continuation creation inherits the consumed root pivot and refuses 
   assert.equal((await dispatch()).jsonBody.code, 'EXECUTION_MODE_ESCALATION_BLOCKED');
 });
 
+test('a late authenticated timeout model refusal reopens the source once and never refunds an uncertain or stale receipt', async (t) => {
+  const f = await fixture(t);
+  for (const hostId of ['worker', 'reviewer']) await f.store.upsertHost({
+    hostId, activeTurnsCount: hostId === 'worker' ? 3 : 0,
+    workspaceTree: [{ workspaceId: 'repo', path: `C:\\repo\\${hostId}`, git: { repo: 'example/project', pushHealth: 'ok' } }],
+  });
+  const { roomId, workOrderId } = f.workOrder;
+  const source = (await f.store.mutateWorkOrder(roomId, workOrderId, (latest) => ({
+    patch: { status: 'failed', taskType: 'implementation',
+      nodes: { worker: { ...latest.nodes.worker, status: 'failed', error: 'SDK timed out after 2400s' } } },
+  }))).workOrder;
+  const launch = () => sessions.triggerSuperMasterWorkOrderVerification(f.store, roomId, source);
+  const first = await launch();
+  const { turnId, execSessionId } = first.replacement.nodes.reviewer;
+  const refuse = (hostId, turn, zeroSideEffect = true) => sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId },
+    params: { sessionId: execSessionId },
+    body: { messageId: `refused_${turn}`, turnId: turn, role: 'system', status: 'failed', failurePhase: 'model_pending',
+      zeroSideEffect, content: 'No eligible model.' },
+  }));
+  const getSource = () => f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal((await refuse('worker', turnId)).status, 403);
+  await refuse('reviewer', 'wrong_turn');
+  assert.equal((await getSource()).timeoutContinuation.count, 1);
+  await refuse('reviewer', turnId);
+  const opened = await getSource();
+  assert.equal(opened.timeoutContinuation.count, 0);
+  assert.ok(!opened.supersededBy);
+  assert.ok(!opened.archivedAt);
+  assert.equal(await f.store.getPendingTurn('reviewer', turnId), null);
+  const second = await launch();
+  assert.notEqual(second.replacement.workOrderId, first.replacement.workOrderId);
+  await refuse('reviewer', turnId);
+  assert.equal((await getSource()).timeoutContinuation.count, 1);
+  assert.equal((await getSource()).supersededBy.workOrderId, second.replacement.workOrderId);
+  const next = second.replacement.nodes.reviewer;
+  await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'reviewer' },
+    params: { sessionId: next.execSessionId },
+    body: { turnId: next.turnId, role: 'system', status: 'failed', failurePhase: 'model_pending', zeroSideEffect: false, content: 'Unconfirmed.' },
+  }));
+  assert.equal((await getSource()).timeoutContinuation.count, 1);
+  assert.equal((await getSource()).supersededBy.workOrderId, second.replacement.workOrderId);
+});
+
 for (const adapterType of ['copilot-cli', 'dsh']) {
   test(`SDK timeout automatically continues once through real dispatch gates on ${adapterType}`, async (t) => {
     const f = await fixture(t, adapterType);
@@ -1558,7 +1622,9 @@ test('lead reassignment holds the reservation against same-room manual continuat
 
 for (const ackedBeforeRetry of [false, true]) test(`manual continuation resumes the same IDs after ${ackedBeforeRetry ? 'acknowledged delivery' : 'failed enqueue'}`, async (t) => {
   const f = await fixture(t);
-  await f.store.upsertHost({ hostId: 'reviewer', workspaceTree: [{
+  const reviewer = await f.store.getAgentNode('reviewer');
+  await f.store.saveAgentNode({ ...reviewer, adapterType: 'dsh' });
+  await f.store.upsertHost({ hostId: 'reviewer', adapterType: 'dsh', targetModelPreflight: false, workspaceTree: [{
     workspaceId: 'repo', path: 'C:\\work\\repo', git: { repo: 'example/project' },
   }] });
   const source = { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId };
@@ -1594,7 +1660,10 @@ for (const ackedBeforeRetry of [false, true]) test(`manual continuation resumes 
   const replay = await attempt();
   assert.equal(replay.status, 200);
   assert.equal(replay.jsonBody.workOrder.workOrderId, children[0].workOrderId);
+  assert.equal(replay.jsonBody.workOrder.configSnapshot.nodes.reviewer.adapterType, 'dsh');
+  assert.equal(replay.jsonBody.workOrder.configSnapshot.executionMode, 'autopilot');
   assert.equal(Boolean(await f.store.getPendingTurn('reviewer', node.turnId)), !ackedBeforeRetry);
+  if (!ackedBeforeRetry) assert.equal((await f.store.getPendingTurn('reviewer', node.turnId)).envelope.payload.roleModelIntent, undefined);
   assert.equal((await attempt()).status, 200);
   assert.deepEqual(f.network.filter(({ envelope }) => envelope.type === 'turn.start')
     .map(({ envelope }) => [envelope.sessionId, envelope.turnId]), ackedBeforeRetry ? [] : [[node.execSessionId, node.turnId]]);

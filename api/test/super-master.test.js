@@ -1434,6 +1434,28 @@ async function createAskFixture(t, targets) {
   return { store, cookie, session, ask, reply };
 }
 
+test('authenticated failed asks retain requested and selected models but not unconfirmed effective models', async (t) => {
+  const { store, cookie, ask, reply } = await createAskFixture(t, ['sm', 'worker']);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  const result = await ask({ targets: ['worker'], async: true, overallTimeoutMs: 3000 });
+  assert.equal(result.status, 200);
+  const { runId } = result.jsonBody;
+  assert.equal((await reply(runId, 'worker', {
+    status: 'error', failurePhase: 'model_pending', zeroSideEffect: true,
+    requestedModel: 'auto', selectedModel: 'provider/model', effectiveModel: 'unconfirmed-model',
+  })).status, 200);
+  const response = await handleSuperMasterRunGet(makeReq({ headers: { cookie }, params: { runId } }));
+  assert.equal(response.status, 200);
+  const saved = await store.getSuperMasterRun(runId);
+  for (const [receipt] of [saved.results, response.jsonBody.run.results]) {
+    assert.equal(receipt.failurePhase, 'model_pending');
+    assert.equal(receipt.zeroSideEffect, true);
+    assert.equal(receipt.requestedModel, 'auto');
+    assert.equal(receipt.selectedModel, 'provider/model');
+    assert.equal(receipt.effectiveModel, undefined);
+  }
+});
+
 test('source attempts bind the exact target and accept only claimed, host-confirmed terminal evidence', async (t) => {
   const { store, cookie, session, ask, reply } = await createAskFixture(t, ['sm', 'worker', 'legacy']);
   const runtimeId = 'c41b5dd6-70b1-42ba-8e88-9abc5b334591';

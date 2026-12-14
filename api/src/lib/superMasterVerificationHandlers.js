@@ -351,7 +351,10 @@ function createSuperMasterVerificationHandlers({
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       const hosts = Array.from(hostMap.values()).filter((h) => (
         canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)
-      )).map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));
+      )).map((h) => ({
+        ...mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member),
+        targetModelPreflight: h.targetModelPreflight === true,
+      }));
       return startIsolatedVerification({
         store, roomId, workOrder, smSession, policy, hosts, member,
         dispatch: (s, h, envelope, options) => dispatchTurnStartReliably(s, h, envelope, { ...options, requireDurability: true }), send: sendToGroup,

@@ -146,6 +146,7 @@ const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
+const { reopenRefusedTimeoutContinuation } = require('../lib/superMasterTimeout');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
   LEAD_TRIAGE_INCOMPLETE, leadContinuationAuthorized, isLeadTriageHandbackMessage,
   authorizeLeadTriageHandback, parkLeadTriageModelRefusal } = require('../lib/leadTriage');
@@ -1431,7 +1432,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
             });
           }
         } else if (isFollowupWakeMessage(source)) {
-          await reconcileFollowupTurnCompleted(store, ref, sessionId, body.turnId, message);
+          await reconcileFollowupTurnCompleted(store, ref, sessionId, body.turnId, message, hostAuth.hostId);
         } else {
           await reconcileSerialVerification(store, ref, sessionId, body.turnId, message);
         }
@@ -2123,7 +2124,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           turnId: legacyPromotion ? promotedAppend.turnId : node.turnId,
           activeAppendId: legacyPromotion ? promotedAppend.appendId : '',
           completedAt: nowIso,
-          effectiveModel: body.effectiveModel ? String(body.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
+          effectiveModel: !legacyPromotion && !modelNotAdmitted && body.turnId && body.turnId === node.turnId && message.modelConfirmed === true
+            ? String(message.effectiveModel || '').slice(0, 129) : '',
           resultPreview: isFailureReply ? '' : content.trim().slice(0, 2400),
           error: terminalError,
           ...(modelNotAdmitted && node.retryAttemptCharged ? { attempt: Math.max(1, Number(node.attempt || 1) - 1) } : {}),
@@ -2141,6 +2143,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
             ...(appends.length > 0 ? { appends } : {}),
             status: nextStatus,
             ...(modelNotAdmitted ? { verificationStatus: 'model_pending', verificationEvidence: terminalError } : {}),
+            ...(modelNotAdmitted && latest.automationMeta?.kind === 'timeout_continuation'
+              ? { continuationModelRefusal: { hostId: hostAuth.hostId, sessionId, turnId: body.turnId } } : {}),
             ...(shouldPostSummary ? { summaryAttempt: batchAttempt } : {}),
           },
           result: { shouldPostSummary, modelNotAdmitted },
@@ -2149,6 +2153,12 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     );
 
     if (updatedWo) {
+      const refusal = updatedWo.continuationModelRefusal;
+      if (refusal?.turnId === body.turnId && refusal.sessionId === sessionId && refusal.hostId === hostAuth.hostId
+        && message.role === 'system' && message.status === 'failed' && message.failurePhase === 'model_pending'
+        && message.zeroSideEffect === true) {
+        await reopenRefusedTimeoutContinuation(store, updatedWo);
+      }
       await sendToGroup({
         group: sessionGroup(session.workOrderRoomId),
         message: buildEnvelope(
@@ -2172,6 +2182,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       }
       if (
         updatedWo.dispatchedBySuperMasterSessionId
+        && updatedWo.verificationStatus !== 'model_pending'
         && !woResult?.modelNotAdmitted
         && updatedWo.status !== WORK_ORDER_NODE_STATUSES.RUNNING
       ) {
@@ -4611,7 +4622,8 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
           ...(contEffort ? { reasoningEffort: contEffort } : {}),
-          ...roleModelRequirements('dispatch_task', { reasoningEffort: contEffort || 'xhigh' }),
+          ...(node.gatedModel || actor.delegatedBySuperMaster
+            ? roleModelRequirements('dispatch_task', { reasoningEffort: contEffort || 'xhigh' }) : {}),
           reportFailureToHub: true, member: memberPayload,
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
@@ -4731,7 +4743,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       if (!await canAccessContinuation(store, member, continuationOf, continuationRoot,
         { ...nodeSnap, kind: 'direct' }, nodeMap)) return continuationForbidden;
     }
-    if ((actor.delegatedBySuperMaster || continuationOf) && perm.allowed && online && wsCheck.ready
+    if (actor.delegatedBySuperMaster && perm.allowed && online && wsCheck.ready
       && hostRecord?.targetModelPreflight !== true) {
       return targetModelPending(hid, Boolean(automaticActor && continuationOf && !continuationSource.continuationReservation));
     }
@@ -4854,7 +4866,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       workspaceTitle: nodeSnap.workspaceTitle,
       workspacePath: nodeSnap.workspacePath,
       execSessionId: execSession.sessionId,
-      ...((actor.delegatedBySuperMaster || continuationOf) ? { gatedModel: true } : {}),
+      ...(actor.delegatedBySuperMaster ? { gatedModel: true } : {}),
       turnId,
       attempt: 1,
       status: WORK_ORDER_NODE_STATUSES.RUNNING,
@@ -5527,6 +5539,7 @@ async function handleRetryWorkOrder(request) {
           ...prev,
           execSessionId: plan.execSessionId,
           turnId: plan.turnId,
+          effectiveModel: '',
           workspaceTitle: plan.workspaceTitle || prev.workspaceTitle,
           workspacePath: plan.workspacePath || prev.workspacePath,
           attempt: Number(prev.attempt || 1) + 1,

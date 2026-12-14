@@ -836,11 +836,17 @@ async function wakeWorkOrderFollowup({
   const messageId = `m_followup_${hash}`;
   const turnId = `t_followup_${hash}`;
   const ownsLease = (current) => current?.followupHook?.status === FOLLOWUP_STATUSES.WAKE_PENDING
-    && current.followupHook.wakeLeaseUntil === leaseUntil;
+    && current.followupHook.wakeLeaseUntil === leaseUntil && current.followupHook.followupId === hook.followupId
+    && current.followupHook.wakeEventKey === hook.wakeEventKey
+    && Number(current.followupHook.wakeAttempts || 0) + 1 === nextAttempt;
+  const ownsBinding = (current) => current?.followupHook?.status === FOLLOWUP_STATUSES.ENQUEUED
+    && current.followupHook.followupId === hook.followupId && current.followupHook.wakeAttempts === nextAttempt
+    && current.followupHook.wakeTurnId === turnId && current.followupHook.wakeHostId === parent.hostId
+    && current.followupHook.wakeSessionId === parent.sessionId;
 
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
-    if (!ownsLease(current) || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current)
+    if ((!ownsLease(current) && !ownsBinding(current)) || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current)
       || (Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     const resolved = await resolveFollowupOwnerSession(store, current);
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
@@ -874,21 +880,15 @@ async function wakeWorkOrderFollowup({
       return { saved };
     }
     const activate = async (trigger) => {
-      if (!(await authorizeDispatch())) return null;
+      if (!(await authorizeDispatch())) return false;
       await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
-      const saved = await recordEnqueued(new Date().toISOString());
-      if (!saved.result) {
-        await store.mutateSession(parent.sessionId, (session) => {
-          const { [turnId]: queued, ...queueActiveTurns } = session.queueActiveTurns || {};
-          const { [turnId]: active, ...superMasterActiveTurns } = session.superMasterActiveTurns || {};
-          return queued || active ? { patch: { queueActiveTurns, superMasterActiveTurns } } : { abort: true };
-        });
-      }
-      return saved;
+      return true;
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
     if (existingTrigger && await store.getPendingTurn(parent.hostId, turnId)) {
-      return { saved: await activate(existingTrigger) };
+      const saved = await recordEnqueued(new Date().toISOString());
+      if (saved.result) await activate(existingTrigger);
+      return { saved };
     }
     const context = await buildRunnerContext(runner, { prepareCheckpoint: true });
     if (!context || !(await authorizeDispatch())) return {};
@@ -986,20 +986,24 @@ async function wakeWorkOrderFollowup({
     });
     envelope.payload.queueBinding = require('./sessionQueue').queueRoutingBinding(runner, envelope);
 
-    let saved;
+    if (!(await authorizeDispatch())) return {};
+    const boundAt = new Date().toISOString();
+    const saved = await recordEnqueued(boundAt);
+    if (!saved.result) return { saved };
     const delivery = await dispatch(store, parent.hostId, envelope, {
       requireDurability: true,
       authorizeDispatch,
       registerActive: false,
-      beforeSend: async () => {
-        saved = await activate(trigger);
-        return Boolean(saved?.result);
-      },
+      beforeSend: () => activate(trigger),
     });
-    if (!saved && delivery?.reason !== 'already_delivered' && await store.getPendingTurn(parent.hostId, turnId)) {
-      saved = await activate(trigger);
+    if (delivery?.definiteNoSend === true && !delivery.pollable) {
+      const released = await store.mutateWorkOrder(roomId, workOrderId, (latest) => (
+        ownsBinding(latest) && latest.followupHook.updatedAt === boundAt
+          ? { patch: { followupHook: { ...curHook, wakeLeaseUntil: 0 } }, result: true } : { abort: true }
+      ));
+      return { saved: released };
     }
-    return { saved };
+    return { saved: { ...saved, workOrder: await store.getWorkOrder(roomId, workOrderId) } };
   }, { waitMs: 5000 });
 
   if (delivered?.result) return delivered.workOrder;
@@ -1009,7 +1013,7 @@ async function wakeWorkOrderFollowup({
   return released.workOrder;
 }
 
-async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, message = {}) {
+async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, message = {}, hostId) {
   if (!meta?.roomId || !meta?.workOrderId) return null;
   const nowIso = new Date().toISOString();
   const modelDenied = message.status === 'failed' && message.failurePhase === 'model_pending';
@@ -1024,7 +1028,8 @@ async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, me
       const cur = latest.followupHook;
       if (cur?.status !== FOLLOWUP_STATUSES.ENQUEUED) return { abort: true };
       if (target.followupId && cur.followupId !== target.followupId) return { abort: true };
-      if (!turnId || cur.wakeTurnId !== turnId || cur.wakeSessionId !== sessionId) return { abort: true };
+      if (!turnId || cur.wakeTurnId !== turnId || cur.wakeSessionId !== sessionId
+        || (hostId && cur.wakeHostId !== hostId) || (zeroSend && !hostId)) return { abort: true };
       const status = modelDenied ? FOLLOWUP_STATUSES.MODEL_PENDING : FOLLOWUP_STATUSES.RECEIVED;
       const reason = zeroSend ? 'model_preflight_rejected'
         : modelDenied ? 'model_preflight_unconfirmed_no_replay'
@@ -1061,7 +1066,7 @@ async function reconcileRecordedFollowupWake(store, order) {
   if (!message || message.turnId !== hook.wakeTurnId) return order;
   return reconcileFollowupTurnCompleted(store, {
     roomId: order.roomId, workOrderId: order.workOrderId, followupId: hook.followupId,
-  }, hook.wakeSessionId, hook.wakeTurnId, message);
+  }, hook.wakeSessionId, hook.wakeTurnId, message, done.hostId);
 }
 
 async function reconcileWorkOrderFollowup({

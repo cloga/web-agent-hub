@@ -442,7 +442,7 @@ test('Golden Eval [Critic-Hardening]: refactor strict gate, XML closing-tag esca
       policy: { reasoningEffort: 'auto', verificationMode: 'strict' },
       hosts: [
         { hostId: 'host-exec', online: true, machine: 'M1', adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true, readonlyCapable: true } },
-        { hostId: 'host-ver', online: true, machine: 'M2', adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true, readonlyCapable: true } },
+        { hostId: 'host-ver', online: true, machine: 'M2', adapterType: 'copilot-cli', targetModelPreflight: true, controlPlane: { sdkAvailable: true, readonlyCapable: true } },
       ],
       member: { memberId: 'owner', displayName: 'Owner', role: 'owner' },
       dispatch: async (_st, _hid, env) => { dispatchedEnvelopes.push(env); return { sent: true }; },

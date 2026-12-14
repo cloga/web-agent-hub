@@ -240,6 +240,49 @@ test('AC2: synthetic A->B with no new user message & browser closed wakes Super 
   });
 });
 
+test('single wake binds before enqueue and keeps a pollable authorization refusal pinned across host switch', async (t) => {
+  for (const pollable of [true, false]) await t.test(pollable ? 'pollable' : 'definite refusal', async () => {
+    const { store, sm, order } = await seedFixture();
+    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      precondition: { kind: 'verified' }, nextGoal: 'Reconcile once',
+      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId,
+    });
+    await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({
+      patch: { status: 'completed', verificationStatus: 'verified', verificationRunId: 'v1' },
+    }));
+    const marked = await markFollowupWakePending(store, sm.sessionId, order.workOrderId, {});
+    let delivery;
+    const options = { store, order: marked.workOrder, authorizeRunner: async () => true, buildRunnerContext: makeRunnerContext(sm),
+      dispatch: async (s, hostId, envelope, opts) => {
+        assert.equal(await opts.authorizeDispatch(), true);
+        const hook = (await store.getWorkOrder(sm.sessionId, order.workOrderId)).followupHook;
+        if (pollable) {
+          delivery = hook;
+          await s.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+          await s.updateSession(sm.sessionId, { hostId: 'other' });
+          assert.equal(await opts.authorizeDispatch(), false);
+          return { sent: false, reason: 'already_delivered', pollable: true };
+        }
+        return { sent: false, reason: 'already_delivered', definiteNoSend: true };
+      },
+    };
+    const current = await wakeWorkOrderFollowup(options);
+    if (pollable) {
+      assert.equal(delivery.wakeAttempts, 1);
+      assert.equal(current.followupHook.wakeHostId, sm.hostId);
+      assert.equal(current.followupHook.wakeTurnId, delivery.wakeTurnId);
+      assert.equal((await store.listPendingTurns(sm.hostId)).length, 1);
+      await store.upsertHost({ hostId: 'other', targetModelPreflight: true });
+      await wakeWorkOrderFollowup({ ...options, order: current, dispatch: () => assert.fail('Must not reissue a pollable wake') });
+      assert.deepEqual(await store.listPendingTurns('other'), []);
+    } else {
+      assert.equal(current.followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+      assert.equal(current.followupHook.wakeAttempts, 0);
+      assert.equal(current.followupHook.wakeTurnId, '');
+    }
+  });
+});
+
 test('model preflight rejection parks only the bound wake and refunds it exactly once across recovery', async () => {
   const { store, sm, order } = await seedFixture();
   await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({
@@ -271,8 +314,9 @@ test('model preflight rejection parks only the bound wake and refunds it exactly
   const meta = { roomId: sm.sessionId, workOrderId: order.workOrderId, followupId: hook.followupId };
   const receipt = { messageId: 'm_model_denied', role: 'assistant', status: 'failed', failurePhase: 'model_pending', zeroSideEffect: true };
 
-  await reconcileFollowupTurnCompleted(store, meta, sm.sessionId, 'other-turn', receipt);
-  await reconcileFollowupTurnCompleted(store, meta, 'other-session', hook.wakeTurnId, receipt);
+  await reconcileFollowupTurnCompleted(store, meta, sm.sessionId, 'other-turn', receipt, sm.hostId);
+  await reconcileFollowupTurnCompleted(store, meta, 'other-session', hook.wakeTurnId, receipt, sm.hostId);
+  await reconcileFollowupTurnCompleted(store, meta, sm.sessionId, hook.wakeTurnId, receipt, 'wrong-host');
   assert.equal((await store.getWorkOrder(sm.sessionId, order.workOrderId)).followupHook.wakeAttempts, 1);
 
   await store.appendMessage(sm.sessionId, { ...receipt, turnId: hook.wakeTurnId, content: 'No verified model' });
@@ -286,7 +330,7 @@ test('model preflight rejection parks only the bound wake and refunds it exactly
   assert.equal(parked.followupHook.status, 'model_pending');
   assert.equal(parked.followupHook.wakeAttempts, 0);
   assert.equal(parked.followupHook.wakeTurnId, hook.wakeTurnId);
-  await Promise.all([1, 2].map(() => reconcileFollowupTurnCompleted(store, meta, sm.sessionId, hook.wakeTurnId, receipt)));
+  await Promise.all([1, 2].map(() => reconcileFollowupTurnCompleted(store, meta, sm.sessionId, hook.wakeTurnId, receipt, sm.hostId)));
   const staleRecovery = await markFollowupWakePending(store, sm.sessionId, order.workOrderId, {
     eventKey: `${eventKey}:retry`, trigger: 'missed_enqueue_recovery',
   });

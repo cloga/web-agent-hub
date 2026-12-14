@@ -394,6 +394,7 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
 
 function selectVerifierHost({ workOrder, hosts, preferredHostId }) {
   const eligible = hosts.filter((h) => h.online === true
+    && h.targetModelPreflight === true
     && isHostExecutionHealthy(h, { requireSdk: true })
     && (h.adapterType === 'copilot-cli' || h.capabilities?.superMaster === true)
     && resolveReadonlyCapability(h).readonlyCapable !== false
@@ -597,6 +598,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     const routeHost = offlineExecution ? null : recovering
       ? selectVerifierHost({ workOrder: latest, hosts: hosts.filter((h) => h.hostId === latest.verifierHostId) })
       : host;
+    if (recovering && !routeHost) return { abort: true };
     const reason = offlineExecution ? '执行节点离线，请检查同仓库的其他节点。' : '没有在线且具备授权的验收节点。';
     const triage = routeHost ? null : planLeadTriage(latest, { failureKey: `verify-route:${deliveryKey}`, reason });
     if (!routeHost && !triage) return { abort: true };

@@ -1005,6 +1005,7 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
           turnId: woAfterRetry.nodes['node-off'].turnId,
           content: '状态：完成\n恢复上线后回传最终结果。\n证据：测试全部通过',
           effectiveModel: 'gpt-5.4',
+          modelConfirmed: true,
         },
       }),
     );
@@ -1014,6 +1015,7 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
     );
     const woHealed = listAfterHeal.jsonBody.workOrders.find((w) => w.workOrderId === offlineWo.workOrderId);
     assert.equal(woHealed.nodes['node-off'].status, 'completed');
+    assert.equal(woHealed.nodes['node-off'].effectiveModel, 'gpt-5.4');
     assert.match(woHealed.nodes['node-off'].resultPreview, /恢复上线后回传最终结果/);
 
     // 6. Legacy multi-node work order remains readable and supports partial retry preserving completed nodes
@@ -1051,7 +1053,7 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
       },
       nodes: {
         'node-ok': { hostId: 'node-ok', displayName: '家里 DSH 助手', status: 'completed', attempt: 1, resultPreview: '已完成' },
-        'node-off': { hostId: 'node-off', displayName: '离线节点', status: 'failed', attempt: 1, error: '临时失败' },
+        'node-off': { hostId: 'node-off', displayName: '离线节点', status: 'failed', attempt: 1, error: '临时失败', effectiveModel: 'old-model' },
       },
       batchAttempt: 1,
       summaryAttempt: 1,
@@ -1074,6 +1076,16 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
     assert.equal(legacyRetryRes.jsonBody.workOrder.nodes['node-ok'].attempt, 1);
     assert.equal(legacyRetryRes.jsonBody.workOrder.nodes['node-off'].status, 'running');
     assert.equal(legacyRetryRes.jsonBody.workOrder.nodes['node-off'].attempt, 2);
+    const retryNode = legacyRetryRes.jsonBody.workOrder.nodes['node-off'];
+    assert.equal(retryNode.effectiveModel, '');
+    const receipt = (turnId, modelConfirmed, effectiveModel, status = 'completed') => handleAppendMessage(makeReq({
+      headers: { authorization: 'Bearer tok-off', 'x-hub-host-id': 'node-off' },
+      params: { sessionId: retryNode.execSessionId },
+      body: { role: 'assistant', turnId, content: 'Retry result', status, modelConfirmed, effectiveModel },
+    }));
+    assert.equal((await receipt('old-turn', true, 'stale-model')).status, 201);
+    assert.equal((await receipt(retryNode.turnId, false, 'unconfirmed-model')).status, 201);
+    assert.equal((await store.getWorkOrder(roomId, legacyWo.workOrderId)).nodes['node-off'].effectiveModel, '');
 
     // 7. Kid role cannot escalate to autopilot (clamped to hitl)
     const kidWoRes = await handleCreateWorkOrder(
