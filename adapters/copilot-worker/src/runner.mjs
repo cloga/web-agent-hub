@@ -66,6 +66,7 @@ function configuredTurnTimeoutMs() {
 }
 
 const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|please run [`'"]?copilot login|unauthorized/i;
+const SDK_DISCONNECT_RE = /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i;
 const COPILOT_RUNTIME_BIN_RE = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i;
 const COPILOT_UNSUPPORTED_ACP_RE = /unsupported mode ['"]?--acp['"]?|only provides the SDK JSON-RPC server/i;
 const READONLY_EXCLUDED_TOOL_SET = new Set(READONLY_EXCLUDED_TOOLS.map((t) => String(t).toLowerCase()));
@@ -2140,7 +2141,7 @@ export function createCopilotRunner({
       }
     } catch (error) {
       reconnect = retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
-        && /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i.test(error?.message || '');
+        && SDK_DISCONNECT_RE.test(error?.message || '');
       if (!reconnect) {
         if (error && typeof error === 'object') {
           if (!error.telemetry) {
@@ -2295,11 +2296,16 @@ export function createCopilotRunner({
             throw err;
           }
           const msg = err && err.message ? err.message : String(err || '');
-          if (needsNativeResume) {
+          const transientPreStart = err?.failurePhase === 'pre_start' && err.zeroSideEffect === true
+            && (SDK_DISCONNECT_RE.test(msg) || msg.startsWith('Copilot SDK 恢复会话超时'));
+          if (needsNativeResume && !transientPreStart) {
             writeNativeBinding(bindingKey, '!checkpoint');
             if (err?.zeroSideEffect === true && err.failurePhase !== 'mid_turn') {
               throw nativeFailure(formatCopilotError(msg, copilotBin));
             }
+          }
+          if (nativeEligible && restricted && err?.isSdkUnavailable && err.zeroSideEffect === true) {
+            throw nativeFailure(formatCopilotError(msg, copilotBin));
           }
           if (isCopilotAuthError(msg)) {
             err.message = formatCopilotError(msg, copilotBin);

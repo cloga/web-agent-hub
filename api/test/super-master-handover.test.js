@@ -394,6 +394,68 @@ test('native context retry exhaustion pauses in Chinese and manual recover check
   assert.equal((await store.getSession('sm')).queuePaused, null);
 });
 
+test('native context replay stays ahead of a waiting message with an edit lease', async (t) => {
+  const { store, submit, reply, sent, headers } = await fixture(t);
+  const lost = await submit('This prompt must not be changed');
+  await handleSubmitTurn(req({ prompt: 'Waiting', deliveryMode: 'queue', clientItemId: 'waiting' }, headers, { sessionId: 'sm' }));
+  const [waiting] = (await store.getSession('sm')).queuedTurns;
+  const edit = (itemId, body) => handleSessionQueue(req(body, headers, { sessionId: 'sm', itemId }), { operation: 'PATCH' });
+  assert.equal((await edit(waiting.id, { editLock: 'acquire', lockToken: 'waiting-edit' })).status, 200);
+  const ack = store.ackPendingTurn.bind(store);
+  let markCommitted;
+  let releaseAck;
+  const committed = new Promise((resolve) => { markCommitted = resolve; });
+  const ackGate = new Promise((resolve) => { releaseAck = resolve; });
+  store.ackPendingTurn = async (hostId, turnId) => {
+    if (turnId === lost.jsonBody.turnId) {
+      markCommitted();
+      await ackGate;
+    }
+    return ack(hostId, turnId);
+  };
+  const recovery = reply(lost.jsonBody.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  await Promise.race([committed, recovery]);
+  try {
+    const [replay] = (await store.getSession('sm')).queuedTurns;
+    assert.notEqual(replay.id, waiting.id);
+    assert.equal((await edit(replay.id, { prompt: 'Do not dispatch this edit' })).status, 409);
+    assert.equal((await edit(waiting.id, { targetIndex: 0, lockToken: 'waiting-edit' })).status, 409);
+  } finally {
+    releaseAck();
+    await recovery;
+  }
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.equal(starts.length, 2);
+  assert.match(starts.at(-1).payload.prompt, /This prompt must not be changed/);
+  const updated = await store.getSession('sm');
+  assert.deepEqual(updated.queuedTurns.map((item) => item.id), [waiting.id]);
+  assert.equal(updated.queueEditLock.itemId, waiting.id);
+});
+
+test('native context never replays without the execution-only page snapshot', async (t) => {
+  const { store, reply, sent, headers } = await fixture(t);
+  const submitted = await handleSubmitTurn(req({ prompt: 'Summarize this page', pageContext: { title: 'Transient snapshot' } },
+    headers, { sessionId: 'sm' }));
+  const { turnId } = submitted.jsonBody;
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  assert.match(starts()[0].payload.prompt, /Transient snapshot/);
+  await store.ackPendingTurn('a', turnId);
+  const failure = await reply(turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  assert.equal(failure.jsonBody.nativeContextReplayed, undefined);
+  assert.match(failure.jsonBody.message.content, /页面上下文.*重新提交/);
+  assert.equal((await store.getSession('sm')).queuePaused.canResume, false);
+  const recovered = await handleSessionQueue(req({ action: 'resume_interrupted', turnId }, headers, { sessionId: 'sm' }),
+    { operation: 'RECOVER' });
+  assert.equal(recovered.status, 409);
+  const skipped = await handleSessionQueue(req({ action: 'skip_and_continue', turnId }, headers, { sessionId: 'sm' }),
+    { operation: 'RECOVER' });
+  assert.equal(skipped.status, 200);
+  assert.equal((await handleSessionQueue(req({ action: 'resume_interrupted', turnId }, headers, { sessionId: 'sm' }),
+    { operation: 'RECOVER' })).status, 409);
+  assert.equal(starts().length, 1);
+  assert.equal(JSON.stringify(await store.listMessages('sm')).includes('Transient snapshot'), false);
+});
+
 test('native context recovery does not replay a possibly side-effecting or mid-turn failure', async (t) => {
   const { store, submit, reply, sent } = await fixture(t);
   for (const extra of [{ ...nativeContextLoss, zeroSideEffect: false }, { ...nativeContextLoss, failurePhase: 'mid_turn' }]) {

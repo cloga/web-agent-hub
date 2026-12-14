@@ -1425,9 +1425,12 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       }
       const active = { ...(latest.superMasterActiveTurns || {}) };
       const sourceMessageId = active[body.turnId]?.sourceMessageId;
-      const { isNativeReplaySource, NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
-      const canReplayNativeSource = nativeContextRejection && !completed && sourceMessageId
+      const { isNativeReplaySource, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
+        NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
+      const needsPageProof = needsFreshPageContext(latest, entry, latest.queueActiveTurns?.[body.turnId]);
+      const visibleRecoverySource = (nativeContextRejection || needsPageProof) && !completed && sourceMessageId
         && isNativeReplaySource(await store.getMessage(sessionId, sourceMessageId));
+      const canReplayNativeSource = nativeContextRejection && visibleRecoverySource;
       if (canReplayNativeSource) {
         const replay = await require('./sessionQueue').recoverNativeContextTurn(store, latest, body.turnId, hostAuth.hostId);
         if (replay) {
@@ -1445,9 +1448,13 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         : null;
       const replaySourceTurnId = latest.queueActiveTurns?.[body.turnId]?.nativeReplayMessageId
         && latest.queueActiveTurns[body.turnId].sourceTurnId;
+      const requireFreshPage = visibleRecoverySource && needsPageProof;
       const entryToSave = {
         ...entry,
-        ...(canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {}),
+        ...(requireFreshPage ? {
+          content: FRESH_PAGE_CONTEXT_NOTICE,
+          recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
+        } : (canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {})),
         ...(reasoningMeta ? { reasoningMeta } : {}),
         ...(replaySourceTurnId && entry.role === 'assistant' ? { replyToTurnId: replaySourceTurnId } : {}),
       };

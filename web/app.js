@@ -12060,7 +12060,8 @@
         skipBtn.addEventListener('click', () => {
           recoverSessionQueue(state.activeSessionId, 'skip_and_continue', queuePaused.interruptedTurnId || '');
         });
-        actions.append(resumeBtn, skipBtn);
+        if (queuePaused.canResume !== false) actions.appendChild(resumeBtn);
+        actions.appendChild(skipBtn);
         pausedBar.appendChild(actions);
       }
       header.after(pausedBar);

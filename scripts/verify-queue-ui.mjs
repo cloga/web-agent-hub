@@ -365,6 +365,12 @@ export async function verifyQueueUi(evaluate, viewport) {
       const appends = requests.filter((entry) => entry.method === 'POST' && entry.url.endsWith('/queue'));
       check(appends.at(-1).body.clientItemId === appends.at(-2).body.clientItemId
         && server.length === 10 && q('#prompt-input').value === '', 'unknown outcome retry is idempotent');
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: {
+        ...serverSnapshot(), queuePaused: { interruptedTurnId: 'needs-page', reason: 'native_context', canResume: false },
+      } });
+      check(!q('[data-queue-recover="resume_interrupted"]') && q('[data-queue-recover="skip_and_continue"]'),
+        'a missing execution-only snapshot requires resubmission, not blind continuation');
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
       state.sessions[0].dshSessionId = 'desktop';
       state.hosts[0].workspaceTree = [{ sessions: [{ sessionId: 'desktop' }] }];
       renderQueueBanner();

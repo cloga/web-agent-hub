@@ -285,6 +285,7 @@ test('runner native context resumes after restart and fences older queued envelo
       assert.deepEqual(opts.infiniteSessions, { enabled: true, backgroundCompactionThreshold: 0.81 });
       if (outcome === 'missing') throw new Error('Session not found');
       if (outcome === 'auth') throw new Error('Authentication required');
+      if (outcome === 'disconnect') throw new Error('ECONNRESET');
       return this.session();
     }
     async createSession(opts) {
@@ -359,6 +360,10 @@ test('runner native context resumes after restart and fences older queued envelo
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   outcome = 'ok';
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
+  outcome = 'disconnect';
+  await assert.rejects(makeRunner().runTurn(turn), { failurePhase: 'pre_start', zeroSideEffect: true });
+  outcome = 'ok';
+  assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   const resumed = { ...turn, nativeContextSessionId: 'native-existing' };
   for (outcome of ['unknown', 'ignored-config', 'compaction-failed', 'compaction-pending']) {
     assert.equal((await makeRunner().runTurn({ ...resumed, sessionId: outcome })).nativeContext, undefined);
@@ -379,8 +384,12 @@ test('runner native context resumes after restart and fences older queued envelo
   await assert.rejects(makeRunner().runTurn({ ...resumed, sessionId: 'auth' }), {
     failurePhase: 'pre_start', zeroSideEffect: false, message: /Authentication required.* login/,
   });
+  outcome = 'unavailable';
+  await assert.rejects(makeRunner().runTurn({ ...turn, sessionId: 'fresh-epoch', executionMode: 'readonly' }), {
+    failurePhase: 'native_context', zeroSideEffect: true,
+  });
   assert.equal(initialized, 1);
-  assert.equal(sent, 8);
+  assert.equal(sent, 9);
 });
 
 test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {
