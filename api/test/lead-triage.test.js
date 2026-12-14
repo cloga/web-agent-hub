@@ -422,6 +422,138 @@ test('wakeLeadTriage: stale instance hitting failure/denial path after B takeove
   assert.equal(after.triageDeliveredAttempt, 1);
 });
 
+async function makeWakeWriteFixture() {
+  const store = new MemoryStore();
+  const parent = await store.createSession({
+    sessionId: 'sm', hostId: 'host', memberId: 'owner', isSuperMaster: true,
+  });
+  const order = await store.createWorkOrder(parent.sessionId, {
+    workOrderId: 'wo', status: 'failed', dispatchedBySuperMasterSessionId: parent.sessionId,
+  });
+  await recordLeadTriage(store, order, { failureKey: 'wake-write', reason: 'Retry needed.' });
+  const read = () => store.getWorkOrder(parent.sessionId, order.workOrderId);
+  const wake = async (overrides = {}) => wakeLeadTriage({
+    store, order: await read(),
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({}),
+    buildParentContext: async () => null,
+    dispatch: async () => assert.fail('Unexpected dispatch'),
+    ...overrides,
+  });
+  const rollParent = async () => {
+    const next = await store.createSession({ ...parent, sessionId: 'next', hostId: 'other-host' });
+    await store.updateSession(parent.sessionId, { archivedAt: new Date().toISOString(), nextSessionId: next.sessionId });
+  };
+  return { store, parent, read, wake, rollParent };
+}
+
+for (const loss of ['parent rollover', 'parent ACL', 'child ACL', 'expiry during authorization']) {
+  test(`lead triage cannot mark a durable delivery after ${loss}`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { parent, read, wake, rollParent } = await makeWakeWriteFixture();
+    let revoked = false;
+    let claimed;
+    await wake({
+      authorizeRunner: async (runner) => {
+        if (loss === 'expiry during authorization' && claimed) t.mock.timers.setTime(claimed.triageWakeLeaseUntil);
+        return !revoked || (loss === 'child ACL'
+          ? runner.sessionRole !== LEAD_TRIAGE_ROLE : runner.sessionId !== parent.sessionId);
+      },
+      dispatch: async (store, hostId, envelope, { authorizeDispatch }) => {
+        assert.equal(await authorizeDispatch(), true);
+        const pending = await store.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+        claimed = await read();
+        if (loss === 'parent rollover') await rollParent();
+        if (loss.endsWith('ACL')) revoked = true;
+        return pending;
+      },
+    });
+    assert.ok(claimed.triageWakeLeaseToken);
+    assert.deepEqual(await read(), claimed, 'neither delivery marking nor cleanup may mutate the work order');
+  });
+}
+
+for (const loss of ['none', 'expired', 'parent ACL', 'approval boundary']) {
+  test(`lead triage failure releases only a live authorized lease (${loss})`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { store, parent, read, wake } = await makeWakeWriteFixture();
+    let revoked = false;
+    let beforeFailure;
+    await assert.rejects(wake({
+      authorizeRunner: async () => !revoked,
+      dispatch: async () => {
+        const lease = await read();
+        if (loss === 'expired') t.mock.timers.setTime(lease.triageWakeLeaseUntil);
+        if (loss === 'parent ACL') revoked = true;
+        if (loss === 'approval boundary') {
+          await store.mutateWorkOrder(parent.sessionId, lease.workOrderId, () => ({ patch: { pendingApproval: true } }));
+        }
+        beforeFailure = await read();
+        throw new Error('injected enqueue failure');
+      },
+    }), /injected enqueue failure/);
+    assert.ok(beforeFailure.triageWakeLeaseToken);
+    const after = await read();
+    if (loss === 'none') {
+      assert.equal(after.triageWakeLeaseUntil, 0);
+      assert.equal(after.triageWakeLeaseToken, '');
+      assert.equal(after.triageState, beforeFailure.triageState);
+    } else assert.deepEqual(after, beforeFailure);
+  });
+}
+
+for (const path of ['missing context', 'dispatch authorization']) {
+  test(`lead triage cannot close a handed-off order from ${path}`, async () => {
+    const { read, wake, rollParent } = await makeWakeWriteFixture();
+    let claimed;
+    await wake({
+      buildRunnerContext: async () => {
+        claimed = await read();
+        assert.ok(claimed.triageWakeLeaseToken);
+        await rollParent();
+        return path === 'missing context' ? null : {};
+      },
+    });
+    assert.deepEqual(await read(), claimed);
+  });
+}
+
+test('revoked parent cannot close a claimed wake, but an unleased denied order still downgrades', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { read, wake } = await makeWakeWriteFixture();
+  let allowed = true;
+  let claimed;
+  const authorizeRunner = async () => allowed;
+  await wake({
+    authorizeRunner,
+    buildRunnerContext: async () => {
+      claimed = await read();
+      allowed = false;
+      return {};
+    },
+  });
+  await wake({ authorizeRunner });
+  assert.deepEqual(await read(), claimed, 'even a new sweep must not close another live lease');
+
+  t.mock.timers.setTime(claimed.triageWakeLeaseUntil);
+  await wake({ authorizeRunner });
+  const closed = await read();
+  assert.equal(closed.verificationStatus, 'lead_triage_incomplete');
+  assert.equal(closed.verificationAlertPending, false);
+  assert.equal(closed.triageWakeLeaseToken, '');
+});
+
+test('the authorized parent can close an active wake when only the child loses access', async () => {
+  const { wake, read } = await makeWakeWriteFixture();
+  await wake({
+    authorizeRunner: async (runner) => runner.sessionRole !== LEAD_TRIAGE_ROLE,
+  });
+  const closed = await read();
+  assert.equal(closed.verificationStatus, 'lead_triage_incomplete');
+  assert.equal(closed.verificationAlertPending, false);
+  assert.equal(closed.triageWakeLeaseToken, '');
+});
+
 function makeAzurePendingTurnFixture() {
   const rows = new Map();
   const blobs = new Map();

@@ -130,12 +130,12 @@ function incompleteLeadTriagePatch(reason) {
 }
 
 async function closeIncompleteLeadTriage(store, order, reason, guard = null) {
-  const result = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
+  const result = await store.mutateWorkOrder(order.roomId, order.workOrderId, async (latest) => (
     latest.triageState === LEAD_TRIAGE && latest.verificationStatus === LEAD_TRIAGE
       && latest.triageAttempts === order.triageAttempts && !latest.stoppedAt && !latest.humanResolvedAt
       && !latest.supersededBy && !latest.pendingHumanApproval && !latest.pendingApproval
       && latest.escalationTier !== 'needs_human_decision'
-      && (!guard || guard(latest))
+      && (!guard || await guard(latest))
       ? { patch: incompleteLeadTriagePatch(reason), result: true } : { abort: true }
   ));
   return result.workOrder;
@@ -412,14 +412,20 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   });
   if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) return handback(order);
   if (order.triageState !== LEAD_TRIAGE || order.verificationStatus !== LEAD_TRIAGE) return order;
-  const close = async (reason) => handback(await closeIncompleteLeadTriage(store, order, reason), reason);
-  if (Date.now() - Date.parse(order.lastTriagedAt) >= TRIAGE_DEADLINE_MS) {
-    return close('自治分诊逾时，未收到可核验的排查结果。');
+  const expired = (latest) => Date.now() - Date.parse(latest.lastTriagedAt) >= TRIAGE_DEADLINE_MS;
+  const closeUnleased = async (reason, guard) => handback(await closeIncompleteLeadTriage(store, order, reason,
+    (latest) => !(Number(latest.triageWakeLeaseUntil) > Date.now()) && guard(latest)), reason);
+  if (expired(order)) {
+    return closeUnleased('自治分诊逾时，未收到可核验的排查结果。', expired);
   }
   const session = await resolveLeadTriageParent(store, order);
-  if (!session) return close('工单未绑定拥有分诊授权的有效 Super Master。');
+  if (!session) return closeUnleased('工单未绑定拥有分诊授权的有效 Super Master。',
+    async (latest) => !await resolveLeadTriageParent(store, latest));
   const accessDenied = '当前 Super Master 无权访问分诊节点或绑定工单。';
-  if (!await authorizeRunner(session, order)) return close(accessDenied);
+  if (!await authorizeRunner(session, order)) return closeUnleased(accessDenied, async (latest) => {
+    const parent = await resolveLeadTriageParent(store, latest);
+    return parent && !await authorizeRunner(parent, latest);
+  });
   const attempt = order.triageAttempts;
   const sessionId = `sm_triage_${createHash('sha256').update(`${order.roomId}:${order.workOrderId}:${attempt}`).digest('hex').slice(0, 32)}`;
   const turnId = `t_${sessionId}`;
@@ -454,33 +460,36 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     && Number(latest.triageWakeLeaseSeq || 0) === leaseSeq
     && latest.triageWakeLeaseToken === leaseToken
     && !(Number(latest.triageDeliveredAttempt) >= attempt)
-    && !latest.stoppedAt && !latest.humanResolvedAt && !latest.supersededBy
-    && !latest.pendingHumanApproval && !latest.pendingApproval
-    && latest.escalationTier !== 'needs_human_decision',
+    && !hasHandbackBoundary(latest) && !latest.supersededByWorkOrderId,
   );
-  const closeOwned = async (reason) => {
-    const res = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
-      ownsLease(latest) && leaseStillValid()
-        ? { patch: incompleteLeadTriagePatch(reason), result: true }
-        : { abort: true }
-    ));
+  const hasLiveLease = (latest) => ownsLease(latest) && leaseStillValid();
+  const matchesParent = (parent) => parent?.sessionId === session.sessionId
+    && parent.hostId === session.hostId && parent.memberId === session.memberId;
+  const authorizeParent = async (latest) => {
+    const parent = await resolveLeadTriageParent(store, latest);
+    return matchesParent(parent) && await authorizeRunner(parent, latest)
+      && matchesParent(await resolveLeadTriageParent(store, latest));
+  };
+  let child;
+  const authorizeChild = (latest) => !child || authorizeRunner(child, latest);
+  const authorizeWrite = async (latest) => await authorizeChild(latest) && await authorizeParent(latest);
+  const mutateOwned = (patch, authorize = authorizeWrite) => store.mutateWorkOrder(
+    order.roomId, order.workOrderId, async (latest) => (
+      hasLiveLease(latest) && await authorize(latest) && hasLiveLease(latest)
+        ? { patch, result: true } : { abort: true }
+    ),
+  );
+  const closeOwned = async (reason, authorize) => {
+    const res = await mutateOwned(incompleteLeadTriagePatch(reason), authorize);
     return res.result ? handback(res.workOrder, reason) : res.workOrder;
   };
-  const markDelivered = () => store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
-    ownsLease(latest) && leaseStillValid()
-      ? { patch: { triageDeliveredAttempt: attempt, triageWakeLeaseUntil: 0, triageWakeLeaseToken: '' }, result: true }
-      : { abort: true }
-  ));
-  const releaseLease = () => store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
-    latest?.triageWakeLeaseUntil === leaseUntil && Number(latest?.triageWakeLeaseSeq || 0) === leaseSeq
-      && latest?.triageWakeLeaseToken === leaseToken
-      ? { patch: { triageWakeLeaseUntil: 0, triageWakeLeaseToken: '' } }
-      : { abort: true }
-  ));
+  const released = { triageWakeLeaseUntil: 0, triageWakeLeaseToken: '' };
+  const markDelivered = () => mutateOwned({ ...released, triageDeliveredAttempt: attempt });
+  const releaseLease = () => mutateOwned(released);
 
   let delivered = false;
   try {
-    let child = await store.getSession(sessionId);
+    child = await store.getSession(sessionId);
     if (!child) {
       child = await store.createSession({
         sessionId, hostId: session.hostId, memberId: session.memberId, agentType: session.agentType,
@@ -499,25 +508,20 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     const authorizeDispatch = async () => {
       if (!leaseStillValid()) return false;
       const latest = await store.getWorkOrder(order.roomId, order.workOrderId);
-      if (!ownsLease(latest) || !leaseStillValid()) return false;
-      const resolvedParent = await resolveLeadTriageParent(store, latest);
-      if (!resolvedParent || resolvedParent.sessionId !== session.sessionId || resolvedParent.hostId !== session.hostId) {
-        await closeOwned('工单未绑定拥有分诊授权的有效 Super Master。');
+      if (!hasLiveLease(latest) || !await authorizeParent(latest)) return false;
+      if (!await authorizeChild(latest)) {
+        // Child denial can only be recorded by the still-authorized parent.
+        await closeOwned(accessDenied, async (current) => !await authorizeChild(current) && await authorizeParent(current));
         return false;
       }
-      if (await authorizeRunner(resolvedParent, latest) && await authorizeRunner(child, latest)) {
-        const confirmed = await store.getWorkOrder(order.roomId, order.workOrderId);
-        return ownsLease(confirmed) && leaseStillValid();
-      }
-      await closeOwned(accessDenied);
-      return false;
+      return hasLiveLease(await store.getWorkOrder(order.roomId, order.workOrderId));
     };
 
     if (!await authorizeDispatch()) {
       return (await store.getWorkOrder(order.roomId, order.workOrderId));
     }
     const current = await store.getWorkOrder(order.roomId, order.workOrderId);
-    if (!ownsLease(current) || !leaseStillValid()) {
+    if (!hasLiveLease(current)) {
       return current;
     }
     const packet = {
@@ -571,7 +575,9 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     return (await store.getWorkOrder(order.roomId, order.workOrderId));
   } finally {
     if (!delivered) {
-      await releaseLease().catch(() => {});
+      await releaseLease().catch((error) => {
+        console.warn('[lead-triage] Wake lease release failed:', redact(error.message, 240));
+      });
     }
   }
 }
