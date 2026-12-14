@@ -412,6 +412,24 @@ test('automatic multi-repository dispatch sends isolated prompts and rejects rev
     params: { runId: dispatched.jsonBody.runId },
   });
   assert.equal((await handleSuperMasterRunScope(hostRequest())).status, 200);
+  const successful = await ask([query('second')]);
+  const successRequest = { ...hostRequest({ status: 'ok', answer: 'synthetic approved evidence' }), params: { runId: successful.jsonBody.runId } };
+  assert.equal((await handleSuperMasterRunReply(successRequest)).jsonBody.status, 'ok');
+  const storedCard = await store.getMessage(session.sessionId, `smrun_${successful.jsonBody.runId}`);
+  assert.equal(storedCard.superMasterRun.results[0].answer, '');
+  assert.deepEqual(storedCard.superMasterRun.results[0].sources, []);
+  assert.doesNotMatch(JSON.stringify(dispatchedEnvelopes), /synthetic approved evidence/);
+
+  const unsuccessful = await ask([query('second')]);
+  const failureRequest = {
+    ...hostRequest({ status: 'failed', answer: 'synthetic partial answer', sources: ['synthetic source'], error: 'synthetic sensitive error' }),
+    params: { runId: unsuccessful.jsonBody.runId },
+  };
+  assert.equal((await handleSuperMasterRunReply(failureRequest)).jsonBody.status, 'failed');
+  const failedRun = await store.getSuperMasterRun(unsuccessful.jsonBody.runId);
+  assert.equal(failedRun.results[0].answer, '');
+  assert.deepEqual(failedRun.results[0].sources, []);
+  assert.doesNotMatch(JSON.stringify(dispatchedEnvelopes), /synthetic partial answer|synthetic sensitive error/);
   const mutate = store.mutateSuperMasterRun.bind(store);
   let revoked = false;
   t.mock.method(store, 'mutateSuperMasterRun', (runId, mutator, options) => mutate(runId, async (current) => {

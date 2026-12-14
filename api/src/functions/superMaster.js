@@ -1139,7 +1139,7 @@ function settleSuperMasterRun(run) {
 }
 
 async function publishSuperMasterRun(store, run, { createCard = true, context = console } = {}) {
-  const summary = buildCollabRunSummary(await projectAuthorizedAskResults(store, run));
+  const summary = buildAskCardSummary(await projectAuthorizedAskResults(store, run));
   const deadline = Date.now() + 2000;
   const notifications = await Promise.allSettled([
     withAskDeadline(async () => {
@@ -1472,9 +1472,9 @@ async function handleSuperMasterAsk(request, context = console) {
       ...run,
       results: run.results.map((r) => r.status === 'pending' ? failures.get(r.hostId) || r : r),
     }));
+    const pending = saved.status === 'running';
+    const warnings = pending ? [] : await publishSuperMasterRun(store, saved, { context });
     const latest = await projectAuthorizedAskResults(store, saved);
-    const pending = latest.status === 'running';
-    const warnings = pending ? [] : await publishSuperMasterRun(store, latest, { context });
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
@@ -1555,10 +1555,12 @@ async function handleSuperMasterAsk(request, context = console) {
     results,
   });
   let summary = buildCollabRunSummary(await projectAuthorizedAskResults(store, finalRecord));
+  let saved = finalRecord;
   const finalizationDeadline = Date.now() + 2000;
   try {
     const updated = await withAskDeadline(() => store.mutateSuperMasterRun(runId, finalize), finalizationDeadline);
     if (!updated) throw new Error('Collaboration run not found during finalization.');
+    saved = updated;
     summary = buildCollabRunSummary(await projectAuthorizedAskResults(store, updated));
   } catch (error) {
     (context.error || context.log).call(context, 'Super Master run persistence failed', error);
@@ -1569,6 +1571,7 @@ async function handleSuperMasterAsk(request, context = console) {
   const cardText = summary.unavailableCount > 0
     ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个离线/未登录/超时）。`
     : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`;
+  const cardSummary = redactScopedAskCard(summary, workspaceScopeRequired);
 
   const notifications = await Promise.allSettled([
     withAskDeadline(() => store.appendMessage(smSession.sessionId, {
@@ -1578,7 +1581,7 @@ async function handleSuperMasterAsk(request, context = console) {
       senderType: 'system',
       senderName: 'Super Master 协作核查',
       content: cardText,
-      superMasterRun: summary,
+      superMasterRun: cardSummary,
     }), finalizationDeadline),
 
     withAskDeadline((signal) => sendToGroup({
@@ -1586,7 +1589,7 @@ async function handleSuperMasterAsk(request, context = console) {
       fetchImpl: (url, options) => fetch(url, { ...options, signal }),
       message: buildEnvelope(
         EVENT_TYPES.SUPER_MASTER_RUN,
-        { run: summary },
+        { run: cardSummary },
         { sessionId: smSession.sessionId },
       ),
     }), finalizationDeadline),
@@ -1598,6 +1601,7 @@ async function handleSuperMasterAsk(request, context = console) {
   });
   if (warnings.length) (context.warn || context.log).call(context, 'Super Master notification warnings', warnings);
 
+  if (workspaceScopeRequired) summary = buildCollabRunSummary(await projectAuthorizedAskResults(store, saved));
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
@@ -1610,6 +1614,20 @@ async function handleSuperMasterAsk(request, context = console) {
 }
 
 const ASK_ACCESS_LOST = 'The authorized ask workspace scope is no longer available.';
+
+function redactScopedAskCard(summary, scoped) {
+  if (!scoped) return summary;
+  return {
+    ...summary,
+    question: '',
+    purpose: '',
+    results: summary.results.map((r) => ({ ...r, answer: '', sources: [] })),
+  };
+}
+
+function buildAskCardSummary(run) {
+  return redactScopedAskCard(buildCollabRunSummary(run), run.workspaceScopeRequired);
+}
 
 function redactAskWorkspaceReceipt(receipt) {
   return { ...receipt, status: 'failed', answer: '', sources: [], error: ASK_ACCESS_LOST };
@@ -1687,6 +1705,10 @@ async function handleSuperMasterRunReply(request) {
     return { status: 403, jsonBody: { error: '该宿主机不在本次 Super Master 询问目标列表中。' } };
   }
   const scopedReply = Object.hasOwn(run.workspaceScopeBindings || {}, hostId);
+  if (scopedReply && body.status !== 'ok') {
+    const status = body.status === undefined ? 'failed' : body.status;
+    body = { status, answer: '', sources: [], error: 'Authorized workspace read failed.', deadlineBound: true };
+  }
   if (scopedReply && (body.status === undefined || body.status === 'ok')
     && !await hasCurrentAskWorkspaceAccess(store, run, hostId)) {
     body = redactAskWorkspaceReceipt(body);
@@ -1698,6 +1720,14 @@ async function handleSuperMasterRunReply(request) {
     status: body.status === undefined ? 'ok' : body.status === 'pending' ? 'failed' : body.status,
     checkedAt: body.checkedAt || new Date().toISOString(),
   }, existingResults[idx]), receiptId };
+  if (scopedReply) {
+    if (receipt.status === 'ok') {
+      receipt.error = '';
+    } else {
+      receipt.answer = '';
+      receipt.sources = [];
+    }
+  }
   const deadlineBound = scopedReply || body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
   const replyExpired = (latest) => {
     const deadline = Date.parse(latest?.deadlineAt || '');
@@ -1797,11 +1827,11 @@ async function handleSuperMasterRunGet(request) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
   const saved = await store.mutateSuperMasterRun(runId, (current) => settleSuperMasterRun(current));
-  const latest = await projectAuthorizedAskResults(store, saved);
-  const pending = latest.results.some((r) => r.status === 'pending');
-  const warnings = !pending && latest.superMasterSessionId
-    ? await publishSuperMasterRun(store, latest)
+  const pending = saved.results.some((r) => r.status === 'pending');
+  const warnings = !pending && saved.superMasterSessionId
+    ? await publishSuperMasterRun(store, saved)
     : [];
+  const latest = await projectAuthorizedAskResults(store, saved);
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
