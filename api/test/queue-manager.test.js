@@ -414,6 +414,7 @@ test('real dispatchTurn protects destination session on success and rollback aft
     sessionStreams: new Map(),
     roomStreams: new Map(),
     streamingTurnId: null,
+    retiredTraceTurns: new Set(),
     pendingAttachments: [],
     pendingReplyTo: null,
     selectedModel: '',

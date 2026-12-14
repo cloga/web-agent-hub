@@ -108,7 +108,7 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             renderMessages();
             const messages = document.getElementById('messages');
             const details = [...messages.querySelectorAll('details')];
-            check(details.length === (mode === 'room' ? 3 : 4), 'All disclosure types must be exercised');
+            check(details.length === 4, 'All disclosure types must be exercised in each chat mode');
             check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
             for (const el of details) el.open = true;
             // Force replacement before the asynchronous native toggle has fired.
@@ -182,9 +182,10 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               check(bubble.textContent.trim() === 'Fixed.', 'Reset must discard earlier preview and stale snapshots');
               check(liveRow.isConnected && messages.querySelector('.activity-trace').open, 'Reset must preserve the trace');
             } else {
+              const turnId = liveRow.dataset.liveRoomStreamTurnId;
               state.activeSessionId = 'another-session';
-              handleHubEvent({ type: 'turn.delta', sessionId, turnId: 'live', payload: { delta: '', textEpoch: 1, textEnd: 0 } });
-              check(state.roomStreams.get('live').text === '', 'Room reset must update the room stream while unselected');
+              handleHubEvent({ type: 'turn.delta', sessionId, turnId, payload: { delta: '', textEpoch: 1, textEnd: 0 } });
+              check(state.roomStreams.get(turnId).text === '', 'Room reset must update the same room stream while unselected');
               state.activeSessionId = sessionId;
             }
             before = window.chatRenderCount;
@@ -220,12 +221,12 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             check(!messages.querySelector('.user-ctx-fold').open, 'Explicit close must also survive replacement');
             check(messages.querySelector('.sm-reply-details').open, 'Closing context must not close another card');
             if (mode !== 'room') {
-              state.streamingTools = ['Only step'];
+              upsertSessionStream(sessionId, (stream) => ({ ...stream, tools: ['Only step'], totalCount: 1 }));
               updateLiveSingleStreamRowInPlace();
-              check(!messages.querySelector('.activity-trace'), 'Trace must disappear below two steps');
-              state.streamingTools = ['Only step', 'Next step'];
+              check(messages.querySelectorAll('.activity-trace li').length === 1, 'One step must stay in the trace, not take over the status');
+              upsertSessionStream(sessionId, (stream) => ({ ...stream, tools: ['Only step', 'Next step'], totalCount: 2 }));
               updateLiveSingleStreamRowInPlace();
-              check(messages.querySelector('.activity-trace').open, 'Reinserted trace must restore user intent');
+              check(messages.querySelector('.activity-trace').open, 'Changing the trace length must not close it');
               const started = { ordinal: 1, revision: 1, label: 'read', at: 1000, status: 'running' };
               const settled = { ...started, revision: 2, status: 'failed', durationMs: 120 };
               for (const step of [started, settled, started, settled]) {

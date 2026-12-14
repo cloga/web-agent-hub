@@ -174,10 +174,11 @@ test('reconnect merges by call ordinal and cannot roll back an outcome or resurr
 function traceFixture() {
   class Element {
     children = [];
-    scrollTop = 90;
+    scrollTop = 0;
     attributes = {};
     set textContent(value) { this.text = value; this.children = []; }
     get textContent() { return this.text || ''; }
+    scrollTo({ top }) { this.scrollTop = top; }
     append(...children) { this.children.push(...children); }
     appendChild(child) { this.append(child); }
     setAttribute(name, value) { this.attributes[name] = value; }
@@ -309,7 +310,7 @@ test('trace rendering reverses without mutating history and uses explicit absolu
   }
 });
 
-test('trace snapshots renumber unchanged labels when totals change and only reset scroll for changed history', () => {
+test('trace snapshots renumber unchanged labels while preserving the reader scroll position', () => {
   const { context, list } = traceFixture();
   const tools = ['Repeated', 'Repeated'];
   context.renderExecutionTraceList(list, { tools, totalCount: 99 });
@@ -322,7 +323,7 @@ test('trace snapshots renumber unchanged labels when totals change and only rese
   assert.notEqual(list.children[0], first);
   assert.equal(list.children[0].children[0].textContent, '100.');
   assert.equal(list.children[1].children[0].textContent, '99.');
-  assert.equal(list.scrollTop, 0, 'a new top step is immediately visible');
+  assert.equal(list.scrollTop, 50, 'new steps do not pull the reader back to the top');
 });
 
 test('completed trace retention is bounded, session-scoped, opt-in and copies observed history', () => {
@@ -462,7 +463,7 @@ test('completed execution traces attach to owning turn and skip unanchored orpha
     { role: 'user', turnId: 'turn-1', content: 'First prompt' },
     { role: 'assistant', turnId: 'turn-1', content: 'First reply' },
     { role: 'user', turnId: 'turn-2', content: 'Second prompt' },
-    { _singleStreamAnchorForTurnId: 'turn-2' },
+    { _liveTurnAnchor: { stream: { turnId: 'turn-2' } } },
   ];
   const traces = [
     { sessionId: 's1', turnId: 'turn-1', tools: ['A', 'B'], totalCount: 2 },
@@ -471,5 +472,5 @@ test('completed execution traces attach to owning turn and skip unanchored orpha
   const attached = context.attachCompletedExecutionTraces(messages, traces);
   assert.equal(attached.length, 5, 'orphan completed trace must not append below active live stream');
   assert.equal(attached[2]._completedExecutionTrace.turnId, 'turn-1');
-  assert.equal(attached[4]._singleStreamAnchorForTurnId, 'turn-2');
+  assert.equal(attached[4]._liveTurnAnchor.stream.turnId, 'turn-2');
 });

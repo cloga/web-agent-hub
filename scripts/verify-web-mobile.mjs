@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { measureSidebarLayout } from './measure-sidebar-layout.mjs';
-import { verifyLiveTurnTimers } from './verify-live-turn-timers.mjs';
+import { verifyLiveTurnProgress, verifyLiveTurnTimers } from './verify-live-turn-timers.mjs';
 import { verifyQueueUi } from './verify-queue-ui.mjs';
 import { verifyAzureUi } from './verify-azure-ui.mjs';
 import { verifyCacheBusting } from './verify-repo-guardrails.mjs';
@@ -381,6 +381,7 @@ if (!staticOnly) {
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,
     verifyHandoverPage: async (evaluate, viewport, controls) => {
+      if (viewport === 360 || viewport > 1000) await verifyLiveTurnProgress(evaluate, viewport);
       await evaluate(sourceFailureJs);
       await verifyMcpSourceFailureUi(evaluate, viewport);
       await verifySuperMasterUi(evaluate, viewport);

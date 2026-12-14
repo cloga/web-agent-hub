@@ -36,6 +36,7 @@ const guardrailPaths = new Set([
 const webProbeScripts = new Set([
   'scripts/verify-web-mobile.mjs',
   'scripts/verify-live-turn-timers.mjs',
+  'scripts/verify-experience-ui.mjs',
   'scripts/verify-post-deploy-ux.mjs',
   'scripts/measure-sidebar-layout.mjs',
   'scripts/verify-queue-ui.mjs',
