@@ -284,6 +284,7 @@ test('runner native context resumes after restart and fences older queued envelo
       assert.equal(id, 'native-existing');
       assert.deepEqual(opts.infiniteSessions, { enabled: true, backgroundCompactionThreshold: 0.81 });
       if (outcome === 'missing') throw new Error('Session not found');
+      if (outcome === 'auth') throw new Error('Authentication required');
       return this.session();
     }
     async createSession(opts) {
@@ -341,7 +342,11 @@ test('runner native context resumes after restart and fences older queued envelo
     }
   }
   const makeRunner = () => createCopilotRunner({
-    engine: 'sdk', copilotBin: 'runtime-for-sdk-test', sessionMapPath, sdkLoader: async () => ({ CopilotClient: Client }),
+    engine: 'sdk', copilotBin: 'runtime-for-sdk-test', sessionMapPath,
+    sdkLoader: async () => {
+      if (outcome === 'unavailable') throw new Error('SDK unavailable');
+      return { CopilotClient: Client };
+    },
   });
   const turn = {
     sessionId: 'native-hub', prompt: 'Check the attachment', nativeContextEligible: true,
@@ -365,11 +370,15 @@ test('runner native context resumes after restart and fences older queued envelo
   await assert.rejects(makeRunner().runTurn(turn), { failurePhase: 'native_context', zeroSideEffect: true });
   outcome = 'ok';
   await assert.rejects(replacement.runTurn(turn), /needs a context checkpoint/);
-  for (outcome of ['missing', 'forked']) {
+  for (outcome of ['missing', 'forked', 'unavailable']) {
     await assert.rejects(makeRunner().runTurn({ ...resumed, sessionId: outcome }), {
       failurePhase: 'native_context', zeroSideEffect: true,
     });
   }
+  outcome = 'auth';
+  await assert.rejects(makeRunner().runTurn({ ...resumed, sessionId: 'auth' }), {
+    failurePhase: 'pre_start', zeroSideEffect: false, message: /Authentication required.* login/,
+  });
   assert.equal(initialized, 1);
   assert.equal(sent, 8);
 });

@@ -1417,12 +1417,14 @@ export function createCopilotRunner({
         ? importErr
         : new Error(String(importErr || 'Failed to load @github/copilot-sdk'));
       sdkErr.isSdkUnavailable = true;
+      sdkErr.zeroSideEffect ??= !isCopilotAuthError(sdkErr.message);
       throw sdkErr;
     }
     const CopilotClient = mod && (mod.CopilotClient || (mod.default && mod.default.CopilotClient));
     if (!CopilotClient) {
       const missingErr = new Error('@github/copilot-sdk does not export CopilotClient');
       missingErr.isSdkUnavailable = true;
+      missingErr.zeroSideEffect = true;
       throw missingErr;
     }
     const { disabledMcpServers } = scoped && (!ctx.requiredMcp || ctx.disableMcp)
@@ -2295,7 +2297,7 @@ export function createCopilotRunner({
           const msg = err && err.message ? err.message : String(err || '');
           if (needsNativeResume) {
             writeNativeBinding(bindingKey, '!checkpoint');
-            if (err?.failurePhase !== 'mid_turn') {
+            if (err?.zeroSideEffect === true && err.failurePhase !== 'mid_turn') {
               throw nativeFailure(formatCopilotError(msg, copilotBin));
             }
           }
