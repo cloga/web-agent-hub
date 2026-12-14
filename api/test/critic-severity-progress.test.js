@@ -691,7 +691,10 @@ test('progress is fenced by isolated verifier ownership and rechecked inside the
   const { workOrderId } = workOrder;
   await store.saveSuperMasterPolicy('owner', { parallelVerification: true, verificationMode: 'strict' });
   const { workOrder: delivered } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => ({
-    patch: { status: 'completed', nodes: { worker: { ...latest.nodes.worker, status: 'completed' } } },
+    patch: {
+      status: 'completed',
+      nodes: { worker: { ...latest.nodes.worker, status: 'completed', resultPreview: `Commit ${SHA_A}; 12/12 tests passed.` } },
+    },
   }));
   const routed = await sessions.triggerSuperMasterWorkOrderVerification(store, sessionId, delivered);
   assert.ok(routed.verifierSession);
@@ -969,4 +972,330 @@ test('integration: blocked internal_design_bottleneck after persisted isolated r
     assert.equal(routed.workOrder.verificationStatus, 'needs_lead_triage');
     assert.equal(routed.workOrder.boundedPivot?.count || 0, 0);
   }
+});
+
+test('Critic defect 1: delivery-to-PR/head binding enforces exact headSha, prNumber, repo, criteriaDigest and fails closed on untrusted wait source', async (t) => {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  const { sessionId } = smSession;
+  const { workOrderId } = workOrder;
+
+  // Non-authoritative display-only backgroundWait source fails closed (treated as terminal, never in_flight)
+  const untrustedWait = classifyTrustedDeliveryState({
+    turnId: 't_exec_1',
+    role: 'assistant',
+    status: 'completed',
+    content: 'Display-only subagent running.',
+    deliveryState: 'in_flight',
+    backgroundWait: {
+      kind: 'subagent',
+      ref: 'agent-1',
+      status: 'in_progress',
+      source: { adapter: 'copilot-cli', channel: 'subagent_display', authoritative: false, deliveryBound: false },
+    },
+  }, { expectedBinding: { workOrderId, turnId: 't_exec_1' } });
+  assert.equal(untrustedWait.phase, 'has_result');
+
+  // Mismatched deliveryBinding headSha on in_flight wait also fails closed
+  const driftedWait = classifyTrustedDeliveryState({
+    turnId: 't_exec_1',
+    role: 'assistant',
+    status: 'completed',
+    content: 'Waiting on wrong SHA.',
+    deliveryState: 'in_flight',
+    backgroundWait: {
+      kind: 'ci',
+      ref: 'run-99',
+      status: 'in_progress',
+      source: { adapter: 'copilot-cli', channel: 'ci_hook', authoritative: true, deliveryBound: true, authoritativeCiSource: true },
+      deliveryBinding: { workOrderId, turnId: 't_exec_1', headSha: SHA_B },
+    },
+  }, { expectedBinding: { workOrderId, turnId: 't_exec_1', headSha: SHA_A } });
+  assert.equal(driftedWait.phase, 'has_result');
+
+  // Bind PR/head/repo on work order and verify formal acceptance rejects any mismatch
+  await store.mutateWorkOrder(sessionId, workOrderId, (latest) => ({
+    patch: {
+      status: 'completed',
+      headSha: SHA_A,
+      prNumber: 90,
+      configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+      nodes: { worker: { ...latest.nodes.worker, status: 'completed', resultPreview: `PR #90 commit ${SHA_A}; tests passed.` } },
+    },
+  }));
+
+  const verifyWith = (extra) => sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId, workOrderId },
+    body: {
+      verdict: 'verified',
+      evidence: `Verified PR #90 at ${SHA_A}; 100/100 tests passed.`,
+      ...extra,
+    },
+  }));
+
+  const badSha = await verifyWith({ headSha: SHA_B });
+  assert.equal(badSha.status, 409);
+  assert.equal(badSha.jsonBody.code, 'HEAD_SHA_MISMATCH');
+
+  const badPr = await verifyWith({ headSha: SHA_A, prNumber: 91 });
+  assert.equal(badPr.status, 409);
+  assert.equal(badPr.jsonBody.code, 'PR_BINDING_MISMATCH');
+
+  const badRepo = await verifyWith({ headSha: SHA_A, prNumber: 90, repo: 'other/repo' });
+  assert.equal(badRepo.status, 409);
+  assert.equal(badRepo.jsonBody.code, 'REPO_BINDING_MISMATCH');
+
+  const badCriteria = await verifyWith({ headSha: SHA_A, prNumber: 90, repo: 'cloga/web-agent-hub', criteriaDigest: 'deadbeef' });
+  assert.equal(badCriteria.status, 409);
+  assert.equal(badCriteria.jsonBody.code, 'CRITERIA_DIGEST_MISMATCH');
+
+  // Exact binding succeeds
+  const exact = await verifyWith({
+    headSha: SHA_A,
+    prNumber: 90,
+    repo: 'cloga/web-agent-hub',
+    criteriaDigest: computeCriteriaDigest(workOrder.acceptanceCriteria),
+  });
+  assert.equal(exact.status, 200);
+  assert.equal(exact.jsonBody.verdict, 'verified');
+
+  // Evidence reuse also rejects PR / repo / workOrderId mismatch
+  const reuseBadPr = evaluateTrustedCriticEvidenceReuse({
+    workOrder: {
+      workOrderId,
+      headSha: SHA_A,
+      prNumber: 90,
+      configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+      acceptanceCriteria: workOrder.acceptanceCriteria,
+    },
+    candidateEvidence: {
+      trusted: true,
+      isolatedReadonly: true,
+      verdict: 'PASS',
+      headSha: SHA_A,
+      prNumber: 91,
+      repo: 'cloga/web-agent-hub',
+      criteriaDigest: computeCriteriaDigest(workOrder.acceptanceCriteria),
+      coveredPaths: ['api/src/lib/criticAcceptance.js'],
+    },
+    currentHeadSha: SHA_A,
+    changedFiles: ['api/src/lib/criticAcceptance.js'],
+  });
+  assert.equal(reuseBadPr.reusable, false);
+  assert.equal(reuseBadPr.reason, 'PR_MISMATCH');
+  assert.ok(execSession.sessionId);
+});
+
+test('Critic defect 2: formal acceptance re-verifies current authority inside the mutation', async (t) => {
+  const { store, smSession, workOrder } = await createIntegrationFixture(t);
+  const { sessionId } = smSession;
+  const { workOrderId } = workOrder;
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: true, verificationMode: 'strict' });
+  const { workOrder: delivered } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => ({
+    patch: {
+      status: 'completed',
+      nodes: { worker: { ...latest.nodes.worker, status: 'completed', resultPreview: `Commit ${SHA_A}; 10/10 passed.` } },
+    },
+  }));
+  const routed = await sessions.triggerSuperMasterWorkOrderVerification(store, sessionId, delivered);
+  assert.ok(routed.verifierSession);
+
+  // Archive verifier session right before mutateWorkOrder commits (simulating authority revocation mid-flight)
+  const origMutate = store.mutateWorkOrder.bind(store);
+  const mock = t.mock.method(store, 'mutateWorkOrder', async (...args) => {
+    await store.updateSession(routed.verifierSession.sessionId, { archivedAt: new Date().toISOString() });
+    return origMutate(...args);
+  });
+  const res = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': routed.workOrder.verifierHostId },
+    params: { sessionId, workOrderId },
+    body: {
+      superMasterSessionId: routed.verifierSession.sessionId,
+      sourceMessageId: routed.triggerMessageId,
+      verdict: 'verified',
+      evidence: `Verified commit ${SHA_A}; all checks green.`,
+    },
+  }));
+  mock.mock.restore();
+  assert.equal(res.status, 403);
+  assert.equal(res.jsonBody.code, 'AUTHORITY_REVOKED');
+  assert.equal((await store.getWorkOrder(sessionId, workOrderId)).verificationStatus, 'verifying');
+});
+
+test('Critic defect 3: crash-safe settlement marks root wait messages non-terminal and durably fences formal verdict replays without double-counting', async (t) => {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  const { sessionId } = smSession;
+  const { workOrderId } = workOrder;
+
+  // Root-node in_flight wait is persisted with workOrderWait: true
+  const waitRes = await sessions.handleAppendMessage(makeReq({
+    headers: { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'worker' },
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId: 't_exec_1',
+      role: 'assistant',
+      status: 'completed',
+      content: 'Waiting on authoritative CI.',
+      deliveryState: 'in_flight',
+      backgroundWait: { kind: 'ci', ref: 'run-root-1', status: 'in_progress', eventId: 'ev-root-wait-1' },
+    },
+  }));
+  assert.equal(waitRes.status, 201);
+  assert.equal(waitRes.jsonBody.message.workOrderWait, true);
+
+  // Settle terminal delivery
+  await sessions.handleAppendMessage(makeReq({
+    headers: { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'worker' },
+    params: { sessionId: execSession.sessionId },
+    body: {
+      turnId: 't_exec_1',
+      role: 'assistant',
+      status: 'completed',
+      content: `Commit ${SHA_A}; tests passed.`,
+    },
+  }));
+
+  // First rejection (without eventId) consumes 1 rejection attempt
+  const rejectBody = { verdict: 'rejected', severity: 'P1', evidence: `Missing test coverage at ${SHA_A}.` };
+  const firstReject = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId, workOrderId },
+    body: rejectBody,
+  }));
+  assert.equal(firstReject.status, 200);
+  assert.equal(firstReject.jsonBody.verificationAttempts, 1);
+
+  // Crash-retry replay of the exact same rejection WITHOUT eventId is fenced durably and does NOT double-deduct budget
+  const replayedReject = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId, workOrderId },
+    body: rejectBody,
+  }));
+  assert.equal(replayedReject.status, 200);
+  assert.equal(replayedReject.jsonBody.verificationAttempts, 1);
+  assert.equal((await store.getWorkOrder(sessionId, workOrderId)).verificationAttempts, 1);
+});
+
+test('Critic defect 4: progress cursor enforces monotonic advancement, does not cache rejected no-progress eventIds, and resets on new deliveryKey', () => {
+  const c1 = evaluateProgressCheckpoint({
+    priorState: null,
+    eventId: 'ev-p1',
+    deliveryKey: '1:0',
+    expectedCursor: 0,
+    objectiveEvidence: { headSha: SHA_A, runId: 'run-1' },
+  });
+  assert.equal(c1.accepted, true);
+  assert.equal(c1.state.cursor, 1);
+
+  // Stale expectedCursor rejected
+  const staleCursor = evaluateProgressCheckpoint({
+    priorState: c1.state,
+    eventId: 'ev-p2',
+    deliveryKey: '1:0',
+    expectedCursor: 0,
+    objectiveEvidence: { headSha: SHA_B, runId: 'run-2' },
+  });
+  assert.equal(staleCursor.accepted, false);
+  assert.equal(staleCursor.code, 'PROGRESS_CURSOR_MISMATCH');
+
+  // Rejected no-progress eventId is NEVER cached as a 200 duplicate on retry
+  const noProg1 = evaluateProgressCheckpoint({
+    priorState: c1.state,
+    eventId: 'ev-noprog',
+    deliveryKey: '1:0',
+    expectedCursor: 1,
+    objectiveEvidence: { headSha: SHA_A, runId: 'run-1' },
+  });
+  assert.equal(noProg1.accepted, false);
+  assert.equal(noProg1.code, 'NO_OBJECTIVE_PROGRESS');
+
+  const noProgRetry = evaluateProgressCheckpoint({
+    priorState: noProg1.state,
+    eventId: 'ev-noprog',
+    deliveryKey: '1:0',
+    expectedCursor: 1,
+    objectiveEvidence: { headSha: SHA_A, runId: 'run-1' },
+  });
+  assert.equal(noProgRetry.accepted, false);
+  assert.equal(noProgRetry.code, 'NO_OBJECTIVE_PROGRESS');
+
+  // New deliveryKey after rework resets cursor cleanly
+  const nextDelivery = evaluateProgressCheckpoint({
+    priorState: c1.state,
+    eventId: 'ev-d2-p1',
+    deliveryKey: '1:1',
+    expectedCursor: 0,
+    objectiveEvidence: { headSha: SHA_A, runId: 'run-1' },
+  });
+  assert.equal(nextDelivery.accepted, true);
+  assert.equal(nextDelivery.state.cursor, 1);
+  assert.equal(nextDelivery.state.count, 1);
+});
+
+test('Critic defect 5: diagnostic-only precheck blocker is superseded by new objective evidence while hard gate failures still block as P0', async (t) => {
+  const { store, smSession, workOrder } = await createIntegrationFixture(t);
+  const { sessionId } = smSession;
+  const { workOrderId } = workOrder;
+
+  // Seed a stale diagnostic-only precheck (no hard CI/test failure)
+  await store.mutateWorkOrder(sessionId, workOrderId, (latest) => ({
+    patch: {
+      status: 'completed',
+      verificationPrecheck: {
+        passed: false,
+        diagnosticOnly: true,
+        evaluatedAt: '2026-12-14T00:00:00.000Z',
+        deliveryKey: '1:0',
+        headSha: SHA_A,
+        blockers: ['No verifiable commit, PR, URL, test result or file anchor in delivery.'],
+      },
+      nodes: { worker: { ...latest.nodes.worker, status: 'completed', resultPreview: `Commit ${SHA_B}; 50/50 tests passed.` } },
+    },
+  }));
+
+  // Record a new objective progress checkpoint with SHA_B -> supersedes diagnostic-only blocker
+  const prog = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId, workOrderId },
+    body: {
+      verdict: 'in_progress',
+      eventId: 'ev-fresh-sha',
+      evidence: `Pushed fresh commit ${SHA_B} with passing tests.`,
+      objectiveEvidence: { headSha: SHA_B, runId: 'ci-555' },
+    },
+  }));
+  assert.equal(prog.status, 200);
+  const afterProg = await store.getWorkOrder(sessionId, workOrderId);
+  assert.ok(afterProg.verificationPrecheck.supersededAt, 'Diagnostic-only precheck must be marked superseded');
+
+  // Formal verified acceptance now succeeds (diagnostic blocker does not permanently brick order)
+  const verifiedRes = await sessions.handleVerifyWorkOrder(makeReq({
+    headers: { cookie: ownerCookie() },
+    params: { sessionId, workOrderId },
+    body: {
+      verdict: 'verified',
+      headSha: SHA_B,
+      evidence: `Independently verified commit ${SHA_B}; 50/50 tests passed.`,
+    },
+  }));
+  assert.equal(verifiedRes.status, 200);
+  assert.equal(verifiedRes.jsonBody.verdict, 'verified');
+
+  // Contrast: a REAL current-head hard gate failure (CI check failure) still blocks verified as P0
+  const hardGate = evaluateCriticSeverity({
+    verdict: 'verified',
+    evidence: `Reviewed commit ${SHA_B}.`,
+    workOrder: {
+      headSha: SHA_B,
+      verificationPrecheck: {
+        passed: false,
+        diagnosticOnly: false,
+        headSha: SHA_B,
+        blockers: ['CI check test-api completed with conclusion failure.'],
+      },
+    },
+  });
+  assert.equal(hardGate.allowed, false);
+  assert.equal(hardGate.effectiveSeverity, 'P0');
+  assert.equal(hardGate.code, 'CRITIC_BLOCKING_SEVERITY');
 });

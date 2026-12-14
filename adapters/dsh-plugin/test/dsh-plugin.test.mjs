@@ -4240,20 +4240,28 @@ test('WebAgentHubBridge: degrades seamlessly to HTTP fallback polling on Web Pub
     fetchImpl: fakeFetch,
     WebSocketImpl: FakeQuotaWebSocket,
     logger: { info() {}, warn() {}, error() {} },
-    fallbackPollIntervalMs: 200,
-    quotaReconnectDelaysMs: [350],
+    fallbackPollIntervalMs: 100,
+    quotaReconnectDelaysMs: [600],
   });
+
+  const waitForCondition = async (predicate, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
 
   try {
     await bridge._connect();
-    // Wait for first WS attempt to be kicked with quota limit + at least one HTTP fallback poll
-    await new Promise((r) => setTimeout(r, 260));
+    // Wait deterministically for first WS attempt to be kicked with quota limit + at least 2 HTTP fallback polls
+    await waitForCondition(() => bridge.wsQuotaDegraded && Boolean(bridge.fallbackPollTimer) && pendingPullCount >= 2);
     assert.equal(bridge.wsQuotaDegraded, true, 'should enter quota-degraded mode on Message count reaches limit');
     assert.ok(bridge.fallbackPollTimer, 'should activate HTTP fallback poll timer while degraded');
     assert.ok(pendingPullCount >= 2, `expected HTTP fallback polls to run while degraded (got ${pendingPullCount})`);
 
-    // Wait for backed-off reconnect probe to succeed and receive joinGroup ack
-    await new Promise((r) => setTimeout(r, 300));
+    // Wait deterministically for backed-off reconnect probe to succeed and receive joinGroup ack
+    await waitForCondition(() => wsAttempt >= 2 && !bridge.wsQuotaDegraded && bridge.fallbackPollTimer === null);
     assert.equal(wsAttempt, 2, 'should probe WS once after quota backoff delay');
     assert.equal(bridge.wsQuotaDegraded, false, 'should automatically exit quota-degraded mode after healthy ack');
     assert.equal(bridge.fallbackPollTimer, null, 'should stop HTTP fallback polling after WS recovery');

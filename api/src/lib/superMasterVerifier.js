@@ -20,7 +20,7 @@ const {
   latestDeliveryAppend,
   pendingAppendEvidence,
 } = require('./workOrders');
-const { evaluateTrustedCriticEvidenceReuse } = require('./criticAcceptance');
+const { evaluateTrustedCriticEvidenceReuse, isEligibleIsolatedBottleneckBlockedDelivery } = require('./criticAcceptance');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
@@ -291,8 +291,13 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   const structuredSha = normalizeFullSha(structured?.headSha || structured?.commitSha || '');
   const passed = !inFlight && blockers.length === 0;
   const nonTerminalOrderStatus = ['running', 'queued', 'retrying'].includes(workOrder.status);
+  const currentDeliveryKey = `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`;
+  const hasHardGateBlocker = blockers.some((b) => /CI check\b|Structured CI status|Structured test evidence|Delivery reports an error|explicit error or failing test|测试失败|门禁(?:失败|故障)|ACL/i.test(String(b || '')));
   return {
     passed, inFlight, warnings, blockers, detectedAnchors,
+    evaluatedAt: new Date().toISOString(),
+    deliveryKey: currentDeliveryKey,
+    diagnosticOnly: !passed && !hasHardGateBlocker,
     shortCircuitReason: !inFlight && blockers.length ? blockers.join(' ').slice(0, 800) : '',
     headSha: nonTerminalOrderStatus ? ''
       : (structuredSha || text.match(/\b(?:head(?:sha)?|commit)\s*[:=]?\s*([a-f0-9]{40})\b/i)?.[1]
@@ -563,7 +568,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       ? `${latest.workOrderId.slice(0, semanticLimit - 9)}_${crypto.createHash('sha256').update(latest.workOrderId).digest('hex').slice(0, 8)}`
       : latest.workOrderId;
     const runId = recovering ? latest.verificationRunId : sanitizeId(`sm_verify_${semanticId}${suffix}`);
-    if (!offlineExecution && !precheck.passed) {
+    const bypassStage1ForEligibleBottleneck = isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy });
+    if (!offlineExecution && !precheck.passed && !bypassStage1ForEligibleBottleneck) {
       const nextAttempts = Number(latest.verificationAttempts || 0) + 1;
       const evidence = `[Stage-1 Precheck Blocked] ${precheck.shortCircuitReason || precheck.blockers.join(' ')}`.slice(0, 2000);
       const circuitBroken = nextAttempts >= MAX_VERIFICATION_REJECTIONS;

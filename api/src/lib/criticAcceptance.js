@@ -66,7 +66,51 @@ function pushBoundedUnique(list, value, maxLen = MAX_SEEN_EVENT_IDS) {
   return [...arr, value].slice(-maxLen);
 }
 
-function isTrustedInFlightWaitPayload(body) {
+const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
+
+function normalizeFullSha(value) {
+  const raw = String(value || '').trim();
+  return FULL_SHA_RE.test(raw) ? raw.toLowerCase() : '';
+}
+
+function normalizePositiveInt(value) {
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num > 0 ? num : 0;
+}
+
+function isTrustedWaitSource(kind, wait) {
+  const source = wait?.source;
+  if (!source) return true; // Backwards-compatible for legacy structured host payloads without source descriptor
+  if (typeof source !== 'object') return false;
+  if (source.authoritative !== true || source.deliveryBound !== true) return false;
+  if (kind === 'critic' && source.readOnlyScopeVerified !== true) return false;
+  if (kind === 'ci' && source.authoritativeCiSource !== true) return false;
+  return true;
+}
+
+function doesDeliveryBindingMatchExpected(binding, expectedBinding) {
+  if (!binding || typeof binding !== 'object' || !expectedBinding || typeof expectedBinding !== 'object') {
+    return true;
+  }
+  const expWo = String(expectedBinding.workOrderId || '').trim();
+  const gotWo = String(binding.workOrderId || '').trim();
+  if (expWo && gotWo && expWo !== gotWo) return false;
+  const expTurn = String(expectedBinding.turnId || '').trim();
+  const gotTurn = String(binding.turnId || '').trim();
+  if (expTurn && gotTurn && expTurn !== gotTurn) return false;
+  const expRepo = String(expectedBinding.repo || '').trim().toLowerCase();
+  const gotRepo = String(binding.repo || '').trim().toLowerCase();
+  if (expRepo && gotRepo && expRepo !== gotRepo) return false;
+  const expPr = normalizePositiveInt(expectedBinding.prNumber);
+  const gotPr = normalizePositiveInt(binding.prNumber);
+  if (expPr && gotPr && expPr !== gotPr) return false;
+  const expSha = normalizeFullSha(expectedBinding.headSha);
+  const gotSha = normalizeFullSha(binding.headSha);
+  if (expSha && gotSha && expSha !== gotSha) return false;
+  return true;
+}
+
+function isTrustedInFlightWaitPayload(body, expectedBinding = null) {
   if (!body || typeof body !== 'object') return false;
   if (body.role === 'system' || ['failed', 'timed_out', 'cancelled', 'stopped'].includes(String(body.status || '').toLowerCase())) {
     return false;
@@ -77,13 +121,20 @@ function isTrustedInFlightWaitPayload(body) {
   const kind = String(wait.kind || '').trim().toLowerCase();
   const ref = String(wait.ref || wait.runId || wait.jobId || wait.checkId || '').trim();
   const waitStatus = String(wait.status || 'in_progress').trim().toLowerCase();
-  return TRUSTED_WAIT_KINDS.has(kind) && Boolean(ref) && TRUSTED_WAIT_STATUSES.has(waitStatus);
+  if (!TRUSTED_WAIT_KINDS.has(kind) || !ref || !TRUSTED_WAIT_STATUSES.has(waitStatus)) return false;
+  if (!isTrustedWaitSource(kind, wait)) return false;
+  const binding = wait.deliveryBinding || body.deliveryBinding || null;
+  if (expectedBinding && binding && !doesDeliveryBindingMatchExpected(binding, expectedBinding)) {
+    return false;
+  }
+  return true;
 }
 
 function classifyTrustedDeliveryState(body, {
   nowMs = Date.now(),
   priorWaitState = null,
   seenEventIds = [],
+  expectedBinding = null,
   maxWaitMs = resolveBackgroundWaitMaxMs(),
 } = {}) {
   const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
@@ -106,12 +157,13 @@ function classifyTrustedDeliveryState(body, {
     };
   }
 
-  if (isTrustedInFlightWaitPayload(body)) {
+  if (isTrustedInFlightWaitPayload(body, expectedBinding)) {
     const wait = body.backgroundWait;
     const kind = String(wait.kind).trim().toLowerCase();
     const ref = String(wait.ref || wait.runId || wait.jobId || wait.checkId).trim().slice(0, 120);
     const waitStatus = String(wait.status || 'in_progress').trim().toLowerCase();
     const eventId = String(wait.eventId || body.eventId || `${body.turnId || ''}:${kind}:${ref}:${waitStatus}`).trim().slice(0, 120);
+    const deliveryBinding = wait.deliveryBinding || body.deliveryBinding || null;
 
     const anchorStartedMs = priorWaitState?.startedAt ? Date.parse(priorWaitState.startedAt) : NaN;
     const startedAt = Number.isFinite(anchorStartedMs) ? priorWaitState.startedAt : nowIso;
@@ -149,6 +201,8 @@ function classifyTrustedDeliveryState(body, {
         ref,
         status: waitStatus,
         eventId,
+        ...(wait.source ? { source: wait.source } : {}),
+        ...(deliveryBinding ? { deliveryBinding } : {}),
         startedAt,
         lastHeartbeatAt: nowIso,
         deadlineAt,
@@ -196,10 +250,48 @@ function normalizeSeverityLevel(raw) {
   return '';
 }
 
-function evidenceIndicatesGateFailure(evidence, workOrder) {
-  if (workOrder?.verificationPrecheck && workOrder.verificationPrecheck.passed === false
-    && Array.isArray(workOrder.verificationPrecheck.blockers) && workOrder.verificationPrecheck.blockers.length > 0) {
-    return true;
+function isPrecheckHardGateBlocker(blocker) {
+  const text = String(blocker || '');
+  return /CI check\b|Structured CI status|Structured test evidence|Delivery reports an error|explicit error or failing test|测试失败|门禁(?:失败|故障)|ACL/i.test(text);
+}
+
+function isDiagnosticPrecheckCurrent(workOrder, { currentHeadSha = '', currentDeliveryKey = '' } = {}) {
+  const precheck = workOrder?.verificationPrecheck;
+  if (!precheck || precheck.passed !== false || !Array.isArray(precheck.blockers) || precheck.blockers.length === 0) {
+    return false;
+  }
+  if (precheck.supersededAt) return false;
+  if (currentDeliveryKey && precheck.deliveryKey && precheck.deliveryKey !== currentDeliveryKey) {
+    return false;
+  }
+  const precheckSha = normalizeFullSha(precheck.headSha);
+  const effectiveSha = normalizeFullSha(currentHeadSha || workOrder?.headSha || '');
+  if (precheckSha && effectiveSha && precheckSha !== effectiveSha) {
+    return false;
+  }
+  const diagnosticOnly = precheck.diagnosticOnly === true
+    || !precheck.blockers.some(isPrecheckHardGateBlocker);
+  if (diagnosticOnly && workOrder?.progressAwareness?.lastAt && precheck.evaluatedAt
+    && Date.parse(workOrder.progressAwareness.lastAt) > Date.parse(precheck.evaluatedAt)) {
+    return false;
+  }
+  return true;
+}
+
+function evidenceIndicatesGateFailure(evidence, workOrder, { currentHeadSha = '', currentDeliveryKey = '' } = {}) {
+  if (isDiagnosticPrecheckCurrent(workOrder, { currentHeadSha, currentDeliveryKey })) {
+    const precheck = workOrder.verificationPrecheck;
+    const diagnosticOnly = precheck.diagnosticOnly === true
+      || !precheck.blockers.some(isPrecheckHardGateBlocker);
+    if (!diagnosticOnly) {
+      return true;
+    }
+    // A diagnostic-only blocker (e.g. missing anchor from an earlier Stage-1 pass) is cleared
+    // once fresh verifiable evidence (commit SHA / PR / test output / URL) is supplied.
+    const hasFreshAnchor = /\b[a-f0-9]{40}\b|https?:\/\/\S+|\/pull\/[1-9]\d*|\b\d+\/\d+\s*(?:passed|通过)/i.test(String(evidence || ''));
+    if (!hasFreshAnchor) {
+      return true;
+    }
   }
   const text = String(evidence || '');
   return /\b[1-9]\d*\s+(?:tests?|checks?|jobs?)\s+failed\b|(?:^|\n)\s*(?:FAIL|ERROR|FATAL)\b|门禁(?:失败|故障)|CI\s*(?:failed|失败)|测试失败|ACL\s*(?:violation|bypass|削弱)/i.test(text);
@@ -349,26 +441,46 @@ function evaluateProgressCheckpoint({
   priorState = null,
   eventId = '',
   objectiveEvidence = null,
+  deliveryKey = '',
+  verificationRunId = '',
+  expectedCursor,
   nowMs = Date.now(),
   maxCheckpoints = MAX_PROGRESS_CHECKPOINTS,
 } = {}) {
   const safeMax = Math.max(1, Math.min(MAX_PROGRESS_CHECKPOINTS, Number(maxCheckpoints) || MAX_PROGRESS_CHECKPOINTS));
   const safeNowIso = new Date(Number.isFinite(nowMs) ? nowMs : Date.now()).toISOString();
-  const base = priorState && typeof priorState === 'object' ? {
+  const normalizedDeliveryKey = String(deliveryKey || '').trim().slice(0, 80);
+  const normalizedRunId = String(verificationRunId || '').trim().slice(0, 120);
+  const priorDeliveryKey = String(priorState?.deliveryKey || '').trim();
+  const sameDelivery = !normalizedDeliveryKey || !priorDeliveryKey || priorDeliveryKey === normalizedDeliveryKey;
+
+  const base = (priorState && typeof priorState === 'object' && sameDelivery) ? {
     count: Number(priorState.count || 0),
+    cursor: Number.isFinite(Number(priorState.cursor)) ? Number(priorState.cursor) : Number(priorState.count || 0),
     maxCount: safeMax,
+    deliveryKey: normalizedDeliveryKey || priorDeliveryKey,
+    verificationRunId: normalizedRunId || String(priorState.verificationRunId || ''),
     lastFingerprint: String(priorState.lastFingerprint || ''),
+    lastHeadSha: String(priorState.lastHeadSha || ''),
     lastAt: String(priorState.lastAt || ''),
     noProgressCount: Number(priorState.noProgressCount || 0),
     seenEventIds: Array.isArray(priorState.seenEventIds) ? [...priorState.seenEventIds] : [],
+    seenFingerprints: Array.isArray(priorState.seenFingerprints)
+      ? [...priorState.seenFingerprints]
+      : (Array.isArray(priorState.checkpoints) ? priorState.checkpoints.map((c) => c.fingerprint).filter(Boolean) : []),
     checkpoints: Array.isArray(priorState.checkpoints) ? [...priorState.checkpoints] : [],
   } : {
     count: 0,
+    cursor: 0,
     maxCount: safeMax,
+    deliveryKey: normalizedDeliveryKey,
+    verificationRunId: normalizedRunId,
     lastFingerprint: '',
+    lastHeadSha: '',
     lastAt: '',
     noProgressCount: 0,
-    seenEventIds: [],
+    seenEventIds: Array.isArray(priorState?.seenEventIds) ? [...priorState.seenEventIds] : [],
+    seenFingerprints: [],
     checkpoints: [],
   };
 
@@ -377,12 +489,26 @@ function evaluateProgressCheckpoint({
     return { accepted: true, isDuplicate: true, state: base };
   }
 
+  if (expectedCursor !== undefined && expectedCursor !== null && expectedCursor !== '') {
+    const parsedExpected = Number(expectedCursor);
+    if (!Number.isSafeInteger(parsedExpected) || parsedExpected !== base.cursor) {
+      return {
+        accepted: false,
+        isDuplicate: false,
+        code: 'PROGRESS_CURSOR_MISMATCH',
+        error: `进展检查点游标不匹配（期望 ${base.cursor}，收到 ${expectedCursor}）；请先读取最新进度状态后再推进。`,
+        state: base,
+      };
+    }
+  }
+
   const fingerprint = computeObjectiveProgressFingerprint(objectiveEvidence);
-  if (!fingerprint || fingerprint === base.lastFingerprint || base.checkpoints.some((entry) => entry.fingerprint === fingerprint)) {
+  if (!fingerprint || fingerprint === base.lastFingerprint
+    || base.seenFingerprints.includes(fingerprint)
+    || base.checkpoints.some((entry) => entry.fingerprint === fingerprint)) {
     const nextState = {
       ...base,
       noProgressCount: base.noProgressCount + 1,
-      seenEventIds: pushBoundedUnique(base.seenEventIds, normalizedEventId),
     };
     return {
       accepted: false,
@@ -404,19 +530,116 @@ function evaluateProgressCheckpoint({
   }
 
   const nextCount = base.count + 1;
+  const nextCursor = base.cursor + 1;
+  const nextHeadSha = normalizeFullSha(objectiveEvidence?.headSha || objectiveEvidence?.commitSha || '') || base.lastHeadSha;
   const nextState = {
     count: nextCount,
+    cursor: nextCursor,
     maxCount: safeMax,
+    deliveryKey: base.deliveryKey,
+    verificationRunId: base.verificationRunId,
     lastFingerprint: fingerprint,
+    lastHeadSha: nextHeadSha,
     lastAt: safeNowIso,
     noProgressCount: 0,
     seenEventIds: pushBoundedUnique(base.seenEventIds, normalizedEventId),
+    seenFingerprints: pushBoundedUnique(base.seenFingerprints, fingerprint, 32),
     checkpoints: [
       ...base.checkpoints,
-      { count: nextCount, fingerprint, eventId: normalizedEventId, at: safeNowIso },
+      { count: nextCount, cursor: nextCursor, fingerprint, eventId: normalizedEventId, ...(nextHeadSha ? { headSha: nextHeadSha } : {}), at: safeNowIso },
     ].slice(-MAX_PROGRESS_HISTORY),
   };
   return { accepted: true, isDuplicate: false, state: nextState };
+}
+
+function validateDeliveryBindingMatch({
+  workOrder,
+  body = {},
+  objectiveEvidence = null,
+  allowHeadAdvance = false,
+} = {}) {
+  const binding = body?.deliveryBinding && typeof body.deliveryBinding === 'object' ? body.deliveryBinding : {};
+  const expectedWorkOrderId = String(workOrder?.workOrderId || '').trim();
+  const gotWorkOrderId = String(binding.workOrderId || '').trim();
+  if (expectedWorkOrderId && gotWorkOrderId && expectedWorkOrderId !== gotWorkOrderId) {
+    return {
+      allowed: false,
+      status: 409,
+      code: 'WORK_ORDER_BINDING_MISMATCH',
+      error: `验收交付绑定 workOrderId 不匹配（期望 ${expectedWorkOrderId}，收到 ${gotWorkOrderId}）。`,
+    };
+  }
+
+  const expectedRepo = String(
+    workOrder?.verificationPrecheck?.prReady?.repo
+    || workOrder?.configSnapshot?.projectRepo?.repo
+    || workOrder?.projectRepo?.repo
+    || '',
+  ).trim();
+  const gotRepo = String(body?.repo || objectiveEvidence?.repo || binding.repo || '').trim();
+  if (expectedRepo && gotRepo && expectedRepo.toLowerCase() !== gotRepo.toLowerCase()) {
+    return {
+      allowed: false,
+      status: 409,
+      code: 'REPO_BINDING_MISMATCH',
+      error: `验收交付绑定仓库不匹配（期望 ${expectedRepo}，收到 ${gotRepo}）。`,
+    };
+  }
+
+  const expectedPr = normalizePositiveInt(
+    workOrder?.verificationPrecheck?.prReady?.prNumber || workOrder?.prNumber,
+  );
+  const gotPr = normalizePositiveInt(body?.prNumber || objectiveEvidence?.prNumber || binding.prNumber);
+  if (expectedPr && gotPr && expectedPr !== gotPr) {
+    return {
+      allowed: false,
+      status: 409,
+      code: 'PR_BINDING_MISMATCH',
+      error: `验收交付绑定 PR 编号不匹配（期望 #${expectedPr}，收到 #${gotPr}）。`,
+    };
+  }
+
+  const expectedHeadSha = normalizeFullSha(
+    workOrder?.headSha
+    || workOrder?.verificationPrecheck?.headSha
+    || workOrder?.verificationPrecheck?.prReady?.headSha
+    || '',
+  );
+  const rawGotSha = String(body?.headSha || objectiveEvidence?.headSha || binding.headSha || '').trim();
+  if (rawGotSha) {
+    const gotSha = normalizeFullSha(rawGotSha);
+    if (!gotSha) {
+      return {
+        allowed: false,
+        status: 400,
+        code: 'INVALID_HEAD_SHA',
+        error: 'headSha 必须为精确 40 位十六进制提交 SHA。',
+      };
+    }
+    if (!allowHeadAdvance && expectedHeadSha && gotSha !== expectedHeadSha) {
+      return {
+        allowed: false,
+        status: 409,
+        code: 'HEAD_SHA_MISMATCH',
+        error: `交付 headSha 已漂移（当前绑定 ${expectedHeadSha.slice(0, 12)}，验收提交 ${gotSha.slice(0, 12)}），须基于最新精确 HEAD 重新验收。`,
+      };
+    }
+  }
+
+  const gotCriteriaDigest = String(body?.criteriaDigest || binding.criteriaDigest || '').trim();
+  if (gotCriteriaDigest) {
+    const expectedCriteriaDigest = computeCriteriaDigest(workOrder?.acceptanceCriteria);
+    if (gotCriteriaDigest !== expectedCriteriaDigest) {
+      return {
+        allowed: false,
+        status: 409,
+        code: 'CRITERIA_DIGEST_MISMATCH',
+        error: '验收标准摘要（criteriaDigest）与当前工单不匹配，不能复用过时验收结论。',
+      };
+    }
+  }
+
+  return { allowed: true };
 }
 
 function computeCriteriaDigest(acceptanceCriteria) {
@@ -480,6 +703,25 @@ function evaluateTrustedCriticEvidenceReuse({
     return deny('HEAD_SHA_MISMATCH', 'Reusable Critic evidence must match the exact final headSha.');
   }
 
+  if (candidateEvidence.workOrderId && workOrder?.workOrderId && candidateEvidence.workOrderId !== workOrder.workOrderId) {
+    return deny('WORK_ORDER_MISMATCH', 'Reusable Critic evidence must match the bound workOrderId.');
+  }
+  const boundRepo = String(
+    workOrder?.verificationPrecheck?.prReady?.repo
+    || workOrder?.configSnapshot?.projectRepo?.repo
+    || workOrder?.projectRepo?.repo
+    || '',
+  ).trim().toLowerCase();
+  const candidateRepo = String(candidateEvidence.repo || '').trim().toLowerCase();
+  if (boundRepo && candidateRepo && boundRepo !== candidateRepo) {
+    return deny('REPO_MISMATCH', 'Reusable Critic evidence must match the bound repository.');
+  }
+  const boundPr = normalizePositiveInt(workOrder?.verificationPrecheck?.prReady?.prNumber || workOrder?.prNumber);
+  const candidatePr = normalizePositiveInt(candidateEvidence.prNumber);
+  if (boundPr && candidatePr && boundPr !== candidatePr) {
+    return deny('PR_MISMATCH', 'Reusable Critic evidence must match the bound PR number.');
+  }
+
   const expectedCriteriaDigest = computeCriteriaDigest(workOrder?.acceptanceCriteria);
   if (!candidateEvidence.criteriaDigest || candidateEvidence.criteriaDigest !== expectedCriteriaDigest) {
     return deny('CRITERIA_MISMATCH', 'Acceptance criteria changed or are not fully covered by prior Critic evidence.');
@@ -491,7 +733,7 @@ function evaluateTrustedCriticEvidenceReuse({
     return deny('SCOPE_UNCOVERED', 'One or more changed files are outside the prior Critic review scope.');
   }
 
-  if (workOrder?.verificationPrecheck && workOrder.verificationPrecheck.passed === false) {
+  if (isDiagnosticPrecheckCurrent(workOrder, { currentHeadSha: expectedSha })) {
     return deny('CONFLICTING_FINDINGS', 'Stage-1 precheck has unresolved blockers.');
   }
   const history = Array.isArray(workOrder?.verificationHistory) ? workOrder.verificationHistory : [];
@@ -557,6 +799,8 @@ module.exports = {
   evaluateCriticSeverity,
   computeObjectiveProgressFingerprint,
   evaluateProgressCheckpoint,
+  validateDeliveryBindingMatch,
+  isDiagnosticPrecheckCurrent,
   computeCriteriaDigest,
   evaluateTrustedCriticEvidenceReuse,
   isEligibleIsolatedBottleneckBlockedDelivery,

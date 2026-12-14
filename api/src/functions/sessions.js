@@ -1478,6 +1478,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       ...(body.deliveryState ? { deliveryState: body.deliveryState } : {}),
       ...(body.executionState ? { executionState: body.executionState } : {}),
       ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
+      ...(body.deliveryBinding ? { deliveryBinding: body.deliveryBinding } : {}),
       ...(body.eventId ? { eventId: body.eventId } : {}),
     }, persistedMessage);
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
@@ -2125,6 +2126,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           ...(body.deliveryState ? { deliveryState: body.deliveryState } : {}),
           ...(body.executionState ? { executionState: body.executionState } : {}),
           ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
+          ...(body.deliveryBinding ? { deliveryBinding: body.deliveryBinding } : {}),
           ...(body.eventId ? { eventId: body.eventId } : {}),
         }, hostAuth.hostId, sessionId);
 
@@ -2137,10 +2139,18 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         if (node.status !== WORK_ORDER_NODE_STATUSES.RUNNING && !canHealOffline) {
           return { abort: true };
         }
+        const expectedBinding = {
+          workOrderId: latest.workOrderId,
+          turnId: node.turnId || body.turnId || '',
+          repo: latest.verificationPrecheck?.prReady?.repo || latest.configSnapshot?.projectRepo?.repo || latest.projectRepo?.repo || '',
+          prNumber: latest.verificationPrecheck?.prReady?.prNumber || latest.prNumber || 0,
+          headSha: latest.headSha || latest.verificationPrecheck?.headSha || '',
+        };
         const trustedState = classifyTrustedDeliveryState(body, {
           nowMs: Date.now(),
           priorWaitState: node.backgroundWait || null,
           seenEventIds: node.seenDeliveryEventIds || [],
+          expectedBinding,
         });
         if (trustedState.phase === 'in_flight') {
           if (trustedState.isDuplicate) return { abort: true };
@@ -2205,6 +2215,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
             nodes,
             ...(appends.length > 0 ? { appends } : {}),
             status: nextStatus,
+            ...(nextStatus === WORK_ORDER_NODE_STATUSES.COMPLETED ? { verificationPrecheck: null } : {}),
             ...(shouldPostSummary ? { summaryAttempt: batchAttempt } : {}),
           },
           result: { shouldPostSummary },

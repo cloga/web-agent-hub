@@ -553,7 +553,7 @@ function getToolCallId(data) {
  * Parses one line from `copilot -p --output-format json --stream on` (JSONL)
  * and emits deltas/tools while isolating subagent events (`agentId`).
  */
-export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }) {
+export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle } = {}) {
   if (!ev || typeof ev !== 'object' || ev.checkpoint === true) return;
   const etype = String(ev.type || '');
   const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
@@ -563,7 +563,30 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     const label = String(data.agentDisplayName || data.agentName || 'subagent');
     const stage = etype === 'subagent.started' ? '子代理启动' : etype === 'subagent.failed' ? '子代理失败' : '子代理完成';
     onTool(`${stage}：${sanitizeRelayText(label, 60)}`);
+    if (typeof onDeliveryLifecycle === 'function') {
+      if (data.deliveryLifecycle && typeof data.deliveryLifecycle === 'object') {
+        onDeliveryLifecycle(data.deliveryLifecycle);
+      } else {
+        // Native Copilot subagent events are display-only and do not establish readonly Critic scope or delivery SHA.
+        onDeliveryLifecycle({
+          kind: 'subagent',
+          ref: String(data.agentId || agentId || data.agentName || label).slice(0, 120),
+          status: etype === 'subagent.started' ? 'in_progress' : etype === 'subagent.failed' ? 'failed' : 'completed',
+          source: {
+            adapter: 'copilot-cli',
+            channel: 'subagent_display',
+            authoritative: false,
+            deliveryBound: false,
+            readOnlyScopeVerified: false,
+            unsupportedReason: 'copilot_subagent_display_only',
+          },
+        });
+      }
+    }
     return;
+  }
+  if (data.deliveryLifecycle && typeof data.deliveryLifecycle === 'object' && typeof onDeliveryLifecycle === 'function') {
+    onDeliveryLifecycle(data.deliveryLifecycle);
   }
 
   // Isolate subagent text from main assistant bubble (Example-portal lesson)
@@ -1223,6 +1246,7 @@ export function createCopilotRunner({
     onDelta,
     onReset,
     onTool,
+    onDeliveryLifecycle,
     interactiveWrap,
   }) {
     const resumeId = externalSessionId || sessionMap.get(sessionId) || '';
@@ -1277,7 +1301,7 @@ export function createCopilotRunner({
             persistSessionId(sessionId, cliSessionId);
           }
         }
-        processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool });
+        processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle });
       } catch {
         // Non-JSON line fallback
         state.fullText += `${trimmed}\n`;

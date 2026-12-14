@@ -31,6 +31,7 @@ import {
 import { ToolTrace } from './tool-trace.mjs';
 import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 import { UNIFIED_PREMERGE_CONTRACT_VERSION, executeHostPrMerge } from './premerge.mjs';
+import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
@@ -80,7 +81,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.85',
+    version = '0.2.86',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -2610,6 +2611,15 @@ export class WebAgentHubBridge {
     blockerCategory,
     checkedControlPlanes,
     whyNotSelfHealable,
+    severity,
+    findings,
+    eventId,
+    objectiveEvidence,
+    headSha,
+    prNumber,
+    repo,
+    criteriaDigest,
+    expectedCursor,
   } = {}) {
     const sid = String(sessionId || '').trim();
     const wid = String(workOrderId || '').trim();
@@ -2625,6 +2635,15 @@ export class WebAgentHubBridge {
         ...(blockerCategory !== undefined ? { blockerCategory } : {}),
         ...(checkedControlPlanes !== undefined ? { checkedControlPlanes } : {}),
         ...(whyNotSelfHealable !== undefined ? { whyNotSelfHealable } : {}),
+        ...(severity !== undefined ? { severity } : {}),
+        ...(findings !== undefined ? { findings } : {}),
+        ...(eventId !== undefined ? { eventId } : {}),
+        ...(objectiveEvidence !== undefined ? { objectiveEvidence } : {}),
+        ...(headSha !== undefined ? { headSha } : {}),
+        ...(prNumber !== undefined ? { prNumber } : {}),
+        ...(repo !== undefined ? { repo } : {}),
+        ...(criteriaDigest !== undefined ? { criteriaDigest } : {}),
+        ...(expectedCursor !== undefined ? { expectedCursor } : {}),
       },
     );
     return {
@@ -3060,7 +3079,7 @@ export class WebAgentHubBridge {
       },
       {
         name: 'verify_task',
-        description: '对已完成/终态工单记录正式验收结论（verified / rejected / escalated）及可核验证据。仅 status=completed 可标 verified（evidence 去空白 ≥24 字且含 SHA/PR/测试/链接/文件锚点）；累计 2 次 rejected 自动熔断（满足无损内部重构 5 条不变量与同设计标记的独立验收允许 1 次 Bounded Pivot）。直派工单省略 roomId。',
+        description: '对工单记录验收结论（verified / rejected / escalated）或有界非拒绝进展检查点（in_progress）及可核验证据。仅 status=completed 可标 verified（evidence 去空白 ≥24 字且含 SHA/PR/测试/链接/文件锚点）；P0/P1 阻断、纯建议 P2 既不单独阻断也不自动批准；累计 2 次 rejected 自动熔断（满足无损内部重构 5 条不变量与同设计标记的独立验收允许 1 次 Bounded Pivot）。直派工单省略 roomId。',
         parameters: {
           type: 'object',
           properties: {
@@ -3068,10 +3087,50 @@ export class WebAgentHubBridge {
             workOrderId: { type: 'string', description: '目标工单 ID' },
             verdict: {
               type: 'string',
-              enum: ['verified', 'rejected', 'escalated'],
-              description: '验收结论：verified（通过）、rejected（驳回待返工）、escalated（升级人工决策）',
+              enum: ['verified', 'rejected', 'escalated', 'in_progress'],
+              description: '验收结论：verified（通过）、rejected（驳回待返工）、escalated（升级人工决策）、in_progress（带新客观证据的有界非拒绝进展检查点）',
             },
             evidence: { type: 'string', description: '必填：可核验的验收证据（commit SHA、测试输出、CI/部署状态或具体缺口说明）' },
+            severity: {
+              type: 'string',
+              enum: ['P0', 'P1', 'P2'],
+              description: '可选：Critic 严重度分级（P0/P1 阻断，纯建议 P2 不单独阻断也不自动批准）',
+            },
+            findings: {
+              type: 'array',
+              description: '可选：结构化 Critic 发现列表',
+              items: {
+                type: 'object',
+                properties: {
+                  severity: { type: 'string', enum: ['P0', 'P1', 'P2'] },
+                  category: { type: 'string' },
+                  message: { type: 'string' },
+                  explicitRequirement: { type: 'boolean' },
+                  gateFailure: { type: 'boolean' },
+                },
+                required: ['severity', 'message'],
+                additionalProperties: false,
+              },
+            },
+            eventId: { type: 'string', description: '可选：幂等重放围栏事件 ID' },
+            objectiveEvidence: {
+              type: 'object',
+              description: '可选（in_progress 时必填）：新客观进展证据（headSha / runId / prNumber / artifactDigest / deliveryKey / repo）',
+              properties: {
+                headSha: { type: 'string' },
+                runId: { type: 'string' },
+                prNumber: { type: 'number' },
+                artifactDigest: { type: 'string' },
+                deliveryKey: { type: 'string' },
+                repo: { type: 'string' },
+              },
+              additionalProperties: false,
+            },
+            headSha: { type: 'string', description: '可选：精确 40 位交付 head SHA 绑定' },
+            prNumber: { type: 'number', description: '可选：绑定 PR 编号' },
+            repo: { type: 'string', description: '可选：绑定仓库（owner/repo）' },
+            criteriaDigest: { type: 'string', description: '可选：验收标准摘要绑定' },
+            expectedCursor: { type: 'number', description: '可选：in_progress 期望游标序号' },
             blockerCategory: {
               type: 'string',
               enum: [
@@ -3107,6 +3166,15 @@ export class WebAgentHubBridge {
             blockerCategory: args.blockerCategory,
             checkedControlPlanes: args.checkedControlPlanes,
             whyNotSelfHealable: args.whyNotSelfHealable,
+            severity: args.severity,
+            findings: args.findings,
+            eventId: args.eventId,
+            objectiveEvidence: args.objectiveEvidence,
+            headSha: args.headSha,
+            prNumber: args.prNumber,
+            repo: args.repo,
+            criteriaDigest: args.criteriaDigest,
+            expectedCursor: args.expectedCursor,
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
           });
@@ -4396,6 +4464,7 @@ export class WebAgentHubBridge {
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
     failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
+    deliveryState = '', deliveryBinding = null,
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
@@ -4414,6 +4483,8 @@ export class WebAgentHubBridge {
       error: safeMsg,
       content: progress ? tail + suffix : warning,
       timedOut: Boolean(timedOut),
+      ...(deliveryState ? { deliveryState } : {}),
+      ...(deliveryBinding && Object.keys(deliveryBinding).length > 0 ? { deliveryBinding } : {}),
       ...(safeFailurePhase ? { failurePhase: safeFailurePhase } : {}),
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
@@ -4717,12 +4788,45 @@ export class WebAgentHubBridge {
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
+      const deliveryBinding = normalizeDeliveryBinding({
+        workOrderId: payload.workOrderId,
+        roomId: payload.workOrderRoomId,
+        sessionId,
+        turnId,
+        repo: payload.projectRepo?.repo || payload.repo,
+        prNumber: payload.prNumber,
+        headSha: payload.headSha,
+        deliveryKey: payload.deliveryKey,
+        criteriaDigest: payload.criteriaDigest,
+      });
+      const deliveryLifecycleTracker = createDeliveryLifecycleTracker({
+        binding: deliveryBinding,
+        onPersistWait: async (waitPayload) => {
+          if (activeTurnEntry.reaped) return;
+          await this._persistMessageWithRetry(sessionId, {
+            turnId,
+            role: 'assistant',
+            status: 'completed',
+            content: waitPayload.content,
+            deliveryState: 'in_flight',
+            backgroundWait: waitPayload.backgroundWait,
+            deliveryBinding: waitPayload.deliveryBinding,
+            eventId: waitPayload.eventId,
+            ...(participantId ? { participantId } : {}),
+          }, { maxAttempts: 2, baseDelayMs: 200 }).catch((err) => {
+            this.logger.warn('[web-agent-hub] failed to persist delivery in_flight wait:', err && err.message ? err.message : err);
+          });
+        },
+      });
+      activeState.deliveryLifecycleTracker = deliveryLifecycleTracker;
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
         ...(participantId ? { participantId } : {}),
         turnId,
         externalSessionId: dshSessionId,
+        deliveryBinding,
+        onDeliveryLifecycle: (ev) => deliveryLifecycleTracker.observe(ev),
         prompt: annotateGitHubPrompt(annotateAzurePrompt(turnPromptWithPacks, payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions),
         ...(githubContext && githubContext.profileId !== 'default' ? { githubConfigDir: githubContext.configDir } : {}),
         ...(payload.azureContext ? { azureConfigDir: resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir } : {}),
@@ -4884,6 +4988,13 @@ export class WebAgentHubBridge {
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
         ? timelineHydration.confirmedReadMessageIds
         : [];
+      if (result && result.deliveryLifecycle) {
+        const items = Array.isArray(result.deliveryLifecycle) ? result.deliveryLifecycle : [result.deliveryLifecycle];
+        for (const item of items) deliveryLifecycleTracker.observe(item);
+      }
+      const deliveryFields = (deliveryBinding.workOrderId || deliveryLifecycleTracker.hasAuthoritativeEvents())
+        ? deliveryLifecycleTracker.buildTerminalDeliveryFields()
+        : {};
       await this._persistMessageWithRetry(sessionId, {
         turnId,
         role: 'assistant',
@@ -4901,6 +5012,7 @@ export class WebAgentHubBridge {
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
+        ...deliveryFields,
       });
 
       this.publishToSession(sessionId, 'turn.done', turnId, {
@@ -4944,6 +5056,9 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       });
       if (payload.reportFailureToHub) {
+        const failDeliveryFields = activeState?.deliveryLifecycleTracker?.binding?.workOrderId
+          ? activeState.deliveryLifecycleTracker.buildTerminalDeliveryFields({ failed: true, timedOut })
+          : {};
         await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
           partialText,
           externalSessionId: effectiveExternalSessionId,
@@ -4953,6 +5068,7 @@ export class WebAgentHubBridge {
           zeroSideEffect,
           handoffStatus: interactiveWrap?.handoffStatus,
           turnTelemetry,
+          ...failDeliveryFields,
         });
       }
     } finally {

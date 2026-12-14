@@ -75,6 +75,7 @@ const {
   isWorkOrderDeliveryInFlight,
   evaluateCriticSeverity,
   evaluateProgressCheckpoint,
+  validateDeliveryBindingMatch,
   isEligibleIsolatedBottleneckBlockedDelivery,
 } = require('./criticAcceptance');
 
@@ -730,8 +731,55 @@ function createSuperMasterVerificationHandlers({
       || !['preparing', 'verifying'].includes(latest.verificationStatus)
     ) ? { status: 409, code: 'STALE_VERIFICATION_RUN', error: 'This verification run is no longer active.' } : null;
 
+    const verifyCurrentAcceptanceAuthority = async (latest) => {
+      const freshRoom = typeof store.getSession === 'function' ? await store.getSession(sessionId) : session;
+      if (!freshRoom || !canMemberAccessSession(actor.member, freshRoom)) {
+        return {
+          status: 403,
+          code: 'AUTHORITY_REVOKED',
+          error: '当前会话授权已失效，无法提交正式验收结论。',
+        };
+      }
+      if (actor.actorType === 'host') {
+        const { nodeMap: freshNodeMap } = await loadNodeAndHostMaps(store);
+        const currentNode = freshNodeMap.get(actor.hostId) || null;
+        if (!canMemberAccessAgentNode(actor.member, actor.hostId, currentNode)) {
+          return {
+            status: 403,
+            code: 'AUTHORITY_REVOKED',
+            error: '当前宿主机授权已失效或已变更，无法提交正式验收结论。',
+          };
+        }
+        if (actor.verifierSession) {
+          const freshVerifier = typeof store.getSession === 'function'
+            ? await store.getSession(actor.verifierSession.sessionId)
+            : actor.verifierSession;
+          if (!freshVerifier || freshVerifier.archivedAt
+            || freshVerifier.sessionRole !== VERIFIER_ROLE
+            || freshVerifier.targetWorkOrderId !== latest.workOrderId
+            || freshVerifier.targetWorkOrderRoomId !== sessionId
+            || freshVerifier.hostId !== actor.hostId
+            || (latest.verifierHostId && latest.verifierHostId !== actor.hostId)) {
+            return {
+              status: 403,
+              code: 'AUTHORITY_REVOKED',
+              error: '独立验收会话归属或授权已失效，无法继续写入验收结果。',
+            };
+          }
+        }
+      }
+      return null;
+    };
+
+    const currentDeliveryKeyOf = (order) => {
+      const [batchAttempt, appendCount] = serialDeliveryParts(order);
+      return `${batchAttempt}:${appendCount}`;
+    };
+
     if (rawVerdict === 'in_progress') {
-      const checkpointRes = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+      const checkpointRes = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
+        const authorityDenied = await verifyCurrentAcceptanceAuthority(latest);
+        if (authorityDenied) return { abort: true, result: authorityDenied };
         const denied = verificationWriteGate(latest) || staleIsolatedRun(latest);
         if (denied) return { abort: true, result: denied };
         if (['verified', 'escalated'].includes(latest.verificationStatus)) {
@@ -739,12 +787,23 @@ function createSuperMasterVerificationHandlers({
             status: 409, code: 'WORK_ORDER_VERIFICATION_FINAL', error: 'Finalized verification cannot record progress.',
           } };
         }
+        const objectiveEvidence = body.objectiveEvidence || {
+          headSha: body.headSha, runId: body.runId, prNumber: body.prNumber, artifactDigest: body.artifactDigest, repo: body.repo,
+        };
+        const bindingCheck = validateDeliveryBindingMatch({
+          workOrder: latest,
+          body,
+          objectiveEvidence,
+          allowHeadAdvance: true,
+        });
+        if (!bindingCheck.allowed) return { abort: true, result: bindingCheck };
         const evalRes = evaluateProgressCheckpoint({
           priorState: latest.progressAwareness || null,
           eventId: body.eventId,
-          objectiveEvidence: body.objectiveEvidence || {
-            headSha: body.headSha, runId: body.runId, prNumber: body.prNumber, artifactDigest: body.artifactDigest,
-          },
+          objectiveEvidence,
+          deliveryKey: currentDeliveryKeyOf(latest),
+          verificationRunId: latest.verificationRunId || '',
+          expectedCursor: body.expectedCursor,
           nowMs: Date.now(),
         });
         if (!evalRes.accepted) {
@@ -756,7 +815,27 @@ function createSuperMasterVerificationHandlers({
         if (evalRes.isDuplicate) {
           return { abort: true, result: { status: 200, deduplicated: true, progressAwareness: evalRes.state } };
         }
-        return { patch: { progressAwareness: evalRes.state }, result: { status: 200, deduplicated: false, progressAwareness: evalRes.state } };
+        const nowCheckpointIso = new Date().toISOString();
+        const shouldSupersedeDiagnosticPrecheck = Boolean(
+          latest.verificationPrecheck
+          && latest.verificationPrecheck.passed === false
+          && latest.verificationPrecheck.diagnosticOnly === true
+          && !latest.verificationPrecheck.supersededAt,
+        );
+        return {
+          patch: {
+            progressAwareness: evalRes.state,
+            ...(evalRes.state.lastHeadSha ? { headSha: evalRes.state.lastHeadSha } : {}),
+            ...(shouldSupersedeDiagnosticPrecheck ? {
+              verificationPrecheck: {
+                ...latest.verificationPrecheck,
+                supersededAt: nowCheckpointIso,
+                supersededByEventId: String(body.eventId || ''),
+              },
+            } : {}),
+          },
+          result: { status: 200, deduplicated: false, progressAwareness: evalRes.state },
+        };
       });
       const resMeta = checkpointRes.result || { status: 404, code: 'NOT_FOUND', error: '派单记录不存在。' };
       if (resMeta.status >= 400) return { status: resMeta.status, jsonBody: { code: resMeta.code, error: resMeta.error, progressAwareness: resMeta.progressAwareness } };
@@ -776,7 +855,20 @@ function createSuperMasterVerificationHandlers({
     }
     const escalationMeta = normalizeEscalationMeta({ ...body, evidence });
     const nowIso = new Date().toISOString();
+    const evidenceDigest = crypto.createHash('sha256').update(evidence).digest('hex').slice(0, 16);
     const verification = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
+      const verifyEventId = String(body.eventId || '').trim().slice(0, 120);
+      const replayScope = actor.verifierSession?.verificationRunId || latest.verificationRunId || currentDeliveryKeyOf(latest);
+      const autoReplayEligible = rawVerdict === 'rejected' || Boolean(actor.verifierSession);
+      const replayKey = autoReplayEligible ? `${replayScope}:${rawVerdict}:${verifyEventId || evidenceDigest}` : '';
+      if (
+        (verifyEventId && Array.isArray(latest.verificationEventIds) && latest.verificationEventIds.includes(verifyEventId))
+        || (replayKey && Array.isArray(latest.verificationReplayKeys) && latest.verificationReplayKeys.includes(replayKey))
+      ) {
+        return { abort: true, result: { duplicate: true, effectiveVerdict: latest.verificationStatus, nextAttempts: Number(latest.verificationAttempts || 0) } };
+      }
+      const authorityDenied = await verifyCurrentAcceptanceAuthority(latest);
+      if (authorityDenied) return { abort: true, result: { strictGate: { allowed: false, ...authorityDenied } } };
       const denied = verificationWriteGate(latest);
       if (denied) return { abort: true, result: { strictGate: { allowed: false, ...denied } } };
       if (rawVerdict !== 'escalated' && isWorkOrderDeliveryInFlight(latest)) {
@@ -785,10 +877,13 @@ function createSuperMasterVerificationHandlers({
           error: '交付仍处于受信任的后台等待（in_flight）状态，不触发过早验收且不扣减拒绝预算。',
         } } };
       }
-      const verifyEventId = String(body.eventId || '').trim().slice(0, 120);
-      if (verifyEventId && Array.isArray(latest.verificationEventIds) && latest.verificationEventIds.includes(verifyEventId)) {
-        return { abort: true, result: { duplicate: true, effectiveVerdict: latest.verificationStatus, nextAttempts: Number(latest.verificationAttempts || 0) } };
-      }
+      const bindingCheck = validateDeliveryBindingMatch({
+        workOrder: latest,
+        body,
+        objectiveEvidence: body.objectiveEvidence || null,
+        allowHeadAdvance: false,
+      });
+      if (!bindingCheck.allowed) return { abort: true, result: { strictGate: bindingCheck } };
       const severityEval = evaluateCriticSeverity({
         verdict: rawVerdict,
         evidence,
@@ -951,6 +1046,7 @@ function createSuperMasterVerificationHandlers({
           ...routing,
           verifiedAt: nowIso,
           ...(verifyEventId ? { verificationEventIds: [...(latest.verificationEventIds || []), verifyEventId].slice(-32) } : {}),
+          ...(replayKey ? { verificationReplayKeys: [...(latest.verificationReplayKeys || []), replayKey].slice(-32) } : {}),
           ...(severityEval.advisoryFindings.length > 0 && effectiveVerdict === 'verified'
             ? { verificationAdvisoryFindings: severityEval.advisoryFindings }
             : {}),

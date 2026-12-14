@@ -29,7 +29,8 @@ function getAppendReceipt(store, sessionId, turnId) {
 
 async function findStoredAppendReceipt(store, order, append) {
   const { sessionId } = appendTarget(order, append);
-  const canonical = await getAppendReceipt(store, sessionId, append.turnId);
+  const rawCanonical = await getAppendReceipt(store, sessionId, append.turnId);
+  const canonical = rawCanonical && !rawCanonical.workOrderWait ? rawCanonical : null;
   if (canonical || append.execSessionId || !isActiveAppend(append)) return canonical;
   const earliest = append.createdAt || append.startedAt || '';
   let before = '';
@@ -51,10 +52,22 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
   const { sessionId, workOrderRoomId, workOrderId } = session;
   const order = workOrderRoomId && workOrderId && message.turnId
     ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
+  const expectedBinding = order ? {
+    workOrderId: order.workOrderId,
+    turnId: message.turnId,
+    repo: order.verificationPrecheck?.prReady?.repo || order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo || '',
+    prNumber: order.verificationPrecheck?.prReady?.prNumber || order.prNumber || 0,
+    headSha: order.headSha || order.verificationPrecheck?.headSha || '',
+  } : null;
   const append = findBoundAppend(order, hostId, sessionId, message.turnId);
-  if (!append) return persisted || store.appendMessage(sessionId, message);
+  if (!append) {
+    if (isTrustedInFlightWaitPayload(message, expectedBinding)) {
+      return persisted || store.appendMessage(sessionId, { ...message, workOrderWait: true });
+    }
+    return persisted || store.appendMessage(sessionId, message);
+  }
   const receiptId = appendReceiptId(message.turnId);
-  if (isTrustedInFlightWaitPayload(message)) {
+  if (isTrustedInFlightWaitPayload(message, expectedBinding)) {
     const messageId = message.messageId === receiptId ? undefined : message.messageId;
     return persisted || store.appendMessage(sessionId, { ...message, messageId, workOrderWait: true });
   }
@@ -98,10 +111,18 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
   const appends = [...order.appends];
   const nodes = { ...order.nodes };
   const node = nodes[hostId];
+  const expectedBinding = {
+    workOrderId: order.workOrderId,
+    turnId: targetAppend.turnId || message.turnId || '',
+    repo: order.verificationPrecheck?.prReady?.repo || order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo || '',
+    prNumber: order.verificationPrecheck?.prReady?.prNumber || order.prNumber || 0,
+    headSha: order.headSha || order.verificationPrecheck?.headSha || '',
+  };
   const trustedState = classifyTrustedDeliveryState(message, {
     nowMs: Date.parse(message?.createdAt || '') || Date.now(),
     priorWaitState: targetAppend.backgroundWait || null,
     seenEventIds: targetAppend.seenDeliveryEventIds || [],
+    expectedBinding,
   });
   if (trustedState.phase === 'in_flight') {
     if (trustedState.isDuplicate) return { abort: true };
@@ -154,9 +175,11 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
   const restoreAcceptance = isolatedFailure && status === 'completed'
     && order.verificationStatus === 'pending_delivery' && !order.pendingHumanApproval
     && acceptedDelivery.deliveryKey === deliveryKey({ ...order, appends });
+  const clearStalePrecheck = !restoreAcceptance && !isolatedFailure && outcome.status === 'completed';
   return {
     patch: {
       nodes, appends, status,
+      ...(clearStalePrecheck ? { verificationPrecheck: null } : {}),
       ...(acceptedDelivery ? { acceptedDelivery } : {}),
       ...(restoreAcceptance ? {
         verificationStatus: 'verified', verificationEvidence: acceptedDelivery.evidence,
