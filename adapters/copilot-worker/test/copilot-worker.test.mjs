@@ -1117,6 +1117,23 @@ test('supervisor (HTTP CDN mode): builds bundle, verifies sha256, updates isolat
   }
 });
 
+test('Copilot tool lifecycle uses the call identity, not the SDK journal event id', () => {
+  const state = { fullText: '' };
+  const lifecycles = [];
+  const callbacks = { onTool: (_label, lifecycle) => lifecycles.push(lifecycle) };
+  const at = '2026-12-14T00:00:00.000Z';
+  processCopilotJsonlEvent({ type: 'tool.execution_start', id: 'start-event', timestamp: at,
+    data: { toolCallId: 'read-1', toolName: 'read', arguments: { text: 'private' } } }, state, callbacks);
+  processCopilotJsonlEvent({ type: 'tool.execution_complete', id: 'end-event', timestamp: at,
+    data: { toolCallId: 'read-1', success: false, error: { message: 'private' } } }, state, callbacks);
+  processCopilotJsonlEvent({ type: 'tool.execution_start', id: 'old-event', toolName: 'read' }, state, callbacks);
+  assert.deepEqual(lifecycles, [
+    { id: 'read-1', phase: 'start', name: 'read', at },
+    { id: 'read-1', phase: 'finish', name: 'read', at, success: false },
+    { id: '', phase: 'start', name: 'read', at: undefined },
+  ]);
+});
+
 test('processCopilotJsonlEvent & readCopilotSessionModel: extract selectedModel, newModel, and model while isolating subagents', () => {
   const state = { fullText: '', streamedMsgIds: new Set(), taskCompleteSummary: '', errors: [] };
   const noop = { onDelta: () => {}, onTool: () => {} };

@@ -357,7 +357,7 @@ function summarizeReasoningTelemetry(messages = []) {
     // Counterfactual over-provisioned check
     const isHighOrXhigh = eff === 'high' || eff === 'xhigh';
     const slowTurn = (dur !== null && dur > 20000) || (Number.isFinite(meta.ttftMs) && meta.ttftMs > 15000);
-    const lowTools = (Number(meta.toolCalls) || 0) <= 1;
+    const lowTools = Number.isFinite(meta.toolCalls) && meta.toolCalls <= 1;
     const shortReply = String(msg.content || '').trim().length <= 240;
     if (isHighOrXhigh && slowTurn && lowTools && shortReply) {
       overProvisionedCount += 1;

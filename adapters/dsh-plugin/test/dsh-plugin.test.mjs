@@ -631,7 +631,12 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
         followup(msg) {
           sentMessages.push(msg);
           ctx.emit('session/event', { id: 'other-session' }, { type: 'tool/call', data: { name: 'ignored_tool' } });
-          ctx.emit('session/event', agent.session, { type: 'tool/call', data: { name: 'read_file' } });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/call', time: 100, data: { name: 'read_file', callId: 'dsh-call', arguments: 'private' },
+          });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/result', time: 200, data: { message: { callId: 'dsh-call', isError: true, content: 'private' } },
+          });
           ctx.emit('agent/assistant-stream', {
             agent: { session: { id: 'other-session' } },
             frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'WRONG' } },
@@ -670,7 +675,7 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
     workspaceDir: '/tmp/ws-owner',
     signal: ac.signal,
     onDelta: (d) => deltas.push(d),
-    onTool: (t) => tools.push(t),
+    onTool: (label, lifecycle) => tools.push({ label, lifecycle }),
   });
 
   assert.equal(createdCalls.length, 1);
@@ -681,7 +686,10 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
   assert.deepEqual(sentMessages[0].source, { kind: 'user' });
   assert.deepEqual(sentMessages[0].content, [{ type: 'text', text: '帮我查一下' }]);
   assert.deepEqual(deltas, ['你好', '世界']);
-  assert.deepEqual(tools, ['正在调用 read_file…']);
+  assert.deepEqual(tools, [
+    { label: '正在调用 read_file…', lifecycle: { id: 'dsh-call', phase: 'start', name: 'read_file', at: 100 } },
+    { label: '工具执行失败，正在调整方案…', lifecycle: { id: 'dsh-call', phase: 'finish', at: 200, success: false } },
+  ]);
 
   // Verify cancel passes AgentCancelCause { kind: 'user' }
   const acCancel = new AbortController();
@@ -2099,7 +2107,8 @@ test('WebAgentHubBridge: replays active turn.state snapshot on session.sync for 
   assert.equal(stateFrame.data.payload.turnId, 't_live_1');
   assert.equal(stateFrame.data.payload.text, '部分已生成内容');
   assert.equal(stateFrame.data.payload.tool, '正在排查日志…');
-  assert.ok(stateFrame.data.payload.tools.includes('正在排查日志…'));
+  assert.deepEqual(stateFrame.data.payload.tools, [], 'status is replayed separately from the call rows');
+  assert.equal(stateFrame.data.payload.totalCount, 0);
 
   releaseTurn();
   await runPromise;
@@ -2139,7 +2148,9 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
         steer: async () => true,
         async runTurn({ onTool }) {
           onTool(`\x1b[31m${'x'.repeat(159)}\u{1F600}tail\x1b[0m`);
-          for (let i = 0; i < 100; i++) onTool(`step-${i} ${'a'.repeat(5000)}`);
+          for (let i = 0; i < 100; i++) onTool(`step-${i} ${'a'.repeat(5000)}`, {
+            id: `call-${i}`, phase: 'start', name: `step-${i}`,
+          });
           onTool('repeat');
           onTool('repeat');
           onTool(' \n ');
@@ -2159,13 +2170,13 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     try {
       await started;
       const tools = events.filter((event) => event.type === 'turn.tool').map((event) => event.payload);
-      assert.equal(tools.length, 104, 'count startup, all runner steps, and repeated tool invocations');
+      assert.equal(tools.length, 104, 'preserve all real-time notices');
       assert.equal(tools[1].label, 'x'.repeat(159), 'strip ANSI before truncating without splitting a surrogate pair');
-      assert.ok(tools.every((payload, i) => payload.label.length <= 160 && payload.totalCount === i + 1));
+      assert.ok(tools.every((payload) => payload.label.length <= 160));
+      assert.equal(tools[1].totalCount, 0, 'startup and thinking do not increase the count');
       const active = bridge.activeSessionTurns.get('trace-session');
-      assert.equal(active.tools.length, 80);
-      assert.equal(active.totalToolCount, 104);
-      let total = 104;
+      assert.equal(active.trace.snapshot().tools.length, 80);
+      const total = 100;
       for (const draining of [false, true]) {
         bridge.draining = draining;
         const steeredTurnId = `steer-${draining}`;
@@ -2173,15 +2184,13 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
           type: 'turn.start', sessionId: 'trace-session', turnId: steeredTurnId,
           payload: { prompt: 'steer', deliveryMode: 'steer' },
         });
-        total++;
         const steering = events.at(-1).payload;
         assert.equal(steering.steeredTurnId, steeredTurnId);
         assert.equal(steering.totalCount, total);
         await bridge.handleEnvelope({ type: 'session.sync', sessionId: 'trace-session', payload: {} });
         const snapshot = events.at(-1).payload;
-        const steps = events.filter((event) => event.type === 'turn.tool').map((event) => event.payload);
-        assert.deepEqual(snapshot.tools, steps.slice(-80).map((payload) => payload.label));
-        assert.equal(snapshot.totalToolCount, total);
+        const steps = events.flatMap((event) => event.payload.step ? [event.payload.step] : []);
+        assert.deepEqual(snapshot.tools, steps.slice(-80));
         assert.equal(snapshot.totalCount, total, 'sync must never decrease the live client count');
         assert.equal(snapshot.tool, steering.label);
         assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') <= 80 * 160 * 3 + 1000);
@@ -2190,11 +2199,12 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       await bridge.handleEnvelope({
         type: 'turn.start', sessionId: 'trace-session', payload: { prompt: 'queue' },
       });
-      assert.equal(events.at(-1).payload.totalCount, ++total);
+      assert.equal(events.at(-1).payload.totalCount, total);
       bridge.sessionQueues.delete('trace-session');
     } finally {
       releaseTurn?.();
       await turn;
+      assert.equal(events.find((event) => event.type === 'turn.done')?.payload.turnTelemetry.toolCalls, 100);
       bridge.stop();
       fs.rmSync(wsDir, { recursive: true, force: true });
     }

@@ -204,9 +204,9 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     h.start('b', 'b');
     await until(() => h.calls.length === 2);
     for (let i = 1; i <= 85; i += 1) {
-      h.calls[0].onTool(`step-a-${i}`);
+      h.calls[0].onTool(`step-a-${i}`, { id: `${i}`, phase: 'start', name: `step-a-${i}` });
     }
-    h.calls[1].onTool('step-b-1');
+    h.calls[1].onTool('step-b-1', { id: '1', phase: 'start', name: 'step-b-1' });
     h.events.length = 0;
     await h.bridge.handleEnvelope({ type: 'session.sync', sessionId: 'room', payload: {} });
     const states = h.events.filter((ev) => ev.type === 'turn.state');
@@ -215,13 +215,12 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const stateB = states.find((ev) => ev.turnId === 'b');
     assert.equal(stateA.payload.participantId, 'a');
     assert.equal(stateA.payload.tools.length, 80);
-    assert.equal(stateA.payload.tools[0], 'step-a-6');
-    assert.equal(stateA.payload.tools[79], 'step-a-85');
-    assert.equal(stateA.payload.totalToolCount, 86);
-    assert.equal(stateA.payload.totalCount, 86);
+    assert.equal(stateA.payload.tools[0].label, 'step-a-6');
+    assert.equal(stateA.payload.tools[79].label, 'step-a-85');
+    assert.equal(stateA.payload.totalCount, 85);
     assert.equal(stateB.payload.participantId, 'b');
-    assert.equal(stateB.payload.totalToolCount, 2);
-    assert.equal(stateB.payload.tools.at(-1), 'step-b-1');
+    assert.equal(stateB.payload.totalCount, 1);
+    assert.equal(stateB.payload.tools.at(-1).label, 'step-b-1');
   });
 
   test(`${adapterType}: multi-participant session lock survives out-of-order completion and releases cleanly`, async (t) => {

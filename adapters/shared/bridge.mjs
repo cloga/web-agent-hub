@@ -28,7 +28,8 @@ import {
   uploadDeliverables,
 } from './attachments.mjs';
 
-const EXECUTION_TRACE_LIMIT = 80;
+import { ToolTrace } from './tool-trace.mjs';
+
 const TOOL_SUMMARY_LIMIT = 160;
 
 function summarizeToolLabel(label) {
@@ -69,7 +70,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.72',
+    version = '0.2.74',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -1734,10 +1735,9 @@ export class WebAgentHubBridge {
         text: String(running.text || '').slice(-16000),
         ...(running.textEpoch !== undefined ? { textEpoch: running.textEpoch, textEnd: running.text.length } : {}),
         tool: String(running.tool || ''),
-        tools: Array.isArray(running.tools) ? running.tools.slice(-EXECUTION_TRACE_LIMIT) : [],
-        totalToolCount: running.totalToolCount || 0,
-        totalCount: running.totalToolCount || 0,
+        ...running.trace.snapshot(),
         startedAt: running.startedAt || Date.now(),
+        traceStartedAt: running.startedAt,
         ...(running.participantId ? { participantId: running.participantId } : {}),
       });
     }
@@ -3915,7 +3915,7 @@ export class WebAgentHubBridge {
     });
   }
 
-  _publishToolProgress(sessionId, turnId, label, metadata = {}) {
+  _publishToolProgress(sessionId, turnId, label, metadata = {}, lifecycle) {
     const text = summarizeToolLabel(label);
     if (!text) return;
     let running = metadata && metadata.participantId
@@ -3930,19 +3930,16 @@ export class WebAgentHubBridge {
         }
       }
     }
-    let counts = {};
+    let trace = { traceRevision: 0 };
     if (running && running.turnId === turnId) {
-      if (!Array.isArray(running.tools)) running.tools = [];
-      running.totalToolCount = (running.totalToolCount ?? running.tools.length) + 1;
       running.tool = text;
-      running.tools.push(text);
-      if (running.tools.length > EXECUTION_TRACE_LIMIT) running.tools.shift();
       running.lastActivityAt = Date.now();
       const activeTurn = this.activeTurns.get(turnId);
       if (activeTurn) activeTurn.lastActivityAt = running.lastActivityAt;
-      counts = { totalToolCount: running.totalToolCount, totalCount: running.totalToolCount };
+      const step = running.trace.record(lifecycle);
+      trace = { ...running.trace.summary(), traceStartedAt: running.startedAt, ...(step ? { step } : {}) };
     }
-    this.publishToSession(sessionId, 'turn.tool', turnId, { ...metadata, label: text, ...counts });
+    this.publishToSession(sessionId, 'turn.tool', turnId, { ...metadata, label: text, ...trace });
   }
 
   async _runTurn(env) {
@@ -3960,8 +3957,7 @@ export class WebAgentHubBridge {
       cancel: () => abortController.abort(),
       text: '',
       tool: '',
-      tools: [],
-      totalToolCount: 0,
+      trace: new ToolTrace(),
       startedAt,
       lastActivityAt: startedAt,
     };
@@ -4072,10 +4068,10 @@ export class WebAgentHubBridge {
       activeTurnEntry.lastActivityAt = now;
       activeState.lastActivityAt = now;
     };
-    const emitTool = (label) => {
+    const emitTool = (label, lifecycle) => {
       this._publishToolProgress(sessionId, turnId, label, {
         ...(participantId ? { participantId } : {}),
-      });
+      }, lifecycle);
     };
 
     try {
@@ -4252,9 +4248,7 @@ export class WebAgentHubBridge {
             ...(participantId ? { participantId } : {}),
           });
         },
-        onTool: (label) => {
-          emitTool(label);
-        },
+        onTool: emitTool,
         onMcpStatus: (statusPayload) => {
           touchActivity();
           this.emitMcpStatus(sessionId, turnId, statusPayload);
@@ -4330,10 +4324,11 @@ export class WebAgentHubBridge {
       const fallbackTtftMs = firstDeltaAt === null
         ? null
         : Math.max(0, Math.round(firstDeltaAt - (activeState.startedAt || startedAt)));
+      const toolTrace = activeState.trace.summary();
       const turnTelemetry = {
         ttftMs: rawTel && Number.isFinite(rawTel.ttftMs) ? Math.max(0, Math.round(rawTel.ttftMs)) : fallbackTtftMs,
         durationMs: rawTel && Number.isFinite(rawTel.durationMs) ? Math.max(0, Math.round(rawTel.durationMs)) : durationMs,
-        toolCalls: rawTel && Number.isFinite(rawTel.toolCalls) ? Math.max(0, Math.round(rawTel.toolCalls)) : 0,
+        ...(toolTrace.traceIncomplete ? {} : { toolCalls: toolTrace.totalCount }),
         toolFailures: rawTel && Number.isFinite(rawTel.toolFailures) ? Math.max(0, Math.round(rawTel.toolFailures)) : 0,
         requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
         effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',

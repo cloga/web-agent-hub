@@ -53,7 +53,11 @@
   }
 
   function normalizeExecutionStep(step) {
-    return { label: executionStepLabel(step), at: executionStepAt(step?.at) };
+    const display = { label: executionStepLabel(step), at: executionStepAt(step?.at) };
+    if (!Number.isSafeInteger(step?.ordinal) || step.ordinal < 1
+      || !Number.isSafeInteger(step.revision) || step.revision < 1) return display;
+    return { ...display, ordinal: step.ordinal, revision: step.revision, status: step.status,
+      ...(Number.isSafeInteger(step.durationMs) && step.durationMs >= 0 ? { durationMs: step.durationMs } : {}) };
   }
 
   function formatExecutionStepTime(at) {
@@ -69,62 +73,41 @@
       ? stream.totalCount : stream.tools.length;
   }
 
-  function appendExecutionStep(stream, label, payload = {}) {
-    const at = executionStepAt(payload.at) ?? executionStepAt(payload.ts) ?? Date.now();
-    const tools = [...stream.tools.map(normalizeExecutionStep), { label: executionStepLabel(label), at }]
-      .slice(-EXECUTION_TRACE_LIMIT);
-    const totalCount = Number.isSafeInteger(payload.totalCount) && payload.totalCount >= 0
-      ? payload.totalCount : traceCount(stream) + 1;
-    return { tools, totalCount };
+  function appendExecutionStep(stream, _label, payload = {}) {
+    if (Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)) {
+      return mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []);
+    }
+    return { tools: stream.tools };
+  }
+
+  function mergeIdentifiedTrace(stream, payload, incoming) {
+    const currentRevision = Number.isSafeInteger(stream.traceRevision) ? stream.traceRevision : 0;
+    const incomingRevision = Number.isSafeInteger(payload.traceRevision) ? payload.traceRevision : 0;
+    const traceRevision = Math.max(currentRevision, incomingRevision);
+    const totalCount = Math.max(Number.isSafeInteger(stream.traceRevision) ? traceCount(stream) : 0,
+      Number.isSafeInteger(payload.traceRevision) ? traceCount({ ...payload, tools: [] }) : 0);
+    const rows = new Map();
+    for (const raw of [...stream.tools, ...incoming]) {
+      const step = normalizeExecutionStep(raw);
+      if (step.ordinal > Math.max(0, totalCount - EXECUTION_TRACE_LIMIT) && step.ordinal <= totalCount
+        && step.revision >= (rows.get(step.ordinal)?.revision || 0)) rows.set(step.ordinal, step);
+    }
+    return {
+      traceRevision, totalCount,
+      traceStartedAt: stream.traceStartedAt || payload.traceStartedAt,
+      traceIncomplete: typeof payload.traceIncomplete === 'boolean' && incomingRevision >= currentRevision
+        ? payload.traceIncomplete : stream.traceIncomplete === true,
+      tools: [...rows.values()].sort((a, b) => a.ordinal - b.ordinal),
+    };
   }
 
   function restoreExecutionTrace(stream, payload) {
     const incoming = Array.isArray(payload.tools) ? payload.tools.map(normalizeExecutionStep) : [];
-    const previous = stream.tools.map(normalizeExecutionStep);
-    const countDelta = Number.isSafeInteger(payload.totalCount) && payload.totalCount >= 0
-      ? payload.totalCount - traceCount(stream) : 0;
-    let tools = previous;
-    let added = 0;
-    if (incoming.length) {
-      const expected = previous.length - incoming.length + countDelta;
-      const disjoint = expected >= previous.length && incoming.some((step) => step.at !== null);
-      const preferred = disjoint ? previous.length
-        : expected > -incoming.length && expected < previous.length ? expected : previous.length - incoming.length;
-      let alignedAt = previous.length;
-      let bestMatches = disjoint ? 0 : -1;
-      // Match the whole shared window, not just containment: repeated tails can advance.
-      for (let start = 1 - incoming.length; start < previous.length; start++) {
-        const sharedStart = Math.max(0, start);
-        const sharedEnd = Math.min(previous.length, start + incoming.length);
-        if (sharedEnd <= sharedStart) continue;
-        let matches = 0;
-        let labelsMatch = true;
-        for (let index = sharedStart; index < sharedEnd; index++) {
-          const next = incoming[index - start];
-          if (previous[index].label !== next.label) {
-            labelsMatch = false;
-            break;
-          }
-          if (next.at !== null && next.at === previous[index].at) matches++;
-        }
-        if (labelsMatch && (matches > bestMatches || (matches === bestMatches
-          && Math.abs(start - preferred) < Math.abs(alignedAt - preferred)))) {
-          alignedAt = start;
-          bestMatches = matches;
-        }
-      }
-      const end = Math.max(previous.length, alignedAt + incoming.length);
-      added = end - previous.length;
-      tools = [];
-      for (let index = Math.max(Math.min(0, alignedAt), end - EXECUTION_TRACE_LIMIT); index < end; index++) {
-        const old = previous[index];
-        const next = incoming[index - alignedAt];
-        tools.push(next ? { label: next.label, at: next.at ?? old?.at ?? null } : old);
-      }
+    if (Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)) {
+      return mergeIdentifiedTrace(stream, payload, incoming);
     }
-    const totalCount = Number.isSafeInteger(payload.totalCount) && payload.totalCount >= 0
-      ? payload.totalCount : traceCount(stream) + added;
-    return { tools, totalCount };
+    const tools = Array.isArray(payload.tools) ? incoming.slice(-EXECUTION_TRACE_LIMIT) : stream.tools;
+    return { tools, totalCount: tools.length };
   }
 
   function executionTraceStorageKey() {
@@ -151,9 +134,10 @@
 
   function persistExecutionTraceSnapshot(sessionId, stream) {
     const entries = loadExecutionTraceSnapshots().filter(([id]) => id !== sessionId);
-    if (stream?.turnId && stream.tools.length) {
+    if (stream?.turnId && (stream.tools.length || Number.isSafeInteger(stream.traceRevision))) {
       entries.push([sessionId, { turnId: stream.turnId,
-        tools: stream.tools.map(normalizeExecutionStep), totalCount: traceCount(stream) }]);
+        tools: stream.tools.map(normalizeExecutionStep), totalCount: traceCount(stream),
+        traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete, traceStartedAt: stream.traceStartedAt }]);
     }
     try {
       localStorage.setItem(executionTraceStorageKey(), JSON.stringify(entries.slice(-EXECUTION_TRACE_LIMIT)));
@@ -163,8 +147,13 @@
   }
 
   function executionTraceLabel() {
-    const count = state.streamingToolTotalCount;
-    return `执行轨迹（累计 ${count} 步）`;
+    return executionTraceTitle(state.sessionStreams.get(state.activeSessionId) || { tools: [] });
+  }
+
+  function executionTraceTitle(stream) {
+    if (!Number.isSafeInteger(stream.traceRevision)) return '执行轨迹（调用总数未知）';
+    const count = traceCount(stream);
+    return stream.traceIncomplete ? `执行轨迹（已确认 ${count} 次，实际总数未知）` : `执行轨迹（累计 ${count} 次）`;
   }
 
   function renderExecutionTraceList(list, stream) {
@@ -178,14 +167,18 @@
     const hasTime = stream.tools.some((step) => executionStepAt(step?.at) !== null);
     for (let index = stream.tools.length - 1; index >= 0; index--) {
       const step = document.createElement('li');
-      step.value = total - (stream.tools.length - 1 - index);
+      step.value = stream.tools[index]?.ordinal || total - (stream.tools.length - 1 - index);
       const number = document.createElement('span');
       number.className = 'trace-step-num';
       number.setAttribute('aria-hidden', 'true');
       number.textContent = `${step.value}.`;
       const text = document.createElement('span');
       text.className = 'trace-step-text';
-      text.textContent = executionStepLabel(stream.tools[index]);
+      const { status, durationMs } = stream.tools[index] || {};
+      const outcome = { running: '运行中', success: '成功', failed: '失败', finished: '已结束' }[status];
+      text.textContent = [executionStepLabel(stream.tools[index]), outcome,
+        Number.isSafeInteger(durationMs) ? (durationMs < 1000 ? `${durationMs}ms` : formatTurnDuration(durationMs)) : '']
+        .filter(Boolean).join(' · ');
       step.appendChild(number);
       if (hasTime) {
         const time = document.createElement('span');
@@ -206,7 +199,7 @@
     const summary = document.createElement('summary');
     const label = document.createElement('span');
     label.className = 'activity-trace-label';
-    label.textContent = `执行轨迹（累计 ${traceCount(stream)} 步）`;
+    label.textContent = executionTraceTitle(stream);
     trace.title = label.textContent;
     summary.appendChild(label);
     const list = document.createElement('ol');
@@ -8131,7 +8124,7 @@
     const timer = row.querySelector('.turn-elapsed.is-live');
     const startedAt = Number((activeSingleStream && activeSingleStream.startedAt) || 0)
       || Number(timer && timer.dataset.turnStartedAt) || Date.now();
-    const hasTrace = state.streamingTools.length > 1;
+    const hasTrace = state.streamingTools.length > (activeSingleStream?.traceRevision === undefined ? 1 : 0);
     const statusWrap = row.querySelector('[data-live-stream-status="1"]');
 
     if (state.streamingText) {
@@ -8173,10 +8166,12 @@
         const list = existingTrace.querySelector('.activity-trace-list');
         if (list) renderExecutionTraceList(list, {
           tools: state.streamingTools, totalCount: state.streamingToolTotalCount,
+          traceRevision: activeSingleStream?.traceRevision, traceIncomplete: activeSingleStream?.traceIncomplete,
         });
       } else {
         const trace = createExecutionTrace({
           tools: state.streamingTools, totalCount: state.streamingToolTotalCount,
+          traceRevision: activeSingleStream?.traceRevision, traceIncomplete: activeSingleStream?.traceIncomplete,
         });
         row.appendChild(trace);
         restoreMessageDetails(row, row.dataset.renderKey);
@@ -10072,7 +10067,7 @@
         row.appendChild(bubble);
       }
       const startedAt = Number((activeSingleStream && activeSingleStream.startedAt) || 0) || Date.now();
-      const hasTrace = state.streamingTools.length > 1;
+      const hasTrace = state.streamingTools.length > (activeSingleStream?.traceRevision === undefined ? 1 : 0);
       const statusWrap = document.createElement('div');
       statusWrap.className = 'activity-status';
       statusWrap.dataset.liveStreamStatus = '1';
@@ -10093,6 +10088,7 @@
       if (hasTrace) {
         const trace = createExecutionTrace({
           tools: state.streamingTools, totalCount: state.streamingToolTotalCount,
+          traceRevision: activeSingleStream?.traceRevision, traceIncomplete: activeSingleStream?.traceIncomplete,
         });
         trace.querySelector('summary').appendChild(createLiveTurnTimerEl(startedAt));
         row.appendChild(trace);
@@ -13530,8 +13526,8 @@
           state.sessionStreams.delete(staleKey);
         }
       }
-      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount])
-        !== JSON.stringify([next.turnId, next.tools, next.totalCount])) {
+      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision])
+        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision])) {
         persistExecutionTraceSnapshot(sessionId, next);
       }
     } else {
@@ -13772,10 +13768,11 @@
   function clearSessionStream(sessionId, { preserveTrace = false } = {}) {
     if (!sessionId) return;
     const stream = state.sessionStreams.get(sessionId);
-    if (preserveTrace && stream && stream.turnId && stream.tools.length > 1) {
+    if (preserveTrace && stream && stream.turnId && stream.tools.length > (stream.traceRevision === undefined ? 1 : 0)) {
       const key = JSON.stringify([sessionId, stream.turnId]);
       state.completedExecutionTraces.set(key, {
         sessionId, turnId: stream.turnId, tools: stream.tools.slice(), totalCount: traceCount(stream),
+        traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete,
         steeredTurnIds: (stream.steeredTurnIds || []).slice(),
       });
       if (state.completedExecutionTraces.size > EXECUTION_TRACE_LIMIT) {
@@ -13806,6 +13803,14 @@
     }
     const targetSid = env.sessionId || state.activeSessionId;
     const isActive = !env.sessionId || env.sessionId === state.activeSessionId;
+    if (env.type === 'turn.tool' || (env.type === 'turn.state' && env.payload?.active)) {
+      const current = state.sessionStreams.get(targetSid);
+      const incomingTurn = env.turnId || env.payload?.turnId;
+      const startedAt = env.payload?.traceStartedAt;
+      if (incomingTurn && current?.turnId !== incomingTurn
+        && Number.isSafeInteger(current?.traceStartedAt) && Number.isSafeInteger(startedAt)
+        && startedAt < current.traceStartedAt) return;
+    }
     const superMaster = state.sessions.find((session) => session.sessionId === targetSid && session.isSuperMaster);
     if (superMaster && (String(env.type || '').startsWith('turn.') || env.type === 'session.history')
       && (superMaster.archivedAt || (env.hostId && env.hostId !== superMaster.hostId)
