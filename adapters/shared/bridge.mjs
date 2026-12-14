@@ -4645,6 +4645,8 @@ export class WebAgentHubBridge {
         attachments: downloaded,
         groupTimeline: payload.groupTimeline || null,
         model: payload.model,
+        ...(payload.roleModelIntent ? { roleModelIntent: payload.roleModelIntent } : {}),
+        strictModelObservation: isSuperMasterTurn || Boolean(payload.roleModelIntent || payload.autoWakeModelRouting),
         ...(nativeContextEligible ? {
           nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
           nativeContextNeedsCheckpoint: payload.nativeContextNeedsCheckpoint,
@@ -4767,9 +4769,10 @@ export class WebAgentHubBridge {
       const effectiveExternalSessionId = (result && result.externalSessionId)
         ? String(result.externalSessionId)
         : (dshSessionId || '');
-      const confirmedModel = String((result && result.effectiveModel) || '').slice(0, 80);
-      const requestedModel = String(payload.model || '').slice(0, 80);
-      const modelConfirmed = Boolean(confirmedModel && (!result || result.modelConfirmed !== false));
+      const observedModel = String(result?.effectiveModel || '').slice(0, 80);
+      const confirmedModel = observedModel !== 'auto' && result?.modelConfirmed !== false ? observedModel : '';
+      const requestedModel = String(result?.requestedModel || payload.model || '').slice(0, 80);
+      const modelConfirmed = Boolean(confirmedModel);
 
       const steeredTurnIds = Array.isArray(activeState.steeredTurnIds) ? activeState.steeredTurnIds.slice(0, 10) : [];
       const durationMs = Math.max(0, Date.now() - (activeState.startedAt || Date.now()));

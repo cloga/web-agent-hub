@@ -256,6 +256,7 @@ export function evaluateApprovalPolicy({ approvalPolicy, role, toolName, summary
     if (SAFE_READ_TOOLS.has(name)) {
       return { action: 'allow', reason: 'kid_safe_read_tool' };
     }
+
     if (UNSAFE_KID_TOOL_PATTERNS.some((re) => re.test(name))) {
       return { action: 'reject', reason: 'kid_unsafe_tool_blocked' };
     }
@@ -277,4 +278,21 @@ export function evaluateApprovalPolicy({ approvalPolicy, role, toolName, summary
   }
 
   return { action: 'relay', reason: 'explicit_relay_all' };
+}
+
+export function selectRoleModel({ intent, requestedModel, defaultModel, reasoningEffort, models } = {}) {
+  if (requestedModel || !['routine', 'strong'].includes(intent) || !Array.isArray(models)) return '';
+  const target = intent === 'strong' ? 'gpt-6.3-astra' : 'gemini-4-neon';
+  const baseline = models.find((entry) => entry?.id === defaultModel);
+  const candidate = models.find((entry) => entry?.id === target || entry?.id === `github-copilot/${target}`);
+  if (!candidate || (candidate.policy && candidate.policy.state !== 'enabled')) return '';
+  if (reasoningEffort && !candidate.supportedReasoningEfforts?.includes(reasoningEffort)) return '';
+  if (candidate.id === defaultModel) return candidate.id;
+  const cost = candidate.billing?.multiplier;
+  const baselineCost = baseline?.billing?.multiplier;
+  if (!Number.isFinite(cost) || cost < 0 || candidate.billing?.tokenPrices) return '';
+  if (cost === 0 || (Number.isFinite(baselineCost) && cost <= baselineCost && !baseline.billing?.tokenPrices)) {
+    return candidate.id;
+  }
+  return '';
 }
