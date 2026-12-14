@@ -8,7 +8,8 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { detectChanges, runFast, selectChecks } from '../verify-fast.mjs';
 import { shouldExcludeRelPath, transformExportedFile } from '../export-opensource-repo.mjs';
-import { apiGitStatus, apiPlanSnapshot, apiPlanStamp } from '../lib/local-ci-api-receipt.mjs';
+import { hasUnresolvedApiLoader } from '../lib/local-ci-api-loader.mjs';
+import { apiGitStatus, apiPlanSnapshot, apiPlanStamp, readApiPlanInputs } from '../lib/local-ci-api-receipt.mjs';
 
 const core = ['api', 'adapters', 'web', 'guardrails'];
 
@@ -41,6 +42,7 @@ test('routes changed paths, deduplicating in execution order', () => {
     [['scripts/agent-risk-tier.mjs'], ['guardrails']],
     [['scripts/verify-repo-guardrails.mjs'], ['guardrails']],
     [['scripts/verify-fast.mjs'], ['guardrails']],
+    [['scripts/lib/local-ci-api-loader.mjs'], ['guardrails']],
     [['scripts/lib/local-ci-lock.mjs'], ['guardrails']],
     [['scripts/test/example.test.mjs'], ['guardrails']],
     [['package.json'], core],
@@ -302,7 +304,7 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const dir of ['scripts/lib', 'scripts/test', 'api/test', 'web', 'home']) mkdirSync(path.join(cwd, dir), { recursive: true });
   for (const file of ['verify-fast.mjs', 'verify-ci-local.mjs', 'export-opensource-repo.mjs', 'source-sanitization.mjs',
-    'lib/local-ci-lock.mjs', 'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
+    'lib/local-ci-lock.mjs', 'lib/local-ci-api-loader.mjs', 'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
     copyFileSync(new URL(`../${file}`, import.meta.url), path.join(cwd, 'scripts', file));
   }
   const file = (name, source) => writeFileSync(path.join(cwd, 'scripts', name), source);
@@ -413,7 +415,7 @@ function apiFixture(t) {
     write(name, readFileSync(url));
   };
   for (const name of ['verify-fast.mjs', 'verify-ci-local.mjs', 'export-opensource-repo.mjs', 'source-sanitization.mjs', 'lib/local-ci-lock.mjs',
-    'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
+    'lib/local-ci-api-loader.mjs', 'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
     copy(`scripts/${name}`);
   }
   const env = Object.fromEntries(Object.entries(process.env)
@@ -443,16 +445,78 @@ function apiFixture(t) {
   return { cwd, location, env, write, git, commit, cli, concurrentCli };
 }
 
-test('API slice rejects a plan captured before HEAD moved', (t) => {
+test('API slice rejects a plan captured before HEAD moved or after a dirty file is resaved', (t) => {
   const { cwd, env, write, git, commit } = apiFixture(t);
   commit();
   const head = git('rev-parse', 'HEAD');
-  const plan = { head, baseline: head, baselineRef: head, mergeBase: head, stamp: apiPlanStamp(apiGitStatus(cwd, env)),
-    inputs: ['api/test/unrelated.test.js'] };
+  const inputs = ['api/test/unrelated.test.js'];
+  const plan = {
+    head, baseline: head, baselineRef: head, mergeBase: head,
+    stamp: apiPlanStamp(apiGitStatus(cwd, env)),
+    inputs, inputsDigest: readApiPlanInputs(cwd, inputs).inputsDigest,
+  };
   assert.doesNotThrow(() => apiPlanSnapshot(cwd, env, plan));
+
+  // Already-dirty (M) file saved a second time keeps git status porcelain identical,
+  // but the bound byte digest catches the TOCTOU drift before execution.
+  write('api/test/unrelated.test.js', "console.log('DIRTY_FIRST_SAVE');\n");
+  const dirtyStatus = apiGitStatus(cwd, env);
+  const dirtyPlan = {
+    head, baseline: head, baselineRef: head, mergeBase: head,
+    stamp: apiPlanStamp(dirtyStatus),
+    inputs, inputsDigest: readApiPlanInputs(cwd, inputs).inputsDigest,
+    args: [], receipt: false, force: false,
+  };
+  assert.doesNotThrow(() => apiPlanSnapshot(cwd, env, dirtyPlan));
+  write('api/test/unrelated.test.js', "console.log('DIRTY_SECOND_SAVE');\n");
+  assert.equal(apiGitStatus(cwd, env), dirtyStatus, 'git status porcelain stays identical on second save');
+  assert.throws(() => apiPlanSnapshot(cwd, env, dirtyPlan), /API verification plan is stale/);
+  const child = spawnSync(process.execPath, [
+    path.join(cwd, 'scripts', 'verify-ci-local.mjs'),
+    '--fast-stages=api',
+    '--local-api-files=unrelated.test.js',
+    `--local-api-plan=${JSON.stringify(dirtyPlan)}`,
+  ], { cwd, env, encoding: 'utf8' });
+  assert.notEqual(child.status, 0, child.stdout + child.stderr);
+  assert.match(child.stdout + child.stderr, /API verification plan is stale/);
+  assert.doesNotMatch(child.stdout + child.stderr, /DIRTY_SECOND_SAVE/);
+
+  git('restore', '--worktree', 'api/test/unrelated.test.js');
   write('api/new-input.js', 'module.exports = true;\n');
   commit();
   assert.throws(() => apiPlanSnapshot(cwd, env, plan), /API verification plan is stale/);
+});
+
+test('JS loader scanner allows static single-literal loaders and fails closed on dynamic or aliased forms', () => {
+  for (const safe of [
+    "const p = require('node:path');\n",
+    "const s = require.resolve('../src/functions/sessions');\n",
+    "async function f() { return await import('./helper.mjs'); }\n",
+    "const orig = Module._load; Module._load = function (req) { return orig.apply(this, arguments); };\n",
+    "// require(x) process.getBuiltinModule(x) globalThis['require']\n/* import(y) */\nconst msg = \"require(x)\";\n",
+    "const re = /require\\(x\\)/; const ok = require('node:fs');\n",
+  ]) {
+    assert.equal(hasUnresolvedApiLoader(safe).unresolved, false, safe);
+  }
+  for (const unsafe of [
+    "const r = require; r('node:path');\n",
+    "const load = module.require; load('node:path');\n",
+    "const { require: r } = module; r('node:path');\n",
+    "globalThis['require']('node:path');\n",
+    "globalThis['\\u0072equire']('node:path');\n",
+    "require/*c*/(x);\n",
+    "import/*c*/(x);\n",
+    "require('a'.concat(x));\n",
+    "import('a'.concat(x));\n",
+    "require.resolve(x);\n",
+    "process.getBuiltinModule('node:fs');\n",
+    "const { createRequire } = require('node:module');\n",
+    "Module._load(x);\n",
+    "require(`node:${'path'}`);\n",
+    "const unclosed = 'broken\n",
+  ]) {
+    assert.equal(hasUnresolvedApiLoader(unsafe).unresolved, true, unsafe);
+  }
 });
 
 test('API slice runs changed tests and Werewolf consumers, not unrelated API files', (t) => {
@@ -493,11 +557,22 @@ test('API slice runs changed tests and Werewolf consumers, not unrelated API fil
   assert.match(dynamic.output, /UNRELATED_API_RAN/);
 
   git('restore', '--worktree', engine);
-  write('api/test/werewolf.test.js', "require(`node:${'path'}`);\n");
-  const computed = cli();
-  assert.equal(computed.status, 0, computed.output);
-  assert.match(computed.output, /API fallback: unresolved API loaders/);
-  assert.match(computed.output, /UNRELATED_API_RAN/);
+  for (const snippet of [
+    "require(`node:${'path'}`);\n",
+    "const r = require; r('node:path');\n",
+    "const load = module.require; load('node:path');\n",
+    "void globalThis['require'];\n",
+    "const target = 'node:path'; require/*c*/(target);\n",
+    "const part = 'path'; require('node:'.concat(part));\n",
+    "const target = 'node:path'; require.resolve(target);\n",
+    "process.getBuiltinModule('node:fs');\n",
+  ]) {
+    write('api/test/werewolf.test.js', snippet);
+    const computed = cli();
+    assert.equal(computed.status, 0, `${snippet}\n${computed.output}`);
+    assert.match(computed.output, /API fallback: unresolved API loaders/, snippet);
+    assert.match(computed.output, /UNRELATED_API_RAN/, snippet);
+  }
   git('restore', '--worktree', 'api/test/werewolf.test.js');
   git('mv', 'api/test/werewolf.test.js', 'api/test/moved.test.js');
   const rename = cli();

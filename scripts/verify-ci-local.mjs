@@ -99,6 +99,7 @@ if (apiFilesArg || planArg) {
     if (![apiPlan?.head, apiPlan?.baseline, apiPlan?.mergeBase].every((id) => oid.test(id)) ||
         typeof apiPlan.baselineRef !== 'string' || apiPlan.baselineRef.startsWith('-') ||
         !/^[a-f0-9]{64}$/.test(apiPlan.stamp) ||
+        !/^[a-f0-9]{64}$/.test(apiPlan.inputsDigest) ||
         !Array.isArray(apiPlan.inputs) || !apiPlan.inputs.every((file) => inputPattern.test(file)) ||
         !localApiFiles.every((file) => apiPlan.inputs.includes(`api/test/${file}`)) ||
         typeof apiPlan.force !== 'boolean' || typeof apiPlan.receipt !== 'boolean' ||
@@ -533,7 +534,7 @@ try {
       const report = (message) => emitStageLog(1, message);
       const before = apiPlan && planSnapshot(root, ciEnv, apiPlan);
       const assertStable = () => {
-        if (apiPlan && planSnapshot(root, ciEnv, apiPlan) !== before) {
+        if (apiPlan && planSnapshot(root, ciEnv, apiPlan, { duringExecution: true }) !== before) {
           throw new Error('API inputs changed during execution; rerun verification.');
         }
       };

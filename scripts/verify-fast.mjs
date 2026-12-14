@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { audited, quoteFixture, receiptTest } from './lib/local-ci-api-audit.mjs';
-import { apiGitStatus, apiPlanStamp, hasGitScopeOverride, isCi } from './lib/local-ci-api-receipt.mjs';
+import { scanApiLoaders } from './lib/local-ci-api-loader.mjs';
+import { apiGitStatus, apiPlanStamp, hasGitScopeOverride, isCi, readApiPlanInputs } from './lib/local-ci-api-receipt.mjs';
 import { scanTextForFindings } from './export-opensource-repo.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -36,6 +37,7 @@ const guardrailPaths = new Set([
   'scripts/verify-repo-guardrails.mjs',
   'scripts/verify-fast.mjs',
   'scripts/lib/local-ci-api-audit.mjs',
+  'scripts/lib/local-ci-api-loader.mjs',
   'scripts/lib/local-ci-api-receipt.mjs',
   'scripts/lib/local-ci-lock.mjs',
 ]);
@@ -79,7 +81,6 @@ const contractTests = new Set(['chat-rendering', 'page-context', 'passkey', 'que
   .map((name) => `api/test/${name}.test.js`));
 const apiTestFile = /^api\/test\/[\w-]+\.test\.js$/;
 const loaderLine = /^[+-](?![+-]).*\b(?:require|import|exports|module|eval|Function|process|globalThis|fetch)\b/im;
-const dynamicApiLoader = "(require|import)[[:space:]]*($|\\([[:space:]]*($|[^'\"[:space:]]|['\"][^'\"]*['\"][[:space:]]*($|\\+)))|createRequire|_load\\(";
 const knownDynamicApiTests = new Set(['api/test/export-opensource.test.js', 'api/test/opensource-readiness.test.js']);
 
 function normalize(file) {
@@ -240,7 +241,7 @@ function selectApiFiles(change, env, git = spawnSync) {
   const references = (result) => result.status === 1 ? [] : result.status === 0 ? result.stdout.split('\0').filter(Boolean) : null;
   const selected = new Set(relevant.filter((file) => apiTestFile.test(file)));
   if (relevant.includes(quoteFixture)) selected.add(`api/test/${receiptTest}`);
-  const dynamic = references(run(['grep', '-l', '-z', '-E', '-e', dynamicApiLoader, '--', 'api/src', 'api/test']));
+  const dynamic = scanApiLoaders(root);
   if (!dynamic || dynamic.some((file) => !knownDynamicApiTests.has(file) || selected.has(file))) {
     return fallback('unresolved API loaders');
   }
@@ -344,18 +345,23 @@ export function runFast(args, { env = process.env, log = console.log, git, run =
     const runnerArgs = flags.full ? [runner] : [runner, `--fast-stages=${selected.join(',')}`];
     if (api.apiFiles) {
       runnerArgs.push(`--local-api-files=${api.apiFiles.map((file) => path.posix.basename(file)).join(',')}`);
-      for (const file of api.relevant) {
-        try {
-          const findings = scanTextForFindings(file, readFileSync(path.join(root, file), 'utf8'), childEnv);
-          if (findings.length) throw new Error([...new Set(findings.map(({ ruleId }) => ruleId))].join(', '));
-        } catch (error) {
-          log(`[verify-fast] API export guard failed: ${file} (${error.code ?? error.message})`);
-          return 1;
-        }
-      }
       const receipt = api.apiFiles.length === 1 && api.apiFiles[0] === `api/test/${receiptTest}`;
+      const inputs = [...new Set([...api.relevant, ...api.apiFiles, ...(receipt ? [...audited.keys(), quoteFixture] : [])])];
+      let scanned;
+      let scannedFile = 'API inputs';
+      try {
+        scanned = readApiPlanInputs(root, inputs);
+        for (const file of api.relevant) {
+          scannedFile = file;
+          const findings = scanTextForFindings(file, scanned.entries.get(file).bytes.toString('utf8'), childEnv);
+          if (findings.length) throw new Error([...new Set(findings.map(({ ruleId }) => ruleId))].join(', '));
+        }
+      } catch (error) {
+        log(`[verify-fast] API export guard failed: ${scannedFile} (${error.code ?? error.message})`);
+        return 1;
+      }
       runnerArgs.push(`--local-api-plan=${JSON.stringify({
-        ...api.context, inputs: [...new Set([...api.relevant, ...api.apiFiles, ...(receipt ? [...audited.keys(), quoteFixture] : [])])],
+        ...api.context, inputs, inputsDigest: scanned.inputsDigest,
         args, receipt, force: Boolean(flags['no-reuse']),
       })}`);
     }

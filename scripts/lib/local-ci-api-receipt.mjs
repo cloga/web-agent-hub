@@ -14,7 +14,7 @@ const hash = (data) => createHash('sha256').update(data).digest('hex');
 const digest = (data) => hash(JSON.stringify(data));
 
 const executor = ['scripts/verify-fast.mjs', 'scripts/verify-ci-local.mjs',
-  'scripts/lib/local-ci-api-audit.mjs', 'scripts/lib/local-ci-api-receipt.mjs', 'scripts/lib/local-ci-lock.mjs'];
+  'scripts/lib/local-ci-api-audit.mjs', 'scripts/lib/local-ci-api-loader.mjs', 'scripts/lib/local-ci-api-receipt.mjs', 'scripts/lib/local-ci-lock.mjs'];
 const requiredManifests = ['package.json', 'api/package.json'];
 const packageInputs = ['package-lock.json', 'api/package-lock.json',
   'api/test/package.json', 'api/src/package.json', 'api/src/lib/package.json', 'api/src/functions/package.json',
@@ -64,17 +64,33 @@ export function apiGitStatus(root, env) {
 
 export const apiPlanStamp = hash;
 
-export function apiPlanSnapshot(root, env, context) {
+export function readApiPlanInputs(root, inputs) {
+  const entries = new Map();
+  const hashes = [];
+  const identities = [];
+  for (const file of inputs) {
+    const [bytes, identity] = fileInput(path.join(root, file), false);
+    const sha256 = hash(bytes);
+    entries.set(file, { bytes, sha256, identity });
+    hashes.push([file, sha256]);
+    identities.push(identity);
+  }
+  return { entries, inputsDigest: digest(hashes), identities };
+}
+
+export function apiPlanSnapshot(root, env, context, { duringExecution = false } = {}) {
+  const errorMessage = duringExecution
+    ? 'API inputs changed during execution; rerun verification.'
+    : 'API verification plan is stale; rerun verification.';
   const revisions = gitOutput(root, env, 'rev-parse', 'HEAD^{commit}', `${context.baselineRef}^{commit}`).trim();
   const status = apiGitStatus(root, env);
   if (revisions.replaceAll('\r', '') !== `${context.head}\n${context.baseline}` || hash(status) !== context.stamp ||
       gitOutput(root, env, 'merge-base', '--all', context.baseline, context.head).trim() !== context.mergeBase) {
-    throw new Error('API verification plan is stale; rerun verification.');
+    throw new Error(errorMessage);
   }
-  return digest(context.inputs.map((file) => {
-    const stat = fs.lstatSync(path.join(root, file), { bigint: true, throwIfNoEntry: false });
-    return stat ? statId(stat) : null;
-  }));
+  const { inputsDigest, identities } = readApiPlanInputs(root, context.inputs);
+  if (inputsDigest !== context.inputsDigest) throw new Error(errorMessage);
+  return digest([inputsDigest, identities]);
 }
 
 function fileInput(file, optional) {
