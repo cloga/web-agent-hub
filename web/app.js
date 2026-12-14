@@ -9095,9 +9095,8 @@
               timeoutErr.code = 'TIMEOUT';
               throw timeoutErr;
             }
-            const query = new URLSearchParams({ limit: String(pageLimit), offset: String(offset), status: 'all' });
-            if (offset > 0 && snapshotKey) query.set('snapshotKey', snapshotKey);
-            const data = await api(`/api/super-master/work-orders?${query.toString()}`, {
+            const snapshotParam = offset > 0 && snapshotKey ? `&snapshotKey=${encodeURIComponent(snapshotKey)}` : '';
+            const data = await api(`/api/super-master/work-orders?limit=${pageLimit}&offset=${offset}&status=all${snapshotParam}`, {
               timeoutMs,
               timeoutMessage: ledgerTimeoutMessage,
             });

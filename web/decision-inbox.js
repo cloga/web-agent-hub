@@ -813,7 +813,7 @@
         ];
         if (result.alreadyResolvedCount) parts.push(`另有 ${result.alreadyResolvedCount} 条此前已归档。`);
         if (result.remainingCount) {
-          parts.push(`剩余可清理 ${result.remainingCount} 条（单批上限 ${batchLimit} 条，可再次清理）。`);
+          parts.push(`还有 ${result.remainingCount} 条历史项（剩余可清理 ${result.remainingCount} 条，单批上限 ${batchLimit} 条，可再次清理）。`);
         } else {
           parts.push('剩余可清理 0 条。');
         }
