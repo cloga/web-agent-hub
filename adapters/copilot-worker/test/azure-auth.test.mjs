@@ -221,7 +221,8 @@ function azureDeliveryFixture(t, adapterType, respond, { lifetime = 60_000 } = {
   const payload = { operationId: uuid, profileId: 'team', expiresAt: new Date(Date.now() + lifetime).toISOString() };
   const posts = [], claims = [], processes = [];
   const bridge = new WebAgentHubBridge({
-    adapterType, hubUrl: 'https://hub.example', hostId: 'host1', hostToken: 'fixture-token',
+    adapterType: adapterType === 'copilot' ? 'copilot-cli' : adapterType,
+    hubUrl: 'https://hub.example', hostId: 'host1', hostToken: 'fixture-token',
     azureAuthOptions: {
       homeDir: fixture(t), execute: async () => JSON.stringify([{ id: uuid, tenantId: uuid, isDefault: true }]),
       launch(_args, { onData }) {
