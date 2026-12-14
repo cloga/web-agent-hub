@@ -69,7 +69,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.73',
+    version = '0.2.74',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -2275,6 +2275,8 @@ export class WebAgentHubBridge {
     modelOverride = '',
     reasoningEffort = '',
     idempotencyKey = '',
+    followup = null,
+    followupOf = null,
     explicitApproval = false,
     sourceMessageId = '',
     superMasterSessionId = '',
@@ -2303,8 +2305,79 @@ export class WebAgentHubBridge {
       ...(modelOverride ? { modelOverrides: { [String(targetHostId || '').trim()]: String(modelOverride).trim() } } : {}),
       ...(reasoningEffort ? { reasoningEffort: String(reasoningEffort).trim().toLowerCase() } : {}),
       ...(idempotencyKey ? { idempotencyKey: String(idempotencyKey).trim() } : {}),
+      ...(followup && typeof followup === 'object' ? { followup } : {}),
+      ...(followupOf && typeof followupOf === 'object' ? { followupOf } : {}),
     };
     const res = await this._hubApiRequest('POST', `/api/sessions/${encodeURIComponent(sid)}/work-orders`, body);
+    return {
+      ok: res.ok,
+      httpStatus: res.httpStatus,
+      ...(res.data && typeof res.data === 'object' ? res.data : {}),
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.code ? { code: res.code } : {}),
+    };
+  }
+
+  async manageWorkOrderFollowup({
+    sessionId,
+    workOrderId,
+    action = 'get',
+    precondition = null,
+    nextGoal = '',
+    dedupeKey = '',
+    replace = false,
+    disposition = '',
+    successorWorkOrder = null,
+    note = '',
+    evidence = '',
+    prMergedEvidence = null,
+    reason = '',
+    sourceMessageId = '',
+    superMasterSessionId = '',
+  } = {}) {
+    const sid = String(sessionId || '').trim();
+    const woid = String(workOrderId || '').trim();
+    if (!sid || !woid) return { ok: false, httpStatus: 400, error: 'sessionId and workOrderId are required' };
+    const normAction = String(action || 'get').trim().toLowerCase();
+    const basePath = `/api/sessions/${encodeURIComponent(sid)}/work-orders/${encodeURIComponent(woid)}/followup`;
+    let res;
+    if (normAction === 'get') {
+      const params = new URLSearchParams();
+      if (sourceMessageId) params.set('sourceMessageId', String(sourceMessageId).trim());
+      if (superMasterSessionId) params.set('superMasterSessionId', String(superMasterSessionId).trim());
+      const qs = params.toString();
+      res = await this._hubApiRequest('GET', qs ? `${basePath}?${qs}` : basePath);
+    } else if (normAction === 'cancel') {
+      const params = new URLSearchParams();
+      if (sourceMessageId) params.set('sourceMessageId', String(sourceMessageId).trim());
+      if (superMasterSessionId) params.set('superMasterSessionId', String(superMasterSessionId).trim());
+      const qs = params.toString();
+      res = await this._hubApiRequest('DELETE', qs ? `${basePath}?${qs}` : basePath, {
+        ...(reason ? { reason: String(reason).trim() } : {}),
+        sourceMessageId: String(sourceMessageId || '').trim(),
+        ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
+      });
+    } else if (normAction === 'dispose') {
+      res = await this._hubApiRequest('POST', basePath, {
+        action: 'dispose',
+        disposition: String(disposition || 'completed').trim(),
+        ...(successorWorkOrder && typeof successorWorkOrder === 'object' ? { successorWorkOrder } : {}),
+        ...(note ? { note: String(note).trim() } : {}),
+        ...(evidence ? { evidence: String(evidence).trim() } : {}),
+        ...(prMergedEvidence && typeof prMergedEvidence === 'object' ? { prMergedEvidence } : {}),
+        sourceMessageId: String(sourceMessageId || '').trim(),
+        ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
+      });
+    } else {
+      res = await this._hubApiRequest('POST', basePath, {
+        ...(precondition ? { precondition } : {}),
+        nextGoal: String(nextGoal || '').trim(),
+        ...(dedupeKey ? { dedupeKey: String(dedupeKey).trim() } : {}),
+        ...(replace ? { replace: true } : {}),
+        sourceMessageId: String(sourceMessageId || '').trim(),
+        ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
+      });
+    }
     return {
       ok: res.ok,
       httpStatus: res.httpStatus,
@@ -2652,6 +2725,34 @@ export class WebAgentHubBridge {
               description: '强烈建议：可核验的 DoD 验收标准清单（最多 10 条，例如测试通过、PR/commit、构建/部署状态）',
             },
             idempotencyKey: { type: 'string', description: '可选：幂等去重键' },
+            followup: {
+              type: 'object',
+              description: '可选：派单时直接登记重点工单跟进钩子（前置条件满足后持久唤醒 Super Master）',
+              properties: {
+                precondition: {
+                  type: 'object',
+                  properties: {
+                    kind: { type: 'string', enum: ['verified', 'terminal', 'pr_merged'] },
+                    prNumber: { type: 'integer' },
+                    repo: { type: 'string' },
+                  },
+                },
+                nextGoal: { type: 'string' },
+                dedupeKey: { type: 'string' },
+              },
+              required: ['nextGoal'],
+            },
+            followupOf: {
+              type: 'object',
+              description: '可选：关联前置重点工单跟进钩子，原子清账并防止重复派发后继单',
+              properties: {
+                roomId: { type: 'string' },
+                workOrderId: { type: 'string' },
+                followupId: { type: 'string' },
+                prMergedEvidence: { type: 'object' },
+              },
+              required: ['workOrderId'],
+            },
             explicitApproval: { type: 'boolean', description: '仅在 Opt-in 权限护栏设为 confirm 且用户已在本轮明确同意时传 true' },
           },
           required: ['targetHostId', 'prompt'],
@@ -2675,6 +2776,8 @@ export class WebAgentHubBridge {
             modelOverride: args.modelOverride || '',
             reasoningEffort: args.reasoningEffort || '',
             idempotencyKey: args.idempotencyKey || '',
+            followup: args.followup || null,
+            followupOf: args.followupOf || null,
             explicitApproval: Boolean(args.explicitApproval),
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
@@ -2844,6 +2947,63 @@ export class WebAgentHubBridge {
             messageId: args.messageId || '',
             offset: args.offset !== undefined ? args.offset : 0,
             limit: args.limit !== undefined ? args.limit : '',
+            sourceMessageId: srcMsgId,
+            superMasterSessionId: smSid,
+          });
+        },
+      },
+      {
+        name: 'manage_task_followup',
+        description: '登记、查询、取消或清账单个重点工单的持久跟进钩子（前置完成/验收后真实唤醒 Super Master，与 append_task 语义分离）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            roomId: { type: 'string', description: '可选：工单所属项目 Group 的 sessionId；直派工单省略即可' },
+            workOrderId: { type: 'string', description: '目标工单 ID' },
+            action: { type: 'string', enum: ['register', 'get', 'cancel', 'dispose'], description: '操作类型：register 补登/登记，get 查询，cancel 取消，dispose 落盘处置清账' },
+            precondition: {
+              type: 'object',
+              description: 'register 时可选：前置条件（verified / terminal / pr_merged；pr_merged 须带正整数 prNumber 与同仓 repo）',
+              properties: {
+                kind: { type: 'string', enum: ['verified', 'terminal', 'pr_merged'] },
+                prNumber: { type: 'integer' },
+                repo: { type: 'string' },
+              },
+            },
+            nextGoal: { type: 'string', description: 'register 时必填：前置满足后的下一步简短目标（≤500 字）' },
+            dedupeKey: { type: 'string', description: 'register 时可选：稳定幂等键' },
+            replace: { type: 'boolean', description: 'register 时可选：是否替换已有活跃钩子' },
+            disposition: { type: 'string', enum: ['dispatched_successor', 'completed', 'no_action', 'blocked'], description: 'dispose 时处置结论' },
+            successorWorkOrder: {
+              type: 'object',
+              description: 'dispose 时可选：已派发的后继工单引用 { roomId, workOrderId }',
+              properties: { roomId: { type: 'string' }, workOrderId: { type: 'string' } },
+            },
+            prMergedEvidence: { type: 'object', description: 'dispose 时可选：同仓指定 PR 的可信合并证据（repo/prNumber/merged/isDraft/state/mergeCommitSha/mergedAt）' },
+            note: { type: 'string', description: 'dispose 时简短说明' },
+            evidence: { type: 'string', description: 'dispose 时核验证据' },
+            reason: { type: 'string', description: 'cancel 时可选取消原因' },
+          },
+          required: ['workOrderId', 'action'],
+          additionalProperties: false,
+        },
+        execute: async (args = {}) => {
+          const targetSid = String(args.roomId || smSid || '').trim();
+          notify(`正在处理工单 ${args.workOrderId || ''} 重点跟进（${args.action || 'get'}）…`);
+          return this.manageWorkOrderFollowup({
+            sessionId: targetSid,
+            workOrderId: args.workOrderId,
+            action: args.action,
+            precondition: args.precondition || null,
+            nextGoal: args.nextGoal || '',
+            dedupeKey: args.dedupeKey || '',
+            replace: Boolean(args.replace),
+            disposition: args.disposition || '',
+            successorWorkOrder: args.successorWorkOrder || null,
+            prMergedEvidence: args.prMergedEvidence || null,
+            note: args.note || '',
+            evidence: args.evidence || '',
+            reason: args.reason || '',
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
           });

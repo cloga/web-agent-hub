@@ -65,6 +65,7 @@ function createRoomBatchReconciler({
   triggerSuperMasterWorkOrderVerification,
   returnVerifierRework,
   wakeTriage,
+  reconcileFollowup,
   roomTimelineListLimit = 500,
 }) {
   function pickRandomLeadHost(participants, hostMap, { excludeHostId = '', participantConfigs = {} } = {}) {
@@ -712,6 +713,12 @@ function createRoomBatchReconciler({
           const next = wo.status === 'running'
             ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
             : wo;
+          const runFollowupReconcile = async (targetOrder) => {
+            if (typeof reconcileFollowup === 'function' && targetOrder?.followupHook
+              && !['disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
+              await reconcileFollowup(store, targetOrder, nowMs);
+            }
+          };
           if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
           if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
             await wakeTriage(store, next);
@@ -721,6 +728,7 @@ function createRoomBatchReconciler({
             // Only retry handbacks recorded by this flow; legacy rows are scan-only.
             if (hasLeadTriageHandbackIntent(next) && next.triageParentHandbackLeaseUntil <= nowMs
               && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')) await wakeTriage(store, next);
+            else await runFollowupReconcile(next);
             continue;
           }
           if (hasAutonomyExhaustionSignal(next)) {
@@ -755,6 +763,7 @@ function createRoomBatchReconciler({
               });
             }
           }
+          await runFollowupReconcile(next);
         }
       }
     }

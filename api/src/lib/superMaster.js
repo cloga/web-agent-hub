@@ -1156,6 +1156,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
       ? '- parallelVerification=true：独立只读验收会话处理交付，主会话不重复验收；verified 静默入 Completed Digest，自动返工与分诊入 In Flight，仅门禁通过的 needs_human_decision 提醒用户。'
       : '- parallelVerification=false：主会话串行验收，遵循以下极简回执。',
     '- 完整核验证据写入 verify_task(evidence) 落盘台账；聊天流面向用户保持极简：verified 仅用 1 句话告知结果与可用时间；自动 rejected 用半句话简报；内部 needs_lead_triage 与普通 blocked 不打扰用户。',
+    '- 重点工单跟进纪律：只有持有 dispatch_task(followup) 或 manage_task_followup(action="register") 返回的持久 followupId 回执时，才可称「已安排等 A 后做 B」；未登记时只能说明计划未登记，禁止从聊天/普通回执推断授权。等待 pr_merged 时，completed、Draft、CI 绿或仅 verified 均不得视作已合并，须有可信同仓指定 PR 合并证据；收到跟进唤醒后必须通过 dispatch_task(followupOf) 或 manage_task_followup(action="dispose") 落盘清账。',
   );
 
   if (activeCount === 0) {

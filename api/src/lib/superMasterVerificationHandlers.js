@@ -51,6 +51,13 @@ const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBounda
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
   handbackIncompleteLeadTriage, isLeadTriageHandbackMessage } = require('./leadTriage');
+const {
+  TERMINAL_FOLLOWUP_STATUSES,
+  isFollowupWakeMessage,
+  markFollowupWakePending,
+  wakeWorkOrderFollowup,
+  reconcileWorkOrderFollowup,
+} = require('./workOrderFollowup');
 
 const serialDeliveryParts = (order) => [
   Number(order.batchAttempt || 1),
@@ -156,6 +163,14 @@ function createSuperMasterVerificationHandlers({
       },
     });
   };
+
+  const wakeFollowup = async (store, order, nowMs = Date.now()) => wakeWorkOrderFollowup({
+    store, order, nowMs, ...handbackOptions(store),
+  });
+
+  const reconcileFollowup = async (store, order, nowMs = Date.now()) => reconcileWorkOrderFollowup({
+    store, order, nowMs, ...handbackOptions(store),
+  });
 
   async function routeTriage(store, order, trigger, reason, guard, investigation = {}) {
     const { workOrder: next, result } = await recordLeadTriage(store, order, {
@@ -636,7 +651,9 @@ function createSuperMasterVerificationHandlers({
       return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
     }
 
-    const serialTrigger = !actor.verifierSession && !isLeadTriageHandbackMessage(actor.sourceMessage)
+    const serialTrigger = !actor.verifierSession
+      && !isLeadTriageHandbackMessage(actor.sourceMessage)
+      && !isFollowupWakeMessage(actor.sourceMessage)
       && actor.sourceMessage?.superMasterVerificationMeta;
     const isStaleSerialTrigger = (order) => {
       if (!serialTrigger) return false;
@@ -918,6 +935,17 @@ function createSuperMasterVerificationHandlers({
 
     await Promise.all(broadcastTasks).catch(() => {});
 
+    if (verifyResult.applied && updatedWo?.followupHook
+      && ['verified', 'escalated'].includes(verifyResult.effectiveVerdict)
+      && !TERMINAL_FOLLOWUP_STATUSES.has(updatedWo.followupHook.status)) {
+      const marked = await markFollowupWakePending(store, sessionId, workOrderId);
+      if (marked.triggered) {
+        updatedWo = await wakeFollowup(store, marked.workOrder);
+      } else if (marked.workOrder) {
+        updatedWo = marked.workOrder;
+      }
+    }
+
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
@@ -940,6 +968,8 @@ function createSuperMasterVerificationHandlers({
     handleVerifyWorkOrder,
     returnVerifierRework,
     wakeTriage,
+    wakeFollowup,
+    reconcileFollowup,
     closeAndHandBackTriage,
     routeTriage,
   };
