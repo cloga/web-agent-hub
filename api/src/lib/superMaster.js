@@ -35,7 +35,8 @@ function isOrdinarySuperMaster(session) {
 }
 
 function isInteractiveSuperMasterSession(session) {
-  return session.kind !== 'room' && !session.workOrderId && isOrdinarySuperMaster(session);
+  return session.kind !== 'room' && !session.workOrderId && !session.archivedAt
+    && !session.rolloverTargetId && isOrdinarySuperMaster(session);
 }
 
 function advanceHostWatermark(session, hostId, message, now = new Date().toISOString()) {
