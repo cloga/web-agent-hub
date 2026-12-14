@@ -21,7 +21,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
         const check = (condition, message) => { if (!condition) failures.push(adapter + '/' + mode + ': ' + message); };
         const event = (type, payload, id = turnId, offset = 0) => handleHubEvent({
           type, sessionId, turnId: id, hostId: 'host-0', ts: at(offset),
-          payload: { ...(room ? { participantId: id === otherTurn ? 'agent-b' : 'agent-a' } : {}), ...payload },
+          payload: { ...(room ? { participantId: id === otherTurn ? 'agent-b' : 'host-0' } : {}), ...payload },
         });
         const history = (messages) => event('session.history', { messages }, '');
         const row = (id = turnId) => document.querySelector(room
@@ -29,6 +29,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
         const bubbles = (text) => [...document.querySelectorAll('.msg-bubble')].filter((item) => item.textContent === text);
         const bubble = (text) => bubbles(text).at(-1);
         const status = (id) => row(id)?.querySelector('[role="status"]')?.textContent || '';
+        const roomBadgeIs = (status) => Boolean(document.querySelector('.room-list .tree-session-row .session-status-badge.state-' + status));
         const before = (a, b) => Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
         const settle = async () => {
           while (state.liveStreamRenderTimer !== null) await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -40,9 +41,9 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           streamingTurnId: null, streamingText: '', streamingTool: '', streamingTools: [],
           messagePaging: { viewingOlder: false, hasMore: false },
           sessions: [{ sessionId, kind: room ? 'room' : 'direct', hostId: 'host-0',
-            isSuperMaster: mode === 'super-master', leadHostId: 'agent-a',
-            participants: ['agent-a', 'agent-b'], participantConfigs: {
-              'agent-a': { hostId: 'host-0', displayName: 'agent-a' },
+            isSuperMaster: mode === 'super-master', leadHostId: 'host-0',
+            participants: ['host-0', 'agent-b'], participantConfigs: {
+              'host-0': { hostId: 'host-0', displayName: 'agent-a' },
               'agent-b': { hostId: 'host-0', displayName: 'agent-b' },
             } }],
           messages: [{ messageId: 'root', role: 'user', turnId: root, createdAt: at(-5000), content: 'Synthetic prompt' }],
@@ -61,7 +62,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             return { ok: true, json: async () => ({
               turnId: ackRoot, message: { role: 'user', messageId: 'ack-prompt', turnId: ackRoot,
                 content: 'Acknowledged prompt', createdAt: at(4) },
-              ...(room ? { turns: [{ turnId: ackTurn, replyToTurnId: ackRoot, hostId: 'host-0', participantId: 'agent-a' }] } : {}),
+              ...(room ? { turns: [{ turnId: ackTurn, replyToTurnId: ackRoot, hostId: 'host-0', participantId: 'host-0' }] } : {}),
             }) };
           }
           if (url !== '/api/sessions/' + sessionId + '/messages?limit=60') throw new Error('Unexpected request: ' + url);
@@ -69,9 +70,9 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
         };
         try {
           if (room) {
-            for (const [id, participant] of [[turnId, 'agent-a'], [otherTurn, 'agent-b']]) {
+            for (const [id, participant, displayName] of [[turnId, 'host-0', 'agent-a'], [otherTurn, 'agent-b', 'agent-b']]) {
               event('room.handoff', { nextTurnId: id, replyToTurnId: root, toHostId: 'host-0',
-                toParticipantId: participant, toDisplayName: participant, toAdapterType: adapter, sameHostShared: true }, id);
+                toParticipantId: participant, toDisplayName: displayName, toAdapterType: adapter, sameHostShared: true }, id);
             }
           } else {
             upsertSessionStream(sessionId, () => ({ turnId, awaiting: true, text: '', tools: [] }));
@@ -82,7 +83,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           await settle();
           check(status() === '排队中' && !row()?.querySelector('.turn-elapsed'), 'queued turn does not start a timer');
           const first = { messageId: 'progress-1', role: 'assistant', content: 'Checked the first sample.', createdAt: at(-3000),
-            ...(room ? { turnId, replyToTurnId: root, senderId: 'agent-a' } : {}) };
+            ...(room ? { turnId, replyToTurnId: root, senderId: 'host-0' } : {}) };
           const second = { ...first, messageId: 'progress-2', content: 'Checking the second sample.', createdAt: at(-2000) };
           const old = { messageId: 'old-reply', role: 'assistant', content: first.content, createdAt: at(-6000) };
           history([old, first]);
@@ -134,20 +135,23 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
               && document.activeElement === trace.querySelector('summary'), 'explicit steer moves the same live row and disclosure');
           } else {
             event('turn.delta', { delta: 'Other participant reply', textEpoch: 0, textEnd: 23 }, otherTurn);
-            event('turn.approval_request', { approvalId: 'synthetic-approval' }, otherTurn);
             await settle();
-            check(status(otherTurn) === '等待审批' && status().includes('1 项运行中'), 'approval is participant-scoped');
+            check(roomBadgeIs('active'), 'online room shows a running badge before its idle snapshot');
             roomSnapshot = { ...state.sessions[0], busy: false, activeTurnCount: 0, turnRoots: { [turnId]: root, [otherTurn]: root } };
             await new Promise((resolve) => setTimeout(resolve, 5));
             await loadMessages(sessionId, { isPoll: true });
-            check(status().includes('待同步') && !row().querySelector('[data-turn-started-at]')
-              && !document.querySelector('.room-list .tree-session-row.state-active'),
-              'new room idle snapshot suspends timer and busy badge without inventing a terminal result');
+            check(status().includes('待同步') && !row().querySelector('[data-turn-started-at]'),
+              'new room idle snapshot suspends the timer without inventing a terminal result');
+            check(roomBadgeIs('idle'), 'unsynced streams do not keep the room badge running');
             roomSnapshot = undefined;
             event('turn.state', { ...stale, text: '', textEpoch: 1, textEnd: 0 }, turnId, 2);
             event('turn.delta', { delta: '', textEpoch: 1, textEnd: 0 }, otherTurn, 2);
             await settle();
-            check(status().includes('1 项运行中') && status(otherTurn) === '等待审批', 'realtime restores the same participant streams');
+            check(roomBadgeIs('active') && status().includes('1 项运行中') && status(otherTurn).includes('进行中'),
+              'realtime restores the room badge and both participant streams');
+            event('turn.approval_request', { approvalId: 'synthetic-approval' }, otherTurn);
+            await settle();
+            check(status(otherTurn) === '等待审批' && status().includes('1 项运行中'), 'approval is participant-scoped');
           }
           const observed = room ? state.roomStreams.get(turnId) : state.sessionStreams.get(sessionId);
           if (room) state.roomStreams.delete(turnId);
@@ -163,7 +167,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           'reconstructed stream recovers the clock, trace, and last known anchor');
           const terminal = { role: 'assistant', messageId: 'final', turnId, content: 'Synthetic final answer',
             createdAt: at(10), toolCallCount: 2,
-            ...(room ? { replyToTurnId: root, senderId: 'agent-a' } : { steeredTurnIds: ['later-question'] }) };
+            ...(room ? { replyToTurnId: root, senderId: 'host-0' } : { steeredTurnIds: ['later-question'] }) };
           event('session.message', { message: terminal });
           if (room) {
             event('turn.done', { traceRevision: 3, totalCount: 2, traceIncomplete: false });
