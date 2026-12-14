@@ -359,8 +359,10 @@ function createSuperMasterVerificationHandlers({
           ok: true, actorType: 'host', member, hostId: smSession.hostId,
           delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: smSession.hostId,
         }),
-        preparationGuard: (latest) => (!opts.preparationGuard || opts.preparationGuard(latest))
-          && (!routeBlockedToIsolatedVerifier || isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })),
+        preparationGuard: routeBlockedToIsolatedVerifier
+          ? (latest, leaseUntil) => isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })
+            && (!opts.preparationGuard || opts.preparationGuard(latest, leaseUntil))
+          : opts.preparationGuard,
       });
     }
     const visited = new Set();
