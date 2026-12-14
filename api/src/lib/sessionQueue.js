@@ -696,23 +696,13 @@ function createQueueService({
     }
   }
 
-  async function settle(sessionId, turnIds, hostId, { priorOrphanTurnIds = [], receipt = null, now = Date.now() } = {}) {
+  async function settle(sessionId, turnIds, hostId, { receipt = null, now = Date.now() } = {}) {
     const result = await store.mutateSession(sessionId, async (latest) => {
       const active = { ...(latest.queueActiveTurns || {}) };
       const parentTurnId = turnIds[0];
       const parentIsActiveForHost = active[parentTurnId]?.hostId === hostId;
-      const outboxSet = new Set(
-        (latest.queueOutbox || []).filter((entry) => entry.hostId === hostId).map((entry) => entry.turnId),
-      );
       const completed = new Set(turnIds.filter((id) => id === parentTurnId
         || (active[id]?.hostId === hostId && active[id].parentTurnIds?.includes(parentTurnId))));
-      if (parentIsActiveForHost && latest.kind !== 'room' && Array.isArray(priorOrphanTurnIds)) {
-        for (const orphanId of priorOrphanTurnIds) {
-          if (active[orphanId]?.hostId === hostId && !active[orphanId].cancelRequestedAt && !outboxSet.has(orphanId)) {
-            completed.add(orphanId);
-          }
-        }
-      }
       let changed = false;
       for (const turnId of completed) {
         if (active[turnId]?.hostId === hostId) { delete active[turnId]; changed = true; }
@@ -860,12 +850,15 @@ function createQueueService({
     if (!current) throw new QueueError(404, 'Session not found.');
 
     if (action === 'skip_and_continue') {
-      const target = sanitizeId(turnId) || current.queuePaused?.interruptedTurnId || '';
+      const target = sanitizeId(turnId);
+      if (current.queuePaused && !target) throw new QueueError(409, 'Specify the interrupted turn to skip.');
       const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
         if (!latest.queuePaused && !latest.queueError) return { abort: true };
         if ((latest.queuePaused?.interruptedTurnId || '') !== target) return { abort: true };
+        const recovered = Array.isArray(latest.queueRecoveredTurns) ? latest.queueRecoveredTurns : [];
         return {
-          patch: queuePatch(latest, { queuePaused: null, queueError: '' }),
+          patch: queuePatch(latest, { queuePaused: null, queueError: '',
+            ...(target ? { queueRecoveredTurns: [...new Set([...recovered, target])].slice(-30) } : {}) }),
           result: true,
         };
       });
@@ -921,13 +914,9 @@ function createQueueService({
         throw new QueueError(409, 'A different interrupted turn is awaiting recovery.');
       }
       const alreadyQueued = queue.some((item) => item.recoverOfTurnId === targetTurnId);
-      if (alreadyQueued || recovered.includes(targetTurnId)) {
-        if (!latest.queuePaused && !latest.queueError) return { abort: true };
-        return {
-          patch: queuePatch(latest, { queuePaused: null, queueError: '' }),
-          result: true,
-        };
-      }
+      if (alreadyQueued || recovered.includes(targetTurnId)
+        || (paused?.interruptedTurnId === targetTurnId && (latest.queuePaused?.interruptedTurnId !== targetTurnId
+          || latest.queuePaused.pausedAt !== paused.pausedAt))) return { abort: true };
       if (latest.queueAutoRetriedTurns?.includes(targetTurnId)
         || failedReceipt?.recoveryMeta?.reason === 'pre_start_auto_retry'
         || queue.some((item) => item.retryOfTurnId && item.sourceTurnId === sourceTurnId)

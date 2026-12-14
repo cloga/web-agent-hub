@@ -60,6 +60,9 @@ settlement leaves the active turn for heartbeat to reconcile from its persisted
 receipt; an unconfirmed settlement cannot trigger continuation in that request.
 The consumed active/outbox record fences repeated terminal reports even after
 the bounded recovery history rotates. Existing persisted pauses remain readable.
+Unrelated active turns, including legacy orphans, are reconciled via heartbeat
+against their own receipts. A skip that clears a pause identifies the interrupted
+turn, so a replay cannot skip another pause or race a resume of the same turn.
 `session-queue-api.test.js` injects both write failures with concurrent heartbeat
 recovery; `session-queue-recovery.test.js` covers delayed retries and resume/skip.
 

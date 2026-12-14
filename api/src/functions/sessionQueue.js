@@ -250,18 +250,6 @@ function resolveActiveTurnTimestampMs(turnId, turn) {
   return match ? Number(match[1]) : NaN;
 }
 
-function isPriorDirectOrphan(otherTurnId, otherTurn, parentTurnId, parentTurn) {
-  if (!otherTurn || !parentTurn) return false;
-  if (otherTurn.cancelRequestedAt) return false;
-  if (otherTurn.parentTurnIds?.includes(parentTurnId)) return false;
-  const otherTs = resolveActiveTurnTimestampMs(otherTurnId, otherTurn);
-  const parentTs = resolveActiveTurnTimestampMs(parentTurnId, parentTurn);
-  if (Number.isFinite(otherTs) && Number.isFinite(parentTs)) {
-    return otherTs < parentTs;
-  }
-  return !Number.isFinite(otherTs) && Number.isFinite(parentTs);
-}
-
 async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   receipt = null,
   now = Date.now(),
@@ -273,25 +261,9 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   if (preStartRetryDelaysMs !== undefined) overrides.preStartRetryDelaysMs = preStartRetryDelaysMs;
   const service = serviceFor(store, overrides);
   const parentTurnId = turnIds[0];
-  const priorOrphanTurnIds = [];
-  if (parentTurnId && hostId) {
-    const current = await store.getSession(sessionId);
-    if (current && current.kind !== 'room' && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
-      const parentTurn = current.queueActiveTurns[parentTurnId];
-      const outboxSet = new Set(
-        (current.queueOutbox || []).filter((entry) => entry.hostId === hostId).map((entry) => entry.turnId),
-      );
-      const handled = new Set(turnIds);
-      for (const [otherId, otherTurn] of Object.entries(current.queueActiveTurns || {})) {
-        if (handled.has(otherId) || otherTurn?.hostId !== hostId || outboxSet.has(otherId)) continue;
-        if (!isPriorDirectOrphan(otherId, otherTurn, parentTurnId, parentTurn)) continue;
-        if (await store.getPendingTurn(hostId, otherId)) continue;
-        priorOrphanTurnIds.push(otherId);
-      }
-    }
-  }
+  // Heartbeat reconciles unrelated active turns from their own receipts, never from this one.
   await service.settle(sessionId, turnIds, hostId, {
-    priorOrphanTurnIds, now, receipt: isInternalHandbackTurn(parentTurnId) ? null : receipt,
+    now, receipt: isInternalHandbackTurn(parentTurnId) ? null : receipt,
   });
   // Host retrying a terminal report is safe: the successor was registered by the same CAS that consumed its item.
   try {

@@ -261,10 +261,39 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
   assert.equal((await f.store.getSession('s2')).queuePaused.reason, 'orphan');
   assert.equal(await f.service.drain('s2'), null);
 
-  await f.service.recover('s2', f.member, { action: 'skip_and_continue' });
+  await f.service.recover('s2', f.member, { action: 'skip_and_continue', turnId: activeFollowId });
   assert.equal((await f.store.getSession('s2')).queuePaused, null);
   assert.equal(f.sent.length, 3);
   assert.equal(f.sent[2].envelope.payload.prompt, 'third task');
+});
+
+test('a concurrent resume cannot replay a turn once its skip commits', async (t) => {
+  const f = makeFixture();
+  await f.store.createSession({ sessionId: 's_skip', memberId: 'owner', hostId: 'h1' });
+  await f.store.appendMessage('s_skip', { turnId: 't_skip', role: 'user', content: 'original', senderId: 'owner' });
+  await f.service.mutate('s_skip', f.member, 'POST', '', { prompt: 'follow-up', clientItemId: 'follow' });
+  await f.store.updateSession('s_skip', { queueActiveTurns: { t_skip: { hostId: 'h1' } } });
+  const receipt = await f.store.appendMessage('s_skip', { turnId: 't_skip', role: 'system', status: 'failed' });
+  await f.service.settle('s_skip', ['t_skip'], 'h1', { receipt });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const list = f.store.listMessages.bind(f.store);
+  const mock = t.mock.method(f.store, 'listMessages', async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return list(...args);
+  });
+  const resume = f.service.recover('s_skip', f.member, { action: 'resume_interrupted', turnId: 't_skip' });
+  await Promise.race([resume, entered.promise]);
+  mock.mock.restore();
+  try {
+    await f.service.recover('s_skip', f.member, { action: 'skip_and_continue', turnId: 't_skip' });
+  } finally {
+    release.resolve();
+  }
+  await resume;
+  assert.deepEqual(f.sent.map(({ envelope }) => envelope.payload.prompt), ['follow-up']);
+  assert.deepEqual((await f.store.getSession('s_skip')).queuedTurns, []);
 });
 
 test('failure still settles atomically at the queue growth budget', async () => {
@@ -388,7 +417,10 @@ test('POST /api/sessions/{sessionId}/queue/recover enforces ACL, readonly watch,
 
     // 200 valid skip_and_continue clears queuePaused
     await store.updateSession('s_ok', { queuePaused: { reason: 'mid_turn', interruptedTurnId: 't_1' } });
-    const r200 = await handleSessionQueue(req('s_ok', ownerToken, { action: 'skip_and_continue' }), { operation: 'RECOVER' });
+    const r409 = await handleSessionQueue(req('s_ok', ownerToken, { action: 'skip_and_continue' }), { operation: 'RECOVER' });
+    assert.equal(r409.status, 409);
+    const r200 = await handleSessionQueue(req('s_ok', ownerToken,
+      { action: 'skip_and_continue', turnId: 't_1' }), { operation: 'RECOVER' });
     assert.equal(r200.status, 200);
     assert.equal(r200.jsonBody.ok, true);
     assert.equal(r200.jsonBody.queuePaused, null);
