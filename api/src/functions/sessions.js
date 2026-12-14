@@ -1233,7 +1233,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   if (!directReply && body.status === 'failed' && finalReplyId && !persistedMessage) {
     const savedReply = await store.getMessage(sessionId, finalReplyId);
     if (savedReply?.role === 'assistant' && savedReply.status !== 'failed') {
-      return { status: 201, jsonBody: { message: savedReply } };
+      return { status: 201, headers: { 'Cache-Control': 'no-store' }, jsonBody: { message: savedReply } };
     }
   }
   const matchesRecordedReply = (existing) => directReply && existing.executionNode === executionNode
