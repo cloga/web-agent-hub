@@ -165,6 +165,9 @@ export async function verifyExperienceUi(evaluate, viewport) {
       check(completedList.firstElementChild.value === 999 && completedList.lastElementChild.value === 920,
         'completed rerender preserves descending absolute numbers');
       check(completedList.closest('details').open, 'completed expansion survives rerender');
+      handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: 'trace-test',
+        payload: progress(row(999, 'Replayed tool')) });
+      check(!state.sessionStreams.has(state.activeSessionId), 'late progress cannot reopen the completed turn');
       state.messages = [];
       state.completedExecutionTraces.clear();
       upsertSessionStream(state.activeSessionId, () => ({ turnId: 'one-step', text: '', tools: ['First'], totalCount: 1 }));

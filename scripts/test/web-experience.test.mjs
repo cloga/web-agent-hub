@@ -354,7 +354,7 @@ test('completed trace retention is bounded, session-scoped, opt-in and copies ob
   state.sessionStreams.set('discarded', stream);
   context.clearSessionStream('discarded');
   context.clearSessionStream('missing', { preserveTrace: true });
-  assert.equal(state.completedExecutionTraces.size, 2);
+  assert.equal(state.completedExecutionTraces.size, 3);
   for (let i = 0; i < 85; i++) {
     state.sessionStreams.set('active', { ...stream, turnId: String(i) });
     context.clearSessionStream('active', { preserveTrace: true });
