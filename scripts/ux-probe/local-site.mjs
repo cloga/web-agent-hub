@@ -12,7 +12,7 @@ const seam = `window.uxFixture = {
   handleHubEvent, loadMessages, loadEarlierMessages, currentFavorites,
   syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderQueueBanner,
   refreshQueue, syncSuperMasterAndSessionState, showTurnRailPreview,
-  renderPendingAttachments, renderReplyQuoteBanner, loadSessions, selectSession
+  renderPendingAttachments, renderReplyQuoteBanner, loadSessions, selectSession, openSessionRenameModal
 }; showLogin(false);`;
 
 export async function serveLocalSite() {

@@ -241,7 +241,7 @@ async function assertMenuTypography(menu, width, count) {
         && panel.scrollWidth <= panel.clientWidth + 1,
       options: [...panel.querySelectorAll('.composer-menu-option')].filter((el) => el.getClientRects().length).map((el) => {
         const label = el.querySelector('strong') ?? el.querySelector('span') ?? el;
-        const subtitle = el.querySelector('small');
+        const subtitle = el.querySelector('small:not(.hidden)');
         const box = el.getBoundingClientRect();
         const range = document.createRange();
         const lines = [label, ...(subtitle ? [subtitle] : [])].flatMap((node) => {
@@ -642,15 +642,23 @@ test('composer preferences reload per session and automatic model uses the exist
       sessionId, memberId, hostId: 'host-0', workspaceId: 'repo', kind: 'direct', title: `Fixture ${sessionId}`,
     }));
     const requests = [];
+    let releaseRename;
+    const renameReleased = new Promise((resolve) => { releaseRename = resolve; });
     const inheritedModel = 'Provider/legacy';
     const pendingModel = 'Provider/unverified';
-    await page.route('**/api/**', (route) => {
+    await page.route('**/api/**', async (route) => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
       if (path === '/api/sessions') return route.fulfill({ json: { sessions } });
       if (request.method() === 'PATCH') {
         const session = sessions.find((item) => path === `/api/sessions/${item.sessionId}`);
-        const { chatPreferences } = request.postDataJSON();
+        const { title, chatPreferences } = request.postDataJSON();
+        if (typeof title === 'string') {
+          session.title = title;
+          const snapshot = structuredClone(session);
+          await renameReleased;
+          return route.fulfill({ json: { session: snapshot } });
+        }
         requests.push({ path, chatPreferences });
         for (const [field, { expectedRevision, value }] of Object.entries(chatPreferences)) {
           if (expectedRevision !== (session.chatPreferences?.[field]?.revision ?? 0)) {
@@ -683,11 +691,13 @@ test('composer preferences reload per session and automatic model uses the exist
     await page.goto(site.url);
     await open('a');
     await page.getByRole('combobox', { name: /Provider\/legacy/ }).waitFor();
-    await model.selectOption({ label: '宿主默认' });
-    await page.getByRole('combobox', { name: /宿主默认/ }).waitFor();
+    await model.selectOption({ label: '不指定模型' });
+    await page.getByRole('combobox', { name: /不指定模型/ }).waitFor();
     await reasoning.click();
+    const savedReasoning = page.waitForResponse((response) =>
+      response.request().method() === 'PATCH' && response.request().postDataJSON()?.chatPreferences?.reasoning);
     await page.locator('#sm-reasoning-options [data-effort="auto"]').click();
-    await page.getByRole('button', { name: /模型默认 · 会话设置/ }).waitFor();
+    assert.ok((await savedReasoning).ok());
     assert.deepEqual(requests.slice(0, 2), [
       { path: '/api/sessions/a', chatPreferences: { model: { expectedRevision: 0, value: { mode: 'automatic' } } } },
       { path: '/api/sessions/a', chatPreferences: { reasoning: { expectedRevision: 0, value: { mode: 'model-default' } } } },
@@ -695,11 +705,14 @@ test('composer preferences reload per session and automatic model uses the exist
 
     await page.evaluate(() => window.uxFixture.selectSession('b'));
     await page.getByRole('combobox', { name: /Provider\/legacy/ }).waitFor();
-    await page.getByRole('button', { name: /沿用运行时设置/ }).waitFor();
+    await reasoning.click();
+    await page.locator('#sm-reasoning-menu [data-effort="inherit"][aria-checked="true"]').waitFor();
     await page.reload();
     await open('a');
-    await page.getByRole('combobox', { name: /宿主默认/ }).waitFor();
-    await page.getByRole('button', { name: /模型默认 · 会话设置/ }).waitFor();
+    await page.getByRole('combobox', { name: /不指定模型/ }).waitFor();
+    await reasoning.click();
+    await page.locator('#sm-reasoning-menu [data-effort="auto"][aria-checked="true"]').waitFor();
+    await page.keyboard.press('Escape');
     assert.equal(await page.evaluate(() => localStorage.getItem('web_agent_hub_model:host-0')), inheritedModel);
 
     const prompt = page.locator('#prompt-input');
@@ -716,10 +729,25 @@ test('composer preferences reload per session and automatic model uses the exist
     assert.equal(queuedBody.reasoningEffort, undefined);
     await page.waitForFunction(() => document.getElementById('prompt-input').value === '');
 
-    sessions[0].chatPreferences.model = { revision: 2, value: { mode: 'pinned', id: pendingModel } };
+    await page.evaluate(() => window.uxFixture.openSessionRenameModal('a'));
+    await page.locator('#session-rename-input').fill('Renamed while saving a preference');
+    const rename = page.waitForRequest((req) => req.method() === 'PATCH' && req.postDataJSON()?.title);
+    await page.locator('#session-rename-save').click();
+    await rename;
+    await page.locator('#session-rename-close').click();
     await model.selectOption({ label: '偏好 · legacy' });
+    await page.getByRole('combobox', { name: /Provider\/legacy.*已保存/ }).waitFor();
+    const renamed = page.waitForResponse((response) => response.request().postDataJSON()?.title === 'Renamed while saving a preference');
+    releaseRename();
+    await renamed;
+    await page.waitForFunction(() => document.getElementById('chat-title').textContent === 'Renamed while saving a preference');
+    assert.deepEqual(await page.evaluate(() => window.uxFixture.state.sessions.find((session) => session.sessionId === 'a').chatPreferences.model),
+      { revision: 2, value: { mode: 'pinned', id: inheritedModel } });
+
+    sessions[0].chatPreferences.model = { revision: 3, value: { mode: 'pinned', id: pendingModel } };
+    await model.selectOption({ label: '不指定模型' });
     await page.getByRole('combobox', { name: /Provider\/unverified.*已保存/ }).waitFor();
-    assert.deepEqual(sessions[0].chatPreferences.model, { revision: 2, value: { mode: 'pinned', id: pendingModel } });
+    assert.deepEqual(sessions[0].chatPreferences.model, { revision: 3, value: { mode: 'pinned', id: pendingModel } });
     assert.equal(sessions[1].chatPreferences, undefined);
   } finally {
     if (browser) await browser.close();

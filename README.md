@@ -230,16 +230,18 @@ revision. Model intent can be `automatic` or `pinned`; reasoning intent can be
 The composer saves these fields without writing global reasoning policy or
 per-host model defaults. A missing or cleared field inherits the existing
 choice, including the legacy Super Master model and reasoning policy. Selecting
-the host default omits the model override on new messages where there is no
-legacy Super Master model to supersede, and on new items in the existing queue.
-Ordinary chat's model-default reasoning does not add an effort argument.
+**No model override** omits the model argument on new sends and queue items
+where there is no legacy Super Master model to supersede. It does not reset
+the runtime's current model. Ordinary chat's model-default reasoning does not
+add an effort argument.
 
 The host-reported model list is not account authorization. Pinned model intent
-and custom reasoning intent are saved but marked not applied until target
-validation and dispatch support land (#58 and #44). This does not change model
-routing, adapter versions, queued/running turns, or background policy. The
-legacy Super Master reasoning override remains session-local for immediate
-sends; queue and steer explicitly reject it before clearing the draft.
+and saved Super Master reasoning intent are not applied by this UI (#58, #44).
+Ordinary chat keeps the existing DSH and Copilot support for saved reasoning
+and one-turn overrides, including queued sends. The legacy Super Master
+one-turn reasoning override is only for immediate sends. Failover may carry
+that request to another host without revalidating the effort; queue and steer
+reject it before clearing the draft.
 
 ## Agent Games
 

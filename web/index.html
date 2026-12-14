@@ -650,8 +650,13 @@
                       <div id="sm-reasoning-status" class="composer-menu-title">推理深度</div>
                       <button id="sm-reasoning-unavailable" type="button" class="composer-menu-option hidden" role="menuitem" tabindex="-1" aria-disabled="true">当前会话不能调整推理深度。</button>
                       <div id="sm-reasoning-options" role="group" aria-label="会话推理偏好">
-                      <div class="composer-menu-title">会话偏好不改变全局策略；尚未核验的档位仅保存。</div>
-                      <button id="sm-reasoning-once-toggle" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false">仅本轮覆写（旧版即时发送）</button>
+                      <div id="sm-reasoning-scope-note" class="composer-menu-title hidden">仅保存会话偏好，不改变全局策略。</div>
+                      <button id="sm-reasoning-once-toggle" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>仅本轮覆写</strong>
+                          <small class="hidden">故障切换时不复验档位。</small>
+                        </span>
+                      </button>
                       <button type="button" class="composer-menu-option composer-reasoning-option" role="menuitemradio" tabindex="-1" data-effort="adaptive" aria-checked="false">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <path d="M3 5h18M3 12h18M3 19h18M8 3v4m8 3v4m-6 3v4"/>

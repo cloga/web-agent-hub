@@ -713,6 +713,7 @@
     smReasoningBtn: document.getElementById('sm-reasoning-btn'),
     smReasoningMenu: document.getElementById('sm-reasoning-menu'),
     smReasoningStatus: document.getElementById('sm-reasoning-status'),
+    smReasoningScopeNote: document.getElementById('sm-reasoning-scope-note'),
     smReasoningOptions: document.getElementById('sm-reasoning-options'),
     smReasoningUnavailable: document.getElementById('sm-reasoning-unavailable'),
     smReasoningOnceToggle: document.getElementById('sm-reasoning-once-toggle'),
@@ -3966,7 +3967,7 @@
     }
     els.modelSelect.disabled = editable && savingComposerPreferences.has(`${session.sessionId}:model`);
     const defaultPending = pref?.mode === 'automatic' && !automatic;
-    const defOpt = new Option(defaultPending ? '未启用 · 宿主默认' : editable ? '宿主默认' : '默认模型', '');
+    const defOpt = new Option(defaultPending ? '未启用 · 不指定模型' : editable ? '不指定模型' : '默认模型', '');
     defOpt.dataset.modelMode = 'automatic';
     const inheritLabel = legacySmModel || legacyModel;
     const inheritOpt = new Option(inheritLabel || '沿用原设置', inheritLabel);
@@ -4362,7 +4363,7 @@
       const updated = (data && data.session) || null;
       if (updated) {
         const idx = state.sessions.findIndex((s) => s.sessionId === sid);
-        if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...updated };
+        if (idx >= 0) Object.assign(state.sessions[idx], { title: updated.title || nextTitle, titleCustom: true });
         if (state.activeSessionId === sid && els.chatTitle) {
           els.chatTitle.textContent = updated.title || nextTitle;
         }
@@ -9423,7 +9424,9 @@
     }
     els.smReasoningOptions.classList.toggle('hidden', !editable);
     els.smReasoningUnavailable.classList.toggle('hidden', editable);
-    els.smReasoningOnceToggle.textContent = isSm ? '仅本轮覆写（旧版即时发送）' : '仅本轮覆写';
+    els.smReasoningScopeNote.classList.toggle('hidden', !isSm);
+    els.smReasoningOnceToggle.querySelector('strong').textContent = isSm ? '仅本轮覆写（旧版即时发送）' : '仅本轮覆写';
+    els.smReasoningOnceToggle.querySelector('small').classList.toggle('hidden', !isSm);
     els.smReasoningOnceToggle.setAttribute('aria-checked', String(Boolean(once)));
     els.smReasoningStatus.textContent = label;
     els.smReasoningBtn.setAttribute('aria-label', label);

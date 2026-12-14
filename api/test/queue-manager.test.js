@@ -135,8 +135,12 @@ test('real enqueue helper retains composer on failure and never clears another s
   };
   const els = { promptInput: { value: 'draft' } };
   const sent = [];
-  const context = actualFunctions(['getComposerReasoningOverride', 'enqueueComposerDraft'], {
-    state, els, getActiveSession: () => ({}), isReadonlyWatchSession: () => false,
+  const session = { sessionId: 'a', hostId: 'host-a', workspaceId: 'repo-a' };
+  const once = { hostId: session.hostId, workspaceId: session.workspaceId, effort: 'auto' };
+  const composerReasoningOverrides = new Map([[session.sessionId, once]]);
+  const context = actualFunctions(['getComposerReasoningOverride', 'clearComposerReasoningOverride', 'enqueueComposerDraft'], {
+    state, els, getActiveSession: () => session, isReadonlyWatchSession: () => false,
+    canEditComposerReasoning: () => true, composerReasoningOverrides, renderSuperMasterReasoningPicker() {},
     snapshotPageContext: () => ({ path: '/at-enqueue' }),
     alert() {}, consumeComposerDraft() { consume++; },
     serverQueue: { async append(sessionId, body) {
@@ -149,6 +153,7 @@ test('real enqueue helper retains composer on failure and never clears another s
   await context.enqueueComposerDraft();
   assert.equal(els.promptInput.value, 'draft');
   assert.equal(state.pendingAttachments.length, 1);
+  assert.equal(composerReasoningOverrides.get('a'), once);
   assert.equal(consume, 0);
   fail = false;
   await context.enqueueComposerDraft();
@@ -156,6 +161,8 @@ test('real enqueue helper retains composer on failure and never clears another s
   assert.equal(sent[1].body.replyTo.messageId, 'quote');
   assert.equal(sent[1].body.model, 'm');
   assert.equal(sent[1].body.pageContext.path, '/at-enqueue');
+  assert.equal(sent[1].body.reasoningEffort, 'auto');
+  assert.equal(composerReasoningOverrides.has('a'), false);
   assert.equal(els.promptInput.value, 'other session draft');
   assert.equal(consume, 0);
 });
@@ -446,6 +453,7 @@ test('real dispatchTurn protects destination session on success and rollback aft
   const context = actualFunctions(['getComposerReasoningOverride', 'dispatchTurn'], {
     state,
     els,
+    canEditComposerReasoning: () => false,
     getActiveSession: () => state.sessions.find((session) => session.sessionId === state.activeSessionId),
     api: () => new Promise((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; }),
     mergeAttachmentFields: (a) => a,
