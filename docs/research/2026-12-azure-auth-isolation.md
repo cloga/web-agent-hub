@@ -35,6 +35,23 @@ claim authenticated host commands with ETags. Tests cover replay, concurrent cla
 host/Owner isolation, bounded code parsing and terminal code removal. No credential
 output or operation status is broadcast into browser-accessible host groups.
 
+## Owner status projection (2026-12-14)
+
+The existing no-store Owner operation GET can include an optional `phase` on
+`pending`: `awaiting_host` (not claimed), `host_claimed` (claimed, not proof
+that CLI started), or `cancelling` (requested, not confirmed). Cancellation
+projects only pending operation identity and the phase, never the temporary
+device code or URL. Terminal results and expiry take precedence. Older
+responses without a phase remain usable and show neutral waiting.
+
+The operations deadline is not the Microsoft device-code lifetime. The web
+dialog gates the complete sign-in section on a matching, unexpired login
+with a valid code and allowlisted URL. It never automatically sends another
+login. Closing the dialog leaves the operation available from the same
+page; cancellation immediately removes sign-in controls. A broker receipt
+does not prove host delivery, so an unconfirmed request can be retried after
+a short cooldown. The server remains authoritative for the result.
+
 ## Rejected / deferred
 
 - Global `az account set` and `az config set`: affect existing corporate sessions.

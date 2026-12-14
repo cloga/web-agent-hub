@@ -158,8 +158,15 @@ async function handleGetAzureOperation(request) {
   const result = await ownerOperation(request);
   if (result.error) return result.error;
   const { record } = result;
-  return response(200, expired(record) && !TERMINAL.has(record.state.status)
-    ? safeOperationStatus({ status: 'timed_out', error: 'timeout' }, record) : record.state);
+  if (TERMINAL.has(record.state.status)) return response(200, record.state);
+  if (expired(record)) return response(200, safeOperationStatus({ status: 'timed_out', error: 'timeout' }, record));
+  if (record.cancelRequested) {
+    return response(200, { ...safeOperationStatus({ status: 'pending' }, record), phase: 'cancelling' });
+  }
+  if (record.state.status === 'pending') {
+    return response(200, { ...record.state, phase: record.claimed ? 'host_claimed' : 'awaiting_host' });
+  }
+  return response(200, record.state);
 }
 async function handleCancelAzureOperation(request) {
   const result = await ownerOperation(request);

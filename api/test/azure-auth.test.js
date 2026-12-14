@@ -79,10 +79,16 @@ test('Phase 2 operations are durable, owner-only, host-bound, sanitized and sing
   const started = await handlers.handleAzureLogin(request({ profileId: 'team' }, 'owner', { hostId: 'pc' }));
   assert.equal(started.status, 202);
   const operationId = started.jsonBody.operationId;
+  const read = () => handlers.handleGetAzureOperation(request({}, 'owner', { operationId }));
+  const waiting = await read();
+  assert.equal(waiting.headers['Cache-Control'], 'no-store');
+  assert.deepEqual(waiting.jsonBody, { operationId, hostId: 'pc', profileId: 'team',
+    expiresAt: started.jsonBody.expiresAt, status: 'pending', phase: 'awaiting_host' });
   assert.ok(await store.getAzureOperation(operationId));
   assert.equal((await handlers.handleAzureLogin(request({ profileId: 'team' }, 'owner', { hostId: 'pc' }))).status, 409);
   const claim = { ...hostRequest({}), url: `https://hub/api/hosts/azure/command?operationId=${operationId}&profileId=team&type=azure.auth_start` };
   assert.equal((await handlers.handleValidateAzureCommand(claim)).status, 200);
+  assert.equal((await read()).jsonBody.phase, 'host_claimed');
   assert.equal((await handlers.handleValidateAzureCommand(claim)).status, 409);
   const progress = { operationId, profileId: 'team', status: 'code_ready',
     verificationUri: 'https://microsoft.com/devicelogin', userCode: 'ABCD12345', accessToken: 'SECRET', error: 'Bearer SECRET' };
@@ -91,8 +97,17 @@ test('Phase 2 operations are durable, owner-only, host-bound, sanitized and sing
   const state = await handlers.handleGetAzureOperation(request({}, 'owner', { operationId }));
   assert.equal(state.jsonBody.userCode, 'ABCD12345');
   assert.doesNotMatch(JSON.stringify(state), /SECRET|accessToken|Bearer/);
+  assert.equal((await handlers.handleAzureAuthStatus(hostRequest({ ...progress, profileId: 'other' }))).status, 404);
+  globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => '' });
+  assert.equal((await handlers.handleCancelAzureOperation(request({}, 'owner', { operationId }))).status, 503);
+  assert.deepEqual((await read()).jsonBody, { ...waiting.jsonBody, phase: 'cancelling' });
+  assert.equal((await handlers.handleAzureAuthStatus(hostRequest(progress))).status, 200);
+  assert.deepEqual((await read()).jsonBody, { ...waiting.jsonBody, phase: 'cancelling' });
+  globalThis.fetch = async () => ({ ok: true, status: 202 });
+  assert.equal((await handlers.handleCancelAzureOperation(request({}, 'owner', { operationId }))).status, 202);
   assert.equal((await handlers.handleAzureAuthStatus(hostRequest({ ...progress, status: 'succeeded' }))).status, 200);
-  assert.equal((await handlers.handleGetAzureOperation(request({}, 'owner', { operationId }))).jsonBody.userCode, undefined);
+  assert.deepEqual((await read()).jsonBody, { operationId, hostId: 'pc', profileId: 'team',
+    expiresAt: started.jsonBody.expiresAt, status: 'succeeded' });
   assert.equal((await handlers.handleCancelAzureOperation(request({}, 'owner', { operationId }))).status, 409);
 });
 
@@ -164,8 +179,10 @@ test('Azure expiry, pre-claim cancellation and transport failures fail closed', 
   assert.equal(cancel.status, 202);
   assert.equal((await store.getAzureOperation(operationId)).state.status, 'cancelled');
   operationId = (await start()).jsonBody.operationId;
-  await store.updateAzureOperation(operationId, (current) => ({ ...current, expiresAt: '2020-01-01T00:00:00Z' }));
-  assert.equal((await handlers.handleGetAzureOperation(request({}, 'owner', { operationId }))).jsonBody.status, 'timed_out');
+  await store.updateAzureOperation(operationId, (current) => ({ ...current, expiresAt: '2020-01-01T00:00:00Z', cancelRequested: true }));
+  const expired = await handlers.handleGetAzureOperation(request({}, 'owner', { operationId }));
+  assert.equal(expired.jsonBody.status, 'timed_out');
+  assert.equal(expired.jsonBody.phase, undefined);
   globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => 'Bearer SECRET' });
   assert.equal((await start()).status, 503);
   const owner2 = { memberId: 'owner2', role: 'owner', allowedHosts: ['*'] };
