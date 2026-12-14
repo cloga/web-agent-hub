@@ -1523,6 +1523,7 @@ module.exports = {
   isInternalWorkOrder: require('./workOrderInbox').isInternalWorkOrder,
   projectWorkOrderInbox: require('./workOrderInbox').projectWorkOrderInbox,
   buildDecisionBrief: require('./workOrderInbox').buildDecisionBrief,
+  normalizeReleaseStatus: require('./workOrderInbox').normalizeReleaseStatus,
   MAX_ASK_TARGETS,
   MAX_ASK_QUESTION_CHARS,
   DEFAULT_ASK_TIMEOUT_MS,

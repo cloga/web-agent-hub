@@ -29,6 +29,8 @@ For the in-place private `main` transition, provision the three GitHub Actions v
 
 The in-place workflow requires a reachable DSH release manifest at the configured production origin. For an unchanged DSH version it carries forward the existing checksum-verified bundle and shell tarball byte for byte; it builds a new DSH release only for a higher version. Missing or mismatched production assets stop the workflow before upload. Use the generic provisioning steps below for a first deployment that has no prior assets.
 
+Because an unchanged DSH version reuses the previously deployed bundle, `scripts/verify-repo-guardrails.mjs` mechanically requires a strict semver bump against the PR baseline (`REPO_GUARDRAILS_BASE` / merge-base with `origin/main`) whenever shared (`adapters/shared/*.mjs`) or adapter-specific packaging inputs change, and fails closed when no comparable Git baseline is available. Delivery reporting and task ledgers distinguish **merged**, **deployed** (manifest version/commit/SHA-256), and **host updated** evidence separately, leaving unverified stages as `未确认`.
+
 #### Verified boundary (2026-12-13)
 
 [GitHub secure use](https://docs.github.com/en/actions/reference/security/secure-use) → use read-only checkout without retained credentials in PR CI. [SWA routing](https://learn.microsoft.com/en-us/azure/static-web-apps/configuration) → generate scoped headers before upload, leaving the global Portal unframeable. [SWA client principals](https://learn.microsoft.com/en-us/azure/static-web-apps/user-information) → trust identity only behind the opted-in SWA gateway, not merely because a request contains a header. Recheck these contracts when runner policy, SWA auth topology, or CSP generation changes.
@@ -294,4 +296,3 @@ Passcode login is automatically disabled when no member defines a `passcode` fie
   };
   ```
   If you enable a custom Blob proxy domain, also add its origin to `connect-src` in `web/staticwebapp.config.json`.
-

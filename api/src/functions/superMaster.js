@@ -60,7 +60,7 @@ const { PRESETS, BOUNDARY, buildReflection } = require('../lib/autonomousPatrol'
 const {
   BUCKETS, classifyWorkOrder, countWorkOrderBuckets, workOrderInboxState, validateHumanDecision, humanDecisionStateError,
   isInternalWorkOrder, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
-  failureReferenceTime,
+  failureReferenceTime, normalizeReleaseStatus,
 } = require('../lib/workOrderInbox');
 
 // In-process notification waiters so single-instance / test runs resolve immediately on reply
@@ -412,6 +412,7 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
     verificationRunId: wo.verificationRunId || '',
     verificationReworkPending: wo.verificationReworkPending === true,
     acceptanceCriteria: wo.acceptanceCriteria || [],
+    releaseStatus: normalizeReleaseStatus(wo),
   };
 }
 

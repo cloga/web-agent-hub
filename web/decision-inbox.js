@@ -15,6 +15,36 @@
   };
 
   const MACHINE_TEXT = /(?:\b(?:legacy_sm_verify_|sm_verify_|wo_)[\w-]*|\b[a-f0-9]{7,64}\b|工单验收驳回|工单终态与交付核查|attempt\s*\d|\\n)/i;
+  const RELEASE_STAGES = [
+    ['merged', '合并', { confirmed: '已合并', not_applicable: '不适用', pending: '待合并', unconfirmed: '未确认' }],
+    ['deployed', '部署', { confirmed: '已部署', not_applicable: '不适用', pending: '待部署', unconfirmed: '未确认' }],
+    ['hostUpdated', '宿主更新', { confirmed: '已更新', not_applicable: '无需更新', pending: '待更新', unconfirmed: '未确认' }],
+  ];
+  const VALID_RELEASE_STATUSES = new Set(['confirmed', 'not_applicable', 'pending', 'unconfirmed']);
+
+  function releaseStagesFor(order) {
+    const source = (order && (order.releaseStatus || order.releaseEvidence || order.deliveryEvidence)) || {};
+    return RELEASE_STAGES.map(([key, title, labels]) => {
+      const entry = source[key] && typeof source[key] === 'object' ? source[key] : {};
+      const status = VALID_RELEASE_STATUSES.has(entry.status) ? entry.status : 'unconfirmed';
+      const detailParts = [];
+      if (status === 'confirmed') {
+        if (key === 'merged' && Number.isSafeInteger(Number(entry.prNumber)) && Number(entry.prNumber) > 0) {
+          detailParts.push(`PR #${Number(entry.prNumber)}`);
+        }
+        const version = String(entry.version || entry.manifestVersion || entry.hostVersion || '').trim();
+        if (/^v?\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) {
+          detailParts.push(`v${version.replace(/^v/, '')}`);
+        }
+        const sha = String(entry.sha || entry.commit || entry.manifestCommit || '').trim();
+        if (/^[0-9a-f]{7,64}$/i.test(sha)) {
+          detailParts.push(sha.slice(0, 7));
+        }
+      }
+      const suffix = detailParts.length ? ` (${detailParts.join(' · ')})` : '';
+      return { key, status, label: `${title}：${labels[status]}${suffix}` };
+    });
+  }
   const BRIEFS = {
     timeout_retry: ['执行中断 · 待重派', '执行已中断，交付情况仍需重新核对。', '这次执行无法直接自动续跑，需要你决定拆小重派还是取消。', '建议：去聊天带上原任务重派或拆单；不再需要则关闭。', 'chat_retry'],
     auth_or_credential: ['需你登录/给凭据', '执行遇到了登录或凭据门槛，暂时无法继续。', '登录、双重验证或提供新凭据必须由你本人完成。', '建议：在对应节点完成登录或安全配置后点「我已完成登录，重检」；不要在聊天中发送凭据。', 'recheck'],
@@ -201,6 +231,21 @@
         `节点：${order.targetDisplayName || order.targetHostId || '—'}`,
         this.elapsed(order),
       ].filter(Boolean).join(' · ')));
+      const hasReleaseInput = Boolean(order.releaseStatus || order.releaseEvidence || order.deliveryEvidence);
+      const showReleaseBoundary = hasReleaseInput
+        || order.bucket === 'completed_digest'
+        || order.status === 'completed'
+        || order.verificationStatus === 'verified';
+      if (showReleaseBoundary) {
+        const releaseRow = element('div', 'inbox-release-status');
+        releaseRow.setAttribute('aria-label', '发布状态边界');
+        for (const stage of releaseStagesFor(order)) {
+          const pill = element('span', `inbox-release-pill is-${stage.status}`, stage.label);
+          pill.dataset.releaseStage = stage.key;
+          releaseRow.append(pill);
+        }
+        card.append(releaseRow);
+      }
       if (order.bucket === 'needs_decision') {
         const block = element('dl', 'inbox-brief');
         for (const [label, field] of [['发生了什么', 'whatHappened'], ['为何需你拍板', 'whyNeedYou'], ['建议操作', 'whatToDo']]) {
@@ -466,4 +511,5 @@
   root.DecisionInbox = DecisionInbox;
   root.DecisionInboxCounts = countsFor;
   root.DecisionInboxBrief = briefFor;
+  root.DecisionInboxReleaseStages = releaseStagesFor;
 })(globalThis);
