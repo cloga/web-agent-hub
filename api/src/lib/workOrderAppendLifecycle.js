@@ -82,7 +82,7 @@ function readAppendOutcome(message, receipt, order) {
   const failed = message.role === 'system' || ['failed', 'cancelled', 'stopped'].includes(message.status);
   const blocked = failed ? null : detectBlockedWorkOrderReply(content, message.status);
   const status = failed ? 'failed' : blocked?.blocked ? 'blocked' : 'completed';
-  const deliveryEvidence = status === 'completed' && message.status === 'completed' && !message.executionError
+  const deliveryEvidence = status === 'completed' && (message.status == null || message.status === 'completed') && !message.executionError
     ? extractWorkOrderDeliveryEvidence(receipt, order) : null;
   return {
     status,

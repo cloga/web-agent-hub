@@ -187,6 +187,7 @@ test('long original and append callbacks persist exact-SHA evidence for Stage-1 
     const original = prReady();
     const longReply = 'Implementation notes.\n'.repeat(150);
     const order = await complete('original', {
+      status: undefined, deliveryState: 'has_result',
       content: `${longReply}\`\`\`json\n${JSON.stringify(original)}\n\`\`\``,
     });
     assert.ok(!order.nodes.worker.resultPreview.includes('pr_ready'));
@@ -203,6 +204,7 @@ test('long original and append callbacks persist exact-SHA evidence for Stage-1 
     const followup = prReady('b'.repeat(40));
     const { state, ...fields } = followup;
     const afterAppend = await complete('followup', {
+      status: undefined, deliveryState: 'has_result',
       content: longReply,
       result: `${longReply}~~~json\n${JSON.stringify({ ...fields, status: state })}\n~~~`,
     });
@@ -240,6 +242,7 @@ test('original and append callbacks do not persist PR evidence for unsuccessful 
   const evidence = prReady();
   for (const invalid of [
     { status: undefined }, { status: 'aborted' }, { status: 'blocked' }, { status: 'cancelled' },
+    { status: 'aborted', deliveryState: 'has_result' },
     { status: 'timed_out' }, { role: 'system' }, { timedOut: true },
     { error: 'execution error' }, { executionError: 'execution error' },
     { result: `${'long reply\n'.repeat(250)}[WORK_ORDER_BLOCKED]` },

@@ -76,9 +76,12 @@ function requiredConclusions(evidence, required) {
 }
 
 function extractWorkOrderDeliveryEvidence(receipt, order) {
-  if (receipt.status !== 'completed' || receipt.role === 'system' || receipt.timedOut === true
+  const phases = [receipt.deliveryState, receipt.executionState?.phase];
+  // The shared bridge sends has_result on successful work-order turns without a status field.
+  const completed = receipt.status === 'completed' || (receipt.status == null && phases.includes('has_result'));
+  if (!completed || receipt.role === 'system' || receipt.timedOut === true
     || hasValue(receipt.error) || hasValue(receipt.executionError)
-    || [receipt.deliveryState, receipt.executionState?.phase].some((phase) => hasValue(phase) && phase !== 'has_result')) return null;
+    || phases.some((phase) => hasValue(phase) && phase !== 'has_result')) return null;
   const sources = [receipt.result, receipt.content].filter((source) => typeof source === 'string');
   if (sources.some((source) => source.includes('[WORK_ORDER_BLOCKED]'))) return null;
   const boundRepo = normalized(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo);
