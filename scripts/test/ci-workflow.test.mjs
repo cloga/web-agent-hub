@@ -18,6 +18,7 @@ const browserJobs = [
   ['browser-ux-auth', 'browser-auth'],
   ['browser-ux-suites', 'browser-suites'],
 ];
+const browserGate = "steps.docs.outputs.only != 'true'";
 
 test('CI retains its workflow identity and has five independent hosted jobs', () => {
   assert.equal(header.trimEnd(), [
@@ -29,14 +30,39 @@ test('CI retains its workflow identity and has five independent hosted jobs', ()
   assert.deepEqual([...jobs.keys()].sort(), ['adapters-guardrails', 'api-unit', 'browser-ux-auth', 'browser-ux-probes', 'browser-ux-suites']);
   assert.doesNotMatch(jobBody, /\b(?:pull_request_target|secrets)\b|^ {4}(?:needs|if|permissions|continue-on-error):/m);
   for (const [name, config] of jobs) {
+    const browser = name.startsWith('browser-');
+    const depth = browser ? "${{ github.event_name == 'pull_request' && '0' || '1' }}" : name === 'api-unit' ? '1' : '0';
     assert.match(config, /^ {4}runs-on: ubuntu-24\.04$/m, name);
-    assert.match(config, /uses: actions\/checkout@v7\n        with:\n          fetch-depth: [01]\n          persist-credentials: false\n/, name);
-    assert.match(config, /^      - uses: actions\/setup-node@v7\n        with:\n          node-version: '22'$/m, name);
+    assert.ok(config.includes(`uses: actions/checkout@v7\n        with:\n          fetch-depth: ${depth}\n          persist-credentials: false\n`), name);
+    const setupGate = browser ? `        if: ${browserGate}\n` : '';
+    assert.ok(config.includes(`      - uses: actions/setup-node@v7\n${setupGate}        with:\n          node-version: '22'\n`), name);
     assert.match(config, /^          HUB_LOCAL_CI_NO_LOCK: '1'$/m, name);
   }
   const guardrails = jobs.get('adapters-guardrails');
   assert.match(guardrails, /^          fetch-depth: 0$/m);
   assert.ok(guardrails.includes('      REPO_GUARDRAILS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}'));
+});
+
+test('only PR classification can short-circuit browser work, without skipping any job', () => {
+  const probes = jobs.get('browser-ux-probes');
+  const classifier = probes.match(/^      - &classify-docs\n([\s\S]+?)(?=^      - )/m)?.[1];
+  assert.ok(classifier);
+  assert.match(classifier, /^        id: docs\n        if: github\.event_name == 'pull_request'\n        shell: bash$/m);
+  assert.ok(classifier.includes('if git show "$PR_BASE_SHA:scripts/ci-docs-only.mjs" | node --input-type=module; then\n'
+    + '            echo \'only=true\' >> "$GITHUB_OUTPUT"\n'));
+  for (const [name] of browserJobs) {
+    const [, checkout, gate, ...browserSteps] = jobs.get(name).split(/^      - /m);
+    assert.match(checkout, /^uses: actions\/checkout@v7\n/, name);
+    assert.ok(gate.startsWith(name === 'browser-ux-probes' ? '&classify-docs\n' : '*classify-docs\n'), name);
+    assert.ok(browserSteps.length > 0, name);
+    for (const step of browserSteps) {
+      const condition = step.match(/^        if: (.+)$/m)?.[1];
+      assert.equal(condition?.split(' && ')[0], browserGate, `${name}: ${step.split('\n')[0]}`);
+    }
+  }
+  for (const name of ['api-unit', 'adapters-guardrails']) {
+    assert.doesNotMatch(jobs.get(name), /^        if:/m, name);
+  }
 });
 
 test('npm and Chromium caches preserve pinned installs, skip redundant api ci, and fail-closed on shared libs', () => {
@@ -57,6 +83,7 @@ test('npm and Chromium caches preserve pinned installs, skip redundant api ci, a
     assert.ok(browser.includes([
       '',
       '        id: playwright-cache',
+      `        if: ${browserGate}`,
       '        uses: actions/cache@v4',
       '        with:',
       '          path: ${{ runner.temp }}/wah-ux-browsers',
@@ -65,13 +92,13 @@ test('npm and Chromium caches preserve pinned installs, skip redundant api ci, a
     ].join('\n')), name);
     assert.doesNotMatch(browser, /^\s+restore-keys:/m, name);
     assert.ok(browser.includes([
-      "        if: steps.playwright-cache.outputs.cache-hit != 'true'",
+      `        if: ${browserGate} && steps.playwright-cache.outputs.cache-hit != 'true'`,
       '        env:', browserPath, `        run: ${cli} install chromium --only-shell --with-deps`,
     ].join('\n')), name);
     // Cache-hit step must verify shared libraries via ldd and fail-closed to install-deps chromium.
     assert.ok(browser.includes([
       '      - name: Verify or install system dependencies for cached Chromium',
-      "        if: steps.playwright-cache.outputs.cache-hit == 'true'",
+      `        if: ${browserGate} && steps.playwright-cache.outputs.cache-hit == 'true'`,
       '        env:',
       browserPath,
       '        run: |',
