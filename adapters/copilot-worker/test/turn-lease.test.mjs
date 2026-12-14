@@ -290,6 +290,7 @@ test('interactive pressure honors revisions and releases a single notice after a
   work.resolve({ ok: true });
   assert.match(await pending, /2 queued messages/);
   assert.equal(requests.length, 1);
+  assert.equal(wrap.denyTool('view'), undefined, 'the queue nudge does not revoke tool access');
   wrap.updateQueuePressure('live', { queuedTurns: 3, queueVersion: 4 });
   assert.equal(wrap.takeNotice(), undefined);
   assert.equal(wrap.telemetry.queuePressure, 2);
@@ -392,6 +393,115 @@ for (const persisted of [true, false]) {
     wrap.stop();
   });
 }
+
+test('deadline allows one implementation dispatch and a receipt-bound follow-up, not polling or concurrent writes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({ turnId: 'final', signal: new AbortController().signal, onRequest() {} });
+  t.after(wrap.stop);
+  const pending = Promise.withResolvers();
+  const seen = [];
+  const dispatch = wrap.wrapTool({ name: 'dispatch_task', execute(args) {
+    seen.push(args);
+    return pending.promise;
+  } });
+  const poll = wrap.wrapTool({ name: 'get_task_status', execute: () => assert.fail('polling at wrap') });
+  const followup = wrap.wrapTool({ name: 'manage_task_followup', execute: () => ({
+    ok: true, receipt: { persisted: true, registered: true, status: 'registered', followupId: 'fu_final' },
+  }) });
+  wrap.start();
+  t.mock.timers.tick(149_999);
+  assert.equal(wrap.denyTool('view'), undefined);
+  t.mock.timers.tick(1);
+  assert.match(wrap.denyTool('view'), /150 seconds/);
+  assert.match(wrap.denyTool('append_task'), /150 seconds/, 'a native tool with the same name is not exempt');
+  await assert.rejects(poll.execute(), /150 seconds/);
+  const args = { targetHostId: 'worker', prompt: 'Implement the approved fix', explicitApproval: true };
+  const registered = { action: 'register', workOrderId: 'wo_final', nextGoal: 'Report the evidence' };
+  const submitted = dispatch.execute(args);
+  await assert.rejects(dispatch.execute(args), /150 seconds.*in flight/s);
+  await assert.rejects(followup.execute(registered), /150 seconds.*in flight/s);
+  pending.resolve({ ok: true, workOrder: { workOrderId: 'wo_final' } });
+  assert.match(JSON.stringify(await submitted), /wo_final/);
+  await assert.rejects(followup.execute({ ...registered, workOrderId: 'wo_unrelated' }), /confirmed work order/);
+  await assert.rejects(followup.execute({ ...registered, replace: true }), /replace/);
+  await followup.execute(registered);
+  assert.match(wrap.handoffStatus, /回执：fu_final/);
+  await assert.rejects(followup.execute(registered), /150 seconds/);
+  await assert.rejects(dispatch.execute(args), /150 seconds/);
+  assert.deepEqual(seen, [{ ...args, idempotencyKey: 'interactive-wrap-final' }]);
+});
+
+for (const name of ['append_task', 'verify_task']) {
+  test(`deadline ${name} preserves rejection, consumes the attempt and does not reopen on cancellation`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const controller = new AbortController();
+    const wrap = createInteractiveWrap({ turnId: 'rejected', signal: controller.signal, onRequest() {} });
+    t.after(wrap.stop);
+    const args = { workOrderId: 'wo_final', ...(name === 'append_task'
+      ? { content: 'Add the required test', idempotencyKey: 'approved-append' }
+      : { verdict: 'verified', evidence: 'Test and commit evidence from the verifier' }) };
+    const rejection = { ok: false, code: 'POLICY_DENIED', error: 'The service did not authorize this action.' };
+    const seen = [];
+    const tool = wrap.wrapTool({ name, execute(input) {
+      seen.push(input);
+      return input.workOrderId === 'wo_before' ? { ok: true } : rejection;
+    } });
+    const followup = wrap.wrapTool({ name: 'manage_task_followup', execute: () => assert.fail('no confirmed receipt') });
+    wrap.start();
+    t.mock.timers.tick(149_999);
+    await tool.execute({ ...args, workOrderId: 'wo_before' });
+    t.mock.timers.tick(1);
+    await assert.rejects(tool.execute({ ...args, workOrderId: 'wo_before' }), /already attempted/);
+    assert.match(JSON.stringify(await tool.execute(args)), /POLICY_DENIED/);
+    await assert.rejects(followup.execute({ action: 'register', workOrderId: 'wo_final', nextGoal: 'Report' }), /confirmed work order/);
+    await assert.rejects(tool.execute(args), /150 seconds/);
+    controller.abort();
+    await assert.rejects(tool.execute({ ...args, workOrderId: 'wo_new' }), /no longer active/);
+    assert.deepEqual(seen, [{ ...args, workOrderId: 'wo_before' }, args]);
+    assert.equal(wrap.handoffStatus, '');
+  });
+}
+
+test('probe circuit does not admit a final implementation dispatch; an admitted write without a receipt cannot succeed', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const makeWrap = (turnId) => {
+    const wrap = createInteractiveWrap({ turnId, signal: new AbortController().signal, onRequest() {} });
+    t.after(wrap.stop);
+    wrap.start();
+    return wrap;
+  };
+  const args = { targetHostId: 'worker', prompt: 'Implement the approved fix', followup: { nextGoal: 'Review' } };
+  const tripped = makeWrap('probe');
+  tripped.observeNativeFailure('view', { path: 'example' }, 'UNKNOWN_TOOL');
+  const blocked = tripped.wrapTool({ name: 'dispatch_task', execute: () => assert.fail('probe circuit must not be bypassed') });
+  await assert.rejects(blocked.execute(args), /confirmed unavailable/);
+  const wrap = makeWrap('missing');
+  t.mock.timers.tick(150_000);
+  const dispatch = wrap.wrapTool({ name: 'dispatch_task', execute: () => ({ ok: true }) });
+  await assert.rejects(dispatch.execute(args), /Work-order receipt was not confirmed/);
+  assert.match(wrap.handoffStatus, /未确认持久交接回执/);
+  await assert.rejects(dispatch.execute(args), /150 seconds/);
+});
+
+test('cancellation during the final dispatch never confirms a late follow-up receipt', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const controller = new AbortController();
+  const wrap = createInteractiveWrap({ turnId: 'stopped', signal: controller.signal, onRequest() {} });
+  const completion = Promise.withResolvers();
+  const dispatch = wrap.wrapTool({ name: 'dispatch_task', execute: () => completion.promise });
+  wrap.start();
+  t.mock.timers.tick(150_000);
+  const args = { targetHostId: 'worker', prompt: 'Implement', followup: { nextGoal: 'Report' } };
+  const submitted = dispatch.execute(args);
+  controller.abort();
+  completion.resolve({ ok: true, workOrder: {
+    workOrderId: 'wo_stopped', followupHook: { followupId: 'fu_late', status: 'registered' },
+  } });
+  await submitted;
+  assert.match(wrap.handoffStatus, /未确认持久交接回执/);
+  assert.doesNotMatch(wrap.handoffStatus, /fu_late/);
+  await assert.rejects(dispatch.execute(args), /no longer active/);
+});
 
 test('soft wrap distinguishes cancelled, blocked and consumed receipts from another active handoff', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

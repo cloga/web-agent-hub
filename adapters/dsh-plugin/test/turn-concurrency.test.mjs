@@ -492,6 +492,9 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
           persisted: true, registered: true, status: 'registered', followupId: 'fu_atomic',
         } }) };
       }
+      if (url.endsWith('/append')) return { ok: true, status: 202, json: async () => ({
+        workOrder: { workOrderId: 'wo_existing' }, append: { appendId: 'app_final' },
+      }) };
       if (url.endsWith('/messages')) saves.push(JSON.parse(init.body));
       return { ok: true, status: 200, json: async () => ({}) };
     } });
@@ -538,6 +541,14 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.match(await atomic, /1 queued message/);
     await signal('A', 3, 5);
     assert.equal(await starts[0].boundary(), undefined);
+    assert.equal(starts[0].deny('view'), undefined, 'queue pressure alone is not a tool denial');
+    t.mock.timers.tick(74_999);
+    assert.equal(starts[0].deny('view'), undefined);
+    t.mock.timers.tick(1);
+    assert.match(starts[0].deny('get_task_status'), /150 seconds/);
+    const append = { workOrderId: 'wo_existing', content: 'Add the requested coverage', idempotencyKey: 'append-once' };
+    assert.equal(starts[0].deny('append_task', append), undefined);
+    assert.match(JSON.stringify(await starts[0].tool('append_task')(append)), /app_final/);
     starts[0].finish();
     await a;
 
