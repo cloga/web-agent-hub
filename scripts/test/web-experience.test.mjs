@@ -5,8 +5,8 @@ import { test } from 'node:test';
 
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
 
-test('sidebar mounts the four main sections in their declared order before offline agents', () => {
-  const expected = ['super-master', 'machines', 'rooms', 'game-room'];
+test('sidebar mounts Favorites after Super Master without changing the order of other navigation', () => {
+  const expected = ['super-master', 'favorites', 'machines', 'rooms', 'game-room'];
   const context = vm.createContext({});
   const renderStart = app.indexOf('  function renderSessions(');
   vm.runInContext(app.slice(app.indexOf('  const SIDEBAR_SECTION_ORDER'), renderStart), context);
@@ -17,13 +17,14 @@ test('sidebar mounts the four main sections in their declared order before offli
   const renderer = app.slice(renderStart, app.indexOf('  function renderSidebarDisclosure('));
   const mount = renderer.match(/for \(const section of orderSidebarSections\(\{[\s\S]+?\n    \}\)\) \{\s+els\.sessionList\.appendChild\(section\);\s+\}/);
   assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
-  const nodes = { smSec: expected[0], machinesSec: expected[1], roomSec: expected[2], gameNavSec: expected[3] };
+  const nodes = { smSec: expected[0], renderFavoritesSection: () => expected[1], isMachineViewActive: false,
+    machinesSec: expected[2], roomSec: expected[3], gameNavSec: expected[4] };
   const mounted = [];
   vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
     els: { sessionList: { appendChild: (node) => mounted.push(node) } } });
   assert.deepEqual(mounted, expected);
   assert.deepEqual(Array.from(renderer.matchAll(/els\.sessionList\.appendChild\((\w+)\)/g), ([, node]) => node),
-    ['empty', 'section', 'offlineSection']);
+    ['favoritesSection', 'empty', 'section', 'offlineSection']);
 });
 
 test('sidebar dividers separate main sections without a trailing solid line', () => {

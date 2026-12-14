@@ -137,6 +137,7 @@ const {
   formatWorkOrderAppendSummary,
 } = require('../lib/workOrders');
 const { getStore } = require('../lib/store');
+const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require('../lib/sessionFavorites');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
 const { prepareHostEnvelope } = require('../lib/authRouting');
@@ -490,15 +491,19 @@ const {
   roomTimelineListLimit: ROOM_TIMELINE_LIST_LIMIT,
 });
 
-async function handleListSessions(request) {
+async function handleListSessions(request, context) {
   const member = authenticateMemberRequest(request);
   if (!member) {
     return { status: 401, jsonBody: { error: 'Unauthorized' } };
   }
   const store = getStore();
-  const [allSessions, { hostMap, nodeMap }] = await Promise.all([
+  const [allSessions, { hostMap, nodeMap }, favoriteRecord] = await Promise.all([
     store.listSessionsForMember(member.memberId, true),
     loadNodeAndHostMaps(store),
+    store.getSessionFavorites(member.memberId).catch((error) => {
+      context?.error('Could not read the member Favorites record.', error.name);
+      return null;
+    }),
   ]);
   const nowMs = Date.now();
   const includeVerifiers = new URL(request.url || 'http://localhost/').searchParams.get('includeVerifierSessions') === '1';
@@ -532,8 +537,77 @@ async function handleListSessions(request) {
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { sessions },
+    jsonBody: { sessions, memberId: member.memberId, favorites: favoriteRecord
+      ? projectFavorites(member, favoriteRecord, favoriteRecord.refs.length
+        ? createFavoriteResolver(member, allSessions, { hostMap, nodeMap }, nowMs) : () => null)
+      : null },
   };
+}
+
+function favoriteResponse(status, jsonBody) {
+  return { status, headers: { 'Cache-Control': 'no-store' }, jsonBody };
+}
+
+async function loadFavoriteContext(store, member) {
+  const [record, sessions, maps] = await Promise.all([
+    store.getSessionFavorites(member.memberId),
+    store.listSessionsForMember(member.memberId, true),
+    loadNodeAndHostMaps(store),
+  ]);
+  return { record, resolve: createFavoriteResolver(member, sessions, maps), sessions, maps };
+}
+
+async function handleSessionFavorites(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return favoriteResponse(401, { error: 'Unauthorized' });
+  let edit;
+  try { edit = await request.json(); } catch { return favoriteResponse(400, { error: 'Invalid Favorites edit.' }); }
+  if (!edit || typeof edit !== 'object' || Array.isArray(edit)) return favoriteResponse(400, { error: 'Invalid Favorites edit.' });
+  if (member.memberId !== edit.memberId) return favoriteResponse(409, { error: 'Signed-in member changed.', code: 'FAVORITES_MEMBER_CHANGED' });
+  const store = getStore();
+  const { record, resolve } = await loadFavoriteContext(store, member);
+  const { status, error, code, refs } = applyFavoriteEdit(record, edit, resolve);
+  if (!refs) return favoriteResponse(status, { ...(error ? { error } : {}), ...(code ? { code } : {}),
+    favorites: projectFavorites(member, record, resolve) });
+  if (!await store.saveSessionFavorites(member.memberId, record.revision, refs)) {
+    const latest = await loadFavoriteContext(store, member);
+    return favoriteResponse(409, { error: 'Favorites changed on another client.',
+      favorites: projectFavorites(member, latest.record, latest.resolve) });
+  }
+  return favoriteResponse(200, { favorites: projectFavorites(member, { revision: record.revision + 1, refs }, resolve) });
+}
+
+function nativeSessionBinding(hostId, dshSessionId) {
+  const seed = JSON.stringify([hostId, dshSessionId]);
+  return {
+    sessionId: `native_${crypto.createHash('sha256').update(seed).digest('hex').slice(0, 40)}`,
+    nativeBindingGeneration: crypto.randomUUID(),
+    ifNotExists: true,
+  };
+}
+
+async function openFavoriteSession(store, member, body) {
+  if (member.memberId !== body.favoriteMemberId) {
+    return favoriteResponse(409, { error: 'Signed-in member changed.', code: 'FAVORITES_MEMBER_CHANGED' });
+  }
+  const { record, resolve, sessions, maps } = await loadFavoriteContext(store, member);
+  const ref = record.refs.find(({ key }) => key === body.favoriteKey);
+  const target = ref && resolve(ref);
+  if (!target) return favoriteResponse(404, { error: 'Favorite session is not available.' });
+  if (target.sessionId) return favoriteResponse(200, { session: sessions.find((session) => session.sessionId === target.sessionId) });
+  if (!target.online) return favoriteResponse(409, { error: 'The original Agent is offline.' });
+  const adapterType = maps.nodeMap.get(target.hostId)?.adapterType || maps.hostMap.get(target.hostId)?.adapterType;
+  // This is the same Hub alias used to open native history, not a copy of the conversation.
+  const session = await store.createSession({
+    ...nativeSessionBinding(target.hostId, target.dshSessionId),
+    hostId: target.hostId, memberId: member.memberId, workspaceKey: member.workspaceKey,
+    workspaceId: target.workspaceId, workspaceTitle: target.workspaceTitle, workspacePath: target.workspacePath,
+    dshSessionId: target.dshSessionId, title: target.title, agentType: adapterType === 'copilot-cli' ? 'copilot' : 'dsh',
+  });
+  if (!createFavoriteResolver(member, [session], maps)({ ...ref, sessionId: session.sessionId })) {
+    return favoriteResponse(404, { error: 'Favorite session is not available.' });
+  }
+  return favoriteResponse(201, { session });
 }
 
 async function handleCreateSession(request) {
@@ -549,6 +623,7 @@ async function handleCreateSession(request) {
   }
 
   const store = getStore();
+  if (Object.hasOwn(body || {}, 'favoriteKey')) return openFavoriteSession(store, member, body);
   const isRoom = body.kind === 'room';
 
   if (isRoom) {
@@ -743,6 +818,9 @@ async function handleCreateSession(request) {
     const existingList = await store.listSessionsForMember(member.memberId, true);
     const existing = existingList.find((s) => s.kind !== 'room' && s.hostId === hostId && s.dshSessionId === dshSessionId);
     if (existing) {
+      if (!canMemberAccessSession(member, existing, agentNode, nodeMap)) {
+        return { status: 403, jsonBody: { error: '无权访问该会话。' } };
+      }
       return {
         status: 200,
         headers: { 'Cache-Control': 'no-store' },
@@ -765,6 +843,7 @@ async function handleCreateSession(request) {
   }
 
   const session = await store.createSession({
+    ...(dshSessionId && !isSuperMaster ? nativeSessionBinding(hostId, dshSessionId) : {}),
     memberId: member.memberId,
     hostId,
     title: body.title || (isSuperMaster ? 'Super Master' : '新对话'),
@@ -789,6 +868,9 @@ async function handleCreateSession(request) {
       }
       : {}),
   });
+  if (dshSessionId && !canMemberAccessSession(member, session, agentNode, nodeMap)) {
+    return { status: 403, jsonBody: { error: '无权访问该会话。' } };
+  }
 
   // If dispatched from a Group Chat room (or a 1:1 session with appendDispatchNotice),
   // append a lightweight system link message to the source session.
@@ -6541,6 +6623,13 @@ app.http('sessionsCreate', {
   handler: handleCreateSession,
 });
 
+app.http('sessionFavoritesUpdate', {
+  methods: ['PUT'],
+  authLevel: 'anonymous',
+  route: 'session-favorites',
+  handler: handleSessionFavorites,
+});
+
 app.http('sessionUpdate', {
   methods: ['PATCH'],
   authLevel: 'anonymous',
@@ -6705,6 +6794,7 @@ module.exports = {
   dispatchTurnStartReliably,
   handleSuperMasterRollover,
   handleListSessions,
+  handleSessionFavorites,
   handleCreateSession,
   handleUpdateSession,
   handleStopSession,

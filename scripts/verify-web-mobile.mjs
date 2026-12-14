@@ -18,6 +18,7 @@ import { verifyDecisionInboxUi } from './verify-decision-inbox-ui.mjs';
 import { verifyExperienceUi } from './verify-experience-ui.mjs';
 import { verifyMcpSourceFailureUi, verifySuperMasterCollaboration, verifySuperMasterUi } from './verify-super-master-ui.mjs';
 import { verifyDispatchOwnershipUi } from './verify-dispatch-ownership-ui.mjs';
+import { verifyFavoritesUi } from './verify-favorites-ui.mjs';
 
 const root = process.cwd();
 const staticOnly = process.argv.includes('--static-only');
@@ -387,7 +388,7 @@ if (!staticOnly) {
       await verifySuperMasterUi(evaluate, viewport);
       await verifySuperMasterCollaboration(evaluate, viewport, controls);
     },
-    verifyDispatchOwnershipPage: verifyDispatchOwnershipUi,
+    verifyDispatchOwnershipPage: verifyDispatchOwnershipUi, verifyFavoritesPage: verifyFavoritesUi,
     verifyQueuePage: verifyQueueUi, verifyPage: async (evaluate) => {
     await evaluate(`(() => {
       const { state, renderSessions, findActiveSessionLocation } = layoutFixture;
@@ -576,7 +577,7 @@ if (!staticOnly) {
     assert.equal(layout.sidebarVisible, true, `${label}: measure an open, visible sidebar.`);
     assert.equal(layout.trailingDisclosures, true, `${label}: nested disclosures must not consume leading space.`);
     for (const coordinates of [layout.topIcons, layout.topLabels]) {
-      assert.equal(coordinates.length, 4, `${label}: all four top-level entries must render.`);
+      assert.equal(coordinates.length, 5, `${label}: all signed-in top-level entries must render.`);
       assert.ok(Math.max(...coordinates) - Math.min(...coordinates) < 0.1, `${label}: top-level axes must align.`);
     }
     assert.equal(layout.tooltips, true, `${label}: Agent, workspace, Session and room titles need full tooltips.`);
@@ -584,12 +585,14 @@ if (!staticOnly) {
     assert.equal(layout.hoverActions, '1', `${label}: hover actions must be visible.`);
     assert.equal(layout.focusActions, '1', `${label}: keyboard actions must be visible.`);
     assert.ok(layout.widths.length >= 8, `${label}: exercise both adapters, linked/native/web-only/loose Sessions.`);
+    assert.equal(layout.starCount, layout.widths.length, `${label}: measure every visible signed-in Session row with a Favorites star.`);
     for (const { idle, hover, focus } of layout.interactions) {
       for (const interaction of [hover, focus]) {
         assert.equal(interaction.width, idle.width, `${label}: every Session/room title must remain stable.`);
         assert.equal(interaction.actions, '1', `${label}: every action group must reveal on hover/focus.`);
         assert.equal(interaction.metadata, 'hidden', `${label}: actions must replace metadata.`);
         assert.equal(interaction.clearOfTitle, true, `${label}: overlay/fade must not cover the title.`);
+        assert.equal(interaction.starClear, true, `${label}: the star must not cover the title or existing actions.`);
       }
     }
     for (const target of layout.actionTargets) {

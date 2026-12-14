@@ -3956,6 +3956,12 @@
     try {
       await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
       state.sessions = state.sessions.filter((s) => s.sessionId !== sessionId);
+      if (!embedMode) {
+        const view = currentFavorites();
+        const shouldRefresh = view.snapshot || view.pending;
+        invalidateFavoriteAccess(view, '', { sessionId });
+        if (shouldRefresh) refreshSessionsStatus().catch(() => {});
+      }
       state.queuedTurns = state.queuedTurns.filter((q) => q.sessionId !== sessionId);
       saveDraft(sessionId, '');
       if (state.activeSessionId === sessionId) {
@@ -4583,10 +4589,391 @@
     return actions;
   }
 
-  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'machines', 'rooms', 'game-room']);
+  let favorites;
+
+  function currentFavorites() {
+    if (favorites?.member !== state.member) {
+      favorites = { member: state.member, snapshot: null, request: 0, applied: 0, listApplied: 0, invalidatedThrough: 0, error: '', pending: false,
+        collapsed: false, expanded: false, details: '', locatedSessionId: '', itemRevisions: new Map(),
+        openIntent: null, openedBinding: null };
+    }
+    return favorites;
+  }
+
+  function applyFavorites(view, sequence, snapshot, error = '', fromList = false) {
+    if (currentFavorites() !== view) return false;
+    const superseded = sequence < view.applied;
+    const sameMember = snapshot && snapshot.memberId === view.member?.memberId;
+    if (superseded && (!fromList || !sameMember || !view.snapshot)) return false;
+    if (sameMember) {
+      const preserveCurrent = superseded
+        || (!fromList && Boolean(view.snapshot) && snapshot.revision === view.snapshot.revision);
+      if (preserveCurrent || snapshot.revision < (view.snapshot?.revision ?? 0)) {
+        // Absence from a revision before the item was saved is not an ACL decision.
+        const byKey = new Map(snapshot.items.map((item) => [item.key, item]));
+        view.snapshot.items = view.snapshot.items.flatMap((item) => {
+          const current = byKey.get(item.key);
+          if (current) return [preserveCurrent ? item : current];
+          return view.itemRevisions.get(item.key) > snapshot.revision ? [item] : [];
+        });
+      } else {
+        const previous = new Set((view.snapshot?.items || []).map((item) => item.key));
+        view.itemRevisions = new Map(snapshot.items.map(({ key }) =>
+          [key, previous.has(key) ? view.itemRevisions.get(key) ?? snapshot.revision : snapshot.revision]));
+        view.snapshot = snapshot;
+      }
+    } else {
+      view.snapshot = null;
+      view.itemRevisions.clear();
+    }
+    if (superseded) return false;
+    view.applied = sequence;
+    view.error = error;
+    return true;
+  }
+
+  function isFavoriteAccessDenied(error) {
+    return [401, 403].includes(error.status) || error.code === 'FAVORITES_MEMBER_CHANGED';
+  }
+
+  function invalidateFavoriteAccess(view, message, { key, sessionId } = {}) {
+    if (currentFavorites() !== view) return;
+    view.applied = ++view.request;
+    if (key && !sessionId) {
+      if (view.openIntent?.key === key) view.openIntent = null;
+      if (view.openedBinding?.key === key) view.openedBinding = null;
+    } else {
+      view.invalidatedThrough = view.applied;
+      view.openedBinding = null;
+    }
+    if ((key || sessionId) && view.snapshot) {
+      view.snapshot.items = view.snapshot.items.filter((item) =>
+        !(key && item.key === key) && !(sessionId && item.sessionId === sessionId));
+    } else {
+      view.snapshot = null;
+    }
+    view.canClearUnavailable = false;
+    view.error = message;
+  }
+
+  async function fetchSidebarSessions() {
+    const view = currentFavorites();
+    const sequence = ++view.request;
+    try {
+      const data = await api('/api/sessions');
+      if (currentFavorites() !== view || (data.memberId && data.memberId !== view.member?.memberId)) {
+        throw Object.assign(new Error('账号已切换，请重新加载页面。'), { code: 'FAVORITES_MEMBER_CHANGED' });
+      }
+      if (sequence <= view.invalidatedThrough || sequence < view.listApplied) return null;
+      view.listApplied = sequence;
+      applyFavorites(view, sequence, data.favorites, data.favorites ? '' : '暂时无法读取收藏。', true);
+      const binding = view.openedBinding;
+      if (binding) {
+        const sameSession = (entry) => entry.key === binding.key
+          && (!entry.sessionId || entry.sessionId === binding.session.sessionId);
+        if (sequence > binding.through || !data.favorites?.items.some(sameSession)
+          || !view.snapshot?.items.some(sameSession)
+          || data.sessions.some((session) => session.sessionId === binding.session.sessionId)) {
+          view.openedBinding = null;
+        } else {
+          data.sessions = [binding.session, ...data.sessions];
+        }
+      }
+      return data;
+    } catch (error) {
+      if (isFavoriteAccessDenied(error)) invalidateFavoriteAccess(view, error.message);
+      else applyFavorites(view, sequence, null, error.message);
+      if (currentFavorites() === view) renderSessions();
+      throw error;
+    }
+  }
+
+  async function editFavorite(edit) {
+    const view = currentFavorites();
+    if (!view.snapshot || view.pending || navigator.onLine === false) return;
+    const sequence = ++view.request;
+    view.pending = true;
+    view.error = '';
+    view.canClearUnavailable = false;
+    let reread = false;
+    renderSessions();
+    try {
+      const data = await api('/api/session-favorites', {
+        method: 'PUT', timeoutMs: 10000,
+        body: JSON.stringify({ ...edit, memberId: view.member.memberId, revision: view.snapshot.revision }),
+      });
+      reread = !applyFavorites(view, sequence, data.favorites);
+    } catch (error) {
+      const message = `收藏未保存：${error.message}`;
+      if (isFavoriteAccessDenied(error)) {
+        invalidateFavoriteAccess(view, message);
+      } else if (error.data?.favorites) {
+        applyFavorites(view, sequence, error.data?.favorites, message);
+      }
+      if (currentFavorites() === view) {
+        view.error = message;
+        view.canClearUnavailable = error.code === 'FAVORITES_LIMIT_UNAVAILABLE';
+      }
+    } finally {
+      view.pending = false;
+      if (currentFavorites() === view) {
+        renderSessions();
+        if (reread && view.snapshot) refreshSessionsStatus().catch(() => {});
+      }
+    }
+  }
+
+  function favoriteKey(hostId, dshSessionId, sessionId) {
+    const linked = currentFavorites().snapshot?.items.find((item) => sessionId ? item.sessionId === sessionId
+      : item.hostId === hostId && item.dshSessionId === dshSessionId);
+    return linked?.key || JSON.stringify(sessionId ? [sessionId] : [hostId, dshSessionId]);
+  }
+
+  function createFavoriteStar(key, title, scope) {
+    const view = currentFavorites();
+    const saved = Boolean(view.snapshot?.items.some((item) => item.key === key));
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'favorite-icon favorite-star';
+    button.dataset.favoriteControl = `${scope}:star:${key}`;
+    button.setAttribute('aria-pressed', String(saved));
+    button.setAttribute('aria-label', `${title}：收藏`);
+    button.title = saved ? '取消收藏' : '添加收藏';
+    button.setAttribute('aria-disabled', String(!view.snapshot || view.pending || navigator.onLine === false));
+    button.appendChild(createFavoriteIcon(saved));
+    button.addEventListener('click', () => editFavorite({ key, action: saved ? 'remove' : 'add' }));
+    return button;
+  }
+
+  function createFavoriteIcon(filled = false) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', 'M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z');
+    path.setAttribute('fill', filled ? 'currentColor' : 'none');
+    path.setAttribute('stroke', 'currentColor');
+    path.setAttribute('stroke-width', '1.6');
+    path.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function createMachineSessionItem(row, status, hostId, dshSessionId, sessionId, title, ...actions) {
+    if (!actions.length && (embedMode || !state.member)) return row;
+    const wrap = document.createElement('div');
+    wrap.className = `tree-session-item state-${status.state}${row.classList.contains('active') ? ' active' : ''}`;
+    const key = favoriteKey(hostId, dshSessionId, sessionId);
+    row.dataset.favoriteOriginal = key;
+    row.dataset.favoriteControl = `original:${key}`;
+    if (dshSessionId) row.dataset.favoriteNative = JSON.stringify([hostId, dshSessionId]);
+    wrap.appendChild(row);
+    if (actions.length) wrap.appendChild(createSidebarSessionActions(...actions));
+    if (!embedMode && state.member) {
+      wrap.classList.add('has-favorite-star');
+      wrap.appendChild(createFavoriteStar(key, title, 'tree'));
+    }
+    return wrap;
+  }
+
+  function locateFavorite(item) {
+    const host = state.hosts.find((entry) => entry.hostId === item.hostId);
+    if (!host?.online) return;
+    const workspace = host.workspaceTree?.find((ws) => (ws.sessions || []).some((s) => s.sessionId === item.dshSessionId))
+      || host.workspaceTree?.find((ws) => ws.workspaceId === item.workspaceId);
+    const wsKey = `${item.hostId}:${workspace?.workspaceId || '__web_loose__'}`;
+    currentFavorites().locatedSessionId = item.sessionId;
+    state.machinesSectionCollapsed = false;
+    uncollapseMachineForHost(item.hostId);
+    state.collapsedAgents.delete(item.hostId);
+    setWorkspaceExpanded(wsKey, true);
+    state.expandedSessionLists.add(wsKey);
+    renderSessions();
+    const rows = Array.from(els.sessionList.querySelectorAll('[data-favorite-original]'));
+    const row = rows.find((entry) => entry.dataset.favoriteOriginal === item.key)
+      || (!item.sessionId && item.dshSessionId
+        && rows.find((entry) => entry.dataset.favoriteNative === JSON.stringify([item.hostId, item.dshSessionId])));
+    if (row) {
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: 'center' });
+    } else {
+      currentFavorites().error = '原会话暂未出现在机器树中。';
+      renderSessions();
+    }
+  }
+
+  async function openFavorite(item) {
+    const view = currentFavorites();
+    if (!view.snapshot || navigator.onLine === false || (!item.sessionId && !item.online)) return;
+    const sequence = ++view.request;
+    const intent = view.openIntent = { key: item.key };
+    try {
+      const { session } = await api('/api/sessions', {
+        method: 'POST', timeoutMs: 10000,
+        body: JSON.stringify({ favoriteKey: item.key, favoriteMemberId: view.member.memberId }),
+      });
+      if (currentFavorites() !== view || view.openIntent !== intent || sequence <= view.invalidatedThrough || navigator.onLine === false
+        || !view.snapshot?.items.some((entry) => entry.key === item.key)) return;
+      const index = state.sessions.findIndex((entry) => entry.sessionId === session.sessionId);
+      if (index >= 0) state.sessions[index] = session;
+      else state.sessions.unshift(session);
+      if (index < 0 && !item.sessionId) view.openedBinding = { key: item.key, session, through: view.request };
+      await selectSession(session.sessionId, { expandTree: false });
+      if (currentFavorites() === view && (view.openIntent === intent
+        || (!view.openIntent && state.activeSessionId === session.sessionId && !state.gameRoom?.active))) toggleSidebar(false);
+    } catch (error) {
+      if (currentFavorites() !== view) return;
+      const message = `无法打开收藏：${error.message}`;
+      if (isFavoriteAccessDenied(error)) {
+        invalidateFavoriteAccess(view, message);
+      } else if (error.status === 404) {
+        invalidateFavoriteAccess(view, message, { key: item.key });
+        refreshSessionsStatus().catch(() => {});
+      }
+      view.error = message;
+      renderSessions();
+    }
+  }
+
+  function renderFavoritesSection(activeSession = null) {
+    if (embedMode || !state.member) return null;
+    const view = currentFavorites();
+    const offline = navigator.onLine === false;
+    const items = offline ? [] : view.snapshot?.items || [];
+    const section = document.createElement('section');
+    section.className = 'sidebar-section favorites-section';
+    const header = document.createElement('div');
+    header.className = 'sidebar-section-header';
+    const disclosure = document.createElement('button');
+    disclosure.type = 'button';
+    disclosure.className = 'sidebar-section-title-wrap';
+    disclosure.dataset.sidebarDisclosure = 'favorites';
+    disclosure.setAttribute('aria-expanded', String(!view.collapsed));
+    const label = document.createElement('span');
+    label.className = 'sidebar-section-title';
+    label.textContent = 'Favorites';
+    const chevron = createActionSvg('chevron-right');
+    chevron.classList.add('sidebar-section-chev');
+    const icon = createFavoriteIcon();
+    icon.classList.add('sidebar-section-icon');
+    disclosure.append(icon, label, chevron);
+    disclosure.addEventListener('click', () => {
+      view.collapsed = !view.collapsed;
+      renderSidebarDisclosure(disclosure);
+    });
+    header.appendChild(disclosure);
+    section.appendChild(header);
+    const notice = document.createElement('div');
+    notice.className = 'favorite-notice';
+    notice.setAttribute('role', view.error ? 'alert' : 'status');
+    notice.textContent = offline ? '网络离线，收藏保留，恢复连接后可用。'
+      : view.error || (!view.collapsed ? (view.snapshot ? (items.length ? '' : '点击会话旁的星标添加收藏。') : '正在读取收藏…') : '');
+    if (notice.textContent) section.appendChild(notice);
+    if (view.canClearUnavailable && view.snapshot && !offline) {
+      const clear = document.createElement('button');
+      clear.type = 'button';
+      clear.className = 'workspace-more-btn';
+      clear.textContent = '清理不可用收藏';
+      clear.addEventListener('click', () => {
+        if (window.confirm('移除所有当前不可用的收藏（包括暂未同步的会话）？这不会删除原会话。')) {
+          editFavorite({ action: 'clear-unavailable' });
+        }
+      });
+      section.appendChild(clear);
+    }
+    if (view.collapsed) return section;
+
+    for (const [index, item] of (view.expanded ? items : items.slice(0, 8)).entries()) {
+      const group = document.createElement('div');
+      group.className = 'favorite-item';
+      const row = document.createElement('div');
+      row.className = 'favorite-row';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'favorite-open';
+      const isActive = Boolean(activeSession && (item.sessionId
+        ? item.sessionId === activeSession.sessionId
+        : item.dshSessionId && item.hostId === activeSession.hostId && item.dshSessionId === activeSession.dshSessionId));
+      const sessionId = item.sessionId || (isActive ? activeSession.sessionId : '');
+      const status = resolveUnifiedSessionStatus({
+        sessionId, dshSessionId: item.dshSessionId, updatedAt: item.updatedAt, isBusy: item.busy, isActive,
+      });
+      button.setAttribute('aria-disabled', String(!item.sessionId && !item.online));
+      if (isActive) button.setAttribute('aria-current', 'true');
+      const primary = document.createElement('span');
+      primary.className = 'favorite-primary';
+      const title = document.createElement('span');
+      title.className = 'tree-session-title';
+      title.textContent = item.title;
+      primary.append(title, createSidebarSessionMeta(status, formatRelativeTime(item.updatedAt)));
+      const secondary = document.createElement('span');
+      secondary.className = 'favorite-source';
+      const machine = item.machine || '未知宿主机';
+      const agent = item.agent || '未知 Agent';
+      const path = [machine, agent, item.workspaceTitle || '未分组', item.title].join(' → ');
+      const fullPath = item.workspacePath ? `${path} (${item.workspacePath})` : path;
+      secondary.textContent = `${machine} · ${agent}`;
+      button.title = `${fullPath} · ${status.label}${item.updatedAt ? ` · ${item.updatedAt}` : ''}`;
+      button.append(primary, secondary);
+      button.addEventListener('click', () => openFavorite(item));
+      const details = document.createElement('button');
+      details.type = 'button';
+      details.className = 'favorite-icon favorite-more';
+      details.dataset.favoriteControl = `details:${item.key}`;
+      details.setAttribute('aria-label', `${item.title}：路径与收藏操作`);
+      details.setAttribute('aria-expanded', String(view.details === item.key));
+      details.title = fullPath;
+      details.appendChild(createActionSvg('chevron-right'));
+      details.addEventListener('click', () => {
+        view.details = view.details === item.key ? '' : item.key;
+        renderSessions();
+      });
+      row.append(button, createFavoriteStar(item.key, item.title, 'favorites'), details);
+      group.appendChild(row);
+      if (view.details === item.key) {
+        const panel = document.createElement('div');
+        panel.className = 'favorite-details';
+        const pathLabel = document.createElement('div');
+        pathLabel.textContent = fullPath;
+        panel.appendChild(pathLabel);
+        for (const [id, text, disabled, onClick] of [
+          ['locate', '定位原会话', !item.online, () => locateFavorite(item)],
+          ['up', '上移', view.pending || !items[index - 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index - 1].key, position: 'before' })],
+          ['down', '下移', view.pending || !items[index + 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index + 1].key, position: 'after' })],
+        ]) {
+          const action = document.createElement('button');
+          action.type = 'button';
+          action.dataset.favoriteControl = `${id}:${item.key}`;
+          action.textContent = text;
+          action.setAttribute('aria-disabled', String(disabled));
+          if (!disabled) action.addEventListener('click', onClick);
+          panel.appendChild(action);
+        }
+        group.appendChild(panel);
+      }
+      section.appendChild(group);
+    }
+    if (items.length > 8) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'workspace-more-btn';
+      more.dataset.favoriteControl = 'show-more';
+      more.setAttribute('aria-expanded', String(view.expanded));
+      more.textContent = view.expanded ? '收起更多收藏' : `展开其余 ${items.length - 8} 个收藏`;
+      more.addEventListener('click', () => {
+        view.expanded = !view.expanded;
+        renderSessions();
+      });
+      section.appendChild(more);
+    }
+    return section;
+  }
+
+  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'favorites', 'machines', 'rooms', 'game-room']);
 
   function orderSidebarSections(sections) {
-    return SIDEBAR_SECTION_ORDER.map((key) => sections[key]);
+    return SIDEBAR_SECTION_ORDER.map((key) => sections[key]).filter(Boolean);
   }
 
   function renderSessions() {
@@ -4595,6 +4982,7 @@
       return;
     }
     closeSidebarActionMenu();
+    const favoriteFocus = document.activeElement?.dataset.favoriteControl;
     els.sessionList.textContent = '';
     const hosts = state.hosts.length > 0
       ? state.hosts
@@ -4617,6 +5005,8 @@
       const empty = document.createElement('div');
       empty.className = 'tree-empty';
       empty.textContent = embedMode ? embedState.emptyReason || '暂无匹配仓库的在线节点' : '暂无可用 Agent 节点';
+      const favoritesSection = renderFavoritesSection();
+      if (favoritesSection) els.sessionList.appendChild(favoritesSection);
       els.sessionList.appendChild(empty);
       return;
     }
@@ -4626,6 +5016,9 @@
     const isRoomActive = !isGameRoomActive && Boolean(activeSession && activeSession.kind === 'room');
     const isSuperMasterActive = !isGameRoomActive && Boolean(activeSession && activeSession.isSuperMaster);
     const isMachineViewActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive;
+    const favoriteView = currentFavorites();
+    const locatedSessionId = !embedMode && favoriteView.snapshot?.items.some((item) => item.sessionId === favoriteView.locatedSessionId)
+      ? favoriteView.locatedSessionId : '';
     const roomEpochMs = (r) => {
       const raw = (r && (r.updatedAt || r.createdAt)) || '';
       const ms = raw ? Date.parse(raw) : NaN;
@@ -5549,6 +5942,7 @@
         continue;
       }
       const hostSessions = state.sessions.filter((s) => s.kind !== 'room' && s.hostId === host.hostId);
+      const locatedBinding = hostSessions.find((session) => session.sessionId === locatedSessionId);
       const webByDshId = new Map();
       const allWebByDshId = new Map();
       for (const s of hostSessions) {
@@ -5556,11 +5950,12 @@
         if (!allWebByDshId.has(s.dshSessionId)) allWebByDshId.set(s.dshSessionId, []);
         allWebByDshId.get(s.dshSessionId).push(s);
         const prev = webByDshId.get(s.dshSessionId);
-        // Prefer the currently active session, otherwise the most recently updated binding
+        const preferredBinding = locatedBinding?.dshSessionId === s.dshSessionId
+          ? locatedBinding.sessionId : state.activeSessionId;
         if (
           !prev
-          || s.sessionId === state.activeSessionId
-          || (prev.sessionId !== state.activeSessionId && String(s.updatedAt || '') > String(prev.updatedAt || ''))
+          || s.sessionId === preferredBinding
+          || (prev.sessionId !== preferredBinding && String(s.updatedAt || '') > String(prev.updatedAt || ''))
         ) {
           webByDshId.set(s.dshSessionId, s);
         }
@@ -5714,6 +6109,10 @@
       const syncedTree = Array.isArray(host.workspaceTree) ? host.workspaceTree : [];
       const matchedWebIds = new Set();
       const preparedWorkspaces = [];
+      const isItemActive = (item) => isMachineViewActive && activeSession?.hostId === host.hostId && (
+        item.hubSessionId ? item.hubSessionId === state.activeSessionId
+          : item.dshSessionId && activeSession.dshSessionId === item.dshSessionId
+      );
       const toEpochMs = (iso) => {
         if (!iso) return 0;
         const ms = Date.parse(iso);
@@ -5750,6 +6149,10 @@
         }
         for (const s of hostSessions) {
           if (matchedWebIds.has(s.sessionId)) continue;
+          if (s.dshSessionId && s.dshSessionId === locatedBinding?.dshSessionId && s !== locatedBinding) {
+            matchedWebIds.add(s.sessionId);
+            continue;
+          }
           if (s.dshSessionId && seenDsh.has(s.dshSessionId)) {
             matchedWebIds.add(s.sessionId);
             continue;
@@ -5772,10 +6175,8 @@
           }
         }
         wsSessions.sort((a, b) => toEpochMs(b.updatedAt) - toEpochMs(a.updatedAt));
-        const hasActive = isMachineViewActive && (wsSessions.some((item) => (
-          (item.hubSessionId && item.hubSessionId === state.activeSessionId)
-          || (item.dshSessionId && activeSession && activeSession.dshSessionId === item.dshSessionId)
-        )) || Boolean(activeSession && activeSession.hostId === host.hostId && activeSession.workspaceId === ws.workspaceId));
+        const hasActive = isMachineViewActive && activeSession?.hostId === host.hostId
+          && (wsSessions.some(isItemActive) || activeSession.workspaceId === ws.workspaceId);
         let latestUpdatedAt = 0;
         for (const item of wsSessions) {
           const ts = toEpochMs(item.updatedAt);
@@ -5860,15 +6261,11 @@
           wsCount.className = 'workspace-count';
           wsCount.textContent = wsSessions.length > 0 ? String(wsSessions.length) : '';
           const wsItemStatuses = wsSessions.map((item) => {
-            const itemActive = isMachineViewActive && Boolean(
-              (item.hubSessionId && item.hubSessionId === state.activeSessionId)
-              || (item.dshSessionId && activeSession && activeSession.dshSessionId === item.dshSessionId),
-            );
             return resolveUnifiedSessionStatus({
               sessionId: item.hubSessionId || '',
               dshSessionId: item.dshSessionId || '',
               updatedAt: item.updatedAt,
-              isActive: itemActive,
+              isActive: isItemActive(item),
               isBusy: Boolean(item.busy),
             });
           });
@@ -5916,10 +6313,6 @@
           if (!isWsCollapsed && wsSessions.length > 0) {
             const listEl = document.createElement('div');
             listEl.className = 'workspace-sessions';
-            const isItemActive = (item) => isMachineViewActive && (
-              (item.hubSessionId && item.hubSessionId === state.activeSessionId)
-              || (item.dshSessionId && activeSession && activeSession.dshSessionId === item.dshSessionId)
-            );
             const { visibleItems, hiddenCount, canToggleMore, isListExpanded } = sliceVisibleWorkspaceSessions(
               wsKey,
               wsSessions,
@@ -6001,24 +6394,10 @@
                 }
                 toggleSidebar(false);
               });
-              if (item.kind === 'web' && item.hubSessionId) {
-                const wrap = document.createElement('div');
-                wrap.className = `tree-session-item state-${itemStatus.state}${isActive ? ' active' : ''}`;
-                wrap.appendChild(row);
-                wrap.appendChild(createSidebarSessionActions(
-                  createSessionRenameButton(item.hubSessionId, item.title),
-                  createSessionDeleteButton(item.hubSessionId, item.title),
-                ));
-                listEl.appendChild(wrap);
-              } else if (item.hubSessionId) {
-                const wrap = document.createElement('div');
-                wrap.className = `tree-session-item state-${itemStatus.state}${isActive ? ' active' : ''}`;
-                wrap.appendChild(row);
-                wrap.appendChild(createSidebarSessionActions(createSessionRenameButton(item.hubSessionId, item.title)));
-                listEl.appendChild(wrap);
-              } else {
-                listEl.appendChild(row);
-              }
+              const actions = item.hubSessionId ? [createSessionRenameButton(item.hubSessionId, item.title)] : [];
+              if (item.kind === 'web' && item.hubSessionId) actions.push(createSessionDeleteButton(item.hubSessionId, item.title));
+              listEl.appendChild(createMachineSessionItem(row, itemStatus,
+                host.hostId, item.dshSessionId, item.hubSessionId, item.title, ...actions));
             }
             if (canToggleMore) {
               listEl.appendChild(createWorkspaceMoreButton(wsKey, hiddenCount, isListExpanded));
@@ -6142,14 +6521,9 @@
                   selectSession(s.sessionId);
                   toggleSidebar(false);
                 });
-                const wrap = document.createElement('div');
-                wrap.className = `tree-session-item state-${sStatus.state}${isActive ? ' active' : ''}`;
-                wrap.appendChild(row);
-                wrap.appendChild(createSidebarSessionActions(
-                  createSessionRenameButton(s.sessionId, s.title || '新对话'),
-                  createSessionDeleteButton(s.sessionId, s.title || '新对话'),
-                ));
-                listEl.appendChild(wrap);
+                listEl.appendChild(createMachineSessionItem(row, sStatus,
+                  host.hostId, s.dshSessionId, s.sessionId, fullLooseTitle,
+                  createSessionRenameButton(s.sessionId, fullLooseTitle), createSessionDeleteButton(s.sessionId, fullLooseTitle)));
               }
               if (canToggleMore) {
                 listEl.appendChild(createWorkspaceMoreButton(looseWsKey, hiddenCount, isListExpanded));
@@ -6184,6 +6558,7 @@
     }
     for (const section of orderSidebarSections({
       'super-master': smSec,
+      favorites: renderFavoritesSection(isMachineViewActive ? activeSession : null),
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec,
@@ -6214,6 +6589,11 @@
     state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
+    if (favoriteFocus) {
+      const replacement = Array.from(els.sessionList.querySelectorAll('[data-favorite-control]'))
+        .find((el) => el.dataset.favoriteControl === favoriteFocus);
+      (replacement || els.sessionList.querySelector('[data-sidebar-disclosure="favorites"]'))?.focus({ preventScroll: true });
+    }
   }
 
   function renderSidebarDisclosure(button) {
@@ -14691,7 +15071,8 @@
       await loadHosts();
       return;
     }
-    const data = await api('/api/sessions');
+    const data = await fetchSidebarSessions();
+    if (!data) return;
     const incoming = Array.isArray(data.sessions) ? data.sessions : [];
     state.sessions = incoming;
     if (state.activeSessionId) {
@@ -14705,7 +15086,8 @@
 
   async function loadSessions(preferredSessionId = '', { skipAutoSelect = false } = {}) {
     const requestStartedAt = Date.now();
-    const data = embedMode ? await loadEmbedConfig() : await api('/api/sessions');
+    const data = embedMode ? await loadEmbedConfig() : await fetchSidebarSessions();
+    if (!data) return;
     state.sessions = data.sessions || [];
     for (const s of state.sessions) {
       if (isRoomSession(s)) {
@@ -14784,7 +15166,12 @@
     } catch {}
   }
 
-  async function selectSession(sessionId) {
+  async function selectSession(sessionId, { expandTree = true } = {}) {
+    if (!embedMode) {
+      const view = currentFavorites();
+      view.locatedSessionId = '';
+      view.openIntent = null;
+    }
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
@@ -14850,7 +15237,7 @@
     if (els.shareSessionBtn) {
       els.shareSessionBtn.classList.toggle('hidden', !sessionId);
     }
-    if (changed && sessionId) {
+    if (expandTree && changed && sessionId) {
       const loc = findActiveSessionLocation();
       if (loc && !loc.isRoom) {
         uncollapseMachineForHost(loc.hostId);
@@ -16018,6 +16405,8 @@
     const wasGithub = state.authMethod === 'github';
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
     state.member = null;
+    currentFavorites();
+    els.sessionList.replaceChildren();
     state.authMethod = null;
     state.sessions = [];
     state.activeSessionId = null;
@@ -16033,6 +16422,13 @@
     }
     showLogin(false);
   });
+
+  window.addEventListener('offline', () => {
+    if (embedMode || !state.member) return;
+    invalidateFavoriteAccess(currentFavorites(), '');
+    renderSessions();
+  });
+  window.addEventListener('online', () => { if (!embedMode && state.member) refreshSessionsStatus().catch(() => {}); });
 
   els.menuBtn.addEventListener('click', () => toggleSidebar(!els.sidebar.classList.contains('open')));
   els.sidebarBackdrop.addEventListener('click', () => toggleSidebar(false));
@@ -18760,6 +19156,7 @@
   }
 
   function enterGameRoomChrome(titleText, subtitleText = 'Agent 游戏房 · 谁是卧底') {
+    if (!embedMode) currentFavorites().openIntent = null;
     if (els.chatTitle && titleText) els.chatTitle.textContent = titleText;
     if (els.hostStatusDot) els.hostStatusDot.className = 'status-dot online';
     if (els.hostStatusText) els.hostStatusText.textContent = subtitleText;
