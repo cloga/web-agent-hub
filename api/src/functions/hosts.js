@@ -54,8 +54,8 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.83',
-  'copilot-cli': '0.2.84',
+  dsh: '0.2.84',
+  'copilot-cli': '0.2.85',
 });
 
 function parseSemverTuple(raw) {
@@ -306,6 +306,8 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     startedAt: (hb && hb.startedAt) || null,
     machine: (hb && hb.machine) || '',
     models: (hb && hb.models) || [],
+    modelsSource: hb?.modelsSource || 'fallback',
+    modelRecoveryCatalog: online ? hb?.modelRecoveryCatalog || null : null,
     workspaceTree: filteredTree,
     mcpServers,
     scheduledTasks,
@@ -448,6 +450,10 @@ async function handleHostHeartbeat(request) {
   const capacity = normalizeHostCapacity({ ...body, draining: body.draining === true });
   const nowIso = new Date().toISOString();
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
+  const recoveryCatalog = body.modelRecoveryCatalog;
+  const recoveryIds = (ids) => Array.isArray(ids)
+    ? [...new Set(ids.filter(require('../lib/sessionQueue').isRecoveryModelId))].slice(0, 50) : [];
+  const disabledRecoveryModels = recoveryIds(recoveryCatalog?.disabled);
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
@@ -456,6 +462,12 @@ async function handleHostHeartbeat(request) {
     ...capacity,
     models: Array.isArray(body.models) ? body.models.slice(0, 50) : [],
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),
+    modelRecoveryCatalog: recoveryCatalog?.source === 'live' || recoveryCatalog?.source === 'fallback'
+      ? {
+        source: recoveryCatalog.source,
+        models: recoveryIds(recoveryCatalog.models).filter((id) => !disabledRecoveryModels.includes(id)),
+        disabled: disabledRecoveryModels,
+      } : null,
     workspaces: Array.isArray(body.workspaces) ? body.workspaces.slice(0, 20) : [],
     ...(hasWorkspaceTree ? { workspaceTree: sanitizeWorkspaceTree(body.workspaceTree) } : {}),
     ...(hasMcpServers ? { mcpServers: sanitizeMcpServers(body.mcpServers, nowIso) } : {}),

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 export async function verifyQueueUi(evaluate, viewport) {
   const result = await evaluate(`(async () => {
-    const { state, renderQueueBanner, renderStreamingControls, renderApproval, handleHubEvent, renderSessions } = layoutFixture;
+    const { state, renderQueueBanner, renderStreamingControls, renderApproval, handleHubEvent, renderSessions, renderMessages } = layoutFixture;
     const check = (condition, message) => { if (!condition) throw new Error('Queue: ' + message); };
     const q = (selector) => document.querySelector(selector);
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -35,6 +35,8 @@ export async function verifyQueueUi(evaluate, viewport) {
     let server = [];
     let editLock = null;
     let collapsed = false;
+    let queuePaused = null;
+    let modelCatalog = null;
     let failAppend = false;
     let failSave = false;
     const appended = new Map();
@@ -45,12 +47,15 @@ export async function verifyQueueUi(evaluate, viewport) {
     });
     const serverSnapshot = () => ({
       sessionId: 'queue-session', queuedTurns: server.map((item) => ({ ...item })),
-      editLock, queueVersion: ++revision, queueCollapsed: collapsed,
+      editLock, queueVersion: ++revision, queueCollapsed: collapsed, queuePaused,
     });
     window.alert = (message) => alerts.push(message);
     window.fetch = async (url, options = {}) => {
       const requestUrl = String(url);
       const method = options.method || 'GET';
+      if (requestUrl === '/api/hosts') return {
+        ok: true, json: async () => ({ hosts: [{ ...state.hosts[0], modelRecoveryCatalog: modelCatalog }] }),
+      };
       if (method === 'GET' && requestUrl.split('?', 1)[0] === sessionPath + '/messages') return {
         ok: true, json: async () => ({ messages: [], session: state.sessions[0] }),
       };
@@ -62,7 +67,11 @@ export async function verifyQueueUi(evaluate, viewport) {
       request.body = body;
       const itemId = match[1];
       const item = server.find((entry) => entry.id === itemId);
-      if (method === 'POST' && !itemId) {
+      if (method === 'POST' && itemId === 'recover') {
+        check(body.action === 'resume_with_model' && body.turnId === queuePaused?.interruptedTurnId
+          && body.model === 'new-model', 'one-shot model and exact turn reach recover API');
+        queuePaused = null;
+      } else if (method === 'POST' && !itemId) {
         if (!appended.has(body.clientItemId)) {
           appended.set(body.clientItemId, true);
           server.push({ ...body, id: body.clientItemId, sessionId: 'queue-session' });
@@ -103,12 +112,13 @@ export async function verifyQueueUi(evaluate, viewport) {
       return { ok: true, json: async () => data };
     };
     const reset = (adapter, count = 9) => {
-      state.hosts = [{ hostId: 'queue-host', adapterType: adapter, online: true }];
+      state.hosts = [{ hostId: 'queue-host', adapterType: adapter, online: true, models: ['original-preference'] }];
       state.sessions = [{ sessionId: 'queue-session', hostId: 'queue-host' }];
       state.activeSessionId = 'queue-session';
       server = Array.from({ length: count }, (_, i) => make('q' + (i + 1)));
       editLock = null;
       collapsed = false;
+      queuePaused = null;
       state.queuedTurns = [make('other', 'other-session')];
       state.editingQueueItemId = null;
       state.queueEditDraft = '';
@@ -369,6 +379,52 @@ export async function verifyQueueUi(evaluate, viewport) {
       state.hosts[0].workspaceTree = [{ sessions: [{ sessionId: 'desktop' }] }];
       renderQueueBanner();
       check([...q('#queue-banner').querySelectorAll('button')].every((button) => button.disabled), 'readonly watch cannot mutate queue');
+      for (const isSuperMaster of [false, true]) {
+        reset('copilot-cli', 2);
+        state.sessions[0].isSuperMaster = isSuperMaster;
+        state.streamingTurnId = null;
+        state.selectedModel = 'original-preference';
+        queuePaused = { pausedAt: '2026-12-14T01:00:00Z', interruptedTurnId: 't_failed', failedModel: 'old-model',
+          canChangeModel: true, reason: 'model_recovery' };
+        state.messages = [
+          { role: 'user', turnId: 't_failed', messageId: 'm_input', content: 'Original request' },
+          { role: 'system', status: 'failed', turnId: 't_stale', messageId: 'm_stale', content: 'Old failure' },
+          { role: 'system', status: 'failed', turnId: 't_failed', messageId: 'm_error',
+            content: 'Execution failed: Model "old-model" is not available.' },
+        ];
+        handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+        renderMessages();
+        const action = '[data-queue-recover="resume_with_model"]';
+        const messageAction = q('.system-event-actions ' + action);
+        const queueAction = q('#queue-banner ' + action);
+        check(messageAction && queueAction && document.querySelectorAll('.system-event-actions ' + action).length === 1,
+          'only the exact paused failure has a recovery action, from message and queue');
+        modelCatalog = { source: 'fallback', models: ['new-model'], disabled: ['blocked-model'] };
+        (isSuperMaster ? messageAction : queueAction).click();
+        await settle();
+        const dialog = q('.queue-model-dialog[open]');
+        check(dialog, 'model picker opens from the selected entry point');
+        const picker = dialog.querySelector('select');
+        check(dialog.open && picker.disabled && picker.textContent.includes('静态候选') && picker.textContent.includes('策略禁用'),
+          'static and policy-disabled entries are distinguished and cannot run');
+        modelCatalog = { ...modelCatalog, source: 'live' };
+        dialog.querySelectorAll('button')[1].click();
+        await settle();
+        check(!picker.disabled && picker.textContent.includes('实时目录') && dialog.textContent.includes('仅用于本次恢复'),
+          'refresh shows live candidates and one-shot scope');
+        check(dialog.getBoundingClientRect().width <= innerWidth - 16 && dialog.scrollWidth <= dialog.clientWidth + 1,
+          'recovery dialog fits the viewport without overflow');
+        picker.value = 'new-model';
+        picker.dispatchEvent(new Event('change'));
+        const confirmModel = dialog.querySelector('.queue-recover-btn-primary');
+        confirmModel.click();
+        confirmModel.click();
+        await settle();
+        check(!dialog.open, 'successful recovery closes the dialog: ' + dialog.textContent);
+        check(server.length === 2 && state.selectedModel === 'original-preference', 'later items and preference stay unchanged');
+        check(requests.filter((r) => r.url === queuePath + '/recover').length === (isSuperMaster ? 2 : 1),
+          'double-click submits once');
+      }
       return { viewport: innerWidth, themes: 3, adapters: 2, interactions: 'passed' };
     } finally {
       if (state.editingQueueItemId) {
@@ -387,5 +443,5 @@ export async function verifyQueueUi(evaluate, viewport) {
     }
   })()`);
   assert.equal(result.interactions, 'passed');
-  console.log(`[verify-web-mobile] Queue ${viewport}px: 3 themes, both adapters, two-line single item, collapsed steer, auto-expand, scrolling, sorting, locks, drafts, atomic clear and retry verified.`);
+  console.log(`[verify-web-mobile] Queue ${viewport}px: both adapters, layouts, queue controls, and one-shot model recovery from message and queue verified.`);
 }

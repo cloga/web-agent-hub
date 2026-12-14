@@ -9761,38 +9761,11 @@
     const paused = state.queuePausedMap?.get(activeSessionId) || null;
     const isFailedSystem = Boolean(msg && msg.role === 'system' && msg.status === 'failed' && msg.turnId);
     const meta = msg && msg.recoveryMeta && typeof msg.recoveryMeta === 'object' ? msg.recoveryMeta : null;
-    const matchesPaused = Boolean(paused && paused.interruptedTurnId && paused.interruptedTurnId === msg.turnId);
-    const showResume = isFailedSystem && !readonly
-      && (matchesPaused || (meta && meta.canResume !== false && meta.reason !== 'pre_start_auto_retry'));
-    if (showResume) {
-      const actions = document.createElement('div');
-      actions.className = 'system-event-actions';
-      const recovering = Boolean(state.queueRecovering?.has(activeSessionId));
-      const resumeBtn = document.createElement('button');
-      resumeBtn.type = 'button';
-      resumeBtn.className = 'queue-recover-btn queue-recover-btn-primary';
-      resumeBtn.dataset.queueRecover = 'resume_interrupted';
-      resumeBtn.textContent = recovering ? '正在恢复…' : '继续刚才那条';
-      resumeBtn.disabled = recovering;
-      resumeBtn.addEventListener('click', () => {
-        recoverSessionQueue(activeSessionId, 'resume_interrupted', msg.turnId);
-      });
-      actions.appendChild(resumeBtn);
-
-      const hasQueued = state.queuedTurns.some((q) => q.sessionId === activeSessionId);
-      if (matchesPaused || (meta?.paused && hasQueued)) {
-        const skipBtn = document.createElement('button');
-        skipBtn.type = 'button';
-        skipBtn.className = 'queue-recover-btn';
-        skipBtn.dataset.queueRecover = 'skip_and_continue';
-        skipBtn.textContent = '跳过并继续后续队列';
-        skipBtn.disabled = recovering;
-        skipBtn.addEventListener('click', () => {
-          recoverSessionQueue(activeSessionId, 'skip_and_continue', msg.turnId);
-        });
-        actions.appendChild(skipBtn);
-      }
-      row.appendChild(actions);
+    if (isFailedSystem && !readonly && paused?.interruptedTurnId === msg.turnId) {
+      row.appendChild(buildQueueRecoveryActions(activeSessionId, paused, 'system-event-actions'));
+    } else if (isFailedSystem && !readonly && !paused && meta?.canResume === true && !meta.paused
+      && meta.reason !== 'pre_start_auto_retry' && state.messages.at(-1)?.turnId === msg.turnId) {
+      row.appendChild(buildQueueRecoveryActions(activeSessionId, meta, 'system-event-actions', { standalone: true }));
     }
     return row;
   }
@@ -11449,31 +11422,157 @@
       ? snapshot.queueError : snapshot.queueError.message || '宿主机暂不可用，请稍后重试。'}`);
   }
 
-  async function recoverSessionQueue(sessionId, action, turnId = '') {
+  async function recoverSessionQueue(sessionId, action, turnId = '', model, onError = queueEditError) {
     if (!sessionId) return;
     const session = state.sessions.find((item) => item.sessionId === sessionId);
     if (isReadonlyWatchSession(session)) {
-      queueEditError('只读观战会话不能恢复或修改队列。');
-      return;
+      onError('只读观战会话不能恢复或修改队列。');
+      return false;
     }
     state.queueRecovering ||= new Set();
     if (state.queueRecovering.has(sessionId)) return;
     state.queueRecovering.add(sessionId);
     renderQueueBanner();
     renderMessages();
+    let error = '';
     try {
-      await serverQueue.recover(sessionId, action, { turnId });
+      await serverQueue.recover(sessionId, action, model === undefined ? { turnId } : { turnId, model });
       await refreshQueue(sessionId);
       if (state.activeSessionId === sessionId) {
         await loadMessages(sessionId, { isPoll: true }).catch(() => {});
       }
+      return true;
     } catch (err) {
-      queueEditError(`恢复队列失败：${err && err.message ? err.message : '请稍后重试'}`);
+      error = `恢复队列失败：${err && err.message ? err.message : '请稍后重试'}`;
+      return false;
     } finally {
       state.queueRecovering.delete(sessionId);
       renderQueueBanner();
       renderMessages();
+      if (error && state.activeSessionId === sessionId) onError(error);
     }
+  }
+
+  function isCurrentQueuePause(sessionId, pause) {
+    const current = state.queuePausedMap?.get(sessionId);
+    return state.activeSessionId === sessionId && current?.interruptedTurnId === pause.interruptedTurnId
+      && current.pausedAt === pause.pausedAt && !current.recoveryTurnId;
+  }
+
+  function buildQueueRecoveryActions(sessionId, pause, className, { disabled = false, standalone = false } = {}) {
+    const actions = document.createElement('div');
+    actions.className = className;
+    const recovering = Boolean(state.queueRecovering?.has(sessionId) || pause.recoveryTurnId);
+    const addAction = (action, label, handler, primary = false) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = primary ? 'queue-recover-btn queue-recover-btn-primary' : 'queue-recover-btn';
+      button.dataset.queueRecover = action;
+      button.disabled = recovering || disabled;
+      button.textContent = primary && recovering ? '正在恢复…' : label;
+      button.addEventListener('click', () => {
+        if (standalone ? state.activeSessionId === sessionId : isCurrentQueuePause(sessionId, pause)) handler();
+      });
+      actions.appendChild(button);
+    };
+    if (pause.failedModel || pause.reason === 'model_recovery') {
+      if (pause.canChangeModel) {
+        addAction('resume_with_model', '换模型并继续', () => openQueueModelRecovery(sessionId, pause), true);
+      } else {
+        const note = document.createElement('small');
+        note.textContent = '无法确认原回合未执行，或缺少原始上下文；请先核查，不能直接重发。';
+        actions.appendChild(note);
+      }
+    } else {
+      addAction('resume_interrupted', '继续刚才那条', () => recoverSessionQueue(sessionId, 'resume_interrupted', pause.interruptedTurnId), true);
+    }
+    if (!standalone) {
+      addAction('skip_and_continue', '跳过并继续后续队列', () => recoverSessionQueue(sessionId, 'skip_and_continue', pause.interruptedTurnId));
+    }
+    return actions;
+  }
+
+  function openQueueModelRecovery(sessionId, pause) {
+    if (document.querySelector('.queue-model-dialog[open]')) return;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'queue-model-dialog';
+    dialog.setAttribute('aria-label', '换模型并继续');
+    const title = document.createElement('h2');
+    title.textContent = '换模型并继续';
+    const description = document.createElement('p');
+    description.textContent = `失败模型：${pause.failedModel || '未确认'}。所选模型仅用于本次恢复，不更改会话偏好或后续排队消息。`;
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', '本次恢复模型');
+    const status = document.createElement('small');
+    status.setAttribute('aria-live', 'polite');
+    const buttons = document.createElement('div');
+    buttons.className = 'queue-paused-actions';
+    const button = (text) => {
+      const node = document.createElement('button');
+      node.type = 'button';
+      node.className = 'queue-recover-btn';
+      node.textContent = text;
+      buttons.appendChild(node);
+      return node;
+    };
+    const cancel = button('取消');
+    const refresh = button('刷新目录');
+    const confirmRecovery = button('确认并继续');
+    confirmRecovery.classList.add('queue-recover-btn-primary');
+    const addOption = (label, value = '', disabled = false) => {
+      const option = document.createElement('option');
+      option.textContent = label;
+      option.value = value;
+      option.disabled = disabled;
+      select.appendChild(option);
+    };
+    const loadCatalog = async () => {
+      select.textContent = '';
+      addOption('选择其他模型');
+      refresh.disabled = select.disabled = confirmRecovery.disabled = true;
+      status.textContent = '正在读取宿主机目录…';
+      try {
+        const { hosts } = await api('/api/hosts');
+        if (!dialog.open) return;
+        const hostId = state.sessions.find((session) => session.sessionId === sessionId)?.hostId;
+        const host = hosts.find((entry) => entry.hostId === hostId);
+        const catalog = host?.modelRecoveryCatalog;
+        const live = catalog?.source === 'live';
+        for (const id of catalog?.models || host?.models || []) {
+          if (id === pause.failedModel || id === 'auto' || id === 'fusion') continue;
+          addOption(`${id} · ${live ? '实时目录' : '静态候选，未确认'}`, id, !live);
+        }
+        for (const id of catalog?.disabled || []) addOption(`${id} · 策略禁用`, id, true);
+        select.disabled = !live || !isCurrentQueuePause(sessionId, pause);
+        status.textContent = !isCurrentQueuePause(sessionId, pause) ? '此暂停已变化，请关闭并刷新会话。'
+          : live && select.options.length > 1 ? '实时目录不保证该模型能执行；发送前会再次检查。'
+            : live ? '当前目录没有可选的替代模型。'
+              : '此宿主不支持单回合换模，或没有实时目录。静态候选不能用于恢复；可刷新或跳过。';
+      } catch (err) {
+        status.textContent = `无法读取模型目录：${err.message}`;
+      } finally {
+        refresh.disabled = false;
+      }
+    };
+    select.addEventListener('change', () => { confirmRecovery.disabled = !select.value; });
+    refresh.addEventListener('click', loadCatalog);
+    cancel.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    confirmRecovery.addEventListener('click', async () => {
+      if (!isCurrentQueuePause(sessionId, pause) || !select.value) {
+        status.textContent = '此暂停已变化，请关闭并刷新会话。';
+        return;
+      }
+      select.disabled = refresh.disabled = confirmRecovery.disabled = true;
+      const ok = await recoverSessionQueue(sessionId, 'resume_with_model', pause.interruptedTurnId, select.value,
+        (error) => { status.textContent = error; });
+      if (ok) dialog.close();
+      else select.disabled = refresh.disabled = confirmRecovery.disabled = !isCurrentQueuePause(sessionId, pause);
+    });
+    dialog.append(title, description, select, status, buttons);
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    void loadCatalog();
   }
 
   function queueEditError(message) {
@@ -11616,7 +11715,7 @@
     }
     els.queueBanner.classList.toggle('queue-collapsed', collapsed);
     els.queueBanner.classList.toggle('queue-paused', editing || Boolean(queuePaused));
-    if (list.length === 0) {
+    if (list.length === 0 && !queuePaused) {
       els.queueBanner.classList.add('hidden');
       return;
     }
@@ -11703,28 +11802,8 @@
         : baseReason;
       pausedBar.appendChild(info);
       if (!readonly) {
-        const actions = document.createElement('div');
-        actions.className = 'queue-paused-actions';
-        const resumeBtn = document.createElement('button');
-        resumeBtn.type = 'button';
-        resumeBtn.className = 'queue-recover-btn queue-recover-btn-primary';
-        resumeBtn.dataset.queueRecover = 'resume_interrupted';
-        resumeBtn.textContent = recovering ? '正在恢复…' : '继续刚才那条';
-        resumeBtn.disabled = recovering || editing || remotelyEditing;
-        resumeBtn.addEventListener('click', () => {
-          recoverSessionQueue(state.activeSessionId, 'resume_interrupted', queuePaused.interruptedTurnId || '');
-        });
-        const skipBtn = document.createElement('button');
-        skipBtn.type = 'button';
-        skipBtn.className = 'queue-recover-btn';
-        skipBtn.dataset.queueRecover = 'skip_and_continue';
-        skipBtn.textContent = '跳过并继续后续队列';
-        skipBtn.disabled = recovering || editing || remotelyEditing;
-        skipBtn.addEventListener('click', () => {
-          recoverSessionQueue(state.activeSessionId, 'skip_and_continue', queuePaused.interruptedTurnId || '');
-        });
-        actions.append(resumeBtn, skipBtn);
-        pausedBar.appendChild(actions);
+        pausedBar.appendChild(buildQueueRecoveryActions(state.activeSessionId, queuePaused, 'queue-paused-actions',
+          { disabled: recovering || editing || remotelyEditing }));
       }
       header.after(pausedBar);
     }

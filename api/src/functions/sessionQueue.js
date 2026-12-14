@@ -12,6 +12,8 @@ const {
   createQueueService,
   queueSnapshot,
   isInteractiveHumanSession,
+  rejectedModel,
+  isRecoveryModelId,
   QueueError,
   ORPHAN_GRACE_MS,
   ORPHAN_IDLE_GRACE_MS,
@@ -20,7 +22,57 @@ const {
   STALE_ACTIVE_TURN_TTL_MS,
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
-const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
+const { isInteractiveSuperMasterSession, superMasterRunnerPayload } = require('../lib/superMaster');
+
+async function validateModelRecovery(store, session, member, context, model, expectedRuntimeId) {
+  if (!isRecoveryModelId(model) || !isInteractiveHumanSession(session) || session.kind === 'room'
+    || session.archivedAt || session.rolloverTargetId || session.nativeContextNeedsCheckpoint
+    || context.memberId !== member.memberId || Object.keys({
+      ...session.superMasterActiveTurns, ...session.queueActiveTurns,
+    }).some((id) => id !== session.queuePaused?.recoveryTurnId)) {
+    throw new QueueError(409, 'This turn cannot be safely resumed in its original session.');
+  }
+  if (session.modelLocked && model !== session.preferredModel) {
+    throw new QueueError(409, 'Model selection is locked by session policy. Skip the failed turn or ask the owner to review the lock.');
+  }
+  const [failed, original] = await Promise.all([
+    context.failureMessageId && store.getMessage(session.sessionId, context.failureMessageId),
+    context.sourceMessageId && store.getMessage(session.sessionId, context.sourceMessageId),
+  ]);
+  if (!failed?.seq || failed.role !== 'system' || failed.status !== 'failed'
+    || failed.turnId !== session.queuePaused?.interruptedTurnId || !original?.seq
+    || original.role !== 'user' || !context.sourceOutboxId) {
+    throw new QueueError(409, 'The original prepared turn or failure receipt is no longer available.');
+  }
+  const history = await store.listMessages(session.sessionId, 500);
+  if (history.some((entry) => entry.role === 'user' && Number(entry.seq) > Number(original.seq))
+    || Number(session.messageSeq || 0) > Math.max(...history.map((entry) => Number(entry.seq) || 0), 0)) {
+    throw new QueueError(409, 'A newer input already entered this session. Skip the older failure after inspecting the conversation.');
+  }
+  const sessionEpoch = session.isSuperMaster ? superMasterRunnerPayload(session).sessionEpoch : 0;
+  if (session.hostId !== context.hostId || sessionEpoch !== context.sessionEpoch
+    || (session.workspaceId || '') !== context.workspaceId || (session.workspacePath || '') !== context.workspacePath
+    || (session.dshSessionId || '') !== context.dshSessionId) {
+    throw new QueueError(409, 'The original runner or workspace binding changed; the turn was not sent.');
+  }
+  if (!await resolveQueueMember(store, member.memberId, session, session.hostId, {
+    payload: { workspacePath: context.workspacePath, dshSessionId: context.dshSessionId },
+  })) throw new QueueError(403, 'The original sender no longer has access to this runner or workspace.');
+  const host = (await store.listHosts()).find((entry) => entry.hostId === session.hostId);
+  if (host?.adapterType !== 'copilot-cli' || !host.askRuntimeId || !host.modelRecoveryCatalog) {
+    throw new QueueError(409, 'This adapter or worker version does not support one-turn model recovery. Update the worker or skip.');
+  }
+  const catalog = host.modelRecoveryCatalog;
+  if (catalog.disabled.includes(model)) {
+    throw new QueueError(409, 'This model is disabled by the runtime policy. Choose another model.');
+  }
+  if (catalog.source !== 'live' || !catalog.models.includes(model) || host.draining
+    || !(Date.now() - Date.parse(host.lastSeenAt) <= 90000)
+    || (expectedRuntimeId && expectedRuntimeId !== host.askRuntimeId)) {
+    throw new QueueError(409, 'The current runner has not confirmed this model. Refresh the catalog or skip; the turn was not sent.');
+  }
+  return { runtimeId: host.askRuntimeId };
+}
 
 const GLOBAL_BLOB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const STALE_OUTBOX_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -115,6 +167,16 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
     const host = (await store.listHosts()).find((host) => host.hostId === targetHostId);
     const node = nodeMap.get(targetHostId);
     if (!host || node?.enabled === false) return null;
+    if (envelope?.type === EVENT_TYPES.TURN_MODEL_RECOVERY) {
+      const catalog = host.modelRecoveryCatalog;
+      const { model, modelRecoveryRuntimeId } = envelope.payload;
+      if (session.queuePaused?.recoveryTurnId !== envelope.turnId || session.archivedAt || session.rolloverTargetId
+        || session.hostId !== targetHostId || session.nativeContextNeedsCheckpoint
+        || (session.modelLocked && model !== session.preferredModel) || host.askRuntimeId !== modelRecoveryRuntimeId
+        || host.adapterType !== 'copilot-cli' || host.draining || !(Date.now() - Date.parse(host.lastSeenAt) <= 90000)
+        || (session.isSuperMaster ? superMasterRunnerPayload(session).sessionEpoch : 0) !== (envelope.payload.sessionEpoch || 0)
+        || catalog?.source !== 'live' || !catalog.models.includes(model) || catalog.disabled.includes(model)) return null;
+    }
     const pid = envelope?.payload?.participantId;
     const target = session.kind === 'room' ? session.participantConfigs?.[pid] || {} : session;
     if (session.kind === 'room' && (!pid || !session.participants?.includes(pid)
@@ -145,10 +207,19 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   return member;
 }
 
+async function authorizeRecoveryPendingTurn(store, session, pending) {
+  const turn = session?.queueActiveTurns?.[pending.turnId];
+  const denied = session?.queueOutbox?.some((ref) => ref.hostId === pending.hostId && ref.turnId === pending.turnId && ref.deniedAt);
+  if (!turn || denied || turn.hostId !== pending.hostId || turn.cancelRequestedAt || !turn.modelRecovery
+    || !isInteractiveHumanSession(session)) return false;
+  return Boolean(await resolveQueueMember(store, turn.memberId, session, pending.hostId, pending.envelope));
+}
+
 function serviceFor(store, overrides = {}) {
   return createQueueService({
     store,
     resolveMember: (...args) => resolveQueueMember(store, ...args),
+    validateModelRecovery: (...args) => validateModelRecovery(store, ...args),
     publish: broadcastQueue,
     submit: (...args) => require('./sessions').submitTurnForMember(...args),
     dispatch: (store, hostId, envelope, options) => require('./sessions').dispatchTurnStartReliably(store, hostId, {
@@ -314,8 +385,14 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
       }
     }
   }
-  await service.settle(sessionId, turnIds, hostId, { priorOrphanTurnIds });
-  if (receipt && receipt.role === 'system' && receipt.status === 'failed' && parentTurnId && !isInternalHandbackTurn(parentTurnId)) {
+  const failed = receipt?.role === 'system' && receipt.status === 'failed' && parentTurnId && !isInternalHandbackTurn(parentTurnId);
+  const modelFailure = failed && (activeTurnSnapshot?.modelRecovery || rejectedModel(receipt.error || receipt.content));
+  if (modelFailure && activeTurnSnapshot?.hostId === hostId) {
+    // Keep the active fence in place until the model pause has committed.
+    await service.applyFailureRecovery(sessionId, { turnId: parentTurnId, receipt, activeTurn: activeTurnSnapshot, now });
+  }
+  await service.settle(sessionId, turnIds, hostId, { priorOrphanTurnIds, receipt });
+  if (failed && !modelFailure) {
     try {
       await service.applyFailureRecovery(sessionId, {
         turnId: parentTurnId,
@@ -667,6 +744,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
       const snapshot = await service.recover(sessionId, member, {
         action: body.action,
         turnId: body.turnId,
+        model: body.model,
       });
       return {
         status: 200,
@@ -720,6 +798,7 @@ app.http('sessionQueueRecover', {
 });
 
 module.exports = {
+  authorizeRecoveryPendingTurn,
   handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, settleSessionQueue, recoverHostQueues,
   filterQueuePendingTurns, resolveQueueMember,
 };

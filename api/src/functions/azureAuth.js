@@ -74,11 +74,18 @@ async function handleAzureTaskContext(request) {
   const pending = await store.getPendingTurn(hostAuth.hostId, turnId);
   if (!pending || pending.hostId !== hostAuth.hostId || pending.sessionId !== sessionId
     || !pending.envelope || pending.envelope.sessionId !== sessionId || pending.envelope.turnId !== turnId
-    || pending.envelope.type !== EVENT_TYPES.TURN_START
+    || ![EVENT_TYPES.TURN_START, EVENT_TYPES.TURN_MODEL_RECOVERY].includes(pending.envelope.type)
     || (pending.envelope.hostId && pending.envelope.hostId !== hostAuth.hostId)) {
     return response(404, { error: 'turn_not_found' });
   }
   const session = await store.getSession(sessionId);
+  if (pending.envelope.type === EVENT_TYPES.TURN_MODEL_RECOVERY) {
+    if (!await require('./sessionQueue').authorizeRecoveryPendingTurn(store, session, pending)) {
+      return response(403, { error: 'model_recovery_not_authorized' });
+    }
+    const envelope = await require('../lib/authRouting').authorizeStoredHostEnvelope(store, pending.envelope, hostAuth.hostId);
+    return response(200, { azureContext: envelope.payload.azureContext || null, envelope });
+  }
   const member = session && findMemberById(session.memberId);
   const actorId = pending.envelope.payload && pending.envelope.payload.member && pending.envelope.payload.member.memberId;
   if (!member || member.role !== 'owner' || (actorId && actorId !== member.memberId)) {

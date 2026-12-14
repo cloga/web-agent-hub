@@ -73,7 +73,7 @@ async function sendToGroup({
   signal,
   fetchImpl = globalThis.fetch,
 }) {
-  if (message && ['room.work_order', 'turn.start'].includes(message.type)) {
+  if (message && ['room.work_order', 'turn.start', 'turn.model_recovery'].includes(message.type)) {
     if (message.type === 'room.work_order' && message.payload?.workOrder) {
       const { workOrderInboxState } = require('./workOrderInbox');
       message = { ...message, payload: { ...message.payload, workOrder: {

@@ -1,7 +1,7 @@
 # Persistent session queues
 
-verified_at: 2026-12-12
-recheck_trigger: Changes to Table session storage, host turn acknowledgement/deduplication, or WebPubSub transport.
+verified_at: 2026-12-14
+recheck_trigger: Changes to Table session storage, host turn acknowledgement/deduplication, WebPubSub transport, or the Copilot SDK model RPC.
 related_assets: api/src/lib/sessionQueue.js; api/src/lib/store.js; api/test/session-outbox.test.js; api/test/session-queue-api.test.js; web/queue-manager.js.
 
 ## Verified benchmarks
@@ -49,6 +49,30 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    revalidate the author's current membership and session ACL before dispatch.
    Verifier audit sessions reject queue writes and shared submission/recovery.
    Committed outbox retries revalidate the saved author and target permissions.
+7. An explicit model recovery is keyed to the current interrupted turn and its
+   original interactive dispatch. Only a proven pre-send failure can replay the
+   prepared prompt, quote, attachments and Super Master handover with another
+   model. Retain the original outbox only for capable hosts and while referenced
+   by an active turn or pause. Revalidate runner, author and session before
+   delivery; newer user input prevents replay. Stop before dispatch restores
+   the original pause. The pause fences later input until a confirmed completion
+   or explicit skip; an unknown outcome is not replayable. Recovery neither
+   updates chat preferences nor participates in automatic routing.
+8. The recovery picker uses a separate SDK catalog snapshot, not the static
+   Copilot picker or the auto-wake routing catalog. Empty live lists stay empty;
+   policy-disabled and ambiguous IDs cannot be sent. The same runtime rechecks
+   the exact model and provider in the actual session. SDK 1.0.34 has no per-send
+   model field: use the session model RPC without settings persistence, remove
+   deferred switches by their queue ID, and verify restoration of the previous
+   model, provider, effort and tier. An unconfirmed switch or restoration blocks
+   replay. Only the bound runtime can execute or acknowledge the registered
+   envelope. Legacy workers, CLI/ACP, and DSH (whose existing
+   selector mutates the live agent without a scoped override) do not consume
+   model-recovery envelopes.
+9. [Copilot's release note](https://github.blog/changelog/2026-11-10-gemini-4-carbon-in-github-copilot/)
+   lists CLI support but also plan, rollout and organization policy conditions.
+   Neither product support nor a successful catalog read verifies a specific
+   account's execution entitlement. No model request is used to probe it.
 
 ## Rejected / deferred
 

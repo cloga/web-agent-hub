@@ -38,7 +38,7 @@ import {
   READONLY_EXCLUDED_TOOLS,
   toolPolicyPrompt,
 } from '../../shared/policy.mjs';
-import { normalizeModelId } from './models.mjs';
+import { DEFAULT_COPILOT_MODELS, exactRecoveryModelId, isModelRejection, normalizeModelId, recoveryModelCatalog } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
 import { BUILTIN_GITHUB_MCP, resolveAskMcpScope, verifyBuiltinGitHubMcp } from './ask-mcp-scope.mjs';
@@ -1359,6 +1359,27 @@ export function createCopilotRunner({
       if (timer) clearTimeout(timer);
     });
   };
+  const getRecoveryModelCatalog = async () => {
+    let client;
+    try {
+      const mod = await withBoundedTimeout(sdkLoader ? sdkLoader({ copilotBin }) : loadCopilotSdk({ logger, copilotBin }),
+        2000, 'Copilot SDK loading timed out.');
+      const CopilotClient = mod?.CopilotClient || mod?.default?.CopilotClient;
+      if (!CopilotClient || typeof CopilotClient.prototype.listModels !== 'function') throw new Error('SDK model listing is not supported.');
+      client = new CopilotClient(buildCopilotClientOptions(mod, {
+        copilotBin, cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps, configDir }),
+        env: process.platform === 'win32' ? taskEnvironment({}) : undefined,
+      }));
+      const rows = await withBoundedTimeout(client.listModels(), 3000, 'Copilot runtime model listing timed out.');
+      return recoveryModelCatalog(rows);
+    } catch (error) {
+      logger.warn('[copilot-worker] Recovery model catalog is unconfirmed:', error.message);
+      return { source: 'fallback', models: DEFAULT_COPILOT_MODELS.filter(exactRecoveryModelId), disabled: [] };
+    } finally {
+      if (client) await withBoundedTimeout(Promise.resolve().then(() => client.stop()), 1000, 'Catalog client shutdown timed out.')
+        .catch((error) => logger.warn('[copilot-worker] Could not stop catalog client:', error.message));
+    }
+  };
   const destroyScopedClient = async ({ client, configDirectory }, force = false) => {
     try {
       const terminate = force && typeof client.forceStop === 'function' ? () => client.forceStop() : () => client.stop();
@@ -1449,6 +1470,7 @@ export function createCopilotRunner({
     let healthy = false;
     let reconnect = false;
     let enteredSendAndWait = false;
+    let restoreRecoveryModel;
     const safeStopClient = async (targetClient) => {
       if (!targetClient) return;
       if (typeof targetClient.stop === 'function') {
@@ -1550,7 +1572,7 @@ export function createCopilotRunner({
           }
         }
       }
-      const safeModel = normalizeModelId(ctx.model || defaultModel);
+      const safeModel = ctx.modelRecovery ? '' : normalizeModelId(ctx.model || defaultModel);
       const execMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
       const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
       const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
@@ -1637,11 +1659,12 @@ export function createCopilotRunner({
         return additionalContext ? { additionalContext } : undefined;
       };
       const sessionOpts = {
+        ...(ctx.modelRecovery ? { allowTranscriptRecovery: false, suppressResumeEvent: true } : {}),
         ...(nativeContextEligible ? {
           infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
         } : {}),
         ...(safeModel ? { model: safeModel } : {}),
-        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(!ctx.modelRecovery && reasoningEffort ? { reasoningEffort } : {}),
         ...(scoped ? {
           configDirectory,
           enableConfigDiscovery: false,
@@ -1833,7 +1856,7 @@ export function createCopilotRunner({
           );
         } catch (resumeErr) {
           const resumeMsg = resumeErr && resumeErr.message ? resumeErr.message : String(resumeErr || '');
-          if (isCopilotAuthError(resumeMsg)) throw resumeErr;
+          if (ctx.modelRecovery || isCopilotAuthError(resumeMsg) || isModelRejection(resumeMsg)) throw resumeErr;
           if (sessionOpts.reasoningEffort && isReasoningEffortUnsupportedError(resumeErr)) {
             telemetry.recordEffortFallback();
             logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) rejected reasoningEffort=${sessionOpts.reasoningEffort}, retrying without reasoningEffort:`, resumeMsg);
@@ -1861,11 +1884,12 @@ export function createCopilotRunner({
           }
         }
       } else {
-        if (nativeContextSessionId) throw new Error('SDK cannot resume the verified native context.');
+        if (nativeContextSessionId || (ctx.modelRecovery && existingSid)) throw new Error('SDK cannot resume the original session.');
         isResumedSession = false;
         session = await createSdkSessionWithReasoningFallback(sessionOpts);
       }
-      if (nativeContextSessionId && session.sessionId !== nativeContextSessionId) {
+      if ((nativeContextSessionId || (ctx.modelRecovery && existingSid))
+        && session.sessionId !== (nativeContextSessionId || existingSid)) {
         throw new Error('SDK resumed a different session than the verified native context.');
       }
 
@@ -2008,6 +2032,76 @@ export function createCopilotRunner({
         }
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
+        if (ctx.modelRecovery) {
+          const selection = session.rpc?.model;
+          const queue = session.rpc?.queue;
+          if (!selection?.list || !selection.getCurrent || !selection.switchTo || !queue?.removeAt) {
+            throw new Error('This Copilot SDK does not support verified model recovery. Update the worker.');
+          }
+          const limit = (fn) => withBoundedTimeout(Promise.resolve().then(fn), 5000, 'Copilot model selection timed out.');
+          const { models } = await limit(() => selection.list());
+          const catalog = recoveryModelCatalog(models);
+          if (!catalog.models.includes(ctx.model)) {
+            throw new Error(catalog.disabled.includes(ctx.model)
+              ? `Model "${ctx.model}" is not available under the current policy.`
+              : `Model "${ctx.model}" is not available in this runtime session.`);
+          }
+          const providerId = models.find(({ id }) => id === ctx.model)?.provider?.id;
+          const previous = await limit(() => selection.getCurrent());
+          if (!previous?.modelId || previous.planBaseModelId || Object.hasOwn(previous, 'pendingAutoTier')
+            || Object.hasOwn(previous, 'activatingAutoTier')) {
+            throw new Error('The previous runtime model selection cannot be safely restored.');
+          }
+          const sameModel = (a, b) => a?.modelId === b.modelId && a.providerId === b.providerId;
+          const sameSelection = (a, b) => sameModel(a, b) && [
+            'reasoningEffort', 'contextTier', 'autoTier', 'fusionTier', 'pendingAutoTier', 'activatingAutoTier',
+            'planBaseModelId', 'planBaseProviderId',
+          ].every((key) => a[key] === b[key]);
+          const uncertainSwitch = () => Object.assign(
+            new Error('Could not verify the native model selection. Inspect the native session before continuing.'),
+            { failurePhase: 'mid_turn', zeroSideEffect: false },
+          );
+          const switchImmediately = async (target) => {
+            let result;
+            try {
+              result = await limit(() => selection.switchTo(target));
+              if (result?.deferred || result?.queueId) {
+                if (!result.queueId || (await limit(() => queue.removeAt({ id: result.queueId })))?.removed !== true) {
+                  throw uncertainSwitch();
+                }
+              }
+            } catch {
+              throw uncertainSwitch();
+            }
+            return result;
+          };
+          restoreRecoveryModel = async () => {
+            if (sameSelection(await limit(() => selection.getCurrent()), previous)) return;
+            const restored = await switchImmediately({
+              modelId: previous.modelId,
+              ...(previous.providerId ? { providerId: previous.providerId } : {}),
+              ...(previous.modelId === 'auto' ? { autoTier: previous.autoTier ?? null } : {}),
+              ...(previous.contextTier ? { contextTier: previous.contextTier } : {}),
+              reasoningEffort: previous.reasoningEffort ?? null,
+            });
+            if (restored?.deferred || restored?.queueId || restored?.confirmation || restored?.persistenceError
+              || !sameSelection(await limit(() => selection.getCurrent()), previous)) {
+              throw uncertainSwitch();
+            }
+          };
+          const switched = await switchImmediately({
+            modelId: ctx.model,
+            ...(providerId ? { providerId } : {}),
+            requireAvailable: true,
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+          });
+          if (switched?.persistenceError) throw uncertainSwitch();
+          if (switched?.deferred || switched?.queueId || switched?.confirmation
+            || !sameModel(await limit(() => selection.getCurrent()), { modelId: ctx.model, providerId })) {
+            throw new Error(`Model "${ctx.model}" is not available as an exact, immediate selection.`);
+          }
+          if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
+        }
         enteredSendAndWait = true;
         askLifecycle?.submitted();
         interactiveWrap?.start();
@@ -2027,6 +2121,11 @@ export function createCopilotRunner({
         askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
         if (state.errors.length > 0) throw new Error(state.errors[0]);
+        if (restoreRecoveryModel) {
+          const restore = restoreRecoveryModel;
+          restoreRecoveryModel = null;
+          await restore();
+        }
         finalizeCopilotText(state, ctx);
         const eventsModel = !isAsk && effectiveSdkSid && (!state.observedModel || state.observedModel === 'auto')
           ? readCopilotSessionModel(effectiveSdkSid, { sessionStateRoot })
@@ -2062,6 +2161,16 @@ export function createCopilotRunner({
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
+        if (restoreRecoveryModel) {
+          try {
+            await restoreRecoveryModel();
+          } catch (restoreError) {
+            throw Object.assign(retainTurnContext(restoreError, state.fullText, effectiveSdkSid), {
+              failurePhase: 'mid_turn', zeroSideEffect: false, telemetry: telemetry.snapshot(),
+            });
+          }
+        }
+        if (ctx.modelRecovery && !enteredSendAndWait) throw error;
         if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
         err.telemetry = telemetry.snapshot();
@@ -2090,7 +2199,7 @@ export function createCopilotRunner({
         if (typeof unsub === 'function') unsub();
       }
     } catch (error) {
-      reconnect = retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
+      reconnect = !ctx.modelRecovery && retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
         && /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i.test(error?.message || '');
       if (!reconnect) {
         if (error && typeof error === 'object') {
@@ -2149,6 +2258,8 @@ export function createCopilotRunner({
 
   return {
     askAttemptEvidence: true,
+    supportsModelRecovery: engine === 'sdk',
+    getRecoveryModelCatalog,
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
     },
@@ -2180,6 +2291,11 @@ export function createCopilotRunner({
       return Promise.all([askPool.stop(), mcpController.disposeAll()]);
     },
     async runTurn(turnCtx) {
+      if (turnCtx.modelRecovery && (engine !== 'sdk' || !exactRecoveryModelId(turnCtx.model))) {
+        throw Object.assign(new Error('This worker cannot execute the exact selected model in recovery.'), {
+          failurePhase: 'pre_start', zeroSideEffect: true,
+        });
+      }
       if (ownerOnly && (!turnCtx.member || turnCtx.member.role !== 'owner')) {
         throw new Error('安全策略拦截：Copilot 节点默认仅允许管理员（owner）使用。');
       }
@@ -2246,7 +2362,8 @@ export function createCopilotRunner({
             throw err;
           }
           const msg = err && err.message ? err.message : String(err || '');
-          if (needsNativeResume) {
+          if (needsNativeResume && !(err?.failurePhase === 'pre_start' && err.zeroSideEffect === true
+            && (turnCtx.modelRecovery || isModelRejection(msg)))) {
             writeNativeBinding(bindingKey, '!checkpoint');
             if (err?.failurePhase !== 'mid_turn') {
               throw nativeFailure(formatCopilotError(msg, copilotBin));
@@ -2268,7 +2385,7 @@ export function createCopilotRunner({
             failure.message = formatCopilotError(msg, copilotBin);
             throw failure;
           }
-          if (needsNativeResume) throw err;
+          if (needsNativeResume || turnCtx.modelRecovery) throw err;
           if (restricted) {
             throw new Error('Restricted tool modes require @github/copilot-sdk; ACP/CLI cannot enforce session tool visibility. Install the SDK before retrying.');
           }

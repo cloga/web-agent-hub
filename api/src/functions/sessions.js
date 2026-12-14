@@ -1337,8 +1337,12 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         && body.nativeContext === true && typeof body.externalSessionId === 'string'
         && /^[\w.-]{1,128}$/.test(body.externalSessionId) ? body.externalSessionId : '';
       const previousNativeContextId = latest.nativeContextSessionId || '';
+      const preStartModelRejection = failurePhase === 'pre_start' && entry.zeroSideEffect === true && saved.status === 'failed'
+        && latest.queueActiveTurns?.[body.turnId]?.recoveryContext
+        && (latest.queueActiveTurns[body.turnId].modelRecovery
+          || require('../lib/sessionQueue').rejectedModel(body.error || saved.content));
       const contextLost = latest.nativeContextNeedsCheckpoint === true || failurePhase === 'native_context'
-        || Boolean(previousNativeContextId && previousNativeContextId !== observedNativeContextId);
+        || Boolean(previousNativeContextId && previousNativeContextId !== observedNativeContextId && !preStartModelRejection);
       await store.updateSession(sessionId, {
         superMasterActiveTurns: active,
         ...(isOrdinarySuperMaster(latest) && sourceMessageId && (observedNativeContextId || contextLost) ? {
@@ -2711,6 +2715,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
     }
     return withSuperMasterLease(store, sessionId, async (latest) => {
       if (latest.archivedAt || latest.rolloverTargetId) {
+        if (options.modelRecovery) return { status: 409, jsonBody: { error: 'The original Super Master session is no longer active.' } };
         return rolloverSuperMaster(store, latest, member, nodeMap, hostMap);
       }
       const submit = async (target) => {
@@ -2729,6 +2734,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
           || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
         if (failoverReason) {
+          if (options.modelRecovery) return { status: 409, jsonBody: { error: 'The original Super Master runner is not available. No failover was performed.' } };
           const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, { reason: failoverReason });
           target = failover.session;
           notice = failover.notice;
@@ -2760,7 +2766,7 @@ async function submitDirectTurn({
   const sessionId = session.sessionId;
   let history = session.isSuperMaster ? (await store.listMessagePage(sessionId, { limit: 80 })).messages : [];
   let compactNotice = null;
-  if (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE) {
+  if (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE && !options.modelRecovery) {
     const compacted = await compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic: true, messages: history });
     session = compacted.session;
     compactNotice = compacted.message;
@@ -2771,21 +2777,24 @@ async function submitDirectTurn({
   }
   const turnId = options.turnId || `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const rawReplyToMessageId = sanitizeId(body.replyToMessageId);
-  const replyCtx = rawReplyToMessageId
+  const replyCtx = !options.modelRecovery && rawReplyToMessageId
     ? await resolveReplyToContext(store, sessionId, rawReplyToMessageId)
     : null;
   const replyToMessageId = replyCtx ? replyCtx.messageId : '';
   const effectivePrompt = buildPromptWithReplyQuote(prompt, replyCtx);
-  const userMessage = await store.appendMessage(sessionId, {
-    ...messageIdentity,
-    turnId,
-    role: 'user',
-    content: prompt,
-    attachments,
-    ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
-    ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
-    ...(executionMode ? { executionMode } : {}),
-  });
+  const userMessage = options.modelRecovery
+    ? await store.getMessage(sessionId, options.modelRecovery.pause.sourceMessageId)
+    : await store.appendMessage(sessionId, {
+      ...messageIdentity,
+      turnId,
+      role: 'user',
+      content: prompt,
+      attachments,
+      ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
+      ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
+      ...(executionMode ? { executionMode } : {}),
+    });
+  if (!userMessage) return { status: 409, jsonBody: { error: 'Original user message is no longer available.' } };
 
   if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
     const nextTitle = prompt.replace(/\s+/g, ' ').slice(0, 28);
@@ -2853,26 +2862,45 @@ async function submitDirectTurn({
         ? `adaptive:${superMasterReasoningRouting.classifierReason}`
         : (superMasterReasoningRouting.isOneTurnOverride ? 'turn_override' : 'policy');
     }
-    const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
-    effectiveSuperMasterModel = modelRes.effectiveModel;
-    if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;
+    if (!options.modelRecovery) {
+      const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
+      effectiveSuperMasterModel = modelRes.effectiveModel;
+      if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;
+    }
   }
   const superMasterRestrictedEdit = isSuperMasterTurn
     && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
   const effectiveExecutionMode = superMasterRestrictedEdit ? 'readonly' : executionMode;
+  const recoveryContext = options.modelRecovery?.pause.recoveryContext;
+  const originalPayload = options.originalEnvelope?.payload;
+  if (recoveryContext && (!originalPayload || typeof originalPayload.prompt !== 'string'
+    || !Array.isArray(originalPayload.attachments)
+    || (isSuperMasterTurn && (originalPayload.superMasterSystemPrompt !== superMasterSystemPrompt
+      || JSON.stringify(originalPayload.capabilityPacks || []) !== JSON.stringify(superMasterCapabilityPacks))))) {
+    return { status: 409, jsonBody: { error: 'The prepared turn context changed or is missing. Nothing was sent.' } };
+  }
+  if (recoveryContext && (recoveryContext.executionMode !== effectiveExecutionMode
+    || recoveryContext.localEditPolicy !== (isSuperMasterTurn ? superMasterLocalEditPolicy : ''))) {
+    return { status: 409, jsonBody: { error: 'Execution policy changed since the failed turn. The turn was not sent.' } };
+  }
   const explicitTurnModel = body.model ? String(body.model).trim().slice(0, 80) : '';
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
-  const handover = isSuperMasterTurn
+  const recoveryHost = hostMap.get(session.hostId);
+  const recoverableInput = options.preparationOwner && deliveryMode !== 'steer' && !session.workOrderId && !session.hidden
+    && !pageContext && recoveryHost?.adapterType === 'copilot-cli' && recoveryHost.askRuntimeId && recoveryHost.modelRecoveryCatalog;
+  const handover = isSuperMasterTurn && !recoveryContext
     ? await prepareSuperMasterHandover(store, session, member, nodeMap, history) : '';
   let envelope = buildEnvelope(
-    EVENT_TYPES.TURN_START,
+    recoveryContext ? EVENT_TYPES.TURN_MODEL_RECOVERY : EVENT_TYPES.TURN_START,
     {
-      prompt: buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
+      prompt: originalPayload?.prompt ?? buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
       ...(pageContext ? { sourceMessageId: userMessage.messageId } : {}),
-      attachments,
+      attachments: originalPayload?.attachments || attachments,
       model: resolvedTurnModel,
       executionMode: effectiveExecutionMode,
       deliveryMode,
+      ...(recoverableInput ? { interactiveQueueTurn: true } : {}),
+      ...(options.modelRecovery ? { modelRecoveryRuntimeId: options.modelRecovery.runtimeId } : {}),
       reportFailureToHub: true,
       autoApprove: effectiveExecutionMode === 'autopilot',
       dshSessionId: session.dshSessionId || undefined,
@@ -2887,10 +2915,13 @@ async function submitDirectTurn({
         sourceMessageId: userMessage.messageId,
         superMasterSystemPrompt,
         localEditPolicy: superMasterLocalEditPolicy,
-        ...(superMasterReasoningEffort ? { reasoningEffort: superMasterReasoningEffort } : {}),
-        ...(superMasterReasoningEffortSource ? { reasoningEffortSource: superMasterReasoningEffortSource } : {}),
+        ...((recoveryContext ? recoveryContext.reasoningEffort : superMasterReasoningEffort)
+          ? { reasoningEffort: recoveryContext ? recoveryContext.reasoningEffort : superMasterReasoningEffort } : {}),
+        ...((originalPayload ? originalPayload.reasoningEffortSource : superMasterReasoningEffortSource)
+          ? { reasoningEffortSource: originalPayload ? originalPayload.reasoningEffortSource : superMasterReasoningEffortSource } : {}),
         ...(superMasterCapabilityPacks.length > 0 ? { capabilityPacks: superMasterCapabilityPacks } : {}),
       } : {}),
+      ...(recoveryContext?.nativeSessionId ? { dshSessionId: recoveryContext.nativeSessionId } : {}),
     },
     {
       sessionId,
@@ -2900,7 +2931,7 @@ async function submitDirectTurn({
     },
   );
 
-  if (options.dispatch && isSuperMasterTurn) {
+  if (options.dispatch && isSuperMasterTurn && !recoveryContext) {
     await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting);
   }
   let dispatch = await dispatchPreparedTurn(store, session.hostId, envelope, {
@@ -2912,7 +2943,7 @@ async function submitDirectTurn({
     dispatch = { sent: delivered.jsonBody.realtimeDispatched };
   }
   const systemMessages = compactNotice ? [compactNotice] : [];
-  if (isSuperMasterTurn && !dispatch.sent && dispatch.reason !== 'pubsub_not_configured') {
+  if (isSuperMasterTurn && !options.modelRecovery && !dispatch.sent && dispatch.reason !== 'pubsub_not_configured') {
     const currentHost = (await store.listHosts()).find((h) => h.hostId === session.hostId);
     if (!isHostOnline(currentHost) || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.status)
       || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {
@@ -2979,7 +3010,10 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
   const { result: queueTurns } = await store.mutateSession(sessionId, (latest) => {
     const active = latest.queueActiveTurns || {};
     const preparing = latest.queueDispatch;
-    if (!Object.keys(active).length && !preparing) return { abort: true, result: {} };
+    const recoveryTurnId = latest.queuePaused?.recoveryTurnId;
+    const waitingRecovery = recoveryTurnId && !active[recoveryTurnId]
+      ? latest.queuedTurns?.find((item) => item.modelRecovery && `t_${item.id}` === recoveryTurnId) : null;
+    if (!Object.keys(active).length && !preparing && !waitingRecovery) return { abort: true, result: {} };
     const cancelRequestedAt = new Date().toISOString();
     const isForeign = (entryHostId) => latest.kind !== 'room' && Boolean(latest.hostId) && entryHostId !== latest.hostId;
     const nextQueueActiveTurns = {};
@@ -2992,10 +3026,15 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
       .map((entry) => active[entry.turnId] ? { ...entry, deniedAt: entry.deniedAt || cancelRequestedAt } : entry);
     return {
       patch: {
-        ...(preparing ? {
+        ...((preparing || waitingRecovery) ? {
           queueDispatch: null,
-          queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== preparing.itemId),
+          queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== preparing?.itemId && item.id !== waitingRecovery?.id),
           queueError: 'Preparing command cancelled by Stop.',
+        } : {}),
+        ...(waitingRecovery ? {
+          queuePaused: waitingRecovery.modelRecovery.pause,
+          queueRecoveredTurns: (latest.queueRecoveredTurns || []).filter((id) => id !== waitingRecovery.recoverOfTurnId),
+          queueVersion: Number(latest.queueVersion || 0) + 1,
         } : {}),
         queueActiveTurns: nextQueueActiveTurns,
         queueOutbox: nextQueueOutbox,

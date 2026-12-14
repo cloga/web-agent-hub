@@ -5288,6 +5288,40 @@ body.msg-sheet-open {
   background: var(--accent);
 }
 
+.queue-model-dialog {
+  box-sizing: border-box;
+  width: min(440px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 16px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.queue-model-dialog h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.queue-model-dialog select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  font-size: 16px;
+}
+
+.queue-model-dialog small {
+  display: block;
+  margin: 8px 0 12px;
+}
+
+.queue-model-dialog .queue-recover-btn {
+  min-height: 36px;
+}
+
 .queue-list {
   max-height: 224px;
   overflow-y: auto;

@@ -76,7 +76,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.83',
+    version = '0.2.84',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -494,6 +494,7 @@ export class WebAgentHubBridge {
           : (Array.isArray(modelsResult?.models) ? modelsResult.models : []),
         ...(modelsResult && !Array.isArray(modelsResult) && (modelsResult.modelsSource === 'live' || modelsResult.modelsSource === 'fallback')
           ? { modelsSource: modelsResult.modelsSource } : {}),
+        ...(modelsResult?.modelRecoveryCatalog ? { modelRecoveryCatalog: modelsResult.modelRecoveryCatalog } : {}),
         workspaces: Object.keys(this.workspacesMap),
         ...(mcpServers.length > 0 ? { mcpServers } : {}),
         ...(Array.isArray(scheduledResult) && scheduledResult.length > 0 ? { scheduledTasks: scheduledResult } : {}),
@@ -1311,8 +1312,10 @@ export class WebAgentHubBridge {
       for (const item of items) {
         if (this.stopped || this.draining) break;
         const env = item && item.envelope && typeof item.envelope === 'object' ? item.envelope : null;
-        if (!env || env.type !== 'turn.start' || !env.turnId) continue;
-        if (this._hasSeenTurn(env.turnId)) {
+        if (!env || !['turn.start', 'turn.model_recovery'].includes(env.type) || !env.turnId) continue;
+        if (env.type === 'turn.model_recovery' && (this.runner?.supportsModelRecovery !== true
+          || env.hostId !== this.hostId || env.payload?.modelRecoveryRuntimeId !== this.askRuntimeId)) continue;
+        if (env.type !== 'turn.model_recovery' && this._hasSeenTurn(env.turnId)) {
           this._ackPendingTurn(env.turnId);
           continue;
         }
@@ -1812,6 +1815,10 @@ export class WebAgentHubBridge {
 
   async handleEnvelope(env) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    const recovery = env.type === 'turn.model_recovery';
+    const matchesRecoveryRuntime = (message) => !this.draining && this.runner?.supportsModelRecovery === true
+      && message.hostId === this.hostId && message.payload?.modelRecoveryRuntimeId === this.askRuntimeId;
+    if (recovery && (!matchesRecoveryRuntime(env) || !env.turnId)) return;
 
     if (['github.auth_start', 'github.auth_cancel', 'github.auth_action'].includes(env.type)) {
       const request = env.payload;
@@ -1830,8 +1837,9 @@ export class WebAgentHubBridge {
       return this.azureAuth.action(request);
     }
 
-    if (env.payload?.azureContext != null && !this._authorizedAzureEnvelopes.has(env)) {
+    if ((recovery || env.payload?.azureContext != null) && !this._authorizedAzureEnvelopes.has(env)) {
       env = await this._authorizeAzureTaskContext(env);
+      if (recovery && !matchesRecoveryRuntime(env)) return;
     }
 
     if (env.type === 'host.drain.released') {
@@ -2054,7 +2062,9 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (env.type === 'turn.start') {
+    if (env.type === 'turn.start' || env.type === 'turn.model_recovery') {
+      const modelRecovery = env.type === 'turn.model_recovery';
+      if (modelRecovery && this.runner?.supportsModelRecovery !== true) return;
       const sid = env.sessionId;
       const queueKey = resolveTurnQueueKey(sid, env.payload?.participantId);
       const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
@@ -2076,8 +2086,16 @@ export class WebAgentHubBridge {
         this._markTurnSeen(env.turnId);
         this._ackPendingTurn(env.turnId);
       }
+      if (modelRecovery && (running || externallyDraining)) {
+        const message = 'Model recovery runner is busy. No prompt was sent.';
+        this.publishToSession(sid, 'turn.error', env.turnId, { message });
+        await this._reportTurnFailure(sid, env.turnId, message, env.payload?.model, env.payload?.participantId, {
+          failurePhase: 'pre_start', zeroSideEffect: true,
+        });
+        return;
+      }
       const rawPrompt = String((env.payload && env.payload.prompt) || '').trim();
-      const peerCmdMatch = !env.payload?.isPeerMessage
+      const peerCmdMatch = !modelRecovery && !env.payload?.isPeerMessage
         ? rawPrompt.match(/^\/peer\s+([a-zA-Z0-9._-]{2,64})\s+([\s\S]+)$/)
         : null;
       if (peerCmdMatch && sid) {
@@ -4564,6 +4582,7 @@ export class WebAgentHubBridge {
         attachments: downloaded,
         groupTimeline: payload.groupTimeline || null,
         model: payload.model,
+        ...(env.type === 'turn.model_recovery' ? { modelRecovery: true } : {}),
         ...(nativeContextEligible ? {
           nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
           nativeContextNeedsCheckpoint: payload.nativeContextNeedsCheckpoint,

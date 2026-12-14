@@ -16,6 +16,109 @@ function makeSilentLogger() {
   };
 }
 
+test('model recovery confirms the exact SDK provider before the only send and restores the previous model', async () => {
+  const rows = [
+    { id: 'blocked-model', policy: { state: 'disabled' } },
+    { id: 'new-model', provider: { id: 'expected-provider' } },
+    { id: 'ambiguous', provider: { id: 'provider-one' } },
+    { id: 'ambiguous', provider: { id: 'provider-two' } },
+  ];
+  const sends = [];
+  const prior = { modelId: 'old-model', providerId: 'prior-provider', contextTier: 'long_context', reasoningEffort: 'high' };
+  let selected = prior;
+  let defer = false;
+  let removed = true;
+  const removeCalls = [];
+  class Client {
+    async start() {}
+    async stop() {}
+    async listModels() { return rows; }
+    async createSession() { throw new Error('must not abandon the original session'); }
+    async resumeSession(sessionId, options) {
+      assert.equal(sessionId, 'synthetic-context');
+      assert.equal(options.model, undefined);
+      return {
+        sessionId,
+        rpc: { queue: { async removeAt({ id }) { removeCalls.push(id); return { removed }; } }, model: {
+          list: async () => ({ models: rows }),
+          getCurrent: async () => selected,
+          switchTo: async ({ modelId, providerId, contextTier, reasoningEffort }) => {
+            if (defer && modelId === 'new-model') return { deferred: true, queueId: 'synthetic-switch' };
+            selected = { modelId, providerId, ...(contextTier ? { contextTier } : {}),
+              ...(reasoningEffort ? { reasoningEffort } : {}) };
+            return {};
+          },
+        } },
+        on(cb) { this.listener = cb; return () => {}; },
+        async sendAndWait({ prompt }) {
+          sends.push({ prompt, selected });
+          this.listener({ type: 'assistant.message', data: { content: 'synthetic output' } });
+        },
+      };
+    }
+  }
+  const runner = createCopilotRunner({
+    engine: 'sdk', ownerOnly: false, sessionMapPath: '', logger: makeSilentLogger(),
+    sdkLoader: async () => ({ CopilotClient: Client }),
+  });
+  assert.deepEqual(await runner.getRecoveryModelCatalog(), {
+    source: 'live', models: ['new-model'], disabled: ['blocked-model'],
+  });
+  const turn = { sessionId: 's', externalSessionId: 'synthetic-context', workspaceDir: os.tmpdir(),
+    prompt: 'original prompt', modelRecovery: true };
+  for (const id of ['blocked-model', 'ambiguous', 'provider/new-model']) {
+    await assert.rejects(runner.runTurn({ ...turn, model: id }), { failurePhase: 'pre_start', zeroSideEffect: true });
+  }
+  assert.equal(sends.length, 0);
+  await runner.runTurn({ ...turn, model: 'new-model' });
+  assert.deepEqual(sends, [{ prompt: 'original prompt', selected: { modelId: 'new-model', providerId: 'expected-provider' } }]);
+  assert.deepEqual(selected, prior);
+  defer = true;
+  await assert.rejects(runner.runTurn({ ...turn, model: 'new-model' }), { failurePhase: 'pre_start', zeroSideEffect: true });
+  removed = false;
+  await assert.rejects(runner.runTurn({ ...turn, model: 'new-model' }), { failurePhase: 'mid_turn', zeroSideEffect: false });
+  assert.deepEqual(removeCalls, ['synthetic-switch', 'synthetic-switch']);
+  assert.equal(sends.length, 1);
+  const unsupported = createCopilotRunner({ engine: 'cli', sessionMapPath: '' });
+  await assert.rejects(unsupported.runTurn({ ...turn, model: 'new-model' }), { failurePhase: 'pre_start' });
+});
+
+test('only the bound bridge authorizes and executes a model recovery once', async (t) => {
+  const calls = [];
+  const bridge = new WebAgentHubBridge({
+    adapterType: 'copilot-cli', hubUrl: 'https://hub.example.test', hostId: 'fixture', hostToken: 'fixture',
+    runner: { supportsModelRecovery: true },
+    fetchImpl: async (url) => {
+      if (url.includes('/pending-turns') && !url.includes('/ack')) {
+        return { ok: true, json: async () => ({ pendingTurns: [{ envelope: stale }] }) };
+      }
+      if (url.includes('/task-context?')) {
+        calls.push('authorize');
+        return { ok: true, json: async () => ({ azureContext: null, envelope: registered }) };
+      }
+      calls.push('ack');
+      return { ok: true };
+    },
+  });
+  t.after(() => bridge.stop());
+  const registered = {
+    type: 'turn.model_recovery', turnId: 'synthetic-recovery', sessionId: 's', hostId: 'fixture',
+    payload: { model: 'new-model', modelRecoveryRuntimeId: bridge.askRuntimeId, prompt: 'registered input' },
+  };
+  const stale = { ...registered, payload: { ...registered.payload, modelRecoveryRuntimeId: 'retired-runtime' } };
+  t.mock.method(bridge, '_runTurn', async (envelope) => { calls.push(envelope.payload.prompt); });
+  await bridge.handleEnvelope(stale);
+  assert.equal(await bridge.pullPendingTurns(), 0);
+  assert.deepEqual(calls, []);
+  await Promise.all([
+    bridge.handleEnvelope({ ...registered, payload: { ...registered.payload, prompt: 'realtime input' } }),
+    bridge.handleEnvelope(registered),
+  ]);
+  assert.deepEqual(calls.filter((call) => call === 'registered input'), ['registered input']);
+  assert.equal(calls.includes('realtime input'), false);
+  assert.equal(calls.filter((call) => call === 'authorize').length, 2);
+});
+
 test('SDK client.start() cleans up stuck child and retries once with short backoff, succeeding on 2nd attempt', async () => {
   const logger = makeSilentLogger();
   let clientCount = 0;

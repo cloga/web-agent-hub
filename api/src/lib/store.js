@@ -1913,6 +1913,7 @@ class AzureStorageStore {
         ...capacity,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
+        modelRecoveryCatalog: host.modelRecoveryCatalog || null,
         workspaces: Array.isArray(host.workspaces) ? host.workspaces : (Array.isArray(parsed.workspaces) ? parsed.workspaces : []),
         workspaceTree,
         mcpServers,

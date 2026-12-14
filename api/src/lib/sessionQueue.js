@@ -5,7 +5,7 @@ const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
-const { isInteractiveSuperMasterSession } = require('./superMaster');
+const { isInteractiveSuperMasterSession, runnerEpoch } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 
 const MAX_QUEUE_ITEMS = 20;
@@ -25,6 +25,16 @@ const OUTBOX_MAX_ATTEMPTS = 8;
 const PRE_START_MAX_AUTO_RETRIES = 2;
 const PRE_START_RETRY_DELAYS_MS = Object.freeze([5000, 15000]);
 const RESUME_INTERRUPTED_PREFIX = '【续跑提示】上一回合在执行中途中断。请先核查已完成的工单、文件改动或外部操作，避免重复副作用，再继续完成未完部分：\n\n';
+
+function rejectedModel(value) {
+  return /^ *(?:⚠️\s*)?(?:Execution failed:\s*)?Model\s+["']([a-z0-9][a-z0-9._/-]{0,79})["']\s+is not available\b/i
+    .exec(String(value || ''))?.[1] || '';
+}
+
+function isRecoveryModelId(value) {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(value)
+    && !['auto', 'fusion'].includes(value.toLowerCase());
+}
 
 function isInteractiveHumanSession(session) {
   if (!session || typeof session !== 'object') return false;
@@ -106,14 +116,19 @@ function liveEditLock(session, now = Date.now()) {
 }
 
 function queueSnapshot(session) {
+  const { recoveryContext, ...publicPause } = session.queuePaused || {};
+  const queuePaused = session.queuePaused ? {
+    ...publicPause,
+    failedModel: publicPause.failedModel || rejectedModel(publicPause.errorSummary),
+  } : null;
   return {
     sessionId: session.sessionId,
-    queuedTurns: session.queuedTurns || [],
+    queuedTurns: (session.queuedTurns || []).map(({ modelRecovery, ...item }) => item),
     editLock: liveEditLock(session),
     queueVersion: Number(session.queueVersion || 0),
     queueCollapsed: Boolean(session.queueCollapsed),
     queueError: session.queueError || '',
-    queuePaused: session.queuePaused || null,
+    queuePaused,
   };
 }
 
@@ -140,6 +155,19 @@ function hasActiveTurns(session) {
       && Object.keys(session.activeHopChain.activeTurns || {}).length > 0);
 }
 
+function unconfirmedRecoveryPause(session, turnId, errorSummary) {
+  const pause = session.queuePaused;
+  if (pause?.recoveryTurnId !== turnId) return {};
+  const { recoveryContext, recoveryTurnId, ...previous } = pause;
+  return { queuePaused: {
+    ...previous, interruptedTurnId: turnId, canChangeModel: false, failurePhase: 'orphan', zeroSideEffect: false, errorSummary,
+  } };
+}
+
+function isModelRecoveryPause(pause) {
+  return pause?.reason === 'model_recovery' || Boolean(rejectedModel(pause?.errorSummary));
+}
+
 function queueRoutingBinding(session, envelope) {
   const target = session.kind === 'room'
     ? session.participantConfigs?.[envelope.payload?.participantId] || {} : session;
@@ -162,6 +190,7 @@ function createQueueService({
   dispatch,
   publish,
   resolveMember,
+  validateModelRecovery,
   outboxRetryBaseMs = OUTBOX_RETRY_BASE_MS,
   outboxRetryMaxMs = OUTBOX_RETRY_MAX_MS,
   outboxMaxAttempts = OUTBOX_MAX_ATTEMPTS,
@@ -182,6 +211,10 @@ function createQueueService({
       const index = queue.findIndex((item) => item.id === itemId);
       const now = new Date().toISOString();
       let patch = {};
+      if (latest.queuePaused?.recoveryTurnId && method !== 'POST'
+        && (itemId || method === 'DELETE')) {
+        throw new QueueError(409, 'Wait for the model recovery attempt before changing the queue.');
+      }
       if (method === 'POST') {
         const interactiveSuperMaster = isInteractiveSuperMasterSession(latest);
         if (interactiveSuperMaster && latest.memberId !== member.memberId) {
@@ -228,7 +261,10 @@ function createQueueService({
         if (method === 'DELETE') {
           if (lock && !ownsLock) throw new QueueError(409, 'Queue is being edited in another window.');
           if (preparing) throw new QueueError(409, 'A queued message is being dispatched.');
-          patch = { queuedTurns: [], queueCollapsed: false, queueEditLock: null, queueDispatch: null, queueError: '', queuePaused: null };
+          patch = {
+            queuedTurns: [], queueCollapsed: false, queueEditLock: null, queueDispatch: null, queueError: '',
+            ...(isModelRecoveryPause(latest.queuePaused) ? {} : { queuePaused: null }),
+          };
         } else if (method === 'PATCH' && typeof body.queueCollapsed === 'boolean') {
           patch = { queueCollapsed: body.queueCollapsed };
         } else {
@@ -245,7 +281,7 @@ function createQueueService({
           patch = {
             queuedTurns: queue,
             ...(lock?.itemId === itemId ? { queueEditLock: null } : {}),
-            ...(queue.length === 0 && latest.queuePaused ? { queuePaused: null } : {}),
+            ...(queue.length === 0 && latest.queuePaused && !isModelRecoveryPause(latest.queuePaused) ? { queuePaused: null } : {}),
           };
         } else if (method === 'PATCH') {
           if (body.editLock !== undefined) {
@@ -404,6 +440,7 @@ function createQueueService({
               queueActiveTurns: active,
               queueOutbox: latest.queueOutbox.filter((item) => item.turnId !== entry.turnId),
               queueError: error.message,
+              ...unconfirmedRecoveryPause(latest, entry.turnId, error.message),
             };
             if (latest.activeHopChain?.activeTurns?.[entry.turnId]) {
               const activeTurns = { ...latest.activeHopChain.activeTurns };
@@ -435,6 +472,7 @@ function createQueueService({
               queueActiveTurns: active,
               queueOutbox: latest.queueOutbox.filter((item) => item.turnId !== entry.turnId),
               queueError: `Outbox delivery abandoned after ${attempts} attempts: ${detail}`.slice(0, 300),
+              ...unconfirmedRecoveryPause(latest, entry.turnId, 'Delivery is unconfirmed; review the original session before continuing.'),
             };
             if (latest.activeHopChain?.activeTurns?.[entry.turnId]) {
               const activeTurns = { ...latest.activeHopChain.activeTurns };
@@ -482,6 +520,8 @@ function createQueueService({
       const latest = await store.getSession(sessionId);
       if (latest?.queueDispatch?.outboxId === record.outboxId
         || latest?.queueDispatch?.inputOutboxId === record.outboxId
+        || latest?.queuePaused?.recoveryContext?.sourceOutboxId === record.outboxId
+        || Object.values(latest?.queueActiveTurns || {}).some((turn) => turn.recoveryContext?.sourceOutboxId === record.outboxId)
         || latest?.queueOutbox?.some((ref) => ref.outboxId === record.outboxId)) continue;
       await store.deleteQueueOutbox(sessionId, record.outboxId);
     }
@@ -515,7 +555,8 @@ function createQueueService({
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
       if (liveEditLock(latest, now)) return { abort: true };
-      if (!previous && !steerItemId && latest.queuePaused) return { abort: true };
+      if (latest.queuePaused && (steerItemId || (!previous
+        && latest.queuePaused.recoveryTurnId !== `t_${latest.queuedTurns?.[0]?.id}`))) return { abort: true };
       if (!previous && ((!steerItemId && hasActiveTurns(latest))
         || (latest.queueOutbox || []).length)) return { abort: true };
       const item = previous?.inputOutboxId
@@ -567,12 +608,18 @@ function createQueueService({
       ...(superMasterLeaseToken ? { superMasterLeaseToken } : {}),
       leaseOwner: owner, leaseExpiresAt: new Date(Date.now() + PREPARATION_TTL_MS).toISOString(),
     };
-    const { session, result } = await store.mutateSession(sessionId, (latest) =>
-      latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS
-        ? { abort: true } : { patch: { queueDispatch: reservation }, result: true });
-    if (!result) {
+    const { session, result } = await store.mutateSession(sessionId, (latest) => {
+      if (isModelRecoveryPause(latest.queuePaused) || latest.queuePaused?.recoveryTurnId) {
+        return { abort: true, result: 'Resolve the paused failed turn first, or add this message to the queue.' };
+      }
+      if (latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS) {
+        return { abort: true, result: 'A queued message is being dispatched; retry shortly.' };
+      }
+      return { patch: { queueDispatch: reservation }, result: true };
+    });
+    if (result !== true) {
       await store.deleteQueueOutbox(sessionId, inputOutboxId);
-      throw new QueueError(409, 'A queued message is being dispatched; retry shortly.');
+      throw new QueueError(409, result || 'Could not reserve this turn; retry shortly.');
     }
     return finishPreparation(sessionId, session, { reservation, item: { ...body, id: turnId } }, owner);
   }
@@ -581,10 +628,18 @@ function createQueueService({
     try {
       const initiator = await resolveMember(claim.reservation.memberId, session);
       if (!initiator) throw new QueueError(403, 'Queued message author is no longer authorized or host is not permitted.');
+      const recovery = claim.item.modelRecovery;
+      if (recovery) await validateModelRecovery(session, initiator, recovery.pause.recoveryContext, claim.item.model, recovery.runtimeId);
       let prepared = await store.getQueueOutbox(sessionId, claim.reservation.outboxId);
       if (!prepared) {
         const envelopes = [];
         let completedDuringSubmit = false;
+        const source = recovery?.pause.recoveryContext;
+        const originalEnvelope = source?.sourceOutboxId ? (await store.getQueueOutbox(sessionId, source.sourceOutboxId))
+          ?.envelopes?.find((entry) => entry.turnId === source.sourcePreparedTurnId && entry.hostId === source.hostId)?.envelope : null;
+        if (recovery && !originalEnvelope) {
+          throw new QueueError(409, 'The original prepared turn is missing. Nothing was sent; inspect the original session.');
+        }
         const response = await submit(store, session, initiator, {
           ...claim.item, replyToMessageId: claim.item.replyTo?.messageId || claim.item.replyToMessageId || '',
           deliveryMode: claim.reservation.deliveryMode,
@@ -593,6 +648,7 @@ function createQueueService({
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
           messageCreatedAt: claim.reservation.createdAt,
+          ...(recovery ? { modelRecovery: recovery, originalEnvelope } : {}),
           ...(session.isSuperMaster ? {
             afterPreparation: async (response) => {
               await store.putQueueOutbox(sessionId, claim.reservation.outboxId, {
@@ -634,8 +690,9 @@ function createQueueService({
         });
       }
       const { envelopes, response } = prepared;
-      const { session: committed, result: committedByUs } = await store.mutateSession(sessionId, (latest) => {
+      const { session: committed, result: committedByUs } = await store.mutateSession(sessionId, async (latest) => {
         if (latest.queueDispatch?.leaseOwner !== owner) return { abort: true };
+        if (recovery) await validateModelRecovery(latest, initiator, recovery.pause.recoveryContext, claim.item.model, recovery.runtimeId);
         const active = { ...(latest.queueActiveTurns || {}) };
         const parents = Object.entries(active).filter(([, turn]) => !turn.parentTurnIds?.length).map(([id]) => id);
         const nowIso = new Date().toISOString();
@@ -646,14 +703,35 @@ function createQueueService({
           ...(Number.isInteger(Number(claim.reservation.autoRetryCount)) && Number(claim.reservation.autoRetryCount) > 0
             ? { autoRetryCount: Number(claim.reservation.autoRetryCount) } : {}),
           ...(claim.reservation.sourceTurnId ? { sourceTurnId: sanitizeId(claim.reservation.sourceTurnId) } : {}),
+          ...(recovery ? { modelRecovery: true } : {}),
+          ...(entry.envelope.payload?.interactiveQueueTurn ? { recoveryContext: {
+            ...queueRoutingBinding(latest, entry.envelope),
+            hostId: entry.hostId,
+            sourceMessageId: recovery?.pause.sourceMessageId || response.jsonBody.message?.messageId || '',
+            sourceOutboxId: recovery?.pause.recoveryContext.sourceOutboxId || claim.reservation.outboxId,
+            sourcePreparedTurnId: recovery?.pause.recoveryContext.sourcePreparedTurnId || entry.turnId,
+            model: entry.envelope.payload.model || '',
+            executionMode: entry.envelope.payload.executionMode,
+            sessionEpoch: entry.envelope.payload.sessionEpoch || 0,
+            localEditPolicy: entry.envelope.payload.localEditPolicy || '',
+            reasoningEffort: entry.envelope.payload.reasoningEffort || '',
+          } } : {}),
           ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
           ...(claim.reservation.deliveryMode === 'steer' ? { parentTurnIds: parents } : {}),
         };
+        const superMasterRecovery = recovery && latest.isSuperMaster && envelopes[0];
         return {
           patch: queuePatch(latest, {
             queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
             queueDispatch: null, queueEditLock: null, queueError: '',
             queueActiveTurns: active,
+            ...(superMasterRecovery ? { superMasterActiveTurns: {
+              ...latest.superMasterActiveTurns,
+              [superMasterRecovery.turnId]: {
+                hostId: superMasterRecovery.hostId, sourceMessageId: recovery.pause.sourceMessageId,
+                runnerEpoch: runnerEpoch(latest), startedAt: nowIso,
+              },
+            } } : {}),
             queueOutbox: [...(latest.queueOutbox || []), ...envelopes.map(({ hostId, turnId }) => ({
               outboxId: claim.reservation.outboxId, turnId, hostId, itemId: claim.item.id,
               memberId: claim.reservation.memberId,
@@ -684,11 +762,15 @@ function createQueueService({
         const denied = error instanceof QueueError && error.status === 403;
         return {
           patch: queuePatch(latest, {
-            queueDispatch: denied ? null : { ...latest.queueDispatch, leaseExpiresAt: new Date(0).toISOString() },
-            ...(denied ? {
+            queueDispatch: (denied || claim.item.modelRecovery) ? null : { ...latest.queueDispatch, leaseExpiresAt: new Date(0).toISOString() },
+            ...((denied || claim.item.modelRecovery) ? {
               queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
               ...(latest.activeHopChain?.rootTurnId === claim.reservation.turnId
                 ? { activeHopChain: { ...latest.activeHopChain, stopped: true, phase: 'done', activeTurns: {} } } : {}),
+            } : {}),
+            ...(claim.item.modelRecovery ? {
+              queuePaused: claim.item.modelRecovery.pause,
+              queueRecoveredTurns: (latest.queueRecoveredTurns || []).filter((id) => id !== claim.item.recoverOfTurnId),
             } : {}),
             queueError: String(error.message).slice(0, 300),
           }),
@@ -707,7 +789,7 @@ function createQueueService({
     }
   }
 
-  async function settle(sessionId, turnIds, hostId, { priorOrphanTurnIds = [] } = {}) {
+  async function settle(sessionId, turnIds, hostId, { priorOrphanTurnIds = [], receipt = null } = {}) {
     const result = await store.mutateSession(sessionId, (latest) => {
       const active = { ...(latest.queueActiveTurns || {}) };
       const parentTurnId = turnIds[0];
@@ -729,12 +811,19 @@ function createQueueService({
         if (active[turnId]?.hostId === hostId) { delete active[turnId]; changed = true; }
       }
       const outbox = (latest.queueOutbox || []).filter((entry) => entry.hostId !== hostId || !completed.has(entry.turnId));
+      const completingRecovery = parentIsActiveForHost && latest.queuePaused?.recoveryTurnId === parentTurnId;
+      const patch = { queueActiveTurns: active, queueOutbox: outbox };
       return changed || outbox.length !== (latest.queueOutbox || []).length
-        ? { patch: { queueActiveTurns: active, queueOutbox: outbox },
+        ? { patch: completingRecovery ? queuePatch(latest, {
+          ...patch,
+          ...(receipt?.role === 'assistant' && receipt.status !== 'failed' && receipt.turnId === parentTurnId
+            ? { queuePaused: null } : unconfirmedRecoveryPause(latest, parentTurnId, 'Recovery outcome is not confirmed.')),
+        }) : patch,
           result: (latest.queueOutbox || []).filter((entry) => entry.hostId === hostId && completed.has(entry.turnId))
             .map((entry) => entry.outboxId) } : { abort: true };
     });
     await cleanupOutboxes(sessionId, { completedOutboxIds: result.result || [] });
+    if (result.session && Array.isArray(result.result)) await broadcast(result.session);
     return result;
   }
 
@@ -755,8 +844,15 @@ function createQueueService({
     const nowIso = new Date(now).toISOString();
     const isPreStartZero = receipt.failurePhase === 'pre_start' && receipt.zeroSideEffect === true;
     const prevAutoRetryCount = Math.max(0, Number(activeTurn?.autoRetryCount || 0));
+    const recoveryContext = activeTurn?.recoveryContext;
+    const failedModel = rejectedModel(receipt.error || receipt.content);
+    const modelRecovery = Boolean(failedModel || activeTurn?.modelRecovery);
+    const canChangeModel = Boolean(modelRecovery && isPreStartZero && current.kind !== 'room'
+      && recoveryContext?.sourceOutboxId && recoveryContext.sourceMessageId === originalUserMsg?.messageId
+      && EXECUTION_MODES.includes(recoveryContext.executionMode)
+      && activeTurn?.memberId);
 
-    if (isPreStartZero && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
+    if (!modelRecovery && isPreStartZero && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
       const nextRetry = prevAutoRetryCount + 1;
       const delays = Array.isArray(preStartRetryDelaysMs) && preStartRetryDelaysMs.length > 0
         ? preStartRetryDelaysMs : PRE_START_RETRY_DELAYS_MS;
@@ -790,6 +886,7 @@ function createQueueService({
       };
       const { session: updated, result: applied } = await store.mutateSession(sessionId, (latest) => {
         if (!isInteractiveHumanSession(latest)) return { abort: true };
+        if (isModelRecoveryPause(latest.queuePaused)) return { abort: true };
         const handled = Array.isArray(latest.queueRecoveryHandled) ? latest.queueRecoveryHandled : [];
         if (handled.includes(safeTurnId)) return { abort: true };
         const queue = [...(latest.queuedTurns || [])];
@@ -813,13 +910,13 @@ function createQueueService({
       return { tier: 'pre_start_auto_retry', autoRetryCount: nextRetry, notBeforeAt, recoveryMeta };
     }
 
-    const reason = receipt.failurePhase === 'native_context' ? 'native_context' : isPreStartZero
+    const reason = modelRecovery ? 'model_recovery' : receipt.failurePhase === 'native_context' ? 'native_context' : isPreStartZero
       ? 'pre_start_retries_exhausted'
       : (receipt.failurePhase === 'orphan' ? 'orphan' : 'mid_turn');
     const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(receipt.failurePhase)
       ? receipt.failurePhase
       : (reason === 'orphan' ? 'orphan' : 'mid_turn');
-    const zeroSideEffect = Boolean((isPreStartZero && reason === 'pre_start_retries_exhausted')
+    const zeroSideEffect = Boolean(isPreStartZero
       || (reason === 'native_context' && receipt.zeroSideEffect === true));
     const errorSummary = String(receipt.error || receipt.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
 
@@ -827,8 +924,11 @@ function createQueueService({
       if (!isInteractiveHumanSession(latest)) return { abort: true };
       const handled = Array.isArray(latest.queueRecoveryHandled) ? latest.queueRecoveryHandled : [];
       if (handled.includes(safeTurnId)) return { abort: true };
+      if ((modelRecovery || isModelRecoveryPause(latest.queuePaused))
+        && latest.queuePaused && latest.queuePaused.interruptedTurnId !== safeTurnId
+        && latest.queuePaused.recoveryTurnId !== safeTurnId) return { abort: true };
       const hasQueued = (latest.queuedTurns || []).length > 0;
-      const paused = hasQueued ? {
+      const paused = (hasQueued || canChangeModel || activeTurn?.modelRecovery) ? {
         reason,
         interruptedTurnId: safeTurnId,
         sourceTurnId,
@@ -838,6 +938,16 @@ function createQueueService({
         autoRetryCount: prevAutoRetryCount,
         pausedAt: nowIso,
         errorSummary,
+        ...(modelRecovery ? {
+          failedModel: failedModel || recoveryContext?.model || '',
+          canChangeModel,
+          ...(canChangeModel ? { recoveryContext: {
+            ...recoveryContext,
+            memberId: activeTurn.memberId,
+            failureMessageId: receipt.messageId,
+            nativeSessionId: sanitizeId(receipt.externalSessionId) || current.nativeContextSessionId || '',
+          } } : {}),
+        } : {}),
       } : null;
       const patch = {
         queueRecoveryHandled: [...handled, safeTurnId].slice(-30),
@@ -857,7 +967,7 @@ function createQueueService({
       failurePhase,
       zeroSideEffect,
       autoRetryCount: prevAutoRetryCount,
-      canResume: Boolean(originalUserMsg),
+      canResume: !modelRecovery && Boolean(originalUserMsg),
       paused: Boolean(outcome.paused),
       pausedAt: nowIso,
     };
@@ -870,15 +980,35 @@ function createQueueService({
     return { tier: 'tier2_pause', reason, paused: Boolean(outcome.paused), recoveryMeta };
   }
 
-  async function recover(sessionId, member, { action, turnId = '', now = Date.now() } = {}) {
-    if (!['resume_interrupted', 'skip_and_continue'].includes(action)) {
-      throw new QueueError(400, 'Unsupported queue recovery action; expected resume_interrupted or skip_and_continue.');
+  async function recover(sessionId, member, { action, turnId = '', model, now = Date.now() } = {}) {
+    if (!['resume_interrupted', 'resume_with_model', 'skip_and_continue'].includes(action)) {
+      throw new QueueError(400, 'Unsupported queue recovery action.');
     }
     const current = await store.getSession(sessionId);
     if (!current) throw new QueueError(404, 'Session not found.');
+    if (!isInteractiveHumanSession(current)) throw new QueueError(403, 'This is not an interactive user session.');
+    const paused = current.queuePaused || null;
+    const withModel = action === 'resume_with_model';
+    const requestedTurnId = sanitizeId(turnId);
+    if (turnId && (typeof turnId !== 'string' || turnId !== requestedTurnId)) throw new QueueError(400, 'Invalid interrupted turn ID.');
+    if (withModel ? (!requestedTurnId || !isRecoveryModelId(model)) : model !== undefined) {
+      throw new QueueError(400, 'Choose an exact, supported model ID for the interrupted turn.');
+    }
+    if (requestedTurnId && paused?.interruptedTurnId !== requestedTurnId && (paused || withModel || action === 'skip_and_continue')) {
+      throw new QueueError(409, 'This failure is not the current pause. Refresh the session.');
+    }
+    const samePause = (latest) => (latest.queuePaused?.interruptedTurnId || '') === (paused?.interruptedTurnId || '')
+      && latest.queuePaused?.pausedAt === paused?.pausedAt;
+    const checkIdle = (latest) => {
+      if (!samePause(latest) || latest.queuePaused?.recoveryTurnId || latest.queueDispatch || liveEditLock(latest)
+        || hasActiveTurns(latest) || (latest.queueOutbox || []).length) {
+        throw new QueueError(409, 'Queue state changed or is still active; refresh and wait for it to settle.');
+      }
+    };
 
     if (action === 'skip_and_continue') {
       const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
+        checkIdle(latest);
         if (!latest.queuePaused && !latest.queueError) return { abort: true };
         return {
           patch: queuePatch(latest, { queuePaused: null, queueError: '' }),
@@ -890,8 +1020,6 @@ function createQueueService({
       return queueSnapshot(await store.getSession(sessionId));
     }
 
-    const paused = current.queuePaused || null;
-    const requestedTurnId = sanitizeId(turnId);
     const targetTurnId = requestedTurnId || sanitizeId(paused?.interruptedTurnId);
     if (!targetTurnId) {
       throw new QueueError(400, 'No interrupted turn available to resume.');
@@ -901,11 +1029,32 @@ function createQueueService({
     const meta = (paused && paused.interruptedTurnId === targetTurnId)
       ? paused
       : (failedReceipt?.recoveryMeta || failedReceipt || null);
+    const failedModel = meta?.failedModel || rejectedModel(meta?.errorSummary || failedReceipt?.error || failedReceipt?.content);
+    if (!withModel && (failedModel || meta?.reason === 'model_recovery')) {
+      throw new QueueError(409, 'This model was rejected. Choose another model if safe, or skip the interrupted turn.');
+    }
+    if (!paused && (current.queueRecoveredTurns || []).includes(targetTurnId)) return queueSnapshot(current);
+    if (!paused && (failedReceipt?.recoveryMeta?.canResume !== true || failedReceipt.recoveryMeta.paused
+      || messages.some((message) => message.role === 'user' && Number(message.seq) > Number(failedReceipt.seq)))) {
+      throw new QueueError(409, 'This failure cannot be safely resumed. Refresh the session.');
+    }
     const sourceTurnId = sanitizeId(meta?.sourceTurnId) || targetTurnId;
     const originalUserMsg = findOriginalUserMessage(messages, sourceTurnId, targetTurnId);
     if (!originalUserMsg) {
       throw new QueueError(404, 'Original interrupted user message not found.');
     }
+    const context = paused?.recoveryContext;
+    if (withModel && (!paused?.canChangeModel || !context || context.sourceMessageId !== originalUserMsg.messageId
+      || paused.failurePhase !== 'pre_start' || paused.zeroSideEffect !== true)) {
+      throw new QueueError(409, 'The failed turn may have run or its execution context is missing. Review it before taking further action.');
+    }
+    if (withModel && (model === failedModel || model === context.model)) {
+      throw new QueueError(409, 'Choose a different model; this model was rejected for the interrupted turn.');
+    }
+    if (withModel && member.memberId !== context.memberId) {
+      throw new QueueError(403, 'Only the original sender may choose a replacement model for this turn.');
+    }
+    const replacement = withModel ? await validateModelRecovery(current, member, context, model) : null;
     const isZeroSideEffect = Boolean(
       meta && meta.zeroSideEffect === true
       && (['pre_start', 'native_context'].includes(meta.failurePhase) || meta.reason === 'pre_start_retries_exhausted'),
@@ -922,24 +1071,21 @@ function createQueueService({
       extra: {
         sourceTurnId,
         recoverOfTurnId: targetTurnId,
+        ...(withModel ? { model, executionMode: context.executionMode, modelRecovery: { pause: paused, runtimeId: replacement.runtimeId } } : {}),
       },
     });
-    const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
+    const { session: updated, result: changed } = await store.mutateSession(sessionId, async (latest) => {
       const recovered = Array.isArray(latest.queueRecoveredTurns) ? latest.queueRecoveredTurns : [];
       const queue = [...(latest.queuedTurns || [])];
       const alreadyQueued = queue.some((item) => item.recoverOfTurnId === targetTurnId);
-      if (alreadyQueued || (recovered.includes(targetTurnId) && !latest.queuePaused)) {
-        if (!latest.queuePaused && !latest.queueError) return { abort: true };
-        return {
-          patch: queuePatch(latest, { queuePaused: null, queueError: '' }),
-          result: true,
-        };
-      }
+      if (alreadyQueued || recovered.includes(targetTurnId)) return { abort: true };
+      checkIdle(latest);
+      if (withModel) await validateModelRecovery(latest, member, context, model, replacement.runtimeId);
       queue.unshift(resumeItem);
       return {
         patch: queuePatch(latest, {
           queuedTurns: queue,
-          queuePaused: null,
+          queuePaused: withModel ? { ...paused, recoveryTurnId: `t_${resumeItemId}` } : null,
           queueError: '',
           queueCollapsed: false,
           queueRecoveredTurns: [...recovered, targetTurnId].slice(-30),
@@ -947,8 +1093,10 @@ function createQueueService({
         result: true,
       };
     });
-    if (changed) await broadcast(updated);
-    await drain(sessionId, { now });
+    if (changed) {
+      await broadcast(updated);
+      await drain(sessionId, { now });
+    }
     return queueSnapshot(await store.getSession(sessionId));
   }
 
@@ -971,6 +1119,8 @@ module.exports = {
   liveEditLock,
   hasActiveTurns,
   queueRoutingBinding,
+  rejectedModel,
+  isRecoveryModelId,
   isInteractiveHumanSession,
   QueueError,
   MAX_QUEUE_CHARS,

@@ -86,8 +86,8 @@
         throw err;
       }
     }
-    async function recover(sessionId, action, { turnId = '' } = {}) {
-      const payload = { action, ...(turnId ? { turnId } : {}) };
+    async function recover(sessionId, action, { turnId = '', model } = {}) {
+      const payload = { action, ...(turnId ? { turnId } : {}), ...(model !== undefined ? { model } : {}) };
       return request(sessionId, 'POST', '', payload, 'recover');
     }
     return { accept, request, append, pendingAppendId, recover, lockToken };
@@ -95,6 +95,9 @@
 
   function formatQueuePausedReason(queuePaused) {
     if (!queuePaused || typeof queuePaused !== 'object') return '';
+    if (queuePaused.recoveryTurnId) return '正在用所选模型恢复此回合，后续队列仍保持暂停';
+    if (queuePaused.failedModel) return `模型 ${queuePaused.failedModel} 已被执行端拒绝`;
+    if (queuePaused.reason === 'model_recovery') return '换模型恢复未完成，队列保持暂停';
     if (queuePaused.reason === 'pre_start_retries_exhausted') {
       return '启动前自动重试已达上限，队列已暂停';
     }

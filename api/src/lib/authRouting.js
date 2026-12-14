@@ -5,7 +5,7 @@ const { EVENT_TYPES } = require('./protocol');
 const { prepareAzureEnvelope, authorizeStoredAzureEnvelope } = require('./azureRouting');
 const { normalizeRepo, resolveGithubBindingForRepo } = require('./githubAuth');
 const prepared = new WeakMap();
-const routed = (envelope) => envelope && [EVENT_TYPES.TURN_START, EVENT_TYPES.ROOM_WORK_ORDER].includes(envelope.type);
+const routed = (envelope) => envelope && [EVENT_TYPES.TURN_START, EVENT_TYPES.TURN_MODEL_RECOVERY, EVENT_TYPES.ROOM_WORK_ORDER].includes(envelope.type);
 
 async function githubContextForSession(store, session, hostId, payload, visited = new Set()) {
   const member = session && findMemberById(session.memberId);
@@ -43,7 +43,7 @@ async function projectGithubEnvelope(store, hostId, envelope, stored = false) {
   const session = sessionId ? await store.getSession(sessionId) : null;
   const actorId = payload.member?.memberId;
   const actor = actorId ? findMemberById(actorId) : null;
-  if (envelope.type === EVENT_TYPES.TURN_START && session
+  if ([EVENT_TYPES.TURN_START, EVENT_TYPES.TURN_MODEL_RECOVERY].includes(envelope.type) && session
     && (!envelope.hostId || envelope.hostId === hostId)
     && (!actorId || (actor?.role === 'owner' && actor.memberId === session.memberId))) {
     const context = await githubContextForSession(store, session, hostId, payload);

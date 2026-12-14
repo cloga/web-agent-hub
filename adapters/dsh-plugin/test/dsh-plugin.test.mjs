@@ -53,6 +53,20 @@ test('DSH runtime passes resolved GitHub environment through config and runtime 
   assert.equal(runtime.bridge.githubPromptOptions.homeDir, 'isolated');
 });
 
+test('a bridge without exact model recovery support neither executes nor ACKs the recovery envelope', async (t) => {
+  const bridge = new WebAgentHubBridge({
+    adapterType: 'dsh', hubUrl: 'https://hub.example.test', hostId: 'fixture',
+    runner: { async runTurn() { assert.fail('unsupported recovery was executed'); } },
+    fetchImpl: async () => { assert.fail('unsupported recovery was acknowledged'); },
+  });
+  t.after(() => bridge.stop());
+  await bridge.handleEnvelope({
+    type: 'turn.model_recovery', turnId: 'synthetic-recovery', sessionId: 'synthetic-chat', hostId: 'fixture',
+    payload: { model: 'new-model', modelRecoveryRuntimeId: bridge.askRuntimeId },
+  });
+  assert.equal(bridge._hasSeenTurn('synthetic-recovery'), false);
+});
+
 for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`bounded ask ${adapterType}: a queued human turn runs before the follow-up finishes`, async (t) => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });

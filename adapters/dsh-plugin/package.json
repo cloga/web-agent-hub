@@ -1,6 +1,6 @@
 {
   "name": "dsh-web-agent-hub",
-  "version": "0.2.83",
+  "version": "0.2.84",
   "description": "Self-contained DSH Cordis plugin bridging local DeepSeek Harness to Web Agent Hub over Azure Web PubSub.",
   "type": "module",
   "main": "lib/index.js",

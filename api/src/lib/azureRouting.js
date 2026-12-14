@@ -53,7 +53,7 @@ async function initializeSessionAzureContext(store, session) {
   return session;
 }
 async function prepareAzureEnvelope(store, hostId, envelope) {
-  if (!envelope || ![EVENT_TYPES.TURN_START, EVENT_TYPES.ROOM_WORK_ORDER].includes(envelope.type)) return envelope;
+  if (!envelope || ![EVENT_TYPES.TURN_START, EVENT_TYPES.TURN_MODEL_RECOVERY, EVENT_TYPES.ROOM_WORK_ORDER].includes(envelope.type)) return envelope;
   // Dispatch, durable enqueue and WebPubSub share one snapshot even if settings change mid-send.
   if (preparedEnvelopes.has(envelope)) return envelope;
   const payload = { ...(envelope.payload || {}) };
@@ -95,7 +95,7 @@ async function prepareAzureEnvelope(store, hostId, envelope) {
 }
 
 async function authorizeStoredAzureEnvelope(store, envelope) {
-  if (!envelope || ![EVENT_TYPES.TURN_START, EVENT_TYPES.ROOM_WORK_ORDER].includes(envelope.type)) return envelope;
+  if (!envelope || ![EVENT_TYPES.TURN_START, EVENT_TYPES.TURN_MODEL_RECOVERY, EVENT_TYPES.ROOM_WORK_ORDER].includes(envelope.type)) return envelope;
   const payload = { ...(envelope.payload || {}) };
   const context = cleanContext(payload.azureContext);
   delete payload.azureContext;

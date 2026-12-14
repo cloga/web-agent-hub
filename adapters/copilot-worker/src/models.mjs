@@ -40,6 +40,7 @@ export function serializeModelList(models, { limit = 40 } = {}) {
   if (!Array.isArray(models) || models.length === 0) {
     return [...DEFAULT_COPILOT_MODELS];
   }
+
   const out = [];
   const seen = new Set();
   for (const item of models) {
@@ -55,4 +56,24 @@ export function serializeModelList(models, { limit = 40 } = {}) {
     if (out.length >= limit) break;
   }
   return out.length > 0 ? out : [...DEFAULT_COPILOT_MODELS];
+}
+
+export function exactRecoveryModelId(id) {
+  return typeof id === 'string' && MODEL_ID_RE.test(id) && !['auto', 'fusion'].includes(id.toLowerCase());
+}
+
+export function recoveryModelCatalog(rows) {
+  const valid = rows.filter((entry) => exactRecoveryModelId(entry?.id));
+  const counts = new Map();
+  for (const { id } of valid) counts.set(id, (counts.get(id) || 0) + 1);
+  const disabled = new Set(valid.filter(({ policy }) => policy?.state === 'disabled').map(({ id }) => id));
+  return {
+    source: 'live',
+    models: [...counts.keys()].filter((id) => !disabled.has(id) && counts.get(id) === 1).slice(0, 40),
+    disabled: [...disabled].slice(0, 40),
+  };
+}
+
+export function isModelRejection(message) {
+  return /^(?:Execution failed:\s*)?Model\s+["'][^"' ]+["']\s+is not available\b/i.test(String(message || ''));
 }

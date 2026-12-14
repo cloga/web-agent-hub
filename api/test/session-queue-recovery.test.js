@@ -57,6 +57,62 @@ function makeFixture(overrides = {}) {
   return { store, member, events, sent, submitted, service };
 }
 
+test('model rejection pauses before either follow-up and consumes an explicit replacement once', async () => {
+  const f = makeFixture({ validateModelRecovery: async () => ({ runtimeId: 'runtime-1' }) });
+  await f.store.createSession({ sessionId: 's_model', memberId: 'owner', hostId: 'h1' });
+  await f.store.updateSession('s_model', { preferredModel: 'old-model' });
+  const msg = await f.store.appendMessage('s_model', {
+    messageId: 'm_model', turnId: 't_model', role: 'user', content: 'original',
+    requestedModel: 'old-model', executionMode: 'readonly', senderId: 'owner',
+    attachments: [{ attachmentId: 'att_1', filename: 'spec.md' }], replyToMessageId: 'm_quote',
+  });
+  for (const prompt of ['follow-up 1', 'follow-up 2']) {
+    await f.service.mutate('s_model', f.member, 'POST', '', { prompt, clientItemId: prompt });
+  }
+  const receipt = await f.store.appendMessage('s_model', {
+    messageId: 'm_model_error', turnId: 't_model', role: 'system', status: 'failed',
+    failurePhase: 'pre_start', zeroSideEffect: true,
+    content: 'Execution failed: Model "old-model" is not available.',
+  });
+  const activeTurn = { hostId: 'h1', memberId: 'owner', recoveryContext: {
+    sourceMessageId: msg.messageId, model: 'old-model', executionMode: 'readonly',
+    hostId: 'h1', sourceOutboxId: 'ob_model', sourcePreparedTurnId: msg.turnId,
+    workspaceId: '', workspacePath: '', dshSessionId: '', sessionEpoch: 0, localEditPolicy: '',
+  } };
+  await f.store.putQueueOutbox('s_model', 'ob_model', {
+    createdAt: new Date().toISOString(),
+    envelopes: [{ turnId: msg.turnId, hostId: 'h1', envelope: { payload: { prompt: msg.content } } }],
+  });
+  await f.service.applyFailureRecovery('s_model', { turnId: receipt.turnId, receipt, activeTurn });
+  const paused = (await f.store.getSession('s_model')).queuePaused;
+  assert.equal(paused?.failedModel, 'old-model');
+  assert.equal(paused?.canChangeModel, true);
+  assert.equal(f.sent.length, 0);
+  await assert.rejects(f.service.recover('s_model', f.member, {
+    action: 'skip_and_continue', turnId: 't_stale',
+  }), { status: 409 });
+  const recover = () => f.service.recover('s_model', f.member, {
+    action: 'resume_with_model', turnId: receipt.turnId, model: 'new-model',
+  });
+  const attempts = await Promise.allSettled([recover(), recover()]);
+  assert.equal(f.sent.length, 1, attempts.map((entry) => entry.reason?.stack || entry.status).join('\n'));
+  assert.equal(f.sent[0].envelope.payload.model, 'new-model');
+  assert.equal(f.sent[0].envelope.payload.executionMode, 'readonly');
+  assert.equal(f.sent[0].envelope.payload.replyToMessageId, 'm_quote');
+  assert.deepEqual(f.sent[0].envelope.payload.attachments, msg.attachments);
+  assert.equal(f.sent[0].envelope.payload.prompt, 'original');
+  const after = await f.store.getSession('s_model');
+  assert.deepEqual(after.queuedTurns.map((item) => item.prompt), ['follow-up 1', 'follow-up 2']);
+  assert.equal(after.preferredModel, 'old-model');
+  assert.equal((await f.store.getMessage('s_model', msg.messageId)).requestedModel, 'old-model');
+  assert.equal(after.queuePaused.recoveryTurnId, f.sent[0].envelope.turnId);
+  const completed = { role: 'assistant', turnId: f.sent[0].envelope.turnId };
+  await f.service.settle('s_model', [completed.turnId], 'h1', { receipt: completed });
+  await f.service.drain('s_model');
+  assert.equal(f.sent[1].envelope.payload.prompt, 'follow-up 1');
+  assert.deepEqual((await f.store.getSession('s_model')).queuedTurns.map((item) => item.prompt), ['follow-up 2']);
+});
+
 test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, respects notBeforeAt, is idempotent, then pauses', async () => {
   const f = makeFixture();
   await f.store.createSession({ sessionId: 's1', memberId: 'owner', hostId: 'h1' });

@@ -14,7 +14,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.84';
+  return '0.2.85';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
@@ -123,6 +123,24 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     sessionStateRoot,
     logger,
   });
+  let recoveryCatalog;
+  let recoveryCatalogPending;
+  const getModels = () => {
+    const snapshot = { models: [...DEFAULT_COPILOT_MODELS], modelsSource: 'fallback' };
+    if (!sdkAvailable || runner.supportsModelRecovery !== true) return snapshot;
+    const now = Date.now();
+    // Let the heartbeat through even if the SDK catalog RPC is unavailable or slow.
+    if (!recoveryCatalog || now - recoveryCatalog.checkedAt >= 25000) {
+      recoveryCatalogPending ??= runner.getRecoveryModelCatalog().then((value) => {
+        recoveryCatalog = { value, checkedAt: Date.now() };
+      }).finally(() => { recoveryCatalogPending = null; });
+    }
+    return {
+      ...snapshot,
+      modelRecoveryCatalog: now - recoveryCatalog?.checkedAt < 60000 ? recoveryCatalog.value
+        : { source: 'fallback', models: snapshot.models, disabled: [] },
+    };
+  };
 
   // Live tail watcher for bound Copilot Desktop App sessions (pushes new messages over Web PubSub)
   let watchedSid = '';
@@ -236,7 +254,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     workspacesMap,
     workspacesBaseRoot,
     managedReposRoot,
-    getModels: () => ({ models: [...DEFAULT_COPILOT_MODELS], modelsSource: 'fallback' }),
+    getModels,
     onActiveSessions: sendActiveSessionsSnapshot,
     getControlPlaneInfo: () => {
       const skillBudget = typeof runner.getSkillBudgetInfo === 'function' ? runner.getSkillBudgetInfo() : null;

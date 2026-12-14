@@ -6,7 +6,7 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.83';
+export const RUNTIME_VERSION = '0.2.84';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -602,6 +602,7 @@ export function createCordisRunner(ctx) {
   }
 
   return {
+    supportsModelRecovery: false,
     getActiveTurn(dshSessionId) {
       return activeByDshSession.get(dshSessionId) || null;
     },

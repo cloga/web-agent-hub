@@ -15,6 +15,7 @@ const { handleSubmitTurn, submitTurnForMember, dispatchTurnStartReliably, handle
 const { handleCreateWorkOrder, handleGetWorkOrderFollowup } = require('../src/functions/sessions');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { handleAckPendingTurn, handleListPendingTurns, handleHostHeartbeat } = require('../src/functions/hosts');
+const { handleAzureTaskContext } = require('../src/functions/azureAuth');
 Module._load = originalLoad;
 
 function request({ method = 'POST', member = 'owner', itemId = '', body = {}, host = '' } = {}) {
@@ -140,6 +141,103 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       assert.equal((await send({ prompt: 'Internal', turnProfile: 'super_master_interactive' })).status, 403);
     }
     assert.equal(starts().length, 6);
+  });
+}
+
+for (const isSuperMaster of [false, true]) {
+  test(`explicit model recovery dispatches once in ${isSuperMaster ? 'Super Master' : 'direct chat'} and fences a second rejection`, async (t) => {
+    const { store, events } = await fixture(t, 'copilot-cli');
+    const catalog = { source: 'live', models: ['new-model', 'third-model'], disabled: ['blocked-model'] };
+    const catalogHost = { hostId: 'home-pc', adapterType: 'copilot-cli', askRuntimeId: 'current-runtime' };
+    await store.upsertHost({ ...catalogHost, modelRecoveryCatalog: catalog });
+    await store.updateSession('s', { isSuperMaster, preferredModel: 'old-model' });
+    const quoted = await store.appendMessage('s', {
+      messageId: 'm_original_quote', role: 'assistant', content: 'synthetic context to quote',
+    });
+    const original = await handleSubmitTurn(request({
+      body: { prompt: 'original synthetic input', model: 'old-model', executionMode: 'readonly',
+        replyToMessageId: quoted.messageId, attachments: [{ attachmentId: 'att_synthetic', filename: 'fixture.txt' }] },
+    }));
+    assert.equal(original.status, 202, JSON.stringify(original.jsonBody));
+    for (const prompt of ['later one', 'later two']) {
+      assert.equal((await handleSessionQueue(request({ body: { prompt, clientItemId: prompt } }))).status, 201);
+    }
+    const fail = async (turnId, model, phase = 'pre_start') => {
+      const error = `Execution failed: Model "${model}" is not available.`;
+      const res = await handleAppendMessage(request({ host: 'home-pc', body: {
+        role: 'system', status: 'failed', turnId, content: error, error,
+        failurePhase: phase, zeroSideEffect: phase === 'pre_start',
+      } }));
+      assert.equal(res.status, 201, JSON.stringify(res.jsonBody));
+    };
+    const originalId = original.jsonBody.turnId;
+    await fail(originalId, 'old-model');
+    const direct = await handleSubmitTurn(request({ body: { prompt: 'must not enter interrupted context' } }));
+    assert.equal(direct.status, 409);
+    assert.match(direct.jsonBody.error, /paused failed turn/);
+    const recover = (model, turnId = originalId, member = 'owner') => handleSessionQueue(
+      request({ member, body: { action: 'resume_with_model', turnId, model } }), { operation: 'RECOVER' });
+    assert.equal((await recover('provider/new-model')).status, 400);
+    assert.equal((await recover('blocked-model')).status, 409);
+    assert.equal((await recover('new-model', originalId, 'wife')).status, 403);
+    await store.updateSession('s', { modelLocked: true });
+    assert.equal((await recover('new-model')).status, 409);
+    await store.updateSession('s', { modelLocked: false });
+    await store.upsertHost({ ...catalogHost, modelRecoveryCatalog: { ...catalog, source: 'fallback' } });
+    assert.equal((await recover('new-model')).status, 409);
+    await store.upsertHost({ ...catalogHost, modelRecoveryCatalog: catalog });
+    if (!isSuperMaster) {
+      const put = store.putQueueOutbox.bind(store);
+      let stopped = false;
+      store.putQueueOutbox = async (sessionId, outboxId, input) => {
+        if (!stopped && input.envelopes?.[0]?.envelope.type === 'turn.model_recovery') {
+          stopped = true;
+          assert.equal((await handleStopSession(request())).status, 200);
+        }
+        return put(sessionId, outboxId, input);
+      };
+      assert.equal((await recover('new-model')).status, 409);
+      assert.equal(stopped, true);
+      const session = await store.getSession('s');
+      assert.equal(session.queuePaused.interruptedTurnId, originalId);
+      assert.equal(session.queuePaused.recoveryTurnId, undefined);
+      assert.deepEqual(session.queuedTurns.map(({ prompt }) => prompt), ['later one', 'later two']);
+    }
+    const attempt = await Promise.all([recover('new-model'), recover('new-model')]);
+    assert.ok(attempt.some(({ status }) => status === 200), JSON.stringify(attempt));
+    const replacements = events.filter(({ type }) => type === 'turn.model_recovery');
+    assert.equal(replacements.length, 1);
+    const first = replacements[0];
+    assert.equal(first.payload.model, 'new-model');
+    assert.equal(first.payload.executionMode, 'readonly');
+    assert.equal(Boolean(first.payload.isSuperMaster), isSuperMaster);
+    const preparedOriginal = events.find(({ turnId, type }) => turnId === originalId && type === 'turn.start');
+    assert.equal(first.payload.prompt, preparedOriginal.payload.prompt);
+    assert.match(first.payload.prompt, /synthetic context to quote/);
+    if (isSuperMaster) assert.match(first.payload.prompt, /Super Master Handover Context/);
+    assert.deepEqual(first.payload.attachments, preparedOriginal.payload.attachments);
+    assert.equal((await store.listMessages('s', 50)).filter(({ role }) => role === 'user').length, 1);
+    const taskContext = () => handleAzureTaskContext({
+      ...request({ host: 'home-pc' }),
+      url: `https://fixture.invalid/api/hosts/azure/task-context?sessionId=s&turnId=${first.turnId}`,
+    });
+    assert.equal((await taskContext()).jsonBody.envelope.payload.model, 'new-model');
+    await store.upsertHost({ ...catalogHost, askRuntimeId: 'other-runtime', modelRecoveryCatalog: catalog });
+    assert.equal((await taskContext()).status, 403);
+    await store.upsertHost({ ...catalogHost, modelRecoveryCatalog: catalog });
+    await fail(first.turnId, 'new-model');
+    assert.equal((await recover('third-model')).status, 409, 'an earlier failure cannot replace the current pause');
+    const second = await recover('third-model', first.turnId);
+    assert.equal(second.status, 200, JSON.stringify(second.jsonBody));
+    const next = events.filter(({ type }) => type === 'turn.model_recovery').at(-1);
+    assert.equal(next.payload.model, 'third-model');
+    await fail(next.turnId, 'third-model', 'mid_turn');
+    assert.equal((await recover('new-model', next.turnId)).status, 409);
+    const session = await store.getSession('s');
+    assert.deepEqual(session.queuedTurns.map(({ prompt }) => prompt), ['later one', 'later two']);
+    assert.equal(session.preferredModel, 'old-model');
+    assert.equal(session.queuePaused.interruptedTurnId, next.turnId);
+    assert.equal(events.filter(({ type }) => type === 'turn.start').length, 1);
   });
 }
 
