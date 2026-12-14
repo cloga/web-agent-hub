@@ -7328,6 +7328,14 @@
   const MEMBER_HINT_PREFIX_RE = /^\s*\[家庭成员指引:[^\]]*\]\s*/;
   const SUPER_MASTER_PROMPT_WRAPPER_RE = /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
   const REPLY_QUOTE_PREFIX_RE = /^\s*\[用户引用了本会话更早的一条消息（[^）]*）\]\r?\n(?:>[^\r\n]*(?:\r?\n|$))*\r?\n?\[用户当前回复\]\r?\n?/;
+  const COPILOT_LEGACY_HISTORY_LIMIT = 3000;
+  const DSH_HISTORY_POLICY_PREFIXES = [
+    'Read-only local tool boundary: use view/read/grep/glob/list/search/web_fetch/web_search or read-only MCP tools. '
+      + 'Do not execute shell commands, edit files, run code, or delegate to unrestricted local agents. '
+      + 'A denied tool call is not a cancelled task: continue this turn using read-only tools. '
+      + 'Registered Hub orchestration tools remain available; use dispatch_task for authorized project-node changes.',
+    'No-tools game isolation: no tools, skills, agents, shell commands, or file access are available. Answer directly.',
+  ];
 
   function stripPageContextFromHistory(text) {
     let incomplete = false;
@@ -7343,11 +7351,22 @@
 
   function stripLegacyGitHubTaskContext(text, clipped) {
     const marker = '[Host GitHub task context - command scoping required; not a security sandbox]';
-    const start = text.lastIndexOf(marker);
+    const start = text.lastIndexOf('[Host GitHub');
     if (start < 0 || (start > 0 && !/\r?\n\r?\n$/.test(text.slice(0, start)))) return text;
     const lines = text.slice(start).trimEnd().split(/\r?\n/);
+    const withoutContext = () => text.slice(0, start).trimEnd();
+    if (lines[0] !== marker) return clipped && lines.length === 1 && marker.startsWith(lines[0]) ? withoutContext() : text;
     const profile = /^Profile: ([A-Za-z0-9._-]{1,48}); hostname: github\.com; expected login: (?:[A-Za-z0-9][A-Za-z0-9_-]{0,38}|verify before writes)\.$/.exec(lines[1]);
-    if (!profile) return text;
+    if (!profile) {
+      if (!clipped || lines.length > 2) return text;
+      const profileLine = lines[1] || '';
+      const parts = /^Profile: [A-Za-z0-9._-]{1,48}(.*)$/.exec(profileLine);
+      const label = '; hostname: github.com; expected login: ';
+      const login = parts?.[1].startsWith(label) ? parts[1].slice(label.length) : null;
+      const prefix = 'Profile: '.startsWith(profileLine) || (parts && label.startsWith(parts[1]))
+        || (login !== null && ('verify before writes.'.startsWith(login) || /^[A-Za-z0-9_-]{1,39}$/.test(login)));
+      return prefix ? withoutContext() : text;
+    }
     const defaultScope = 'Default configuration is read-only: never login, logout, switch accounts or change its files.';
     const scope = lines[2] || '';
     const scopeMatches = profile[1] === 'default' ? scope === defaultScope
@@ -7364,18 +7383,30 @@
       ? defaultScope.startsWith(scope) : 'Active GH_CONFIG_DIR="'.startsWith(scope) || scope.startsWith('Active GH_CONFIG_DIR="'))
       || scopeMatches && body.length <= footer.length && body.every((line, i) =>
         i === body.length - 1 ? footer[i].startsWith(line) : line === footer[i]));
-    return full || partial ? text.slice(0, start).trimEnd() : text;
+    return full || partial ? withoutContext() : text;
   }
 
   function cleanNativeUserMessage(message) {
     if (!message || message.role !== 'user') return message;
     const raw = String(message.content || '');
-    const legacyClipped = !message.githubContextSanitized && raw.length === 3000;
+    const legacyClipped = !message.githubContextSanitized && raw.length >= COPILOT_LEGACY_HISTORY_LIMIT - 1
+      && raw.length <= COPILOT_LEGACY_HISTORY_LIMIT;
     const prompt = message.githubContextSanitized ? raw : stripLegacyGitHubTaskContext(raw, legacyClipped);
-    const content = stripPageContextFromHistory(prompt).replace(ATTACHMENT_BRIDGE_PREFIX_RE, '').replace(REPLY_QUOTE_PREFIX_RE, '');
+    let body = stripPageContextFromHistory(prompt).replace(MEMBER_HINT_PREFIX_RE, '');
+    const policy = DSH_HISTORY_POLICY_PREFIXES.find((prefix) =>
+      body.startsWith(`${prefix}\n\n[人类当前提问]\n`));
+    if (policy) body = body.slice(`${policy}\n\n[人类当前提问]\n`.length);
+    const attachmentHeader = ATTACHMENT_BRIDGE_PREFIX_RE.exec(body)?.[0] || '';
+    const stagedTurns = new Set(Array.from(attachmentHeader.matchAll(
+      / → (?:[A-Za-z]:)?(?=[\\/])[^\r\n]*?[\\/]\.hub-uploads[\\/](t_[A-Za-z0-9_-]{1,120})[\\/]/g,
+    ), (match) => match[1]));
+    const content = body.slice(attachmentHeader.length).replace(REPLY_QUOTE_PREFIX_RE, '');
     if (!content.trim() && !message.attachments?.length) return null;
     return { ...message, content, _nativeHistory: true,
-      nativeContentTruncated: message.nativeContentTruncated || (legacyClipped && prompt === raw) };
+      _nativeTurnHint: stagedTurns.size === 1 ? stagedTurns.values().next().value : '',
+      _nativeAttachmentFallback: Boolean(attachmentHeader) && content.trim() === '请查看并处理以上上传的文件。',
+      _nativeLegacyClipAt: !message.githubContextSanitized && prompt === raw && raw.length <= COPILOT_LEGACY_HISTORY_LIMIT
+        ? COPILOT_LEGACY_HISTORY_LIMIT - (raw.length - content.length) : 0 };
   }
 
   function stripSystemInjections(text) {
@@ -10111,6 +10142,13 @@
   }
 
   function renderMessages({ forceScroll = false } = {}) {
+    if (state.pendingReplyTo) {
+      const canonical = state.messages.find((message) => message._nativeUserMessageId === state.pendingReplyTo.messageId);
+      if (canonical) {
+        state.pendingReplyTo = buildReplyQuoteTarget(canonical, state.sessions.find((session) => session.sessionId === state.activeSessionId));
+        renderReplyQuoteBanner();
+      }
+    }
     if (!forceScroll && hasActiveSelectionInMessages()) {
       state.deferredRenderMessages = true;
       ensureSelectionDeferredRenderListener();
@@ -15063,22 +15101,26 @@
       const text = normalizeUserTextForMatch(echo.content);
       if (!text) continue;
       const nativeTime = getMessageTimestampMs(echo);
-      const match = hubUsers.find((hub, index) => {
-        if (hub._nativeUserMessageId || (echo.turnId && hub.turnId && echo.turnId !== hub.turnId)) return false;
+      const turnHint = echo.turnId || echo._nativeTurnHint;
+      const candidates = hubUsers.filter((hub) => {
+        if (hub._nativeUserMessageId || (turnHint && turnHint !== hub.turnId)) return false;
         const hubTime = getMessageTimestampMs(hub);
-        const nextTime = getMessageTimestampMs(hubUsers[index + 1]);
         const replyTime = firstReply.get(hub.turnId);
-        // Legacy projections have no Hub turn ID. Match only inside the Hub turn's time window.
-        if (!nativeTime || !hubTime || nativeTime < hubTime || (nextTime > hubTime && nativeTime >= nextTime)
-          || nativeTime > (replyTime || nextTime || hubTime + 30000)) return false;
+        if (!turnHint && (!nativeTime || !hubTime || nativeTime < hubTime || nativeTime > (replyTime || hubTime + 30000))) return false;
         const hubText = normalizeUserTextForMatch(hub.content);
-        if (hubText !== text && !(echo.nativeContentTruncated && text.length >= 16 && hubText.startsWith(text))) return false;
+        const clipAt = echo._nativeLegacyClipAt;
+        const clippedText = text.length >= 16 && (echo.nativeContentTruncated && hubText.startsWith(text)
+          || clipAt > 0 && hubText.length > clipAt && hubText.slice(0, clipAt).trimEnd() === text);
+        const attachmentOnly = echo._nativeAttachmentFallback && !hubText && hub.attachments?.length;
+        if (hubText !== text && !clippedText && !attachmentOnly) return false;
         if (echo.replyToMessageId && echo.replyToMessageId !== hub.replyToMessageId) return false;
         if (echo.attachments?.length && (hub.attachments?.length !== echo.attachments.length
           || echo.attachments.some((file, i) => !attachmentKey(file) || attachmentKey(file) !== attachmentKey(hub.attachments[i])))) return false;
         return true;
       });
-      if (!match) continue;
+      // Without a turn hint, overlapping queued turns can make text and time ambiguous.
+      if (candidates.length !== 1) continue;
+      const [match] = candidates;
       const representative = { ...match, _nativeUserMessageId: echo.messageId };
       messages[messages.indexOf(match)] = representative;
       hubUsers[hubUsers.indexOf(match)] = representative;

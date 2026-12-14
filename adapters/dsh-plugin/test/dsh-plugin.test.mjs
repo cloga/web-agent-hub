@@ -1850,7 +1850,11 @@ test('collectWorkspaceTree gathers DSH workspaces, ungrouped sessions, and skips
 test('readDshSessionHistory extracts user and assistant messages from sessionPersistence', async () => {
   let closed = false;
   const userText = '帮我写个周报';
-  const executionText = annotateGitHubPrompt(userText, { profileId: 'default' }, { env: {} });
+  const executionText = 'Read-only local tool boundary: use view/read/grep/glob/list/search/web_fetch/web_search or read-only MCP tools. '
+    + 'Do not execute shell commands, edit files, run code, or delegate to unrestricted local agents. '
+    + 'A denied tool call is not a cancelled task: continue this turn using read-only tools. '
+    + 'Registered Hub orchestration tools remain available; use dispatch_task for authorized project-node changes.'
+    + '\n\n[人类当前提问]\n' + annotateGitHubPrompt(userText, { profileId: 'default' }, { env: {} });
   const ctx = {
     sessionPersistence: {
       async open(id, mode) {

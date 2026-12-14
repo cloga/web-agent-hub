@@ -44,14 +44,19 @@ const SYSTEM_INJECTION_BLOCK_RE =
   /<(system[-_]reminder|system[-_]notification|current_datetime|app_user_message_source_json)>[\s\S]*?<\/\1>/gi;
 const SUPER_MASTER_PROMPT_WRAPPER_RE =
   /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
+const HISTORY_POLICY_PREFIXES = ['readonly', 'no_tools'].map((executionMode) =>
+  `${toolPolicyPrompt({ executionMode })}\n\n[人类当前提问]\n`);
 
 export function stripSystemInjections(text) {
   let cleaned = String(text || '').replace(SYSTEM_INJECTION_BLOCK_RE, '');
   if (/^\s*<system[-_](?:reminder|notification)>/i.test(cleaned)) {
     return '';
   }
-  cleaned = cleaned.replace(SUPER_MASTER_PROMPT_WRAPPER_RE, '');
-  return cleaned.trim();
+  cleaned = cleaned.replace(SUPER_MASTER_PROMPT_WRAPPER_RE, '').trim();
+  const memberHint = /^\[家庭成员指引:[^\]]*\]\s*/.exec(cleaned)?.[0] || '';
+  const prompt = cleaned.slice(memberHint.length);
+  const policy = HISTORY_POLICY_PREFIXES.find((prefix) => prompt.startsWith(prefix));
+  return policy ? memberHint + prompt.slice(policy.length) : cleaned;
 }
 
 function isHumanUserMessage(data) {

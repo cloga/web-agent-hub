@@ -1,9 +1,12 @@
 import { annotateGitHubPrompt } from '../adapters/shared/githubAuth.mjs';
+import { formatAttachmentPromptPrefix } from '../adapters/shared/attachments.mjs';
+import { toolPolicyPrompt } from '../adapters/shared/policy.mjs';
 
 export async function verifyNativeHistory(evaluate, appJs, queueJs) {
   const prompt = 'Organize the three samples.';
-  const header = '[用户通过网页上传的附件已下载到本地工作目录，请直接用文件工具读取处理]\n'
-    + '- alpha.txt: sample/alpha.txt\n- beta.txt: sample/beta.txt\n- gamma.txt: sample/gamma.txt\n\n'
+  const upload = (turnId, names = ['alpha', 'beta', 'gamma']) => formatAttachmentPromptPrefix(names.map((name) =>
+    ({ filename: `${name}.txt`, localPath: `/example/.hub-uploads/${turnId}/${name}.txt` })));
+  const header = upload('t_turn_one')
     + '[用户引用了本会话更早的一条消息（messageId=quote，发送者=助手）]\n> Earlier response\n\n[用户当前回复]\n';
   const annotate = (text) => annotateGitHubPrompt(text, { profileId: 'default' }, { env: {} });
   const marked = annotate(header + prompt);
@@ -16,8 +19,11 @@ export async function verifyNativeHistory(evaluate, appJs, queueJs) {
   });
   const namedTail = named.slice((header + prompt).length);
   const cutoff = namedTail.indexOf('Active GH_CONFIG_DIR="') + 'Active GH_CONFIG_DIR="'.length + 12;
-  const legacyLong = prompt + 'x'.repeat(3000 - header.length - prompt.length - cutoff);
-  const legacyPartial = (header + legacyLong + namedTail).slice(0, 3000);
+  const partialFrames = [40, 100, cutoff].map((length) => {
+    const text = prompt + 'x'.repeat(3000 - header.length - prompt.length - length);
+    return ['legacy partial suffix ' + length, text, (header + text + namedTail).slice(0, 3000).trimEnd()];
+  });
+  const dshWrapper = toolPolicyPrompt({ executionMode: 'readonly' }) + '\n\n[人类当前提问]\n';
   const source = appJs.replaceAll('bootstrap().catch((err) => showBootError(err && err.message));', `window.historyFixture = {
     state, loadMessages, loadEarlierMessages, connectRealtime, closeWebSocket, dispatchTurn,
   };`);
@@ -31,7 +37,7 @@ export async function verifyNativeHistory(evaluate, appJs, queueJs) {
       id: name, filename: name + '.txt', contentType: 'text/plain', size: 2, url: '/fixtures/' + name,
     }));
     const quote = { role: 'assistant', messageId: 'quote', turnId: 'old', seq: 1, createdAt: time(0), content: 'Earlier response' };
-    const user = { role: 'user', messageId: 'hub-user', turnId: 'turn-one', seq: 2, createdAt: time(1), content: text,
+    const user = { role: 'user', messageId: 'hub-user', turnId: 't_turn_one', seq: 2, createdAt: time(1), content: text,
       replyToMessageId: 'quote', replyToMeta: { messageId: 'quote', role: 'assistant', snippet: quote.content }, attachments };
     const reply = { role: 'assistant', messageId: 'hub-reply', turnId: user.turnId, seq: 3, createdAt: time(4), content: 'Samples organized.' };
     const native = { role: 'user', messageId: 'native-user', createdAt: time(2), content: marked };
@@ -137,18 +143,20 @@ export async function verifyNativeHistory(evaluate, appJs, queueJs) {
       check(app.state.pendingReplyTo.snippet === text, 'native-only quote is sanitized');
       await app.loadMessages(sessionId);
       verify('native before Hub on refresh');
+      check(app.state.pendingReplyTo.messageId === user.messageId, 'open reply target is remapped to the durable Hub row');
       await app.connectRealtime();
       replay([native], 'session.message');
       verify('reconnected live echo');
       await app.loadMessages(sessionId);
       verify('reconnected page');
-      const sameText = { ...user, messageId: 'hub-second', turnId: 'turn-two', seq: 4, createdAt: time(6), attachments: [attachments[2]] };
+      const sameText = { ...user, messageId: 'hub-second', turnId: 't_turn_two', seq: 4, createdAt: time(6), attachments: [attachments[2]] };
       rows = [quote, user, reply, sameText];
       await app.loadMessages(sessionId);
       replay([{ ...native, content: text, messageId: 'other-attachment', createdAt: time(7),
         attachments: [attachments[0]] }]);
       check(users().some((row) => row.dataset.messageId === 'other-attachment'), 'native user with another attachment is distinct');
-      replay([native, nativeReply, { ...native, messageId: 'native-second', createdAt: time(7) }]);
+      replay([native, nativeReply, { ...native, messageId: 'native-second', createdAt: time(7),
+        content: ${JSON.stringify(annotate(upload('t_turn_two', ['gamma']) + prompt))} }]);
       check(users().map((row) => row.dataset.messageId).join(',') === 'hub-user,hub-second,other-attachment', 'distinct same-text turns retained');
       check(app.state.messages.find((message) => message.messageId === 'hub-second').attachments[0].id === 'gamma',
         'different attachments retained');
@@ -158,7 +166,12 @@ export async function verifyNativeHistory(evaluate, appJs, queueJs) {
       check(app.state.messages.filter((m) => m.content === example).length === 2, 'distinct native-only turns preserve examples');
       for (const [label, originalText, projected] of [
         ['attachment only', '', ${JSON.stringify(annotate(header))}],
-        ['legacy partial suffix', ${JSON.stringify(legacyLong)}, ${JSON.stringify(legacyPartial)}],
+        ['attachment only without a quote', '', ${JSON.stringify(annotate(upload('t_turn_one') + '请查看并处理以上上传的文件。'))}],
+        ['old DSH read-only', text, ${JSON.stringify(dshWrapper + marked)}],
+        ['old DSH read-only without GitHub', text, ${JSON.stringify(dshWrapper + header + prompt)}],
+        ...${JSON.stringify(partialFrames)},
+        ['legacy trims the cutoff whitespace', 'w'.repeat(2999 - prefix.length) + ' more',
+          (prefix + 'w'.repeat(2999 - prefix.length) + ' more').slice(0, 3000).trimEnd()],
         ['truncated original', 'y'.repeat(3100), (prefix + 'y'.repeat(3100)).slice(0, 3000)],
       ]) {
         app.state.messages = [];
@@ -167,6 +180,15 @@ export async function verifyNativeHistory(evaluate, appJs, queueJs) {
         replay([{ ...native, content: projected }, nativeReply]);
         verify(label, rows[1]);
       }
+      app.state.messages = [];
+      rows = [quote, user, { ...sameText, seq: 3, createdAt: time(2) }, { ...reply, seq: 4, createdAt: time(9) }];
+      await app.loadMessages(sessionId);
+      replay([{ ...native, createdAt: time(5) },
+        { ...native, messageId: 'native-queued-two', createdAt: time(10),
+          content: ${JSON.stringify(annotate(upload('t_turn_two', ['gamma']) + prompt))} }]);
+      check(users().map((row) => row.dataset.messageId).join(',') === 'hub-user,hub-second'
+        && app.state.messages.find((m) => m.messageId === 'hub-user')._nativeUserMessageId === native.messageId,
+        'queued same-text turns correlate with their own attachment paths, not submission time');
       app.state.messages = [];
       app.state.messagePaging = {};
       rows = [reply]; older = [quote, user];
