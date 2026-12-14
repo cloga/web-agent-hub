@@ -3,6 +3,8 @@ import { pathToFileURL } from 'node:url';
 
 const sha = /^[0-9a-f]{40}$/;
 const regularDocChange = /^:(?:000000|100644) 100644 (?:[0-9a-f]{40} ){2}[AM]$/;
+const instructionDoc = /(?:^|\/)(?:agents|claude|gemini|skill|copilot|copilot-instructions|setup_by_agent)\.md$|\.(?:instructions|prompt|agent|chatmode)\.md$/;
+const githubTemplate = /(?:^|\/)(?:pull_request|issue)_template(?:\/|\.md$)/;
 
 export function isDocsDiff(raw) {
   if (typeof raw !== 'string') return false;
@@ -10,10 +12,10 @@ export function isDocsDiff(raw) {
   if (fields.pop() !== '' || fields.length === 0 || fields.length % 2 !== 0) return false;
   for (let i = 0; i < fields.length; i += 2) {
     const file = fields[i + 1].toLowerCase();
-    // Hidden paths and instruction files can configure automation rather than document it.
+    // Hidden paths, test inputs, instructions, and templates are not exempt documentation.
     if (!regularDocChange.test(fields[i]) || /[\\\p{Cc}\uFFFD]/u.test(file)
       || /(?:^|\/)\./.test(file) || /^scripts\/(?:test|ux-probe)\//.test(file)
-      || /(?:^|\/)(?:agents|claude|skill)\.md$/.test(file)
+      || instructionDoc.test(file) || githubTemplate.test(file)
       || !(file.endsWith('.md') || /^docs\/.+\.(?:markdown|rst|adoc)$/.test(file))) return false;
   }
   return true;

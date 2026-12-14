@@ -4,6 +4,7 @@ import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { isDocsDiff } from '../ci-docs-only.mjs';
 
 const read = (file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const workflow = read('.github/workflows/ci.yml');
@@ -63,6 +64,20 @@ test('only PR classification can short-circuit browser work, without skipping an
   for (const name of ['api-unit', 'adapters-guardrails']) {
     assert.doesNotMatch(jobs.get(name), /^        if:/m, name);
   }
+});
+
+test('instruction and template paths cannot short-circuit browser work', () => {
+  const paths = [
+    'GEMINI.md', 'docs/nested/GeMiNi.Md', 'COPILOT.md', 'docs/Copilot-Instructions.md',
+    'SETUP_BY_AGENT.md', 'foo.instructions.md', 'docs/Feature.PROMPT.MD',
+    'docs/review.agent.md', 'tools/Plan.ChatMode.Md',
+    'pull_request_template.md', 'docs/pull_request_template.md', 'docs/PULL_REQUEST_TEMPLATE/review.md',
+    'tools/pull_request_template/review.md', 'ISSUE_TEMPLATE.md', 'docs/ISSUE_TEMPLATE/bug.md',
+    'docs/nested/Issue_Template/bug.rst',
+  ];
+  const add = (file) => `:000000 100644 ${'0'.repeat(40)} ${'a'.repeat(40)} A\0${file}\0`;
+  assert.deepEqual(paths.filter((file) => isDocsDiff(add(file))), [], 'automation-only changes');
+  assert.deepEqual(paths.filter((file) => isDocsDiff(add('docs/guide.md') + add(file))), [], 'mixed changes');
 });
 
 test('npm and Chromium caches preserve pinned installs, skip redundant api ci, and fail-closed on shared libs', () => {
