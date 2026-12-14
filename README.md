@@ -129,6 +129,32 @@ pauses for the edited session until save, cancel, or removal; manual steer is al
 disabled while editing. Queued messages remain in memory, not across page reloads.
 These controls apply equally to DSH and Copilot sessions without adapter updates.
 
+### Session chat preference storage
+
+The session author can save requested preferences on an editable direct session
+(single chat or ordinary Super Master) through `PATCH /api/sessions/{sessionId}`:
+
+```json
+{
+  "chatPreferences": {
+    "model": { "expectedRevision": 0, "value": { "mode": "pinned", "id": "provider/model" } },
+    "reasoning": { "expectedRevision": 0, "value": { "mode": "model-default" } }
+  }
+}
+```
+
+Send only the fields being edited, separately from other session settings. The
+session list and successful PATCH return each saved field as `{revision, value}`;
+an absent field starts at revision `0`. A stale revision yields `409` without
+applying any field in the patch. A `null` value clears the override, not its
+revision. Model intent can be `automatic` or `pinned`; reasoning intent can be
+`adaptive`, `model-default`, or `pinned` with an `effort`.
+
+This is a storage contract, not a capability catalog or a dispatch override.
+It leaves the current composer, legacy preferences, queued/running turns and
+background policy unchanged. Activating these preferences and adding one-turn
+overrides depend on target validation and queue integration (see #91).
+
 ## Agent Games
 
 The game lobby supports **Undercover** (existing rules and APIs unchanged),

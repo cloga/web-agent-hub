@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const { redact } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
+const { parseChatPreferenceEdits, applyChatPreferenceEdits } = require('../lib/chatPreferences');
 const {
   isPlainObject,
   sanitizePageContext,
@@ -829,6 +830,37 @@ async function handleCreateSession(request) {
   };
 }
 
+async function updateSessionChatPreferences(store, sessionId, member, body) {
+  if (Object.keys(body).length !== 1) {
+    return { status: 400, jsonBody: { error: 'Update chatPreferences separately from other session settings.' } };
+  }
+  const edits = parseChatPreferenceEdits(body.chatPreferences);
+  if (!edits) return { status: 400, jsonBody: { error: 'Invalid chatPreferences patch.' } };
+
+  const { isInteractiveHumanSession } = require('../lib/sessionQueue');
+  const { resolveQueueMember } = require('./sessionQueue');
+  const { session, result } = await store.mutateSession(sessionId, async (latest) => {
+    if (latest.memberId !== member.memberId || latest.kind === 'room' || latest.archivedAt
+      || latest.rolloverTargetId || !isInteractiveHumanSession(latest)
+      || !await resolveQueueMember(store, member.memberId, latest)) {
+      return { abort: true, result: 403 };
+    }
+    const chatPreferences = applyChatPreferenceEdits(latest.chatPreferences, edits);
+    if (!chatPreferences) return { abort: true, result: 409 };
+    return { patch: { chatPreferences } };
+  }, { preserveUpdatedAt: true });
+
+  if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (result === 403) return { status: 403, jsonBody: { error: 'Chat preferences require an editable direct session you own.' } };
+  const headers = { 'Cache-Control': 'no-store' };
+  if (result === 409) {
+    return { status: 409, headers, jsonBody: {
+      error: 'Chat preferences changed. Reload the session before retrying.', code: 'CHAT_PREFERENCES_CONFLICT',
+    } };
+  }
+  return { status: 200, headers, jsonBody: { session } };
+}
+
 async function handleUpdateSession(request) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
@@ -850,6 +882,12 @@ async function handleUpdateSession(request) {
     body = await request.json();
   } catch {
     return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+  if (!isPlainObject(body)) {
+    return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
+  }
+  if (Object.hasOwn(body, 'chatPreferences')) {
+    return updateSessionChatPreferences(store, sessionId, member, body);
   }
 
   const patch = {};
