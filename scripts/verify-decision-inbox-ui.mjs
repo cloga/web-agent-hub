@@ -354,7 +354,8 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
     const acceptedAt = '2026-12-14T03:00:00Z';
     const orders = [
       { ...base, title: '当前版本已验收，等待发布', workOrderId: 'sample-accepted', status: 'completed',
-        bucket: 'completed_digest', verificationStatus: 'verified', verifiedAt: acceptedAt, updatedAt: acceptedAt,
+        bucket: 'completed_digest', verificationStatus: 'verified', verificationRunId: 'synthetic-approved',
+        verifiedAt: acceptedAt, updatedAt: acceptedAt,
         headSha: commit, verificationEvidence: evidence, summary: '## 交付说明' + newline + '**只返回摘要**',
         acceptanceCriteria: ['检查触屏和键盘交互', { text: '至少覆盖 **两种主题**' }],
         releaseStatus: { merged: { status: 'confirmed', prNumber: 123, sha: commit }, deployed: { status: 'pending' },
@@ -363,7 +364,7 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
           { verdict: 'rejected', evidence: '第一次只收到截图，未确认键盘行为。', at: '2026-12-12T03:00:00Z', attempt: 1 },
           { verdict: 'rejected', evidence: '第二次没有提交完整的说明。 '.repeat(60).slice(0, 600),
             at: '2026-12-13T03:00:00Z', attempt: 2 },
-          { verdict: 'verified', evidence: evidence.slice(0, 600), at: acceptedAt, attempt: 2 },
+          { verdict: 'verified', evidence: evidence.slice(0, 600), at: acceptedAt, attempt: 2, verificationRunId: 'synthetic-approved' },
         ] },
       { ...base, title: '验收说明只返回片段', workOrderId: 'sample-incomplete', status: 'completed', bucket: 'completed_digest',
         verificationStatus: 'rejected', verificationEvidence: '提交的说明不完整。' + newline + '[已截断]' },
@@ -382,8 +383,13 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
       return { workOrders: orders, offset: 0, total: orders.length, hasMore: false };
     } });
     const clip = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
-    let copied = '';
-    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied = text; } } });
+    const exec = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    let copied = '', denyCopy = false, legacyCopyAttempts = 0;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => {
+      if (denyCopy) throw new DOMException('Denied by fixture', 'NotAllowedError');
+      copied = text;
+    } } });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: () => { legacyCopyAttempts++; return true; } });
     modal.classList.remove('hidden');
     app.smPanelState.activeWorkOrders = orders;
     app.renderSuperMasterLedgerList();
@@ -413,8 +419,16 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
     window.acceptanceFixture = {
       app, check, card, disclosure, modal, list, evidence,
       get reads() { return reads; }, get copied() { return copied; },
+      get legacyCopyAttempts() { return legacyCopyAttempts; }, denyClipboard() { denyCopy = true; },
+      appendReview() {
+        const order = orders[0];
+        const at = '2026-12-14T04:00:00Z', run = 'synthetic-newer', text = '新一轮核对通过。';
+        orders[0] = { ...order, verifiedAt: at, updatedAt: at, verificationRunId: run, verificationEvidence: text,
+          verificationHistory: [...order.verificationHistory, { verdict: 'verified', evidence: text, at, verificationRunId: run }] };
+      },
       clear() {
         restore(); if (clip) Object.defineProperty(navigator, 'clipboard', clip); else delete navigator.clipboard;
+        if (exec) Object.defineProperty(document, 'execCommand', exec); else delete document.execCommand;
         app.smPanelState.activeWorkOrders = []; app.smPanelState.delegatedWorkOrders = [];
         app.smPanelState.inbox = null; modal.classList.add('hidden');
         document.documentElement.dataset.theme = 'business'; delete window.acceptanceFixture;
@@ -502,6 +516,25 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
         `expanded details ${viewport}px: ${JSON.stringify(row)}`);
     }
     await capture(`acceptance-details-${viewport}`);
+    await evaluate(`(async () => {
+      const { app, check, card, disclosure } = acceptanceFixture;
+      acceptanceFixture.denyClipboard();
+      const raw = disclosure('查看验收原文');
+      raw.querySelector('button[aria-label="复制当前验收说明"]').click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      check(raw.textContent.includes('复制失败，请选中文本手动复制') && !acceptanceFixture.legacyCopyAttempts,
+        'strict source copy never reports success via the normalizing legacy path');
+      const old = disclosure('阅读最近一轮说明').querySelector('summary');
+      const key = old.dataset.inboxFocus;
+      old.focus();
+      acceptanceFixture.appendReview();
+      document.getElementById('sm-ledger-refresh-btn').click();
+      await app.smPanelState.loadPromise;
+      const moved = [...card('accepted').querySelectorAll('summary')].find((node) => node.dataset.inboxFocus === key);
+      check(moved && moved === document.activeElement && moved.parentElement.open
+        && !disclosure('阅读最近一轮说明').open && acceptanceFixture.reads === 2,
+        'a newer verdict does not steal focus or expanded state from the previous round');
+    })()`);
   } finally {
     await evaluate('acceptanceFixture.clear()');
   }

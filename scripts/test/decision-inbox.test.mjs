@@ -90,6 +90,37 @@ test('focused inbox follows the backend bucket and never labels archived escalat
   }
 });
 
+test('explicit stop and ordinary follow-up are not execution failure or rework', () => {
+  const { list, inbox } = makeInbox();
+  for (const [status, verificationStatus, bucket, expected, unrelated] of [
+    ['failed', 'stopped', 'completed_digest', /验收已停止/, /执行失败/],
+    ['running', 'pending_delivery', 'in_flight', /等待新的交付/, /返工/],
+  ]) {
+    const order = { roomId: 'sm', workOrderId: verificationStatus, status, verificationStatus, bucket };
+    inbox.render([order], { focusWorkOrderId: order.workOrderId });
+    const details = openSection(list.children[0], '查看验收详情');
+    assert.match(details.textContent, expected);
+    assert.doesNotMatch(details.textContent, unrelated);
+  }
+});
+
+test('a later dispatch failure is not part of an older verifier round', () => {
+  const { list, inbox } = makeInbox();
+  const at = '2026-12-14T03:00:00Z';
+  const review = '本轮说明还没有给出。';
+  const failure = '后来无法启动返工。';
+  inbox.render([{
+    roomId: 'sm', workOrderId: 'rework-dispatch', status: 'failed', bucket: 'in_flight', triageState: 'needs_lead_triage',
+    verificationStatus: 'needs_lead_triage', verifiedAt: at, verificationRunId: 'example-run',
+    verificationEvidence: `${review}\n${failure}`,
+    verificationHistory: [{ verdict: 'rejected', evidence: review, at, verificationRunId: 'example-run' }],
+  }]);
+  const acceptance = openSection(list.children[0], '查看验收详情');
+  const rounds = acceptance.children.find((child) => child.children[0]?.textContent === '验收经过');
+  assert.match(openSection(rounds, '阅读当前验收说明').textContent, new RegExp(failure));
+  assert.doesNotMatch(openSection(rounds, '阅读最近一轮说明').textContent, new RegExp(failure));
+});
+
 test('every backend decision brief is accepted intact by the browser projection', () => {
   for (const order of [
     { status: 'failed', error: 'Timed out after 2400s', targetDisplayName: '家里的 Copilot' },

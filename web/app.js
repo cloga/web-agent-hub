@@ -7516,7 +7516,7 @@
     syncActiveTurnRailTick();
   }
 
-  async function copyRawText(text) {
+  async function copyRawText(text, { exact = false } = {}) {
     const payload = String(text || '');
     if (!payload) return false;
     try {
@@ -7525,6 +7525,7 @@
         return true;
       }
     } catch {}
+    if (exact) return false;
     try {
       const ta = document.createElement('textarea');
       ta.value = payload;
@@ -8671,7 +8672,7 @@
       smPanelState.inbox = new window.DecisionInbox({
         tabs: els.smLedgerFilters, list: els.smLedgerList, api,
         renderMarkdown: (target, text) => renderMarkdownToElement(target, text, [], { readOnly: true, lightweightCode: true }),
-        copyText: copyRawText,
+        copyText: (text) => copyRawText(text, { exact: true }),
         getMemberId: () => state.member && state.member.memberId,
         chatRetry: prepareSuperMasterDecisionRetry,
         openIssue: smPanelState.issueLedger && ((order) => smPanelState.issueLedger.openOrder(order)),

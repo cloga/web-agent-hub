@@ -9,7 +9,7 @@
   const STATUS = {
     running: '执行中', queued: '排队中', preparing: '准备中', retrying: '重试中',
     pending_verification: '待并行验收', verifying: '并行验收中', reworking: '自动返工中',
-    pending_delivery: '返工执行中', verified: '验收通过', escalated: '需要拍板',
+    pending_delivery: '待新交付', verified: '验收通过', escalated: '需要拍板',
     rejected: '验收驳回', completed: '已交付 · 未验收', blocked: '执行阻塞', failed: '执行失败',
     stopped: '已停止', cancelled: '已取消', canceled: '已取消', timed_out: '执行超时', offline: '节点离线',
     done: '已交付 · 未验收', partial: '部分交付', error: '执行失败',
@@ -166,9 +166,12 @@
         return ['系统正在排查，尚无验收结论。', reason ? `排查记录：「${reason}」` : '当前记录未说明具体原因。',
           '由系统查明原因；当前不需要你批准，也未确认会重跑。'];
       }
-      if (order.verificationReworkPending || ['reworking', 'pending_delivery'].includes(order.verificationStatus)) {
+      if (order.verificationReworkPending || order.verificationStatus === 'reworking') {
         return [order.verificationReworkPending ? '返工待处理，尚未通过验收。' : '返工处理中，尚未通过验收。',
           '已有返工安排，但还没有新的验收结论。', '由执行方处理返工；当前不需要你拍板。'];
+      }
+      if (order.verificationStatus === 'pending_delivery') {
+        return ['等待新的交付。', '这次交付还没有新的验收结论。', '由执行方处理；当前不需要你拍板。'];
       }
       if (['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)) {
         return [order.verificationStatus === 'verifying' ? '正在验收，尚无结论。' : '等待验收。',
@@ -182,6 +185,9 @@
       return ['尚无可确认的当前结论。', '当前记录未说明推进到哪一步。', '暂无已确认的接手方或需要你处理的操作。'];
     }
 
+    if (order.verificationStatus === 'stopped') {
+      return ['验收已停止，未确认通过。', '本次验收未继续，不等于验收驳回。', '本单当前无需操作；可按需查阅留存记录。'];
+    }
     if (order.humanResolvedAt || ['stale', 'superseded'].includes(order.autoArchivedReason) || order.supersededByWorkOrderId || order.supersededBy) {
       const verified = order.verificationStatus === 'verified';
       return [
@@ -461,8 +467,9 @@
       const history = (Array.isArray(order.verificationHistory) ? order.verificationHistory : []).filter(Boolean).reverse();
       const latest = history[0];
       const evidence = order.verificationEvidence || '';
-      const sameReview = evidence && latest?.evidence && latest.at && latest.at === order.verifiedAt
-        && evidence.startsWith(latest.evidence);
+      const sameReview = Boolean(latest?.evidence && latest.at && latest.at === order.verifiedAt
+        && latest.verdict === order.verificationStatus && latest.verificationRunId && latest.verificationRunId === order.verificationRunId
+        && latest.evidence === evidence.slice(0, 600));
       const rounds = element('section', 'inbox-review');
       rounds.append(element('h5', 'inbox-evidence-heading', '验收经过'));
       const currentNotice = evidence && previewNotice(evidence, 2000);
@@ -471,6 +478,11 @@
         rounds.append(this.disclosure(key, 'current', '阅读当前验收说明', (details) => this.readable(details, evidence)));
       }
       if (latest) {
+        const roundKey = (entry) => {
+          const at = entry.at || entry.createdAt;
+          return JSON.stringify(['round', entry.verificationRunId, at, entry.attempt, at || entry.verificationRunId
+            ? null : history.length - history.indexOf(entry)]);
+        };
         const labelFor = (entry) => `${REVIEW_RESULTS.get(entry.verdict || entry.status) || '结果未确认'} · ${reviewTime(entry)}`;
         const review = (details, entry, text, isCurrent = false) => {
           if (entry.reason && entry.reason !== text) this.readable(details, entry.reason);
@@ -484,14 +496,13 @@
         if (reason && !values.some((value) => value.includes(`「${reason}」`))) {
           rounds.append(element('p', 'inbox-preview-note', `本轮记录：「${reason}」`));
         }
-        rounds.append(this.disclosure(key, 'latest', '阅读最近一轮说明', (details) => {
+        rounds.append(this.disclosure(key, roundKey(latest), '阅读最近一轮说明', (details) => {
           review(details, latest, sameReview ? evidence : latest.evidence || '', sameReview);
         }));
         if (history.length > 1) {
           rounds.append(element('h5', 'inbox-evidence-heading', '过往验收'));
-          for (const [index, entry] of history.slice(1).entries()) {
-            const id = JSON.stringify(['round', entry.verificationRunId, entry.at || entry.createdAt, entry.attempt ?? (history.length - index)]);
-            rounds.append(this.disclosure(key, id, labelFor(entry), (details) => review(details, entry, entry.evidence || '')));
+          for (const entry of history.slice(1)) {
+            rounds.append(this.disclosure(key, roundKey(entry), labelFor(entry), (details) => review(details, entry, entry.evidence || '')));
           }
         }
       } else if (!evidence) {
