@@ -273,10 +273,15 @@ The dispatched event includes `timeoutMs` and `deadlineAt`.
 
 Poll `GET /api/super-master/runs/{runId}` with the same member's credentials,
 an owner cookie, or the originating Super Master host token. Polls finalize
-completed or expired runs and upsert one collaboration card per run. Late
+completed or expired runs and upsert one stored chat message per run. Late
 authenticated target replies replace timeouts, recompute status, refresh the
-stored card and broadcast the new summary; the browser replaces only that card,
-preserving its expanded state. Poll/reply mutations use optimistic concurrency.
+stored message and broadcast the new summary. The browser groups consecutive
+batches from the same session and turn into one collapsed disclosure. Legacy
+receipts without a turn can group only while adjacent and without conflicting
+turns. Summary counts are per check (a source can be checked in multiple
+batches), and the expanded card lists distinct identified sources and each
+batch's original receipts and links. Late updates preserve the open card.
+Poll/reply mutations use optimistic concurrency.
 This cloud-only change does not upgrade either host adapter: legacy callers keep
 the synchronous path; host-side async polling and runtime deadline enforcement
 are a separate rollout.
