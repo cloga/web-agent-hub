@@ -8323,6 +8323,7 @@
   });
 
   const SM_EFFORT_TIER_TEXT = Object.freeze({
+    max: '最高',
     xhigh: '极高',
     high: '高',
     medium: '中',
@@ -8355,14 +8356,18 @@
   }
 
   function buildReplyProvenance(message) {
-    const footer = document.createElement('div');
+    const footer = document.createElement('details');
     footer.className = 'reply-provenance';
+    const summary = document.createElement('summary');
+    summary.className = 'reply-provenance-summary';
+    summary.title = '回复执行详情';
+    footer.appendChild(summary);
     const append = (text, title, className = '') => {
       const item = document.createElement('span');
       if (className) item.className = className;
       item.textContent = text;
       item.title = title;
-      footer.appendChild(item);
+      summary.appendChild(item);
     };
     const node = /^node-[a-f0-9]{10}$/.test(message.executionNode) ? message.executionNode : '';
     append(node || '节点未记录', '本条回复的执行节点（会话内代号）');
@@ -8381,15 +8386,18 @@
       append(requested ? `请求 ${requested}（未确认）` : '模型未确认', '未收到生成本条回复的模型');
     }
 
-    const meta = message.reasoningMeta;
+    const meta = node ? message.reasoningMeta : null;
     const effort = meta?.requestedEffort;
-    const badge = node && meta?.effortReported === true && formatReasoningBadge(meta);
-    if (node && meta?.effortFallback === true) {
+    const reportedEffort = meta?.effortReported === true && meta?.effortFallback !== true
+      ? meta.effectiveEffort : '';
+    const effortLabel = (value) => Object.hasOwn(SM_EFFORT_TIER_TEXT, value) ? SM_EFFORT_TIER_TEXT[value] : '';
+    const badge = effortLabel(reportedEffort) && formatReasoningBadge(meta);
+    if (meta?.effortFallback === true) {
       append('推理已降级', 'SDK 未接受请求档位；回退后的实际档位未上报', 'msg-reasoning-meta');
     } else if (badge) {
       append(badge.text, `SDK 接受的本轮推理档位：${SM_EFFORT_TIER_TEXT[meta.effectiveEffort]}`, 'msg-reasoning-meta');
     } else {
-      const label = Object.hasOwn(SM_EFFORT_TIER_TEXT, effort) && SM_EFFORT_TIER_TEXT[effort];
+      const label = effortLabel(effort);
       append(label ? `请求推理 ${label}（未确认）` : '推理未确认', '未收到本轮推理档位', 'msg-reasoning-meta');
     }
 
@@ -8397,6 +8405,31 @@
     const duration = Number.isFinite(ms) && ms >= 0 && ms <= 86400000
       ? (ms < 60000 ? `${Math.round(ms / 1000)}s` : formatTurnDuration(ms, { live: false })) : '';
     append(duration || '耗时未记录', duration ? `本轮执行耗时 ${duration}` : '未收到本轮执行耗时', 'turn-duration-meta');
+
+    const measured = (value, limit) => Number.isInteger(value) && value >= 0 && value <= limit;
+    const policy = (value) => Object.hasOwn(SM_REASONING_LABELS, value) ? SM_REASONING_LABELS[value] : '';
+    const fields = [
+      ['执行节点', node || '未记录'],
+      ['实际模型', actual || '未确认'],
+      ['请求模型', requested],
+      ['推理策略', policy(meta?.policyMode || meta?.selectedMode)],
+      ['请求档位', effortLabel(effort)],
+      ['生效档位', effortLabel(reportedEffort) || (meta?.effortFallback ? '已降级，档位未知' : '未确认')],
+      ['首字延迟', measured(meta?.ttftMs, 86400000) ? `${meta.ttftMs} ms` : ''],
+      ['实际耗时', measured(ms, 86400000) ? `${ms} ms` : ''],
+      ['工具调用数', measured(meta?.toolCalls, 10000) ? String(meta.toolCalls) : ''],
+    ];
+    const list = document.createElement('dl');
+    list.className = 'reply-provenance-fields';
+    for (const [label, value] of fields) {
+      if (!value) continue;
+      const term = document.createElement('dt');
+      const description = document.createElement('dd');
+      term.textContent = label;
+      description.textContent = value;
+      list.append(term, description);
+    }
+    footer.appendChild(list);
     return footer;
   }
 

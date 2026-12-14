@@ -211,6 +211,29 @@ test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist field
   assert.equal(serialized.includes('SECRET_'), false);
 });
 
+test('message reasoning preserves requests and confirmed reports without inferring effective effort or zero counts', () => {
+  const routing = { policyMode: 'adaptive', selectedMode: 'adaptive', requestedEffort: 'high' };
+  const unknown = buildMessageReasoningMeta({
+    routing, turnTelemetry: { requestedEffort: 'high', effectiveEffort: 'high', toolCalls: null, ttftMs: null },
+  });
+  assert.equal(unknown.requestedEffort, 'high');
+  assert.equal(unknown.effectiveEffort, undefined);
+  assert.equal(unknown.ttftMs, undefined);
+  assert.equal(unknown.toolCalls, undefined);
+  const confirmed = buildMessageReasoningMeta({
+    routing, turnTelemetry: { effectiveEffort: 'high', effortReported: true, toolCalls: 0, toolCountsReported: true, ttftMs: 125 },
+  });
+  assert.equal(confirmed.effectiveEffort, 'high');
+  assert.equal(confirmed.effortReported, true);
+  assert.equal(confirmed.toolCalls, 0);
+  assert.equal(confirmed.ttftMs, 125);
+  const fallback = buildMessageReasoningMeta({
+    routing, turnTelemetry: { effectiveEffort: 'auto', effortReported: true, effortFallback: true },
+  });
+  assert.equal(fallback.effectiveEffort, undefined);
+  assert.equal(fallback.effortFallback, true);
+});
+
 test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned signals and shadow disagreement', () => {
   const t0 = Date.parse('2026-12-14T00:00:00Z');
   const messages = [
@@ -404,6 +427,7 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
         requestedEffort: 'xhigh',
         effectiveEffort: 'xhigh',
         effortReported: true,
+        toolCountsReported: true,
         effortFallback: false,
         delegatedMaxEffort: 'high',
       },

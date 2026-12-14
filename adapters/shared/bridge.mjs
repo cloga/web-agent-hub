@@ -4509,15 +4509,18 @@ export class WebAgentHubBridge {
       const fallbackTtftMs = firstDeltaAt === null
         ? null
         : Math.max(0, Math.round(firstDeltaAt - (activeState.startedAt || startedAt)));
+      const effortReported = this.adapterType === 'copilot-cli' && rawTel?.effortReported === true
+        && rawTel.effortFallback !== true && Object.hasOwn(effortRank, rawTel.effectiveEffort);
+      const toolCounts = Object.fromEntries(['toolCalls', 'toolFailures'].flatMap((key) =>
+        Number.isInteger(rawTel?.[key]) && rawTel[key] >= 0 && rawTel[key] <= 10000 ? [[key, rawTel[key]]] : []));
       const turnTelemetry = {
         ttftMs: rawTel && Number.isFinite(rawTel.ttftMs) ? Math.max(0, Math.round(rawTel.ttftMs)) : fallbackTtftMs,
         durationMs: rawTel && Number.isFinite(rawTel.durationMs) ? Math.max(0, Math.round(rawTel.durationMs)) : durationMs,
-        toolCalls: rawTel && Number.isFinite(rawTel.toolCalls) ? Math.max(0, Math.round(rawTel.toolCalls)) : 0,
-        toolFailures: rawTel && Number.isFinite(rawTel.toolFailures) ? Math.max(0, Math.round(rawTel.toolFailures)) : 0,
-        requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
-        effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
+        ...(Object.keys(toolCounts).length ? { ...toolCounts, toolCountsReported: true } : {}),
+        ...(reasoningEffort || rawTel?.requestedEffort
+          ? { requestedEffort: reasoningEffort || rawTel.requestedEffort } : {}),
+        ...(effortReported ? { effectiveEffort: rawTel.effectiveEffort, effortReported } : {}),
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
-        ...(rawTel?.effortReported === true ? { effortReported: true } : {}),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
       };
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)

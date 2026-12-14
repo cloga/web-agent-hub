@@ -1245,10 +1245,6 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const directReasoningMeta = directReply
     ? buildMessageReasoningMeta({ turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs })
     : null;
-  if (directReasoningMeta && body.turnTelemetry?.effortReported === true
-    && CONCRETE_REASONING_EFFORTS.includes(body.turnTelemetry.effectiveEffort)) {
-    directReasoningMeta.effortReported = true;
-  }
   const entry = {
     messageId: isRoom ? body.messageId : messageId,
     turnId: body.turnId,
@@ -1307,7 +1303,6 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           fallbackDurationMs: durationMs,
         })
         : null;
-      if (reasoningMeta && directReasoningMeta?.effortReported === true) reasoningMeta.effortReported = true;
       const entryToSave = reasoningMeta ? { ...entry, reasoningMeta } : entry;
       const saved = persistedMessage || await store.appendMessage(sessionId, entryToSave);
       for (const id of steeredTurnIds) {

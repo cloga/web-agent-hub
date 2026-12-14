@@ -192,10 +192,8 @@ function resolveDerivedRoleReasoningEffort(role, context = {}) {
 }
 
 function boundedInt(value, max = 86400000) {
-  if (value === null || value === undefined || value === '') return null;
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0 || n > max) return null;
-  return Math.round(n);
+  if (!Number.isFinite(value) || value < 0 || value > max) return null;
+  return Math.round(value);
 }
 
 function sanitizeTurnTelemetry(raw) {
@@ -214,6 +212,8 @@ function sanitizeTurnTelemetry(raw) {
   if (reqEffort) out.requestedEffort = reqEffort;
   const effEffort = normalizeSuperMasterEffort(raw.effectiveEffort);
   if (effEffort) out.effectiveEffort = effEffort;
+  if (raw.effortReported === true) out.effortReported = true;
+  if (raw.toolCountsReported === true) out.toolCountsReported = true;
   if (typeof raw.effortFallback === 'boolean') out.effortFallback = raw.effortFallback;
   const delEffort = normalizeConcreteEffort(raw.delegatedMaxEffort);
   if (delEffort) out.delegatedMaxEffort = delEffort;
@@ -243,18 +243,22 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
 
   if (safeTelemetry) {
     if (safeTelemetry.requestedEffort && !meta.requestedEffort) meta.requestedEffort = safeTelemetry.requestedEffort;
-    if (safeTelemetry.effectiveEffort) meta.effectiveEffort = safeTelemetry.effectiveEffort;
+    const confirmed = safeTelemetry.effortReported === true && safeTelemetry.effortFallback !== true
+      ? normalizeConcreteEffort(safeTelemetry.effectiveEffort) : '';
+    if (confirmed) {
+      meta.effectiveEffort = confirmed;
+      meta.effortReported = true;
+    }
     if (safeTelemetry.effortFallback === true) meta.effortFallback = true;
     if (safeTelemetry.ttftMs !== undefined) meta.ttftMs = safeTelemetry.ttftMs;
     if (safeTelemetry.durationMs !== undefined) meta.durationMs = safeTelemetry.durationMs;
-    if (safeTelemetry.toolCalls !== undefined) meta.toolCalls = safeTelemetry.toolCalls;
-    if (safeTelemetry.toolFailures !== undefined) meta.toolFailures = safeTelemetry.toolFailures;
+    if (safeTelemetry.toolCountsReported === true) {
+      if (safeTelemetry.toolCalls !== undefined) meta.toolCalls = safeTelemetry.toolCalls;
+      if (safeTelemetry.toolFailures !== undefined) meta.toolFailures = safeTelemetry.toolFailures;
+    }
     if (safeTelemetry.delegatedMaxEffort) meta.delegatedMaxEffort = safeTelemetry.delegatedMaxEffort;
   }
 
-  if (!meta.effectiveEffort) {
-    meta.effectiveEffort = meta.effortFallback ? 'auto' : (meta.requestedEffort || 'auto');
-  }
   if (meta.durationMs === undefined && fallbackDurationMs !== null) {
     const dur = boundedInt(fallbackDurationMs);
     if (dur !== null) meta.durationMs = dur;

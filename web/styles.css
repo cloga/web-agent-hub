@@ -5706,18 +5706,43 @@ body.msg-sheet-open {
 }
 
 .reply-provenance {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 6px;
-  max-width: 100%;
   min-width: 0;
+  max-width: 100%;
   color: var(--text-muted);
   font-size: 11px;
   line-height: 1.5;
 }
 
-.reply-provenance > span {
+.reply-provenance-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+  min-height: 32px;
+  align-content: center;
+  cursor: pointer;
+  list-style: none;
+}
+
+.reply-provenance-summary::-webkit-details-marker {
+  display: none;
+}
+
+.reply-provenance-summary::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: rotate(45deg);
+}
+
+.reply-provenance[open] > summary::after {
+  transform: rotate(225deg);
+}
+
+.reply-provenance-summary > span {
   display: inline;
   min-width: 0;
   max-width: 100%;
@@ -5728,9 +5753,21 @@ body.msg-sheet-open {
   overflow-wrap: anywhere;
 }
 
-.reply-provenance > span + span::before {
+.reply-provenance-summary > span + span::before {
   content: "·";
   margin-right: 6px;
+}
+
+.reply-provenance-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 10px;
+  margin: 0 0 4px;
+}
+
+.reply-provenance-fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .composer-mode-option svg {

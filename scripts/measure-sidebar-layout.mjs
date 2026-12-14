@@ -353,9 +353,8 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       results.push(metrics);
     }
     if (verifyPage) {
-      await verifyPage(evaluate);
       // Completion replaces the session list; run after the sidebar's CDP node probes.
-      for (const [viewport, touch] of [[390, true], [1280, false]]) {
+      for (const [viewport, touch] of [[360, true], [390, true], [1280, false]]) {
         await send('Emulation.setDeviceMetricsOverride', { width: viewport, height: 900, deviceScaleFactor: 1, mobile: touch });
         await send('Emulation.setTouchEmulationEnabled', { enabled: touch });
         await evaluate(`document.querySelector('.sidebar').classList.remove('open')`);
@@ -371,7 +370,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
               const reply = { messageId: 'reply', turnId, role: 'assistant', content: 'Fixture reply',
                 executionNode: 'node-0123456789', modelConfirmed: true, effectiveModel: 'gpt-6.3-astra',
                 requestedModel: 'auto', reasoningMeta: { requestedEffort: 'high', effectiveEffort: 'high',
-                  effortReported: true, selectedMode: 'adaptive' }, durationMs: 32000 };
+                  effortReported: true, selectedMode: 'adaptive', ttftMs: 125, toolCalls: 0 }, durationMs: 32000 };
               const history = [reply, { messageId: 'unconfirmed', role: 'assistant', content: 'Unconfirmed reply',
                 requestedModel: 'gpt-5.5', executionNode: 'node-abcdef0123', modelConfirmed: false,
                 reasoningMeta: { requestedEffort: 'xhigh', effortFallback: true }
@@ -382,20 +381,17 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
                 pendingApproval: null, pendingQuestion: null, member: null, selectedModel: 'do-not-show' });
               state.sessionStreams.clear();
               state.messagePaging.viewingOlder = false;
-              const read = () => structuredClone(history);
-              let delivered;
-              const completion = new Promise((resolve) => { delivered = resolve; });
               window.fetch = async (url) => {
                 const isHistory = String(url).includes('/messages?');
-                if (isHistory) delivered();
-                return { ok: true, json: async () => isHistory ? { messages: read() } : {} };
+                return { ok: true, json: async () => isHistory ? { messages: structuredClone(history) } : {} };
               };
               upsertSessionStream(sessionId, () => ({ turnId, text: 'Fixture', startedAt: Date.now() - 30000 }));
               renderMessages();
               handleHubEvent({ type: 'turn.done', sessionId, turnId, hostId: 'current-node',
                 payload: { executionNode: 'node-badbad1234', effectiveModel: 'do-not-show' } });
-              await Promise.race([completion, new Promise((_, reject) => setTimeout(() => reject(new Error('Missing history fetch')), 2000))]);
-              await new Promise((resolve) => setTimeout(resolve, 50));
+              for (let i = 0; i < 100 && !state.messages.some((message) => message.messageId === 'reply'); i++) {
+                await Promise.resolve();
+              }
               const inspect = () => [...document.querySelectorAll('.reply-provenance')].map((footer) => {
                 const row = footer.closest('.msg-row');
                 const actions = row.querySelector('.msg-actions');
@@ -403,12 +399,21 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
                 check(actions.getBoundingClientRect().bottom <= footer.getBoundingClientRect().top + 1, 'footer overlaps actions');
                 check(row.querySelectorAll('.turn-duration-meta, .msg-reasoning-meta').length === 2, 'duplicate metadata');
                 check(footer.scrollWidth <= footer.clientWidth + 1 && footer.getBoundingClientRect().right <= innerWidth + 1, 'footer overflow');
-                return [...footer.children].map((node) => node.textContent);
+                return [...footer.querySelector('summary').children].map((node) => node.textContent);
               });
               const live = inspect();
               check(JSON.stringify(live[0]) === JSON.stringify(['node-0123456789', 'GPT-6.3 Astra', '⚡ 高', '32s']), 'unexpected metadata order or values');
               check(live[1]?.[1].includes('未确认') && live[1]?.[2] === '推理已降级', 'request/downgrade not distinguished');
               check(live[2]?.[0] === '节点未记录' && live[2]?.[1] === '模型未确认' && live[2]?.[3] === '耗时未记录', 'legacy metadata guessed');
+              const [detail, downgraded, legacy] = document.querySelectorAll('.reply-provenance');
+              check(!detail.open, 'details must start collapsed');
+              detail.querySelector('summary').click();
+              check(detail.open, 'click did not expand the details');
+              const fields = detail.querySelector('dl');
+              check(fields.textContent === '执行节点node-0123456789实际模型GPT-6.3 Astra请求模型auto推理策略⚡ 动态请求档位高生效档位高首字延迟125 ms实际耗时32000 ms工具调用数0', 'incorrect expanded fields');
+              check(fields.scrollWidth <= fields.clientWidth + 1, 'expanded details overflow');
+              check(!downgraded.querySelector('dl').textContent.includes('工具调用数'), 'guessed runner tool count');
+              check(!legacy.querySelector('dl').textContent.includes('do-not-show'), 'legacy actual model guessed');
               if (!isSuperMaster) {
                 handleHubEvent({ type: 'session.history', sessionId, payload: { messages: [{ ...reply,
                   executionNode: 'node-badbad1234', effectiveModel: 'do-not-show', durationMs: 0 }] } });
@@ -426,11 +431,25 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
             }
           } finally { window.fetch = originalFetch; }
         })()`);
+        assert.equal(await evaluate(`(() => {
+          const detail = document.querySelector('.reply-provenance');
+          detail.open = false;
+          const summary = detail.querySelector('summary');
+          summary.focus();
+          return document.activeElement === summary;
+        })()`), true, `${viewport}px reply provenance summary must take focus.`);
+        await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', text: ' ', windowsVirtualKeyCode: 32 });
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+        assert.equal(await evaluate(`document.querySelector('.reply-provenance').open`), true,
+          `${viewport}px reply provenance must open with the keyboard.`);
         console.log(`[verify-web-mobile] Reply provenance verified at ${viewport}px: single chat and Super Master, completion and reload.`);
         if (artifactDir) {
           const screenshot = await send('Page.captureScreenshot', { format: 'png' });
           fs.writeFileSync(path.join(artifactDir, `reply-provenance-${viewport}.png`), Buffer.from(screenshot.data, 'base64'));
         }
+        await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 900, deviceScaleFactor: 1, mobile: true });
+        await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+        await verifyPage(evaluate);
       }
     }
     return results;

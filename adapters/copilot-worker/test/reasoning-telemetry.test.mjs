@@ -112,6 +112,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
           toolFailures: 0,
           requestedEffort: 'high',
           effectiveEffort: 'high',
+          effortReported: true,
           effortFallback: false,
         },
       };
@@ -121,6 +122,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   const bridge = new WebAgentHubBridge({
     hubUrl: 'https://hub.example.test',
     hostId: 'h1',
+    adapterType: 'copilot-cli',
     hostToken: 'tok-test',
     workspacesMap: { owner: os.tmpdir() },
     runner,
@@ -155,6 +157,8 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   assert.equal(msgTel.toolFailures, 0);
   assert.equal(msgTel.requestedEffort, 'high');
   assert.equal(msgTel.effectiveEffort, 'high');
+  assert.equal(msgTel.effortReported, true);
+  assert.equal(msgTel.toolCountsReported, true);
   assert.equal(msgTel.effortFallback, false);
   assert.equal(msgTel.delegatedMaxEffort, 'xhigh');
   assert.equal(JSON.stringify(msgTel).includes('SECRET_'), false);
@@ -162,4 +166,22 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   const doneEvt = published.find((e) => e.type === 'turn.done');
   assert.ok(doneEvt?.payload?.turnTelemetry, 'turn.done must include turnTelemetry');
   assert.equal(doneEvt.payload.turnTelemetry.delegatedMaxEffort, 'xhigh');
+
+  bridge.adapterType = 'dsh';
+  runner.runTurn = async ({ onTool, onDelta }) => {
+    onTool('Working');
+    onDelta('DSH reply');
+    return { text: 'DSH reply', telemetry: { effectiveEffort: 'high' } };
+  };
+  await bridge._executeTurn({
+    sessionId: 'sm-1', turnId: 't-dsh',
+    payload: { prompt: 'DSH fixture', reasoningEffort: 'high', isSuperMaster: true,
+      member: { memberId: 'm1', role: 'owner', workspaceKey: 'owner' } },
+  }, { startedAt: Date.now(), text: '', steeredTurnIds: [] }, new AbortController());
+  const dsh = persisted[1].turnTelemetry;
+  assert.equal(dsh.requestedEffort, 'high');
+  assert.equal(dsh.effectiveEffort, undefined);
+  assert.equal(dsh.effortReported, undefined);
+  assert.equal(dsh.toolCalls, undefined);
+  assert.deepEqual(published.find((e) => e.type === 'turn.done' && e.turnId === 't-dsh').payload.turnTelemetry, dsh);
 });
