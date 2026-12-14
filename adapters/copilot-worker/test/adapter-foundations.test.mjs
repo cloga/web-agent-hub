@@ -940,7 +940,7 @@ test('managed clone passes resolved Git executable to asynchronous execution', a
     },
   });
 
-  await test('GitHub HTTPS without gh and GitHub SSH without a verified owner warn', async (t) => {
+  await test('GitHub HTTPS without installed or authenticated gh and GitHub SSH without a verified owner warn', async (t) => {
     const dir = temporary(t);
     for (const remote of ['https://github.com/example-owner/web-agent-hub.git', 'git@github.com:example-owner/web-agent-hub.git', 'ssh://git@github.com/example-owner/web-agent-hub.git', '']) {
       for (const missing of [true, false]) {
@@ -949,7 +949,7 @@ test('managed clone passes resolved Git executable to asynchronous execution', a
           execFileSyncImpl(binary, args) {
             if (binary === 'gh') {
               if (missing) throw Object.assign(new Error('missing gh'), { code: 'ENOENT' });
-              return '';
+              throw Object.assign(new Error('not logged in'), { code: 1, stderr: ghLoggedOut });
             }
             const command = args.slice(2).join(' ');
             if (command === 'rev-parse --is-inside-work-tree') return 'true';
