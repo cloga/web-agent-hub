@@ -1220,10 +1220,11 @@ class MemoryStore {
     throw new Error('Concurrent work order update conflict exceeded retries.');
   }
 
-  async appendMessage(sessionId, message) {
+  async appendMessage(sessionId, message, { insertOnly = false } = {}) {
     const list = this.messages.get(sessionId) || [];
     const messageId = message.messageId || `m_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const existingIdx = list.findIndex((m) => m.messageId === messageId);
+    if (insertOnly && existingIdx >= 0) return { ...list[existingIdx] };
     const existingSeq = existingIdx >= 0 && Number.isInteger(list[existingIdx].seq) && list[existingIdx].seq > 0
       ? list[existingIdx].seq
       : 0;
@@ -1257,6 +1258,7 @@ class MemoryStore {
       ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
       ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
       ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
+      ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
       ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
       ...(message.compactMeta ? { compactMeta: { runnerEpoch: message.compactMeta.runnerEpoch } } : {}),
@@ -2875,7 +2877,7 @@ class AzureStorageStore {
     throw new Error('Concurrent work order update conflict exceeded retries.');
   }
 
-  async appendMessage(sessionId, message) {
+  async appendMessage(sessionId, message, { insertOnly = false } = {}) {
     await this._ensureInit();
     await this._ensureMessagePageSession(sessionId);
     const createdAt = message.createdAt || new Date().toISOString();
@@ -2923,6 +2925,7 @@ class AzureStorageStore {
       ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
       ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
       ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
+      ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
       ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
       ...(message.compactMeta ? { compactMeta: { runnerEpoch: message.compactMeta.runnerEpoch } } : {}),
@@ -2948,7 +2951,8 @@ class AzureStorageStore {
         : {}),
       createdAt,
     };
-    const rowKey = `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
+    const rowKey = insertOnly ? `once_${messageId}`
+      : `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
     const serialized = JSON.stringify(entry);
     const packed = packMessagePayloadForTable(serialized);
     const entity = {
@@ -2960,7 +2964,7 @@ class AzureStorageStore {
       ...packed.fields,
     };
     if (packed.mode === 'blob') {
-      const blobKey = `messages/${sanitizeId(sessionId)}/${messageId}.json`;
+      const blobKey = `messages/${sanitizeId(sessionId)}/${messageId}${insertOnly ? `_${seq}` : ''}.json`;
       const buf = Buffer.from(serialized, 'utf8');
       const client = this.blobContainer.getBlockBlobClient(blobKey);
       await client.uploadData(buf, {
@@ -2969,12 +2973,24 @@ class AzureStorageStore {
       entity.payloadBlobKey = blobKey;
     }
     let replaced = false;
-    if (message.messageId && typeof this.messagesTable.getEntity === 'function') {
+    if (!insertOnly && message.messageId && typeof this.messagesTable.getEntity === 'function') {
       try { await this.messagesTable.getEntity(entity.partitionKey, rowKey); replaced = true; } catch (error) {
         if (error.statusCode !== 404) throw error;
       }
     }
-    await this.messagesTable.upsertEntity(entity, 'Replace');
+    if (insertOnly) {
+      try {
+        await this.messagesTable.createEntity(entity);
+      } catch (error) {
+        if (error.statusCode !== 409) throw error;
+        if (entity.payloadBlobKey) {
+          await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+        }
+        const existing = await this.getMessage(sessionId, messageId);
+        if (!existing) throw error;
+        return existing;
+      }
+    } else await this.messagesTable.upsertEntity(entity, 'Replace');
     if (!replaced) await this.mutateSession(sessionId, (latest) => ({ patch: {
       ...(Number.isInteger(latest.messageCount) ? { messageCount: latest.messageCount + 1 } : {}),
       ...contextPressurePatch(latest, entry),

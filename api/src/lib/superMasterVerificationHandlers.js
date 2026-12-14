@@ -46,7 +46,8 @@ const {
   archiveVerifierSession,
 } = require('./superMasterVerifier');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
-const { summarizeWorkOrder } = require('./workOrders');
+const { summarizeWorkOrder, deliveryAppends, latestDeliveryAppend } = require('./workOrders');
+const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
@@ -61,7 +62,7 @@ const {
 
 const serialDeliveryParts = (order) => [
   Number(order.batchAttempt || 1),
-  (order.appends || []).filter((append) => ['completed', 'blocked', 'failed'].includes(append.status)).length,
+  deliveryAppends(order.appends).length,
 ];
 
 async function loadSuperMasterPolicy(store, member) {
@@ -240,6 +241,7 @@ function createSuperMasterVerificationHandlers({
     if (workOrder?.workOrderId) workOrder = await store.getWorkOrder(roomId, workOrder.workOrderId);
     if (opts.preparationGuard && !opts.preparationGuard(workOrder)) return { workOrder };
     if (!workOrder || workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
+    if (workOrder.verificationStatus === 'verified') return null;
     if (hasAutonomyExhaustionSignal(workOrder)) {
       return { workOrder: await routeTriage(store, workOrder, 'autonomy-exhaustion',
         '前置自治恢复预算已用完，需排查或改派。', hasAutonomyExhaustionSignal,
@@ -312,7 +314,7 @@ function createSuperMasterVerificationHandlers({
     const failureStatuses = ['failed', 'offline', 'error', 'blocked'];
     const executionFailed = (order) => !['running', 'queued', 'retrying'].includes(order.status)
       && !order.appends?.some((append) => ['running', 'queued'].includes(append.status))
-      && (failureStatuses.includes(order.status) || failureStatuses.includes(order.appends?.at(-1)?.status));
+      && (failureStatuses.includes(order.status) || failureStatuses.includes(latestDeliveryAppend(order.appends)?.status));
     if (executionFailed(workOrder) && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行未完成，请核查失败节点和工作区。',
         (latest) => executionFailed(latest) && !latest.pendingHumanApproval && !latest.pendingApproval) };
@@ -326,7 +328,6 @@ function createSuperMasterVerificationHandlers({
         store, roomId, workOrder, smSession, policy, hosts, member,
         dispatch: (s, h, envelope, options) => dispatchTurnStartReliably(s, h, envelope, { ...options, requireDurability: true }), send: sendToGroup,
         wakeTriage: (order) => wakeTriage(store, order),
-        completedAppendIndex: Number(opts.completedAppendIndex || 0),
         preparationGuard: opts.preparationGuard,
       });
     }
@@ -374,8 +375,9 @@ function createSuperMasterVerificationHandlers({
     const primaryNode = primaryId ? nodes[primaryId] : null;
     const targetHostName = (primaryNode && (primaryNode.displayName || primaryNode.hostId)) || primaryId || '';
     const nodeName = targetHostName || '执行节点';
+    const deliveryAppend = latestDeliveryAppend(markedWo.appends);
     const rawDeliverySummary = String(
-      (opts.completedAppend && (opts.completedAppend.resultPreview || opts.completedAppend.error))
+      (deliveryAppend && (deliveryAppend.resultPreview || deliveryAppend.error))
       || (primaryNode && (primaryNode.latestAppendPreview || primaryNode.resultPreview || primaryNode.error))
       || '',
     ).trim();
@@ -403,6 +405,8 @@ function createSuperMasterVerificationHandlers({
       `- 执行节点：${nodeName}（${primaryId}）`,
       `- 当前累计驳回次数：${Number(markedWo.verificationAttempts || 0)} / ${MAX_VERIFICATION_REJECTIONS}`,
       `- 验收标准 (DoD)：\n${criteriaText}`,
+      ...(deliveryAppend?.execSessionId && deliveryAppend.content
+        ? [`- 本轮追加要求（待独立核验）：${deliveryAppend.content.slice(0, 3000)}`] : []),
       `- 节点交付摘要：${resultSnippet}`,
       '',
       '请立即执行验收闭环：',
@@ -410,7 +414,7 @@ function createSuperMasterVerificationHandlers({
       '2. 必须调用 verify_task 记录验收结论（verdict: "verified" / "rejected" / "escalated"），并将完整可核验证据（commit SHA / 测试结果 / 逐条 DoD 核对）写入 verify_task(evidence) 落盘到任务台账。',
       '3. 若验收不通过且未触发 2 次驳回熔断，调用 append_task 精准指出缺口要求返工；环境阻塞先用授权自愈或换健康节点，仅达熔断阈值或命中升级门禁时标记 escalated。',
       '4. 极简验收回执（聊天流禁刷屏）：',
-      '   - 验收通过（verified）：仅用 1 句话告知用户结果与可用时间（例如「✅『xxx』已验收通过并部署中，约 2 分钟后刷新可用。」），不罗列工单 ID、长串 SHA、逐条 DoD 或技术细节；',
+      '   - 验收通过（verified）：仅用 1 句话告知用户结果与已核实的交付阶段；PR 打开、合并和部署分别核实，不能由验收通过推断；',
       '   - 自动打回返工（rejected 且未熔断）：完成 verify_task + append_task 后只用半句话简报，不展开长文；',
       '   - needs_lead_triage、lead_triage_incomplete 与其他未被门禁批准的阻塞一律内部排查。只有 needs_human_decision 可报告人工边界。变更审批仅在命中真 L3 或显式 confirm 时请用户决策；deny 不得执行。',
     ].join('\n');
@@ -658,9 +662,15 @@ function createSuperMasterVerificationHandlers({
     const isStaleSerialTrigger = (order) => {
       if (!serialTrigger) return false;
       const parts = serialDeliveryParts(order);
-      return serialTrigger.roomId !== order.roomId || serialTrigger.workOrderId !== order.workOrderId
-        || (serialTrigger.deliveryKey ? serialTrigger.deliveryKey !== parts.join(':')
-          : serialTrigger.round !== parts[0] + parts[1] || Boolean(order.verificationNotifiedDeliveryKey));
+      if (serialTrigger.roomId !== order.roomId || serialTrigger.workOrderId !== order.workOrderId
+        || order.verificationStatus !== 'pending_verification' || ['running', 'queued', 'retrying'].includes(order.status)) return true;
+      const current = order.verificationSerial;
+      if (!current) return Boolean(serialTrigger.deliveryKey || order.verificationNotifiedDeliveryKey)
+        || serialTrigger.round !== parts[0] + parts[1];
+      return current.sessionId !== actor.superMasterSessionId
+        || !current.turnId || current.deliveryKey !== parts.join(':')
+        || serialTrigger.deliveryKey !== current.deliveryKey || order.verificationNotifiedDeliveryKey !== current.deliveryKey
+        || !(Date.parse(current.deadlineAt) > Date.now());
     };
     const staleSerialTrigger = { status: 409, code: 'STALE_VERIFICATION_RUN',
       error: 'This serial verification trigger no longer matches the current delivery.' };
@@ -811,6 +821,9 @@ function createSuperMasterVerificationHandlers({
           escalationMeta: null,
           ...routing,
           verifiedAt: nowIso,
+          ...(effectiveVerdict === 'verified' ? { acceptedDelivery: verifiedDelivery({
+            ...latest, verificationStatus: 'verified', verificationEvidence: evidence, verifiedAt: nowIso,
+          }) } : {}),
           ...(rootPivot ? { boundedPivot: rootPivot } : {}),
           ...(actor.verifierSession && effectiveVerdict === 'rejected' ? {
             verificationReworkPending: true, verificationReworkRunId: latest.verificationRunId,
