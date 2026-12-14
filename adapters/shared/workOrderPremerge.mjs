@@ -11,6 +11,7 @@ const SHA = /^[a-f0-9]{40}$/;
 const CLASSIFIER = 'scripts/agent-risk-tier.mjs';
 const GITHUB_ACTIONS_APP = 15368;
 const REQUIRED_JOBS = ['api-unit', 'adapters-guardrails', 'browser-ux-probes', 'browser-ux-auth', 'browser-ux-suites'];
+const PENDING_CHECK_STATUSES = new Set(['queued', 'in_progress', 'requested', 'waiting', 'pending']);
 const exec = promisify(execFile);
 const normalized = (dir) => process.platform === 'win32' ? dir.toLowerCase() : dir;
 const validId = id => Number.isSafeInteger(id) && id > 0;
@@ -34,18 +35,20 @@ function assertCurrentPr(identity, pr, main) {
     && main?.commit?.sha === baseSha && pr.base.sha === baseSha, 'Expected the exact open, non-draft same-repository PR targeting current main.');
 }
 
-async function successfulChecks(read, headSha) {
+async function successfulChecks(read, headSha, { allowPending = false } = {}) {
   const page = await read(`/commits/${headSha}/check-runs?per_page=100&filter=latest`);
   assert(Array.isArray(page?.check_runs) && page.total_count === page.check_runs.length, 'Incomplete GitHub check runs.');
+  let pending = false;
   const ids = REQUIRED_JOBS.map(name => {
     const matches = page.check_runs.filter(run => run?.name === name && run.app?.id === GITHUB_ACTIONS_APP);
     const [check] = matches;
-    assert(matches.length === 1 && validId(check.id) && check.head_sha === headSha
-      && check.status === 'completed' && check.conclusion === 'success', `Missing or unsuccessful exact-head Actions check: ${name}.`);
+    assert(matches.length === 1 && validId(check.id) && check.head_sha === headSha, `Missing or ambiguous exact-head Actions check: ${name}.`);
+    if (allowPending && PENDING_CHECK_STATUSES.has(check.status) && check.conclusion === null) pending = true;
+    else assert(check.status === 'completed' && check.conclusion === 'success', `Unsuccessful exact-head Actions check: ${name}.`);
     return check.id;
   });
   assert(new Set(ids).size === REQUIRED_JOBS.length, 'Duplicate GitHub check IDs.');
-  return ids;
+  return pending ? 'in_flight' : ids;
 }
 
 export async function executePremerge({ identity, read, classify, claim, squash }) {
@@ -60,7 +63,8 @@ export async function executePremerge({ identity, read, classify, claim, squash 
   const localTier = await classify();
   assert(localTier === riskTier && validTier(localTier)
     && (localTier !== 'L3' || approvedHeadSha === headSha), 'Risk tier or exact-head approval mismatch.');
-  const checks = await successfulChecks(read, headSha);
+  const checks = await successfulChecks(read, headSha, { allowPending: true });
+  if (checks === 'in_flight') return 'in_flight';
   assert(Array.isArray(ciCheckIds) && ciCheckIds.length === checks.length && checks.every(id => ciCheckIds.includes(id)),
     'GitHub checks changed since the approved delivery.');
   const authorization = await claim();

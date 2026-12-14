@@ -97,7 +97,7 @@ async function saveOutcome(store, order, commandId, failure) {
       verificationStatus: 'verified', verifiedAt: confirmed.mergedAt,
       premergeMerge: { id: commandId, status: 'merged' },
       deliveryEvidence: {
-        ...identity, state: 'merged', ...confirmed, commitSha: confirmed.mergeSha, ciStatus: 'passed',
+        ...identity, state: 'merged', deliveryKey: keyOf(latest), ...confirmed, commitSha: confirmed.mergeSha, ciStatus: 'passed',
         review: latest.premergeReview,
         merged: { status: 'confirmed', prNumber: identity.prNumber, sha: confirmed.mergeSha, verifiedAt: confirmed.mergedAt },
       },

@@ -94,6 +94,17 @@ test('host performs one exact-head squash only after live Actions checks and a s
   assert.deepEqual(pending.writes, []);
 });
 
+test('host keeps exact-head CI reruns in flight and never claims or merges while pending', async () => {
+  const checkRuns = [{ ...checks[0], id: 9, status: 'in_progress', conclusion: null }, ...checks.slice(1)];
+  const pending = fixture({ checkRuns });
+  assert.equal(await executePremerge(pending.args), 'in_flight');
+  assert.equal(pending.claims(), 0);
+  assert.deepEqual(pending.writes, []);
+  const failed = fixture({ checkRuns: [...checkRuns.slice(0, -1), { ...checks.at(-1), conclusion: 'failure' }] });
+  await assert.rejects(executePremerge(failed.args));
+  assert.equal(failed.claims(), 0);
+});
+
 test('host will not squash with missing, ambiguous or stale GitHub, Critic, local or Hub evidence', async () => {
   const badCheck = patch => [{ ...checks[0], ...patch }, ...checks.slice(1)];
   for (const change of [
@@ -103,7 +114,7 @@ test('host will not squash with missing, ambiguous or stale GitHub, Critic, loca
     { checkRuns: checks.slice(1) }, { checkRuns: [...checks, { ...checks[0], id: 9 }] }, { totalCount: 6 },
     { checkRuns: badCheck({ id: 9 }) }, { checkRuns: badCheck({ app: { id: 9 } }) },
     { checkRuns: badCheck({ head_sha: baseSha }) }, { checkRuns: badCheck({ conclusion: 'failure' }) },
-    { checkRuns: badCheck({ status: 'in_progress', conclusion: null }) },
+    { checkRuns: badCheck({ status: 'in_progress', conclusion: 'failure' }) },
     { identity: { review: undefined } }, { identity: { reviewRunId: 'old_run' } },
     { identity: { review: { ...review, headSha: baseSha } } },
     { identity: { review: { ...review, independentReadonly: false } } },

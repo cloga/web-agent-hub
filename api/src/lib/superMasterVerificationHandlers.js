@@ -250,7 +250,7 @@ function createSuperMasterVerificationHandlers({
 
   async function reconcileSerialVerification(store, ref, sessionId, turnId) {
     const order = await store.getWorkOrder(ref.roomId, ref.workOrderId);
-    const matches = (latest) => latest?.verificationStatus === 'pending_verification'
+    const matches = (latest) => latest?.verificationStatus === 'pending_verification' && latest.verificationStrategy !== PREMERGE
       && latest.verificationSerial?.sessionId === sessionId && latest.verificationSerial?.turnId === turnId
       && latest.verificationSerial?.deliveryKey === latest.verificationNotifiedDeliveryKey
       && latest.verificationSerial.deliveryKey === serialDeliveryParts(latest).join(':')
@@ -287,7 +287,7 @@ function createSuperMasterVerificationHandlers({
     if (workOrder.triageState === LEAD_TRIAGE && workOrder.verificationStatus === LEAD_TRIAGE) {
       return { workOrder: await wakeTriage(store, workOrder) };
     }
-    if (workOrder.verificationStatus === 'pending_verification'
+    if (workOrder.verificationStrategy !== PREMERGE && workOrder.verificationStatus === 'pending_verification'
       && Date.parse(workOrder.verificationSerial?.deadlineAt || '') <= (opts.nowMs ?? Date.now())
       && workOrder.verificationSerial.deliveryKey === serialDeliveryParts(workOrder).join(':')) {
       return { workOrder: await reconcileSerialVerification(store, workOrder,
@@ -348,7 +348,7 @@ function createSuperMasterVerificationHandlers({
         (latest) => executionFailed(latest) && !isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })
           && !latest.pendingHumanApproval && !latest.pendingApproval) };
     }
-    if (policy.parallelVerification) {
+    if (workOrder.verificationStrategy === PREMERGE || policy.parallelVerification) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       const hosts = Array.from(hostMap.values()).filter((h) => (
         canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)

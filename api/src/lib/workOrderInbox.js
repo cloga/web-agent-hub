@@ -264,9 +264,15 @@ function normalizeReleaseStage(raw) {
 function normalizeReleaseStatus(order = {}) {
   const source = (order && typeof order === 'object'
     && (order.releaseStatus || order.releaseEvidence || order.deliveryEvidence)) || {};
+  let stalePremergeReceipt = false;
+  if (source === order?.deliveryEvidence && source.state === 'merged') {
+    const { PREMERGE, keyOf } = require('./workOrderPremerge');
+    stalePremergeReceipt = order.verificationStrategy === PREMERGE && (order.verificationStatus !== 'verified'
+      || source.deliveryKey !== keyOf(order) || source.headSha !== order.headSha);
+  }
   const out = {};
   for (const key of RELEASE_STAGE_KEYS) {
-    out[key] = normalizeReleaseStage(source[key]);
+    out[key] = normalizeReleaseStage(key === 'merged' && stalePremergeReceipt ? null : source[key]);
   }
   return out;
 }

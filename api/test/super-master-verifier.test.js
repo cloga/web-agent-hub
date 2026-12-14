@@ -3535,6 +3535,12 @@ for (const [adapterType, outcome] of [['copilot-cli', 'exact-base merge is verif
       assert.equal(delivered.deliveryEvidence.mergeSha, mergeSha);
       assert.equal(delivered.deliveryEvidence.review.headSha, SHA);
       assert.equal(delivered.verificationStatus, 'verified');
+      const { normalizeReleaseStatus } = require('../src/lib/workOrderInbox');
+      assert.equal(normalizeReleaseStatus(delivered).merged.status, 'confirmed');
+      assert.equal(normalizeReleaseStatus({ ...delivered, headSha: NEXT_SHA }).merged.status, 'unconfirmed');
+      assert.equal(normalizeReleaseStatus({
+        ...delivered, appends: [{ status: 'completed' }],
+      }).merged.status, 'unconfirmed');
     }
     assert.equal(f.dispatched.length, 1);
     assert.equal(f.network.some(item => item.envelope.type === 'turn.start'), false);
@@ -3553,6 +3559,19 @@ test('missing premerge evidence triggers full isolated acceptance without a Stag
   assert.equal(started.workOrder.premergeFallbackReason, 'missing_pr_ready_evidence');
   assert.equal(Number(started.workOrder.verificationAttempts || 0), 0);
   assert.equal(f.dispatched.length, 1);
+});
+
+test('disabling parallel verification leaves negotiated premerge orders on the isolated path (#85)', async (t) => {
+  const f = await fixture(t);
+  const { PREMERGE } = require('../src/lib/workOrderPremerge');
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+  const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+    patch: { verificationStrategy: PREMERGE, resultPreview: 'PR ready.' },
+  }));
+  const started = await sessions.triggerSuperMasterWorkOrderVerification(f.store, workOrder.roomId, workOrder);
+  assert.equal(started.workOrder.verificationStatus, 'verifying');
+  assert.equal(started.workOrder.premergeFallbackReason, 'missing_pr_ready_evidence');
+  assert.match(started.workOrder.verifierSessionId, /^sm_verify_/);
 });
 
 test('expired L3 premerge evidence leaves owner approval and returns to independent acceptance (#85)', async (t) => {
