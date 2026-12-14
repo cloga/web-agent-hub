@@ -878,8 +878,9 @@ function createSuperMasterVerificationHandlers({
           error: '交付仍处于受信任的后台等待（in_flight）状态，不触发过早验收且不扣减拒绝预算。',
         } } };
       }
-      const candidate = latest.verificationStrategy === PREMERGE && latest.premergeVerification;
-      if (candidate && !actor.verifierSession) {
+      const unified = latest.verificationStrategy === PREMERGE;
+      const candidate = unified && latest.premergeVerification;
+      if (unified && !actor.verifierSession) {
         return { abort: true, result: { strictGate: { allowed: false, status: 409,
           code: 'ISOLATED_PREMERGE_REVIEW_REQUIRED', error: 'Only the current isolated verifier can review this PR delivery.' } } };
       }
@@ -919,7 +920,7 @@ function createSuperMasterVerificationHandlers({
       const staleRun = staleIsolatedRun(latest);
       if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
       const criticReview = candidate ? bindCriticReview(latest, body.criticReview, actor.verifierSession) : null;
-      if (candidate && rawVerdict === 'verified' && !criticReview) {
+      if (candidate && rawVerdict !== 'escalated' && !criticReview) {
         return { patch: premergeFallback('missing_exact_isolated_critic_verdict'),
           result: { applied: true, effectiveVerdict: 'pending_verification', nextAttempts: latest.verificationAttempts || 0 } };
       }

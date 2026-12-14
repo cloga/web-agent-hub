@@ -1841,7 +1841,7 @@ export class WebAgentHubBridge {
     let failed = false;
     try {
       const { identity, workspacePath: workspaceDir } = read.data;
-      const githubContext = await this._githubContextForTurn({ projectRepo: { repo: identity.repo } }, workspaceDir);
+      const githubContext = { ...resolveGitHubProfile(identity.githubProfileId, this.githubPromptOptions), login: identity.githubLogin };
       const state = await mergePremerge({
         identity, workspaceDir, githubContext,
         claim: async () => {

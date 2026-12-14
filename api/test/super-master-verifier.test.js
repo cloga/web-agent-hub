@@ -3417,8 +3417,9 @@ test('Azure ambiguous update error after server commit preserves its referenced 
   assert.deepEqual(await store.listWorkOrders(initial.roomId, 200, { includeAll: true }), [loaded]);
 });
 
-for (const [adapterType, movedBase] of [['copilot-cli', false], ['dsh', false], ['dsh', true]]) {
-  test(`${adapterType}: one review and claim, ${movedBase ? 'base-raced merge falls back' : 'exact-base merge is verified'} (#85)`, async (t) => {
+for (const [adapterType, outcome] of [['copilot-cli', 'exact-base merge is verified'], ['dsh', 'exact-base merge is verified'],
+  ['dsh', 'base-raced merge falls back'], ['copilot-cli', 'wrong-head rejection falls back without accepting a lead verdict']]) {
+  test(`${adapterType}: ${outcome} (#85)`, async (t) => {
     const f = await fixture(t, adapterType);
     const { PREMERGE, REPO, REQUIRED_JOBS } = require('../src/lib/workOrderPremerge');
     const { handlePremergeHost } = require('../src/lib/workOrderPremergeControl');
@@ -3428,6 +3429,7 @@ for (const [adapterType, movedBase] of [['copilot-cli', false], ['dsh', false], 
     const mergedAt = new Date().toISOString();
     const mergeSha = 'f'.repeat(40);
     const ciCheckIds = REQUIRED_JOBS.map((_, i) => i + 1);
+    const movedBase = outcome === 'base-raced merge falls back';
     let pending = true;
     let merged = false;
     const pubsub = globalThis.fetch;
@@ -3473,7 +3475,7 @@ for (const [adapterType, movedBase] of [['copilot-cli', false], ['dsh', false], 
     const prReady = {
       action: 'pr_ready', sessionId: f.execution.sessionId, turnId: 't_worker',
       proof: { repo: REPO, prNumber: 42, prUrl, headSha: SHA, baseSha: NEXT_SHA, riskTier: 'L2',
-        tests: { command: 'npm run verify:fast', passed: true }, ciCheckIds },
+        tests: { command: 'npm run verify:fast', passed: true }, ciCheckIds, githubProfileId: 'work', githubLogin: 'test-owner' },
     };
     assert.equal((await callHost({ ...prReady, turnId: 'expired' })).status, 409);
     assert.equal((await callHost(prReady)).status, 200);
@@ -3487,12 +3489,32 @@ for (const [adapterType, movedBase] of [['copilot-cli', false], ['dsh', false], 
     const started = await f.start({ workOrder, hosts });
     assert.equal(started.workOrder.premergeVerification.headSha, SHA);
     await f.start({ workOrder, hosts });
+    if (outcome.startsWith('wrong-head')) {
+      const stale = await f.verify(started, {
+        verdict: 'rejected', criticReview: { verdict: 'BLOCK', headSha: NEXT_SHA, findingSeverities: ['P1'] },
+      });
+      const fallback = stale.jsonBody.workOrder;
+      assert.equal(fallback.verificationStatus, 'pending_verification');
+      assert.equal(fallback.premergeFallbackReason, 'missing_exact_isolated_critic_verdict');
+      assert.equal(Number(fallback.verificationAttempts || 0), 0);
+      assert.equal(fallback.verificationHistory?.some(entry => entry.reviewedSha === SHA) ?? false, false);
+      const leadVerdict = await sessions.handleVerifyWorkOrder(request({
+        headers: { cookie: cookie() }, params: { sessionId: workOrder.roomId, workOrderId: workOrder.workOrderId },
+        body: { verdict: 'verified', evidence: EVIDENCE },
+      }));
+      assert.equal(leadVerdict.status, 409);
+      assert.equal(leadVerdict.jsonBody.code, 'ISOLATED_PREMERGE_REVIEW_REQUIRED');
+      return;
+    }
     const accepted = await f.verify(started, { criticReview: { verdict: 'PASS', headSha: SHA, findingSeverities: ['P2'] } });
     assert.equal(accepted.jsonBody.workOrder.verificationStatus, 'premerge_reviewed');
     assert.equal(accepted.jsonBody.workOrder.acceptedDelivery, undefined);
     const commands = f.network.filter(item => item.envelope.type === 'work_order.merge_pr');
     assert.equal(commands.length, 1);
     const binding = { ...commands[0].envelope.payload, attemptId: 'attempt1' };
+    const command = (await callHost({ ...binding, action: 'read' })).jsonBody.identity;
+    assert.equal(command.githubProfileId, 'work');
+    assert.equal(command.githubLogin, 'test-owner');
     assert.equal((await callHost({ ...binding, action: 'claim' }, 'reviewer')).status, 403);
     pending = true;
     const waiting = await callHost({ ...binding, action: 'claim' });
@@ -3544,6 +3566,7 @@ test('expired L3 premerge evidence leaves owner approval and returns to independ
       nodes: { worker: { ...f.workOrder.nodes.worker, turnId: 't_worker' } },
       premergeDelivery: { ...identity, state: 'pr_ready', riskTier: 'L3', turnId: 't_worker', deliveryKey: '1:0',
         tests: { command: 'npm run verify:fast', passed: true }, ciCheckIds: [1, 2, 3, 4, 5],
+        githubProfileId: 'work', githubLogin: 'test-owner',
         recordedAt: new Date(Date.now() - 91 * 60_000).toISOString() } },
   }));
   assert.equal(currentProof(workOrder, { allowStale: true }).headSha, SHA);

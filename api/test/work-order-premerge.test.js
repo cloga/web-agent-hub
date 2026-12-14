@@ -14,7 +14,7 @@ const prUrl = `https://github.com/${repo}/pull/42`;
 const pr = { repo, prNumber: 42, prUrl, headSha, baseSha };
 const proof = {
   ...pr, state: 'pr_ready', riskTier: 'L2', tests: { command: 'npm run verify:fast', passed: true },
-  ciCheckIds: [1, 2, 3, 4, 5],
+  ciCheckIds: [1, 2, 3, 4, 5], githubProfileId: 'work', githubLogin: 'test-owner',
   turnId: 't_new', deliveryKey: '1:0', recordedAt: new Date().toISOString(),
 };
 const run = {
@@ -145,6 +145,8 @@ test('merge authorization is bound to the current delivery and isolated PASS, in
   assert.equal(claimed.attemptId, 'first');
   assert.equal(claimPremerge({ ...queued, premergeMerge: claimed }, command, ci, 'duplicate'), null);
   assert.equal(claimPremerge(queued, command, { ...ci, runAttempt: 2 }, 'second'), null);
+  assert.equal(claimPremerge(queued, command, { ...ci, githubProfileId: 'other' }, 'different-profile'), null);
+  assert.equal(claimPremerge(queued, command, { ...ci, githubLogin: 'different-account' }, 'different-login'), null);
   assert.equal(claimPremerge({ ...queued, premergeMerge: {
     ...command, identity: { ...command.identity, reviewRunId: 'old_run' },
   } }, command, ci, 'replaced-command'), null);

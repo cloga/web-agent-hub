@@ -17,6 +17,7 @@ const pr = {
 };
 const tests = { command: 'npm run verify:fast', passed: true };
 const review = { runId: 'sm_verify_r1', headSha, independentReadonly: true, verdict: 'PASS' };
+const githubContext = { profileId: 'work', login: 'test-owner', configDir: os.tmpdir() };
 
 function fixture(overrides = {}) {
   const { approvedHeadSha, riskTier = 'L2', mainSha = baseSha, claimed = true, checkRuns = checks } = overrides;
@@ -49,17 +50,36 @@ function fixture(overrides = {}) {
 test('host prepares a non-draft same-repo PR with five exact-head checks even on unprotected main', async () => {
   const { args } = fixture();
   const worktreePath = os.tmpdir();
-  const commands = { read: args.read, verifyLogin: async () => {}, classify: async (identity, cwd, runFast) => {
+  const commands = { read: args.read, verifyLogin: async () => githubContext.login, classify: async (identity, cwd, runFast) => {
     assert.equal(identity.headSha, headSha);
     assert.equal(identity.baseSha, baseSha);
     assert.equal(cwd, worktreePath);
     assert.equal(runFast, true);
     return 'L2';
   } };
-  assert.deepEqual((await preparePremerge({ prNumber: 42, worktreePath }, commands)).ciCheckIds, [1, 2, 3, 4, 5]);
+  const prepared = await preparePremerge({ prNumber: 42, worktreePath, githubContext }, commands);
+  assert.deepEqual(prepared.ciCheckIds, [1, 2, 3, 4, 5]);
+  assert.equal(prepared.githubProfileId, 'work');
+  assert.equal(prepared.githubLogin, 'test-owner');
   for (const change of [{ pr: { draft: true } }, { checkRuns: checks.slice(1) }, { mainSha: 'c'.repeat(40) }]) {
-    await assert.rejects(preparePremerge({ prNumber: 42, worktreePath }, { ...commands, read: fixture(change).args.read }));
+    await assert.rejects(preparePremerge({ prNumber: 42, worktreePath, githubContext }, { ...commands, read: fixture(change).args.read }));
   }
+});
+
+test('real command wiring invokes GitHub CLI in the prepared profile and refuses a different login', async () => {
+  const workspaceDir = os.tmpdir();
+  const invocations = [];
+  await assert.rejects(preparePremerge({
+    prNumber: 42, worktreePath: workspaceDir, workspaceDir, githubContext,
+    runProcess: async (file, args, { env }) => {
+      invocations.push({ file, args, configDir: env.GH_CONFIG_DIR });
+      return { stdout: '{"login":"different-account"}' };
+    },
+  }), /GitHub profile identity mismatch/);
+  assert.equal(invocations.length, 1);
+  assert.match(invocations[0].file, /(?:^|[\\/])gh(?:\.exe)?$/i);
+  assert.deepEqual(invocations[0].args, ['api', '--hostname', 'github.com', 'user']);
+  assert.equal(invocations[0].configDir, githubContext.configDir);
 });
 
 test('host performs one exact-head squash only after live Actions checks and a successful claim on unprotected main', async () => {

@@ -14,7 +14,9 @@ const validCheckIds = ids => Array.isArray(ids) && ids.length === REQUIRED_JOBS.
   && ids.every(validId) && new Set(ids).size === REQUIRED_JOBS.length;
 const sameCheckIds = (left, right) => validCheckIds(left) && validCheckIds(right) && left.every(id => right.includes(id));
 const { deliveryAppends } = require('./workOrders');
+const { isValidProfileId, safeLogin } = require('./githubAuth');
 const keyOf = order => `${Number(order.batchAttempt || 1)}:${deliveryAppends(order.appends).length}`;
+const sameGitHubBinding = (a, b) => a.githubProfileId === b.githubProfileId && a.githubLogin === b.githubLogin;
 
 function selectVerificationStrategy({ repo, taskType, executionMode, dispatcher, parallelVerification, hosts }) {
   return repo === REPO && ['implementation', 'refactor'].includes(taskType) && executionMode === 'autopilot'
@@ -23,12 +25,14 @@ function selectVerificationStrategy({ repo, taskType, executionMode, dispatcher,
 }
 
 function normalizePrProof(input) {
-  const { repo, prNumber, prUrl, headSha, baseSha, riskTier, tests, ciCheckIds } = input || {};
+  const { repo, prNumber, prUrl, headSha, baseSha, riskTier, tests, ciCheckIds, githubProfileId, githubLogin } = input || {};
   if (repo !== REPO || !Number.isSafeInteger(prNumber) || prNumber < 1
     || prUrl !== `https://github.com/${repo}/pull/${prNumber}` || !SHA.test(headSha) || !SHA.test(baseSha)
     || baseSha === headSha || !tier(riskTier)
-    || tests?.command !== 'npm run verify:fast' || tests.passed !== true || !validCheckIds(ciCheckIds)) return null;
-  return { repo, prNumber, prUrl, headSha, baseSha, riskTier, tests: { command: tests.command, passed: true }, ciCheckIds };
+    || tests?.command !== 'npm run verify:fast' || tests.passed !== true || !validCheckIds(ciCheckIds)
+    || !(githubProfileId === 'default' || isValidProfileId(githubProfileId)) || !safeLogin(githubLogin)) return null;
+  return { repo, prNumber, prUrl, headSha, baseSha, riskTier, tests: { command: tests.command, passed: true }, ciCheckIds,
+    githubProfileId, githubLogin: githubLogin.toLowerCase() };
 }
 
 function currentProof(order, { allowStale = false } = {}) {
@@ -174,7 +178,7 @@ function mergeAuthorization(order, ci) {
     || order.status !== 'completed' || order.stoppedAt || order.supersededBy || order.humanResolvedAt
     || order.pendingHumanApproval || order.pendingApproval || ci?.state !== 'ready'
     || !samePr(proof, ci) || proof.riskTier !== ci.riskTier || order.headSha !== proof.headSha
-    || !sameCheckIds(proof.ciCheckIds, ci.ciCheckIds)
+    || !sameCheckIds(proof.ciCheckIds, ci.ciCheckIds) || !sameGitHubBinding(proof, ci)
     || !samePr(proof, review) || review.runId !== order.verificationRunId || !review.runId
     || review.independentReadonly !== true || review.verdict !== 'PASS') return null;
   if (!Number.isSafeInteger(ci.runId) || ci.runId < 1 || !Number.isSafeInteger(ci.runAttempt) || ci.runAttempt < 1
@@ -207,7 +211,7 @@ function githubConfirmedMergeBase(commit, mergeSha, baseSha) {
 }
 
 function sameAuthorization(a, b) {
-  return samePr(a, b) && sameCheckIds(a.ciCheckIds, b.ciCheckIds)
+  return samePr(a, b) && sameCheckIds(a.ciCheckIds, b.ciCheckIds) && sameGitHubBinding(a, b)
     && ['riskTier', 'hostId', 'turnId', 'reviewRunId', 'approvedHeadSha', 'runId', 'runAttempt'].every(key => a[key] === b[key]);
 }
 
@@ -220,7 +224,7 @@ function claimPremerge(order, command, ci, attemptId, now = Date.now()) {
 }
 
 module.exports = {
-  PREMERGE, REPO, REQUIRED_JOBS, samePr, keyOf, createGitHubReader, selectVerificationStrategy, awaitingPremergeApproval,
+  PREMERGE, REPO, REQUIRED_JOBS, samePr, sameGitHubBinding, keyOf, createGitHubReader, selectVerificationStrategy, awaitingPremergeApproval,
   normalizePrProof, currentProof, verifyPullRequest, bindCriticReview, premergeFallback, observeReviewAncestry,
   mergeAuthorization, githubConfirmedMerge, githubConfirmedMergeBase, claimPremerge,
 };

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { headlessGitEnvironment, resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
-import { githubChildEnvironment } from './githubAuth.mjs';
+import { githubChildEnvironment, sanitizeGitHubLogin, validateGitHubProfileId } from './githubAuth.mjs';
 
 const REPO = 'cloga/web-agent-hub';
 const SHA = /^[a-f0-9]{40}$/;
@@ -72,31 +72,33 @@ export async function executePremerge({ identity, read, classify, claim, squash 
   await squash(prNumber, headSha);
 }
 
-function createCommands({ workspaceDir, githubContext, signal }) {
-  assert(workspaceDir && githubContext?.configDir && githubContext?.login, 'Bound workspace and authenticated GitHub profile required.');
+function createCommands({ workspaceDir, githubContext, signal, runProcess = exec }) {
+  assert(workspaceDir && githubContext?.configDir && validateGitHubProfileId(githubContext.profileId)
+    && sanitizeGitHubLogin(githubContext.login), 'Bound workspace and authenticated GitHub profile required.');
   const env = githubChildEnvironment(githubContext.configDir);
   for (const key of Object.keys(env)) {
     if (/^(?:GIT_|NODE_OPTIONS$)/i.test(key)) delete env[key];
   }
   const gitBin = resolveGitExecutable({ env });
   const ghBin = resolveGhExecutable({ env });
-  assert(ghBin, 'GitHub CLI is not available.');
+  assert(ghBin?.command, 'GitHub CLI is not available.');
   const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') || 'PATH';
   env[pathKey] = `${path.dirname(gitBin)}${path.delimiter}${env[pathKey] || ''}`;
   const run = async (file, args, cwd, timeout = 20_000, childEnv = env) => {
     try {
-      return (await exec(file, args, { cwd, env: childEnv, signal, timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 })).stdout;
+      return (await runProcess(file, args, { cwd, env: childEnv, signal, timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 })).stdout;
     } catch (error) {
       const code = typeof error.code === 'number' ? `exit ${error.code}` : (error.code || error.name);
       throw new Error(`${path.basename(file)} ${args[0]} failed (${code}).`);
     }
   };
   const git = (cwd, ...args) => run(gitBin, args, cwd);
-  const gh = (...args) => run(ghBin, args, os.tmpdir());
+  const gh = (...args) => run(ghBin.command, [...ghBin.prefix, ...args], os.tmpdir());
   const read = async (suffix) => JSON.parse(await gh('api', '--hostname', 'github.com', `repos/${REPO}${suffix}`));
   const verifyLogin = async () => {
-    const login = JSON.parse(await gh('api', '--hostname', 'github.com', 'user')).login;
-    assert(typeof login === 'string' && login.toLowerCase() === githubContext.login.toLowerCase(), 'GitHub profile identity mismatch.');
+    const login = sanitizeGitHubLogin(JSON.parse(await gh('api', '--hostname', 'github.com', 'user')).login).toLowerCase();
+    assert(login && login === githubContext.login.toLowerCase(), 'GitHub profile identity mismatch.');
+    return login;
   };
   async function classify({ headSha, baseSha }, requestedPath, runFast = false) {
     assert(SHA.test(headSha) && SHA.test(baseSha), 'Invalid verification commit range.');
@@ -153,7 +155,7 @@ export async function preparePremerge({ prNumber, worktreePath, ...context }, co
   assert(Number.isSafeInteger(prNumber) && prNumber > 0 && typeof worktreePath === 'string'
     && path.isAbsolute(worktreePath), 'A PR number and absolute isolated worktree path are required.');
   const { read, classify, verifyLogin } = commands ?? createCommands(context);
-  await verifyLogin();
+  const githubLogin = await verifyLogin();
   const readPrAndMain = () => Promise.all([read(`/pulls/${prNumber}`), read('/branches/main')]);
   const [pr, main] = await readPrAndMain();
   const identity = { repo: REPO, prNumber, prUrl: pr?.html_url, headSha: pr?.head?.sha, baseSha: main?.commit?.sha };
@@ -161,14 +163,21 @@ export async function preparePremerge({ prNumber, worktreePath, ...context }, co
   const riskTier = await classify(identity, worktreePath, true);
   const ciCheckIds = await successfulChecks(read, identity.headSha);
   assertCurrentPr(identity, ...await readPrAndMain());
-  return { ...identity, riskTier, tests: { command: 'npm run verify:fast', passed: true }, ciCheckIds };
+  return { ...identity, riskTier, tests: { command: 'npm run verify:fast', passed: true }, ciCheckIds,
+    githubProfileId: context.githubContext.profileId, githubLogin };
 }
 
 export async function mergePremerge({ identity, claim, ...context }) {
+  assert(identity?.githubProfileId === context.githubContext?.profileId
+    && sanitizeGitHubLogin(identity?.githubLogin) && identity.githubLogin === context.githubContext?.login?.toLowerCase(),
+  'Merge GitHub profile does not match the prepared delivery.');
   const { read, classify, gh, verifyLogin } = createCommands(context);
   await verifyLogin();
   return executePremerge({
-    identity, read, classify: () => classify(identity), claim,
+    identity, read, classify: () => classify(identity), claim: async () => {
+      await verifyLogin();
+      return claim();
+    },
     squash: (number, sha) => gh('pr', 'merge', String(number), '--repo', `github.com/${REPO}`, '--squash', '--match-head-commit', sha),
   });
 }

@@ -8,7 +8,7 @@ const { buildEnvelope, EVENT_TYPES, ROLES, sessionGroup } = require('./protocol'
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { markFollowupWakePending } = require('./workOrderFollowup');
 const {
-  PREMERGE, REPO, keyOf, createGitHubReader, samePr, normalizePrProof, currentProof, verifyPullRequest,
+  PREMERGE, REPO, keyOf, createGitHubReader, samePr, sameGitHubBinding, normalizePrProof, currentProof, verifyPullRequest,
   mergeAuthorization, githubConfirmedMerge, githubConfirmedMergeBase, premergeFallback, awaitingPremergeApproval, claimPremerge,
 } = require('./workOrderPremerge');
 
@@ -48,7 +48,8 @@ async function reportReady(store, hostId, { sessionId, turnId, proof }) {
       ? append.turnId !== turnId || append.status !== 'running' || append.targetHostId !== hostId
       : node.turnId !== turnId || node.status !== 'running')) return { abort: true };
     const existing = order.premergeDelivery;
-    if (existing?.turnId === turnId) return { abort: true, result: samePr(existing, evidence) && existing.riskTier === evidence.riskTier };
+    if (existing?.turnId === turnId) return { abort: true, result: samePr(existing, evidence)
+      && sameGitHubBinding(existing, evidence) && existing.riskTier === evidence.riskTier };
     return {
       patch: {
         premergeDelivery: { ...evidence, state: 'pr_ready', turnId, recordedAt: now,
