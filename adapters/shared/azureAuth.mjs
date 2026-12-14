@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import timers from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { azureChildEnvironment, launchAzureProcess, resolveAzExecutable } from './azureProcess.mjs';
 
@@ -140,7 +141,51 @@ NEVER run az account set or change global/default Azure credentials. Do not prin
 [/Host Azure task context]`;
 }
 
+const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+const RETRYABLE_NETWORK = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+]);
+
+function retryAfterMs(res) {
+  const value = res?.headers?.get('Retry-After')?.trim() || '';
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = /^[a-z]{3}/i.test(value) ? Date.parse(value) : NaN;
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+}
+
+export async function postAzureStatus(fetchImpl, url, headers, body, { deadline, signal }) {
+  const end = Math.min(deadline, Date.now() + 12_000);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    signal?.throwIfAborted();
+    const remaining = end - Date.now();
+    if (remaining <= 0) break;
+    const timeout = new AbortController();
+    const attemptSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+    const timer = setTimeout(() => timeout.abort(new DOMException('Azure status request timed out.', 'TimeoutError')),
+      Math.min(8000, remaining));
+    let res;
+    try {
+      res = await fetchImpl(url, { method: 'POST', headers, body, signal: attemptSignal });
+      attemptSignal.throwIfAborted();
+      if (res?.ok) return;
+      if (!RETRYABLE_STATUS.has(res?.status)) break;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error?.name !== 'TimeoutError' && !RETRYABLE_NETWORK.has(error?.cause?.code ?? error?.code)) break;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (attempt === 2) break;
+    const delay = Math.max(250 * 2 ** attempt, retryAfterMs(res));
+    if (delay >= end - Date.now()) break;
+    await timers.setTimeout(delay, undefined, { signal });
+  }
+  throw new Error('Azure status delivery failed.');
+}
+
 export function createAzureAuthController(options = {}) {
+  const terminalDeliveryReserveMs = 15_000;
   const cache = {};
   const processes = new Set();
   const unsafeDirs = new Set();
@@ -192,16 +237,22 @@ export function createAzureAuthController(options = {}) {
       cache, force: true, failOnUnconfirmedTermination: true });
   };
   const report = async (operation, status, extra = {}) => {
+    const progress = status === 'pending' || status === 'code_ready';
+    const signal = progress ? operation.progressDelivery.signal : undefined;
+    if (signal?.aborted) return;
     try {
-      await options.emit?.({ operationId: operation.operationId, profileId: operation.profileId, status, ...extra });
+      await options.emit?.({ operationId: operation.operationId, profileId: operation.profileId, status, ...extra },
+        { signal, deadline: operation.expiresAt - (progress ? terminalDeliveryReserveMs : 0) });
     } catch {
+      if (signal?.aborted) return;
       for (const proc of operation.processes) proc.cancel();
       throw Object.assign(new Error('Azure status delivery failed.'), { code: 'AZURE_STATUS_DELIVERY_FAILED' });
     }
   };
   const begin = (request, action) => {
     if (disposed || !validUuid(request?.operationId)) throw new Error('Invalid Azure operation.');
-    if (request.expiresAt !== undefined && !(Date.parse(request.expiresAt) > Date.now() + 15000)) throw new Error('Azure operation expired.');
+    const expiresAt = request.expiresAt === undefined ? Infinity : Date.parse(request.expiresAt);
+    if (!(expiresAt > Date.now() + terminalDeliveryReserveMs)) throw new Error('Azure operation expired.');
     if (!validateAzureProfileId(request.profileId)) throw new Error('Invalid Azure profile.');
     if (request.profileId === 'default' && action !== 'refresh') throw new Error('Default Azure profile is read-only.');
     if (request.tenantId !== undefined && !validUuid(request.tenantId)) throw new Error('Invalid Azure tenant.');
@@ -212,7 +263,10 @@ export function createAzureAuthController(options = {}) {
     pruneCancellations();
     const cancelled = cancellations.get(request.operationId)?.profileId === request.profileId;
     cancellations.delete(request.operationId);
-    const operation = { ...profile, operationId: request.operationId, cancelled, processes: new Set(), gate: cache.pending };
+    const progressDelivery = new AbortController();
+    if (cancelled) progressDelivery.abort();
+    const operation = { ...profile, operationId: request.operationId, expiresAt, cancelled, progressDelivery,
+      processes: new Set(), gate: cache.pending };
     active.set(request.profileId, operation);
     seen.add(request.operationId);
     if (seen.size > 256) seen.delete(seen.values().next().value);
@@ -225,6 +279,8 @@ export function createAzureAuthController(options = {}) {
       await report(operation, 'pending');
       await operation.gate;
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
+      const timeToRun = operation.expiresAt - Date.now() - terminalDeliveryReserveMs;
+      if (timeToRun <= 0) { await report(operation, 'timed_out', { error: 'timeout' }); return; }
       if (action === 'login') {
         let buffered = '', codeSent = false;
         const args = ['login', '--use-device-code', '--allow-no-subscriptions', '--output', 'none'];
@@ -232,18 +288,19 @@ export function createAzureAuthController(options = {}) {
         const proc = launch(args, {
           executable: options.executable || (options.launch ? undefined : resolveAzExecutable(options)),
           env: azureChildEnvironment(operation.configDir, options.env),
-          timeoutMs: Math.min(options.loginTimeoutMs ?? 8 * 60 * 1000,
-            request.expiresAt ? Date.parse(request.expiresAt) - Date.now() - 15000 : Infinity), captureStdout: false,
+          timeoutMs: Math.min(options.loginTimeoutMs ?? 8 * 60 * 1000, timeToRun), captureStdout: false,
           ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
           ...(options.platform ? { platform: options.platform } : {}),
           onData(chunk) {
             buffered = (buffered + stripVTControlCharacters(String(chunk))).slice(-8192);
             const code = !codeSent && parseAzureDeviceCode(buffered);
-            if (code && !operation.cancelled && !disposed) {
+            if (code && !operation.progressDelivery.signal.aborted
+              && Date.now() < operation.expiresAt - terminalDeliveryReserveMs) {
               codeSent = true;
               buffered = '';
               delivery = report(operation, 'code_ready', code);
-              delivery.catch(() => { for (const child of operation.processes) child.cancel(); });
+              // Observe early rejection while the process exits; the original promise is awaited below.
+              delivery.catch(() => {});
             }
           },
         });
@@ -252,6 +309,7 @@ export function createAzureAuthController(options = {}) {
         operation.processes.delete(proc);
         operation.terminationUnconfirmed = result.terminationUnconfirmed;
         if (result.terminationUnconfirmed) unsafeDirs.add(operation.configDir);
+        if (result.timedOut) operation.progressDelivery.abort();
         await delivery;
         if (result.terminationUnconfirmed) throw new Error('Azure process termination unconfirmed.');
         if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
@@ -297,6 +355,7 @@ export function createAzureAuthController(options = {}) {
       }
       if (operation.cancelled) return true;
       operation.cancelled = true;
+      operation.progressDelivery.abort();
       for (const proc of operation.processes) proc.cancel();
       return true;
     },
@@ -316,7 +375,10 @@ export function createAzureAuthController(options = {}) {
     },
     dispose() {
       disposed = true;
-      for (const operation of active.values()) operation.cancelled = true;
+      for (const operation of active.values()) {
+        operation.cancelled = true;
+        operation.progressDelivery.abort();
+      }
       for (const proc of processes) proc.cancel();
     },
   };

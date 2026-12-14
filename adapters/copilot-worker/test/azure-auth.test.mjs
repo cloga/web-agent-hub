@@ -214,6 +214,217 @@ for (const adapterType of ['copilot', 'dsh']) {
   });
 }
 
+const flushAzure = () => new Promise((resolve) => setImmediate(resolve));
+
+function azureDeliveryFixture(t, adapterType, respond, { lifetime = 60_000 } = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2026, 11, 14) });
+  const payload = { operationId: uuid, profileId: 'team', expiresAt: new Date(Date.now() + lifetime).toISOString() };
+  const posts = [], claims = [], processes = [];
+  const bridge = new WebAgentHubBridge({
+    adapterType, hubUrl: 'https://hub.example', hostId: 'host1', hostToken: 'fixture-token',
+    azureAuthOptions: {
+      homeDir: fixture(t), execute: async () => JSON.stringify([{ id: uuid, tenantId: uuid, isDefault: true }]),
+      launch(_args, { onData }) {
+        let finish;
+        const proc = { completion: new Promise((resolve) => { finish = resolve; }),
+          showCode: () => onData('https://microsoft.com/devicelogin enter code FIXTURE1.'),
+          finish: () => finish({ code: 0 }),
+          timeout: () => finish({ code: null, timedOut: true }),
+          cancels: 0,
+          cancel() { this.cancels++; finish({ code: null, cancelled: true }); } };
+        processes.push(proc);
+        return proc;
+      },
+    },
+    async fetchImpl(url, init) {
+      if (url.endsWith('/auth-status')) {
+        const state = JSON.parse(init.body);
+        const call = { state, body: init.body, at: Date.now(), signal: init.signal };
+        posts.push(call);
+        return respond(call, posts);
+      }
+      const { pathname, searchParams } = new URL(url);
+      assert.equal(pathname, '/api/hosts/azure/command');
+      const type = searchParams.get('type');
+      claims.push(type);
+      return { ok: true, json: async () => ({ command: { type, payload } }) };
+    },
+  });
+  bridge.sendHeartbeat = async () => {};
+  t.after(() => bridge.stop());
+  const command = (type) => bridge.handleEnvelope({ type, payload });
+  const outcome = command('azure.auth_start').then(() => null, (error) => error);
+  return { bridge, claims, posts, processes, outcome, cancel: () => command('azure.auth_cancel'),
+    async tick(ms) { t.mock.timers.tick(ms); await flushAzure(); } };
+}
+
+for (const adapterType of ['copilot', 'dsh']) {
+  for (const stage of ['pending', 'code_ready']) {
+    test(`Azure status ${adapterType} retries a single ${stage} failure without restarting login`, async (t) => {
+      const f = azureDeliveryFixture(t, adapterType, ({ state }, posts) => {
+        if (state.status !== stage || posts.filter((post) => post.state.status === stage).length > 1) return { ok: true };
+        if (stage === 'pending') return { status: 503 };
+        throw new DOMException('Synthetic transport timeout', 'TimeoutError');
+      });
+      await flushAzure();
+      if (stage === 'pending') assert.equal(f.processes.length, 0, 'pending must be acknowledged before launch');
+      await f.tick(250);
+      if (!f.processes.length) assert.ifError(await f.outcome);
+      assert.equal(f.processes.length, 1);
+      f.processes[0].showCode();
+      await flushAzure();
+      await f.tick(250);
+      f.processes[0].finish();
+      assert.ifError(await f.outcome);
+      const attempts = f.posts.filter((post) => post.state.status === stage);
+      assert.equal(attempts.length, 2);
+      assert.equal(attempts[0].body, attempts[1].body);
+      assert.equal(f.posts.at(-1).state.status, 'succeeded');
+      assert.equal(f.processes[0].cancels, 0);
+      assert.deepEqual(f.claims, ['azure.auth_start']);
+    });
+  }
+
+  test(`Azure status ${adapterType} retries a committed terminal ACK without replaying login`, async (t) => {
+    let stored;
+    const f = azureDeliveryFixture(t, adapterType, ({ state }) => {
+      if (state.status !== 'succeeded' || stored) return { ok: true };
+      stored = state;
+      throw new TypeError('Synthetic fetch failure', { cause: { code: 'ECONNRESET' } });
+    });
+    await flushAzure();
+    f.processes[0].showCode();
+    await flushAzure();
+    f.processes[0].finish();
+    await flushAzure();
+    await f.tick(250);
+    assert.ifError(await f.outcome);
+    assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'code_ready', 'succeeded', 'succeeded']);
+    assert.equal(f.posts[2].body, f.posts[3].body);
+    assert.equal(stored.userCode, undefined);
+    assert.equal(f.processes.length, 1);
+    assert.deepEqual(f.claims, ['azure.auth_start']);
+  });
+
+  for (const trigger of ['cancel', 'stop', 'process timeout']) {
+    test(`Azure status ${adapterType} ${trigger} interrupts code backoff but delivers terminal status`, async (t) => {
+      const terminal = trigger === 'process timeout' ? 'timed_out' : 'cancelled';
+      const f = azureDeliveryFixture(t, adapterType, ({ state }, posts) => {
+        if (state.status === 'code_ready') return { status: 503 };
+        if (state.status === terminal && posts.filter((post) => post.state.status === terminal).length === 1) {
+          return { status: 408 };
+        }
+        return { ok: true };
+      });
+      await flushAzure();
+      f.processes[0].showCode();
+      await flushAzure();
+      if (trigger === 'cancel') assert.equal(await f.cancel(), true);
+      else if (trigger === 'stop') f.bridge.stop();
+      else f.processes[0].timeout();
+      await flushAzure();
+      await f.tick(250);
+      assert.ifError(await f.outcome);
+      assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'code_ready', terminal, terminal]);
+      assert.equal(f.posts.at(-1).state.userCode, undefined);
+      assert.equal(f.posts[1].signal.aborted, true);
+      assert.equal(f.posts.at(-1).signal.aborted, false);
+      assert.equal(f.processes.length, 1);
+    });
+  }
+}
+
+test('Azure status skips a code retry that would cross the operation deadline', async (t) => {
+  const f = azureDeliveryFixture(t, 'dsh', ({ state }) => state.status === 'code_ready'
+    ? { status: 429, headers: new Headers({ 'Retry-After': '1' }) } : { ok: true }, { lifetime: 15_400 });
+  await flushAzure();
+  f.processes[0].showCode();
+  await f.tick(1000);
+  assert.equal((await f.outcome)?.code, 'AZURE_STATUS_DELIVERY_FAILED');
+  assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'code_ready']);
+  assert.equal(f.processes[0].cancels, 1);
+});
+
+test('Azure status caps code delivery at three attempts and cleans up the process on exhaustion', async (t) => {
+  const f = azureDeliveryFixture(t, 'copilot', ({ state }) => state.status === 'code_ready'
+    ? { status: 503 } : { ok: true });
+  await flushAzure();
+  f.processes[0].showCode();
+  await flushAzure();
+  await f.tick(250);
+  await f.tick(500);
+  const error = await f.outcome;
+  assert.equal(error?.code, 'AZURE_STATUS_DELIVERY_FAILED');
+  assert.doesNotMatch(error.message, /FIXTURE1|devicelogin/);
+  assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'code_ready', 'code_ready', 'code_ready']);
+  assert.equal(f.processes[0].cancels, 1);
+});
+
+for (const status of [400, 401, 403, 404, 409, 501, 'TLS error']) {
+  test(`Azure status does not retry permanent ${status} failures`, async (t) => {
+    const f = azureDeliveryFixture(t, 'copilot', () => {
+      if (status === 'TLS error') throw new TypeError('Synthetic TLS error', { cause: { code: 'CERT_HAS_EXPIRED' } });
+      return { status };
+    });
+    await flushAzure();
+    await f.tick(1000);
+    assert.equal((await f.outcome)?.code, 'AZURE_STATUS_DELIVERY_FAILED');
+    assert.equal(f.posts.length, 1);
+    assert.equal(f.processes.length, 0);
+  });
+}
+
+test('Azure status honors both Retry-After formats and stops after three attempts without inventing a terminal result', async (t) => {
+  const f = azureDeliveryFixture(t, 'dsh', ({ state }, posts) => {
+    if (state.status !== 'succeeded') return { ok: true };
+    const attempts = posts.filter((post) => post.state.status === 'succeeded').length;
+    const delay = attempts === 1 ? '1' : new Date(Date.now() + 2000).toUTCString();
+    return { status: 429, headers: new Headers({ 'Retry-After': delay }) };
+  });
+  await flushAzure();
+  f.processes[0].finish();
+  await flushAzure();
+  await f.tick(999);
+  assert.equal(f.posts.length, 2);
+  await f.tick(1);
+  assert.equal(f.posts.length, 3);
+  await f.tick(1999);
+  assert.equal(f.posts.length, 3);
+  await f.tick(1);
+  assert.equal((await f.outcome)?.code, 'AZURE_STATUS_DELIVERY_FAILED');
+  assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'succeeded', 'succeeded', 'succeeded']);
+  assert.equal(new Set(f.posts.slice(1).map(({ body }) => body)).size, 1);
+  assert.equal(f.processes.length, 1);
+});
+
+test('Azure status aborts in-flight fetches within the total delivery budget', async (t) => {
+  const f = azureDeliveryFixture(t, 'copilot', ({ signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  await flushAzure();
+  await f.tick(8000);
+  assert.equal(f.posts[0].signal.aborted, true);
+  await f.tick(250);
+  assert.equal(f.posts.length, 2);
+  await f.tick(3750);
+  assert.equal((await f.outcome)?.code, 'AZURE_STATUS_DELIVERY_FAILED');
+  assert.equal(f.posts[1].signal.aborted, true);
+  assert.equal(f.processes.length, 0);
+});
+
+test('Azure status cancellation aborts pending before launch and still sends the cancelled receipt', async (t) => {
+  const f = azureDeliveryFixture(t, 'dsh', ({ state, signal }) => state.status !== 'pending'
+    ? { ok: true } : new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
+  await flushAzure();
+  assert.equal(await f.cancel(), true);
+  assert.ifError(await f.outcome);
+  assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'cancelled']);
+  assert.equal(f.posts[0].signal.aborted, true);
+  assert.equal(f.processes.length, 0);
+});
+
 test('named subscription/logout/refresh actions force snapshots without touching native defaults', async (t) => {
   const homeDir = fixture(t), calls = [], reports = [];
   resolveAzureProfile('work', { homeDir, create: true });

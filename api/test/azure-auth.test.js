@@ -98,6 +98,9 @@ test('Phase 2 operations are durable, owner-only, host-bound, sanitized and sing
   assert.equal(state.jsonBody.userCode, 'ABCD12345');
   assert.doesNotMatch(JSON.stringify(state), /SECRET|accessToken|Bearer/);
   assert.equal((await handlers.handleAzureAuthStatus(hostRequest({ ...progress, profileId: 'other' }))).status, 404);
+  assert.equal((await handlers.handleAzureAuthStatus(hostRequest(progress))).status, 200);
+  assert.equal((await handlers.handleAzureAuthStatus(hostRequest({ ...progress, status: 'pending' }))).status, 200);
+  assert.deepEqual((await read()).jsonBody, state.jsonBody);
   globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => '' });
   assert.equal((await handlers.handleCancelAzureOperation(request({}, 'owner', { operationId }))).status, 503);
   assert.deepEqual((await read()).jsonBody, { ...waiting.jsonBody, phase: 'cancelling' });
@@ -105,9 +108,15 @@ test('Phase 2 operations are durable, owner-only, host-bound, sanitized and sing
   assert.deepEqual((await read()).jsonBody, { ...waiting.jsonBody, phase: 'cancelling' });
   globalThis.fetch = async () => ({ ok: true, status: 202 });
   assert.equal((await handlers.handleCancelAzureOperation(request({}, 'owner', { operationId }))).status, 202);
-  assert.equal((await handlers.handleAzureAuthStatus(hostRequest({ ...progress, status: 'succeeded' }))).status, 200);
-  assert.deepEqual((await read()).jsonBody, { operationId, hostId: 'pc', profileId: 'team',
-    expiresAt: started.jsonBody.expiresAt, status: 'succeeded' });
+  const terminal = { operationId, profileId: 'team', status: 'succeeded' };
+  assert.equal((await handlers.handleAzureAuthStatus(hostRequest(terminal))).status, 200);
+  const succeeded = { operationId, hostId: 'pc', profileId: 'team',
+    expiresAt: started.jsonBody.expiresAt, status: 'succeeded' };
+  assert.deepEqual((await read()).jsonBody, succeeded);
+  for (const replay of [terminal, progress, { ...terminal, status: 'failed' }]) {
+    assert.equal((await handlers.handleAzureAuthStatus(hostRequest(replay))).status, 200);
+    assert.deepEqual((await read()).jsonBody, succeeded);
+  }
   assert.equal((await handlers.handleCancelAzureOperation(request({}, 'owner', { operationId }))).status, 409);
 });
 
@@ -179,7 +188,10 @@ test('Azure expiry, pre-claim cancellation and transport failures fail closed', 
   assert.equal(cancel.status, 202);
   assert.equal((await store.getAzureOperation(operationId)).state.status, 'cancelled');
   operationId = (await start()).jsonBody.operationId;
+  const claim = { ...hostRequest({}), url: `https://hub/api/hosts/azure/command?operationId=${operationId}&profileId=team&type=azure.auth_start` };
+  assert.equal((await handlers.handleValidateAzureCommand(claim)).status, 200);
   await store.updateAzureOperation(operationId, (current) => ({ ...current, expiresAt: '2020-01-01T00:00:00Z', cancelRequested: true }));
+  assert.equal((await handlers.handleAzureAuthStatus(hostRequest({ operationId, profileId: 'team', status: 'pending' }))).status, 409);
   const expired = await handlers.handleGetAzureOperation(request({}, 'owner', { operationId }));
   assert.equal(expired.jsonBody.status, 'timed_out');
   assert.equal(expired.jsonBody.phase, undefined);

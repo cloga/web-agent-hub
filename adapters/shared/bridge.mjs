@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { DeltaBatcher } from './deltaBatcher.mjs';
-import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
+import { annotateAzurePrompt, createAzureAuthController, postAzureStatus, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
 import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
@@ -225,12 +225,9 @@ export class WebAgentHubBridge {
     this._authorizedAzureEnvelopes = new WeakSet();
     this.azureAuth = azureAuthController || createAzureAuthController({
       ...azureAuthOptions,
-      emit: async (status) => {
-        const res = await this.fetchImpl(`${this.hubUrl}/api/hosts/azure/auth-status`, {
-          method: 'POST', headers: this._authHeaders(),
-          body: JSON.stringify({ ...status, hostId: this.hostId }), signal: AbortSignal.timeout(8000),
-        });
-        if (!res?.ok) throw new Error('Azure status delivery failed.');
+      emit: async (status, delivery) => {
+        await postAzureStatus(this.fetchImpl, `${this.hubUrl}/api/hosts/azure/auth-status`, this._authHeaders(),
+          JSON.stringify({ ...status, hostId: this.hostId }), delivery);
         if (status.status === 'succeeded') {
           setImmediate(() => {
             if (!this.stopped) this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] Azure heartbeat refresh failed.'));

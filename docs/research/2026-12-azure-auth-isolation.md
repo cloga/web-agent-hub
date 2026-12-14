@@ -52,6 +52,18 @@ page; cancellation immediately removes sign-in controls. A broker receipt
 does not prove host delivery, so an unconfirmed request can be retried after
 a short cooldown. The server remains authoritative for the result.
 
+## Host status delivery delta (2026-12-14)
+
+[Azure Retry](https://learn.microsoft.com/en-us/azure/architecture/patterns/retry)
+and [Transient Fault Handling](https://learn.microsoft.com/en-us/azure/architecture/best-practices/transient-faults)
+distinguish safe receipt replay from repeating effects. Recheck if the status
+endpoint changes its per-operation or terminal-write semantics. The shared host
+retries only the identical status POST for transient faults (three attempts,
+12 seconds maximum and bounded by operation expiry/`Retry-After`). Cancellation
+and shutdown abort progress delivery, not terminal receipts. The API's ETag
+update preserves terminal outcomes across replays and prevents `pending` from
+replacing `code_ready`. No command or CLI action is retried and no queue is added.
+
 ## Rejected / deferred
 
 - Global `az account set` and `az config set`: affect existing corporate sessions.
