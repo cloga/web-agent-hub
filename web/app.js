@@ -7800,6 +7800,24 @@
   const SUPER_MASTER_PROMPT_WRAPPER_RE = /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
   const REPLY_QUOTE_PREFIX_RE = /^\s*\[用户引用了本会话更早的一条消息（[^）]*）\]\r?\n(?:>[^\r\n]*(?:\r?\n|$))*\r?\n?\[用户当前回复\]\r?\n?/;
 
+  function stripNativeHostGitHubContext(text) {
+    // Match the envelope emitted by annotateGitHubPrompt, not user-authored marker names.
+    const header = /(?:^|\r?\n\r?\n)\[Host GitHub task context - command scoping required; not a security sandbox\]\r?\nProfile: [\w.-]+; hostname: github\.com; expected login: (?:[\w-]+|verify before writes)\.\r?\n/g;
+    const match = Array.from(text.matchAll(header)).at(-1);
+    if (!match) return text;
+    const body = text.slice(match.index + match[0].length).replace(/\r\n/g, '\n').trimEnd();
+    const config = /^Active GH_CONFIG_DIR="(?:\\.|[^"\\\n])*"/.exec(body);
+    const scope = config
+      ? `${config[0]}. Set this on EACH gh/Git credential-helper child command; remove GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN in that child only.`
+      : 'Default configuration is read-only: never login, logout, switch accounts or change its files.';
+    const footer = '\nVerify gh api user --jq .login matches the expected login before any GitHub write. Missing authentication does not block read-only conversation.'
+      + '\nNever change the parent process environment, global Git configuration, default GitHub credentials, or another profile. Never print tokens, raw authentication output, or credential files.'
+      + '\n[/Host GitHub task context]';
+    // Older Copilot workers can truncate a history event before the closing marker.
+    const clippedConfig = /^Active GH_CONFIG_DIR="(?:\\.|[^"\\\n])*\\?$/.test(body);
+    return (body && (scope + footer).startsWith(body)) || clippedConfig ? text.slice(0, match.index) : text;
+  }
+
   function stripPageContextFromHistory(text) {
     let incomplete = false;
     const cleaned = String(text || '').replace(
@@ -7812,9 +7830,10 @@
     return incomplete ? '' : cleaned;
   }
 
-  function cleanNativeUserMessage(message) {
+  function cleanNativeUserMessage(message, fromNative = true) {
     if (!message || message.role !== 'user') return message;
-    const content = stripPageContextFromHistory(message.content);
+    let content = stripPageContextFromHistory(message.content);
+    if (fromNative) content = stripNativeHostGitHubContext(content);
     if (!content && !(message.attachments && message.attachments.length)) return null;
     return content === message.content ? message : { ...message, content };
   }
@@ -14941,8 +14960,9 @@
     }
 
     if (env.type === 'session.history') {
+      const directHistory = !isRoomSession(roomSession) && !roomSession?.isSuperMaster;
       const synced = reconcileNativeHistory((env.payload && Array.isArray(env.payload.messages))
-        ? env.payload.messages.map(cleanNativeUserMessage).filter(Boolean) : []);
+        ? env.payload.messages.map((message) => cleanNativeUserMessage(message)).filter(Boolean) : [], directHistory);
       const previous = computeMessagesRenderSignature(state.messages);
       const hadNewer = state.messagePaging.hasNewer;
       const wasLoading = state.loadingSession;
@@ -14950,7 +14970,7 @@
       setSessionLoading(false);
       setSessionSyncing(false);
       if (synced.length > 0) {
-        state.messages = mergeVisibleMessages(synced);
+        state.messages = mergeVisibleMessages(synced, { directHistory });
       }
       if (previous !== computeMessagesRenderSignature(state.messages) || hadNewer !== state.messagePaging.hasNewer || wasLoading || wasSyncing) renderMessages();
       return;
@@ -14975,9 +14995,17 @@
     }
 
     if (env.type === 'session.message') {
-      const msg = cleanNativeUserMessage(env.payload && env.payload.message);
+      const raw = env.payload?.message;
+      const nativeUser = raw?.role === 'user' && !raw.turnId && !raw.seq;
+      const msg = cleanNativeUserMessage(raw, nativeUser);
       if (msg && (msg.content || msg.superMasterRun)) {
         const previous = computeMessagesRenderSignature(state.messages);
+        if (msg.role === 'user' && !isRoomSession(roomSession) && !roomSession?.isSuperMaster) {
+          const hadNewer = state.messagePaging.hasNewer;
+          state.messages = mergeVisibleMessages([nativeUser ? { ...msg, _nativeHistory: true } : msg], { directHistory: true });
+          if (previous !== computeMessagesRenderSignature(state.messages) || hadNewer !== state.messagePaging.hasNewer) renderMessages();
+          return;
+        }
         const hadStream = state.sessionStreams.has(targetSid);
         const dupIdx = state.messages.findIndex(
           (m, idx) => m.superMasterRun || msg.superMasterRun ? isSameMessage(m, msg)
@@ -15628,26 +15656,95 @@
     if (receipts.length) paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [], receipts);
   }
 
-  function mergePagedMessages(existing, incoming) {
+  function matchDirectUserMessages(existing, incoming) {
+    const available = new Set(existing.keys());
+    const matches = new Map();
+    const match = (i, j) => {
+      if (j === -1) return;
+      available.delete(j);
+      matches.set(i, j);
+    };
+    const sameId = (a, b) => (a.messageId && a.messageId === b.messageId)
+      || (a.turnId && a.turnId === b.turnId)
+      || (a._nativeHistory && a.messageId && a.messageId === b._nativeUserMessageId)
+      || (b._nativeHistory && b.messageId && b.messageId === a._nativeUserMessageId);
+    const userIndexes = Array.from(incoming.keys()).filter((i) => incoming[i].role === 'user');
+    for (const i of userIndexes) {
+      match(i, existing.findIndex((previous, j) => available.has(j) && previous.role === 'user' && sameId(previous, incoming[i])));
+    }
+
+    // Only pair across sources, once per snapshot. Reserve IDs first, then align
+    // legacy rows from the tail when the adapters cannot supply a turn ID.
+    const attachmentKey = (file) => file.url || file.relativePath || file.filename || file.name;
+    for (const i of userIndexes.reverse()) {
+      if (matches.has(i)) continue;
+      const current = incoming[i];
+      const content = normalizeUserTextForMatch(current.content);
+      let best = -1;
+      let bestDistance = Infinity;
+      for (let j = existing.length - 1; j >= 0; j--) {
+        const previous = existing[j];
+        if (!available.has(j) || previous.role !== 'user'
+          || (previous.turnId && current.turnId && previous.turnId !== current.turnId)) continue;
+        if (Boolean(previous._nativeHistory) === Boolean(current._nativeHistory)
+          && !previous._optimistic) continue;
+        const a = previous.attachments || [];
+        const b = current.attachments || [];
+        if (a.length && b.length && (a.length !== b.length
+          || a.some((file, index) => attachmentKey(file) !== attachmentKey(b[index])))) continue;
+        if ((!content && !a.length && !b.length) || content !== normalizeUserTextForMatch(previous.content)) continue;
+        const hub = previous._nativeHistory ? current : previous;
+        const native = previous._nativeHistory ? previous : current;
+        const hubAt = getMessageTimestampMs(hub);
+        const nativeAt = getMessageTimestampMs(native);
+        const replyAt = hub.turnId ? getMessageTimestampMs((previous._nativeHistory ? incoming : existing)
+          .find((message) => message.role === 'assistant' && message.turnId === hub.turnId)) : 0;
+        if (hubAt && nativeAt && (nativeAt < hubAt - 5000 || (replyAt && nativeAt > replyAt + 5000))) continue;
+        const distance = hubAt && nativeAt ? Math.abs(hubAt - nativeAt) : Number.MAX_SAFE_INTEGER;
+        if (distance < bestDistance) {
+          best = j;
+          bestDistance = distance;
+        }
+      }
+      match(i, best);
+    }
+    return matches;
+  }
+
+  function mergePagedMessages(existing, incoming, { directHistory = false } = {}) {
     const merged = existing.slice();
-    for (const message of incoming) {
-      const index = merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
+    const userMatches = directHistory ? matchDirectUserMessages(existing, incoming) : null;
+    for (const [i, message] of incoming.entries()) {
+      const index = userMatches && message.role === 'user' ? userMatches.get(i) ?? merged.findIndex((previous) =>
+        previous.role === 'user' && ((message.messageId && previous.messageId === message.messageId)
+          || (message.turnId && previous.turnId === message.turnId)))
+        : merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
         ? isSameMessage(previous, message)
         : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent
           && (!previous._nativeHistory || previous.role === 'assistant')
           ? previous.messageId === message.messageId : isSameMessage(previous, message));
       if (index < 0) merged.push(message);
       else if (message.superMasterRun) merged[index] = mergeSuperMasterRunMessage(merged[index], message);
-      else merged[index] = mergeAttachmentFields(message, merged[index]);
+      else if (userMatches && message.role === 'user'
+        && Boolean(message._nativeHistory) !== Boolean(merged[index]._nativeHistory)) {
+        const hub = message._nativeHistory ? merged[index] : message;
+        const native = message._nativeHistory ? message : merged[index];
+        merged[index] = { ...mergeAttachmentFields(hub, native), _nativeUserMessageId: native.messageId };
+      } else {
+        const previous = merged[index];
+        merged[index] = mergeAttachmentFields(previous._nativeUserMessageId
+          ? { ...message, _nativeUserMessageId: previous._nativeUserMessageId } : message, previous);
+      }
     }
     const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
     return merged.sort((a, b) => a.seq > 0 && b.seq > 0 ? a.seq - b.seq : position(a) - position(b));
   }
 
-  function reconcileNativeHistory(incoming) {
+  function reconcileNativeHistory(incoming, directHistory) {
     const available = state.messages.slice().reverse();
     return incoming.slice().reverse().map((message) => {
       if (message.superMasterRun) return message;
+      if (directHistory && message.role === 'user') return { ...message, _nativeHistory: true };
       let index = message.messageId ? available.findIndex((previous) => previous.messageId === message.messageId) : -1;
       if (index >= 0) {
         const previous = available.splice(index, 1)[0];
@@ -15664,13 +15761,13 @@
     }).reverse();
   }
 
-  function mergeVisibleMessages(incoming, { latestPage = false } = {}) {
+  function mergeVisibleMessages(incoming, { latestPage = false, directHistory = false } = {}) {
     const paging = state.messagePaging;
     if (!paging.viewingOlder) {
       incoming = latestPage
         ? mergePendingSuperMasterRuns(paging, incoming, incoming[0], null, !paging.hasMore)
         : mergePendingSuperMasterRuns(paging, incoming);
-      return mergePagedMessages(state.messages, incoming);
+      return mergePagedMessages(state.messages, incoming, { directHistory });
     }
     const ids = new Set(state.messages.map((message) => message.messageId).filter(Boolean));
     const runIds = new Set(state.messages.map((message) => message.superMasterRun?.runId).filter(Boolean));
@@ -15678,7 +15775,7 @@
     const offscreen = incoming.filter((message) => !visible(message));
     if (offscreen.length) paging.hasNewer = true;
     cacheHiddenSuperMasterRuns(paging, offscreen);
-    return mergePagedMessages(state.messages, mergePendingSuperMasterRuns(paging, incoming.filter(visible)));
+    return mergePagedMessages(state.messages, mergePendingSuperMasterRuns(paging, incoming.filter(visible)), { directHistory });
   }
 
   function mergePendingSuperMasterRuns(paging, incoming, firstMessage, lastMessage, reachedStart = false) {
@@ -15727,8 +15824,10 @@
       const previousTop = els.messages.scrollTop;
       const previousHeight = els.messages.scrollHeight;
       const incoming = data.messages || [];
+      const active = getActiveSession();
       state.messages = mergePagedMessages(state.messages,
-        mergePendingSuperMasterRuns(paging, incoming, incoming[0], state.messages[0] || incoming.at(-1), !data.hasMore));
+        mergePendingSuperMasterRuns(paging, incoming, incoming[0], state.messages[0] || incoming.at(-1), !data.hasMore),
+        { directHistory: !isRoomSession(active) && !active?.isSuperMaster });
       paging.hasMore = Boolean(data.hasMore);
       paging.nextBeforeCursor = data.nextBeforeCursor;
       paging.viewingOlder = true;
@@ -15792,7 +15891,8 @@
       return;
     }
     let incoming = Array.isArray(data.messages) ? data.messages : [];
-    const persisted = state.messages.filter((message) => message.messageId && !message._optimistic && !message._localSent);
+    const persisted = state.messages.filter((message) =>
+      message.messageId && !message._nativeHistory && !message._optimistic && !message._localSent);
     const known = new Set(persisted.map((message) => message.messageId));
     const oldestIncoming = incoming[0];
     const olderKnown = oldestIncoming && persisted.filter((message) => message.seq > 0 && oldestIncoming.seq > 0
@@ -15824,7 +15924,8 @@
       paging.hasMore = Boolean(data.hasMore);
       paging.nextBeforeCursor = data.nextBeforeCursor;
     }
-    state.messages = mergeVisibleMessages(incoming, { latestPage: true });
+    const active = getActiveSession();
+    state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: !isRoomSession(active) && !active?.isSuperMaster });
     boundMessageWindow();
     if (data.session) {
       if (state.member?.role === 'owner' && data.session.githubAuthStatuses?.length) getGithubAuth().restoreSession(data.session);
