@@ -1088,7 +1088,7 @@ test('proactive stalled-verifier repair replaces only an expired run and preserv
   assert.equal(denied.status, 403);
 });
 
-test('proactive verifier restart survives a durable enqueue failure without losing its repair intent', async (t) => {
+for (const recovery of ['repair', 'sweep']) test(`proactive verifier restart survives a durable enqueue failure via ${recovery}`, async (t) => {
   const f = await fixture(t);
   const initial = await f.start();
   await f.store.mutateWorkOrder('sm_parent', 'wo_delivery', () => ({
@@ -1115,6 +1115,14 @@ test('proactive verifier restart survives a durable enqueue failure without losi
     patch: { verificationLeaseUntil: new Date(0).toISOString() },
   }));
   unavailable = false;
+  if (recovery === 'sweep') {
+    await sessions.reconcileAllExpiredRoomBatches(f.store);
+    const resumed = await f.store.getWorkOrder('sm_parent', 'wo_delivery');
+    assert.equal(resumed.verificationStatus, 'verifying');
+    assert.equal(resumed.verificationRunId, pending.verificationRunId);
+    assert.ok(await f.store.getPendingTurn(resumed.verifierHostId, `t_${pending.verificationRunId}`));
+    return;
+  }
   const repaired = await repair();
   assert.equal(repaired.status, 200);
   assert.equal(repaired.jsonBody.workOrder.verificationRunId, pending.verificationRunId);

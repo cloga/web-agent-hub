@@ -12,7 +12,9 @@ function eligible(order) {
   return order && !hasHandbackBoundary(order) && !order.humanApprovedAt
     && !['running', 'queued', 'retrying'].includes(order.status)
     && !order.appends?.some(a => ['running', 'queued', 'retrying'].includes(a.status))
-    && !order.verificationReworkPending && !order.verificationAutoRestartPending;
+    && !order.verificationReworkPending && (!order.verificationAutoRestartPending
+      || (order.verificationRestartOfRunId && order.verificationRunId !== order.verificationRestartOfRunId
+        && ['preparing', 'verifying'].includes(order.verificationStatus)));
 }
 
 function missedExit(order, nowMs) {
