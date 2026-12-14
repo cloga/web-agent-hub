@@ -77,9 +77,24 @@ jobs:
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
         run: node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
-      - name: Install system dependencies for cached Chromium
+      - name: Verify or install system dependencies for cached Chromium
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: node scripts/ux-probe/node_modules/playwright/cli.js install-deps chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
+        run: |
+          set -euo pipefail
+          CHROME_BIN="$(node -p "require('./scripts/ux-probe/node_modules/playwright-core/lib/server/registry/index.js').registry.findExecutable('chromium-headless-shell').executablePath()")"
+          if [ ! -f "$CHROME_BIN" ] || [ ! -x "$CHROME_BIN" ]; then
+            SHELL_DIR="$(dirname "$(dirname "$CHROME_BIN")")"
+            [[ "$(dirname "$SHELL_DIR")" == "$PLAYWRIGHT_BROWSERS_PATH" && "$(basename "$SHELL_DIR")" == chromium_headless_shell-* ]]
+            if [ -d "$SHELL_DIR" ]; then mv -- "$SHELL_DIR" "$(mktemp -d "$RUNNER_TEMP/wah-broken-chromium.XXXXXX")/"; fi
+            node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
+          elif ! LDD_OUT="$(ldd "$CHROME_BIN" 2>&1)" || [ -z "$LDD_OUT" ] || [[ "$LDD_OUT" == *'not found'* ]]; then
+            echo "Cached Chromium shared-library check failed; installing system dependencies..."
+            node scripts/ux-probe/node_modules/playwright/cli.js install-deps chromium
+          else
+            echo "Cached Chromium shared libraries satisfied ($CHROME_BIN); skipping install-deps."
+          fi
       - name: Run desktop and mobile UX probes
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
@@ -112,9 +127,24 @@ jobs:
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
         run: node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
-      - name: Install system dependencies for cached Chromium
+      - name: Verify or install system dependencies for cached Chromium
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: node scripts/ux-probe/node_modules/playwright/cli.js install-deps chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
+        run: |
+          set -euo pipefail
+          CHROME_BIN="$(node -p "require('./scripts/ux-probe/node_modules/playwright-core/lib/server/registry/index.js').registry.findExecutable('chromium-headless-shell').executablePath()")"
+          if [ ! -f "$CHROME_BIN" ] || [ ! -x "$CHROME_BIN" ]; then
+            SHELL_DIR="$(dirname "$(dirname "$CHROME_BIN")")"
+            [[ "$(dirname "$SHELL_DIR")" == "$PLAYWRIGHT_BROWSERS_PATH" && "$(basename "$SHELL_DIR")" == chromium_headless_shell-* ]]
+            if [ -d "$SHELL_DIR" ]; then mv -- "$SHELL_DIR" "$(mktemp -d "$RUNNER_TEMP/wah-broken-chromium.XXXXXX")/"; fi
+            node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
+          elif ! LDD_OUT="$(ldd "$CHROME_BIN" 2>&1)" || [ -z "$LDD_OUT" ] || [[ "$LDD_OUT" == *'not found'* ]]; then
+            echo "Cached Chromium shared-library check failed; installing system dependencies..."
+            node scripts/ux-probe/node_modules/playwright/cli.js install-deps chromium
+          else
+            echo "Cached Chromium shared libraries satisfied ($CHROME_BIN); skipping install-deps."
+          fi
       - name: Run GitHub auth browser tests
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
@@ -133,27 +163,38 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: |
-            api/package-lock.json
-            scripts/ux-probe/package-lock.json
+          cache-dependency-path: scripts/ux-probe/package-lock.json
       - name: Cache Playwright Chromium binaries
         id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/wah-ux-browsers
           key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}
-      - name: Install pinned API and browser dependencies
-        run: |
-          npm --prefix api ci --no-audit --no-fund
-          npm --prefix scripts/ux-probe ci --no-audit --no-fund
+      - name: Install pinned browser dependencies
+        run: npm --prefix scripts/ux-probe ci --no-audit --no-fund
       - name: Install Chromium and system dependencies
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
         run: node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
-      - name: Install system dependencies for cached Chromium
+      - name: Verify or install system dependencies for cached Chromium
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: node scripts/ux-probe/node_modules/playwright/cli.js install-deps chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
+        run: |
+          set -euo pipefail
+          CHROME_BIN="$(node -p "require('./scripts/ux-probe/node_modules/playwright-core/lib/server/registry/index.js').registry.findExecutable('chromium-headless-shell').executablePath()")"
+          if [ ! -f "$CHROME_BIN" ] || [ ! -x "$CHROME_BIN" ]; then
+            SHELL_DIR="$(dirname "$(dirname "$CHROME_BIN")")"
+            [[ "$(dirname "$SHELL_DIR")" == "$PLAYWRIGHT_BROWSERS_PATH" && "$(basename "$SHELL_DIR")" == chromium_headless_shell-* ]]
+            if [ -d "$SHELL_DIR" ]; then mv -- "$SHELL_DIR" "$(mktemp -d "$RUNNER_TEMP/wah-broken-chromium.XXXXXX")/"; fi
+            node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
+          elif ! LDD_OUT="$(ldd "$CHROME_BIN" 2>&1)" || [ -z "$LDD_OUT" ] || [[ "$LDD_OUT" == *'not found'* ]]; then
+            echo "Cached Chromium shared-library check failed; installing system dependencies..."
+            node scripts/ux-probe/node_modules/playwright/cli.js install-deps chromium
+          else
+            echo "Cached Chromium shared libraries satisfied ($CHROME_BIN); skipping install-deps."
+          fi
       - name: Run API and repository browser test suites
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
