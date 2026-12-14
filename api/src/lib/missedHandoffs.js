@@ -11,6 +11,7 @@ const { appendTarget, findStoredAppendReceipt } = require('./workOrderAppendLife
 const INTERVAL = 15 * 60000;
 const PAGE_SIZE = 32;
 const SILENCE = 2 * INTERVAL;
+const WORK_ORDER_PAYLOAD_BUDGET = 28000;
 const nonterminal = (status) => ['running', 'queued', 'retrying'].includes(status);
 const stamp = (value) => Date.parse(value || '') || 0;
 
@@ -53,6 +54,17 @@ function executionGeneration(order) {
 const routeKey = ({ hostId, sessionId, turnId, append }) => JSON.stringify([hostId, sessionId, turnId, append?.appendId]);
 const paused = (session, nowMs) => session.archivedAt || session.queuePaused || session.rolloverTargetId
   || session.superMasterLease?.expiresAt > nowMs;
+
+function saveExecutionCheck(order, check, result) {
+  const patch = { executionHandoffCheck: check };
+  // The store trims execution data above this budget. Telemetry must not trigger that trimming.
+  if (JSON.stringify({ ...order, ...patch, updatedAt: new Date().toISOString() }).length > WORK_ORDER_PAYLOAD_BUDGET) {
+    const error = new Error('Work order has no space for an execution handoff check.');
+    error.name = 'HandoffBudgetExceeded';
+    throw error;
+  }
+  return { patch, result };
+}
 
 async function observeExecution(store, order, route, roomMemberId, nowMs) {
   const { hostId, sessionId, turnId, append } = route;
@@ -147,14 +159,14 @@ async function reconcileExecution({ store, order, room, nowMs, nextCheckAt }) {
       if (!evidence || evidence.member.memberId !== observation.member.memberId) return { abort: true };
       const prior = latest.executionHandoffCheck;
       if (canUpdateReceipt(prior) && evidence.state === 'terminal_receipt') {
-        return { patch: { executionHandoffCheck: { ...prior, state: evidence.state, checkedAt: nowMs, nextCheckAt } } };
+        return saveExecutionCheck(latest, { ...prior, state: evidence.state, checkedAt: nowMs, nextCheckAt });
       }
       if (diagnosticClaimed(prior)) return { abort: true };
       const retry = prior?.key === key;
       const check = {
         key, token, observedAt: retry ? prior.observedAt : nowMs, leaseUntil: nowMs + INTERVAL,
       };
-      return { patch: { executionHandoffCheck: check }, result: { check, retry } };
+      return saveExecutionCheck(latest, check, { check, retry });
     });
     if (!result?.check) continue;
     const source = `handoff_sweep:${key}`;
@@ -174,7 +186,7 @@ async function reconcileExecution({ store, order, room, nowMs, nextCheckAt }) {
       sample: { state: evidence.state, observedAt: new Date(result.check.observedAt).toISOString(), nextCheckAt },
     }, nowMs);
     await store.mutateWorkOrder(order.roomId, order.workOrderId, latest => ownsCheck(latest)
-      ? { patch: { executionHandoffCheck: { key, recorded: true, state: evidence.state, checkedAt: nowMs, nextCheckAt } } }
+      ? saveExecutionCheck(latest, { key, recorded: true, state: evidence.state, checkedAt: nowMs, nextCheckAt })
       : { abort: true });
     return;
   }

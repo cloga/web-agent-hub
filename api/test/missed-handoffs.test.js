@@ -313,6 +313,20 @@ test('a concurrent generation change fences diagnostic publication and finalizat
   assert.notEqual(latest.executionHandoffCheck.recorded, true);
 });
 
+test('a diagnostic claim cannot displace frozen execution content at the storage budget', async (t) => {
+  const f = await fixture(t);
+  const requirement = 'Preserve this final requirement.';
+  const length = 27_985 - JSON.stringify({ ...f.order, prompt: requirement }).length;
+  const prompt = 'x'.repeat(length) + requirement;
+  await f.patch({ prompt });
+  const original = await f.read();
+  assert.equal(JSON.stringify(original).length, 27_985);
+  await f.pulse(START + 2 * QUARTER);
+  await sweep(f.store);
+  assert.deepEqual(await f.read(), original);
+  assert.equal((await f.diagnostics()).length, 0);
+});
+
 test('rereads ACL and pause/archive state after taking the page snapshot', async (t) => {
   const f = await fixture(t);
   const original = f.store.mutateWorkOrder.bind(f.store);
