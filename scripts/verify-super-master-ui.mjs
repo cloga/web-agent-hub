@@ -233,8 +233,9 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     let tail = 240;
     let persistedSteerKey;
     let steerRequests = 0;
+    let truncateSteerResponse = false;
     const restore = app.setSuperMasterTestHooks({
-      api: async (path, options) => {
+      api: async (path, options, originalApi) => {
         if (path === '/api/super-master/policy') return {};
         if (path.startsWith('/api/sessions/sm-ui-old/messages?')) {
           const query = new URL(path, location.origin).searchParams;
@@ -261,6 +262,14 @@ export async function verifySuperMasterUi(evaluate, viewport) {
             check(body.clientItemId, 'steer carries an idempotency key');
             if (!persistedSteerKey) {
               persistedSteerKey = body.clientItemId;
+              if (truncateSteerResponse) {
+                const fetchBefore = window.fetch;
+                window.fetch = async () => new Response(new ReadableStream({
+                  start(controller) { controller.error(new Error('Connection lost after HTTP 202 headers')); },
+                }), { status: 202 });
+                try { return await originalApi(path, options); }
+                finally { window.fetch = fetchBefore; }
+              }
               throw new Error('Connection lost after the queue write');
             }
             check(body.clientItemId === persistedSteerKey, 'retry uses the original committed queue identity');
@@ -442,6 +451,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
           state.queuedTurns = []; input.value = '';
           state.sessionStreams.set(steerSession.sessionId, { turnId: 'running', text: 'Current answer', tool: 'Investigating', tools: [] });
           state.streamingTurnId = 'running';
+          truncateSteerResponse = !stillStreaming;
           persistedSteerKey = undefined;
           steerRequests = 0;
           await app.dispatchTurn({ prompt: 'Queue behind the earlier instruction', deliveryMode: 'steer' });

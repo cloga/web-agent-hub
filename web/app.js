@@ -17889,16 +17889,26 @@
         deliveryMode,
         ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
       };
-      const send = (payload) => api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
       if (retrySteerBody || (deliveryMode === 'steer' && activeForTurn?.isSuperMaster
         && !isRoomSession(activeForTurn) && !activeForTurn.hidden && !activeForTurn.archivedAt
         && !activeForTurn.rolloverTargetId && !activeForTurn.workOrderId && !activeForTurn.targetWorkOrderId
         && (!activeForTurn.sessionRole || activeForTurn.sessionRole === 'super_master'))) {
         queuedSteerBody = body;
       }
+      const send = async (payload) => {
+        const result = await api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        if (queuedSteerBody) {
+          const acknowledged = result?.queued
+            ? result.queued === true && QueueManager.isQueueSnapshot(result, targetSessionId)
+            : typeof result?.turnId === 'string' && result.turnId
+              && typeof result.message?.messageId === 'string' && result.message.messageId;
+          if (!acknowledged) throw new Error('未收到有效的提交回执，请用原草稿重试。');
+        }
+        return result;
+      };
       const data = await (queuedSteerBody
         ? serverQueue.append(targetSessionId, queuedSteerBody, send)
         : send(body));

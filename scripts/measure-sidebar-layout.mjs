@@ -123,7 +123,8 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       rolloverSuperMasterSession, openSuperMasterPolicyModal, dispatchTurn, saveDraft, restoreDraft,
       setSuperMasterTestHooks(hooks) {
         const original = { api, selectSession, showTurnRailPreview };
-        api = hooks.api; selectSession = hooks.selectSession; showTurnRailPreview = hooks.showTurnRailPreview;
+        api = (path, options) => hooks.api(path, options, original.api);
+        selectSession = hooks.selectSession; showTurnRailPreview = hooks.showTurnRailPreview;
         return () => { api = original.api; selectSession = original.selectSession; showTurnRailPreview = original.showTurnRailPreview; };
       },
       setQueueTestDispatch(callback) {

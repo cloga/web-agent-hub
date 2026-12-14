@@ -41,14 +41,17 @@
     return Number.isInteger(status) && status >= 400 && status < 500 && status !== 408 && status !== 429;
   }
 
+  function isQueueSnapshot(snapshot, sessionId) {
+    return Boolean(sessionId && snapshot?.sessionId === sessionId && Array.isArray(snapshot.queuedTurns)
+      && Number.isSafeInteger(snapshot.queueVersion));
+  }
+
   function createServerQueue({ api, onSnapshot, uuid = () => globalThis.crypto.randomUUID() }) {
     const revisions = new Map();
     const pending = new Map();
     const lockToken = uuid();
     function accept(snapshot, sessionId = snapshot?.sessionId) {
-      if (!sessionId || snapshot?.sessionId !== sessionId || !Array.isArray(snapshot.queuedTurns)
-        || !Number.isSafeInteger(snapshot.queueVersion)
-        || snapshot.queueVersion <= (revisions.get(sessionId) ?? -1)) return false;
+      if (!isQueueSnapshot(snapshot, sessionId) || snapshot.queueVersion <= (revisions.get(sessionId) ?? -1)) return false;
       revisions.set(sessionId, snapshot.queueVersion);
       onSnapshot(snapshot);
       return true;
@@ -144,6 +147,7 @@
     moveQueuedTurn,
     editQueuedTurn,
     isQueueEditing,
+    isQueueSnapshot,
     createServerQueue,
     summarizeQueuedTurn,
     formatQueuePausedReason,
