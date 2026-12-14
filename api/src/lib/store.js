@@ -931,7 +931,7 @@ class MemoryStore {
     return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8 } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false } = {}) {
     if (!this._sessionVersions) this._sessionVersions = new Map();
     const id = sanitizeId(sessionId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -947,7 +947,7 @@ class MemoryStore {
         continue;
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
-      const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+      const updated = { ...existing, ...patch, updatedAt: preserveUpdatedAt ? existing.updatedAt : new Date().toISOString() };
       this.sessions.set(id, updated);
       this._sessionVersions.set(id, ver + 1);
       return { session: updated, result: outcome.result !== undefined ? outcome.result : null };
@@ -2313,7 +2313,7 @@ class AzureStorageStore {
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8 } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false } = {}) {
     await this._ensureInit();
     const id = sanitizeId(sessionId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -2330,7 +2330,7 @@ class AzureStorageStore {
         return { session: existing, result: outcome ? outcome.result : null };
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
-      const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+      const updated = { ...existing, ...patch, updatedAt: preserveUpdatedAt ? existing.updatedAt : new Date().toISOString() };
       try {
         await this.sessionsTable.updateEntity({
           partitionKey: 'session',

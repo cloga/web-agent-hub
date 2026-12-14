@@ -1961,6 +1961,143 @@ test('revoked handback after lost claim response settles silently on idle recove
   assert.match(orphanNotice.content, /上一回合因宿主机重启或中断未返回结果/);
 });
 
+test('quarter-hour sweep recovers a persisted verifier exit once without another user turn', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t);
+  const { workOrder: order, turnId, verifierSession } = await f.start();
+  const now = Date.now();
+  const sweep = async (at) => {
+    t.mock.timers.setTime(at);
+    await f.store.upsertHost({ hostId: verifierSession.hostId });
+    return sessions.reconcileAllExpiredRoomBatches(f.store, at);
+  };
+  const read = () => f.store.getWorkOrder(order.roomId, order.workOrderId);
+  await sweep(now);
+  await f.store.appendMessage(verifierSession.sessionId, { turnId, role: 'assistant', durationMs: 1200, content: 'Finished' });
+  await sweep(now + 14 * 60000);
+  assert.equal((await read()).verificationStatus, 'verifying');
+  await Promise.all([sweep(now + 900000), sweep(now + 900000)]);
+  const recovered = await read();
+  assert.equal(recovered.triageAttempts, 1);
+  assert.equal(recovered.verificationCooldownRunId, order.verificationRunId);
+  assert.ok(await f.store.getPendingTurn(f.smSession.hostId, `t_${recovered.triageWakeSessionId}`));
+});
+
+test('quarter-hour sweep paginates without replaying a finished preparation or accepting a stale verdict', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t);
+  const { workOrder: order, turnId, verifierSession } = await f.start();
+  await f.store.mutateWorkOrder(order.roomId, order.workOrderId, () => ({ patch: { verificationStatus: 'preparing' } }));
+  await f.store.appendMessage(verifierSession.sessionId, { turnId, role: 'system', status: 'failed', content: 'Stopped' });
+  t.mock.timers.tick(180000);
+  for (let i = 0; i < 32; i++) {
+    await f.store.createWorkOrder(order.roomId, { workOrderId: `done_${i}`, status: 'completed', verificationStatus: 'verified' });
+  }
+  const read = () => f.store.getWorkOrder(order.roomId, order.workOrderId);
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  assert.equal((await read()).verificationStatus, 'preparing');
+  assert.equal(await f.store.getPendingTurn(verifierSession.hostId, turnId), null);
+  t.mock.timers.tick(900000);
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  assert.equal((await read()).triageAttempts, 1);
+  assert.equal((await read()).verificationRunAttempt, 1);
+});
+
+test('quarter-hour sweep fences a late verdict before the work-order claim', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t);
+  const { workOrder: order, turnId, verifierSession } = await f.start();
+  await f.store.appendMessage(verifierSession.sessionId, { turnId, role: 'assistant', status: 'completed' });
+  t.mock.timers.tick(180000);
+  await f.store.upsertHost({ hostId: verifierSession.hostId });
+  const read = f.store.listMessagePage.bind(f.store);
+  t.mock.method(f.store, 'listMessagePage', async (id, options) => {
+    const page = await read(id, options);
+    if (id === verifierSession.sessionId) await f.store.mutateWorkOrder(order.roomId, order.workOrderId,
+      () => ({ patch: { verificationStatus: 'verified' } }));
+    return page;
+  });
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  const latest = await f.store.getWorkOrder(order.roomId, order.workOrderId);
+  assert.equal(latest.verificationStatus, 'verified');
+  assert.ok(!latest.triageAttempts);
+  assert.equal(f.network.length, 0);
+});
+
+async function interruptedHandback(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t, 'dsh');
+  const started = await f.start();
+  const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  const fail = (session, turnId) => sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': session.hostId },
+    params: { sessionId: session.sessionId },
+    body: { messageId: `m_${turnId}`.slice(-64), turnId, role: 'system', status: 'failed', content: 'Interrupted' },
+  }));
+  assert.equal((await fail(child, `t_${child.sessionId}`)).status, 201);
+  const turns = () => f.network.map(({ envelope }) => envelope)
+    .filter(e => e.type === 'turn.start' && e.turnId?.startsWith('t_triage_handback_'));
+  return { f, active, turns, fail };
+}
+
+test('quarter-hour sweep retries a settled handback without progress at most three times', async (t) => {
+  const { f, active, turns, fail } = await interruptedHandback(t);
+  const start = Date.now();
+  for (let i = 0; i < 4; i++) {
+    assert.equal(turns().length, i + 1);
+    assert.equal((await fail(f.smSession, turns().at(-1).turnId)).status, 201);
+    const at = start + i * 1800000;
+    t.mock.timers.setTime(at + 900000);
+    await sessions.reconcileAllExpiredRoomBatches(f.store, at + 900000);
+    assert.equal(turns().length, i + 1);
+    t.mock.timers.setTime(at + 1800000);
+    await Promise.all([1, 2].map(() => sessions.reconcileAllExpiredRoomBatches(f.store, at + 1800000)));
+  }
+  assert.equal(new Set(turns().map(e => e.turnId)).size, 4);
+  assert.equal(turns().length, 4);
+  assert.ok((await f.store.getWorkOrder(active.roomId, active.workOrderId)).handoffRecovery.exhaustedAt);
+});
+
+test('quarter-hour sweep respects live turns, then recovers a retired turn through the new host queue', async t => {
+  const { f, turns, fail } = await interruptedHandback(t);
+  const { switchSuperMasterHost } = require('../src/lib/superMasterSessions');
+  const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+  const [old] = turns();
+  t.mock.timers.tick(1800000);
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  assert.equal(turns().length, 1);
+  const nodes = new Map((await f.store.listAgentNodes()).map(n => [n.agentId, n]));
+  const parent = await switchSuperMasterHost(f.store, await f.store.getSession(f.smSession.sessionId),
+    { hostId: 'reviewer', adapterType: 'copilot-cli' }, { memberId: 'owner', role: 'owner' }, nodes);
+  assert.equal(await f.store.getPendingTurn('sm-host', old.turnId), null);
+  t.mock.timers.tick(900000);
+  await Promise.all([1, 2].map(() => sessions.reconcileAllExpiredRoomBatches(f.store)));
+  assert.equal(turns().length, 2);
+  const retry = turns()[1];
+  assert.notEqual(retry.turnId, old.turnId);
+  const pending = await f.store.getPendingTurn(parent.hostId, retry.turnId);
+  assert.equal((await filterQueuePendingTurns(f.store, [pending])).length, 1);
+  assert.equal((await fail(f.smSession, old.turnId)).status, 403);
+});
+
+test('quarter-hour sweep does not revive revoked, stopped or already handled handbacks', async t => {
+  for (const state of ['revoked', 'stopped', 'verified', 'legacy', 'approval']) {
+    await t.test(state, async t => {
+      const { f, active, turns, fail } = await interruptedHandback(t);
+      assert.equal((await fail(f.smSession, turns()[0].turnId)).status, 201);
+      if (state === 'revoked') await f.store.deleteAgentNode('sm-host');
+      const patch = { stopped: { stoppedAt: new Date().toISOString() }, verified: { verificationStatus: 'verified' },
+        legacy: { triageParentHandbackLeaseUntil: undefined }, approval: { pendingHumanApproval: true } }[state];
+      if (patch) await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch }));
+      t.mock.timers.tick(1800000);
+      await sessions.reconcileAllExpiredRoomBatches(f.store);
+      assert.equal(turns().length, 1);
+      assert.equal((await f.store.getWorkOrder(active.roomId, active.workOrderId)).handoffRecovery, undefined);
+    });
+  }
+});
+
 test('host-reported system failed receipt for internal handback does not pause Super Master human queue', async (t) => {
   const f = await fixture(t, 'dsh');
   const started = await f.start();

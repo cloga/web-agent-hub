@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { reconcileMissedHandoffs } = require('./missedHandoffs');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadMembers } = require('./auth');
 const {
@@ -697,6 +698,11 @@ function createRoomBatchReconciler({
     if (typeof store.listWorkOrders === 'function') {
       for (const room of rooms) {
         const wos = await store.listWorkOrders(room.sessionId, 200, { includeAll: true });
+        try {
+          await reconcileMissedHandoffs({ store, room, orders: wos, nowMs, loadNodeAndHostMaps, wakeTriage, send: sendToGroup });
+        } catch (error) {
+          console.warn('[handoff] Page deferred', error.name);
+        }
         for (const wo of wos) {
           if (!wo || wo.stoppedAt || wo.verificationStatus === 'stopped') continue;
           if (!hostMap) {

@@ -218,9 +218,26 @@ async function notifyVerificationEscalation(store, workOrder, send) {
   }
 }
 
+async function hasVerifierExit(store, order) {
+  const child = await store.getSession(order.verifierSessionId);
+  if (!child || child.sessionRole !== VERIFIER_ROLE || child.hostId !== order.verifierHostId
+    || child.verificationRunId !== order.verificationRunId || child.targetWorkOrderId !== order.workOrderId
+    || child.targetWorkOrderRoomId !== order.roomId
+    || child.parentSuperMasterSessionId !== order.dispatchedBySuperMasterSessionId) return null;
+  const turnId = sanitizeId(`t_${order.verificationRunId}`);
+  const page = await store.listMessagePage(child.sessionId, { limit: 8 });
+  // The shared bridge persists successful final replies with durationMs and no status.
+  const ended = page.messages.some(m => m.turnId === turnId && ((m.role === 'assistant'
+    && (m.status === 'completed' || (!m.status && Number.isFinite(m.durationMs))))
+    || (['assistant', 'system'].includes(m.role) && m.status === 'failed')));
+  return ended ? child : null;
+}
+
 async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage, completedAppendIndex = 0 }) {
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
+  if (workOrder.verificationStatus === 'preparing' && workOrder.verifierSessionId
+    && await hasVerifierExit(store, workOrder)) return { workOrder };
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
   const failures = await loadReadonlyCapabilityFailures(store, member.memberId, null, { includeVerifierFailures: true });
   hosts = hosts.map((h) => ({ ...h, ...resolveReadonlyCapability(h, failures.get(h.hostId)) }));
@@ -366,7 +383,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   return { workOrder: result.workOrder, verifierSession: verifier, turnId: envelope.turnId, triggerMessageId: trigger.messageId };
 }
 
-async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTriage, nowMs = Date.now(), endedWithoutVerdict = false }) {
+async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTriage, nowMs = Date.now(), endedWithoutVerdict = false,
+  guard = () => true }) {
   if (!workOrder.stoppedAt && !workOrder.supersededBy && workOrder.triageState === LEAD_TRIAGE) {
     await archiveVerifierSession(store, workOrder);
     await wakeTriage?.(workOrder);
@@ -379,7 +397,7 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
   const expired = Date.parse(workOrder.verificationDeadlineAt || '') <= nowMs;
   if (!endedWithoutVerdict && !offline && !expired) return workOrder;
   const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
-    if (latest.stoppedAt || latest.verificationRunId !== workOrder.verificationRunId
+    if (!guard(latest) || latest.stoppedAt || latest.verificationRunId !== workOrder.verificationRunId
       || !['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
     const cooldown = endedWithoutVerdict
       || (expired && !offline && host?.online === true && latest.verificationStatus === 'verifying');
@@ -403,5 +421,5 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
 module.exports = {
   VERIFIER_ROLE, buildVerifierSystemPrompt, deliveryText, runStage1DeterministicPrecheck, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,
-  resetHumanDecisionState, archiveVerifierSession,
+  resetHumanDecisionState, archiveVerifierSession, hasVerifierExit,
 };
