@@ -1,6 +1,7 @@
 'use strict';
 
-const { findBoundAppend, getAppendReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const { findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
 
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById } = require('../lib/auth');
@@ -181,6 +182,13 @@ async function filterQueuePendingTurns(store, records) {
   const allowed = [];
   for (const record of records) {
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
+    if (session?.isSuperMaster && record.turnId?.startsWith('t_verify_')) {
+      const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
+      const meta = source?.superMasterVerificationMeta;
+      const order = meta && await store.getWorkOrder(meta.roomId, meta.workOrderId);
+      if (order?.verificationStatus !== 'pending_verification' || order.verificationSerial?.turnId !== record.turnId
+        || !matchesSerialSource(order, { superMasterSessionId: session.sessionId }, source)) continue;
+    }
     if (record.envelope?.payload?.workOrderAppendId && session?.workOrderId && session.workOrderRoomId) {
       const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
       const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
@@ -188,7 +196,7 @@ async function filterQueuePendingTurns(store, records) {
         await store.ackPendingTurn(record.hostId, record.turnId);
         continue;
       }
-      if (await getAppendReceipt(store, session.sessionId, record.turnId)) continue;
+      if (await findStoredAppendReceipt(store, order, append)) continue;
     }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
@@ -699,4 +707,7 @@ app.http('sessionQueueRecover', {
   handler: (request) => handleSessionQueue(request, { operation: 'RECOVER' }),
 });
 
-module.exports = { handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, settleSessionQueue, recoverHostQueues, filterQueuePendingTurns };
+module.exports = {
+  handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, settleSessionQueue, recoverHostQueues,
+  filterQueuePendingTurns, resolveQueueMember,
+};

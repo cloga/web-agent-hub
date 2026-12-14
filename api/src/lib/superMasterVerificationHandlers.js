@@ -519,11 +519,13 @@ function createSuperMasterVerificationHandlers({
       await dispatchTurnStartReliably(store, latest.hostId, envelope, {
         requireDurability: true, beforeSend: async () => {
           await recordSuperMasterDelivery(store, latest, triggerMsg, turnId, 'queue', smReasoning);
-          await store.mutateWorkOrder(roomId, markedWo.workOrderId, () => ({
+          const binding = await store.mutateWorkOrder(roomId, markedWo.workOrderId, (order) => currentDelivery(order) ? ({
             patch: { verificationNotifiedAttempt: currentRound, verificationNotifiedDeliveryKey: deliveryKey,
               verificationSerial: { sessionId: smSessionId, turnId, deliveryKey, sourceMessageId: triggerMsg.messageId,
                 deadlineAt: new Date(Date.now() + 30 * 60000).toISOString() } },
-          }));
+            result: true,
+          }) : { abort: true });
+          return Boolean(binding.result);
         },
       });
       await sendToGroup({
