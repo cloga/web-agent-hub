@@ -89,7 +89,7 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       phase = undefined;
       for (const update of [{ userCode: '------' }, { verificationUri: 'https://microsoft.com/devicelogin?code=ABCD12345' },
         { verificationUri: 'https://example.test/devicelogin' }, { operationId: 'other' }, { hostId: 'other' }, { profileId: 'other' },
-        { status: 'unexpected' }]) {
+        { status: 'unexpected' }, { status: ['code_ready'] }]) {
         overrides = update;
         await panel.poll();
         hidden('malformed or mismatched status');
@@ -250,7 +250,8 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
     const before = calls.length;
     setOwner(false);
     await panel.load();
-    if (!panel.root.classList.contains('hidden') || panel.dialog.open || panel.code.textContent || calls.length !== before) {
+    if (!panel.root.classList.contains('hidden') || panel.dialog.open || panel.code.textContent || panel.target.textContent
+      || panel.notice.textContent || panel.options.childElementCount || calls.length !== before) {
       throw new Error('Owner revocation must erase metadata, stop polling and prevent API calls');
     }
     panel.dialog.remove();

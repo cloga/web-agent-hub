@@ -344,7 +344,7 @@
         operation = error.data;
       }
       if (!this.isCurrent(active)) return;
-      const deadline = Date.parse(operation?.expiresAt);
+      const deadline = typeof operation?.expiresAt === 'string' ? Date.parse(operation.expiresAt) : NaN;
       if (typeof operation?.operationId !== 'string' || !UUID.test(operation.operationId) || !Number.isFinite(deadline)) {
         active.terminal = true;
         this.notice.textContent = '';
@@ -390,7 +390,8 @@
         const state = await this.api(`/api/azure/operations/${encodeURIComponent(active.operationId)}`, { cache: 'no-store', timeoutMs: 12000 });
         if (!this.isCurrent(active)) return;
         if (state?.operationId !== active.operationId || state.hostId !== active.hostId || state.profileId !== active.profileId
-          || Date.parse(state.expiresAt) !== active.deadline || !Object.hasOwn(STATUS, state.status)) {
+          || typeof state.expiresAt !== 'string' || Date.parse(state.expiresAt) !== active.deadline
+          || typeof state.status !== 'string' || !Object.hasOwn(STATUS, state.status)) {
           throw new Error('状态响应无效或与本次操作不匹配');
         }
         // A nonterminal read begun before cancellation cannot describe its progress.
@@ -500,6 +501,8 @@
       this.clearCode();
       this.editingRepo = '';
       this.hostList.textContent = this.bindingList.textContent = this.status.textContent = this.error.textContent = '';
+      this.target.textContent = this.notice.textContent = this.options.textContent = '';
+      this.hostId = null;
       this.bindingForm.reset();
       this.form.reset();
       this.root.classList.add('hidden');
