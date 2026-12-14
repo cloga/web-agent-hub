@@ -10,6 +10,13 @@ The Web panel requests `view=panel` once for its first bucket page. It receives 
 
 Run `node scripts\ux-probe\measure-ledger.mjs [baseline-worktree]` with the repository's pinned browser tooling. The fixed fixture has 10,000 historical and 100 current orders across five rooms, of which 9,095 are visible and 45 require a decision. The benchmark opens the actual panel in a fresh 390-pixel browser context, sends real loopback HTTP to the application handler, and waits for two animation frames after rendering. The browser process and backend are warm after three discarded runs; there are 30 measured runs. Nearest-rank P95 is the 29th sample. A run without a successful render after three seconds is right-censored, not a three-second successful load. Query counters are actual MemoryStore calls and rows visited, not Azure metrics; payload bytes are uncompressed UTF-8.
 
+Windows 11 build 26300, Core Ultra 7 165H, Node 26.13.0 and Chromium 145.0.7632.6:
+
+| Revision | First render P95 | Runs over 3s | HTTP requests P95 | Store list calls / rows P95 | Response bytes P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `d84a948` | >3s | 30/30 | 2 (at cutoff) | 10 / 20,200 (at cutoff) | 296,484 (at cutoff) |
+| `9a03b4d` | >3s | 6/30 censored, one additional measured at 3.324s | 1 | 5 / 10,100 | 118,009 |
+
 ## Azure storage acceptance not yet covered
 
 1. [Design for query](https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-design-for-query): `PartitionKey` equality with a `RowKey` interval is a range query; filtering an unindexed `seq` or OR-ing row keys is still a partition scan. The API-only change still reads every owned room's work orders to preserve exact ACL-aware supersession and counts. It is not a storage optimization.
@@ -17,3 +24,5 @@ Run `node scripts\ux-probe\measure-ledger.mjs [baseline-worktree]` with the repo
 3. [Entity group transactions](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions): atomic updates to canonical and index rows must stay in the same table and partition. Do not trust an index without an explicit completeness boundary; test missing, stale, and interrupted index writes before using it to serve counts or history.
 
 Do not substitute per-viewer cached totals for current ACLs or allow a hidden successor to archive a visible predecessor. Do not backfill an entire partition on an interactive request. The Azure work-order range, message range, legacy-index recovery, and storage query budgets require separate verification against a local isolated Table service.
+
+Per-room ordered summaries alone cannot maintain exact decision counts: an ACL change or newly visible successor in a different room can reclassify existing failures. Persisting such projections would need a bounded migration, a completeness fence, and an explicit invalidation/write budget. Message keys currently sort by creation time, not explicit sequence; cursor and order-key lookups must be migrated together instead of assuming they are interchangeable.

@@ -86,24 +86,54 @@ function isFailedHistory(order) {
   return FAILURE_STATUSES.has(order.status) || ['failed', 'blocked', 'escalated'].includes(order.verificationStatus);
 }
 
+function visibleSuccessors(visible) {
+  const byLineage = new Map(), byRepo = new Map();
+  const append = (map, key, entry) => {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(entry);
+  };
+  for (const [index, order] of visible.entries()) {
+    const repo = (['running', 'completed', 'done', 'verified'].includes(order.status) || order.verificationStatus === 'verified')
+      && repository(order);
+    if (!order.continuationOf && !repo) continue;
+    const time = Date.parse(order.createdAt);
+    if (!Number.isFinite(time)) continue;
+    const entry = { order, index, time };
+    if (order.continuationOf) {
+      const { roomId, workOrderId } = order.continuationOf;
+      if (!byLineage.has(roomId)) byLineage.set(roomId, new Map());
+      append(byLineage.get(roomId), workOrderId, entry);
+    }
+    if (repo) append(byRepo, repo, entry);
+  }
+  const rank = (a, b) => b.time - a.time || a.index - b.index;
+  for (const map of [byRepo, ...byLineage.values()]) for (const entries of map.values()) entries.sort(rank);
+  return (order) => {
+    const time = Date.parse(order.createdAt);
+    if (!Number.isFinite(time)) return null;
+    const direct = byLineage.get(order.roomId)?.get(order.workOrderId)?.[0];
+    const lineage = direct?.time > time ? direct : null;
+    for (const entry of byRepo.get(repository(order)) || []) {
+      if (entry.time <= time || (lineage && rank(lineage, entry) <= 0)) break;
+      if ((typeof order.dispatchKey === 'string' && order.dispatchKey.trim() && order.dispatchKey === entry.order.dispatchKey)
+        || similarTitle(order.title, entry.order.title)) return entry.order;
+    }
+    return lineage?.order || null;
+  };
+}
+
 // Callers must supply only records visible to the same member; hidden continuations are not evidence.
 function projectWorkOrderInbox(orders, now = Date.now()) {
   const visible = orders.filter((order) => !isInternalWorkOrder(order));
+  let lookup;
   return visible.map((order) => {
     // Projection hints from an older broadcast must never outlive a new execution.
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionBrief, inboxLabel, ...raw } = order;
     const result = { ...raw };
     const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
     if (stopped && isFailedHistory(raw)) {
-      const successor = visible.filter((candidate) => {
-        if (candidate === order || !(Date.parse(candidate.createdAt) > Date.parse(raw.createdAt))) return false;
-        const lineage = candidate.continuationOf;
-        if (lineage?.roomId === raw.roomId && lineage?.workOrderId === raw.workOrderId) return true;
-        if (!repository(raw) || repository(raw) !== repository(candidate)) return false;
-        if (!['running', 'completed', 'done', 'verified'].includes(candidate.status) && candidate.verificationStatus !== 'verified') return false;
-        return (typeof raw.dispatchKey === 'string' && raw.dispatchKey.trim() && raw.dispatchKey === candidate.dispatchKey)
-          || similarTitle(raw.title, candidate.title);
-      }).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+      lookup ||= visibleSuccessors(visible);
+      const successor = lookup(raw);
       if (successor) {
         result.autoArchivedReason = 'superseded';
         result.supersededByWorkOrderId = successor.workOrderId;

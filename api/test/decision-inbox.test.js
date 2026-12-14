@@ -126,6 +126,12 @@ test('supersession uses creation time, explicit lineage or substantive same-repo
   assert.equal(project({ ...fresh, projectRepo: 'other/repo' }).autoArchivedReason, 'stale');
   assert.equal(project({ ...fresh, createdAt: source.createdAt, updatedAt: new Date(NOW).toISOString() }).autoArchivedReason, 'stale');
   assert.equal(project({ ...fresh, projectRepo: '', continuationOf: { roomId: 'sm', workOrderId: 'old' }, status: 'failed' }).autoArchivedReason, 'superseded');
+  const direct = { ...fresh, workOrderId: 'direct', projectRepo: '', status: 'failed',
+    continuationOf: { roomId: 'sm', workOrderId: 'old' } };
+  const choose = (...candidates) => inbox.projectWorkOrderInbox([source, ...candidates], NOW)[0].supersededByWorkOrderId;
+  assert.equal(choose(direct, fresh), 'direct', 'Equal-time matches preserve source order across evidence types');
+  assert.equal(choose(fresh, direct), 'new');
+  assert.equal(choose(fresh, { ...direct, createdAt: '2026-12-12T00:00:00Z' }), 'direct');
   assert.equal(project({ ...fresh, title: '检查', dispatchKey: '', projectRepo: '' }).autoArchivedReason, 'stale');
   assert.equal(inbox.projectWorkOrderInbox([{ ...source, title: '修复', dispatchKey: '' }, { ...fresh, title: '修复', dispatchKey: '' }], NOW)[0].autoArchivedReason, 'stale');
   assert.equal(source.autoArchivedReason, undefined, 'Projection must not mutate execution records');
