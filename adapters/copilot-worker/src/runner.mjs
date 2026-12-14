@@ -909,6 +909,7 @@ export function createCopilotRunner({
     onDelta,
     onTool,
     onApproval,
+    interactiveWrap,
   }) {
     const args = ['--acp', ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir })];
     const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
@@ -997,7 +998,8 @@ export function createCopilotRunner({
         const toolName = String(toolCall.title || toolCall.kind || toolCall.toolCallId || 'tool');
         const summary = extractToolDetail(toolName, toolCall.rawInput || toolCall.content, toolName);
         awaitingApprovalCount += 1;
-        Promise.resolve().then(() => onApproval ? onApproval({ toolName, summary }) : 'rejected')
+        Promise.resolve().then(() => interactiveWrap?.denyTool(toolName)
+          ? 'rejected' : onApproval ? onApproval({ toolName, summary }) : 'rejected')
           .then((outcome) => {
             writeJson({
               jsonrpc: '2.0',
@@ -1156,7 +1158,10 @@ export function createCopilotRunner({
       }
 
       // Build ACP prompt content blocks (text + inline images if supported)
-      const acpSys = typeof systemPrompt === 'string' ? systemPrompt.trim() : '';
+      const acpSys = [
+        typeof systemPrompt === 'string' ? systemPrompt.trim() : '',
+        interactiveWrap?.instructions,
+      ].filter(Boolean).join('\n\n');
       const acpPromptText = acpSys ? `${acpSys}\n\n[人类当前提问]\n${String(prompt || '')}` : String(prompt || '');
       const promptBlocks = [{ type: 'text', text: acpPromptText }];
       for (const att of attachments || []) {
@@ -1171,10 +1176,12 @@ export function createCopilotRunner({
 
       if (typeof onTool === 'function') onTool('正在思考…');
       acceptingPromptOutput = true;
+      interactiveWrap?.start();
       const promptRes = await callRpc('session/prompt', {
         sessionId: acpSessionId,
         prompt: promptBlocks,
       });
+      interactiveWrap?.stop();
       recordModel(promptRes);
       if (['cancelled', 'canceled', 'aborted', 'error'].includes(promptRes && promptRes.stopReason)) {
         throw new Error(`Copilot ACP turn stopped: ${promptRes.stopReason}`);
@@ -1195,6 +1202,7 @@ export function createCopilotRunner({
     } catch (err) {
       throw retainTurnContext(err, fullText, acpSessionId);
     } finally {
+      interactiveWrap?.stop();
       stopLease();
       if (signal) signal.removeEventListener('abort', onAbort);
       rl.close();
@@ -1215,10 +1223,11 @@ export function createCopilotRunner({
     onDelta,
     onReset,
     onTool,
+    interactiveWrap,
   }) {
     const resumeId = externalSessionId || sessionMap.get(sessionId) || '';
     let cliSessionId = resumeId;
-    const cliSys = typeof systemPrompt === 'string' ? systemPrompt.trim() : '';
+    const cliSys = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '', interactiveWrap?.instructions].filter(Boolean).join('\n\n');
     const cliPromptText = cliSys ? `${cliSys}\n\n[人类当前提问]\n${String(prompt || '')}` : String(prompt || '');
     const args = [
       '-p',
@@ -1287,6 +1296,7 @@ export function createCopilotRunner({
       const finish = (err, res) => {
         if (settled) return;
         settled = true;
+        interactiveWrap?.stop();
         stopLease();
         if (signal) signal.removeEventListener('abort', onAbort);
         rl.close();
@@ -1303,6 +1313,7 @@ export function createCopilotRunner({
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
+      interactiveWrap?.start();
       stopLease = startTurnLease({
         ...leaseBudgets, logger, label: 'Copilot CLI',
         getLastActivity: () => lastActivity,
@@ -1591,6 +1602,7 @@ export function createCopilotRunner({
       const systemPromptText = [
         typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
         toolPolicyPrompt({ executionMode: execMode, localEditPolicy }),
+        ctx.interactiveWrap?.instructions,
       ].filter(Boolean).join('\n\n');
       const denyTool = (message) => ({
         kind: 'denied-by-permission-request-hook',
@@ -1618,6 +1630,12 @@ export function createCopilotRunner({
       };
       // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
       const nativeCompactionRatio = 0.81;
+      const interactiveWrap = ctx.interactiveWrap;
+      const handoffTools = new Set(interactiveWrap ? sdkTools.map(({ name }) => name) : []);
+      const wrapAtToolBoundary = () => {
+        const additionalContext = interactiveWrap.takeNotice();
+        return additionalContext ? { additionalContext } : undefined;
+      };
       const sessionOpts = {
         ...(nativeContextEligible ? {
           infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
@@ -1636,11 +1654,14 @@ export function createCopilotRunner({
         } : disabledMcpServers.length > 0 ? { disabledMcpServers } : {}),
         ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-        ...((readonly || isNoTools) ? {
+        ...((readonly || isNoTools || interactiveWrap) ? {
           hooks: {
             onPreToolUse: ({ toolName } = {}) => {
               const rawToolName = String(toolName || '').trim();
               const lowerToolName = rawToolName.toLowerCase();
+              const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName));
+              if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
+              if (!readonly && !isNoTools) return;
               if (isNoTools) {
                 logAndRecordDenial({
                   phase: 'pre_tool_use',
@@ -1682,6 +1703,10 @@ export function createCopilotRunner({
               // Force classification on resumed sessions in case an earlier approval was remembered.
               return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
             },
+            ...(interactiveWrap ? {
+              onPostToolUse: wrapAtToolBoundary,
+              onPostToolUseFailure: wrapAtToolBoundary,
+            } : {}),
           },
         } : {}),
         ...(sdkTools.length > 0 ? { tools: sdkTools } : {}),
@@ -1958,7 +1983,8 @@ export function createCopilotRunner({
         getLastActivity: () => lastActivity,
         isAwaitingApproval: () => awaitingApprovalCount > 0,
         onTimeout: triggerAbort,
-        onSoftWrapUp: (prompt) => session.send({ prompt, mode: 'immediate' }),
+        // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
+        onSoftWrapUp: interactiveWrap ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
       });
 
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
@@ -1981,6 +2007,7 @@ export function createCopilotRunner({
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         enteredSendAndWait = true;
         askLifecycle?.submitted();
+        interactiveWrap?.start();
         const sendPromise = Promise.resolve(
           session.sendAndWait(
             {
@@ -1993,6 +2020,7 @@ export function createCopilotRunner({
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         await Promise.race([sendPromise, guardPromise]);
+        interactiveWrap?.stop();
         askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
         if (state.errors.length > 0) throw new Error(state.errors[0]);
@@ -2044,6 +2072,7 @@ export function createCopilotRunner({
         triggerAbort(err);
         throw err;
       } finally {
+        if (enteredSendAndWait) interactiveWrap?.stop();
         stopLease();
         if (askAborted && askTurnStarted && aborted) {
           // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
