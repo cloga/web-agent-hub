@@ -10,7 +10,7 @@ Module._load = function loadWithAzureStub(request) {
   if (request === '@azure/functions') return { app: { http() {} } };
   return originalLoad.apply(this, arguments);
 };
-let storeModule, auth, verifier, sessions, superMaster, handleListPendingTurns;
+let storeModule, auth, verifier, sessions, superMaster, handleListPendingTurns, sessionQueue;
 try {
   storeModule = require('../src/lib/store');
   auth = require('../src/lib/auth');
@@ -18,7 +18,7 @@ try {
   sessions = require('../src/functions/sessions');
   superMaster = require('../src/functions/superMaster');
   ({ handleListPendingTurns } = require('../src/functions/hosts'));
-  require('../src/functions/sessionQueue');
+  sessionQueue = require('../src/functions/sessionQueue');
 } finally {
   Module._load = originalLoad;
 }
@@ -1675,6 +1675,142 @@ test('a serial no-verdict callback only routes its own delivery generation', asy
       assert.equal(verdict.jsonBody.code, 'STALE_VERIFICATION_RUN');
       assert.deepEqual(await f.store.getWorkOrder(roomId, workOrderId), updated);
     }
+  });
+});
+
+test('a failed append after rework acceptance does not reopen the accepted delivery', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  const execution = f.workOrder.nodes.worker.execSessionId;
+  await f.store.updateSession(execution, { workOrderRoomId: roomId, workOrderId });
+  const accepted = await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+    verificationStatus: 'verified', verificationAttempts: 1, verificationEvidence: EVIDENCE,
+    headSha: SHA, verificationPrecheck: { headSha: SHA },
+    appends: [{ appendId: 'app_rework', turnId: 't_rework', status: 'completed', resultPreview: EVIDENCE }],
+    nodes: { worker: { ...order.nodes.worker, turnId: 't_rework', resultPreview: EVIDENCE } },
+  } }));
+  const args = { headers: { cookie: cookie() }, params: { sessionId: roomId, workOrderId },
+    body: { content: 'Send a follow-up reminder.', idempotencyKey: 'reminder' } };
+  const started = await sessions.handleAppendWorkOrder(request(args));
+  assert.equal(started.status, 200);
+  const { turnId } = started.jsonBody.append;
+  const complete = (failure) => sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+    params: { sessionId: execution },
+    body: { turnId, messageId: failure ? 'm_failed' : 'm_late', role: failure ? 'system' : 'assistant',
+      status: failure ? 'failed' : 'completed', content: failure ? 'Reminder failed.' : 'Late success.' },
+  }));
+  assert.equal((await complete(true)).status, 201);
+  const settled = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(settled.status, 'completed');
+  assert.equal(settled.verificationStatus, 'verified');
+  assert.equal(settled.verificationEvidence, EVIDENCE);
+  assert.equal(settled.headSha, SHA);
+  assert.deepEqual(settled.verificationPrecheck, accepted.workOrder.verificationPrecheck);
+  assert.deepEqual(settled.nodes, accepted.workOrder.nodes);
+  assert.equal(settled.appends.at(-1).status, 'failed');
+  assert.match(settled.appends.at(-1).error, /Reminder failed/);
+  assert.equal(settled.triageWakeSessionId, undefined);
+  assert.equal(settled.acceptedDelivery.headSha, SHA);
+  assert.equal((await complete(false)).status, 201);
+  assert.deepEqual(await f.store.getWorkOrder(roomId, workOrderId), settled);
+});
+
+test('a persisted append failure is recovered by the sweep without a live runner callback', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  const execution = f.workOrder.nodes.worker.execSessionId;
+  await f.store.updateSession(execution, { workOrderRoomId: roomId, workOrderId });
+  const started = await sessions.handleAppendWorkOrder(request({
+    headers: { cookie: cookie() }, params: { sessionId: roomId, workOrderId },
+    body: { content: 'Implement the new requirement.', idempotencyKey: 'new-requirement' },
+  }));
+  assert.equal(started.status, 200);
+  const { turnId } = started.jsonBody.append;
+  const outage = t.mock.method(sessionQueue, 'settleSessionQueue', async () => { throw new Error('Ledger temporarily unavailable'); });
+  try {
+    await assert.rejects(sessions.handleAppendMessage(request({
+      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+      params: { sessionId: execution },
+      body: { turnId, messageId: 'm_interrupted', role: 'system', status: 'failed', content: 'Runner failed.' },
+    })), /Ledger temporarily unavailable/);
+  } finally {
+    outage.mock.restore();
+  }
+  const pending = await f.store.getPendingTurn('worker', turnId);
+  assert.ok(pending, 'Interruption happened before the queue acknowledgement');
+  assert.deepEqual(await sessionQueue.filterQueuePendingTurns(f.store, [pending]), [], 'A stored receipt fences redelivery');
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  const settled = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(settled.appends.at(-1).status, 'failed');
+  assert.match(settled.appends.at(-1).error, /Runner failed/);
+  assert.equal(settled.verificationStatus, 'needs_lead_triage');
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).triageAttempts, settled.triageAttempts);
+});
+
+test('a successful new requirement stays pending acceptance while other nodes finish independently', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+  await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: roomId, workOrderId });
+  const other = await f.store.createSession({
+    sessionId: 'exec_other', hostId: 'reviewer', memberId: 'owner', workOrderRoomId: roomId, workOrderId,
+  });
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+    verificationStatus: 'verified', verificationEvidence: EVIDENCE, headSha: SHA,
+    targetHostIds: ['worker', 'reviewer'],
+    nodes: { ...order.nodes, reviewer: { status: 'running', turnId: 't_other', execSessionId: other.sessionId } },
+  } }));
+  const append = await sessions.handleAppendWorkOrder(request({
+    headers: { cookie: cookie() }, params: { sessionId: roomId, workOrderId },
+    body: { content: 'Implement independently requested behavior.', idempotencyKey: 'new-delivery' },
+  }));
+  const finish = (hostId, sessionId, turnId) => sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId },
+    params: { sessionId }, body: { turnId, status: 'completed', content: `Commit ${NEXT_SHA}; tests PASS.` },
+  }));
+  assert.equal((await finish('worker', f.execution.sessionId, append.jsonBody.append.turnId)).status, 201);
+  const mid = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(mid.status, 'running');
+  assert.equal(mid.nodes.reviewer.status, 'running');
+  assert.equal(mid.nodes.worker.status, 'completed');
+  assert.equal(mid.appends.at(-1).status, 'completed');
+  assert.equal(mid.verificationStatus, 'pending_delivery');
+  assert.equal(mid.acceptedDelivery.headSha, SHA);
+  assert.equal(mid.headSha, '');
+  assert.equal((await finish('reviewer', other.sessionId, 't_other')).status, 201);
+  const ready = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(ready.status, 'completed');
+  assert.equal(ready.verificationStatus, 'pending_verification');
+  assert.equal(ready.acceptedDelivery.headSha, SHA);
+  const trigger = (await f.store.listMessages(roomId)).find((m) => m.superMasterVerificationMeta?.deliveryKey);
+  assert.ok(trigger, 'The new delivery received its own verification trigger');
+  assert.match(trigger.superMasterVerificationMeta.deliverySummary, new RegExp(NEXT_SHA));
+});
+
+test('serial verification rejects an expired trigger but accepts a current trigger once', async (t) => {
+  for (const expired of [true, false]) await t.test(expired ? 'expired' : 'current', async (t) => {
+    const f = await fixture(t);
+    await f.store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+    const { roomId, workOrderId } = f.workOrder;
+    const started = await sessions.triggerSuperMasterWorkOrderVerification(f.store, roomId, f.workOrder);
+    if (expired) await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+      verificationSerial: { ...order.verificationSerial, deadlineAt: new Date(0).toISOString() },
+    } }));
+    const submit = (verdict) => sessions.handleVerifyWorkOrder(request({
+      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': f.smSession.hostId },
+      params: { sessionId: roomId, workOrderId },
+      body: { superMasterSessionId: f.smSession.sessionId, sourceMessageId: started.triggerMessageId,
+        verdict, evidence: EVIDENCE },
+    }));
+    const snapshot = await f.store.getWorkOrder(roomId, workOrderId);
+    if (!expired) assert.equal((await submit('verified')).status, 200);
+    const before = expired ? snapshot : await f.store.getWorkOrder(roomId, workOrderId);
+    const stale = await submit('rejected');
+    assert.equal(stale.status, 409);
+    assert.equal(stale.jsonBody.code, 'STALE_VERIFICATION_RUN');
+    assert.deepEqual(await f.store.getWorkOrder(roomId, workOrderId), before);
   });
 });
 
