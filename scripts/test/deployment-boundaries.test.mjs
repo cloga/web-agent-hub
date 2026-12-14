@@ -81,6 +81,19 @@ test('PR CI is hosted and has no deployment trust', () => {
   }
 });
 
+test('public engine deploy-swa workflow is workflow_dispatch-only with private repository gate', () => {
+  const deploy = read('.github/workflows/deploy-swa.yml');
+  const onBlockMatch = deploy.match(/^on:\r?\n([\s\S]*?)(?=^\S)/m);
+  assert.ok(onBlockMatch, 'expected top-level on: block in deploy-swa.yml');
+  const triggerLines = onBlockMatch[1]
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*$/, '').trimEnd())
+    .filter((line) => line.trim().length > 0);
+  assert.deepEqual(triggerLines, ['  workflow_dispatch:']);
+  assert.doesNotMatch(onBlockMatch[1], /^\s*(?:push|pull_request(?:_target)?)\s*:/m);
+  assert.match(deploy, /^\s+if:\s*github\.ref == 'refs\/heads\/main' && github\.event\.repository\.private\s*$/m);
+});
+
 test('all documented first deployments use the guarded bootstrap instead of a raw production upload', () => {
   const azd = read('azure.yaml');
   for (const hook of ['preup', 'predeploy']) {

@@ -1,19 +1,8 @@
+# Public engine repo does not push-deploy to production; kept as a manual self-deploy template for private forks via workflow_dispatch.
+# 公开源仓不直接推送部署；此 workflow 作为私有 fork 的手动自部署模板保留，须在私有仓库通过 workflow_dispatch 触发。
 name: Deploy Azure Static Web App
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'web/**'
-      - 'api/**'
-      - 'adapters/shared/**'
-      - 'adapters/copilot-worker/**'
-      - 'adapters/dsh-plugin/src/**'
-      - 'scripts/verify-post-deploy-ux.mjs'
-      - 'scripts/configure-swa-deployment.mjs'
-      - 'scripts/stage-deployed-dsh-release.mjs'
-      - 'scripts/ux-probe/**'
-      - '.github/workflows/deploy-swa.yml'
   workflow_dispatch:
 
 concurrency:
