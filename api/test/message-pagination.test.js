@@ -22,6 +22,7 @@ async function stores() {
     _ensureInit: async () => {},
     getSession: azureSession.getSession.bind(azureSession),
     mutateSession: azureSession.mutateSession.bind(azureSession),
+    blobContainer: { async *listBlobsFlat() {} },
     messagesTable: {
       async upsertEntity(row) { rows.set(row.rowKey, structuredClone(row)); },
       async createEntity(row) {
