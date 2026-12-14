@@ -216,7 +216,7 @@ for (const adapterType of ['copilot', 'dsh']) {
 
 const flushAzure = () => new Promise((resolve) => setImmediate(resolve));
 
-function azureDeliveryFixture(t, adapterType, respond, { lifetime = 60_000 } = {}) {
+function azureDeliveryFixture(t, adapterType, respond, { lifetime = 60_000, launchFixture } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2026, 11, 14) });
   const payload = { operationId: uuid, profileId: 'team', expiresAt: new Date(Date.now() + lifetime).toISOString() };
   const posts = [], claims = [], processes = [];
@@ -225,7 +225,7 @@ function azureDeliveryFixture(t, adapterType, respond, { lifetime = 60_000 } = {
     hubUrl: 'https://hub.example', hostId: 'host1', hostToken: 'fixture-token',
     azureAuthOptions: {
       homeDir: fixture(t), execute: async () => JSON.stringify([{ id: uuid, tenantId: uuid, isDefault: true }]),
-      launch(_args, { onData }) {
+      launch: launchFixture || ((_args, { onData }) => {
         let finish;
         const proc = { completion: new Promise((resolve) => { finish = resolve; }),
           showCode: () => onData('https://microsoft.com/devicelogin enter code FIXTURE1.'),
@@ -235,7 +235,7 @@ function azureDeliveryFixture(t, adapterType, respond, { lifetime = 60_000 } = {
           cancel() { this.cancels++; finish({ code: null, cancelled: true }); } };
         processes.push(proc);
         return proc;
-      },
+      }),
     },
     async fetchImpl(url, init) {
       if (url.endsWith('/auth-status')) {
@@ -339,6 +339,39 @@ for (const adapterType of ['copilot', 'dsh']) {
       assert.equal(f.processes.length, 1);
     });
   }
+}
+
+for (const [trigger, code, terminal] of [['clean exit', 0, 'succeeded'], ['failed exit', 1, 'failed'],
+  ['timeout', null, 'timed_out']]) {
+  test(`Azure status aborts code delivery on ${trigger} before process cleanup`, async (t) => {
+    const child = Object.assign(new EventEmitter(), { pid: 1234, stdout: new EventEmitter() });
+    const killer = new EventEmitter();
+    const f = azureDeliveryFixture(t, 'copilot', ({ state, signal }) => {
+      if (state.status !== 'code_ready') return { ok: true };
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    }, {
+      lifetime: 15_400,
+      launchFixture: (args, settings) => launchAzureProcess(args, {
+        ...settings, executable: { command: 'fake-az' }, platform: 'win32',
+        spawnImpl: (command) => command === 'fake-az' ? child : killer,
+      }),
+    });
+    await flushAzure();
+    child.stdout.emit('data', 'https://microsoft.com/devicelogin enter code FIXTURE1.');
+    await flushAzure();
+    if (trigger === 'timeout') await f.tick(400);
+    else child.emit('exit', code);
+    await flushAzure();
+    assert.equal(f.posts[1].signal.aborted, true);
+    assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'code_ready']);
+    if (trigger === 'timeout') killer.emit('close', 0);
+    else child.emit('close', code);
+    assert.ifError(await f.outcome);
+    assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'code_ready', terminal]);
+    assert.equal(f.posts.at(-1).state.userCode, undefined);
+  });
 }
 
 test('Azure status skips a code retry that would cross the operation deadline', async (t) => {

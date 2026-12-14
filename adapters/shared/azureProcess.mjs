@@ -44,7 +44,7 @@ export function resolveAzExecutable({ env = process.env, platform = process.plat
 
 export function launchAzureProcess(args, {
   executable = resolveAzExecutable(), env = process.env, platform = process.platform,
-  spawnImpl = spawn, timeoutMs = 8000, onData = null, captureStdout = true,
+  spawnImpl = spawn, timeoutMs = 8000, onData = null, onEnding = null, captureStdout = true,
   killImpl = (pid, signal) => process.kill(pid, signal),
   terminationTimeoutMs = 2000, terminationPollMs = 25,
 } = {}) {
@@ -127,10 +127,12 @@ export function launchAzureProcess(args, {
         onData?.(text);
       });
       child.stderr?.on('data', (data) => onData?.(String(data)));
+      if (onEnding) child.once('exit', onEnding);
       child.on('error', () => { if (!treePending) finish(null, 'AZURE_CLI_UNAVAILABLE'); });
       child.on('close', (code) => { if (!treePending) finish(code); });
       timer = setTimeout(() => {
         timedOut = true;
+        onEnding?.();
         cancel();
       }, timeoutMs);
       timer.unref?.();

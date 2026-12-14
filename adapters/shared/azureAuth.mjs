@@ -291,6 +291,7 @@ export function createAzureAuthController(options = {}) {
           timeoutMs: Math.min(options.loginTimeoutMs ?? 8 * 60 * 1000, timeToRun), captureStdout: false,
           ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
           ...(options.platform ? { platform: options.platform } : {}),
+          onEnding: () => operation.progressDelivery.abort(),
           onData(chunk) {
             buffered = (buffered + stripVTControlCharacters(String(chunk))).slice(-8192);
             const code = !codeSent && parseAzureDeviceCode(buffered);
