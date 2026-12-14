@@ -1885,17 +1885,27 @@ test('failed authorized serial rework routes to triage, retaining the older acce
     ...source, verdict: 'rejected', evidence: 'The new requirement is not satisfied.',
   } }))).status, 200);
   const apply = (content) => sessions.handleAppendWorkOrder(request({ ...delegated, body: { ...source, content } }));
-  const enqueueFailure = t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('Pending queue unavailable'); });
+  const appendMessage = f.store.appendMessage.bind(f.store);
+  const accessRace = t.mock.method(f.store, 'appendMessage', async (sessionId, message, options) => {
+    const saved = await appendMessage(sessionId, message, options);
+    if (sessionId === f.execution.sessionId && message.role === 'user') {
+      await f.store.updateSession(sessionId, { workspacePath: 'revoked-workspace' });
+    }
+    return saved;
+  });
   try {
-    await assert.rejects(apply('Repair the new requirement.'), /Pending queue unavailable/);
+    assert.equal((await apply('Repair the new requirement.')).status, 403);
   } finally {
-    enqueueFailure.mock.restore();
+    accessRace.mock.restore();
   }
-  await f.store.updateSession(f.execution.sessionId, { workspacePath: 'revoked-workspace' });
+  const pending = (await f.store.getWorkOrder(roomId, workOrderId)).appends.at(-1);
+  assert.equal(pending.dispatchStatus, 'pending');
+  assert.equal(await f.store.getPendingTurn('worker', pending.turnId), null);
   assert.equal((await apply('Do not bypass workspace authorization.')).status, 403);
   await f.store.updateSession(f.execution.sessionId, { workspacePath: '' });
   const rework = await apply('Repair the new requirement.');
   assert.equal(rework.status, 200);
+  assert.equal(rework.jsonBody.append.turnId, pending.turnId);
   assert.equal(rework.jsonBody.append.rework, true);
   assert.equal((await apply('Do not create a second rework.')).jsonBody.deduplicated, true);
   const finished = await sessions.handleAppendMessage(request({

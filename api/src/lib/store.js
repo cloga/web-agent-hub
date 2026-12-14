@@ -2987,12 +2987,13 @@ class AzureStorageStore {
         await this.messagesTable.createEntity(entity);
       } catch (error) {
         if (error.statusCode !== 409) throw error;
-        if (entity.payloadBlobKey) {
-          await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+        const winner = await this.messagesTable.getEntity(entity.partitionKey, rowKey);
+        if (winner.seq !== seq) {
+          if (entity.payloadBlobKey && entity.payloadBlobKey !== winner.payloadBlobKey) {
+            await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+          }
+          return this._decodeInsertedMessage(winner);
         }
-        const existing = await this.getInsertedMessage(sessionId, messageId);
-        if (!existing) throw error;
-        return existing;
       }
     } else await this.messagesTable.upsertEntity(entity, 'Replace');
     if (!replaced) await this.mutateSession(sessionId, (latest) => ({ patch: {
@@ -3044,6 +3045,10 @@ class AzureStorageStore {
       if (error.statusCode === 404) return null;
       throw error;
     }
+    return this._decodeInsertedMessage(entity);
+  }
+
+  async _decodeInsertedMessage(entity) {
     const payload = unpackMessagePayloadFromTable(entity);
     if (payload.mode === 'blob' && payload.blobKey) {
       const buffer = await this.blobContainer.getBlockBlobClient(payload.blobKey).downloadToBuffer();
