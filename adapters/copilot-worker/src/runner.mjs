@@ -635,7 +635,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
       if (!active.has(id) && active.size >= MAX_ACTIVE_TOOLS) active.delete(active.keys().next().value);
       active.set(id, { toolName, detail, label });
     }
-    onTool(label, { id, phase: 'start', name: toolName, at: ev.timestamp });
+    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
+    onTool(label, { id: traceId, phase: 'start', name: toolName, at: ev.timestamp });
     if (rawName === 'task_complete' && data.arguments && data.arguments.summary) {
       state.taskCompleteSummary = String(data.arguments.summary).trim();
     }
@@ -645,7 +646,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     const toolName = sanitizeRelayText(String(data.toolName || data.name || ''), 80) || active?.get(id)?.toolName || '';
     active?.delete(id);
     const failed = data.success === false;
-    const lifecycle = { id, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success };
+    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
+    const lifecycle = { id: traceId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success };
     if (!failed && toolName === 'report_intent') {
       const pending = active?.values().next().value;
       onTool(pending?.label || '正在思考并规划下一步…', lifecycle);

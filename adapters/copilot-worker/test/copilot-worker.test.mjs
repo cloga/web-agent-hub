@@ -1127,9 +1127,11 @@ test('Copilot tool lifecycle uses the call identity, not the SDK journal event i
   processCopilotJsonlEvent({ type: 'tool.execution_complete', id: 'end-event', timestamp: at,
     data: { toolCallId: 'read-1', success: false, error: { message: 'private' } } }, state, callbacks);
   processCopilotJsonlEvent({ type: 'tool.execution_start', id: 'old-event', toolName: 'read' }, state, callbacks);
+  processCopilotJsonlEvent({ type: 'tool.execution_start', data: { id: 'ambiguous', toolName: 'read' } }, state, callbacks);
   assert.deepEqual(lifecycles, [
     { id: 'read-1', phase: 'start', name: 'read', at },
     { id: 'read-1', phase: 'finish', name: 'read', at, success: false },
+    { id: '', phase: 'start', name: 'read', at: undefined },
     { id: '', phase: 'start', name: 'read', at: undefined },
   ]);
 });
