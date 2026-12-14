@@ -1,8 +1,8 @@
 'use strict';
 
-const { hasVerifierExit, reconcileVerificationRun } = require('./superMasterVerifier');
+const { inspectVerifierExit, reconcileVerificationRun } = require('./superMasterVerifier');
 const { hasHandbackBoundary, isIncompleteForHandback, resolveLeadTriageParent, canAccessLeadTriage,
-  handbackIds, isLeadTriageHandbackMessage } = require('./leadTriage');
+  handbackIds, handbackDelivery, isLeadTriageHandbackMessage } = require('./leadTriage');
 const { loadMembers } = require('./auth');
 
 const INTERVAL = 15 * 60000;
@@ -25,10 +25,11 @@ function missedExit(order, nowMs) {
 function dueHandback(order, nowMs) {
   return eligible(order) && isIncompleteForHandback(order) && order.triageAttempts && !order.handoffRecovery?.pendingAttempt
     && order.triageParentHandbackAttempt === order.triageAttempts && order.triageParentHandbackLeaseUntil === 0
+    && order.triageParentDelivery === handbackDelivery(order)
     && !order.handoffRecovery?.exhaustedAt && Date.parse(order.triageParentHandbackAt) + 2 * INTERVAL <= nowMs;
 }
 
-async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, send }) {
+async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, resumePreparation, send }) {
   const parent = await resolveLeadTriageParent(store, order);
   const member = parent && loadMembers().find(m => m.memberId === parent.memberId);
   if (!member) return;
@@ -37,11 +38,20 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, s
     return hostMap.has(session.hostId) && await canAccessLeadTriage(store, member, session, order, nodeMap);
   };
   if (missedExit(order, nowMs)) {
-    const child = await hasVerifierExit(store, order);
-    if (!child || child.archivedAt || child.memberId !== member.memberId) return;
-    if (!await authorized(child) || !await authorized(parent)) return;
+    const exit = await inspectVerifierExit(store, order);
+    if (!exit) return;
+    const { child, ended } = exit;
+    if (child && (child.memberId !== member.memberId || !await authorized(child))) return;
+    if (!await authorized(parent)) return;
+    if (!ended && order.verificationStatus === 'preparing') {
+      const current = await store.getWorkOrder(order.roomId, order.workOrderId);
+      if (missedExit(current, nowMs) && current.verificationStatus === 'preparing'
+        && handbackDelivery(current) === handbackDelivery(order)) await resumePreparation(store, order.roomId, current);
+      return;
+    }
+    if (!ended) return;
     await reconcileVerificationRun({ store, workOrder: order, hosts: [], nowMs, send, endedWithoutVerdict: true,
-      guard: latest => missedExit(latest, nowMs) && latest.verificationDeliveryKey === order.verificationDeliveryKey
+      guard: latest => missedExit(latest, nowMs) && handbackDelivery(latest) === handbackDelivery(order)
         && latest.verifierSessionId === child.sessionId && latest.verifierHostId === child.hostId,
       wakeTriage: updated => wakeTriage(store, updated) });
     return;
@@ -58,12 +68,11 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, s
   const source = await store.getMessage(parent.sessionId, messageId);
   const meta = source?.superMasterVerificationMeta;
   if (!isLeadTriageHandbackMessage(source) || meta.roomId !== order.roomId || meta.workOrderId !== order.workOrderId
-    || meta.triageAttempts !== order.triageAttempts || !await authorized(parent)) return;
+    || meta.delivery !== order.triageParentDelivery || meta.triageAttempts !== order.triageAttempts || !await authorized(parent)) return;
   const at = new Date(nowMs).toISOString();
   const claim = await store.mutateWorkOrder(order.roomId, order.workOrderId, latest => {
     if (!dueHandback(latest, nowMs) || handbackIds(latest).turnId !== turnId
-      || latest.triageAttempts !== order.triageAttempts || latest.verificationDeliveryKey !== order.verificationDeliveryKey
-      || latest.appends?.length !== order.appends?.length) return { abort: true };
+      || latest.triageAttempts !== order.triageAttempts || latest.triageParentDelivery !== order.triageParentDelivery) return { abort: true };
     const count = latest.handoffRecovery?.count ?? 0;
     if (count >= 3) return { patch: { handoffRecovery: { count, exhaustedAt: at },
       triageReason: 'Parent handback unresolved after three recovery attempts.' } };

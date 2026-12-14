@@ -162,9 +162,16 @@ const hasHandbackBoundary = (order) => Boolean(order.stoppedAt || order.supersed
   || order.archivedAt || order.cancelledAt || order.revokedAt || ['cancelled', 'archived', 'superseded'].includes(order.status)
   || order.pendingHumanApproval || order.pendingApproval || order.escalationTier === 'needs_human_decision' || order.status === 'stopped');
 const isIncompleteForHandback = (order) => order?.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !hasHandbackBoundary(order);
+function handbackDelivery(order) {
+  return createHash('sha256').update(JSON.stringify([order.roomId, order.workOrderId, order.batchAttempt,
+    order.verificationDeliveryKey, order.verificationRunId, order.appends?.length || 0,
+    order.appends?.at(-1)?.appendId, order.dispatchedBySuperMasterSessionId, order.configSnapshot?.projectRepo || order.projectRepo,
+  ])).digest('hex');
+}
 const needsLeadTriageHandback = (order) => isIncompleteForHandback(order)
   && (Number(order.triageParentHandbackAttempt || 0) < handbackAttempt(order)
-    || order.handoffRecovery?.pendingAttempt === handbackAttempt(order));
+    || (order.handoffRecovery?.pendingAttempt === handbackAttempt(order)
+      && order.triageParentDelivery === handbackDelivery(order)));
 const hasLeadTriageHandbackIntent = (order) => needsLeadTriageHandback(order)
   && Object.hasOwn(order, 'triageParentHandbackLeaseUntil');
 const isLeadTriageHandbackMessage = (message) => message?.role === 'system'
@@ -243,6 +250,7 @@ function leadTriageOrderContext(order) {
 
 async function authorizeLeadTriageHandback(store, session, order, meta, member, nodeMap) {
   if (!order || hasHandbackBoundary(order) || handbackAttempt(order) !== meta.triageAttempts
+    || (meta.delivery && meta.delivery !== handbackDelivery(order))
     || (order.handoffRecovery?.count || 0) !== (meta.recoveryCount || 0)
     || !sameOrder(order, meta)) return false;
   const parent = await resolveLeadTriageParent(store, order);
@@ -255,8 +263,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const { roomId, workOrderId } = order;
   const attempt = handbackAttempt(order);
   const recoveryCount = order.handoffRecovery?.count || 0;
+  const deliveryKey = handbackDelivery(order);
   const pending = (latest) => hasLeadTriageHandbackIntent(latest) && handbackAttempt(latest) === attempt
-    && (latest.handoffRecovery?.count || 0) === recoveryCount;
+    && (latest.handoffRecovery?.count || 0) === recoveryCount && handbackDelivery(latest) === deliveryKey;
   const latest = await store.getWorkOrder(roomId, workOrderId);
   if (!pending(latest)) return latest;
   const parent = await resolveLeadTriageParent(store, latest);
@@ -276,7 +285,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     && pending(current) && Date.now() < leaseUntil
     ? { patch: { triageParentHandbackAttempt: attempt, triageParentHandbackAt: new Date().toISOString(),
       triageParentHandbackLeaseUntil: 0, triageParentTurnId: turnId, triageParentSessionId: parent.sessionId,
-      triageParentHostId: parent.hostId,
+      triageParentHostId: parent.hostId, triageParentDelivery: deliveryKey,
       ...(recoveryCount ? { handoffRecovery: { ...current.handoffRecovery, pendingAttempt: null } } : {}),
     }, result: true } : { abort: true });
   const authorizeDispatch = async () => {
@@ -314,7 +323,8 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     if (!pending(current) || !ownsLease(current)) return {};
     const trigger = existingTrigger || await store.appendMessage(parent.sessionId, {
       messageId, role: 'system', senderType: 'system', content: '内部自治分诊接管', hidden: true,
-      superMasterVerificationMeta: { kind: LEAD_TRIAGE_HANDBACK, roomId, workOrderId, triageAttempts: attempt, recoveryCount },
+      superMasterVerificationMeta: { kind: LEAD_TRIAGE_HANDBACK, roomId, workOrderId, triageAttempts: attempt,
+        recoveryCount, delivery: deliveryKey },
     });
     const data = { roomId: redact(roomId, 100), workOrderId: redact(workOrderId, 100), triageAttempts: attempt, reason: redact(current.triageReason || reason, 400),
       failureSummary: redact(current.verificationEvidence || current.error, 600), latestNodeDeliveries: latestNodeDeliveries(current) };
@@ -492,5 +502,5 @@ module.exports = {
   hasAutonomyExhaustionSignal, parseUnresolvedTriage, parseLeadTriageDecision, leadContinuationAuthorized,
   planLeadTriage, leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, closeIncompleteLeadTriage, canAccessLeadTriage,
   LEAD_TRIAGE_HANDBACK, resolveLeadTriageParent, needsLeadTriageHandback, hasLeadTriageHandbackIntent, handbackIncompleteLeadTriage,
-  isLeadTriageHandbackMessage, isIncompleteForHandback, authorizeLeadTriageHandback, hasHandbackBoundary, handbackIds,
+  isLeadTriageHandbackMessage, isIncompleteForHandback, authorizeLeadTriageHandback, hasHandbackBoundary, handbackIds, handbackDelivery,
 };

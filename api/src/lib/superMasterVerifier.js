@@ -218,9 +218,10 @@ async function notifyVerificationEscalation(store, workOrder, send) {
   }
 }
 
-async function hasVerifierExit(store, order) {
+async function inspectVerifierExit(store, order) {
   const child = await store.getSession(order.verifierSessionId);
-  if (!child || child.sessionRole !== VERIFIER_ROLE || child.hostId !== order.verifierHostId
+  if (!child) return { child: null, ended: false };
+  if (child.archivedAt || child.sessionRole !== VERIFIER_ROLE || child.hostId !== order.verifierHostId
     || child.verificationRunId !== order.verificationRunId || child.targetWorkOrderId !== order.workOrderId
     || child.targetWorkOrderRoomId !== order.roomId
     || child.parentSuperMasterSessionId !== order.dispatchedBySuperMasterSessionId) return null;
@@ -230,14 +231,12 @@ async function hasVerifierExit(store, order) {
   const ended = page.messages.some(m => m.turnId === turnId && ((m.role === 'assistant'
     && (m.status === 'completed' || (!m.status && Number.isFinite(m.durationMs))))
     || (['assistant', 'system'].includes(m.role) && m.status === 'failed')));
-  return ended ? child : null;
+  return { child, ended };
 }
 
 async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage, completedAppendIndex = 0 }) {
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
-  if (workOrder.verificationStatus === 'preparing' && workOrder.verifierSessionId
-    && await hasVerifierExit(store, workOrder)) return { workOrder };
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
   const failures = await loadReadonlyCapabilityFailures(store, member.memberId, null, { includeVerifierFailures: true });
   hosts = hosts.map((h) => ({ ...h, ...resolveReadonlyCapability(h, failures.get(h.hostId)) }));
@@ -421,5 +420,5 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
 module.exports = {
   VERIFIER_ROLE, buildVerifierSystemPrompt, deliveryText, runStage1DeterministicPrecheck, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,
-  resetHumanDecisionState, archiveVerifierSession, hasVerifierExit,
+  resetHumanDecisionState, archiveVerifierSession, inspectVerifierExit,
 };

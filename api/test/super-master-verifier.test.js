@@ -1983,7 +1983,7 @@ test('quarter-hour sweep recovers a persisted verifier exit once without another
   assert.ok(await f.store.getPendingTurn(f.smSession.hostId, `t_${recovered.triageWakeSessionId}`));
 });
 
-test('quarter-hour sweep paginates without replaying a finished preparation or accepting a stale verdict', async t => {
+test('quarter-hour sweep does not read or replay a finished preparation outside its page', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await fixture(t);
   const { workOrder: order, turnId, verifierSession } = await f.start();
@@ -1994,7 +1994,9 @@ test('quarter-hour sweep paginates without replaying a finished preparation or a
     await f.store.createWorkOrder(order.roomId, { workOrderId: `done_${i}`, status: 'completed', verificationStatus: 'verified' });
   }
   const read = () => f.store.getWorkOrder(order.roomId, order.workOrderId);
+  const pages = t.mock.method(f.store, 'listMessagePage');
   await sessions.reconcileAllExpiredRoomBatches(f.store);
+  assert.equal(pages.mock.callCount(), 0);
   assert.equal((await read()).verificationStatus, 'preparing');
   assert.equal(await f.store.getPendingTurn(verifierSession.hostId, turnId), null);
   t.mock.timers.tick(900000);
@@ -2082,12 +2084,14 @@ test('quarter-hour sweep respects live turns, then recovers a retired turn throu
 });
 
 test('quarter-hour sweep does not revive revoked, stopped or already handled handbacks', async t => {
-  for (const state of ['revoked', 'stopped', 'verified', 'legacy', 'approval']) {
+  for (const state of ['revoked', 'stopped', 'verified', 'legacy', 'approval', 'append', 'new-delivery']) {
     await t.test(state, async t => {
       const { f, active, turns, fail } = await interruptedHandback(t);
       assert.equal((await fail(f.smSession, turns()[0].turnId)).status, 201);
       if (state === 'revoked') await f.store.deleteAgentNode('sm-host');
       const patch = { stopped: { stoppedAt: new Date().toISOString() }, verified: { verificationStatus: 'verified' },
+        append: { appends: [{ appendId: 'new', status: 'completed' }] },
+        'new-delivery': { verificationDeliveryKey: '2:0' },
         legacy: { triageParentHandbackLeaseUntil: undefined }, approval: { pendingHumanApproval: true } }[state];
       if (patch) await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch }));
       t.mock.timers.tick(1800000);
