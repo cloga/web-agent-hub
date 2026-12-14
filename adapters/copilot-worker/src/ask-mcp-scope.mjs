@@ -1,8 +1,13 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { withAbortSignal } from '../../shared/abortable.mjs';
+import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 
-export const BUILTIN_MCP_NAMES = ['github-mcp-server', 'githubiq'];
+export const BUILTIN_GITHUB_MCP = 'github-mcp-server';
+export const BUILTIN_MCP_NAMES = [BUILTIN_GITHUB_MCP, 'githubiq'];
+const isGitHubName = (name) => name === BUILTIN_GITHUB_MCP || name === 'github';
 
 export function resolveAskMcpScope(ctx, configDir, disabledMcpServers = []) {
   const required = ctx.disableMcp ? '' : String(ctx.requiredMcp || '').trim().toLowerCase();
@@ -11,7 +16,10 @@ export function resolveAskMcpScope(ctx, configDir, disabledMcpServers = []) {
   let name = '';
   let isBuiltin = false;
   if (required) {
-    const isExplicitlyDisabled = disabledList.some((value) => String(value || '').trim().toLowerCase() === required);
+    const isExplicitlyDisabled = disabledList.some((value) => {
+      const id = String(value || '').trim().toLowerCase();
+      return id === required || (required === BUILTIN_GITHUB_MCP && isGitHubName(id));
+    });
     if (BUILTIN_MCP_NAMES.includes(required)) {
       if (isExplicitlyDisabled) {
         throw new Error(`Required built-in MCP "${required}" is disabled in the local Copilot settings.`);
@@ -43,4 +51,84 @@ export function resolveAskMcpScope(ctx, configDir, disabledMcpServers = []) {
     disabledMcpServers: BUILTIN_MCP_NAMES.filter((id) => id !== required),
     key: createHash('sha256').update(JSON.stringify({ name, isBuiltin, mcpServers })).digest('hex'),
   };
+}
+
+export async function verifyBuiltinGitHubMcp(mcp, { signal, timeoutMs }) {
+  const unsupported = () => new Error('Built-in GitHub MCP verification is unsupported by this Copilot runtime.');
+  if (typeof mcp?.listConfigured !== 'function' || typeof mcp?.listTools !== 'function') throw unsupported();
+
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new Error('Scoped GitHub MCP verification timed out.')), timeoutMs);
+  const verificationSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  const run = (operation) => withAbortSignal(operation, verificationSignal);
+  const checkRpcError = (error) => {
+    verificationSignal.throwIfAborted();
+    if (error?.code === -32601 || /\bmethod not found\b/i.test(error?.message || '')) throw unsupported();
+  };
+  const inspect = async () => {
+    let inventory;
+    try {
+      inventory = await run(() => mcp.listConfigured());
+    } catch (error) {
+      checkRpcError(error);
+      throw new Error('Built-in GitHub MCP inventory could not be verified in this session.');
+    }
+    const servers = inventory?.servers;
+    if (!Array.isArray(servers) || servers.some((server) => typeof server?.name !== 'string'
+      || typeof server?.enabled !== 'boolean')) {
+      throw unsupported();
+    }
+    if (servers.some(({ name, enabled }) => enabled && !isGitHubName(name))) {
+      throw new Error('Copilot reported an enabled MCP server outside the requested scope.');
+    }
+    const targets = servers.filter(({ name }) => isGitHubName(name));
+    if (targets.length === 0) throw new Error('Built-in GitHub MCP was not discovered in this session.');
+    if (targets.length !== 1 || targets[0].source !== 'builtin') {
+      throw new Error('GitHub MCP built-in provenance could not be verified in this session.');
+    }
+    const { name, enabled, live } = targets[0];
+    if (!enabled || live?.status === 'disabled') {
+      throw new Error('Built-in GitHub MCP is disabled or blocked by policy in this session.');
+    }
+    if (live?.status === 'needs-auth') throw new Error('Built-in GitHub MCP requires authentication in this session.');
+    if (live?.status === 'stopped') throw new Error('Built-in GitHub MCP is stopped or blocked by policy in this session.');
+    if (live?.status === 'failed') throw new Error('Built-in GitHub MCP failed to connect in this session.');
+    if (!['connected', 'pending', 'not_configured'].includes(live?.status)) {
+      throw new Error('Built-in GitHub MCP lifecycle could not be verified in this session.');
+    }
+    return { name, status: live.status };
+  };
+
+  try {
+    let { name, status } = await inspect();
+    if (status === 'not_configured') {
+      if (typeof mcp.startServer !== 'function') throw unsupported();
+      try {
+        await run(() => mcp.startServer({ serverName: name }));
+      } catch (error) {
+        checkRpcError(error);
+        await inspect();
+        throw new Error('Built-in GitHub MCP could not be initialized in this session.');
+      }
+      ({ name, status } = await inspect());
+    }
+    while (status === 'pending') {
+      await run(() => delay(200, undefined, { signal: verificationSignal }));
+      ({ name, status } = await inspect());
+    }
+    if (status !== 'connected') throw new Error('Built-in GitHub MCP could not be initialized in this session.');
+    let result;
+    try {
+      result = await run(() => mcp.listTools({ serverName: name }));
+    } catch (error) {
+      checkRpcError(error);
+      throw new Error('Built-in GitHub MCP read-only tools could not be verified in this session.');
+    }
+    if (!Array.isArray(result?.tools) || !result.tools.some((tool) => typeof tool?.name === 'string'
+      && isToolAllowedUnderLocalEditPolicy(`${BUILTIN_GITHUB_MCP}-${tool.name}`, 'readonly'))) {
+      throw new Error('Built-in GitHub MCP exposes no verified read-only tools in this session.');
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }

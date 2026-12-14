@@ -281,6 +281,14 @@ This cloud-only change does not upgrade either host adapter: legacy callers keep
 the synchronous path; host-side async polling and runtime deadline enforcement
 are a separate rollout.
 
+An independent Copilot SDK ask scoped to `github-mcp-server` uses the built-in
+read-only endpoint. On a compatible SDK/runtime pair, the worker verifies the
+target's session inventory and provenance, starts only that target if it has
+not been initialized, and checks its live read tools before sending the ask.
+Missing or unverified state blocks the ask, without implying a host login
+failure. Host and runtime policy still apply. The DSH runner does not support a
+scoped MCP target and continues to reject that request.
+
 ### Super Master escalation and self-healing (2026-12-12)
 
 Strict verification now gates explicit `escalated` requests for Super Master
