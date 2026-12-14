@@ -713,6 +713,347 @@ test('Atomic settle: pre_start zeroSideEffect near MAX_QUEUE_CHARS falls back to
   assert.equal((await store.listPendingTurns(hostId)).length, 0);
 }));
 
+test('Pause generation: stale skip_and_continue and stale unrecovered resume_interrupted cannot clear a newer pause', async () => {
+  const f = makeFixture();
+  const sessionId = 's_pause_gen';
+  await f.store.createSession({ sessionId, memberId: 'owner', hostId: 'h1' });
+  await f.store.appendMessage(sessionId, {
+    messageId: 'm_u_old',
+    turnId: 't_old',
+    role: 'user',
+    content: 'earlier failed task',
+    senderId: 'owner',
+  });
+  await f.store.appendMessage(sessionId, {
+    messageId: 'm_f_old',
+    turnId: 't_old',
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'mid_turn',
+    zeroSideEffect: false,
+    content: 'earlier mid-turn failure',
+  });
+  await f.store.appendMessage(sessionId, {
+    messageId: 'm_u_new',
+    turnId: 't_new',
+    role: 'user',
+    content: 'newer failed task',
+    senderId: 'owner',
+  });
+  await f.service.mutate(sessionId, f.member, 'POST', '', { prompt: 'queued behind newer pause', clientItemId: 'c_behind' });
+  await f.store.updateSession(sessionId, {
+    queueActiveTurns: { t_new: { hostId: 'h1', memberId: 'owner' } },
+  });
+  const failNew = await f.store.appendMessage(sessionId, {
+    messageId: 'm_f_new',
+    turnId: 't_new',
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'mid_turn',
+    zeroSideEffect: false,
+    content: 'newer mid-turn failure',
+  });
+  await f.service.settle(sessionId, ['t_new'], 'h1', {
+    failureRecovery: { turnId: 't_new', receipt: failNew, activeTurn: { hostId: 'h1', memberId: 'owner' } },
+  });
+  assert.equal((await f.store.getSession(sessionId)).queuePaused?.interruptedTurnId, 't_new');
+
+  // 1. Stale skip_and_continue targeting t_old must not clear t_new's pause
+  await f.service.recover(sessionId, f.member, { action: 'skip_and_continue', turnId: 't_old' });
+  let cur = await f.store.getSession(sessionId);
+  assert.equal(cur.queuePaused?.interruptedTurnId, 't_new', 'stale skip with old turnId must not clear newer pause');
+  assert.equal(f.sent.length, 0);
+
+  // 2. Stale resume_interrupted for an unrecovered t_old must not clear t_new's pause or splice into queue
+  await f.service.recover(sessionId, f.member, { action: 'resume_interrupted', turnId: 't_old' });
+  cur = await f.store.getSession(sessionId);
+  assert.equal(cur.queuePaused?.interruptedTurnId, 't_new', 'stale unrecovered resume must not clear newer pause');
+  assert.equal(cur.queuedTurns.length, 1);
+  assert.equal(cur.queuedTurns[0].prompt, 'queued behind newer pause');
+  assert.equal(f.sent.length, 0);
+
+  // 3. Omitted-turnId skip_and_continue racing a newer pause before mutateSession must not clear the newer pause
+  const origMutate = f.store.mutateSession.bind(f.store);
+  let injected = false;
+  f.store.mutateSession = async (sid, mutator, opts) => {
+    if (sid === sessionId && !injected) {
+      injected = true;
+      await f.store.updateSession(sessionId, {
+        queuePaused: {
+          reason: 'mid_turn',
+          interruptedTurnId: 't_newest',
+          sourceTurnId: 't_newest',
+          failurePhase: 'mid_turn',
+          zeroSideEffect: false,
+          pausedAt: '2026-12-14T01:00:00.000Z',
+        },
+      });
+    }
+    return origMutate(sid, mutator, opts);
+  };
+  await f.service.recover(sessionId, f.member, { action: 'skip_and_continue' });
+  f.store.mutateSession = origMutate;
+  cur = await f.store.getSession(sessionId);
+  assert.equal(cur.queuePaused?.interruptedTurnId, 't_newest', 'racing skip without turnId must not clear newer pause');
+  assert.equal(f.sent.length, 0);
+
+  // 4. Matching skip_and_continue clears t_newest and dispatches queued turn
+  await f.service.recover(sessionId, f.member, { action: 'skip_and_continue', turnId: 't_newest' });
+  cur = await f.store.getSession(sessionId);
+  assert.equal(cur.queuePaused, null);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].envelope.payload.prompt, 'queued behind newer pause');
+});
+
+test('Lost settlement response on empty-queue Tier 2 failure still backfills recoveryMeta with Resume action on retry', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const now = Date.parse('2026-12-14T00:00:00.000Z');
+  const sessionId = 's_empty_drop';
+  const hostId = 'h1';
+  const turnId = 't_empty_mid';
+  await store.upsertHost({ hostId, adapterType: 'copilot-cli', status: 'online', workspaceTree: [] });
+  await store.createSession({ sessionId, memberId: 'owner', hostId });
+  await store.appendMessage(sessionId, {
+    messageId: 'm_u_empty',
+    turnId,
+    role: 'user',
+    content: 'solo task with empty queue',
+    senderId: 'owner',
+  });
+  await store.updateSession(sessionId, {
+    queuedTurns: [],
+    queueActiveTurns: { [turnId]: { hostId, memberId: 'owner', createdAt: new Date(now).toISOString() } },
+  });
+  const receipt = await store.appendMessage(sessionId, {
+    messageId: 'm_f_empty',
+    turnId,
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'mid_turn',
+    zeroSideEffect: false,
+    content: 'connection lost mid-turn',
+  });
+
+  const origMutate = store.mutateSession.bind(store);
+  let dropNext = true;
+  store.mutateSession = async (sid, mutator, opts) => {
+    const res = await origMutate(sid, mutator, opts);
+    if (sid === sessionId && dropNext) {
+      dropNext = false;
+      throw new Error('ECONNRESET: dropped response after empty-queue settle');
+    }
+    return res;
+  };
+
+  await assert.rejects(
+    () => settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now }),
+    /dropped response after empty-queue settle/,
+  );
+
+  // Session CAS committed (active removed, handled recorded) but receipt lacks recoveryMeta
+  const midSession = await store.getSession(sessionId);
+  assert.equal(Object.keys(midSession.queueActiveTurns || {}).length, 0);
+  assert.equal(midSession.queuePaused || null, null);
+  assert.ok((midSession.queueRecoveryHandled || []).includes(turnId));
+  const midReceipt = (await store.listMessages(sessionId, 50)).find((m) => m.messageId === 'm_f_empty');
+  assert.equal(midReceipt.recoveryMeta, undefined);
+
+  // Host retries settleSessionQueue: recoveryMeta must be backfilled so Resume action is available
+  await settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now: now + 1000 });
+  const afterReceipt = (await store.listMessages(sessionId, 50)).find((m) => m.messageId === 'm_f_empty');
+  assert.ok(afterReceipt.recoveryMeta, 'retried settle must backfill recoveryMeta on empty-queue Tier 2 receipt');
+  assert.equal(afterReceipt.recoveryMeta.interruptedTurnId, turnId);
+  assert.equal(afterReceipt.recoveryMeta.canResume, true);
+  assert.equal(afterReceipt.recoveryMeta.paused, false);
+  assert.equal(afterReceipt.recoveryMeta.reason, 'mid_turn');
+}));
+
+test('Tier 1 retry is not dispatched by heartbeat before settlement is confirmed, then dispatches after confirmation', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store, { sessionId: 's_hb_before_confirm' });
+  const receipt = await store.appendMessage(sessionId, {
+    messageId: 'm_fail_hb_pre',
+    turnId,
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'pre_start',
+    zeroSideEffect: true,
+    content: 'SDK startup timeout',
+  });
+
+  const origMutate = store.mutateSession.bind(store);
+  let dropFirst = true;
+  store.mutateSession = async (sid, mutator, opts) => {
+    const res = await origMutate(sid, mutator, opts);
+    if (sid === sessionId && dropFirst) {
+      dropFirst = false;
+      throw new Error('ECONNRESET: dropped response before settle confirmation');
+    }
+    return res;
+  };
+
+  await assert.rejects(
+    () => settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now, preStartRetryDelaysMs: [5000] }),
+    /dropped response before settle confirmation/,
+  );
+
+  // Heartbeat runs well past notBeforeAt BEFORE settlement is confirmed: must NOT dispatch retry
+  await recoverHostQueues(store, hostId, { idle: true, now: now + 60000 });
+  assert.equal((await store.listPendingTurns(hostId)).length, 0, 'heartbeat must not dispatch Tier 1 retry before settle confirmation');
+  const unconfirmed = await store.getSession(sessionId);
+  assert.equal(unconfirmed.queuedTurns[0].retryOfTurnId, turnId);
+  assert.equal(unconfirmed.queuedTurns[0].awaitingSettleConfirm, true);
+
+  // Host retries settleSessionQueue: confirms settlement, backfills recoveryMeta, respects notBeforeAt
+  await settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now: now + 1000, preStartRetryDelaysMs: [5000] });
+  const confirmed = await store.getSession(sessionId);
+  assert.equal(confirmed.queuedTurns[0].awaitingSettleConfirm, undefined);
+  const updatedReceipt = (await store.listMessages(sessionId, 50)).find((m) => m.messageId === 'm_fail_hb_pre');
+  assert.equal(updatedReceipt.recoveryMeta?.reason, 'pre_start_auto_retry');
+  assert.equal((await store.listPendingTurns(hostId)).length, 0, 'notBeforeAt still respected right after confirmation');
+
+  // Heartbeat after confirmation and past notBeforeAt dispatches the Tier 1 retry once
+  await recoverHostQueues(store, hostId, { idle: true, now: now + 6000 });
+  const pending = await store.listPendingTurns(hostId);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].envelope.payload.prompt, 'primary task');
+}));
+
+test('Tier 1 unconfirmed retry self-heals after host restart or ORPHAN_GRACE_MS without wedging queue', withTestMembers(async () => {
+  const { ORPHAN_GRACE_MS } = require('../src/lib/sessionQueue');
+  for (const mode of ['host_restart', 'orphan_grace']) {
+    const store = new MemoryStore();
+    resetStoreForTest(store);
+    const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store, {
+      sessionId: `s_selfheal_${mode}`,
+      hostId: `h_${mode}`,
+      turnId: `t_${mode}`,
+    });
+    const receipt = await store.appendMessage(sessionId, {
+      messageId: `m_fail_${mode}`,
+      turnId,
+      role: 'system',
+      status: 'failed',
+      failurePhase: 'pre_start',
+      zeroSideEffect: true,
+      content: 'SDK startup timeout',
+    });
+
+    const origMutate = store.mutateSession.bind(store);
+    let dropFirst = true;
+    store.mutateSession = async (sid, mutator, opts) => {
+      const res = await origMutate(sid, mutator, opts);
+      if (sid === sessionId && dropFirst) {
+        dropFirst = false;
+        throw new Error('ECONNRESET: dropped response before confirm');
+      }
+      return res;
+    };
+    await assert.rejects(
+      () => settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now, preStartRetryDelaysMs: [5000] }),
+      /dropped response before confirm/,
+    );
+    store.mutateSession = origMutate;
+
+    // Normal heartbeat within grace window without host restart must NOT dispatch
+    await recoverHostQueues(store, hostId, { idle: true, now: now + 60000 });
+    assert.equal((await store.listPendingTurns(hostId)).length, 0, `${mode}: normal heartbeat within grace must not dispatch`);
+
+    // Self-heal trigger: either host restart after item.createdAt or ORPHAN_GRACE_MS elapsed
+    if (mode === 'host_restart') {
+      await recoverHostQueues(store, hostId, {
+        idle: true,
+        hostStartedAt: new Date(now + 10000).toISOString(),
+        now: now + 15000,
+      });
+    } else {
+      await recoverHostQueues(store, hostId, {
+        idle: true,
+        now: now + ORPHAN_GRACE_MS + 1000,
+      });
+    }
+
+    const updatedReceipt = (await store.listMessages(sessionId, 50)).find((m) => m.messageId === `m_fail_${mode}`);
+    assert.equal(updatedReceipt.recoveryMeta?.reason, 'pre_start_auto_retry', `${mode}: must backfill recoveryMeta`);
+    const pending = await store.listPendingTurns(hostId);
+    assert.equal(pending.length, 1, `${mode}: must self-heal and dispatch Tier 1 retry once`);
+    assert.equal(pending[0].envelope.payload.prompt, 'primary task');
+  }
+}));
+
+test('Atomic settle: Tier 1 retry sizing accounts for session bytes released by the same settlement', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const now = Date.parse('2026-12-14T00:00:00.000Z');
+  const sessionId = 's_released_budget';
+  const hostId = 'h1';
+  const turnId = 't_release_pre';
+  await store.upsertHost({ hostId, adapterType: 'copilot-cli', status: 'online', workspaceTree: [] });
+  await store.createSession({ sessionId, memberId: 'owner', hostId });
+  await store.appendMessage(sessionId, {
+    messageId: 'm_u_rel',
+    turnId,
+    role: 'user',
+    content: 'short retry prompt',
+    senderId: 'owner',
+  });
+  // Place session right under MAX_SESSION_CHARS with a bulky active turn + outbox entry
+  // that the same settle() removes (releasing >2000 bytes, well above retryItem's ~400 bytes).
+  await store.updateSession(sessionId, {
+    queuedTurns: [{
+      id: 'q_next_rel',
+      sessionId,
+      prompt: 'follow-up',
+      attachments: [],
+      replyTo: null,
+      model: '',
+      clientItemId: 'c_next_rel',
+      createdBy: 'owner',
+      createdAt: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString(),
+    }],
+    queueActiveTurns: {
+      [turnId]: {
+        hostId,
+        memberId: 'owner',
+        createdAt: new Date(now).toISOString(),
+        diagnosticPadding: 'P'.repeat(2500),
+      },
+    },
+    queueOutbox: [{
+      outboxId: 'ob_rel_1',
+      hostId,
+      turnId,
+      memberId: 'owner',
+      note: 'O'.repeat(1500),
+    }],
+  });
+  const currentLen = JSON.stringify(await store.getSession(sessionId)).length;
+  const padLen = Math.max(0, 279900 - currentLen);
+  await store.updateSession(sessionId, { largeNonQueueMetadata: 'X'.repeat(padLen) });
+
+  const receipt = await store.appendMessage(sessionId, {
+    messageId: 'm_err_rel',
+    turnId,
+    role: 'system',
+    status: 'failed',
+    failurePhase: 'pre_start',
+    zeroSideEffect: true,
+    content: 'SDK startup timeout with released settlement space',
+  });
+
+  await settleSessionQueue(store, sessionId, [turnId], hostId, { receipt, now, preStartRetryDelaysMs: [5000] });
+  const after = await store.getSession(sessionId);
+  assert.equal(Object.keys(after.queueActiveTurns || {}).length, 0);
+  assert.equal((after.queueOutbox || []).length, 0);
+  assert.equal(after.queuePaused || null, null, 'must choose Tier 1 auto-retry when released settlement space fits budget');
+  assert.equal(after.queuedTurns.length, 2);
+  assert.equal(after.queuedTurns[0].retryOfTurnId, turnId);
+  assert.equal(after.queuedTurns[0].awaitingSettleConfirm, undefined);
+}));
+
 test('Atomic settle: session at or above MAX_SESSION_CHARS still pauses on pre_start fallback and mid_turn without 413 wedge', withTestMembers(async () => {
   const store = new MemoryStore();
   resetStoreForTest(store);
