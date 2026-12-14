@@ -2503,6 +2503,38 @@ test('quarter-hour sweep does not revive revoked, stopped or already handled han
   }
 });
 
+test('a bound verifier model hold parks acceptance without spending a triage attempt', async (t) => {
+  for (const delivery of ['callback', 'persisted_before_crash']) await t.test(delivery, async (t) => {
+    const f = await fixture(t);
+    const started = await f.start();
+    const { verifierSession, turnId } = started;
+    const body = {
+      messageId: 'verifier_model_hold', turnId, role: 'system', status: 'failed',
+      failurePhase: 'model_pending', zeroSideEffect: true, content: 'No eligible model',
+    };
+    if (delivery === 'callback') {
+      const receipt = await sessions.handleAppendMessage(request({
+        headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': verifierSession.hostId },
+        params: { sessionId: verifierSession.sessionId }, body,
+      }));
+      assert.equal(receipt.status, 201);
+    } else {
+      await f.store.appendMessage(verifierSession.sessionId, body);
+      await verifier.reconcileVerificationRun({
+        store: f.store, workOrder: started.workOrder, hosts: f.hosts,
+        nowMs: Date.parse(started.workOrder.verificationDeadlineAt) + 1,
+        wakeTriage: () => assert.fail('No-send hold must not wake triage'),
+      });
+    }
+    const order = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+    assert.equal(order.verificationStatus, 'model_pending');
+    assert.equal(order.triageAttempts, started.workOrder.triageAttempts);
+    assert.equal(order.verificationAttempts, started.workOrder.verificationAttempts);
+    assert.equal(order.triageWakeSessionId, started.workOrder.triageWakeSessionId);
+    assert.ok((await f.store.getSession(verifierSession.sessionId)).archivedAt);
+  });
+});
+
 test('host-reported system failed receipt for internal handback does not pause Super Master human queue', async (t) => {
   const f = await fixture(t, 'dsh');
   const started = await f.start();

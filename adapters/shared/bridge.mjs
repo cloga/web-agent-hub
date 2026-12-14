@@ -79,7 +79,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.84',
+    version = '0.2.85',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -4336,7 +4336,7 @@ export class WebAgentHubBridge {
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
       ...(turnTelemetry ? { turnTelemetry } : {}),
       ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}),
-      ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 80), modelConfirmed: false } : {}),
+      ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 129), modelConfirmed: false } : {}),
     }, { maxAttempts: 2, baseDelayMs: 300 }).catch((err) => {
       this.logger.warn('[web-agent-hub] failed to persist turn failure:', err && err.message ? err.message : err);
     });
@@ -4506,7 +4506,7 @@ export class WebAgentHubBridge {
       lastActivityAt: startedAt,
       reaped: false,
       settledPromise,
-      requestedModel: String(payload.model || '').slice(0, 80),
+      requestedModel: String(payload.model || '').slice(0, 129),
       getPartialText: () => String(fullText || activeState.text || ''),
       getExternalSessionId: () => String(dshSessionId || ''),
     };

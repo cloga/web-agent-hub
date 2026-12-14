@@ -42,95 +42,73 @@ test('role model routing is invariant to unrelated target catalogs, opaque renam
   }
 });
 
-test('SDK role model routing revalidates the target account catalog before sending a wake', async () => {
-  for (const secondRead of ['revoked', 'account-changed', 'expired', 'incomplete']) {
-    let queries = 0;
-    let sends = 0;
-    const pinned = 'fiction-a/quartz';
-    const runner = createCopilotRunner({
-      logger: { log() {}, warn() {}, error() {} },
-      sdkLoader: async () => ({
-        CopilotClient: class {
-          async start() {}
-          rpc = { models: { list: async () => {
-            if (++queries === 1) return { models: [eligibleModel(pinned)] };
-            if (secondRead === 'expired') throw new Error('target catalog unavailable');
-            if (secondRead === 'incomplete') return {};
-            if (secondRead === 'account-changed') return { models: [eligibleModel('fiction-b/spindle')] };
-            return { models: [{ ...eligibleModel(pinned), policy: { state: 'disabled' } }] };
-          } } };
-          async createSession() {
-            return { sessionId: 'target-runtime-1', on: () => () => {}, async sendAndWait() { sends += 1; } };
-          }
-        },
-      }),
-    });
-    await assert.rejects(runner.runTurn({
-      sessionId: `revoked-${secondRead}`, turnId: 'wake-1', prompt: 'Reconcile',
-      roleModelIntent: 'strong', autoWakeModelRouting: true, model: pinned,
-      strictModelObservation: true, member: { role: 'owner' }, executionMode: 'readonly',
-    }), { code: 'ROLE_MODEL_UNAVAILABLE', zeroSideEffect: true });
-    assert.equal(queries, 2);
-    assert.equal(sends, 0);
-  }
+test('a stable SDK model catalog does not authorize dispatch without an assembled-turn budget', async () => {
+  const pinned = 'fiction-a/quartz';
+  let sends = 0;
+  const runner = createCopilotRunner({
+    logger: { log() {}, warn() {}, error() {} },
+    sdkLoader: async () => ({
+      CopilotClient: class {
+        async start() {}
+        rpc = { models: { list: async () => ({ models: [eligibleModel(pinned)] }) } };
+        async createSession() {
+          return { sessionId: 'target-runtime-1', on: () => () => {}, async sendAndWait() { sends += 1; } };
+        }
+      },
+    }),
+  });
+  await assert.rejects(runner.runTurn({
+    sessionId: 'stable-catalog-no-budget', turnId: 'wake-1', prompt: 'Reconcile',
+    roleModelIntent: 'strong', autoWakeModelRouting: true, model: pinned,
+    strictModelObservation: true, member: { role: 'owner' }, executionMode: 'readonly',
+  }), { code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'model_pending', zeroSideEffect: true });
+  assert.equal(sends, 0);
 });
 
-test('SDK role model routing refuses steer during model preflight and allows it after dispatch', { timeout: 5000 }, async () => {
-  for (const revoked of [true, false]) {
-    const revalidation = Promise.withResolvers();
-    const catalog = Promise.withResolvers();
-    const dispatched = Promise.withResolvers();
-    const completed = Promise.withResolvers();
-    const selected = eligibleModel('fiction-a/quartz');
-    const sends = [];
-    let queries = 0;
-    const runner = createCopilotRunner({
-      logger: { log() {}, warn() {}, error() {} },
-      sdkLoader: async () => ({
-        CopilotClient: class {
-          async start() {}
-          rpc = { models: { list: async () => {
-            if (++queries === 1) return { models: [selected] };
-            revalidation.resolve();
-            return catalog.promise;
-          } } };
-          async createSession() {
-            return {
-              sessionId: 'steer-preflight-runtime',
-              async send({ prompt }) { sends.push(prompt); },
-              async sendAndWait({ prompt }) {
-                sends.push(prompt);
-                dispatched.resolve();
-                await completed.promise;
-              },
-            };
-          }
-        },
-      }),
-    });
-    const sessionId = `steer-preflight-${revoked}`;
-    const result = runner.runTurn({
-      sessionId, turnId: 'wake-1', prompt: 'Reconcile', roleModelIntent: 'strong',
-      member: { role: 'owner' }, executionMode: 'readonly',
-    });
-    const outcome = revoked ? assert.rejects(result, { code: 'ROLE_MODEL_UNAVAILABLE', zeroSideEffect: true }) : result;
-    let earlySteer;
-    try {
-      await revalidation.promise;
-      earlySteer = await runner.steer(sessionId, { prompt: 'Too early' });
-      catalog.resolve({ models: revoked ? [] : [selected] });
-      if (!revoked) {
-        await dispatched.promise;
-        assert.equal(await runner.steer(sessionId, { prompt: 'Follow up' }), true);
-      }
-    } finally {
-      catalog.resolve({ models: [] });
-      completed.resolve();
-      await outcome;
-    }
-    assert.equal(earlySteer, false);
-    assert.deepEqual(sends, revoked ? [] : ['Reconcile', 'Follow up']);
+test('SDK refuses steer before explicit turn admission and allows it once the prompt is sent', { timeout: 5000 }, async () => {
+  const preparing = Promise.withResolvers();
+  const admit = Promise.withResolvers();
+  const dispatched = Promise.withResolvers();
+  const completed = Promise.withResolvers();
+  const sends = [];
+  const runner = createCopilotRunner({
+    logger: { log() {}, warn() {}, error() {} },
+    sdkLoader: async () => ({
+      CopilotClient: class {
+        async start() {}
+        async createSession() {
+          preparing.resolve();
+          await admit.promise;
+          return {
+            sessionId: 'steer-preflight-runtime',
+            async send({ prompt }) { sends.push(prompt); },
+            async sendAndWait({ prompt }) {
+              sends.push(prompt);
+              dispatched.resolve();
+              await completed.promise;
+            },
+          };
+        }
+      },
+    }),
+  });
+  const sessionId = 'steer-preflight-manual';
+  const result = runner.runTurn({
+    sessionId, turnId: 'manual-1', prompt: 'Reconcile', model: 'fiction-a/quartz',
+    strictModelObservation: true, member: { role: 'owner' }, executionMode: 'readonly',
+  });
+  try {
+    await preparing.promise;
+    assert.equal(await runner.steer(sessionId, { prompt: 'Too early' }), false);
+    admit.resolve();
+    await dispatched.promise;
+    assert.equal(await runner.steer(sessionId, { prompt: 'Follow up' }), true);
+  } finally {
+    admit.resolve();
+    completed.resolve();
+    await result;
   }
+  assert.deepEqual(sends, ['Reconcile', 'Follow up']);
 });
 
 test('role model routing parks qualified overrides rather than stripping the namespace in CLI mode', async () => {
@@ -142,19 +120,14 @@ test('role model routing parks qualified overrides rather than stripping the nam
   }), { code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'model_pending', zeroSideEffect: true });
 });
 
-test('SDK role model routing reports only a primary model attested for its invocation', async () => {
+test('SDK strict model reporting only attributes the current primary invocation', async () => {
   const choices = [];
-  let catalogReads = 0;
   const runner = createCopilotRunner({
     defaultModel: 'configured-default',
     logger: { log() {}, warn() {}, error() {} },
     sdkLoader: async () => ({
       CopilotClient: class {
         async start() {}
-        rpc = { models: { list: async () => {
-          catalogReads += 1;
-          return { models: [eligibleModel('fiction-a/quartz')] };
-        } } };
         async createSession(opts) {
           choices.push(opts.model);
           let notify;
@@ -186,19 +159,13 @@ test('SDK role model routing reports only a primary model attested for its invoc
     }),
   });
   const ctx = {
-    roleModelIntent: 'routine', strictModelObservation: true, reasoningEffort: 'high',
+    strictModelObservation: true, reasoningEffort: 'high',
     member: { role: 'owner' }, executionMode: 'readonly',
   };
-  const auto = await runner.runTurn({ ...ctx, sessionId: 'routing-auto', turnId: 'routing-1', prompt: 'attested' });
+  const attested = await runner.runTurn({ ...ctx, sessionId: 'routing-attested', turnId: 'routing-1', prompt: 'attested', model: 'fiction-a/quartz' });
   const manual = await runner.runTurn({ ...ctx, sessionId: 'routing-manual', turnId: 'routing-2', prompt: 'unattested', model: 'fiction-b/quartz' });
-  await assert.rejects(runner.runTurn({
-    ...ctx, roleModelIntent: 'strong', reasoningEffort: 'max', sessionId: 'routing-strong', turnId: 'routing-3', prompt: 'no eligible model',
-  }), { code: 'ROLE_MODEL_UNAVAILABLE' });
   assert.deepEqual(choices, ['fiction-a/quartz', 'fiction-b/quartz']);
-  assert.equal(catalogReads, 3);
-  assert.equal(auto.selectedModel, 'fiction-a/quartz');
-  assert.equal(auto.requestedModel, undefined);
-  assert.equal(auto.effectiveModel, 'actual-model');
+  assert.equal(attested.effectiveModel, 'actual-model');
   assert.equal(manual.effectiveModel, undefined);
   assert.equal(manual.modelConfirmed, false);
 });

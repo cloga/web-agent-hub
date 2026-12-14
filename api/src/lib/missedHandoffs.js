@@ -56,7 +56,7 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
       return;
     }
     if (!ended) return;
-    await reconcileVerificationRun({ store, workOrder: order, hosts: [], nowMs, send, endedWithoutVerdict: true,
+    await reconcileVerificationRun({ store, workOrder: order, hosts: [], nowMs, send, endedWithoutVerdict: true, exitReceipt: exit.receipt,
       guard: latest => missedExit(latest, nowMs) && handbackDelivery(latest) === handbackDelivery(order)
         && latest.verifierSessionId === child.sessionId && latest.verifierHostId === child.hostId,
       wakeTriage: updated => wakeTriage(store, updated) });
