@@ -3774,13 +3774,34 @@ test('Super Master ask aborts at the earlier deadline and never posts late succe
   t.mock.timers.tick(6_000);
   assert.equal(replySignal.aborted, true, 'the reply shares the same deadline as the run');
   await replyPending;
-  bridge.runner.runTurn = async () => { throw new Error('test failure'); };
+  const modelPreflight = { kind: 'soft', estimatedPromptTokens: 9000, promptTokenLimit: 32000 };
+  bridge.runner.runTurn = async () => { throw Object.assign(new Error('test failure'), {
+    selectedModel: 'selected-provider/model',
+    effectiveModel: 'unconfirmed-provider/model',
+    modelPreflight,
+  }); };
   let failureReceipt;
   bridge._hubApiRequest = async (_method, _url, reply, { signal }) => {
-    failureReceipt = [reply.status, reply.deadlineBound, signal.aborted];
+    assert.equal(signal.aborted, false);
+    failureReceipt = reply;
   };
-  await bridge._handleSuperMasterAsk({ payload });
-  assert.deepEqual(failureReceipt, ['error', true, false]);
+  await bridge._handleSuperMasterAsk({ payload: { ...payload, model: 'requested-provider/model' } });
+  assert.equal(failureReceipt.status, 'error');
+  assert.equal(failureReceipt.deadlineBound, true);
+  assert.equal(failureReceipt.requestedModel, 'requested-provider/model');
+  assert.equal(failureReceipt.selectedModel, 'selected-provider/model');
+  assert.equal(failureReceipt.effectiveModel, undefined);
+  assert.deepEqual(failureReceipt.modelPreflight, modelPreflight);
+
+  bridge.runner.runTurn = () => assert.fail('an unregistered workspace must not reach the runner');
+  bridge._hubApiRequest = async (_method, _url, reply) => { failureReceipt = reply; };
+  await bridge._handleSuperMasterAsk({ payload: {
+    ...payload, workspaceId: 'unregistered', model: 'requested-provider/model',
+  } });
+  assert.equal(failureReceipt.status, 'failed');
+  assert.equal(failureReceipt.requestedModel, 'requested-provider/model');
+  assert.equal(failureReceipt.selectedModel, undefined);
+  assert.equal(failureReceipt.effectiveModel, undefined);
 });
 
 test('DSH refuses targeted asks before opening a preset with unscoped MCP servers', async () => {

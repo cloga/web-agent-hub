@@ -78,7 +78,7 @@ function routingFixture(t, { mutate = () => {}, gated = false, runtimeVersion = 
   const state = {
     account, model, modelState, selected: [], sends: [], input: [], accountReads: 0,
     started: Promise.withResolvers(), complete: Promise.withResolvers(), responseOrigin: 'current-message',
-    runtimeOptions: [],
+    runtimeOptions: [], resumed: [], retainedContext: { totalTokens: 1000 },
   };
   const sdk = {
       RuntimeConnection: { forStdio(options) { state.runtimeOptions.push(options); return options; } },
@@ -86,6 +86,10 @@ function routingFixture(t, { mutate = () => {}, gated = false, runtimeVersion = 
         async start() {}
         async getStatus() { return { version: runtimeVersion, protocolVersion: 3 }; }
         async getAuthStatus() { return { isAuthenticated: true, host: 'https://github.com', login: 'test-user' }; }
+        async resumeSession(sessionId, opts) {
+          state.resumed.push(sessionId);
+          return this.createSession(opts);
+        }
         async createSession(opts) {
           state.input.push(opts);
           let notify;
@@ -97,6 +101,7 @@ function routingFixture(t, { mutate = () => {}, gated = false, runtimeVersion = 
                 state.accountReads++;
                 return state.account;
               } },
+              metadata: { contextInfo: async () => ({ contextInfo: state.retainedContext }) },
               model: {
                 list: async (req) => {
                   assert.deepEqual(req, { skipCache: true });
@@ -167,6 +172,20 @@ test('a different runtime parks before opening an SDK session', async (t) => {
   await assert.rejects(runner.runTurn(ctx), { failurePhase: 'model_pending', zeroSideEffect: true });
   assert.deepEqual(state.input, []);
   assert.deepEqual(state.sends, []);
+});
+
+test('a resumed Plan A turn must account for its retained context before sending', async (t) => {
+  const { ctx, runner, state } = routingFixture(t);
+  const resumed = { ...ctx, externalSessionId: 'preflight-session' };
+  state.retainedContext = null;
+  await assert.rejects(runner.runTurn(resumed), { failurePhase: 'model_pending', zeroSideEffect: true });
+  state.retainedContext = { totalTokens: 63000 };
+  await assert.rejects(runner.runTurn(resumed), { failurePhase: 'model_pending', zeroSideEffect: true });
+  assert.deepEqual(state.sends, []);
+  state.retainedContext = { totalTokens: 1000 };
+  await runner.runTurn(resumed);
+  assert.deepEqual(state.resumed, Array(3).fill(resumed.externalSessionId));
+  assert.deepEqual(state.sends, ['Reconcile']);
 });
 
 test('a tool-incapable model can only pass when the session disables tools', async (t) => {
@@ -242,6 +261,9 @@ test('steering an admitted turn rechecks the exact model and account before send
   try {
     await Promise.race([state.started.promise, running]);
     assert.equal(await runner.steer(ctx.sessionId, { prompt: 'Allowed', turnId: ctx.turnId }), true);
+    state.retainedContext = null;
+    assert.equal(await runner.steer(ctx.sessionId, { prompt: 'Unknown context', turnId: ctx.turnId }), false);
+    state.retainedContext = { totalTokens: 1000 };
     state.model.billing.multiplier = 1;
     assert.equal(await runner.steer(ctx.sessionId, { prompt: 'Price changed', turnId: ctx.turnId }), false);
     state.model.billing.multiplier = 0;

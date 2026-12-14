@@ -120,13 +120,17 @@ export async function preflightRoleModel({
   const { list } = await rpc(() => session.rpc.model.list({ skipCache: true }));
   if (!Array.isArray(list)) throw modelPending('Copilot did not return a fresh session model catalog.');
   let existingTokens = 0;
-  if (checkExistingContext && typeof session.rpc.metadata?.contextInfo === 'function') {
-    const { contextInfo } = await rpc(() => session.rpc.metadata.contextInfo({
-      promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false,
-    }));
-    if (contextInfo && Number.isSafeInteger(contextInfo.totalTokens) && contextInfo.totalTokens >= 0) {
-      existingTokens = contextInfo.totalTokens;
+  if (checkExistingContext) {
+    const snapshot = typeof session.rpc.metadata?.contextInfo === 'function'
+      ? await rpc(() => session.rpc.metadata.contextInfo({
+        promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false,
+      }))
+      : null;
+    const total = snapshot?.contextInfo?.totalTokens;
+    if (!Number.isSafeInteger(total) || total < 0) {
+      throw modelPending('The retained Copilot context could not be estimated; a bounded checkpoint is required.');
     }
+    existingTokens = total;
   }
   const candidateRows = list.flatMap((entry) => {
     const id = qualifyModel(entry?.id, entry?.provider?.id);

@@ -3316,6 +3316,12 @@ export class WebAgentHubBridge {
       this._seenBoundedAsks.set(runId, expires);
     }
     const replyPath = `/api/super-master/runs/${encodeURIComponent(runId)}/reply`;
+    const projectModelEvidence = (result) => ({
+      ...(payload.model ? { requestedModel: String(payload.model).slice(0, 129) } : {}),
+      ...(result?.selectedModel ? { selectedModel: String(result.selectedModel).slice(0, 129) } : {}),
+      ...(result?.effectiveModel && result.modelConfirmed === true ? { effectiveModel: String(result.effectiveModel).slice(0, 129), modelConfirmed: true } : {}),
+      ...(result?.modelPreflight ? { modelPreflight: result.modelPreflight } : {}),
+    });
     const reportAnswerReceipt = async (observation, witness) => {
       if (!observation || payload.boundedAsk !== true || payload.answerReceiptTelemetry !== true) return;
       const report = await this._hubApiRequest('POST', replyPath, {
@@ -3431,6 +3437,7 @@ export class WebAgentHubBridge {
           answer: '',
           error: err && err.message ? String(err.message).slice(0, 240) : '工作区路径校验失败',
           checkedAt,
+          ...projectModelEvidence(),
         });
         await reportAnswerReceipt(observation);
         return;
@@ -3544,10 +3551,7 @@ export class WebAgentHubBridge {
         answer: finalAnswer,
         checkedAt: new Date().toISOString(),
         sources: [this.displayName || this.hostId],
-        ...(payload.model ? { requestedModel: String(payload.model).slice(0, 129) } : {}),
-        ...(result?.selectedModel ? { selectedModel: String(result.selectedModel).slice(0, 129) } : {}),
-        ...(result?.effectiveModel && result.modelConfirmed === true ? { effectiveModel: String(result.effectiveModel).slice(0, 129), modelConfirmed: true } : {}),
-        ...(result?.modelPreflight ? { modelPreflight: result.modelPreflight } : {}),
+        ...projectModelEvidence(result),
       };
     } catch (err) {
       if (isExpired()) return;
@@ -3559,6 +3563,7 @@ export class WebAgentHubBridge {
         answer: answerText.trim(),
         error: err && err.message ? String(err.message).slice(0, 240) : '只读查询执行失败',
         checkedAt: checkedAt,
+        ...projectModelEvidence(err),
         ...(!submitted && err?.failurePhase === 'model_pending' && err.zeroSideEffect === true
           ? { failurePhase: 'model_pending', zeroSideEffect: true } : {}),
       };
