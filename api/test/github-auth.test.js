@@ -12,6 +12,7 @@ const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const github = require('../src/lib/githubAuth');
 const handlers = require('../src/functions/githubAuth');
+const copilotAuth = require('../src/functions/copilotAuthStatus');
 const { handleHostHeartbeat, mergeAgentWithHeartbeat, handleListPendingTurns } = require('../src/functions/hosts');
 const { handleSuperMasterDirectory } = require('../src/functions/superMaster');
 const { handleNegotiate } = require('../src/functions/pubsub');
@@ -52,6 +53,73 @@ async function start(store, body = {}, memberId = 'owner') {
   return handlers.handleGithubLogin(request({ profileId: 'work', ...body }, memberId, { hostId: 'pc' }));
 }
 const opRequest = (operationId, body = {}, hostId = 'pc') => hostRequest({ profileId: 'work', ...body }, hostId, { opId: operationId });
+
+test('Copilot probe is one-time, Owner-bound, and cancelled results cannot revive it', async (t) => {
+  const { store, messages } = setup(t);
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', controlPlane: { copilotAuthProbe: true } });
+  const startProbe = (member, body = {}) => copilotAuth.startProbe(request(body, member, { hostId: 'pc' }));
+  assert.equal((await startProbe('family')).status, 403);
+  assert.equal((await startProbe('owner', { command: 'copilot login' })).status, 400);
+  const first = await startProbe('owner');
+  assert.equal(first.status, 202);
+  const { operationId } = first.jsonBody;
+  const ownerRequest = (member) => request({}, member, { operationId });
+  const hostProbe = (handler, body = {}, host = 'pc') => handler(hostRequest({ operationId, ...body }, host));
+  assert.equal((await copilotAuth.getProbe(ownerRequest('owner2'))).status, 404);
+  assert.equal((await startProbe('owner')).status, 409);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].body.type, 'copilot.auth_probe');
+  assert.equal((await hostProbe(copilotAuth.claimProbe, {}, 'other')).status, 404);
+  const claims = await Promise.all([hostProbe(copilotAuth.claimProbe), hostProbe(copilotAuth.claimProbe)]);
+  assert.deepEqual(claims.map((r) => r.status).sort(), [200, 409]);
+  assert.equal((await copilotAuth.cancelProbe(ownerRequest('owner'))).status, 200);
+  assert.equal((await hostProbe(copilotAuth.finishProbe, { status: 'reported_authenticated' })).status, 409);
+  assert.equal((await copilotAuth.getProbe(ownerRequest('owner'))).jsonBody.status, 'cancelled');
+});
+
+test('Copilot management round trip needs neither a live model nor alternate adapter support', async (t) => {
+  const { store, messages } = setup(t);
+  const { createCopilotProbeReceiver, probeCopilotAuth } =
+    await import('../../adapters/copilot-worker/src/copilotAuthStatus.mjs');
+  await store.upsertHost({ hostId: 'other', adapterType: 'dsh', controlPlane: { copilotAuthProbe: true } });
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli' });
+  const start = (hostId) => copilotAuth.startProbe(request({}, 'owner', { hostId }));
+  assert.equal((await start('other')).jsonBody.error, 'unsupported');
+  assert.equal((await start('pc')).jsonBody.error, 'unsupported');
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', controlPlane: { copilotAuthProbe: true } });
+  let probes = 0;
+  const probeReceiver = createCopilotProbeReceiver({
+    hubUrl: 'https://hub.test', hostId: 'pc', hostToken: 'host-token', logger: { warn: assert.fail },
+    fetchImpl: async (url, options) => {
+      const body = JSON.parse(options.body);
+      assert.equal(options.headers['X-Hub-Host-Id'], 'pc');
+      const handler = url.endsWith('/claim') ? copilotAuth.claimProbe : copilotAuth.finishProbe;
+      const result = await handler(hostRequest(body));
+      return { status: result.status, ok: result.status === 200, json: async () => result.jsonBody };
+    },
+    check: (signal) => probeCopilotAuth(() => ({
+      async getAuthStatus() {
+        probes++;
+        return { isAuthenticated: false, statusMessage: 'private-config-sentinel' };
+      },
+      stop() {},
+    }), signal),
+  });
+  const operation = await start('pc');
+  const { operationId } = operation.jsonBody;
+  await probeReceiver.receive({ ...messages[0].body, hostId: 'other' });
+  assert.equal(probes, 0);
+  await Promise.all([probeReceiver.receive(messages[0].body), probeReceiver.receive(messages[0].body)]);
+  assert.equal(probes, 1);
+  const status = await copilotAuth.getProbe(request({}, 'owner', { operationId }));
+  assert.deepEqual(status.jsonBody, { operationId, expiresAt: operation.jsonBody.expiresAt, status: 'not_authenticated' });
+  const next = await start('pc');
+  const priorMembers = process.env.HUB_MEMBERS_JSON;
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'family' }]);
+  try { await probeReceiver.receive(messages[1].body); } finally { process.env.HUB_MEMBERS_JSON = priorMembers; }
+  assert.equal(probes, 1);
+  assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId: next.jsonBody.operationId }))).jsonBody.status, 'pending');
+});
 
 test('all GitHub owner routes reject unauthenticated and non-owner callers', async (t) => {
   setup(t);

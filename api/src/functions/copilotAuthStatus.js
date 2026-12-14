@@ -1,0 +1,133 @@
+'use strict';
+
+const { app } = require('@azure/functions');
+const { randomUUID } = require('node:crypto');
+const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
+const { buildEnvelope, hostGroup } = require('../lib/protocol');
+const { getStore } = require('../lib/store');
+const { sendToGroup } = require('../lib/webPubSub');
+const { createAzureOperation, getAzureOperation, updateAzureOperation } = require('../lib/azureOperations');
+
+const results = new Set(['not_authenticated', 'reported_authenticated', 'alternate_auth', 'indeterminate', 'unsupported']);
+const scope = {
+  partitionKey: 'copilot_auth_probes', memoryKey: 'copilotAuthProbes',
+  terminal: new Set([...results, 'cancelled', 'dispatch_failed']),
+};
+const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
+const error = (status, code) => reply(status, { error: code });
+const expired = (record) => Date.parse(record.expiresAt) <= Date.now();
+const open = (record) => !expired(record) && record.state.status === 'pending';
+const capable = ({ node, heartbeat }) => (node?.adapterType || heartbeat.adapterType) === 'copilot-cli'
+  && heartbeat.adapterType === 'copilot-cli' && heartbeat.controlPlane?.copilotAuthProbe === true;
+const sameWorker = (host, record) => host.heartbeat.startedAt === record.startedAt
+  && (host.node?.tokenRotatedAt ?? null) === record.tokenRotatedAt;
+const project = (record) => ({
+  operationId: record.operationId, expiresAt: record.expiresAt,
+  status: expired(record) && record.state.status === 'pending' ? 'expired' : record.state.status,
+});
+const change = (store, record, mutate) => updateAzureOperation(store, record.operationId, mutate, scope);
+const owner = (request) => {
+  const member = authenticateMemberRequest(request);
+  if (!member) return error(401, 'Unauthorized');
+  return member.role === 'owner' ? member : error(403, 'Forbidden');
+};
+
+async function target(store, member, hostId) {
+  if (!member || member.role !== 'owner' || !/^[a-zA-Z0-9._-]{1,64}$/.test(hostId || '')) return null;
+  const [node, hosts] = await Promise.all([store.getAgentNode(hostId), store.listHosts()]);
+  const heartbeat = hosts.find((record) => record.hostId === hostId);
+  if (!heartbeat || node?.enabled === false || node?.disabled === true
+    || !canMemberAccessAgentNode(member, hostId, node)) return null;
+  return { node, heartbeat };
+}
+
+async function parseBody(request) {
+  try {
+    const body = await request.json();
+    return body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+async function startProbe(request) {
+  const member = owner(request);
+  if (!member.memberId) return member;
+  const body = await parseBody(request);
+  if (!body || Object.keys(body).length !== 0) return error(400, 'invalid_request');
+  const store = getStore(), hostId = request.params?.hostId;
+  const host = await target(store, member, hostId);
+  if (!host) return error(404, 'host_unavailable');
+  if (!(Date.now() - Date.parse(host.heartbeat.lastSeenAt) <= 90000)) return error(409, 'host_offline');
+  if (!capable(host)) return error(409, 'unsupported');
+  const record = {
+    hostId, memberId: member.memberId, profileId: 'worker',
+    startedAt: host.heartbeat.startedAt,
+    tokenRotatedAt: host.node?.tokenRotatedAt ?? null,
+    operationId: randomUUID(), expiresAt: new Date(Date.now() + 45000).toISOString(),
+    claimed: false, state: { status: 'pending' },
+  };
+  if (!await createAzureOperation(store, record, scope)) return error(409, 'probe_busy');
+  const { operationId } = record;
+  let sent;
+  try {
+    sent = await sendToGroup({ group: hostGroup(hostId),
+      message: buildEnvelope('copilot.auth_probe', { operationId }, { hostId }),
+      signal: AbortSignal.timeout(6000),
+    });
+  } catch {
+    // Transport failure is projected without exposing the underlying response.
+  }
+  if (sent?.sent !== true) {
+    const failed = await change(store, record, (current) => open(current) && !current.claimed
+      ? { ...current, state: { status: 'dispatch_failed' } } : null);
+    if (failed) return error(503, 'dispatch_failed');
+  }
+  return reply(202, project(record));
+}
+
+async function ownerProbe(request, cancel) {
+  const member = owner(request);
+  if (!member.memberId) return member;
+  const store = getStore();
+  const record = await getAzureOperation(store, request.params?.operationId, scope);
+  const host = record && record.memberId === member.memberId && await target(store, member, record.hostId);
+  if (!host || !sameWorker(host, record)) {
+    return error(404, 'probe_not_found');
+  }
+  if (!cancel) return reply(200, project(record));
+  const updated = await change(store, record, (current) => open(current)
+    ? { ...current, state: { status: 'cancelled' } } : null);
+  return updated ? reply(200, project(updated)) : error(409, 'probe_unavailable');
+}
+
+async function hostProbe(request, complete) {
+  const store = getStore(), auth = await authenticateHostRequestAsync(request, store);
+  if (!auth) return error(401, 'Unauthorized');
+  const body = await parseBody(request);
+  if (!body || Object.keys(body).length !== (complete ? 2 : 1)
+    || (complete && !results.has(body.status))) return error(400, 'invalid_request');
+  const record = await getAzureOperation(store, body.operationId, scope);
+  const member = record && findMemberById(record.memberId);
+  const host = record && record.hostId === auth.hostId && await target(store, member, auth.hostId);
+  if (!host || !sameWorker(host, record) || !capable(host)) return error(404, 'probe_not_found');
+  const updated = await change(store, record, (current) => {
+    if (!open(current) || current.claimed !== complete) return null;
+    return complete ? { ...current, state: { status: body.status } } : { ...current, claimed: true };
+  });
+  return updated ? reply(200, project(updated)) : error(409, 'probe_unavailable');
+}
+
+const getProbe = (request) => ownerProbe(request, false);
+const cancelProbe = (request) => ownerProbe(request, true);
+const claimProbe = (request) => hostProbe(request, false);
+const finishProbe = (request) => hostProbe(request, true);
+for (const [name, methods, route, handler] of [
+  ['copilotAuthProbeStart', ['POST'], 'copilot-auth/hosts/{hostId}/probe', startProbe],
+  ['copilotAuthProbeGet', ['GET'], 'copilot-auth/probes/{operationId}', getProbe],
+  ['copilotAuthProbeCancel', ['DELETE'], 'copilot-auth/probes/{operationId}', cancelProbe],
+  ['copilotAuthProbeClaim', ['POST'], 'hosts/copilot-auth/claim', claimProbe],
+  ['copilotAuthProbeFinish', ['POST'], 'hosts/copilot-auth/result', finishProbe],
+]) app.http(name, { methods, authLevel: 'anonymous', route, handler });
+
+module.exports = { startProbe, getProbe, cancelProbe, claimProbe, finishProbe };
