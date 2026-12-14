@@ -412,7 +412,8 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   });
   if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) return handback(order);
   if (order.triageState !== LEAD_TRIAGE || order.verificationStatus !== LEAD_TRIAGE) return order;
-  const expired = (latest) => Date.now() - Date.parse(latest.lastTriagedAt) >= TRIAGE_DEADLINE_MS;
+  const deadlineAt = (latest) => Date.parse(latest.lastTriagedAt) + TRIAGE_DEADLINE_MS;
+  const expired = (latest) => Date.now() >= deadlineAt(latest);
   const closeUnleased = async (reason, guard) => handback(await closeIncompleteLeadTriage(store, order, reason,
     (latest) => !(Number(latest.triageWakeLeaseUntil) > Date.now()) && guard(latest)), reason);
   if (expired(order)) {
@@ -429,25 +430,27 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   const attempt = order.triageAttempts;
   const sessionId = `sm_triage_${createHash('sha256').update(`${order.roomId}:${order.workOrderId}:${attempt}`).digest('hex').slice(0, 32)}`;
   const turnId = `t_${sessionId}`;
-  const now = Date.now();
-  const leaseUntil = now + 120000;
   const leaseToken = randomUUID();
   const claimed = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
+    const now = Date.now();
+    const deadline = deadlineAt(latest);
     if (latest.triageState !== LEAD_TRIAGE || latest.verificationStatus !== LEAD_TRIAGE
       || latest.triageAttempts !== attempt
+      || now >= deadline
       || latest.stoppedAt || latest.humanResolvedAt || latest.supersededBy || latest.pendingHumanApproval
       || latest.triageDeliveredAttempt >= attempt || Number(latest.triageWakeLeaseUntil) > now) return { abort: true };
     const leaseSeq = Number(latest.triageWakeLeaseSeq || 0) + 1;
+    const leaseUntil = Math.min(now + 120000, Number.isFinite(deadline) ? deadline : Infinity);
     return {
       patch: {
         triageWakeLeaseUntil: leaseUntil, triageWakeLeaseSeq: leaseSeq,
         triageWakeLeaseToken: leaseToken, triageWakeSessionId: sessionId,
       },
-      result: { claimed: true, leaseSeq },
+      result: { leaseSeq, leaseUntil },
     };
   });
-  if (!claimed.result?.claimed) return claimed.workOrder;
-  const leaseSeq = claimed.result.leaseSeq;
+  if (!claimed.result) return claimed.workOrder;
+  const { leaseSeq, leaseUntil } = claimed.result;
 
   const leaseStillValid = () => Date.now() < leaseUntil;
   const ownsLease = (latest) => Boolean(
@@ -462,7 +465,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     && !(Number(latest.triageDeliveredAttempt) >= attempt)
     && !hasHandbackBoundary(latest) && !latest.supersededByWorkOrderId,
   );
-  const hasLiveLease = (latest) => ownsLease(latest) && leaseStillValid();
+  const hasLiveLease = (latest) => ownsLease(latest) && leaseStillValid() && !expired(latest);
   const matchesParent = (parent) => parent?.sessionId === session.sessionId
     && parent.hostId === session.hostId && parent.memberId === session.memberId;
   const authorizeParent = async (latest) => {
@@ -471,7 +474,15 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
       && matchesParent(await resolveLeadTriageParent(store, latest));
   };
   let child;
-  const authorizeChild = (latest) => !child || authorizeRunner(child, latest);
+  const authorizeChild = async (latest) => {
+    if (!child) return true;
+    const matchesChild = (runner) => runner?.sessionId === child.sessionId
+      && runner.hostId === child.hostId && runner.memberId === child.memberId
+      && runner.sessionRole === child.sessionRole && runner.parentSuperMasterSessionId === child.parentSuperMasterSessionId;
+    const runner = await store.getSession(child.sessionId);
+    return matchesChild(runner) && await authorizeRunner(runner, latest)
+      && matchesChild(await store.getSession(child.sessionId));
+  };
   const authorizeWrite = async (latest) => await authorizeChild(latest) && await authorizeParent(latest);
   const mutateOwned = (patch, authorize = authorizeWrite) => store.mutateWorkOrder(
     order.roomId, order.workOrderId, async (latest) => (
@@ -576,7 +587,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   } finally {
     if (!delivered) {
       await releaseLease().catch((error) => {
-        console.warn('[lead-triage] Wake lease release failed:', redact(error.message, 240));
+        console.warn('[lead-triage] Wake lease release failed:', redact(error?.message ?? String(error), 240));
       });
     }
   }

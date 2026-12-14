@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal, parseUnresolvedTriage, planLeadTriage, recordLeadTriage,
+const { LEAD_TRIAGE_ROLE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, parseUnresolvedTriage, planLeadTriage, recordLeadTriage,
   wakeLeadTriage, canAccessLeadTriage } = require('../src/lib/leadTriage');
 const { classifyWorkOrder, countWorkOrderBuckets } = require('../src/lib/workOrderInbox');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
@@ -447,7 +447,7 @@ async function makeWakeWriteFixture() {
   return { store, parent, read, wake, rollParent };
 }
 
-for (const loss of ['parent rollover', 'parent ACL', 'child ACL', 'expiry during authorization']) {
+for (const loss of ['parent rollover', 'parent ACL', 'child ACL', 'child deletion', 'expiry during authorization']) {
   test(`lead triage cannot mark a durable delivery after ${loss}`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const { parent, read, wake, rollParent } = await makeWakeWriteFixture();
@@ -464,6 +464,7 @@ for (const loss of ['parent rollover', 'parent ACL', 'child ACL', 'expiry during
         const pending = await store.enqueuePendingTurn(hostId, envelope.turnId, envelope);
         claimed = await read();
         if (loss === 'parent rollover') await rollParent();
+        if (loss === 'child deletion') await store.deleteSession(envelope.sessionId);
         if (loss.endsWith('ACL')) revoked = true;
         return pending;
       },
@@ -517,6 +518,25 @@ for (const path of ['missing context', 'dispatch authorization']) {
     assert.deepEqual(await read(), claimed);
   });
 }
+
+test('a late wake lease expires at the triage deadline and the next sweep can close it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { read, wake } = await makeWakeWriteFixture();
+  const deadline = Date.parse((await read()).lastTriagedAt) + TRIAGE_DEADLINE_MS;
+  t.mock.timers.setTime(deadline - 30_000);
+  let claimed;
+  await wake({
+    buildRunnerContext: async () => {
+      claimed = await read();
+      t.mock.timers.setTime(deadline);
+      return {};
+    },
+  });
+  assert.equal(claimed.triageWakeLeaseUntil, deadline);
+  assert.deepEqual(await read(), claimed);
+  await wake();
+  assert.equal((await read()).verificationStatus, 'lead_triage_incomplete');
+});
 
 test('revoked parent cannot close a claimed wake, but an unleased denied order still downgrades', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
