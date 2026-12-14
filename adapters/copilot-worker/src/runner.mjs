@@ -1908,13 +1908,14 @@ export function createCopilotRunner({
         const observedModel = (state.observedModel && state.observedModel !== 'auto')
           ? state.observedModel
           : (eventsModel || state.observedModel || '');
+        const reportedTelemetry = telemetry.snapshot();
         healthy = true;
         return {
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
           ...(state.responseModel ? { responseModel: state.responseModel } : {}),
-          telemetry: { ...telemetry.snapshot(), effortReported: Boolean(reasoningEffort) },
+          telemetry: { ...reportedTelemetry, effortReported: Boolean(reasoningEffort) && !reportedTelemetry.effortFallback },
         };
       } catch (error) {
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
