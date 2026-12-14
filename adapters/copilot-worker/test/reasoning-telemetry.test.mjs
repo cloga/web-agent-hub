@@ -3,6 +3,72 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import { createCopilotRunner } from '../src/runner.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { selectRoleModel } from '../../shared/policy.mjs';
+
+test('role model routing requires live cost and reasoning evidence and never picks an expensive alternative', () => {
+  const neon = { id: 'gemini-4-neon', billing: { multiplier: 0 }, supportedReasoningEfforts: ['medium', 'high'] };
+  const astra = { id: 'gpt-6.3-astra', billing: { multiplier: 3 }, supportedReasoningEfforts: ['xhigh'] };
+  const args = { intent: 'routine', reasoningEffort: 'high', models: [astra, neon] };
+  assert.equal(selectRoleModel(args), neon.id);
+  assert.equal(selectRoleModel({ ...args, models: [astra] }), '');
+  assert.equal(selectRoleModel({ ...args, models: [{ ...neon, billing: undefined }] }), '');
+  assert.equal(selectRoleModel({ ...args, models: [{ ...neon, policy: { state: 'disabled' } }] }), '');
+  assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh' }), '');
+  assert.equal(selectRoleModel({ ...args, intent: 'strong', reasoningEffort: 'xhigh' }), '');
+  assert.equal(selectRoleModel({ ...args, intent: 'strong', requestedModel: 'auto', defaultModel: astra.id }), '');
+  assert.equal(selectRoleModel({ ...args, intent: 'strong', reasoningEffort: 'xhigh', defaultModel: astra.id }), astra.id);
+});
+
+test('SDK role model routing passes the catalog choice but only reports primary current-turn usage', async () => {
+  const choices = [];
+  let catalogReads = 0;
+  const runner = createCopilotRunner({
+    defaultModel: 'configured-default',
+    logger: { log() {}, warn() {}, error() {} },
+    sdkLoader: async () => ({
+      CopilotClient: class {
+        async start() {}
+        async listModels() {
+          catalogReads += 1;
+          return [{ id: 'gemini-4-neon', billing: { multiplier: 0 }, supportedReasoningEfforts: ['high'] }];
+        }
+        async createSession(opts) {
+          choices.push(opts.model);
+          let notify;
+          return {
+            sessionId: `role-model-${choices.length}`,
+            on(listener) {
+              notify = listener;
+              listener({ type: 'assistant.usage', data: { model: 'historical-model' } });
+              return () => {};
+            },
+            async sendAndWait({ prompt }) {
+              notify({ type: 'session.model_change', data: { newModel: opts.model } });
+              notify({ type: 'assistant.usage', agentId: 'delegated-agent', data: { model: 'agent-model' } });
+              if (prompt === 'with usage') notify({ type: 'assistant.usage', data: { model: 'actual-model' } });
+              notify({ type: 'assistant.message', data: { content: 'Done' } });
+            },
+          };
+        }
+      },
+    }),
+  });
+  const ctx = {
+    roleModelIntent: 'routine', strictModelObservation: true, reasoningEffort: 'high',
+    member: { role: 'owner' }, executionMode: 'readonly',
+  };
+  const auto = await runner.runTurn({ ...ctx, sessionId: 'routing-auto', turnId: 'routing-1', prompt: 'with usage' });
+  const manual = await runner.runTurn({ ...ctx, sessionId: 'routing-manual', turnId: 'routing-2', prompt: 'no usage', model: 'explicit-model' });
+  await assert.rejects(runner.runTurn({
+    ...ctx, roleModelIntent: 'strong', sessionId: 'routing-strong', turnId: 'routing-3', prompt: 'no eligible model',
+  }), { code: 'ROLE_MODEL_UNAVAILABLE' });
+  assert.deepEqual(choices, ['gemini-4-neon', 'explicit-model']);
+  assert.equal(catalogReads, 2);
+  assert.equal(auto.requestedModel, 'gemini-4-neon');
+  assert.equal(auto.effectiveModel, 'actual-model');
+  assert.equal(manual.effectiveModel, undefined);
+  assert.equal(manual.modelConfirmed, false);
+});
 
 test('runner (SDK): telemetry records ttftMs, toolCalls/Failures, and effortFallback on unsupported reasoningEffort', async () => {
   let attempt = 0;

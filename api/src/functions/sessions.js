@@ -59,6 +59,7 @@ const {
   CONCRETE_REASONING_EFFORTS,
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
+  resolveRoleModelIntent,
   buildMessageReasoningMeta,
 } = require('../lib/superMasterReasoning');
 const { mergeAgentWithHeartbeat } = require('./hosts');
@@ -2863,6 +2864,11 @@ async function submitDirectTurn({
   const effectiveExecutionMode = superMasterRestrictedEdit ? 'readonly' : executionMode;
   const explicitTurnModel = body.model ? String(body.model).trim().slice(0, 80) : '';
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
+  const roleModelIntent = isOrdinarySuperMaster(session) ? resolveRoleModelIntent({
+    role: 'conversation', requestedModel: explicitTurnModel, preferredModel: session.preferredModel,
+    frozen: session.modelLocked === true, classifiedTier: superMasterReasoningRouting?.classifiedTier,
+    reasoningEffort: superMasterReasoningEffort,
+  }) : '';
   const handover = isSuperMasterTurn
     ? await prepareSuperMasterHandover(store, session, member, nodeMap, history) : '';
   let envelope = buildEnvelope(
@@ -2871,7 +2877,8 @@ async function submitDirectTurn({
       prompt: buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
       ...(pageContext ? { sourceMessageId: userMessage.messageId } : {}),
       attachments,
-      model: resolvedTurnModel,
+      model: roleModelIntent && resolvedTurnModel === 'auto' ? undefined : resolvedTurnModel,
+      ...(roleModelIntent ? { roleModelIntent } : {}),
       executionMode: effectiveExecutionMode,
       deliveryMode,
       reportFailureToHub: true,
@@ -2926,7 +2933,8 @@ async function submitDirectTurn({
         const context = await prepareSuperMasterHandover(store, session, member, nodeMap, history);
         const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId));
         envelope = { ...envelope, hostId: session.hostId, payload: {
-          ...envelope.payload, ...superMasterRunnerPayload(session), model: explicitTurnModel || modelRes.effectiveModel || undefined,
+          ...envelope.payload, ...superMasterRunnerPayload(session),
+          model: explicitTurnModel || (roleModelIntent && modelRes.effectiveModel === 'auto' ? undefined : modelRes.effectiveModel || undefined),
           prompt: buildPromptWithPageContext([context, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
         } };
         dispatch = await dispatchTurnStartReliably(store, session.hostId, envelope, {
