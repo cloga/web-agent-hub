@@ -285,6 +285,34 @@ test('a different online route can recover an expired unpublished claim', async 
   assert.deepEqual((await f.diagnostics()).map(a => a.hostId), [otherHost]);
 });
 
+test('a concurrent generation change fences diagnostic publication and finalization', async (t) => {
+  const f = await fixture(t);
+  const getNode = f.store.getAgentNode.bind(f.store);
+  const before = t.mock.method(f.store, 'getAgentNode', async (...args) => {
+    const node = await getNode(...args);
+    const order = await f.read();
+    if (order.batchAttempt === 1 && order.executionHandoffCheck?.token) await f.patch({ batchAttempt: 2 });
+    return node;
+  });
+  await f.pulse(START + 2 * QUARTER);
+  await sweep(f.store);
+  assert.equal((await f.read()).batchAttempt, 2);
+  assert.equal((await f.diagnostics()).length, 0);
+  before.mock.restore();
+
+  const record = f.store.recordAnomaly.bind(f.store);
+  t.mock.method(f.store, 'recordAnomaly', async (...args) => {
+    const saved = await record(...args);
+    await f.patch({ batchAttempt: 3 });
+    return saved;
+  });
+  await f.pulse(START + 3 * QUARTER);
+  await sweep(f.store);
+  const latest = await f.read();
+  assert.equal(latest.batchAttempt, 3);
+  assert.notEqual(latest.executionHandoffCheck.recorded, true);
+});
+
 test('rereads ACL and pause/archive state after taking the page snapshot', async (t) => {
   const f = await fixture(t);
   const original = f.store.mutateWorkOrder.bind(f.store);

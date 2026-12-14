@@ -132,13 +132,16 @@ async function reconcileExecution({ store, order, room, nowMs, nextCheckAt }) {
       && !(route.append && canUpdateReceipt(order.executionHandoffCheck))) continue;
     const observation = await observeExecution(store, order, route, room.memberId, nowMs);
     if (!observation || (diagnosticClaimed(order.executionHandoffCheck) && observation.state !== 'terminal_receipt')) continue;
-    const refresh = async (latest) => {
+    const currentRoute = (latest) => {
       if (!executionOpen(latest, nowMs) || latest.roomId !== room.sessionId || executionGeneration(latest) !== key) return null;
-      const current = executionRoutes(latest).find(r => routeKey(r) === routeKey(route));
-      if (!current) return null;
-      return observeExecution(store, latest, current, room.memberId, nowMs);
+      return executionRoutes(latest).find(r => routeKey(r) === routeKey(route));
+    };
+    const refresh = (latest) => {
+      const current = currentRoute(latest);
+      return current ? observeExecution(store, latest, current, room.memberId, nowMs) : null;
     };
     const token = randomUUID();
+    const ownsCheck = (latest) => latest?.executionHandoffCheck?.token === token && currentRoute(latest);
     const { result } = await store.mutateWorkOrder(order.roomId, order.workOrderId, async latest => {
       const evidence = await refresh(latest);
       if (!evidence || evidence.member.memberId !== observation.member.memberId) return { abort: true };
@@ -160,16 +163,17 @@ async function reconcileExecution({ store, order, room, nowMs, nextCheckAt }) {
       a => a.source === source && a.sessionId === order.roomId && a.workOrderId === order.workOrderId,
     );
     const latest = await store.getWorkOrder(order.roomId, order.workOrderId);
+    if (!ownsCheck(latest)) continue;
     const evidence = await refresh(latest);
-    if (!evidence || evidence.member.memberId !== observation.member.memberId
-      || latest.executionHandoffCheck?.token !== token || Date.now() >= result.check.leaseUntil) continue;
+    if (!evidence || evidence.member.memberId !== observation.member.memberId) continue;
+    if (!ownsCheck(await store.getWorkOrder(order.roomId, order.workOrderId)) || Date.now() >= result.check.leaseUntil) continue;
     if (!published) await store.recordAnomaly({
       category: 'work_order_failure', severity: 'warning', source,
       message: 'Work order execution needed verification. See the work order for the latest check.',
       memberId: evidence.member.memberId, hostId: route.hostId, sessionId: order.roomId, workOrderId: order.workOrderId,
       sample: { state: evidence.state, observedAt: new Date(result.check.observedAt).toISOString(), nextCheckAt },
     }, nowMs);
-    await store.mutateWorkOrder(order.roomId, order.workOrderId, latest => latest.executionHandoffCheck?.token === token
+    await store.mutateWorkOrder(order.roomId, order.workOrderId, latest => ownsCheck(latest)
       ? { patch: { executionHandoffCheck: { key, recorded: true, state: evidence.state, checkedAt: nowMs, nextCheckAt } } }
       : { abort: true });
     return;
