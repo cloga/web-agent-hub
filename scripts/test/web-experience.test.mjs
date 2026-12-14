@@ -519,7 +519,7 @@ test('identified trace merge preserves known step timestamps across untimed upda
   assert.equal(stream.tools[2].status, 'failed', 'late event must not roll back settled outcome');
   assert.equal(stream.tools[2].revision, 5, 'late event must not roll back revision');
 
-  // 2. Dual-adapter (DSH epoch-ms + Copilot ISO-string) synthetic live -> snapshot -> reconnect across 106 steps & 3 chat modes
+  // 2. Both adapter input formats through the shared live -> snapshot -> reconnect path.
   const adapters = [
     { name: 'dsh', formatAt: (ms) => ms },
     { name: 'copilot', formatAt: (ms) => new Date(ms).toISOString() },
@@ -558,10 +558,10 @@ test('identified trace merge preserves known step timestamps across untimed upda
     const snap = trace.snapshot();
     assert.equal(snap.totalCount, 106);
     assert.equal(snap.tools.length, 80);
-    // Simulate a partial/untimed revision update on already-known ordinal 90 alongside fresh steps 91..106
+    // Drop a known timestamp from the snapshot; adjacent ordinal 90 remains genuinely untimed.
     const degradedSnap = {
       ...snap,
-      tools: snap.tools.map((row) => (row.ordinal === 90 ? { ...row, at: null } : row)),
+      tools: snap.tools.map((row) => (row.ordinal === 89 ? { ...row, at: null } : row)),
     };
     const merged = context.restoreExecutionTrace(modeStream, degradedSnap);
     assert.equal(merged.totalCount, 106);

@@ -273,27 +273,34 @@ export async function verifyExperienceUi(evaluate, viewport) {
         ] },
     ];
     state.activeSessionId = smSid;
-    state.messages = [{ role: 'user', turnId: 'sm-turn-1', content: 'SM trace check' }];
-    handleHubEvent({ type: 'turn.tool', sessionId: smSid, turnId: 'sm-turn-1', hostId: state.hosts[0].hostId,
-      payload: { label: 'read', traceRevision: 1, totalCount: 1, step: { ordinal: 1, revision: 1, label: 'read', status: 'running', at: tSm1 } } });
-    handleHubEvent({ type: 'turn.state', sessionId: smSid, hostId: state.hosts[0].hostId, payload: {
-      active: true, turnId: 'sm-turn-1', traceRevision: 3, totalCount: 2,
-      tools: [
-        { ordinal: 1, revision: 2, label: 'read', status: 'success', at: null },
-        { ordinal: 2, revision: 3, label: 'read', status: 'running', at: null },
-      ],
-    } });
-    const smStream = state.sessionStreams.get(smSid);
-    check(smStream && smStream.tools[0].at === tSm1 && smStream.tools[1].at === null,
-      'Super Master preserves known step time and never borrows across same-named ordinals');
-    renderMessages();
-    const smTrace = document.querySelector('details.activity-trace');
-    check(smTrace, 'Super Master renders trace');
-    smTrace.open = true;
-    checkTraceWidth(smTrace);
-    const smTimes = [...smTrace.querySelectorAll('.trace-step-time')].map((el) => el.textContent);
-    check(smTimes.length === 2 && smTimes[0] === '--:--:--' && /^\\d{2}:\\d{2}:\\d{2}$/.test(smTimes[1]),
-      'Super Master renders real time for known step and placeholder for unknown step');
+    for (const adapterType of ['dsh', 'copilot-cli']) {
+      state.hosts[0].adapterType = adapterType;
+      const turnId = 'sm-turn-' + adapterType;
+      const at = adapterType === 'dsh' ? tSm1 : new Date(tSm1).toISOString();
+      state.messages = [{ role: 'user', turnId, content: 'SM trace check' }];
+      handleHubEvent({ type: 'turn.tool', sessionId: smSid, turnId, hostId: state.hosts[0].hostId,
+        payload: { label: 'read', traceRevision: 1, totalCount: 1, step: { ordinal: 1, revision: 1, label: 'read', status: 'running', at } } });
+      state.sessionStreams.delete(smSid);
+      handleHubEvent({ type: 'turn.state', sessionId: smSid, hostId: state.hosts[0].hostId, payload: {
+        active: true, turnId, traceRevision: 3, totalCount: 2,
+        tools: [
+          { ordinal: 1, revision: 2, label: 'read', status: 'success', at: null },
+          { ordinal: 2, revision: 3, label: 'read', status: 'running', at: null },
+        ],
+      } });
+      const smStream = state.sessionStreams.get(smSid);
+      check(smStream && smStream.tools[0].at === tSm1 && smStream.tools[1].at === null,
+        'Super Master reconnect preserves known time and never borrows across same-named ordinals: ' + adapterType);
+      renderMessages();
+      const smTrace = document.querySelector('details.activity-trace');
+      check(smTrace, 'Super Master renders trace: ' + adapterType);
+      smTrace.open = true;
+      checkTraceWidth(smTrace);
+      const smTimes = [...smTrace.querySelectorAll('.trace-step-time')].map((el) => el.textContent);
+      check(smTimes.length === 2 && smTimes[0] === '--:--:--' && /^\\d{2}:\\d{2}:\\d{2}$/.test(smTimes[1]),
+        'Super Master renders real time for known step and placeholder for unknown step: ' + adapterType);
+      state.sessionStreams.delete(smSid);
+    }
 
     state.activeSessionId = roomSid;
     state.messages = [{ role: 'user', turnId: 'room-root', content: 'Room trace check' }];
@@ -307,18 +314,39 @@ export async function verifyExperienceUi(evaluate, viewport) {
           { ordinal: 1, revision: 2, label: 'read', status: 'success', at: null },
           { ordinal: 2, revision: 2, label: 'grep', status: 'running', at: null },
         ] } });
-    handleHubEvent({ type: 'turn.state', sessionId: roomSid, turnId: 'room-t-cop', hostId: state.hosts[0].hostId,
-      payload: { active: true, participantId: 'p-copilot', replyToTurnId: 'room-root', turnId: 'room-t-cop', traceRevision: 2, totalCount: 1,
-        tools: [{ ordinal: 1, revision: 2, label: 'read', status: 'success', at: null }] } });
-    handleHubEvent({ type: 'turn.tool', sessionId: roomSid, turnId: 'room-t-cop', hostId: state.hosts[0].hostId,
-      payload: { participantId: 'p-copilot', replyToTurnId: 'room-root', label: 'read', traceRevision: 1, totalCount: 1,
-        step: { ordinal: 1, revision: 1, label: 'read', status: 'running', at: tRoomCopilot } } });
+    const copSnapshot = { type: 'turn.state', sessionId: roomSid, turnId: 'room-t-cop',
+      hostId: state.hosts[0].hostId, ts: tRoomCopilot + 2000,
+      payload: { active: true, participantId: 'p-copilot', replyToTurnId: 'room-root', traceRevision: 4, totalCount: 2,
+        tools: [
+          { ordinal: 1, revision: 4, label: 'read', status: 'success', at: null },
+          { ordinal: 2, revision: 3, label: 'grep', status: 'failed', at: null },
+        ] } };
+    handleHubEvent(copSnapshot);
     const roomDsh = state.roomStreams.get('room-t-dsh');
     const roomCop = state.roomStreams.get('room-t-cop');
+    roomCop.unsynced = true;
+    const lateTool = { type: 'turn.tool', sessionId: roomSid, turnId: 'room-t-cop',
+      hostId: state.hosts[0].hostId, ts: tRoomCopilot,
+      payload: { participantId: 'p-copilot', label: 'read', traceRevision: 1, totalCount: 1,
+        step: { ordinal: 1, revision: 1, label: 'read', status: 'running', at: new Date(tRoomCopilot).toISOString() } } };
+    handleHubEvent({ ...lateTool, payload: { ...lateTool.payload, participantId: 'p-dsh' } });
+    check(roomCop.tools[0].at === null, 'Unsynced room never borrows a timestamp from a different participant');
+    handleHubEvent(lateTool);
+    handleHubEvent({ ...copSnapshot, ts: tRoomCopilot + 1000, payload: { ...copSnapshot.payload,
+      traceRevision: 2, totalCount: 3, text: 'stale text', tools: [
+        { ordinal: 2, revision: 2, label: 'grep', status: 'running', at: tRoomCopilot + 1000 },
+        { ordinal: 3, revision: 2, label: 'extra', status: 'running', at: tRoomCopilot + 1000 },
+      ] } });
+    check(roomCop.tools[0].at === tRoomCopilot && roomCop.tools[1].at === tRoomCopilot + 1000,
+      'Unsynced room accepts timestamp evidence from both an older event and an older snapshot');
+    check(roomCop.unsynced && roomCop.eventAt === copSnapshot.ts && roomCop.text === '' && roomCop.totalCount === 2
+      && roomCop.tools.length === 2 && roomCop.tools[0].status === 'success' && roomCop.tools[1].status === 'failed',
+      'Stale timestamp evidence cannot update room sync, text, count or outcomes');
+    handleHubEvent({ ...copSnapshot, ts: tRoomCopilot + 3000 });
     check(roomDsh?.tools[0]?.at === tRoomDsh && roomDsh?.tools[1]?.at === null,
       'Room DSH participant keeps known time and leaves unknown step null');
-    check(roomCop?.tools[0]?.at === tRoomCopilot && roomCop?.tools[0]?.status === 'success',
-      'Room Copilot participant recovers late timestamp without rolling back status or borrowing from peer');
+    check(!roomCop.unsynced && roomCop.tools[0].at === tRoomCopilot && roomCop.tools[1].at === tRoomCopilot + 1000,
+      'Room Copilot participant retains recovered timestamps through an untimed reconnect');
     renderMessages();
     const roomTraces = [...document.querySelectorAll('details.activity-trace')];
     check(roomTraces.length >= 2, 'Room renders traces for both participants');
@@ -327,7 +355,6 @@ export async function verifyExperienceUi(evaluate, viewport) {
       checkTraceWidth(rt);
     }
     state.roomStreams.clear();
-    state.sessionStreams.delete(smSid);
     state.sessions = previousSessions;
     state.activeSessionId = 'host-0-web';
     state.messages = [];

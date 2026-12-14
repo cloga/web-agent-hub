@@ -13922,6 +13922,18 @@
     };
   }
 
+  function fillUnsyncedRoomStepTimes(stream, env, targetSid, turnId, incoming) {
+    const participantId = env.payload?.participantId || env.hostId;
+    if (!turnId || !participantId || stream.sessionId !== targetSid || stream.participantId !== participantId
+      || !Number.isSafeInteger(stream.traceRevision) || !Array.isArray(incoming)) return;
+    const steps = incoming.map(normalizeExecutionStep);
+    stream.tools = stream.tools.map((row) => {
+      if (row.at !== null || !row.ordinal) return row;
+      const step = steps.find((item) => item.ordinal === row.ordinal && item.revision <= row.revision && item.at !== null);
+      return step ? { ...row, at: step.at } : row;
+    });
+  }
+
   function handleRoomStreamText(env, targetSid, roomSession, isActive) {
     if (isRoomSession(roomSession)) {
       const p = env.payload || {};
@@ -13931,7 +13943,10 @@
       const rs = ensureRoomStream(targetSid, roomSession, turnId, env.hostId, p.participantId);
       const wasUnsynced = rs.unsynced;
       const eventAt = executionStepAt(env.ts);
-      if (wasUnsynced && eventAt !== null && eventAt < rs.eventAt) return true;
+      if (wasUnsynced && eventAt !== null && eventAt < rs.eventAt) {
+        if (env.type === 'turn.state') fillUnsyncedRoomStepTimes(rs, env, targetSid, turnId, p.tools);
+        return true;
+      }
       rs.queued = false;
       if (p.replyToTurnId) rs.replyToTurnId = p.replyToTurnId;
       Object.assign(rs, observeLiveTurn(rs, env), mergeStreamText(rs, p, env.type === 'turn.state'), { observedAt: Date.now() });
@@ -14108,7 +14123,10 @@
         const rs = ensureRoomStream(targetSid, roomSession, env.turnId, env.hostId, p.participantId);
         const wasUnsynced = rs.unsynced;
         const eventAt = executionStepAt(env.ts);
-        if (wasUnsynced && eventAt !== null && eventAt < rs.eventAt) return;
+        if (wasUnsynced && eventAt !== null && eventAt < rs.eventAt) {
+          if (!p.queued && p.step) fillUnsyncedRoomStepTimes(rs, env, targetSid, env.turnId, [p.step]);
+          return;
+        }
         if (p.queued && existed && !rs.queued && !rs.awaiting && rs.observedAt) return;
         if (p.replyToTurnId) rs.replyToTurnId = p.replyToTurnId;
         rs.tool = String(p.label || '正在处理…');
