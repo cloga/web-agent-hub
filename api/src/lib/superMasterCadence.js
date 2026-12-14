@@ -7,6 +7,7 @@ const { sanitizeId } = require('./protocol');
 const { scanSuperMasterProactive, loadProactiveScope, DAY_MS } = require('./superMasterProactive');
 const { resolveReadonlyCapability } = require('./superMaster');
 const { summarizeReasoningTelemetry, compactReasoningTelemetryForDreaming } = require('./superMasterReasoning');
+const { reconcileDeliveryPlans } = require('./deliveryPlans');
 
 const LEASE_MS = 5 * 60000;
 const MAX_ACTIONS = 3;
@@ -282,6 +283,13 @@ async function runSuperMasterCadence({
     ? (await store.listAgentNodes()).find((n) => n.agentId === triggerHostId) : null;
   const outcome = { completed: 0, dispatched: 0, repaired: 0, mode: 'active' };
   for (const member of members) {
+    if (triggerHostId === undefined) {
+      try {
+        await reconcileDeliveryPlans(store, member, nowMs);
+      } catch (error) {
+        console.warn('[delivery-plans] Cadence scan unavailable.', error.statusCode || error.name);
+      }
+    }
     const sessions = await store.listSessionsForMember(member.memberId, false);
     if (triggerHostId && (!canMemberAccessAgentNode(member, triggerHostId, triggerNode)
       || !sessions.some((s) => s.memberId === member.memberId && s.isSuperMaster

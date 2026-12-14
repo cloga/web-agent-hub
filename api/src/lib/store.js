@@ -33,6 +33,16 @@ function superMasterMemoryPartition(memberId) {
   return `sm_memory:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
 }
 
+function deliveryPlanPartition(memberId) {
+  if (typeof memberId !== 'string' || !memberId) throw new Error('Invalid memberId');
+  return `sm_plan:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
+}
+
+function deliveryPlanEntity(memberId, plan) {
+  return { partitionKey: deliveryPlanPartition(memberId), rowKey: plan.planId,
+    nextSweepAt: plan.nextSweepAt, revision: plan.revision, payloadJson: JSON.stringify(plan) };
+}
+
 const TABLES = Object.freeze({
   HOSTS: 'WebAgentHubHosts',
   SESSIONS: 'WebAgentHubSessions',
@@ -1070,6 +1080,35 @@ class MemoryStore {
 
   async getBulkResolveRequest(memberId, key) {
     return structuredClone(this.bulkResolveRequests.get(JSON.stringify([memberId, key])) || null);
+  }
+
+  async getDeliveryPlan(memberId, planId) {
+    return structuredClone(this.deliveryPlans?.get(memberId)?.get(planId) || null);
+  }
+
+  async createDeliveryPlan(memberId, plan) {
+    this.deliveryPlans ||= new Map();
+    if (!this.deliveryPlans.has(memberId)) this.deliveryPlans.set(memberId, new Map());
+    const records = this.deliveryPlans.get(memberId);
+    if (records.has(plan.planId)) return false;
+    records.set(plan.planId, structuredClone(plan));
+    return true;
+  }
+
+  async updateDeliveryPlan(memberId, revision, plan) {
+    const records = this.deliveryPlans?.get(memberId);
+    if (records?.get(plan.planId)?.revision !== revision) return false;
+    records.set(plan.planId, structuredClone(plan));
+    return true;
+  }
+
+  async listDueDeliveryPlans(memberId, now, limit) {
+    const due = [];
+    for (const plan of this.deliveryPlans?.get(memberId)?.values() || []) {
+      if (plan.nextSweepAt && plan.nextSweepAt <= now) due.push(structuredClone(plan));
+      if (due.length === limit) break;
+    }
+    return due;
   }
 
   async reserveBulkResolveRequest(memberId, key, request) {
@@ -2593,6 +2632,58 @@ class AzureStorageStore {
       if (error.statusCode === 404) return null;
       throw error;
     }
+  }
+
+  async getDeliveryPlan(memberId, planId) {
+    await this._ensureInit();
+    try {
+      const row = await this.sessionsTable.getEntity(deliveryPlanPartition(memberId), planId);
+      return JSON.parse(row.payloadJson);
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async createDeliveryPlan(memberId, plan) {
+    await this._ensureInit();
+    try {
+      await this.sessionsTable.createEntity(deliveryPlanEntity(memberId, plan));
+      return true;
+    } catch (error) {
+      if (error.statusCode === 409) return false;
+      throw error;
+    }
+  }
+
+  async updateDeliveryPlan(memberId, revision, plan) {
+    await this._ensureInit();
+    const next = deliveryPlanEntity(memberId, plan);
+    try {
+      const row = await this.sessionsTable.getEntity(next.partitionKey, next.rowKey);
+      if (row.revision !== revision) return false;
+      if (!row.etag || row.etag === '*') throw new Error('Missing delivery plan ETag.');
+      await this.sessionsTable.updateEntity(next, 'Replace', { etag: row.etag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === 412 || error.statusCode === 404) return false;
+      throw error;
+    }
+  }
+
+  async listDueDeliveryPlans(memberId, now, limit) {
+    await this._ensureInit();
+    const due = [];
+    const pages = this.sessionsTable.listEntities({
+      queryOptions: { filter: `PartitionKey eq '${deliveryPlanPartition(memberId)}' and nextSweepAt gt '' and nextSweepAt le '${escapeOdata(now)}'` },
+    }).byPage({ maxPageSize: limit });
+    for await (const page of pages) {
+      for (const row of page) {
+        due.push(JSON.parse(row.payloadJson));
+        if (due.length === limit) return due;
+      }
+    }
+    return due;
   }
 
   async reserveBulkResolveRequest(memberId, key, request) {

@@ -49,6 +49,7 @@ const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { matchesSerialSource, serialDeliveryParts, serialSource } = require('./workOrderSerialVerification');
+const { planVerificationReceipt } = require('./deliveryPlans');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
@@ -819,8 +820,10 @@ function createSuperMasterVerificationHandlers({
       if (isStaleSerialTrigger(latest)) {
         return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
       }
+      const deliveryPlanVerification = effectiveVerdict === 'verified' ? planVerificationReceipt(latest, actor, nowIso) : null;
       return {
         patch: {
+          ...(deliveryPlanVerification ? { deliveryPlanVerification } : {}),
           verificationStatus: effectiveVerdict,
           verificationAlertPending: effectiveVerdict === 'escalated',
           verificationEvidence: evidence,

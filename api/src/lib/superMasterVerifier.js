@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
+const { deliveryIdentity } = require('./deliveryPlans');
 const { sanitizeId, buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 const {
   LOSSLESS_INTERNAL_REFACTOR_POLICY, normalizeSuperMasterPolicy, resolveSuperMasterEffectiveModel,
@@ -280,6 +281,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         ...(pivotRoot.workOrderId !== workOrder.workOrderId || pivotRoot.roomId !== roomId
           ? { boundedPivot: pivotRoot.boundedPivot || { count: 0 } } : {}),
         verificationDeliveryKey: deliveryKey, verificationStatus: 'preparing',
+        verificationPlanGeneration: recovering ? latest.verificationPlanGeneration || '' : deliveryIdentity(latest)?.generation || '',
         verificationAlertPending: false,
         verificationRunAttempt: ordinal, verificationRunId: runId, verifierSessionId: routeHost || recovering ? runId : '',
         verifierHostId: recovering ? latest.verifierHostId : (host?.hostId || ''),
