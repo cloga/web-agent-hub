@@ -1,0 +1,47 @@
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const sha = /^[0-9a-f]{40}$/;
+const regularDocChange = /^:(?:000000|100644) 100644 (?:[0-9a-f]{40} ){2}[AM]$/;
+
+export function isDocsDiff(raw) {
+  if (typeof raw !== 'string') return false;
+  const fields = raw.split('\0');
+  if (fields.pop() !== '' || fields.length === 0 || fields.length % 2 !== 0) return false;
+  for (let i = 0; i < fields.length; i += 2) {
+    const file = fields[i + 1].toLowerCase();
+    // Keep verify-fast's scripts/test guardrail precedence, but do not inherit its broad docs/.copilot exemptions.
+    if (!regularDocChange.test(fields[i]) || /[\\\p{Cc}\uFFFD]/u.test(file) || file.startsWith('scripts/test/')
+      || !(file.endsWith('.md') || /^docs\/.+\.(?:markdown|rst|adoc)$/.test(file))) return false;
+  }
+  return true;
+}
+
+function git(...args) {
+  const result = spawnSync('git', args, { encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+  return !result.error && result.status === 0 && !result.stderr ? result.stdout : null;
+}
+
+function classify({ GITHUB_EVENT_NAME: event, PR_BASE_SHA: base, PR_HEAD_SHA: head }) {
+  if (event !== 'pull_request') return 'not a pull request';
+  if (!sha.test(base) || !sha.test(head)) return 'missing or invalid PR commit SHA';
+  if (git('rev-parse', '--is-shallow-repository', 'HEAD^1', 'HEAD^2')?.trim().replaceAll('\r\n', '\n')
+    !== `false\n${base}\n${head}`) {
+    return 'checkout does not contain the expected PR merge parents and history';
+  }
+  // No rename detection: even an unrecognized rename has a deletion, which prevents the exemption.
+  const raw = git('diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff', '--ignore-submodules=none',
+    `${base}...${head}`, '--');
+  if (raw === null) return 'could not read a complete PR diff';
+  return isDocsDiff(raw) ? null : 'PR diff is empty or not strictly documentation';
+}
+
+if (!process.argv[1] || import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const reason = classify(process.env);
+  if (reason) {
+    console.log(`Running browser shards: ${reason}.`);
+    process.exitCode = 1;
+  } else {
+    console.log('Docs-only PR: skipping Playwright setup and tests.');
+  }
+}
