@@ -1,0 +1,11 @@
+# Reply provenance
+
+- verified_at: 2026-12-14
+- recheck_trigger: Copilot event schema, DSH response metadata, or message ACL changes
+- related_assets: session message API, both runners, Web reply footer and viewport probe
+
+[AI SDK message metadata](https://ai-sdk.dev/docs/ai-sdk-ui/message-metadata) attaches metadata to the message returned at completion, not the session. [OpenTelemetry GenAI conventions](https://opentelemetry.io/docs/specs/semconv/registry/attributes/gen-ai/) distinguish request and response models. The [Copilot SDK 1.0.34 event types](https://unpkg.com/@github/copilot-sdk@1.0.34/dist/generated/session-events.d.ts) describe `assistant.message.data.model` as the model that produced that message, if known.
+
+The hub persists a session-scoped node alias derived from the authenticated, assigned host. Final live rendering reloads the same stored message after `turn.done`; history reads use the existing session ACL. The node alias intentionally exposes neither a raw host identifier nor heartbeat or OS metadata.
+
+Only a response model accepted through the new adapter field is shown as actual. Session/model-change announcements, saved session selections, and ACP configuration are not response evidence. DSH does not expose a verified producing-model or reasoning-effort event through its runner seam; its reply shows the requested value as unconfirmed, if present. An explicit SDK reasoning setting describes the accepted turn configuration, not a provider-measured reasoning level; a rejected setting shows the downgrade without guessing the resulting level. Historical gaps and unrecorded durations are not reconstructed from current session settings or adjacent message timestamps.

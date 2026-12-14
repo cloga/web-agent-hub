@@ -5705,6 +5705,34 @@ body.msg-sheet-open {
   white-space: nowrap;
 }
 
+.reply-provenance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.reply-provenance > span {
+  display: inline;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  background: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.reply-provenance > span + span::before {
+  content: "·";
+  margin-right: 6px;
+}
+
 .composer-mode-option svg {
   flex-shrink: 0;
 }

@@ -1216,13 +1216,41 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const steeredTurnIds = Array.isArray(body.steeredTurnIds)
     ? body.steeredTurnIds.map((id) => sanitizeId(id)).filter(Boolean).slice(0, 10)
     : [];
-  const rawDurationMs = Number(body.durationMs);
+  const rawDurationMs = isRoom ? Number(body.durationMs) : body.durationMs;
   const durationMs = body.durationMs != null && Number.isFinite(rawDurationMs) && rawDurationMs >= 0 && rawDurationMs <= 86400000
     ? Math.round(rawDurationMs)
     : null;
   const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(body.failurePhase) ? body.failurePhase : '';
+  const directReply = !isRoom && body.role !== 'system';
+  const executionNode = directReply
+    ? `node-${crypto.createHash('sha256').update(`${sessionId}\0${hostAuth.hostId}`).digest('hex').slice(0, 10)}`
+    : '';
+  const messageId = sanitizeId(body.messageId);
+  if (!isRoom && messageId && !persistedMessage) {
+    const existing = await store.getMessage(sessionId, messageId);
+    if (existing && (existing.executionNode || directReply)) {
+      if (directReply && existing.executionNode === executionNode && existing.turnId === (body.turnId || '')) {
+        persistedMessage = existing;
+      } else {
+        return { status: 409, jsonBody: { error: 'This assistant message has already been recorded.' } };
+      }
+    }
+  }
+  const modelId = (value) => typeof value === 'string' && value.length <= 80
+    && /^(?:[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(value) ? value : '';
+  const responseModel = modelId(body.responseModel);
+  const effectiveModel = directReply ? (/(^|\/)auto$/i.test(responseModel) ? '' : responseModel) : body.effectiveModel;
+  const requestedModel = directReply ? modelId(body.requestedModel) : body.requestedModel;
+  const modelConfirmed = directReply ? Boolean(effectiveModel) : body.modelConfirmed;
+  const directReasoningMeta = directReply
+    ? buildMessageReasoningMeta({ turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs })
+    : null;
+  if (directReasoningMeta && body.turnTelemetry?.effortReported === true
+    && CONCRETE_REASONING_EFFORTS.includes(body.turnTelemetry.effectiveEffort)) {
+    directReasoningMeta.effortReported = true;
+  }
   const entry = {
-    messageId: body.messageId,
+    messageId: isRoom ? body.messageId : messageId,
     turnId: body.turnId,
     role: body.role === 'system' ? 'system' : 'assistant',
     content,
@@ -1234,9 +1262,11 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ...(failurePhase ? { failurePhase } : {}),
     ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
     ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
-    ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),
-    ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 80) } : {}),
-    ...(typeof body.modelConfirmed === 'boolean' ? { modelConfirmed: body.modelConfirmed } : {}),
+    ...(executionNode ? { executionNode } : {}),
+    ...(directReasoningMeta ? { reasoningMeta: directReasoningMeta } : {}),
+    ...(effectiveModel ? { effectiveModel: String(effectiveModel).slice(0, 80) } : {}),
+    ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 80) } : {}),
+    ...(typeof modelConfirmed === 'boolean' ? { modelConfirmed } : {}),
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
   };
@@ -1277,6 +1307,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           fallbackDurationMs: durationMs,
         })
         : null;
+      if (reasoningMeta && directReasoningMeta?.effortReported === true) reasoningMeta.effortReported = true;
       const entryToSave = reasoningMeta ? { ...entry, reasoningMeta } : entry;
       const saved = persistedMessage || await store.appendMessage(sessionId, entryToSave);
       for (const id of steeredTurnIds) {
@@ -2819,6 +2850,7 @@ async function submitDirectTurn({
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,
         ...superMasterRunnerPayload(session),
+        requestedModel: explicitTurnModel || session.preferredModel || '',
         reportFailureToHub: true,
         sourceMessageId: userMessage.messageId,
         superMasterSystemPrompt,

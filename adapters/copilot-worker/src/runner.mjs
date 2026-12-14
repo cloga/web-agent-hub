@@ -137,7 +137,7 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {})
   return isToolAllowedUnderLocalEditPolicy(effectiveToolName, 'readonly') === true;
 }
 
-const TELEMETRY_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4 });
+const TELEMETRY_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4, max: 5 });
 
 function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = '' } = {}) {
   const deniedTools = [];
@@ -605,6 +605,10 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
       archiveTransition();
       return;
     }
+    if (normText && !data.parentToolCallId) {
+      const model = typeof data.model === 'string' ? data.model.trim() : '';
+      state.responseModel = model.toLowerCase() === 'auto' ? '' : model;
+    }
     if (text && (!msgId || !state.streamedMsgIds.has(msgId)) && !alreadyAtTail) {
       if (msgId) state.streamedMsgIds.add(msgId);
       const prefix = state.fullText && !state.fullText.endsWith('\n\n') ? '\n\n' : '';
@@ -616,6 +620,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     if (intent) onTool(intent);
   } else if (etype === 'assistant.turn_start') {
     archiveTransition();
+    state.responseModel = '';
     onTool('正在思考并规划下一步…');
   } else if (etype === 'assistant.reasoning_delta' || etype === 'assistant.reasoning') {
     const now = Date.now();
@@ -1284,6 +1289,7 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(cliSessionId ? { externalSessionId: cliSessionId } : {}),
           ...(effectiveModel ? { effectiveModel } : {}),
+          ...(state.responseModel ? { responseModel: state.responseModel } : {}),
         });
       });
     });
@@ -1384,7 +1390,7 @@ export function createCopilotRunner({
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
     const effectiveStartTimeoutMs = safeStartupTimeoutMs || lifecycleTimeoutMs;
     const initialRawEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-    const initialEffort = ['low', 'medium', 'high', 'xhigh'].includes(initialRawEffort)
+    const initialEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(initialRawEffort)
       ? initialRawEffort
       : (isAsk ? 'low' : 'auto');
     const telemetry = createTurnTelemetryTracker(Date.now(), { requestedEffort: initialEffort });
@@ -1907,7 +1913,8 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
-          telemetry: telemetry.snapshot(),
+          ...(state.responseModel ? { responseModel: state.responseModel } : {}),
+          telemetry: { ...telemetry.snapshot(), effortReported: Boolean(reasoningEffort) },
         };
       } catch (error) {
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);

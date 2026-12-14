@@ -10,7 +10,7 @@ Module._load = function (name) {
 };
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
-const { handleListMessages } = require('../src/functions/sessions');
+const { handleListMessages, handleAppendMessage } = require('../src/functions/sessions');
 
 async function stores() {
   const memory = new MemoryStore();
@@ -199,4 +199,47 @@ test('legacy backfill racing a visible append never permanently double-counts it
   await azure.appendMessage('page', { messageId: 'racing', role: 'user', content: 'Concurrent append' });
   assert.equal(observed, true);
   assert.equal((await azure.listMessagePage('page')).totalCount, 252);
+});
+
+test('assistant provenance is recorded by the assigned host and survives history reads after a move', async (t) => {
+  const { memory, azure, azureSession } = await stores();
+  const savedTokens = process.env.HUB_HOST_TOKENS_JSON;
+  const tokens = { a: 'fixture-host-a', b: 'fixture-host-b' };
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify(tokens);
+  t.after(() => {
+    resetStoreForTest(null);
+    if (savedTokens === undefined) delete process.env.HUB_HOST_TOKENS_JSON;
+    else process.env.HUB_HOST_TOKENS_JSON = savedTokens;
+  });
+  for (const [store, sessions] of [[memory, memory], [azure, azureSession]]) {
+    resetStoreForTest(store);
+    const append = (hostId, data, credential = tokens[hostId]) => handleAppendMessage({
+      params: { sessionId: 'page' },
+      headers: new Headers({ 'x-hub-host-id': hostId, 'x-hub-host-token': credential }),
+      json: async () => ({ content: 'A reply', executionNode: 'forged', ...data }),
+    });
+    assert.equal((await append('a', {}, tokens.b)).status, 403);
+    assert.equal((await append('b', {})).status, 403);
+    const first = await append('a', {
+      messageId: 'recorded-reply',
+      effectiveModel: 'gpt-5.5', requestedModel: 'auto', responseModel: 'gpt-6.3-astra',
+      durationMs: 32000,
+      turnTelemetry: { requestedEffort: 'xhigh', effectiveEffort: 'auto', effortFallback: true },
+    });
+    assert.equal(first.status, 201);
+    const reply = first.jsonBody.message;
+    assert.match(reply.executionNode, /^node-[a-f0-9]{10}$/);
+    assert.equal(reply.effectiveModel, 'gpt-6.3-astra');
+    assert.equal(reply.modelConfirmed, true);
+    assert.equal(reply.reasoningMeta.effortFallback, true);
+    await sessions.updateSession('page', { hostId: 'b' });
+    assert.equal((await append('b', { messageId: reply.messageId, responseModel: 'gpt-5.5' })).status, 409);
+    const second = (await append('b', {
+      effectiveModel: 'gpt-5.5', modelConfirmed: true, requestedModel: 'gpt-5.5',
+    })).jsonBody.message;
+    assert.notEqual(second.executionNode, reply.executionNode);
+    assert.equal(second.effectiveModel, undefined);
+    assert.equal(second.modelConfirmed, false);
+    assert.deepEqual((await store.listMessagePage('page', { limit: 2 })).messages, [reply, second]);
+  }
 });

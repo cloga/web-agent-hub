@@ -8354,6 +8354,52 @@
     return { text, title: titleParts.join(' · ') };
   }
 
+  function buildReplyProvenance(message) {
+    const footer = document.createElement('div');
+    footer.className = 'reply-provenance';
+    const append = (text, title, className = '') => {
+      const item = document.createElement('span');
+      if (className) item.className = className;
+      item.textContent = text;
+      item.title = title;
+      footer.appendChild(item);
+    };
+    const node = /^node-[a-f0-9]{10}$/.test(message.executionNode) ? message.executionNode : '';
+    append(node || '节点未记录', '本条回复的执行节点（会话内代号）');
+
+    const friendlyModel = (model) => typeof model === 'string' && model.length <= 80
+      && /^(?:[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(model) ? formatModelLabel(model)
+      .replace(/^(gpt|claude|gemini)(?=-)/i, (_, family) => family.toLowerCase() === 'gpt'
+        ? 'GPT' : family[0].toUpperCase() + family.slice(1))
+      .replace(/-([a-z])/gi, (_, first) => ` ${first.toUpperCase()}`) : '';
+    const actual = node && message.modelConfirmed === true ? friendlyModel(message.effectiveModel) : '';
+    const requested = friendlyModel(message.requestedModel);
+    if (actual) {
+      const switched = requested && requested !== 'auto' && requested !== actual;
+      append(`${actual}${switched ? '（已切换）' : ''}`, switched ? `实际模型：${actual}；请求：${requested}` : `实际模型：${actual}`);
+    } else {
+      append(requested ? `请求 ${requested}（未确认）` : '模型未确认', '未收到生成本条回复的模型');
+    }
+
+    const meta = message.reasoningMeta;
+    const effort = meta?.requestedEffort;
+    const badge = node && meta?.effortReported === true && formatReasoningBadge(meta);
+    if (node && meta?.effortFallback === true) {
+      append('推理已降级', 'SDK 未接受请求档位；回退后的实际档位未上报', 'msg-reasoning-meta');
+    } else if (badge) {
+      append(badge.text, `SDK 接受的本轮推理档位：${SM_EFFORT_TIER_TEXT[meta.effectiveEffort]}`, 'msg-reasoning-meta');
+    } else {
+      const label = Object.hasOwn(SM_EFFORT_TIER_TEXT, effort) && SM_EFFORT_TIER_TEXT[effort];
+      append(label ? `请求推理 ${label}（未确认）` : '推理未确认', '未收到本轮推理档位', 'msg-reasoning-meta');
+    }
+
+    const ms = message.durationMs;
+    const duration = Number.isFinite(ms) && ms >= 0 && ms <= 86400000
+      ? (ms < 60000 ? `${Math.round(ms / 1000)}s` : formatTurnDuration(ms, { live: false })) : '';
+    append(duration || '耗时未记录', duration ? `本轮执行耗时 ${duration}` : '未收到本轮执行耗时', 'turn-duration-meta');
+    return footer;
+  }
+
   function closeSuperMasterReasoningMenu() {
     if (els.smReasoningMenu) els.smReasoningMenu.classList.add('hidden');
     if (els.smReasoningBtn) els.smReasoningBtn.setAttribute('aria-expanded', 'false');
@@ -10738,7 +10784,7 @@
           actions.appendChild(moreBtn);
         }
 
-        if (!isUser) {
+        if (!isUser && (inRoomRender || m.role !== 'assistant' || m.peerMessageMeta)) {
           const activeSmForMeta = getActiveSession();
           if (activeSmForMeta && activeSmForMeta.isSuperMaster && m.reasoningMeta) {
             const badge = formatReasoningBadge(m.reasoningMeta);
@@ -10761,6 +10807,9 @@
           }
         }
         row.appendChild(actions);
+      }
+      if (!inRoomRender && m.role === 'assistant' && !m.peerMessageMeta) {
+        row.appendChild(buildReplyProvenance(m));
       }
       // Copy-turn actions close over the whole bundle, not just this message.
       appendRow(row);
@@ -13933,7 +13982,7 @@
     }
 
     if (env.type === 'peer.message') {
-      const msg = env.payload && env.payload.message;
+      const msg = withoutPushedExecutionNode(env.payload?.message);
       if (msg && msg.content) {
         const previous = computeMessagesRenderSignature(state.messages);
         const dupIdx = state.messages.findIndex((m) => msg.messageId && m.messageId === msg.messageId);
@@ -13951,7 +14000,7 @@
     }
 
     if (env.type === 'session.message') {
-      const msg = cleanNativeUserMessage(env.payload && env.payload.message);
+      const msg = cleanNativeUserMessage(withoutPushedExecutionNode(env.payload?.message));
       if (msg && msg.content) {
         const previous = computeMessagesRenderSignature(state.messages);
         const hadStream = state.sessionStreams.has(targetSid);
@@ -14556,12 +14605,20 @@
       : getMessageTimestampMs(a) - getMessageTimestampMs(b));
   }
 
+  function withoutPushedExecutionNode(message) {
+    if (!message || !Object.hasOwn(message, 'executionNode')) return message;
+    const { executionNode: _untrustedNode, ...rest } = message;
+    return rest;
+  }
+
   function reconcileNativeHistory(incoming) {
     const available = state.messages.slice().reverse();
-    return incoming.slice().reverse().map((message) => {
+    return incoming.slice().reverse().map((pushed) => {
+      const message = withoutPushedExecutionNode(pushed);
       let index = available.findIndex((previous) => previous.messageId === message.messageId);
       if (index >= 0) {
         const previous = available.splice(index, 1)[0];
+        if (previous.executionNode) return mergeAttachmentFields(previous, message);
         return mergeAttachmentFields({ ...previous, ...message }, previous);
       }
       if (index < 0 && ['user', 'assistant'].includes(message.role)) {

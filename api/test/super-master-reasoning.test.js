@@ -394,6 +394,8 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
       role: 'assistant',
       content: '已完成架构评估。',
       durationMs: 5200,
+      responseModel: 'gpt-6.3-astra',
+      requestedModel: 'auto',
       turnTelemetry: {
         ttftMs: 840,
         durationMs: 5200,
@@ -401,18 +403,22 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
         toolFailures: 0,
         requestedEffort: 'xhigh',
         effectiveEffort: 'xhigh',
+        effortReported: true,
         effortFallback: false,
         delegatedMaxEffort: 'high',
       },
     }),
   }, { authenticatedHost: { hostId } });
   assert.equal(appendRes.status, 201);
+  assert.match(appendRes.jsonBody.message.executionNode, /^node-[a-f0-9]{10}$/);
+  assert.equal(appendRes.jsonBody.message.effectiveModel, 'gpt-6.3-astra');
   const savedMeta = appendRes.jsonBody.message.reasoningMeta;
   assert.equal(savedMeta.policyMode, 'low');
   assert.equal(savedMeta.isOneTurnOverride, true);
   assert.equal(savedMeta.selectedMode, 'adaptive');
   assert.equal(savedMeta.classifiedTier, 'xhigh');
   assert.equal(savedMeta.effectiveEffort, 'xhigh');
+  assert.equal(savedMeta.effortReported, true);
   assert.equal(savedMeta.ttftMs, 840);
   assert.equal(savedMeta.delegatedMaxEffort, 'high');
 

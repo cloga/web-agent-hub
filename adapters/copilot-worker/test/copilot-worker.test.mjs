@@ -266,6 +266,7 @@ test('runner (SDK primary): streams deltas, supports native steer, isolates suba
   assert.ok(res.text.includes('你好，已完成。'));
   assert.ok(res.text.includes('总结：全部检查通过。'));
   assert.equal(res.effectiveModel, 'gemini-4-neon');
+  assert.equal(res.responseModel, 'gemini-4-neon');
 });
 
 test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {
@@ -1131,10 +1132,16 @@ test('processCopilotJsonlEvent & readCopilotSessionModel: extract selectedModel,
   // session.model_change updates model via newModel
   processCopilotJsonlEvent({ type: 'session.model_change', data: { newModel: 'gpt-5.5' } }, state, noop);
   assert.equal(state.observedModel, 'gpt-5.5');
+  assert.equal(state.responseModel, undefined);
 
   // Generic 'auto' should not downgrade an already confirmed concrete model
   processCopilotJsonlEvent({ type: 'session.start', data: { selectedModel: 'auto' } }, state, noop);
   assert.equal(state.observedModel, 'gpt-5.5');
+
+  processCopilotJsonlEvent({ type: 'assistant.message', data: { content: 'A', model: 'gpt-6.3-astra' } }, state, noop);
+  assert.equal(state.responseModel, 'gpt-6.3-astra');
+  processCopilotJsonlEvent({ type: 'assistant.message', data: { content: 'B' } }, state, noop);
+  assert.equal(state.responseModel, '');
 
   // Verify readCopilotSessionModel reads events.jsonl and skips subagent entries
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-model-'));

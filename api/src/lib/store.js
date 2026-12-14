@@ -102,6 +102,8 @@ function messageExecutionMeta(message) {
   const executionMode = typeof message.executionMode === 'string' && message.executionMode.trim()
     ? message.executionMode.trim().slice(0, 24) : '';
   return {
+    ...(message.role === 'assistant' && /^node-[a-f0-9]{10}$/.test(message.executionNode)
+      ? { executionNode: message.executionNode } : {}),
     ...(typeof message.durationMs === 'number' && Number.isFinite(message.durationMs)
       && message.durationMs >= 0 && message.durationMs <= 86400000
       ? { durationMs: Math.round(message.durationMs) } : {}),

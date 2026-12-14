@@ -4374,6 +4374,7 @@ export class WebAgentHubBridge {
         ...(superMasterSystemPrompt ? { systemPrompt: superMasterSystemPrompt } : {}),
         attachments: downloaded,
         groupTimeline: payload.groupTimeline || null,
+        isRoom: Boolean(payload.isRoom),
         model: payload.model,
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
@@ -4489,9 +4490,11 @@ export class WebAgentHubBridge {
       const effectiveExternalSessionId = (result && result.externalSessionId)
         ? String(result.externalSessionId)
         : (dshSessionId || '');
-      const confirmedModel = String((result && result.effectiveModel) || '').slice(0, 80);
-      const requestedModel = String(payload.model || '').slice(0, 80);
-      const modelConfirmed = Boolean(confirmedModel && (!result || result.modelConfirmed !== false));
+      const responseModel = !payload.isRoom && typeof result?.responseModel === 'string'
+        ? result.responseModel : '';
+      const confirmedModel = String((payload.isRoom ? result?.effectiveModel : responseModel) || '').slice(0, 80);
+      const requestedModel = String(payload.requestedModel ?? payload.model ?? '').slice(0, 80);
+      const modelConfirmed = Boolean(confirmedModel && (!payload.isRoom || result?.modelConfirmed !== false));
 
       const steeredTurnIds = Array.isArray(activeState.steeredTurnIds) ? activeState.steeredTurnIds.slice(0, 10) : [];
       const durationMs = Math.max(0, Date.now() - (activeState.startedAt || Date.now()));
@@ -4514,6 +4517,7 @@ export class WebAgentHubBridge {
         requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
         effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
+        ...(rawTel?.effortReported === true ? { effortReported: true } : {}),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
       };
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
@@ -4531,6 +4535,7 @@ export class WebAgentHubBridge {
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
+        ...(responseModel ? { responseModel } : {}),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
