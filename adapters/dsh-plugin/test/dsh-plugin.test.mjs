@@ -847,11 +847,13 @@ test('policy: readonly requests are deny-first, permit URL and read-only MCP, an
   for (const policy of ['readonly', 'orchestrate_only']) {
     for (const tool of ['view', 'read', 'read_file', 'glob', 'grep', 'rg', 'list', 'search', 'web_fetch', 'web_search',
       'github-mcp-server-get_file_contents', 'github-mcp-server-search_code', 'github-mcp-server-list_issues',
+      'mcp__github__pull_request_read', 'github-get_commit', 'github-mcp-server-actions_get',
       ...SUPER_MASTER_HUB_ORCHESTRATION_TOOLS]) {
       assert.equal(isToolAllowedUnderLocalEditPolicy(tool, policy), true, tool);
     }
     for (const tool of ['powershell', 'bash', 'edit', 'create', 'write_file', 'delete_file', 'run_code',
-      'unknown_tool', 'github-mcp-server-create_issue', 'github-mcp-server-something_read']) {
+      'unknown_tool', 'gh_cli', 'github-mcp-server-create_issue', 'github-mcp-server-something_read',
+      'mcp__github__get_future_tool', 'github-mcp-server-actions_run_trigger']) {
       assert.equal(isToolAllowedUnderLocalEditPolicy(tool, policy), false, tool);
     }
     for (const req of [

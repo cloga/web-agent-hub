@@ -86,7 +86,14 @@ test('built-in GitHub ask initializes only the inventory-confirmed target before
     listTools: async (target) => { calls.push(['tools', target]); return { tools: [{ name: 'get_file_contents' }] }; },
   }) });
   await ask({ requiredMcp: name });
-  assert.deepEqual(clients[0].sessions[0].githubMcpToolConfig, { enableAllTools: false });
+  const { githubMcpToolConfig } = clients[0].sessions[0];
+  assert.deepEqual({ ...githubMcpToolConfig, additionalTools: githubMcpToolConfig?.additionalTools?.toSorted() }, {
+    additionalTools: [
+      'actions_get', 'actions_list', 'get_commit', 'get_copilot_space', 'get_file_contents', 'get_job_logs',
+      'issue_read', 'list_branches', 'list_commits', 'list_copilot_spaces', 'list_issues', 'list_pull_requests',
+      'pull_request_read', 'search_code', 'search_issues', 'search_pull_requests', 'search_repositories', 'search_users',
+    ],
+  });
   assert.deepEqual(calls, [['start', { serverName: name }], ['tools', { serverName: name }]]);
   assert.equal(clients[0].sends, 1);
 });
@@ -141,6 +148,14 @@ test('built-in GitHub ask fails closed with sanitized, session-specific reasons'
       listTools: async () => ({ tools: [{ name: 'create_issue' }] }),
     }) });
     await assert.rejects(ask({ requiredMcp: name }), /no verified read-only tools/);
+    assert.equal(clients[0].sends, undefined);
+  });
+  await t.test('connected with a mixed catalog never submits a prompt', async (t) => {
+    const { ask, clients } = fixture(t, { mcpForSession: () => ({
+      listConfigured: async () => ({ servers: [target] }),
+      listTools: async () => ({ tools: [{ name: 'get_commit' }, { name: 'get_future_tool' }] }),
+    }) });
+    await assert.rejects(ask({ requiredMcp: name }), /outside the verified read-only catalog/);
     assert.equal(clients[0].sends, undefined);
   });
 });
@@ -311,6 +326,27 @@ test('pool caps concurrent processes, aborts queued leases, and expires idle cli
   await assert.rejects(pool.acquire('a', () => assert.fail('pool has stopped')), /has stopped/);
 });
 
+test('default pool reuses healthy clients before five minutes and retires them at expiry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const destroyed = [];
+  const pool = createAskClientPool({ destroy: (client) => destroyed.push(client) });
+  t.after(() => pool.stop());
+  const lease = await pool.acquire('a', () => 'a');
+  await lease.release(true);
+  t.mock.timers.tick(299_999);
+  await Promise.resolve();
+  assert.deepEqual(destroyed, []);
+  const reborrow = await pool.acquire('a', () => assert.fail('expected a warm client'));
+  assert.equal(reborrow.client, 'a');
+  await reborrow.release(true);
+  t.mock.timers.tick(299_999);
+  await Promise.resolve();
+  assert.deepEqual(destroyed, []);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.deepEqual(destroyed, ['a']);
+});
+
 test('capacity eviction marks the client unavailable before another borrower can lease it', async () => {
   const retiring = Promise.withResolvers();
   const pool = createAskClientPool({ max: 1, destroy: (client) => client === 'old-a' ? retiring.promise : undefined });
@@ -367,11 +403,16 @@ test('ask enables built-in github-mcp-server without mcp-config.json, isolates p
 
   // Read-only GitHub tools allowed under both github-mcp-server and github alias
   for (const serverName of ['github-mcp-server', 'github']) {
-    for (const toolName of ['get_file_contents', 'list_commits', 'search_code', 'actions_list', 'actions_get', 'issue_read', 'pull_request_read']) {
+    for (const toolName of ['get_file_contents', 'get_commit', 'list_commits', 'search_code', 'actions_list',
+      'actions_get', 'get_job_logs', 'list_issues', 'search_issues', 'issue_read', 'list_pull_requests',
+      'search_pull_requests', 'pull_request_read']) {
       const decision = await ghSession.onPermissionRequest({ kind: 'mcp', serverName, toolName, readOnly: true });
       assert.equal(decision.kind, 'approve-once', `${serverName}:${toolName} should be allowed`);
     }
   }
+  assert.equal((await ghSession.onPermissionRequest({
+    kind: 'mcp', serverName: 'github', toolName: 'mcp__github-mcp-server__get_commit',
+  })).kind, 'approve-once');
   // Hook-classified read-only GitHub tool allowed
   assert.equal(
     (await ghSession.onPermissionRequest({ kind: 'hook', toolName: 'github-mcp-server-get_file_contents', readOnly: true })).kind,
@@ -388,10 +429,16 @@ test('ask enables built-in github-mcp-server without mcp-config.json, isolates p
     { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'create_pull_request', readOnly: true },
     { kind: 'mcp', serverName: 'github', toolName: 'merge_pull_request', readOnly: true },
     { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'actions_rerun_workflow', readOnly: true },
+    { kind: 'mcp', serverName: 'github', toolName: 'get_future_tool', readOnly: true },
+    { kind: 'mcp', serverName: 'github', toolName: 'github', readOnly: true },
+    { kind: 'mcp', serverName: 'github', toolName: 'actions_run_trigger', readOnly: true },
     { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'get_file_contents', readOnly: false },
+    { kind: 'shell', toolName: 'bash', fullCommandText: 'gh issue list' },
+    { kind: 'hook', toolName: 'gh_cli', readOnly: true },
     { kind: 'mcp', serverName: 'workiq', toolName: 'list_meetings', readOnly: true },
     { kind: 'mcp', serverName: 'githubiq', toolName: 'search_code', readOnly: true },
     { kind: 'hook', toolName: 'github-mcp-server-create_issue', readOnly: true },
+    { kind: 'hook', toolName: 'mcp__github__list_future_tool', readOnly: true },
     { kind: 'hook', toolName: 'mcp__workiq__list_meetings', readOnly: true },
     { kind: 'custom-tool', toolName: 'dispatch_task' },
   ];
@@ -399,6 +446,11 @@ test('ask enables built-in github-mcp-server without mcp-config.json, isolates p
     const decision = await ghSession.onPermissionRequest(req);
     assert.match(decision.kind, /^denied/, `expected denial for ${JSON.stringify(req)}`);
   }
+  for (const toolName of ['github-mcp-server-get_future_tool', 'mcp__github__list_future_tool',
+    'github-mcp-server-actions_run_trigger', 'gh_cli', 'bash']) {
+    assert.equal(ghSession.hooks.onPreToolUse({ toolName }).permissionDecision, 'deny', toolName);
+  }
+  assert.equal(ghSession.hooks.onPreToolUse({ toolName: 'github-mcp-server-get_commit' }), undefined);
 
   // Respects settings.json disabledMcpServers for built-in github-mcp-server
   fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify({ disabledMcpServers: ['github-mcp-server'] }));

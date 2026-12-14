@@ -1,6 +1,6 @@
 import { withAbortSignal } from '../../shared/abortable.mjs';
 
-export function createAskClientPool({ destroy, idleMs = 30_000, max = 3 }) {
+export function createAskClientPool({ destroy, idleMs = 300_000, max = 3 }) {
   const entries = new Set();
   const waiters = new Set();
   let stopped = false;

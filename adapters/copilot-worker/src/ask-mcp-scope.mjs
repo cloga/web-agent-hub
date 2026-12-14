@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withAbortSignal } from '../../shared/abortable.mjs';
-import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
+import { GITHUB_MCP_READ_TOOLS } from '../../shared/policy.mjs';
 
 export const BUILTIN_GITHUB_MCP = 'github-mcp-server';
 export const BUILTIN_MCP_NAMES = [BUILTIN_GITHUB_MCP, 'githubiq'];
@@ -124,9 +124,13 @@ export async function verifyBuiltinGitHubMcp(mcp, { signal, timeoutMs }) {
       checkRpcError(error);
       throw new Error('Built-in GitHub MCP read-only tools could not be verified in this session.');
     }
-    if (!Array.isArray(result?.tools) || !result.tools.some((tool) => typeof tool?.name === 'string'
-      && isToolAllowedUnderLocalEditPolicy(`${BUILTIN_GITHUB_MCP}-${tool.name}`, 'readonly'))) {
+    const tools = result?.tools;
+    const isVerifiedReadTool = (tool) => GITHUB_MCP_READ_TOOLS.includes(tool?.name);
+    if (!Array.isArray(tools) || !tools.some(isVerifiedReadTool)) {
       throw new Error('Built-in GitHub MCP exposes no verified read-only tools in this session.');
+    }
+    if (!tools.every(isVerifiedReadTool)) {
+      throw new Error('Built-in GitHub MCP exposes tools outside the verified read-only catalog in this session.');
     }
   } finally {
     clearTimeout(timer);

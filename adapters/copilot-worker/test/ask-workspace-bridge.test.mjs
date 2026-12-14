@@ -254,6 +254,8 @@ test('_handleSuperMasterAsk resolves registered workspace, forwards workspaceId 
   assert.equal(runCalls.length, 1);
   assert.equal(fs.realpathSync(runCalls[0].workspaceDir), fs.realpathSync(repoDir));
   assert.equal(runCalls[0].githubConfigDir, path.join(root, 'gh-private'));
+  assert.match(runCalls[0].prompt, /use.*GitHub MCP/i);
+  assert.doesNotMatch(runCalls[0].prompt, /GH_CONFIG_DIR|gh api user|credential-helper/);
   assert.equal(ghCalls.length, 1);
   assert.equal(ghCalls[0].sessionOrWorkspaceId, 'ws-secret');
   assert.equal(replies.at(-1).status, 'ok');
