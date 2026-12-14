@@ -26,14 +26,35 @@ function getAppendReceipt(store, sessionId, turnId) {
   return store.getInsertedMessage(sessionId, appendReceiptId(turnId));
 }
 
+async function findStoredAppendReceipt(store, order, append) {
+  const { sessionId } = appendTarget(order, append);
+  const canonical = await getAppendReceipt(store, sessionId, append.turnId);
+  if (canonical || append.execSessionId || !isActiveAppend(append)) return canonical;
+  const earliest = append.createdAt || append.startedAt || '';
+  let before = '';
+  let receipt = null;
+  for (;;) {
+    const page = await store.listMessagePage(sessionId, { limit: 100, before });
+    if (!page) throw new Error('Legacy append receipt cursor is missing.');
+    for (const message of [...page.messages].reverse()) {
+      if (message.turnId === append.turnId && ['assistant', 'system'].includes(message.role)) receipt = message;
+    }
+    if (!page.hasMore || page.messages[0]?.createdAt < earliest) return receipt;
+    if (!page.nextBeforeCursor || page.nextBeforeCursor === before) throw new Error('Legacy append receipt cursor did not advance.');
+    before = page.nextBeforeCursor;
+  }
+}
+
 async function persistExecutionReceipt(store, session, hostId, message, persisted = null) {
   const { sessionId, workOrderRoomId, workOrderId } = session;
   const order = workOrderRoomId && workOrderId && message.turnId
     ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
   const append = findBoundAppend(order, hostId, sessionId, message.turnId);
   if (!append) return persisted || store.appendMessage(sessionId, message);
-  return await getAppendReceipt(store, sessionId, message.turnId)
-    || await store.appendMessage(sessionId, { ...(persisted || message), messageId: appendReceiptId(message.turnId) }, { insertOnly: true });
+  const prior = await findStoredAppendReceipt(store, order, append);
+  const receiptId = appendReceiptId(message.turnId);
+  if (prior?.messageId === receiptId) return prior;
+  return store.appendMessage(sessionId, { ...(prior || persisted || message), messageId: receiptId }, { insertOnly: true });
 }
 
 function readAppendOutcome(message) {
@@ -116,5 +137,6 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
 }
 
 module.exports = {
-  appendTarget, findBoundAppend, getAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
+  appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
+  persistExecutionReceipt, settleAppend, verifiedDelivery,
 };

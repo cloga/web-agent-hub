@@ -1757,6 +1757,28 @@ for (const reconnect of [false, true]) test(`the sweep recovers a persisted ${re
   assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).triageAttempts, settled.triageAttempts);
 });
 
+test('an unreadable terminal receipt does not prevent reconciliation in another room', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: {
+    status: 'running', appends: [{ appendId: 'app_unreadable', turnId: 't_unreadable', status: 'running',
+      execSessionId: f.execution.sessionId, targetHostId: 'worker' }],
+  } }));
+  const another = await f.store.createSession({ sessionId: 'room_two', kind: 'room', hostId: 'worker', memberId: 'owner' });
+  await f.store.createWorkOrder(another.sessionId, {
+    workOrderId: 'wo_other', status: 'running', targetHostIds: ['worker'],
+    nodes: { worker: { status: 'running', startedAt: new Date().toISOString() } },
+  });
+  const read = f.store.getInsertedMessage.bind(f.store);
+  t.mock.method(f.store, 'getInsertedMessage', async (id, messageId) => {
+    if (id === f.execution.sessionId) throw new Error('Receipt blob unreadable');
+    return read(id, messageId);
+  });
+  await sessions.reconcileAllExpiredRoomBatches(f.store, Date.now() + 30 * 60000);
+  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).appends[0].status, 'running');
+  assert.equal((await f.store.getWorkOrder(another.sessionId, 'wo_other')).status, 'offline');
+});
+
 test('a successful new requirement stays pending acceptance while other nodes finish independently', async (t) => {
   const f = await fixture(t);
   const { roomId, workOrderId } = f.workOrder;
@@ -1816,25 +1838,31 @@ test('a new-format append queued behind a legacy append drains without replacing
   await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
     status: 'running', verificationStatus: 'pending_delivery',
     nodes: { worker: { ...order.nodes.worker, status: 'running', turnId: 't_legacy' } },
-    appends: [{ appendId: 'app_legacy', turnId: 't_legacy', status: 'running' }],
+    appends: [{ appendId: 'app_legacy', turnId: 't_legacy', status: 'running', content: 'Legacy requirement.' }],
   } }));
   const appended = await sessions.handleAppendWorkOrder(request({
     headers: { cookie: cookie() }, params: { sessionId: roomId, workOrderId },
     body: { content: 'New-format requirement.', idempotencyKey: 'after-legacy' },
   }));
   assert.equal(appended.jsonBody.route, 'queue');
-  for (const turnId of ['t_legacy', appended.jsonBody.append.turnId]) {
-    const finished = await sessions.handleAppendMessage(request({
-      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
-      params: { sessionId: f.execution.sessionId }, body: { turnId, status: 'completed', content: EVIDENCE },
-    }));
-    assert.equal(finished.status, 201);
-  }
+  await f.store.appendMessage(f.execution.sessionId, {
+    turnId: 't_legacy', role: 'assistant', status: 'completed', content: EVIDENCE,
+  });
+  assert.equal(await f.store.getPendingTurn('worker', 't_legacy'), null);
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  const finished = await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+    params: { sessionId: f.execution.sessionId },
+    body: { turnId: appended.jsonBody.append.turnId, status: 'completed', content: EVIDENCE },
+  }));
+  assert.equal(finished.status, 201);
   const settled = await f.store.getWorkOrder(roomId, workOrderId);
   assert.equal(settled.status, 'completed');
   assert.equal(settled.verificationStatus, 'pending_verification');
   assert.equal(settled.nodes.worker.turnId, 't_legacy');
   assert.deepEqual(settled.appends.map((a) => a.status), ['completed', 'completed']);
+  assert.deepEqual(verifier.buildVerificationPacket({ workOrder: settled }).appendEvidence.map((item) => item.requirement),
+    ['Legacy requirement.', 'New-format requirement.']);
 });
 
 test('failed authorized serial rework routes to triage, retaining the older acceptance', async (t) => {
@@ -1857,6 +1885,15 @@ test('failed authorized serial rework routes to triage, retaining the older acce
     ...source, verdict: 'rejected', evidence: 'The new requirement is not satisfied.',
   } }))).status, 200);
   const apply = (content) => sessions.handleAppendWorkOrder(request({ ...delegated, body: { ...source, content } }));
+  const enqueueFailure = t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('Pending queue unavailable'); });
+  try {
+    await assert.rejects(apply('Repair the new requirement.'), /Pending queue unavailable/);
+  } finally {
+    enqueueFailure.mock.restore();
+  }
+  await f.store.updateSession(f.execution.sessionId, { workspacePath: 'C:\\revoked-workspace' });
+  assert.equal((await apply('Do not bypass workspace authorization.')).status, 403);
+  await f.store.updateSession(f.execution.sessionId, { workspacePath: '' });
   const rework = await apply('Repair the new requirement.');
   assert.equal(rework.status, 200);
   assert.equal(rework.jsonBody.append.rework, true);
@@ -1879,7 +1916,20 @@ test('serial verification rejects an expired or replaced trigger but accepts the
     const f = await fixture(t);
     await f.store.saveSuperMasterPolicy('owner', { parallelVerification: false });
     const { roomId, workOrderId } = f.workOrder;
+    const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+    const observed = [];
+    t.mock.method(f.store, 'enqueuePendingTurn', async (hostId, turnId, ...args) => {
+      const saved = await enqueue(hostId, turnId, ...args);
+      if (turnId.startsWith('t_verify_')) {
+        const row = await f.store.getPendingTurn(hostId, turnId);
+        observed.push(...await sessionQueue.filterQueuePendingTurns(f.store, [row]));
+      }
+      return saved;
+    });
     const started = await sessions.triggerSuperMasterWorkOrderVerification(f.store, roomId, f.workOrder);
+    assert.deepEqual(observed, [], 'Polling cannot obtain a serial turn between enqueue and binding');
+    const ready = await f.store.getPendingTurn(f.smSession.hostId, started.turnId);
+    assert.equal((await sessionQueue.filterQueuePendingTurns(f.store, [ready])).length, 1);
     if (state !== 'current') await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
       verificationSerial: { ...order.verificationSerial,
         ...(state === 'expired' ? { deadlineAt: new Date(0).toISOString() } : { turnId: 't_new_serial_run' }) },

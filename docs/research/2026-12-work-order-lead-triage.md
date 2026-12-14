@@ -55,7 +55,10 @@ confirmed. Previous approval is not carried forward to a new delivery.
 
 Following the [Azure Retry pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/retry),
 the first terminal receipt is insert-only. The existing sweep can apply it
-after a process interruption without starting the turn again. A serial verdict
+after a process interruption without starting the turn again, including legacy
+receipts committed before the queue was cleared. An unreadable receipt defers
+only its work order. A serial turn is not pollable until its binding is durable,
+and pending rework still requires access to the frozen target workspace. A serial verdict
 must match the current delivery and issuing session and arrive before its
 deadline; a late or repeated verdict cannot spend the rejection budget. Only
 the still-bound rejection can start one serial rework append.

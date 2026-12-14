@@ -709,9 +709,15 @@ function createRoomBatchReconciler({
           if (!hostMap) {
             ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
           }
-          const next = wo.status === 'running'
-            ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
-            : wo;
+          let next = wo;
+          if (wo.status === 'running') {
+            try {
+              next = await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap });
+            } catch (error) {
+              console.warn('[work-order] Liveness reconciliation deferred.', wo.workOrderId, error.message);
+              continue;
+            }
+          }
           if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
           if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
             await wakeTriage(store, next);

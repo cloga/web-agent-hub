@@ -120,7 +120,6 @@ function pendingAppendEvidence(order) {
   const [acceptedBatch, acceptedCount] = String(order.acceptedDelivery?.deliveryKey || '').split(':').map(Number);
   return deliveryAppends(order.appends)
     .slice(acceptedBatch === Number(order.batchAttempt || 1) ? acceptedCount : 0)
-    .filter((append) => append.execSessionId)
     .map((append) => ({
       appendId: append.appendId, status: append.status, requirement: String(append.content || '').slice(0, 1000),
       evidence: String(append.resultPreview || append.error || '').slice(0, 1600),

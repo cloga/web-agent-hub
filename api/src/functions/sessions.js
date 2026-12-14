@@ -1,7 +1,7 @@
 'use strict';
 
 const {
-  appendTarget, findBoundAppend, getAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
+  appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
 } = require('../lib/workOrderAppendLifecycle');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy } = require('../lib/hostCapacity');
@@ -3577,7 +3577,7 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   for (const append of (workOrder.appends || []).filter(isActiveAppend)) {
     const { hostId, sessionId } = appendTarget(workOrder, append);
     if (!hostId || !sessionId || !append.turnId) continue;
-    const receipt = await getAppendReceipt(store, sessionId, append.turnId);
+    const receipt = await findStoredAppendReceipt(store, workOrder, append);
     const offline = append.execSessionId && isHostOfflineBeyondGrace(hostMap.get(hostId), append.startedAt || append.createdAt, nowMs, graceMs);
     if (!receipt && !offline) continue;
     const result = await handleAppendMessage({ params: { sessionId }, json: async () => receipt || {
@@ -5503,8 +5503,14 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     content,
   });
   const existingAppends = Array.isArray(existing.appends) ? existing.appends : [];
+  const appendAccessDenied = () => ({ status: 403, jsonBody: {
+    code: 'FORBIDDEN', error: 'Access to the bound append execution session or workspace has been revoked.',
+  } });
   const dupAppend = findDuplicateAppend(existingAppends, appendKeyInfo);
   if (dupAppend) {
+    if (dupAppend.dispatchStatus === 'pending' && !await canDeliverWorkOrderAppend(store, existing, dupAppend, member)) {
+      return appendAccessDenied();
+    }
     const recovered = dupAppend.dispatchStatus === 'pending'
       ? await dispatchWorkOrderAppendTurn(store, session, existing, dupAppend, existingAppends.indexOf(dupAppend) + 1, member)
       : existing;
@@ -5665,6 +5671,9 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     code: 'WORK_ORDER_NOT_APPENDABLE', error: 'The execution node changed before the append was saved.',
   } };
   if (mutRes && mutRes.deduplicated) {
+    if (mutRes.append.dispatchStatus === 'pending' && !await canDeliverWorkOrderAppend(store, updatedWo, mutRes.append, member)) {
+      return appendAccessDenied();
+    }
     const recovered = mutRes.append.dispatchStatus === 'pending'
       ? await dispatchWorkOrderAppendTurn(store, session, updatedWo, mutRes.append, updatedWo.appends.findIndex((a) => a.appendId === mutRes.append.appendId) + 1, member)
       : updatedWo;
@@ -5720,18 +5729,33 @@ async function authorizeWorkOrderTurnDispatch(store, workOrder, target, isCurren
   return false;
 }
 
+async function canDeliverWorkOrderAppend(store, workOrder, append, member) {
+  const { hostId, sessionId } = appendTarget(workOrder, append);
+  const target = sessionId && await store.getSession(sessionId);
+  const node = workOrder.nodes?.[hostId];
+  if (!target || target.archivedAt || node?.execSessionId !== sessionId || target.hostId !== hostId
+    || (target.workOrderId && target.workOrderId !== workOrder.workOrderId)
+    || (target.workOrderRoomId && target.workOrderRoomId !== workOrder.roomId)) return false;
+  const workspacePath = workOrder.configSnapshot?.nodes?.[hostId]?.workspacePath || node.workspacePath || '';
+  return Boolean(await require('./sessionQueue').resolveQueueMember(store, member.memberId, target, hostId, {
+    turnId: append.turnId, payload: { workspacePath },
+  }));
+}
+
 async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, appendIndex, member) {
   const snap = workOrder.configSnapshot || {};
   const targetHostId = (workOrder.targetHostIds || Object.keys(workOrder.nodes || {}))[0];
   const node = workOrder.nodes?.[targetHostId];
   if (!node?.execSessionId) throw new Error('Pending work-order append has no execution session.');
   const authorizeDispatch = async () => {
-    if (await getAppendReceipt(store, node.execSessionId, append.turnId)) return false;
+    if (await findStoredAppendReceipt(store, workOrder, append)) return false;
+    const authorized = !append.dispatchStatus || await canDeliverWorkOrderAppend(store, workOrder, append, member);
+    if (!authorized) console.warn('[work-order] Pending append delivery denied after access change.', append.appendId);
     return authorizeWorkOrderTurnDispatch(store, workOrder, {
       hostId: targetHostId, execSessionId: node.execSessionId, turnId: append.turnId,
     }, (latest) => {
       const current = latest.appends?.find((a) => a.appendId === append.appendId && a.turnId === append.turnId);
-      return isActiveAppend(current) && latest.nodes?.[targetHostId]?.execSessionId === node.execSessionId
+      return authorized && isActiveAppend(current) && latest.nodes?.[targetHostId]?.execSessionId === node.execSessionId
         && (!append.dispatchStatus || latest.verificationRunId === workOrder.verificationRunId);
     });
   };
