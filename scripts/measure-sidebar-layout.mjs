@@ -57,11 +57,15 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       if (!port) await delay(100);
     }
     const endpoint = `http://127.0.0.1:${port}`;
-    const [targets, protocol] = await Promise.all([
-      fetch(`${endpoint}/json/list`).then((res) => res.json()),
-      fetch(`${endpoint}/json/protocol`).then((res) => res.json()),
-    ]);
-    socket = new WebSocket(targets.find((target) => target.type === 'page').webSocketDebuggerUrl);
+    const protocol = await fetch(`${endpoint}/json/protocol`).then((res) => res.json());
+    let pageTarget;
+    for (let i = 0; !pageTarget && i < 50; i++) {
+      const targets = await fetch(`${endpoint}/json/list`).then((res) => res.json());
+      pageTarget = targets.find((target) => target.type === 'page');
+      if (!pageTarget) await delay(100);
+    }
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Isolated browser page target did not become ready.');
+    socket = new WebSocket(pageTarget.webSocketDebuggerUrl);
     await once(socket, 'open');
     let sequence = 0;
     const pending = new Map();

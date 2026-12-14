@@ -2,15 +2,25 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
   await evaluate(`(async () => {
     const { state, refreshSessionsStatus, setSuperMasterTestHooks } = layoutFixture;
     const savedState = { ...state };
-    const hosts = ['West', 'East'].map((suffix, index) => ({
-      hostId: 'fixture-' + suffix, online: true, adapterType: index ? 'copilot-cli' : 'dsh',
-      machine: 'SyntheticBuildMachineWithSharedPrefix-' + suffix,
-      displayName: 'SyntheticAgentWithSharedPrefix-' + suffix,
-      workspaceTree: [{ workspaceId: 'demo', title: 'Synthetic Workspace', path: '/synthetic/demo',
-        sessions: [{ sessionId: 'shared-native', title: 'Same session title', busy: !index }] }],
-    }));
+    const hosts = [
+      { hostId: 'fixture-West', online: true, adapterType: 'dsh',
+        machine: 'SyntheticBuildMachineWithSharedPrefix-West',
+        displayName: 'SyntheticAgentWithSharedPrefix-West',
+        workspaceTree: [{ workspaceId: 'demo', title: 'Synthetic Workspace', path: '/synthetic/demo',
+          sessions: [{ sessionId: 'shared-native', title: 'Same session title', busy: true }] }] },
+      { hostId: 'fixture-East', online: true, adapterType: 'copilot-cli',
+        machine: 'SyntheticBuildMachineWithSharedPrefix-East',
+        displayName: 'SyntheticAgentWithSharedPrefix-East',
+        workspaceTree: [{ workspaceId: 'demo', title: 'Synthetic Workspace', path: '/synthetic/demo',
+          sessions: [{ sessionId: 'shared-native', title: 'Same session title', busy: false }] }] },
+      { hostId: 'fixture-WestPeer', online: true, adapterType: 'copilot-cli',
+        machine: 'SyntheticBuildMachineWithSharedPrefix-West',
+        displayName: 'SyntheticAgentWithSharedPrefix-Peer',
+        workspaceTree: [{ workspaceId: 'demo', title: 'Synthetic Workspace', path: '/synthetic/demo',
+          sessions: [{ sessionId: 'shared-native', title: 'Same session title', busy: false }] }] },
+    ];
     const sessions = hosts.map((host, index) => ({
-      sessionId: 'synthetic-' + index, hostId: host.hostId, workspaceId: 'demo',
+      sessionId: index === 2 ? 'synthetic-peer' : 'synthetic-' + index, hostId: host.hostId, workspaceId: 'demo',
       dshSessionId: 'shared-native', title: 'Same session title', updatedAt: new Date().toISOString(),
     }));
     const item = (session, index) => ({
@@ -20,12 +30,13 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
     });
     const west = item(sessions[0], 0);
     const east = item(sessions[1], 1);
-    const extras = Array.from({ length: 7 }, (_, index) => ({
+    const westPeer = item(sessions[2], 2);
+    const extras = Array.from({ length: 6 }, (_, index) => ({
       ...sessions[1], sessionId: 'extra-' + index, dshSessionId: '', title: 'Saved fixture ' + index,
     }));
     sessions.push(...extras);
     let revision = 1;
-    let items = [east, ...extras.map((session) => item(session, 1))];
+    let items = [east, westPeer, ...extras.map((session) => item(session, 1))];
     const fixture = window.favoritesProbe = { opened: [], writes: [], fail: false, deletedIds: new Set() };
     const snapshot = (filtered = true) => ({ memberId: state.member.memberId, revision,
       items: structuredClone(items.filter((entry) => !filtered
@@ -59,7 +70,7 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
           return {};
         }
         const body = JSON.parse(options.body);
-        if (route === '/api/sessions' && [west.key, east.key].includes(body.favoriteKey) && body.favoriteMemberId === state.member.memberId) {
+        if (route === '/api/sessions' && [west.key, east.key, westPeer.key].includes(body.favoriteKey) && body.favoriteMemberId === state.member.memberId) {
           if (fixture.delayedNotFound?.key === body.favoriteKey) {
             await fixture.delayedNotFound.promise;
             throw Object.assign(new Error('Unavailable'), { status: 404 });
@@ -69,7 +80,8 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
             throw Object.assign(new Error('Unavailable'), { status: 404 });
           }
           if (fixture.delayOpen && (!fixture.delayOpenKey || fixture.delayOpenKey === body.favoriteKey)) await fixture.delayOpen.promise;
-          return { session: body.favoriteKey === west.key ? sessions[0] : sessions[1] };
+          const targetSession = body.favoriteKey === west.key ? sessions[0] : (body.favoriteKey === westPeer.key ? sessions[2] : sessions[1]);
+          return { session: targetSession };
         }
         if (route !== '/api/session-favorites' || body.memberId !== state.member.memberId || body.revision !== revision) {
           throw new Error('Unexpected Favorites request: ' + route);
@@ -87,6 +99,11 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
         }
         revision += 1;
         const result = snapshot(false);
+        if (fixture.editCommitted) {
+          const committed = fixture.editCommitted;
+          fixture.editCommitted = null;
+          committed.resolve();
+        }
         if (fixture.delayEdit) await fixture.delayEdit.promise;
         return { favorites: result };
       },
@@ -95,7 +112,8 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
     Object.assign(state, {
       member: { memberId: 'synthetic-member' }, hosts, sessions: [], activeSessionId: null,
       selectedHostId: hosts[0].hostId, collapsedMachines: new Set(), collapsedAgents: new Set(),
-      machinesSectionCollapsed: false, expandedSessionLists: new Set(), workspaceExpandPref: { 'fixture-West:demo': true, 'fixture-East:demo': true },
+      machinesSectionCollapsed: false, expandedSessionLists: new Set(),
+      workspaceExpandPref: { 'fixture-West:demo': true, 'fixture-East:demo': true, 'fixture-WestPeer:demo': true },
     });
     document.querySelector('.sidebar').classList.add('open');
     await refreshSessionsStatus();
@@ -206,11 +224,22 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
       return bounds.height > 0 && [...range.getClientRects()].every((rect) => rect.right <= bounds.right + 1);
     }) && document.querySelector('.favorites-section').scrollWidth <= document.querySelector('.favorites-section').clientWidth`,
     'long Machine and Agent names remain fully readable without horizontal overflow');
-    for (let index = 0; index < 6; index++) await activate(`${westRow} [data-favorite-control^="up:"]`);
+    for (let index = 0; index < 5; index++) await activate(`${westRow} [data-favorite-control^="up:"]`);
     await evaluate(`document.querySelector('.session-list').scrollTop = 0`);
-    await check(`Array.from(document.querySelectorAll('.favorite-source')).slice(0, 2).map((el) => el.textContent).join()
-      === 'SyntheticBuildMachineWithSharedPrefix-East · SyntheticAgentWithSharedPrefix-East,SyntheticBuildMachineWithSharedPrefix-West · SyntheticAgentWithSharedPrefix-West'`,
-    'same-title sessions visibly distinguish both sources');
+    await check(`Array.from(document.querySelectorAll('.favorite-source')).slice(0, 3).map((el) => el.textContent).join()
+      === 'SyntheticBuildMachineWithSharedPrefix-East · SyntheticAgentWithSharedPrefix-East,SyntheticBuildMachineWithSharedPrefix-West · SyntheticAgentWithSharedPrefix-Peer,SyntheticBuildMachineWithSharedPrefix-West · SyntheticAgentWithSharedPrefix-West'`,
+    'same-title sessions visibly distinguish different machines and same-machine different agents');
+    const peerItem = `.favorite-item:has([data-favorite-control$='["synthetic-peer"]'])`;
+    await activate(`${peerItem} .favorite-more`);
+    await activate(`${peerItem} [data-favorite-control^="locate:"]`);
+    await check(`document.activeElement?.dataset.favoriteOriginal === JSON.stringify(['synthetic-peer'])`,
+      'same-machine same-title Favorite locates its exact Agent original');
+    await activate(`${peerItem} .favorite-open`);
+    await check(`favoritesProbe.opened.at(-1)?.id === 'synthetic-peer' && favoritesProbe.opened.at(-1)?.opts.expandTree === false`,
+      'same-machine same-title Favorite opens its exact Agent original');
+    const westItem = `.favorite-item:has([data-favorite-control$='["synthetic-0"]'])`;
+    await evaluate(`favoritesProbe.opened.splice(1); document.querySelector('.sidebar').classList.add('open'); document.querySelector('.session-list').scrollTop = 0`);
+    await activate(`${westItem} .favorite-more`);
     await capture();
     const eastOpen = `.favorite-item:has([data-favorite-control$='["synthetic-1"]']) .favorite-open`;
     await evaluate(`favoritesProbe.delayOpen = Promise.withResolvers(); favoritesProbe.delayOpenKey = JSON.stringify(['synthetic-0'])`);
@@ -250,6 +279,23 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
       favoritesProbe.earlierAclRead;
     `);
     await check(`!(${westVisible})`, 'a list issued before a successful edit still applies fresh revocation');
+    await evaluate(`favoritesProbe.hideWest = false; layoutFixture.refreshSessionsStatus()`);
+    await evaluate(`
+      favoritesProbe.sameRevList = favoritesProbe.delayList = Promise.withResolvers();
+      void (favoritesProbe.sameRevRead = layoutFixture.refreshSessionsStatus());
+      favoritesProbe.sameRevCommitted = favoritesProbe.editCommitted = Promise.withResolvers();
+      favoritesProbe.delayEdit = Promise.withResolvers();
+    `);
+    await activate(`${westRow} [data-favorite-control^="down:"]`);
+    await evaluate(`(async () => {
+      await favoritesProbe.sameRevCommitted.promise;
+      favoritesProbe.hideWest = true;
+      favoritesProbe.sameRevList.resolve();
+      await favoritesProbe.sameRevRead;
+    })()`);
+    await check(`!(${westVisible})`, 'list returning first for the same revision hides revoked Favorite');
+    await evaluate(`favoritesProbe.delayEdit.resolve(); favoritesProbe.delayEdit = null`);
+    await check(`!(${westVisible})`, 'delayed save response for the same revision cannot restore revoked Favorite');
     await evaluate(`favoritesProbe.hideWest = false; layoutFixture.refreshSessionsStatus()`);
     await evaluate(`
       favoritesProbe.delayedNotFound = { ...Promise.withResolvers(), key: JSON.stringify(['synthetic-0']) };
@@ -322,7 +368,7 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
       favoritesProbe.delayEdit.resolve();
     })()`);
     await check(`Array.from(document.querySelectorAll('.favorite-primary .tree-session-title'))
-      .filter((title) => title.textContent === 'Same session title').length === 1`, 'delete fences a delayed edit that still contains the deleted Favorite');
+      .filter((title) => title.textContent === 'Same session title').length === 2`, 'delete fences a delayed edit that still contains the deleted Favorite');
     await activate(`${westRow} .favorite-star`);
     await check(`!Array.from(document.querySelectorAll('.favorite-source')).some((source) => source.textContent.endsWith('-West'))`, 'unstar removes the row');
     await evaluate(`(async () => {

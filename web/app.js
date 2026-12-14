@@ -4606,12 +4606,14 @@
     const sameMember = snapshot && snapshot.memberId === view.member?.memberId;
     if (superseded && (!fromList || !sameMember || !view.snapshot)) return false;
     if (sameMember) {
-      if (superseded || snapshot.revision < (view.snapshot?.revision ?? 0)) {
+      const preserveCurrent = superseded
+        || (!fromList && Boolean(view.snapshot) && snapshot.revision === view.snapshot.revision);
+      if (preserveCurrent || snapshot.revision < (view.snapshot?.revision ?? 0)) {
         // Absence from a revision before the item was saved is not an ACL decision.
         const byKey = new Map(snapshot.items.map((item) => [item.key, item]));
         view.snapshot.items = view.snapshot.items.flatMap((item) => {
           const current = byKey.get(item.key);
-          if (current) return [superseded ? item : current];
+          if (current) return [preserveCurrent ? item : current];
           return view.itemRevisions.get(item.key) > snapshot.revision ? [item] : [];
         });
       } else {
