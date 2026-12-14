@@ -997,7 +997,7 @@ function createQueueService({
         failurePhase: 'pre_start',
         zeroSideEffect: true,
         autoRetryCount: Math.max(1, Number(retryItem.autoRetryCount || 1)),
-        canResume: paused?.canResume !== false && Boolean(originalUserMsg),
+        canResume: Boolean(originalUserMsg),
         paused: false,
         notBeforeAt: retryItem.notBeforeAt || '',
       };
@@ -1026,7 +1026,7 @@ function createQueueService({
       failurePhase,
       zeroSideEffect,
       autoRetryCount,
-      canResume: Boolean(originalUserMsg),
+      canResume: paused?.canResume !== false && Boolean(originalUserMsg),
       paused: Boolean(paused),
       pausedAt: paused?.pausedAt || receipt.createdAt || new Date(now).toISOString(),
     };
