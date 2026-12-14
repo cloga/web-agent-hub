@@ -64,7 +64,65 @@ test('SDK role model routing revalidates the target account catalog before sendi
   }
 });
 
-test('SDK role model routing passes the catalog choice but only reports primary current-turn usage', async () => {
+test('SDK role model routing refuses steer during model preflight and allows it after dispatch', { timeout: 5000 }, async () => {
+  for (const revoked of [true, false]) {
+    const revalidation = Promise.withResolvers();
+    const catalog = Promise.withResolvers();
+    const dispatched = Promise.withResolvers();
+    const completed = Promise.withResolvers();
+    const selected = eligibleModel('fiction-a/quartz');
+    const sends = [];
+    let queries = 0;
+    const runner = createCopilotRunner({
+      logger: { log() {}, warn() {}, error() {} },
+      sdkLoader: async () => ({
+        CopilotClient: class {
+          async start() {}
+          rpc = { models: { list: async () => {
+            if (++queries === 1) return { models: [selected] };
+            revalidation.resolve();
+            return catalog.promise;
+          } } };
+          async createSession() {
+            return {
+              sessionId: 'steer-preflight-runtime',
+              async send({ prompt }) { sends.push(prompt); },
+              async sendAndWait({ prompt }) {
+                sends.push(prompt);
+                dispatched.resolve();
+                await completed.promise;
+              },
+            };
+          }
+        },
+      }),
+    });
+    const sessionId = `steer-preflight-${revoked}`;
+    const result = runner.runTurn({
+      sessionId, turnId: 'wake-1', prompt: 'Reconcile', roleModelIntent: 'strong',
+      member: { role: 'owner' }, executionMode: 'readonly',
+    });
+    const outcome = revoked ? assert.rejects(result, { code: 'ROLE_MODEL_UNAVAILABLE', zeroSideEffect: true }) : result;
+    let earlySteer;
+    try {
+      await revalidation.promise;
+      earlySteer = await runner.steer(sessionId, { prompt: 'Too early' });
+      catalog.resolve({ models: revoked ? [] : [selected] });
+      if (!revoked) {
+        await dispatched.promise;
+        assert.equal(await runner.steer(sessionId, { prompt: 'Follow up' }), true);
+      }
+    } finally {
+      catalog.resolve({ models: [] });
+      completed.resolve();
+      await outcome;
+    }
+    assert.equal(earlySteer, false);
+    assert.deepEqual(sends, revoked ? [] : ['Reconcile', 'Follow up']);
+  }
+});
+
+test('SDK role model routing reports only a primary model attested for its invocation', async () => {
   const choices = [];
   let catalogReads = 0;
   const runner = createCopilotRunner({
@@ -87,11 +145,20 @@ test('SDK role model routing passes the catalog choice but only reports primary 
               listener({ type: 'assistant.usage', data: { model: 'historical-model' } });
               return () => {};
             },
-            async sendAndWait({ prompt }) {
+            async sendAndWait({ prompt, clientTurnId }) {
               notify({ type: 'session.model_change', data: { newModel: opts.model } });
               notify({ type: 'assistant.usage', agentId: 'delegated-agent', data: { model: 'agent-model' } });
-              if (prompt === 'with usage') notify({ type: 'assistant.usage', data: { model: 'actual-model' } });
-              notify({ type: 'assistant.message', data: { content: 'Done' } });
+              notify({ type: 'user.message', data: { clientTurnId, messageId: 'current-message', content: prompt } });
+              notify({ type: 'assistant.usage', data: { model: 'other-model', interactionType: 'conversation-agent' } });
+              const response = {
+                type: 'assistant.message',
+                data: {
+                  content: 'Done', messageId: 'response', model: 'actual-model',
+                  originatingMessageId: prompt === 'attested' ? 'current-message' : 'different-message',
+                },
+              };
+              notify(response);
+              return response;
             },
           };
         }
@@ -102,8 +169,8 @@ test('SDK role model routing passes the catalog choice but only reports primary 
     roleModelIntent: 'routine', strictModelObservation: true, reasoningEffort: 'high',
     member: { role: 'owner' }, executionMode: 'readonly',
   };
-  const auto = await runner.runTurn({ ...ctx, sessionId: 'routing-auto', turnId: 'routing-1', prompt: 'with usage' });
-  const manual = await runner.runTurn({ ...ctx, sessionId: 'routing-manual', turnId: 'routing-2', prompt: 'no usage', model: 'explicit-model' });
+  const auto = await runner.runTurn({ ...ctx, sessionId: 'routing-auto', turnId: 'routing-1', prompt: 'attested' });
+  const manual = await runner.runTurn({ ...ctx, sessionId: 'routing-manual', turnId: 'routing-2', prompt: 'unattested', model: 'explicit-model' });
   await assert.rejects(runner.runTurn({
     ...ctx, roleModelIntent: 'strong', reasoningEffort: 'max', sessionId: 'routing-strong', turnId: 'routing-3', prompt: 'no eligible model',
   }), { code: 'ROLE_MODEL_UNAVAILABLE' });
