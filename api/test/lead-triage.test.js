@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal, parseUnresolvedTriage, planLeadTriage, recordLeadTriage,
   wakeLeadTriage, canAccessLeadTriage } = require('../src/lib/leadTriage');
 const { classifyWorkOrder, countWorkOrderBuckets } = require('../src/lib/workOrderInbox');
-const { MemoryStore } = require('../src/lib/store');
+const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
 const { canAccessContinuation } = require('../src/lib/workOrderContinuation');
 
 test('delivery and additional failures do not replace completed investigations', () => {
@@ -265,4 +265,356 @@ test('continuation rechecks the intermediate workspace, not just the immediate s
   assert.equal(await authorize(), true);
   nodeMap.get('worker').hiddenWorkspaces = { [member.memberId]: ['middle'] };
   assert.equal(await authorize(), false);
+});
+
+test('wakeLeadTriage: after lease A expires and B takes over, resumed A cannot dispatch, overwrite state, or clear B lease', async () => {
+  const store = new MemoryStore();
+  const owner = await store.createSession({
+    sessionId: 'sm_lease', hostId: 'host', memberId: 'owner', isSuperMaster: true, agentType: 'copilot-cli',
+  });
+  const baseOrder = await store.createWorkOrder(owner.sessionId, {
+    workOrderId: 'wo_lease', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
+    title: 'Lease handover test', prompt: 'Original objective',
+  });
+  const { workOrder: triaging } = await recordLeadTriage(store, baseOrder, {
+    failureKey: 'lease-test-1', reason: 'Transient failure.',
+  });
+
+  // Pause Instance A inside buildRunnerContext after it claimed its lease
+  let releaseA;
+  const aClaimed = new Promise((resolve) => {
+    // resolved inside A's buildRunnerContext
+    store._onAClaimed = resolve;
+  });
+  const aResume = new Promise((resolve) => { releaseA = resolve; });
+
+  const dispatchesA = [];
+  const dispatchesB = [];
+
+  const promiseA = wakeLeadTriage({
+    store,
+    order: triaging,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => {
+      store._onAClaimed();
+      await aResume;
+      return {};
+    },
+    dispatch: async (storage, hostId, envelope, { authorizeDispatch }) => {
+      const ok = await authorizeDispatch();
+      dispatchesA.push({ ok, turnId: envelope.turnId });
+      if (ok) await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+    },
+  });
+
+  await aClaimed;
+  const afterAClaim = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  assert.ok(afterAClaim.triageWakeLeaseUntil > Date.now(), 'A claimed lease');
+
+  // Expire A's lease so Instance B can legitimately take over
+  await store.mutateWorkOrder(owner.sessionId, triaging.workOrderId, () => ({
+    patch: { triageWakeLeaseUntil: Date.now() - 1000 },
+  }));
+
+  // Pause B mid-flight so we verify A cannot clear or overwrite B's active lease either
+  let releaseB;
+  const bClaimed = new Promise((resolve) => { store._onBClaimed = resolve; });
+  const bResume = new Promise((resolve) => { releaseB = resolve; });
+
+  const promiseB = wakeLeadTriage({
+    store,
+    order: await store.getWorkOrder(owner.sessionId, triaging.workOrderId),
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => {
+      store._onBClaimed();
+      await bResume;
+      return {};
+    },
+    dispatch: async (storage, hostId, envelope, { authorizeDispatch }) => {
+      const ok = await authorizeDispatch();
+      dispatchesB.push({ ok, turnId: envelope.turnId });
+      if (ok) await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+    },
+  });
+
+  await bClaimed;
+  const afterBClaim = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  const bLeaseUntil = afterBClaim.triageWakeLeaseUntil;
+  assert.ok(bLeaseUntil > Date.now(), 'B holds active lease');
+
+  // Resume stale Instance A while B holds the lease
+  releaseA();
+  await promiseA;
+
+  assert.equal(dispatchesA.filter((d) => d.ok).length, 0, 'stale A must not be authorized to dispatch');
+  assert.equal(dispatchesA.length, 0, 'stale A must not invoke dispatch after losing lease');
+  const afterAResumed = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  assert.equal(afterAResumed.triageWakeLeaseUntil, bLeaseUntil, 'stale A must not clear or overwrite B lease');
+  assert.equal(afterAResumed.triageState, 'needs_lead_triage', 'stale A must not close B triage');
+
+  // Now let B finish: B succeeds and commits delivery
+  releaseB();
+  await promiseB;
+
+  assert.equal(dispatchesB.length, 1);
+  assert.equal(dispatchesB[0].ok, true);
+  const finalOrder = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  assert.equal(finalOrder.triageDeliveredAttempt, 1);
+  assert.equal(finalOrder.triageState, 'needs_lead_triage');
+});
+
+test('wakeLeadTriage: stale instance hitting failure/denial path after B takeover cannot close B triage', async () => {
+  const store = new MemoryStore();
+  const owner = await store.createSession({
+    sessionId: 'sm_lease_close', hostId: 'host', memberId: 'owner', isSuperMaster: true, agentType: 'copilot-cli',
+  });
+  const baseOrder = await store.createWorkOrder(owner.sessionId, {
+    workOrderId: 'wo_lease_close', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
+  });
+  const { workOrder: triaging } = await recordLeadTriage(store, baseOrder, {
+    failureKey: 'lease-close-1', reason: 'Failure.',
+  });
+
+  let releaseA;
+  const aClaimed = new Promise((resolve) => { store._onAClaimed = resolve; });
+  const aResume = new Promise((resolve) => { releaseA = resolve; });
+
+  // Stale A returns null context (which normally triggers closeIncompleteLeadTriage)
+  const promiseA = wakeLeadTriage({
+    store,
+    order: triaging,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => {
+      store._onAClaimed();
+      await aResume;
+      return null;
+    },
+    dispatch: async () => { throw new Error('A must not dispatch'); },
+  });
+
+  await aClaimed;
+  await store.mutateWorkOrder(owner.sessionId, triaging.workOrderId, () => ({
+    patch: { triageWakeLeaseUntil: Date.now() - 1000 },
+  }));
+
+  // B takes over and delivers
+  let bDispatched = 0;
+  await wakeLeadTriage({
+    store,
+    order: await store.getWorkOrder(owner.sessionId, triaging.workOrderId),
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({}),
+    dispatch: async (storage, hostId, envelope, { authorizeDispatch }) => {
+      assert.equal(await authorizeDispatch(), true);
+      bDispatched += 1;
+      await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+    },
+  });
+  assert.equal(bDispatched, 1);
+
+  // Resume stale A which returns null context -> must NOT close B's active triage to lead_triage_incomplete
+  releaseA();
+  await promiseA;
+
+  const after = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  assert.equal(after.triageState, 'needs_lead_triage', 'stale A must not overwrite B active triageState');
+  assert.equal(after.verificationStatus, 'needs_lead_triage', 'stale A must not overwrite B verificationStatus');
+  assert.equal(after.triageDeliveredAttempt, 1);
+});
+
+function makeAzurePendingTurnFixture() {
+  const rows = new Map();
+  const blobs = new Map();
+  let etagSeq = 1;
+  const keyOf = (pk, rk) => `${pk}\u0000${rk}`;
+  const messagesTable = {
+    async getEntity(pk, rk) {
+      const row = rows.get(keyOf(pk, rk));
+      if (!row) throw Object.assign(new Error('not found'), { statusCode: 404 });
+      return structuredClone(row);
+    },
+    async createEntity(entity) {
+      const k = keyOf(entity.partitionKey, entity.rowKey);
+      if (rows.has(k)) throw Object.assign(new Error('already exists'), { statusCode: 409 });
+      const saved = { ...structuredClone(entity), etag: `W/"${etagSeq++}"` };
+      rows.set(k, saved);
+      return { etag: saved.etag };
+    },
+    async updateEntity(entity, _mode, opts = {}) {
+      const k = keyOf(entity.partitionKey, entity.rowKey);
+      const current = rows.get(k);
+      if (!current) throw Object.assign(new Error('not found'), { statusCode: 404 });
+      if (opts.etag && opts.etag !== current.etag) {
+        throw Object.assign(new Error('etag mismatch'), { statusCode: 412 });
+      }
+      const saved = { ...structuredClone(entity), etag: `W/"${etagSeq++}"` };
+      rows.set(k, saved);
+      return { etag: saved.etag };
+    },
+    async upsertEntity(entity) {
+      const k = keyOf(entity.partitionKey, entity.rowKey);
+      const saved = { ...structuredClone(entity), etag: `W/"${etagSeq++}"` };
+      rows.set(k, saved);
+      return { etag: saved.etag };
+    },
+    async deleteEntity(pk, rk) {
+      const k = keyOf(pk, rk);
+      if (!rows.delete(k)) throw Object.assign(new Error('not found'), { statusCode: 404 });
+    },
+    async *listEntities({ queryOptions } = {}) {
+      const filter = String(queryOptions?.filter || '');
+      const pkMatch = filter.match(/PartitionKey eq '([^']+)'/);
+      const targetPk = pkMatch ? pkMatch[1] : '';
+      for (const row of rows.values()) {
+        if (!targetPk || row.partitionKey === targetPk) yield structuredClone(row);
+      }
+    },
+  };
+  const blobContainer = {
+    getBlockBlobClient(name) {
+      return {
+        async uploadData(buf) { blobs.set(name, Buffer.from(buf)); },
+        async downloadToBuffer() {
+          if (!blobs.has(name)) throw Object.assign(new Error(`blob missing: ${name}`), { statusCode: 404 });
+          return Buffer.from(blobs.get(name));
+        },
+        async deleteIfExists() { return { succeeded: blobs.delete(name) }; },
+      };
+    },
+  };
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    messagesTable,
+    blobContainer,
+    _ensureInit: async () => {},
+    getHost: async () => null,
+    getSession: async () => null,
+  });
+  return { store, rows, blobs, messagesTable };
+}
+
+test('AzureStorageStore.enqueuePendingTurn: lost response and retry conflict preserve committed overflow blob while cleaning stale orphan blobs', async () => {
+  const largePrompt = 'x'.repeat(400 * 1024); // exceeds 12*30KiB table chunks -> forces packed.mode === 'blob'
+  const makeEnvelope = (turnId, tag) => ({
+    type: 'turn.start',
+    sessionId: 'sm_triage_blob',
+    turnId,
+    payload: { prompt: `${tag}:${largePrompt}` },
+  });
+
+  // Sub-case 1: createEntity commits on Azure Table then loses HTTP response (network timeout)
+  {
+    const { store, blobs, messagesTable } = makeAzurePendingTurnFixture();
+    const origCreate = messagesTable.createEntity.bind(messagesTable);
+    let injected = false;
+    messagesTable.createEntity = async (entity) => {
+      await origCreate(entity);
+      if (!injected) {
+        injected = true;
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
+    };
+    const leaseUntil = Date.now() + 120_000;
+    const saved = await store.enqueuePendingTurn('host-a', 't_lost_resp', makeEnvelope('t_lost_resp', 'A'), {
+      dispatchLeaseUntil: leaseUntil,
+      dispatchLeaseSeq: 1,
+      dispatchLeaseToken: 'tok-a',
+    });
+    assert.ok(saved, 'committed pending row must be recovered after lost response');
+    assert.equal(blobs.size, 1, 'committed overflow blob must NOT be deleted after lost response');
+    const readBack = await store.getPendingTurn('host-a', 't_lost_resp');
+    assert.ok(readBack, 'getPendingTurn must read committed pending row from preserved overflow blob');
+    assert.equal(readBack.envelope.payload.prompt, `A:${largePrompt}`);
+  }
+
+  // Sub-case 2: createEntity commits then returns 409 retry conflict -> must preserve committed overflow blob
+  {
+    const { store, blobs, messagesTable } = makeAzurePendingTurnFixture();
+    const origCreate = messagesTable.createEntity.bind(messagesTable);
+    let injected = false;
+    messagesTable.createEntity = async (entity) => {
+      await origCreate(entity);
+      if (!injected) {
+        injected = true;
+        throw Object.assign(new Error('retry conflict after lost response'), { statusCode: 409 });
+      }
+    };
+    const leaseUntil = Date.now() + 120_000;
+    const saved = await store.enqueuePendingTurn('host-a', 't_retry_409', makeEnvelope('t_retry_409', 'A409'), {
+      dispatchLeaseUntil: leaseUntil,
+      dispatchLeaseSeq: 1,
+      dispatchLeaseToken: 'tok-a409',
+    });
+    assert.ok(saved, 'matching lease committed before 409 retry must return committed record');
+    assert.equal(blobs.size, 1, 'committed overflow blob must survive 409 retry conflict');
+    const readBack = await store.getPendingTurn('host-a', 't_retry_409');
+    assert.equal(readBack.envelope.payload.prompt, `A409:${largePrompt}`);
+
+    // Sub-case 3: stale lease (seq=1) competing against newer lease (seq=2) cleans only its own orphan blob
+    const leaseUntilB = Date.now() + 240_000;
+    const savedB = await store.enqueuePendingTurn('host-a', 't_retry_409', makeEnvelope('t_retry_409', 'B'), {
+      dispatchLeaseUntil: leaseUntilB,
+      dispatchLeaseSeq: 2,
+      dispatchLeaseToken: 'tok-b',
+    });
+    assert.ok(savedB);
+    const blobsBeforeStale = blobs.size;
+    const staleResult = await store.enqueuePendingTurn('host-a', 't_retry_409', makeEnvelope('t_retry_409', 'STALE'), {
+      dispatchLeaseUntil: leaseUntil,
+      dispatchLeaseSeq: 1,
+      dispatchLeaseToken: 'tok-stale',
+    });
+    assert.equal(staleResult, null, 'stale lease must be rejected');
+    assert.equal(blobs.size, blobsBeforeStale, 'stale lease must clean up its own unreferenced overflow blob');
+    const winnerRead = await store.getPendingTurn('host-a', 't_retry_409');
+    assert.equal(winnerRead.envelope.payload.prompt, `B:${largePrompt}`, 'winner overflow blob must remain intact');
+  }
+});
+
+test('AzureStorageStore.enqueuePendingTurn: delayed stale write cannot recreate pending row after replacement is acknowledged', async () => {
+  const { store, messagesTable } = makeAzurePendingTurnFixture();
+  const origCreate = messagesTable.createEntity.bind(messagesTable);
+  let releaseDelayedA;
+  let aCreateEntered;
+  const aCreateStarted = new Promise((resolve) => { aCreateEntered = resolve; });
+  const aCreateGate = new Promise((resolve) => { releaseDelayedA = resolve; });
+
+  // Delay ONLY Instance A's (seq=1) createEntity in flight
+  messagesTable.createEntity = async (entity) => {
+    if (entity.dispatchLeaseSeq === 1) {
+      aCreateEntered();
+      await aCreateGate;
+    }
+    return origCreate(entity);
+  };
+
+  const leaseUntilA = Date.now() + 120_000;
+  const leaseUntilB = Date.now() + 240_000;
+  const envA = { type: 'turn.start', sessionId: 'sm_triage_ack', turnId: 't_ack_fence', payload: { prompt: 'from A' } };
+  const envB = { type: 'turn.start', sessionId: 'sm_triage_ack', turnId: 't_ack_fence', payload: { prompt: 'from B' } };
+
+  // Instance A reads 404 and sends createEntity, which is delayed in flight
+  const promiseA = store.enqueuePendingTurn('host-a', 't_ack_fence', envA, {
+    dispatchLeaseUntil: leaseUntilA,
+    dispatchLeaseSeq: 1,
+    dispatchLeaseToken: 'tok-a',
+  });
+  await aCreateStarted;
+
+  // Instance B takes over (seq=2), commits its pending row, and the host acknowledges it
+  const savedB = await store.enqueuePendingTurn('host-a', 't_ack_fence', envB, {
+    dispatchLeaseUntil: leaseUntilB,
+    dispatchLeaseSeq: 2,
+    dispatchLeaseToken: 'tok-b',
+  });
+  assert.ok(savedB, 'replacement B must commit its pending row');
+  assert.equal(await store.ackPendingTurn('host-a', 't_ack_fence'), true, 'host acks B pending row');
+  assert.equal(await store.getPendingTurn('host-a', 't_ack_fence'), null, 'acked row must not appear in getPendingTurn');
+  assert.deepEqual(await store.listPendingTurns('host-a'), [], 'acked row tombstone must not appear in listPendingTurns');
+
+  // Now release Instance A's delayed createEntity -> must hit 409 against tombstone and NOT recreate row
+  releaseDelayedA();
+  const resA = await promiseA;
+  assert.equal(resA, null, 'delayed stale write must be rejected after replacement is acknowledged');
+  assert.equal(await store.getPendingTurn('host-a', 't_ack_fence'), null, 'delayed write must NOT recreate pending row');
+  assert.deepEqual(await store.listPendingTurns('host-a'), [], 'listPendingTurns must remain empty after delayed write');
 });

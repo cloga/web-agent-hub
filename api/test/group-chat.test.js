@@ -2308,5 +2308,124 @@ test('groupChat shared timeline API (Acceptance 3): >8 KiB tail counterexample s
   }
 });
 
+test('reconcileAllExpiredRoomBatches isolates a permanently failing work order, recovers healthy orders and two expired rooms in the same sweep, redacts errors, and bounds retries', async () => {
+  const { createRoomBatchReconciler, WORK_ORDER_RECONCILE_MAX_FAILURES } = require('../src/lib/roomBatchReconciler');
+  const store = new MemoryStore();
+  const baseNow = Date.parse('2026-12-14T00:00:00.000Z');
+  const expiredDeadline = new Date(baseNow - 60_000).toISOString();
+
+  await store.upsertHost({ hostId: 'lead-a', status: 'online', adapterType: 'copilot-cli' });
+  await store.upsertHost({ hostId: 'worker-a', status: 'online', adapterType: 'copilot-cli' });
+
+  const roomWithOrders = await store.createSession({
+    sessionId: 'room_wo_iso',
+    kind: 'room',
+    memberId: 'owner',
+    participants: ['lead-a', 'worker-a'],
+    leadHostId: 'lead-a',
+  });
+  await store.createWorkOrder(roomWithOrders.sessionId, {
+    workOrderId: 'wo_poison',
+    status: 'running',
+    triageState: 'needs_lead_triage',
+    verificationStatus: 'needs_lead_triage',
+    targetHostIds: ['worker-a'],
+  });
+  await store.createWorkOrder(roomWithOrders.sessionId, {
+    workOrderId: 'wo_healthy',
+    status: 'failed',
+    triageState: 'needs_lead_triage',
+    verificationStatus: 'needs_lead_triage',
+    targetHostIds: ['worker-a'],
+  });
+
+  for (const roomId of ['room_exp_1', 'room_exp_2']) {
+    await store.createSession({
+      sessionId: roomId,
+      kind: 'room',
+      memberId: 'owner',
+      participants: ['lead-a', 'worker-a'],
+      leadHostId: 'lead-a',
+    });
+    await store.updateSession(roomId, {
+      activeHopChain: {
+        rootTurnId: `root_${roomId}`,
+        phase: 'worker_batch',
+        leadHostId: 'lead-a',
+        autoSummarizeAll: false,
+        stopped: false,
+        activeTurns: { [`t_${roomId}`]: 'worker-a' },
+        activeBatch: {
+          kind: 'all_discussion',
+          deadlineAt: expiredDeadline,
+          summaryTriggered: false,
+          tasks: {
+            [`t_${roomId}`]: { turnId: `t_${roomId}`, hostId: 'worker-a', participantId: 'worker-a', status: 'pending' },
+          },
+        },
+      },
+    });
+  }
+
+  let poisonAttempts = 0;
+  let healthyReconciled = 0;
+  const reconciler = createRoomBatchReconciler({
+    getStore: () => store,
+    sendToGroup: async () => ({ sent: true }),
+    loadNodeAndHostMaps: async () => ({
+      hostMap: new Map([
+        ['lead-a', { hostId: 'lead-a', status: 'online' }],
+        ['worker-a', { hostId: 'worker-a', status: 'online' }],
+      ]),
+      nodeMap: new Map(),
+    }),
+    isHostOnline: () => true,
+    canMemberDispatchHost: () => ({ allowed: true }),
+    buildParticipantInfos: (pids) => pids.map((pid) => ({ participantId: pid, hostId: pid, displayName: pid })),
+    buildGroupTimelinePayload: () => ({}),
+    checkParticipantRepoDispatchReady: () => ({ ready: true }),
+    dispatchTurnStartReliably: async () => ({ sent: true }),
+    reconcileWorkOrderLiveness: async (_store, _rid, wo) => {
+      if (wo.workOrderId === 'wo_poison') {
+        poisonAttempts += 1;
+        throw new Error('Poison storage failure Bearer synthetic-secret-token-12345');
+      }
+      return wo;
+    },
+    triggerSuperMasterWorkOrderVerification: async () => {},
+    returnVerifierRework: async () => {},
+    wakeTriage: async (_store, wo) => {
+      if (wo.workOrderId === 'wo_healthy') {
+        healthyReconciled += 1;
+      }
+      return wo;
+    },
+  });
+
+  // Sweep 1: wo_poison throws, yet wo_healthy AND both expired rooms recover in the same sweep
+  const res1 = await reconciler.reconcileAllExpiredRoomBatches(store, baseNow);
+  assert.equal(poisonAttempts, 1);
+  assert.equal(healthyReconciled, 1, 'healthy work order must not be blocked by failing work order');
+  assert.equal(res1.triggered, 2, 'both expired group chats must recover in the same sweep');
+  assert.equal((await store.getSession('room_exp_1')).activeHopChain.phase, 'done');
+  assert.equal((await store.getSession('room_exp_2')).activeHopChain.phase, 'done');
+  assert.ok(Array.isArray(res1.workOrderErrors) && res1.workOrderErrors.length === 1);
+  assert.equal(res1.workOrderErrors[0].workOrderId, 'wo_poison');
+  assert.doesNotMatch(res1.workOrderErrors[0].error, /synthetic-secret-token-12345/, 'error record must be redacted');
+
+  // Sweep 2 immediately (within backoff): wo_poison is deferred, not retried immediately
+  await reconciler.reconcileAllExpiredRoomBatches(store, baseNow + 1000);
+  assert.equal(poisonAttempts, 1, 'backoff must defer immediate retry of failing work order');
+
+  // Subsequent sweeps past backoff: retries are strictly bounded to WORK_ORDER_RECONCILE_MAX_FAILURES (default 3)
+  const cap = Number.isInteger(WORK_ORDER_RECONCILE_MAX_FAILURES) ? WORK_ORDER_RECONCILE_MAX_FAILURES : 3;
+  let cursor = baseNow;
+  for (let i = 0; i < cap + 3; i += 1) {
+    cursor += 20 * 60 * 1000;
+    await reconciler.reconcileAllExpiredRoomBatches(store, cursor);
+  }
+  assert.equal(poisonAttempts, cap, `failing work order retries must be bounded to ${cap}`);
+});
+
 
 
