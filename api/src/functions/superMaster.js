@@ -1362,6 +1362,8 @@ async function handleSuperMasterAsk(request, context = console) {
     };
     if (target.attempt) {
       const { id, runtimeId, hostId, workspaceId, repo, pathHash, toolScope, requiredMcp } = target.attempt;
+      target.attempt.memberRole = payload.member.role;
+      target.attempt.memberWorkspaceKey = payload.member.workspaceKey;
       target.attempt.dispatchHash = hashSourceValue(JSON.stringify(payload));
       payload.attempt = { id, runtimeId, hostId, workspaceId, repo, pathHash, toolScope, requiredMcp };
     }
@@ -1527,10 +1529,17 @@ async function handleSuperMasterAsk(request, context = console) {
 }
 
 async function authorizeSourceClaim(store, run, attempt) {
-  const member = findMemberById(run.memberId);
-  if (!member || run.executionMode !== 'readonly' || run.allowWrite !== false
+  if (run.executionMode !== 'readonly' || run.allowWrite !== false
     || run.requiredMcp !== attempt.requiredMcp) return false;
-  const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
+  const [{ hbMap, nodeMap }, session, message] = await Promise.all([
+    loadHostAndNodeMaps(store),
+    store.getSession(run.superMasterSessionId),
+    findHumanSourceMessage(store, run.superMasterSessionId, run.sourceMessageId),
+  ]);
+  const member = findMemberById(run.memberId);
+  if (!member || member.role !== attempt.memberRole || member.workspaceKey !== attempt.memberWorkspaceKey
+    || !session?.isSuperMaster || [LEAD_TRIAGE_ROLE, VERIFIER_ROLE].includes(session.sessionRole)
+    || (session.memberId !== member.memberId && member.role !== 'owner') || !message) return false;
   const hb = hbMap.get(attempt.hostId);
   const node = nodeMap.get(attempt.hostId) || null;
   if (hb?.askRuntimeId !== attempt.runtimeId || !canMemberAccessAgentNode(member, attempt.hostId, node)) return false;
@@ -1538,11 +1547,7 @@ async function authorizeSourceClaim(store, run, attempt) {
   if (!host.online || resolveReadonlyCapability(host).readonlyCapable === false
     || (attempt.requiredMcp && !summarizeMcpHealth(host.mcpServers, attempt.requiredMcp, host).ok)) return false;
   const { workspace } = resolveAskTargetWorkspace(host, { projectRepo: attempt.repo, workspaceId: attempt.workspaceId });
-  if (!workspace || workspace.git?.repo !== attempt.repo || hashSourceValue(workspace.path.trim()) !== attempt.pathHash) return false;
-  const session = await store.getSession(run.superMasterSessionId);
-  return Boolean(session?.isSuperMaster && ![LEAD_TRIAGE_ROLE, VERIFIER_ROLE].includes(session.sessionRole)
-    && (session.memberId === member.memberId || member.role === 'owner')
-    && await findHumanSourceMessage(store, run.superMasterSessionId, run.sourceMessageId));
+  return Boolean(workspace && workspace.git?.repo === attempt.repo && hashSourceValue(workspace.path.trim()) === attempt.pathHash);
 }
 
 async function handleSuperMasterRunReply(request) {
@@ -1593,6 +1598,7 @@ async function handleSuperMasterRunReply(request) {
     status: body.status === undefined ? 'ok' : body.status === 'pending' ? 'failed' : body.status,
     checkedAt: body.checkedAt || new Date().toISOString(),
   }, existingResults[idx]), receiptId };
+  const acceptsReceipt = (latest) => acceptsSourceReply(latest, hostId, body.attempt, receipt.status);
   const deadlineBound = Boolean(body.attempt) || body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
   const replyExpired = (latest) => {
     const deadline = Date.parse(latest?.deadlineAt || '');
@@ -1609,7 +1615,7 @@ async function handleSuperMasterRunReply(request) {
   const ownsReservation = (r) => isPendingTarget(r) && r.pendingReply?.id === receiptId;
   if (deadlineBound) {
     const reserved = await store.mutateSuperMasterRun(runId, (latest) => {
-      if (replyExpired(latest) || !latest.results.some((r) => isPendingTarget(r) && !r.pendingReply)) return null;
+      if (replyExpired(latest) || !acceptsReceipt(latest) || !latest.results.some((r) => isPendingTarget(r) && !r.pendingReply)) return null;
       return { ...latest, results: latest.results.map((r) => isPendingTarget(r)
         ? { ...r, pendingReply: { id: receiptId } } : r) };
     });
@@ -1625,7 +1631,14 @@ async function handleSuperMasterRunReply(request) {
     }
   }
   const updated = await store.mutateSuperMasterRun(runId, (latest) => {
-    if (!acceptsSourceReply(latest, hostId, body.attempt)) return null;
+    if (!acceptsReceipt(latest)) {
+      if (!latest.results.some(ownsReservation)) return null;
+      return { ...latest, results: latest.results.map((r) => {
+        if (!ownsReservation(r)) return r;
+        const { pendingReply, ...target } = r;
+        return target;
+      }) };
+    }
     const canAccept = deadlineBound
       ? (r) => !replyExpired(latest) && ownsReservation(r) && r.pendingReply.receipt?.receiptId === receiptId
       : (r) => isTarget(r) && !r.pendingReply && !r.receiptId && (

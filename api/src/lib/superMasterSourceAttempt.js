@@ -32,8 +32,9 @@ function findSourceAttempt(run, hostId) {
   return run.sourceAttempts?.find((attempt) => attempt.hostId === hostId);
 }
 
-function acceptsSourceReply(run, hostId, witness) {
+function acceptsSourceReply(run, hostId, witness, status) {
   const attempt = findSourceAttempt(run, hostId);
+  if (status === 'ok' && attempt?.terminal && attempt.terminal.outcome !== 'completed') return false;
   return attempt ? matchAttempt(attempt, witness) && Boolean(attempt.claimId && attempt.claimId === witness.claimId) : !witness;
 }
 

@@ -443,6 +443,7 @@ async function handleHostHeartbeat(request) {
   const hasScheduledTasks = Object.prototype.hasOwnProperty.call(body, 'scheduledTasks') && Array.isArray(body.scheduledTasks);
   const capacity = normalizeHostCapacity({ ...body, draining: body.draining === true });
   const nowIso = new Date().toISOString();
+  const startedAt = sanitizeIsoTimestamp(body.startedAt);
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
@@ -459,11 +460,14 @@ async function handleHostHeartbeat(request) {
     ...(Object.hasOwn(body, 'githubAuth') ? { githubAuth: sanitizeGithubAuth(body.githubAuth) } : {}),
     version: String(body.version || '').slice(0, 40),
     machine: String(body.machine || '').trim().slice(0, 64),
-    startedAt: sanitizeIsoTimestamp(body.startedAt),
-    askRuntimeId: isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
+    startedAt,
+    askRuntimeId: startedAt && isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
   });
+  if (!record) {
+    return { status: 409, jsonBody: { code: 'HOST_RUNTIME_SUPERSEDED', error: 'A newer host runtime is already active.' } };
+  }
   const hbState = getHeartbeatRuntimeState(store);
   const nowMs = Date.now();
   const lastCadenceAt = hbState.lastCadenceSuccessAt.get(hostAuth.hostId) ?? -Infinity;

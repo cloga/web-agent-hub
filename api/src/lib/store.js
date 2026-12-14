@@ -388,6 +388,15 @@ const MAX_HOST_PAYLOAD_CHARS = 28000;
 // Eight concurrent replies each reserve, stage and promote on the same row.
 const SUPER_MASTER_RUN_CAS_ATTEMPTS = 32;
 
+function isSupersededAskHeartbeat(host, existing) {
+  if (!Object.hasOwn(host, 'askRuntimeId') || !Object.hasOwn(host, 'startedAt')
+    || (!host.askRuntimeId && !existing?.askRuntimeId)) return false;
+  const active = Date.parse(existing?.startedAt);
+  const incoming = Date.parse(host.startedAt);
+  return Number.isFinite(active) && (!Number.isFinite(incoming) || incoming < active
+    || (incoming === active && (host.askRuntimeId || '') !== (existing.askRuntimeId || '')));
+}
+
 function materializeAskReplies(run, committedAt) {
   // Use the store's commit time, never an app timestamp taken before a remote write.
   if (!run?.results?.some((r) => r.pendingReply?.promote)) return run;
@@ -685,6 +694,7 @@ class MemoryStore {
   async upsertHost(host) {
     const now = new Date().toISOString();
     const existing = this.hosts.get(host.hostId) || {};
+    if (isSupersededAskHeartbeat(host, existing)) return null;
     const merged = {
       ...existing,
       ...host,
@@ -1805,6 +1815,7 @@ class AzureStorageStore {
     const buildEntity = (existingPayload) => {
       const now = new Date().toISOString();
       const parsed = existingPayload ? readPersistedHost(existingPayload) : {};
+      if (isSupersededAskHeartbeat(host, parsed)) return null;
       const workspaceTree = Array.isArray(host.workspaceTree)
         ? host.workspaceTree
         : (Array.isArray(parsed.workspaceTree) ? parsed.workspaceTree : []);
@@ -1871,7 +1882,8 @@ class AzureStorageStore {
         || !Array.isArray(host.scheduledTasks)
         || !Object.hasOwn(host, 'azureAuth')
         || !Object.hasOwn(host, 'githubAuth')
-        || !Object.hasOwn(host, 'controlPlane');
+        || !Object.hasOwn(host, 'controlPlane')
+        || Object.hasOwn(host, 'askRuntimeId');
       if (needsMerge) {
         try {
           const existing = await this.hostsTable.getEntity('host', safeHostId);
@@ -1880,7 +1892,9 @@ class AzureStorageStore {
           if (error.statusCode !== 404) throw error;
         }
       }
-      const { record, entity } = buildEntity(existingPayload);
+      const next = buildEntity(existingPayload);
+      if (!next) return null;
+      const { record, entity } = next;
       await this.hostsTable.upsertEntity(entity, 'Replace');
       return record;
     }
@@ -1894,7 +1908,9 @@ class AzureStorageStore {
       } catch (error) {
         if (error.statusCode !== 404) throw error;
       }
-      const { record, entity } = buildEntity(existingPayload);
+      const next = buildEntity(existingPayload);
+      if (!next) return null;
+      const { record, entity } = next;
       try {
         if (existing && existing.etag) {
           await this.hostsTable.updateEntity(entity, 'Replace', { etag: existing.etag });
