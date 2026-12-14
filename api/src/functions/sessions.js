@@ -1316,6 +1316,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       const active = { ...(latest.superMasterActiveTurns || {}) };
       const sourceMessageId = active[body.turnId]?.sourceMessageId;
       const reasoningMeta = entry.role === 'assistant'
+        || (entry.status === 'failed' && body.turnTelemetry?.turnProfile === 'super_master_interactive')
         ? buildMessageReasoningMeta({
           routing: active[body.turnId]?.reasoning || null,
           turnTelemetry: body.turnTelemetry || null,
@@ -2882,7 +2883,7 @@ async function submitDirectTurn({
         isSuperMaster: true,
         ...superMasterRunnerPayload(session),
         ...(isInteractiveSuperMasterSession(session)
-          ? { turnProfile: 'super_master_interactive' } : {}),
+          ? { turnProfile: 'super_master_interactive', ...(options.queuedAt ? { queuedAt: options.queuedAt } : {}) } : {}),
         reportFailureToHub: true,
         sourceMessageId: userMessage.messageId,
         superMasterSystemPrompt,

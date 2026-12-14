@@ -76,7 +76,8 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.83',
+    version = '0.2.84',
+    interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -159,6 +160,11 @@ export class WebAgentHubBridge {
     this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
     this.heartbeatTimeoutMs = Math.max(50, Number(heartbeatTimeoutMs) || 10000);
     this.httpTimeoutMs = Math.max(50, Number(httpTimeoutMs) || 15000);
+    this.interactiveQueueGraceMs = interactiveQueueGraceMs === undefined ? undefined : Number(interactiveQueueGraceMs);
+    if (this.interactiveQueueGraceMs !== undefined && (!Number.isSafeInteger(this.interactiveQueueGraceMs)
+      || this.interactiveQueueGraceMs < 1 || this.interactiveQueueGraceMs >= 150_000)) {
+      throw new RangeError('WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS must be an integer from 1 to 149999.');
+    }
     this.ackTimeoutMs = Math.max(50, Number(ackTimeoutMs) || 8000);
     this.staleTurnIdleMs = staleTurnIdleMs === 0 ? 0 : Math.max(100, Number(staleTurnIdleMs) || 45 * 60 * 1000);
     this.staleTurnCheckIntervalMs = Math.max(100, Number(staleTurnCheckIntervalMs) || 60 * 1000);
@@ -1812,6 +1818,13 @@ export class WebAgentHubBridge {
 
   async handleEnvelope(env) {
     if (this.stopped || !env || typeof env !== 'object') return;
+
+    if (env.type === 'turn.queue_pressure') {
+      if (env.hostId !== this.hostId || !env.turnId || !env.sessionId) return;
+      const active = this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId);
+      if (active?.sessionId === env.sessionId) active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
+      return;
+    }
 
     if (['github.auth_start', 'github.auth_cancel', 'github.auth_action'].includes(env.type)) {
       const request = env.payload;
@@ -4247,7 +4260,7 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
-    failurePhase = '', zeroSideEffect, handoffStatus = '',
+    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
@@ -4270,6 +4283,7 @@ export class WebAgentHubBridge {
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
+      ...(turnTelemetry ? { turnTelemetry } : {}),
       ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}),
       ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 80), modelConfirmed: false } : {}),
     }, { maxAttempts: 2, baseDelayMs: 300 }).catch((err) => {
@@ -4309,6 +4323,14 @@ export class WebAgentHubBridge {
     const queueKey = resolveTurnQueueKey(env.sessionId, participantId);
     const abortController = new AbortController();
     const startedAt = Date.now();
+    const interactiveWrap = isInteractiveSuperMaster(env.payload) ? createInteractiveWrap({
+      turnId: env.turnId,
+      signal: abortController.signal,
+      queueGraceMs: this.interactiveQueueGraceMs,
+      onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
+        participantId ? { participantId } : {}),
+    }) : undefined;
+    interactiveWrap?.updateQueuePressure(env.turnId, env.payload.queuePressure);
     const activeState = {
       sessionId: env.sessionId,
       participantId,
@@ -4322,6 +4344,7 @@ export class WebAgentHubBridge {
       trace: new ToolTrace(),
       startedAt,
       lastActivityAt: startedAt,
+      interactiveWrap,
     };
     // Reserve the participant before workspace discovery or any other asynchronous setup.
     this.activeSessionTurns.set(queueKey, activeState);
@@ -4331,6 +4354,7 @@ export class WebAgentHubBridge {
     try {
       return await this._executeTurn(env, activeState, abortController);
     } finally {
+      interactiveWrap?.stop();
       this._preparingTurns.delete(env.turnId);
       if (this.activeSessionTurns.get(queueKey) === activeState) {
         this.activeSessionTurns.delete(queueKey);
@@ -4347,6 +4371,14 @@ export class WebAgentHubBridge {
 
   async _executeTurn(env, activeState, abortController) {
     const { sessionId, turnId, payload = {} } = env;
+    const { interactiveWrap } = activeState;
+    const queuedAt = interactiveWrap ? Date.parse(payload.queuedAt) : NaN;
+    const interactiveTelemetry = (durationMs) => interactiveWrap ? {
+      turnProfile: 'super_master_interactive',
+      durationMs,
+      ...(Number.isFinite(queuedAt) ? { queueWaitMs: Math.max(0, activeState.startedAt - queuedAt) } : {}),
+      ...interactiveWrap.telemetry,
+    } : undefined;
     const participantId = payload.participantId ? String(payload.participantId).trim().slice(0, 80) : '';
     const runnerSessionId = resolveTurnQueueKey(sessionId, participantId);
     const member = payload.member || { memberId: 'family', role: 'family', workspaceKey: 'family' };
@@ -4383,7 +4415,9 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       });
       if (payload.reportFailureToHub) {
-        await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId);
+        await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
+          turnTelemetry: interactiveTelemetry(Date.now() - activeState.startedAt),
+        });
       }
       return;
     }
@@ -4412,6 +4446,7 @@ export class WebAgentHubBridge {
       sessionId,
       participantId,
       member,
+      interactiveWrap,
       cancel: cancelTurn,
       startedAt,
       lastActivityAt: startedAt,
@@ -4435,8 +4470,6 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
     };
-    let interactiveWrap;
-
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
       if (rawAttachments.length > 0) {
@@ -4546,11 +4579,6 @@ export class WebAgentHubBridge {
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
-      if (isInteractiveSuperMaster(payload)) {
-        interactiveWrap = createInteractiveWrap({
-          turnId, signal: abortController.signal, onRequest: emitTool,
-        });
-      }
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
@@ -4646,6 +4674,7 @@ export class WebAgentHubBridge {
       });
 
       interactiveWrap?.stop();
+      const runnerCompletedAt = Date.now();
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
@@ -4712,6 +4741,7 @@ export class WebAgentHubBridge {
         effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
+        ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
       };
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
         ? timelineHydration.confirmedReadMessageIds
@@ -4757,6 +4787,7 @@ export class WebAgentHubBridge {
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();
       const timedOut = Boolean(err && err.timedOut);
       const durationMs = Math.max(0, Date.now() - startedAt);
+      const turnTelemetry = interactiveTelemetry(durationMs);
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)
         : 0;
@@ -4770,6 +4801,7 @@ export class WebAgentHubBridge {
         durationMs,
         failurePhase,
         zeroSideEffect,
+        ...(turnTelemetry ? { turnTelemetry } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(participantId ? { participantId } : {}),
       });
@@ -4782,6 +4814,7 @@ export class WebAgentHubBridge {
           failurePhase,
           zeroSideEffect,
           handoffStatus: interactiveWrap?.handoffStatus,
+          turnTelemetry,
         });
       }
     } finally {

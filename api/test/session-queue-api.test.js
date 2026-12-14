@@ -2,6 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const Module = require('node:module');
 const originalLoad = Module._load;
 Module._load = function (name) {
@@ -12,7 +15,9 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const { signSessionToken } = require('../src/lib/auth');
 const { handleSessionQueue, recoverHostQueues, drainSessionQueue } = require('../src/functions/sessionQueue');
 const { handleSubmitTurn, submitTurnForMember, dispatchTurnStartReliably, handlePostMessage, handleAppendMessage, handleListMessages, handleStopSession } = require('../src/functions/sessions');
-const { handleCreateWorkOrder, handleGetWorkOrderFollowup } = require('../src/functions/sessions');
+const { handleCreateWorkOrder, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
+  reconcileAllExpiredRoomBatches } = require('../src/functions/sessions');
+const { handleSuperMasterAsk } = require('../src/functions/superMaster');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { handleAckPendingTurn, handleListPendingTurns, handleHostHeartbeat } = require('../src/functions/hosts');
 Module._load = originalLoad;
@@ -75,6 +80,11 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const a = starts().at(-1);
     assert.equal(a.payload.turnProfile, 'super_master_interactive');
     assert.equal((await handleSessionQueue(request({ body: { prompt: 'B', clientItemId: 'b' } }))).status, 201);
+    const pressure = events.find((event) => event.type === 'turn.queue_pressure');
+    assert.equal(pressure?.turnId, a.turnId);
+    assert.equal(pressure.hostId, 'home-pc');
+    assert.deepEqual(Object.keys(pressure.payload).sort(), ['queueVersion', 'queuedTurns']);
+    assert.equal(pressure.payload.queuedTurns, 1);
     const steerInput = { prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', reasoningEffort: 'high' };
     await send(steerInput); // The write committed, but the client did not see its response.
     const steer = await send(steerInput);
@@ -111,6 +121,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const b = starts().at(-1);
     await recoverHostQueues(store, 'home-pc', { idle: true });
     assert.equal(b.payload.turnProfile, 'super_master_interactive');
+    assert.equal(b.payload.queuedAt, session.queuedTurns[0].createdAt);
+    assert.equal(b.payload.queuePressure.queuedTurns, 1);
     assert.match(b.payload.prompt, /\n?B$/);
     assert.equal((await finish(b)).status, 201);
     const c = starts().at(-1);
@@ -140,6 +152,171 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       assert.equal((await send({ prompt: 'Internal', turnProfile: 'super_master_interactive' })).status, 403);
     }
     assert.equal(starts().length, 6);
+  });
+}
+
+for (const mode of ['dispatch', 'reuse', 'registration failure']) {
+  test(`slow interactive investigation: ${mode}, FIFO, and durable wake only after terminal evidence`, async (t) => {
+    const adapterType = mode === 'reuse' ? 'copilot-cli' : 'dsh';
+    const { store, events } = await fixture(t, adapterType);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'home-pc': 'host-dev-token', researcher: 'fixture-worker-token' });
+    const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-slow-research-'));
+    t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+    await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+    await store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+    await store.upsertHost({
+      hostId: 'researcher', adapterType, lastSeen: new Date().toISOString(),
+      workspaceTree: [{ workspaceId: 'fixture', path: root, git: { repo: 'sample/research' } }],
+    });
+    await store.upsertHost({
+      hostId: 'incompatible', adapterType: 'copilot-cli', lastSeen: new Date().toISOString(),
+      controlPlane: { sdkAvailable: false, readonlyCapable: false },
+    });
+    const starts = (host) => events.filter((event) => event.type === 'turn.start' && event.hostId === host);
+    const send = (prompt) => handleSubmitTurn(request({ body: { prompt } }));
+    const finish = (event, content) => {
+      const req = request({ host: event.hostId, body: { turnId: event.turnId, content } });
+      if (event.hostId === 'researcher') req.headers['x-hub-host-token'] = 'fixture-worker-token';
+      return handleAppendMessage({ ...req, params: { sessionId: event.sessionId } });
+    };
+    const research = {
+      targetHostId: 'researcher', projectRepo: 'sample/research', taskType: 'research', executionMode: 'readonly',
+      prompt: 'Check the fixture', superMasterSessionId: 's',
+    };
+    const followup = { precondition: { kind: 'terminal' }, nextGoal: 'Report the evidence' };
+    let orderId;
+    if (mode !== 'dispatch') {
+      assert.equal((await send('Prepare existing investigation')).status, 202);
+      const preflight = starts('home-pc').at(-1);
+      const result = await handleCreateWorkOrder(request({ host: 'home-pc', body: {
+        ...research, sourceMessageId: preflight.payload.sourceMessageId,
+      } }));
+      assert.equal(result.status, 201);
+      orderId = result.jsonBody.workOrder.workOrderId;
+      assert.equal((await finish(preflight, 'The fixture is running')).status, 201);
+    }
+
+    const transportCalls = { probe: 0, dispatch: 0, register: 0 };
+    const timeline = [];
+    const probeFinished = Promise.withResolvers();
+    const closeForeground = Promise.withResolvers();
+    t.after(closeForeground.resolve);
+    const bridge = new WebAgentHubBridge({
+      adapterType, hostId: 'home-pc', hostToken: 'host-dev-token', hubUrl: 'https://hub.example',
+      workspacesMap: { family: root, owner: root }, getToolchains: null,
+      logger: { warn() {}, error: assert.fail },
+      fetchImpl: async (url, init) => {
+        const segments = new URL(url).pathname.split('/').filter(Boolean);
+        const body = init.body ? JSON.parse(init.body) : {};
+        const req = request({ host: 'home-pc', body });
+        let response;
+        if (segments.at(-1) === 'ask-bounded') {
+          transportCalls.probe++;
+          response = await handleSuperMasterAsk(req, console, true);
+        } else if (segments.at(-1) === 'work-orders') {
+          transportCalls.dispatch++;
+          response = await handleCreateWorkOrder(req);
+          orderId = response.jsonBody.workOrder?.workOrderId;
+        } else if (segments.at(-1) === 'followup') {
+          transportCalls.register++;
+          response = await handleUpsertWorkOrderFollowup({ ...req, params: { sessionId: 's', workOrderId: segments.at(-2) } });
+        } else if (segments.at(-1) === 'messages') {
+          response = await handleAppendMessage(req);
+          if (response.status === 201) timeline.push(`finish ${response.jsonBody.message.content[0]}`);
+        } else if (segments.at(-1) === 'ack') {
+          response = await handleAckPendingTurn({ ...req, params: { turnId: segments.at(-2) } });
+        } else {
+          assert.fail(`Unexpected Hub request: ${segments.join('/')}`);
+        }
+        return { ok: response.status < 400, status: response.status, json: async () => response.jsonBody };
+      },
+      runner: {
+        async runTurn({ prompt, hubTools, interactiveWrap }) {
+          const label = prompt.at(-1);
+          timeline.push(`start ${label}`);
+          interactiveWrap.start();
+          if (label !== 'A') return { text: `${label} complete` };
+          const tool = (name) => hubTools.find((spec) => spec.name === name).execute;
+          const probe = { targets: ['incompatible'], question: 'Can the source logs be read?' };
+          const unavailable = await tool('ask_agents')(probe);
+          assert.match(unavailable, /readonly_unsupported/);
+          await assert.rejects(tool('ask_agents')({ ...probe, question: 'Retry the same target' }), /confirmed unavailable/);
+          probeFinished.resolve();
+          await closeForeground.promise;
+          if (mode === 'dispatch') {
+            await tool('dispatch_task')({ ...research, followup });
+            await assert.rejects(tool('dispatch_task')({ ...research, followup }), /confirmed unavailable/);
+          } else {
+            const args = { workOrderId: orderId, action: 'register', ...followup };
+            if (mode === 'registration failure') args.precondition = { kind: 'pr_merged' };
+            await tool('manage_task_followup')(args);
+            await assert.rejects(tool('manage_task_followup')(args), /confirmed unavailable/);
+          }
+          return { text: 'A: source cannot run an isolated read; log contents remain unknown.' };
+        },
+      },
+    });
+    let turnError;
+    bridge.publishToSession = (_sessionId, type, _turnId, payload) => {
+      if (type === 'turn.error') turnError = payload.message;
+    };
+    t.after(() => bridge.stop());
+    assert.equal((await send('A')).status, 202);
+    const a = starts('home-pc').at(-1);
+    const running = bridge.handleEnvelope(a);
+    await Promise.race([
+      probeFinished.promise,
+      running.then(() => assert.fail(turnError || 'Probe did not reach the unavailable boundary')),
+    ]);
+    assert.equal((await handleSessionQueue(request({ body: { clientItemId: 'b', prompt: 'B' } }))).status, 201);
+    assert.equal((await handleSessionQueue(request({ body: { clientItemId: 'c', prompt: 'C' } }))).status, 201);
+    const pressure = events.filter((event) => event.type === 'turn.queue_pressure' && event.turnId === a.turnId);
+    assert.deepEqual(pressure.map((event) => event.payload.queuedTurns), [1, 2]);
+    for (const event of pressure) await bridge.handleEnvelope(event);
+    t.mock.timers.tick(1000);
+    closeForeground.resolve();
+    await running;
+    const b = starts('home-pc').at(-1);
+    await bridge.handleEnvelope(b);
+    const c = starts('home-pc').at(-1);
+    await bridge.handleEnvelope(c);
+    assert.deepEqual(timeline, ['start A', 'finish A', 'start B', 'finish B', 'start C', 'finish C']);
+    assert.deepEqual(transportCalls, { probe: 1, dispatch: mode === 'dispatch' ? 1 : 0, register: mode === 'dispatch' ? 0 : 1 });
+    assert.equal(starts('researcher').length, 1);
+    const inFlight = await store.getWorkOrder('s', orderId);
+    assert.equal(inFlight.status, 'running');
+    const messages = await store.listMessages('s', 50);
+    const answer = messages.find((msg) => msg.role === 'assistant' && msg.turnId === a.turnId);
+    assert.match(answer.content, /log contents remain unknown/);
+    assert.equal(answer.reasoningMeta.probeCircuitBroken, true);
+    assert.equal(answer.reasoningMeta.handoff, mode === 'registration failure' ? 'unconfirmed' : 'registered');
+    if (mode === 'registration failure') {
+      assert.match(answer.content, /未确认持久交接回执/);
+      assert.doesNotMatch(answer.content, /已登记/);
+      assert.equal(Boolean(inFlight.followupHook?.followupId), false);
+    } else {
+      assert.ok(answer.content.includes(inFlight.followupHook.followupId));
+      assert.equal(inFlight.followupHook.status, 'registered');
+    }
+    assert.equal(messages.find((msg) => msg.role === 'assistant' && msg.turnId === b.turnId).reasoningMeta.queueWaitMs, 1000);
+    const worker = starts('researcher')[0];
+    assert.equal((await finish(worker, 'Research completed with evidence')).status, 201);
+    await reconcileAllExpiredRoomBatches(store);
+    await reconcileAllExpiredRoomBatches(store);
+    const terminal = await store.getWorkOrder('s', orderId);
+    assert.equal(terminal.status, 'completed');
+    if (mode === 'registration failure') {
+      assert.equal(Boolean(terminal.followupHook?.wakeTurnId), false);
+    } else {
+      assert.equal(terminal.followupHook.wakeAttempts, 1, JSON.stringify({
+        hook: terminal.followupHook, verificationStatus: terminal.verificationStatus,
+      }));
+      const wake = terminal.followupHook.wakeTurnId;
+      assert.equal(starts('home-pc').filter((event) => event.turnId === wake).length, 1);
+      assert.ok(await store.getPendingTurn('home-pc', wake));
+    }
   });
 }
 

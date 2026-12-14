@@ -273,8 +273,10 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
             sendAndWait: ({ prompt }) => new Promise((resolve) => started({
               prompt, instructions: systemMessage.content,
               tool: (name) => tools.find((tool) => tool.name === name).handler,
-              deny: (name) => hooks.onPreToolUse({ toolName: name })?.permissionDecisionReason,
-              boundary: () => hooks.onPostToolUse({ toolName: 'view' })?.additionalContext,
+              deny: (name, args) => hooks.onPreToolUse({ toolName: name, toolArgs: args })?.permissionDecisionReason,
+              boundary: (name = 'view', args = {}, code) => code
+                ? hooks.onPostToolUseFailure({ toolName: name, toolArgs: args, error: 'MCP error -32601: Method not found' })?.additionalContext
+                : hooks.onPostToolUse({ toolName: name, toolArgs: args })?.additionalContext,
               finish: resolve,
             })),
           };
@@ -327,7 +329,17 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
       idle = new Promise((resolve) => started({
         prompt: content[0].text, instructions: content[0].text,
         tool: (name) => registry.get(name).execute,
-        deny: (name) => [...guards].map((guard) => guard({ name })).find(Boolean),
+        deny: (name, args) => [...guards].map((guard) => guard({ name, agent, arguments: args })).find(Boolean),
+        async boundary(name = 'view', args = {}, code) {
+          const exec = { name, agent, callId: 'native-tool', arguments: args };
+          const result = code ? { isError: true, error: { info: { code } } } : { isError: false };
+          const handler = [...(listeners.get('tools/post-execute') || [])][0];
+          const decision = await handler(exec, result, async () => ({ kind: 'accept' }));
+          emit('tools/result', exec, result);
+          const context = decision.additionalContexts?.[0];
+          if (context) assert.deepEqual(context.source, { kind: 'tool', callId: 'native-tool' });
+          return context?.content[0].text;
+        },
         claim,
         admit() {
           claim();
@@ -424,7 +436,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     t.mock.timers.tick(1);
     assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A']);
     assert.match(a.deny('view'), /150 seconds/);
-    assert.equal(a.boundary?.(), undefined, 'no wrap context while an atomic tool is in flight');
+    assert.equal(await a.boundary(), undefined, 'no wrap context while an atomic tool is in flight');
     assert.equal(h.events.some((e) => /^turn\.(done|error)$/.test(e.type)), false);
     await h.start('B', '', payload);
     await h.start('C', '', { ...payload, deliveryMode: 'steer' });
@@ -457,6 +469,77 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.deepEqual(timeline, [
       'start A', 'dispatch', 'finish A', 'start B', 'finish B', 'start C', 'finish C', 'background done',
     ]);
+  });
+}
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: pressure uses the newest turn snapshot and the same-turn tool boundary`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const starts = [];
+    const runner = interactiveRunner(adapterType, (turn) => starts.push(turn));
+    const enteredAtomic = Promise.withResolvers();
+    const releaseAtomic = Promise.withResolvers();
+    const saves = [];
+    t.after(releaseAtomic.resolve);
+    t.after(() => starts.forEach((turn) => turn.finish()));
+    const h = harness(t, adapterType, { runner, fetchImpl: async (url, init) => {
+      if (url.endsWith('/followup')) {
+        enteredAtomic.resolve();
+        await releaseAtomic.promise;
+        return { ok: true, status: 201, json: async () => ({ receipt: {
+          persisted: true, registered: true, status: 'registered', followupId: 'fu_atomic',
+        } }) };
+      }
+      if (url.endsWith('/messages')) saves.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({}) };
+    } });
+    const payload = {
+      isSuperMaster: true, sessionRole: 'super_master', turnProfile: 'super_master_interactive',
+      sourceMessageId: 'human', member: { role: 'owner', workspaceKey: 'family' },
+    };
+    const signal = (turnId, queuedTurns, queueVersion, hostId = 'host') => h.bridge.handleEnvelope({
+      type: 'turn.queue_pressure', hostId, sessionId: 'room', turnId, payload: { queuedTurns, queueVersion },
+    });
+    const nudges = () => h.events.filter((event) => /条消息排队/.test(event.payload.label || ''));
+    const a = h.start('A', '', { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 1 } });
+    await until(() => starts.length === 1);
+    starts[0].admit?.();
+    t.mock.timers.tick(74_999);
+    assert.equal(await starts[0].boundary(), undefined);
+    const atomic = starts[0].tool('manage_task_followup')({
+      workOrderId: 'wo_existing', action: 'register', nextGoal: 'Report the evidence',
+    });
+    await enteredAtomic.promise;
+    t.mock.timers.tick(1);
+    assert.equal(await starts[0].boundary(), undefined);
+    assert.deepEqual(nudges(), []);
+    releaseAtomic.resolve();
+    assert.match(await atomic, /1 queued message/);
+    await signal('A', 3, 5);
+    assert.equal(await starts[0].boundary(), undefined);
+    starts[0].finish();
+    await a;
+
+    const b = h.start('B', '', payload);
+    await until(() => starts.length === 2);
+    starts[1].admit?.();
+    const nativeProbe = { owner: 'demo', repo: 'sample', operation: 'logs' };
+    assert.match(await starts[1].boundary('github-get_log', nativeProbe, 'UNKNOWN_TOOL'), /confirmed unavailable/);
+    assert.match(starts[1].deny('github-get_log', { ...nativeProbe }), /Do not retry/);
+    assert.equal(starts[1].deny('github-get_log', { ...nativeProbe, repo: 'other' }), undefined);
+    t.mock.timers.tick(75_000);
+    await signal('A', 2, 99);
+    await signal('B', 2, 99, 'wrong-host');
+    assert.equal(await starts[1].boundary(), undefined);
+    assert.deepEqual(nudges().map((event) => event.turnId), ['A']);
+    await signal('B', 2, 6);
+    await signal('B', 2, 6);
+    assert.match(await starts[1].boundary(), /2 queued messages/);
+    assert.deepEqual(nudges().map((event) => event.turnId), ['A', 'B']);
+    starts[1].finish();
+    await b;
+    assert.deepEqual(saves.map((body) =>
+      [body.turnTelemetry.queuePressure, body.turnTelemetry.probeCircuitBroken]), [[1, false], [2, true]]);
   });
 }
 

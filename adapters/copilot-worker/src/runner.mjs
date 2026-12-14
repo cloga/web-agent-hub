@@ -1176,7 +1176,7 @@ export function createCopilotRunner({
 
       if (typeof onTool === 'function') onTool('正在思考…');
       acceptingPromptOutput = true;
-      interactiveWrap?.start();
+      interactiveWrap?.start({ supportsQueuePressure: false });
       const promptRes = await callRpc('session/prompt', {
         sessionId: acpSessionId,
         prompt: promptBlocks,
@@ -1313,7 +1313,7 @@ export function createCopilotRunner({
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      interactiveWrap?.start();
+      interactiveWrap?.start({ supportsQueuePressure: false });
       stopLease = startTurnLease({
         ...leaseBudgets, logger, label: 'Copilot CLI',
         getLastActivity: () => lastActivity,
@@ -1656,10 +1656,10 @@ export function createCopilotRunner({
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
         ...((readonly || isNoTools || interactiveWrap) ? {
           hooks: {
-            onPreToolUse: ({ toolName } = {}) => {
+            onPreToolUse: ({ toolName, toolArgs } = {}) => {
               const rawToolName = String(toolName || '').trim();
               const lowerToolName = rawToolName.toLowerCase();
-              const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName));
+              const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
               if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
               if (!readonly && !isNoTools) return;
               if (isNoTools) {
@@ -1705,7 +1705,13 @@ export function createCopilotRunner({
             },
             ...(interactiveWrap ? {
               onPostToolUse: wrapAtToolBoundary,
-              onPostToolUseFailure: wrapAtToolBoundary,
+              onPostToolUseFailure: ({ toolName, toolArgs, error } = {}) => {
+                // The SDK exposes only the stringified failure, not a structured error code.
+                if (typeof error === 'string' && /^(?:Error: )?MCP error -32601\b/i.test(error)) {
+                  interactiveWrap.observeNativeFailure(toolName, toolArgs, -32601);
+                }
+                return wrapAtToolBoundary();
+              },
             } : {}),
           },
         } : {}),

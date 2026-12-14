@@ -6,7 +6,7 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.83';
+export const RUNTIME_VERSION = '0.2.84';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -745,7 +745,11 @@ export function createCordisRunner(ctx) {
           ? (agent.ctx && (typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : agent.ctx.tools)) || agent.tools
           : null;
         const ownHubNames = new Set((registeredHubTools.get(dshSessionId) || new Map()).keys());
-        const denyWrap = (exec) => interactiveWrap?.denyTool(exec.name, ownHubNames.has(exec.name));
+        let ownNativeTurn;
+        let nativeEnded = false;
+        const isOwnTool = (exec) => exec.agent === agent && ownNativeTurn !== undefined && !nativeEnded;
+        const denyWrap = (exec) => isOwnTool(exec)
+          ? interactiveWrap?.denyTool(exec.name, ownHubNames.has(exec.name), exec.arguments) : undefined;
         if (restricted) {
           if (!scopedTools || typeof scopedTools.restrict !== 'function'
             || typeof scopedTools.schemas !== 'function' || typeof scopedTools.guard !== 'function'
@@ -776,9 +780,28 @@ export function createCordisRunner(ctx) {
         let submittedPromptId;
         let openNativeTurn;
         let claimedNativeTurn;
-        let ownNativeTurn;
         let ownAttemptId;
-        let nativeEnded = false;
+        if (interactiveWrap) {
+          const observeFailure = (exec, result) => {
+            if (isOwnTool(exec) && result.isError && !ownHubNames.has(exec.name)) {
+              interactiveWrap.observeNativeFailure(exec.name, exec.arguments, result.error?.info?.code);
+            }
+          };
+          toolDisposers.push(ctx.on('tools/result', observeFailure));
+          toolDisposers.push(ctx.on('tools/post-execute', async (exec, result, next) => {
+            const decision = await next();
+            if (!isOwnTool(exec)) return decision;
+            if (decision.kind === 'accept') observeFailure(exec, result);
+            const notice = interactiveWrap.takeNotice();
+            return notice ? {
+              ...decision,
+              additionalContexts: [
+                ...(decision.additionalContexts || []),
+                { ...createUserPromptMessage(notice), source: { kind: 'tool', callId: exec.callId } },
+              ],
+            } : decision;
+          }));
+        }
         const nativeSettlement = interactiveWrap ? Promise.withResolvers() : null;
         const removePendingPrompt = () => {
           if (!submittedPromptId || ownNativeTurn !== undefined) return false;

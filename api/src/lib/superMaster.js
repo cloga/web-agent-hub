@@ -1551,6 +1551,8 @@ function buildCollabRunSummary(run) {
       displayName: r.displayName || r.hostId,
       status: r.status,
       ...observed(r),
+      ...(r.status === 'failed' && ['readonly_unsupported', 'workspace_unavailable', 'bounded_unsupported'].includes(r.preflightFailure)
+        ? { preflightFailure: r.preflightFailure } : {}),
       ...(run.requiredMcp && !['ok', 'pending', 'running'].includes(r.status)
         ? { failureReason: sourceFailureReason(r) } : {}),
       answer: String(r.answer || '').slice(0, 1200),

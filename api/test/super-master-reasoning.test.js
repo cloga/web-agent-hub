@@ -291,6 +291,45 @@ test('reasoning summaries do not treat an unknown tool count as zero', () => {
   assert.equal(summarizeReasoningTelemetry([message]).overProvisionedCount, 1);
 });
 
+test('interactive percentiles exclude ordinary turns and credentials, including failed receipts', () => {
+  const marker = 'SecretToken_123456';
+  const samples = Array.from({ length: 20 }, (_, i) => ({
+    role: i === 18 ? 'system' : 'assistant',
+    ...(i === 18 ? { status: 'failed' } : {}),
+    content: marker,
+    reasoningMeta: buildMessageReasoningMeta({
+      routing: { classifierReason: marker },
+      turnTelemetry: {
+        turnProfile: 'super_master_interactive',
+        durationMs: (i + 1) * 100,
+        queueWaitMs: i * 10,
+        softWrap: i === 18,
+        queuePressure: i === 17 ? 2 : 0,
+        handoff: i === 17 ? 'registered' : i === 18 ? 'unconfirmed' : marker,
+        probeCircuitBroken: i === 17,
+        prompt: marker,
+        toolArgs: { token: marker },
+        toolResult: marker,
+      },
+    }),
+  }));
+  assert.doesNotMatch(JSON.stringify(samples.map((msg) => msg.reasoningMeta)), new RegExp(marker));
+  assert.ok(samples.every((msg) => Buffer.byteLength(JSON.stringify(msg.reasoningMeta)) < 400));
+  const result = summarizeReasoningTelemetry([
+    ...samples, { role: 'assistant', reasoningMeta: { durationMs: 86400000 } },
+  ]);
+  assert.deepEqual(result.interactive, {
+    sampleCount: 20,
+    durationP95Ms: 1900,
+    queueWaitP95Ms: 180,
+    softWrapCount: 1,
+    queuePressureCount: 1,
+    handoffRegisteredCount: 1,
+    handoffUnconfirmedCount: 1,
+    probeCircuitBrokenCount: 1,
+  });
+});
+
 test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned signals and shadow disagreement', () => {
   const t0 = Date.parse('2026-12-14T00:00:00Z');
   const messages = [
