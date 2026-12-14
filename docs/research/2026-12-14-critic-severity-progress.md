@@ -25,6 +25,11 @@
    - Non-rejection `in_progress` checkpoints (`MAX_PROGRESS_CHECKPOINTS = 5`) require a new objective evidence fingerprint (`headSha` / `runId` / `prNumber` / `artifactDigest`), deduplicate `eventId`, reject no-progress (`409 NO_OBJECTIVE_PROGRESS`) and exhaustion (`409 PROGRESS_BUDGET_EXHAUSTED`), and never trigger rework.
 4. **Trusted Critic evidence reuse**:
    - `evaluateTrustedCriticEvidenceReuse` requires trusted isolated readonly `PASS`, exact `headSha`, matching `criteriaDigest`, full `changedFiles` scope coverage, zero conflicting findings/blockers, and non-L3/non-protected paths. Even when reusable, `autoApprove` is always `false` and `requiresIndependentAcceptance` is always `true`.
+5. **Blocked internal-design bottleneck routing & stock-order safe recovery**:
+   - Previously, `wakeLeadOnTerminal` short-circuited all `blocked` deliveries to `routeTriage`, preventing a second isolated verification from ever running even after a persisted prior isolated-verifier `internal_design_bottleneck` rejection.
+   - `isEligibleIsolatedBottleneckBlockedDelivery` routes a `blocked` delivery to `startIsolatedVerification` **only** when `parallelVerification === true`, `verificationAttempts === 1`, `!boundedPivot.count`, the latest persisted `verificationHistory` entry is an `isolatedVerifier: true` rejection for the same `internal_design_bottleneck` design key, and the blocked delivery carries matching structured markers.
+   - Prose-only self-claims, ordinary `blocked`/`failed`/`offline` deliveries, and stock orders without persisted prior isolated-verifier evidence remain on `routeTriage` (`needs_lead_triage` → `lead_triage_incomplete` handback receipt preserved; never silently closed, never delegated to the parent main session to sign or forge a bounded pivot).
+   - **Safe recovery entry for stock blocked orders without real prior isolated-verifier proof**: inspect the preserved `lead_triage_incomplete` handback receipt and either dispatch an authorized same-repo continuation or submit a fresh verifiable delivery through normal isolated verification; hard gates (`canUseBoundedPivot`, root ledger CAS, 5 lossless invariants, ACL) remain unchanged.
 
 ## 3. Executable Regression Command
 
