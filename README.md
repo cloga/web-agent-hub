@@ -143,7 +143,9 @@ Single chat, Super Master, and Group Chat show a live turn beneath its latest
 owned reply. A tool's completion belongs in the execution trace, not the turn
 status. Running-tool counts appear only when all calls in the trace are
 accounted for. Group Chat still shows each participant separately; Super Master
-collaboration receipts remain separate from chat execution.
+collaboration receipts remain separate from chat execution. Static turn durations
+appear only on messages with a confirmed turn outcome, not on intermediate
+replies, even after history is replayed.
 
 On reconnect, unkeyed native history can follow a direct turn only within a
 visible, timestamped prompt window. Unattributed progress stays visible but
