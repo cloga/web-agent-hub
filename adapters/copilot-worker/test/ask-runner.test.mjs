@@ -116,6 +116,16 @@ test('built-in GitHub ask fails closed with sanitized, session-specific reasons'
     await assert.rejects(ask({ requiredMcp: name }), { message: 'Built-in GitHub MCP could not be initialized in this session.' });
     assert.equal(clients[0].sends, undefined);
   });
+  await t.test('reports session authentication only when observed after initialization', async (t) => {
+    let status = 'not_configured';
+    const { ask, clients } = fixture(t, { mcpForSession: () => ({
+      listConfigured: async () => ({ servers: [{ ...target, live: { status } }] }),
+      startServer: async () => { status = 'needs-auth'; throw new Error('private runtime detail'); },
+      listTools: async () => assert.fail('must not list tools'),
+    }) });
+    await assert.rejects(ask({ requiredMcp: name }), { message: 'Built-in GitHub MCP requires authentication in this session.' });
+    assert.equal(clients[0].sends, undefined);
+  });
   await t.test('connected but no read tools', async (t) => {
     const { ask, clients } = fixture(t, { mcpForSession: () => ({
       listConfigured: async () => ({ servers: [target] }),
