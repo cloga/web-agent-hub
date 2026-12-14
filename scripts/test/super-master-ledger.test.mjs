@@ -117,7 +117,10 @@ const old = {
 };
 const latest = { ...old, verificationStatus: 'verified', updatedAt: '2026-01-02T00:00:00Z' };
 const page = (workOrders, extra = {}) => ({
-  workOrders, offset: 0, limit: 100, total: workOrders.length, hasMore: false, ...extra,
+  workOrders, offset: 0, limit: 50, total: workOrders.length, hasMore: false, snapshotKey: 'a'.repeat(64),
+  bucket: 'needs_decision', counts: { needsDecision: extra.total ?? workOrders.length, inFlight: 0,
+    completedDigest: 0, total: extra.total ?? workOrders.length },
+  ...extra,
 });
 
 test('decision retry opens its Super Master, preserves existing drafts and never auto-sends', async () => {
@@ -312,13 +315,29 @@ test('late collaboration events update the existing card in place and preserve i
   assert.equal(calls.messages, 2, 'Deferred or unmounted cards must be rendered from updated state');
 });
 
+test('ledger paints its first bucket page without requesting over 100 history pages', async () => {
+  const { context: c } = fixture();
+  let requests = 0;
+  c.api = async () => {
+    assert.equal(++requests, 1, 'history must be requested only by the user');
+    return page([{ ...old, bucket: 'needs_decision' }], {
+      total: 2, hasMore: true, bucket: 'needs_decision', snapshotKey: 'a'.repeat(64),
+      counts: { needsDecision: 2, inFlight: 0, completedDigest: 10000, total: 10002 },
+    });
+  };
+  await c.loadSuperMasterPanelState();
+  assert.equal(requests, 1);
+  assert.equal(c.smPanelState.activeWorkOrders[0]?.workOrderId, 'wo');
+  assert.equal(c.smPanelState.ledgerCounts?.completedDigest, 10000);
+});
+
 test('ledger failures remain visible until retry succeeds, with one request shared by concurrent refreshes', async () => {
   const { context: c, error } = fixture();
   c.smPanelState.activeWorkOrders = [old];
   let release;
   let requests = 0;
   c.api = async (route) => {
-    assert.equal(route, '/api/super-master/work-orders?limit=100&offset=0&status=all');
+    assert.equal(route, '/api/super-master/work-orders?view=panel&limit=50&offset=0&bucket=all');
     requests++;
     return new Promise((_resolve, reject) => { release = reject; });
   };
@@ -416,83 +435,41 @@ test('stale HTTP responses cannot overwrite realtime updates or omit orders arri
   assert.equal(c.findCachedWorkOrderById('wo').verificationStatus, 'verified');
 });
 
-test('ledger follows independent pages atomically without fetching directory or policy', async () => {
+test('ledger appends pages only on request without fetching directory or policy', async () => {
   const { context: c, calls } = fixture();
   c.smPanelState.activeWorkOrders = [old];
   c.smPanelState.policy = { marker: 'retained' };
   c.smPanelState.activeGuardCount = 3;
-  const orders = Array.from({ length: 101 }, (_, i) => ({ ...latest, workOrderId: `page-${i}` }));
+  const orders = Array.from({ length: 51 }, (_, i) => ({ ...latest, workOrderId: `page-${i}` }));
   const requests = [];
   let release;
   c.api = async (route) => {
     requests.push(route);
-    if (requests.length === 1) return page(orders.slice(0, 100), { total: 101, hasMore: true });
-    assert.equal(c.smPanelState.activeWorkOrders[0].workOrderId, 'wo', 'First page must not replace the complete old snapshot');
+    if (requests.length === 1) return page(orders.slice(0, 50), { total: 51, hasMore: true });
+    assert.equal(c.smPanelState.activeWorkOrders[0].workOrderId, 'page-0');
     return new Promise((resolve) => { release = resolve; });
   };
-  const loading = c.loadSuperMasterPanelState();
+  await c.loadSuperMasterPanelState();
+  assert.equal(requests.length, 1);
+  const loading = c.loadSuperMasterPanelState({ bucket: 'needs_decision', more: true });
   await new Promise(setImmediate);
-  release(page(orders.slice(100), { total: 101, offset: 100 }));
+  release(page(orders.slice(50), { total: 51, offset: 50 }));
   await loading;
-  assert.equal(c.smPanelState.activeWorkOrders.length, 101);
-  assert.equal(c.smPanelState.delegatedWorkOrders.length, 101);
+  assert.equal(c.smPanelState.activeWorkOrders.length, 51);
+  assert.equal(c.smPanelState.delegatedWorkOrders.length, 51);
   assert.equal(c.smPanelState.policy.marker, 'retained');
   assert.equal(c.smPanelState.activeGuardCount, 3);
-  assert.equal(calls.badges, 1);
+  assert.equal(calls.badges, 2);
   assert.deepEqual(requests, [
-    '/api/super-master/work-orders?limit=100&offset=0&status=all',
-    '/api/super-master/work-orders?limit=100&offset=100&status=all',
+    '/api/super-master/work-orders?view=panel&limit=50&offset=0&bucket=all',
+    '/api/super-master/work-orders?view=panel&limit=50&offset=50&bucket=needs_decision',
   ]);
 });
 
-test('ledger retries total drift and cross-page duplicates from zero without publishing partial attempts', async () => {
+test('ledger detects a same-total replacement and restarts at the first page', async () => {
   const { context: c, error } = fixture();
-  c.smPanelState.activeWorkOrders = [old];
-  const offsets = [], delays = [];
-  c.setTimeout = (resume, delay) => { delays.push(delay); resume(); };
-  const other = { ...latest, workOrderId: 'other' };
-  const pages = [
-    page([latest], { total: 2, hasMore: true }),
-    page([], { offset: 1, total: 0 }),
-    page([latest], { total: 2, hasMore: true }),
-    page([latest], { offset: 1, total: 2 }),
-    page([other]),
-  ];
-  c.api = async (route) => {
-    offsets.push(Number(new URL(route, 'http://localhost').searchParams.get('offset')));
-    assert.equal(c.smPanelState.activeWorkOrders[0], old);
-    assert.equal(error.hidden, true);
-    return pages.shift();
-  };
-  await c.loadSuperMasterPanelState();
-  assert.deepEqual(offsets, [0, 1, 0, 1, 0]);
-  assert.deepEqual(delays, [150, 300]);
-  assert.equal(error.hidden, true);
-  assert.equal(c.smPanelState.activeWorkOrders[0].workOrderId, 'other');
-});
-
-test('persistent ledger drift stops after two retries and keeps the old snapshot', async () => {
-  const { context: c, error } = fixture();
-  c.smPanelState.activeWorkOrders = [old];
-  const offsets = [];
-  c.setTimeout = (resume) => resume();
-  c.api = async (route) => {
-    const offset = Number(new URL(route, 'http://localhost').searchParams.get('offset'));
-    offsets.push(offset);
-    return offset === 0 ? page([latest], { total: 2, hasMore: true }) : page([], { offset, total: 1 });
-  };
-  await c.loadSuperMasterPanelState();
-  assert.deepEqual(offsets, [0, 1, 0, 1, 0, 1]);
-  assert.equal(c.smPanelState.activeWorkOrders[0], old);
-  assert.match(error.textContent, /持续更新.*刷新/);
-});
-
-test('ledger detects a same-total replacement without duplicate IDs and retries the snapshot', async () => {
-  const { context: c, error } = fixture();
-  c.setTimeout = (resume) => resume();
   const offsets = [];
   const revised = { ...latest, workOrderId: 'revised' };
-  const unchanged = { ...latest, workOrderId: 'unchanged' };
   const last = { ...latest, workOrderId: 'last' };
   const previousKey = 'a'.repeat(64), currentKey = 'b'.repeat(64);
   const pages = [
@@ -505,31 +482,35 @@ test('ledger detects a same-total replacement without duplicate IDs and retries 
     offsets.push(Number(new URL(route, 'http://localhost').searchParams.get('offset')));
     return pages.shift();
   };
-  c.smPanelState.activeWorkOrders = [unchanged];
   await c.loadSuperMasterPanelState();
+  await c.loadSuperMasterPanelState({ bucket: 'needs_decision', more: true });
+  assert.deepEqual(Array.from(c.smPanelState.activeWorkOrders, (order) => order.workOrderId), ['revised']);
+  await c.loadSuperMasterPanelState({ bucket: 'needs_decision', more: true });
   assert.deepEqual(offsets, [0, 1, 0, 1]);
   assert.equal(error.hidden, true);
   assert.deepEqual(Array.from(c.smPanelState.activeWorkOrders, (order) => order.workOrderId), ['revised', 'last']);
 });
 
-test('ledger retries an early final page and retains the old snapshot if completeness never recovers', async () => {
-  const { context: c, error } = fixture();
-  c.smPanelState.activeWorkOrders = [old];
+test('an empty page beyond a shrunken snapshot resets the ledger without duplicating rows', async () => {
+  const { context: c } = fixture();
   const offsets = [];
-  c.setTimeout = (resume) => resume();
+  const pages = [
+    page([old], { total: 2, hasMore: true }),
+    page([], { offset: 1, snapshotKey: 'b'.repeat(64) }),
+    page([], { snapshotKey: 'b'.repeat(64) }),
+  ];
   c.api = async (route) => {
-    const offset = Number(new URL(route, 'http://localhost').searchParams.get('offset'));
-    offsets.push(offset);
-    return offset === 0 ? page([latest], { total: 3, hasMore: true })
-      : page([{ ...latest, workOrderId: 'other' }], { offset, total: 3 });
+    offsets.push(Number(new URL(route, 'http://localhost').searchParams.get('offset')));
+    return pages.shift();
   };
   await c.loadSuperMasterPanelState();
-  assert.deepEqual(offsets, [0, 1, 0, 1, 0, 1]);
-  assert.equal(c.smPanelState.activeWorkOrders[0], old);
-  assert.match(error.textContent, /持续更新.*刷新/);
+  await c.loadSuperMasterPanelState({ bucket: 'needs_decision', more: true });
+  assert.deepEqual(offsets, [0, 1, 0]);
+  assert.equal(c.smPanelState.activeWorkOrders.length, 0);
+  assert.equal(c.smPanelState.ledgerCounts.total, 0);
 });
 
-test('second-page failures and malformed pagination leave the previous complete ledger visible with an error', async () => {
+test('second-page failures and malformed pagination leave the previous page visible with an error', async () => {
   for (const invalid of [
     null,
     { workOrders: [], offset: 50, total: 60, hasMore: true },
@@ -541,14 +522,14 @@ test('second-page failures and malformed pagination leave the previous complete 
     new Error('Second page unavailable'),
   ]) {
     const { context: c, error } = fixture();
-    c.smPanelState.activeWorkOrders = [old];
     let count = 0;
     c.api = async () => {
-      if (count++ === 0) return page([latest], { total: 2, hasMore: true });
+      if (count++ === 0) return page([old], { total: 2, hasMore: true });
       if (invalid instanceof Error) throw invalid;
       return invalid;
     };
     await c.loadSuperMasterPanelState();
+    await c.loadSuperMasterPanelState({ bucket: 'needs_decision', more: true });
     assert.equal(count, 2);
     assert.equal(c.smPanelState.activeWorkOrders[0].verificationStatus, 'pending_verification');
     assert.equal(error.hidden, false);

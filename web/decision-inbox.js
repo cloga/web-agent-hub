@@ -91,9 +91,10 @@
   }
 
   class DecisionInbox {
-    constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled = () => {},
+    constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onSelectBucket, onLoadMore, onBulkSettled = () => {},
       confirm = (message) => root.confirm(message), getMemberId = () => '' }) {
-      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled, confirm, getMemberId });
+      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onSelectBucket, onLoadMore,
+        onBulkSettled, confirm, getMemberId });
       this.selected = '';
       this.orders = [];
       this.drafts = new Map();
@@ -104,9 +105,11 @@
       this.previousNeeds = 0;
     }
 
-    render(orders, { focusWorkOrderId = '' } = {}) {
+    render(orders, { focusWorkOrderId = '', counts = this.counts, page = this.page } = {}) {
       orders = inboxOrders(orders);
       this.orders = orders;
+      this.counts = counts;
+      this.page = page;
       for (const order of orders) {
         const pending = order.pendingHumanDecision;
         if (pending && pending.requestedByMemberId === this.getMemberId()) {
@@ -116,8 +119,8 @@
           if (!this.drafts.has(key)) this.drafts.set(key, { note: pending.note, rework: true });
         }
       }
-      const counts = countsFor(orders);
-      if (!this.selected || (counts.needsDecision > 0 && this.previousNeeds === 0)) {
+      counts ||= countsFor(orders);
+      if (!this.selected || (!page && counts.needsDecision > 0 && this.previousNeeds === 0)) {
         this.selected = counts.needsDecision ? 'needs_decision' : counts.inFlight ? 'in_flight' : 'completed_digest';
       }
       this.previousNeeds = counts.needsDecision;
@@ -127,6 +130,11 @@
       const focused = document.activeElement;
       const focusKey = focused?.dataset?.inboxInput;
       const selection = focusKey ? [focused.selectionStart, focused.selectionEnd] : null;
+      const selectBucket = (key) => {
+        this.selected = key;
+        this.render(this.orders);
+        this.onSelectBucket?.(key);
+      };
       this.tabs.textContent = '';
       TABS.forEach(([key, label, countKey], index) => {
         const button = element('button', `sm-ledger-filter-btn inbox-tab is-${key}`);
@@ -138,14 +146,13 @@
         button.tabIndex = this.selected === key ? 0 : -1;
         if (this.selected === key) button.classList.add('is-active');
         button.append(element('span', 'inbox-tab-label', label), element('span', 'inbox-count', String(counts[countKey])));
-        button.addEventListener('click', () => { this.selected = key; this.render(this.orders); });
+        button.addEventListener('click', () => selectBucket(key));
         button.addEventListener('keydown', (event) => {
           const next = event.key === 'ArrowRight' ? (index + 1) % 3
             : event.key === 'ArrowLeft' ? (index + 2) % 3 : event.key === 'Home' ? 0 : event.key === 'End' ? 2 : -1;
           if (next < 0) return;
           event.preventDefault();
-          this.selected = TABS[next][0];
-          this.render(this.orders);
+          selectBucket(TABS[next][0]);
           this.tabs.children[next].focus();
         });
         this.tabs.append(button);
@@ -169,7 +176,19 @@
         message.setAttribute('role', 'status'); this.list.append(message);
       }
       for (const order of visible) this.list.append(this.card(order));
-      if (!visible.length) this.list.append(element('p', 'mcp-settings-empty', '此栏暂无工单。'));
+      if (!visible.length) {
+        const waitingForPage = this.onSelectBucket && page?.bucket !== this.selected;
+        this.list.append(element('p', 'mcp-settings-empty', waitingForPage ? '正在读取工单…' : '此栏暂无工单。'));
+      }
+      if (page?.bucket === this.selected && page.hasMore && this.onLoadMore) {
+        const more = element('button', 'btn-secondary inbox-cleanup-button', '加载更多');
+        more.type = 'button';
+        more.addEventListener('click', async () => {
+          more.disabled = true;
+          try { await this.onLoadMore(this.selected); } finally { more.disabled = false; }
+        });
+        this.list.append(more);
+      }
       if (focusKey) {
         const input = [...this.list.querySelectorAll('[data-inbox-input]')].find((node) => node.dataset.inboxInput === focusKey);
         if (input) { input.focus(); input.setSelectionRange(...selection); }

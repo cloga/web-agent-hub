@@ -5,20 +5,22 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
-const root = fileURLToPath(new URL('../../web/', import.meta.url));
+const defaultRoot = fileURLToPath(new URL('../../web/', import.meta.url));
 const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
 const seam = `window.uxFixture = {
   state, showLogin, showApp, renderSessions, renderMessages, renderExecutionModes,
-  syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderQueueBanner
+  syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderQueueBanner,
+  openSuperMasterLedgerModal
 }; showLogin(false);`;
 
-export async function serveLocalSite() {
+export async function serveLocalSite({ handleRequest, root = defaultRoot } = {}) {
   const app = await fs.readFile(path.join(root, 'app.js'), 'utf8');
   assert.ok(app.includes(boot), 'Local fixture bootstrap seam changed; update the probe.');
   const unexpected = [];
   const server = http.createServer(async (req, res) => {
     try {
       const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+      if (handleRequest && await handleRequest(pathname, req, res)) return;
       const name = pathname === '/' ? 'index.html' : pathname.slice(1);
       const file = path.resolve(root, name);
       if (!file.startsWith(`${path.resolve(root)}${path.sep}`)) {
