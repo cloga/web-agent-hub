@@ -24,6 +24,10 @@ async function stores() {
     mutateSession: azureSession.mutateSession.bind(azureSession),
     messagesTable: {
       async upsertEntity(row) { rows.set(row.rowKey, structuredClone(row)); },
+      async createEntity(row) {
+        if (rows.has(row.rowKey)) throw Object.assign(new Error('Already exists'), { statusCode: 409 });
+        rows.set(row.rowKey, structuredClone(row));
+      },
       async getEntity(pk, key) {
         reads.push(key);
         if (!rows.has(key)) throw Object.assign(new Error('Missing'), { statusCode: 404 });
@@ -220,13 +224,19 @@ test('assistant provenance is recorded by the assigned host and survives history
     });
     assert.equal((await append('a', {}, tokens.b)).status, 403);
     assert.equal((await append('b', {})).status, 403);
-    const first = await append('a', {
-      messageId: 'recorded-reply',
+    const recorded = {
+      messageId: 'reply_recorded',
+      turnId: 't_recorded',
       effectiveModel: 'gpt-5.5', requestedModel: 'auto', responseModel: 'gpt-6.3-astra',
       durationMs: 32000,
       turnTelemetry: { requestedEffort: 'xhigh', effectiveEffort: 'auto', effortFallback: true },
-    });
+    };
+    const [first, retry] = await Promise.all([append('a', recorded), append('a', recorded)]);
     assert.equal(first.status, 201);
+    assert.deepEqual(retry, first);
+    assert.equal((await store.listMessagePage('page', { limit: 1 })).totalCount, 252);
+    assert.equal((await sessions.getSession('page')).lastMessagePreview, 'A reply');
+    assert.deepEqual(await append('a', { ...recorded, content: 'Different reply', durationMs: 1 }), first);
     const reply = first.jsonBody.message;
     assert.match(reply.executionNode, /^node-[a-f0-9]{10}$/);
     assert.equal(reply.effectiveModel, 'gpt-6.3-astra');

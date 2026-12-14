@@ -632,6 +632,7 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
           sentMessages.push(msg);
           ctx.emit('session/event', { id: 'other-session' }, { type: 'tool/call', data: { name: 'ignored_tool' } });
           ctx.emit('session/event', agent.session, { type: 'tool/call', data: { name: 'read_file' } });
+          ctx.emit('session/event', agent.session, { type: 'tool/result', data: { name: 'read_file' } });
           ctx.emit('agent/assistant-stream', {
             agent: { session: { id: 'other-session' } },
             frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'WRONG' } },
@@ -662,9 +663,10 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
   const tools = [];
   const ac = new AbortController();
 
-  await runner.runTurn({
+  const result = await runner.runTurn({
     sessionId: 's_hub_42',
     turnId: 't_42',
+    reasoningEffort: 'high',
     prompt: '帮我查一下',
     member: { memberId: 'owner', role: 'owner' },
     workspaceDir: '/tmp/ws-owner',
@@ -674,6 +676,8 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
   });
 
   assert.equal(createdCalls.length, 1);
+  assert.deepEqual(result.telemetry, { toolCalls: 1 });
+  assert.equal(result.modelConfirmed, false);
   assert.equal(createdCalls[0].sessionId, toDshSessionId('s_hub_42'));
   assert.deepEqual(createdCalls[0].meta, { cwd: '/tmp/ws-owner' });
   assert.equal(sentMessages.length, 1);
@@ -681,7 +685,7 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
   assert.deepEqual(sentMessages[0].source, { kind: 'user' });
   assert.deepEqual(sentMessages[0].content, [{ type: 'text', text: '帮我查一下' }]);
   assert.deepEqual(deltas, ['你好', '世界']);
-  assert.deepEqual(tools, ['正在调用 read_file…']);
+  assert.deepEqual(tools, ['正在调用 read_file…', '工具执行完成，正在分析结果…']);
 
   // Verify cancel passes AgentCancelCause { kind: 'user' }
   const acCancel = new AbortController();

@@ -4530,6 +4530,9 @@ export class WebAgentHubBridge {
         turnId,
         role: 'assistant',
         content: finalText,
+        ...(!payload.isRoom && turnId ? {
+          messageId: `reply_${crypto.createHash('sha256').update(turnId).digest('hex').slice(0, 32)}`,
+        } : {}),
         attachments: outputAttachments,
         durationMs,
         ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),

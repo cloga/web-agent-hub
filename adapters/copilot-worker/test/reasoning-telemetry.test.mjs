@@ -149,6 +149,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
 
   assert.equal(dispatchedWorkOrderBody.reasoningEffort, 'high');
   assert.equal(persisted.length, 1);
+  assert.match(persisted[0].messageId, /^reply_[a-f0-9]{32}$/);
   const msgTel = persisted[0].turnTelemetry;
   assert.ok(msgTel, 'POST /messages must include turnTelemetry');
   assert.equal(msgTel.ttftMs, 420);

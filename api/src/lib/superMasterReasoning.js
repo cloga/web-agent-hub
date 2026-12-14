@@ -242,7 +242,7 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
   }
 
   if (safeTelemetry) {
-    if (safeTelemetry.requestedEffort && !meta.requestedEffort) meta.requestedEffort = safeTelemetry.requestedEffort;
+    if (safeTelemetry.requestedEffort) meta.requestedEffort = safeTelemetry.requestedEffort;
     const confirmed = safeTelemetry.effortReported === true && safeTelemetry.effortFallback !== true
       ? normalizeConcreteEffort(safeTelemetry.effectiveEffort) : '';
     if (confirmed) {
@@ -285,7 +285,7 @@ function roundRate(count, total) {
 
 function summarizeReasoningTelemetry(messages = []) {
   const list = Array.isArray(messages) ? messages : [];
-  const tierCounts = { low: 0, medium: 0, high: 0, xhigh: 0, auto: 0 };
+  const tierCounts = { low: 0, medium: 0, high: 0, xhigh: 0, max: 0, unknown: 0, fallback: 0 };
   const ttfts = [];
   const durations = [];
 
@@ -304,7 +304,8 @@ function summarizeReasoningTelemetry(messages = []) {
     const meta = msg.reasoningMeta;
     sampleCount += 1;
 
-    const eff = Object.hasOwn(tierCounts, meta.effectiveEffort) ? meta.effectiveEffort : 'auto';
+    const eff = meta.effortFallback === true ? 'fallback'
+      : (meta.effortReported === true && normalizeConcreteEffort(meta.effectiveEffort)) || 'unknown';
     tierCounts[eff] += 1;
 
     if (Number.isFinite(meta.ttftMs) && meta.ttftMs >= 0) ttfts.push(meta.ttftMs);
@@ -315,7 +316,7 @@ function summarizeReasoningTelemetry(messages = []) {
     const selectedMode = meta.selectedMode || meta.policyMode || '';
     if (CONCRETE_REASONING_EFFORTS.includes(selectedMode)) {
       manualLockedCount += 1;
-      if (meta.classifiedTier && meta.classifiedTier !== eff) {
+      if (meta.classifiedTier && meta.classifiedTier !== (meta.requestedEffort || selectedMode)) {
         shadowDisagreementCount += 1;
       }
     }
@@ -359,9 +360,9 @@ function summarizeReasoningTelemetry(messages = []) {
     }
 
     // Counterfactual over-provisioned check
-    const isHighOrXhigh = eff === 'high' || eff === 'xhigh';
+    const isHighOrXhigh = ['high', 'xhigh', 'max'].includes(eff);
     const slowTurn = (dur !== null && dur > 20000) || (Number.isFinite(meta.ttftMs) && meta.ttftMs > 15000);
-    const lowTools = (Number(meta.toolCalls) || 0) <= 1;
+    const lowTools = Number.isInteger(meta.toolCalls) && meta.toolCalls >= 0 && meta.toolCalls <= 1;
     const shortReply = String(msg.content || '').trim().length <= 240;
     if (isHighOrXhigh && slowTurn && lowTools && shortReply) {
       overProvisionedCount += 1;

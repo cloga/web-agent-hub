@@ -755,6 +755,8 @@ export function createCordisRunner(ctx) {
         let turnError = null;
         let partialText = '';
         let lastReasoningHintAt = 0;
+        let toolCalls = 0;
+        let sentPrompt = false;
 
         const unsubStream = ctx.on('agent/assistant-stream', ({ agent: evAgent, frame } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
@@ -772,6 +774,7 @@ export function createCordisRunner(ctx) {
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
           if (!session || session.id !== effectiveSessionId || !event) return;
           if (event.type === 'tool/call' && event.data && event.data.name) {
+            if (sentPrompt && toolCalls <= 10000) toolCalls += 1;
             onTool(`正在调用 ${event.data.name}…`);
           } else if (event.type === 'tool/result') {
             onTool('工具执行完成，正在分析结果…');
@@ -857,6 +860,7 @@ export function createCordisRunner(ctx) {
           }
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
+          sentPrompt = true;
           if (typeof agent.followup === 'function') {
             agent.followup(message);
           } else if (typeof agent.send === 'function') {
@@ -871,7 +875,11 @@ export function createCordisRunner(ctx) {
           if (signal.aborted) throw new Error('DSH turn cancelled.');
           if (turnError) throw turnError;
           // DSH's current selection is useful to the room roster, not response attribution.
-          if (!isRoom) return { externalSessionId: effectiveSessionId, modelConfirmed: false };
+          if (!isRoom) return {
+            externalSessionId: effectiveSessionId,
+            modelConfirmed: false,
+            ...(toolCalls <= 10000 ? { telemetry: { toolCalls } } : {}),
+          };
           let effectiveModel = String(model || '');
           try {
             const curSel = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null;

@@ -2902,7 +2902,7 @@ class AzureStorageStore {
         return {
           patch: {
             messageSeq: nextSeq,
-            ...(!hidden ? { lastMessagePreview: preview } : {}),
+            ...(!hidden && !insertOnly ? { lastMessagePreview: preview, lastMessagePreviewSeq: nextSeq } : {}),
           },
           result: nextSeq,
         };
@@ -3001,13 +3001,15 @@ class AzureStorageStore {
     } else await this.messagesTable.upsertEntity(entity, 'Replace');
     if (!replaced) await this.mutateSession(sessionId, (latest) => ({ patch: {
       ...(Number.isInteger(latest.messageCount) ? { messageCount: latest.messageCount + 1 } : {}),
+      ...(insertOnly && !hidden && seq > (latest.lastMessagePreviewSeq ?? 0)
+        ? { lastMessagePreview: preview, lastMessagePreviewSeq: seq } : {}),
       ...contextPressurePatch(latest, entry),
     } }));
     if (explicitSeq) {
       await this.mutateSession(sessionId, (latest) => ({
         patch: {
           messageSeq: Math.max(Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0, seq),
-          ...(!entry.hidden ? { lastMessagePreview: preview } : {}),
+          ...(!entry.hidden && !insertOnly ? { lastMessagePreview: preview, lastMessagePreviewSeq: seq } : {}),
         },
       }));
     }

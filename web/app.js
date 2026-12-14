@@ -8409,12 +8409,12 @@
     const measured = (value, limit) => Number.isInteger(value) && value >= 0 && value <= limit;
     const policy = (value) => Object.hasOwn(SM_REASONING_LABELS, value) ? SM_REASONING_LABELS[value] : '';
     const fields = [
-      ['执行节点', node || '未记录'],
-      ['实际模型', actual || '未确认'],
+      ['执行节点', node],
+      ['实际模型', actual],
       ['请求模型', requested],
       ['推理策略', policy(meta?.policyMode || meta?.selectedMode)],
       ['请求档位', effortLabel(effort)],
-      ['生效档位', effortLabel(reportedEffort) || (meta?.effortFallback ? '已降级，档位未知' : '未确认')],
+      ['生效档位', effortLabel(reportedEffort) || (meta?.effortFallback ? '已降级，档位未知' : '')],
       ['首字延迟', measured(meta?.ttftMs, 86400000) ? `${meta.ttftMs} ms` : ''],
       ['实际耗时', measured(ms, 86400000) ? `${ms} ms` : ''],
       ['工具调用数', measured(meta?.toolCalls, 10000) ? String(meta.toolCalls) : ''],

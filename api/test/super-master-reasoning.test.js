@@ -232,6 +232,15 @@ test('message reasoning preserves requests and confirmed reports without inferri
   });
   assert.equal(fallback.effectiveEffort, undefined);
   assert.equal(fallback.effortFallback, true);
+  const auto = buildMessageReasoningMeta({
+    routing: { policyMode: 'auto', selectedMode: 'auto' },
+    turnTelemetry: { requestedEffort: 'medium', effectiveEffort: 'medium', effortReported: true },
+  });
+  assert.equal(auto.policyMode, 'auto');
+  assert.equal(auto.requestedEffort, 'medium');
+  const summary = summarizeReasoningTelemetry([unknown, confirmed, fallback, { effectiveEffort: 'max', effortReported: true }]
+    .map((reasoningMeta) => ({ role: 'assistant', reasoningMeta })));
+  assert.deepEqual(summary.tierCounts, { low: 0, medium: 0, high: 1, xhigh: 0, max: 1, unknown: 1, fallback: 1 });
 });
 
 test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned signals and shadow disagreement', () => {
@@ -248,6 +257,7 @@ test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned
         classifiedTier: 'xhigh',
         requestedEffort: 'low',
         effectiveEffort: 'low',
+        effortReported: true,
         ttftMs: 900,
         durationMs: 4000,
         toolCalls: 3,
@@ -265,6 +275,7 @@ test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned
         classifiedTier: 'medium',
         requestedEffort: 'medium',
         effectiveEffort: 'medium',
+        effortReported: true,
         ttftMs: 1200,
         durationMs: 3000,
         toolCalls: 1,
@@ -287,6 +298,7 @@ test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned
         classifiedTier: 'medium',
         requestedEffort: 'xhigh',
         effectiveEffort: 'xhigh',
+        effortReported: true,
         ttftMs: 16500,
         durationMs: 25000,
         toolCalls: 0,
@@ -321,7 +333,7 @@ test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned
   assert.equal(summary.overProvisionedRate, 0.25);
   assert.equal(summary.effortFallbackCount, 1);
   assert.equal(summary.manualLockedCount, 3);
-  assert.equal(summary.shadowDisagreementCount, 3);
+  assert.equal(summary.shadowDisagreementCount, 2);
   assert.equal(summary.ttftMs.p50, 1200);
   assert.equal(summary.durationMs.p95, 25000);
 

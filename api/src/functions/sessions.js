@@ -1226,13 +1226,18 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ? `node-${crypto.createHash('sha256').update(`${sessionId}\0${hostAuth.hostId}`).digest('hex').slice(0, 10)}`
     : '';
   const messageId = sanitizeId(body.messageId);
+  const matchesRecordedReply = (existing) => directReply && existing.executionNode === executionNode
+    && existing.turnId === (body.turnId || '');
+  const immutableReplyOptions = { insertOnly: directReply && Boolean(messageId) && !persistedMessage };
+  const recordedReplyConflict = { status: 409, jsonBody: { error: 'This assistant message has already been recorded.' } };
+  if (!isRoom && !directReply && messageId.startsWith('reply_')) return recordedReplyConflict;
   if (!isRoom && messageId && !persistedMessage) {
     const existing = await store.getMessage(sessionId, messageId);
     if (existing && (existing.executionNode || directReply)) {
-      if (directReply && existing.executionNode === executionNode && existing.turnId === (body.turnId || '')) {
+      if (matchesRecordedReply(existing)) {
         persistedMessage = existing;
       } else {
-        return { status: 409, jsonBody: { error: 'This assistant message has already been recorded.' } };
+        return recordedReplyConflict;
       }
     }
   }
@@ -1304,7 +1309,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         })
         : null;
       const entryToSave = reasoningMeta ? { ...entry, reasoningMeta } : entry;
-      const saved = persistedMessage || await store.appendMessage(sessionId, entryToSave);
+      const saved = persistedMessage || await store.appendMessage(sessionId, entryToSave, immutableReplyOptions);
+      if (immutableReplyOptions.insertOnly && !matchesRecordedReply(saved)) return recordedReplyConflict;
       for (const id of steeredTurnIds) {
         if (active[id]?.steerParentTurnId === body.turnId) delete active[id];
       }
@@ -1344,7 +1350,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
     }, persistedMessage);
-  } else message = persistedMessage || await store.appendMessage(sessionId, entry);
+  } else {
+    message = persistedMessage || await store.appendMessage(sessionId, entry, immutableReplyOptions);
+    if (immutableReplyOptions.insertOnly && !matchesRecordedReply(message)) return recordedReplyConflict;
+  }
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     if (workOrder && workOrder.verificationRunId === session.verificationRunId) {
