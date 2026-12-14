@@ -520,6 +520,9 @@ async function recoverHostQueues(store, hostId, {
           for (const [turnId, turn] of activeForHost) {
             if (activeTurnSet && activeTurnSet.has(turnId)) continue;
             if (turn.cancelRequestedAt && !receipts.has(turnId) && !await store.getPendingTurn(hostId, turnId)) {
+              const append = findBoundAppend(order, hostId, session.sessionId, turnId);
+              // An idle host does not prove that a published append was cancelled before execution.
+              if (append && !append.rework && (append.dispatchGeneration === undefined || append.dispatchStatus === 'queued')) continue;
               if (isInternalHandbackTurn(turnId)) {
                 await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
                 continue;

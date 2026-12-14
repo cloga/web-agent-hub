@@ -194,10 +194,22 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
   if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };
-  const delivery = envelope.payload?.queuePressure
+  const delivery = envelope.payload?.queuePressure || envelope.payload?.workOrderAppendId
     ? sendToUser({ userId: `host:${safeHostId}`, message: envelope })
     : sendToGroup({ group: hostGroup(safeHostId), message: envelope });
   return delivery.catch(() => ({ sent: false, reason: 'dispatch_exception' }));
+}
+
+async function sendTurnCancelToHost(hostId, sessionId, turnId, payload = {}) {
+  try {
+    const result = await sendToUser({
+      userId: `host:${hostId}`,
+      message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, payload, { sessionId, turnId, hostId }),
+    });
+    if (!result.sent) console.error('[turn.cancel] Delivery failed.', sessionId, turnId, result.status || result.reason);
+  } catch (error) {
+    console.error('[turn.cancel] Delivery failed.', sessionId, turnId, error.message);
+  }
 }
 
 function buildGroupTimelinePayload(ctx, participantId) {
@@ -3130,10 +3142,7 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
 
   for (const { hostId, turnId } of pairs.values()) {
     if (!hostId || !turnId) continue;
-    await sendToGroup({
-      group: hostGroup(hostId),
-      message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, {}, { sessionId, turnId, hostId }),
-    }).catch(() => {});
+    await sendTurnCancelToHost(hostId, sessionId, turnId);
     cancelled.push({ hostId, turnId });
   }
 
@@ -6472,14 +6481,7 @@ async function handleStopWorkOrder(request) {
     const key = `${item.hostId}:${item.execSessionId}:${item.turnId}`;
     if (seenCancel.has(key)) continue;
     seenCancel.add(key);
-    await sendToGroup({
-      group: hostGroup(item.hostId),
-      message: buildEnvelope(
-        EVENT_TYPES.TURN_CANCEL,
-        { reason: 'work_order_stop', workOrderId },
-        { sessionId: item.execSessionId, turnId: item.turnId, hostId: item.hostId },
-      ),
-    }).catch((error) => console.error('[work-order] Stop cancel delivery failed.', item.execSessionId, error.message));
+    await sendTurnCancelToHost(item.hostId, item.execSessionId, item.turnId, { reason: 'work_order_stop', workOrderId });
     cancelled.push(item);
   }
 

@@ -21,6 +21,7 @@ function harness(t, adapterType, options = {}) {
   const calls = [];
   const events = [];
   const requests = [];
+  const pendingTurns = [];
   const gates = new Map();
   const promises = [];
   const warnings = [];
@@ -28,10 +29,10 @@ function harness(t, adapterType, options = {}) {
   const bridge = new WebAgentHubBridge({
     adapterType, hostId: 'host', hubUrl: 'https://hub.example', hostToken: 'test',
     workspacesMap: { family: root }, getToolchains: null,
-    logger: { warn: (...args) => warnings.push(args.join(' ')), error: assert.fail },
+    logger: { info() {}, warn: (...args) => warnings.push(args.join(' ')), error: assert.fail },
     fetchImpl: async (url, init) => {
       requests.push({ url, body: init?.body ? JSON.parse(init.body) : null });
-      return { ok: true, json: async () => ({}) };
+      return { ok: true, json: async () => url.endsWith('/pending-turns') ? { pendingTurns } : {} };
     },
     runner: {
       async runTurn(ctx) {
@@ -64,7 +65,7 @@ function harness(t, adapterType, options = {}) {
     await Promise.all(promises);
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { bridge, calls, events, requests, gates, start, pubsub, warnings, steers };
+  return { bridge, calls, events, requests, pendingTurns, gates, start, pubsub, warnings, steers };
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
@@ -146,6 +147,49 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     h.gates.get('a')();
     await until(() => !h.bridge.hasActiveWork());
     assert.deepEqual(h.calls.map(({ turnId }) => turnId), ['a']);
+  });
+
+  test(`${adapterType}: authenticated Stop fences a late append before it can queue or run`, async (t) => {
+    const h = harness(t, adapterType);
+    h.start('a');
+    await until(() => h.calls.length === 1);
+    const cancel = {
+      type: 'turn.cancel', hostId: 'host', sessionId: 'room', turnId: 'late',
+      payload: { reason: 'work_order_stop', workOrderId: 'wo_test' },
+    };
+    const start = {
+      type: 'turn.start', hostId: 'host', sessionId: 'room', turnId: 'late',
+      payload: { prompt: 'Late append', reportFailureToHub: true, workOrderAppendId: 'app_late' },
+    };
+    const receipts = () => h.requests.filter(({ url, body }) => url.endsWith('/sessions/room/messages') && body?.turnId === 'late');
+    await h.pubsub(cancel);
+    assert.deepEqual(receipts(), []);
+    await h.pubsub(start, 'group');
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 0);
+    assert.deepEqual(receipts(), []);
+    h.pendingTurns.push({ envelope: start });
+    assert.equal(await h.bridge.pullPendingTurns(), 1);
+    await until(() => receipts().length === 1);
+    await h.pubsub(cancel);
+    await h.pubsub(start);
+    assert.deepEqual(receipts().map(({ body }) => ({
+      role: body.role, status: body.status, failurePhase: body.failurePhase, zeroSideEffect: body.zeroSideEffect,
+    })), [{ role: 'system', status: 'failed', failurePhase: 'pre_start', zeroSideEffect: true }]);
+    h.gates.get('a')();
+    await until(() => !h.bridge.hasActiveWork());
+    assert.deepEqual(h.calls.map(({ turnId }) => turnId), ['a']);
+  });
+
+  test(`${adapterType}: pre-start cancel must be from the hub and match host and session`, async (t) => {
+    const h = harness(t, adapterType);
+    const cancel = { type: 'turn.cancel', hostId: 'host', sessionId: 'room', turnId: 'allowed' };
+    await h.pubsub(cancel, 'group');
+    await h.pubsub({ ...cancel, hostId: 'other-host' });
+    await h.pubsub({ ...cancel, sessionId: 'other-session' });
+    h.start('allowed', '', { reportFailureToHub: true, workOrderAppendId: 'app_allowed' }, 'server');
+    await until(() => h.calls.length === 1);
+    assert.equal(h.calls[0].turnId, 'allowed');
+    h.gates.get('allowed')();
   });
 
   test(`${adapterType}: cancel and native/fallback steer never affect a sibling participant`, async (t) => {

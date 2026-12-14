@@ -57,9 +57,13 @@ settlement can fence the writer, record dispatch failure and advance the next
 append. Ordinary append rows are retained through publication until ACK, a
 terminal receipt or explicit cancellation; an expiring row cannot authorize
 publication. Once published, missing pending/ACK evidence alone does not
-establish failure or permit replay. Both adapters report a terminal failure
-when Stop removes an append from their local queue. ACK timestamps are not
-used to order prior orphans.
+establish failure or permit replay. An idle heartbeat is not cancellation
+evidence for a published ordinary append. Stop and realtime append starts are
+addressed to the authenticated host user, not a client-writable group. Both
+adapters report a pre-start terminal failure when Stop removes a local append
+or a matching authentic start arrives after Stop. The shared bridge keeps an
+in-process, time- and size-bounded cancellation fence keyed by session and turn.
+ACK timestamps are not used to order prior orphans.
 
 ## Rejected / deferred
 

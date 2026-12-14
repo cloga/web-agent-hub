@@ -2088,6 +2088,40 @@ test('settling a predecessor fences a concurrent, still-unpublished append write
   }))).jsonBody.pendingTurns.map(({ turnId }) => turnId).filter((turnId) => turnId === bTurnId), []);
 });
 
+test('Stop addresses the host directly when its cancel overtakes a published append start', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const published = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+    const result = await mutate(...args);
+    const append = result.workOrder?.appends?.[0];
+    if (result.result === true && append?.dispatchStatus === 'queued') {
+      published.resolve(append.turnId);
+      await release.promise;
+    }
+    return result;
+  });
+  const appending = f.append('a');
+  const turnId = await Promise.race([published.promise, appending.then(() => assert.fail('No append publication'))]);
+  const signals = () => f.network.filter(({ envelope }) => envelope.turnId === turnId
+    && ['turn.cancel', 'turn.start'].includes(envelope.type));
+  try {
+    assert.equal((await f.action(sessions.handleStopWorkOrder)).status, 200);
+    assert.equal(await f.store.getPendingTurn('worker', turnId), null);
+    assert.deepEqual(signals().map(({ envelope }) => envelope.type), ['turn.cancel']);
+  } finally {
+    release.resolve();
+    await appending;
+  }
+  assert.deepEqual(signals().map(({ envelope }) => envelope.type), ['turn.cancel', 'turn.start']);
+  for (const { url, envelope } of signals()) {
+    assert.match(url, /\/users\/host%3Aworker\/:send\?/);
+    assert.equal(envelope.hostId, 'worker');
+    assert.equal(envelope.sessionId, f.execution.sessionId);
+  }
+});
+
 test('explicit retry waits for append cancellation and does not inherit failed append outcomes', async (t) => {
   const f = await appendDispatchFixture(t);
   const a = (await f.append('a')).jsonBody.append;
@@ -2102,8 +2136,14 @@ test('explicit retry waits for append cancellation and does not inherit failed a
   assert.ok(await f.store.getPendingTurn('worker', b.turnId));
   assert.equal((await f.action(sessions.handleStopWorkOrder)).status, 200);
   assert.equal(await f.store.getPendingTurn('worker', b.turnId), null);
+  assert.equal((await sessions.handleStopSession(request({
+    headers: { cookie: cookie() }, params: { sessionId: f.execution.sessionId },
+  }))).status, 200);
+  assert.ok((await f.store.getSession(f.execution.sessionId)).queueActiveTurns[b.turnId].cancelRequestedAt);
   await sessionQueue.recoverHostQueues(f.store, 'worker', { idle: true, activeSessionIds: new Set(), activeTurnIds: new Set() });
   assert.equal((await f.action(sessions.handleRetryWorkOrder)).status, 409);
+  assert.equal((await f.store.listMessages(f.execution.sessionId, 50)).some((message) =>
+    message.turnId === b.turnId && message.role !== 'user'), false);
   const outage = t.mock.method(sessionQueue, 'settleSessionQueue', async () => { throw new Error('interrupted after cancellation receipt'); });
   await assert.rejects(f.fail(b.turnId), /interrupted after cancellation receipt/);
   outage.mock.restore();

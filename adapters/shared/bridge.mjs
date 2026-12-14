@@ -34,7 +34,14 @@ import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQue
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
+const PRESTART_CANCEL_TTL_MS = 30 * 60_000;
+const MAX_PRESTART_CANCELS = 2000;
 const TRUSTED_PRESSURE_START = Symbol('trusted-pressure-start');
+
+function turnEnvelopeKey({ sessionId, turnId }) {
+  return typeof sessionId === 'string' && sessionId.trim() && typeof turnId === 'string' && turnId.trim()
+    ? JSON.stringify([sessionId, turnId]) : '';
+}
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -217,6 +224,7 @@ export class WebAgentHubBridge {
     this._pullPendingInFlight = false;
     this._seenTurnIds = new Map(); // turnId -> seenAtMs (idempotent deduplication across WS + Outbox pull)
     this._prestartQueuePressure = new Map();
+    this._prestartCancels = new Map();
     this._lastWorkspaceTree = null;
     this._mcpServerCache = new Map(); // serverId -> { serverId, displayName, status, authenticated, checkedAt, error }
     this._lastHeartbeatOkAt = 0;
@@ -1194,6 +1202,7 @@ export class WebAgentHubBridge {
   stop() {
     this.stopped = true;
     this._prestartQueuePressure.clear();
+    this._prestartCancels.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
     if (this.heartbeatTimer) {
@@ -1952,8 +1961,11 @@ export class WebAgentHubBridge {
     }
 
     if (env.type === 'turn.cancel') {
+      const key = turnEnvelopeKey(env);
+      const trustedCancel = fromHub && env.hostId === this.hostId && key;
+      if (fromHub && !trustedCancel) return;
       const active = env.turnId ? this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId) : null;
-      if (active && typeof active.cancel === 'function') {
+      if (active && (!env.sessionId || active.sessionId === env.sessionId) && typeof active.cancel === 'function') {
         active.cancel();
         return;
       }
@@ -1975,17 +1987,34 @@ export class WebAgentHubBridge {
             this._notifyActiveSessions();
             this._maybeReleaseDrainingSession(env.sessionId);
             this._checkDrainComplete();
-            if (fromHub && env.hostId === this.hostId && env.payload?.reason === 'work_order_stop'
-              && removed.payload?.workOrderAppendId && removed.payload.reportFailureToHub) {
-              await this._reportTurnFailure(env.sessionId, env.turnId, message, removed.payload.model || '', removedPid, {
-                failurePhase: 'pre_start', zeroSideEffect: true,
-              });
-            }
-            break;
+            if (trustedCancel) await this._reportCancelledAppend(removed, message);
+            return;
           }
         }
       }
+      if (trustedCancel && !this._hasSeenTurn(env.turnId)) {
+        // Group publishers can cancel neither a future start nor create a terminal receipt.
+        this._prestartCancels.delete(key);
+        if (this._prestartCancels.size >= MAX_PRESTART_CANCELS) {
+          this._prestartCancels.delete(this._prestartCancels.keys().next().value);
+        }
+        this._prestartCancels.set(key, Date.now() + PRESTART_CANCEL_TTL_MS);
+      }
       return;
+    }
+
+    if (env.type === 'turn.start' && this._prestartCancels.size) {
+      const key = turnEnvelopeKey(env);
+      const expiresAt = this._prestartCancels.get(key);
+      if (expiresAt > Date.now()) {
+        if (!this.draining && fromHub && env.hostId === this.hostId && !this._hasSeenTurn(env.turnId)) {
+          this._markTurnSeen(env.turnId);
+          this._ackPendingTurn(env.turnId);
+          await this._reportCancelledAppend(env, '已取消尚未启动的任务');
+        }
+        return;
+      }
+      if (expiresAt) this._prestartCancels.delete(key);
     }
 
     if (this.draining) {
@@ -4313,6 +4342,13 @@ export class WebAgentHubBridge {
       }
     }
     throw lastError || new Error('云端落库消息失败');
+  }
+
+  async _reportCancelledAppend({ sessionId, turnId, payload }, message) {
+    if (!payload?.workOrderAppendId || !payload.reportFailureToHub) return;
+    await this._reportTurnFailure(sessionId, turnId, message, payload.model || '', String(payload.participantId || ''), {
+      failurePhase: 'pre_start', zeroSideEffect: true,
+    });
   }
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
