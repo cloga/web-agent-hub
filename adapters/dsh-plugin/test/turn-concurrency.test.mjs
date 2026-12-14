@@ -32,7 +32,7 @@ function harness(t, adapterType, options = {}) {
     logger: { info() {}, warn: (...args) => warnings.push(args.join(' ')), error: assert.fail },
     fetchImpl: async (url, init) => {
       requests.push({ url, body: init?.body ? JSON.parse(init.body) : null });
-      return { ok: true, json: async () => url.endsWith('/pending-turns') ? { pendingTurns } : {} };
+      return { ok: true, json: async () => new URL(url).pathname.endsWith('/pending-turns') ? { pendingTurns } : {} };
     },
     runner: {
       async runTurn(ctx) {
@@ -190,6 +190,32 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await until(() => h.calls.length === 1);
     assert.equal(h.calls[0].turnId, 'allowed');
     h.gates.get('allowed')();
+  });
+
+  test(`${adapterType}: a replacement without the Stop memo checks the hub before accepting a delayed append`, async (t) => {
+    const previous = harness(t, adapterType);
+    const scope = { hostId: 'host', sessionId: 'room', turnId: 'late' };
+    await previous.pubsub({ type: 'turn.cancel', ...scope });
+    previous.bridge.stop();
+    const replacement = harness(t, adapterType);
+    replacement.start('current');
+    await until(() => replacement.calls.length === 1);
+    const delayed = {
+      type: 'turn.start', ...scope,
+      payload: { prompt: 'Late append', workOrderAppendId: 'app_late', requireAppendStartCheck: true },
+    };
+    await replacement.pubsub(delayed);
+    assert.equal(replacement.bridge.getActiveTurnDiagnostics().queuedTurns, 0);
+    assert.ok(replacement.requests.some(({ url }) => url.endsWith('/pending-turns?turnId=late')));
+    const ready = { ...delayed, turnId: 'ready', payload: { ...delayed.payload, workOrderAppendId: 'app_ready' } };
+    replacement.pendingTurns.push({ ...scope, turnId: ready.turnId, envelope: ready });
+    await replacement.pubsub(ready);
+    assert.equal(replacement.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+    replacement.gates.get('current')();
+    await until(() => replacement.gates.has('ready'));
+    replacement.gates.get('ready')();
+    await until(() => !replacement.bridge.hasActiveWork());
+    assert.deepEqual(replacement.calls.map(({ turnId }) => turnId), ['current', 'ready']);
   });
 
   test(`${adapterType}: cancel and native/fallback steer never affect a sibling participant`, async (t) => {

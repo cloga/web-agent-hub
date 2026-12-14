@@ -6023,7 +6023,14 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
 
   const dispatch = await dispatchWorkOrderAppendTurn(store, session, updatedWo, mutRes.append, appendIndex, member);
   if (dispatch.accessDenied) return appendAccessDenied();
-  const dispatchedWo = dispatch.workOrder;
+  let dispatchedWo = dispatch.workOrder;
+  if (mutRes.append.dispatchGeneration !== undefined) {
+    const { hostId, sessionId: executionId } = appendTarget(dispatchedWo, mutRes.append);
+    const ahead = nextQueuedAppend(dispatchedWo, dispatchedWo.appends, hostId, executionId);
+    if (ahead && ahead.turnId !== mutRes.append.turnId && ahead.dispatchStatus === 'pending') {
+      dispatchedWo = await recoverPendingWorkOrderAppends(store, dispatchedWo, hostId, executionId);
+    }
+  }
   const summary = summarizeWorkOrder(dispatchedWo);
   await sendToGroup({
     group: sessionGroup(sessionId),
@@ -6197,6 +6204,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       ...(appendReasoningEffort ? { reasoningEffort: appendReasoningEffort } : {}),
       reportFailureToHub: true,
       workOrderAppendId: append.appendId,
+      ...(tracked ? { requireAppendStartCheck: true } : {}),
       member: memberPayload,
     },
     {

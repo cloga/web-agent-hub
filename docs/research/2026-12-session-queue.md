@@ -53,9 +53,9 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
 Work-order appends use a separate publication fence (#122). A staged pending row
 cannot reach host polling or realtime delivery until the bound work-order CAS
 confirms it. If that CAS has not published the append and no usable row exists,
-settlement can fence the writer, record dispatch failure and advance the next
-append. Ordinary append rows are retained through publication until ACK, a
-terminal receipt or explicit cancellation; an expiring row cannot authorize
+settlement or a newly blocked successor can fence the writer, record dispatch
+failure and advance the next append. Ordinary append rows are retained through
+publication until ACK, a terminal receipt or explicit cancellation; an expiring row cannot authorize
 publication. Once published, missing pending/ACK evidence alone does not
 establish failure or permit replay. An idle heartbeat is not cancellation
 evidence for a published ordinary append. Stop and realtime append starts are
@@ -63,6 +63,8 @@ addressed to the authenticated host user, not a client-writable group. Both
 adapters report a pre-start terminal failure when Stop removes a local append
 or a matching authentic start arrives after Stop. The shared bridge keeps an
 in-process, time- and size-bounded cancellation fence keyed by session and turn.
+On a miss, an authenticated point check of the pending turn prevents stale
+append delivery after a bridge handoff or fence expiry without consuming the ACK.
 ACK timestamps are not used to order prior orphans.
 
 ## Rejected / deferred

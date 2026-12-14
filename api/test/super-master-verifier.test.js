@@ -2056,6 +2056,19 @@ test('a pending enqueue rejection after the write claim cannot wedge the next ap
   assert.deepEqual(await f.readOrder(), settled);
 });
 
+test('a successor POST recovers a failed first append on an idle execution session', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  t.mock.method(f.store, 'enqueuePendingTurn', (hostId, turnId, envelope, options) => {
+    if (envelope.payload.prompt.includes('Follow-up a')) throw new Error('first pending write failed');
+    return enqueue(hostId, turnId, envelope, options);
+  });
+  await assert.rejects(f.append('a'), /first pending write failed/);
+  const b = (await f.append('b')).jsonBody.append;
+  assert.deepEqual((await f.readOrder()).appends.map(({ status }) => status), ['failed', 'running']);
+  assert.ok(await f.store.getPendingTurn('worker', b.turnId));
+});
+
 test('settling a predecessor fences a concurrent, still-unpublished append writer', async (t) => {
   const f = await appendDispatchFixture(t);
   const a = (await f.append('a')).jsonBody.append;
@@ -2120,6 +2133,53 @@ test('Stop addresses the host directly when its cancel overtakes a published app
     assert.equal(envelope.hostId, 'worker');
     assert.equal(envelope.sessionId, f.execution.sessionId);
   }
+  assert.equal(signals()[1].envelope.payload.requireAppendStartCheck, true);
+  const admission = await handleListPendingTurns(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+    url: `http://localhost/api/hosts/pending-turns?turnId=${turnId}`,
+  }));
+  assert.deepEqual(admission.jsonBody.pendingTurns, []);
+});
+
+test('idle cancellation cannot rely on a work-order snapshot taken before append publication', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const a = (await f.append('a')).jsonBody.append;
+  const { roomId, workOrderId } = f.workOrder;
+  const snapshot = await f.readOrder();
+  snapshot.appends[0].dispatchStatus = 'pending';
+  await f.action(sessions.handleStopWorkOrder);
+  await sessions.handleStopSession(request({
+    headers: { cookie: cookie() }, params: { sessionId: f.execution.sessionId },
+  }));
+  const current = f.store.getWorkOrder.bind(f.store);
+  let staleRead = false;
+  t.mock.method(f.store, 'getWorkOrder', (rid, wid) => {
+    if (!staleRead && rid === roomId && wid === workOrderId) {
+      staleRead = true;
+      return snapshot;
+    }
+    return current(rid, wid);
+  });
+  await sessionQueue.recoverHostQueues(f.store, 'worker', { idle: true, activeSessionIds: [], activeTurnIds: [] });
+  assert.equal(staleRead, true);
+  assert.equal((await f.readOrder()).appends[0].receiptMessageId, undefined);
+  assert.equal((await f.store.listMessages(f.execution.sessionId, 50)).some((message) =>
+    message.turnId === a.turnId && message.role !== 'user'), false);
+});
+
+test('host start admission checks the exact pending append without consuming delivery', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const a = (await f.append('a')).jsonBody.append;
+  const b = (await f.append('b')).jsonBody.append;
+  const probe = (turnId) => handleListPendingTurns(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+    url: `http://localhost/api/hosts/pending-turns?turnId=${turnId}`,
+  }));
+  assert.deepEqual((await probe(b.turnId)).jsonBody.pendingTurns.map(({ turnId }) => turnId), [b.turnId]);
+  assert.ok(await f.store.getPendingTurn('worker', b.turnId));
+  assert.deepEqual((await probe('t_missing')).jsonBody.pendingTurns, []);
+  await f.action(sessions.handleStopWorkOrder);
+  assert.deepEqual((await probe(a.turnId)).jsonBody.pendingTurns, []);
 });
 
 test('explicit retry waits for append cancellation and does not inherit failed append outcomes', async (t) => {

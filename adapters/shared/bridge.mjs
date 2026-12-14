@@ -1315,6 +1315,22 @@ export class WebAgentHubBridge {
       .catch(() => false);
   }
 
+  async _confirmAppendStart({ sessionId, turnId, payload }) {
+    try {
+      const res = await this._fetchWithTimeout(`${this.hubUrl}/api/hosts/pending-turns?turnId=${encodeURIComponent(turnId)}`, {
+        method: 'GET', headers: this._authHeaders(),
+      }, this.ackTimeoutMs);
+      if (!res?.ok) throw new Error(`HTTP ${res?.status ?? 'unknown'}`);
+      const { pendingTurns } = await res.json();
+      if (!Array.isArray(pendingTurns)) throw new Error('Invalid pending-turn response.');
+      return pendingTurns.some((record) => record?.hostId === this.hostId && record.sessionId === sessionId
+        && record.turnId === turnId && record.envelope?.payload?.workOrderAppendId === payload.workOrderAppendId);
+    } catch (error) {
+      this.logger.warn('[web-agent-hub] Append start authorization failed:', error.message);
+      return false;
+    }
+  }
+
   async pullPendingTurns() {
     if (this.stopped || this.draining || this._pullPendingInFlight) return 0;
     if (!this.hubUrl || !this.hostToken) return 0;
@@ -2003,10 +2019,18 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (env.type === 'turn.start' && this._prestartCancels.size) {
+    if (env.type === 'turn.start') {
       const key = turnEnvelopeKey(env);
-      const expiresAt = this._prestartCancels.get(key);
-      if (expiresAt > Date.now()) {
+      const isFenced = () => this._prestartCancels.get(key) > Date.now();
+      if (env.payload?.requireAppendStartCheck === true) {
+        if (!fromHub || env.hostId !== this.hostId || !key || this.draining) return;
+        if (!isFenced() && !this._hasSeenTurn(env.turnId)) {
+          const confirmed = await this._confirmAppendStart(env);
+          if (!confirmed && !isFenced()) return;
+        }
+        if (this.stopped || this.draining) return;
+      }
+      if (isFenced()) {
         if (!this.draining && fromHub && env.hostId === this.hostId && !this._hasSeenTurn(env.turnId)) {
           this._markTurnSeen(env.turnId);
           this._ackPendingTurn(env.turnId);
@@ -2014,7 +2038,7 @@ export class WebAgentHubBridge {
         }
         return;
       }
-      if (expiresAt) this._prestartCancels.delete(key);
+      this._prestartCancels.delete(key);
     }
 
     if (this.draining) {

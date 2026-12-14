@@ -536,10 +536,17 @@ async function handleListPendingTurns(request) {
   if (!hostAuth) {
     return { status: 401, jsonBody: { error: 'Invalid host token.' } };
   }
-  const pendingTurns = typeof store.listPendingTurns === 'function'
-    ? await store.listPendingTurns(hostAuth.hostId, { limit: 20 })
-    : [];
-  const queueAuthorized = await require('./sessionQueue').filterQueuePendingTurns(store, pendingTurns);
+  const query = request.query?.get ? request.query : new URL(request.url || 'http://localhost/').searchParams;
+  const turnId = query.get('turnId');
+  if (turnId != null && (!turnId || sanitizeId(turnId) !== turnId)) {
+    return { status: 400, jsonBody: { error: 'Invalid turnId.' } };
+  }
+  const pendingTurns = turnId
+    ? [await store.getPendingTurn(hostAuth.hostId, turnId)].filter(Boolean)
+    : typeof store.listPendingTurns === 'function' ? await store.listPendingTurns(hostAuth.hostId, { limit: 20 }) : [];
+  let queueAuthorized = await require('./sessionQueue').filterQueuePendingTurns(store, pendingTurns);
+  // A point admission probe does not ACK; a failed response must leave the handoff recoverable.
+  if (turnId && queueAuthorized.length && !await store.getPendingTurn(hostAuth.hostId, turnId)) queueAuthorized = [];
   const authorizedPendingTurns = await Promise.all(queueAuthorized.map(async (record) => ({
     ...record, envelope: await authorizeStoredHostEnvelope(store, record.envelope, hostAuth.hostId),
   })));

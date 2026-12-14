@@ -228,6 +228,7 @@ async function filterQueuePendingTurns(store, records) {
         || !matchesSerialSource(order, { superMasterSessionId: session.sessionId }, source)) continue;
     }
     const appendId = record.envelope?.payload?.workOrderAppendId;
+    const requiresAppendStartCheck = record.envelope?.payload?.requireAppendStartCheck === true;
     if (appendId && !(session?.workOrderId && session.workOrderRoomId)) {
       if (record.expiresAt === '') await store.ackPendingTurn(record.hostId, record.turnId);
       continue;
@@ -236,7 +237,8 @@ async function filterQueuePendingTurns(store, records) {
       const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
       if (appendId || order?.appends?.some((item) => item?.turnId === record.turnId)) {
         const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
-        if (!isActiveAppend(append) || (appendId && append.appendId !== appendId)) {
+        if (!isActiveAppend(append) || order.stoppedAt || order.verificationStatus === 'stopped'
+          || (appendId && append.appendId !== appendId)) {
           await store.ackPendingTurn(record.hostId, record.turnId);
           continue;
         }
@@ -273,6 +275,7 @@ async function filterQueuePendingTurns(store, records) {
         return { patch: { queueActiveTurns: current.queueActiveTurns || {} }, result: true };
       });
       if (!authorized) {
+        if (requiresAppendStartCheck) continue;
         if (isInternalHandbackTurn(record.turnId)) {
           await store.ackPendingTurn(record.hostId, record.turnId);
           if (!await store.getPendingTurn(record.hostId, record.turnId)) {
@@ -521,8 +524,8 @@ async function recoverHostQueues(store, hostId, {
             if (activeTurnSet && activeTurnSet.has(turnId)) continue;
             if (turn.cancelRequestedAt && !receipts.has(turnId) && !await store.getPendingTurn(hostId, turnId)) {
               const append = findBoundAppend(order, hostId, session.sessionId, turnId);
-              // An idle host does not prove that a published append was cancelled before execution.
-              if (append && !append.rework && (append.dispatchGeneration === undefined || append.dispatchStatus === 'queued')) continue;
+              // The order snapshot may predate publication. Only the append CAS or a host receipt can settle it.
+              if (append && !append.rework) continue;
               if (isInternalHandbackTurn(turnId)) {
                 await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
                 continue;
