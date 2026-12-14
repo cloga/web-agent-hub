@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { withAbortSignal } from '../../shared/abortable.mjs';
 import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
+import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -855,7 +856,7 @@ export function createCopilotRunner({
         env.COPILOT_GITHUB_TOKEN = engineToken;
       }
     }
-    return env;
+    return headlessGitEnvironment(env);
   };
 
   async function runViaAcp({
@@ -874,9 +875,12 @@ export function createCopilotRunner({
     onApproval,
   }) {
     const args = ['--acp', ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir })];
+    const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
+      ? taskEnvironment({ azureConfigDir, githubConfigDir })
+      : undefined;
     const child = spawnImpl(copilotBin, args, {
       cwd: workspaceDir,
-      ...(azureConfigDir || githubConfigDir ? { env: taskEnvironment({ azureConfigDir, githubConfigDir }) } : {}),
+      ...(childEnv ? { env: childEnv } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -1186,9 +1190,12 @@ export function createCopilotRunner({
       args.push('--resume', resumeId);
     }
 
+    const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
+      ? taskEnvironment({ azureConfigDir, githubConfigDir })
+      : undefined;
     const child = spawnImpl(copilotBin, args, {
       cwd: workspaceDir,
-      ...(azureConfigDir || githubConfigDir ? { env: taskEnvironment({ azureConfigDir, githubConfigDir }) } : {}),
+      ...(childEnv ? { env: childEnv } : {}),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -1348,7 +1355,9 @@ export function createCopilotRunner({
     }
     const effectiveDisableBuiltinMcps = disableBuiltinMcps || (scoped && !(mcpScope && mcpScope.isBuiltin));
     const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: effectiveDisableBuiltinMcps, configDir });
-    const env = (isAsk || ctx.azureConfigDir || ctx.githubConfigDir) ? taskEnvironment(ctx) : undefined;
+    const env = (isAsk || ctx.azureConfigDir || ctx.githubConfigDir || process.platform === 'win32')
+      ? taskEnvironment(ctx)
+      : undefined;
     const createClient = () => {
       const client = new CopilotClient(buildCopilotClientOptions(mod, {
         copilotBin, cliArgs, cwd: ctx.workspaceDir, env,
