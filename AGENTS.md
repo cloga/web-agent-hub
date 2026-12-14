@@ -3,7 +3,7 @@
 Preserve the mobile-first PWA (360–430px phones and desktop) and equivalent behavior on DSH Desktop and Copilot CLI/SDK. Start from the requested outcome and identify how to observe it. Apply all matching gates for a mixed change.
 
 - **Research or review:** read only. Separate verified evidence, third-party reports and unknowns. Do not edit, push or open delivery work.
-- **Implementation:** use a tracked issue and an isolated worktree from the latest `origin/main`. A workspace lock selects the repository; stay within host permissions. Never edit or switch branches in the shared checkout, change global Git config or override another session’s identity. Use command-level identity or authorized local config.
+- **Implementation:** deliver through a tracked issue and pull request. Work in an isolated worktree from the latest `origin/main`. A workspace lock selects the repository; stay within host permissions. Never edit or switch branches in the shared checkout, change global Git config or override another session’s identity. Use command-level identity or authorized local config.
 - **Route by impact:** for `web/`, check layout and assets before committing. For behavior or protocol changes, check both adapters. For packaging inputs, check versions and rollout. Then apply the verification and merge gates below.
 - **If blocked:** continue independent authorized work. Use `[WORK_ORDER_BLOCKED]` only for a genuine dependency (OAuth/2FA, new secrets, L3 approval, unreachable target) or exhausted authorized recovery. State the evidence, cause or uncertainty, attempted recovery, why it failed, and minimum unblock condition or alternative.
 
