@@ -1,14 +1,60 @@
 import assert from 'node:assert/strict';
 
+async function withIntervalClock(run) {
+  const { setInterval, clearInterval } = window;
+  const dateNow = Date.now;
+  let now = dateNow(), nextId = 0;
+  const intervals = new Map();
+  try {
+    Date.now = () => now;
+    window.setInterval = (callback, period) => {
+      const id = --nextId;
+      const cadence = Math.max(1, Number(period) || 0);
+      intervals.set(id, { callback, cadence, due: now + cadence });
+      return id;
+    };
+    window.clearInterval = (id) => {
+      if (id < 0) intervals.delete(id);
+      else clearInterval.call(window, id);
+    };
+    return await run((ms) => {
+      const end = now + ms;
+      let ticks = 0;
+      for (;;) {
+        const next = [...intervals.values()].sort((a, b) => a.due - b.due)[0];
+        if (!next || next.due > end) break;
+        now = next.due;
+        next.due += next.cadence;
+        next.callback();
+        ticks++;
+      }
+      now = end;
+      return ticks;
+    });
+  } finally {
+    Date.now = dateNow;
+    window.setInterval = setInterval;
+    window.clearInterval = clearInterval;
+  }
+}
+
 // Runs against the real application in the existing isolated Chromium fixture.
 export async function verifyLiveTurnTimers(evaluate) {
+  const started = performance.now();
   for (const adapter of ['dsh', 'copilot-cli']) {
     for (const mode of ['single', 'super-master', 'room']) {
-      const evidence = await evaluate(`(async () => {
+      const realClock = adapter === 'copilot-cli' && mode === 'single';
+      const exercise = `async (advance) => {
         const { state, renderMessages, handleHubEvent, upsertSessionStream, loadMessages,
           updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace } = layoutFixture;
         const check = (condition, message) => { if (!condition) throw new Error(message); };
-        const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const settleRender = async () => {
+          const deadline = performance.now() + 1000;
+          do {
+            check(performance.now() < deadline, 'Stream render must settle');
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+          } while (state.liveStreamRenderTimer !== null);
+        };
         const mode = ${JSON.stringify(mode)};
         const adapter = ${JSON.stringify(adapter)};
         const room = mode === 'room';
@@ -59,7 +105,7 @@ export async function verifyLiveTurnTimers(evaluate) {
           type: 'turn.tool', sessionId, turnId, hostId: 'host-0',
           payload: { label: 'Executing', queued: false },
         });
-        await delay(150);
+        await settleRender();
         check(row === document.querySelector(room ? '[data-live-room-stream-turn-id]' : '[data-live-single-stream]'),
           'Stage change must use the in-place row');
         const timer = row.querySelector('.turn-elapsed.is-live');
@@ -78,7 +124,7 @@ export async function verifyLiveTurnTimers(evaluate) {
         const interval = layoutFixture.liveTurnTimerInterval;
         check(interval !== null, 'A live row must start the ticker');
         // No events, rendering, polling, or manual refresh during this wait.
-        await delay(2100);
+        await advance(2100);
         const after = liveTimer.textContent;
         check(before !== after, 'Live elapsed text must advance without new events');
         check(row.querySelectorAll('.turn-elapsed.is-live').length === 1, 'Ticking must not duplicate timers');
@@ -108,10 +154,17 @@ export async function verifyLiveTurnTimers(evaluate) {
         handleHubEvent({ type: 'turn.done', sessionId, turnId, hostId: 'host-0', payload: {} });
         check(!document.querySelector('[data-turn-started-at]'), 'Done must immediately remove timer nodes');
         check(layoutFixture.liveTurnTimerInterval === null, 'Done must immediately clear interval');
-        await delay(1100);
+        const ticks = await advance(1100);
+        // turn.state can leave a batched render queued past turn.done.
+        await settleRender();
+        check(ticks === undefined || ticks === 0, 'Done must unregister the interval callback');
+        check(layoutFixture.liveTurnTimerInterval === null, 'Done must leave the ticker stopped');
         check(detached.textContent === finalText, 'Finished timer must stop ticking');
         return { before, after };
-      })()`);
+      }`;
+      const evidence = await evaluate(realClock
+        ? `(${exercise})((ms) => new Promise((resolve) => setTimeout(resolve, ms)))`
+        : `(${withIntervalClock})(${exercise})`);
       const seconds = (text) => text.split(':').reduce((total, part) => total * 60 + Number(part), 0);
       assert.ok(seconds(evidence.after) - seconds(evidence.before) >= 2,
         `${adapter}/${mode}: elapsed time must advance by >= 2 seconds in a 2.1s event-free wait.`);
@@ -147,4 +200,5 @@ export async function verifyLiveTurnTimers(evaluate) {
     })()`);
     console.log('[verify-web-mobile] Live timer lifecycle: new turn, inactive snapshot, empty/loading session switches verified.');
   }
+  console.log(`[verify-web-mobile] Live timer checks completed in ${(performance.now() - started).toFixed(0)}ms.`);
 }
