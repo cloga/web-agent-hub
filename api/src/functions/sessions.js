@@ -1353,7 +1353,9 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
     }, persistedMessage, immutableReplyOptions);
-    if (immutableReplyOptions.insertOnly && !matchesRecordedReply(message)) return recordedReplyConflict;
+    if (immutableReplyOptions.insertOnly && message.messageId === messageId && !matchesRecordedReply(message)) {
+      return recordedReplyConflict;
+    }
   } else {
     message = persistedMessage || await store.appendMessage(sessionId, entry, immutableReplyOptions);
     if (immutableReplyOptions.insertOnly && !matchesRecordedReply(message)) return recordedReplyConflict;
