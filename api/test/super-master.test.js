@@ -3783,7 +3783,7 @@ test('chat preferences reject mixed, invalid and non-interactive writes', async 
   assert.equal((await store.getSession('sm')).preferredModel, 'Legacy/Manual');
 });
 
-test('Super Master preferredModel cross-host fallback & capabilityPacks policy validation and prompt injection', async () => {
+test('Super Master preferredModel cross-host preservation & capabilityPacks policy validation and prompt injection', async () => {
   const prevEnv = { ...process.env };
   const nodeCrypto = require('node:crypto');
   process.env.HUB_SESSION_SECRET = 'test-secret-sm-model-caps';
@@ -3813,13 +3813,13 @@ test('Super Master preferredModel cross-host fallback & capabilityPacks policy v
       hostId: 'host-a',
       displayName: 'Host A',
       adapterType: 'copilot-cli',
-      models: ['claude-opus-4.6', 'gpt-5.3-codex'],
+      models: ['fiction-a/amber', 'fiction-a/quartz'],
     });
     await store.upsertHost({
       hostId: 'host-b',
       displayName: 'Host B',
       adapterType: 'dsh',
-      models: ['deepseek-reasoner'],
+      models: ['fiction-b/quartz'],
     });
 
     const cookie = makeAuthCookie('owner');
@@ -3827,36 +3827,34 @@ test('Super Master preferredModel cross-host fallback & capabilityPacks policy v
     // 1. Create Super Master on host-a and set preferredModel supported by host-a
     const createRes = await handleCreateSession(makeReq({
       headers: { cookie },
-      body: { isSuperMaster: true, hostId: 'host-a', preferredModel: 'claude-opus-4.6' },
+      body: { isSuperMaster: true, hostId: 'host-a', preferredModel: 'fiction-a/amber' },
     }));
     assert.equal(createRes.status, 201);
     const smSession = createRes.jsonBody.session;
-    assert.equal(smSession.preferredModel, 'claude-opus-4.6');
+    assert.equal(smSession.preferredModel, 'fiction-a/amber');
 
     // 2. PATCH preferredModel and verify effectiveModel
     const patchRes = await handleUpdateSession(makeReq({
       params: { sessionId: smSession.sessionId },
       headers: { cookie },
-      body: { preferredModel: 'gpt-5.3-codex' },
+      body: { preferredModel: 'fiction-a/quartz' },
     }));
     assert.equal(patchRes.status, 200);
-    assert.equal(patchRes.jsonBody.session.preferredModel, 'gpt-5.3-codex');
-    assert.equal(patchRes.jsonBody.session.effectiveModel, 'gpt-5.3-codex');
+    assert.equal(patchRes.jsonBody.session.preferredModel, 'fiction-a/quartz');
+    assert.equal(patchRes.jsonBody.session.effectiveModel, 'fiction-a/quartz');
     assert.equal(patchRes.jsonBody.session.modelFallbackNotice, '');
 
-    // 3. Switch Super Master host to host-b (does NOT support gpt-5.3-codex):
-    //    must preserve preferredModel, fall back effectiveModel to '', and surface fallback notice
+    // The target preview lists the same short ID from a different provider.
     const switchRes = await handleCreateSession(makeReq({
       headers: { cookie },
       body: { isSuperMaster: true, hostId: 'host-b' },
     }));
     assert.equal(switchRes.status, 200);
     assert.equal(switchRes.jsonBody.session.hostId, 'host-b');
-    assert.equal(switchRes.jsonBody.session.preferredModel, 'gpt-5.3-codex');
+    assert.equal(switchRes.jsonBody.session.preferredModel, 'fiction-a/quartz');
     assert.equal(switchRes.jsonBody.session.effectiveModel, '');
-    assert.match(switchRes.jsonBody.session.modelFallbackNotice, /不支持首选模型/);
+    assert.match(switchRes.jsonBody.session.modelFallbackNotice, /不会替换/);
 
-    // 4. Submit turn on host-b should not pass incompatible model and should report fallback notice
     const turnRes = await handleSubmitTurn(makeReq({
       params: { sessionId: smSession.sessionId },
       headers: { cookie },
@@ -3864,7 +3862,10 @@ test('Super Master preferredModel cross-host fallback & capabilityPacks policy v
     }));
     assert.equal(turnRes.status, 202);
     assert.equal(turnRes.jsonBody.effectiveModel, undefined);
-    assert.match(turnRes.jsonBody.modelFallbackNotice, /不支持首选模型/);
+    assert.equal(turnRes.jsonBody.requestedModel, 'fiction-a/quartz');
+    assert.match(turnRes.jsonBody.modelFallbackNotice, /不会替换/);
+    const pending = await store.listPendingTurns('host-b');
+    assert.equal(pending.find((row) => row.envelope.turnId === turnRes.jsonBody.turnId)?.envelope.payload.model, 'fiction-a/quartz');
 
     // 5. Reject unsafe capabilityPack repo / ref (git option injection)
     const badCapRes = await handleSuperMasterPolicyPut(makeReq({
