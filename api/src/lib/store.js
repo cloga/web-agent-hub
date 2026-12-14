@@ -77,9 +77,9 @@ function sanitizeRecoveryMeta(raw) {
   const interruptedTurnId = sanitizeId(raw.interruptedTurnId);
   const sourceTurnId = sanitizeId(raw.sourceTurnId);
   const sourceMessageId = sanitizeId(raw.sourceMessageId);
-  const reason = ['mid_turn', 'orphan', 'pre_start_retries_exhausted', 'pre_start_auto_retry', 'native_context'].includes(raw.reason)
+  const reason = ['mid_turn', 'orphan', 'pre_start_retries_exhausted', 'pre_start_auto_retry', 'native_context', 'model_pending'].includes(raw.reason)
     ? raw.reason : '';
-  const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(raw.failurePhase) ? raw.failurePhase : '';
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context', 'model_pending'].includes(raw.failurePhase) ? raw.failurePhase : '';
   if (!interruptedTurnId && !reason) return null;
   return {
     ...(interruptedTurnId ? { interruptedTurnId } : {}),
@@ -98,7 +98,7 @@ function sanitizeRecoveryMeta(raw) {
 }
 
 function messageExecutionMeta(message) {
-  const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(message.failurePhase)
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context', 'model_pending'].includes(message.failurePhase)
     ? message.failurePhase : '';
   const recoveryMeta = sanitizeRecoveryMeta(message.recoveryMeta);
   const executionMode = typeof message.executionMode === 'string' && message.executionMode.trim()
@@ -1288,6 +1288,7 @@ class MemoryStore {
       ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
       ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 80) } : {}),
       ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
+      ...(message.selectedModel ? { selectedModel: String(message.selectedModel).slice(0, 129) } : {}),
       ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
       ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
       ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
@@ -3044,6 +3045,7 @@ class AzureStorageStore {
       ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
       ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 80) } : {}),
       ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
+      ...(message.selectedModel ? { selectedModel: String(message.selectedModel).slice(0, 129) } : {}),
       ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
       ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
       ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
