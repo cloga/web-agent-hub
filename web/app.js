@@ -89,8 +89,14 @@
     const rows = new Map();
     for (const raw of [...stream.tools, ...incoming]) {
       const step = normalizeExecutionStep(raw);
-      if (step.ordinal > Math.max(0, totalCount - EXECUTION_TRACE_LIMIT) && step.ordinal <= totalCount
-        && step.revision >= (rows.get(step.ordinal)?.revision || 0)) rows.set(step.ordinal, step);
+      if (step.ordinal > Math.max(0, totalCount - EXECUTION_TRACE_LIMIT) && step.ordinal <= totalCount) {
+        const existing = rows.get(step.ordinal);
+        if (!existing || step.revision >= existing.revision) {
+          rows.set(step.ordinal, existing && existing.at !== null && step.at === null ? { ...step, at: existing.at } : step);
+        } else if (existing.at === null && step.at !== null) {
+          rows.set(step.ordinal, { ...existing, at: step.at });
+        }
+      }
     }
     return {
       traceRevision, totalCount,

@@ -474,3 +474,103 @@ test('completed execution traces attach to owning turn and skip unanchored orpha
   assert.equal(attached[2]._completedExecutionTrace.turnId, 'turn-1');
   assert.equal(attached[4]._liveTurnAnchor.stream.turnId, 'turn-2');
 });
+
+test('identified trace merge preserves known step timestamps across untimed updates and late arrivals without borrowing or fabricating', async () => {
+  const { ToolTrace } = await import('../../adapters/shared/tool-trace.mjs');
+  const { context } = traceFixture();
+
+  // 1. Unit-level merge invariants: equal/newer untimed update & late lower-revision timed update
+  const t1 = Date.parse('2026-12-14T08:00:01.000Z');
+  const t2 = Date.parse('2026-12-14T08:00:05.000Z');
+  let stream = context.appendExecutionStep({ tools: [] }, 'read', {
+    traceRevision: 1, totalCount: 1,
+    step: { ordinal: 1, revision: 1, label: 'read', status: 'running', at: t1 },
+  });
+  // Same-named second call without timestamp must NOT borrow ordinal 1's timestamp
+  stream = context.appendExecutionStep(stream, 'read', {
+    traceRevision: 2, totalCount: 2,
+    step: { ordinal: 2, revision: 2, label: 'read', status: 'running', at: null },
+  });
+  // Equal-revision replay and newer-revision settlement omitting `at` must keep ordinal 1's known `at`
+  stream = context.restoreExecutionTrace(stream, {
+    traceRevision: 3, totalCount: 2,
+    tools: [
+      { ordinal: 1, revision: 1, label: 'read', status: 'running', at: null },
+      { ordinal: 1, revision: 3, label: 'read', status: 'success', durationMs: 400, at: null },
+      { ordinal: 2, revision: 2, label: 'read', status: 'running', at: null },
+    ],
+  });
+  assert.equal(stream.tools[0].at, t1, 'newer untimed revision keeps same-ordinal known timestamp');
+  assert.equal(stream.tools[0].status, 'success');
+  assert.equal(stream.tools[0].durationMs, 400);
+  assert.equal(stream.tools[1].at, null, 'same-named distinct ordinal never borrows timestamp');
+
+  // Higher-revision untimed settlement followed by late lower-revision timed start recovers `at` without rolling back status
+  stream = context.restoreExecutionTrace(stream, {
+    traceRevision: 5, totalCount: 3,
+    tools: [{ ordinal: 3, revision: 5, label: 'grep', status: 'failed', at: null }],
+  });
+  assert.equal(stream.tools[2].at, null);
+  stream = context.appendExecutionStep(stream, 'grep', {
+    traceRevision: 4, totalCount: 3,
+    step: { ordinal: 3, revision: 4, label: 'grep', status: 'running', at: t2 },
+  });
+  assert.equal(stream.tools[2].at, t2, 'late lower-revision event supplies missing timestamp for same ordinal');
+  assert.equal(stream.tools[2].status, 'failed', 'late event must not roll back settled outcome');
+  assert.equal(stream.tools[2].revision, 5, 'late event must not roll back revision');
+
+  // 2. Dual-adapter (DSH epoch-ms + Copilot ISO-string) synthetic live -> snapshot -> reconnect across 106 steps & 3 chat modes
+  const adapters = [
+    { name: 'dsh', formatAt: (ms) => ms },
+    { name: 'copilot', formatAt: (ms) => new Date(ms).toISOString() },
+  ];
+  for (const adapter of adapters) {
+    const trace = new ToolTrace();
+    const baseMs = Date.parse('2026-12-14T09:00:00.000Z');
+    const expectedAt = new Map();
+    let modeStream = { tools: [] };
+    for (let i = 1; i <= 106; i++) {
+      const timed = i % 10 !== 0; // mixed timed + genuinely untimed rows
+      const startMs = baseMs + i * 1000;
+      const step = trace.record({
+        id: `${adapter.name}-call-${i}`,
+        phase: 'start',
+        name: i % 2 === 0 ? 'read' : 'grep',
+        ...(timed ? { at: adapter.formatAt(startMs) } : {}),
+      });
+      expectedAt.set(i, timed ? startMs : null);
+      if (i <= 90) {
+        modeStream = context.appendExecutionStep(modeStream, step.label, { ...trace.summary(), step });
+      }
+      if (i % 3 === 0) {
+        const done = trace.record({
+          id: `${adapter.name}-call-${i}`,
+          phase: 'finish',
+          success: true,
+          ...(timed ? { at: adapter.formatAt(startMs + 250) } : {}),
+        });
+        if (i <= 90 && done) {
+          modeStream = context.appendExecutionStep(modeStream, done.label, { ...trace.summary(), step: done });
+        }
+      }
+    }
+    // Reconnect snapshot delivers the latest 80 steps (ordinals 27..106)
+    const snap = trace.snapshot();
+    assert.equal(snap.totalCount, 106);
+    assert.equal(snap.tools.length, 80);
+    // Simulate a partial/untimed revision update on already-known ordinal 90 alongside fresh steps 91..106
+    const degradedSnap = {
+      ...snap,
+      tools: snap.tools.map((row) => (row.ordinal === 90 ? { ...row, at: null } : row)),
+    };
+    const merged = context.restoreExecutionTrace(modeStream, degradedSnap);
+    assert.equal(merged.totalCount, 106);
+    assert.equal(merged.tools.length, 80);
+    assert.equal(merged.tools[0].ordinal, 27);
+    assert.equal(merged.tools.at(-1).ordinal, 106);
+    for (const row of merged.tools) {
+      assert.equal(row.at, expectedAt.get(row.ordinal),
+        `${adapter.name} ordinal ${row.ordinal} must preserve real timestamp or stay null`);
+    }
+  }
+});
