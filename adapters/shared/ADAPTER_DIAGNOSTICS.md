@@ -220,6 +220,12 @@ only probes the existing CLI configuration; management never changes it.
 Background status probes require `gh auth status --no-refresh` (verified with
 gh 2.107.0). If the installed CLI rejects the flag, authentication stays
 unverified; the adapters do not retry with automatic credential refresh enabled.
+
+Since 2026-12-14, the HTTPS `pushHealth` check shares an 8-second probe of the
+active `github.com` account across workspaces in each adapter process. A timeout
+or other inconclusive result reports `unknown` and is eligible for retry after
+5 seconds; confirmed missing CLI or login reports `warning`.
+
 Remote login uses the [GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)
 without starting the GitHub CLI login command. Register an OAuth app, enable Device
 Flow, and save its public Client ID once in the Owner's **GitHub 多账号治理** settings.

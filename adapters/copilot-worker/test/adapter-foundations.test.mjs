@@ -389,9 +389,9 @@ function mockGitHubHttpsWorkspace(runGh) {
 
 test('workspace gh auth tolerates a 5-second probe and shares the result across workspaces', async (t) => {
   const dirs = [temporary(t), temporary(t), temporary(t)];
-  let calls = 0;
-  const opts = { execFileSyncImpl: mockGitHubHttpsWorkspace((_args, { timeout }) => {
-    calls++;
+  const calls = [];
+  const opts = { execFileSyncImpl: mockGitHubHttpsWorkspace((args, { timeout }) => {
+    calls.push({ args, timeout });
     if (timeout <= 5000) throw Object.assign(new Error('probe timed out'), { code: 'ETIMEDOUT' });
     return ghLoginStatus;
   }) };
@@ -401,7 +401,10 @@ test('workspace gh auth tolerates a 5-second probe and shares the result across 
     assert.equal(result.pushHealth, 'ok');
     assert.equal(result.ghUser, 'example-owner');
   }
-  assert.equal(calls, 1);
+  assert.deepEqual(calls, [{
+    args: ['auth', 'status', '--no-refresh', '--active', '--hostname', 'github.com'],
+    timeout: 8000,
+  }]);
 });
 
 test('workspace gh auth reports transient errors as unknown and retries within seconds', async (t) => {
@@ -427,7 +430,10 @@ test('workspace gh auth reports transient errors as unknown and retries within s
       assert.doesNotMatch(result.pushHealthReason, /未登录|未安装/);
     }
     assert.equal(calls, 1);
-    t.mock.timers.tick(10_000);
+    t.mock.timers.tick(4999);
+    assert.equal((await inspectGitWorkspace(dir, opts)).pushHealth, 'unknown');
+    assert.equal(calls, 1);
+    t.mock.timers.tick(1);
     assert.equal((await inspectGitWorkspace(dir, opts)).pushHealth, 'ok');
     assert.equal(calls, 2);
   }
