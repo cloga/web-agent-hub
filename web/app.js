@@ -9367,7 +9367,7 @@
     const s = String(status || '').toLowerCase();
     if (s === 'ok') return { label: '正常回执', cls: 'is-ok' };
     if (s === 'offline') return { label: '离线', cls: 'is-warn' };
-    if (s === 'mcp_unavailable') return { label: 'MCP 未登录', cls: 'is-warn' };
+    if (s === 'mcp_unavailable') return { label: 'MCP 不可用', cls: 'is-warn' };
     if (s === 'timeout') return { label: '超时未回执', cls: 'is-warn' };
     if (s === 'pending' || s === 'running') return { label: '核查中', cls: 'is-warn' };
     if (s === 'forbidden') return { label: '无权限', cls: 'is-err' };
@@ -9800,9 +9800,15 @@
 
   function findSuperMasterBatchFocus(previousBatch, nextBatch, active) {
     if (!previousBatch?.contains(active) || !nextBatch) return null;
+    const hint = active.closest('[data-source-failure-hint]');
+    if (hint) {
+      return Array.from(nextBatch.querySelectorAll('[data-source-failure-hint]')).find(
+        (button) => button.dataset.sourceFailureHint === hint.dataset.sourceFailureHint,
+      );
+    }
     const jump = active.closest('.sm-jump-btn');
     if (jump) {
-      return Array.from(nextBatch.querySelectorAll('.sm-jump-btn')).find(
+      return Array.from(nextBatch.querySelectorAll('.sm-jump-btn:not([data-source-failure-hint])')).find(
         (button) => button.dataset.sessionTarget === jump.dataset.sessionTarget && button.textContent === jump.textContent,
       );
     }
@@ -9925,10 +9931,14 @@
     if (warnings.length > 0) {
       const warnBox = document.createElement('div');
       warnBox.className = 'sm-warn-box';
-      const missingDesc = warnings
-        .map((u) => `${u.displayName || u.hostId}（${formatSuperMasterSourceStatus(u.status).label}${u.error ? `：${u.error}` : ''}）`)
-        .join('；');
-      warnBox.textContent = `未查全提醒：${missingDesc}`;
+      if (run.requiredMcp) {
+        warnBox.textContent = '核查未完成，原因见各来源回执。';
+      } else {
+        const missingDesc = warnings
+          .map((u) => `${u.displayName || u.hostId}（${formatSuperMasterSourceStatus(u.status).label}${u.error ? `：${u.error}` : ''}）`)
+          .join('；');
+        warnBox.textContent = `未查全提醒：${missingDesc}`;
+      }
       body.appendChild(warnBox);
     }
 
@@ -9969,6 +9979,8 @@
           quoteEl.className = 'sm-source-quote md-body';
           renderMarkdownToElement(quoteEl, answerText, []);
           itemEl.appendChild(quoteEl);
+        } else if (run.requiredMcp && !['ok', 'pending', 'running'].includes(item.status)) {
+          itemEl.appendChild(window.superMasterSourceFailure.render(run, item));
         } else {
           const emptyEl = document.createElement('div');
           emptyEl.className = `sm-source-empty${item.status === 'ok' ? '' : ' is-err'}`;

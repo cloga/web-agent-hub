@@ -1137,6 +1137,12 @@ function settleSuperMasterRun(run) {
   };
 }
 
+function collaborationCardText(summary) {
+  return summary.unavailableCount > 0
+    ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个未返回结果）。`
+    : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`;
+}
+
 async function publishSuperMasterRun(store, run, { createCard = true, context = console } = {}) {
   const summary = buildCollabRunSummary(run);
   const deadline = Date.now() + 2000;
@@ -1154,9 +1160,7 @@ async function publishSuperMasterRun(store, run, { createCard = true, context = 
         role: 'system',
         senderType: 'system',
         senderName: 'Super Master 协作核查',
-        content: summary.unavailableCount > 0
-          ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个离线/未登录/超时）。`
-          : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`,
+        content: collaborationCardText(summary),
         superMasterRun: summary,
       });
     }, deadline),
@@ -1249,11 +1253,13 @@ async function handleSuperMasterAsk(request, context = console) {
     }
 
     if (resolveReadonlyCapability(merged, readonlyFailures.get(targetHostId)).readonlyCapable === false) {
-      results.push(normalizeSuperMasterAskResult({
+      const confirmedUnsupported = resolveReadonlyCapability(merged, null, { explicitOnly: true }).readonlyCapable === false;
+      results.push({ ...normalizeSuperMasterAskResult({
         status: 'failed',
         error: '目标节点不支持只读隔离：需要可用的 Copilot SDK 或 DSH scoped tools 支持，请选择其他节点。',
         checkedAt: nowIso,
-      }, { hostId: targetHostId, displayName: merged.displayName }));
+      }, { hostId: targetHostId, displayName: merged.displayName }),
+      ...(confirmedUnsupported ? { preflightFailure: 'readonly_unsupported' } : {}) });
       continue;
     }
 
@@ -1278,11 +1284,11 @@ async function handleSuperMasterAsk(request, context = console) {
     if (validated.projectRepo || validated.workspaceId) {
       const wsCheck = resolveAskTargetWorkspace(merged, validated);
       if (!wsCheck.ok) {
-        results.push(normalizeSuperMasterAskResult({
+        results.push({ ...normalizeSuperMasterAskResult({
           status: 'failed',
           error: wsCheck.error,
           checkedAt: nowIso,
-        }, { hostId: targetHostId, displayName: merged.displayName }));
+        }, { hostId: targetHostId, displayName: merged.displayName }), preflightFailure: 'workspace_unavailable' });
         continue;
       }
       matchedWorkspace = wsCheck.workspace;
@@ -1489,10 +1495,6 @@ async function handleSuperMasterAsk(request, context = console) {
   }
 
   // Persist a lightweight collaboration card message in the Super Master session and push live update
-  const cardText = summary.unavailableCount > 0
-    ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个离线/未登录/超时）。`
-    : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`;
-
   const notifications = await Promise.allSettled([
     withAskDeadline(() => store.appendMessage(smSession.sessionId, {
       messageId: `smrun_${runId}`,
@@ -1500,7 +1502,7 @@ async function handleSuperMasterAsk(request, context = console) {
       role: 'system',
       senderType: 'system',
       senderName: 'Super Master 协作核查',
-      content: cardText,
+      content: collaborationCardText(summary),
       superMasterRun: summary,
     }), finalizationDeadline),
 
