@@ -1154,7 +1154,7 @@ async function handleListMessages(request) {
   }
   const page = await store.listMessagePage(sessionId, { limit: limitValue === null ? 150 : Number(limitValue), before, after });
   if (!page) return { status: 404, jsonBody: { error: 'Message cursor not found.' } };
-  const rawMessages = page.messages.filter((message) => !isLeadTriageHandbackMessage(message));
+  const rawMessages = page.messages.filter((message) => !isLeadTriageHandbackMessage(message) && !(member && message?.hidden === true));
   const dshFallbackSid = session.kind === 'room'
     ? `hub-${crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 32)}`
     : '';
@@ -1363,6 +1363,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ? Math.round(rawDurationMs)
     : null;
   const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(body.failurePhase) ? body.failurePhase : '';
+  const hasVisibleAssistantPayload = Boolean(String(content || '').trim())
+    || (Array.isArray(body.attachments) && body.attachments.length > 0);
   const entry = {
     messageId: body.messageId,
     turnId: body.turnId,
@@ -1371,7 +1373,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     attachments: Array.isArray(body.attachments) ? body.attachments : [],
     artifacts: Array.isArray(body.artifacts) ? body.artifacts : [],
     toolEvents: Array.isArray(body.toolEvents) ? body.toolEvents : [],
-    ...(body.role === 'assistant' && Number.isSafeInteger(body.toolCallCount)
+    ...(body.role === 'assistant' && hasVisibleAssistantPayload && Number.isSafeInteger(body.toolCallCount)
       && body.toolCallCount >= 0 && body.toolCallCount <= 4096 ? { toolCallCount: body.toolCallCount } : {}),
     ...(durationMs !== null ? { durationMs } : {}),
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
