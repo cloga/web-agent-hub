@@ -1553,8 +1553,21 @@ test('delayed heartbeats cannot replace the bound runtime after handoff or rollb
   const { claim } = await sourceAttemptForTest(ask, store);
   assert.equal(claim.attempt.runtimeId, REPLACEMENT_RUNTIME);
   assert.equal((await sourceHeartbeat(at(2000), undefined)).status, 200);
+  assert.equal((await sourceHeartbeat(at(0), undefined, [])).status, 409);
   assert.equal((await sourceHeartbeat(at(1000), REPLACEMENT_RUNTIME)).status, 409);
   assert.ok(!(await store.listHosts()).find((h) => h.hostId === 'worker').askRuntimeId);
+});
+
+test('a clock-skewed replacement can take over an expired source runtime without reviving the predecessor', async (t) => {
+  const { store } = await createAskFixture(t, ['sm', 'worker']);
+  const start = Date.now() - 3000;
+  const at = (delta) => new Date(start + delta).toISOString();
+  assert.equal((await sourceHeartbeat(at(1000), SOURCE_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(0), REPLACEMENT_RUNTIME)).status, 409);
+  store.hosts.get('worker').lastSeenAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  assert.equal((await sourceHeartbeat(at(0), REPLACEMENT_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(1000), SOURCE_RUNTIME, [])).status, 409);
+  assert.equal((await sourceHeartbeat(at(0), REPLACEMENT_RUNTIME)).status, 200);
 });
 
 test('Azure heartbeat retry rechecks the runtime fence after losing the storage ETag', async () => {

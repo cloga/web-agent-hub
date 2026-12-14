@@ -7,7 +7,7 @@ const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
-const { normalizeHostCapacity } = require('./hostCapacity');
+const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 
 function omitLegacyHostLimits({ maxRecommendedConcurrency, maxConcurrency, maxConcurrentTurns, loadState, ...host }) {
@@ -388,13 +388,17 @@ const MAX_HOST_PAYLOAD_CHARS = 28000;
 // Eight concurrent replies each reserve, stage and promote on the same row.
 const SUPER_MASTER_RUN_CAS_ATTEMPTS = 32;
 
-function isSupersededAskHeartbeat(host, existing) {
-  if (!Object.hasOwn(host, 'askRuntimeId') || !Object.hasOwn(host, 'startedAt')
-    || (!host.askRuntimeId && !existing?.askRuntimeId)) return false;
-  const active = Date.parse(existing?.startedAt);
-  const incoming = Date.parse(host.startedAt);
-  return Number.isFinite(active) && (!Number.isFinite(incoming) || incoming < active
-    || (incoming === active && (host.askRuntimeId || '') !== (existing.askRuntimeId || '')));
+function nextAskRuntimeFence(host, existing, now) {
+  const saved = existing.askRuntimeFenceAt || (existing.askRuntimeId ? existing.startedAt : '') || '';
+  if (!Object.hasOwn(host, 'askRuntimeId') || !Object.hasOwn(host, 'startedAt') || (!host.askRuntimeId && !saved)) return saved;
+  const active = existing.startedAt || '';
+  const incoming = host.startedAt || '';
+  const highWater = active > saved ? active : saved;
+  const sameRuntime = incoming === active && (host.askRuntimeId || '') === (existing.askRuntimeId || '');
+  const expired = Date.parse(existing.lastSeenAt) + HOST_ONLINE_TTL_MS <= now;
+  if (!sameRuntime && !expired && incoming <= highWater) return null;
+  // Keep the high-water mark after a skewed takeover or a legacy rollback.
+  return incoming > highWater ? incoming : highWater;
 }
 
 function materializeAskReplies(run, committedAt) {
@@ -692,13 +696,16 @@ class MemoryStore {
   }
 
   async upsertHost(host) {
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
     const existing = this.hosts.get(host.hostId) || {};
-    if (isSupersededAskHeartbeat(host, existing)) return null;
+    const askRuntimeFenceAt = nextAskRuntimeFence(host, existing, nowMs);
+    if (askRuntimeFenceAt === null) return null;
     const merged = {
       ...existing,
       ...host,
       ...normalizeHostCapacity(host),
+      ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
         ? host.workspaceTree
         : (Array.isArray(existing.workspaceTree) ? existing.workspaceTree : []),
@@ -1813,9 +1820,11 @@ class AzureStorageStore {
     const supportsCas = typeof this.hostsTable?.updateEntity === 'function'
       && typeof this.hostsTable?.createEntity === 'function';
     const buildEntity = (existingPayload) => {
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
       const parsed = existingPayload ? readPersistedHost(existingPayload) : {};
-      if (isSupersededAskHeartbeat(host, parsed)) return null;
+      const askRuntimeFenceAt = nextAskRuntimeFence(host, parsed, nowMs);
+      if (askRuntimeFenceAt === null) return null;
       const workspaceTree = Array.isArray(host.workspaceTree)
         ? host.workspaceTree
         : (Array.isArray(parsed.workspaceTree) ? parsed.workspaceTree : []);
@@ -1860,6 +1869,7 @@ class AzureStorageStore {
         machine: String(Object.hasOwn(host, 'machine') ? (host.machine || '') : (parsed.machine || '')).trim().slice(0, 64),
         startedAt: startedAtSource ? String(startedAtSource).slice(0, 40) : null,
         ...(askRuntimeId ? { askRuntimeId } : {}),
+        ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
         ...(updateStatus ? { updateStatus } : {}),
         lastSeenAt: now,
         updatedAt: now,

@@ -18,10 +18,9 @@ const { normalizeControlPlaneTelemetry } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
-const { normalizeHostCapacity } = require('../lib/hostCapacity');
+const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 
-const ONLINE_TTL_MS = 90 * 1000;
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
 const HEARTBEAT_BG_TIMEOUT_MS = 8 * 1000;
 const heartbeatRuntimeState = new WeakMap();
