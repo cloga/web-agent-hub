@@ -14,7 +14,38 @@ const LEAD_TRIAGE_INCOMPLETE = 'lead_triage_incomplete';
 const LEAD_TRIAGE_CONTINUATION = 'lead_triage_continuation';
 const LEAD_TRIAGE_HANDBACK = 'lead_triage_handback';
 const TRIAGE_DEADLINE_MS = 15 * 60 * 1000;
+const MAX_HOST_RESTART_RECOVERIES = 2;
 const sameOrder = (a, b) => a?.roomId === b?.roomId && a?.workOrderId === b?.workOrderId;
+const HOST_RESTART_EXACT_RE = /(?:⚠️\s*)?宿主机(?:\s*Copilot\s*Worker|\s*进程)?\s*重启[，,]?\s*本轮执行被中断|上一回合因宿主机重启或中断未返回结果|进程重启中断|restarting\s+worker\s+to\s+load\s+updated\s+code/i;
+const HOST_RESTART_ERROR_RE = /宿主机(?:\s*Copilot\s*Worker|\s*进程)?\s*重启|进程重启中断|worker\s+(?:auto-?update\s+)?restart(?:ed|ing)?|host\s+restart(?:ed|ing)?/i;
+
+function isHostRestartInterruption(order, extraText = '') {
+  if (!order || typeof order !== 'object') return false;
+  const appends = Array.isArray(order.appends) ? order.appends.filter(Boolean) : [];
+  const latestAppend = appends.length ? appends[appends.length - 1] : null;
+  const records = latestAppend
+    ? [latestAppend]
+    : [order, ...Object.values(order.nodes || {})].filter(Boolean);
+  for (const record of records) {
+    if (record.interruptionKind === 'host_restart' || record.failureReason === 'host_restart') return true;
+    if (String(record.status || '').toLowerCase() === 'interrupted') return true;
+    const err = String(record.error || '');
+    if (err && (HOST_RESTART_EXACT_RE.test(err) || HOST_RESTART_ERROR_RE.test(err))) return true;
+    const preview = String(record.latestAppendPreview || record.resultPreview || '');
+    if (preview && HOST_RESTART_EXACT_RE.test(preview) && !/\bVERDICT:\s*PASS\b/i.test(preview)) return true;
+    if (['failed', 'error', 'offline'].includes(String(record.status || '').toLowerCase())
+      && preview && HOST_RESTART_ERROR_RE.test(preview)) return true;
+  }
+  const extra = String(extraText || '');
+  if (extra && HOST_RESTART_EXACT_RE.test(extra)) return true;
+  return false;
+}
+
+function triageWakeOrdinal(order) {
+  const attempts = Number.isSafeInteger(order?.triageAttempts) && order.triageAttempts > 0 ? order.triageAttempts : 0;
+  const restarts = Number.isSafeInteger(order?.hostRestartRecoveryAttempts) && order.hostRestartRecoveryAttempts > 0 ? order.hostRestartRecoveryAttempts : 0;
+  return attempts + restarts;
+}
 
 function hasAutonomyExhaustionSignal(order) {
   return !order.escalationTier && (Boolean(order.verifierInfraExhausted)
@@ -65,6 +96,7 @@ function parseLeadTriageDecision(structuredDecision, content) {
 function planLeadTriage(order, {
   failureKey, reason, evidence = reason, downgradedFromEscalated = false,
   checkedControlPlanes = [], attemptedHostIds = [], completedSessionId = '', now = new Date().toISOString(),
+  hostRestartInterrupted = false,
 }) {
   if (order.stoppedAt || order.supersededBy || order.humanResolvedAt || order.pendingHumanApproval
     || order.humanApprovedAt || ['stopped', 'verified'].includes(order.verificationStatus)
@@ -74,6 +106,12 @@ function planLeadTriage(order, {
     && (!entry.workOrderId || (entry.roomId === order.roomId && entry.workOrderId === order.workOrderId)))) return null;
   const maxTriageAttempts = Number.isSafeInteger(order.maxTriageAttempts) && order.maxTriageAttempts > 0 ? order.maxTriageAttempts : 2;
   const attempts = Number.isSafeInteger(order.triageAttempts) && order.triageAttempts > 0 ? order.triageAttempts : 0;
+  const maxHostRestartRecoveries = Number.isSafeInteger(order.maxHostRestartRecoveries) && order.maxHostRestartRecoveries > 0
+    ? order.maxHostRestartRecoveries : MAX_HOST_RESTART_RECOVERIES;
+  const restartAttempts = Number.isSafeInteger(order.hostRestartRecoveryAttempts) && order.hostRestartRecoveryAttempts > 0
+    ? order.hostRestartRecoveryAttempts : 0;
+  const recoverableHostRestart = (hostRestartInterrupted === true || isHostRestartInterruption(order, `${reason || ''}\n${evidence || ''}`))
+    && restartAttempts < maxHostRestartRecoveries;
   const hostIds = [...new Set([
     ...(order.targetHostIds || Object.keys(order.nodes || {})), order.targetHostId, order.verifierHostId, ...attemptedHostIds,
   ].filter(Boolean))];
@@ -83,7 +121,7 @@ function planLeadTriage(order, {
   const completedHistory = completed ? history.map((entry, index) => index === history.length - 1
     ? { ...entry, completedAt: now, completedSessionId, checkedControlPlanes, hostIds: [...new Set([...(entry.hostIds || []), ...hostIds])],
       investigationEvidence: String(evidence).slice(0, 600) } : entry) : history;
-  if (attempts >= maxTriageAttempts) {
+  if (!recoverableHostRestart && attempts >= maxTriageAttempts) {
     const investigations = completedHistory.filter((entry) => entry.completedAt
       && entry.checkedControlPlanes?.length && entry.investigationEvidence);
     if (!completed || investigations.length < maxTriageAttempts) {
@@ -101,10 +139,13 @@ function planLeadTriage(order, {
       ? { ...humanDecisionPatch(meta), triageHistory: completedHistory, verificationEvidence: evidence } : null;
   }
   return {
-    triageState: LEAD_TRIAGE, triageReason: reason, triageAttempts: attempts + 1, maxTriageAttempts,
+    triageState: LEAD_TRIAGE, triageReason: reason,
+    triageAttempts: recoverableHostRestart ? attempts : attempts + 1, maxTriageAttempts,
+    ...(recoverableHostRestart ? { hostRestartRecoveryAttempts: restartAttempts + 1, maxHostRestartRecoveries } : {}),
     lastTriagedAt: now, triageWakeLeaseUntil: 0, triageWakeSessionId: '', triageRecoverySessionId: '', triageHistory: [...completedHistory, {
       roomId: order.roomId, workOrderId: order.workOrderId,
       failureKey, reason, evidence: String(evidence).slice(0, 600), hostIds, checkedControlPlanes, at: now,
+      ...(recoverableHostRestart ? { recoveryKind: 'host_restart' } : {}),
     }],
     ...(downgradedFromEscalated ? { downgradedFromEscalated: true } : {}),
     escalationTier: '', escalationMeta: null, verificationStatus: LEAD_TRIAGE, verificationAlertPending: false,
@@ -132,7 +173,7 @@ function incompleteLeadTriagePatch(reason) {
 async function closeIncompleteLeadTriage(store, order, reason, guard = null) {
   const result = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
     latest.triageState === LEAD_TRIAGE && latest.verificationStatus === LEAD_TRIAGE
-      && latest.triageAttempts === order.triageAttempts && !latest.stoppedAt && !latest.humanResolvedAt
+      && triageWakeOrdinal(latest) === triageWakeOrdinal(order) && !latest.stoppedAt && !latest.humanResolvedAt
       && !latest.supersededBy && !latest.pendingHumanApproval && !latest.pendingApproval
       && latest.escalationTier !== 'needs_human_decision'
       && (!guard || guard(latest))
@@ -159,7 +200,7 @@ async function resolveLeadTriageParent(store, order) {
   return null;
 }
 
-const handbackAttempt = (order) => Number(order.triageAttempts || 1);
+const handbackAttempt = (order) => triageWakeOrdinal(order) || 1;
 const hasHandbackBoundary = (order) => Boolean(order.stoppedAt || order.supersededBy || order.humanResolvedAt
   || order.archivedAt || order.cancelledAt || order.revokedAt || ['cancelled', 'archived', 'superseded'].includes(order.status)
   || order.pendingHumanApproval || order.pendingApproval || order.escalationTier === 'needs_human_decision' || order.status === 'stopped');
@@ -420,7 +461,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   if (!session) return close('工单未绑定拥有分诊授权的有效 Super Master。');
   const accessDenied = '当前 Super Master 无权访问分诊节点或绑定工单。';
   if (!await authorizeRunner(session, order)) return close(accessDenied);
-  const attempt = order.triageAttempts;
+  const attempt = triageWakeOrdinal(order) || 1;
   const sessionId = `sm_triage_${createHash('sha256').update(`${order.roomId}:${order.workOrderId}:${attempt}`).digest('hex').slice(0, 32)}`;
   const turnId = `t_${sessionId}`;
   const now = Date.now();
@@ -428,7 +469,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   const leaseToken = randomUUID();
   const claimed = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
     if (latest.triageState !== LEAD_TRIAGE || latest.verificationStatus !== LEAD_TRIAGE
-      || latest.triageAttempts !== attempt
+      || (triageWakeOrdinal(latest) || 1) !== attempt
       || latest.stoppedAt || latest.humanResolvedAt || latest.supersededBy || latest.pendingHumanApproval
       || latest.triageDeliveredAttempt >= attempt || Number(latest.triageWakeLeaseUntil) > now) return { abort: true };
     const leaseSeq = Number(latest.triageWakeLeaseSeq || 0) + 1;
@@ -448,7 +489,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     latest
     && latest.triageState === LEAD_TRIAGE
     && latest.verificationStatus === LEAD_TRIAGE
-    && latest.triageAttempts === attempt
+    && (triageWakeOrdinal(latest) || 1) === attempt
     && latest.triageWakeSessionId === sessionId
     && latest.triageWakeLeaseUntil === leaseUntil
     && Number(latest.triageWakeLeaseSeq || 0) === leaseSeq
@@ -578,6 +619,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
 
 module.exports = {
   LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS,
+  MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, triageWakeOrdinal, handbackAttempt,
   hasAutonomyExhaustionSignal, parseUnresolvedTriage, parseLeadTriageDecision, leadContinuationAuthorized,
   planLeadTriage, leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, closeIncompleteLeadTriage, canAccessLeadTriage,
   LEAD_TRIAGE_HANDBACK, resolveLeadTriageParent, needsLeadTriageHandback, hasLeadTriageHandbackIntent, handbackIncompleteLeadTriage,

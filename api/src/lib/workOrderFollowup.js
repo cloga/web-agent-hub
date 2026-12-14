@@ -30,6 +30,9 @@ const TERMINAL_FOLLOWUP_STATUSES = new Set([
 
 const FOLLOWUP_MESSAGE_KIND = 'work_order_followup';
 const FOLLOWUP_LEASE_MS = 120 * 1000;
+const FOLLOWUP_HANDBACK_GRACE_MS = FOLLOWUP_LEASE_MS;
+const FOLLOWUP_FALLBACK_BACKOFF_BASE_MS = 2 * 60 * 1000;
+const FOLLOWUP_FALLBACK_BACKOFF_MAX_MS = 15 * 60 * 1000;
 const FOLLOWUP_MISSED_CHECK_MS = 15 * 60 * 1000;
 const FOLLOWUP_COALESCE_WINDOW_MS = 60 * 1000;
 const MAX_FOLLOWUP_WAKE_ATTEMPTS = 3;
@@ -149,11 +152,20 @@ function isOrderStoppedOrSuperseded(order) {
   );
 }
 
-function shouldDeferToLeadTriage(order) {
+function shouldDeferToLeadTriage(order, nowMs = Date.now()) {
   if (!order) return false;
-  return order.triageState === LEAD_TRIAGE
-    || order.verificationStatus === LEAD_TRIAGE
-    || hasLeadTriageHandbackIntent(order);
+  if (order.triageState === LEAD_TRIAGE || order.verificationStatus === LEAD_TRIAGE) return true;
+  if (!hasLeadTriageHandbackIntent(order)) return false;
+  const leaseUntil = Number(order.triageParentHandbackLeaseUntil || 0);
+  if (leaseUntil > nowMs) return true;
+  if (leaseUntil > 0) return false;
+  const anchorMs = Date.parse(order.lastTriagedAt || order.updatedAt || order.createdAt || '') || 0;
+  return Boolean(anchorMs && nowMs < anchorMs + FOLLOWUP_HANDBACK_GRACE_MS);
+}
+
+function computeFallbackBackoffMs(attempts = 0) {
+  const exp = Math.max(0, Number(attempts) || 0);
+  return Math.min(FOLLOWUP_FALLBACK_BACKOFF_MAX_MS, FOLLOWUP_FALLBACK_BACKOFF_BASE_MS * (2 ** exp));
 }
 
 function isOrderTerminal(order) {
@@ -165,10 +177,10 @@ function isOrderTerminal(order) {
   return Boolean(order.status);
 }
 
-function evaluateAuthoritativeTrigger(order, hook) {
+function evaluateAuthoritativeTrigger(order, hook, nowMs = Date.now()) {
   if (!order || !hook || TERMINAL_FOLLOWUP_STATUSES.has(hook.status)) return null;
   if (isOrderStoppedOrSuperseded(order)) return { cancel: true, reason: 'work_order_stopped_or_superseded' };
-  if (shouldDeferToLeadTriage(order)) return null;
+  if (shouldDeferToLeadTriage(order, nowMs)) return null;
 
   const dk = deliveryKeyOf(order);
   if (order.verificationStatus === 'verified') {
@@ -199,7 +211,7 @@ function evaluateAuthoritativeTrigger(order, hook) {
       eventKey: `escalated:${order.verificationStatus || 'human'}:${dk}`,
     };
   }
-  if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !hasLeadTriageHandbackIntent(order)) {
+  if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !shouldDeferToLeadTriage(order, nowMs)) {
     return {
       trigger: 'triage_incomplete_handback',
       preconditionSatisfied: false,
@@ -283,7 +295,7 @@ function buildInitialFollowupHook(order, spec, {
     prMergedEvidence: null,
     auditTrail: [{ state: FOLLOWUP_STATUSES.REGISTERED, at: nowIso, reason: 'explicit_registration' }],
   };
-  const immediate = evaluateAuthoritativeTrigger(order, base);
+  const immediate = evaluateAuthoritativeTrigger(order, base, nowMs);
   if (immediate && !immediate.cancel) {
     base.status = FOLLOWUP_STATUSES.WAKE_PENDING;
     base.wakeQueuedAtMs = nowMs;
@@ -656,13 +668,13 @@ async function markFollowupWakePending(store, roomId, workOrderId, { trigger = '
       };
       return { patch: { followupHook: cancelled }, result: { triggered: false, followup: cancelled } };
     }
-    if (shouldDeferToLeadTriage(latest)) {
+    if (shouldDeferToLeadTriage(latest, nowMs)) {
       return { abort: true, result: { triggered: false, deferredToTriage: true, followup: prev } };
     }
     const evaluated = evaluateAuthoritativeTrigger(latest, {
       ...prev,
       ...(prMergedEvidence ? { prMergedEvidence } : {}),
-    });
+    }, nowMs);
     if (!isRecovery) {
       if (!evaluated) {
         return { abort: true, result: { triggered: false, followup: prev } };
@@ -748,7 +760,8 @@ async function wakeWorkOrderFollowup({
   if (isOrderStoppedOrSuperseded(latest)) {
     return (await cancelWorkOrderFollowup(store, roomId, workOrderId, { reason: 'work_order_stopped_or_superseded' })).workOrder;
   }
-  if (shouldDeferToLeadTriage(latest)) return latest;
+  if (shouldDeferToLeadTriage(latest, nowMs)) return latest;
+  if (Number(hook.fallbackBackoffUntil || 0) > nowMs) return latest;
 
   const maxAttempts = Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
   if (Number(hook.wakeAttempts || 0) >= maxAttempts) {
@@ -774,8 +787,9 @@ async function wakeWorkOrderFollowup({
   const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
     const curHook = current.followupHook;
     if (!curHook || curHook.status !== FOLLOWUP_STATUSES.WAKE_PENDING
-      || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current)
+      || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current, nowMs)
       || Number(curHook.wakeLeaseUntil || 0) > nowMs
+      || Number(curHook.fallbackBackoffUntil || 0) > nowMs
       || Number(curHook.wakeAttempts || 0) >= maxAttempts) {
       return { abort: true };
     }
@@ -797,7 +811,8 @@ async function wakeWorkOrderFollowup({
 
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
-    if (!ownsLease(current) || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current)
+    const effectiveNowMs = nowMs + Math.max(0, Date.now() - leaseStartedAt);
+    if (!ownsLease(current) || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current, effectiveNowMs)
       || (Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     const resolved = await resolveFollowupOwnerSession(store, current);
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
@@ -812,6 +827,7 @@ async function wakeWorkOrderFollowup({
       status: FOLLOWUP_STATUSES.ENQUEUED,
       wakeAttempts: nextAttempt,
       wakeLeaseUntil: 0,
+      fallbackBackoffUntil: 0,
       wakeTurnId: turnId,
       wakeMessageId: messageId,
       wakeSessionId: parent.sessionId,
@@ -941,9 +957,19 @@ async function wakeWorkOrderFollowup({
   }, { waitMs: 5000 });
 
   if (delivered?.result) return delivered.workOrder;
-  const released = await store.mutateWorkOrder(roomId, workOrderId, (current) => (
-    ownsLease(current) ? { patch: { followupHook: { ...current.followupHook, wakeLeaseUntil: 0 } } } : { abort: true }
-  ));
+  const released = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
+    if (!ownsLease(current)) return { abort: true };
+    const backoffMs = computeFallbackBackoffMs(current.followupHook.wakeAttempts || 0);
+    return {
+      patch: {
+        followupHook: {
+          ...current.followupHook,
+          wakeLeaseUntil: 0,
+          fallbackBackoffUntil: nowMs + backoffMs,
+        },
+      },
+    };
+  });
   return released.workOrder;
 }
 
@@ -997,7 +1023,7 @@ async function reconcileWorkOrderFollowup({
   if (isOrderStoppedOrSuperseded(order)) {
     return (await cancelWorkOrderFollowup(store, order.roomId, order.workOrderId, { reason: 'work_order_stopped_or_superseded' })).workOrder;
   }
-  if (shouldDeferToLeadTriage(order)) return order;
+  if (shouldDeferToLeadTriage(order, nowMs)) return order;
 
   // Re-drive PR-merged follow-up when A already finished & verified while PR was Draft/OPEN,
   // and PR later transitions to MERGED with no second terminal event on A.
@@ -1024,7 +1050,7 @@ async function reconcileWorkOrderFollowup({
   }
 
   if (hook.status === FOLLOWUP_STATUSES.REGISTERED) {
-    const evaluated = evaluateAuthoritativeTrigger(order, hook);
+    const evaluated = evaluateAuthoritativeTrigger(order, hook, nowMs);
     if (!evaluated) return order;
     if (evaluated.cancel) {
       return (await cancelWorkOrderFollowup(store, order.roomId, order.workOrderId, { reason: evaluated.reason })).workOrder;
@@ -1033,13 +1059,14 @@ async function reconcileWorkOrderFollowup({
       trigger: evaluated.trigger,
       eventKey: evaluated.eventKey,
       reason: evaluated.reason,
+      nowMs,
     });
     if (!marked.triggered) return marked.workOrder;
     return wakeWorkOrderFollowup({ store, order: marked.workOrder, dispatch, authorizeRunner, buildRunnerContext, nowMs });
   }
 
   if (hook.status === FOLLOWUP_STATUSES.WAKE_PENDING) {
-    if (Number(hook.wakeLeaseUntil || 0) > nowMs) return order;
+    if (Number(hook.wakeLeaseUntil || 0) > nowMs || Number(hook.fallbackBackoffUntil || 0) > nowMs) return order;
     return wakeWorkOrderFollowup({ store, order, dispatch, authorizeRunner, buildRunnerContext, nowMs });
   }
 

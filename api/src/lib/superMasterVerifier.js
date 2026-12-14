@@ -10,7 +10,7 @@ const {
   escapeXmlText,
 } = require('./superMaster');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
-const { LEAD_TRIAGE, planLeadTriage, leadTriageFailureKey } = require('./leadTriage');
+const { LEAD_TRIAGE, MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, planLeadTriage, leadTriageFailureKey } = require('./leadTriage');
 const { buildDecisionBrief } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const {
@@ -159,6 +159,15 @@ function deliveryText(workOrder) {
     || workOrder.resultPreview || workOrder.summary || '').slice(0, 12000);
 }
 
+const PREMATURE_CRITIC_WAIT_RE = /(?:正在等待(?:后台)?(?:独立\s*)?Critic|已(?:启动|派发)后台(?:独立\s*)?Critic[^\n]{0,40}(?:等待|运行中|进行中|返回)|后台(?:独立\s*)?Critic\s*(?:运行中|进行中|审[查核]中|尚未返回)|waiting\s+for\s+(?:the\s+)?background\s+(?:independent\s+)?critic|background\s+(?:independent\s+)?critic\s+(?:is\s+)?(?:still\s+)?(?:running|in\s+progress|pending))/i;
+
+function detectPrematureBackgroundCriticHandoff(text = '') {
+  const raw = String(text || '');
+  if (!raw) return false;
+  if (/\bVERDICT:\s*(?:PASS|BLOCK)\b/i.test(raw)) return false;
+  return PREMATURE_CRITIC_WAIT_RE.test(raw);
+}
+
 function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.verificationHostSnapshot || [] } = {}) {
   const text = deliveryText(workOrder);
   const structured = structuredDeliveryEvidence(workOrder);
@@ -277,6 +286,14 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   ].filter(Boolean);
   if (deliveryErrors.length) blockers.push(`Delivery reports an error: ${deliveryErrors.join('; ').slice(0, 500)}`);
   if (/\[WORK_ORDER_BLOCKED\]/i.test(text)) blockers.push('Delivery explicitly reports [WORK_ORDER_BLOCKED].');
+  const hostRestartInterrupted = isHostRestartInterruption(workOrder);
+  if (hostRestartInterrupted) {
+    blockers.push('Execution was interrupted by a host/worker restart and requires bounded automatic resume.');
+  }
+  const prematureBackgroundCriticHandoff = detectPrematureBackgroundCriticHandoff(text);
+  if (prematureBackgroundCriticHandoff) {
+    blockers.push('Delivery ended prematurely while waiting for a background Critic review without a final VERDICT; wait synchronously for Critic completion before delivering.');
+  }
   if (/(?:^|\n)\s*(?:error:|fatal:|FAIL\b)|\b[1-9]\d*\s+(?:tests?\s+)?failed\b|测试失败/i.test(text)) {
     blockers.push('Delivery contains an explicit error or failing test result.');
   }
@@ -295,6 +312,9 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   const hasHardGateBlocker = blockers.some((b) => /CI check\b|Structured CI status|Structured test evidence|Delivery reports an error|explicit error or failing test|测试失败|门禁(?:失败|故障)|ACL/i.test(String(b || '')));
   return {
     passed, inFlight, warnings, blockers, detectedAnchors,
+    hostRestartInterrupted,
+    ...(hostRestartInterrupted ? { recoveryClass: 'host_restart_recoverable' } : {}),
+    prematureBackgroundCriticHandoff,
     evaluatedAt: new Date().toISOString(),
     deliveryKey: currentDeliveryKey,
     diagnosticOnly: !passed && !hasHardGateBlocker,
@@ -570,6 +590,51 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     const runId = recovering ? latest.verificationRunId : sanitizeId(`sm_verify_${semanticId}${suffix}`);
     const bypassStage1ForEligibleBottleneck = isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy });
     if (!offlineExecution && !precheck.passed && !bypassStage1ForEligibleBottleneck) {
+      if (precheck.hostRestartInterrupted) {
+        const prevRestart = latest.hostRestartRecovery || {};
+        const maxRestarts = Number.isSafeInteger(prevRestart.maxCount) && prevRestart.maxCount > 0
+          ? prevRestart.maxCount : MAX_HOST_RESTART_RECOVERIES;
+        const restartCount = Number.isSafeInteger(prevRestart.count) && prevRestart.count > 0 ? prevRestart.count : 0;
+        if (restartCount < maxRestarts) {
+          const resumeEvidence = '[Host Restart Recoverable] 宿主机/Worker 重启导致本轮执行中断（不计入验收驳回与分诊额度）。请先核查已有 worktree、commit、PR 与测试进展，避免重复操作，继续完成剩余步骤并交付完整可核验证据。';
+          return {
+            patch: {
+              ...(pivotRoot.workOrderId !== workOrder.workOrderId || pivotRoot.roomId !== roomId
+                ? { boundedPivot: pivotRoot.boundedPivot || { count: 0 } } : {}),
+              verificationDeliveryKey: deliveryKey,
+              verificationRunAttempt: ordinal,
+              verificationRunId: runId,
+              verifierSessionId: '',
+              verifierHostId: '',
+              verifierHostName: '',
+              verificationStartedAt: now,
+              verificationLeaseUntil: '',
+              verificationDeadlineAt: '',
+              verificationPrecheck: precheck,
+              verificationHostSnapshot: hostSnapshot,
+              stage1ShortCircuited: true,
+              verificationAttempts: Number(latest.verificationAttempts || 0),
+              verificationEvidence: resumeEvidence,
+              verifiedAt: now,
+              ...resetHumanDecisionState(),
+              headSha: precheck.headSha,
+              hostRestartRecovery: { count: restartCount + 1, maxCount: maxRestarts, lastAt: now, lastDeliveryKey: deliveryKey },
+              verificationStatus: 'rejected',
+              verificationAlertPending: false,
+              verificationReworkPending: true,
+              verificationReworkRunId: runId,
+              verificationReworkAppendId: sanitizeId(`app_${runId}`),
+              verificationReworkTurnId: sanitizeId(`tr_${runId}`),
+              verificationReworkEvidence: resumeEvidence,
+              verificationHistory: [...(latest.verificationHistory || []), {
+                verdict: 'rejected', evidence: resumeEvidence.slice(0, 600), attempt: Number(latest.verificationAttempts || 0),
+                verificationRunId: runId, at: now, isolatedVerifier: false, stage1ShortCircuit: true, recoveryClass: 'host_restart_recoverable',
+              }].slice(-4),
+            },
+            result: { claimed: true, stage1ShortCircuited: true, hostRestartRecovered: true },
+          };
+        }
+      }
       const nextAttempts = Number(latest.verificationAttempts || 0) + 1;
       const evidence = `[Stage-1 Precheck Blocked] ${precheck.shortCircuitReason || precheck.blockers.join(' ')}`.slice(0, 2000);
       const circuitBroken = nextAttempts >= MAX_VERIFICATION_REJECTIONS;
@@ -1122,7 +1187,7 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
 
 module.exports = {
   VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, normalizePrReadyEvidence, evaluatePremergeFindings,
-  buildVerifierSystemPrompt, deliveryText, runStage1DeterministicPrecheck,
+  buildVerifierSystemPrompt, deliveryText, detectPrematureBackgroundCriticHandoff, runStage1DeterministicPrecheck,
   resolveIncrementalReviewBaseline, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,
   selectMergeHost, planHostPrMerge, dispatchHostPrMerge, recordHostPrMergeResult,
