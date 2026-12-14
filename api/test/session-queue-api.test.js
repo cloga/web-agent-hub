@@ -75,7 +75,15 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const a = starts().at(-1);
     assert.equal(a.payload.turnProfile, 'super_master_interactive');
     assert.equal((await handleSessionQueue(request({ body: { prompt: 'B', clientItemId: 'b' } }))).status, 201);
-    assert.equal((await handleSessionQueue(request({ body: { prompt: 'C', clientItemId: 'c' } }))).status, 201);
+    const steer = await send({ prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', reasoningEffort: 'high' });
+    assert.equal(steer.status, 202);
+    assert.equal(steer.jsonBody.queued, true);
+    const session = await store.getSession('s');
+    assert.deepEqual(session.queuedTurns.map((item) => item.prompt), ['B', 'C']);
+    assert.deepEqual(Object.keys(session.queueActiveTurns), [a.turnId]);
+    const queuedSteer = await handleSessionQueue(request({ itemId: session.queuedTurns[1].id }), { operation: 'STEER' });
+    assert.equal(queuedSteer.status, 202);
+    assert.deepEqual(queuedSteer.jsonBody.queuedTurns.map((item) => item.prompt), ['B', 'C']);
     assert.equal(starts().length, 2);
 
     await store.upsertHost({
@@ -99,11 +107,15 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
 
     assert.equal((await finish(a)).status, 201);
     const b = starts().at(-1);
+    await recoverHostQueues(store, 'home-pc', { idle: true });
     assert.equal(b.payload.turnProfile, 'super_master_interactive');
     assert.match(b.payload.prompt, /\n?B$/);
     assert.equal((await finish(b)).status, 201);
     const c = starts().at(-1);
     assert.equal(c.payload.turnProfile, 'super_master_interactive');
+    assert.equal(c.payload.deliveryMode, 'normal');
+    assert.equal(c.payload.reasoningEffort, 'high');
+    assert.equal((await store.getSession('s')).queueActiveTurns[c.turnId].parentTurnIds, undefined);
     assert.match(c.payload.prompt, /\n?C$/);
     assert.equal((await finish(c)).status, 201);
     assert.equal(starts().length, 5);

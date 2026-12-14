@@ -46,7 +46,7 @@ const {
   readWorkOrderContinuation,
   loadBoundedPivotRoot,
   isWorkOrderTimeout,
-  superMasterRunnerPayload, advanceHostWatermark, runnerEpoch, isOrdinarySuperMaster,
+  superMasterRunnerPayload, advanceHostWatermark, runnerEpoch, isOrdinarySuperMaster, isInteractiveSuperMasterSession,
   selectSuperMasterHost,
   resolveReadonlyCapability,
 } = require('../lib/superMaster');
@@ -2243,6 +2243,13 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   if (body.deliveryMode === 'queue') {
     return require('./sessionQueue').enqueueSessionTurn(request, body);
   }
+  if (isInteractiveSuperMasterSession(session) && String(body.deliveryMode || '').toLowerCase() === 'steer') {
+    return require('./sessionQueue').enqueueSessionTurn(request, {
+      ...body,
+      clientItemId: body.clientItemId ?? crypto.randomUUID(),
+      replyTo: body.replyToMessageId ? { messageId: sanitizeId(body.replyToMessageId) } : null,
+    });
+  }
   if (session.isSuperMaster) {
     return submitTurnForMember(store, session, member, body, { queueIngress: true });
   }
@@ -2874,7 +2881,7 @@ async function submitDirectTurn({
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,
         ...superMasterRunnerPayload(session),
-        ...(isOrdinarySuperMaster(session) && !session.workOrderId
+        ...(isInteractiveSuperMasterSession(session)
           ? { turnProfile: 'super_master_interactive' } : {}),
         reportFailureToHub: true,
         sourceMessageId: userMessage.messageId,

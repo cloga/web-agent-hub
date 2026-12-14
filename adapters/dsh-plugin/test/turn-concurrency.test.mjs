@@ -298,14 +298,22 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
   };
   let idle;
   let turnNumber = 0;
+  let publishing = false;
   const pending = new Set(['unrelated']);
   const agent = {
     ctx: { tools }, session: { id: 'native' },
-    inbox: { remove: (id) => pending.delete(id) },
+    inbox: { remove: (id) => {
+      if (publishing) throw new Error('session append cannot reenter during publication');
+      return pending.delete(id);
+    } },
     followup(message) {
       const { content } = message;
       const turn = ++turnNumber;
-      const sessionEvent = (type, data) => emit('session/event', agent.session, { type, data });
+      const sessionEvent = (type, data) => {
+        publishing = true;
+        try { emit('session/event', agent.session, { type, data }); }
+        finally { publishing = false; }
+      };
       const stream = (frame) => emit('agent/assistant-stream', { agent, frame });
       let claimed = false;
       const claim = () => {
@@ -328,16 +336,17 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
           stream({ type: 'chunk', attemptId: `other-${turn}`, chunk: { type: 'text-delta', text: 'STALE' } });
           stream({ type: 'chunk', attemptId: `here-${turn}`, chunk: { type: 'text-delta', text: `Answer ${turn}` } });
         },
-        finish() {
+        finish(resolveIdle = true) {
           sessionEvent('turn/end', { turn, reason: { kind: 'completed' } });
-          resolve();
+          if (resolveIdle !== false) resolve();
         },
-        failUnadmitted(kind) {
+        async failUnadmitted(kind) {
           pending.add(message.id);
           sessionEvent('turn/end', { turn, reason: { kind } });
-          resolve();
+          await Promise.resolve();
           return [...pending];
         },
+        pending: () => [...pending],
       }));
     },
     whenIdle: () => idle,
@@ -461,19 +470,61 @@ for (const cancel of [false, true]) {
       isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive', reportFailureToHub: true,
     });
     await until(() => !!turn);
-    t.after(() => turn.finish());
-    turn.claim();
-    if (cancel) {
-      await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: 'room', turnId: 'unadmitted', payload: {} });
-      await until(() => cancellations.length === 1);
-      assert.deepEqual(cancellations, [[{ kind: 'user' }, { keepInbox: true }]]);
+    try {
+      turn.claim();
+      if (cancel) {
+        await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: 'room', turnId: 'unadmitted', payload: {} });
+        await until(() => cancellations.length === 1);
+        assert.deepEqual(cancellations, [[{ kind: 'user' }, { keepInbox: true }]]);
+      }
+      assert.deepEqual(await turn.failUnadmitted(cancel ? 'aborted' : 'error'), ['unrelated']);
+      await until(() => !h.bridge.hasActiveWork());
+    } finally {
+      turn.finish();
+      await active;
     }
-    assert.deepEqual(turn.failUnadmitted(cancel ? 'aborted' : 'error'), ['unrelated']);
-    await active;
     assert.equal(h.events.filter((e) => e.type === 'turn.done').length, 0);
     assert.equal(h.events.filter((e) => e.type === 'turn.error').length, 1);
   });
 }
+
+test('DSH cancels only the pending Hub prompt and does not wait for unrelated native work', async (t) => {
+  let turn;
+  const cancellations = [];
+  const runner = interactiveRunner('dsh', (value) => { turn = value; }, (...args) => cancellations.push(args));
+  const h = harness(t, 'dsh', { runner });
+  const active = h.start('pending', '', {
+    isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive', reportFailureToHub: true,
+  });
+  await until(() => !!turn);
+  try {
+    await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: 'room', turnId: 'pending', payload: {} });
+    await until(() => !h.bridge.hasActiveWork());
+  } finally {
+    turn.finish();
+    await active;
+  }
+  assert.deepEqual(turn.pending(), ['unrelated']);
+  assert.deepEqual(cancellations, []);
+});
+
+test('DSH settles its admitted Hub turn without waiting for later native work', async (t) => {
+  let turn;
+  const h = harness(t, 'dsh', { runner: interactiveRunner('dsh', (value) => { turn = value; }) });
+  const active = h.start('admitted', '', {
+    isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive',
+  });
+  await until(() => !!turn);
+  try {
+    turn.admit();
+    turn.finish(false);
+    await until(() => !h.bridge.hasActiveWork());
+  } finally {
+    turn.finish();
+    await active;
+  }
+  assert.equal(h.events.filter((e) => e.type === 'turn.done').length, 1);
+});
 
 for (const pending of [false, true]) {
   test(`a runtime failure after soft wrap reports a ${pending ? 'pending' : 'failed'} handoff as unconfirmed`, async (t) => {

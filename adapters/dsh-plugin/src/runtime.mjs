@@ -779,12 +779,14 @@ export function createCordisRunner(ctx) {
         let ownNativeTurn;
         let ownAttemptId;
         let nativeEnded = false;
+        const nativeSettlement = interactiveWrap ? Promise.withResolvers() : null;
         const removePendingPrompt = () => {
-          if (!submittedPromptId || ownNativeTurn !== undefined) return;
+          if (!submittedPromptId || ownNativeTurn !== undefined) return false;
           try {
-            agent.inbox.remove(submittedPromptId);
+            return agent.inbox.remove(submittedPromptId);
           } catch (error) {
             turnError = new Error('DSH could not remove the unadmitted interactive prompt.', { cause: error });
+            return false;
           }
         };
         const unsubClaim = interactiveWrap ? ctx.on('agent/inbox/claimed', ({ agent: evAgent, message, turn } = {}) => {
@@ -829,8 +831,11 @@ export function createCordisRunner(ctx) {
             if (event.type === 'turn/end' && claimedNativeTurn !== undefined && event.data?.turn === claimedNativeTurn
               && ownNativeTurn === undefined) {
               nativeEnded = true;
-              // The driver returns unopened claims before this event, then may wake again.
-              removePendingPrompt();
+              // Remove returned claims after publication unwinds, before the driver can wake again.
+              queueMicrotask(() => {
+                removePendingPrompt();
+                nativeSettlement.resolve();
+              });
             }
             if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
           }
@@ -868,6 +873,7 @@ export function createCordisRunner(ctx) {
             if (['aborted', 'blocked', 'error'].includes(reason.kind)) {
               turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
             }
+            nativeSettlement?.resolve();
           }
         });
 
@@ -877,20 +883,23 @@ export function createCordisRunner(ctx) {
           turnError = error instanceof Error ? error : new Error(String(error || 'DSH agent error'));
         });
 
+        let nativeCancelRequested = false;
         const onAbort = () => {
-          if (interactiveWrap && nativeEnded) return;
-          if (interactiveWrap && claimedNativeTurn === undefined && ownNativeTurn === undefined) {
-            removePendingPrompt();
-            return;
-          }
-          if (typeof agent.cancel === 'function') {
-            Promise.resolve().then(() => {
-              if (!interactiveWrap) return agent.cancel({ kind: 'user' });
-              if (!nativeEnded) return agent.cancel({ kind: 'user' }, { keepInbox: true });
-            }).catch(() => {
-              console.warn('[dsh-web-agent-hub] Failed to cancel DSH agent turn.');
-            });
-          }
+          Promise.resolve().then(() => {
+            if (!interactiveWrap) return agent.cancel?.({ kind: 'user' });
+            if (nativeEnded) return;
+            const target = ownNativeTurn ?? claimedNativeTurn;
+            if (target === undefined) {
+              if (!submittedPromptId || removePendingPrompt()) nativeSettlement.resolve();
+              return;
+            }
+            if (openNativeTurn === target && !nativeCancelRequested) {
+              nativeCancelRequested = true;
+              return agent.cancel({ kind: 'user' }, { keepInbox: true });
+            }
+          }).catch(() => {
+            console.warn('[dsh-web-agent-hub] Failed to cancel DSH agent turn.');
+          });
         };
         const activeTurn = { sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools };
         try {
@@ -942,8 +951,9 @@ export function createCordisRunner(ctx) {
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
           if (interactiveWrap) {
-            if (typeof agent.inbox?.remove !== 'function' || typeof agent.whenIdle !== 'function') {
-              throw new Error('DSH interactive turns require targeted inbox removal and native settlement. Update DSH before retrying.');
+            if (typeof agent.inbox?.remove !== 'function' || typeof agent.whenIdle !== 'function'
+              || typeof agent.cancel !== 'function') {
+              throw new Error('DSH interactive turns require targeted inbox removal, cancellation, and native settlement. Update DSH before retrying.');
             }
             signal.throwIfAborted();
             submittedPromptId = message.id;
@@ -963,12 +973,15 @@ export function createCordisRunner(ctx) {
               askIdle = Promise.resolve(agent.whenIdle());
               await withAbortSignal(() => askIdle, signal);
               recordAskIdle();
+            } else if (nativeSettlement) {
+              // Agent idle can include unrelated work; wait for this prompt's safe terminal boundary instead.
+              await Promise.race([nativeSettlement.promise, Promise.resolve().then(() => agent.whenIdle())]);
             } else {
               await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
             }
           }
           interactiveWrap?.stop();
-          if (interactiveWrap && !nativeEnded) removePendingPrompt();
+          if (interactiveWrap && !nativeEnded && !signal.aborted) removePendingPrompt();
           if (interactiveWrap && turnError) throw turnError;
           if (signal.aborted) throw new Error('DSH turn cancelled.');
           if (interactiveWrap && ownNativeTurn === undefined) throw new Error('DSH did not confirm admission of the interactive prompt.');

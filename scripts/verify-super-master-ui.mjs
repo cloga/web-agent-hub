@@ -223,6 +223,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     const archived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: 'sm-ui-new' };
     const next = { ...old, sessionId: 'sm-ui-new', previousSessionId: old.sessionId, hostId: 'host-1',
       superMasterRetiredTurns: [{ hostId: 'host-0', turnId: 'ui-auto-turn' }] };
+    const steerSession = { ...old, sessionId: 'sm-ui-steer-' + Math.random().toString(36).slice(2) };
     const compacted = { ...old, runnerEpoch: 2 };
     const compactMessage = { messageId: 'compact-ui', role: 'system', content: 'Compacted in place',
       compactMeta: { runnerEpoch: 2 } };
@@ -251,6 +252,15 @@ export async function verifySuperMasterUi(evaluate, viewport) {
           return { session: compacted, previousSession: old, notice: 'Context compacted', message: compactMessage };
         }
         if (path.endsWith('/turns')) {
+          if (mode === 'queued-steer') {
+            check(JSON.parse(options.body).deliveryMode === 'steer', 'steer uses the ordinary turn endpoint');
+            const snapshot = { sessionId: steerSession.sessionId, queueVersion: 1, queuedTurns: [
+              { id: 'existing', prompt: 'Earlier queued instruction' },
+              { id: 'steered', prompt: 'Queue behind the earlier instruction' },
+            ] };
+            app.serverQueue.accept(snapshot);
+            return { ...snapshot, queued: true };
+          }
           turnEntered = true;
           if (mode === 'auto-defer') await new Promise((resolve) => { release = resolve; });
           return {
@@ -407,8 +417,17 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       await app.openSuperMasterPolicyModal();
       history.value = 'sm-ui-history'; history.dispatchEvent(new Event('change'));
       check(selected === 'sm-ui-history', 'history selector opens the legacy archived session');
-      state.sessions = [old]; state.activeSessionId = old.sessionId; state.messages = [];
+      state.sessions = [steerSession]; state.activeSessionId = steerSession.sessionId; state.messages = [];
       state.queuedTurns = []; input.value = '';
+      mode = 'queued-steer';
+      state.sessionStreams.set(steerSession.sessionId, { turnId: 'running', text: 'Current answer', tool: 'Investigating', tools: [] });
+      state.streamingTurnId = 'running';
+      await app.dispatchTurn({ prompt: 'Queue behind the earlier instruction', deliveryMode: 'steer' });
+      check(state.queuedTurns.map((item) => item.id).join(',') === 'existing,steered', 'queued steer remains FIFO');
+      check(state.messages.length === 0 && state.sessionStreams.get(steerSession.sessionId)?.tool === 'Investigating',
+        'queue acceptance does not fabricate a user message or injected steer progress');
+      state.sessionStreams.clear(); state.streamingTurnId = null; state.queuedTurns = [];
+      state.sessions = [old]; state.activeSessionId = old.sessionId;
       mode = 'auto-defer';
       const sending = app.dispatchTurn({ prompt: 'Automatic phase instruction' });
       for (let i = 0; !turnEntered && i < 10; i++) await Promise.resolve();
