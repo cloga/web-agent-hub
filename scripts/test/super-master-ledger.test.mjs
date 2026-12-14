@@ -411,6 +411,27 @@ test('returning to the latest page restores unpublished runs without claiming ad
   assert.equal(refreshed.find((item) => item.messageId === stored.messageId)._unplacedCollab, undefined);
 });
 
+test('a rebroadcast updates a known older receipt without appending it to the latest group', () => {
+  const { context: c } = fixture();
+  load(c, 'mergePendingSuperMasterRuns', 'mergeVisibleMessages', 'mergePagedMessages', 'mergeSuperMasterRunMessage',
+    'preferSuperMasterRun', 'isSameMessage', 'getMessageTimestampMs');
+  const older = { role: 'system', messageId: 'smrun_old', seq: 1, createdAt: '2026-01-01T00:09:00Z',
+    superMasterRun: { runId: 'old', status: 'partial', okCount: 0 } };
+  const latest = { role: 'system', messageId: 'smrun_new', seq: 3, createdAt: '2026-01-01T00:12:00Z',
+    turnId: 'later', superMasterRun: { runId: 'new', status: 'completed', okCount: 1 } };
+  c.state.activeSessionId = 'sm';
+  c.state.messagePaging = { hasMore: true, pendingRuns: [older] };
+  c.state.messages = [latest];
+  const updated = { runId: 'old', status: 'completed', okCount: 1 };
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: '2026-01-01T00:13:00Z', payload: { run: updated } });
+  assert.equal(c.state.messages.length, 1);
+  assert.equal(c.mergeVisibleMessages([latest], { latestPage: true }).length, 1);
+  const [restored] = c.mergePendingSuperMasterRuns(c.state.messagePaging, [older]);
+  assert.equal(restored.superMasterRun, updated);
+  assert.equal(restored.seq, older.seq);
+  assert.equal(restored._provisionalCollab, undefined);
+});
+
 test('a newly published receipt stays after intervening messages despite its earlier start time', () => {
   const { context: c } = fixture();
   load(c, 'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'mergePagedMessages', 'getMessageTimestampMs', 'isSameMessage');

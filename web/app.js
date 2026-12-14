@@ -14388,8 +14388,9 @@
         const index = state.messages.findIndex((m) => m?.superMasterRun?.runId === run.runId);
         const existing = state.messages[index];
         const turnId = env.turnId;
+        const receipt = { superMasterRun: run, ...(turnId ? { turnId } : {}) };
         if (existing) {
-          const update = mergeSuperMasterRunMessage(existing, { superMasterRun: run, ...(turnId ? { turnId } : {}) });
+          const update = mergeSuperMasterRunMessage(existing, receipt);
           if (computeMessagesRenderSignature([existing]) === computeMessagesRenderSignature([update])) return;
           state.messages[index] = update;
           const row = Array.from(els.messages.children).find((el) => el._collabRuns?.some((batch) => batch.runId === run.runId));
@@ -14404,6 +14405,12 @@
             renderMessages();
           }
         } else {
+          const paging = state.messagePaging;
+          const pendingIndex = paging.pendingRuns?.findIndex((message) => message.superMasterRun.runId === run.runId) ?? -1;
+          if (pendingIndex >= 0) {
+            paging.pendingRuns[pendingIndex] = mergeSuperMasterRunMessage(paging.pendingRuns[pendingIndex], receipt);
+            return;
+          }
           const message = {
             messageId: `smrun_${run.runId}`,
             sessionId: targetSid,
@@ -14411,12 +14418,10 @@
             senderType: 'system',
             senderName: 'Super Master 协作核查',
             content: '',
-            ...(turnId ? { turnId } : {}),
-            superMasterRun: run,
+            ...receipt,
             createdAt: run.createdAt || run.completedAt || new Date().toISOString(),
             _provisionalCollab: env.ts || run.completedAt || new Date().toISOString(),
           };
-          const paging = state.messagePaging;
           const firstTime = getMessageTimestampMs(state.messages[0]);
           const beforeWindow = paging.hasMore && firstTime && Date.parse(message._provisionalCollab) < firstTime;
           if (paging.viewingOlder || beforeWindow) {
