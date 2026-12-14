@@ -14036,6 +14036,7 @@
     if (env.type === 'session.message') {
       const msg = cleanNativeUserMessage(withoutPushedExecutionNode(env.payload?.message));
       if (msg && msg.content) {
+        if (!activeIsRoom && msg.role === 'assistant' && coveredNativeResponseIds(state.messages).has(msg.messageId)) return;
         const previous = computeMessagesRenderSignature(state.messages);
         const hadStream = state.sessionStreams.has(targetSid);
         // Ignore mirrored assistant messages while a web-driven turn is actively streaming;
@@ -14062,7 +14063,7 @@
             state.messagePaging.hasNewer = true;
             renderMessages();
           } else {
-            state.messages.push(msg);
+            state.messages.push(!activeIsRoom && msg.role === 'assistant' ? { ...msg, _nativeHistory: true } : msg);
           }
         }
         if (msg.role === 'assistant' || (msg.role === 'system' && msg.status === 'failed')) {
@@ -14343,8 +14344,14 @@
       renderSessions();
       renderMessages();
       if (state.activeSessionId) {
-        loadMessages(state.activeSessionId, { isPoll: true })
-          .catch(() => {})
+        const completedSessionId = state.activeSessionId;
+        const notifyUnconfirmedSave = () => {
+          if (!activeIsRoom && env.payload?.saveUnconfirmed && state.activeSessionId === completedSessionId
+            && !state.messages.some((message) => message.role === 'assistant' && !message._nativeHistory
+              && message.turnId === env.turnId)) showMsgActionToast('执行已结束，但未能确认回复已保存。');
+        };
+        loadMessages(completedSessionId, { isPoll: true })
+          .then(notifyUnconfirmedSave, notifyUnconfirmedSave)
           .finally(() => refreshQueue(state.activeSessionId));
         if (isActiveSuperMasterSession()) {
           loadSuperMasterPanelState().catch(() => {});
@@ -14627,8 +14634,11 @@
   }
 
   function mergePagedMessages(existing, incoming) {
-    const merged = existing.slice();
+    const covered = coveredNativeResponseIds([...existing, ...incoming]);
+    const isCovered = (message) => message._nativeHistory && message.role === 'assistant' && covered.has(message.messageId);
+    const merged = existing.filter((message) => !isCovered(message));
     for (const message of incoming) {
+      if (isCovered(message)) continue;
       const index = merged.findIndex((previous) => previous.messageId && message.messageId
         && !previous._optimistic && !previous._localSent && !previous._nativeHistory
         ? previous.messageId === message.messageId : isSameMessage(previous, message));
@@ -14640,14 +14650,20 @@
   }
 
   function withoutPushedExecutionNode(message) {
-    if (!message || !Object.hasOwn(message, 'executionNode')) return message;
-    const { executionNode: _untrustedNode, ...rest } = message;
+    if (!message || (!Object.hasOwn(message, 'executionNode') && !Object.hasOwn(message, 'nativeResponseIds'))) return message;
+    const { executionNode: _untrustedNode, nativeResponseIds: _untrustedNativeIds, ...rest } = message;
     return rest;
+  }
+
+  function coveredNativeResponseIds(messages) {
+    return new Set(messages.flatMap((message) => message.role === 'assistant' && message.executionNode
+      && Array.isArray(message.nativeResponseIds) ? message.nativeResponseIds : []));
   }
 
   function reconcileNativeHistory(incoming) {
     const available = state.messages.slice().reverse();
-    return incoming.slice().reverse().map((pushed) => {
+    const covered = coveredNativeResponseIds(available);
+    return incoming.filter((message) => message.role !== 'assistant' || !covered.has(message.messageId)).reverse().map((pushed) => {
       const message = withoutPushedExecutionNode(pushed);
       let index = available.findIndex((previous) => previous.messageId === message.messageId);
       if (index >= 0) {

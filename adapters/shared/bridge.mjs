@@ -4527,6 +4527,7 @@ export class WebAgentHubBridge {
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
         ? timelineHydration.confirmedReadMessageIds
         : [];
+      let saveUnconfirmed = false;
       await this._persistMessageWithRetry(sessionId, {
         turnId,
         role: 'assistant',
@@ -4543,13 +4544,20 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(responseModel ? { responseModel } : {}),
+        ...(!payload.isRoom && Array.isArray(result?.nativeResponseIds) && result.nativeResponseIds.length
+          ? { nativeResponseIds: result.nativeResponseIds } : {}),
         ...(legacyModel ? { effectiveModel: legacyModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
+      }).catch((error) => {
+        if (payload.isRoom) throw error;
+        saveUnconfirmed = true;
+        this.logger.warn('[web-agent-hub] completed direct reply: cloud save could not be confirmed');
       });
 
       this.publishToSession(sessionId, 'turn.done', turnId, {
         length: finalText.length,
+        ...(saveUnconfirmed ? { saveUnconfirmed } : {}),
         attachments: outputAttachments,
         durationMs,
         turnTelemetry,

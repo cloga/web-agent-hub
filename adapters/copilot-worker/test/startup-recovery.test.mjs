@@ -219,6 +219,7 @@ test('WebAgentHubBridge forwards failurePhase and zeroSideEffect on turn.error a
       },
     },
   });
+
   bridge.publishToSession = (sessionId, type, turnId, payload) => {
     published.push({ sessionId, type, turnId, payload });
   };
@@ -246,4 +247,25 @@ test('WebAgentHubBridge forwards failurePhase and zeroSideEffect on turn.error a
   assert.equal(persisted[0].body.status, 'failed');
   assert.equal(persisted[0].body.failurePhase, 'pre_start');
   assert.equal(persisted[0].body.zeroSideEffect, true);
+});
+
+test('a lost completion acknowledgement does not persist an execution failure', async () => {
+    const roles = [];
+    const events = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test', hostId: 'fixture', hostToken: 'fixture',
+      workspacesBaseRoot: os.tmpdir(), logger: makeSilentLogger(),
+      runner: { runTurn: async () => ({ text: 'saved answer' }) },
+    });
+    bridge._persistMessageWithRetry = async (_sessionId, body) => {
+      roles.push(body.role);
+      throw new Error('completion acknowledgement lost');
+    };
+    bridge.publishToSession = (_sid, type, _tid, payload) => events.push({ type, payload });
+    await bridge._runTurn({ sessionId: 's_fixture', turnId: 't_fixture', payload: {
+      prompt: 'test', reportFailureToHub: true, member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+    } });
+    assert.deepEqual(roles, ['assistant']);
+    assert.equal(events.some((event) => event.type === 'turn.error'), false);
+    assert.equal(events.find((event) => event.type === 'turn.done')?.payload.saveUnconfirmed, true);
 });

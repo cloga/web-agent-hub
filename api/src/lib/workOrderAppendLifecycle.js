@@ -22,8 +22,11 @@ function appendReceiptId(turnId) {
   return `m_wa_${createHash('sha256').update(turnId).digest('hex').slice(0, 40)}`;
 }
 
-function getAppendReceipt(store, sessionId, turnId) {
-  return store.getInsertedMessage(sessionId, appendReceiptId(turnId));
+async function getAppendReceipt(store, sessionId, turnId) {
+  const receipt = await store.getInsertedMessage(sessionId, appendReceiptId(turnId));
+  return receipt?.replyAccounting === true
+    ? store.appendMessage(sessionId, receipt, { insertOnly: true, recoverAccounting: true })
+    : receipt;
 }
 
 async function findStoredAppendReceipt(store, order, append) {
@@ -54,7 +57,9 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
   const prior = await findStoredAppendReceipt(store, order, append);
   const receiptId = appendReceiptId(message.turnId);
   if (prior?.messageId === receiptId) return prior;
-  return store.appendMessage(sessionId, { ...(prior || persisted || message), messageId: receiptId }, { insertOnly: true });
+  return store.appendMessage(sessionId, { ...(prior || persisted || message), messageId: receiptId }, {
+    insertOnly: true, recoverAccounting: true,
+  });
 }
 
 function readAppendOutcome(message) {

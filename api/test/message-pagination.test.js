@@ -102,6 +102,23 @@ test('Azure repairs reply bookkeeping once after the row was saved but accountin
   assert.equal(session.messageCount, 252);
 });
 
+test('Azure repairs newly accounted append receipts without recounting legacy receipts', async () => {
+  const { azure, azureSession, failNextReceipt } = await stores();
+  const legacy = { messageId: 'm_wa_legacy', role: 'assistant', content: 'legacy' };
+  const fresh = { messageId: 'm_wa_new', role: 'assistant', content: 'saved append' };
+  await azure.appendMessage('page', legacy, { insertOnly: true });
+  const options = { insertOnly: true, recoverAccounting: true };
+  await azure.appendMessage('page', legacy, options);
+  assert.equal((await azureSession.getSession('page')).messageCount, 252);
+  failNextReceipt();
+  await assert.rejects(azure.appendMessage('page', fresh, options), /Injected receipt failure/);
+  const retry = () => azure.appendMessage('page', { ...fresh, content: 'different' }, options);
+  const [first, second] = await Promise.all([retry(), retry()]);
+  assert.equal(first.content, 'saved append');
+  assert.deepEqual(first, second);
+  assert.equal((await azureSession.getSession('page')).messageCount, 253);
+});
+
 test('memory and Azure pages traverse tail windows exactly once with gaps, exclusive cursors and correct totals', async () => {
   const fixture = await stores();
   for (const store of [fixture.memory, fixture.azure]) {
@@ -274,6 +291,7 @@ test('assistant provenance is recorded by the assigned host and survives history
       messageId: 'reply_recorded',
       turnId: 't_recorded',
       effectiveModel: 'gpt-5.5', requestedModel: 'auto', responseModel: 'gpt-6.3-astra',
+      nativeResponseIds: ['native-a', 'native-b', 'native-a', 'invalid id'],
       durationMs: 32000,
       turnTelemetry: { requestedEffort: 'xhigh', effectiveEffort: 'auto', effortFallback: true },
     };
@@ -287,6 +305,9 @@ test('assistant provenance is recorded by the assigned host and survives history
     assert.match(reply.executionNode, /^node-[a-f0-9]{10}$/);
     assert.equal(reply.effectiveModel, 'gpt-6.3-astra');
     assert.equal(reply.modelConfirmed, true);
+    assert.deepEqual(reply.nativeResponseIds, ['native-a', 'native-b']);
+    const lateFailure = await append('a', { turnId: recorded.turnId, role: 'system', status: 'failed' });
+    assert.deepEqual(lateFailure, first);
     assert.equal(reply.reasoningMeta.effortFallback, true);
     await sessions.updateSession('page', { hostId: 'b' });
     assert.equal((await append('b', { turnId: recorded.turnId, messageId: reply.messageId, responseModel: 'gpt-5.5' })).status, 409);

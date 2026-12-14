@@ -369,6 +369,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
               const sessionId = 'provenance-${viewport}-' + isSuperMaster;
               const turnId = 'reply-turn';
               const reply = { messageId: 'reply', turnId, role: 'assistant', content: 'Fixture reply',
+                nativeResponseIds: ['native-a', 'native-b'],
                 executionNode: 'node-0123456789', modelConfirmed: true, effectiveModel: 'gpt-6.3-astra',
                 requestedModel: 'auto', reasoningMeta: { requestedEffort: 'high', effectiveEffort: 'high',
                   effortReported: true, selectedMode: 'adaptive', ttftMs: 125, toolCalls: 0 }, durationMs: 32000 };
@@ -419,7 +420,14 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
               check(!legacy.querySelector('dl').textContent.includes('do-not-show'), 'legacy actual model guessed');
               if (!isSuperMaster) {
                 handleHubEvent({ type: 'session.history', sessionId, payload: { messages: [{ ...reply,
-                  executionNode: 'node-badbad1234', effectiveModel: 'do-not-show', durationMs: 0 }] } });
+                  executionNode: 'node-badbad1234', effectiveModel: 'do-not-show', durationMs: 0 },
+                { messageId: 'native-a', role: 'assistant', content: 'Fixture' },
+                { messageId: 'native-b', role: 'assistant', content: 'reply' },
+                { messageId: 'native-only', role: 'assistant', content: 'Native-only reply' }] } });
+                check(!state.messages.some((message) => ['native-a', 'native-b'].includes(message.messageId)), 'native segments duplicated');
+                check(state.messages.some((message) => message.messageId === 'native-only'), 'native-only reply dropped');
+                state.messages = state.messages.filter((message) => message.messageId !== 'native-only');
+                renderMessages();
                 check(JSON.stringify(inspect()) === JSON.stringify(live), 'native sync replaced persisted attribution');
               }
               state.sessions[0].hostId = 'replacement-node';

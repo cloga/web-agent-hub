@@ -652,6 +652,20 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
 
     // 3. Backing execution session finishes its turn -> node-ok becomes completed & summary flows back to room
     const execSessionId = wo.nodes['node-ok'].execSessionId;
+    const originalMutate = store.mutateWorkOrder;
+    store.mutateWorkOrder = async () => { throw new Error('settlement interrupted'); };
+    try {
+      await assert.rejects(handleAppendMessage(makeReq({
+        headers: { 'x-hub-host-token': 'tok-ok', 'x-hub-host-id': 'node-ok' },
+        params: { sessionId: execSessionId },
+        body: {
+          role: 'assistant', turnId: wo.nodes['node-ok'].turnId,
+          content: '已完成前后端改造，npm run test:ci 全部通过。', effectiveModel: 'gpt-5.4',
+        },
+      })), /settlement interrupted/);
+    } finally {
+      store.mutateWorkOrder = originalMutate;
+    }
     const appendRes = await handleAppendMessage(
       makeReq({
         headers: {
@@ -662,8 +676,9 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
         body: {
           role: 'assistant',
           turnId: wo.nodes['node-ok'].turnId,
-          content: '已完成前后端改造，npm run test:ci 全部通过。',
-          effectiveModel: 'gpt-5.4',
+          status: 'failed',
+          content: 'not the saved reply',
+          effectiveModel: 'gpt-5.5',
         },
       }),
     );

@@ -543,6 +543,17 @@ export function extractAcpModel(payload) {
 
 const MAX_ACTIVE_TOOLS = 128;
 
+function recordResponseSegment(state, key, model = '', nativeId = '') {
+  const segments = state.responseSegments ??= new Map();
+  segments.set(key, { model, nativeId });
+  const models = new Set(Array.from(segments.values(), (segment) => segment.model));
+  state.responseModel = models.size === 1 ? models.values().next().value : '';
+}
+
+function nativeResponseIds(state) {
+  return Array.from(state.responseSegments?.values() || [], (segment) => segment.nativeId).filter(Boolean).slice(-32);
+}
+
 function getToolCallId(data) {
   const id = data.toolCallId || data.callId || data.id;
   return typeof id === 'string' && id.length <= 256 ? id : '';
@@ -578,11 +589,13 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     if (text) {
       state.lastTransitionText = state.fullText;
       state.lastTransitionModel = state.responseModel;
+      state.lastTransitionSegments = state.responseSegments;
       onTool(sanitizeRelayText(text, 400));
     }
     if (state.fullText) {
       state.fullText = '';
       state.responseModel = '';
+      state.responseSegments = undefined;
       onReset?.();
     }
   };
@@ -591,6 +604,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     const msgId = String(data.messageId || '');
     if (chunk) {
       if (msgId) state.streamedMsgIds.add(msgId);
+      if (!state.responseSegments?.has(msgId)) recordResponseSegment(state, msgId);
       state.fullText += chunk;
       onDelta(chunk);
     }
@@ -604,16 +618,21 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0) {
       state.sawToolRound = true;
       if (msgId && !state.fullText && state.streamedMsgIds.has(msgId)) return;
-      if (normText) state.fullText = text;
-      if (normText && !data.parentToolCallId) state.responseModel = reportedModel;
+      if (normText) {
+        state.fullText = text;
+        state.responseSegments = undefined;
+        recordResponseSegment(state, msgId, data.parentToolCallId ? '' : reportedModel, ev.id || msgId);
+      }
       if (msgId) state.streamedMsgIds.add(msgId);
       archiveTransition();
       return;
     }
-    if (normText && !data.parentToolCallId) {
-      state.responseModel = reportedModel;
+    const willAppend = text && (!msgId || !state.streamedMsgIds.has(msgId)) && !alreadyAtTail;
+    if (normText && (willAppend || state.responseSegments?.has(msgId))) {
+      const key = msgId || (alreadyAtTail && state.responseSegments?.has('') ? '' : Symbol());
+      recordResponseSegment(state, key, data.parentToolCallId ? '' : reportedModel, ev.id || msgId);
     }
-    if (text && (!msgId || !state.streamedMsgIds.has(msgId)) && !alreadyAtTail) {
+    if (willAppend) {
       if (msgId) state.streamedMsgIds.add(msgId);
       const prefix = state.fullText && !state.fullText.endsWith('\n\n') ? '\n\n' : '';
       state.fullText += prefix + text;
@@ -670,7 +689,10 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     }
   } else if (etype === 'session.task_complete') {
     const summary = String(data.summary || '').trim();
-    if (summary) state.taskCompleteSummary = summary;
+    if (summary) {
+      state.taskCompleteSummary = summary;
+      state.taskCompleteEventId = ev.id;
+    }
   } else if (etype === 'session.error') {
     const msg = sanitizeRelayText(data.message || data.error || 'Copilot session error', 400);
     state.errors.push(msg);
@@ -690,12 +712,13 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
     if (state.fullText) onReset?.();
     state.fullText = state.lastTransitionText;
     state.responseModel = state.lastTransitionModel || '';
+    state.responseSegments = state.lastTransitionSegments;
     onDelta(state.fullText);
   } else if (state.taskCompleteSummary && (!state.sawToolRound || !state.fullText.trim())
     && !state.fullText.includes(state.taskCompleteSummary)) {
     const prefix = state.fullText.trim() ? '\n\n' : '';
     state.fullText += prefix + state.taskCompleteSummary;
-    state.responseModel = '';
+    recordResponseSegment(state, Symbol(), '', state.taskCompleteEventId);
     onDelta(prefix + state.taskCompleteSummary);
   }
 }
@@ -1296,6 +1319,7 @@ export function createCopilotRunner({
           ...(cliSessionId ? { externalSessionId: cliSessionId } : {}),
           ...(effectiveModel ? { effectiveModel } : {}),
           ...(state.responseModel ? { responseModel: state.responseModel } : {}),
+          nativeResponseIds: nativeResponseIds(state),
         });
       });
     });
@@ -1921,6 +1945,7 @@ export function createCopilotRunner({
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
           ...(state.responseModel ? { responseModel: state.responseModel } : {}),
+          nativeResponseIds: nativeResponseIds(state),
           telemetry: { ...reportedTelemetry, effortReported: Boolean(reasoningEffort) && !reportedTelemetry.effortFallback },
         };
       } catch (error) {

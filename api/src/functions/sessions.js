@@ -1225,10 +1225,17 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const executionNode = directReply
     ? `node-${crypto.createHash('sha256').update(`${sessionId}\0${hostAuth.hostId}`).digest('hex').slice(0, 10)}`
     : '';
-  const directTurnId = directReply && typeof body.turnId === 'string' ? body.turnId : '';
-  const messageId = directTurnId && !persistedMessage
+  const directTurnId = !isRoom && typeof body.turnId === 'string' ? body.turnId : '';
+  const finalReplyId = directTurnId
     ? `reply_${crypto.createHash('sha256').update(directTurnId).digest('hex').slice(0, 32)}`
-    : sanitizeId(body.messageId);
+    : '';
+  const messageId = (directReply && !persistedMessage && finalReplyId) || sanitizeId(body.messageId);
+  if (!directReply && body.status === 'failed' && finalReplyId && !persistedMessage) {
+    const savedReply = await store.getMessage(sessionId, finalReplyId);
+    if (savedReply?.role === 'assistant' && savedReply.status !== 'failed') {
+      return { status: 201, jsonBody: { message: savedReply } };
+    }
+  }
   const matchesRecordedReply = (existing) => directReply && existing.executionNode === executionNode
     && existing.turnId === (body.turnId || '');
   const immutableReplyOptions = { insertOnly: directReply && Boolean(messageId) && !persistedMessage };
@@ -1250,6 +1257,9 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const effectiveModel = directReply ? (/(^|\/)auto$/i.test(responseModel) ? '' : responseModel) : body.effectiveModel;
   const requestedModel = directReply ? modelId(body.requestedModel) : body.requestedModel;
   const modelConfirmed = directReply ? Boolean(effectiveModel) : body.modelConfirmed;
+  const nativeResponseIds = directReply && Array.isArray(body.nativeResponseIds)
+    ? [...new Set(body.nativeResponseIds.slice(0, 32).filter((id) => typeof id === 'string' && /^[\w.-]{1,96}$/.test(id)))]
+    : [];
   const directReasoningMeta = directReply
     ? buildMessageReasoningMeta({ turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs })
     : null;
@@ -1267,6 +1277,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
     ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(executionNode ? { executionNode } : {}),
+    ...(nativeResponseIds.length ? { nativeResponseIds } : {}),
     ...(directReasoningMeta ? { reasoningMeta: directReasoningMeta } : {}),
     ...(effectiveModel ? { effectiveModel: String(effectiveModel).slice(0, 80) } : {}),
     ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 80) } : {}),
@@ -1981,15 +1992,16 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
 
   // WorkOrder completion hook: when a backing execution session finishes a turn, update the room WorkOrder
   if (!isRoom && session.workOrderId && session.workOrderRoomId && typeof store.mutateWorkOrder === 'function') {
-    const isFailureReply = body.role === 'system' || body.status === 'failed';
-    const blockedCheck = isFailureReply ? { blocked: false, reason: '' } : detectBlockedWorkOrderReply(content, body.status);
+    const replyContent = String(message.content || '');
+    const isFailureReply = message.role === 'system' || message.status === 'failed';
+    const blockedCheck = isFailureReply ? { blocked: false, reason: '' } : detectBlockedWorkOrderReply(replyContent, message.status);
     const isBlockedReply = Boolean(blockedCheck && blockedCheck.blocked);
     const terminalNodeStatus = isFailureReply
       ? WORK_ORDER_NODE_STATUSES.FAILED
       : (isBlockedReply ? WORK_ORDER_NODE_STATUSES.BLOCKED : WORK_ORDER_NODE_STATUSES.COMPLETED);
     const terminalError = isFailureReply
-      ? String(body.error || content || '执行失败').slice(0, 400)
-      : (isBlockedReply ? String(blockedCheck.reason || content || '前置条件或环境阻塞').slice(0, 400) : '');
+      ? String(message.executionError || replyContent || '执行失败').slice(0, 400)
+      : (isBlockedReply ? String(blockedCheck.reason || replyContent || '前置条件或环境阻塞').slice(0, 400) : '');
     const nowIso = new Date().toISOString();
     const { workOrder: updatedWo, result: woResult } = await store.mutateWorkOrder(
       session.workOrderRoomId,
@@ -2032,8 +2044,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           turnId: legacyPromotion ? promotedAppend.turnId : node.turnId,
           activeAppendId: legacyPromotion ? promotedAppend.appendId : '',
           completedAt: nowIso,
-          effectiveModel: body.effectiveModel ? String(body.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
-          resultPreview: isFailureReply ? '' : content.trim().slice(0, 2400),
+          effectiveModel: message.executionReportedModel || message.effectiveModel || node.effectiveModel || '',
+          resultPreview: isFailureReply ? '' : replyContent.trim().slice(0, 2400),
           error: terminalError,
         };
         nodes[hostAuth.hostId] = nextNode;

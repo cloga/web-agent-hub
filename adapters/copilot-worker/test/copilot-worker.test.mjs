@@ -1146,6 +1146,13 @@ test('processCopilotJsonlEvent & readCopilotSessionModel: extract selectedModel,
   processCopilotJsonlEvent({ type: 'assistant.message', data: { content: 'B' } }, state, noop);
   assert.equal(state.responseModel, '');
 
+  const mixed = { fullText: '', streamedMsgIds: new Set() };
+  for (const [id, model] of [['native-a', 'gpt-5.5'], ['native-b', 'gpt-6.3-astra']]) {
+    processCopilotJsonlEvent({ type: 'assistant.message', id, data: { messageId: id, content: id, model } }, mixed, noop);
+  }
+  assert.equal(mixed.fullText, 'native-a\n\nnative-b');
+  assert.equal(mixed.responseModel, '');
+
   // Verify readCopilotSessionModel reads events.jsonl and skips subagent entries
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-model-'));
   try {

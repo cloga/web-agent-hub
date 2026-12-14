@@ -105,6 +105,8 @@ function messageExecutionMeta(message) {
     ...(message.role === 'assistant' && /^node-[a-f0-9]{10}$/.test(message.executionNode)
       ? { executionNode: message.executionNode } : {}),
     ...(message.executionReportedModel ? { executionReportedModel: message.executionReportedModel } : {}),
+    ...(Array.isArray(message.nativeResponseIds) && message.nativeResponseIds.length
+      ? { nativeResponseIds: message.nativeResponseIds } : {}),
     ...(typeof message.durationMs === 'number' && Number.isFinite(message.durationMs)
       && message.durationMs >= 0 && message.durationMs <= 86400000
       ? { durationMs: Math.round(message.durationMs) } : {}),
@@ -2909,7 +2911,7 @@ class AzureStorageStore {
     throw new Error('Concurrent work order update conflict exceeded retries.');
   }
 
-  async appendMessage(sessionId, message, { insertOnly = false } = {}) {
+  async appendMessage(sessionId, message, { insertOnly = false, recoverAccounting = false } = {}) {
     await this._ensureInit();
     await this._ensureMessagePageSession(sessionId);
     const createdAt = message.createdAt || new Date().toISOString();
@@ -2930,10 +2932,10 @@ class AzureStorageStore {
       } }), { replyReceiptId: entry.messageId });
       return entry;
     };
-    const recoverReplyAccounting = insertOnly && messageId.startsWith('reply_');
+    const recoverReplyAccounting = insertOnly && (recoverAccounting || messageId.startsWith('reply_'));
     if (recoverReplyAccounting) {
       const existing = await this.getInsertedMessage(sessionId, messageId);
-      if (existing) return finishReply(existing);
+      if (existing) return existing.replyAccounting === true || messageId.startsWith('reply_') ? finishReply(existing) : existing;
     }
     if (!seq) {
       const { result: allocatedSeq } = await this.mutateSession(sessionId, (latest) => {
@@ -2995,6 +2997,7 @@ class AzureStorageStore {
       ...(message.reasoningMeta && typeof message.reasoningMeta === 'object' && !Array.isArray(message.reasoningMeta)
         ? { reasoningMeta: message.reasoningMeta }
         : {}),
+      ...(recoverAccounting && recoverReplyAccounting ? { replyAccounting: true } : {}),
       createdAt,
     };
     const rowKey = insertOnly ? `once_${messageId}`
@@ -3035,7 +3038,8 @@ class AzureStorageStore {
             await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
           }
           const recorded = await this._decodeInsertedMessage(winner);
-          return recoverReplyAccounting ? finishReply(recorded) : recorded;
+          return recoverReplyAccounting && (recorded.replyAccounting === true || messageId.startsWith('reply_'))
+            ? finishReply(recorded) : recorded;
         }
       }
      if (recoverReplyAccounting) return finishReply(entry);
