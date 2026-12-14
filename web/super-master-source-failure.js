@@ -22,7 +22,7 @@
 
     const reason = document.createElement('div');
     const legacy = ['offline', 'forbidden', 'timeout'].includes(source.status) ? source.status : '';
-    reason.textContent = guidance.get(source.failureReason || legacy) || '目前无法确认故障原因或支持的恢复方式。';
+    reason.textContent = guidance.get(source.failureReason || legacy) || '回执未记录可核验的故障类型，无法确认可用的恢复方式。';
     root.appendChild(reason);
 
     const next = document.createElement('div');
