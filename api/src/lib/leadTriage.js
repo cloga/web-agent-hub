@@ -15,6 +15,9 @@ const LEAD_TRIAGE_CONTINUATION = 'lead_triage_continuation';
 const LEAD_TRIAGE_HANDBACK = 'lead_triage_handback';
 const TRIAGE_DEADLINE_MS = 15 * 60 * 1000;
 const MAX_HOST_RESTART_RECOVERIES = 2;
+const MAX_HANDBACK_RETRIES = 5;
+const HANDBACK_RETRY_BASE_MS = 30 * 1000;
+const HANDBACK_RETRY_MAX_BACKOFF_MS = 15 * 60 * 1000;
 const sameOrder = (a, b) => a?.roomId === b?.roomId && a?.workOrderId === b?.workOrderId;
 const HOST_RESTART_EXACT_RE = /(?:⚠️\s*)?宿主机(?:\s*Copilot\s*Worker|\s*进程)?\s*重启[，,]?\s*本轮执行被中断|上一回合因宿主机重启或中断未返回结果|进程重启中断|restarting\s+worker\s+to\s+load\s+updated\s+code/i;
 const HOST_RESTART_ERROR_RE = /宿主机(?:\s*Copilot\s*Worker|\s*进程)?\s*重启|进程重启中断|worker\s+(?:auto-?update\s+)?restart(?:ed|ing)?|host\s+restart(?:ed|ing)?/i;
@@ -78,15 +81,59 @@ function parseUnresolvedTriage(content) {
   return normalizeUnresolvedRecord(record);
 }
 
+function normalizeHandbackRecord(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  const reason = typeof record.reason === 'string' ? record.reason.trim() : '';
+  const evidence = typeof record.evidence === 'string'
+    ? record.evidence.trim()
+    : (typeof record.whyNotSelfHealable === 'string' ? record.whyNotSelfHealable.trim() : '');
+  if (!reason && !evidence) return null;
+  const boundedList = (values) => [...new Set((Array.isArray(values) ? values : [])
+    .filter((value) => typeof value === 'string')
+    .map((value) => value.trim().slice(0, 80)).filter(Boolean))].slice(0, 8);
+  const boundary = typeof record.boundary === 'string' && record.boundary.trim()
+    ? record.boundary.trim().slice(0, 80)
+    : 'restricted_scope';
+  const suggestedAction = typeof record.suggestedAction === 'string'
+    ? record.suggestedAction.trim().slice(0, 240)
+    : '';
+  return {
+    boundary: redact(boundary, 80),
+    reason: redact(reason || evidence, 400),
+    checkedControlPlanes: boundedList(record.checkedControlPlanes),
+    evidence: redact(evidence || reason, 600),
+    ...(suggestedAction ? { suggestedAction: redact(suggestedAction, 240) } : {}),
+  };
+}
+
+function parseHandbackTriage(content) {
+  const match = String(content || '').match(/^\[LEAD_TRIAGE_HANDBACK\][ \t]*(?:\r?\n([\s\S]*)|([^\r\n]+))$/);
+  if (!match) return null;
+  const payload = String(match[1] ?? match[2] ?? '').trim();
+  if (!payload || payload.length > 4000) return null;
+  if (payload.startsWith('{')) {
+    let record;
+    try { record = JSON.parse(payload); } catch { return null; }
+    return normalizeHandbackRecord(record);
+  }
+  return normalizeHandbackRecord({ reason: payload, boundary: 'restricted_scope' });
+}
+
 function parseLeadTriageDecision(structuredDecision, content) {
   if (structuredDecision && typeof structuredDecision === 'object' && !Array.isArray(structuredDecision)) {
     const action = String(structuredDecision.action || '').trim().toLowerCase();
     if (action === 'reassign') return { kind: 'reassign' };
+    if (action === 'handback') {
+      const handback = normalizeHandbackRecord(structuredDecision);
+      if (handback) return { kind: 'handback', handback };
+    }
     if (action === 'unresolved') {
       const investigation = normalizeUnresolvedRecord(structuredDecision);
       if (investigation) return { kind: 'unresolved', investigation };
     }
   }
+  const handback = parseHandbackTriage(content);
+  if (handback) return { kind: 'handback', handback };
   const investigation = parseUnresolvedTriage(content);
   if (investigation) return { kind: 'unresolved', investigation };
   if (String(content || '').trim() === '[LEAD_TRIAGE_REASSIGN]') return { kind: 'reassign' };
@@ -170,14 +217,35 @@ function incompleteLeadTriagePatch(reason) {
     triageWakeLeaseUntil: 0, triageWakeLeaseToken: '', triageParentHandbackLeaseUntil: 0 };
 }
 
-async function closeIncompleteLeadTriage(store, order, reason, guard = null) {
+function stampHandbackBoundary(history, boundary) {
+  if (!boundary || typeof boundary !== 'object') return null;
+  const list = Array.isArray(history) ? history.slice() : [];
+  if (!list.length) return null;
+  const idx = list.length - 1;
+  list[idx] = {
+    ...list[idx],
+    handbackBoundary: sanitizePacketValue(boundary, 400, 0),
+  };
+  return list;
+}
+
+async function closeIncompleteLeadTriage(store, order, reason, guard = null, handbackBoundary = null) {
   const result = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
     latest.triageState === LEAD_TRIAGE && latest.verificationStatus === LEAD_TRIAGE
       && triageWakeOrdinal(latest) === triageWakeOrdinal(order) && !latest.stoppedAt && !latest.humanResolvedAt
       && !latest.supersededBy && !latest.pendingHumanApproval && !latest.pendingApproval
       && latest.escalationTier !== 'needs_human_decision'
       && (!guard || guard(latest))
-      ? { patch: incompleteLeadTriagePatch(reason), result: true } : { abort: true }
+      ? {
+        patch: {
+          ...incompleteLeadTriagePatch(reason),
+          ...(handbackBoundary && stampHandbackBoundary(latest.triageHistory, handbackBoundary)
+            ? { triageHistory: stampHandbackBoundary(latest.triageHistory, handbackBoundary) }
+            : {}),
+        },
+        result: true,
+      }
+      : { abort: true }
   ));
   return result.workOrder;
 }
@@ -212,12 +280,15 @@ function handbackDelivery(order) {
   ])).digest('hex');
 }
 const needsLeadTriageHandback = (order) => isIncompleteForHandback(order)
-  && !order.continuationReservation && !order.supersededByWorkOrderId
+  && !order.continuationReservation && !order.supersededByWorkOrderId && !order.handoffRecovery?.exhaustedAt
   && (Number(order.triageParentHandbackAttempt || 0) < handbackAttempt(order)
     || (order.handoffRecovery?.pendingAttempt === handbackAttempt(order)
       && order.triageParentDelivery === handbackDelivery(order)));
 const hasLeadTriageHandbackIntent = (order) => needsLeadTriageHandback(order)
   && Object.hasOwn(order, 'triageParentHandbackLeaseUntil');
+const isLeadTriageHandbackRetryDue = (order, nowMs = Date.now()) => hasLeadTriageHandbackIntent(order)
+  && Number(order.triageParentHandbackLeaseUntil || 0) <= nowMs
+  && !(Number(order.handoffRecovery?.nextRetryAt || 0) > nowMs);
 const isLeadTriageHandbackMessage = (message) => message?.role === 'system'
   && message.superMasterVerificationMeta?.kind === LEAD_TRIAGE_HANDBACK;
 function handbackIds(order) {
@@ -261,6 +332,11 @@ const sanitizeTriageHistory = (history) => (Array.isArray(history) ? history.sli
   at: redact(entry?.at, 40),
   ...(entry?.completedAt ? { completedAt: redact(entry.completedAt, 40) } : {}),
   ...(entry?.completedSessionId ? { completedSessionId: redact(entry.completedSessionId, 100) } : {}),
+  ...(entry?.recoveryKind ? { recoveryKind: redact(entry.recoveryKind, 40) } : {}),
+  ...(entry?.deterministicRecovery && typeof entry.deterministicRecovery === 'object'
+    ? { deterministicRecovery: sanitizePacketValue(entry.deterministicRecovery, 200, 1) } : {}),
+  ...(entry?.handbackBoundary && typeof entry.handbackBoundary === 'object'
+    ? { handbackBoundary: sanitizePacketValue(entry.handbackBoundary, 400, 1) } : {}),
 }));
 
 const sanitizeVerificationHistory = (history) => (Array.isArray(history) ? history.slice(-4) : []).map((entry) => ({
@@ -303,7 +379,7 @@ async function authorizeLeadTriageHandback(store, session, order, meta, member, 
     && await canAccessLeadTriage(store, member, parent, order, nodeMap);
 }
 
-async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, buildRunnerContext, authorizeRunner }) {
+async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, buildRunnerContext, authorizeRunner, nowMs }) {
   if (!hasLeadTriageHandbackIntent(order)) return order;
   const { roomId, workOrderId } = order;
   const attempt = handbackAttempt(order);
@@ -315,7 +391,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   if (!pending(latest)) return latest;
   const parent = await resolveLeadTriageParent(store, latest);
   if (!parent || !await authorizeRunner(parent, latest)) return latest;
-  const now = Date.now();
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   const leaseUntil = now + 120000;
   const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => (
     pending(current) && !(Number(current.triageParentHandbackLeaseUntil) > now)
@@ -327,15 +403,20 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const ownsLease = (current) => current?.triageParentHandbackLeaseUntil === leaseUntil && handbackAttempt(current) === attempt
     && (current.handoffRecovery?.count || 0) === recoveryCount;
   const recordDelivery = () => store.mutateWorkOrder(roomId, workOrderId, (current) => ownsLease(current)
-    && pending(current) && Date.now() < leaseUntil
+    && pending(current) && (Number.isFinite(nowMs) ? nowMs : Date.now()) < leaseUntil
     ? { patch: { triageParentHandbackAttempt: attempt, triageParentHandbackAt: new Date().toISOString(),
       triageParentHandbackLeaseUntil: 0, triageParentTurnId: turnId, triageParentSessionId: parent.sessionId,
       triageParentHostId: parent.hostId, triageParentDelivery: deliveryKey,
-      ...(recoveryCount ? { handoffRecovery: { ...current.handoffRecovery, pendingAttempt: null } } : {}),
+      ...(current.handoffRecovery ? {
+        handoffRecovery: {
+          ...current.handoffRecovery,
+          pendingAttempt: null, retryCount: 0, nextRetryAt: 0, lastError: '',
+        },
+      } : {}),
     }, result: true } : { abort: true });
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
-    if (!ownsLease(current) || !pending(current) || Date.now() >= leaseUntil) return false;
+    if (!ownsLease(current) || !pending(current) || (Number.isFinite(nowMs) ? nowMs : Date.now()) >= leaseUntil) return false;
     const resolved = await resolveLeadTriageParent(store, current);
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
       && await authorizeRunner(resolved, current);
@@ -372,8 +453,16 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
       superMasterVerificationMeta: { kind: LEAD_TRIAGE_HANDBACK, roomId, workOrderId, triageAttempts: attempt,
         recoveryCount, delivery: deliveryKey },
     });
-    const data = { roomId: redact(roomId, 100), workOrderId: redact(workOrderId, 100), triageAttempts: attempt, reason: redact(current.triageReason || reason, 400),
-      failureSummary: redact(current.verificationEvidence || current.error, 600), latestNodeDeliveries: latestNodeDeliveries(current) };
+    const latestBoundary = Array.isArray(current.triageHistory) && current.triageHistory.length
+      ? current.triageHistory[current.triageHistory.length - 1]?.handbackBoundary || null
+      : null;
+    const data = {
+      roomId: redact(roomId, 100), workOrderId: redact(workOrderId, 100), triageAttempts: attempt,
+      reason: redact(current.triageReason || reason, 400),
+      failureSummary: redact(current.verificationEvidence || current.error, 600),
+      latestNodeDeliveries: latestNodeDeliveries(current),
+      ...(latestBoundary ? { handbackBoundary: sanitizePacketValue(latestBoundary, 400, 1) } : {}),
+    };
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...runnerContext, ...superMasterRunnerPayload(runner), workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true, sourceMessageId: trigger.messageId, reportFailureToHub: true, queueManaged: true,
@@ -397,8 +486,28 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     return { saved };
   });
   if (delivered?.result) return delivered.workOrder;
-  const saved = await store.mutateWorkOrder(roomId, workOrderId, (current) => ownsLease(current)
-    ? { patch: { triageParentHandbackLeaseUntil: 0 } } : { abort: true });
+  const failedAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const saved = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
+    if (!ownsLease(current)) return { abort: true };
+    const prev = current.handoffRecovery || {};
+    const retryCount = Number(prev.retryCount || 0) + 1;
+    const exhausted = retryCount >= MAX_HANDBACK_RETRIES;
+    const backoffMs = retryCount <= 1
+      ? 0
+      : Math.min(HANDBACK_RETRY_MAX_BACKOFF_MS, HANDBACK_RETRY_BASE_MS * (2 ** (retryCount - 2)));
+    return {
+      patch: {
+        triageParentHandbackLeaseUntil: 0,
+        handoffRecovery: {
+          ...prev,
+          retryCount,
+          lastFailedAt: new Date(failedAtMs).toISOString(),
+          nextRetryAt: exhausted ? 0 : (failedAtMs + backoffMs),
+          ...(exhausted ? { exhaustedAt: new Date(failedAtMs).toISOString() } : {}),
+        },
+      },
+    };
+  });
   return saved.workOrder;
 }
 
@@ -592,7 +701,8 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
         '内部自治排障：不通知用户，不降低授权或验收门禁。结合原工单目标与授权，在以下三条中选择一条：',
         '1. 若可在同一工单内修补，调用 `append_task`；成功启动后不调用其他分诊结论工具也不输出协议标记。',
         '2. 仅当 `projectRepo` 非空且需要改派至同仓库健康备选节点时：优先调用原生工具 `triage_reassign`（无该工具时仅回复 `[LEAD_TRIAGE_REASSIGN]`），由 Hub 核验 ACL、仓库与权限后自动选点。',
-        '3. 其余一切无法由当前子会话恢复的情形（包括需要主会话重派或改指令、跨仓、缺仓库绑定或已确认阻塞），结束前必须调用原生工具 `triage_report_unresolved`（传入 attemptedHostIds、checkedControlPlanes 与至少 30 个非空白字符的 whyNotSelfHealable）；无该工具时输出独占一行的 `[LEAD_TRIAGE_UNRESOLVED]` 后紧接同字段 JSON，不要只回复自然语言。',
+        '3. 若命中子分诊受限边界（如无 `projectRepo`、无同仓健康备选节点、工具返回 403/范围受限、或需父主会话改写指令/重新编排）：立即输出独占一行的 `[LEAD_TRIAGE_HANDBACK]` 后紧接 JSON（含 `reason`、`boundary`、`checkedControlPlanes`、`evidence`、`suggestedAction`），或返回结构化 `{action:"handback", ...}` 立即回交父 Super Master 主会话，勿空耗轮次或仅回复自然语言。',
+        '4. 仅当已完成充分排查且确认无法自治恢复需累计分诊证据时，调用原生工具 `triage_report_unresolved`（传入 attemptedHostIds、checkedControlPlanes 与至少 30 个非空白字符的 whyNotSelfHealable）；无该工具时输出独占一行的 `[LEAD_TRIAGE_UNRESOLVED]` 后紧接同字段 JSON。',
         '</triage_instructions>',
       ].join('\n'),
     }, { sessionId, turnId, hostId: child.hostId, sessionGroup: sessionGroup(sessionId) });
@@ -619,9 +729,11 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
 
 module.exports = {
   LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS,
-  MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, triageWakeOrdinal, handbackAttempt,
-  hasAutonomyExhaustionSignal, parseUnresolvedTriage, parseLeadTriageDecision, leadContinuationAuthorized,
+  MAX_HOST_RESTART_RECOVERIES, MAX_HANDBACK_RETRIES, HANDBACK_RETRY_BASE_MS, HANDBACK_RETRY_MAX_BACKOFF_MS,
+  isHostRestartInterruption, triageWakeOrdinal, handbackAttempt,
+  hasAutonomyExhaustionSignal, parseUnresolvedTriage, normalizeHandbackRecord, parseHandbackTriage,
+  parseLeadTriageDecision, leadContinuationAuthorized,
   planLeadTriage, leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, closeIncompleteLeadTriage, canAccessLeadTriage,
-  LEAD_TRIAGE_HANDBACK, resolveLeadTriageParent, needsLeadTriageHandback, hasLeadTriageHandbackIntent, handbackIncompleteLeadTriage,
+  LEAD_TRIAGE_HANDBACK, resolveLeadTriageParent, needsLeadTriageHandback, hasLeadTriageHandbackIntent, isLeadTriageHandbackRetryDue, handbackIncompleteLeadTriage,
   isLeadTriageHandbackMessage, isIncompleteForHandback, authorizeLeadTriageHandback, hasHandbackBoundary, handbackIds, handbackDelivery,
 };

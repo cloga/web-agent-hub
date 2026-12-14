@@ -61,6 +61,10 @@ const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExha
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
   handbackIncompleteLeadTriage } = require('./leadTriage');
 const {
+  isEligibleForHostRestartRecovery,
+  tryDeterministicHostRestartRecovery,
+} = require('./hostRestartRecovery');
+const {
   TERMINAL_FOLLOWUP_STATUSES,
   markFollowupWakePending,
   wakeWorkOrderFollowup,
@@ -146,19 +150,165 @@ function createSuperMasterVerificationHandlers({
     },
   });
 
-  async function closeAndHandBackTriage(store, order, reason) {
-    const closed = await closeIncompleteLeadTriage(store, order, reason);
-    return handbackIncompleteLeadTriage({ store, order: closed, reason, ...handbackOptions(store) });
+  async function closeAndHandBackTriage(store, order, reason, handbackBoundary = null, nowMs) {
+    const closed = await closeIncompleteLeadTriage(store, order, reason, null, handbackBoundary);
+    return handbackIncompleteLeadTriage({ store, order: closed, reason, nowMs, ...handbackOptions(store) });
   }
 
-  const wakeTriage = async (store, order) => {
+  const wakeTriage = async (store, order, opts = {}) => {
+    const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
     if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
-      return handbackIncompleteLeadTriage({ store, order, ...handbackOptions(store) });
+      return handbackIncompleteLeadTriage({ store, order, nowMs, ...handbackOptions(store) });
     }
     if (order.triageRecoverySessionId) return resumeLeadReassignment(store, order);
     if (order.verificationCooldownRunId && order.verificationCooldownRunId === order.verificationRunId) {
       const session = await store.getSession(order.verifierSessionId);
       if (session?.verifierNoVerdictAt !== order.verificationCooldownAt) await archiveVerifierSession(store, order);
+    }
+    if (isEligibleForHostRestartRecovery(order)) {
+      const recovery = await tryDeterministicHostRestartRecovery({
+        store,
+        order,
+        nowMs,
+        graceMs: opts?.graceMs,
+        authorizeRunner: (session, bound) => authorizeTriageRunner(store, session, bound),
+        inspectOriginalTarget: async ({ store: s, order: current, parent, targetHostId, nowMs: ts }) => {
+          if (!targetHostId) return { resumable: false, online: false, reason: 'missing_target_host' };
+          const member = loadMembers().find((candidate) => candidate.memberId === parent.memberId);
+          if (!member) return { resumable: false, online: false, aclDenied: true, reason: 'member_unavailable' };
+          const [ownerSession, { hostMap, nodeMap }] = await Promise.all([
+            s.getSession(current.roomId),
+            loadNodeAndHostMaps(s),
+          ]);
+          const node = nodeMap.get(targetHostId) || null;
+          const host = hostMap.get(targetHostId) || null;
+          if (!canMemberAccessAgentNode(member, targetHostId, node)) {
+            return { resumable: false, online: false, aclDenied: true, reason: 'acl_denied' };
+          }
+          const merged = host ? mergeAgentWithHeartbeat(node, host, ts, member) : { online: false };
+          if (!merged.online) return { resumable: false, online: false, reason: 'host_offline' };
+          if (['failed', 'unhealthy'].includes(merged.health) || merged.sdkAvailable === false
+            || merged.controlPlane?.sdkAvailable === false || merged.capabilities?.sdkAvailable === false) {
+            return { resumable: false, online: true, reason: 'host_unhealthy' };
+          }
+          const orderNode = current.nodes?.[targetHostId];
+          const execSession = orderNode?.execSessionId ? await s.getSession(orderNode.execSessionId) : null;
+          if (!execSession || execSession.archivedAt || execSession.hostId !== targetHostId
+            || (execSession.workOrderId && execSession.workOrderId !== current.workOrderId)
+            || (execSession.workOrderRoomId && execSession.workOrderRoomId !== current.roomId)
+            || !canMemberAccessSession(member, execSession, node, nodeMap)) {
+            return { resumable: false, online: true, reason: 'exec_session_unavailable' };
+          }
+          const projectRepo = current.configSnapshot?.projectRepo || current.projectRepo || null;
+          const infos = buildParticipantInfos([targetHostId], hostMap, nodeMap, ownerSession?.participantConfigs, {
+            projectRepo, toolkits: ownerSession?.toolkits || [], member,
+          });
+          const hostInfo = infos.find((item) => item.hostId === targetHostId) || null;
+          if (!hostInfo || !canMemberDispatchHost(member, targetHostId, hostInfo, nodeMap).allowed) {
+            return { resumable: false, online: true, aclDenied: true, reason: 'dispatch_acl_denied' };
+          }
+          if (projectRepo?.repo) {
+            const snapshotNode = current.configSnapshot?.nodes?.[targetHostId];
+            const workspace = resolveWorkOrderNodeWorkspace({
+              hostId: targetHostId, hostInfo, hostRecord: host, agentNode: node, member, projectRepo,
+              overrideWorkspaceId: snapshotNode?.workspaceId,
+            });
+            const isWriteOrder = current.configSnapshot?.executionMode !== 'readonly';
+            if (!workspace?.ready || (isWriteOrder && workspace.matchedGit?.pushHealth === 'blocked')) {
+              return { resumable: false, online: true, reason: workspace?.ready ? 'push_blocked' : 'workspace_not_ready' };
+            }
+          }
+          return { resumable: true, online: true };
+        },
+        resumeSameHost: async ({ store: s, order: current, parent, idempotencyKey, content }) => {
+          const member = loadMembers().find((candidate) => candidate.memberId === parent.memberId);
+          if (!member) return { ok: false, status: 403, code: 'FORBIDDEN' };
+          return appendWorkOrder({
+            params: { sessionId: current.roomId, workOrderId: current.workOrderId },
+            json: async () => ({ content, idempotencyKey }),
+          }, {
+            ok: true, actorType: 'host', member, hostId: parent.hostId,
+            delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: parent.hostId,
+            verifierSession: null, hostRestartResume: true,
+          }, s);
+        },
+        listReassignCandidates: async ({ store: s, order: current, parent, nowMs: ts }) => {
+          const member = loadMembers().find((candidate) => candidate.memberId === parent.memberId);
+          const ownerSession = await s.getSession(current.roomId);
+          const projectRepo = current.configSnapshot?.projectRepo || current.projectRepo || null;
+          if (!member || !ownerSession || !projectRepo?.repo) return [];
+          const { hostMap, nodeMap } = await loadNodeAndHostMaps(s);
+          const priorHosts = new Set(current.targetHostIds || Object.keys(current.nodes || {}));
+          const roomScope = ownerSession.kind === 'room' ? new Set(getRoomHostIds(ownerSession)) : null;
+          const infos = buildParticipantInfos([...hostMap.keys()], hostMap, nodeMap, ownerSession.participantConfigs, {
+            projectRepo, toolkits: ownerSession.toolkits || [], member,
+          });
+          return infos.filter((info) => !priorHosts.has(info.hostId)
+            && (!roomScope || roomScope.has(info.hostId))
+            && canMemberAccessAgentNode(member, info.hostId, nodeMap.get(info.hostId) || null)
+            && canMemberDispatchHost(member, info.hostId, info, nodeMap).allowed).flatMap((info) => {
+            const host = hostMap.get(info.hostId);
+            const node = nodeMap.get(info.hostId);
+            const workspace = resolveWorkOrderNodeWorkspace({
+              hostId: info.hostId, hostInfo: info, hostRecord: host, agentNode: node, member, projectRepo,
+            });
+            return workspace?.ready && workspace.matchedGit?.pushHealth !== 'blocked'
+              ? [{
+                ...mergeAgentWithHeartbeat(node, host, ts, member),
+                matchedWorkspaceCanCreatePr: workspace.matchedGit?.canCreatePr ?? null,
+                matchedWorkspaceCanGitPush: workspace.matchedGit?.canGitPush ?? null,
+                matchedWorkspacePushHealth: workspace.matchedGit?.pushHealth ?? null,
+              }] : [];
+          });
+        },
+        reassignOrder: async ({ store: s, order: current, parent, targetHost, source, dispatchKey, prompt, automationMeta }) => {
+          const member = loadMembers().find((candidate) => candidate.memberId === parent.memberId);
+          const ownerSession = await s.getSession(current.roomId);
+          if (!member || !ownerSession) return { ok: false, status: 403, code: 'FORBIDDEN' };
+          const activeFollowup = current.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(current.followupHook.status)
+            ? {
+              precondition: current.followupHook.precondition,
+              nextSummary: current.followupHook.nextSummary,
+              ...(current.followupHook.nextAction ? { nextAction: current.followupHook.nextAction } : {}),
+              ...(current.followupHook.projectRepo ? { projectRepo: current.followupHook.projectRepo } : {}),
+              ...(current.followupHook.wakeOnTerminal ? { wakeOnTerminal: true } : {}),
+              ...(current.followupHook.batchKey ? { batchKey: current.followupHook.batchKey } : {}),
+            }
+            : null;
+          return dispatchAutomaticWorkOrder({
+            store: s,
+            ownerSession,
+            member,
+            body: {
+              title: `[重启改派] ${current.title || current.workOrderId}`,
+              prompt,
+              targetHostId: targetHost.hostId,
+              projectRepo: current.configSnapshot?.projectRepo || current.projectRepo || null,
+              executionMode: current.configSnapshot?.executionMode || 'hitl',
+              taskType: current.taskType || current.configSnapshot?.taskType || 'implementation',
+              acceptanceCriteria: current.acceptanceCriteria || [],
+              riskActions: current.configSnapshot?.detectedHighRiskActions || [],
+              continuationOf: source,
+              dispatchKey,
+              superMasterSessionId: current.dispatchedBySuperMasterSessionId,
+              automationMeta,
+              ...(activeFollowup ? { followup: activeFollowup, ...(activeFollowup.wakeOnTerminal ? { wakeOnTerminal: true } : {}) } : {}),
+            },
+          });
+        },
+      });
+      if (recovery.handled) return recovery.workOrder;
+      if (recovery.fallback === 'handback') {
+        return closeAndHandBackTriage(store, order, recovery.reason, {
+          boundary: recovery.boundary || 'host_restart_unavailable',
+          reason: recovery.reason,
+          checkedControlPlanes: ['host-heartbeat', 'work-order-ledger'],
+          at: new Date(nowMs).toISOString(),
+        }, nowMs);
+      }
+      if (recovery.fallback === 'close_only') {
+        return closeIncompleteLeadTriage(store, order, recovery.reason);
+      }
     }
     return wakeLeadTriage({
       store, order, dispatch: dispatchTurnStartReliably,
@@ -216,9 +366,16 @@ function createSuperMasterVerificationHandlers({
     const member = loadMembers().find((candidate) => candidate.memberId === child.memberId);
     const projectRepo = order.configSnapshot?.projectRepo;
     if (!ownerSession || !parent?.isSuperMaster || parent.memberId !== child.memberId
-      || !member || !projectRepo?.repo || child.archivedAt) return { handled: false };
+      || !member || child.archivedAt) return { handled: false, boundary: 'invalid_triage_owner' };
+    if (!projectRepo?.repo) {
+      return { handled: false, boundary: 'missing_project_repo',
+        reason: '安全改派受限：工单未绑定 projectRepo，需回交父 Super Master 主会话决策。' };
+    }
     const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
-    if (!await canAccessLeadTriage(store, member, child, order, nodeMap)) return { handled: false };
+    if (!await canAccessLeadTriage(store, member, child, order, nodeMap)) {
+      return { handled: false, boundary: 'acl_denied',
+        reason: '安全改派受限：当前子分诊会话无权访问绑定工单或目标节点。' };
+    }
     const priorHosts = new Set(order.targetHostIds || Object.keys(order.nodes || {}));
     const roomScope = ownerSession.kind === 'room' ? new Set(getRoomHostIds(ownerSession)) : null;
     const infos = buildParticipantInfos([...hostMap.keys()], hostMap, nodeMap, ownerSession.participantConfigs, {
@@ -238,16 +395,28 @@ function createSuperMasterVerificationHandlers({
           matchedWorkspacePushHealth: workspace.matchedGit?.pushHealth ?? null,
         }] : [];
     });
-    return recoverTimedOutWorkOrder({ store, workOrder: order, ownerSession, member, hosts,
+    if (!hosts.length) {
+      return { handled: false, boundary: 'no_healthy_alternate_host',
+        reason: '安全改派受限：没有可用的授权同仓库健康备选节点，已回交父 Super Master 主会话。' };
+    }
+    const res = await recoverTimedOutWorkOrder({ store, workOrder: order, ownerSession, member, hosts,
       dispatch: dispatchAutomaticWorkOrder, leadTriageSessionId: child.sessionId });
+    return res.handled ? res : { ...res, boundary: res.boundary || 'reassign_gate_rejected' };
   }
 
   async function resumeLeadReassignment(store, order) {
     const child = await store.getSession(order.triageRecoverySessionId);
     const recovery = child ? await recoverLeadTriage(store, order, child) : { handled: false };
     if (recovery.pending && Date.now() - Date.parse(order.lastTriagedAt) < TRIAGE_DEADLINE_MS) return recovery.workOrder;
-    const result = recovery.handled && !recovery.pending ? recovery.workOrder : await closeAndHandBackTriage(store, order,
-      '安全改派未能启动：没有可用的授权同仓库节点或派单门禁未通过。');
+    const handbackReason = recovery.reason || '安全改派未能启动：没有可用的授权同仓库节点或派单门禁未通过。';
+    const result = recovery.handled && !recovery.pending
+      ? recovery.workOrder
+      : await closeAndHandBackTriage(store, order, handbackReason, {
+        boundary: recovery.boundary || 'reassign_unavailable',
+        reason: handbackReason,
+        checkedControlPlanes: ['directory', 'work-order-ledger'],
+        at: new Date().toISOString(),
+      });
     if (child) await store.updateSession(child.sessionId, { hidden: true, archivedAt: new Date().toISOString() });
     return result;
   }

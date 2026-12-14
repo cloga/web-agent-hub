@@ -1556,6 +1556,12 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         await routeTriage(store, order, `lead-result:${sessionId}`, '负责分诊的 Super Master 已排查，但未找到可执行的恢复路径。',
           (latest) => latest.triageWakeSessionId === sessionId && latest.verificationStatus === LEAD_TRIAGE,
           { ...triageDecision.investigation, completedSessionId: sessionId });
+      } else if (assistantCompleted && triageDecision?.kind === 'handback') {
+        const hb = triageDecision.handback;
+        await closeAndHandBackTriage(store, order, hb.reason || '子分诊命中受限边界，回交父 Super Master 主会话处理。', {
+          ...hb,
+          at: new Date().toISOString(),
+        });
       } else if (assistantCompleted && triageDecision?.kind === 'reassign') {
         const intent = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
           latest.triageWakeSessionId === sessionId && latest.triageState === LEAD_TRIAGE
@@ -1567,7 +1573,12 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         if (intent.result?.recorded) await wakeTriage(store, intent.workOrder);
         return { status: 201, jsonBody: { message } };
       } else {
-        await closeAndHandBackTriage(store, order, '自治分诊结束，但未返回可核验的排查结果。');
+        await closeAndHandBackTriage(store, order, '自治分诊结束，但未返回可核验的排查结果。', {
+          boundary: 'no_executable_action',
+          reason: '子分诊会话退出且未调用有效恢复动作或结构化结论。',
+          evidence: String(message.content || '').trim().slice(0, 400),
+          at: new Date().toISOString(),
+        });
       }
     } else if (order?.triageWakeSessionId === sessionId && order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
       await wakeTriage(store, order);
@@ -5136,9 +5147,15 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       ...(continuationRoot.timeoutContinuation ? { timeoutContinuation: continuationRoot.timeoutContinuation } : {}),
       verificationAttempts: continuationSource.verificationAttempts || 0,
       verificationHistory: continuationSource.verificationHistory || [],
-      ...(continuationSource.triageAttempts ? {
-        triageAttempts: continuationSource.triageAttempts,
-        maxTriageAttempts: continuationSource.maxTriageAttempts,
+      ...((continuationSource.triageAttempts || continuationSource.hostRestartRecoveryAttempts) ? {
+        ...(continuationSource.triageAttempts ? {
+          triageAttempts: continuationSource.triageAttempts,
+          maxTriageAttempts: continuationSource.maxTriageAttempts,
+        } : {}),
+        ...(continuationSource.hostRestartRecoveryAttempts ? {
+          hostRestartRecoveryAttempts: continuationSource.hostRestartRecoveryAttempts,
+          maxHostRestartRecoveries: continuationSource.maxHostRestartRecoveries,
+        } : {}),
         triageHistory: continuationSource.triageHistory || [],
       } : {}),
     } : {}),
@@ -5152,7 +5169,9 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     title,
     prompt,
     ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
-    ...(followupSourceRef ? { followupOf: { roomId: followupSourceRef.roomId, workOrderId: followupSourceRef.workOrderId, followupId: followupSourceRef.followupId } } : {}),
+    ...(followupSourceRef
+      ? { followupOf: { roomId: followupSourceRef.roomId, workOrderId: followupSourceRef.workOrderId, followupId: followupSourceRef.followupId } }
+      : (continuationSource?.followupOf ? { followupOf: continuationSource.followupOf } : {})),
     ...(dispatchedBySuperMasterSessionId ? {
       dispatchedBySuperMasterSessionId,
       ...(verificationStrategy ? { verificationStrategy } : {}),
@@ -6212,7 +6231,8 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
 
   const hostRecord = hostMap.get(targetHostId) || null;
   const online = isHostOnline(hostRecord, Date.now());
-  if (!online || node.status === WORK_ORDER_NODE_STATUSES.OFFLINE) {
+  const allowHostRestartResume = Boolean(reworkActor?.hostRestartResume) && online && Boolean(node.execSessionId);
+  if (!online || (node.status === WORK_ORDER_NODE_STATUSES.OFFLINE && !allowHostRestartResume)) {
     return {
       status: 409,
       jsonBody: {
@@ -6223,7 +6243,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     };
   }
   if (
-    node.status === WORK_ORDER_NODE_STATUSES.FAILED
+    (node.status === WORK_ORDER_NODE_STATUSES.FAILED && !allowHostRestartResume)
     || node.status === WORK_ORDER_NODE_STATUSES.TIMED_OUT
     || !node.execSessionId
   ) {
@@ -6301,9 +6321,11 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     if (serialTrigger && !canStartSerialRework(latest)) return { abort: true, result: { staleSerialRework: true } };
     const nextNodes = latest.nodes || {};
     const latestNode = nextNodes[targetHostId];
+    const canResumeHostRestartNode = Boolean(reworkActor?.hostRestartResume)
+      && [WORK_ORDER_NODE_STATUSES.FAILED, WORK_ORDER_NODE_STATUSES.OFFLINE].includes(latestNode?.status);
     if (latestNode?.execSessionId !== appendRecord.execSessionId
-      || [WORK_ORDER_NODE_STATUSES.FAILED, WORK_ORDER_NODE_STATUSES.TIMED_OUT,
-        WORK_ORDER_NODE_STATUSES.OFFLINE].includes(latestNode.status)) {
+      || latestNode?.status === WORK_ORDER_NODE_STATUSES.TIMED_OUT
+      || (!canResumeHostRestartNode && [WORK_ORDER_NODE_STATUSES.FAILED, WORK_ORDER_NODE_STATUSES.OFFLINE].includes(latestNode?.status))) {
       return { abort: true, result: { staleExecution: true } };
     }
     const busy = latestNode.status === WORK_ORDER_NODE_STATUSES.RUNNING || latestAppends.some(isActiveAppend);
