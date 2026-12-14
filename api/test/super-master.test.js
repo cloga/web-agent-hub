@@ -18,6 +18,7 @@ const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const {
   validateSuperMasterAskPayload,
   summarizeMcpHealth,
+  buildCollabRunSummary,
   buildSuperMasterSystemPrompt,
   auditSuperMasterReplyForNonL3Prompt,
   normalizeSuperMasterAskResult,
@@ -121,6 +122,30 @@ test('superMaster pure helpers: validates readonly, cross-domain, and sensitive 
   const sysPrompt = buildSuperMasterSystemPrompt({ displayName: 'Master' });
   assert.match(sysPrompt, /Super Master/);
   assert.match(sysPrompt, /严禁/);
+});
+
+test('MCP source diagnostics do not promote missing inventory, legacy flags or reply prose to actionable states', () => {
+  const claimed = normalizeSuperMasterAskResult({
+    status: 'failed', preflightFailure: 'readonly_unsupported', mcpStatus: 'auth_required',
+    error: 'sign-in required; server disabled',
+  }, { hostId: 'legacy' });
+  const run = buildCollabRunSummary({
+    requiredMcp: 'synthetic-service',
+    results: [
+      claimed,
+      { hostId: 'unknown', status: 'mcp_unavailable', mcpStatus: 'not_configured' },
+      { hostId: 'legacy-disabled', status: 'mcp_unavailable', mcpStatus: 'disabled', error: 'server disabled' },
+      { hostId: 'connecting', status: 'mcp_unavailable', mcpStatus: 'connecting' },
+      { hostId: 'unsupported', status: 'failed', preflightFailure: 'readonly_unsupported' },
+    ],
+  });
+  assert.deepEqual(run.results.map((r) => r.failureReason), [
+    'unknown', 'mcp_inventory_unknown', 'mcp_disabled_unverified', 'mcp_connecting', 'readonly_unsupported',
+  ]);
+  for (const receipts of [run.results, run.unavailableSources]) {
+    assert.match(receipts.find((r) => r.hostId === 'legacy-disabled').error, /尚无法确认已禁用/);
+    assert.match(receipts.find((r) => r.hostId === 'legacy').error, /未记录可核验/);
+  }
 });
 
 test('ask timeout clamps to the gateway-safe budget and malformed receipts never become successful answers', () => {
@@ -654,12 +679,18 @@ test('supervisor telemetry survives heartbeat and directory allowlists without l
 });
 
 test('directory and ask preflight share SDK and scoped-tool capability evidence', async (t) => {
-  const { store, cookie, ask } = await createAskFixture(t, ['no-sdk', 'unscoped-dsh', 'recent-failure']);
+  const { store, cookie, ask } = await createAskFixture(t, ['no-sdk', 'missing-sdk', 'sdk-capability', 'unscoped-dsh', 'recent-failure']);
   const missing = await handleHostHeartbeat(makeReq({
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'no-sdk' },
     body: { controlPlane: { sdkAvailable: false, readonlyCapable: false, scopedTools: false } },
   }));
   assert.equal(missing.jsonBody.host.controlPlane.sdkAvailable, false);
+  const statusOnly = await handleHostHeartbeat(makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'missing-sdk' },
+    body: { controlPlane: { sdkStatus: 'not-installed' } },
+  }));
+  assert.deepEqual(statusOnly.jsonBody.host.controlPlane, { sdkStatus: 'not-installed' });
+  await store.upsertHost({ hostId: 'sdk-capability', capabilities: { sdkAvailable: false } });
   await store.saveAgentNode({ ...await store.getAgentNode('unscoped-dsh'), adapterType: 'dsh' });
   const failed = await store.createSession({
     sessionId: 'previous-verifier', hostId: 'recent-failure', memberId: 'owner',
@@ -675,11 +706,13 @@ test('directory and ask preflight share SDK and scoped-tool capability evidence'
     if (agent.hostId !== 'unscoped-dsh') assert.equal(agent.sdkAvailable, false);
   }
   t.mock.method(globalThis, 'fetch', async () => assert.fail('Incompatible targets must not dispatch'));
-  const result = await ask({ async: true });
+  const result = await ask({ async: true, requiredMcp: 'synthetic-service' });
   assert.equal(result.jsonBody.pending, false);
   for (const receipt of result.jsonBody.run.results) {
     assert.equal(receipt.status, 'failed');
-    assert.match(receipt.error, /只读|SDK|scoped/);
+    const explicit = ['no-sdk', 'missing-sdk', 'sdk-capability'].includes(receipt.hostId);
+    assert.equal(receipt.failureReason, explicit ? 'readonly_unsupported' : 'unknown', receipt.hostId);
+    assert.match(receipt.error, explicit ? /只读|SDK|scoped/ : /未记录可核验/);
   }
 });
 
@@ -2247,8 +2280,13 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     assert.equal(byHost.get('host-online').status, 'ok');
     assert.match(byHost.get('host-online').answer, /生产发布评审/);
     assert.equal(byHost.get('host-unauth').status, 'mcp_unavailable');
+    assert.equal(byHost.get('host-unauth').failureReason, 'mcp_auth_unverified');
+    assert.match(byHost.get('host-unauth').error, /尚无法确认需要登录/);
     assert.equal(byHost.get('host-offline').status, 'offline');
+    assert.equal(byHost.get('host-offline').failureReason, 'offline');
     assert.equal(byHost.get('host-owner-only').status, 'forbidden');
+    assert.equal(byHost.get('host-owner-only').failureReason, 'forbidden');
+    assert.equal(byHost.get('host-online').failureReason, undefined);
 
     // Verify persisted collaboration card message on the Super Master session
     const msgsRes = await handleListMessages(
@@ -2257,7 +2295,11 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     );
     const cardMsg = msgsRes.jsonBody.messages.find((m) => m.superMasterRun && m.superMasterRun.runId === runId);
     assert.ok(cardMsg, 'Collaboration card message should be persisted on Super Master session');
+    assert.doesNotMatch(cardMsg.content, /未登录/);
     assert.equal(cardMsg.superMasterRun.unavailableCount, 3);
+    assert.equal(cardMsg.superMasterRun.results.find((r) => r.hostId === 'host-unauth').failureReason, 'mcp_auth_unverified');
+    assert.match(cardMsg.superMasterRun.unavailableSources.find((r) => r.hostId === 'host-unauth').error,
+      /尚无法确认需要登录/);
 
     // Verify GET /api/super-master/runs/{runId}
     const getRunRes = await handleSuperMasterRunGet(
