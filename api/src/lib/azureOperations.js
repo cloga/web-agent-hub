@@ -39,7 +39,7 @@ async function createAzureOperation(store, record, { partitionKey, memoryKey, te
   return structuredClone(record);
 }
 
-async function getAzureOperation(store, operationId, { partitionKey, memoryKey } = azureScope) {
+async function getAzureOperation(store, operationId, { partitionKey, memoryKey, commitTimestamp } = azureScope) {
   if (!uuid(operationId)) return null;
   let record;
   if (!store.sessionsTable) {
@@ -49,6 +49,7 @@ async function getAzureOperation(store, operationId, { partitionKey, memoryKey }
     const index = await entity(store, operationId, partitionKey);
     const slot = index && await entity(store, index.slotKey, partitionKey);
     record = slot && JSON.parse(slot.payloadJson);
+    if (record && commitTimestamp) record.committedAt = slot.timestamp ?? null;
   }
   return record?.operationId === operationId ? structuredClone(record) : null;
 }
@@ -64,6 +65,7 @@ async function updateAzureOperation(store, operationId, mutate, scope = azureSco
     if (current?.operationId !== operationId) return null;
     const next = mutate(structuredClone(current));
     if (!next) return null;
+    if (scope.commitTimestamp) next.committedAt = new Date().toISOString();
     store[memoryKey].set(slotKey(record), structuredClone(next));
     return structuredClone(next);
   }

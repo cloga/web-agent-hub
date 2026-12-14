@@ -305,6 +305,8 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     mcpServers,
     scheduledTasks,
     controlPlane,
+    ...(member?.role === ROLES.OWNER && adapterType === 'copilot-cli'
+      ? { copilotAuthProbe: hb?.adapterType === 'copilot-cli' && hb?.copilotAuthProbe === true && Boolean(hb.startedAt) } : {}),
     roles: Array.isArray(node?.roles) ? node.roles : [],
     mutedDefects: Array.isArray(node?.mutedDefects) ? node.mutedDefects : [],
     capabilities: (node && node.capabilities) || (hb && hb.capabilities) || {},
@@ -459,6 +461,7 @@ async function handleHostHeartbeat(request) {
     version: String(body.version || '').slice(0, 40),
     machine: String(body.machine || '').trim().slice(0, 64),
     startedAt: sanitizeIsoTimestamp(body.startedAt),
+    copilotAuthProbe: body.adapterType === 'copilot-cli' && body.copilotAuthProbe === true,
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
   });

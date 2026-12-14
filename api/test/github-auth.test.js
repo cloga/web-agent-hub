@@ -56,7 +56,8 @@ const opRequest = (operationId, body = {}, hostId = 'pc') => hostRequest({ profi
 
 test('Copilot probe is one-time, Owner-bound, and cancelled results cannot revive it', async (t) => {
   const { store, messages } = setup(t);
-  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', controlPlane: { copilotAuthProbe: true } });
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
   const startProbe = (member, body = {}) => copilotAuth.startProbe(request(body, member, { hostId: 'pc' }));
   assert.equal((await startProbe('family')).status, 403);
   assert.equal((await startProbe('owner', { command: 'copilot login' })).status, 400);
@@ -64,12 +65,13 @@ test('Copilot probe is one-time, Owner-bound, and cancelled results cannot reviv
   assert.equal(first.status, 202);
   const { operationId } = first.jsonBody;
   const ownerRequest = (member) => request({}, member, { operationId });
-  const hostProbe = (handler, body = {}, host = 'pc') => handler(hostRequest({ operationId, ...body }, host));
+  const hostProbe = (handler, body = {}, host = 'pc') => handler(hostRequest({ operationId, startedAt, ...body }, host));
   assert.equal((await copilotAuth.getProbe(ownerRequest('owner2'))).status, 404);
   assert.equal((await startProbe('owner')).status, 409);
   assert.equal(messages.length, 1);
   assert.equal(messages[0].body.type, 'copilot.auth_probe');
   assert.equal((await hostProbe(copilotAuth.claimProbe, {}, 'other')).status, 404);
+  assert.equal((await hostProbe(copilotAuth.claimProbe, { startedAt: '2020-01-01T00:00:00.000Z' })).status, 404);
   const claims = await Promise.all([hostProbe(copilotAuth.claimProbe), hostProbe(copilotAuth.claimProbe)]);
   assert.deepEqual(claims.map((r) => r.status).sort(), [200, 409]);
   assert.equal((await copilotAuth.cancelProbe(ownerRequest('owner'))).status, 200);
@@ -81,15 +83,17 @@ test('Copilot management round trip needs neither a live model nor alternate ada
   const { store, messages } = setup(t);
   const { createCopilotProbeReceiver, probeCopilotAuth } =
     await import('../../adapters/copilot-worker/src/copilotAuthStatus.mjs');
-  await store.upsertHost({ hostId: 'other', adapterType: 'dsh', controlPlane: { copilotAuthProbe: true } });
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'other', adapterType: 'dsh', startedAt, copilotAuthProbe: true });
   await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli' });
   const start = (hostId) => copilotAuth.startProbe(request({}, 'owner', { hostId }));
   assert.equal((await start('other')).jsonBody.error, 'unsupported');
   assert.equal((await start('pc')).jsonBody.error, 'unsupported');
-  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', controlPlane: { copilotAuthProbe: true } });
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
   let probes = 0;
   const probeReceiver = createCopilotProbeReceiver({
     hubUrl: 'https://hub.test', hostId: 'pc', hostToken: 'host-token', logger: { warn: assert.fail },
+    getStartedAt: () => startedAt,
     fetchImpl: async (url, options) => {
       const body = JSON.parse(options.body);
       assert.equal(options.headers['X-Hub-Host-Id'], 'pc');
@@ -119,6 +123,20 @@ test('Copilot management round trip needs neither a live model nor alternate ada
   try { await probeReceiver.receive(messages[1].body); } finally { process.env.HUB_MEMBERS_JSON = priorMembers; }
   assert.equal(probes, 1);
   assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId: next.jsonBody.operationId }))).jsonBody.status, 'pending');
+  await store.saveAgentNode({ agentId: 'pc', adapterType: 'dsh' });
+  assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId: next.jsonBody.operationId }))).status, 404);
+});
+
+test('a later legacy heartbeat clears the Copilot management capability', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.saveAgentNode({ agentId: 'pc', adapterType: 'copilot-cli' });
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  await handleHostHeartbeat(hostRequest({ adapterType: 'dsh', startedAt }));
+  const host = (await store.listHosts()).find((h) => h.hostId === 'pc');
+  const node = await store.getAgentNode('pc');
+  assert.equal(host.copilotAuthProbe, false);
+  assert.equal(mergeAgentWithHeartbeat(node, host, Date.now(), { role: 'owner' }).copilotAuthProbe, false);
 });
 
 test('all GitHub owner routes reject unauthenticated and non-owner callers', async (t) => {
@@ -534,6 +552,28 @@ function tableMock() {
     async upsertEntity(row) { rows.set(keyOf(row), { ...row, etag: String(++version) }); },
   };
 }
+test('Copilot result committed by storage after expiry is not published', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  store.sessionsTable = tableMock();
+  store._ensureInit = async () => {};
+  const table = store.sessionsTable;
+  const originalUpdate = table.updateEntity;
+  table.updateEntity = async (row, mode, options) => {
+    const record = JSON.parse(row.payloadJson);
+    const timestamp = record.state.status === 'reported_authenticated'
+      ? new Date(Date.parse(record.expiresAt) + 1).toISOString() : new Date().toISOString();
+    return originalUpdate({ ...row, timestamp }, mode, options);
+  };
+  const start = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  const { operationId } = start.jsonBody;
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 200);
+  const result = await copilotAuth.finishProbe(hostRequest({ operationId, startedAt, status: 'reported_authenticated' }));
+  assert.equal(result.status, 409);
+  assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).jsonBody.status, 'expired');
+});
+
 test('Azure config patches preserve both fields when two tabs write concurrently', async () => {
   const sessionsTable = tableMock();
   const [first, second] = [0, 1].map(() =>

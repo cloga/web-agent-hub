@@ -1484,7 +1484,7 @@
     const status = document.createElement('p');
     status.className = 'qr-meta';
     status.setAttribute('role', 'status');
-    const supported = agent.controlPlane?.copilotAuthProbe === true;
+    const supported = agent.copilotAuthProbe === true;
     status.textContent = !agent.online ? '节点离线，无法复查。' : supported
       ? '仅查看 Worker 的默认 SDK 认证状态；不会登录、运行模型或重试协查。'
       : '旧版或当前运行模式不支持认证复查。';
