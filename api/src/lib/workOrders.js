@@ -755,6 +755,7 @@ module.exports = {
   UNIFIED_PREMERGE_CONTRACT_VERSION,
   isHostUnifiedPremergeCapable,
   negotiateVerificationStrategy,
+  isReadOnlyWorkOrder,
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,
   TERMINAL_NODE_STATUSES,

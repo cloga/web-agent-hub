@@ -27,7 +27,7 @@ async function authoritativeSession(store, member, knownSessions) {
   // Settings belong to the member, not the current host route. ACL changes must
   // not silently select a fresh session and reset a disabled automation switch.
   return sessions.filter((s) => s.memberId === member.memberId && s.isSuperMaster
-    && !s.hidden && s.sessionRole !== 'super_master_verifier')
+    && !s.hidden && !['super_master_verifier', 'super_master_lead_triage'].includes(s.sessionRole))
     .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
       || a.sessionId.localeCompare(b.sessionId))[0] || null;
 }
@@ -294,7 +294,7 @@ async function runSuperMasterCadence({
     const sessions = await store.listSessionsForMember(member.memberId, false);
     if (triggerHostId && (!canMemberAccessAgentNode(member, triggerHostId, triggerNode)
       || !sessions.some((s) => s.memberId === member.memberId && s.isSuperMaster
-        && !s.hidden && s.sessionRole !== 'super_master_verifier' && s.hostId === triggerHostId))) continue;
+        && !s.hidden && !['super_master_verifier', 'super_master_lead_triage'].includes(s.sessionRole) && s.hostId === triggerHostId))) continue;
     const ownerSession = await authoritativeSession(store, member, sessions);
     if (!ownerSession) continue;
     for (const def of DEFINITIONS) {

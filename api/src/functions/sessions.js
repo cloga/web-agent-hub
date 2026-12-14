@@ -8,7 +8,7 @@ const { isHostExecutionHealthy } = require('../lib/hostCapacity');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
-const { redact } = require('../lib/anomalyInbox');
+const { redact, recordUnifiedPremergeDegradation } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const { parseChatPreferenceEdits, applyChatPreferenceEdits } = require('../lib/chatPreferences');
@@ -62,7 +62,7 @@ const {
   resolveDerivedRoleReasoningEffort,
   buildMessageReasoningMeta,
 } = require('../lib/superMasterReasoning');
-const { mergeAgentWithHeartbeat } = require('./hosts');
+const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
 const {
   VERIFIER_ROLE,
   reconcileVerificationRun,
@@ -132,6 +132,7 @@ const {
   executionModeLabel,
   buildWorkOrderPrompt,
   buildWorkOrderAppendPrompt,
+  isReadOnlyWorkOrder,
   negotiateVerificationStrategy,
   detectBlockedWorkOrderReply,
   formatWorkOrderCompletionSummary,
@@ -5099,6 +5100,20 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       parallelVerification: smPolicyForStrategy?.parallelVerification !== false,
     })
     : '';
+
+  if (isSuperMasterWorkOrder && verificationStrategy === 'legacy_dual') {
+    await recordUnifiedPremergeDegradation(store, {
+      verificationStrategy,
+      isSuperMasterWorkOrder,
+      isReadOnly: isReadOnlyWorkOrder({ taskType }, executionMode),
+      parallelVerification: smPolicyForStrategy?.parallelVerification !== false,
+      targetHosts: targetHostRecords,
+      recommendedVersions: RECOMMENDED_ADAPTER_VERSIONS,
+      memberId: member.memberId,
+      sessionId,
+      workOrderId,
+    });
+  }
 
   workOrder = {
     workOrderId,

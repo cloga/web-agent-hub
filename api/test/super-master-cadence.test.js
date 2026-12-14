@@ -359,3 +359,32 @@ test('missing backend repair or a timeout response without a replacement remains
     assert.equal((await getSuperMasterCadence({ store, member })).tasks[0].lastSuccessAt, null);
   }
 });
+
+test('authoritative cadence owner ignores internal super_master_lead_triage sessions', async () => {
+  const store = new MemoryStore();
+  await store.saveAgentNode({ agentId: 'h1', adapterType: 'copilot-cli', allowedMembers: [member.memberId] });
+  await store.upsertHost({
+    hostId: 'h1', adapterType: 'copilot-cli',
+    workspaceTree: [{ workspaceId: 'ws', path: '/repos/org', git: { repo: 'org/repo' } }],
+    controlPlane: { autoUpdateEnabled: true, sdkAvailable: true, readonlyCapable: true },
+  });
+  store.hosts.get('h1').lastSeenAt = new Date(NOW).toISOString();
+  await store.createSession({
+    sessionId: 'sm_triage_internal', memberId: member.memberId, hostId: 'h1',
+    isSuperMaster: true, sessionRole: 'super_master_lead_triage',
+    createdAt: '2026-12-01T00:00:00.000Z',
+  });
+  await store.createSession({
+    sessionId: 'sm_primary', memberId: member.memberId, hostId: 'h1',
+    isSuperMaster: true, sessionRole: 'super_master',
+    createdAt: '2026-12-02T00:00:00.000Z',
+  });
+  const before = await getSuperMasterCadence({ store, member });
+  assert.equal(before.ownerSessionId, 'sm_primary');
+  const result = await tick({ store, nowMs: NOW, members: [member], triggerHostId: 'h1' });
+  assert.equal(result.completed, 2);
+  const after = await getSuperMasterCadence({ store, member });
+  assert.equal(after.ownerSessionId, 'sm_primary');
+  assert.ok(after.tasks.find((t) => t.taskId === 'daily_proactive').lastSuccessAt);
+  assert.ok(after.tasks.find((t) => t.taskId === 'daily_proactive').nextDueAt);
+});

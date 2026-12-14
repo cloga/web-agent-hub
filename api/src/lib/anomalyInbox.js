@@ -1,9 +1,17 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const CATEGORIES = ['api_5xx', 'work_order_failure', 'ask_agents_error', 'host_upgrade_issue', 'game_fallback'];
+const CATEGORIES = [
+  'api_5xx', 'work_order_failure', 'ask_agents_error', 'host_upgrade_issue', 'game_fallback', 'silent_degradation',
+];
 const TTL_MS = 7 * 86400000;
 const MAX_RECORDS = 500;
+const UNIFIED_PREMERGE_MIN_VERSIONS = Object.freeze({
+  dsh: '0.2.83',
+  'copilot-cli': '0.2.84',
+});
+const GH_UNAVAILABLE_REASON_RE = /gh\s*(?:未安装|未登录|not\s+installed|not\s+(?:authenticated|logged\s+in))/i;
+const GH_AUTH_TOOLCHAIN_RE = /^auth:([a-z\d](?:[a-z\d-]*[a-z\d])?)$/i;
 
 function redact(value, limit = 800) {
   return String(value ?? '').slice(0, Math.max(2048, limit * 2))
@@ -83,4 +91,118 @@ async function recordWorkOrder(store, before, order) {
   });
 }
 
-module.exports = { CATEGORIES, TTL_MS, MAX_RECORDS, redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder };
+function parseSemverTuple(raw) {
+  const match = String(raw || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemverTuple(a);
+  const pb = parseSemverTuple(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+function isHostUnifiedPremergeReady(host) {
+  if (!host || typeof host !== 'object') return false;
+  const cp = host.controlPlane && typeof host.controlPlane === 'object' ? host.controlPlane : null;
+  const cap = host.capabilities && typeof host.capabilities === 'object' ? host.capabilities : null;
+  if (cp?.unifiedPremerge !== true && cap?.unifiedPremerge !== true) return false;
+  const contractVersion = Number(cp?.unifiedPremergeContractVersion ?? cap?.unifiedPremergeContractVersion ?? 0);
+  return Number.isSafeInteger(contractVersion) && contractVersion >= 1;
+}
+
+async function recordUnifiedPremergeDegradation(store, {
+  verificationStrategy,
+  isSuperMasterWorkOrder = false,
+  isReadOnly = false,
+  parallelVerification = true,
+  targetHosts = [],
+  recommendedVersions = {},
+  memberId = '',
+  sessionId = '',
+  workOrderId = '',
+} = {}) {
+  if (!store || typeof store.recordAnomaly !== 'function') return;
+  if (!isSuperMasterWorkOrder || !parallelVerification || isReadOnly) return;
+  if (verificationStrategy !== 'legacy_dual') return;
+  if (!Array.isArray(targetHosts) || targetHosts.length === 0) return;
+
+  for (const host of targetHosts) {
+    if (!host || typeof host !== 'object' || isHostUnifiedPremergeReady(host)) continue;
+    const adapterType = String(host.adapterType || '').trim();
+    const version = String(host.version || '').trim();
+    const recommendedVersion = String(host.recommendedVersion || recommendedVersions[adapterType] || '').trim();
+    const minSupported = UNIFIED_PREMERGE_MIN_VERSIONS[adapterType] || '';
+    if (!version || !recommendedVersion || !minSupported) continue;
+    const cmpRecommended = compareSemver(version, recommendedVersion);
+    const cmpMin = compareSemver(version, minSupported);
+    if (cmpRecommended === null || cmpRecommended < 0 || cmpMin === null || cmpMin < 0) continue;
+    await recordAnomaly(store, {
+      category: 'silent_degradation',
+      severity: 'warning',
+      source: 'verification_strategy',
+      memberId,
+      sessionId,
+      workOrderId,
+      hostId: host.hostId || host.agentId || '',
+      message: 'Unified premerge silently degraded to legacy_dual despite up-to-date host version',
+      sample: {
+        hostId: host.hostId || host.agentId || '',
+        adapterType,
+        version,
+        recommendedVersion,
+        fallbackStrategy: verificationStrategy,
+        reason: 'missing_unified_premerge_capability',
+      },
+    });
+  }
+}
+
+async function recordHostGhPushContradiction(store, host) {
+  if (!store || typeof store.recordAnomaly !== 'function' || !host || typeof host !== 'object') return;
+  const controlPlane = host.controlPlane && typeof host.controlPlane === 'object' ? host.controlPlane : null;
+  if (!controlPlane || controlPlane.canCreatePr !== true) return;
+  const ghToolchain = String(controlPlane.toolchains?.gh || '').trim();
+  const authMatch = GH_AUTH_TOOLCHAIN_RE.exec(ghToolchain);
+  if (!authMatch) return;
+  const authenticatedOwner = authMatch[1].toLowerCase();
+  const workspaces = Array.isArray(host.workspaceTree) ? host.workspaceTree : [];
+  const contradicted = [];
+  for (const ws of workspaces) {
+    const git = ws && typeof ws.git === 'object' ? ws.git : null;
+    if (!git) continue;
+    const remoteHost = String(git.remoteHost || '').trim().toLowerCase();
+    const transport = String(git.pushTransport || '').trim().toLowerCase();
+    if (remoteHost !== 'github.com' || (transport && transport !== 'https')) continue;
+    const ownerMatch = /^([^/]+)\/[^/]+$/.exec(String(git.repo || '').trim());
+    if (!ownerMatch || ownerMatch[1].toLowerCase() !== authenticatedOwner) continue;
+    const reason = String(git.pushHealthReason || '').trim();
+    if (!reason || !GH_UNAVAILABLE_REASON_RE.test(reason)) continue;
+    contradicted.push({ repo: String(git.repo || '').trim().toLowerCase(), pushHealthReason: reason });
+  }
+  if (contradicted.length === 0) return;
+  await recordAnomaly(store, {
+    category: 'silent_degradation',
+    severity: 'warning',
+    source: 'heartbeat_gh_probe',
+    hostId: host.hostId || '',
+    message: 'Host gh toolchain authenticated but same-owner HTTPS workspace reports gh unavailable',
+    sample: {
+      hostId: host.hostId || '',
+      ghToolchain,
+      authenticatedOwner,
+      contradictedWorkspaces: contradicted.slice(0, 5),
+    },
+  });
+}
+
+module.exports = {
+  CATEGORIES, TTL_MS, MAX_RECORDS, UNIFIED_PREMERGE_MIN_VERSIONS,
+  redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder,
+  recordUnifiedPremergeDegradation, recordHostGhPushContradiction,
+};

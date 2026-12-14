@@ -10,9 +10,17 @@ Module._load = function (request) {
   return originalLoad.apply(this, arguments);
 };
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
-const { summarizeAnomalies, recordAnomaly, MAX_RECORDS } = require('../src/lib/anomalyInbox');
+const {
+  CATEGORIES,
+  summarizeAnomalies,
+  recordAnomaly,
+  recordUnifiedPremergeDegradation,
+  recordHostGhPushContradiction,
+  MAX_RECORDS,
+} = require('../src/lib/anomalyInbox');
 const { buildReflection } = require('../src/lib/autonomousPatrol');
-const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
+const { signSessionToken, buildSessionCookie, sha256Hex } = require('../src/lib/auth');
+const { handleHostHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const {
   handleSuperMasterAnomalies, handleSuperMasterReflection, handleSuperMasterPatrolPresets, handleSuperMasterDirectory,
 } = require('../src/functions/superMaster');
@@ -196,4 +204,175 @@ test('HTTP hook captures unhandled/5xx errors and game failures, never successfu
     assert.equal(result.byCategory.game_fallback, 2);
     assert.doesNotMatch(JSON.stringify(result), /private/);
   } finally { resetStoreForTest(); }
+});
+
+test('silent_degradation category and unified premerge degradation probe aggregate hourly and fail open', async () => {
+  assert.ok(CATEGORIES.includes('silent_degradation'));
+  const store = new MemoryStore();
+  const recommendedVersion = RECOMMENDED_ADAPTER_VERSIONS['copilot-cli'];
+
+  // Up-to-date host missing unifiedPremerge capability -> records warning
+  await recordUnifiedPremergeDegradation(store, {
+    verificationStrategy: 'legacy_dual',
+    isSuperMasterWorkOrder: true,
+    isReadOnly: false,
+    parallelVerification: true,
+    memberId: 'owner',
+    sessionId: 'sm_1',
+    workOrderId: 'wo_1',
+    recommendedVersions: RECOMMENDED_ADAPTER_VERSIONS,
+    targetHosts: [{
+      hostId: 'node-up-to-date',
+      adapterType: 'copilot-cli',
+      version: recommendedVersion,
+      recommendedVersion,
+      capabilities: {},
+    }],
+  });
+  // Same hour repeat aggregates into the same fingerprint bucket
+  await recordUnifiedPremergeDegradation(store, {
+    verificationStrategy: 'legacy_dual',
+    isSuperMasterWorkOrder: true,
+    isReadOnly: false,
+    parallelVerification: true,
+    memberId: 'owner',
+    sessionId: 'sm_1',
+    workOrderId: 'wo_2',
+    recommendedVersions: RECOMMENDED_ADAPTER_VERSIONS,
+    targetHosts: [{
+      hostId: 'node-up-to-date',
+      adapterType: 'copilot-cli',
+      version: recommendedVersion,
+      recommendedVersion,
+      capabilities: {},
+    }],
+  });
+
+  // Non-contradictory cases must not emit silent_degradation
+  await recordUnifiedPremergeDegradation(store, {
+    verificationStrategy: 'hub_unified_premerge',
+    isSuperMasterWorkOrder: true,
+    targetHosts: [{ hostId: 'node-ok', adapterType: 'copilot-cli', version: recommendedVersion, recommendedVersion }],
+  });
+  await recordUnifiedPremergeDegradation(store, {
+    verificationStrategy: 'legacy_dual',
+    isSuperMasterWorkOrder: true,
+    isReadOnly: true,
+    targetHosts: [{ hostId: 'node-ro', adapterType: 'copilot-cli', version: recommendedVersion, recommendedVersion }],
+  });
+  await recordUnifiedPremergeDegradation(store, {
+    verificationStrategy: 'legacy_dual',
+    isSuperMasterWorkOrder: true,
+    targetHosts: [{ hostId: 'node-old', adapterType: 'copilot-cli', version: '0.2.50', recommendedVersion }],
+  });
+
+  const records = await store.listAnomalies();
+  assert.equal(records.length, 1);
+  assert.equal(records[0].category, 'silent_degradation');
+  assert.equal(records[0].severity, 'warning');
+  assert.equal(records[0].hostId, 'node-up-to-date');
+  assert.equal(records[0].occurrences, 2);
+  assert.match(records[0].sample, /legacy_dual/);
+  assert.match(records[0].sample, new RegExp(recommendedVersion.replace(/\./g, '\\.')));
+
+  // Fail-open when telemetry storage throws
+  store.recordAnomaly = async () => { throw new Error('telemetry offline'); };
+  await assert.doesNotReject(() => recordUnifiedPremergeDegradation(store, {
+    verificationStrategy: 'legacy_dual',
+    isSuperMasterWorkOrder: true,
+    targetHosts: [{ hostId: 'node-up-to-date', adapterType: 'copilot-cli', version: recommendedVersion, recommendedVersion }],
+  }));
+});
+
+test('silent_degradation heartbeat gh push contradiction probe detects same-owner HTTPS mismatch, deduplicates hourly, and fails open', async () => {
+  process.env.HUB_ALLOW_DEV_DEFAULTS = '1';
+  process.env.HUB_SESSION_SECRET = 'anomaly-test-secret-at-least-16';
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  try {
+    await store.saveAgentNode({
+      agentId: 'host-gh-probe',
+      displayName: 'GH Probe Host',
+      adapterType: 'copilot-cli',
+      allowedMembers: ['owner'],
+      tokenHash: `sha256:${sha256Hex('host-token-gh-probe')}`,
+    });
+    const makeHeartbeatReq = (workspaceTree) => ({
+      headers: new Headers({
+        'x-hub-host-id': 'host-gh-probe',
+        authorization: 'Bearer host-token-gh-probe',
+      }),
+      async json() {
+        return {
+          displayName: 'GH Probe Host',
+          adapterType: 'copilot-cli',
+          version: RECOMMENDED_ADAPTER_VERSIONS['copilot-cli'],
+          controlPlane: {
+            canCreatePr: true,
+            ghPrOwners: ['cloga'],
+            toolchains: { gh: 'auth:cloga', git: '2.55.0' },
+          },
+          workspaceTree,
+        };
+      },
+    });
+
+    const contradictedTree = [{
+      workspaceId: 'ws-hub',
+      title: 'web-agent-hub',
+      path: '/repos/web-agent-hub',
+      git: {
+        repo: 'cloga/web-agent-hub',
+        branch: 'main',
+        remoteHost: 'github.com',
+        pushTransport: 'https',
+        pushHealth: 'blocked',
+        pushHealthReason: 'gh 未安装或未登录 github.com',
+      },
+    }];
+
+    // Two heartbeats in the same hour aggregate into 1 record with occurrences=2
+    const res1 = await handleHostHeartbeat(makeHeartbeatReq(contradictedTree));
+    const res2 = await handleHostHeartbeat(makeHeartbeatReq(contradictedTree));
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+
+    // Non-contradictory workspaces (different owner or SSH transport) must not trigger
+    await recordHostGhPushContradiction(store, {
+      hostId: 'host-other-owner',
+      controlPlane: { canCreatePr: true, toolchains: { gh: 'auth:cloga' } },
+      workspaceTree: [
+        {
+          workspaceId: 'ws-other',
+          git: { repo: 'other-org/repo', remoteHost: 'github.com', pushTransport: 'https', pushHealthReason: 'gh 未安装或未登录 github.com' },
+        },
+        {
+          workspaceId: 'ws-ssh',
+          git: { repo: 'cloga/ssh-repo', remoteHost: 'github.com', pushTransport: 'ssh', pushHealthReason: 'gh 未安装或未登录 github.com' },
+        },
+      ],
+    });
+
+    const records = await store.listAnomalies();
+    assert.equal(records.length, 1);
+    assert.equal(records[0].category, 'silent_degradation');
+    assert.equal(records[0].severity, 'warning');
+    assert.equal(records[0].source, 'heartbeat_gh_probe');
+    assert.equal(records[0].hostId, 'host-gh-probe');
+    assert.equal(records[0].occurrences, 2);
+    assert.match(records[0].sample, /cloga\/web-agent-hub/);
+
+    // Query API accepts category=silent_degradation
+    const apiRes = await handleSuperMasterAnomalies(request('anomalies?category=silent_degradation'));
+    assert.equal(apiRes.status, 200);
+    assert.equal(apiRes.jsonBody.total, 2);
+    assert.equal(apiRes.jsonBody.byCategory.silent_degradation, 2);
+
+    // Telemetry error never blocks heartbeat
+    store.recordAnomaly = async () => { throw new Error('storage down'); };
+    const res3 = await handleHostHeartbeat(makeHeartbeatReq(contradictedTree));
+    assert.equal(res3.status, 200);
+  } finally {
+    resetStoreForTest();
+  }
 });
