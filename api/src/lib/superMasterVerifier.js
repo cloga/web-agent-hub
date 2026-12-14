@@ -191,6 +191,7 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
     evaluatedAt: new Date().toISOString(),
     deliveryKey: currentDeliveryKey,
     diagnosticOnly: !passed && !hasHardGateBlocker,
+    ...(trustedDelivery ? { prReady: { repo: trustedDelivery.repo, prNumber: trustedDelivery.prNumber, headSha: structuredSha } } : {}),
     shortCircuitReason: !inFlight && blockers.length ? blockers.join(' ').slice(0, 800) : '',
     headSha: nonTerminalOrderStatus ? ''
       : (structuredSha || text.match(/\b(?:head(?:sha)?|commit)\s*[:=]?\s*([a-f0-9]{40})\b/i)?.[1]
@@ -696,7 +697,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       `[工单交付待验收] 请基于上方交付数据包独立只读核验每一条 DoD，并调用 verify_task（显式传入 roomId="${roomId}", workOrderId="${marked.workOrderId}"）落盘完整可核验证据。`,
       ...(packet.prReady ? [
         `统一合前审校：PR #${packet.prReady.prNumber}，精确范围 ${packet.prReady.baseSha}..${packet.prReady.headSha}（可用下述可信增量范围）。合入与部署待后续确定性执行，不视作已完成。`,
-        '独立审校 diff、验收标准和门禁证据。P0/P1 必须 rejected；P2 仅建议，不能替代验收标准。传入 criticReview={ verdict: PASS 或 BLOCK, headSha: 精确 40 位 SHA, findingSeverities: 每项 P0/P1/P2 }。不自行合入、不派第二次审校。',
+        '独立审校 diff、验收标准和门禁证据。P0/P1 必须 rejected；P2 仅建议，不能替代验收标准。提交 repo、prNumber、headSha 和 criticReview={ verdict: PASS 或 BLOCK, headSha: 精确 40 位 SHA, findingSeverities: 每项 P0/P1/P2 }。不自行合入、不派第二次审校。',
       ] : marked.premergeFallbackReason ? [
         `统一合前证据不可用（${marked.premergeFallbackReason}）：完成全量独立验收；PR 线索仅供检查，不构成合入授权。`,
       ] : []),

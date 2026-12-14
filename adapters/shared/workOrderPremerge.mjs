@@ -11,7 +11,8 @@ const SHA = /^[a-f0-9]{40}$/;
 const CLASSIFIER = 'scripts/agent-risk-tier.mjs';
 const GITHUB_ACTIONS_APP = 15368;
 const REQUIRED_JOBS = ['api-unit', 'adapters-guardrails', 'browser-ux-probes', 'browser-ux-auth', 'browser-ux-suites'];
-const PENDING_CHECK_STATUSES = new Set(['queued', 'in_progress', 'requested', 'waiting', 'pending']);
+const PENDING_RUN_STATUSES = new Set(['queued', 'in_progress', 'requested', 'waiting', 'pending']);
+const FAST_CHECK_TIMEOUT_MS = 12 * 60_000;
 const exec = promisify(execFile);
 const normalized = (dir) => process.platform === 'win32' ? dir.toLowerCase() : dir;
 const validId = id => Number.isSafeInteger(id) && id > 0;
@@ -30,25 +31,46 @@ function identityOk(identity) {
 function assertCurrentPr(identity, pr, main) {
   const { prNumber, prUrl, headSha, baseSha } = identity;
   assert(identityOk(identity) && pr?.number === prNumber && pr.html_url === prUrl && pr.head?.sha === headSha
+    && typeof pr.head.ref === 'string' && pr.head.ref.length > 0
     && pr.head?.repo?.full_name?.toLowerCase() === REPO && pr.base?.repo?.full_name?.toLowerCase() === REPO
     && pr.base?.ref === 'main' && pr.state === 'open' && pr.draft === false && pr.merged === false
     && main?.commit?.sha === baseSha && pr.base.sha === baseSha, 'Expected the exact open, non-draft same-repository PR targeting current main.');
 }
 
-async function successfulChecks(read, headSha, { allowPending = false } = {}) {
-  const page = await read(`/commits/${headSha}/check-runs?per_page=100&filter=latest`);
+async function successfulChecks(read, identity, headBranch, { allowPending = false } = {}) {
+  const { prNumber, headSha, baseSha } = identity;
+  const listing = await read(`/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${headSha}&per_page=30`);
+  assert(Array.isArray(listing?.workflow_runs) && listing.total_count === listing.workflow_runs.length,
+    'Incomplete GitHub Actions workflow runs.');
+  const exactRuns = listing.workflow_runs.filter(run => run?.event === 'pull_request' && run.path === '.github/workflows/ci.yml'
+    && run.head_sha === headSha && run.head_branch === headBranch && run.head_repository?.full_name?.toLowerCase() === REPO
+    && Array.isArray(run.pull_requests) && run.pull_requests.some(pr => pr.number === prNumber && pr.head?.sha === headSha
+      && pr.base?.ref === 'main' && pr.base?.sha === baseSha));
+  const [run] = exactRuns;
+  assert(exactRuns.length === 1 && validId(run.id) && validId(run.run_attempt), 'Missing or ambiguous exact PR CI run.');
+  if (allowPending && PENDING_RUN_STATUSES.has(run.status) && run.conclusion === null) return 'in_flight';
+  assert(run.status === 'completed' && run.conclusion === 'success', 'Exact PR CI attempt is not successful.');
+  const [attempt, page] = await Promise.all([
+    read(`/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=30`),
+    read(`/commits/${headSha}/check-runs?per_page=100&filter=latest`),
+  ]);
+  assert(Array.isArray(attempt?.jobs) && attempt.jobs.length === REQUIRED_JOBS.length
+    && attempt.total_count === REQUIRED_JOBS.length, 'Incomplete or unexpected exact-attempt job set.');
   assert(Array.isArray(page?.check_runs) && page.total_count === page.check_runs.length, 'Incomplete GitHub check runs.');
-  let pending = false;
   const ids = REQUIRED_JOBS.map(name => {
+    const jobs = attempt.jobs.filter(job => job?.name === name);
+    const [job] = jobs;
+    assert(jobs.length === 1 && validId(job.id) && job.head_sha === headSha && job.run_id === run.id
+      && job.run_attempt === run.run_attempt && job.status === 'completed' && job.conclusion === 'success',
+    `Missing, ambiguous or unsuccessful exact-attempt job: ${name}.`);
     const matches = page.check_runs.filter(run => run?.name === name && run.app?.id === GITHUB_ACTIONS_APP);
     const [check] = matches;
-    assert(matches.length === 1 && validId(check.id) && check.head_sha === headSha, `Missing or ambiguous exact-head Actions check: ${name}.`);
-    if (allowPending && PENDING_CHECK_STATUSES.has(check.status) && check.conclusion === null) pending = true;
-    else assert(check.status === 'completed' && check.conclusion === 'success', `Unsuccessful exact-head Actions check: ${name}.`);
+    assert(matches.length === 1 && check.id === job.id && check.head_sha === headSha
+      && check.status === 'completed' && check.conclusion === 'success', `Unsuccessful or non-current Actions check: ${name}.`);
     return check.id;
   });
   assert(new Set(ids).size === REQUIRED_JOBS.length, 'Duplicate GitHub check IDs.');
-  return pending ? 'in_flight' : ids;
+  return { ids, runId: run.id, runAttempt: run.run_attempt };
 }
 
 export async function executePremerge({ identity, read, classify, claim, squash }) {
@@ -59,13 +81,15 @@ export async function executePremerge({ identity, read, classify, claim, squash 
   'Missing independent read-only PASS for the exact head.');
   assert(tests?.command === 'npm run verify:fast' && tests.passed === true, 'Missing exact-head local fast checks.');
   const readPrAndMain = () => Promise.all([read(`/pulls/${prNumber}`), read('/branches/main')]);
-  assertCurrentPr(identity, ...await readPrAndMain());
+  const [pr, main] = await readPrAndMain();
+  assertCurrentPr(identity, pr, main);
   const localTier = await classify();
   assert(localTier === riskTier && validTier(localTier)
     && (localTier !== 'L3' || approvedHeadSha === headSha), 'Risk tier or exact-head approval mismatch.');
-  const checks = await successfulChecks(read, headSha, { allowPending: true });
-  if (checks === 'in_flight') return 'in_flight';
-  assert(Array.isArray(ciCheckIds) && ciCheckIds.length === checks.length && checks.every(id => ciCheckIds.includes(id)),
+  const ci = await successfulChecks(read, identity, pr.head.ref, { allowPending: true });
+  if (ci === 'in_flight') return 'in_flight';
+  assert(ci.runId === identity.runId && ci.runAttempt === identity.runAttempt
+    && Array.isArray(ciCheckIds) && ciCheckIds.length === ci.ids.length && ci.ids.every(id => ciCheckIds.includes(id)),
     'GitHub checks changed since the approved delivery.');
   const authorization = await claim();
   if (authorization === 'in_flight') return 'in_flight';
@@ -146,7 +170,8 @@ function createCommands({ workspaceDir, githubContext, signal, runProcess = exec
         'The repository fast-check command is missing or changed.');
       const testEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
         /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP|TMPDIR|LANG|CI)$/i.test(key)));
-      await run(process.execPath, [scriptPath], cwd, 240_000, headlessGitEnvironment(testEnv));
+      // The audited fast runner manages its own Git scope; a help override forces all core stages.
+      await run(process.execPath, [scriptPath], cwd, FAST_CHECK_TIMEOUT_MS, testEnv);
     }
     const [after, status] = await Promise.all([git(cwd, 'rev-parse', 'HEAD'), git(cwd, 'status', '--porcelain')]);
     assert(after.trim() === headSha && !status.trim(), 'Worktree changed during local verification.');
@@ -165,7 +190,7 @@ export async function preparePremerge({ prNumber, worktreePath, ...context }, co
   const identity = { repo: REPO, prNumber, prUrl: pr?.html_url, headSha: pr?.head?.sha, baseSha: main?.commit?.sha };
   assertCurrentPr(identity, pr, main);
   const riskTier = await classify(identity, worktreePath, true);
-  const ciCheckIds = await successfulChecks(read, identity.headSha);
+  const { ids: ciCheckIds } = await successfulChecks(read, identity, pr.head.ref);
   assertCurrentPr(identity, ...await readPrAndMain());
   return { ...identity, riskTier, tests: { command: 'npm run verify:fast', passed: true }, ciCheckIds,
     githubProfileId: context.githubContext.profileId, githubLogin };

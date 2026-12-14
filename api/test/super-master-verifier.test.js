@@ -3506,7 +3506,15 @@ for (const [adapterType, outcome] of [['copilot-cli', 'exact-base merge is verif
       assert.equal(leadVerdict.jsonBody.code, 'ISOLATED_PREMERGE_REVIEW_REQUIRED');
       return;
     }
-    const accepted = await f.verify(started, { criticReview: { verdict: 'PASS', headSha: SHA, findingSeverities: ['P2'] } });
+    const pass = { repo: REPO, prNumber: 42, headSha: SHA,
+      criticReview: { verdict: 'PASS', headSha: SHA, findingSeverities: ['P2'] } };
+    const wrongPr = await f.verify(started, { ...pass, prNumber: 43 });
+    assert.equal(wrongPr.jsonBody.code, 'PR_BINDING_MISMATCH');
+    const disguisedGateFailure = await f.verify(started, {
+      ...pass, findings: [{ severity: 'P2', gateFailure: true, message: 'A required CI gate failed.' }],
+    });
+    assert.equal(disguisedGateFailure.jsonBody.code, 'CRITIC_BLOCKING_SEVERITY');
+    const accepted = await f.verify(started, pass);
     assert.equal(accepted.jsonBody.workOrder.verificationStatus, 'premerge_reviewed');
     assert.equal(accepted.jsonBody.workOrder.acceptedDelivery, undefined);
     const commands = f.network.filter(item => item.envelope.type === 'work_order.merge_pr');
@@ -3572,6 +3580,40 @@ test('disabling parallel verification leaves negotiated premerge orders on the i
   assert.equal(started.workOrder.verificationStatus, 'verifying');
   assert.equal(started.workOrder.premergeFallbackReason, 'missing_pr_ready_evidence');
   assert.match(started.workOrder.verifierSessionId, /^sm_verify_/);
+});
+
+test('reconciliation reopens v1 verified deliveries without a bound merge receipt (#85)', async (t) => {
+  const f = await fixture(t);
+  const { PREMERGE } = require('../src/lib/workOrderPremerge');
+  const mergeSha = 'f'.repeat(40);
+  const now = new Date().toISOString();
+  const legacy = {
+    verificationStrategy: PREMERGE, verificationStatus: 'verified', verifiedAt: now, headSha: SHA,
+    verificationDeliveryKey: '1:0', verificationRunId: 'legacy_review', humanApprovedAt: now, approvedHeadSha: SHA,
+    acceptedDelivery: { deliveryKey: '1:0', headSha: SHA, evidence: EVIDENCE },
+    mergeState: { status: 'merging', headSha: SHA, prNumber: 42 },
+  };
+  await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({ patch: legacy }));
+  const { workOrderId } = await f.store.createWorkOrder(f.workOrder.roomId, {
+    ...f.workOrder, ...legacy, workOrderId: 'wo_legacy_confirmed',
+    mergeState: { ...legacy.mergeState, status: 'merged', mergeCommitSha: mergeSha },
+    releaseStatus: { merged: { status: 'confirmed', prNumber: 42, sha: mergeSha, verifiedAt: now } },
+  });
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+  await sessions.reconcileAllExpiredRoomBatches(f.store, Date.now());
+  const reopened = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+  assert.equal(reopened.verificationStatus, 'verifying');
+  assert.equal(reopened.acceptedDelivery, null);
+  assert.equal(reopened.approvedHeadSha, '');
+  assert.equal(reopened.verificationDeliveryKey, '1:0');
+  assert.notEqual(reopened.verificationRunId, 'legacy_review');
+  assert.equal(reopened.premergeVerification, null);
+  assert.equal(reopened.premergeFallbackReason, 'legacy_premerge_merge_unconfirmed');
+  assert.equal(reopened.mergeState.status, 'retired');
+  const confirmed = await f.store.getWorkOrder(f.workOrder.roomId, workOrderId);
+  assert.equal(confirmed.verificationStatus, 'verified');
+  assert.equal(confirmed.mergeState.mergeCommitSha, mergeSha);
+  assert.equal(f.network.some(item => item.envelope.type === 'work_order.merge_pr'), false);
 });
 
 test('expired L3 premerge evidence leaves owner approval and returns to independent acceptance (#85)', async (t) => {

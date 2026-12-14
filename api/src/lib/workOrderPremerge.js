@@ -149,6 +149,18 @@ function premergeFallback(reason) {
   };
 }
 
+function needsLegacyPremergeRecovery(order) {
+  if (order?.verificationStrategy !== PREMERGE || order.verificationStatus !== 'verified'
+    || order.premergeReview || order.premergeFallbackReason) return false;
+  const merged = order.releaseStatus?.merged;
+  const state = order.mergeState;
+  const accepted = order.acceptedDelivery;
+  return !(state?.status === 'merged' && SHA.test(order.headSha) && state.headSha === order.headSha
+    && accepted?.deliveryKey === keyOf(order) && accepted.headSha === order.headSha
+    && validId(state.prNumber) && merged?.status === 'confirmed' && merged.prNumber === state.prNumber
+    && SHA.test(state.mergeCommitSha) && merged.sha === state.mergeCommitSha && Number.isFinite(Date.parse(merged.verifiedAt)));
+}
+
 function awaitingPremergeApproval(order) {
   return order.verificationStrategy === PREMERGE && order.verificationStatus === 'escalated'
     && order.pendingHumanApproval === true && order.escalationMeta?.blockerCategory === 'l3_human_approval'
@@ -225,6 +237,6 @@ function claimPremerge(order, command, ci, attemptId, now = Date.now()) {
 
 module.exports = {
   PREMERGE, REPO, REQUIRED_JOBS, samePr, sameGitHubBinding, keyOf, createGitHubReader, selectVerificationStrategy, awaitingPremergeApproval,
-  normalizePrProof, currentProof, verifyPullRequest, bindCriticReview, premergeFallback, observeReviewAncestry,
+  normalizePrProof, currentProof, verifyPullRequest, bindCriticReview, premergeFallback, needsLegacyPremergeRecovery, observeReviewAncestry,
   mergeAuthorization, githubConfirmedMerge, githubConfirmedMergeBase, claimPremerge,
 };

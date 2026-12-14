@@ -49,7 +49,7 @@ const {
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
-const { PREMERGE, bindCriticReview, premergeFallback, awaitingPremergeApproval } = require('./workOrderPremerge');
+const { PREMERGE, bindCriticReview, premergeFallback, awaitingPremergeApproval, needsLegacyPremergeRecovery } = require('./workOrderPremerge');
 const { advancePremerge } = require('./workOrderPremergeControl');
 const { matchesSerialSource, serialDeliveryParts, serialSource } = require('./workOrderSerialVerification');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
@@ -263,6 +263,19 @@ function createSuperMasterVerificationHandlers({
     if (workOrder?.workOrderId) workOrder = await store.getWorkOrder(roomId, workOrder.workOrderId);
     if (opts.preparationGuard && !opts.preparationGuard(workOrder)) return { workOrder };
     if (!workOrder || workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
+    if (needsLegacyPremergeRecovery(workOrder)) {
+      const { workOrder: current } = await store.mutateWorkOrder(roomId, workOrder.workOrderId, latest => (
+        needsLegacyPremergeRecovery(latest) && !latest.stoppedAt && !latest.supersededBy && !latest.humanResolvedAt
+          && (!opts.preparationGuard || opts.preparationGuard(latest))
+          ? { patch: {
+            ...premergeFallback('legacy_premerge_merge_unconfirmed'),
+            acceptedDelivery: null, verifiedAt: '',
+            ...(latest.mergeState ? { mergeState: { ...latest.mergeState, status: 'retired', leaseUntil: '' } } : {}),
+          } } : { abort: true }
+      ));
+      if (!current) return null;
+      workOrder = current;
+    }
     if (workOrder.verificationStatus === 'verified') return null;
     if (workOrder.verificationStatus === 'premerge_reviewed') return { workOrder: await advancePremerge(store, workOrder) };
     if (awaitingPremergeApproval(workOrder)) {
