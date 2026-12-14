@@ -11636,7 +11636,10 @@
     function steerButton(item, idx, label) {
       const btn = button(label, `立即插队第 ${idx + 1} 条`, async () => {
         try {
-          await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
+          const result = await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
+          if (result.queued && state.activeSessionId === item.sessionId) {
+            showTurnRailPreview('Super Master', '消息保留在原队列位置，将按顺序执行。', 4000);
+          }
           await refreshQueue(item.sessionId);
           if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
         } catch (err) { alert(`插队发送失败：${err.message}`); }
@@ -17889,6 +17892,15 @@
         smPanelState.turnReasoningOverride = '';
         els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
         renderSuperMasterReasoningPicker();
+      }
+      if (data.queued) {
+        serverQueue.accept(data, targetSessionId);
+        if (state.activeSessionId === targetSessionId) {
+          state.messages = state.messages.filter((message) => message.messageId !== optimisticId);
+          renderMessages();
+          showTurnRailPreview('Super Master', '消息已加入队列，将按顺序执行。', 4000);
+        }
+        return;
       }
       if (data.session && data.session.isSuperMaster) {
         rememberSuperMasterTransition(data.session, data.previousSession);

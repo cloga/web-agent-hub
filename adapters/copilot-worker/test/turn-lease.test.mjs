@@ -263,7 +263,7 @@ for (const persisted of [true, false]) {
   });
 }
 
-test('soft wrap distinguishes a cancelled receipt from another active handoff', async (t) => {
+test('soft wrap distinguishes cancelled and blocked receipts from another active handoff', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const wrap = createInteractiveWrap({ turnId: 'cancel-receipt', signal: new AbortController().signal, onRequest() {} });
   const followup = wrap.wrapTool({
@@ -271,18 +271,22 @@ test('soft wrap distinguishes a cancelled receipt from another active handoff', 
     async execute({ action, workOrderId }) {
       const followupId = `fu_${workOrderId}`;
       if (action === 'cancel') return { ok: true, followup: { followupId, status: 'cancelled' } };
+      if (action === 'dispose') return { ok: true, followup: { followupId, status: 'blocked' } };
       return { ok: true, receipt: { registered: true, persisted: true, followupId, status: 'registered' } };
     },
   });
   wrap.start();
-  for (const workOrderId of ['active', 'withdrawn']) {
+  for (const workOrderId of ['active', 'withdrawn', 'blocked']) {
     await followup.execute({ action: 'register', workOrderId, nextGoal: 'Report the evidence' });
   }
   await followup.execute({ action: 'cancel', workOrderId: 'withdrawn' });
+  await followup.execute({ action: 'dispose', workOrderId: 'blocked', disposition: 'blocked' });
   t.mock.timers.tick(150000);
   assert.match(wrap.handoffStatus, /已登记（回执：fu_active）/);
   assert.match(wrap.handoffStatus, /已取消（回执：fu_withdrawn）/);
   assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_withdrawn）/);
+  assert.match(wrap.handoffStatus, /已阻塞（回执：fu_blocked）/);
+  assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_blocked）/);
   wrap.stop();
 });
 

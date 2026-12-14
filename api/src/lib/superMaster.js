@@ -34,6 +34,10 @@ function isOrdinarySuperMaster(session) {
     && (!session.sessionRole || session.sessionRole === 'super_master');
 }
 
+function isInteractiveSuperMasterSession(session) {
+  return session.kind !== 'room' && !session.workOrderId && isOrdinarySuperMaster(session);
+}
+
 function advanceHostWatermark(session, hostId, message, now = new Date().toISOString()) {
   const entries = Object.entries(session.hostWatermarks || {}).filter(([id]) => id !== hostId)
     .map(([id, value]) => [sanitizeId(id), {
@@ -1566,6 +1570,7 @@ module.exports = {
   runnerEpoch,
   superMasterRunnerPayload,
   isOrdinarySuperMaster,
+  isInteractiveSuperMasterSession,
   advanceHostWatermark,
   buildCompactCheckpoint,
   contextPressure,
