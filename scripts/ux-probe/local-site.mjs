@@ -8,8 +8,9 @@ import assert from 'node:assert/strict';
 const root = fileURLToPath(new URL('../../web/', import.meta.url));
 const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
 const seam = `window.uxFixture = {
-  state, showLogin, showApp, renderSessions, renderMessages, renderExecutionModes,
-  syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderQueueBanner
+  state, showLogin, showApp, renderHosts, renderSessions, renderMessages, renderExecutionModes,
+  syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderQueueBanner,
+  renderPendingAttachments, renderReplyQuoteBanner
 }; showLogin(false);`;
 
 export async function serveLocalSite() {
