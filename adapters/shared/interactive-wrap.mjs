@@ -4,12 +4,14 @@ import { isBuiltinReadTool, isToolAllowedUnderLocalEditPolicy } from './policy.m
 export const INTERACTIVE_WRAP_LABEL = '已到 150 秒软收尾点；等待在途操作安全结束。';
 const WRAP_MS = 150_000;
 const DEFAULT_QUEUE_GRACE_MS = 75_000;
-const FINISH_INSTRUCTION = 'Stop synchronous investigation and polling. Report verified findings and unknowns now. Do not retry failed probes or dispatches, wait for background work, or ask for a commit or PR. If needed and authorized, reuse an existing work order via manage_task_followup (register), or use dispatch_task once for readonly research with a durable followup. Claim a handoff only on a persisted receipt; otherwise report that it was not confirmed.';
-const WRAP_INSTRUCTION = `The 150 seconds interactive budget has elapsed. ${FINISH_INSTRUCTION}`;
-const PROBE_INSTRUCTION = `This read-only probe is confirmed unavailable for this target. Do not retry it. ${FINISH_INSTRUCTION}`;
+const WRAP_BOUNDARY = 'The 150 seconds interactive budget has elapsed.';
+const RECEIPT_INSTRUCTION = 'Report verified findings and unknowns. Do not retry failed calls, wait for background work, or ask for a commit or PR. Claim an operation or follow-up only on its persisted receipt.';
+const WRAP_INSTRUCTION = `${WRAP_BOUNDARY} Stop synchronous investigation and polling. If needed and authorized, take at most one final work-order action: dispatch_task for implementation (or readonly research with a durable followup), append_task, or verify_task based on evidence already collected. If needed, register one follow-up via manage_task_followup without replacing a hook; after a final action, only for the confirmed work order and only if a follow-up was not already requested. ${RECEIPT_INSTRUCTION}`;
+const PROBE_INSTRUCTION = `This read-only probe is confirmed unavailable for this target. Do not retry it. The probe circuit permits only the existing readonly research dispatch with a durable followup or registration on an existing order. ${RECEIPT_INSTRUCTION}`;
 const START_INSTRUCTION = `This interactive turn has a soft investigation budget of 150 seconds from prompt submission. Keep synchronous probes short; don't repeat unavailable paths or wait for slow background work. At the budget boundary, finish the operation already in flight and follow this policy: ${WRAP_INSTRUCTION}`;
 
 const isHandoffTool = (name) => name === 'dispatch_task' || name === 'manage_task_followup';
+const isWorkOrderEdit = (name) => name === 'append_task' || name === 'verify_task';
 const hasGoal = (spec) => typeof spec?.nextGoal === 'string' && spec.nextGoal.trim().length > 0;
 const receiptId = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:-]{1,128}$/.test(value) ? value : '';
 const LIVE_FOLLOWUP_STATES = new Set(['registered', 'wake_pending', 'enqueued', 'received']);
@@ -101,7 +103,9 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
   let inFlight = 0;
   let dispatched = false;
   let registered = false;
-  let finalHandoffStarted = false;
+  let finalActionStarted = false;
+  let finalFollowupTarget;
+  const attemptedEdits = new Set();
   let pendingHandoffs = 0;
   let unconfirmedHandoff = false;
   let finalStatus;
@@ -110,7 +114,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
   const unavailable = new Set();
   let probeCircuitBroken = false;
 
-  const pressureInstruction = () => `${pressureCount} queued ${pressureCount === 1 ? 'message is' : 'messages are'} waiting for this turn. ${FINISH_INSTRUCTION}`;
+  const pressureInstruction = () => `${pressureCount} queued ${pressureCount === 1 ? 'message is' : 'messages are'} waiting for this turn. Prefer a prompt authorized handoff over a long synchronous investigation. Queue pressure alone does not restrict authorized tool use.`;
   const pressureReady = () => graceElapsed && !inFlight && queuePressure?.queuedTurns > 0;
   const markUnavailable = (key) => {
     if (!key || stopped) return;
@@ -137,7 +141,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     const notices = [];
     if (!pressureCount && pressureReady()) {
       pressureCount = queuePressure.queuedTurns;
-      onRequest(`有 ${pressureCount} 条消息排队；本轮将尽快安全收尾。`);
+      onRequest(`有 ${pressureCount} 条消息排队；仅作提醒，建议尽快安全交接。`);
       notices.push(pressureInstruction());
     }
     if (requested && !noticeTaken) {
@@ -150,7 +154,38 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     }
     return notices.length ? notices.join('\n\n') : undefined;
   };
-  const finishReason = () => requested ? WRAP_INSTRUCTION : pressureCount || pressureReady() ? FINISH_INSTRUCTION : undefined;
+  const finalDenial = (name, args, registration, workOrderId, editKey, probeLimited) => {
+    if (inFlight) return 'Wait for the operation already in flight to finish.';
+    if (registration) {
+      if (registered) return 'Follow-up registration was already attempted this turn.';
+      if (args.replace) return 'A final follow-up cannot replace an existing hook.';
+      if (!hasGoal(args) && (probeLimited || args.wakeOnTerminal !== true)) return probeLimited
+        ? 'Registration after a failed probe requires a follow-up goal.'
+        : 'A final registration requires a follow-up goal or a terminal wake.';
+      if (!workOrderId) return 'A final registration requires a work order.';
+      if (finalActionStarted && probeLimited) return 'The failed-probe handoff allowance has already been used.';
+      if (finalActionStarted && (!finalFollowupTarget
+        || finalFollowupTarget.workOrderId !== workOrderId
+        || finalFollowupTarget.roomId !== String(args.roomId || '').trim())) {
+        return 'A final registration must match the confirmed work order and must not retry a follow-up already requested.';
+      }
+      return;
+    }
+    if (name !== 'dispatch_task' && !isWorkOrderEdit(name)) return 'This tool is not a final work-order action.';
+    if (finalActionStarted) return 'The final work-order action was already attempted; do not retry it.';
+    if (name === 'dispatch_task') {
+      if (dispatched || registered) return 'Dispatch or follow-up registration was already attempted this turn.';
+      if (args.followupOf) return 'Successor dispatch is not admitted at wrap-up.';
+      const readonlyResearch = args.taskType === 'research' && args.executionMode === 'readonly' && hasGoal(args.followup);
+      if (!readonlyResearch && probeLimited) return 'Dispatch after a failed probe requires readonly research with a durable follow-up.';
+      if (!readonlyResearch && args.taskType && args.taskType !== 'implementation') {
+        return 'Only authorized implementation or readonly research with a durable follow-up can be dispatched at wrap-up.';
+      }
+    } else {
+      if (!editKey) return 'The final work-order action requires a work order.';
+      if (attemptedEdits.has(editKey)) return 'This action was already attempted for the work order this turn.';
+    }
+  };
 
   return {
     turnId,
@@ -180,9 +215,8 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     denyTool(name, registeredHubTool = false, args) {
       if (!timer || stopped) return;
       if (unavailable.has(probeKey(name, args, registeredHubTool))) return takeNotice(true) || PROBE_INSTRUCTION;
-      if (!(registeredHubTool && isHandoffTool(name)) && finishReason()) {
-        if (requested && !pressureReady()) return WRAP_INSTRUCTION;
-        return takeNotice() || finishReason();
+      if (requested && !(registeredHubTool && (isHandoffTool(name) || isWorkOrderEdit(name)))) {
+        return WRAP_INSTRUCTION;
       }
     },
     observeNativeFailure(name, args, code) {
@@ -210,20 +244,21 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
           const registration = action === 'register';
           const handoff = (dispatch && hasGoal(args.followup)) || (registration && hasGoal(args));
           const handoffWrite = handoff || ((dispatch || registration) && args.wakeOnTerminal === true);
+          const workOrderId = typeof args.workOrderId === 'string' ? receiptId(args.workOrderId.trim()) : '';
+          const editKey = isWorkOrderEdit(name) && workOrderId ? `${name}:${workOrderId}` : '';
           const probe = probeKey(name, args, true);
           if (unavailable.has(probe)) throw new Error(takeNotice(true) || PROBE_INSTRUCTION);
-          const finish = finishReason();
-          if (finish || (probeCircuitBroken && isHandoffTool(name) && action !== 'get')) {
-            const allowed = handoff && !inFlight && !finalHandoffStarted
-              && (dispatch
-                ? !dispatched && !registered && !args.followupOf && args.taskType === 'research' && args.executionMode === 'readonly'
-                : !registered && !args.replace);
-            if (!allowed) throw new Error(takeNotice() || finish || PROBE_INSTRUCTION);
-            finalHandoffStarted = true;
+          const probeLimited = probeCircuitBroken && isHandoffTool(name) && action !== 'get';
+          const finalPrimary = !registration && (requested || probeLimited);
+          if (requested || probeLimited) {
+            const denial = finalDenial(name, args, registration, workOrderId, editKey, probeLimited);
+            if (denial) throw new Error(`${probeLimited ? PROBE_INSTRUCTION : WRAP_BOUNDARY} ${denial}`);
+            finalActionStarted = true;
             if (dispatch && !args.idempotencyKey) args = { ...args, idempotencyKey: `interactive-wrap-${turnId}` };
           }
           dispatched ||= dispatch;
           registered ||= registration;
+          if (editKey) attemptedEdits.add(editKey);
           inFlight++;
           if (handoffWrite) pendingHandoffs++;
           let result;
@@ -268,6 +303,13 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
                 }
               }
             }
+          }
+          if (!stopped && finalPrimary && result?.ok !== false) {
+            const orderId = receiptId(result?.workOrder?.workOrderId);
+            const confirmed = result?.ok === true && orderId && (dispatch || (orderId === workOrderId
+              && (name === 'append_task' ? receiptId(result.append?.appendId) : Boolean(result.verdict))));
+            if (!confirmed) throw new Error('Work-order receipt was not confirmed. Do not retry this action.');
+            if (!handoffWrite) finalFollowupTarget = { workOrderId: orderId, roomId: String(args.roomId || '').trim() };
           }
           const notice = takeNotice();
           if (!notice) return result;
