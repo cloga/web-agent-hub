@@ -1380,10 +1380,6 @@ function validateSuperMasterAskPayload(body = {}) {
   if (waitMode !== undefined && (!asyncMode || !['fast', 'background'].includes(waitMode))) {
     return { ok: false, status: 400, code: 'INVALID_ASK_WAIT_MODE', error: 'Invalid asynchronous ask wait mode.' };
   }
-  const requestId = body.requestId;
-  if (requestId !== undefined && (!waitMode || typeof requestId !== 'string' || !/^[0-9a-f]{32}$/.test(requestId))) {
-    return { ok: false, status: 400, code: 'INVALID_ASK_REQUEST_ID', error: 'Invalid asynchronous ask request ID.' };
-  }
   const rawTimeout = Number(asyncMode ? body.overallTimeoutMs ?? body.timeoutMs : body.timeoutMs);
   const timeoutMs = Number.isFinite(rawTimeout)
     ? Math.max(MIN_ASK_TIMEOUT_MS, Math.min(asyncMode ? MAX_ASYNC_ASK_TIMEOUT_MS : MAX_ASK_TIMEOUT_MS, Math.floor(rawTimeout)))
@@ -1401,7 +1397,6 @@ function validateSuperMasterAskPayload(body = {}) {
     targetDomain,
     timeoutMs,
     ...(waitMode ? { waitMode } : {}),
-    ...(requestId ? { requestId } : {}),
     ...(asyncMode ? { async: true, overallTimeoutMs: timeoutMs } : {}),
     purpose: String(body.purpose || '').trim().slice(0, 120),
   };

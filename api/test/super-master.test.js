@@ -1669,12 +1669,14 @@ test('bounded ask returns the fast source at 25 seconds and keeps the original a
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const original = (await store.listMessages(session.sessionId, 10))[0].messageId;
   const next = (await store.appendMessage(session.sessionId, { role: 'user', content: 'Next', memberId: 'owner' })).messageId;
+  let losePost = false;
   const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
     _hubApiRequest: async (method, path, body) => {
       const url = new URL(path, 'https://hub.example.test');
       const req = makeReq({ url: url.href, body, headers: { cookie },
         params: { runId: url.pathname.split('/').at(-1) } });
       const { status, jsonBody } = await (method === 'POST' ? handleSuperMasterAsk(req, console, true) : handleSuperMasterRunGet(req));
+      if (method === 'POST' && losePost) return { ok: false, httpStatus: 0 };
       return { ok: status < 400, httpStatus: status, code: jsonBody.code, data: jsonBody };
     },
   });
@@ -1686,6 +1688,10 @@ test('bounded ask returns the fast source at 25 seconds and keeps the original a
   await new Promise(setImmediate);
   assert.equal(dispatched.length, 2);
   const { runId } = dispatched[0].payload;
+  losePost = true;
+  const lostReplay = await bridge.askAgents({ ...scope, targets: ['slow', 'fast'], projectRepo: 'https://github.com/sample/example.git' });
+  assert.equal(lostReplay.receiptRunId, runId);
+  losePost = false;
   const claim = async (event) => {
     const { attempt, ...payload } = event.payload;
     const binding = { id: attempt.id, runtimeId: attempt.runtimeId,
@@ -1795,9 +1801,8 @@ test('bounded ask uses a rollback-safe event for upgraded unbound targets only',
     events.push(JSON.parse(options.body));
     return { ok: true, status: 202 };
   });
-  const requestId = 'e8c9c2a452674c8abf20a6b6da811345';
-  const { jsonBody: { runId, run } } = await ask({ async: true, waitMode: 'fast', requestId, overallTimeoutMs: 65000 });
-  assert.equal(runId, `smr_${requestId}`);
+  const { jsonBody: { runId, run } } = await ask({ async: true, waitMode: 'fast', overallTimeoutMs: 65000 });
+  assert.match(runId, /^smr_[0-9a-f]{60}$/);
   assert.equal(run.results.find((r) => r.hostId === 'legacy').executionState, 'unknown');
   assert.equal(run.results.find((r) => r.hostId === 'legacy').status, 'failed');
   assert.deepEqual(events.map((event) => event.type), ['super_master.ask_bounded']);
@@ -1805,6 +1810,32 @@ test('bounded ask uses a rollback-safe event for upgraded unbound targets only',
     answer: 'Synthetic answer that must not be retained', deadlineBound: true })).status, 200);
   const stored = await store.getSuperMasterRun(runId);
   assert.doesNotMatch(JSON.stringify(stored), /Synthetic private diagnostic|Synthetic answer that must not be retained/);
+});
+
+test('bounded ask rejects readback and new dispatch after the member loses the originating host', async (t) => {
+  const { store, reply } = await createAskFixture(t, ['origin', 'source']);
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'reader', role: 'family', allowedHosts: ['origin', 'source'] }]);
+  for (const id of ['origin', 'source']) await store.saveAgentNode({ agentId: id, adapterType: 'copilot-cli', allowedMembers: ['reader'] });
+  await store.upsertHost({ hostId: 'source', version: '0.9.0' });
+  const { sessionId } = await store.createSession({ sessionId: 'scoped', memberId: 'reader', hostId: 'origin', isSuperMaster: true });
+  const { messageId } = await store.appendMessage(sessionId, { role: 'user', content: 'Synthetic', memberId: 'reader' });
+  const headers = { cookie: makeAuthCookie('reader') };
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  const request = (question) => makeReq({ headers, body: { superMasterSessionId: sessionId, sourceMessageId: messageId,
+    targets: ['source'], question, async: true, waitMode: 'fast' } });
+  const original = await handleSuperMasterAsk(request('Status'));
+  assert.equal(original.status, 200);
+  assert.equal(original.jsonBody.run.results[0].status, 'pending', JSON.stringify(original.jsonBody.run.results[0]));
+  const { runId } = original.jsonBody;
+  assert.equal((await reply(runId, 'source', { status: 'ok', answer: 'Private fixture answer' })).status, 200);
+  await store.saveAgentNode({ agentId: 'origin', allowedMembers: [] });
+  const results = await Promise.all([
+    handleSuperMasterAsk(request('Status')),
+    handleSuperMasterAsk(request('New question')),
+    handleSuperMasterRunGet(makeReq({ headers, params: { runId } })),
+  ]);
+  assert.deepEqual(results.map((r) => r.status), [403, 403, 403]);
+  assert.doesNotMatch(JSON.stringify(results), /Private fixture answer/);
 });
 
 test('async ask dispatches both adapter types without waiting, polls terminal results and upserts one card', async (t) => {

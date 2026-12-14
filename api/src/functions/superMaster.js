@@ -1329,18 +1329,19 @@ async function canReadBoundedRun(store, run, member, onlyHostId) {
   const sources = run.results.filter((r) => !(r.status === 'forbidden' && r.stages?.dispatch === 'not_sent')
     && (!onlyHostId || onlyHostId === r.hostId));
   const routes = (run.sourceRoutes || []).filter((r) => !onlyHostId || onlyHostId === r.hostId);
-  const [session, hosts, ...nodes] = await Promise.all([
+  const [session, hosts, nodes] = await Promise.all([
     store.getSession(run.superMasterSessionId),
     routes.length ? store.listHosts() : [],
-    ...sources.map((r) => store.getAgentNode(r.hostId)),
+    store.listAgentNodes(),
   ]);
-  if (!session?.isSuperMaster || session.memberId !== member.memberId) return false;
-  return sources.every((source, i) => {
-    const node = nodes[i];
+  const nodeMap = new Map(nodes.map((n) => [n.agentId, n]));
+  if (!session?.isSuperMaster || session.memberId !== member.memberId
+    || !canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap)) return false;
+  return sources.every((source) => {
+    const node = nodeMap.get(source.hostId);
     if (!canMemberAccessAgentNode(member, source.hostId, node)) return false;
     const route = routes.find((r) => r.hostId === source.hostId);
     if (!route) return true;
-    if (!node && member.role !== 'owner') return false;
     const hb = hosts.find((h) => h.hostId === source.hostId);
     const tree = filterWorkspaceTreeForMember(hb?.workspaceTree || [], member, node);
     const { workspace } = resolveAskTargetWorkspace({ workspaceTree: tree }, route);
@@ -1420,13 +1421,16 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
+  if (waitMode && !canMemberAccessSession(member, smSession, nodeMap.get(smSession.hostId), nodeMap)) {
+    return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+  }
   const readonlyFailures = await loadReadonlyCapabilityFailures(store, member.memberId);
 
   const scopeIdentity = [member.memberId, smSession.sessionId, validated.question, validated.requiredMcp];
-  const requestKey = waitMode ? hashSourceValue(JSON.stringify([...scopeIdentity, auth.sourceMessageId,
-    [...validated.targets].sort(), validated.projectRepo, validated.workspaceId])) : '';
+  const requestKey = waitMode ? hashSourceValue(JSON.stringify([smSession.sessionId, auth.sourceMessageId,
+    validated.question, [...validated.targets].sort(), validated.requiredMcp, validated.projectRepo, validated.workspaceId])) : '';
   const runId = waitMode
-    ? `smr_${validated.requestId || requestKey.slice(0, 60)}`
+    ? `smr_${requestKey.slice(0, 60)}`
     : `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const results = [];
   const toDispatch = [];
@@ -1638,7 +1642,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       hostId: target.hostId,
       key: `scope_${hashSourceValue(JSON.stringify([...scopeIdentity, target.hostId, target.workspaceId || '']))}`,
     }));
-    const reserved = await store.reserveSuperMasterAsk(record, scopes, `scope_replay_${requestKey}`);
+    const reserved = await store.reserveSuperMasterAsk(record, scopes);
     if (reserved.blocked) {
       return { status: 409, jsonBody: { code: 'ASK_SCOPE_UNRESOLVED',
         relatedRunIds: reserved.blocked, error: '已有相同来源的只读核查尚未确认结束，请回查原批次。' } };
@@ -1692,7 +1696,13 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
         }),
       }));
     const pending = latest.status === 'running';
+    if (waitMode && !await canReadBoundedRun(store, latest, findMemberById(latest.memberId))) {
+      return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    }
     const warnings = pending ? [] : await publishSuperMasterRun(store, latest, { context });
+    if (warnings.includes('receipt_scope_changed')) {
+      return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    }
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
@@ -1809,6 +1819,7 @@ async function authorizeSourceClaim(store, run, attempt) {
   if (!member || member.role !== attempt.memberRole || member.workspaceKey !== attempt.memberWorkspaceKey
     || !session?.isSuperMaster || [LEAD_TRIAGE_ROLE, VERIFIER_ROLE].includes(session.sessionRole)
     || (session.memberId !== member.memberId && member.role !== 'owner') || !message) return false;
+  if (run.askWaitMode && !canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap)) return false;
   const hb = hbMap.get(attempt.hostId);
   const node = nodeMap.get(attempt.hostId) || null;
   if (hb?.askRuntimeId !== attempt.runtimeId || !canMemberAccessAgentNode(member, attempt.hostId, node)) return false;
@@ -2009,6 +2020,9 @@ async function handleSuperMasterRunGet(request) {
   const warnings = !pending && latest.superMasterSessionId && (!run.askWaitMode || settled !== run)
     ? await publishSuperMasterRun(store, latest)
     : [];
+  if (warnings.includes('receipt_scope_changed')) {
+    return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+  }
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },

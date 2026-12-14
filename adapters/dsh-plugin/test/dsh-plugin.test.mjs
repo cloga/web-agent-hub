@@ -339,20 +339,20 @@ test('askAgents: recognizes terminal poll status without a pending flag', async 
 
 test('askAgents: initial request and response-body reads obey their HTTP deadlines', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+  const handles = [];
   for (const stage of ['fetch', 'json']) {
     let signal;
-    let requestId;
     const bridge = new WebAgentHubBridge({
       fetchImpl: async (_url, opts) => {
         signal = opts.signal;
-        requestId = JSON.parse(opts.body).requestId;
         const wait = () => new Promise((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(new Error(`${stage} aborted`)), { once: true });
         });
         return stage === 'fetch' ? wait() : { ok: true, status: 200, json: wait };
       },
     });
-    const result = bridge.askAgents({ timeoutMs: 5000 });
+    const result = bridge.askAgents({ timeoutMs: 5000, superMasterSessionId: 'sm', sourceMessageId: 'human',
+      question: 'Synthetic status', targets: stage === 'fetch' ? ['a', 'b'] : ['b', 'a'] });
     await new Promise(setImmediate);
     t.mock.timers.tick(4999);
     assert.equal(signal.aborted, false);
@@ -360,8 +360,10 @@ test('askAgents: initial request and response-body reads obey their HTTP deadlin
     const answer = await result;
     assert.equal(answer.ok, false);
     assert.equal(answer.code, 'ASK_AGENTS_POST_UNCONFIRMED');
-    assert.equal(answer.receiptRunId, `smr_${requestId}`);
+    assert.match(answer.receiptRunId, /^smr_[0-9a-f]{60}$/);
+    handles.push(answer.receiptRunId);
   }
+  assert.equal(handles[0], handles[1]);
 });
 
 for (const adapterType of ['dsh', 'copilot-cli']) {

@@ -2596,7 +2596,6 @@ export class WebAgentHubBridge {
       ? Math.min(120000, Math.max(5000, Number(timeoutMs)))
       : 75000;
     const deadline = Date.now() + Math.min(overallTimeoutMs, waitMode === 'background' ? 5000 : 25000);
-    const requestId = crypto.randomUUID().replace(/-/g, '');
     const body = {
       superMasterSessionId: sessionId,
       sourceMessageId: String(sourceMessageId || '').trim(),
@@ -2606,7 +2605,6 @@ export class WebAgentHubBridge {
       allowWrite: false,
       async: true,
       waitMode,
-      requestId,
       overallTimeoutMs,
       ...(requiredMcp ? { requiredMcp: String(requiredMcp).trim() } : {}),
       ...(projectRepo ? { projectRepo: String(projectRepo).trim() } : {}),
@@ -2621,8 +2619,17 @@ export class WebAgentHubBridge {
       timeoutMs: Math.min(15000, Math.max(1, deadline - Date.now())),
     });
     if (!res.ok && (res.httpStatus === 0 || res.httpStatus >= 500)) {
+      // Same normalized receipt key as the bounded API, including on an exact replay.
+      const id = (value) => String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
+      const repo = String(body.projectRepo || '').replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
+        .replace(/^git@github\.com:/i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+      const key = crypto.createHash('sha256').update(JSON.stringify([
+        id(sessionId), body.sourceMessageId.slice(0, 80), body.question,
+        [...new Set(body.targets.map(id).filter(Boolean))].slice(0, 8).sort(),
+        String(body.requiredMcp || '').toLowerCase().slice(0, 64), repo, body.workspaceId || '',
+      ])).digest('hex').slice(0, 60);
       return { ok: false, httpStatus: res.httpStatus, code: 'ASK_AGENTS_POST_UNCONFIRMED',
-        error: '询问提交未确认；请回查批次，不要重新派发。', receiptRunId: `smr_${requestId}` };
+        error: '询问提交未确认；请回查批次，不要重新派发。', receiptRunId: `smr_${key}` };
     }
     const runId = res.data?.runId || res.data?.run?.runId;
     const isPending = () => res.ok && res.data?.ok !== false && (res.data?.pending === true

@@ -1087,8 +1087,8 @@ class MemoryStore {
     return rec ? materializeAskReplies(JSON.parse(JSON.stringify(rec)), rec.updatedAt) : null;
   }
 
-  async reserveSuperMasterAsk(run, scopes, replayKey) {
-    const existing = this.superMasterRuns.get(this.superMasterAskScopes.get(replayKey) || run.runId);
+  async reserveSuperMasterAsk(run, scopes) {
+    const existing = this.superMasterRuns.get(run.runId);
     if (existing) return { existing: structuredClone(materializeAskReplies(existing, existing.updatedAt)) };
     const blocked = [];
     for (const { key, hostId } of scopes) {
@@ -1100,7 +1100,6 @@ class MemoryStore {
     }
     if (blocked.length) return { blocked: [...new Set(blocked)] };
     for (const { key } of scopes) this.superMasterAskScopes.set(key, run.runId);
-    if (replayKey) this.superMasterAskScopes.set(replayKey, run.runId);
     return { created: await this.saveSuperMasterRun(run) };
   }
 
@@ -2601,7 +2600,7 @@ class AzureStorageStore {
     return record;
   }
 
-  async reserveSuperMasterAsk(run, scopes, replayKey) {
+  async reserveSuperMasterAsk(run, scopes) {
     await this._ensureInit();
     const partitionKey = 'smr';
     const get = async (id) => {
@@ -2613,10 +2612,7 @@ class AzureStorageStore {
       }
     };
     const readRun = (entity) => entity && materializeAskReplies(JSON.parse(entity.payloadJson), entity.timestamp);
-    const readReplay = async () => {
-      const pointer = replayKey && await get(replayKey);
-      return readRun(await get(pointer?.runId || run.runId));
-    };
+    const readReplay = async () => readRun(await get(run.runId));
     for (let i = 0; i < SUPER_MASTER_RUN_CAS_ATTEMPTS; i++) {
       const existing = await readReplay();
       if (existing) return { existing };
@@ -2638,7 +2634,6 @@ class AzureStorageStore {
         const entity = { partitionKey, rowKey: key, runId: run.runId };
         return pointer ? ['update', entity, 'Replace', { etag: pointer.etag }] : ['create', entity];
       });
-      if (replayKey) actions.push(['create', { partitionKey, rowKey: replayKey, runId: run.runId }]);
       actions.push(['create', serializeSuperMasterRunEntity(record)]);
       try {
         await this.sessionsTable.submitTransaction(actions);
