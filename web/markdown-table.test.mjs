@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 const start = source.indexOf('  function appendInlineMarkdown(');
 const end = source.indexOf('  function setSessionSyncing(', start);
 
@@ -22,6 +23,7 @@ function element(tagName) {
 }
 
 const scope = {
+  window: {},
   document: {
     createElement: element,
     createElementNS: (_namespace, tag) => element(tag),
@@ -29,6 +31,11 @@ const scope = {
     createTextNode: (textContent) => ({ textContent }),
   },
 };
+const moduleTag = /<script src="\/(markdown-table\.js)\?v=[^"]+" defer><\/script>/.exec(html);
+const appTag = /<script src="\/app\.js\?v=[^"]+" defer><\/script>/.exec(html);
+assert.ok(moduleTag && appTag && moduleTag.index < appTag.index, 'Load the versioned parser before app.js');
+assert.match(source.slice(start, end), /const \{[^}]+\} = window\.MarkdownTable;/);
+runInNewContext(readFileSync(new URL(`./${moduleTag[1]}`, import.meta.url), 'utf8'), scope);
 runInNewContext(`${source.slice(start, end)}\nthis.render = renderMarkdownToElement;`, scope);
 
 function render(text, root = element('root')) {
@@ -119,10 +126,11 @@ test('a changed list marker starts a separate list after a table', () => {
 });
 
 test('row parsing distinguishes optional borders from escaped pipes and backslash pairs', () => {
-  const { cells, hasPipe } = scope.splitTableRow(String.raw` a \| b | c \\| d \| `);
+  const { splitTableRow } = scope.window.MarkdownTable;
+  const { cells, hasPipe } = splitTableRow(String.raw` a \| b | c \\| d \| `);
   assert.equal(hasPipe, true);
   assert.deepEqual(Array.from(cells), ['a | b', String.raw`c \\`, 'd |']);
-  assert.equal(scope.splitTableRow(String.raw`a \| b`).hasPipe, false);
+  assert.equal(splitTableRow(String.raw`a \| b`).hasPipe, false);
 });
 
 test('a row starting with a closed triple-backtick span is not a code fence', () => {

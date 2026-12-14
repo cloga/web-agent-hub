@@ -19,14 +19,19 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
   ].find((candidate) => candidate && fs.existsSync(candidate));
   assert.ok(browserPath, 'Sidebar layout gate requires Chromium/Edge (or BROWSER_PATH).');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-sidebar-'));
+  const markdownJs = fs.readFileSync(new URL('../web/markdown-table.js', import.meta.url), 'utf8');
   const server = http.createServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (req.url.startsWith('/styles.css')) {
       res.setHeader('Content-Type', 'text/css');
       res.end(css);
+    } else if (req.url.split('?')[0] === '/markdown-table.js') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(markdownJs);
     } else {
       res.setHeader('Content-Type', 'text/html');
-      res.end(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, ''));
+      res.end(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, (tag) =>
+        tag.includes('src="/markdown-table.js?v=') ? tag : ''));
     }
   });
   let browser;
@@ -113,7 +118,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
     if (inboxJs) await evaluate(inboxJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
-      renderMessages, handleHubEvent, upsertSessionStream, loadMessages, loadEarlierMessages, boundMessageWindow,
+      renderMessages, renderMarkdownToElement, handleHubEvent, upsertSessionStream, loadMessages, loadEarlierMessages, boundMessageWindow,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
       renderHostUpdateBanner,
       renderQueueBanner, renderStreamingControls,

@@ -24,6 +24,7 @@ const staticOnly = process.argv.includes('--static-only');
 const htmlPath = path.join(root, 'web', 'index.html');
 const cssPath = path.join(root, 'web', 'styles.css');
 const appJsPath = path.join(root, 'web', 'app.js');
+const markdownJsPath = path.join(root, 'web', 'markdown-table.js');
 const qrJsPath = path.join(root, 'web', 'qr.js');
 const queueJsPath = path.join(root, 'web', 'queue-manager.js');
 const azureJsPath = path.join(root, 'web', 'azure-auth.js');
@@ -93,7 +94,7 @@ const errors = [];
 }
 
 // 1. JS syntax check
-for (const file of [appJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, inboxJsPath]) {
+for (const file of [appJsPath, markdownJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, inboxJsPath]) {
   try {
     execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
   } catch (err) {
@@ -104,6 +105,7 @@ for (const file of [appJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, 
 // 2. Strict CSP / XSS guard: zero innerHTML/outerHTML/insertAdjacentHTML
 for (const [name, src] of [
   ['web/app.js', appJs],
+  ['web/markdown-table.js', fs.readFileSync(markdownJsPath, 'utf8')],
   ['web/qr.js', qrJs],
   ['web/queue-manager.js', queueJs],
   ['web/azure-auth.js', azureJs],
@@ -381,8 +383,12 @@ if (!staticOnly) {
     verifyDispatchOwnershipPage: verifyDispatchOwnershipUi,
     verifyQueuePage: verifyQueueUi, verifyPage: async (evaluate) => {
     await evaluate(`(() => {
-      const { state, renderSessions, findActiveSessionLocation } = layoutFixture;
+      const { state, renderSessions, findActiveSessionLocation, renderMarkdownToElement } = layoutFixture;
       const check = (condition, message) => { if (!condition) throw new Error(message); };
+      const markdown = document.createElement('div');
+      renderMarkdownToElement(markdown, '| A | B |\\n| - | -: |\\n| \`a | b\` | 5 |');
+      check(markdown.querySelector('td code')?.textContent === 'a | b', 'Markdown table preserves code-span pipes');
+      check(markdown.querySelector('td.align-right')?.textContent === '5', 'Markdown table preserves cell alignment');
       const count = (selector) => document.querySelectorAll(selector).length;
       const resetFolds = () => {
         state.collapsedMachines.clear();
