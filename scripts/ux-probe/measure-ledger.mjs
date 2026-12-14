@@ -98,7 +98,8 @@ try {
             if (count !== '45' || !document.querySelector('[data-ledger-wo-id^="open-"]')) {
               throw new Error('Expected 45 authorized decisions and a visible task');
             }
-            return { elapsedMs: performance.now() - started, censored: false };
+            const elapsedMs = performance.now() - started;
+            return { elapsedMs: Math.min(elapsedMs, 3000), censored: elapsedMs > 3000 };
           })(),
           new Promise((resolve) => setTimeout(() => resolve({ elapsedMs: 3000, censored: true }), 3000)),
         ]);
