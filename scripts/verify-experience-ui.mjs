@@ -167,7 +167,7 @@ export async function verifyExperienceUi(evaluate, viewport) {
       check(completedList.closest('details').open, 'completed expansion survives rerender');
       state.messages = [];
       state.completedExecutionTraces.clear();
-      upsertSessionStream(state.activeSessionId, () => ({ turnId: 'one-step', tools: ['First'], totalCount: 1 }));
+      upsertSessionStream(state.activeSessionId, () => ({ turnId: 'one-step', text: '', tools: ['First'], totalCount: 1 }));
       renderMessages();
       check(!document.querySelector('.activity-trace'), 'one-step status has no redundant trace');
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {

@@ -246,6 +246,11 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               await delay(120);
               check(state.sessionStreams.get(sessionId).turnId === 'next-turn', 'Old trace replay must not replace a new turn');
               check(!messages.querySelector('.activity-trace')?.open, 'New turn must not inherit previous trace intent');
+              handleHubEvent({ type: 'turn.done', sessionId, turnId: 'next-turn', payload: {} });
+              handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'next-turn', payload: {
+                label: 'Late finished turn', traceRevision: 1, totalCount: 1, step: started,
+              } });
+              check(!state.sessionStreams.has(sessionId), 'Late replay must not reopen a completed turn');
             }
             state.loadingSession = true;
             before = window.chatRenderCount;

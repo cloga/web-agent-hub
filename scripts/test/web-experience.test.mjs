@@ -326,12 +326,13 @@ test('trace snapshots renumber unchanged labels when totals change and only rese
 });
 
 test('completed trace retention is bounded, session-scoped, opt-in and copies observed history', () => {
-  const state = { activeSessionId: 'active', sessionStreams: new Map(), completedExecutionTraces: new Map() };
+  const state = { activeSessionId: 'active', sessionStreams: new Map(), completedExecutionTraces: new Map(),
+    retiredTraceTurns: new Set() };
   let applied = 0;
   const context = vm.createContext({ state, localStorage: { getItem() { return null; }, setItem() {} },
     applyActiveStreamSnapshot() { applied++; } });
   vm.runInContext(helpers, context);
-  vm.runInContext(app.slice(app.indexOf('  function clearSessionStream('),
+  vm.runInContext(app.slice(app.indexOf('  function retireTraceTurn('),
     app.indexOf('  function handleHubEvent(')), context);
   const stream = { turnId: 'same-turn', tools: ['First', 'Last'], totalCount: 100 };
   for (const sessionId of ['active', 'background']) {
@@ -343,6 +344,12 @@ test('completed trace retention is bounded, session-scoped, opt-in and copies ob
     assert.notEqual(trace.tools, stream.tools);
   }
   assert.equal(state.completedExecutionTraces.size, 2);
+  state.sessionStreams.set('disconnected', { turnId: 'late', traceRevision: 1, totalCount: 1,
+    tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'read' }] });
+  context.clearSessionStream('disconnected', { preserveTrace: true, expectedTurnId: 'late' });
+  const key = JSON.stringify(['disconnected', 'late']);
+  assert.equal(state.completedExecutionTraces.get(key).tools[0].status, 'unknown');
+  assert.ok(state.retiredTraceTurns.has(key));
   assert.equal(applied, 1);
   state.sessionStreams.set('discarded', stream);
   context.clearSessionStream('discarded');

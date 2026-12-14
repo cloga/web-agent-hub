@@ -175,7 +175,7 @@
       const text = document.createElement('span');
       text.className = 'trace-step-text';
       const { status, durationMs } = stream.tools[index] || {};
-      const outcome = { running: '运行中', success: '成功', failed: '失败', finished: '已结束' }[status];
+      const outcome = { running: '运行中', success: '成功', failed: '失败', finished: '已结束', unknown: '结果未知' }[status];
       text.textContent = [executionStepLabel(stream.tools[index]), outcome,
         Number.isSafeInteger(durationMs) ? (durationMs < 1000 ? `${durationMs}ms` : formatTurnDuration(durationMs)) : '']
         .filter(Boolean).join(' · ');
@@ -495,6 +495,7 @@
     streamingToolTotalCount: 0,
     sessionStreams: new Map(), // sessionId -> { turnId, text, tool, tools }
     completedExecutionTraces: new Map(), // Bounded, page-local traces; not server history.
+    retiredTraceTurns: new Set(),
     sessionAttention: new Map(), // sessionId -> { kind: 'approval'|'question'|'error', label: string }
     sessionUnread: new Set(), // sessionId / dshSessionId keys with live unread updates
     sessionReadAt: {}, // sessionKey -> epoch ms persisted in localStorage
@@ -13765,13 +13766,25 @@
     return pill;
   }
 
-  function clearSessionStream(sessionId, { preserveTrace = false } = {}) {
+  function retireTraceTurn(sessionId, turnId) {
+    if (!sessionId || !turnId) return;
+    state.retiredTraceTurns.add(JSON.stringify([sessionId, turnId]));
+    if (state.retiredTraceTurns.size > EXECUTION_TRACE_LIMIT) {
+      state.retiredTraceTurns.delete(state.retiredTraceTurns.values().next().value);
+    }
+  }
+
+  function clearSessionStream(sessionId, { preserveTrace = false, expectedTurnId = '' } = {}) {
     if (!sessionId) return;
     const stream = state.sessionStreams.get(sessionId);
+    retireTraceTurn(sessionId, expectedTurnId || stream?.turnId);
+    if (expectedTurnId && stream && stream.turnId !== expectedTurnId) return;
     if (preserveTrace && stream && stream.turnId && stream.tools.length > (stream.traceRevision === undefined ? 1 : 0)) {
       const key = JSON.stringify([sessionId, stream.turnId]);
       state.completedExecutionTraces.set(key, {
-        sessionId, turnId: stream.turnId, tools: stream.tools.slice(), totalCount: traceCount(stream),
+        sessionId, turnId: stream.turnId,
+        tools: stream.tools.map((step) => step?.status === 'running' ? { ...step, status: 'unknown' } : step),
+        totalCount: traceCount(stream),
         traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete,
         steeredTurnIds: (stream.steeredTurnIds || []).slice(),
       });
@@ -13806,6 +13819,9 @@
     if (env.type === 'turn.tool' || (env.type === 'turn.state' && env.payload?.active)) {
       const current = state.sessionStreams.get(targetSid);
       const incomingTurn = env.turnId || env.payload?.turnId;
+      if (incomingTurn && (state.retiredTraceTurns.has(JSON.stringify([targetSid, incomingTurn]))
+        || (isActive && state.messages.some((msg) => msg.turnId === incomingTurn
+          && !msg._optimistic && (msg.role === 'assistant' || msg.status === 'failed' || msg.status === 'cancelled'))))) return;
       const startedAt = env.payload?.traceStartedAt;
       if (incomingTurn && current?.turnId !== incomingTurn
         && Number.isSafeInteger(current?.traceStartedAt) && Number.isSafeInteger(startedAt)
@@ -13884,7 +13900,7 @@
           sidebarDirty = true;
         }
       } else if (env.type === 'turn.done') {
-        clearSessionStream(targetSid, { preserveTrace: true });
+        clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId });
         removeRoomStream(targetSid, env.turnId, env.hostId);
         if (targetSid) {
           state.sessionAttention.delete(targetSid);
@@ -13892,7 +13908,7 @@
         }
         sidebarDirty = true;
       } else if (env.type === 'turn.error') {
-        clearSessionStream(targetSid);
+        clearSessionStream(targetSid, { expectedTurnId: env.turnId });
         removeRoomStream(targetSid, env.turnId, env.hostId);
         if (targetSid) {
           state.sessionAttention.set(targetSid, { kind: 'error', label: '执行出错，需关注' });
@@ -14252,9 +14268,10 @@
     } else if (env.type === 'turn.done') {
       setSessionSyncing(false);
       if (activeIsRoom) {
+        retireTraceTurn(targetSid, env.turnId);
         removeRoomStream(targetSid, env.turnId, env.hostId);
       } else {
-        clearSessionStream(targetSid, { preserveTrace: true });
+        clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId });
       }
       if (targetSid) state.sessionAttention.delete(targetSid);
       state.pendingApproval = null;
@@ -14279,9 +14296,10 @@
           || Array.from(state.roomStreams.values()).find((rs) => rs.sessionId === targetSid && (!env.hostId || rs.hostId === env.hostId))
         : null;
       if (activeIsRoom) {
+        retireTraceTurn(targetSid, env.turnId);
         removeRoomStream(targetSid, env.turnId, env.hostId);
       } else {
-        clearSessionStream(targetSid);
+        clearSessionStream(targetSid, { expectedTurnId: env.turnId });
       }
       state.pendingApproval = null;
       state.pendingQuestion = null;
