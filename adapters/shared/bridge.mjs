@@ -29,6 +29,7 @@ import {
 } from './attachments.mjs';
 
 import { ToolTrace } from './tool-trace.mjs';
+import { createInteractiveWrap } from './interactive-wrap.mjs';
 
 const TOOL_SUMMARY_LIMIT = 160;
 
@@ -4427,6 +4428,7 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
     };
+    let interactiveWrap;
 
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
@@ -4537,6 +4539,13 @@ export class WebAgentHubBridge {
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
+      if (payload.turnProfile === 'super_master_interactive' && isSuperMasterTurn && payload.sourceMessageId
+        && (!payload.sessionRole || payload.sessionRole === 'super_master')
+        && !payload.isPeerMessage && payload.deliveryMode !== 'steer') {
+        interactiveWrap = createInteractiveWrap({
+          turnId, signal: abortController.signal, onRequest: emitTool,
+        });
+      }
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
@@ -4562,7 +4571,8 @@ export class WebAgentHubBridge {
         member,
         workspaceDir,
         signal: abortController.signal,
-        hubTools,
+        hubTools: interactiveWrap ? hubTools.map(interactiveWrap.wrapTool) : hubTools,
+        ...(interactiveWrap ? { interactiveWrap } : {}),
         sendPeerMessage: ({ targetSessionId, text: peerText, replyToMessageId = '' }) => {
           const cleanTarget = String(targetSessionId || '').trim();
           const effectiveReplyTo = replyToMessageId
@@ -4630,12 +4640,16 @@ export class WebAgentHubBridge {
         },
       });
 
+      interactiveWrap?.stop();
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
       if (abortController.signal.aborted) throw new Error('Turn cancelled before completion.');
       touchActivity();
-      const finalText = (result && result.text) || fullText || '(已完成)';
+      const finalText = [
+        result?.text || fullText || (interactiveWrap?.requested ? '未取得可确认的调查结论。' : '(已完成)'),
+        interactiveWrap?.handoffStatus,
+      ].filter(Boolean).join('\n\n');
       const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
       const newlyGenerated = collectNewDeliverables(workspaceDir, beforeDeliverables);
       const referencedFiles = extractReferencedDeliverables(finalText, workspaceDir);
@@ -4730,6 +4744,7 @@ export class WebAgentHubBridge {
         modelConfirmed,
       });
     } catch (err) {
+      interactiveWrap?.stop();
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
       const msg = err && err.message ? err.message : '执行失败';
