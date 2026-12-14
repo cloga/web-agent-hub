@@ -40,20 +40,20 @@ test('Issue ledger links an order, finds two sources and shows independent evide
               assert.deepEqual(route.request().postDataJSON(), { issue: 'Fixture/Project#00098', prNumbers: [11] });
               saved = true;
             }
-            await route.fulfill({ json: { repo, link: saved ? { issue, prNumbers: [11] } : null } });
+            await route.fulfill({ json: { repo, link: saved ? { issue, prNumbers: [11] } : null, workOrder: workOrders[0] } });
           });
           await page.route('**/api/super-master/work-orders/github-issue?*', (route) => {
             assert.equal(new URL(route.request().url()).searchParams.get('issue'), issue.key);
             return route.fulfill({ json: { issue, workOrders, pullRequests } });
           });
-          await page.route('**/api/pubsub/negotiate', (route) => route.fulfill({ json: { mode: 'polling' } }));
-          await page.route('**/api/sessions/team/**', (route) => route.fulfill({
-            json: { messages: [], workOrders: [], queuedTurns: [] },
-          }));
-          await page.route('**/api/sessions/team/work-orders/order-b', (route) => route.fulfill({ json: { workOrder: workOrders[1] } }));
+          let legacyRoomRequests = 0;
+          await page.route('**/api/sessions/team/**', (route) => { legacyRoomRequests++; return route.abort(); });
+          await page.route('**/api/super-master/work-orders/team/order-b/github-issue', async (route) => {
+            assert.equal(route.request().method(), 'GET');
+            await route.fulfill({ json: { repo, link: { issue, prNumbers: [12] }, workOrder: workOrders[1] } });
+          });
           const openLedger = async () => {
             await page.evaluate(renderLocalState, 'idle');
-            await page.evaluate(() => window.uxFixture.state.sessions.push({ sessionId: 'team', kind: 'room', title: 'Synthetic room' }));
             await page.locator('#sm-ledger-btn').evaluate((button) => button.classList.remove('hidden'));
             await page.locator('#sm-ledger-btn').click();
           };
@@ -82,9 +82,10 @@ test('Issue ledger links an order, finds two sources and shows independent evide
           await panel.getByText('Synthetic setup', { exact: true }).waitFor();
           assert.equal(saved, true);
           await panel.locator('article').filter({ hasText: 'Synthetic fix' }).getByRole('button', { name: '打开来源工单' }).click();
-          await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 'team'
-            && window.uxFixture.state.activeWorkOrderId === 'order-b');
-          assert.equal(await page.locator('#sm-ledger-modal').isVisible(), false);
+          await panel.getByText('工单：order-b', { exact: true }).waitFor();
+          assert.ok((await panel.innerText()).includes('执行：受阻'));
+          assert.equal(await panel.getByRole('link', { name: issue.key }).getAttribute('href'), issue.url);
+          assert.equal(legacyRoomRequests, 0, 'Historical source navigation does not invoke liveness routes');
         } finally {
           await context.close();
         }

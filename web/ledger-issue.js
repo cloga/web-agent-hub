@@ -51,8 +51,8 @@
   }
 
   class LedgerIssue {
-    constructor({ api, search, panel, setOpen, openSource }) {
-      Object.assign(this, { api, search, panel, setOpen, openSource, epoch: 0, active: false });
+    constructor({ api, search, panel, setOpen }) {
+      Object.assign(this, { api, search, panel, setOpen, epoch: 0, active: false });
       this.query = search.elements[0];
       search.addEventListener('submit', (event) => {
         event.preventDefault();
@@ -105,8 +105,10 @@
       try {
         const data = await this.api(path, { timeoutMs: 12000 });
         if (token !== this.epoch) return;
-        if (!data || !Object.hasOwn(data, 'link')) throw new Error('Invalid Issue link response');
-        this.renderOrder(order, path, data);
+        if (!Object.hasOwn(data || {}, 'link') || data.workOrder?.workOrderId !== order.workOrderId) {
+          throw new Error('Invalid Issue link response');
+        }
+        this.renderOrder(path, data);
       } catch (error) {
         if (token !== this.epoch) return;
         this.frame();
@@ -114,9 +116,12 @@
       }
     }
 
-    renderOrder(order, path, { repo, link }) {
+    renderOrder(path, { repo, link, workOrder: order }) {
       this.frame();
-      this.panel.append(element('h4', order.title || '来源工单'));
+      this.panel.append(element('h4', order.title),
+        element('p', `工单：${order.workOrderId}${order.roomTitle ? ` · ${order.roomTitle}` : ''}`),
+        stage('执行', label(execution, order.execution?.status), '来源工单', '', order.execution?.observedAt),
+        stage('验收', label(acceptance, order.acceptance?.status), '工单验收记录', '', order.acceptance?.observedAt));
       if (!repo) {
         this.panel.append(element('p', '此工单没有可用的 GitHub 仓库绑定。'));
         return;
@@ -161,8 +166,8 @@
             body: JSON.stringify({ issue, prNumbers: raw ? raw.split(',').map(Number) : [] }),
           });
           if (token !== this.epoch) return;
-          if (!data?.link) throw new Error('Invalid saved Issue link response');
-          this.renderOrder(order, path, data);
+          if (!data?.link || data.workOrder?.workOrderId !== order.workOrderId) throw new Error('Invalid saved Issue link response');
+          this.renderOrder(path, data);
           const saved = element('p', '关联已保存。');
           saved.setAttribute('role', 'status');
           this.panel.append(saved);
@@ -205,14 +210,11 @@
         element('h4', `来源工单（${workOrders.length}）`));
       for (const order of workOrders) {
         const card = element('article', '', 'ledger-issue-card');
-        const feedback = element('div');
         card.append(element('h4', order.title),
           stage('执行', label(execution, order.execution?.status), '来源工单', '', order.execution?.observedAt),
           stage('验收', label(acceptance, order.acceptance?.status), '工单验收记录', '', order.acceptance?.observedAt));
         if (order.prNumbers.length) card.append(element('p', order.prNumbers.map((number) => `PR #${number}`).join('、')));
-        card.append(button('打开来源工单', async () => {
-          try { await this.openSource(order); } catch (error) { feedback.replaceChildren(this.failure(error)); }
-        }), feedback);
+        card.append(button('打开来源工单', () => this.openOrder(order)));
         this.panel.append(card);
       }
       const prTitle = element('h4', `PR 与部署记录（${pullRequestPage?.total ?? pullRequests.length}）`);

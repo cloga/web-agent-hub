@@ -522,7 +522,7 @@ const sameIssueSource = (source, link) => source?.repo === link.issue.repo
 function ledgerIssueOrder({ order, session }, link) {
   return {
     roomId: session.sessionId, workOrderId: order.workOrderId, ownerKind: session.kind === 'room' ? 'room' : 'super_master',
-    title: order.title || order.workOrderId, sourceMessageId: order.sourceMessageId || '', prNumbers: link.prNumbers,
+    title: order.title || order.workOrderId, roomTitle: session.title || '', prNumbers: link?.prNumbers || [],
     execution: { status: order.status || 'unknown', source: 'work_order', observedAt: order.updatedAt || '' },
     acceptance: {
       status: order.verificationStatus || 'unknown', source: 'work_order_verification',
@@ -543,12 +543,19 @@ async function handleLedgerOrderIssue(request, context) {
     const { repo, order } = source;
     if (request.method === 'GET') {
       const stored = repo ? await store.getWorkOrderIssueLink(repo, roomId, workOrderId) : null;
-      if (!stored) return (await readSource())?.repo === repo ? ledgerIssueResponse(200, { repo, link: null }) : unavailableIssueLink();
+      if (!stored) {
+        const current = await readSource();
+        return current?.repo === repo
+          ? ledgerIssueResponse(200, { repo, link: null, workOrder: ledgerIssueOrder(current) }) : unavailableIssueLink();
+      }
       if (!sameIssueSource(source, stored)) return unavailableIssueLink();
       const { issue, unavailable } = await createGitHubIssueReader(repo).getIssue(stored.issue);
-      if (!sameIssueSource(await readSource(), stored)) return unavailableIssueLink();
+      const current = await readSource();
+      if (!sameIssueSource(current, stored)) return unavailableIssueLink();
       if (unavailable) return ledgerIssueFailure(context);
-      return issue ? ledgerIssueResponse(200, { repo, link: { issue, prNumbers: stored.prNumbers } }) : unavailableIssueLink();
+      return issue ? ledgerIssueResponse(200, {
+        repo, link: { issue, prNumbers: stored.prNumbers }, workOrder: ledgerIssueOrder(current, stored),
+      }) : unavailableIssueLink();
     }
     const invalid = () => ledgerIssueResponse(400, {
       code: 'INVALID_LEDGER_ISSUE', error: `Use owner/repo#number and at most ${MAX_PRS_PER_ORDER} positive PR numbers.`,
@@ -573,11 +580,14 @@ async function handleLedgerOrderIssue(request, context) {
     if (prs.some((pr) => pr.unavailable)) return ledgerIssueFailure(context);
     if (prs.some((pr) => !pr.value)) return unavailableIssueLink();
     const saved = await store.saveWorkOrderIssueLink(input, authorize);
-    if (saved.denied || !await authorize()) return unavailableIssueLink();
+    const current = await readSource();
+    if (saved.denied || !sameIssueSource(current, input)) return unavailableIssueLink();
     if (saved.conflict) return ledgerIssueResponse(409, {
       code: 'LEDGER_ISSUE_CONFLICT', error: 'This work order already has a different Issue or the PR limit was exceeded.',
     });
-    return ledgerIssueResponse(200, { repo, link: { issue, prNumbers: saved.link.prNumbers } });
+    return ledgerIssueResponse(200, {
+      repo, link: { issue, prNumbers: saved.link.prNumbers }, workOrder: ledgerIssueOrder(current, saved.link),
+    });
   } catch (error) {
     return ledgerIssueFailure(context, error);
   }

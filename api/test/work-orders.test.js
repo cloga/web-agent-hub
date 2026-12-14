@@ -233,6 +233,12 @@ test('Issue ledger persists scoped links and keeps verification and delivery evi
   const forward = await handleLedgerOrderIssue(orderRequest('room_b', 'wo_b'));
   assert.equal(forward.jsonBody.link.issue.key, issue);
   assert.deepEqual(forward.jsonBody.link.prNumbers, [12]);
+  assert.equal(forward.jsonBody.workOrder.workOrderId, 'wo_b');
+  assert.equal(forward.jsonBody.workOrder.execution.status, 'blocked');
+  const readOnlySource = t.mock.method(store, 'mutateWorkOrder', async () => { throw new Error('Source lookup is read-only'); });
+  assert.equal((await handleLedgerOrderIssue(orderRequest('room_b', 'wo_b'))).status, 200);
+  assert.equal(readOnlySource.mock.callCount(), 0);
+  readOnlySource.mock.restore();
   assert.equal((await save('room_b', 'wo_b', issue, [13, 14, 15])).status, 200);
   const nextPage = (await lookup(issue, ownerCookie, 2)).jsonBody;
   assert.deepEqual(nextPage.pullRequestPage, { page: 2, pages: 2, total: 5 });
