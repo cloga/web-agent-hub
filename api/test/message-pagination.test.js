@@ -33,6 +33,10 @@ async function stores() {
         if (!rows.has(key)) throw Object.assign(new Error('Missing'), { statusCode: 404 });
         return structuredClone(rows.get(key));
       },
+      async deleteEntity(pk, key) {
+        if (rows.get(key)?.partitionKey !== pk) throw Object.assign(new Error('Missing'), { statusCode: 404 });
+        rows.delete(key);
+      },
       async *listEntities({ queryOptions }) {
         queries.push(queryOptions);
         const { filter, select } = queryOptions;
