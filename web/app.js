@@ -8129,17 +8129,14 @@
     return running ? `进行中 · ${running} 项运行中` : '进行中';
   }
 
-  function unplacedLiveTurnSource(turnId, root, inRoom, paging, oldestMessageAt) {
+  function unplacedLiveTurnSource(turnId, root, oldestMessageAt) {
     if (turnId?.startsWith('t_followup_')) return '后台自动跟进';
     if (/^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) return '后台自动处理';
-    if (root && paging.hasMore && oldestMessageAt) {
-      // Immediate Hub turn IDs encode creation time; queued IDs and explicit room roots may not.
-      const sentAt = /^t_\d{13}_[0-9a-f]{8}$/.test(root) ? Number(root.split('_')[1]) : 0;
-      if (sentAt ? sentAt < oldestMessageAt : !paging.hasNewer && (inRoom || /^t_q_[0-9a-f]{24}$/.test(root))) {
-        return '较早消息触发';
-      }
+    // An opaque root can also be a new prompt whose message hasn't arrived yet.
+    if (oldestMessageAt && /^t_\d{13}_[0-9a-f]{8}$/.test(root) && Number(root.split('_')[1]) < oldestMessageAt) {
+      return '较早消息触发';
     }
-    return '后台运行中';
+    return '来源暂不明确';
   }
 
   function renderLiveTurnContent(row, stream) {
@@ -8295,7 +8292,7 @@
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
-      const sourceLabel = anchor ? '' : unplacedLiveTurnSource(stream.turnId, root, inRoom, paging, oldestMessageAt);
+      const sourceLabel = anchor ? '' : unplacedLiveTurnSource(stream.turnId, root, oldestMessageAt);
       after.get(anchor).push({ _liveTurnAnchor: { stream, progress, covered: duplicates, sourceLabel } });
     }
     return {

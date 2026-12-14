@@ -59,14 +59,15 @@ test('live turns keep their anchors and label only evidenced sources at the bott
     assert.equal(label(turnId), '后台自动处理');
   }
   assert.equal(label(root), '较早消息触发');
-  assert.equal(label('t_q_0123456789abcdef01234567'), '较早消息触发');
-  assert.equal(label('t_q_0123456789abcdef01234567', { paging: { hasMore: true, hasNewer: true } }), '后台运行中');
   assert.equal(label('room-turn', { inRoom: true, replyToTurnId: root }), '较早消息触发');
-  assert.equal(label('room-turn', { inRoom: true, replyToTurnId: 'opaque-root' }), '较早消息触发');
-  assert.equal(label(root, { paging: {} }), '后台运行中');
-  assert.equal(label('t_1767225610000_1234abcd'), '后台运行中', 'a new send is not from an older page');
-  assert.equal(label('app_hub-'.padEnd(40, 'a')), '后台运行中', 'native streams have no known Hub prompt');
-  assert.equal(label('room-turn', { inRoom: true }), '后台运行中', 'a room turn without a root is not a known prompt');
+  const queuedRoot = 't_q_0123456789abcdef01234567';
+  assert.equal(label(queuedRoot), '来源暂不明确', 'a queued prompt can arrive after its live event');
+  assert.equal(label('room-turn', { inRoom: true, replyToTurnId: queuedRoot }), '来源暂不明确',
+    'a known room root alone does not establish which page contains it');
+  assert.equal(label(root, { paging: {} }), '来源暂不明确');
+  assert.equal(label('t_1767225610000_1234abcd'), '来源暂不明确', 'a new send is not from an older page');
+  assert.equal(label('app_hub-'.padEnd(40, 'a')), '来源暂不明确', 'native streams have no known Hub prompt');
+  assert.equal(label('room-turn', { inRoom: true }), '来源暂不明确', 'a room turn without a root is not a known prompt');
 });
 
 test('real browser: live activity announces its source without moving or clipping the row', async () => {
@@ -89,38 +90,49 @@ test('real browser: live activity announces its source without moving or clippin
           await page.goto(site.url);
           await page.evaluate(renderLocalState, 'idle');
           for (const mode of ['single', 'super-master', 'room']) {
-            for (const [scenario, suffix] of [['anchored', ''], ['followup', ' · 后台自动跟进'], ['paged', ' · 较早消息触发']]) {
+            for (const [scenario, suffix] of [['anchored', ''], ['followup', ' · 后台自动跟进'],
+              ['paged', ' · 较早消息触发'], ['unknown', ' · 来源暂不明确']]) {
               await page.evaluate(({ mode, scenario, earlier }) => {
                 const { state, handleHubEvent, renderMessages } = window.uxFixture;
+                const rootId = scenario === 'unknown' ? 't_q_0123456789abcdef01234567' : earlier.turnId;
                 const turnId = scenario === 'followup' ? 't_followup_batch_f00d'
-                  : mode === 'room' ? 't_1767225601000_2345bcde' : earlier.turnId;
+                  : mode === 'room' ? 't_1767225601000_2345bcde' : rootId;
                 const sessionId = 'chat';
                 const hostId = 'host-0';
                 state.sessions[0] = { ...state.sessions[0], kind: mode === 'room' ? 'room' : 'direct',
                   isSuperMaster: mode === 'super-master', participants: [hostId],
-                  turnRoots: scenario === 'followup' ? {} : { [turnId]: earlier.turnId } };
+                  turnRoots: scenario === 'followup' ? {} : { [turnId]: rootId } };
                 Object.assign(state, {
                   messages: [...(scenario === 'anchored' ? [earlier] : []), {
                     messageId: 'latest', role: 'user', turnId: 'latest', content: 'Later prompt',
                     createdAt: '2026-01-01T00:00:00.000Z', seq: 2,
                   }],
-                  messagePaging: { hasMore: scenario === 'paged', nextBeforeCursor: 'earlier-cursor' },
+                  messagePaging: { hasMore: ['paged', 'unknown'].includes(scenario), nextBeforeCursor: 'earlier-cursor' },
                   roomStreams: new Map(), sessionStreams: new Map(), streamingTurnId: null,
                 });
+                const event = (type, payload) => handleHubEvent({
+                  type, sessionId, turnId, hostId, ts: new Date().toISOString(), payload: { participantId: hostId, ...payload },
+                });
                 renderMessages();
-                handleHubEvent({ type: 'turn.state', sessionId, turnId, hostId, ts: new Date().toISOString(),
-                  payload: { active: true, participantId: hostId, startedAt: Date.now() - 4000,
+                if (scenario === 'unknown') {
+                  if (mode !== 'room') state.sessionStreams.set(sessionId, { turnId, awaiting: true, text: '', tools: [] });
+                  event('turn.tool', { queued: true });
+                } else {
+                  event('turn.state', { active: true, startedAt: Date.now() - 4000,
                     text: 'Live progress', textEpoch: 0, textEnd: 13, totalCount: 1, traceRevision: 1,
-                    tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'Reading' }] } });
+                    tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'Reading' }] });
+                }
               }, { mode, scenario, earlier });
 
-              const expected = `进行中 · 1 项运行中${suffix}`;
+              const expected = `${scenario === 'unknown' ? '排队中' : '进行中 · 1 项运行中'}${suffix}`;
               const row = page.locator('[data-live-single-stream], [data-live-room-stream-turn-id]');
               const status = row.getByRole('status');
               await status.waitFor({ state: 'visible' });
               const fixture = `${width}px ${mode}/${scenario}`;
               assert.equal(await status.textContent(), expected, fixture);
-              assert.equal(await row.locator('[data-live-stream-bubble]').textContent(), 'Live progress', fixture);
+              if (scenario !== 'unknown') {
+                assert.equal(await row.locator('[data-live-stream-bubble]').textContent(), 'Live progress', fixture);
+              }
               assert.equal(await row.evaluate((el) => el.previousElementSibling?.dataset.messageId),
                 scenario === 'anchored' ? 'earlier' : 'latest', fixture);
               assert.ok(await status.evaluate((el) => {
