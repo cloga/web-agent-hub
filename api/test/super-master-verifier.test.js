@@ -1891,7 +1891,7 @@ test('failed authorized serial rework routes to triage, retaining the older acce
   } finally {
     enqueueFailure.mock.restore();
   }
-  await f.store.updateSession(f.execution.sessionId, { workspacePath: 'C:\\revoked-workspace' });
+  await f.store.updateSession(f.execution.sessionId, { workspacePath: 'revoked-workspace' });
   assert.equal((await apply('Do not bypass workspace authorization.')).status, 403);
   await f.store.updateSession(f.execution.sessionId, { workspacePath: '' });
   const rework = await apply('Repair the new requirement.');
