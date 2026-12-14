@@ -14036,7 +14036,8 @@
     if (env.type === 'session.message') {
       const msg = cleanNativeUserMessage(withoutPushedExecutionNode(env.payload?.message));
       if (msg && msg.content) {
-        if (!activeIsRoom && msg.role === 'assistant' && coveredNativeResponseIds(state.messages).has(msg.messageId)) return;
+        const nativeAssistant = msg.role === 'assistant' && !isRoomSession(getActiveSession());
+        if (nativeAssistant && coveredNativeResponseIds(state.messages).has(msg.messageId)) return;
         const previous = computeMessagesRenderSignature(state.messages);
         const hadStream = state.sessionStreams.has(targetSid);
         // Ignore mirrored assistant messages while a web-driven turn is actively streaming;
@@ -14063,7 +14064,7 @@
             state.messagePaging.hasNewer = true;
             renderMessages();
           } else {
-            state.messages.push(!activeIsRoom && msg.role === 'assistant' ? { ...msg, _nativeHistory: true } : msg);
+            state.messages.push(nativeAssistant ? { ...msg, _nativeHistory: true } : msg);
           }
         }
         if (msg.role === 'assistant' || (msg.role === 'system' && msg.status === 'failed')) {
