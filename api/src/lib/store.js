@@ -7,7 +7,7 @@ const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
-const { normalizeHostCapacity } = require('./hostCapacity');
+const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 
 function omitLegacyHostLimits({ maxRecommendedConcurrency, maxConcurrency, maxConcurrentTurns, loadState, ...host }) {
@@ -388,6 +388,19 @@ const MAX_HOST_PAYLOAD_CHARS = 28000;
 // Eight concurrent replies each reserve, stage and promote on the same row.
 const SUPER_MASTER_RUN_CAS_ATTEMPTS = 32;
 
+function nextAskRuntimeFence(host, existing, now) {
+  const saved = existing.askRuntimeFenceAt || (existing.askRuntimeId ? existing.startedAt : '') || '';
+  if (!Object.hasOwn(host, 'askRuntimeId') || !Object.hasOwn(host, 'startedAt') || (!host.askRuntimeId && !saved)) return saved;
+  const active = existing.startedAt || '';
+  const incoming = host.startedAt || '';
+  const highWater = active > saved ? active : saved;
+  const sameRuntime = incoming === active && (host.askRuntimeId || '') === (existing.askRuntimeId || '');
+  const expired = Date.parse(existing.lastSeenAt) + HOST_ONLINE_TTL_MS <= now;
+  if (!sameRuntime && !expired && incoming <= highWater) return null;
+  // Keep the high-water mark after a skewed takeover or a legacy rollback.
+  return incoming > highWater ? incoming : highWater;
+}
+
 function materializeAskReplies(run, committedAt) {
   // Use the store's commit time, never an app timestamp taken before a remote write.
   if (!run?.results?.some((r) => r.pendingReply?.promote)) return run;
@@ -683,12 +696,16 @@ class MemoryStore {
   }
 
   async upsertHost(host) {
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
     const existing = this.hosts.get(host.hostId) || {};
+    const askRuntimeFenceAt = nextAskRuntimeFence(host, existing, nowMs);
+    if (askRuntimeFenceAt === null) return null;
     const merged = {
       ...existing,
       ...host,
       ...normalizeHostCapacity(host),
+      ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
         ? host.workspaceTree
         : (Array.isArray(existing.workspaceTree) ? existing.workspaceTree : []),
@@ -1803,8 +1820,11 @@ class AzureStorageStore {
     const supportsCas = typeof this.hostsTable?.updateEntity === 'function'
       && typeof this.hostsTable?.createEntity === 'function';
     const buildEntity = (existingPayload) => {
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
       const parsed = existingPayload ? readPersistedHost(existingPayload) : {};
+      const askRuntimeFenceAt = nextAskRuntimeFence(host, parsed, nowMs);
+      if (askRuntimeFenceAt === null) return null;
       const workspaceTree = Array.isArray(host.workspaceTree)
         ? host.workspaceTree
         : (Array.isArray(parsed.workspaceTree) ? parsed.workspaceTree : []);
@@ -1829,6 +1849,7 @@ class AzureStorageStore {
       const capacity = hasCapacityInput ? normalizeHostCapacity(host) : normalizeHostCapacity(parsed);
       const updateStatus = Object.hasOwn(host, 'updateStatus') ? host.updateStatus : parsed.updateStatus;
       const startedAtSource = Object.hasOwn(host, 'startedAt') ? host.startedAt : parsed.startedAt;
+      const askRuntimeId = Object.hasOwn(host, 'askRuntimeId') ? host.askRuntimeId : parsed.askRuntimeId;
       const record = fitHostRecordToBudget({
         hostId: safeHostId,
         displayName: String(host.displayName || parsed.displayName || host.hostId).slice(0, 60),
@@ -1847,6 +1868,8 @@ class AzureStorageStore {
         version: String(Object.hasOwn(host, 'version') ? (host.version || '') : (parsed.version || '')),
         machine: String(Object.hasOwn(host, 'machine') ? (host.machine || '') : (parsed.machine || '')).trim().slice(0, 64),
         startedAt: startedAtSource ? String(startedAtSource).slice(0, 40) : null,
+        ...(askRuntimeId ? { askRuntimeId } : {}),
+        ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
         ...(updateStatus ? { updateStatus } : {}),
         lastSeenAt: now,
         updatedAt: now,
@@ -1869,7 +1892,8 @@ class AzureStorageStore {
         || !Array.isArray(host.scheduledTasks)
         || !Object.hasOwn(host, 'azureAuth')
         || !Object.hasOwn(host, 'githubAuth')
-        || !Object.hasOwn(host, 'controlPlane');
+        || !Object.hasOwn(host, 'controlPlane')
+        || Object.hasOwn(host, 'askRuntimeId');
       if (needsMerge) {
         try {
           const existing = await this.hostsTable.getEntity('host', safeHostId);
@@ -1878,7 +1902,9 @@ class AzureStorageStore {
           if (error.statusCode !== 404) throw error;
         }
       }
-      const { record, entity } = buildEntity(existingPayload);
+      const next = buildEntity(existingPayload);
+      if (!next) return null;
+      const { record, entity } = next;
       await this.hostsTable.upsertEntity(entity, 'Replace');
       return record;
     }
@@ -1892,7 +1918,9 @@ class AzureStorageStore {
       } catch (error) {
         if (error.statusCode !== 404) throw error;
       }
-      const { record, entity } = buildEntity(existingPayload);
+      const next = buildEntity(existingPayload);
+      if (!next) return null;
+      const { record, entity } = next;
       try {
         if (existing && existing.etag) {
           await this.hostsTable.updateEntity(entity, 'Replace', { etag: existing.etag });

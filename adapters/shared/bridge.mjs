@@ -70,7 +70,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.78',
+    version = '0.2.79',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -127,6 +127,7 @@ export class WebAgentHubBridge {
     this.version = String(version || '0.2.3');
     this.machine = String(machine || os.hostname() || '').trim().slice(0, 64);
     this.startedAt = startedAt ? String(startedAt).trim().slice(0, 40) : new Date().toISOString();
+    this.askRuntimeId = crypto.randomUUID();
     this.workspacesMap = workspacesMap;
     this.workspacesBaseRoot = workspacesBaseRoot;
     this.managedReposRoot = managedReposRoot ? path.resolve(managedReposRoot) : defaultManagedReposRoot();
@@ -480,6 +481,7 @@ export class WebAgentHubBridge {
         version: this.version,
         machine: this.machine,
         startedAt: this.startedAt,
+        ...(this.runner?.askAttemptEvidence === true ? { askRuntimeId: this.askRuntimeId } : {}),
         models: Array.isArray(modelsResult)
           ? modelsResult
           : (Array.isArray(modelsResult?.models) ? modelsResult.models : []),
@@ -2033,7 +2035,8 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (env.type === 'super_master.ask') {
+    if (env.type === 'super_master.ask' || env.type === 'super_master.ask_bound') {
+      if ((env.type === 'super_master.ask_bound') !== Boolean(env.payload?.attempt)) return;
       await this._handleSuperMasterAsk(env);
       return;
     }
@@ -3114,6 +3117,15 @@ export class WebAgentHubBridge {
     const requestedProjectRepo = typeof payload.projectRepo === 'string'
       ? payload.projectRepo.trim()
       : (payload.projectRepo && typeof payload.projectRepo.repo === 'string' ? payload.projectRepo.repo.trim() : '');
+    const requiredMcp = typeof payload.requiredMcp === 'string' ? payload.requiredMcp.trim().toLowerCase() : '';
+    const attempt = payload.attempt;
+    const digest = (value) => crypto.createHash('sha256').update(value).digest('hex');
+    if (attempt && (this.runner?.askAttemptEvidence !== true || env.hostId !== this.hostId
+      || attempt.hostId !== this.hostId || attempt.runtimeId !== this.askRuntimeId
+      || attempt.workspaceId !== requestedWorkspaceId || attempt.repo !== requestedProjectRepo.toLowerCase()
+      || attempt.requiredMcp !== requiredMcp || attempt.toolScope !== 'adapter-readonly-v1'
+      || !requestedWorkspaceId || !requestedWorkspacePath || attempt.pathHash !== digest(requestedWorkspacePath))) return;
+    const replyPath = `/api/super-master/runs/${encodeURIComponent(runId)}/reply`;
     const hasWorkspaceRequest = Boolean(requestedWorkspaceId || requestedWorkspacePath || requestedProjectRepo);
     let workspaceDir = '';
     let resolvedWorkspaceId = '';
@@ -3159,7 +3171,8 @@ export class WebAgentHubBridge {
         let candidatePath = '';
         if (requestedWorkspaceId) {
           if (registeredTree.length > 0) {
-            const ws = registeredTree.find((item) => String(item.workspaceId || '').trim() === requestedWorkspaceId);
+            const workspaces = registeredTree.filter((item) => String(item.workspaceId || '').trim() === requestedWorkspaceId);
+            const ws = workspaces[0];
             if (!ws) {
               throw new Error(`未在本机已注册工作区中找到指定工作区「${requestedWorkspaceId}」，已拦截静默回退。`);
             }
@@ -3169,9 +3182,12 @@ export class WebAgentHubBridge {
             if (requestedWorkspacePath && !samePath(ws.path, requestedWorkspacePath)) {
               throw new Error('请求的工作区路径与本机已注册工作区不一致，已拦截静默回退。');
             }
+            if (attempt && (workspaces.length !== 1 || String(ws.git?.repo || '').toLowerCase() !== attempt.repo)) {
+              throw new Error('Registered source scope could not be verified.');
+            }
             candidatePath = ws.path;
             resolvedWorkspaceId = String(ws.workspaceId || '').trim();
-          } else if (requestedWorkspacePath) {
+          } else if (requestedWorkspacePath && !attempt) {
             candidatePath = requestedWorkspacePath;
             resolvedWorkspaceId = requestedWorkspaceId;
           } else {
@@ -3208,7 +3224,11 @@ export class WebAgentHubBridge {
           allowedWorkspacePaths: allowedPaths,
         });
       } catch (err) {
-        await this._hubApiRequest('POST', `/api/super-master/runs/${encodeURIComponent(runId)}/reply`, {
+        if (attempt) {
+          this.logger.warn('[web-agent-hub] Super Master source scope could not be verified.');
+          return;
+        }
+        await this._hubApiRequest('POST', replyPath, {
           status: 'failed',
           deadlineBound: true,
           answer: '',
@@ -3232,7 +3252,6 @@ export class WebAgentHubBridge {
 
     const askTurnId = `smask_${runId}_${crypto.randomBytes(3).toString('hex')}`;
     const askSessionId = `${askTurnId}_${this.hostId}`;
-    const requiredMcp = typeof payload.requiredMcp === 'string' ? payload.requiredMcp.trim().toLowerCase() : '';
     const requestedEffort = String(payload.reasoningEffort || '').trim().toLowerCase();
     const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(requestedEffort) ? requestedEffort : 'low';
     const now = Date.now();
@@ -3250,8 +3269,24 @@ export class WebAgentHubBridge {
       return abortController.signal.aborted;
     };
     let answerText = '';
+    let witness;
+    let submitted = false;
+    let outcome = '';
     try {
       if (isExpired()) return;
+      if (attempt) {
+        const { attempt: _attempt, ...dispatched } = payload;
+        const binding = { id: attempt.id, runtimeId: this.askRuntimeId, dispatchHash: digest(JSON.stringify(dispatched)) };
+        const claim = await this._hubApiRequest('POST', replyPath, {
+          kind: 'attempt.claim', attempt: binding, resolvedPathHash: digest(workspaceDir),
+        }, { signal: abortController.signal });
+        if (!claim.ok || typeof claim.data?.claimId !== 'string' || !claim.data.claimId) {
+          if (claim.httpStatus !== 409) this.logger.warn('[web-agent-hub] Super Master source claim not confirmed.');
+          return;
+        }
+        witness = { ...binding, claimId: claim.data.claimId };
+        if (isExpired()) return;
+      }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, resolvedWorkspaceId, askTurnId);
       if (isExpired()) return;
       const result = await this.runner.runTurn({
@@ -3270,6 +3305,12 @@ export class WebAgentHubBridge {
         member,
         workspaceDir,
         signal: abortController.signal,
+        ...(witness ? {
+          askLifecycle: {
+            submitted: () => { submitted = true; },
+            terminal: (value) => { if (submitted && !outcome) outcome = value; },
+          },
+        } : {}),
         hubTools: [],
         onDelta: (chunk) => {
           answerText += String(chunk || '');
@@ -3283,8 +3324,9 @@ export class WebAgentHubBridge {
       });
       if (isExpired()) return;
       const finalAnswer = String((result && result.text) || answerText || '').trim();
-      await this._hubApiRequest('POST', `/api/super-master/runs/${encodeURIComponent(runId)}/reply`, {
+      await this._hubApiRequest('POST', replyPath, {
         status: 'ok',
+        ...(witness ? { attempt: witness } : {}),
         deadlineBound: true,
         answer: finalAnswer,
         checkedAt: new Date().toISOString(),
@@ -3292,8 +3334,9 @@ export class WebAgentHubBridge {
       }, { signal: abortController.signal });
     } catch (err) {
       if (isExpired()) return;
-      await this._hubApiRequest('POST', `/api/super-master/runs/${encodeURIComponent(runId)}/reply`, {
+      await this._hubApiRequest('POST', replyPath, {
         status: 'error',
+        ...(witness ? { attempt: witness } : {}),
         deadlineBound: true,
         answer: answerText.trim(),
         error: err && err.message ? String(err.message).slice(0, 240) : '只读查询执行失败',
@@ -3301,6 +3344,14 @@ export class WebAgentHubBridge {
       }, { signal: abortController.signal }).catch(() => this.logger.warn('[web-agent-hub] Super Master ask reply failed.'));
     } finally {
       clearTimeout(timer);
+      if (witness && (!submitted || outcome)) {
+        const proof = { kind: 'attempt.terminal', attempt: witness, outcome: submitted ? outcome : 'not_started' };
+        let report = await this._hubApiRequest('POST', replyPath, proof, { timeoutMs: 2000 });
+        if (!report.ok && (report.httpStatus === 0 || report.httpStatus >= 500)) {
+          report = await this._hubApiRequest('POST', replyPath, proof, { timeoutMs: 2000 });
+        }
+        if (!report.ok) this.logger.warn('[web-agent-hub] Super Master source termination not confirmed by Hub.');
+      }
     }
   }
 

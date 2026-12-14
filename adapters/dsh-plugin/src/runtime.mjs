@@ -6,7 +6,7 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.78';
+export const RUNTIME_VERSION = '0.2.79';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -670,14 +670,15 @@ export function createCordisRunner(ctx) {
       throw new Error('DSH Desktop Cordis runtime does not expose native MCP toggle RPCs yet.');
     },
 
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus }) {
+    askAttemptEvidence: true,
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, askLifecycle }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
       if (isSuperMasterAsk) {
         executionMode = 'readonly';
         signal = signal ? AbortSignal.any([signal, asksLifetime.signal]) : asksLifetime.signal;
-      }
+      } else askLifecycle = null;
       signal?.throwIfAborted();
       const restricted = isRestrictedToolMode({ executionMode, localEditPolicy });
       const allowedTool = (name) => executionMode !== 'no_tools'
@@ -727,6 +728,12 @@ export function createCordisRunner(ctx) {
 
       async function runAgentTurn(agent) {
         const effectiveSessionId = resolveAgentSessionId(agent, dshSessionId);
+        let askEndKind = '';
+        let askIdle;
+        const recordAskIdle = () => {
+          if (askEndKind) askLifecycle.terminal(askEndKind === 'aborted' ? 'cancelled'
+            : ['blocked', 'error'].includes(askEndKind) ? 'failed' : 'completed');
+        };
         const toolDisposers = [];
         if (restricted) {
           const scopedTools = (agent.ctx && (typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : agent.ctx.tools)) || agent.tools;
@@ -797,10 +804,12 @@ export function createCordisRunner(ctx) {
                 }
               }
             }
-          } else if (event.type === 'turn/end' && event.data && event.data.reason
-            && ['aborted', 'blocked', 'error'].includes(event.data.reason.kind)) {
+          } else if (event.type === 'turn/end' && event.data?.reason) {
             const reason = event.data.reason;
-            turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
+            if (askLifecycle) askEndKind = reason.kind;
+            if (['aborted', 'blocked', 'error'].includes(reason.kind)) {
+              turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
+            }
           }
         });
 
@@ -864,15 +873,23 @@ export function createCordisRunner(ctx) {
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
           if (typeof agent.followup === 'function') {
+            askLifecycle?.submitted();
             agent.followup(message);
           } else if (typeof agent.send === 'function') {
+            askLifecycle?.submitted();
             agent.send(message, 'next-turn', true);
           } else {
             throw new Error('DSH Agent does not expose followup() or send().');
           }
 
           if (typeof agent.whenIdle === 'function') {
-            await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
+            if (askLifecycle) {
+              askIdle = Promise.resolve(agent.whenIdle());
+              await withAbortSignal(() => askIdle, signal);
+              recordAskIdle();
+            } else {
+              await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
+            }
           }
           if (signal.aborted) throw new Error('DSH turn cancelled.');
           if (turnError) throw turnError;
@@ -885,6 +902,10 @@ export function createCordisRunner(ctx) {
           } catch {}
           return { externalSessionId: effectiveSessionId, ...(effectiveModel ? { effectiveModel } : {}) };
         } catch (error) {
+          if (askIdle && signal.aborted) {
+            await withAbortSignal(() => askIdle, AbortSignal.timeout(1200))
+              .then(recordAskIdle, () => { /* An unresolved or rejected idle wait is not termination. */ });
+          }
           const err = error instanceof Error ? error : new Error(String(error));
           err.partialText = partialText;
           err.externalSessionId = effectiveSessionId;

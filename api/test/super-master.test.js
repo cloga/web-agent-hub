@@ -1419,6 +1419,218 @@ async function createAskFixture(t, targets) {
   return { store, cookie, session, ask, reply };
 }
 
+test('source attempts bind the exact target and accept only claimed, host-confirmed terminal evidence', async (t) => {
+  const { store, cookie, session, ask, reply } = await createAskFixture(t, ['sm', 'worker', 'legacy']);
+  const runtimeId = 'c41b5dd6-70b1-42ba-8e88-9abc5b334591';
+  const otherRuntime = '7bfd6671-d0d4-4804-af93-15e770fa8b05';
+  const path = '/fixtures/synthetic-workspace';
+  for (const hostId of ['worker', 'legacy']) {
+    const heartbeat = await handleHostHeartbeat(makeReq({
+      headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
+      body: { adapterType: 'copilot-cli',
+        startedAt: new Date().toISOString(),
+        ...(hostId === 'worker' ? { askRuntimeId: runtimeId } : {}),
+        workspaceTree: [{ workspaceId: 'ws', path, git: { repo: 'sample/example' } }] },
+    }));
+    assert.equal(heartbeat.status, 200);
+  }
+  const deliveries = new Map();
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const event = JSON.parse(init.body);
+    if (['super_master.ask', 'super_master.ask_bound'].includes(event.type)) deliveries.set(event.hostId, event);
+    return { ok: true, status: 202 };
+  });
+  const res = await ask({ targets: ['legacy', 'worker'], async: true, projectRepo: 'sample/example',
+    workspaceId: 'ws', question: 'Synthetic question does not belong in the snapshot',
+    askRuntimeId: otherRuntime, sourceAttempts: [{ hostId: 'sm' }] });
+  assert.equal(res.status, 200);
+  const { runId } = res.jsonBody;
+  const initial = await store.getSuperMasterRun(runId);
+  const [{ hostId, workspaceId, repo, requiredMcp, ...attempt }] = initial.sourceAttempts;
+  assert.equal(initial.sourceAttempts.length, 1);
+  assert.deepEqual({ hostId, workspaceId, repo, requiredMcp }, {
+    hostId: 'worker', workspaceId: 'ws', repo: 'sample/example', requiredMcp: '',
+  });
+  assert.equal(attempt.runtimeId, runtimeId);
+  assert.equal(deliveries.get('worker').type, 'super_master.ask_bound');
+  assert.equal(deliveries.get('worker').payload.attempt.id, attempt.id);
+  assert.equal(deliveries.get('legacy').type, 'super_master.ask');
+  assert.equal(deliveries.get('legacy').payload.attempt, undefined);
+  assert.equal(initial.superMasterSessionId, session.sessionId);
+  assert.notEqual(session.hostId, hostId);
+  assert.doesNotMatch(JSON.stringify(initial.sourceAttempts), /Synthetic question|synthetic-workspace/i);
+  assert.doesNotMatch(JSON.stringify(res.jsonBody), /sourceAttempts|pathHash|askRuntimeId|c41b5dd6/);
+
+  const { attempt: _binding, ...dispatchPayload } = deliveries.get('worker').payload;
+  const digest = (payload) => require('node:crypto').createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  const binding = { id: attempt.id, runtimeId, dispatchHash: digest(dispatchPayload) };
+  assert.equal(binding.dispatchHash, attempt.dispatchHash);
+  const claim = { kind: 'attempt.claim', attempt: binding, resolvedPathHash: 'a'.repeat(64) };
+  const terminal = { kind: 'attempt.terminal', attempt: binding, outcome: 'cancelled' };
+  assert.equal((await reply(runId, 'worker', terminal)).status, 409);
+  assert.equal((await reply(runId, 'legacy', claim)).status, 409);
+  assert.equal((await reply(runId, 'sm', claim)).status, 403);
+  assert.equal((await reply(runId, 'worker', { ...claim, attempt: { ...binding, runtimeId: otherRuntime } })).status, 409);
+  const changed = digest({ ...dispatchPayload, prompt: 'Other question', allowWrite: true });
+  assert.equal((await reply(runId, 'worker', { ...claim, attempt: { ...binding, dispatchHash: changed } })).status, 409);
+  assert.equal((await reply(runId, 'worker', { status: 'failed', error: 'login required' })).status, 409);
+
+  await store.upsertHost({ hostId: 'worker', askRuntimeId: otherRuntime });
+  assert.equal((await reply(runId, 'worker', claim)).status, 409, 'an earlier runtime cannot claim on another runtime’s heartbeat');
+  await store.upsertHost({ hostId: 'worker', askRuntimeId: runtimeId });
+  const host = store.hosts.get('worker');
+  const workspaceTree = host.workspaceTree;
+  await store.upsertHost({ hostId: 'worker', workspaceTree: [] });
+  assert.equal((await reply(runId, 'worker', claim)).status, 409, 'a removed workspace does not fall back');
+  await store.upsertHost({ hostId: 'worker', workspaceTree });
+  const claims = await Promise.all([reply(runId, 'worker', claim), reply(runId, 'worker', claim)]);
+  assert.deepEqual(claims.map((r) => r.status).sort(), [200, 409]);
+  const { claimId } = claims.find((r) => r.status === 200).jsonBody;
+  const bound = { ...binding, claimId };
+  const successful = await reply(runId, 'legacy', { status: 'ok', answer: 'First source retained' });
+  assert.equal(successful.status, 200);
+  const noProof = await store.mutateSuperMasterRun(runId, (run) => ({
+    ...run, deadlineAt: new Date(Date.now() - 1).toISOString(),
+    results: run.results.map((r) => r.hostId === 'worker' ? { ...r, status: 'timeout' } : r),
+  }));
+  assert.equal(noProof.sourceAttempts[0].terminal, undefined);
+  assert.equal((await reply(runId, 'worker', { status: 'ok', attempt: bound, answer: 'Late answer' })).status, 409);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: { ...bound, claimId: otherRuntime } })).status, 409);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: bound })).status, 200);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: bound })).status, 200);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: bound, outcome: 'failed' })).status, 409);
+  assert.equal((await reply(runId, 'worker', { kind: 'attempt.recovered', attempt: bound })).status, 400);
+  const final = await store.getSuperMasterRun(runId);
+  assert.equal(final.sourceAttempts[0].terminal.outcome, 'cancelled');
+  assert.equal(final.results.find((r) => r.hostId === 'worker').status, 'timeout');
+  assert.equal(final.results.find((r) => r.hostId === 'legacy').answer, 'First source retained');
+});
+
+const SOURCE_RUNTIME = '9ca78777-389d-4c8f-9f96-24bd914dd64f';
+const REPLACEMENT_RUNTIME = '9cb1a38f-bff5-4809-a27f-66a579223ba4';
+const sourceWorkspace = { workspaceId: 'ws', path: '/fixtures/workspace', git: { repo: 'sample/example' } };
+const sourceHeartbeat = (startedAt, askRuntimeId, workspaceTree = [sourceWorkspace]) => handleHostHeartbeat(makeReq({
+  headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
+  body: { adapterType: 'copilot-cli', startedAt, askRuntimeId, workspaceTree },
+}));
+
+async function sourceAttemptForTest(ask, store) {
+  const res = await ask({ targets: ['worker'], async: true, projectRepo: 'sample/example', workspaceId: 'ws' });
+  assert.equal(res.status, 200);
+  const { runId } = res.jsonBody;
+  const [{ id, runtimeId, dispatchHash }] = (await store.getSuperMasterRun(runId)).sourceAttempts;
+  const claim = { kind: 'attempt.claim', attempt: { id, runtimeId, dispatchHash }, resolvedPathHash: 'a'.repeat(64) };
+  return { runId, claim };
+}
+
+test('bound source claims reject changed member role or workspace identity before submission', async (t) => {
+  const { store, ask, reply } = await createAskFixture(t, ['sm', 'worker']);
+  const setMember = (role, workspaceKey) => {
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role, workspaceKey, allowedHosts: ['*'] }]);
+  };
+  setMember('owner', 'owner');
+  await sourceHeartbeat(new Date().toISOString(), SOURCE_RUNTIME);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  const { runId, claim } = await sourceAttemptForTest(ask, store);
+  setMember('family', 'owner');
+  assert.equal((await reply(runId, 'worker', claim)).status, 409);
+  setMember('owner', 'other');
+  assert.equal((await reply(runId, 'worker', claim)).status, 409);
+  assert.equal((await store.getSuperMasterRun(runId)).sourceAttempts[0].claimId, undefined);
+  setMember('owner', 'owner');
+  assert.equal((await reply(runId, 'worker', claim)).status, 200);
+});
+
+test('delayed heartbeats cannot replace the bound runtime after handoff or rollback', async (t) => {
+  const { store, ask } = await createAskFixture(t, ['sm', 'worker']);
+  const start = Date.now() - 3000;
+  const at = (delta) => new Date(start + delta).toISOString();
+  assert.equal((await sourceHeartbeat(at(0), SOURCE_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(1000), REPLACEMENT_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(0), SOURCE_RUNTIME, [])).status, 409);
+  assert.equal((await sourceHeartbeat(at(0), undefined, [])).status, 409);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  const { claim } = await sourceAttemptForTest(ask, store);
+  assert.equal(claim.attempt.runtimeId, REPLACEMENT_RUNTIME);
+  assert.equal((await sourceHeartbeat(at(2000), undefined)).status, 200);
+  assert.equal((await sourceHeartbeat(at(0), undefined, [])).status, 409);
+  assert.equal((await sourceHeartbeat(at(1000), REPLACEMENT_RUNTIME)).status, 409);
+  assert.ok(!(await store.listHosts()).find((h) => h.hostId === 'worker').askRuntimeId);
+});
+
+test('a clock-skewed replacement can take over an expired source runtime without reviving the predecessor', async (t) => {
+  const { store } = await createAskFixture(t, ['sm', 'worker']);
+  const start = Date.now() - 3000;
+  const at = (delta) => new Date(start + delta).toISOString();
+  assert.equal((await sourceHeartbeat(at(1000), SOURCE_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(0), REPLACEMENT_RUNTIME)).status, 409);
+  store.hosts.get('worker').lastSeenAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  assert.equal((await sourceHeartbeat(at(0), REPLACEMENT_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(1000), SOURCE_RUNTIME, [])).status, 409);
+  assert.equal((await sourceHeartbeat(at(0), REPLACEMENT_RUNTIME)).status, 200);
+});
+
+test('Azure heartbeat retry rechecks the runtime fence after losing the storage ETag', async () => {
+  const first = { hostId: 'worker', startedAt: new Date(Date.now() - 1000).toISOString(), askRuntimeId: SOURCE_RUNTIME };
+  const replacement = { ...first, startedAt: new Date().toISOString(), askRuntimeId: REPLACEMENT_RUNTIME };
+  let latest = first;
+  let writes = 0;
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    hostsTable: {
+      async getEntity() { return { payloadJson: JSON.stringify(latest), etag: latest.askRuntimeId }; },
+      async createEntity() { assert.fail('Heartbeat must not create an existing host'); },
+      async updateEntity(_entity, _mode, { etag }) {
+        assert.equal(++writes, 1, 'a retried stale heartbeat cannot replace the new runtime');
+        assert.equal(etag, first.askRuntimeId);
+        latest = replacement;
+        throw { statusCode: 412 };
+      },
+    },
+  });
+  assert.equal(await store.upsertHost(first), null);
+  assert.equal(writes, 1);
+});
+
+test('terminal evidence and a successful source reply stay consistent in either arrival order', async (t) => {
+  const { store, ask, reply } = await createAskFixture(t, ['sm', 'worker']);
+  await sourceHeartbeat(new Date().toISOString(), SOURCE_RUNTIME);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  for (const proofOrder of ['before', 'during', 'after']) {
+    const { runId, claim } = await sourceAttemptForTest(ask, store);
+    const grant = await reply(runId, 'worker', claim);
+    assert.equal(grant.status, 200);
+    const attempt = { ...claim.attempt, claimId: grant.jsonBody.claimId };
+    const proof = () => reply(runId, 'worker', { kind: 'attempt.terminal', attempt, outcome: 'not_started' });
+    const success = () => reply(runId, 'worker', { status: 'ok', attempt, answer: 'Synthetic answer' });
+    if (proofOrder === 'during') {
+      let staged = false;
+      const mutate = store.mutateSuperMasterRun.bind(store);
+      const mock = t.mock.method(store, 'mutateSuperMasterRun', async (...args) => {
+        const updated = await mutate(...args);
+        if (!staged && updated.results[0].pendingReply?.receipt?.status === 'ok') {
+          staged = true;
+          assert.equal((await proof()).status, 200);
+        }
+        return updated;
+      });
+      assert.equal((await success()).status, 409);
+      assert.equal(staged, true);
+      mock.mock.restore();
+    } else {
+      assert.equal((await (proofOrder === 'before' ? proof : success)()).status, 200);
+      assert.equal((await (proofOrder === 'before' ? success : proof)()).status, 409);
+    }
+    if (proofOrder !== 'after') {
+      assert.equal((await reply(runId, 'worker', { status: 'failed', attempt, error: 'Not submitted' })).status, 200);
+    } else {
+      assert.equal((await reply(runId, 'worker', { kind: 'attempt.terminal', attempt, outcome: 'completed' })).status, 200);
+    }
+    const saved = await store.getSuperMasterRun(runId);
+    assert.equal(saved.results[0].status, proofOrder === 'after' ? 'ok' : 'failed');
+  }
+});
+
 test('async ask budgets are opt-in, bounded and accept both timeout aliases', () => {
   const base = { targets: ['worker'], question: 'Status?' };
   for (const [extra, expected] of [

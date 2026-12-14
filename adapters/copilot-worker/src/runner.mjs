@@ -1892,6 +1892,10 @@ export function createCopilotRunner({
       };
       const pendingCompactions = new Set();
       const mcpMeta = { servers: new Map() };
+      const askLifecycle = isAsk ? ctx.askLifecycle : null;
+      let askTurnStarted = false;
+      let confirmAskAbort;
+      const askAborted = askLifecycle ? new Promise((resolve) => { confirmAskAbort = resolve; }) : null;
       const trackedCtx = {
         ...ctx,
         onDelta: (chunk) => {
@@ -1905,6 +1909,11 @@ export function createCopilotRunner({
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
           if (!ev?.agentId && !ev?.checkpoint) {
+            if (askLifecycle && enteredSendAndWait && evType === 'assistant.turn_start') askTurnStarted = true;
+            if (askTurnStarted && evType === 'session.idle' && evData.aborted === true) {
+              askLifecycle.terminal('cancelled');
+              confirmAskAbort();
+            }
             if (evType === 'session.compaction_start') pendingCompactions.add(evData.compactionAttemptId || '');
             if (evType === 'session.compaction_complete') {
               pendingCompactions.delete(evData.compactionAttemptId || '');
@@ -1971,6 +1980,7 @@ export function createCopilotRunner({
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         enteredSendAndWait = true;
+        askLifecycle?.submitted();
         const sendPromise = Promise.resolve(
           session.sendAndWait(
             {
@@ -1983,6 +1993,7 @@ export function createCopilotRunner({
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         await Promise.race([sendPromise, guardPromise]);
+        askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
         if (state.errors.length > 0) throw new Error(state.errors[0]);
         finalizeCopilotText(state, ctx);
@@ -2034,6 +2045,12 @@ export function createCopilotRunner({
         throw err;
       } finally {
         stopLease();
+        if (askAborted && askTurnStarted && aborted) {
+          // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
+          await withAbortSignal(() => askAborted, AbortSignal.timeout(1200)).catch((error) => {
+            if (error.name !== 'TimeoutError') throw error;
+          });
+        }
         for (const key of activeSessionKeys) {
           if (activeSdkSessions.get(key) === session) activeSdkSessions.delete(key);
         }
@@ -2099,6 +2116,7 @@ export function createCopilotRunner({
   }
 
   return {
+    askAttemptEvidence: true,
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
     },

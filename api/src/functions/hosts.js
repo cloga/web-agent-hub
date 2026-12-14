@@ -18,9 +18,9 @@ const { normalizeControlPlaneTelemetry } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
-const { normalizeHostCapacity } = require('../lib/hostCapacity');
+const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity } = require('../lib/hostCapacity');
+const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 
-const ONLINE_TTL_MS = 90 * 1000;
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
 const HEARTBEAT_BG_TIMEOUT_MS = 8 * 1000;
 const heartbeatRuntimeState = new WeakMap();
@@ -54,8 +54,8 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.78',
-  'copilot-cli': '0.2.79',
+  dsh: '0.2.79',
+  'copilot-cli': '0.2.80',
 });
 
 function parseSemverTuple(raw) {
@@ -442,6 +442,7 @@ async function handleHostHeartbeat(request) {
   const hasScheduledTasks = Object.prototype.hasOwnProperty.call(body, 'scheduledTasks') && Array.isArray(body.scheduledTasks);
   const capacity = normalizeHostCapacity({ ...body, draining: body.draining === true });
   const nowIso = new Date().toISOString();
+  const startedAt = sanitizeIsoTimestamp(body.startedAt);
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
@@ -458,10 +459,14 @@ async function handleHostHeartbeat(request) {
     ...(Object.hasOwn(body, 'githubAuth') ? { githubAuth: sanitizeGithubAuth(body.githubAuth) } : {}),
     version: String(body.version || '').slice(0, 40),
     machine: String(body.machine || '').trim().slice(0, 64),
-    startedAt: sanitizeIsoTimestamp(body.startedAt),
+    startedAt,
+    askRuntimeId: startedAt && isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
   });
+  if (!record) {
+    return { status: 409, jsonBody: { code: 'HOST_RUNTIME_SUPERSEDED', error: 'A newer host runtime is already active.' } };
+  }
   const hbState = getHeartbeatRuntimeState(store);
   const nowMs = Date.now();
   const lastCadenceAt = hbState.lastCadenceSuccessAt.get(hostAuth.hostId) ?? -Infinity;
