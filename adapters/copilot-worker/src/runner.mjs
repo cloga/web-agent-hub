@@ -39,7 +39,7 @@ import {
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
-import { resolveAskMcpScope } from './ask-mcp-scope.mjs';
+import { BUILTIN_GITHUB_MCP, resolveAskMcpScope, verifyBuiltinGitHubMcp } from './ask-mcp-scope.mjs';
 import { parseCopilotVersion, compareCopilotVersion } from './copilotVersion.mjs';
 import { createMcpController, handleSdkMcpEvent, readDisabledMcpServers } from './mcp.mjs';
 import { extractToolDetail, sanitizeRelayText } from './sanitize.mjs';
@@ -1342,6 +1342,7 @@ export function createCopilotRunner({
       : readDisabledMcpServers(mcpController.settingsPath);
     const mcpConfigDir = path.resolve(configDir || process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'));
     const mcpScope = scoped ? resolveAskMcpScope(ctx, mcpConfigDir, disabledMcpServers) : null;
+    const scopedBuiltinGitHub = mcpScope?.isBuiltin && mcpScope.name === BUILTIN_GITHUB_MCP;
     if (scoped && mcpScope?.isBuiltin && disableBuiltinMcps) {
       throw new Error(`Required built-in MCP "${mcpScope.name}" is disabled by host policy.`);
     }
@@ -1569,6 +1570,7 @@ export function createCopilotRunner({
           enableSessionStore: persistentScope,
           mcpServers: mcpScope.mcpServers,
           disabledMcpServers: mcpScope.disabledMcpServers,
+          ...(scopedBuiltinGitHub ? { githubMcpToolConfig: { enableAllTools: false } } : {}),
         } : disabledMcpServers.length > 0 ? { disabledMcpServers } : {}),
         ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
@@ -1777,7 +1779,9 @@ export function createCopilotRunner({
 
       if (scoped) {
         askSession = session;
-        if (typeof session.rpc?.mcp?.listConfigured === 'function') {
+        if (scopedBuiltinGitHub) {
+          await verifyBuiltinGitHubMcp(session.rpc?.mcp, { signal: askSignal, timeoutMs: lifecycleTimeoutMs });
+        } else if (typeof session.rpc?.mcp?.listConfigured === 'function') {
           const configured = await withBoundedTimeout(
             withAbortSignal(() => session.rpc.mcp.listConfigured(), askSignal),
             lifecycleTimeoutMs,

@@ -4,10 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createAskClientPool } from '../src/ask-client-pool.mjs';
-import { resolveAskMcpScope } from '../src/ask-mcp-scope.mjs';
+import { resolveAskMcpScope, verifyBuiltinGitHubMcp } from '../src/ask-mcp-scope.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
 
-function fixture(t, { phase = '', ...options } = {}) {
+function fixture(t, { phase = '', mcpForSession, ...options } = {}) {
   const clients = [];
   const entered = Promise.withResolvers();
   const stall = (name) => {
@@ -37,15 +37,17 @@ function fixture(t, { phase = '', ...options } = {}) {
         sessionId,
         abort: async () => { this.aborted = true; },
         disconnect: async () => { this.disconnected.push(sessionId); },
-        sendAndWait: async () => stall('send'),
-        rpc: { mcp: { listConfigured: async () => ({
+        sendAndWait: async () => { this.sends = (this.sends || 0) + 1; await stall('send'); },
+        rpc: { mcp: mcpForSession ? mcpForSession(options) : {
+          listTools: async () => ({ tools: [{ name: 'get_file_contents' }] }),
+          listConfigured: async () => ({
           servers: [
             ...Object.keys(options.mcpServers || {}),
             ...(!this.options.cliArgs.includes('--disable-builtin-mcps')
               ? ['github-mcp-server', 'githubiq'].filter((name) => !(options.disabledMcpServers || []).includes(name))
               : []),
             ...(this.ambient || []),
-          ].map((name) => ({ name, enabled: true })),
+          ].map((name) => ({ name, enabled: true, source: 'builtin', live: { status: 'connected' } })),
         }) } },
       };
     }
@@ -63,6 +65,76 @@ function fixture(t, { phase = '', ...options } = {}) {
   });
   return { ask, clients, runner, entered: entered.promise };
 }
+
+test('built-in GitHub ask initializes only the inventory-confirmed target before sending', async (t) => {
+  const name = 'github-mcp-server';
+  let status = 'not_configured';
+  const calls = [];
+  const { ask, clients } = fixture(t, { mcpForSession: (opts) => ({
+    listConfigured: async () => ({ servers: opts.githubMcpToolConfig
+      ? [{ name, enabled: true, source: 'builtin', live: { status } }] : [] }),
+    startServer: async (target) => { calls.push(['start', target]); status = 'connected'; },
+    listTools: async (target) => { calls.push(['tools', target]); return { tools: [{ name: 'get_file_contents' }] }; },
+  }) });
+  await ask({ requiredMcp: name });
+  assert.deepEqual(clients[0].sessions[0].githubMcpToolConfig, { enableAllTools: false });
+  assert.deepEqual(calls, [['start', { serverName: name }], ['tools', { serverName: name }]]);
+  assert.equal(clients[0].sends, 1);
+});
+
+test('built-in GitHub ask fails closed with sanitized, session-specific reasons', async (t) => {
+  const name = 'github-mcp-server';
+  const target = { name, enabled: true, source: 'builtin', live: { status: 'connected' } };
+  for (const [label, servers, expected] of [
+    ['missing', [], /not discovered/],
+    ['disabled', [{ ...target, enabled: false }], /disabled or blocked by policy/],
+    ['unknown provenance', [{ ...target, source: 'managed' }], /built-in provenance/],
+    ['outside scope', [target, { name: 'unexpected', enabled: true }], /outside the requested scope/],
+    ['needs auth', [{ ...target, live: { status: 'needs-auth' } }], /requires authentication/],
+    ['policy stop', [{ ...target, live: { status: 'stopped' } }], /stopped or blocked by policy/],
+    ['failed connection', [{ ...target, live: { status: 'failed', error: 'private runtime detail' } }], /failed to connect/],
+    ['unsupported lifecycle', [{ ...target, live: undefined }], /lifecycle could not be verified/],
+    ['unsupported RPC', null, /verification is unsupported/],
+  ]) {
+    await t.test(label, async (t) => {
+      const { ask, clients } = fixture(t, { mcpForSession: () => servers && ({
+        listConfigured: async () => ({ servers }),
+        startServer: async () => assert.fail('must not start'),
+        listTools: async () => assert.fail('must not list tools'),
+      }) });
+      await assert.rejects(ask({ requiredMcp: name }), expected);
+      assert.equal(clients[0].sends, undefined);
+      assert.equal(clients[0].stopped, true);
+    });
+  }
+  await t.test('failed start never surfaces raw runtime diagnostics', async (t) => {
+    const { ask, clients } = fixture(t, { mcpForSession: () => ({
+      listConfigured: async () => ({ servers: [{ ...target, live: { status: 'not_configured' } }] }),
+      startServer: async () => { throw new Error('private runtime detail'); },
+      listTools: async () => assert.fail('must not list tools'),
+    }) });
+    await assert.rejects(ask({ requiredMcp: name }), { message: 'Built-in GitHub MCP could not be initialized in this session.' });
+    assert.equal(clients[0].sends, undefined);
+  });
+  await t.test('connected but no read tools', async (t) => {
+    const { ask, clients } = fixture(t, { mcpForSession: () => ({
+      listConfigured: async () => ({ servers: [target] }),
+      listTools: async () => ({ tools: [{ name: 'create_issue' }] }),
+    }) });
+    await assert.rejects(ask({ requiredMcp: name }), /no verified read-only tools/);
+    assert.equal(clients[0].sends, undefined);
+  });
+});
+
+test('built-in GitHub verification times out while the connection remains pending', async () => {
+  const mcp = {
+    listConfigured: async () => ({
+      servers: [{ name: 'github-mcp-server', enabled: true, source: 'builtin', live: { status: 'pending' } }],
+    }),
+    listTools: async () => assert.fail('must not list tools while pending'),
+  };
+  await assert.rejects(verifyBuiltinGitHubMcp(mcp, { timeoutMs: 20 }), /verification timed out/);
+});
 
 test('ask reuses a CLI but disconnects each independent non-persistent restricted session', async (t) => {
   const { ask, clients, runner } = fixture(t);
