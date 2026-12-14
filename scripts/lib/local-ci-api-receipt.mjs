@@ -86,7 +86,7 @@ export function readApiPlanInputs(root, inputs) {
   const hashes = [];
   const identities = [];
   for (const file of inputs) {
-    const [bytes, identity] = fileInput(path.join(root, file), false);
+    const [bytes, identity] = fileInput(path.join(root, file), false, file);
     const sha256 = hash(bytes);
     entries.set(file, { bytes, sha256, identity });
     hashes.push([file, sha256]);
@@ -111,12 +111,12 @@ export function apiPlanSnapshot(root, env, context, { duringExecution = false } 
   return digest([inputsDigest, identities]);
 }
 
-function fileInput(file, optional) {
+function fileInput(file, optional, label = 'an input') {
   const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!stat && optional) return [null, null];
-  if (!stat?.isFile() || !samePath(fs.realpathSync(file), file)) throw new Error('an input is missing or linked');
+  if (!stat?.isFile() || !samePath(fs.realpathSync(file), file)) throw new Error(`${label} is missing or linked`);
   const bytes = fs.readFileSync(file);
-  if (statId(stat) !== statId(fs.lstatSync(file, { bigint: true }))) throw new Error('an input changed while reading');
+  if (statId(stat) !== statId(fs.lstatSync(file, { bigint: true }))) throw new Error(`${label} changed while reading`);
   return [bytes, statId(stat)];
 }
 

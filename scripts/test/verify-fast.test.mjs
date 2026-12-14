@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -708,6 +708,17 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
   git('update-ref', 'refs/remotes/origin/main', 'HEAD');
   write(quoteFixture, '{"attachment":"next.txt"}\n');
   commit();
+  const prepareReceiptFiles = (checkout) => {
+    if (process.platform !== 'win32') return;
+    // Initialize NTFS access metadata instead of letting the first test read update ctime.
+    for (const file of [quotes, quoteFixture, input, 'package.json', 'api/package.json',
+      ...fastSupportFiles.map((name) => `scripts/${name}`)]) {
+      const absolute = path.join(checkout, file);
+      const { mtime } = statSync(absolute);
+      utimesSync(absolute, new Date(), mtime);
+    }
+  };
+  prepareReceiptFiles(cwd);
   const runner = 'verify-ci-local.mjs';
   const receiptArgs = (checkout = cwd, force = false) => {
     const ref = (...args) => git('-C', checkout, ...args);
@@ -752,6 +763,9 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
   const receipt = path.join(cwd, '.git', 'wah-api-fast', 'receipt');
   const peer = path.join(location, 'peer');
   git('worktree', 'add', '--quiet', '--detach', peer);
+  const peerFull = fast(['--files', quotes], {}, peer);
+  assert.equal(peerFull.status, 0, peerFull.output);
+  prepareReceiptFiles(peer);
   const peerCache = path.join(git('-C', peer, 'rev-parse', '--absolute-git-dir'), 'wah-api-fast');
   mkdirSync(peerCache, { mode: 0o700 });
   copyFileSync(receipt, path.join(peerCache, 'receipt'));
