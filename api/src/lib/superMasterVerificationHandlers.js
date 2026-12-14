@@ -59,6 +59,11 @@ const {
   wakeWorkOrderFollowup,
   reconcileWorkOrderFollowup,
 } = require('./workOrderFollowup');
+const {
+  isUrgentFollowupTrigger,
+  flushCoalescedFollowupBatches,
+  detectAndRedeliverMissedFollowups,
+} = require('./workOrderFollowupBatch');
 
 async function loadSuperMasterPolicy(store, member) {
   const raw = typeof store.getSuperMasterPolicy === 'function'
@@ -166,6 +171,14 @@ function createSuperMasterVerificationHandlers({
 
   const reconcileFollowup = async (store, order, nowMs = Date.now()) => reconcileWorkOrderFollowup({
     store, order, nowMs, ...handbackOptions(store),
+  });
+
+  const flushFollowupBatches = async (store, orders, nowMs = Date.now()) => flushCoalescedFollowupBatches({
+    store, orders, nowMs, ...handbackOptions(store),
+  });
+
+  const detectMissedFollowups = async (store, orders, nowMs = Date.now()) => detectAndRedeliverMissedFollowups({
+    store, orders, nowMs, ...handbackOptions(store),
   });
 
   async function routeTriage(store, order, trigger, reason, guard, investigation = {}) {
@@ -945,7 +958,16 @@ function createSuperMasterVerificationHandlers({
       && !TERMINAL_FOLLOWUP_STATUSES.has(updatedWo.followupHook.status)) {
       const marked = await markFollowupWakePending(store, sessionId, workOrderId);
       if (marked.triggered) {
-        updatedWo = await wakeFollowup(store, marked.workOrder);
+        if (marked.workOrder?.followupHook?.wakeOnTerminal) {
+          if (isUrgentFollowupTrigger(marked.workOrder, marked.workOrder.followupHook)) {
+            await flushFollowupBatches(store, [marked.workOrder]);
+            updatedWo = await store.getWorkOrder(sessionId, workOrderId) || marked.workOrder;
+          } else {
+            updatedWo = marked.workOrder;
+          }
+        } else {
+          updatedWo = await wakeFollowup(store, marked.workOrder);
+        }
       } else if (marked.workOrder) {
         updatedWo = marked.workOrder;
       }
@@ -975,6 +997,8 @@ function createSuperMasterVerificationHandlers({
     wakeTriage,
     wakeFollowup,
     reconcileFollowup,
+    flushFollowupBatches,
+    detectMissedFollowups,
     closeAndHandBackTriage,
     routeTriage,
   };

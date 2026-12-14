@@ -481,7 +481,11 @@ export class WebAgentHubBridge {
         askWorkspaceScope: this.runner?.supportsAskReadScope === true ? 1 : 0,
         machine: this.machine,
         startedAt: this.startedAt,
-        models: Array.isArray(modelsResult) ? modelsResult : [],
+        models: Array.isArray(modelsResult)
+          ? modelsResult
+          : (Array.isArray(modelsResult?.models) ? modelsResult.models : []),
+        ...(modelsResult && !Array.isArray(modelsResult) && (modelsResult.modelsSource === 'live' || modelsResult.modelsSource === 'fallback')
+          ? { modelsSource: modelsResult.modelsSource } : {}),
         workspaces: Object.keys(this.workspacesMap),
         ...(mcpServers.length > 0 ? { mcpServers } : {}),
         ...(Array.isArray(scheduledResult) && scheduledResult.length > 0 ? { scheduledTasks: scheduledResult } : {}),
@@ -2279,6 +2283,7 @@ export class WebAgentHubBridge {
     idempotencyKey = '',
     followup = null,
     followupOf = null,
+    wakeOnTerminal = false,
     explicitApproval = false,
     sourceMessageId = '',
     superMasterSessionId = '',
@@ -2309,6 +2314,7 @@ export class WebAgentHubBridge {
       ...(idempotencyKey ? { idempotencyKey: String(idempotencyKey).trim() } : {}),
       ...(followup && typeof followup === 'object' ? { followup } : {}),
       ...(followupOf && typeof followupOf === 'object' ? { followupOf } : {}),
+      ...(wakeOnTerminal === true ? { wakeOnTerminal: true } : {}),
     };
     const res = await this._hubApiRequest('POST', `/api/sessions/${encodeURIComponent(sid)}/work-orders`, body);
     return {
@@ -2328,6 +2334,7 @@ export class WebAgentHubBridge {
     nextGoal = '',
     dedupeKey = '',
     replace = false,
+    wakeOnTerminal = false,
     disposition = '',
     successorWorkOrder = null,
     note = '',
@@ -2371,11 +2378,13 @@ export class WebAgentHubBridge {
         ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
       });
     } else {
+      const cleanGoal = String(nextGoal || '').trim();
       res = await this._hubApiRequest('POST', basePath, {
         ...(precondition ? { precondition } : {}),
-        nextGoal: String(nextGoal || '').trim(),
+        ...(cleanGoal ? { nextGoal: cleanGoal } : (wakeOnTerminal === true ? {} : { nextGoal: '' })),
         ...(dedupeKey ? { dedupeKey: String(dedupeKey).trim() } : {}),
         ...(replace ? { replace: true } : {}),
+        ...(wakeOnTerminal === true ? { wakeOnTerminal: true } : {}),
         sourceMessageId: String(sourceMessageId || '').trim(),
         ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
       });
@@ -2772,6 +2781,10 @@ export class WebAgentHubBridge {
               },
               required: ['workOrderId'],
             },
+            wakeOnTerminal: {
+              type: 'boolean',
+              description: '可选（默认 false）：轻量登记终态/验收/阻塞/人工边界持久唤醒 Super Master 对账（60 秒同域合批，紧急 L3 不延迟，不授新权）',
+            },
             explicitApproval: { type: 'boolean', description: '仅在 Opt-in 权限护栏设为 confirm 且用户已在本轮明确同意时传 true' },
           },
           required: ['targetHostId', 'prompt'],
@@ -2797,6 +2810,7 @@ export class WebAgentHubBridge {
             idempotencyKey: args.idempotencyKey || '',
             followup: args.followup || null,
             followupOf: args.followupOf || null,
+            wakeOnTerminal: Boolean(args.wakeOnTerminal),
             explicitApproval: Boolean(args.explicitApproval),
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
@@ -2992,6 +3006,7 @@ export class WebAgentHubBridge {
             nextGoal: { type: 'string', description: 'register 时必填：前置满足后的下一步简短目标（≤500 字）' },
             dedupeKey: { type: 'string', description: 'register 时可选：稳定幂等键' },
             replace: { type: 'boolean', description: 'register 时可选：是否替换已有活跃钩子' },
+            wakeOnTerminal: { type: 'boolean', description: 'register 时可选：轻量补登终态/验收/阻塞唤醒（60 秒同域合批，紧急 L3 不延迟）' },
             disposition: { type: 'string', enum: ['dispatched_successor', 'completed', 'no_action', 'blocked'], description: 'dispose 时处置结论' },
             successorWorkOrder: {
               type: 'object',
@@ -3017,6 +3032,7 @@ export class WebAgentHubBridge {
             nextGoal: args.nextGoal || '',
             dedupeKey: args.dedupeKey || '',
             replace: Boolean(args.replace),
+            wakeOnTerminal: Boolean(args.wakeOnTerminal),
             disposition: args.disposition || '',
             successorWorkOrder: args.successorWorkOrder || null,
             prMergedEvidence: args.prMergedEvidence || null,
