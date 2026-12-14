@@ -286,13 +286,14 @@ test('late collaboration events patch the matching batch and reject stale live o
   c.state.messages = [{
     messageId: 'stored-card', superMasterRun: partial,
   }, { messageId: 'neighbor', superMasterRun: neighbor }];
-  const row = { _collabRuns: [partial, neighbor] };
+  const row = { _collabRuns: [partial, neighbor], firstElementChild: { open: true } };
   c.els.messages = { children: [row] };
   c.hasActiveSelectionInMessages = () => false;
-  c.buildSuperMasterRunCard = (runs) => ({ _collabRuns: runs });
+  c.buildSuperMasterRunCard = (runs) => ({ _collabRuns: runs, firstElementChild: { open: false } });
   let patches = 0;
   c.patchSuperMasterRunCard = (row, candidate) => {
     patches++;
+    assert.equal(candidate.firstElementChild.open, true);
     row._collabRuns = candidate._collabRuns;
   };
   const run = { runId: 'run', status: 'completed', okCount: 1, completedAt: '2026-01-01T00:00:00Z',
@@ -323,7 +324,7 @@ test('late collaboration events patch the matching batch and reject stale live o
 test('an offscreen receipt waits for its page instead of bridging an unloaded message range', () => {
   const { context: c, calls } = fixture();
   load(c, 'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'mergePagedMessages', 'getMessageTimestampMs',
-    'isSameMessage', 'mergeAttachmentFields', 'mergeVisibleMessages', 'mergePendingSuperMasterRuns');
+    'isSameMessage', 'mergeAttachmentFields', 'mergeVisibleMessages', 'mergePendingSuperMasterRuns', 'cacheHiddenSuperMasterRuns');
   c.state.activeSessionId = 'sm';
   c.state.messagePaging = { hasMore: true };
   c.state.messages = [{ messageId: 'latest', role: 'user', createdAt: '2026-01-02T00:00:00Z' }];
@@ -346,6 +347,37 @@ test('an offscreen receipt waits for its page instead of bridging an unloaded me
   assert.equal(restored.length, 3);
   assert.equal(restored[1].superMasterRun, delayed);
   assert.equal(restored[1]._unplacedCollab, true);
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', payload: { run: delayed } });
+  const gap = c.mergePendingSuperMasterRuns(c.state.messagePaging, [earlier], earlier, later, true);
+  assert.equal(gap[1].superMasterRun, delayed);
+  c.state.messagePaging.viewingOlder = true;
+  const offscreen = { messageId: 'offscreen', role: 'system', createdAt: delayed.createdAt, superMasterRun: delayed };
+  assert.equal(c.mergeVisibleMessages([offscreen]).length, 1);
+  c.state.messagePaging.viewingOlder = false;
+  assert.equal(c.mergeVisibleMessages(c.state.messages).length, 1);
+  const refresh = c.mergeVisibleMessages([{ ...offscreen, superMasterRun: { ...delayed, status: 'partial', okCount: 0 } }]);
+  assert.equal(refresh[0].superMasterRun, delayed);
+});
+
+test('window trimming retains the freshest run for a later page', () => {
+  const { context: c } = fixture();
+  load(c, 'boundMessageWindow', 'cacheHiddenSuperMasterRuns', 'mergePendingSuperMasterRuns', 'mergePagedMessages',
+    'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'isSameMessage', 'getMessageTimestampMs');
+  for (const viewingOlder of [true, false]) {
+    const run = { runId: 'pruned', status: 'completed', okCount: 1 };
+    const receipt = { messageId: 'receipt', role: 'system', superMasterRun: run };
+    const messages = Array.from({ length: 180 }, (_, index) => ({ messageId: `m${index}`, role: 'assistant' }));
+    c.state.messages = viewingOlder ? [...messages, receipt] : [receipt, ...messages];
+    c.state.autoScrollPinned = !viewingOlder;
+    c.state.messagePaging = { viewingOlder };
+    c.boundMessageWindow();
+    assert.equal(c.state.messages.length, 180);
+    assert.equal(c.state.messages.includes(receipt), false);
+    const result = c.mergePendingSuperMasterRuns(c.state.messagePaging, [
+      { ...receipt, superMasterRun: { ...run, status: 'partial', okCount: 0 } },
+    ]);
+    assert.equal(result[0].superMasterRun, run);
+  }
 });
 
 test('a newly published receipt stays after intervening messages despite its earlier start time', () => {
@@ -373,6 +405,13 @@ test('legacy collaboration runs cannot bridge a known turn, message or session b
   ], 'sm');
   assert.equal(JSON.stringify(groups.map((m) => m._collabRuns?.map((run) => run.runId) || m.role)),
     JSON.stringify([['one', 'two'], ['three', 'four'], 'assistant', ['five'], ['six']]));
+  const one = batch('one', 'a');
+  const two = batch('two', 'a');
+  const legacy = batch('legacy');
+  const other = { role: 'assistant', turnId: 'b' };
+  const placed = c.groupSuperMasterMessages([one, two, legacy, other], 'sm', [one, other, legacy, two]);
+  assert.equal(JSON.stringify(placed.map((m) => m._collabRuns?.map((run) => run.runId) || m.role)),
+    JSON.stringify([['one', 'two'], ['legacy'], 'assistant']));
 });
 
 test('ledger failures remain visible until retry succeeds, with one request shared by concurrent refreshes', async () => {

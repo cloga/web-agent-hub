@@ -42,6 +42,7 @@ const webProbeScripts = new Set([
   'scripts/verify-azure-ui.mjs',
   'scripts/verify-embed-mode.mjs',
   'scripts/verify-decision-inbox-ui.mjs',
+  'scripts/verify-super-master-ui.mjs',
 ]);
 const webAndGuardrailPaths = new Set([
   '.github/workflows/ci.yml',
