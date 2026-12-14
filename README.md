@@ -83,8 +83,9 @@ selects the audited quote suite; identical clean repeats in the same private
 worktree can reuse its success for up to 30 minutes. Edits to executable
 test inputs outside the audit still run without reuse.
 `npm run verify:fast -- --no-reuse` forces real execution. The CLI reports
-executed and reused files separately; CI, full validation and independent
-review are not satisfied by a local receipt.
+executed and reused files separately and always checks affected export inputs.
+Stale plans fail rather than passing on old inputs. CI, full validation and
+independent review are not satisfied by a local receipt.
 
 Use `npm run verify:fast -- --with-browser` for probe changes or browser debugging,
 or `npm run verify:fast -- --full` to reproduce all six stages locally (equivalent

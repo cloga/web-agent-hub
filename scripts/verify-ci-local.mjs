@@ -82,28 +82,32 @@ if ([...selected].some((check) => ![
 }
 const wants = (...checks) => !selection || checks.some((check) => selected.has(check));
 const apiFilesArg = process.argv.find((arg) => arg.startsWith('--local-api-files='));
-const receiptArg = process.argv.find((arg) => arg.startsWith('--local-api-receipt='));
+const planArg = process.argv.find((arg) => arg.startsWith('--local-api-plan='));
 const localApiFiles = apiFilesArg?.slice('--local-api-files='.length).split(',');
-let apiReceipt;
+let apiPlan;
+let planSnapshot;
 let receiptRunner;
-if (apiFilesArg || receiptArg) {
+if (apiFilesArg || planArg) {
   try {
-    const { isCi, receiptTest, runWithApiReceipt } = await import('./lib/local-ci-api-receipt.mjs');
+    const { apiPlanSnapshot, isCi, receiptTest, runWithApiReceipt } = await import('./lib/local-ci-api-receipt.mjs');
     if (selection !== '--fast-stages=api' || isCi(ciEnv) || !localApiFiles?.length ||
         localApiFiles.some((file) => !/^[\w-]+\.test\.js$/.test(file)) ||
         new Set(localApiFiles).size !== localApiFiles.length) throw new Error('invalid local-only API file selection');
-    if (receiptArg) {
-      apiReceipt = JSON.parse(receiptArg.slice('--local-api-receipt='.length));
-      const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
-      if (localApiFiles.length !== 1 || localApiFiles[0] !== receiptTest ||
-          ![apiReceipt?.head, apiReceipt?.baseline, apiReceipt?.mergeBase].every((id) => oid.test(id)) ||
-          typeof apiReceipt.baselineRef !== 'string' || apiReceipt.baselineRef.startsWith('-') ||
-          typeof apiReceipt.force !== 'boolean' ||
-          !Array.isArray(apiReceipt.args) || !apiReceipt.args.every((arg) => typeof arg === 'string')) {
-        throw new Error('invalid local API receipt context');
-      }
-      receiptRunner = runWithApiReceipt;
+    apiPlan = JSON.parse(planArg?.slice('--local-api-plan='.length) ?? 'null');
+    const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+    const inputPattern = /^api\/(?:test\/(?:fixtures\/[\w-]+\.json|[\w-]+\.test\.js)|src\/(?:functions|lib)\/[\w-]+\.js)$/;
+    if (![apiPlan?.head, apiPlan?.baseline, apiPlan?.mergeBase].every((id) => oid.test(id)) ||
+        typeof apiPlan.baselineRef !== 'string' || apiPlan.baselineRef.startsWith('-') ||
+        !/^[a-f0-9]{64}$/.test(apiPlan.stamp) ||
+        !Array.isArray(apiPlan.inputs) || !apiPlan.inputs.every((file) => inputPattern.test(file)) ||
+        !localApiFiles.every((file) => apiPlan.inputs.includes(`api/test/${file}`)) ||
+        typeof apiPlan.force !== 'boolean' || typeof apiPlan.receipt !== 'boolean' ||
+        !Array.isArray(apiPlan.args) || !apiPlan.args.every((arg) => typeof arg === 'string') ||
+        (apiPlan.receipt && (localApiFiles.length !== 1 || localApiFiles[0] !== receiptTest))) {
+      throw new Error('invalid local API plan');
     }
+    planSnapshot = apiPlanSnapshot;
+    receiptRunner = runWithApiReceipt;
   } catch (error) {
     console.error(`[verify-ci-local] ${error.message}`);
     process.exit(2);
@@ -527,6 +531,12 @@ try {
       }
       const command = [...testArgs, ...filter, ...files];
       const report = (message) => emitStageLog(1, message);
+      const before = apiPlan && planSnapshot(root, ciEnv, apiPlan);
+      const assertStable = () => {
+        if (apiPlan && planSnapshot(root, ciEnv, apiPlan) !== before) {
+          throw new Error('API inputs changed during execution; rerun verification.');
+        }
+      };
       const run = async () => {
         const apiEnv = { ...ciEnv };
         const hasAzureFn = fs.existsSync(path.join(root, 'api', 'node_modules', '@azure', 'functions'));
@@ -539,9 +549,11 @@ try {
           report('[verify-ci-local] api/node_modules/@azure/functions not found; using temporary offline stub.');
         }
         await runNode(command, apiEnv, 1);
+        assertStable();
       };
-      if (apiReceipt) {
-        await receiptRunner({ root, env: ciEnv, context: apiReceipt, command, signal: controller.signal, log: report, run });
+      if (apiPlan?.receipt) {
+        await receiptRunner({ root, env: ciEnv, context: apiPlan, command, signal: controller.signal, log: report, run });
+        assertStable();
       } else {
         await run();
         if (localApiFiles) report(`[verify-fast] API test files: ran=${files.length} reused=0`);

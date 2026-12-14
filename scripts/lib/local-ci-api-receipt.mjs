@@ -27,7 +27,7 @@ export function isCi(env) {
 export function hasGitScopeOverride(env) {
   const vars = Object.fromEntries(Object.entries(env).map(([name, value]) => [name.toUpperCase(), value]));
   if (Object.keys(vars).some((name) =>
-    /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|REPLACE_REF_BASE|CONFIG_PARAMETERS|CONFIG_GLOBAL|CONFIG_SYSTEM)$/.test(name))) return true;
+    /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|REPLACE_REF_BASE|GRAFT_FILE|SHALLOW_FILE|QUARANTINE_PATH|CONFIG_PARAMETERS|CONFIG_GLOBAL|CONFIG_SYSTEM)$/.test(name))) return true;
   const count = vars.GIT_CONFIG_COUNT ?? '0';
   if (!/^(?:[0-9]|1[0-6])$/.test(count)) return true;
   for (let index = 0; index < Number(count); index++) {
@@ -47,6 +47,34 @@ function samePath(a, b) {
 
 function statId(stat) {
   return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(':');
+}
+
+function gitOutput(root, env, ...args) {
+  const result = spawnSync('git', ['--no-replace-objects', '--no-optional-locks',
+    '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', ...args], {
+    cwd: root, env, encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+  });
+  if (result.status !== 0) throw new Error(`cannot inspect Git ${args[0]}`);
+  return result.stdout;
+}
+
+export function apiGitStatus(root, env) {
+  return gitOutput(root, env, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignore-submodules=none');
+}
+
+export const apiPlanStamp = hash;
+
+export function apiPlanSnapshot(root, env, context) {
+  const revisions = gitOutput(root, env, 'rev-parse', 'HEAD^{commit}', `${context.baselineRef}^{commit}`).trim();
+  const status = apiGitStatus(root, env);
+  if (revisions.replaceAll('\r', '') !== `${context.head}\n${context.baseline}` || hash(status) !== context.stamp ||
+      gitOutput(root, env, 'merge-base', '--all', context.baseline, context.head).trim() !== context.mergeBase) {
+    throw new Error('API verification plan is stale; rerun verification.');
+  }
+  return digest(context.inputs.map((file) => {
+    const stat = fs.lstatSync(path.join(root, file), { bigint: true, throwIfNoEntry: false });
+    return stat ? statId(stat) : null;
+  }));
 }
 
 function fileInput(file, optional) {
@@ -78,7 +106,8 @@ function requirePrivateWindowsAcl(paths, env) {
     $sid = [Security.Principal.SecurityIdentifier]
     $read = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [Security.AccessControl.FileSystemRights]::Synchronize
     foreach ($item in (ConvertFrom-Json $env:WAH_API_ACL_PATHS)) {
-      $acl = Get-Acl -LiteralPath $item
+      if ([IO.Directory]::Exists($item)) { $acl = [IO.Directory]::GetAccessControl($item) }
+      else { $acl = [IO.File]::GetAccessControl($item) }
       $rules = $acl.GetAccessRules($true, $true, $sid)
       if ($acl.GetOwner($sid).Value -notin $trusted -or $rules.Count -eq 0) { exit 1 }
       foreach ($rule in $rules) {
@@ -102,18 +131,11 @@ export async function runWithApiReceipt({ root, env, context, command, signal, l
     log('[verify-fast] API test files: ran=1 reused=0');
   };
   if (isCi(env) || hasGitScopeOverride(env) || Object.entries(env).some(([name, value]) => value &&
-      /^(NODE_OPTIONS|NODE_PATH|NODE_ICU_DATA|NODE_V8_COVERAGE|NODE_COMPILE_CACHE|NODE_TEST_CONTEXT)$/i.test(name))) {
+      /^(NODE_OPTIONS|NODE_ICU_DATA|NODE_V8_COVERAGE|NODE_COMPILE_CACHE|NODE_TEST_CONTEXT)$/i.test(name))) {
     report('disabled by runtime or Git environment; executing.');
     return execute();
   }
-  const git = (...args) => {
-    const result = spawnSync('git', ['--no-replace-objects', '--no-optional-locks',
-      '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', ...args], {
-      cwd: root, env, encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024,
-    });
-    if (result.status !== 0) throw new Error(`cannot inspect Git ${args[0]}`);
-    return result.stdout.trim();
-  };
+  const git = (...args) => gitOutput(root, env, ...args).trim();
   let directory, scope, lock, receipt, temporary;
   try {
     const [top, gitDir, commonDir] = git('rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', '--git-common-dir')
@@ -175,7 +197,7 @@ export async function runWithApiReceipt({ root, env, context, command, signal, l
       if (!samePath(require.resolve(specifier), path.join(root, file))) throw new Error('test resolution changed');
     }
     const relevantEnv = Object.entries(env)
-      .filter(([name]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TZ|LANG|LANGUAGE|LC_\w+|UV_THREADPOOL_SIZE)$/i.test(name))
+      .filter(([name]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TZ|LANG|LANGUAGE|LC_\w+|NODE_PATH|UV_THREADPOOL_SIZE)$/i.test(name))
       .sort(([a], [b]) => a.localeCompare(b));
     const binary = fs.realpathSync(process.execPath);
     const runtime = [binary, statId(fs.statSync(binary, { bigint: true })), process.versions, process.platform, process.arch, os.release()];

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { lstatSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { quoteFixture, receiptTest } from './lib/local-ci-api-audit.mjs';
-import { hasGitScopeOverride, isCi } from './lib/local-ci-api-receipt.mjs';
+import { audited, quoteFixture, receiptTest } from './lib/local-ci-api-audit.mjs';
+import { apiGitStatus, apiPlanStamp, hasGitScopeOverride, isCi } from './lib/local-ci-api-receipt.mjs';
+import { scanTextForFindings } from './export-opensource-repo.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const runner = path.join(path.dirname(script), 'verify-ci-local.mjs');
@@ -78,7 +79,7 @@ const contractTests = new Set(['chat-rendering', 'page-context', 'passkey', 'que
   .map((name) => `api/test/${name}.test.js`));
 const apiTestFile = /^api\/test\/[\w-]+\.test\.js$/;
 const loaderLine = /^[+-](?![+-]).*\b(?:require|import|exports|module|eval|Function|process|globalThis|fetch)\b/im;
-const dynamicApiLoader = "(require|import)[[:space:]]*\\([[:space:]]*[^'\"`[:space:]]|createRequire|_load\\(";
+const dynamicApiLoader = "(require|import)[[:space:]]*($|\\([[:space:]]*($|[^'\"[:space:]]|['\"][^'\"]*['\"][[:space:]]*($|\\+)))|createRequire|_load\\(";
 const knownDynamicApiTests = new Set(['api/test/export-opensource.test.js', 'api/test/opensource-readiness.test.js']);
 
 function normalize(file) {
@@ -268,7 +269,16 @@ function selectApiFiles(change, env, git = spawnSync) {
       return fallback(`selected API test is unreadable (${error.code ?? 'unknown error'})`);
     }
   }
-  return { apiFiles };
+  const context = { head: change.head, baseline: change.baseline, baselineRef: change.baselineRef, mergeBase };
+  try {
+    const status = apiGitStatus(root, env);
+    if (status.split('\0').some((entry) => entry && !files.includes(normalize(entry.slice(3))))) {
+      return fallback('Git changes appeared after selection');
+    }
+    return { apiFiles, relevant, context: { ...context, stamp: apiPlanStamp(status) } };
+  } catch (error) {
+    return fallback(`could not confirm the Git plan (${error.message})`);
+  }
 }
 
 export function runFast(args, { env = process.env, log = console.log, git, run = spawnSync } = {}) {
@@ -334,10 +344,20 @@ export function runFast(args, { env = process.env, log = console.log, git, run =
     const runnerArgs = flags.full ? [runner] : [runner, `--fast-stages=${selected.join(',')}`];
     if (api.apiFiles) {
       runnerArgs.push(`--local-api-files=${api.apiFiles.map((file) => path.posix.basename(file)).join(',')}`);
-      if (api.apiFiles.length === 1 && api.apiFiles[0] === `api/test/${receiptTest}`) {
-        const { baseline, baselineRef, head } = change;
-        runnerArgs.push(`--local-api-receipt=${JSON.stringify({ baseline, baselineRef, mergeBase, head, args, force: Boolean(flags['no-reuse']) })}`);
+      for (const file of api.relevant) {
+        try {
+          const findings = scanTextForFindings(file, readFileSync(path.join(root, file), 'utf8'), childEnv);
+          if (findings.length) throw new Error([...new Set(findings.map(({ ruleId }) => ruleId))].join(', '));
+        } catch (error) {
+          log(`[verify-fast] API export guard failed: ${file} (${error.code ?? error.message})`);
+          return 1;
+        }
       }
+      const receipt = api.apiFiles.length === 1 && api.apiFiles[0] === `api/test/${receiptTest}`;
+      runnerArgs.push(`--local-api-plan=${JSON.stringify({
+        ...api.context, inputs: [...new Set([...api.relevant, ...api.apiFiles, ...(receipt ? [...audited.keys(), quoteFixture] : [])])],
+        args, receipt, force: Boolean(flags['no-reuse']),
+      })}`);
     }
     const result = run(process.execPath, runnerArgs, { cwd: root, env: childEnv, stdio: 'inherit', windowsHide: true });
     status = result.status ?? (result.signal === 'SIGINT' ? 130 : result.signal === 'SIGTERM' ? 143 : 1);

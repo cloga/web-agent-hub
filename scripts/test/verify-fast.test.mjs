@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { detectChanges, runFast, selectChecks } from '../verify-fast.mjs';
 import { shouldExcludeRelPath, transformExportedFile } from '../export-opensource-repo.mjs';
+import { apiGitStatus, apiPlanSnapshot, apiPlanStamp } from '../lib/local-ci-api-receipt.mjs';
 
 const core = ['api', 'adapters', 'web', 'guardrails'];
 
@@ -237,12 +238,15 @@ test('missing Git or an unusable merge base falls back to all non-browser checks
     assert.match(children[0][1].at(-1), /api,adapters,web,guardrails$/);
     assert.deepEqual(children[0][2].env, { PATH: 'example path' });
   }
-  const { output, children, options } = harness({
-    env: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.ignoreStat', GIT_CONFIG_VALUE_0: 'true' },
-  });
-  assert.equal(runFast([], options), 0);
-  assert.match(output.join('\n'), /Fallback: Git scope is overridden/);
-  assert.match(children[0][1].at(-1), /api,adapters,web,guardrails$/);
+  for (const env of [
+    { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.ignoreStat', GIT_CONFIG_VALUE_0: 'true' },
+    { GIT_GRAFT_FILE: 'override' }, { GIT_SHALLOW_FILE: 'override' },
+  ]) {
+    const { output, children, options } = harness({ env });
+    assert.equal(runFast([], options), 0);
+    assert.match(output.join('\n'), /Fallback: Git scope is overridden/);
+    assert.match(children[0][1].at(-1), /api,adapters,web,guardrails$/);
+  }
 });
 
 test('Git mode passes the selected merge base to cache checks and normalizes duplicate paths', () => {
@@ -297,7 +301,8 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   const cwd = mkdtempSync(path.join(tmpdir(), 'wah-fast-cli-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const dir of ['scripts/lib', 'scripts/test', 'api/test', 'web', 'home']) mkdirSync(path.join(cwd, dir), { recursive: true });
-  for (const file of ['verify-fast.mjs', 'verify-ci-local.mjs', 'lib/local-ci-lock.mjs', 'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
+  for (const file of ['verify-fast.mjs', 'verify-ci-local.mjs', 'export-opensource-repo.mjs', 'source-sanitization.mjs',
+    'lib/local-ci-lock.mjs', 'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
     copyFileSync(new URL(`../${file}`, import.meta.url), path.join(cwd, 'scripts', file));
   }
   const file = (name, source) => writeFileSync(path.join(cwd, 'scripts', name), source);
@@ -407,7 +412,7 @@ function apiFixture(t) {
     const url = new URL(`../../${name}`, import.meta.url);
     write(name, readFileSync(url));
   };
-  for (const name of ['verify-fast.mjs', 'verify-ci-local.mjs', 'lib/local-ci-lock.mjs',
+  for (const name of ['verify-fast.mjs', 'verify-ci-local.mjs', 'export-opensource-repo.mjs', 'source-sanitization.mjs', 'lib/local-ci-lock.mjs',
     'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
     copy(`scripts/${name}`);
   }
@@ -435,8 +440,20 @@ function apiFixture(t) {
   });
   git('init', '-qb', 'topic');
   write('api/test/unrelated.test.js', "console.log('UNRELATED_API_RAN');\n");
-  return { cwd, location, write, git, commit, cli, concurrentCli };
+  return { cwd, location, env, write, git, commit, cli, concurrentCli };
 }
+
+test('API slice rejects a plan captured before HEAD moved', (t) => {
+  const { cwd, env, write, git, commit } = apiFixture(t);
+  commit();
+  const head = git('rev-parse', 'HEAD');
+  const plan = { head, baseline: head, baselineRef: head, mergeBase: head, stamp: apiPlanStamp(apiGitStatus(cwd, env)),
+    inputs: ['api/test/unrelated.test.js'] };
+  assert.doesNotThrow(() => apiPlanSnapshot(cwd, env, plan));
+  write('api/new-input.js', 'module.exports = true;\n');
+  commit();
+  assert.throws(() => apiPlanSnapshot(cwd, env, plan), /API verification plan is stale/);
+});
 
 test('API slice runs changed tests and Werewolf consumers, not unrelated API files', (t) => {
   const { write, git, commit, cli } = apiFixture(t);
@@ -476,6 +493,12 @@ test('API slice runs changed tests and Werewolf consumers, not unrelated API fil
   assert.match(dynamic.output, /UNRELATED_API_RAN/);
 
   git('restore', '--worktree', engine);
+  write('api/test/werewolf.test.js', "require(`node:${'path'}`);\n");
+  const computed = cli();
+  assert.equal(computed.status, 0, computed.output);
+  assert.match(computed.output, /API fallback: unresolved API loaders/);
+  assert.match(computed.output, /UNRELATED_API_RAN/);
+  git('restore', '--worktree', 'api/test/werewolf.test.js');
   git('mv', 'api/test/werewolf.test.js', 'api/test/moved.test.js');
   const rename = cli();
   assert.equal(rename.status, 0, rename.output);
@@ -524,6 +547,10 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
   };
   expectRun(cli());
   expectHit(cli());
+  const exportFailure = cli([], { HUB_EXPORT_EXTRA_FORBIDDEN_TERMS: '["next.txt"]' });
+  assert.equal(exportFailure.status, 1, exportFailure.output);
+  assert.match(exportFailure.output, /API export guard failed:.*instance-term/);
+  assert.doesNotMatch(exportFailure.output, /reused=1|CHECKS PASSED/);
   expectHit(cli([], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false' }));
   assert.doesNotMatch(cli(['--dry-run']).output, /API test files:|CHECKS PASSED/);
   assert.doesNotMatch(cli(['--files', quotes]).output, /reused=1/);
@@ -557,6 +584,9 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
   assert.notEqual(unstable.status, 0, unstable.output);
   assert.match(unstable.output, /API inputs changed during execution/);
   assert.doesNotMatch(unstable.output, /reused=1|CHECKS PASSED/);
+  const forcedUnstable = cli(['--no-reuse'], { MUTATE_FIXTURE: '1' });
+  assert.notEqual(forcedUnstable.status, 0, forcedUnstable.output);
+  assert.match(forcedUnstable.output, /API inputs changed during execution/);
   expectRun(cli([], { TZ: 'Etc/GMT+1' }));
 
   write(quotes, "require('node:assert/strict').fail('failed receipt candidate');\n");
