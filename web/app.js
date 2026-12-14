@@ -8299,7 +8299,7 @@
 
   function renderSuperMasterTopbarBadges() {
     const list = getGlobalLedgerWorkOrders();
-    const attentionCount = window.DecisionInboxCounts(list).needsDecision;
+    const attentionCount = smPanelState.ledgerCounts?.needsDecision ?? window.DecisionInboxCounts(list).needsDecision;
 
     if (els.smLedgerBadge) {
       els.smLedgerBadge.textContent = String(attentionCount);
@@ -8463,72 +8463,72 @@
     return smPanelState.policyLoadPromise;
   }
 
-  async function loadSuperMasterPanelState({ afterBulk = false } = {}) {
+  async function loadSuperMasterPanelState({ afterBulk = false, bucket, focusWorkOrderId = '', more = false } = {}) {
     const pausedForBulk = () => smPanelState.inbox?.bulkPending && !afterBulk;
     if (pausedForBulk()) return;
     if (smPanelState.loading) return smPanelState.loadPromise;
+    const previous = smPanelState.ledgerPage;
+    if (more && (!previous?.hasMore || previous.bucket !== bucket)) return;
+    bucket ||= smPanelState.ledgerBucket || 'all';
     smPanelState.loading = true;
     const requestStartedAt = new Date().toISOString();
-    const deadline = Date.now() + 20000;
     smPanelState.loadPromise = (async () => {
       try {
-        const pageLimit = 100;
-        const byId = new Map();
-        let generatedAt = requestStartedAt;
-        for (const retryDelay of [150, 300, null]) {
-          byId.clear();
-          let offset = 0;
-          let total = null;
-          let snapshotKey;
-          let hasMore = true;
-          while (hasMore) {
-            if (pausedForBulk()) return;
-            const timeoutMs = deadline - Date.now();
-            if (timeoutMs <= 0) throw new Error('读取台账超时。');
-            const data = await api(`/api/super-master/work-orders?limit=${pageLimit}&offset=${offset}&status=all`, { timeoutMs });
-            if (pausedForBulk()) return;
-            if (!data || !Array.isArray(data.workOrders) || data.offset !== offset
-              || !Number.isSafeInteger(data.total) || data.total < 0
-              || data.workOrders.length > pageLimit
-              || (data.workOrders.length > 0 && offset + data.workOrders.length > data.total)
-              || typeof data.hasMore !== 'boolean'
-              || (data.hasMore && (data.workOrders.length === 0 || offset + data.workOrders.length >= data.total))
-              || (data.snapshotKey !== undefined && (typeof data.snapshotKey !== 'string' || !/^[a-f0-9]{64}$/.test(data.snapshotKey)))) {
-              throw new Error('服务器台账响应格式异常。');
-            }
-            const pageById = new Map();
-            for (const order of data.workOrders) {
-              if (typeof order?.workOrderId !== 'string' || !order.workOrderId.trim() || pageById.has(order.workOrderId)) {
-                throw new Error('服务器台账响应格式异常。');
-              }
-              pageById.set(order.workOrderId, order);
-            }
-            if ((total !== null && (total !== data.total || snapshotKey !== data.snapshotKey))
-              || [...pageById.keys()].some((id) => byId.has(id))) break;
-            total = data.total;
-            snapshotKey = data.snapshotKey;
-            if (offset === 0) generatedAt = data.generatedAt || requestStartedAt;
-            for (const [id, order] of pageById) byId.set(id, order);
-            offset += data.workOrders.length;
-            hasMore = data.hasMore;
+        const pageLimit = 50;
+        const countKeys = { needs_decision: 'needsDecision', in_flight: 'inFlight', completed_digest: 'completedDigest' };
+        const read = async (offset) => {
+          const focus = focusWorkOrderId ? `&focus=${encodeURIComponent(focusWorkOrderId)}` : '';
+          const data = await api(`/api/super-master/work-orders?view=panel&limit=${pageLimit}&offset=${offset}&bucket=${bucket}${focus}`, { timeoutMs: 10000 });
+          const ids = data?.workOrders?.map?.((order) => order?.workOrderId);
+          const counts = Object.values(countKeys).map((key) => data?.counts?.[key]);
+          if (!Array.isArray(ids) || data.offset !== offset || !Object.hasOwn(countKeys, data.bucket)
+            || (bucket !== 'all' && !focusWorkOrderId && data.bucket !== bucket)
+            || counts.some((count) => !Number.isSafeInteger(count) || count < 0)
+            || counts.reduce((sum, count) => sum + count, 0) !== data.counts.total
+            || data.total !== data.counts[countKeys[data.bucket]] || ids.length > pageLimit
+            || ids.length > Math.max(0, data.total - offset) || (data.hasMore && ids.length === 0)
+            || data.hasMore !== (offset + ids.length < data.total)
+            || typeof data.snapshotKey !== 'string' || !/^[a-f0-9]{64}$/.test(data.snapshotKey)
+            || (data.focusedWorkOrder && (!focusWorkOrderId || data.focusedWorkOrder.workOrderId !== focusWorkOrderId
+              || data.focusedWorkOrder.bucket !== data.bucket))
+            || ids.some((id) => typeof id !== 'string' || !id.trim()) || new Set(ids).size !== ids.length) {
+            throw new Error('服务器台账响应格式异常。');
           }
-          if (!hasMore && byId.size === total) break;
-          if (retryDelay === null) {
-            throw new Error('台账持续更新，暂时无法读取完整列表。');
-          }
-          await new Promise((resolve) => setTimeout(resolve, retryDelay));
+          return data;
+        };
+        let data = await read(more ? previous.nextOffset : 0);
+        if (pausedForBulk()) return;
+        if (more && (data.snapshotKey !== previous.snapshotKey
+          || data.workOrders.some((order) => previous.pageIds.has(order.workOrderId)))) {
+          data = await read(0);
+          more = false;
+          if (pausedForBulk()) return;
         }
-        const orders = Array.from(byId.values());
-        smPanelState.activeWorkOrders = orders.map((order) => mergeWorkOrderSnapshot(findCachedWorkOrderById(order.workOrderId), order));
+        const generatedAt = data.generatedAt || requestStartedAt;
+        const byId = new Map(more ? smPanelState.activeWorkOrders.map((order) => [order.workOrderId, order]) : []);
+        for (const order of data.workOrders.concat(data.activeWorkOrders || [], data.focusedWorkOrder || [])) {
+          byId.set(order.workOrderId, mergeWorkOrderSnapshot(findCachedWorkOrderById(order.workOrderId), order));
+        }
         // A realtime order created during this request may not be present in its snapshot.
         for (const list of state.roomWorkOrders.values()) {
           for (const order of list) {
             if (String(order.updatedAt || order.createdAt || '') > generatedAt
-              && !smPanelState.activeWorkOrders.some((item) => item.workOrderId === order.workOrderId)) {
-              smPanelState.activeWorkOrders.push(order);
+              && !byId.has(order.workOrderId)) {
+              byId.set(order.workOrderId, order);
             }
           }
         }
+        smPanelState.ledgerCounts = data.counts;
+        smPanelState.ledgerPage = {
+          bucket: data.bucket, hasMore: data.hasMore,
+          nextOffset: data.offset + data.workOrders.length, snapshotKey: data.snapshotKey,
+          pageIds: new Set([...(more ? previous.pageIds : []), ...data.workOrders.map((order) => order.workOrderId)]),
+        };
+        if (focusWorkOrderId && data.focusedWorkOrder) smPanelState.ledgerBucket = data.bucket;
+        if (smPanelState.inbox && (!smPanelState.ledgerBucket || smPanelState.ledgerBucket === data.bucket)) {
+          smPanelState.inbox.selected = data.bucket;
+        }
+        smPanelState.activeWorkOrders = [...byId.values()];
         smPanelState.delegatedWorkOrders = smPanelState.activeWorkOrders.filter((order) => (
           order.ownerKind === 'super_master' || order.dispatchedBySuperMasterSessionId
         ));
@@ -8608,6 +8608,14 @@
         tabs: els.smLedgerFilters, list: els.smLedgerList, api,
         getMemberId: () => state.member && state.member.memberId,
         chatRetry: prepareSuperMasterDecisionRetry,
+        onSelectBucket: async (bucket) => {
+          smPanelState.ledgerBucket = bucket;
+          if (smPanelState.loading) await smPanelState.loadPromise;
+          if (smPanelState.ledgerBucket === bucket && smPanelState.ledgerPage?.bucket !== bucket) {
+            await loadSuperMasterPanelState({ bucket });
+          }
+        },
+        onLoadMore: (bucket) => loadSuperMasterPanelState({ bucket, more: true }),
         onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
         refresh: reloadSuperMasterPanelState,
         onBulkSettled: () => {
@@ -8630,7 +8638,9 @@
         },
       });
     }
-    smPanelState.inbox.render(getGlobalLedgerWorkOrders(), { focusWorkOrderId });
+    smPanelState.inbox.render(getGlobalLedgerWorkOrders(), {
+      focusWorkOrderId, counts: smPanelState.ledgerCounts, page: smPanelState.ledgerPage,
+    });
   }
 
   async function prepareSuperMasterDecisionRetry(order, prompt) {
@@ -8669,13 +8679,15 @@
     };
     renderSuperMasterLedgerList(focusWorkOrderId);
     highlightFocus();
-    await loadSuperMasterPanelState();
+    if (focusWorkOrderId && smPanelState.loading) await smPanelState.loadPromise;
+    await loadSuperMasterPanelState({ focusWorkOrderId });
     renderSuperMasterLedgerList(focusWorkOrderId);
     highlightFocus();
   }
 
   function closeSuperMasterLedgerModal() {
     if (els.smLedgerModal) els.smLedgerModal.classList.add('hidden');
+    smPanelState.ledgerBucket = '';
   }
 
   function renderSuperMasterPolicyForm() {

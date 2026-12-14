@@ -58,10 +58,11 @@ const {
 const { CATEGORIES, summarizeAnomalies, recordAnomaly } = require('../lib/anomalyInbox');
 const { PRESETS, BOUNDARY, buildReflection } = require('../lib/autonomousPatrol');
 const {
-  BUCKETS, classifyWorkOrder, countWorkOrderBuckets, workOrderInboxState, validateHumanDecision, humanDecisionStateError,
+  BUCKETS, classifyWorkOrder, workOrderInboxState, validateHumanDecision, humanDecisionStateError,
   isInternalWorkOrder, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
   failureReferenceTime, normalizeReleaseStatus,
 } = require('../lib/workOrderInbox');
+const { ledgerPage } = require('../lib/workOrderLedger');
 
 // In-process notification waiters so single-instance / test runs resolve immediately on reply
 const runWaiters = new Map(); // runId -> Set<() => void>
@@ -302,7 +303,6 @@ const TERMINAL_WORK_ORDER_STATUSES = new Set([
   'done', 'completed', 'partial', 'blocked', 'offline', 'timed_out', 'failed',
   'error', 'stopped', 'cancelled', 'canceled',
 ]);
-const PENDING_WORK_ORDER_VERIFICATIONS = new Set(['pending_verification', 'preparing', 'verifying']);
 
 async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions) {
   const sessions = allSessions || await store.listSessionsForMember(member.memberId, member.role === 'owner');
@@ -429,10 +429,14 @@ async function handleSuperMasterWorkOrders(request, context) {
   const offset = Number(params.get('offset') ?? 0);
   const status = params.get('status') || 'all';
   const bucket = params.get('bucket') || 'all';
+  const view = params.get('view') || '';
+  const focus = params.get('focus') || '';
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100
     || !Number.isSafeInteger(offset) || offset < 0
     || !['all', 'active', 'pending_verification', 'terminal'].includes(status)
-    || !['all', ...BUCKETS].includes(bucket)) {
+    || !['all', ...BUCKETS].includes(bucket)
+    || !['', 'panel'].includes(view) || (view === 'panel' && status !== 'all')
+    || (focus && (view !== 'panel' || offset !== 0 || focus !== sanitizeId(focus)))) {
     return { status: 400, jsonBody: { error: 'Use limit=1..100, offset>=0 and a supported status.', code: 'INVALID_LEDGER_QUERY' } };
   }
   const generatedAt = new Date().toISOString();
@@ -440,32 +444,10 @@ async function handleSuperMasterWorkOrders(request, context) {
     const store = getStore();
     const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
     const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap), Date.parse(generatedAt));
-    const orders = [];
-    const accessibleOrders = [];
-    for (const { ownerSession, order: wo, projection } of records) {
-        accessibleOrders.push(projection);
-        const pending = PENDING_WORK_ORDER_VERIFICATIONS.has(wo.verificationStatus);
-        const terminal = TERMINAL_WORK_ORDER_STATUSES.has(String(wo.status || 'queued').toLowerCase()) && !pending;
-        if (status === 'pending_verification' && !pending) continue;
-        if (status === 'terminal' && !terminal) continue;
-        if (status === 'active' && (terminal || pending)) continue;
-        if (bucket !== 'all' && projection.bucket !== bucket) continue;
-        orders.push(summarizeWorkOrder(ownerSession, wo, projection));
-    }
-    sortWorkOrderSummaries(orders);
-    const total = orders.length;
-    const workOrders = orders.slice(offset, offset + limit);
-    const snapshotKey = crypto.createHash('sha256')
-      .update(JSON.stringify(orders.map(({ roomId, workOrderId }) => [roomId, workOrderId])))
-      .digest('hex');
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
-      jsonBody: {
-        generatedAt,
-        counts: countWorkOrderBuckets(accessibleOrders, Date.parse(generatedAt)),
-        workOrders, total, limit, offset, hasMore: offset + workOrders.length < total, snapshotKey,
-      },
+      jsonBody: { generatedAt, ...ledgerPage(records, { view, status, bucket, limit, offset, focus }, summarizeWorkOrder) },
     };
   } catch (error) {
     context?.error?.('Global work-order ledger unavailable', error);

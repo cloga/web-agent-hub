@@ -1059,6 +1059,31 @@ test('work-order ledger paginates all summaries beyond the directory byte and pe
   }
 });
 
+test('panel ledger returns one decision page, exact all-bucket counts, and history on demand', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['worker']);
+  for (const order of [
+    { workOrderId: 'acknowledged', pendingHumanApproval: true, humanAckAt: '2026-01-01T00:00:00Z', status: 'blocked' },
+    { workOrderId: 'unread', pendingHumanApproval: true, status: 'blocked' },
+    { workOrderId: 'active', status: 'running' },
+    { workOrderId: 'historical', status: 'done', verificationStatus: 'verified' },
+  ]) await store.createWorkOrder(session.sessionId, order);
+  const get = (query) => handleSuperMasterWorkOrders(makeReq({
+    headers: { cookie }, url: `http://localhost/api/super-master/work-orders?view=panel&limit=1&${query}`,
+  }));
+  const first = (await get('')).jsonBody;
+  assert.equal(first.bucket, 'needs_decision');
+  assert.deepEqual(first.counts, { needsDecision: 2, inFlight: 1, completedDigest: 1, total: 4 });
+  assert.deepEqual(first.workOrders.map((order) => order.workOrderId), ['unread']);
+  assert.deepEqual(first.activeWorkOrders.map((order) => order.workOrderId), ['active']);
+  const next = (await get('bucket=needs_decision&offset=1')).jsonBody;
+  assert.equal(next.snapshotKey, first.snapshotKey);
+  assert.deepEqual(next.workOrders.map((order) => order.workOrderId), ['acknowledged']);
+  assert.deepEqual((await get('bucket=completed_digest')).jsonBody.workOrders.map((order) => order.workOrderId), ['historical']);
+  const focused = (await get('focus=historical')).jsonBody;
+  assert.equal(focused.bucket, 'completed_digest');
+  assert.equal(focused.focusedWorkOrder.workOrderId, 'historical');
+});
+
 test('work-order ledger filters execution and all pending verification phases before pagination', async (t) => {
   const { store, cookie, session } = await createAskFixture(t, ['worker']);
   const samples = [
