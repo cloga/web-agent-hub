@@ -1294,6 +1294,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   };
   let message;
   let ignoreAppendSettlement = false;
+  let clearAppendPending = false;
   if (session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     const persisted = await withSuperMasterLease(store, sessionId, async (latest) => {
       const cancelled = latest.queueActiveTurns?.[body.turnId];
@@ -1389,9 +1390,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     }, persistedMessage, order);
     if (ignoreAppendSettlement) {
       console.warn('[work-order.append] Ignoring terminal state for an undispatched or superseded append.', tracked.appendId);
-    } else if (tracked) {
-      await store.ackPendingTurn(hostAuth.hostId, body.turnId);
     }
+    clearAppendPending = Boolean(tracked && !ignoreAppendSettlement);
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
@@ -2009,6 +2009,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     await require('./sessionQueue').settleSessionQueue(store, sessionId, [
       body.turnId, ...steeredTurnIds,
     ], hostAuth.hostId, { receipt: message });
+    if (clearAppendPending) await store.ackPendingTurn(hostAuth.hostId, body.turnId);
   }
 
   // WorkOrder completion hook: when a backing execution session finishes a turn, update the room WorkOrder
