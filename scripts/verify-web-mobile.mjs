@@ -16,7 +16,7 @@ import { verifyCacheBusting } from './verify-repo-guardrails.mjs';
 import { verifyEmbedMode } from './verify-embed-mode.mjs';
 import { verifyDecisionInboxUi } from './verify-decision-inbox-ui.mjs';
 import { verifyExperienceUi } from './verify-experience-ui.mjs';
-import { verifySuperMasterUi } from './verify-super-master-ui.mjs';
+import { verifySuperMasterCollaboration, verifySuperMasterUi } from './verify-super-master-ui.mjs';
 import { verifyDispatchOwnershipUi } from './verify-dispatch-ownership-ui.mjs';
 
 const root = process.cwd();
@@ -377,7 +377,10 @@ if (!staticOnly) {
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,
-    verifyHandoverPage: verifySuperMasterUi,
+    verifyHandoverPage: async (evaluate, viewport, controls) => {
+      await verifySuperMasterUi(evaluate, viewport);
+      await verifySuperMasterCollaboration(evaluate, viewport, controls);
+    },
     verifyDispatchOwnershipPage: verifyDispatchOwnershipUi,
     verifyQueuePage: verifyQueueUi, verifyPage: async (evaluate) => {
     await evaluate(`(() => {

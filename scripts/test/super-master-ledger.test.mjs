@@ -267,49 +267,229 @@ test('active realtime work orders patch cards once and ignore duplicate or stale
   assert.equal(calls.messages, 0);
 });
 
-test('late collaboration events update the existing card in place and preserve its expanded state', () => {
+test('collaboration identity is per run, not per turn or receipt text', () => {
+  const c = vm.createContext({});
+  load(c, 'isSameMessage');
+  const batch = { role: 'system', turnId: 'turn', content: 'Same summary', superMasterRun: { runId: 'one' } };
+  assert.equal(c.isSameMessage(batch, { ...batch, superMasterRun: { runId: 'two' } }), false);
+  assert.equal(c.isSameMessage(batch, { ...batch, turnId: '', content: '', superMasterRun: { runId: 'one' } }), true);
+  assert.equal(c.isSameMessage(batch, { ...batch, superMasterRun: undefined }), false);
+});
+
+test('late collaboration events patch the matching batch and reject stale live or paged snapshots', () => {
   const { context: c, calls } = fixture();
+  load(c, 'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'mergePagedMessages', 'getMessageTimestampMs', 'isSameMessage');
   c.state.activeSessionId = 'sm';
+  c.state.messagePaging = {};
+  const partial = { runId: 'run', status: 'partial', completedAt: '2026-01-01T00:00:00Z' };
+  const neighbor = { runId: 'neighbor', status: 'completed' };
   c.state.messages = [{
-    messageId: 'stored-card', superMasterRun: { runId: 'run', status: 'partial' },
-  }];
-  const details = { open: true, dataset: { collapseKey: 'sm:message:stored-card:sm-collab-card:0' } };
-  const row = {
-    dataset: { runId: 'run', renderKey: 'sm:message:stored-card' },
-    querySelector: () => details,
-    querySelectorAll: () => [details],
-    replaceWith(replacement) { this.replacement = replacement; },
+    messageId: 'stored-card', superMasterRun: partial,
+  }, { messageId: 'neighbor', superMasterRun: neighbor }];
+  const row = { _collabRuns: [partial, neighbor], firstElementChild: { open: true } };
+  c.els.messages = { children: [row] };
+  c.hasActiveSelectionInMessages = () => false;
+  c.buildSuperMasterRunCard = (runs) => ({ _collabRuns: runs, firstElementChild: { open: false } });
+  let patches = 0;
+  c.patchSuperMasterRunCard = (row, candidate) => {
+    patches++;
+    assert.equal(candidate.firstElementChild.open, true);
+    row._collabRuns = candidate._collabRuns;
   };
-  c.els.messages = { querySelectorAll: () => [row] };
-  c.buildSuperMasterRunCard = (run) => {
-    const nextDetails = {
-      open: false, dataset: {}, className: 'sm-collab-card',
-      classList: { contains: () => false }, addEventListener() {},
-    };
-    return { run, dataset: {}, querySelector: () => nextDetails, querySelectorAll: () => [nextDetails] };
-  };
-  const run = { runId: 'run', status: 'completed', okCount: 1 };
-  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', payload: { run } });
-  assert.equal(c.state.messages.length, 1);
-  assert.equal(c.state.messages[0].messageId, 'stored-card');
-  assert.equal(c.state.messages[0].superMasterRun.status, 'completed');
-  assert.equal(row.replacement.run.status, 'completed');
-  assert.equal(row.replacement.querySelector().open, true);
-  assert.equal(row.replacement.dataset.renderKey, row.dataset.renderKey);
-  assert.equal(row.replacement.querySelector().dataset.collapseKey, details.dataset.collapseKey);
-  const replacement = row.replacement;
-  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', payload: { run: { ...run } } });
-  assert.equal(row.replacement, replacement, 'Duplicate receipts must not replace the card');
-  assert.equal(calls.messages, 0, 'Other messages must not rerender or flicker');
-  c.handleHubEvent({ type: 'super_master.run', sessionId: 'other', payload: { run: { runId: 'ignored' } } });
-  assert.equal(c.state.messages.length, 1);
-  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', payload: { run: { runId: 'new' } } });
+  const run = { runId: 'run', status: 'completed', okCount: 1, completedAt: '2026-01-01T00:00:00Z',
+    results: [{ status: 'ok', checkedAt: '2026-01-01T00:01:00Z' }] };
+  const emit = (run, sessionId = 'sm') => c.handleHubEvent({ type: 'super_master.run', sessionId, payload: { run } });
+  emit(run);
+  emit({ ...run });
+  emit(partial);
+  emit({ runId: 'run', status: 'running', completedAt: '2026-01-01T00:02:00Z' });
+  emit({ runId: 'ignored' }, 'other');
+  assert.equal(patches, 1);
+  assert.equal(calls.messages, 0);
+  assert.equal(row._collabRuns[0], run);
+  assert.equal(row._collabRuns[1], neighbor);
   assert.equal(c.state.messages.length, 2);
+  const merged = c.mergePagedMessages(c.state.messages, [
+    { messageId: 'smrun_run', role: 'system', superMasterRun: partial, seq: 10, turnId: 'turn' },
+    { messageId: 'smrun_run', role: 'system', superMasterRun: partial, seq: 10, turnId: 'turn' },
+  ]);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].superMasterRun, run);
+  assert.equal(merged[0].turnId, 'turn');
+  const legacy = { role: 'system', superMasterRun: { ...run, turnId: 'nested' } };
+  const replayed = c.mergePagedMessages([legacy], [legacy]);
+  assert.equal(replayed[0].turnId, undefined);
+  assert.equal(replayed[0].superMasterRun.turnId, 'nested');
+  emit({ runId: 'new' });
+  assert.equal(c.state.messages.length, 3);
   assert.equal(calls.messages, 1);
-  c.els.messages.querySelectorAll = () => [];
+});
+
+test('an offscreen receipt waits for its page instead of bridging an unloaded message range', () => {
+  const { context: c, calls } = fixture();
+  load(c, 'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'mergePagedMessages', 'getMessageTimestampMs',
+    'isSameMessage', 'mergeAttachmentFields', 'mergeVisibleMessages', 'mergePendingSuperMasterRuns', 'cacheHiddenSuperMasterRuns');
+  c.state.activeSessionId = 'sm';
+  c.state.messagePaging = { hasMore: true };
+  c.state.messages = [{ messageId: 'latest', role: 'user', createdAt: '2026-01-02T00:00:00Z' }];
+  const run = { runId: 'older', status: 'completed', okCount: 1, createdAt: '2026-01-01T00:00:00Z' };
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: run.createdAt, payload: { run } });
+  assert.equal(c.state.messages.length, 1);
+  assert.equal(calls.messages, 0);
+  assert.equal(c.mergeVisibleMessages(c.state.messages).length, 1);
+  const page = c.mergePendingSuperMasterRuns(c.state.messagePaging, [
+    { role: 'system', messageId: 'smrun_older', createdAt: run.createdAt, superMasterRun: { ...run, status: 'partial', okCount: 0 } },
+  ]);
+  assert.equal(page.length, 1);
+  assert.equal(page[0].superMasterRun, run);
+  assert.equal(c.state.messagePaging.pendingRuns.length, 0);
+  const delayed = { ...run, runId: 'delayed', createdAt: '2026-01-01T00:30:00Z' };
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: delayed.createdAt, payload: { run: delayed } });
+  const earlier = { messageId: 'before', role: 'assistant', createdAt: '2026-01-01T00:00:00Z' };
+  const later = { messageId: 'after', role: 'assistant', createdAt: '2026-01-01T01:00:00Z' };
+  const restored = c.mergePendingSuperMasterRuns(c.state.messagePaging, [earlier, later], earlier, later);
+  assert.equal(restored.length, 3);
+  assert.equal(restored[1].superMasterRun, delayed);
+  assert.equal(restored[1]._unplacedCollab, true);
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: delayed.createdAt, payload: { run: delayed } });
+  const gap = c.mergePendingSuperMasterRuns(c.state.messagePaging, [earlier], earlier, later, true);
+  assert.equal(gap[1].superMasterRun, delayed);
+  c.state.messagePaging.viewingOlder = true;
+  const offscreen = { messageId: 'offscreen', role: 'system', createdAt: delayed.createdAt, superMasterRun: delayed };
+  assert.equal(c.mergeVisibleMessages([offscreen]).length, 1);
+  c.state.messagePaging.viewingOlder = false;
+  assert.equal(c.mergeVisibleMessages(c.state.messages).length, 1);
+  const refresh = c.mergeVisibleMessages([{ ...offscreen, superMasterRun: { ...delayed, status: 'partial', okCount: 0 } }]);
+  assert.equal(refresh[0].superMasterRun, delayed);
+});
+
+test('window trimming retains the freshest run for a later page', () => {
+  const { context: c } = fixture();
+  load(c, 'boundMessageWindow', 'cacheHiddenSuperMasterRuns', 'mergePendingSuperMasterRuns', 'mergePagedMessages',
+    'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'isSameMessage', 'getMessageTimestampMs');
+  for (const viewingOlder of [true, false]) {
+    const run = { runId: 'pruned', status: 'completed', okCount: 1 };
+    const receipt = { messageId: 'receipt', role: 'system', superMasterRun: run };
+    const messages = Array.from({ length: 180 }, (_, index) => ({ messageId: `m${index}`, role: 'assistant' }));
+    c.state.messages = viewingOlder ? [...messages, receipt] : [receipt, ...messages];
+    c.state.autoScrollPinned = !viewingOlder;
+    c.state.messagePaging = { viewingOlder };
+    c.boundMessageWindow();
+    assert.equal(c.state.messages.length, 180);
+    assert.equal(c.state.messages.includes(receipt), false);
+    const result = c.mergePendingSuperMasterRuns(c.state.messagePaging, [
+      { ...receipt, superMasterRun: { ...run, status: 'partial', okCount: 0 } },
+    ]);
+    assert.equal(result[0].superMasterRun, run);
+  }
+});
+
+test('returning to the latest page restores unpublished runs without claiming adjacency', () => {
+  const { context: c } = fixture();
+  load(c, 'mergePendingSuperMasterRuns', 'mergeVisibleMessages', 'mergePagedMessages', 'mergeSuperMasterRunMessage',
+    'preferSuperMasterRun', 'isSameMessage', 'getMessageTimestampMs');
+  const message = (id, time) => ({ messageId: id, role: 'assistant', createdAt: `2026-01-01T${time}:00Z` });
+  const receipt = (id, started, published) => ({
+    ...message(`smrun_${id}`, started), role: 'system', _provisionalCollab: `2026-01-01T${published}:00Z`,
+    superMasterRun: { runId: id, status: 'running', turnId: 'turn' },
+  });
+  const earlier = receipt('outside', '00:00', '00:30');
+  const between = receipt('between', '00:30', '01:30');
+  const after = receipt('after', '01:45', '03:00');
+  c.state.messages = [];
+  c.state.messagePaging = { pendingRuns: [earlier, between, after], hasMore: true };
+  const incoming = [message('first', '01:00'), message('last', '02:00')];
+  const latest = c.mergeVisibleMessages(incoming, { latestPage: true });
+  assert.equal(latest.map((item) => item.messageId).join(','), 'first,smrun_between,last,smrun_after');
+  assert.ok(latest[1]._unplacedCollab && latest[3]._unplacedCollab);
+  assert.equal(c.state.messagePaging.pendingRuns.length, 1);
+  assert.equal(c.state.messagePaging.pendingRuns[0], earlier);
+  c.state.messages = latest;
+  const { _provisionalCollab, ...stored } = between;
+  const refreshed = c.mergeVisibleMessages([{ ...stored, seq: 2 }], { latestPage: true });
+  assert.equal(refreshed.filter((item) => item.messageId === stored.messageId).length, 1);
+  assert.equal(refreshed.find((item) => item.messageId === stored.messageId)._unplacedCollab, undefined);
+});
+
+test('a rebroadcast updates a known older receipt without appending it to the latest group', () => {
+  const { context: c } = fixture();
+  load(c, 'mergePendingSuperMasterRuns', 'mergeVisibleMessages', 'mergePagedMessages', 'mergeSuperMasterRunMessage',
+    'preferSuperMasterRun', 'isSameMessage', 'getMessageTimestampMs');
+  const older = { role: 'system', messageId: 'smrun_old', seq: 1, createdAt: '2026-01-01T00:09:00Z',
+    superMasterRun: { runId: 'old', status: 'partial', okCount: 0 } };
+  const latest = { role: 'system', messageId: 'smrun_new', seq: 3, createdAt: '2026-01-01T00:12:00Z',
+    turnId: 'later', superMasterRun: { runId: 'new', status: 'completed', okCount: 1 } };
+  c.state.activeSessionId = 'sm';
+  c.state.messagePaging = { hasMore: true, pendingRuns: [older] };
+  c.state.messages = [latest];
+  const updated = { runId: 'old', status: 'completed', okCount: 1 };
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: '2026-01-01T00:13:00Z', payload: { run: updated } });
+  assert.equal(c.state.messages.length, 1);
+  assert.equal(c.mergeVisibleMessages([latest], { latestPage: true }).length, 1);
+  const [restored] = c.mergePendingSuperMasterRuns(c.state.messagePaging, [older]);
+  assert.equal(restored.superMasterRun, updated);
+  assert.equal(restored.seq, older.seq);
+  assert.equal(restored._provisionalCollab, undefined);
+});
+
+test('a rebroadcast from before the loaded window stays standalone without a known placement', () => {
+  const { context: c } = fixture();
+  load(c, 'groupSuperMasterMessages', 'getMessageTimestampMs');
+  c.state.activeSessionId = 'sm';
+  c.state.messagePaging = { hasMore: true };
+  c.state.messages = [
+    { role: 'user', messageId: 'prompt', turnId: 'later', createdAt: '2026-01-01T00:10:00Z' },
+    { role: 'system', messageId: 'smrun_now', turnId: 'later', createdAt: '2026-01-01T00:12:00Z',
+      superMasterRun: { runId: 'now', status: 'completed' } },
+  ];
+  const run = { runId: 'unknown', status: 'completed', createdAt: '2026-01-01T00:09:00Z' };
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: '2026-01-01T00:13:00Z', payload: { run } });
+  const cards = c.groupSuperMasterMessages(c.state.messages, 'sm').filter((item) => item._collabRuns);
+  assert.equal(cards.length, 2);
+  assert.equal(cards[1]._collabRuns[0], run);
+});
+
+test('a newly published receipt stays after intervening messages despite its earlier start time', () => {
+  const { context: c } = fixture();
+  load(c, 'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'mergePagedMessages', 'getMessageTimestampMs', 'isSameMessage');
+  c.state.activeSessionId = 'sm';
+  c.state.messagePaging = {};
+  const assistant = { messageId: 'reply', seq: 1, role: 'assistant', createdAt: '2026-01-01T01:00:00Z' };
+  const run = { runId: 'run', createdAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T02:00:00Z' };
+  c.state.messages = [assistant];
   c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', payload: { run } });
-  assert.equal(c.state.messages.length, 2);
-  assert.equal(calls.messages, 2, 'Deferred or unmounted cards must be rendered from updated state');
+  assert.equal(c.state.messages[0], assistant);
+  const stored = { messageId: 'smrun_run', seq: 2, role: 'system', createdAt: run.createdAt, superMasterRun: run };
+  assert.equal(JSON.stringify(c.mergePagedMessages(c.state.messages, [stored]).map((m) => m.messageId)),
+    JSON.stringify(['reply', 'smrun_run']));
+});
+
+test('legacy collaboration runs cannot bridge a known turn, message or session boundary', () => {
+  const c = vm.createContext({});
+  load(c, 'groupSuperMasterMessages');
+  const batch = (runId, turnId, sessionId = 'sm') => ({ role: 'system', sessionId, turnId, superMasterRun: { runId } });
+  const groups = c.groupSuperMasterMessages([
+    batch('one', 'a'), batch('two'), batch('three', 'b'), batch('three', 'b'), batch('four', 'b'),
+    { role: 'assistant', turnId: 'b' }, batch('five', 'b'), batch('six', 'b', 'other'),
+  ], 'sm');
+  assert.equal(JSON.stringify(groups.map((m) => m._collabRuns?.map((run) => run.runId) || m.role)),
+    JSON.stringify([['one', 'two'], ['three', 'four'], 'assistant', ['five'], ['six']]));
+  const one = batch('one', 'a');
+  const two = batch('two', 'a');
+  const legacy = batch('legacy');
+  const other = { role: 'assistant', turnId: 'b' };
+  const placed = c.groupSuperMasterMessages([one, two, legacy, other], 'sm', [one, other, legacy, two]);
+  assert.equal(JSON.stringify(placed.map((m) => m._collabRuns?.map((run) => run.runId) || m.role)),
+    JSON.stringify([['one', 'two'], ['legacy'], 'assistant']));
+  const nested = { ...legacy, superMasterRun: { ...legacy.superMasterRun, turnId: 'a' } };
+  const nestedPlaced = c.groupSuperMasterMessages([one, nested, other], 'sm', [one, other, nested]);
+  assert.equal(nestedPlaced.length, 3);
+  load(c, 'attachCompletedExecutionTraces');
+  const timeline = [one, nested];
+  const traced = c.groupSuperMasterMessages(c.attachCompletedExecutionTraces(timeline, [{ turnId: 'a' }]),
+    'sm', timeline);
+  assert.equal(traced.length, 3);
+  assert.equal(traced[1]._completedExecutionTrace.turnId, 'a');
 });
 
 test('ledger failures remain visible until retry succeeds, with one request shared by concurrent refreshes', async () => {

@@ -1,5 +1,147 @@
 import assert from 'node:assert/strict';
 
+export async function verifySuperMasterCollaboration(evaluate, viewport, { capture, pressEnter }) {
+  const saved = await evaluate(`(() => {
+    const { state, renderMessages } = layoutFixture;
+    window.collaborationFixtureState = {
+      sessions: state.sessions, activeSessionId: state.activeSessionId, messages: state.messages,
+      autoScrollPinned: state.autoScrollPinned, messagePaging: state.messagePaging,
+    };
+    const sessionId = 'sm-collaboration-probe';
+    const batch = (runId, status, result) => ({ role: 'system', sessionId, turnId: 'turn',
+      messageId: 'smrun_' + runId, superMasterRun: { runId, status, results: [{ hostId: 'same-node', ...result }] } });
+    const first = batch('first', 'partial', { status: 'timeout', error: 'Deadline expired', checkedAt: '2026-01-01T00:00:00Z' });
+    first.seq = 3;
+    first.superMasterRun.unavailableSources = first.superMasterRun.results;
+    delete first.superMasterRun.results;
+    const second = batch('second', 'completed', { status: 'ok', answer: 'Second batch reply [source](https://example.com/source)',
+      checkedAt: '2026-01-01T00:00:00Z' });
+    second.seq = 4;
+    second.superMasterRun.relatedWorkOrders = [{ roomId: 'group', targetSessionId: 'execution' }];
+    state.sessions = [{ sessionId, hostId: 'host-0', isSuperMaster: true }];
+    state.activeSessionId = sessionId;
+    state.autoScrollPinned = false;
+    state.messagePaging = { hasMore: false, viewingOlder: false };
+    state.messages = [first, second];
+    renderMessages();
+    return innerWidth;
+  })()`);
+  assert.equal(saved, viewport);
+  try {
+    const collapsed = await evaluate(`(() => {
+      const card = document.querySelector('.sm-collab-card');
+      const summary = card.querySelector('summary');
+      const stat = [...summary.querySelectorAll('.sm-collab-stat')];
+      const css = getComputedStyle(summary, '::before');
+      return { cards: document.querySelectorAll('.sm-collab-card').length, open: card.open,
+        stats: stat.map((item) => item.textContent), warning: Boolean(summary.querySelector('.is-warn')),
+        nowrap: stat.every((item) => getComputedStyle(item).whiteSpace === 'nowrap'),
+        arrow: css.borderLeftWidth === '6px' && css.transform === 'none',
+        fits: card.scrollWidth <= card.clientWidth + 1 };
+    })()`);
+    assert.deepEqual(collapsed, { cards: 1, open: false, stats: ['协作核查', '2 批', '1 返回', '1 未返回'],
+      warning: true, nowrap: true, arrow: true, fits: true });
+    await capture(`collaboration-${viewport}-collapsed`);
+    await evaluate(`document.querySelector('.sm-collab-summary').focus()`);
+    await pressEnter();
+    const expanded = await evaluate(`(() => {
+      const card = document.querySelector('.sm-collab-card');
+      return { open: card.open, arrow: getComputedStyle(card.querySelector('summary'), '::before').transform !== 'none',
+        fits: card.scrollWidth <= card.clientWidth + 1,
+        batches: card.querySelectorAll('.sm-collab-body').length,
+        timeout: card.querySelector('.sm-warn-box')?.textContent.includes('Deadline expired'),
+        answer: card.querySelector('.sm-source-quote')?.textContent.includes('Second batch reply'),
+        counts: card.querySelector('.sm-collab-counts').textContent,
+        jumps: card.querySelectorAll('.sm-jump-btn').length };
+    })()`);
+    assert.deepEqual(expanded, { open: true, arrow: true, fits: true, batches: 2, timeout: true, answer: true,
+      counts: '2 次来源核查 · 1 个已识别独立来源', jumps: 2 });
+    await capture(`collaboration-${viewport}-expanded`);
+    const updated = await evaluate(`(async () => {
+      const app = layoutFixture;
+      const { state, handleHubEvent } = app;
+      const card = document.querySelector('.sm-collab-card');
+      const summary = card.querySelector('summary');
+      const link = card.querySelector('.sm-jump-btn');
+      const secondBatch = card.querySelectorAll('.sm-collab-body')[1];
+      const [first, second] = state.messages;
+      const history = structuredClone(state.messages);
+      const run = { ...first.superMasterRun, status: 'completed', unavailableSources: [],
+        results: [{ hostId: 'same-node', status: 'ok', answer: 'Late reply', checkedAt: '2026-01-01T00:00:30Z' }] };
+      const emit = (run) => handleHubEvent({ type: 'super_master.run', sessionId: state.activeSessionId, payload: { run } });
+      link.focus();
+      emit(run); emit(run); emit(first.superMasterRun);
+      handleHubEvent({ type: 'session.history', sessionId: state.activeSessionId, payload: { messages: history } });
+      const late = card.open && document.activeElement === link && link.isConnected
+        && card.querySelectorAll('.sm-collab-body')[1] === secondBatch && card.textContent.includes('Late reply')
+        && summary.querySelector('.is-ok') && state.messages.length === 2;
+      const answerLink = secondBatch.querySelector('a[href]');
+      answerLink.focus();
+      emit({ ...second.superMasterRun, completedAt: '2026-01-01T00:01:00Z',
+        results: [...second.superMasterRun.results, { hostId: 'other-node', status: 'ok', answer: 'Another node' }] });
+      const answerFocus = document.activeElement.matches('.sm-source-quote a[href]')
+        && document.activeElement.getAttribute('href') === answerLink.getAttribute('href');
+      const tail = Array.from({ length: 20 }, (_, i) => ({
+        role: 'assistant', messageId: 'tail-' + i, seq: 5 + i, content: 'Later message ' + i,
+      }));
+      state.messages.push(...tail);
+      state.messagePaging.hasMore = true;
+      state.messagePaging.nextBeforeCursor = first.messageId;
+      app.renderMessages();
+      const pane = document.getElementById('messages');
+      summary.focus({ preventScroll: true });
+      pane.scrollTop += summary.getBoundingClientRect().top - pane.getBoundingClientRect().top + 5;
+      const summaryOffset = () => summary.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+      const before = summaryOffset();
+      const restore = app.setSuperMasterTestHooks({ api: async () => ({ messages: [
+        { messageId: 'other-turn', role: 'user', turnId: 'previous', seq: 1, content: 'Earlier message' },
+        { ...second, seq: 2, messageId: 'smrun_earlier', superMasterRun: { ...second.superMasterRun, runId: 'earlier' } },
+        first,
+      ] }) });
+      try {
+        const currentSecondBatch = card.querySelector('[data-run-id="second"]');
+        await app.loadEarlierMessages();
+        const page = { open: card.open, same: card === document.querySelector('.sm-collab-card'),
+          focus: document.activeElement === summary, batches: card.querySelectorAll('.sm-collab-body').length,
+          sameBatch: currentSecondBatch === card.querySelector('[data-run-id="second"]'),
+          anchored: before < 0 && before >= -6 && Math.abs(summaryOffset() - before) <= 1,
+          fresh: card.textContent.includes('Late reply'), messages: state.messages.length - tail.length };
+        const lastLink = card.querySelector('[data-run-id="second"] .sm-jump-btn');
+        lastLink.focus();
+        state.messagePaging.viewingOlder = false;
+        handleHubEvent({ type: 'session.history', sessionId: state.activeSessionId, payload: { messages: [
+          ...state.messages, { messageId: 'barrier', seq: 3.5, role: 'assistant', turnId: 'turn', content: 'Between batches' },
+        ] } });
+        const split = document.querySelectorAll('.sm-collab-card');
+        const splitFocus = split.length === 2 && split[1].open
+          && document.activeElement === split[1].querySelector('.sm-jump-btn');
+        split[0].open = false;
+        split[1].querySelector('summary').focus();
+        state.messages = state.messages.filter((message) => message.messageId !== 'barrier');
+        app.renderMessages();
+        const merged = document.querySelector('.sm-collab-card');
+        return { late: Boolean(late), answerFocus, page, split: splitFocus,
+          merged: merged === card && merged.open && document.activeElement === summary };
+      } finally {
+        restore();
+      }
+    })()`);
+    assert.deepEqual(updated, { late: true, answerFocus: true, page: { open: true, same: true, focus: true, batches: 3, sameBatch: true, anchored: true, fresh: true, messages: 4 },
+      split: true, merged: true });
+    assert.equal(await evaluate(`(() => {
+      const card = document.querySelector('.sm-collab-card');
+      card.querySelector('summary').click();
+      return card.open;
+    })()`), false);
+  } finally {
+    await evaluate(`(() => {
+      Object.assign(layoutFixture.state, window.collaborationFixtureState);
+      delete window.collaborationFixtureState;
+      layoutFixture.renderMessages();
+    })()`);
+  }
+}
+
 export async function verifySuperMasterUi(evaluate, viewport) {
   const result = await evaluate(`(async () => {
     const app = layoutFixture;

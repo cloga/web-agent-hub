@@ -8001,12 +8001,19 @@
 
   function reconcileMessageRows(container, output) {
     const existing = new Map(Array.from(container.children, (row) => [row.dataset.renderKey, row]));
+    const candidates = Array.from(output.children);
+    const keys = new Set(candidates.map((row) => row.dataset.renderKey));
+    for (const [key, row] of existing) {
+      if (!keys.has(key)) row.remove();
+    }
     const reused = new Map();
     let cursor = container.firstElementChild;
-    for (const candidate of Array.from(output.children)) {
+    for (const candidate of candidates) {
       const old = existing.get(candidate.dataset.renderKey);
-      const row = old && old._renderSignature === candidate._renderSignature && old.isEqualNode(candidate)
-        ? old : candidate;
+      const same = old && old._renderSignature === candidate._renderSignature && old.isEqualNode(candidate);
+      const collab = old?._collabRuns && candidate._collabRuns;
+      if (collab && !same) patchSuperMasterRunCard(old, candidate);
+      const row = same || collab ? old : candidate;
       reused.set(candidate, row);
       if (old === cursor && row !== old) {
         container.replaceChild(row, old);
@@ -9362,6 +9369,7 @@
     if (s === 'offline') return { label: '离线', cls: 'is-warn' };
     if (s === 'mcp_unavailable') return { label: 'MCP 未登录', cls: 'is-warn' };
     if (s === 'timeout') return { label: '超时未回执', cls: 'is-warn' };
+    if (s === 'pending' || s === 'running') return { label: '核查中', cls: 'is-warn' };
     if (s === 'forbidden') return { label: '无权限', cls: 'is-err' };
     return { label: '异常', cls: 'is-err' };
   }
@@ -9754,55 +9762,184 @@
     return row;
   }
 
-  function buildSuperMasterRunCard(run) {
+  function groupSuperMasterMessages(messages, sessionId, originalMessages = messages) {
+    const output = [];
+    const seen = new Set();
+    const originalIndex = new Map(originalMessages.map((message, index) => [message, index]));
+    let group = null;
+    let groupSession = '';
+    let previousMessage;
+    for (const message of messages) {
+      const run = message?.role === 'system' && message.superMasterRun;
+      if (!run || typeof run !== 'object') {
+        group = null;
+        output.push(message);
+        continue;
+      }
+      const nextTurn = message.turnId || run.turnId || '';
+      const nextSession = message.sessionId || run.sessionId || sessionId;
+      const identity = run.runId && JSON.stringify([nextSession, run.runId]);
+      if (identity && seen.has(identity)) continue;
+      if (identity) seen.add(identity);
+      const legacyGap = (!previousMessage?.turnId || !message.turnId) && originalMessages !== messages
+        && originalIndex.get(message) !== originalIndex.get(previousMessage) + 1;
+      if (!group || message._unplacedCollab || legacyGap || nextSession !== groupSession || (group.turnId && nextTurn && group.turnId !== nextTurn)) {
+        group = { ...message, turnId: nextTurn, _collabRuns: [run] };
+        groupSession = nextSession;
+        output.push(group);
+      } else {
+        group.turnId ||= nextTurn;
+        group._collabRuns.push(run);
+        if (message.content) group.content = [group.content, message.content].filter(Boolean).join('\n\n');
+      }
+      previousMessage = message;
+      if (message._unplacedCollab) group = null;
+    }
+    return output;
+  }
+
+  function findSuperMasterBatchFocus(previousBatch, nextBatch, active) {
+    if (!previousBatch?.contains(active) || !nextBatch) return null;
+    const jump = active.closest('.sm-jump-btn');
+    if (jump) {
+      return Array.from(nextBatch.querySelectorAll('.sm-jump-btn')).find(
+        (button) => button.dataset.sessionTarget === jump.dataset.sessionTarget && button.textContent === jump.textContent,
+      );
+    }
+    const source = active.closest('.sm-source-item');
+    if (!source || !active.matches('a[href]')) return null;
+    const sourceIndex = Array.from(previousBatch.querySelectorAll('.sm-source-item'))
+      .filter((item) => item.dataset.hostId === source.dataset.hostId).indexOf(source);
+    const replacement = Array.from(nextBatch.querySelectorAll('.sm-source-item'))
+      .filter((item) => item.dataset.hostId === source.dataset.hostId)[sourceIndex];
+    const matches = (link) => link.getAttribute('href') === active.getAttribute('href') && link.textContent === active.textContent;
+    const linkIndex = Array.from(source.querySelectorAll('a[href]')).filter(matches).indexOf(active);
+    return Array.from(replacement?.querySelectorAll('a[href]') || []).filter(matches)[linkIndex];
+  }
+
+  function buildSuperMasterRunCard(runs) {
     const row = document.createElement('div');
     row.className = 'sm-collab-row';
-    row.dataset.runId = run.runId;
+    row._collabRuns = runs;
 
     const details = document.createElement('details');
     details.className = 'sm-collab-card';
-
     const summary = document.createElement('summary');
     summary.className = 'sm-collab-summary';
 
-    const checkedCount = Number(run.checkedCount || (Array.isArray(run.results) ? run.results.length : 0));
-    const okCount = Number(run.okCount || 0);
-    const unavailableCount = Number(run.unavailableCount || (Array.isArray(run.unavailableSources) ? run.unavailableSources.length : 0));
-
-    const titleEl = document.createElement('span');
-    titleEl.className = 'sm-collab-title';
-    titleEl.textContent = `Super Master 协作核查 · 已查 ${checkedCount} 源（${okCount} 返回）`;
-    summary.appendChild(titleEl);
-
+    const totals = { checked: 0, ok: 0, pending: 0, missing: 0 };
+    const sources = new Set();
+    let severity = 0;
+    let running = false;
+    for (const run of runs) {
+      const unavailable = Array.isArray(run.unavailableSources) ? run.unavailableSources : [];
+      const results = Array.isArray(run.results) ? run.results : [];
+      const receipts = results.length ? results : unavailable;
+      const checked = Number(run.checkedCount ?? receipts.length);
+      const ok = Number(run.okCount ?? results.filter((r) => r.status === 'ok').length);
+      const pending = receipts.filter((r) => r.status === 'pending' || r.status === 'running').length;
+      const missing = Math.max(0, checked - ok - pending, Number(run.unavailableCount ?? unavailable.length) - pending);
+      totals.checked += checked;
+      totals.ok += ok;
+      totals.pending += pending;
+      totals.missing += missing;
+      running ||= pending > 0 || run.status === 'running' || run.status === 'pending';
+      if (receipts.concat(unavailable).some((r) => formatSuperMasterSourceStatus(r.status).cls === 'is-err')
+          || ['failed', 'forbidden'].includes(run.status)) severity = 2;
+      else if (missing || !checked || (run.status && run.status !== 'completed')) severity = Math.max(1, severity);
+      for (const item of receipts) {
+        if (item.hostId) sources.add(item.hostId);
+      }
+    }
+    for (const text of ['协作核查', `${runs.length} 批`, `${totals.ok} 返回`, `${totals.missing} 未返回`,
+      ...(totals.pending ? [`${totals.pending} 核查中`] : [])]) {
+      const part = document.createElement('span');
+      part.className = 'sm-collab-stat';
+      part.textContent = text;
+      summary.appendChild(part);
+    }
     const statusPill = document.createElement('span');
-    statusPill.className = `sm-pill ${unavailableCount > 0 ? 'is-warn' : 'is-ok'}`;
-    statusPill.textContent = unavailableCount > 0
-      ? `${unavailableCount} 项未查到/离线`
-      : '全部来源已回执';
+    statusPill.className = `sm-pill ${severity === 2 ? 'is-err' : severity || running ? 'is-warn' : 'is-ok'}`;
+    const statusLabel = severity === 2 ? '核查异常' : totals.missing || (severity && !running) ? '未查全' : '';
+    statusPill.textContent = [statusLabel, running ? '核查中' : ''].filter(Boolean).join(' · ') || '全部已回执';
     summary.appendChild(statusPill);
+    const counts = document.createElement('div');
+    counts.className = 'sm-collab-counts';
+    counts.textContent = `${totals.checked} 次来源核查 · ${sources.size} 个已识别独立来源`;
+    details.append(summary, counts, ...runs.map(buildSuperMasterRunBatch));
+    row.appendChild(details);
+    return row;
+  }
 
-    details.appendChild(summary);
+  function patchSuperMasterRunCard(row, candidate) {
+    const details = row.firstElementChild;
+    const nextDetails = candidate.firstElementChild;
+    details.open = nextDetails.open;
+    const [summary, counts, ...batches] = details.children;
+    const [nextSummary, nextCounts, ...nextBatches] = nextDetails.children;
+    if (!summary.isEqualNode(nextSummary)) summary.replaceChildren(...nextSummary.childNodes);
+    if (counts.textContent !== nextCounts.textContent) counts.textContent = nextCounts.textContent;
+    const oldBatches = new Map(row._collabRuns.map((run, index) => [run.runId || run, batches[index]]));
+    const active = document.activeElement;
+    let restoreFocus = null;
+    const nextRows = candidate._collabRuns.map((run, index) => {
+      const old = oldBatches.get(run.runId || run);
+      const next = nextBatches[index];
+      if (old && old.firstElementChild.textContent !== next.firstElementChild.textContent) {
+        old.firstElementChild.textContent = next.firstElementChild.textContent;
+      }
+      const batch = old?.isEqualNode(next) ? old : next;
+      if (old && old !== batch && old.contains(active)) {
+        restoreFocus = findSuperMasterBatchFocus(old, batch, active) || summary;
+      }
+      return batch;
+    });
+    const keep = new Set(nextRows);
+    const lostFocus = active && batches.some((batch) => !keep.has(batch) && batch.contains(active));
+    for (const batch of batches) {
+      if (!keep.has(batch)) batch.remove();
+    }
+    let cursor = counts.nextElementSibling;
+    for (const batch of nextRows) {
+      if (batch !== cursor) details.insertBefore(batch, cursor);
+      else cursor = cursor.nextElementSibling;
+    }
+    if (restoreFocus || lostFocus) {
+      (restoreFocus || summary).focus({ preventScroll: true });
+    }
+    row._collabRuns = candidate._collabRuns;
+    row._renderSignature = candidate._renderSignature;
+  }
 
+  function buildSuperMasterRunBatch(run, index) {
     const body = document.createElement('div');
     body.className = 'sm-collab-body';
+    if (run.runId) body.dataset.runId = run.runId;
+    const batchLabel = document.createElement('div');
+    batchLabel.className = 'sm-collab-batch-label';
+    batchLabel.textContent = `第 ${index + 1} 批${run.createdAt ? ` · ${String(run.createdAt).replace('T', ' ').slice(0, 19)}` : ''}`;
+    body.appendChild(batchLabel);
 
-    if (Array.isArray(run.unavailableSources) && run.unavailableSources.length > 0) {
+    const unavailable = Array.isArray(run.unavailableSources) ? run.unavailableSources : [];
+    const warnings = unavailable.filter((u) => !['pending', 'running'].includes(u.status));
+    if (warnings.length > 0) {
       const warnBox = document.createElement('div');
       warnBox.className = 'sm-warn-box';
-      const missingDesc = run.unavailableSources
+      const missingDesc = warnings
         .map((u) => `${u.displayName || u.hostId}（${formatSuperMasterSourceStatus(u.status).label}${u.error ? `：${u.error}` : ''}）`)
         .join('；');
       warnBox.textContent = `未查全提醒：${missingDesc}`;
       body.appendChild(warnBox);
     }
 
-    const results = Array.isArray(run.results) ? run.results : [];
+    const results = Array.isArray(run.results) && run.results.length ? run.results : unavailable;
     if (results.length > 0) {
       const list = document.createElement('div');
       list.className = 'sm-source-list';
       for (const item of results) {
         const itemEl = document.createElement('div');
         itemEl.className = 'sm-source-item';
+        if (item.hostId) itemEl.dataset.hostId = item.hostId;
 
         const head = document.createElement('div');
         head.className = 'sm-source-head';
@@ -9837,7 +9974,7 @@
           emptyEl.className = `sm-source-empty${item.status === 'ok' ? '' : ' is-err'}`;
           emptyEl.textContent = item.status === 'ok'
             ? '（节点返回空内容）'
-            : (item.error || '未能获取该节点回执');
+            : (item.error || (['pending', 'running'].includes(item.status) ? '正在等待节点回执' : '未能获取该节点回执'));
           itemEl.appendChild(emptyEl);
         }
 
@@ -9855,6 +9992,7 @@
           const grpBtn = document.createElement('button');
           grpBtn.type = 'button';
           grpBtn.className = 'sm-jump-btn';
+          grpBtn.dataset.sessionTarget = wo.roomId;
           grpBtn.textContent = `打开 Group：${wo.roomTitle || wo.roomId} ↗`;
           grpBtn.addEventListener('click', () => selectSession(wo.roomId));
           actions.appendChild(grpBtn);
@@ -9863,6 +10001,7 @@
           const execBtn = document.createElement('button');
           execBtn.type = 'button';
           execBtn.className = 'sm-jump-btn';
+          execBtn.dataset.sessionTarget = wo.targetSessionId;
           execBtn.textContent = `打开执行会话 ↗`;
           execBtn.addEventListener('click', () => selectSession(wo.targetSessionId));
           actions.appendChild(execBtn);
@@ -9873,9 +10012,7 @@
       }
     }
 
-    details.appendChild(body);
-    row.appendChild(details);
-    return row;
+    return body;
   }
 
   function renderMessages({ forceScroll = false } = {}) {
@@ -9904,10 +10041,10 @@
           : row.dataset.githubAuthKey
             ? `github:${row.dataset.githubAuthKey}`
           : m
-            ? `message:${m.messageId || m.id || (m.superMasterRun && m.superMasterRun.runId) || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
+            ? `message:${m.messageId || m.id || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
             : `status:${output.children.length}`;
-      row.dataset.renderKey = `${state.activeSessionId}:${identity}`;
-      row._renderSignature = m ? computeMessagesRenderSignature([m]) : '';
+      row.dataset.renderKey ||= `${state.activeSessionId}:${identity}`;
+      row._renderSignature = row._collabRuns || m ? computeMessagesRenderSignature(row._collabRuns || [m]) : '';
       restoreMessageDetails(row, row.dataset.renderKey);
       output.appendChild(row);
     };
@@ -10199,6 +10336,7 @@
     }
 
     orderedMessages = attachCompletedExecutionTraces(orderedMessages, completedTraces);
+    orderedMessages = groupSuperMasterMessages(orderedMessages, state.activeSessionId, state.messages);
 
     // Group orderedMessages into per-turn bundles so every user prompt and the
     // last reply of each turn can offer a 1-click "复制本轮" troubleshooting copy.
@@ -10267,6 +10405,24 @@
       }
     }
 
+    const usedCollabKeys = new Set();
+    const existingCollabKeys = new Map();
+    const collabKeyPrefix = `${state.activeSessionId}:message:collab:`;
+    const openRuns = new Set();
+    const activeCollabControl = document.activeElement;
+    const activeCollabRow = activeCollabControl?.closest('.sm-collab-row');
+    const activeBatch = activeCollabControl?.closest('.sm-collab-body');
+    const focusedRunId = activeCollabRow?.dataset.renderKey.startsWith(collabKeyPrefix)
+      ? activeBatch?.dataset.runId || activeCollabRow._collabRuns[0]?.runId
+      : null;
+    for (const row of els.messages.children) {
+      if (!row._collabRuns || !row.dataset.renderKey.startsWith(collabKeyPrefix)) continue;
+      for (const run of row._collabRuns) {
+        if (!run.runId) continue;
+        existingCollabKeys.set(run.runId, row.dataset.renderKey);
+        if (row.firstElementChild.open) openRuns.add(run.runId);
+      }
+    }
     for (let msgIdx = 0; msgIdx < orderedMessages.length; msgIdx += 1) {
       const m = orderedMessages[msgIdx];
       renderingMessage = m;
@@ -10306,8 +10462,16 @@
         appendRow(divider);
         continue;
       }
-      if (m.role === 'system' && m.superMasterRun && typeof m.superMasterRun === 'object') {
-        appendRow(buildSuperMasterRunCard(m.superMasterRun));
+      if (m._collabRuns) {
+        const runs = m._collabRuns;
+        const row = buildSuperMasterRunCard(runs);
+        const baseKey = collabKeyPrefix + (m.superMasterRun.runId || m.messageId || renderingMessageIndex);
+        row.dataset.renderKey = runs.map((run) => existingCollabKeys.get(run.runId))
+          .find((key) => key && !usedCollabKeys.has(key))
+          || (usedCollabKeys.has(baseKey) ? `${baseKey}:${renderingMessageIndex}` : baseKey);
+        usedCollabKeys.add(row.dataset.renderKey);
+        appendRow(row);
+        if (runs.some((run) => openRuns.has(run.runId))) row.firstElementChild.open = true;
         continue;
       }
       const rawContentTrimmed = typeof m.content === 'string' ? m.content.trim() : '';
@@ -10826,7 +10990,9 @@
       latest.dataset.messagePage = 'latest';
       latest.textContent = '回到最新消息';
       latest.addEventListener('click', () => {
-        state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
+        const pendingRuns = mergePagedMessages(state.messagePaging.pendingRuns || [],
+          state.messages.filter((message) => message.superMasterRun?.runId));
+        state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false, pendingRuns };
         state.messages = [];
         state.autoScrollPinned = true;
         loadMessages(state.activeSessionId).catch((error) => showTurnRailPreview('加载失败', error.message, 5000));
@@ -10834,6 +11000,12 @@
       appendRow(latest);
     }
     const reused = reconcileMessageRows(els.messages, output);
+    if (focusedRunId && document.activeElement !== activeCollabControl) {
+      const batch = Array.from(els.messages.querySelectorAll('.sm-collab-body'))
+        .find((item) => item.dataset.runId === focusedRunId);
+      const link = findSuperMasterBatchFocus(activeBatch, batch, activeCollabControl);
+      (link || batch?.parentElement.querySelector('summary'))?.focus({ preventScroll: true });
+    }
     for (const entry of userTurnEntries) entry.el = reused.get(entry.el) || entry.el;
     state.isProgrammaticScroll = true;
     const jumpedToTarget = maybeScrollToPendingTurn();
@@ -13196,6 +13368,10 @@
 
   function isSameMessage(a, b) {
     if (!a || !b) return false;
+    if (a.superMasterRun || b.superMasterRun) {
+      if (a.sessionId && b.sessionId && a.sessionId !== b.sessionId) return false;
+      return Boolean(a.superMasterRun?.runId && a.superMasterRun.runId === b.superMasterRun?.runId);
+    }
     if (a.messageId && b.messageId && a.messageId === b.messageId) return true;
     if (a.turnId && b.turnId && a.turnId === b.turnId && a.role === b.role) return true;
     if (a.role === b.role) {
@@ -13258,6 +13434,48 @@
     }
 
     return { covered: false, replaceIndex: -1 };
+  }
+
+  function preferSuperMasterRun(previous, incoming) {
+    if (!previous) return incoming;
+    const running = (run) => ['pending', 'running'].includes(run.status)
+      || run.results?.some((result) => result.status === 'pending');
+    if (!running(previous) && running(incoming)) return previous;
+    const version = (run) => Math.max(0, ...[run.completedAt, run.updatedAt,
+      ...(run.results || []).map((result) => result.checkedAt),
+      ...(run.unavailableSources || []).map((result) => result.checkedAt)].map((date) => Date.parse(date) || 0));
+    const previousVersion = version(previous);
+    const incomingVersion = version(incoming);
+    if (previousVersion && incomingVersion && incomingVersion !== previousVersion) {
+      return incomingVersion > previousVersion ? incoming : previous;
+    }
+    const progress = (run) => [
+      Number(!running(run)), run.okCount ?? run.results?.filter((result) => result.status === 'ok').length ?? 0,
+      -(run.results?.filter((result) => result.status === 'pending').length || 0),
+      Number(run.status === 'completed'), version(run),
+    ];
+    const before = progress(previous);
+    const after = progress(incoming);
+    const difference = after.findIndex((value, index) => value !== before[index]);
+    return difference >= 0 && after[difference] > before[difference] ? incoming : previous;
+  }
+
+  function mergeSuperMasterRunMessage(previous, incoming) {
+    const turnId = previous.turnId || incoming.turnId;
+    const merged = {
+      ...previous, ...incoming,
+      ...(turnId ? { turnId } : {}),
+      superMasterRun: preferSuperMasterRun(previous.superMasterRun, incoming.superMasterRun),
+    };
+    if (incoming._provisionalCollab && previous.messageId && !previous._provisionalCollab) {
+      merged.messageId = previous.messageId;
+      merged.createdAt = previous.createdAt;
+    }
+    if ((previous.messageId && !previous._provisionalCollab) || (incoming.messageId && !incoming._provisionalCollab)) {
+      delete merged._provisionalCollab;
+      delete merged._unplacedCollab;
+    }
+    return merged;
   }
 
   function mergeAttachmentFields(target, source) {
@@ -14032,7 +14250,7 @@
 
     if (env.type === 'session.message') {
       const msg = cleanNativeUserMessage(env.payload && env.payload.message);
-      if (msg && msg.content) {
+      if (msg && (msg.content || msg.superMasterRun)) {
         const previous = computeMessagesRenderSignature(state.messages);
         const hadStream = state.sessionStreams.has(targetSid);
         // Ignore mirrored assistant messages while a web-driven turn is actively streaming;
@@ -14041,14 +14259,15 @@
           return;
         }
         const dupIdx = state.messages.findIndex(
-          (m, idx) => (msg.messageId && m.messageId === msg.messageId)
-            || (msg.role === 'system' && msg.turnId && m.role === 'system' && m.turnId === msg.turnId)
-            || (idx >= state.messages.length - 3 && isSameMessage(m, msg)),
+          (m, idx) => m.superMasterRun || msg.superMasterRun ? isSameMessage(m, msg)
+            : (msg.messageId && m.messageId === msg.messageId)
+              || (msg.role === 'system' && msg.turnId && m.role === 'system' && m.turnId === msg.turnId)
+              || (idx >= state.messages.length - 3 && isSameMessage(m, msg)),
         );
         if (dupIdx >= 0) {
-          state.messages[dupIdx] = msg.messageId && !state.messages[dupIdx].messageId
-            ? mergeAttachmentFields(msg, state.messages[dupIdx])
-            : mergeAttachmentFields(state.messages[dupIdx], msg);
+          const before = state.messages[dupIdx];
+          state.messages[dupIdx] = msg.superMasterRun ? mergeSuperMasterRunMessage(before, msg)
+            : msg.messageId && !before.messageId ? mergeAttachmentFields(msg, before) : mergeAttachmentFields(before, msg);
         } else {
           const overlap = findTailAssistantOverlap(state.messages, msg);
           if (overlap.covered) {
@@ -14164,37 +14383,56 @@
     }
 
     if (env.type === 'super_master.run') {
-      const p = env.payload || {};
-      if (p.run && p.run.runId && targetSid === state.activeSessionId) {
-        const existing = state.messages.find(
-          (m) => m && m.superMasterRun && m.superMasterRun.runId === p.run.runId,
-        );
+      const run = env.payload?.run;
+      if (run?.runId && targetSid === state.activeSessionId) {
+        const index = state.messages.findIndex((m) => m?.superMasterRun?.runId === run.runId);
+        const existing = state.messages[index];
+        const turnId = env.turnId;
+        const receipt = { superMasterRun: run, ...(turnId ? { turnId } : {}) };
         if (existing) {
-          const unchanged = computeMessagesRenderSignature([existing.superMasterRun]) === computeMessagesRenderSignature([p.run]);
-          existing.superMasterRun = p.run;
-          const row = Array.from(els.messages.querySelectorAll('.sm-collab-row'))
-            .find((el) => el.dataset.runId === p.run.runId);
-          if (row) {
-            if (unchanged) return;
-            captureMessageDetails(row);
-            const replacement = buildSuperMasterRunCard(p.run);
-            replacement.dataset.renderKey = row.dataset.renderKey;
-            replacement._renderSignature = computeMessagesRenderSignature([existing]);
-            restoreMessageDetails(replacement, row.dataset.renderKey);
-            row.replaceWith(replacement);
+          const update = mergeSuperMasterRunMessage(existing, receipt);
+          if (computeMessagesRenderSignature([existing]) === computeMessagesRenderSignature([update])) return;
+          state.messages[index] = update;
+          const row = Array.from(els.messages.children).find((el) => el._collabRuns?.some((batch) => batch.runId === run.runId));
+          const reparent = existing.turnId !== update.turnId || existing.superMasterRun.turnId !== update.superMasterRun.turnId;
+          if (row && !reparent && !hasActiveSelectionInMessages()) {
+            const runs = row._collabRuns.map((batch) => batch.runId === run.runId ? update.superMasterRun : batch);
+            const candidate = buildSuperMasterRunCard(runs);
+            candidate.firstElementChild.open = row.firstElementChild.open;
+            candidate._renderSignature = computeMessagesRenderSignature(runs);
+            patchSuperMasterRunCard(row, candidate);
           } else {
             renderMessages();
           }
         } else {
-          state.messages.push({
-            messageId: `smrun_${p.run.runId}`,
+          const paging = state.messagePaging;
+          const pendingIndex = paging.pendingRuns?.findIndex((message) => message.superMasterRun.runId === run.runId) ?? -1;
+          if (pendingIndex >= 0) {
+            paging.pendingRuns[pendingIndex] = mergeSuperMasterRunMessage(paging.pendingRuns[pendingIndex], receipt);
+            return;
+          }
+          const message = {
+            messageId: `smrun_${run.runId}`,
+            sessionId: targetSid,
             role: 'system',
             senderType: 'system',
             senderName: 'Super Master 协作核查',
             content: '',
-            superMasterRun: p.run,
-            createdAt: p.run.completedAt || new Date().toISOString(),
-          });
+            ...receipt,
+            createdAt: run.createdAt || run.completedAt || new Date().toISOString(),
+            _provisionalCollab: env.ts || run.completedAt || new Date().toISOString(),
+          };
+          const firstTime = getMessageTimestampMs(state.messages[0]);
+          const beforeWindow = paging.hasMore && firstTime && Date.parse(message._provisionalCollab) < firstTime;
+          if (paging.hasMore && firstTime && Date.parse(run.createdAt) < firstTime) message._unplacedCollab = true;
+          if (paging.viewingOlder || beforeWindow) {
+            paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [], [message]);
+            if (beforeWindow || paging.hasNewer) return;
+            paging.hasNewer = true;
+          } else {
+            // Live receipts have no stored sequence yet; append in publication order.
+            state.messages.push(message);
+          }
           renderMessages();
         }
       }
@@ -14605,32 +14843,42 @@
     if (state.messages.length <= maxMessages) return;
     const paging = state.messagePaging;
     if (paging.viewingOlder || !state.autoScrollPinned) {
+      cacheHiddenSuperMasterRuns(paging, state.messages.slice(maxMessages));
       state.messages = state.messages.slice(0, maxMessages);
       paging.viewingOlder = true;
       paging.hasNewer = true;
     } else {
+      cacheHiddenSuperMasterRuns(paging, state.messages.slice(0, -maxMessages));
       state.messages = state.messages.slice(-maxMessages);
       paging.hasMore = true;
       paging.nextBeforeCursor = state.messages[0].messageId;
     }
   }
 
+  function cacheHiddenSuperMasterRuns(paging, messages) {
+    const receipts = messages.filter((message) => message.superMasterRun?.runId);
+    if (receipts.length) paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [], receipts);
+  }
+
   function mergePagedMessages(existing, incoming) {
     const merged = existing.slice();
     for (const message of incoming) {
-      const index = merged.findIndex((previous) => previous.messageId && message.messageId
-        && !previous._optimistic && !previous._localSent && !previous._nativeHistory
-        ? previous.messageId === message.messageId : isSameMessage(previous, message));
-      if (index >= 0) merged[index] = mergeAttachmentFields(message, merged[index]);
-      else merged.push(message);
+      const index = merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
+        ? isSameMessage(previous, message)
+        : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent && !previous._nativeHistory
+          ? previous.messageId === message.messageId : isSameMessage(previous, message));
+      if (index < 0) merged.push(message);
+      else if (message.superMasterRun) merged[index] = mergeSuperMasterRunMessage(merged[index], message);
+      else merged[index] = mergeAttachmentFields(message, merged[index]);
     }
-    return merged.sort((a, b) => a.seq > 0 && b.seq > 0 ? a.seq - b.seq
-      : getMessageTimestampMs(a) - getMessageTimestampMs(b));
+    const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
+    return merged.sort((a, b) => a.seq > 0 && b.seq > 0 ? a.seq - b.seq : position(a) - position(b));
   }
 
   function reconcileNativeHistory(incoming) {
     const available = state.messages.slice().reverse();
     return incoming.slice().reverse().map((message) => {
+      if (message.superMasterRun) return message;
       let index = available.findIndex((previous) => previous.messageId === message.messageId);
       if (index >= 0) {
         const previous = available.splice(index, 1)[0];
@@ -14644,11 +14892,42 @@
     }).reverse();
   }
 
-  function mergeVisibleMessages(incoming) {
-    if (!state.messagePaging.viewingOlder) return mergePagedMessages(state.messages, incoming);
+  function mergeVisibleMessages(incoming, { latestPage = false } = {}) {
+    const paging = state.messagePaging;
+    if (!paging.viewingOlder) {
+      incoming = latestPage
+        ? mergePendingSuperMasterRuns(paging, incoming, incoming[0], null, !paging.hasMore)
+        : mergePendingSuperMasterRuns(paging, incoming);
+      return mergePagedMessages(state.messages, incoming);
+    }
     const ids = new Set(state.messages.map((message) => message.messageId).filter(Boolean));
-    if (incoming.some((message) => !ids.has(message.messageId))) state.messagePaging.hasNewer = true;
-    return mergePagedMessages(state.messages, incoming.filter((message) => ids.has(message.messageId)));
+    const runIds = new Set(state.messages.map((message) => message.superMasterRun?.runId).filter(Boolean));
+    const visible = (message) => ids.has(message.messageId) || runIds.has(message.superMasterRun?.runId);
+    const offscreen = incoming.filter((message) => !visible(message));
+    if (offscreen.length) paging.hasNewer = true;
+    cacheHiddenSuperMasterRuns(paging, offscreen);
+    return mergePagedMessages(state.messages, mergePendingSuperMasterRuns(paging, incoming.filter(visible)));
+  }
+
+  function mergePendingSuperMasterRuns(paging, incoming, firstMessage, lastMessage, reachedStart = false) {
+    if (!paging.pendingRuns?.length) return incoming;
+    const runIds = new Set(incoming.map((message) => message.superMasterRun?.runId).filter(Boolean));
+    const firstTime = getMessageTimestampMs(firstMessage);
+    const lastTime = lastMessage ? getMessageTimestampMs(lastMessage) : Infinity;
+    const pending = [];
+    paging.pendingRuns = paging.pendingRuns.filter((message) => {
+      if (runIds.has(message.superMasterRun.runId)) {
+        pending.push(message);
+        return false;
+      }
+      const time = Date.parse(message._provisionalCollab);
+      if ((!firstMessage && !lastMessage && !reachedStart) || !Number.isFinite(time)
+          || (!reachedStart && (!firstTime || time < firstTime)) || time > lastTime) return true;
+      // A page range can make a receipt visible without proving its adjacency.
+      pending.push({ ...message, _unplacedCollab: true });
+      return false;
+    });
+    return pending.length ? mergePagedMessages(pending, incoming) : incoming;
   }
 
   async function loadEarlierMessages() {
@@ -14665,19 +14944,30 @@
       const top = els.messages.getBoundingClientRect().top;
       const anchor = Array.from(els.messages.children).find((row) => row.dataset.renderKey?.includes(':message:')
         && row.getBoundingClientRect().bottom > top);
-      const offset = anchor?.getBoundingClientRect().top;
+      const anchorBatch = anchor?.firstElementChild?.open && Array.from(anchor.querySelectorAll('.sm-collab-body[data-run-id]'))
+        .find((batch) => {
+          const bounds = batch.getBoundingClientRect();
+          return bounds.top <= top && bounds.bottom > top;
+        });
+      const offset = (anchorBatch || anchor)?.getBoundingClientRect().top;
       const previousTop = els.messages.scrollTop;
       const previousHeight = els.messages.scrollHeight;
-      state.messages = mergePagedMessages(state.messages, data.messages || []);
+      const incoming = data.messages || [];
+      state.messages = mergePagedMessages(state.messages,
+        mergePendingSuperMasterRuns(paging, incoming, incoming[0], state.messages[0] || incoming.at(-1), !data.hasMore));
       paging.hasMore = Boolean(data.hasMore);
       paging.nextBeforeCursor = data.nextBeforeCursor;
       paging.viewingOlder = true;
       paging.loading = false;
       state.autoScrollPinned = false;
       renderMessages();
-      const restored = anchor && Array.from(els.messages.children).find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
-      els.messages.scrollTop = restored
-        ? els.messages.scrollTop + restored.getBoundingClientRect().top - offset
+      const restored = anchor?.isConnected ? anchor : anchor && Array.from(els.messages.children)
+        .find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
+      const restoredBatch = anchorBatch && Array.from(els.messages.querySelectorAll('.sm-collab-body[data-run-id]'))
+        .find((batch) => batch.dataset.runId === anchorBatch.dataset.runId && batch.parentElement.open);
+      const target = restoredBatch || (anchorBatch ? null : restored);
+      els.messages.scrollTop = target
+        ? els.messages.scrollTop + target.getBoundingClientRect().top - offset
         : previousTop + els.messages.scrollHeight - previousHeight;
     } catch (error) {
       if (state.activeSessionId === sessionId && state.messagePaging === paging) {
@@ -14747,6 +15037,8 @@
       }
       if (!paging.viewingOlder && !incoming.some((message) => anchors.has(message.messageId))) {
         // A long disconnection opens a contiguous latest window; older rows remain pageable.
+        paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [],
+          state.messages.filter((message) => message.superMasterRun?.runId));
         state.messages = state.messages.filter((message) => message._optimistic || message._localSent);
         paging.hasMore = Boolean(page.hasMore);
         paging.nextBeforeCursor = page.nextBeforeCursor;
@@ -14756,7 +15048,7 @@
       paging.hasMore = Boolean(data.hasMore);
       paging.nextBeforeCursor = data.nextBeforeCursor;
     }
-    state.messages = mergeVisibleMessages(incoming);
+    state.messages = mergeVisibleMessages(incoming, { latestPage: true });
     boundMessageWindow();
     if (data.session) {
       if (state.member?.role === 'owner' && data.session.githubAuthStatuses?.length) getGithubAuth().restoreSession(data.session);
