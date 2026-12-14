@@ -920,7 +920,7 @@ class MemoryStore {
     const cleanBlockedPeers = Array.isArray(blockedPeerSessionIds)
       ? Array.from(new Set(blockedPeerSessionIds.map((sid) => sanitizeId(sid)).filter(Boolean))).slice(0, 50)
       : [];
-    const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 100);
+    const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 129);
     const session = {
       ...(azureContext ? { azureContext: require('./azureRouting').cleanContext(azureContext) } : {}),
       sessionId: id,
@@ -1343,8 +1343,8 @@ class MemoryStore {
       ...(message.externalSessionId ? { externalSessionId: String(message.externalSessionId).trim().slice(0, 100) } : {}),
       ...(Number.isFinite(Number(message.hopDepth)) ? { hopDepth: Math.max(0, Math.floor(Number(message.hopDepth))) } : {}),
       ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
-      ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 80) } : {}),
-      ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
+      ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 129) } : {}),
+      ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 129) } : {}),
       ...(message.selectedModel ? { selectedModel: String(message.selectedModel).slice(0, 129) } : {}),
       ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
       ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
@@ -2448,7 +2448,7 @@ class AzureStorageStore {
     const cleanBlockedPeers = Array.isArray(blockedPeerSessionIds)
       ? Array.from(new Set(blockedPeerSessionIds.map((sid) => sanitizeId(sid)).filter(Boolean))).slice(0, 50)
       : [];
-    const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 100);
+    const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 129);
     const session = {
       ...(azureContext ? { azureContext: require('./azureRouting').cleanContext(azureContext) } : {}),
       sessionId: id,
@@ -3222,8 +3222,8 @@ class AzureStorageStore {
       ...(message.externalSessionId ? { externalSessionId: String(message.externalSessionId).trim().slice(0, 100) } : {}),
       ...(Number.isFinite(Number(message.hopDepth)) ? { hopDepth: Math.max(0, Math.floor(Number(message.hopDepth))) } : {}),
       ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
-      ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 80) } : {}),
-      ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
+      ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 129) } : {}),
+      ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 129) } : {}),
       ...(message.selectedModel ? { selectedModel: String(message.selectedModel).slice(0, 129) } : {}),
       ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
       ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),

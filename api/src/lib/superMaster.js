@@ -500,7 +500,7 @@ function normalizeCapabilityPacks(rawList) {
 }
 
 function resolveSuperMasterEffectiveModel(preferredModel, hostRecord = null) {
-  const pref = String(preferredModel || '').trim().slice(0, 100);
+  const pref = String(preferredModel || '').trim().slice(0, 129);
   if (!pref) {
     return { preferredModel: '', effectiveModel: '', fallback: false, reason: '' };
   }
