@@ -294,6 +294,57 @@ test('realtime failure fails over only when current health also becomes unreacha
   assert.equal(stayed.jsonBody.realtimeDispatched, false);
 });
 
+test('native context passes the old pressure boundary, preserves the transcript, and manual compaction still rotates', async (t) => {
+  const { store, submit, reply, rollover, sent } = await fixture(t);
+  const initial = await submit('Start the runner');
+  await reply(initial.jsonBody.turnId, 'a', 'Ready', 'sm', {
+    nativeContext: true, externalSessionId: 'native-session',
+  });
+  const attachment = { name: 'evidence.txt', url: 'https://example.test/evidence.txt' };
+  await store.appendMessage('sm', {
+    messageId: 'unanswered', role: 'user', turnId: 'unanswered-turn',
+    content: 'Keep this unanswered message', attachments: [attachment],
+  });
+  for (let i = 0; i < 42; i++) {
+    await store.appendMessage('sm', msg(`history-${i}`, 'assistant', 'x'.repeat(2048)));
+  }
+  const next = await submit('Continue');
+  assert.equal((await store.getSession('sm')).runnerEpoch, 1);
+  assert.equal(sent.filter((event) => event.type === 'turn.start').length, 2);
+  assert.equal(sent.filter((event) => event.type === 'turn.start').at(-1).payload.nativeContextSessionId, 'native-session');
+  await reply(next.jsonBody.turnId, 'a', 'Continued', 'sm', {
+    nativeContext: true, externalSessionId: 'native-session',
+  });
+  const compacted = await rollover();
+  assert.equal(compacted.status, 201);
+  assert.equal(compacted.jsonBody.session.runnerEpoch, 2);
+  assert.deepEqual((await store.getMessage('sm', 'unanswered')).attachments, [attachment]);
+  assert.match(JSON.stringify(compacted.jsonBody.session.compactCheckpoint), /Keep this unanswered message/);
+});
+
+test('native context loss rotates at the next idle turn without redispatching the failed turn', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  const initial = await submit('Start the runner');
+  await reply(initial.jsonBody.turnId, 'a', 'Ready', 'sm', {
+    nativeContext: true, externalSessionId: 'native-session',
+  });
+  const lost = await submit('Recover this instruction');
+  await reply(lost.jsonBody.turnId, 'a', 'Could not resume', 'sm', { status: 'failed' });
+  await submit('Next instruction');
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.equal(starts.length, 3);
+  assert.equal(starts.at(-1).payload.runnerEpoch, 2);
+  assert.equal(starts.at(-1).payload.nativeContextSessionId, undefined);
+  assert.match(starts.at(-1).payload.prompt, /Recover this instruction/);
+});
+
+test('native context retains a separate hub safety ceiling', () => {
+  const native = { nativeContext: true };
+  assert.equal(contextPressure({ contextMessages: 999, contextBytes: 2 * 1024 * 1024 - 1 }, [], native), false);
+  assert.equal(contextPressure({ contextMessages: 1000 }, [], native), true);
+  assert.equal(contextPressure({ contextBytes: 2 * 1024 * 1024 }, [], native), true);
+});
+
 test('manual compact and legacy rollover retain the same session, preferences, history and work-order room', async (t) => {
   const { store, submit, reply, rollover, sent, headers } = await fixture(t);
   const first = await submit('Previous phase objective');

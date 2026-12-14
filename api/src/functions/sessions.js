@@ -45,7 +45,7 @@ const {
   readWorkOrderContinuation,
   loadBoundedPivotRoot,
   isWorkOrderTimeout,
-  superMasterRunnerPayload, advanceHostWatermark, runnerEpoch,
+  superMasterRunnerPayload, advanceHostWatermark, runnerEpoch, isOrdinarySuperMaster,
   selectSuperMasterHost,
   resolveReadonlyCapability,
 } = require('../lib/superMaster');
@@ -1289,8 +1289,17 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           if (turn.steerParentTurnId === body.turnId) active[id] = { ...turn, parentFailedAt: new Date().toISOString() };
         }
       }
+      const observedNativeContextId = saved.role === 'assistant' && saved.status !== 'failed'
+        && body.nativeContext === true && typeof body.externalSessionId === 'string'
+        && /^[\w.-]{1,128}$/.test(body.externalSessionId) ? body.externalSessionId : '';
+      const previousNativeContextId = latest.nativeContextSessionId || '';
+      const contextLost = Boolean(previousNativeContextId && previousNativeContextId !== observedNativeContextId);
       await store.updateSession(sessionId, {
         superMasterActiveTurns: active,
+        ...(isOrdinarySuperMaster(latest) && sourceMessageId && (observedNativeContextId || contextLost) ? {
+          nativeContextSessionId: contextLost ? '' : observedNativeContextId,
+          nativeContextNeedsCheckpoint: contextLost,
+        } : {}),
         superMasterCompletedTurns: Object.fromEntries([...Object.entries(latest.superMasterCompletedTurns || {}),
           [body.turnId, { messageId: saved.messageId, sourceMessageId, hostId: hostAuth.hostId, epoch: latest.superMasterHostEpoch || 0,
             runnerEpoch: runnerEpoch(latest) }]].slice(-50)),

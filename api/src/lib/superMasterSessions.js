@@ -6,6 +6,7 @@ const { buildEnvelope, EVENT_TYPES, hostGroup, sessionGroup } = require('./proto
 const { sendToGroup } = require('./webPubSub');
 const {
   buildSuperMasterHandoverContext, buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
+  isOrdinarySuperMaster,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
@@ -78,6 +79,8 @@ async function runnerTransitionPatch(store, session, target, member, nodeMap, me
     lastCompactedContextBytes: session.contextBytes || 0,
     compactCheckpoint: buildCompactCheckpoint({ session, messages, activeWorkOrders }),
     dshSessionId: '',
+    nativeContextSessionId: '',
+    nativeContextNeedsCheckpoint: false,
   };
 }
 
@@ -235,7 +238,10 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, { au
       error: '当前仍有执行中的轮次，请完成或停止后再压缩上下文。', code: 'SUPER_MASTER_TURN_ACTIVE',
     } };
   }
-  if (automatic && !contextPressure(session, messages)) return { session };
+  const nativeContext = isOrdinarySuperMaster(session) && Boolean(session.nativeContextSessionId)
+    && host?.adapterType === 'copilot-cli' && host.controlPlane?.sdkAvailable === true;
+  if (automatic && !(isOrdinarySuperMaster(session) && session.nativeContextNeedsCheckpoint)
+    && !contextPressure(session, messages, { nativeContext })) return { session };
   const updated = await store.updateSession(session.sessionId, {
     ...await runnerTransitionPatch(store, session, session, member, nodeMap, messages),
   });

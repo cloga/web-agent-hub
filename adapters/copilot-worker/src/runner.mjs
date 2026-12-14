@@ -1551,7 +1551,9 @@ export function createCopilotRunner({
         message,
         interrupt: false,
       });
-      const existingSid = isAsk ? '' : ctx.externalSessionId || sessionMap.get(ctx.sessionId);
+      const nativeContextEligible = !isAsk && !isNoTools && ctx.nativeContextEligible === true;
+      const nativeContextSessionId = nativeContextEligible ? ctx.nativeContextSessionId : '';
+      const existingSid = isAsk ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
       let isResumedSession = Boolean(existingSid);
       const logAndRecordDenial = ({ phase, kind, toolName, reasonCode }) => {
         const safeKind = sanitizeTelemetryToken(kind, MAX_TELEMETRY_KIND_LEN) || 'unknown';
@@ -1569,6 +1571,7 @@ export function createCopilotRunner({
         });
       };
       const sessionOpts = {
+        ...(nativeContextEligible ? { infiniteSessions: { enabled: true } } : {}),
         ...(safeModel ? { model: safeModel } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(scoped ? {
@@ -1768,13 +1771,14 @@ export function createCopilotRunner({
               );
             } catch (retryResumeErr) {
               const retryMsg = retryResumeErr && retryResumeErr.message ? retryResumeErr.message : String(retryResumeErr || '');
-              if (isCopilotAuthError(retryMsg)) throw retryResumeErr;
+              if (isCopilotAuthError(retryMsg) || nativeContextSessionId) throw retryResumeErr;
               logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) fallback failed, creating new session:`, retryMsg);
               if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
               isResumedSession = false;
               session = await createSdkSessionWithReasoningFallback(fallbackOpts);
             }
           } else {
+            if (nativeContextSessionId) throw resumeErr;
             logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) failed, creating new session:`, resumeMsg);
             if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
             isResumedSession = false;
@@ -1782,8 +1786,12 @@ export function createCopilotRunner({
           }
         }
       } else {
+        if (nativeContextSessionId) throw new Error('SDK cannot resume the verified native context.');
         isResumedSession = false;
         session = await createSdkSessionWithReasoningFallback(sessionOpts);
+      }
+      if (nativeContextSessionId && session.sessionId !== nativeContextSessionId) {
+        throw new Error('SDK resumed a different session than the verified native context.');
       }
 
       if (scoped) {
@@ -1816,6 +1824,7 @@ export function createCopilotRunner({
         lastReasoningHintAt: 0,
       };
       const effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
+      let nativeCompactionFailed = false;
       const mcpMeta = { servers: new Map() };
       const trackedCtx = {
         ...ctx,
@@ -1829,6 +1838,9 @@ export function createCopilotRunner({
           lastActivity = Date.now();
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
+          if (!ev.agentId && !ev.checkpoint && evType === 'session.compaction_complete' && evData.success !== true) {
+            nativeCompactionFailed = true;
+          }
           if (evType === 'tool.execution_start') {
             telemetry.recordToolStart(evData.toolName || evData.name || '');
           } else if (evType === 'tool.execution_complete') {
@@ -1902,11 +1914,27 @@ export function createCopilotRunner({
         const observedModel = (state.observedModel && state.observedModel !== 'auto')
           ? state.observedModel
           : (eventsModel || state.observedModel || '');
+        let nativeContext = false;
+        if (nativeContextEligible && session.sessionId && !nativeCompactionFailed
+          && typeof session.rpc?.metadata?.contextInfo === 'function') {
+          try {
+            const { contextInfo } = await withBoundedTimeout(
+              session.rpc.metadata.contextInfo({ promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false }),
+              Math.min(lifecycleTimeoutMs, 2000),
+              'SDK context info timed out.',
+            );
+            const threshold = contextInfo?.compactionThreshold;
+            nativeContext = Number.isFinite(threshold) && threshold > 0 && !nativeCompactionFailed;
+          } catch (error) {
+            logger.warn('[copilot-worker] SDK native context could not be verified:', error.message);
+          }
+        }
         healthy = true;
         return {
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
+          ...(nativeContext ? { nativeContext: true } : {}),
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
@@ -2046,6 +2074,11 @@ export function createCopilotRunner({
         return { ...res, modelConfirmed: confirmed };
       };
       const restricted = isRestrictedToolMode(effectiveCtx) || effectiveCtx.disableMcp === true || Boolean(effectiveCtx.requiredMcp);
+      const needsNativeResume = !effectiveCtx.isSuperMasterAsk
+        && effectiveCtx.nativeContextEligible === true && Boolean(effectiveCtx.nativeContextSessionId);
+      if (needsNativeResume && engine !== 'sdk' && !restricted) {
+        throw new Error('The active Super Master context requires the Copilot SDK; a checkpoint is needed before continuing.');
+      }
       if (engine === 'sdk' || restricted) {
         try {
           return attachModel(await runViaSdk(effectiveCtx));
@@ -2070,6 +2103,7 @@ export function createCopilotRunner({
             failure.message = formatCopilotError(msg, copilotBin);
             throw failure;
           }
+          if (needsNativeResume) throw err;
           if (restricted) {
             throw new Error('Restricted tool modes require @github/copilot-sdk; ACP/CLI cannot enforce session tool visibility. Install the SDK before retrying.');
           }

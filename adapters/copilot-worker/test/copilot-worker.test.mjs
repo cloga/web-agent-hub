@@ -268,6 +268,61 @@ test('runner (SDK primary): streams deltas, supports native steer, isolates suba
   assert.equal(res.effectiveModel, 'gemini-4-neon');
 });
 
+test('runner native context resumes the hub-attested session after restart and never resends on failure', async () => {
+  let initialized = 0;
+  let sent = 0;
+  let outcome = 'ok';
+  class Client {
+    async start() {}
+    async stop() {}
+    async resumeSession(id, opts) {
+      assert.equal(id, 'native-existing');
+      assert.deepEqual(opts.infiniteSessions, { enabled: true });
+      if (outcome === 'missing') throw new Error('Session not found');
+      return this.session();
+    }
+    async createSession(opts) {
+      assert.deepEqual(opts.infiniteSessions, { enabled: true });
+      initialized++;
+      return this.session();
+    }
+    session() {
+      return {
+        sessionId: 'native-existing',
+        rpc: { metadata: { contextInfo: async (params) => {
+          assert.equal(params.resolveOutputTokenLimit, false);
+          return { contextInfo: outcome === 'unknown' ? null : { compactionThreshold: 80_000 } };
+        } } },
+        on(cb) { this.emit = cb; return () => {}; },
+        async sendAndWait({ attachments }) {
+          sent++;
+          assert.equal(attachments[0].displayName, 'evidence.txt');
+          if (outcome === 'compaction-failed') this.emit({ type: 'session.compaction_complete', data: { success: false } });
+          this.emit({ type: 'assistant.message', data: { messageId: 'm', content: 'Finished' } });
+        },
+      };
+    }
+  }
+  const makeRunner = () => createCopilotRunner({
+    engine: 'sdk', copilotBin: 'runtime-for-sdk-test', sdkLoader: async () => ({ CopilotClient: Client }),
+  });
+  const turn = {
+    sessionId: 'native-hub', prompt: 'Check the attachment', nativeContextEligible: true,
+    member: { memberId: 'owner', role: 'owner' }, workspaceDir: os.tmpdir(),
+    attachments: [{ filename: 'evidence.txt', localPath: path.join(os.tmpdir(), 'evidence.txt') }],
+  };
+  assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
+  const resumed = { ...turn, nativeContextSessionId: 'native-existing' };
+  assert.equal((await makeRunner().runTurn(resumed)).nativeContext, true);
+  for (outcome of ['unknown', 'compaction-failed']) {
+    assert.equal((await makeRunner().runTurn(resumed)).nativeContext, undefined);
+  }
+  outcome = 'missing';
+  await assert.rejects(makeRunner().runTurn(resumed), /Session not found/);
+  assert.equal(initialized, 1);
+  assert.equal(sent, 4);
+});
+
 test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-session-map-'));
   const mapPath = path.join(tmpDir, 'map.json');

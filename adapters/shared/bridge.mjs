@@ -4362,6 +4362,7 @@ export class WebAgentHubBridge {
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId);
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
+      const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
@@ -4375,6 +4376,9 @@ export class WebAgentHubBridge {
         attachments: downloaded,
         groupTimeline: payload.groupTimeline || null,
         model: payload.model,
+        ...(nativeContextEligible ? {
+          nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
+        } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
         ...(localEditPolicy ? { localEditPolicy } : {}),
@@ -4531,6 +4535,7 @@ export class WebAgentHubBridge {
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
+        ...(nativeContextEligible && result?.nativeContext === true ? { nativeContext: true } : {}),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
