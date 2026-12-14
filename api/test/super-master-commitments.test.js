@@ -12,7 +12,7 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
 const { handleSuperMasterCommitments: handle } = require('../src/functions/superMaster');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
-const { registerCommitment, updateCommitment, listCommitments } = require('../src/lib/superMasterCommitments');
+const { registerCommitment, updateCommitment, listCommitments, listCommitmentHistory } = require('../src/lib/superMasterCommitments');
 Module._load = originalLoad;
 
 const input = {
@@ -35,7 +35,9 @@ test('commitment survives another session, deduplicates replay and waits for ful
     registerCommitment(store, memberId, input, access, { proposed: true })));
   assert.equal(new Set(items.map((item) => item.id)).size, 1);
   const [{ id }] = items;
-  await registerCommitment(store, memberId, { ...input, itemKey: 'second-item' }, access);
+  await assert.rejects(registerCommitment(store, memberId, { ...input, nextAction: 'Review a different receipt' }, access),
+    { code: 'COMMITMENT_KEY_CONFLICT' });
+  await registerCommitment(store, memberId, { ...input, itemKey: 'second-item', nextAction: 'Review a different receipt' }, access);
   const fromAnotherSession = await listCommitments(store, memberId, access);
   assert.equal(fromAnotherSession.items.length, 2);
   assert.equal(fromAnotherSession.items.find((item) => item.id === id).status, 'proposed');
@@ -46,13 +48,16 @@ test('commitment survives another session, deduplicates replay and waits for ful
   const linked = await update({ action: 'link', roomId: 'room-a', workOrderId: 'work-a' });
   assert.equal(linked.status, 'open');
   assert.deepEqual(linked.workOrder, { roomId: 'room-a', workOrderId: 'work-a' });
-  const evidence = ['https://ci.example/runs/25', 'https://release.example/manifest/abc1234'];
+  const evidence = ['https://ci.example/results?buildId=25', 'https://release.example/manifest/abc1234'];
   await assert.rejects(update({ action: 'complete', evidence }), { code: 'COMMITMENT_DELIVERY_UNVERIFIED' });
   order = { ...order, status: 'completed', verificationStatus: 'verified', verifiedAt: '2026-01-02T00:00:00Z',
     acceptedDelivery: { deliveryKey: '1:0', verifiedAt: '2026-01-02T00:00:00Z', evidence: 'Independent acceptance' } };
   await assert.rejects(update({ action: 'complete', evidence: evidence.slice(0, 1) }), { code: 'COMMITMENT_EVIDENCE_REQUIRED' });
   assert.equal((await listCommitments(store, memberId, access)).items.length, 2);
-  assert.equal((await update({ action: 'complete', evidence })).status, 'completed');
+  await assert.rejects(update({ action: 'complete', evidence: [evidence[0] + '&sig=synthetic', evidence[1]] }), { code: 'INVALID_COMMITMENT' });
+  const completed = await update({ action: 'complete', evidence });
+  assert.equal(completed.status, 'completed');
+  assert.deepEqual(completed.evidence, evidence);
   assert.equal((await listCommitments(store, memberId, access)).items.length, 1);
   canReadOrder = false;
   assert.equal((await listCommitments(store, memberId, access, { history: true })).items.length, 1);
@@ -108,7 +113,8 @@ test('authenticated handler follows a durable source across session replacement 
   const link = { action: 'link', roomId: 'session-b', workOrderId: 'real-order' };
   const linked = await request('PATCH', { id, body: link });
   assert.equal(linked.jsonBody.item.followup.nextGoal, 'Review authoritative receipt');
-  assert.deepEqual((await request('PATCH', { id, body: link })).jsonBody.item.history.map((entry) => entry.action), ['confirm', 'link']);
+  await request('PATCH', { id, body: link });
+  assert.deepEqual((await request('GET', { id })).jsonBody.events.map((entry) => entry.action), ['confirm', 'link']);
   const evidence = ['https://ci.example/runs/25', 'https://release.example/manifest/abc1234'];
   assert.equal((await request('PATCH', { id, body: { action: 'complete', evidence } })).status, 409);
   await store.mutateWorkOrder('session-b', 'real-order', () => ({ patch: {
@@ -121,6 +127,7 @@ test('authenticated handler follows a durable source across session replacement 
   assert.equal((await store.listWorkOrders('session-b')).length, 1);
   await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['owner'] });
   assert.deepEqual((await request('GET', { query: '?history=1' })).jsonBody.items, []);
+  assert.equal((await request('GET', { id })).status, 404);
   assert.equal((await request('PATCH', { id, body: { action: 'cancel', reason: 'Obsolete' } })).status, 404);
   await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['member-a'] });
 
@@ -146,16 +153,25 @@ test('Azure conditional inserts converge and reload without relying on process m
       if (rows.has(key)) throw conflict(409);
       rows.set(key, { ...entity, etag: 'initial' });
     },
-    async updateEntity(entity, mode, { etag }) {
+    async submitTransaction([update, create]) {
+      const [operation, entity, mode, { etag }] = update;
+      const [auditOperation, event] = create;
+      assert.equal(operation, 'update');
+      assert.equal(auditOperation, 'create');
       const key = `${entity.partitionKey}/${entity.rowKey}`;
+      const auditKey = `${event.partitionKey}/${event.rowKey}`;
       assert.equal(mode, 'Replace');
       if (rows.get(key)?.etag !== etag) throw conflict(412);
+      if (rows.has(auditKey)) throw conflict(409);
       rows.set(key, { ...entity, etag: `${etag}+1` });
+      rows.set(auditKey, event);
     },
     listEntities({ queryOptions }) {
       const [, partition, after] = /PartitionKey eq '([^']+)' and RowKey gt '([^']*)'/.exec(queryOptions.filter);
+      const before = /RowKey lt '([^']+)'/.exec(queryOptions.filter)?.[1];
       return { async *byPage() {
         yield [...rows.values()].filter((row) => row.partitionKey === partition && row.rowKey > after
+          && (!before || row.rowKey < before)
           && (!queryOptions.filter.endsWith('active eq true') || row.active)).sort((a, b) => a.rowKey.localeCompare(b.rowKey));
       } };
     },
@@ -169,8 +185,16 @@ test('Azure conditional inserts converge and reload without relying on process m
   const defer = { action: 'defer', reason: 'Wait for upstream', checkDate: '2000-01-01' };
   const deferred = await updateCommitment(client(), 'member-a', item.id, defer, access);
   assert.ok(deferred.due);
-  const cancelled = await updateCommitment(client(), 'member-a', item.id, { action: 'cancel', reason: 'No longer needed' }, access);
-  assert.equal(cancelled.history[0].reason, 'Wait for upstream');
+  for (let i = 0; i < 10; i++) {
+    await updateCommitment(client(), 'member-a', item.id, { action: 'resume' }, access);
+    await updateCommitment(client(), 'member-a', item.id, defer, access);
+  }
+  await updateCommitment(client(), 'member-a', item.id, { action: 'cancel', reason: 'No longer needed' }, access);
+  const trail = await listCommitmentHistory(client(), 'member-a', item.id, access);
+  assert.equal(trail.events[0].reason, 'Wait for upstream');
+  assert.equal(trail.events.length, 20);
+  const last = await listCommitmentHistory(client(), 'member-a', item.id, access, trail.next);
+  assert.deepEqual(last.events.map(({ action }) => action), ['defer', 'cancel']);
   assert.deepEqual((await listCommitments(client(), 'member-a', access)).items, []);
   assert.equal((await listCommitments(client(), 'member-a', access, { history: true })).items[0].id, item.id);
   assert.deepEqual((await listCommitments(client(), 'member-b', access, { history: true })).items, []);

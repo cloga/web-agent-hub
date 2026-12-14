@@ -7,6 +7,7 @@
     ['completed_digest', '静默验收摘要', 'completedDigest'],
   ];
   const COMMITMENT_STATUS = { proposed: '待确认', open: '跟进中', deferred: '暂缓', completed: '已验收', cancelled: '已取消' };
+  const COMMITMENT_ACTION = { confirm: '确认', link: '关联工单', complete: '凭证销项', cancel: '取消', defer: '暂缓', resume: '恢复' };
   const STATUS = {
     running: '执行中', queued: '排队中', preparing: '准备中', retrying: '重试中',
     pending_verification: '待并行验收', verifying: '并行验收中', reworking: '自动返工中',
@@ -123,8 +124,8 @@
 
   class DecisionInbox {
     constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled = () => {},
-      confirm = (message) => root.confirm(message), getMemberId = () => '', sourceUrl }) {
-      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled, confirm, getMemberId, sourceUrl });
+      confirm = (message) => root.confirm(message), getMemberId = () => '', sourceUrl, focusOrder }) {
+      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled, confirm, getMemberId, sourceUrl, focusOrder });
       this.selected = '';
       this.orders = [];
       this.drafts = new Map();
@@ -282,9 +283,9 @@
         source.href = this.sourceUrl(item.source);
         actions.append(source);
         if (item.workOrder) {
-          actions.append(this.commitmentButton('查看工单', () => this.navigate(item.workOrder.roomId, true)));
+          actions.append(this.commitmentButton('查看工单', () => this.focusOrder(item.workOrder.workOrderId)));
           card.append(element('p', 'sm-ledger-item-meta', `${item.workOrder.workOrderId} · ${STATUS[item.orderStatus] || item.orderStatus}`
-            + (item.followup ? ` · 工单跟进：${item.followup.status}` : '')));
+            + (item.followup ? ` · 工单跟进：${item.followup.status}` : ' · 未设置工单自动跟进')));
           if (item.followup?.nextGoal) card.append(element('p', 'sm-ledger-item-text', `工单下一步：${item.followup.nextGoal}`));
         }
         if (['open', 'proposed', 'deferred'].includes(item.status)) {
@@ -300,10 +301,38 @@
           }
           edit('cancel', '取消事项', [['reason', '取消理由']]);
         }
-        card.append(actions);
+        const history = element('details');
+        history.append(element('summary', '', '变更记录'));
+        const events = element('div');
+        history.append(events);
+        history.addEventListener('toggle', () => {
+          if (history.open) this.loadCommitmentHistory(item.id, events);
+        });
+        card.append(actions, history);
         this.list.append(card);
       }
       if (page.next) this.list.append(this.commitmentButton('下一页', () => this.loadCommitments({ after: page.next })));
+    }
+
+    async loadCommitmentHistory(id, target, after = '') {
+      const request = this.commitmentRequest;
+      target.textContent = '正在读取变更记录…';
+      try {
+        const data = await this.api(`/api/super-master/commitments/${encodeURIComponent(id)}?after=${encodeURIComponent(after)}`);
+        if (this.commitmentRequest !== request || request?.memberId !== this.getMemberId()) return;
+        target.textContent = '';
+        for (const event of data.events) {
+          target.append(element('p', 'sm-ledger-item-text', [event.at.slice(0, 10), COMMITMENT_ACTION[event.action],
+            event.reason, event.checkCondition, event.checkDate].filter(Boolean).join(' · ')));
+        }
+        if (!data.events.length) target.textContent = '尚无状态变更。';
+        if (data.next) target.append(this.commitmentButton('更多变更', () => this.loadCommitmentHistory(id, target, data.next)));
+      } catch (error) {
+        if (this.commitmentRequest !== request || request?.memberId !== this.getMemberId()) return;
+        const message = element('p', 'inbox-feedback', error.message || '无法读取变更记录。');
+        message.setAttribute('role', 'alert');
+        target.replaceChildren(message);
+      }
     }
 
     clearCommitments() {
@@ -331,7 +360,7 @@
         ['checkCondition', '依赖或核对条件（可选）', '', false, null, 240],
         ['checkDate', '核对日期（可选）', '', false], ['acceptance', '验收条件（每行一条）', '', true, null, 1200],
       ], async ({ acceptance, ...values }) => {
-        const data = new TextEncoder().encode(values.title.trim().normalize('NFKC').toLowerCase());
+        const data = new TextEncoder().encode(JSON.stringify([values, acceptance.split('\n').map((line) => line.trim()).filter(Boolean)]));
         const hash = new Uint8Array(await root.crypto.subtle.digest('SHA-256', data));
         const itemKey = `member-${Array.from(hash.slice(0, 16), (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
         const saved = await this.api('/api/super-master/commitments', {
