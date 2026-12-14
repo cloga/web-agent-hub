@@ -7,6 +7,7 @@ const vm = require('node:vm');
 const { sanitizeId } = require('../src/lib/protocol');
 const { redact } = require('../src/lib/anomalyInbox');
 const source = fs.readFileSync(require.resolve('../src/functions/sessions'), 'utf8');
+const quoteFixtures = require('./fixtures/work-order-quotes.json');
 
 function fixture() {
   const context = vm.createContext({ sanitizeId, redact, isPlainObject: (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v)) });
@@ -82,12 +83,16 @@ test('dispatch quotes retain anchors with long metadata, support old dispatches 
 
 test('ordinary message quotes preserve attachments, sender, bounds and prompt shape', async () => {
   const c = fixture();
-  const ctx = await c.resolveReplyToContext({}, 'room', 'm_user', [{
-    messageId: 'm_user', role: 'user', senderName: 'Example-owner', attachments: [{ name: 'report.txt' }],
-  }]);
-  assert.equal(ctx.snippet, '[附件] report.txt');
-  assert.equal(c.buildPromptWithReplyQuote('reply', ctx),
-    '[用户引用了本会话更早的一条消息（messageId=m_user，发送者=Example-owner）]\n> [附件] report.txt\n\n[用户当前回复]\nreply');
+  assert.ok(Array.isArray(quoteFixtures) && quoteFixtures.length > 0);
+  for (const { sender, attachment } of quoteFixtures) {
+    assert.ok(typeof sender === 'string' && sender.length && typeof attachment === 'string' && attachment.length);
+    const ctx = await c.resolveReplyToContext({}, 'room', 'm_user', [{
+      messageId: 'm_user', role: 'user', senderName: sender, attachments: [{ name: attachment }],
+    }]);
+    assert.equal(ctx.snippet, `[附件] ${attachment}`);
+    assert.equal(c.buildPromptWithReplyQuote('reply', ctx),
+      `[用户引用了本会话更早的一条消息（messageId=m_user，发送者=${sender}）]\n> [附件] ${attachment}\n\n[用户当前回复]\nreply`);
+  }
   assert.equal(c.buildPromptWithReplyQuote('reply', null), 'reply');
 });
 

@@ -4,7 +4,8 @@ import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { isCi, receiptTest } from './lib/local-ci-api-receipt.mjs';
+import { quoteFixture, receiptTest } from './lib/local-ci-api-audit.mjs';
+import { hasGitScopeOverride, isCi } from './lib/local-ci-api-receipt.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const runner = path.join(path.dirname(script), 'verify-ci-local.mjs');
@@ -33,6 +34,7 @@ const guardrailPaths = new Set([
   'scripts/agent-risk-tier.mjs',
   'scripts/verify-repo-guardrails.mjs',
   'scripts/verify-fast.mjs',
+  'scripts/lib/local-ci-api-audit.mjs',
   'scripts/lib/local-ci-api-receipt.mjs',
   'scripts/lib/local-ci-lock.mjs',
 ]);
@@ -220,13 +222,12 @@ function selectApiFiles(change, env, git = spawnSync) {
   const { files, structural, mergeBase } = change;
   const relevant = files.filter((file) => !/^(?:docs\/|README\.md$)/.test(file));
   if (!mergeBase || !structural || !relevant.length ||
-      relevant.some((file) => file !== werewolfEngine && (!apiTestFile.test(file) || contractTests.has(file)))) {
+      relevant.some((file) => file !== werewolfEngine && file !== quoteFixture &&
+        (!apiTestFile.test(file) || contractTests.has(file)))) {
     return fallback('change is outside the audited API slices');
   }
   if (structural.size) return fallback('added, deleted, renamed or untracked inputs');
-  if (Object.keys(env).some((name) => /^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|CONFIG_PARAMETERS|CONFIG_COUNT)$/i.test(name))) {
-    return fallback('Git scope is overridden');
-  }
+  if (relevant.includes(werewolfEngine) && relevant.length !== 1) return fallback('mixed source and test inputs');
   const gitEnv = { ...env, GIT_NO_REPLACE_OBJECTS: '1' };
   const run = (args) => git('git', args, { cwd: root, env: gitEnv, encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
   const index = run(['ls-files', '-v', '-z']);
@@ -236,9 +237,16 @@ function selectApiFiles(change, env, git = spawnSync) {
   const grep = (flags, patterns) => run(['grep', '-i', '-l', '-z', flags, ...patterns.flatMap((name) => ['-e', name]), '--',
     'api', 'web', 'adapters', 'scripts/test', ':(exclude)scripts/test/verify-fast.test.mjs']);
   const references = (result) => result.status === 1 ? [] : result.status === 0 ? result.stdout.split('\0').filter(Boolean) : null;
-  const selected = new Set(relevant.filter((file) => file !== werewolfEngine));
+  const selected = new Set(relevant.filter((file) => apiTestFile.test(file)));
+  if (relevant.includes(quoteFixture)) selected.add(`api/test/${receiptTest}`);
+  const dynamic = references(run(['grep', '-l', '-z', '-E', '-e', dynamicApiLoader, '--', 'api/src', 'api/test']));
+  if (!dynamic || dynamic.some((file) => !knownDynamicApiTests.has(file) || selected.has(file))) {
+    return fallback('unresolved API loaders');
+  }
   if (selected.size) {
-    const found = references(grep('-F', [...selected].map((file) => path.posix.basename(file, '.js'))));
+    const patterns = [...selected].map((file) => path.posix.basename(file, '.js'));
+    if (relevant.includes(quoteFixture)) patterns.push(path.posix.basename(quoteFixture));
+    const found = references(grep('-F', patterns));
     if (!found || found.some((file) => !selected.has(file))) return fallback('test file has unknown consumers');
   }
   if (relevant.includes(werewolfEngine)) {
@@ -246,10 +254,8 @@ function selectApiFiles(change, env, git = spawnSync) {
     const patch = run(['diff', '--no-ext-diff', '--no-textconv', '--unified=0', mergeBase, '--', werewolfEngine]);
     const staged = run(['diff', '--cached', '--no-ext-diff', '--no-textconv', '--unified=0', '--', werewolfEngine]);
     const found = references(grep('-E', ['gameWerewolf|gameRegistry|functions/games']));
-    const dynamic = references(run(['grep', '-l', '-z', '-E', '-e', dynamicApiLoader, '--', 'api/src', 'api/test']));
     if ([patch, staged].some((result) => result.status !== 0 || loaderLine.test(result.stdout)) ||
-        !found || found.some((file) => !werewolfConsumers.has(file)) ||
-        !dynamic || dynamic.some((file) => !knownDynamicApiTests.has(file) || selected.has(file))) {
+        !found || found.some((file) => !werewolfConsumers.has(file))) {
       return fallback('Werewolf loader or consumer graph is not audited');
     }
     for (const file of werewolfTests) selected.add(file);
@@ -293,7 +299,9 @@ export function runFast(args, { env = process.env, log = console.log, git, run =
   const explicitFiles = flags.files === undefined ? undefined
     : uniquePaths(flags.files.split(',').map((file) => file.trim()).filter(Boolean));
   const change = flags.full ? { files: [] } : explicitFiles && flags.base === undefined
-    ? { files: explicitFiles } : detectChanges({ base: flags.base, files: explicitFiles, env: childEnv, git });
+    ? { files: explicitFiles } : !explicitFiles && hasGitScopeOverride(childEnv)
+      ? { files: [], reason: 'Git scope is overridden by an unaudited environment setting' }
+      : detectChanges({ base: flags.base, files: explicitFiles, env: childEnv, git });
   const { files, reason, mergeBase } = change;
   if (mergeBase) childEnv.REPO_GUARDRAILS_BASE = mergeBase;
   const browserMode = flags.full || flags['with-browser'] ? 'all' : (flags.browser ?? false);

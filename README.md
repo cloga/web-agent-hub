@@ -78,8 +78,10 @@ run even when their test files live in the other suite.
 
 Local fast mode can select existing standalone API tests or the audited
 Werewolf engine consumers. New, removed, mixed or unrecognized inputs keep
-the original checks. A receipt can skip only the audited work-order quote
-suite on an identical clean repeat in the same worktree, for up to 30 minutes.
+the original checks. A committed edit to `api/test/fixtures/work-order-quotes.json`
+selects the audited quote suite; identical clean repeats in the same private
+worktree can reuse its success for up to 30 minutes. Edits to executable
+test inputs outside the audit still run without reuse.
 `npm run verify:fast -- --no-reuse` forces real execution. The CLI reports
 executed and reused files separately; CI, full validation and independent
 review are not satisfied by a local receipt.

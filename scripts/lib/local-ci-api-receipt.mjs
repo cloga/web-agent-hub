@@ -4,30 +4,41 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { audited, quoteFixture, receiptTest } from './local-ci-api-audit.mjs';
 import { acquireLocalCiLock } from './local-ci-lock.mjs';
 
-export const receiptTest = 'work-order-quotes.test.js';
+export { receiptTest };
 const testPath = `api/test/${receiptTest}`;
 const ttlMs = 30 * 60 * 1000;
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const digest = (data) => hash(JSON.stringify(data));
 
-// This suite uses Node built-ins, two local modules and two fixed snippets read
-// as text from sessions.js. A behavior change in any of them needs a new audit.
-const audited = new Map([
-  [testPath, '4b3a0279915660d160c803811e49bdbdb546e180074c95eaa9313a3ac50340a6'],
-  ['api/src/lib/anomalyInbox.js', '7de82ab71677a41e4e82c853ce0152686b860b845701511900f3603b7e86e398'],
-  ['api/src/lib/protocol.js', 'd71e539713e76f2be621aea7b4c3d8847f0f2cf8c4c64065787d0464e7dbab3e'],
-  ['api/src/functions/sessions.js', 'c81330dd3179869e7d1242c3897d2c84331012ffd0611a808afc80e47ef9e1f7'],
-]);
 const executor = ['scripts/verify-fast.mjs', 'scripts/verify-ci-local.mjs',
-  'scripts/lib/local-ci-api-receipt.mjs', 'scripts/lib/local-ci-lock.mjs'];
-const packageInputs = ['package.json', 'package-lock.json', 'api/package.json', 'api/package-lock.json',
+  'scripts/lib/local-ci-api-audit.mjs', 'scripts/lib/local-ci-api-receipt.mjs', 'scripts/lib/local-ci-lock.mjs'];
+const requiredManifests = ['package.json', 'api/package.json'];
+const packageInputs = ['package-lock.json', 'api/package-lock.json',
   'api/test/package.json', 'api/src/package.json', 'api/src/lib/package.json', 'api/src/functions/package.json',
   'scripts/package.json', 'scripts/lib/package.json'];
 
 export function isCi(env) {
   return Object.keys(env).some((name) => /^(CI|CONTINUOUS_INTEGRATION|GITHUB_ACTIONS|TF_BUILD|JENKINS_URL|TEAMCITY_VERSION)$/i.test(name));
+}
+
+export function hasGitScopeOverride(env) {
+  const vars = Object.fromEntries(Object.entries(env).map(([name, value]) => [name.toUpperCase(), value]));
+  if (Object.keys(vars).some((name) =>
+    /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|REPLACE_REF_BASE|CONFIG_PARAMETERS|CONFIG_GLOBAL|CONFIG_SYSTEM)$/.test(name))) return true;
+  const count = vars.GIT_CONFIG_COUNT ?? '0';
+  if (!/^(?:[0-9]|1[0-6])$/.test(count)) return true;
+  for (let index = 0; index < Number(count); index++) {
+    const key = vars[`GIT_CONFIG_KEY_${index}`]?.toLowerCase();
+    const value = vars[`GIT_CONFIG_VALUE_${index}`]?.toLowerCase();
+    if (key === 'core.fsmonitor' && value === 'false') continue;
+    if (key === 'safe.barerepository' && /^(explicit|all)$/.test(value)) continue;
+    if (key === 'credential.interactive' && /^(false|never)$/.test(value)) continue;
+    return true;
+  }
+  return false;
 }
 
 function samePath(a, b) {
@@ -58,14 +69,40 @@ function privateEntry(file, directory) {
   return stat;
 }
 
+function requirePrivateWindowsAcl(paths, env) {
+  if (process.platform !== 'win32') return;
+  const command = `
+    $ErrorActionPreference = 'Stop'
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $trusted = @($user, 'S-1-5-18', 'S-1-5-32-544')
+    $sid = [Security.Principal.SecurityIdentifier]
+    $read = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [Security.AccessControl.FileSystemRights]::Synchronize
+    foreach ($item in (ConvertFrom-Json $env:WAH_API_ACL_PATHS)) {
+      $acl = Get-Acl -LiteralPath $item
+      $rules = $acl.GetAccessRules($true, $true, $sid)
+      if ($acl.GetOwner($sid).Value -notin $trusted -or $rules.Count -eq 0) { exit 1 }
+      foreach ($rule in $rules) {
+        if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+            ($rule.FileSystemRights -band (-bnot $read))) { exit 1 }
+      }
+    }`;
+  const windows = process.env.SystemRoot;
+  if (!windows || !path.isAbsolute(windows)) throw new Error('Windows system directory is unavailable');
+  const result = spawnSync(path.join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', command], {
+      env: { ...env, WAH_API_ACL_PATHS: JSON.stringify(paths) }, windowsHide: true, timeout: 5000,
+    });
+  if (result.status !== 0) throw new Error('Windows receipt storage ACL is not verified');
+}
+
 export async function runWithApiReceipt({ root, env, context, command, signal, log, run }) {
   const report = (message) => log(`[verify-fast] API receipt: ${message}`);
   const execute = async () => {
     await run();
     log('[verify-fast] API test files: ran=1 reused=0');
   };
-  if (isCi(env) || Object.entries(env).some(([name, value]) => value &&
-      /^(NODE_OPTIONS|NODE_PATH|NODE_ICU_DATA|NODE_V8_COVERAGE|NODE_COMPILE_CACHE|NODE_TEST_CONTEXT|GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_INDEX_FILE|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_NO_REPLACE_OBJECTS)$/i.test(name))) {
+  if (isCi(env) || hasGitScopeOverride(env) || Object.entries(env).some(([name, value]) => value &&
+      /^(NODE_OPTIONS|NODE_PATH|NODE_ICU_DATA|NODE_V8_COVERAGE|NODE_COMPILE_CACHE|NODE_TEST_CONTEXT)$/i.test(name))) {
     report('disabled by runtime or Git environment; executing.');
     return execute();
   }
@@ -77,10 +114,11 @@ export async function runWithApiReceipt({ root, env, context, command, signal, l
     if (result.status !== 0) throw new Error(`cannot inspect Git ${args[0]}`);
     return result.stdout.trim();
   };
-  let directory, scope, lock;
+  let directory, scope, lock, receipt, temporary;
   try {
-    const [top, gitDir] = git('rev-parse', '--show-toplevel', '--absolute-git-dir').split(/\r?\n/).map((value) => path.normalize(value));
-    if (!gitDir || !samePath(root, top) || !samePath(fs.realpathSync(gitDir), gitDir) ||
+    const [top, gitDir, commonDir] = git('rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', '--git-common-dir')
+      .split(/\r?\n/).map((value) => path.normalize(value));
+    if (!gitDir || !commonDir || !samePath(root, top) || !samePath(fs.realpathSync(gitDir), gitDir) ||
         gitDir.startsWith('\\\\')) throw new Error('Git worktree scope is not local and canonical');
     const metadata = fs.statSync(gitDir, { bigint: true });
     if (process.getuid && (metadata.uid !== BigInt(process.getuid()) || (metadata.mode & 0o022n) !== 0n)) {
@@ -100,6 +138,11 @@ export async function runWithApiReceipt({ root, env, context, command, signal, l
     const slot = path.join(lockDir, 'slot-0');
     const slotStat = fs.lstatSync(slot, { throwIfNoEntry: false });
     if (slotStat && !slotStat.isDirectory()) throw new Error('receipt lease slot is not a directory');
+    receipt = path.join(directory, 'receipt');
+    temporary = path.join(directory, 'receipt.tmp');
+    const existing = [receipt, temporary].filter((file) => privateEntry(file, false));
+    requirePrivateWindowsAcl([...new Set([root, path.dirname(commonDir), commonDir, path.dirname(gitDir),
+      gitDir, directory, lockDir, ...existing])], env);
     lock = await acquireLocalCiLock({ lockDir, env: {}, args: [], cwd: root, signal, log });
   } catch (error) {
     signal.throwIfAborted();
@@ -117,7 +160,7 @@ export async function runWithApiReceipt({ root, env, context, command, signal, l
     }
     const content = [];
     const identities = [];
-    for (const [file, expected] of [...audited, ...executor.map((file) => [file]), ...packageInputs.map((file) => [file])]) {
+    for (const [file, expected] of [...audited, ...[quoteFixture, ...executor, ...requiredManifests, ...packageInputs].map((file) => [file])]) {
       const [bytes, identity] = fileInput(path.join(root, file), packageInputs.includes(file));
       if (expected && hash(bytes.toString('utf8').replaceAll('\r\n', '\n')) !== expected) {
         throw new Error('test dependency is outside the reproducibility audit');
@@ -126,8 +169,9 @@ export async function runWithApiReceipt({ root, env, context, command, signal, l
       identities.push(identity);
     }
     const require = createRequire(path.join(root, testPath));
-    for (const file of [...audited.keys()].slice(1)) {
-      const specifier = path.posix.relative('api/test', file).slice(0, -3);
+    for (const file of [...audited.keys()].slice(1).concat(quoteFixture)) {
+      const relative = path.posix.relative('api/test', file);
+      const specifier = file.endsWith('.json') ? `./${relative}` : relative.slice(0, -3);
       if (!samePath(require.resolve(specifier), path.join(root, file))) throw new Error('test resolution changed');
     }
     const relevantEnv = Object.entries(env)
@@ -138,8 +182,6 @@ export async function runWithApiReceipt({ root, env, context, command, signal, l
     const key = digest([scope, context.head, context.mergeBase, context.baseline, context.args, command, content, runtime, relevantEnv]);
     return { key, identities };
   };
-  const receipt = path.join(directory, 'receipt');
-  const temporary = path.join(directory, 'receipt.tmp');
   const unlink = (file) => {
     try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   };
@@ -174,9 +216,14 @@ export async function runWithApiReceipt({ root, env, context, command, signal, l
     if (context.force) report('forced rerun; executing.');
     await execute();
     if (!before || signal.aborted) return;
+    let after;
     try {
-      const after = snapshot();
-      if (digest(after) !== digest(before)) throw new Error('inputs changed during execution');
+      after = snapshot();
+    } catch (error) {
+      throw new Error(`API inputs could not be verified after execution: ${error.message}`, { cause: error });
+    }
+    if (digest(after) !== digest(before)) throw new Error('API inputs changed during execution; rerun verification.');
+    try {
       const created = String(Date.now());
       fs.writeFileSync(temporary, `${created} ${before.key} ${digest([created, before.key])}`, { flag: 'wx', mode: 0o600 });
       fs.renameSync(temporary, receipt);

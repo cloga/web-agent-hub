@@ -237,6 +237,12 @@ test('missing Git or an unusable merge base falls back to all non-browser checks
     assert.match(children[0][1].at(-1), /api,adapters,web,guardrails$/);
     assert.deepEqual(children[0][2].env, { PATH: 'example path' });
   }
+  const { output, children, options } = harness({
+    env: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.ignoreStat', GIT_CONFIG_VALUE_0: 'true' },
+  });
+  assert.equal(runFast([], options), 0);
+  assert.match(output.join('\n'), /Fallback: Git scope is overridden/);
+  assert.match(children[0][1].at(-1), /api,adapters,web,guardrails$/);
 });
 
 test('Git mode passes the selected merge base to cache checks and normalizes duplicate paths', () => {
@@ -291,7 +297,7 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   const cwd = mkdtempSync(path.join(tmpdir(), 'wah-fast-cli-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const dir of ['scripts/lib', 'scripts/test', 'api/test', 'web', 'home']) mkdirSync(path.join(cwd, dir), { recursive: true });
-  for (const file of ['verify-fast.mjs', 'verify-ci-local.mjs', 'lib/local-ci-lock.mjs', 'lib/local-ci-api-receipt.mjs']) {
+  for (const file of ['verify-fast.mjs', 'verify-ci-local.mjs', 'lib/local-ci-lock.mjs', 'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
     copyFileSync(new URL(`../${file}`, import.meta.url), path.join(cwd, 'scripts', file));
   }
   const file = (name, source) => writeFileSync(path.join(cwd, 'scripts', name), source);
@@ -401,7 +407,8 @@ function apiFixture(t) {
     const url = new URL(`../../${name}`, import.meta.url);
     write(name, readFileSync(url));
   };
-  for (const name of ['verify-fast.mjs', 'verify-ci-local.mjs', 'lib/local-ci-lock.mjs', 'lib/local-ci-api-receipt.mjs']) {
+  for (const name of ['verify-fast.mjs', 'verify-ci-local.mjs', 'lib/local-ci-lock.mjs',
+    'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
     copy(`scripts/${name}`);
   }
   const env = Object.fromEntries(Object.entries(process.env)
@@ -428,7 +435,7 @@ function apiFixture(t) {
   });
   git('init', '-qb', 'topic');
   write('api/test/unrelated.test.js', "console.log('UNRELATED_API_RAN');\n");
-  return { cwd, location, write, copy, git, commit, cli, concurrentCli };
+  return { cwd, location, write, git, commit, cli, concurrentCli };
 }
 
 test('API slice runs changed tests and Werewolf consumers, not unrelated API files', (t) => {
@@ -447,6 +454,12 @@ test('API slice runs changed tests and Werewolf consumers, not unrelated API fil
   assert.equal(source.status, 0, source.output);
   for (const name of testFiles) assert.match(source.output, new RegExp(`SLICE_${name}`));
   assert.doesNotMatch(source.output, /UNRELATED_API_RAN/);
+
+  write('api/test/werewolf.test.js', "console.log('MIXED_API_RAN');\n");
+  const mixed = cli();
+  assert.equal(mixed.status, 0, mixed.output);
+  assert.match(mixed.output, /API fallback: mixed source and test inputs/);
+  assert.match(mixed.output, /UNRELATED_API_RAN/);
 
   git('restore', '--staged', '--worktree', engine);
   write('api/test/werewolf.test.js', "require('node:assert/strict').fail('visible slice failure');\n");
@@ -470,14 +483,35 @@ test('API slice runs changed tests and Werewolf consumers, not unrelated API fil
 });
 
 test('API receipt skips a real clean repeat and rejects invalid or ineligible evidence', async (t) => {
-  const { cwd, location, write, copy, git, commit, cli, concurrentCli } = apiFixture(t);
+  const { cwd, location, write, git, commit, cli, concurrentCli } = apiFixture(t);
   const quotes = 'api/test/work-order-quotes.test.js';
-  for (const name of ['package.json', 'api/package.json', 'api/package-lock.json',
-    'api/src/lib/anomalyInbox.js', 'api/src/lib/protocol.js', 'api/src/functions/sessions.js']) copy(name);
-  write(quotes, "require('node:test')('previous quote check', () => {});\n");
+  const quoteFixture = 'api/test/fixtures/work-order-quotes.json';
+  const input = 'api/src/lib/quote-fixture.js';
+  const inputCode = "module.exports = 'a bounded quote';\n";
+  const quoteCode = `require('node:test')('quote fixture actually executed', () => {
+    require('node:assert/strict').equal(require('../src/lib/quote-fixture'), 'a bounded quote');
+    require('node:assert/strict').ok(require('./fixtures/work-order-quotes.json').attachment);
+    if (process.env.MUTATE_FIXTURE) {
+      const fs = require('node:fs');
+      const file = require.resolve('../src/lib/quote-fixture');
+      const bytes = fs.readFileSync(file);
+      fs.appendFileSync(file, '// Concurrent edit');
+      fs.writeFileSync(file, bytes);
+    }
+  });\n`;
+  const audited = [quotes, input].map((file, index) =>
+    [file, createHash('sha256').update([quoteCode, inputCode][index]).digest('hex')]);
+  write('package.json', '{}\n');
+  write('api/package.json', '{}\n');
+  write(input, inputCode);
+  write('scripts/lib/local-ci-api-audit.mjs', `export const receiptTest = 'work-order-quotes.test.js';
+    export const quoteFixture = '${quoteFixture}';
+    export const audited = new Map(${JSON.stringify(audited)});\n`);
+  write(quotes, quoteCode);
+  write(quoteFixture, '{"attachment":"previous.txt"}\n');
   commit();
   git('update-ref', 'refs/remotes/origin/main', 'HEAD');
-  copy(quotes);
+  write(quoteFixture, '{"attachment":"next.txt"}\n');
   commit();
   const expectRun = (result) => {
     assert.equal(result.status, 0, result.output);
@@ -486,10 +520,11 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
   const expectHit = (result) => {
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /API test files: ran=0 reused=1/);
-    assert.doesNotMatch(result.output, /dispatch quotes use latest scoped snapshot/);
+    assert.doesNotMatch(result.output, /quote fixture actually executed/);
   };
   expectRun(cli());
   expectHit(cli());
+  expectHit(cli([], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false' }));
   assert.doesNotMatch(cli(['--dry-run']).output, /API test files:|CHECKS PASSED/);
   assert.doesNotMatch(cli(['--files', quotes]).output, /reused=1/);
   assert.doesNotMatch(cli([], { CI: 'true' }).output, /reused=1/);
@@ -517,6 +552,12 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
   expectRun(cli());
   expectRun(cli([], { TZ: 'UTC' }));
   expectHit(cli([], { TZ: 'UTC' }));
+
+  const unstable = cli([], { TZ: 'Etc/GMT+1', MUTATE_FIXTURE: '1' });
+  assert.notEqual(unstable.status, 0, unstable.output);
+  assert.match(unstable.output, /API inputs changed during execution/);
+  assert.doesNotMatch(unstable.output, /reused=1|CHECKS PASSED/);
+  expectRun(cli([], { TZ: 'Etc/GMT+1' }));
 
   write(quotes, "require('node:assert/strict').fail('failed receipt candidate');\n");
   for (let attempt = 0; attempt < 2; attempt++) {
