@@ -93,24 +93,13 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
     zeroSideEffect: true,
     content: '⚠️ Copilot SDK 启动超时',
   });
-  await f.service.settle('s1', ['t_orig'], 'h1');
-  const r1 = await f.service.applyFailureRecovery('s1', {
-    turnId: 't_orig',
-    receipt: receipt1,
-    activeTurn: { hostId: 'h1', memberId: 'owner' },
-    now: t0,
-  });
+  const { result: { recovery: r1 } } = await f.service.settle('s1', ['t_orig'], 'h1', { receipt: receipt1, now: t0 });
   assert.equal(r1.tier, 'pre_start_auto_retry');
   assert.equal(r1.autoRetryCount, 1);
 
   // Strict idempotency: replaying the same turnId must be a no-op
-  const dup = await f.service.applyFailureRecovery('s1', {
-    turnId: 't_orig',
-    receipt: receipt1,
-    activeTurn: { hostId: 'h1', memberId: 'owner' },
-    now: t0 + 100,
-  });
-  assert.equal(dup, null);
+  const dup = await f.service.settle('s1', ['t_orig'], 'h1', { receipt: receipt1, now: t0 + 100 });
+  assert.equal(dup.result, undefined);
 
   const after1 = await f.store.getSession('s1');
   assert.equal(after1.queuedTurns.length, 2);
@@ -147,12 +136,8 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
     zeroSideEffect: true,
     content: '⚠️ Copilot SDK 启动超时 #2',
   });
-  await f.service.settle('s1', [retry1TurnId], 'h1');
-  const r2 = await f.service.applyFailureRecovery('s1', {
-    turnId: retry1TurnId,
-    receipt: receipt2,
-    activeTurn: active1,
-    now: t0 + 6000,
+  const { result: { recovery: r2 } } = await f.service.settle('s1', [retry1TurnId], 'h1', {
+    receipt: receipt2, now: t0 + 6000,
   });
   assert.equal(r2.tier, 'pre_start_auto_retry');
   assert.equal(r2.autoRetryCount, 2);
@@ -176,12 +161,8 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
     zeroSideEffect: true,
     content: '⚠️ Copilot SDK 启动超时 #3',
   });
-  await f.service.settle('s1', [retry2TurnId], 'h1');
-  const r3 = await f.service.applyFailureRecovery('s1', {
-    turnId: retry2TurnId,
-    receipt: receipt3,
-    activeTurn: active2,
-    now: t0 + 22000,
+  const { result: { recovery: r3 } } = await f.service.settle('s1', [retry2TurnId], 'h1', {
+    receipt: receipt3, now: t0 + 22000,
   });
   assert.equal(r3.tier, 'tier2_pause');
   assert.equal(r3.reason, 'pre_start_retries_exhausted');
@@ -228,12 +209,7 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
     zeroSideEffect: false,
     content: '⚠️ 执行中途超时',
   });
-  await f.service.settle('s2', ['t_mid'], 'h1');
-  const outcome = await f.service.applyFailureRecovery('s2', {
-    turnId: 't_mid',
-    receipt: midReceipt,
-    activeTurn: { hostId: 'h1', memberId: 'owner' },
-  });
+  const { result: { recovery: outcome } } = await f.service.settle('s2', ['t_mid'], 'h1', { receipt: midReceipt });
   assert.equal(outcome.paused, true);
   assert.equal(outcome.reason, 'mid_turn');
 
@@ -277,8 +253,7 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
     zeroSideEffect: false,
     content: '上一回合因宿主机重启或中断未返回结果，后续队列已暂停等待恢复或跳过。',
   });
-  await f.service.settle('s2', [activeFollowId], 'h1');
-  await f.service.applyFailureRecovery('s2', { turnId: activeFollowId, receipt: orphanReceipt });
+  await f.service.settle('s2', [activeFollowId], 'h1', { receipt: orphanReceipt });
   assert.equal((await f.store.getSession('s2')).queuePaused.reason, 'orphan');
   assert.equal(await f.service.drain('s2'), null);
 
@@ -307,7 +282,7 @@ test('Clearing the queue clears queuePaused; background/workOrder/verifier/leadT
     ['s_triage', { sessionRole: LEAD_TRIAGE_ROLE }],
   ]) {
     await f.store.createSession({ sessionId: sid, memberId: 'owner', hostId: 'h1' });
-    await f.store.updateSession(sid, patch);
+    await f.store.updateSession(sid, { ...patch, queueActiveTurns: { [`t_${sid}`]: { hostId: 'h1' } } });
     await f.service.mutate(sid, f.member, 'POST', '', { prompt: 'next', clientItemId: `c_${sid}` });
     const rec = await f.store.appendMessage(sid, {
       turnId: `t_${sid}`,
@@ -317,13 +292,14 @@ test('Clearing the queue clears queuePaused; background/workOrder/verifier/leadT
       zeroSideEffect: false,
       content: 'failed',
     });
-    const out = await f.service.applyFailureRecovery(sid, { turnId: `t_${sid}`, receipt: rec });
-    assert.equal(out, null, `excluded session ${sid} must not enter recovery state machine`);
+    const { result } = await f.service.settle(sid, [`t_${sid}`], 'h1', { receipt: rec });
+    assert.equal(result.recovery, null, `excluded session ${sid} must not enter recovery state machine`);
     assert.equal((await f.store.getSession(sid)).queuePaused || null, null);
   }
 
   // Cancelled turn in interactive session must NOT pause
   await f.store.createSession({ sessionId: 's_cancel', memberId: 'owner', hostId: 'h1' });
+  await f.store.updateSession('s_cancel', { queueActiveTurns: { t_cancel: { hostId: 'h1' } } });
   await f.service.mutate('s_cancel', f.member, 'POST', '', { prompt: 'after cancel', clientItemId: 'c_after' });
   const cancelRec = await f.store.appendMessage('s_cancel', {
     turnId: 't_cancel',
@@ -331,7 +307,8 @@ test('Clearing the queue clears queuePaused; background/workOrder/verifier/leadT
     status: 'cancelled',
     content: '已取消',
   });
-  assert.equal(await f.service.applyFailureRecovery('s_cancel', { turnId: 't_cancel', receipt: cancelRec }), null);
+  const { result } = await f.service.settle('s_cancel', ['t_cancel'], 'h1', { receipt: cancelRec });
+  assert.equal(result.recovery, null);
   assert.equal((await f.store.getSession('s_cancel')).queuePaused || null, null);
 });
 

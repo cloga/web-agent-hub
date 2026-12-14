@@ -274,12 +274,8 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   const service = serviceFor(store, overrides);
   const parentTurnId = turnIds[0];
   const priorOrphanTurnIds = [];
-  let activeTurnSnapshot = null;
   if (parentTurnId && hostId) {
     const current = await store.getSession(sessionId);
-    if (current?.queueActiveTurns?.[parentTurnId]) {
-      activeTurnSnapshot = { ...current.queueActiveTurns[parentTurnId] };
-    }
     if (current && current.kind !== 'room' && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
       const outboxSet = new Set(
@@ -294,19 +290,9 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
       }
     }
   }
-  await service.settle(sessionId, turnIds, hostId, { priorOrphanTurnIds });
-  if (receipt && receipt.role === 'system' && receipt.status === 'failed' && parentTurnId && !isInternalHandbackTurn(parentTurnId)) {
-    try {
-      await service.applyFailureRecovery(sessionId, {
-        turnId: parentTurnId,
-        receipt,
-        activeTurn: activeTurnSnapshot,
-        now,
-      });
-    } catch (error) {
-      console.error('[session.queue] Failure recovery state transition failed.', sessionId, parentTurnId, error.message);
-    }
-  }
+  await service.settle(sessionId, turnIds, hostId, {
+    priorOrphanTurnIds, now, receipt: isInternalHandbackTurn(parentTurnId) ? null : receipt,
+  });
   // Host retrying a terminal report is safe: the successor was registered by the same CAS that consumed its item.
   try {
     await service.drain(sessionId, { now });

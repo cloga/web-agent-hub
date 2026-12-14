@@ -50,6 +50,19 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    Verifier audit sessions reject queue writes and shared submission/recovery.
    Committed outbox retries revalidate the saved author and target permissions.
 
+## Terminal failure recovery (2026-12-14)
+
+[Azure Retry](https://learn.microsoft.com/en-us/azure/architecture/patterns/retry)
+distinguishes a rejected write from a lost response after a successful write.
+With Azure Table `If-Match`, settle the active turn and persist the pause or
+bounded zero-side-effect retry in the **same** session mutation. A rejected
+settlement leaves the active turn for heartbeat to reconcile from its persisted
+receipt; an unconfirmed settlement cannot trigger continuation in that request.
+The consumed active/outbox record fences repeated terminal reports even after
+the bounded recovery history rotates. Existing persisted pauses remain readable.
+`session-queue-api.test.js` injects both write failures with concurrent heartbeat
+recovery; `session-queue-recovery.test.js` covers delayed retries and resume/skip.
+
 ## Rejected / deferred
 
 - Browser leader election / BroadcastChannel: neither persists across closed pages

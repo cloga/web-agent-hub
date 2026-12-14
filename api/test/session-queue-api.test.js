@@ -452,6 +452,54 @@ test('idle heartbeat reconciles merged steers on parent failure without settling
   assert.equal(events.filter((e) => e.type === 'turn.start').at(-1).payload.prompt, 'next');
 });
 
+for (const committed of [false, true]) {
+  test(`failure settlement stays closed across ${committed ? 'a lost commit response' : 'a rejected write'}`, async (t) => {
+    const { store, events } = await fixture(t);
+    const first = await handleSubmitTurn(request({ body: { prompt: 'interrupted task' } }));
+    const turnId = first.jsonBody.turnId;
+    await handleSessionQueue(request({ body: { prompt: 'successor', clientItemId: 'successor' } }));
+    const terminal = request({
+      host: 'home-pc', body: { messageId: 'm_terminal', turnId, role: 'system', status: 'failed', content: 'interrupted' },
+    });
+    const mutate = store.mutateSession.bind(store);
+    const mock = t.mock.method(store, 'mutateSession', (id, mutator, opts) => mutate(id, async (current) => {
+      const outcome = await mutator(current);
+      if (!current.queueRecoveryHandled?.includes(turnId) && outcome?.patch?.queueRecoveryHandled?.includes(turnId)) {
+        if (!committed) throw new Error('injected conditional write rejection');
+        return { ...outcome, result: 'lose response' };
+      }
+      return outcome;
+    }, opts).then((outcome) => {
+      if (outcome.result === 'lose response') throw new Error('injected lost commit response');
+      return outcome;
+    }));
+
+    await assert.rejects(() => handleAppendMessage(terminal), /injected/);
+    const afterFailure = await store.getSession('s');
+    assert.equal(Boolean(afterFailure.queueActiveTurns[turnId]), !committed);
+    assert.equal(Boolean(afterFailure.queuePaused), committed);
+    if (!committed) {
+      assert.equal((await handleSessionQueue(request({ body: {
+        action: 'resume_interrupted', turnId,
+      } }), { operation: 'RECOVER' })).status, 409);
+    }
+    await drainSessionQueue(store, 's');
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+
+    mock.mock.restore();
+    await Promise.all(Array.from({ length: 3 }, () => recoverHostQueues(store, 'home-pc', { idle: true })));
+    assert.equal((await store.getSession('s')).queuePaused?.interruptedTurnId, turnId);
+    assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
+    await Promise.all(Array.from({ length: 3 }, () => handleSessionQueue(
+      request({ body: { action: 'skip_and_continue' } }), { operation: 'RECOVER' },
+    )));
+    await handleAppendMessage(terminal);
+    assert.deepEqual(events.filter((e) => e.type === 'turn.start').map((e) => e.payload.prompt), [
+      'interrupted task', 'successor',
+    ]);
+  });
+}
+
 for (const kind of ['direct', 'room']) {
   test(`${kind}: heartbeat recovers a crash after the terminal receipt but before settlement`, async (t) => {
     const { store, events } = await fixture(t);
