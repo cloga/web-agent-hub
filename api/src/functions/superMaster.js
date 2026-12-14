@@ -23,7 +23,8 @@ const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
 } = require('../lib/superMasterMemory');
-const { registerCommitment, updateCommitment, listCommitments, listCommitmentHistory } = require('../lib/superMasterCommitments');
+const { registerCommitment, updateCommitment, listCommitments, listCommitmentHistory, summarizeCommitments } =
+  require('../lib/superMasterCommitments');
 const { canAccessWorkOrderTargets } = require('../lib/workOrderContinuation');
 const { sendToGroup } = require('../lib/webPubSub');
 const { azureDirectorySummary } = require('../lib/azureAuth');
@@ -1031,8 +1032,12 @@ async function handleSuperMasterDirectory(request) {
     });
   }
 
+  const commitmentAccess = buildCommitmentAccess(store, member, nodeMap);
+  const canReadCommitments = auth.mode === 'member' || (!auth.superMasterSession?.targetWorkOrderId
+    && await commitmentAccess.source({ sessionId: auth.superMasterSession?.sessionId, messageId: auth.sourceMessageId }));
   const jsonBody = {
     anomalies24h: await compactAnomalies(store, member, nodeMap),
+    ...(canReadCommitments ? { commitmentSummary: await loadCommitmentSummary(store, member, commitmentAccess, nowIso.slice(0, 10)) } : {}),
     generatedAt: nowIso,
     memberId: member.memberId,
     policy,
@@ -1824,6 +1829,41 @@ app.http('superMasterMemoryItem', {
   methods: ['PATCH', 'DELETE'], authLevel: 'anonymous', route: 'super-master/memory/{memoryId}', handler: handleSuperMasterMemory,
 });
 
+function buildCommitmentAccess(store, principal, nodeMap) {
+  const hasSessionAccess = (session) => session && ![LEAD_TRIAGE_ROLE, VERIFIER_ROLE].includes(session.sessionRole)
+    && session.memberId === principal.memberId
+    && canMemberAccessSession(principal, session, nodeMap.get(session.hostId), nodeMap);
+  const sourceCache = new Map();
+  return {
+    source({ sessionId, messageId }) {
+      const key = `${sessionId}/${messageId}`;
+      if (!sourceCache.has(key)) sourceCache.set(key, (async () => {
+        const session = await store.getSession(sessionId);
+        if (!session?.isSuperMaster || session.targetWorkOrderId || !hasSessionAccess(session)) return false;
+        const message = await store.getMessage(sessionId, messageId);
+        return message?.messageId === messageId && message.role === 'user' && message.senderId === principal.memberId
+          && ['member', 'human', 'user'].includes(message.senderType) && !message.peerMessageMeta && !message.hidden;
+      })());
+      return sourceCache.get(key);
+    },
+    async order({ roomId, workOrderId }) {
+      const room = await store.getSession(roomId);
+      if (!hasSessionAccess(room) || (room.kind !== 'room' && !room.isSuperMaster)) return null;
+      const order = await store.getWorkOrder(roomId, workOrderId);
+      return order?.roomId === roomId && order.workOrderId === workOrderId && !isInternalWorkOrder(order)
+        && await canAccessWorkOrderTargets(store, principal, order, nodeMap) ? order : null;
+    },
+  };
+}
+
+async function loadCommitmentSummary(store, member, access, today) {
+  try { return await summarizeCommitments(store, member.memberId, access, today); }
+  catch {
+    console.warn('[super-master-commitments] Summary unavailable.');
+    return { unavailable: true };
+  }
+}
+
 async function handleSuperMasterCommitments(request) {
   const headers = { 'Cache-Control': 'no-store' };
   const respond = (status, jsonBody) => ({ status, headers, jsonBody });
@@ -1845,30 +1885,7 @@ async function handleSuperMasterCommitments(request) {
     if (!member && !actor.ok) return respond(actor.status, { ok: false, code: actor.code, error: actor.error });
     const principal = actor.member;
     const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-    const hasSessionAccess = (session) => session && ![LEAD_TRIAGE_ROLE, VERIFIER_ROLE].includes(session.sessionRole)
-      && session.memberId === principal.memberId
-      && canMemberAccessSession(principal, session, nodeMap.get(session.hostId), nodeMap);
-    const sourceCache = new Map();
-    const access = {
-      source({ sessionId, messageId }) {
-        const key = `${sessionId}/${messageId}`;
-        if (!sourceCache.has(key)) sourceCache.set(key, (async () => {
-          const session = await store.getSession(sessionId);
-          if (!session?.isSuperMaster || session.targetWorkOrderId || !hasSessionAccess(session)) return false;
-          const message = await store.getMessage(sessionId, messageId);
-          return message?.messageId === messageId && message.role === 'user' && message.senderId === principal.memberId
-            && ['member', 'human', 'user'].includes(message.senderType) && !message.peerMessageMeta && !message.hidden;
-        })());
-        return sourceCache.get(key);
-      },
-      async order({ roomId, workOrderId }) {
-        const room = await store.getSession(roomId);
-        if (!hasSessionAccess(room) || (room.kind !== 'room' && !room.isSuperMaster)) return null;
-        const order = await store.getWorkOrder(roomId, workOrderId);
-        return order?.roomId === roomId && order.workOrderId === workOrderId && !isInternalWorkOrder(order)
-          && await canAccessWorkOrderTargets(store, principal, order, nodeMap) ? order : null;
-      },
-    };
+    const access = buildCommitmentAccess(store, principal, nodeMap);
     if (!member && !await access.source({ sessionId: actor.superMasterSession.sessionId, messageId: actor.sourceMessageId })) {
       return respond(403, { ok: false, code: 'COMMITMENT_SOURCE_DENIED', error: 'Current human source required.' });
     }
@@ -1877,6 +1894,10 @@ async function handleSuperMasterCommitments(request) {
       if (id) {
         const history = await listCommitmentHistory(store, principal.memberId, id, access, searchParams.get('after') || '');
         return respond(200, { ok: true, ...history });
+      }
+      if (searchParams.get('view') === 'summary') {
+        const summary = await summarizeCommitments(store, principal.memberId, access);
+        return respond(200, { ok: true, summary });
       }
       const result = await listCommitments(store, principal.memberId, access, {
         after: searchParams.get('after') || '', history: Boolean(member && searchParams.get('history') === '1'),

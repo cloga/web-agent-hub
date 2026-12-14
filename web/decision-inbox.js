@@ -172,6 +172,15 @@
         if (this.selected === key) button.classList.add('is-active');
         button.append(element('span', 'inbox-tab-label', label));
         if (countKey) button.append(element('span', 'inbox-count', String(counts[countKey])));
+        if (key === 'commitments') {
+          const summary = this.commitmentSummaryRequest?.memberId === this.getMemberId() ? this.commitmentSummary : null;
+          if (summary) {
+            const count = (bucket) => `${bucket.count}${bucket.limited ? '+' : ''}`;
+            const label = summary.unavailable ? '摘要未加载'
+              : `未派 ${count(summary.unlinked)} · 到期 ${count(summary.due)}`;
+            button.append(element('span', 'sm-ledger-item-meta', label));
+          }
+        }
         const select = (tab) => {
           this.selected = tab;
           if (tab === 'commitments') this.loadCommitments();
@@ -215,6 +224,20 @@
       }
     }
 
+    async loadCommitmentSummary() {
+      const request = { memberId: this.getMemberId() };
+      this.commitmentSummaryRequest = request;
+      this.commitmentSummary = null;
+      const current = () => this.commitmentSummaryRequest === request && this.getMemberId() === request.memberId;
+      try {
+        const { summary } = await this.api('/api/super-master/commitments?view=summary');
+        if (current()) this.commitmentSummary = summary;
+      } catch {
+        if (current()) this.commitmentSummary = { unavailable: true };
+      }
+      if (current()) this.render(this.orders);
+    }
+
     async loadCommitments({ after = '', history = this.commitmentHistory || false } = {}) {
       const request = { memberId: this.getMemberId() };
       this.commitmentRequest = request;
@@ -244,7 +267,7 @@
     renderCommitments() {
       const page = this.commitmentRequest?.memberId === this.getMemberId() ? this.commitmentPage : null;
       const toolbar = element('div', 'commitment-actions');
-      toolbar.append(this.commitmentButton('刷新待跟进', () => this.loadCommitments()),
+      toolbar.append(this.commitmentButton('刷新待跟进', () => Promise.all([this.loadCommitments(), this.loadCommitmentSummary()])),
         this.commitmentButton(this.commitmentHistory ? '仅看未完成' : '含历史记录',
           () => this.loadCommitments({ history: !this.commitmentHistory })));
       this.list.append(toolbar);
@@ -337,6 +360,7 @@
 
     clearCommitments() {
       this.commitmentRequest = this.commitmentPage = null;
+      this.commitmentSummaryRequest = this.commitmentSummary = null;
       this.commitmentError = '';
       if (this.selected === 'commitments') this.list.textContent = '';
     }
@@ -350,7 +374,7 @@
       await this.api(`/api/super-master/commitments/${encodeURIComponent(item.id)}`, {
         method: 'PATCH', body: JSON.stringify({ action, ...payload }),
       });
-      await this.loadCommitments();
+      await Promise.all([this.loadCommitments(), this.loadCommitmentSummary()]);
     }
 
     markCommitment({ sessionId, messageId, title }, onSaved) {

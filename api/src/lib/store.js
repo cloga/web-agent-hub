@@ -1091,10 +1091,12 @@ class MemoryStore {
 
   commitments = new Map();
 
-  async listCommitmentPage(memberId, { after, history, limit }) {
+  async listCommitmentPage(memberId, { after, history, limit, unlinked, dueBy }) {
     const rows = [...(this.commitments.get(commitmentPartition(memberId)) || new Map()).values()];
-    return structuredClone(rows.filter((item) => item.id && item.id > after && (history || !item.closedAt))
+    const items = structuredClone(rows.filter((item) => item.id && item.id > after && (history || !item.closedAt)
+      && (!unlinked || !item.workOrder) && (!dueBy || (item.checkDate && item.checkDate <= dueBy)))
       .sort((a, b) => a.id.localeCompare(b.id)).slice(0, limit));
+    return { items, incomplete: false };
   }
 
   async getCommitment(memberId, id) {
@@ -2653,10 +2655,12 @@ class AzureStorageStore {
     return items;
   }
 
-  async listCommitmentPage(memberId, { after, history, limit }) {
+  async listCommitmentPage(memberId, { after, history, limit, unlinked, dueBy, maxPages }) {
     const filter = `PartitionKey eq '${commitmentPartition(memberId)}' and RowKey gt '${escapeOdata(after || 'cm_')}'`
-      + (history ? '' : ' and active eq true');
-    return this._listCommitmentRows(filter, limit);
+      + (history ? '' : ' and active eq true')
+      + (unlinked ? ' and linked eq false' : '')
+      + (dueBy ? ` and checkDate gt '' and checkDate le '${escapeOdata(dueBy)}'` : '');
+    return this._listCommitmentRows(filter, limit, maxPages);
   }
 
   async getCommitment(memberId, id) {
@@ -2669,19 +2673,21 @@ class AzureStorageStore {
     const prefix = commitmentEventPrefix(id);
     const filter = `PartitionKey eq '${commitmentPartition(memberId)}' and RowKey gt '${escapeOdata(prefix + after)}'`
       + ` and RowKey lt '${escapeOdata(prefix.slice(0, -1) + ';')}'`;
-    return this._listCommitmentRows(filter, limit);
+    return (await this._listCommitmentRows(filter, limit)).items;
   }
 
-  async _listCommitmentRows(filter, limit) {
+  async _listCommitmentRows(filter, limit, maxPages = Infinity) {
     await this._ensureInit();
     const items = [];
+    let pages = 0;
     for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter } }).byPage({ maxPageSize: limit })) {
       for (const row of entity) {
         items.push(JSON.parse(row.payloadJson));
-        if (items.length >= limit) return items;
+        if (items.length >= limit) return { items, incomplete: false };
       }
+      if (++pages >= maxPages) return { items, incomplete: Boolean(entity.continuationToken) };
     }
-    return items;
+    return { items, incomplete: false };
   }
 
   async _getCommitmentRow(partitionKey, id) {
@@ -2700,7 +2706,8 @@ class AzureStorageStore {
       const current = row ? JSON.parse(row.payloadJson) : null;
       const next = await mutate(current);
       if (next === current) return current;
-      const entity = { partitionKey, rowKey: id, active: !next.closedAt, payloadJson: JSON.stringify(next) };
+      const entity = { partitionKey, rowKey: id, active: !next.closedAt, linked: Boolean(next.workOrder),
+        checkDate: next.checkDate, payloadJson: JSON.stringify(next) };
       try {
         if (row) {
           const event = commitmentEvent(next);

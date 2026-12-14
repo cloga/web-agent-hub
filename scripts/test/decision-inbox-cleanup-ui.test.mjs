@@ -127,7 +127,12 @@ test('commitments mark a source, show a failed write, and reload across sessions
           let rejectWrite = true;
           await page.route('**/api/super-master/work-orders?*', (route) =>
             route.fulfill({ json: { workOrders: [workOrder], offset: 0, total: 1, hasMore: false } }));
-          await page.route('**/api/super-master/commitments?*', (route) => route.fulfill({ json: { ok: true, items: [...saved.values()] } }));
+          await page.route('**/api/super-master/commitments?*', (route) => {
+            const summary = { unlinked: { count: 0 }, due: { count: saved.size } };
+            const payload = new URL(route.request().url()).searchParams.get('view') === 'summary'
+              ? { summary } : { items: [...saved.values()] };
+            return route.fulfill({ json: { ok: true, ...payload } });
+          });
           await page.route('**/api/super-master/commitments/cm_*?*', (route) =>
             route.fulfill({ json: { ok: true, events: [{ at: '2026-01-03T00:00:00Z', action: 'defer', reason: 'Synthetic dependency' }] } }));
           await page.route('**/api/super-master/commitments', async (route) => {
@@ -165,7 +170,7 @@ test('commitments mark a source, show a failed write, and reload across sessions
           rejectWrite = false;
           await dialog.getByRole('button', { name: '确认' }).click();
           await page.getByRole('heading', { name: 'Please inspect the mobile layout.' }).waitFor();
-          const tab = page.getByRole('tab', { name: '待跟进', exact: true });
+          const tab = page.getByRole('tab', { name: /^待跟进/ });
           assert.equal(await tab.getAttribute('aria-selected'), 'true');
           assert.equal(await tab.locator('.inbox-count').count(), 0);
           assert.ok(await page.locator('#sm-ledger-filters, #sm-ledger-list, .commitment-card')
@@ -175,7 +180,9 @@ test('commitments mark a source, show a failed write, and reload across sessions
           await page.evaluate(() => { window.uxFixture.state.activeSessionId = 'watch'; });
           await page.locator('#sm-ledger-btn').evaluate((button) => button.classList.remove('hidden'));
           await page.locator('#sm-ledger-btn').click();
-          await tab.click();
+          await page.getByRole('tab', { name: /待跟进.*未派 0.*到期 1/ }).waitFor();
+          assert.equal(await page.getByRole('tab', { name: /待你拍板/ }).locator('.inbox-count').textContent(), '0');
+          await page.getByRole('tab', { name: /待跟进/ }).click();
           await page.getByText('下一步：Inspect accepted delivery').waitFor();
           const source = new URL(await page.getByRole('link', { name: '原消息' }).getAttribute('href'));
           assert.equal(source.searchParams.get('session'), 'chat');

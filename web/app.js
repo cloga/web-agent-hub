@@ -8692,9 +8692,12 @@
       }
     };
     renderSuperMasterLedgerList(focusWorkOrderId);
-    if (smPanelState.inbox?.selected === 'commitments') await smPanelState.inbox.loadCommitments();
     highlightFocus();
-    await loadSuperMasterPanelState();
+    await Promise.all([
+      loadSuperMasterPanelState(),
+      smPanelState.inbox?.loadCommitmentSummary(),
+      smPanelState.inbox?.selected === 'commitments' ? smPanelState.inbox.loadCommitments() : null,
+    ]);
     renderSuperMasterLedgerList(focusWorkOrderId);
     highlightFocus();
   }
@@ -9196,7 +9199,11 @@
   }
 
   if (els.smLedgerBtn) els.smLedgerBtn.addEventListener('click', () => { openSuperMasterLedgerModal(); });
-  if (els.smLedgerRefreshBtn) els.smLedgerRefreshBtn.addEventListener('click', () => { loadSuperMasterPanelState(); });
+  if (els.smLedgerRefreshBtn) els.smLedgerRefreshBtn.addEventListener('click', () => {
+    loadSuperMasterPanelState();
+    smPanelState.inbox?.loadCommitmentSummary();
+    if (smPanelState.inbox?.selected === 'commitments') smPanelState.inbox.loadCommitments();
+  });
   if (els.smLedgerClose) els.smLedgerClose.addEventListener('click', closeSuperMasterLedgerModal);
   if (els.smLedgerModal) {
     els.smLedgerModal.addEventListener('click', (e) => {
