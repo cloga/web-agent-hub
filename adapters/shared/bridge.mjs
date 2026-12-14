@@ -4493,6 +4493,7 @@ export class WebAgentHubBridge {
       const responseModel = !payload.isRoom && typeof result?.responseModel === 'string'
         ? result.responseModel : '';
       const confirmedModel = String((payload.isRoom ? result?.effectiveModel : responseModel) || '').slice(0, 80);
+      const legacyModel = String(result?.effectiveModel || '').slice(0, 80);
       const requestedModel = String(payload.requestedModel ?? payload.model ?? '').slice(0, 80);
       const modelConfirmed = Boolean(confirmedModel && (!payload.isRoom || result?.modelConfirmed !== false));
 
@@ -4542,7 +4543,7 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(responseModel ? { responseModel } : {}),
-        ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
+        ...(legacyModel ? { effectiveModel: legacyModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
       });

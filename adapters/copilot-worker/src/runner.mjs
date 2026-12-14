@@ -577,10 +577,12 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     const text = state.fullText.trim();
     if (text) {
       state.lastTransitionText = state.fullText;
+      state.lastTransitionModel = state.responseModel;
       onTool(sanitizeRelayText(text, 400));
     }
     if (state.fullText) {
       state.fullText = '';
+      state.responseModel = '';
       onReset?.();
     }
   };
@@ -597,17 +599,19 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     const text = String(data.content || data.text || '');
     const normText = text.trim();
     const alreadyAtTail = Boolean(normText && state.fullText.trimEnd().endsWith(normText));
+    const reportedModel = typeof data.model === 'string' && !/(^|\/)auto$/i.test(data.model.trim())
+      ? data.model.trim() : '';
     if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0) {
       state.sawToolRound = true;
       if (msgId && !state.fullText && state.streamedMsgIds.has(msgId)) return;
       if (normText) state.fullText = text;
+      if (normText && !data.parentToolCallId) state.responseModel = reportedModel;
       if (msgId) state.streamedMsgIds.add(msgId);
       archiveTransition();
       return;
     }
     if (normText && !data.parentToolCallId) {
-      const model = typeof data.model === 'string' ? data.model.trim() : '';
-      state.responseModel = model.toLowerCase() === 'auto' ? '' : model;
+      state.responseModel = reportedModel;
     }
     if (text && (!msgId || !state.streamedMsgIds.has(msgId)) && !alreadyAtTail) {
       if (msgId) state.streamedMsgIds.add(msgId);
@@ -685,11 +689,13 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
   if (!state.fullText.trim() && state.lastTransitionText) {
     if (state.fullText) onReset?.();
     state.fullText = state.lastTransitionText;
+    state.responseModel = state.lastTransitionModel || '';
     onDelta(state.fullText);
   } else if (state.taskCompleteSummary && (!state.sawToolRound || !state.fullText.trim())
     && !state.fullText.includes(state.taskCompleteSummary)) {
     const prefix = state.fullText.trim() ? '\n\n' : '';
     state.fullText += prefix + state.taskCompleteSummary;
+    state.responseModel = '';
     onDelta(prefix + state.taskCompleteSummary);
   }
 }

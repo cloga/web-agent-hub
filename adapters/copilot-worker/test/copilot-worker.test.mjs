@@ -266,7 +266,7 @@ test('runner (SDK primary): streams deltas, supports native steer, isolates suba
   assert.ok(res.text.includes('你好，已完成。'));
   assert.ok(res.text.includes('总结：全部检查通过。'));
   assert.equal(res.effectiveModel, 'gemini-4-neon');
-  assert.equal(res.responseModel, 'gemini-4-neon');
+  assert.equal(res.responseModel, undefined);
 });
 
 test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {
@@ -1140,6 +1140,9 @@ test('processCopilotJsonlEvent & readCopilotSessionModel: extract selectedModel,
 
   processCopilotJsonlEvent({ type: 'assistant.message', data: { content: 'A', model: 'gpt-6.3-astra' } }, state, noop);
   assert.equal(state.responseModel, 'gpt-6.3-astra');
+  processCopilotJsonlEvent({ type: 'tool.execution_start', data: { toolName: 'read' } }, state, noop);
+  processCopilotJsonlEvent({ type: 'assistant.message_delta', data: { messageId: 'final', deltaContent: 'Final text' } }, state, noop);
+  assert.equal(state.responseModel, '');
   processCopilotJsonlEvent({ type: 'assistant.message', data: { content: 'B' } }, state, noop);
   assert.equal(state.responseModel, '');
 

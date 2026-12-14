@@ -875,11 +875,6 @@ export function createCordisRunner(ctx) {
           if (signal.aborted) throw new Error('DSH turn cancelled.');
           if (turnError) throw turnError;
           // DSH's current selection is useful to the room roster, not response attribution.
-          if (!isRoom) return {
-            externalSessionId: effectiveSessionId,
-            modelConfirmed: false,
-            ...(toolCalls <= 10000 ? { telemetry: { toolCalls } } : {}),
-          };
           let effectiveModel = String(model || '');
           try {
             const curSel = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null;
@@ -887,7 +882,14 @@ export function createCordisRunner(ctx) {
               effectiveModel = `${curSel.provider}/${curSel.model}`;
             }
           } catch {}
-          return { externalSessionId: effectiveSessionId, ...(effectiveModel ? { effectiveModel } : {}) };
+          return {
+            externalSessionId: effectiveSessionId,
+            ...(effectiveModel ? { effectiveModel } : {}),
+            ...(!isRoom ? {
+              modelConfirmed: false,
+              ...(toolCalls <= 10000 ? { telemetry: { toolCalls } } : {}),
+            } : {}),
+          };
         } catch (error) {
           const err = error instanceof Error ? error : new Error(String(error));
           err.partialText = partialText;

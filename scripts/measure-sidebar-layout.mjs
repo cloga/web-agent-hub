@@ -353,6 +353,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       results.push(metrics);
     }
     if (verifyPage) {
+      await verifyPage(evaluate);
       // Completion replaces the session list; run after the sidebar's CDP node probes.
       for (const [viewport, touch] of [[360, true], [390, true], [1280, false]]) {
         await send('Emulation.setDeviceMetricsOverride', { width: viewport, height: 900, deviceScaleFactor: 1, mobile: touch });
@@ -373,7 +374,8 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
                   effortReported: true, selectedMode: 'adaptive', ttftMs: 125, toolCalls: 0 }, durationMs: 32000 };
               const history = [reply, { messageId: 'unconfirmed', role: 'assistant', content: 'Unconfirmed reply',
                 requestedModel: 'gpt-5.5', executionNode: 'node-abcdef0123', modelConfirmed: false,
-                reasoningMeta: { requestedEffort: 'xhigh', effortFallback: true }
+                reasoningMeta: { requestedEffort: 'xhigh', effortFallback: true, isOneTurnOverride: true,
+                  policyMode: 'adaptive', selectedMode: 'xhigh' }
               }, { messageId: 'legacy', role: 'assistant', content: 'Old reply',
                 modelConfirmed: true, effectiveModel: 'do-not-show' }];
               Object.assign(state, { activeSessionId: sessionId, sessions: [{ sessionId, hostId: 'current-node',
@@ -413,6 +415,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
               check(fields.textContent === '执行节点node-0123456789实际模型GPT-6.3 Astra请求模型auto推理策略⚡ 动态请求档位高生效档位高首字延迟125 ms实际耗时32000 ms工具调用数0', 'incorrect expanded fields');
               check(fields.scrollWidth <= fields.clientWidth + 1, 'expanded details overflow');
               check(!downgraded.querySelector('dl').textContent.includes('工具调用数'), 'guessed runner tool count');
+              check(downgraded.querySelector('dl').textContent.includes('推理策略🔒 极高（仅本轮）'), 'override policy was not shown');
               check(!legacy.querySelector('dl').textContent.includes('do-not-show'), 'legacy actual model guessed');
               if (!isSuperMaster) {
                 handleHubEvent({ type: 'session.history', sessionId, payload: { messages: [{ ...reply,
@@ -448,9 +451,6 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
           const screenshot = await send('Page.captureScreenshot', { format: 'png' });
           fs.writeFileSync(path.join(artifactDir, `reply-provenance-${viewport}.png`), Buffer.from(screenshot.data, 'base64'));
         }
-        await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 900, deviceScaleFactor: 1, mobile: true });
-        await send('Emulation.setTouchEmulationEnabled', { enabled: true });
-        await verifyPage(evaluate);
       }
     }
     return results;

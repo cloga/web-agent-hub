@@ -18,10 +18,36 @@ async function stores() {
   const azureSession = new MemoryStore();
   await azureSession.createSession({ sessionId: 'page', memberId: 'owner', hostId: 'a' });
   const rows = new Map(), queries = [], reads = [];
+  const receipts = new Set();
+  let failReceipt = false;
   const azure = Object.assign(Object.create(AzureStorageStore.prototype), {
     _ensureInit: async () => {},
     getSession: azureSession.getSession.bind(azureSession),
-    mutateSession: azureSession.mutateSession.bind(azureSession),
+    mutateSession: (sessionId, mutate, options) => {
+      if (!options?.replyReceiptId) return azureSession.mutateSession(sessionId, mutate, options);
+      return AzureStorageStore.prototype.mutateSession.call(azure, sessionId, mutate, options);
+    },
+    sessionsTable: {
+      async getEntity(partitionKey, rowKey) {
+        if (receipts.has(rowKey)) return { partitionKey, rowKey };
+        const session = await azureSession.getSession(rowKey);
+        if (!session) throw Object.assign(new Error('Missing'), { statusCode: 404 });
+        const payloadJson = JSON.stringify(session);
+        return { partitionKey, rowKey, payloadJson, etag: payloadJson };
+      },
+      async submitTransaction([[, receipt], [, replacement, , { etag }]]) {
+        if (failReceipt) {
+          failReceipt = false;
+          throw new Error('Injected receipt failure');
+        }
+        return azureSession.mutateSession(replacement.rowKey, (latest) => {
+          if (receipts.has(receipt.rowKey)) throw Object.assign(new Error('Already exists'), { statusCode: 409 });
+          if (etag !== JSON.stringify(latest)) throw Object.assign(new Error('Changed'), { statusCode: 412 });
+          receipts.add(receipt.rowKey);
+          return { patch: JSON.parse(replacement.payloadJson) };
+        });
+      },
+    },
     blobContainer: { async *listBlobsFlat() {} },
     messagesTable: {
       async upsertEntity(row) { rows.set(row.rowKey, structuredClone(row)); },
@@ -58,8 +84,23 @@ async function stores() {
     await memory.appendMessage('page', message);
     await azure.appendMessage('page', message);
   }
-  return { memory, azure, rows, queries, reads, azureSession };
+  return { memory, azure, rows, queries, reads, azureSession, failNextReceipt: () => { failReceipt = true; } };
 }
+
+test('Azure repairs reply bookkeeping once after the row was saved but accounting failed', async () => {
+  const { azure, azureSession, failNextReceipt } = await stores();
+  const reply = { messageId: 'reply_fault', role: 'assistant', content: 'original' };
+  failNextReceipt();
+  await assert.rejects(azure.appendMessage('page', reply, { insertOnly: true }), /Injected receipt failure/);
+  assert.equal((await azureSession.getSession('page')).messageCount, 251);
+  const retry = () => azure.appendMessage('page', { ...reply, content: 'replacement' }, { insertOnly: true });
+  const recorded = await Promise.all([retry(), retry()]);
+  assert.equal(recorded[0].content, 'original');
+  assert.deepEqual(recorded[0], recorded[1]);
+  const session = await azureSession.getSession('page');
+  assert.equal(session.lastMessagePreview, 'original');
+  assert.equal(session.messageCount, 252);
+});
 
 test('memory and Azure pages traverse tail windows exactly once with gaps, exclusive cursors and correct totals', async () => {
   const fixture = await stores();
@@ -236,7 +277,7 @@ test('assistant provenance is recorded by the assigned host and survives history
       durationMs: 32000,
       turnTelemetry: { requestedEffort: 'xhigh', effectiveEffort: 'auto', effortFallback: true },
     };
-    const [first, retry] = await Promise.all([append('a', recorded), append('a', recorded)]);
+    const [first, retry] = await Promise.all([append('a', recorded), append('a', { ...recorded, messageId: undefined })]);
     assert.equal(first.status, 201);
     assert.deepEqual(retry, first);
     assert.equal((await store.listMessagePage('page', { limit: 1 })).totalCount, 252);
@@ -248,7 +289,7 @@ test('assistant provenance is recorded by the assigned host and survives history
     assert.equal(reply.modelConfirmed, true);
     assert.equal(reply.reasoningMeta.effortFallback, true);
     await sessions.updateSession('page', { hostId: 'b' });
-    assert.equal((await append('b', { messageId: reply.messageId, responseModel: 'gpt-5.5' })).status, 409);
+    assert.equal((await append('b', { turnId: recorded.turnId, messageId: reply.messageId, responseModel: 'gpt-5.5' })).status, 409);
     const second = (await append('b', {
       effectiveModel: 'gpt-5.5', modelConfirmed: true, requestedModel: 'gpt-5.5',
     })).jsonBody.message;

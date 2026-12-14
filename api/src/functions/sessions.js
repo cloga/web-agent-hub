@@ -1225,7 +1225,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const executionNode = directReply
     ? `node-${crypto.createHash('sha256').update(`${sessionId}\0${hostAuth.hostId}`).digest('hex').slice(0, 10)}`
     : '';
-  const messageId = sanitizeId(body.messageId);
+  const directTurnId = directReply && typeof body.turnId === 'string' ? body.turnId : '';
+  const messageId = directTurnId && !persistedMessage
+    ? `reply_${crypto.createHash('sha256').update(directTurnId).digest('hex').slice(0, 32)}`
+    : sanitizeId(body.messageId);
   const matchesRecordedReply = (existing) => directReply && existing.executionNode === executionNode
     && existing.turnId === (body.turnId || '');
   const immutableReplyOptions = { insertOnly: directReply && Boolean(messageId) && !persistedMessage };
@@ -1235,7 +1238,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     const existing = await store.getMessage(sessionId, messageId);
     if (existing && (existing.executionNode || directReply)) {
       if (matchesRecordedReply(existing)) {
-        persistedMessage = existing;
+        if (!immutableReplyOptions.insertOnly) persistedMessage = existing;
       } else {
         return recordedReplyConflict;
       }
@@ -1349,7 +1352,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   } else if (!isRoom && session.workOrderId && session.workOrderRoomId) {
     message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
-    }, persistedMessage);
+    }, persistedMessage, immutableReplyOptions);
+    if (immutableReplyOptions.insertOnly && !matchesRecordedReply(message)) return recordedReplyConflict;
   } else {
     message = persistedMessage || await store.appendMessage(sessionId, entry, immutableReplyOptions);
     if (immutableReplyOptions.insertOnly && !matchesRecordedReply(message)) return recordedReplyConflict;

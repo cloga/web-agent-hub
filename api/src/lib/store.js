@@ -2309,7 +2309,7 @@ class AzureStorageStore {
   async listSessionsForMember(memberId, includeAll = false) {
     await this._ensureInit();
     const filter = includeAll
-      ? "PartitionKey eq 'session'"
+      ? "PartitionKey eq 'session' and RowKey lt '~reply:'"
       : `PartitionKey eq 'session' and memberId eq '${escapeOdata(memberId)}'`;
     const out = [];
     for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter } })) {
@@ -2322,9 +2322,10 @@ class AzureStorageStore {
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, replyReceiptId } = {}) {
     await this._ensureInit();
     const id = sanitizeId(sessionId);
+    const receiptKey = replyReceiptId ? `~reply:${id}:${replyReceiptId}` : '';
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
       let entity;
       try {
@@ -2334,6 +2335,14 @@ class AzureStorageStore {
         throw error;
       }
       const existing = JSON.parse(unpackMessagePayloadFromTable(entity).json);
+      if (receiptKey) {
+        try {
+          await this.sessionsTable.getEntity('session', receiptKey);
+          return { session: existing, result: null };
+        } catch (error) {
+          if (error.statusCode !== 404) throw error;
+        }
+      }
       const outcome = await mutator(JSON.parse(JSON.stringify(existing)));
       if (!outcome || outcome.abort) {
         return { session: existing, result: outcome ? outcome.result : null };
@@ -2341,17 +2350,26 @@ class AzureStorageStore {
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: preserveUpdatedAt ? existing.updatedAt : new Date().toISOString() };
       try {
-        await this.sessionsTable.updateEntity({
+        const replacement = {
           partitionKey: 'session',
           rowKey: updated.sessionId,
           memberId: updated.memberId,
           hostId: updated.hostId,
           updatedAt: updated.updatedAt,
           ...packSessionPayloadForTable(updated),
-        }, 'Replace', { etag: entity.etag });
+        };
+        if (receiptKey) {
+          await this.sessionsTable.submitTransaction([
+            ['create', { partitionKey: 'session', rowKey: receiptKey }],
+            ['update', replacement, 'Replace', { etag: entity.etag }],
+          ]);
+        } else {
+          await this.sessionsTable.updateEntity(replacement, 'Replace', { etag: entity.etag });
+        }
         return { session: updated, result: outcome.result !== undefined ? outcome.result : null };
       } catch (err) {
-        if (err && (err.statusCode === 412 || /PreconditionFailed|UpdateConditionNotSatisfied/i.test(String(err.message || '')))) {
+        if (err && (err.statusCode === 412 || (receiptKey && err.statusCode === 409)
+          || /PreconditionFailed|UpdateConditionNotSatisfied/i.test(String(err.message || '')))) {
           continue;
         }
         throw err;
@@ -2390,6 +2408,12 @@ class AzureStorageStore {
     }
     const woPk = `wo_${id}`;
     const woDeletions = [];
+    for await (const entity of this.sessionsTable.listEntities({
+      queryOptions: { filter: `PartitionKey eq 'session' and RowKey ge '~reply:${id}:' and RowKey lt '~reply:${id};'`,
+        select: ['partitionKey', 'rowKey'] },
+    })) {
+      woDeletions.push(this.sessionsTable.deleteEntity(entity.partitionKey, entity.rowKey));
+    }
     for await (const entity of this.sessionsTable.listEntities({
       queryOptions: { filter: `PartitionKey eq '${escapeOdata(woPk)}'`, select: ['partitionKey', 'rowKey'] },
     })) {
@@ -2896,6 +2920,20 @@ class AzureStorageStore {
     const contentText = String(message.content || '');
     const preview = contentText.slice(0, 100);
     const hidden = message.role === 'system' && message.hidden === true;
+    const finishReply = async (entry) => {
+      await this.mutateSession(sessionId, (latest) => ({ patch: {
+        ...(Number.isInteger(latest.messageCount) ? { messageCount: latest.messageCount + 1 } : {}),
+        ...(!hidden && entry.seq > (latest.lastMessagePreviewSeq ?? 0)
+          ? { lastMessagePreview: entry.content.slice(0, 100), lastMessagePreviewSeq: entry.seq } : {}),
+        ...contextPressurePatch(latest, entry),
+      } }), { replyReceiptId: entry.messageId });
+      return entry;
+    };
+    const recoverReplyAccounting = insertOnly && messageId.startsWith('reply_');
+    if (recoverReplyAccounting) {
+      const existing = await this.getInsertedMessage(sessionId, messageId);
+      if (existing) return finishReply(existing);
+    }
     if (!seq) {
       const { result: allocatedSeq } = await this.mutateSession(sessionId, (latest) => {
         const nextSeq = (Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0) + 1;
@@ -2995,14 +3033,16 @@ class AzureStorageStore {
           if (entity.payloadBlobKey && entity.payloadBlobKey !== winner.payloadBlobKey) {
             await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
           }
-          return this._decodeInsertedMessage(winner);
+          const recorded = await this._decodeInsertedMessage(winner);
+          return recoverReplyAccounting ? finishReply(recorded) : recorded;
         }
       }
+     if (recoverReplyAccounting) return finishReply(entry);
     } else await this.messagesTable.upsertEntity(entity, 'Replace');
     if (!replaced) await this.mutateSession(sessionId, (latest) => ({ patch: {
       ...(Number.isInteger(latest.messageCount) ? { messageCount: latest.messageCount + 1 } : {}),
-      ...(insertOnly && !hidden && seq > (latest.lastMessagePreviewSeq ?? 0)
-        ? { lastMessagePreview: preview, lastMessagePreviewSeq: seq } : {}),
+     ...(insertOnly && !hidden && seq > (latest.lastMessagePreviewSeq ?? 0)
+       ? { lastMessagePreview: preview, lastMessagePreviewSeq: seq } : {}),
       ...contextPressurePatch(latest, entry),
     } }));
     if (explicitSeq) {

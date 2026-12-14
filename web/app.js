@@ -8412,7 +8412,8 @@
       ['执行节点', node],
       ['实际模型', actual],
       ['请求模型', requested],
-      ['推理策略', policy(meta?.policyMode || meta?.selectedMode)],
+      ['推理策略', meta?.isOneTurnOverride === true && policy(meta.selectedMode)
+        ? `${policy(meta.selectedMode)}（仅本轮）` : policy(meta?.selectedMode || meta?.policyMode)],
       ['请求档位', effortLabel(effort)],
       ['生效档位', effortLabel(reportedEffort) || (meta?.effortFallback ? '已降级，档位未知' : '')],
       ['首字延迟', measured(meta?.ttftMs, 86400000) ? `${meta.ttftMs} ms` : ''],

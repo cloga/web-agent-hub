@@ -45,12 +45,12 @@ async function findStoredAppendReceipt(store, order, append) {
   }
 }
 
-async function persistExecutionReceipt(store, session, hostId, message, persisted = null) {
+async function persistExecutionReceipt(store, session, hostId, message, persisted = null, options) {
   const { sessionId, workOrderRoomId, workOrderId } = session;
   const order = workOrderRoomId && workOrderId && message.turnId
     ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
   const append = findBoundAppend(order, hostId, sessionId, message.turnId);
-  if (!append) return persisted || store.appendMessage(sessionId, message);
+  if (!append) return persisted || store.appendMessage(sessionId, message, options);
   const prior = await findStoredAppendReceipt(store, order, append);
   const receiptId = appendReceiptId(message.turnId);
   if (prior?.messageId === receiptId) return prior;
