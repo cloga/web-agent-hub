@@ -122,12 +122,18 @@ test('PR2-AC2 synthetic clock: 6 concurrent same-domain work orders coalesce int
 
   await store.updateSession(sm.sessionId, { nativeContextNeedsCheckpoint: true });
   let checkpoints = 0;
+  let rotatedBetweenPreviewAndLease = false;
   const runnerCtx = async (session, { prepareCheckpoint = false } = {}) => {
     let runnerSession = session;
     if (prepareCheckpoint) {
       assert.ok(session.superMasterLease?.token, 'Checkpoint preparation must run inside the session lease');
-      checkpoints += 1;
-      runnerSession = await store.updateSession(session.sessionId, { runnerEpoch: 2, nativeContextNeedsCheckpoint: false });
+      if (session.nativeContextNeedsCheckpoint) {
+        checkpoints += 1;
+        runnerSession = await store.updateSession(session.sessionId, { runnerEpoch: 2, nativeContextNeedsCheckpoint: false });
+      }
+    } else if (session.runnerEpoch === 2) {
+      rotatedBetweenPreviewAndLease = true;
+      await store.updateSession(session.sessionId, { runnerEpoch: 3 });
     }
     return {
       runnerSession,
@@ -168,9 +174,11 @@ test('PR2-AC2 synthetic clock: 6 concurrent same-domain work orders coalesce int
   assert.ok(mainBatch, 'All 6 same-repo orders must be in one single wake turn');
   assert.equal(mainBatch.envelope.payload.model, AUTO_WAKE_LOW_RISK_MODEL);
   assert.equal(checkpoints, 1);
-  assert.ok(sent.every(({ envelope }) => envelope.payload.runnerEpoch === 2));
+  assert.equal(rotatedBetweenPreviewAndLease, true);
+  assert.deepEqual(sent.map(({ envelope }) => envelope.payload.runnerEpoch).sort(), [2, 3]);
   assert.ok(sent.every(({ envelope }) => !envelope.payload.nativeContextNeedsCheckpoint));
   const refreshedSm = await store.getSession(sm.sessionId);
+  assert.equal(refreshedSm.runnerEpoch, 3);
   assert.equal(refreshedSm.preferredModel, 'claude-sonnet-4.5', 'Main Super Master model must NEVER be polluted');
 
   // Every individual item is trackable as ENQUEUED
