@@ -90,9 +90,11 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
       ] }) });
       try {
         summary.focus();
+        const currentSecondBatch = card.querySelector('[data-run-id="second"]');
         await app.loadEarlierMessages();
         const page = { open: card.open, same: card === document.querySelector('.sm-collab-card'),
           focus: document.activeElement === summary, batches: card.querySelectorAll('.sm-collab-body').length,
+          sameBatch: currentSecondBatch === card.querySelector('[data-run-id="second"]'),
           fresh: card.textContent.includes('Late reply'), messages: state.messages.length };
         const lastLink = card.querySelector('[data-run-id="second"] .sm-jump-btn');
         lastLink.focus();
@@ -114,7 +116,7 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
         restore();
       }
     })()`);
-    assert.deepEqual(updated, { late: true, answerFocus: true, page: { open: true, same: true, focus: true, batches: 3, fresh: true, messages: 4 },
+    assert.deepEqual(updated, { late: true, answerFocus: true, page: { open: true, same: true, focus: true, batches: 3, sameBatch: true, fresh: true, messages: 4 },
       split: true, merged: true });
     assert.equal(await evaluate(`(() => {
       const card = document.querySelector('.sm-collab-card');

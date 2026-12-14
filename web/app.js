@@ -9885,6 +9885,9 @@
     const nextRows = candidate._collabRuns.map((run, index) => {
       const old = oldBatches.get(run.runId || run);
       const next = nextBatches[index];
+      if (old && old.firstElementChild.textContent !== next.firstElementChild.textContent) {
+        old.firstElementChild.textContent = next.firstElementChild.textContent;
+      }
       const batch = old?.isEqualNode(next) ? old : next;
       if (old && old !== batch && old.contains(active)) {
         restoreFocus = findSuperMasterBatchFocus(old, batch, active) || summary;
@@ -10332,8 +10335,8 @@
       }
     }
 
-    orderedMessages = groupSuperMasterMessages(orderedMessages, state.activeSessionId, state.messages);
     orderedMessages = attachCompletedExecutionTraces(orderedMessages, completedTraces);
+    orderedMessages = groupSuperMasterMessages(orderedMessages, state.activeSessionId, state.messages);
 
     // Group orderedMessages into per-turn bundles so every user prompt and the
     // last reply of each turn can offer a 1-click "复制本轮" troubleshooting copy.
@@ -14933,7 +14936,9 @@
       const top = els.messages.getBoundingClientRect().top;
       const anchor = Array.from(els.messages.children).find((row) => row.dataset.renderKey?.includes(':message:')
         && row.getBoundingClientRect().bottom > top);
-      const offset = anchor?.getBoundingClientRect().top;
+      const anchorBatch = anchor?.firstElementChild?.open && Array.from(anchor.querySelectorAll('.sm-collab-body[data-run-id]'))
+        .find((batch) => batch.getBoundingClientRect().bottom > top);
+      const offset = (anchorBatch || anchor)?.getBoundingClientRect().top;
       const previousTop = els.messages.scrollTop;
       const previousHeight = els.messages.scrollHeight;
       const incoming = data.messages || [];
@@ -14946,8 +14951,11 @@
       state.autoScrollPinned = false;
       renderMessages();
       const restored = anchor && Array.from(els.messages.children).find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
-      els.messages.scrollTop = restored
-        ? els.messages.scrollTop + restored.getBoundingClientRect().top - offset
+      const restoredBatch = anchorBatch && Array.from(els.messages.querySelectorAll('.sm-collab-body[data-run-id]'))
+        .find((batch) => batch.dataset.runId === anchorBatch.dataset.runId && batch.parentElement.open);
+      const target = restoredBatch || (anchorBatch ? null : restored);
+      els.messages.scrollTop = target
+        ? els.messages.scrollTop + target.getBoundingClientRect().top - offset
         : previousTop + els.messages.scrollHeight - previousHeight;
     } catch (error) {
       if (state.activeSessionId === sessionId && state.messagePaging === paging) {
