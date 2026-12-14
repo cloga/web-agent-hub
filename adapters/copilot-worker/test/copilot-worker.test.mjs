@@ -277,12 +277,12 @@ test('runner native context resumes the hub-attested session after restart and n
     async stop() {}
     async resumeSession(id, opts) {
       assert.equal(id, 'native-existing');
-      assert.deepEqual(opts.infiniteSessions, { enabled: true });
+      assert.deepEqual(opts.infiniteSessions, { enabled: true, backgroundCompactionThreshold: 0.81 });
       if (outcome === 'missing') throw new Error('Session not found');
       return this.session();
     }
     async createSession(opts) {
-      assert.deepEqual(opts.infiniteSessions, { enabled: true });
+      assert.deepEqual(opts.infiniteSessions, { enabled: true, backgroundCompactionThreshold: 0.81 });
       initialized++;
       return this.session();
     }
@@ -291,7 +291,10 @@ test('runner native context resumes the hub-attested session after restart and n
         sessionId: 'native-existing',
         rpc: { metadata: { contextInfo: async (params) => {
           assert.equal(params.resolveOutputTokenLimit, false);
-          return { contextInfo: outcome === 'unknown' ? null : { compactionThreshold: 80_000 } };
+          return { contextInfo: outcome === 'unknown' ? null : {
+            compactionThreshold: outcome === 'ignored-config' ? 80_000 : 81_000,
+            promptTokenLimit: 100_000,
+          } };
         } } },
         on(cb) { this.emit = cb; return () => {}; },
         async sendAndWait({ attachments }) {
@@ -314,13 +317,13 @@ test('runner native context resumes the hub-attested session after restart and n
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   const resumed = { ...turn, nativeContextSessionId: 'native-existing' };
   assert.equal((await makeRunner().runTurn(resumed)).nativeContext, true);
-  for (outcome of ['unknown', 'compaction-failed']) {
+  for (outcome of ['unknown', 'ignored-config', 'compaction-failed']) {
     assert.equal((await makeRunner().runTurn(resumed)).nativeContext, undefined);
   }
   outcome = 'missing';
   await assert.rejects(makeRunner().runTurn(resumed), /Session not found/);
   assert.equal(initialized, 1);
-  assert.equal(sent, 4);
+  assert.equal(sent, 5);
 });
 
 test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {

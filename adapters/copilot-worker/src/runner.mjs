@@ -1570,8 +1570,12 @@ export function createCopilotRunner({
           reasonCode: sanitizeTelemetryToken(reasonCode, 64) || 'denied',
         });
       };
+      // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
+      const nativeCompactionRatio = 0.81;
       const sessionOpts = {
-        ...(nativeContextEligible ? { infiniteSessions: { enabled: true } } : {}),
+        ...(nativeContextEligible ? {
+          infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
+        } : {}),
         ...(safeModel ? { model: safeModel } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(scoped ? {
@@ -1923,8 +1927,11 @@ export function createCopilotRunner({
               Math.min(lifecycleTimeoutMs, 2000),
               'SDK context info timed out.',
             );
-            const threshold = contextInfo?.compactionThreshold;
-            nativeContext = Number.isFinite(threshold) && threshold > 0 && !nativeCompactionFailed;
+            const { compactionThreshold, promptTokenLimit } = contextInfo || {};
+            nativeContext = Number.isFinite(promptTokenLimit) && promptTokenLimit > 0
+              && Number.isFinite(compactionThreshold)
+              && Math.abs(compactionThreshold - promptTokenLimit * nativeCompactionRatio) <= 1
+              && !nativeCompactionFailed;
           } catch (error) {
             logger.warn('[copilot-worker] SDK native context could not be verified:', error.message);
           }
