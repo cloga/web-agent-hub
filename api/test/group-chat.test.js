@@ -856,8 +856,46 @@ test('groupChat V1.5: lead orchestration, parallel Fan-In, @all auto-summary, ti
     assert.equal(bFail.jsonBody.handoff, undefined);
 
     // Scenario 4: worker-c never responds -> timeout sweep reconciles expired batch and triggers Lead summary once!
-    const sweepRes = await reconcileAllExpiredRoomBatches(store, Date.now() + 60 * 1000);
-    assert.equal(sweepRes.triggered, 1);
+    const secondRoom = await handleCreateSession(makeReq({
+      headers: { cookie: ownerCookie },
+      body: { kind: 'room', title: 'second expiring room', participants: ['lead-a', 'worker-c'], leadHostId: 'lead-a' },
+    }));
+    assert.equal(secondRoom.status, 201);
+    const secondRoomId = secondRoom.jsonBody.session.sessionId;
+    assert.equal((await handleSubmitTurn(makeReq({
+      headers: { cookie: ownerCookie }, params: { sessionId: secondRoomId }, body: { prompt: '@all timeout' },
+    }))).status, 202);
+    for (const workOrderId of ['wo_fixed_failure', 'wo_still_reconciles']) {
+      await store.createWorkOrder(room.sessionId, {
+        workOrderId, status: 'running', targetHostIds: ['worker-off'],
+        nodes: { 'worker-off': { status: 'running', startedAt: new Date(0).toISOString() } },
+      });
+    }
+    const mutateOrder = store.mutateWorkOrder.bind(store);
+    const errors = [];
+    let failedAttempts = 0;
+    store.mutateWorkOrder = async (roomId, id, ...args) => {
+      if (id === 'wo_fixed_failure') {
+        failedAttempts++;
+        throw new Error('Rejected write: token=synthetic-secret');
+      }
+      return mutateOrder(roomId, id, ...args);
+    };
+    const originalError = console.error;
+    let sweepRes;
+    try {
+      console.error = (...args) => errors.push(args.join(' '));
+      sweepRes = await reconcileAllExpiredRoomBatches(store, Date.now() + 60 * 1000);
+    } finally {
+      console.error = originalError;
+      store.mutateWorkOrder = mutateOrder;
+    }
+    assert.equal(failedAttempts, 1);
+    assert.ok(errors.some((line) => line.includes('wo_fixed_failure') && line.includes('[redacted]')));
+    assert.ok(errors.every((line) => !line.includes('synthetic-secret')));
+    assert.equal((await store.getWorkOrder(room.sessionId, 'wo_still_reconciles')).nodes['worker-off'].status, 'offline');
+    assert.equal(sweepRes.triggered, 2);
+    assert.equal((await store.getSession(secondRoomId)).activeHopChain.phase, 'lead_summary');
     const afterSweep = await store.getSession(room.sessionId);
     assert.equal(afterSweep.activeHopChain.phase, 'lead_summary');
     assert.equal(afterSweep.activeHopChain.activeBatch.tasks[cAllTask.turnId].status, 'timed_out');

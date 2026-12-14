@@ -128,15 +128,18 @@ function incompleteLeadTriagePatch(reason) {
     verificationStatus: LEAD_TRIAGE_INCOMPLETE, verificationAlertPending: false, triageParentHandbackLeaseUntil: 0 };
 }
 
-async function closeIncompleteLeadTriage(store, order, reason) {
-  const result = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
+function closeTriage(store, order, reason, guard = () => true) {
+  return store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
     latest.triageState === LEAD_TRIAGE && latest.verificationStatus === LEAD_TRIAGE
       && latest.triageAttempts === order.triageAttempts && !latest.stoppedAt && !latest.humanResolvedAt
       && !latest.supersededBy && !latest.pendingHumanApproval && !latest.pendingApproval
-      && latest.escalationTier !== 'needs_human_decision'
-      ? { patch: incompleteLeadTriagePatch(reason) } : { abort: true }
+      && latest.escalationTier !== 'needs_human_decision' && guard(latest)
+      ? { patch: incompleteLeadTriagePatch(reason), result: true } : { abort: true }
   ));
-  return result.workOrder;
+}
+
+async function closeIncompleteLeadTriage(store, order, reason) {
+  return (await closeTriage(store, order, reason)).workOrder;
 }
 
 async function resolveLeadTriageParent(store, order) {
@@ -261,17 +264,18 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const hash = createHash('sha256').update(`${roomId}:${workOrderId}:${attempt}`).digest('hex').slice(0, 24);
   const messageId = `m_triage_handback_${hash}`;
   const turnId = `t_triage_handback_${hash}`;
-  const ownsLease = (current) => current?.triageParentHandbackLeaseUntil === leaseUntil && handbackAttempt(current) === attempt;
+  const ownsLease = (current) => pending(current)
+    && current.triageParentHandbackLeaseUntil === leaseUntil && Date.now() < leaseUntil;
   const recordDelivery = () => store.mutateWorkOrder(roomId, workOrderId, (current) => ownsLease(current)
-    && pending(current) && Date.now() < leaseUntil
     ? { patch: { triageParentHandbackAttempt: attempt, triageParentHandbackAt: new Date().toISOString(),
       triageParentHandbackLeaseUntil: 0 }, result: true } : { abort: true });
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
-    if (!ownsLease(current) || !pending(current) || Date.now() >= leaseUntil) return false;
+    if (!ownsLease(current)) return false;
     const resolved = await resolveLeadTriageParent(store, current);
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
-      && await authorizeRunner(resolved, current);
+      && await authorizeRunner(resolved, current)
+      && ownsLease(await store.getWorkOrder(roomId, workOrderId));
   };
   const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
   const { superMasterRunnerPayload } = require('./superMaster');
@@ -282,15 +286,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     const activate = async (trigger) => {
       if (!await authorizeDispatch()) return null;
       await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
-      const saved = await recordDelivery();
-      if (!saved.result) {
-        await store.mutateSession(parent.sessionId, (session) => {
-          const { [turnId]: queued, ...queueActiveTurns } = session.queueActiveTurns || {};
-          const { [turnId]: active, ...superMasterActiveTurns } = session.superMasterActiveTurns || {};
-          return queued || active ? { patch: { queueActiveTurns, superMasterActiveTurns } } : { abort: true };
-        });
-      }
-      return saved;
+      return recordDelivery();
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
     if (existingTrigger && await store.getPendingTurn(parent.hostId, turnId)) return { saved: await activate(existingTrigger) };
@@ -298,7 +294,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     if (!context || !await authorizeDispatch()) return {};
     const { policy, recoveryCandidates, handoverContext, ...runnerContext } = context;
     const current = await store.getWorkOrder(roomId, workOrderId);
-    if (!pending(current) || !ownsLease(current)) return {};
+    if (!ownsLease(current)) return {};
     const trigger = existingTrigger || await store.appendMessage(parent.sessionId, {
       messageId, role: 'system', senderType: 'system', content: '内部自治分诊接管', hidden: true,
       superMasterVerificationMeta: { kind: LEAD_TRIAGE_HANDBACK, roomId, workOrderId, triageAttempts: attempt },
@@ -384,7 +380,23 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   });
   if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) return handback(order);
   if (order.triageState !== LEAD_TRIAGE || order.verificationStatus !== LEAD_TRIAGE) return order;
-  const close = async (reason) => handback(await closeIncompleteLeadTriage(store, order, reason), reason);
+  const { roomId, workOrderId, triageAttempts: attempt } = order;
+  const readOrder = () => store.getWorkOrder(roomId, workOrderId);
+  const pending = (latest) => latest?.triageState === LEAD_TRIAGE && latest.verificationStatus === LEAD_TRIAGE
+    && latest.triageAttempts === attempt && !(latest.triageDeliveredAttempt >= attempt)
+    && !latest.stoppedAt && !latest.humanResolvedAt && !latest.supersededBy
+    && !latest.pendingHumanApproval && !latest.pendingApproval && latest.escalationTier !== 'needs_human_decision';
+  let leaseUntil;
+  const sessionId = `sm_triage_${createHash('sha256').update(`${roomId}:${workOrderId}:${attempt}`).digest('hex').slice(0, 32)}`;
+  const ownsLease = (latest) => pending(latest) && latest.triageWakeSessionId === sessionId
+    && latest.triageWakeLeaseUntil === leaseUntil && Date.now() < leaseUntil;
+  const close = async (reason) => {
+    const closed = await closeTriage(store, order, reason, (latest) => leaseUntil === undefined
+      ? !(Number(latest.triageWakeLeaseUntil) > Date.now())
+      : ownsLease(latest));
+    return closed.result || (leaseUntil === undefined && closed.workOrder?.triageAttempts === attempt
+      && hasLeadTriageHandbackIntent(closed.workOrder)) ? handback(closed.workOrder, reason) : closed.workOrder;
+  };
   if (Date.now() - Date.parse(order.lastTriagedAt) >= TRIAGE_DEADLINE_MS) {
     return close('自治分诊逾时，未收到可核验的排查结果。');
   }
@@ -392,28 +404,27 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   if (!session) return close('工单未绑定拥有分诊授权的有效 Super Master。');
   const accessDenied = '当前 Super Master 无权访问分诊节点或绑定工单。';
   if (!await authorizeRunner(session, order)) return close(accessDenied);
-  const attempt = order.triageAttempts;
-  const sessionId = `sm_triage_${createHash('sha256').update(`${order.roomId}:${order.workOrderId}:${attempt}`).digest('hex').slice(0, 32)}`;
   const turnId = `t_${sessionId}`;
-  const now = Date.now();
-  const claimed = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
-    if (latest.triageState !== LEAD_TRIAGE || latest.triageAttempts !== attempt
-      || latest.stoppedAt || latest.humanResolvedAt || latest.supersededBy || latest.pendingHumanApproval
-      || latest.triageDeliveredAttempt >= attempt || Number(latest.triageWakeLeaseUntil) > now) return { abort: true };
-    return { patch: { triageWakeLeaseUntil: now + 120000, triageWakeSessionId: sessionId }, result: { claimed: true } };
+  const claimed = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
+    const now = Date.now();
+    if (!pending(latest) || Number(latest.triageWakeLeaseUntil) > now) return { abort: true };
+    return { patch: { triageWakeLeaseUntil: now + 120000, triageWakeSessionId: sessionId }, result: true };
   });
-  if (!claimed.result?.claimed) return claimed.workOrder;
+  if (!claimed.result) return claimed.workOrder;
+  leaseUntil = claimed.workOrder.triageWakeLeaseUntil;
   let child = await store.getSession(sessionId);
   if (!child) {
+    const current = await readOrder();
+    if (!ownsLease(current)) return current;
     child = await store.createSession({
       sessionId, hostId: session.hostId, memberId: session.memberId, agentType: session.agentType,
       title: '内部自治排障', isSuperMaster: true, sessionRole: LEAD_TRIAGE_ROLE,
       parentSuperMasterSessionId: session.sessionId, targetWorkOrderId: order.workOrderId,
-      targetWorkOrderRoomId: order.roomId, verificationRunId: sessionId,
+      targetWorkOrderRoomId: order.roomId, verificationRunId: sessionId, ifNotExists: true,
     });
   }
-  const markDelivered = () => store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
-    latest.triageAttempts === attempt && latest.triageWakeLeaseUntil === now + 120000
+  const markDelivered = () => store.mutateWorkOrder(roomId, workOrderId, (latest) => (
+    ownsLease(latest)
       ? { patch: { triageDeliveredAttempt: attempt, triageWakeLeaseUntil: 0 } } : { abort: true }
   ));
   if (child.archivedAt) {
@@ -422,8 +433,20 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   const context = await buildRunnerContext(session);
   if (!context) return close('无法解析拥有分诊授权的 Super Master 成员。');
   const { recoveryCandidates = [], ...runnerContext } = context;
-  const current = claimed.workOrder;
-  if (!await authorizeRunner(child, current)) return close(accessDenied);
+  const authorizeDispatch = async () => {
+    const latest = await readOrder();
+    if (!ownsLease(latest)) return false;
+    const parent = await resolveLeadTriageParent(store, latest);
+    if (parent?.sessionId !== session.sessionId || parent.hostId !== child.hostId
+      || !await authorizeRunner(parent, latest) || !await authorizeRunner(child, latest)) {
+      await close(accessDenied);
+      return false;
+    }
+    return ownsLease(await readOrder());
+  };
+  if (!await authorizeDispatch()) return readOrder();
+  const current = await readOrder();
+  if (!ownsLease(current)) return current;
   const packet = {
     roomId: redact(current.roomId, 100), workOrderId: redact(current.workOrderId, 100),
     reason: redact(current.triageReason, 400),
@@ -437,15 +460,6 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     senderName: 'Super Master Lead Triage', content: JSON.stringify(packet),
     superMasterVerificationMeta: { roomId: order.roomId, workOrderId: order.workOrderId },
   });
-  const authorizeDispatch = async () => {
-    const latest = await store.getWorkOrder(order.roomId, order.workOrderId);
-    if (latest?.triageState !== LEAD_TRIAGE || latest.verificationStatus !== LEAD_TRIAGE
-      || latest.triageAttempts !== attempt || latest.triageWakeSessionId !== sessionId
-      || latest.stoppedAt || latest.humanResolvedAt || latest.supersededBy || latest.pendingHumanApproval) return false;
-    if (await authorizeRunner(child, latest)) return true;
-    await close(accessDenied);
-    return false;
-  };
   const safePacketJson = JSON.stringify(packet).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const triageReasoningEffort = resolveDerivedRoleReasoningEffort('lead_triage', {
     title: order.title,
@@ -468,10 +482,11 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
       '</triage_instructions>',
     ].join('\n'),
   }, { sessionId, turnId, hostId: child.hostId, sessionGroup: sessionGroup(sessionId) });
-  const delivery = await store.getPendingTurn(child.hostId, turnId)
-    || await dispatch(store, child.hostId, envelope, { requireDurability: true, authorizeDispatch });
-  if (delivery?.reason !== 'already_delivered') await markDelivered();
-  return (await store.getWorkOrder(order.roomId, order.workOrderId));
+  const pendingTurn = await store.getPendingTurn(child.hostId, turnId);
+  if (!await authorizeDispatch()) return readOrder();
+  const delivery = pendingTurn || await dispatch(store, child.hostId, envelope, { requireDurability: true, authorizeDispatch });
+  if (delivery?.reason !== 'already_delivered' && await authorizeDispatch()) await markDelivered();
+  return readOrder();
 }
 
 module.exports = {

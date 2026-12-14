@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadMembers } = require('./auth');
+const { redact } = require('./anomalyInbox');
 const {
   EVENT_TYPES,
   buildEnvelope,
@@ -30,6 +31,11 @@ const {
 } = require('./groupChat');
 
 const MAX_LEAD_SUMMARY_FAILOVERS = 2;
+
+function reportSweepFailure(stage, roomId, error, workOrderId = '') {
+  const safe = (value) => redact(value, 200).replace(/\s+/g, ' ');
+  console.error('[room.batch] Sweep item failed.', stage, safe(roomId), safe(workOrderId), safe(error?.message || error));
+}
 
 function resolveLeadSummaryTimeoutMs(batchTimeoutMs = resolveBatchTimeoutMs()) {
   if (process.env.HUB_ROOM_BATCH_TIMEOUT_MS) {
@@ -696,58 +702,69 @@ function createRoomBatchReconciler({
     let workOrdersReconciled = 0;
     if (typeof store.listWorkOrders === 'function') {
       for (const room of rooms) {
-        const wos = await store.listWorkOrders(room.sessionId, 200, { includeAll: true });
+        let wos;
+        try {
+          wos = await store.listWorkOrders(room.sessionId, 200, { includeAll: true });
+        } catch (error) {
+          reportSweepFailure('list-orders', room.sessionId, error);
+          continue;
+        }
         for (const wo of wos) {
           if (!wo || wo.stoppedAt || wo.verificationStatus === 'stopped') continue;
-          if (!hostMap) {
-            ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
-          }
-          const next = wo.status === 'running'
-            ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
-            : wo;
-          if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
-          if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
-            await wakeTriage(store, next);
-            continue;
-          }
-          if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
-            // Only retry handbacks recorded by this flow; legacy rows are scan-only.
-            if (hasLeadTriageHandbackIntent(next) && next.triageParentHandbackLeaseUntil <= nowMs
-              && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')) await wakeTriage(store, next);
-            continue;
-          }
-          if (hasAutonomyExhaustionSignal(next)) {
-            await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
-            continue;
-          }
-          if (next.dispatchedBySuperMasterSessionId) {
-            if (isWorkOrderTimeout(next) && !next.supersededBy
-              && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
-              && next.configSnapshot?.executionMode !== 'readonly'
-              && !(next.appends || []).some((append) => ['running', 'queued'].includes(append.status))) {
+          try {
+            if (!hostMap) {
+              ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
+            }
+            const next = wo.status === 'running'
+              ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
+              : wo;
+            if (!next) continue;
+            if (next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
+            if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
+              await wakeTriage(store, next);
+              continue;
+            }
+            if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+              // Only retry handbacks recorded by this flow; legacy rows are scan-only.
+              if (hasLeadTriageHandbackIntent(next) && next.triageParentHandbackLeaseUntil <= nowMs
+                && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')) await wakeTriage(store, next);
+              continue;
+            }
+            if (hasAutonomyExhaustionSignal(next)) {
               await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
               continue;
             }
-            if (next.verificationAlertPending && next.verificationStatus === 'escalated') {
-              await notifyVerificationEscalation(store, next, sendToGroup);
+            if (next.dispatchedBySuperMasterSessionId) {
+              if (isWorkOrderTimeout(next) && !next.supersededBy
+                && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
+                && next.configSnapshot?.executionMode !== 'readonly'
+                && !(next.appends || []).some((append) => ['running', 'queued'].includes(append.status))) {
+                await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
+                continue;
+              }
+              if (next.verificationAlertPending && next.verificationStatus === 'escalated') {
+                await notifyVerificationEscalation(store, next, sendToGroup);
+              }
+              if (next.verificationReworkPending) {
+                const member = loadMembers().find((m) => m.memberId === room.memberId);
+                if (!member) throw new Error('Verification rework owner is unavailable.');
+                await returnVerifierRework(store, next, {
+                  ok: true, actorType: 'host', member, hostId: next.verifierHostId,
+                  delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: next.verifierHostId,
+                });
+              } else if ((!['running', 'queued', 'retrying'].includes(next.status)
+                && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus))
+                || (next.verificationStatus === 'preparing' && Date.parse(next.verificationLeaseUntil || '') <= nowMs)) {
+                await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
+              } else if (['preparing', 'verifying'].includes(next.verificationStatus)) {
+                await reconcileVerificationRun({
+                  store, workOrder: next, hosts: Array.from(hostMap.values()).map((h) => ({ ...h, online: isHostOnline(h, nowMs) })),
+                  send: sendToGroup, nowMs, wakeTriage: (order) => wakeTriage(store, order),
+                });
+              }
             }
-            if (next.verificationReworkPending) {
-              const member = loadMembers().find((m) => m.memberId === room.memberId);
-              if (!member) throw new Error('Verification rework owner is unavailable.');
-              await returnVerifierRework(store, next, {
-                ok: true, actorType: 'host', member, hostId: next.verifierHostId,
-                delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: next.verifierHostId,
-              });
-            } else if ((!['running', 'queued', 'retrying'].includes(next.status)
-              && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus))
-              || (next.verificationStatus === 'preparing' && Date.parse(next.verificationLeaseUntil || '') <= nowMs)) {
-              await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
-            } else if (['preparing', 'verifying'].includes(next.verificationStatus)) {
-              await reconcileVerificationRun({
-                store, workOrder: next, hosts: Array.from(hostMap.values()).map((h) => ({ ...h, online: isHostOnline(h, nowMs) })),
-                send: sendToGroup, nowMs, wakeTriage: (order) => wakeTriage(store, order),
-              });
-            }
+          } catch (error) {
+            reportSweepFailure('work-order', room.sessionId, error, wo.workOrderId);
           }
         }
       }
@@ -765,8 +782,11 @@ function createRoomBatchReconciler({
     }
     let triggered = 0;
     for (const s of expired) {
-      const res = await reconcileRoomBatchTimeout(store, s, { hostMap, nodeMap, nowMs }).catch(() => null);
-      if (res) triggered += 1;
+      try {
+        if (await reconcileRoomBatchTimeout(store, s, { hostMap, nodeMap, nowMs })) triggered += 1;
+      } catch (error) {
+        reportSweepFailure('room-batch', s.sessionId, error);
+      }
     }
     return {
       swept: allSessions.length,

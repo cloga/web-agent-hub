@@ -39,3 +39,17 @@ Keep the internal queue and human decision projection separate.
 The regression tests enforce the allowlist, directory proof, replay/concurrency
 ownership and the absence of an action card for internal triage. An external
 orchestrator, new table, and generic failure-to-alert fallback are out of scope.
+
+### Sweep and lease recovery (2026-12-14)
+
+Following [Azure Retry](https://learn.microsoft.com/en-us/azure/architecture/patterns/retry),
+the sweep attempts each order or expired room once per pass: a failed item is
+logged with redaction, and the next scheduled pass can retry against durable
+state. Do not retry potentially side-effecting callbacks in the current pass.
+Use the existing
+[Azure Table `If-Match` mutation](https://learn.microsoft.com/en-us/rest/api/storageservices/update-entity2)
+to fence the triage attempt and lease expiry. Verify live ownership again after
+ACL checks and before dispatch, and require it in the delivery/close mutation.
+Replacement workers reuse the same child and turn IDs. `group-chat.test.js`
+injects a fixed write failure before two expired rooms; `lead-triage.test.js`
+checks takeover without stale authorization or receipt writes.

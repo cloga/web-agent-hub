@@ -116,6 +116,50 @@ test('concurrent callbacks enqueue one hidden Super Master turn, without a paren
   assert.equal((await store.listMessages(owner.sessionId, 10)).length, 0);
 });
 
+test('only the replacement lease can authorize dispatch or record delivery', async (t) => {
+  const store = new MemoryStore();
+  const owner = await store.createSession({
+    sessionId: 'sm', hostId: 'host', memberId: 'owner', isSuperMaster: true,
+  });
+  const order = await store.createWorkOrder(owner.sessionId, {
+    workOrderId: 'wo_lease', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
+  });
+  const { workOrder } = await recordLeadTriage(store, order, { failureKey: 'lease', reason: 'Retry triage.' });
+  const clock = t.mock.method(Date, 'now', () => Date.parse(workOrder.lastTriagedAt));
+  const start = Date.now();
+  const dispatches = [];
+  function wake(label) {
+    const entered = Promise.withResolvers();
+    const proceed = Promise.withResolvers();
+    const result = wakeLeadTriage({
+      store, order: workOrder, buildRunnerContext: async () => ({}), authorizeRunner: async () => true,
+      dispatch: async (storage, hostId, envelope, { authorizeDispatch }) => {
+        entered.resolve();
+        await proceed.promise;
+        if (!await authorizeDispatch()) return { sent: false, reason: 'already_delivered' };
+        dispatches.push(label);
+        await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+      },
+    });
+    return { entered: Promise.race([entered.promise, result]), proceed, result };
+  }
+  const a = wake('A');
+  await a.entered;
+  clock.mock.mockImplementation(() => start + 120001);
+  const b = wake('B');
+  await b.entered;
+  const replacement = await store.getWorkOrder(owner.sessionId, order.workOrderId);
+  a.proceed.resolve();
+  await a.result;
+  const current = await store.getWorkOrder(owner.sessionId, order.workOrderId);
+  b.proceed.resolve();
+  await b.result;
+  assert.deepEqual(dispatches, ['B']);
+  assert.equal(current.triageWakeLeaseUntil, replacement.triageWakeLeaseUntil);
+  assert.equal(current.triageDeliveredAttempt || 0, 0);
+  assert.equal((await store.getWorkOrder(owner.sessionId, order.workOrderId)).triageDeliveredAttempt, 1);
+});
+
 test('ownerless or expired triage closes without reporting active work or raising an alert', async () => {
   const store = new MemoryStore();
   for (const [roomId, now] of [['room', new Date().toISOString()], ['expired', new Date(0).toISOString()]]) {
