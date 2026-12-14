@@ -20,6 +20,7 @@ const {
   latestDeliveryAppend,
   pendingAppendEvidence,
 } = require('./workOrders');
+const { evaluateTrustedCriticEvidenceReuse } = require('./criticAcceptance');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
@@ -128,6 +129,7 @@ function buildVerifierSystemPrompt(policy = null, memoryBlock = '', { verificati
     ...(verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE ? [
       '4. Unified Pre-Merge Single Review (hub_unified_premerge): perform ONE combined independent readonly Critic + DoD review on the PR head SHA before merge (base..headSha, or verified priorReviewedSha..headSha + prior rejection items on rework). Grade concrete findings with P0/P1/P2: any P0/P1 MUST reject; advisory-only P2 neither blocks by itself nor auto-approves. Never merge the PR yourself; upon verified PASS, the Hub triggers deterministic zero-LLM host merge (or routes L3 to the Decision Inbox).',
     ] : []),
+    `${verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE ? '5' : '4'}. Severity & evidence reuse: P0/P1 substantive or gate defects must block (never downgrade explicit requirements or gate failures to P2); pure advisory P2 notes must not hard-block. Reusable trusted Critic evidence is supporting input only (never auto-approve); re-verify uncovered scope, conflicts, or high-risk changes independently.`,
     '',
     '[Lossless Refactor & Bounded Pivot Protocol]',
     LOSSLESS_INTERNAL_REFACTOR_POLICY,
@@ -361,11 +363,25 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
   const config = workOrder.configSnapshot || {};
   const appendEvidence = pendingAppendEvidence(workOrder);
   const reviewScope = resolveIncrementalReviewBaseline(workOrder, precheck.headSha, { isAncestor });
+  const criticEvidenceReuse = workOrder.trustedCriticEvidence
+    ? evaluateTrustedCriticEvidenceReuse({
+      workOrder: { ...workOrder, verificationPrecheck: precheck },
+      candidateEvidence: workOrder.trustedCriticEvidence,
+      currentHeadSha: precheck.headSha,
+      changedFiles: workOrder.changedFiles || precheck.detectedAnchors.files,
+      riskTier: workOrder.riskTier || 'L2',
+    })
+    : null;
   return {
     workOrderId: workOrder.workOrderId, roomId: workOrder.roomId,
     ...(workOrder.verificationStrategy ? { verificationStrategy: workOrder.verificationStrategy } : {}),
     title: workOrder.title || '', objective: String(workOrder.prompt || '').slice(0, 6000),
     ...(appendEvidence.length ? { appendEvidence } : {}),
+    ...(criticEvidenceReuse ? { criticEvidenceReuse } : {}),
+    ...(workOrder.progressAwareness ? { progressAwareness: {
+      count: workOrder.progressAwareness.count, maxCount: workOrder.progressAwareness.maxCount,
+      noProgressCount: workOrder.progressAwareness.noProgressCount,
+    } } : {}),
     acceptanceCriteria: (workOrder.acceptanceCriteria || []).slice(0, 20).map((criterion) => String(criterion).slice(0, 1000)),
     projectRepo: (config.projectRepo && config.projectRepo.repo) || '',
     baselineCommit: config.baselineCommit || '', baselineRef: config.baselineRef || '',

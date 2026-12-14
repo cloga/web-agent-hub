@@ -5,6 +5,7 @@ const {
 } = require('../lib/workOrderAppendLifecycle');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy } = require('../lib/hostCapacity');
+const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
 const { redact } = require('../lib/anomalyInbox');
@@ -1471,6 +1472,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   } else if (!isRoom && session.workOrderId && session.workOrderRoomId) {
     message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
+      ...(body.deliveryState ? { deliveryState: body.deliveryState } : {}),
+      ...(body.executionState ? { executionState: body.executionState } : {}),
+      ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
+      ...(body.eventId ? { eventId: body.eventId } : {}),
     }, persistedMessage);
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
@@ -2112,7 +2117,13 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         const node = nodes[hostAuth.hostId];
         if (!node) return { abort: true };
         const matched = findBoundAppend(latest, hostAuth.hostId, sessionId, body.turnId);
-        if (matched) return settleAppend(latest, matched, message, hostAuth.hostId, sessionId);
+        if (matched) return settleAppend(latest, matched, {
+          ...message,
+          ...(body.deliveryState ? { deliveryState: body.deliveryState } : {}),
+          ...(body.executionState ? { executionState: body.executionState } : {}),
+          ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
+          ...(body.eventId ? { eventId: body.eventId } : {}),
+        }, hostAuth.hostId, sessionId);
 
         if (node.execSessionId !== sessionId || (body.turnId && node.turnId && node.turnId !== body.turnId)) {
           return { abort: true };
@@ -2123,6 +2134,28 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         if (node.status !== WORK_ORDER_NODE_STATUSES.RUNNING && !canHealOffline) {
           return { abort: true };
         }
+        const trustedState = classifyTrustedDeliveryState(body, {
+          nowMs: Date.now(),
+          priorWaitState: node.backgroundWait || null,
+          seenEventIds: node.seenDeliveryEventIds || [],
+        });
+        if (trustedState.phase === 'in_flight') {
+          if (trustedState.isDuplicate) return { abort: true };
+          nodes[hostAuth.hostId] = {
+            ...node,
+            status: WORK_ORDER_NODE_STATUSES.RUNNING,
+            deliveryPhase: 'in_flight',
+            backgroundWait: trustedState.backgroundWait,
+            seenDeliveryEventIds: trustedState.seenEventIds,
+            effectiveModel: body.effectiveModel ? String(body.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
+          };
+          const targetIds = Array.isArray(latest.targetHostIds) ? latest.targetHostIds : Object.keys(nodes);
+          return {
+            patch: { nodes, status: deriveWorkOrderStatus(nodes, targetIds, latest.appends || []) },
+            result: { shouldPostSummary: false, inFlightWait: true },
+          };
+        }
+        if (trustedState.isDuplicate) return { abort: true };
 
         const appends = Array.isArray(latest.appends) ? [...latest.appends] : [];
         const nextQueuedIdx = appends.findIndex((a) => a && a.status === WORK_ORDER_APPEND_STATUSES.QUEUED
@@ -2136,17 +2169,23 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         }
         const promotedAppend = nextQueuedIdx >= 0 ? appends[nextQueuedIdx] : null;
         const legacyPromotion = promotedAppend && !promotedAppend.execSessionId;
+        const waitExpired = trustedState.reason === 'background_wait_deadline_exceeded';
+        const resolvedNodeStatus = waitExpired ? WORK_ORDER_NODE_STATUSES.TIMED_OUT : terminalNodeStatus;
+        const resolvedNodeError = waitExpired ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。' : terminalError;
         const nextNode = {
           ...node,
           status: legacyPromotion
             ? WORK_ORDER_NODE_STATUSES.RUNNING
-            : terminalNodeStatus,
+            : resolvedNodeStatus,
+          deliveryPhase: trustedState.phase,
+          backgroundWait: null,
+          seenDeliveryEventIds: trustedState.seenEventIds,
           turnId: legacyPromotion ? promotedAppend.turnId : node.turnId,
           activeAppendId: legacyPromotion ? promotedAppend.appendId : '',
           completedAt: nowIso,
           effectiveModel: body.effectiveModel ? String(body.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
-          resultPreview: isFailureReply ? '' : content.trim().slice(0, 2400),
-          error: terminalError,
+          resultPreview: (isFailureReply || waitExpired) ? '' : content.trim().slice(0, 2400),
+          error: resolvedNodeError,
         };
         nodes[hostAuth.hostId] = nextNode;
         const targetIds = Array.isArray(latest.targetHostIds) ? latest.targetHostIds : Object.keys(nodes);
@@ -3803,11 +3842,15 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
     const { hostId, sessionId } = appendTarget(workOrder, append);
     if (!hostId || !sessionId || !append.turnId) continue;
     const receipt = await findStoredAppendReceipt(store, workOrder, append);
-    const offline = append.execSessionId && isHostOfflineBeyondGrace(hostMap.get(hostId), append.startedAt || append.createdAt, nowMs, graceMs);
-    if (!receipt && !offline) continue;
+    const waitExpired = Boolean(append.backgroundWait?.deadlineAt && nowMs >= Date.parse(append.backgroundWait.deadlineAt));
+    const livenessAnchor = append.backgroundWait?.lastHeartbeatAt || append.backgroundWait?.startedAt || append.startedAt || append.createdAt;
+    const offline = append.execSessionId && isHostOfflineBeyondGrace(hostMap.get(hostId), livenessAnchor, nowMs, graceMs);
+    if (!receipt && !offline && !waitExpired) continue;
     const result = await handleAppendMessage({ params: { sessionId }, json: async () => receipt || {
       turnId: append.turnId, role: 'system', status: 'failed',
-      content: `宿主机离线（超过 ${formatOfflineGraceDuration(graceMs)} 无心跳）`,
+      content: waitExpired
+        ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。'
+        : `宿主机离线（超过 ${formatOfflineGraceDuration(graceMs)} 无心跳）`,
     } }, {
       authenticatedHost: { hostId }, persistedMessage: receipt, store,
     });
@@ -3819,10 +3862,12 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   const runningEntries = Object.entries(nodes).filter(([, n]) => n && n.status === WORK_ORDER_NODE_STATUSES.RUNNING);
   if (runningEntries.length === 0) return workOrder;
 
-  const hasOffline = runningEntries.some(([hid, n]) => (
-    isHostOfflineBeyondGrace(hostMap.get(hid) || null, n.startedAt, nowMs, graceMs)
-  ));
-  if (!hasOffline) return workOrder;
+  const needsRecovery = runningEntries.some(([hid, n]) => {
+    const waitExpired = Boolean(n.backgroundWait?.deadlineAt && nowMs >= Date.parse(n.backgroundWait.deadlineAt));
+    const livenessAnchor = n.backgroundWait?.lastHeartbeatAt || n.backgroundWait?.startedAt || n.startedAt;
+    return waitExpired || isHostOfflineBeyondGrace(hostMap.get(hid) || null, livenessAnchor, nowMs, graceMs);
+  });
+  if (!needsRecovery) return workOrder;
 
   const nowIso = new Date(nowMs).toISOString();
   const graceLabel = formatOfflineGraceDuration(graceMs);
@@ -3831,11 +3876,17 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
     const markedOffline = [];
     for (const [hid, n] of Object.entries(latestNodes)) {
       if (!n || n.status !== WORK_ORDER_NODE_STATUSES.RUNNING) continue;
-      if (isHostOfflineBeyondGrace(hostMap.get(hid) || null, n.startedAt, nowMs, graceMs)) {
+      const waitExpired = Boolean(n.backgroundWait?.deadlineAt && nowMs >= Date.parse(n.backgroundWait.deadlineAt));
+      const livenessAnchor = n.backgroundWait?.lastHeartbeatAt || n.backgroundWait?.startedAt || n.startedAt;
+      if (waitExpired || isHostOfflineBeyondGrace(hostMap.get(hid) || null, livenessAnchor, nowMs, graceMs)) {
         latestNodes[hid] = {
           ...n,
-          status: WORK_ORDER_NODE_STATUSES.OFFLINE,
-          error: `宿主机离线（超过 ${graceLabel} 无心跳）`,
+          status: waitExpired ? WORK_ORDER_NODE_STATUSES.TIMED_OUT : WORK_ORDER_NODE_STATUSES.OFFLINE,
+          deliveryPhase: 'failed_or_timed_out',
+          backgroundWait: null,
+          error: waitExpired
+            ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。'
+            : `宿主机离线（超过 ${graceLabel} 无心跳）`,
           completedAt: nowIso,
         };
         markedOffline.push({ hostId: hid, turnId: n.turnId || '', execSessionId: n.execSessionId || '' });

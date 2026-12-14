@@ -1,0 +1,34 @@
+# Wave 2: Prevent Premature Acceptance, Severity-Based & Progress-Aware Critic Feedback
+
+- **verified_at**: 2026-12-14
+- **related_assets**: `api/src/lib/criticAcceptance.js`, `api/src/lib/workOrderAppendLifecycle.js`, `api/src/functions/sessions.js`, `api/src/lib/superMasterVerificationHandlers.js`, `api/src/lib/superMasterVerifier.js`, `api/test/critic-severity-progress.test.js`
+
+## 1. Verified Official Contracts
+
+1. **[GitHub REST API — Check Runs](https://docs.github.com/en/rest/checks/runs)**: Separates execution lifecycle `status` (`queued` | `in_progress` | `completed`) from terminal `conclusion` (`success`, `failure`, `timed_out`, `cancelled`) and binds outcomes to a specific `head_sha`.
+2. **[GitHub Pull Request Reviews](https://docs.github.com/en/pull-requests/reference/pull-request-reviews)**: Distinguishes non-blocking `Comment` (advisory suggestions) from blocking `Request changes` and `Approve`; advisory feedback never blocks merge and never auto-approves.
+3. **[Temporal Activity Failure Detection](https://docs.temporal.io/encyclopedia/detecting-activity-failures)**: Separates liveness heartbeats (`Activity Heartbeat` + `Heartbeat Timeout`) from total execution caps (`Schedule-To-Close Timeout`), preventing both premature failure on healthy waits and infinite stalling via unlimited heartbeats.
+
+## 2. Adopted Executable Guardrails
+
+1. **Trusted delivery state (`in_flight` / `has_result` / `failed_or_timed_out`)**:
+   - Only authenticated host structured payloads (`deliveryState: 'in_flight'` + `backgroundWait: { kind, ref, status }`) keep a node/append in `running` without triggering premature verification; prose-only "waiting for CI/Critic" claims are ignored and treated as terminal `has_result`.
+   - `persistExecutionReceipt` skips `insertOnly` terminal append receipt persistence for `in_flight` wait heartbeats so #59 append reconciliation never mistakes a wait heartbeat for terminal completion.
+   - `backgroundWait.deadlineAt` is anchored at the first `in_flight` event (default 30 min, configurable via `HUB_WORK_ORDER_WAIT_MAX_MS`) and never extended by subsequent heartbeats; `reconcileWorkOrderLiveness` recovers both absolute deadline expiry (`timed_out`) and host disconnect beyond offline grace (`offline`).
+   - Duplicate `eventId` payloads are idempotent no-ops; `verify_task` while `in_flight` fails closed (`409 DELIVERY_IN_FLIGHT`) without deducting `verificationAttempts`.
+2. **Critic severity grading (`P0` / `P1` / `P2`)**:
+   - `P0` and `P1` substantive/gate defects always block `verified` (`409 CRITIC_BLOCKING_SEVERITY`) and consume rejection budget on `rejected`.
+   - Pure advisory `P2` findings never hard-block (`409 ADVISORY_P2_NON_BLOCKING` on `rejected`, zero rejection budget spent, never auto-approved) and are preserved as `verificationAdvisoryFindings` alongside `verified`.
+   - Explicit acceptance criteria (`explicitRequirement: true`) and gate/CI/test/security/ACL failures are mechanically upgraded and **never** downgraded to `P2`.
+3. **Progress-aware budget (cap 5) vs strict rejection & single pivot**:
+   - `MAX_VERIFICATION_REJECTIONS = 2` and the single `boundedPivot` contract remain untouched.
+   - Non-rejection `in_progress` checkpoints (`MAX_PROGRESS_CHECKPOINTS = 5`) require a new objective evidence fingerprint (`headSha` / `runId` / `prNumber` / `artifactDigest`), deduplicate `eventId`, reject no-progress (`409 NO_OBJECTIVE_PROGRESS`) and exhaustion (`409 PROGRESS_BUDGET_EXHAUSTED`), and never trigger rework.
+4. **Trusted Critic evidence reuse**:
+   - `evaluateTrustedCriticEvidenceReuse` requires trusted isolated readonly `PASS`, exact `headSha`, matching `criteriaDigest`, full `changedFiles` scope coverage, zero conflicting findings/blockers, and non-L3/non-protected paths. Even when reusable, `autoApprove` is always `false` and `requiresIndependentAcceptance` is always `true`.
+
+## 3. Executable Regression Command
+
+```bash
+node api/test/critic-severity-progress.test.js
+npm run verify:fast
+```
