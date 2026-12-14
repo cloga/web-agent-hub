@@ -871,10 +871,6 @@ function normalizeControlPlaneTelemetry(raw) {
   for (const key of ['sdkAvailable', 'readonlyCapable', 'scopedTools']) {
     if (typeof raw[key] === 'boolean') telemetry[key] = raw[key];
   }
-  if (typeof raw.unifiedPremerge === 'boolean') telemetry.unifiedPremerge = raw.unifiedPremerge;
-  if (Number.isSafeInteger(raw.unifiedPremergeContractVersion) && raw.unifiedPremergeContractVersion >= 1) {
-    telemetry.unifiedPremergeContractVersion = raw.unifiedPremergeContractVersion;
-  }
   const budget = raw.skillBudget;
   if (budget && [budget.totalSkills, budget.totalChars, budget.budgetChars].every((value) => Number.isSafeInteger(value) && value >= 0)
     && typeof budget.exceeded === 'boolean') {

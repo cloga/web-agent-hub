@@ -3,7 +3,6 @@
 const crypto = require('node:crypto');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
 const {
-  authenticateHostRequestAsync,
   canMemberAccessAgentNode,
   canMemberAccessSession,
   loadMembers,
@@ -43,18 +42,15 @@ const {
 const {
   VERIFIER_ROLE,
   normalizeFullSha,
-  isUnifiedPremergeOrder,
-  normalizePrReadyEvidence,
-  evaluatePremergeFindings,
   startIsolatedVerification,
   notifyVerificationEscalation,
   archiveVerifierSession,
-  dispatchHostPrMerge,
-  recordHostPrMergeResult,
 } = require('./superMasterVerifier');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
+const { PREMERGE, bindCriticReview, premergeFallback, awaitingPremergeApproval } = require('./workOrderPremerge');
+const { advancePremerge } = require('./workOrderPremergeControl');
 const { matchesSerialSource, serialDeliveryParts, serialSource } = require('./workOrderSerialVerification');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
@@ -268,6 +264,11 @@ function createSuperMasterVerificationHandlers({
     if (opts.preparationGuard && !opts.preparationGuard(workOrder)) return { workOrder };
     if (!workOrder || workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
     if (workOrder.verificationStatus === 'verified') return null;
+    if (workOrder.verificationStatus === 'premerge_reviewed') return { workOrder: await advancePremerge(store, workOrder) };
+    if (awaitingPremergeApproval(workOrder)) {
+      workOrder = await advancePremerge(store, workOrder);
+      if (awaitingPremergeApproval(workOrder)) return { workOrder };
+    }
     if (hasAutonomyExhaustionSignal(workOrder)) {
       return { workOrder: await routeTriage(store, workOrder, 'autonomy-exhaustion',
         '前置自治恢复预算已用完，需排查或改派。', hasAutonomyExhaustionSignal,
@@ -877,6 +878,11 @@ function createSuperMasterVerificationHandlers({
           error: '交付仍处于受信任的后台等待（in_flight）状态，不触发过早验收且不扣减拒绝预算。',
         } } };
       }
+      const candidate = latest.verificationStrategy === PREMERGE && latest.premergeVerification;
+      if (candidate && !actor.verifierSession) {
+        return { abort: true, result: { strictGate: { allowed: false, status: 409,
+          code: 'ISOLATED_PREMERGE_REVIEW_REQUIRED', error: 'Only the current isolated verifier can review this PR delivery.' } } };
+      }
       const bindingCheck = validateDeliveryBindingMatch({
         workOrder: latest,
         body,
@@ -910,31 +916,22 @@ function createSuperMasterVerificationHandlers({
       if (!strictGate.allowed && (rawVerdict !== 'escalated' || strictGate.code === 'INTERNAL_DESIGN_REWORK_REQUIRED')) {
         return { abort: true, result: { strictGate } };
       }
-      const unifiedOrder = isUnifiedPremergeOrder(latest);
-      const findingSummary = unifiedOrder ? evaluatePremergeFindings({ findings: body.findings, evidence }) : null;
-      if (unifiedOrder && rawVerdict === 'verified' && findingSummary?.hasBlockingFindings) {
-        return {
-          abort: true,
-          result: {
-            strictGate: {
-              allowed: false,
-              status: 409,
-              code: 'PREMERGE_BLOCKING_FINDINGS',
-              error: `Unified pre-merge review cannot verify with blocking findings (P0=${findingSummary.counts.P0}, P1=${findingSummary.counts.P1}); reject for rework instead.`,
-            },
-          },
-        };
-      }
       const staleRun = staleIsolatedRun(latest);
       if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
+      const criticReview = candidate ? bindCriticReview(latest, body.criticReview, actor.verifierSession) : null;
+      if (candidate && rawVerdict === 'verified' && !criticReview) {
+        return { patch: premergeFallback('missing_exact_isolated_critic_verdict'),
+          result: { applied: true, effectiveVerdict: 'pending_verification', nextAttempts: latest.verificationAttempts || 0 } };
+      }
+      const reviewVerdict = criticReview?.verdict === 'BLOCK' && rawVerdict === 'verified' ? 'rejected' : rawVerdict;
       const prevAttempts = Number(latest.verificationAttempts || 0);
       let nextAttempts = prevAttempts;
-      let effectiveVerdict = rawVerdict;
+      let effectiveVerdict = reviewVerdict;
       let escalatedByCircuitBreaker = false;
-      const internalDesignReview = rawVerdict === 'rejected' ? readInternalDesignReview(evidence) : null;
+      const internalDesignReview = reviewVerdict === 'rejected' ? readInternalDesignReview(evidence) : null;
       let boundedPivot = false;
       let rootPivot = latest.boundedPivot;
-      if (rawVerdict === 'rejected' && internalDesignReview) {
+      if (reviewVerdict === 'rejected' && internalDesignReview) {
         let root;
         try { root = await loadBoundedPivotRoot(store, latest); } catch (error) {
           console.warn('[super-master] Verification pivot lineage unavailable', error.message);
@@ -971,7 +968,7 @@ function createSuperMasterVerificationHandlers({
           } else rootPivot = pivot;
         }
       }
-      if (rawVerdict === 'rejected') {
+      if (reviewVerdict === 'rejected') {
         nextAttempts = prevAttempts + 1;
         if (nextAttempts >= MAX_VERIFICATION_REJECTIONS && !boundedPivot) {
           effectiveVerdict = 'escalated';
@@ -1002,47 +999,29 @@ function createSuperMasterVerificationHandlers({
         effectiveVerdict = routing.verificationStatus;
       } else if (effectiveVerdict === 'verified') {
         routing = { triageState: '', triageReason: '', escalationTier: '' };
+        if (criticReview) {
+          routing.premergeReview = criticReview;
+          if (candidate.riskTier === 'L3') {
+            effectiveVerdict = 'escalated';
+            Object.assign(routing, humanDecisionPatch({ blockerCategory: 'l3_human_approval',
+              whyNotSelfHealable: 'Owner approval is required for this exact reviewed PR head.' }),
+            { pendingHumanApproval: true });
+          } else {
+            effectiveVerdict = 'premerge_reviewed';
+          }
+        }
       }
       if (isStaleSerialTrigger(latest)) {
         return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
       }
       const reviewedSha = normalizeFullSha(latest.headSha || latest.verificationPrecheck?.headSha || '');
-      const prReady = unifiedOrder ? (latest.verificationPrecheck?.prReady || normalizePrReadyEvidence(latest)) : null;
-      const unifiedNeedsL3Approval = Boolean(
-        unifiedOrder && effectiveVerdict === 'verified' && prReady
-        && (prReady.riskTier === 'L3' || prReady.requiresHumanApproval === true
-          || latest.pendingHumanApproval === true || latest.pendingApproval === true)
-        && !(latest.humanApprovedAt && normalizeFullSha(latest.approvedHeadSha) === reviewedSha && reviewedSha),
-      );
-      if (unifiedNeedsL3Approval) {
-        effectiveVerdict = 'escalated';
-        routing = {
-          ...humanDecisionPatch({ blockerCategory: 'l3_human_approval' }),
-          pendingHumanApproval: true,
-          pendingApproval: true,
-        };
-      }
-      const unifiedMergeState = unifiedOrder && rawVerdict === 'verified' && prReady && reviewedSha
-        ? {
-          status: unifiedNeedsL3Approval ? 'awaiting_l3_approval' : 'merge_eligible',
-          repo: prReady.repo || '',
-          prNumber: prReady.prNumber || 0,
-          prUrl: prReady.prUrl || '',
-          headSha: reviewedSha,
-          reviewedHeadSha: reviewedSha,
-          reviewerVerified: Boolean(actor.verifierSession),
-          riskTier: prReady.riskTier || '',
-          ...(findingSummary ? { findingCounts: findingSummary.counts, advisoryOnlyP2: findingSummary.advisoryOnlyP2 } : {}),
-          updatedAt: nowIso,
-        }
-        : null;
       return {
         patch: {
           verificationStatus: effectiveVerdict,
           verificationAlertPending: effectiveVerdict === 'escalated',
           verificationEvidence: evidence,
           verificationAttempts: nextAttempts,
-          escalationMeta: unifiedNeedsL3Approval ? { blockerCategory: 'l3_human_approval' } : null,
+          escalationMeta: null,
           ...routing,
           verifiedAt: nowIso,
           ...(verifyEventId ? { verificationEventIds: [...(latest.verificationEventIds || []), verifyEventId].slice(-32) } : {}),
@@ -1052,10 +1031,9 @@ function createSuperMasterVerificationHandlers({
             : {}),
           verificationSerialRework: serialTrigger && effectiveVerdict === 'rejected'
             ? { sourceMessageId: serialTrigger.messageId, turnId: latest.verificationSerial.turnId } : null,
-          ...(effectiveVerdict === 'verified' && !unifiedNeedsL3Approval ? { acceptedDelivery: verifiedDelivery({
+          ...(effectiveVerdict === 'verified' ? { acceptedDelivery: verifiedDelivery({
             ...latest, verificationStatus: 'verified', verificationEvidence: evidence, verifiedAt: nowIso,
           }) } : {}),
-          ...(unifiedMergeState ? { mergeState: unifiedMergeState } : {}),
           ...(rootPivot ? { boundedPivot: rootPivot } : {}),
           ...(actor.verifierSession && effectiveVerdict === 'rejected' ? {
             verificationReworkPending: true, verificationReworkRunId: latest.verificationRunId,
@@ -1066,16 +1044,14 @@ function createSuperMasterVerificationHandlers({
               : evidence,
           } : {}),
           verificationHistory: [...(latest.verificationHistory || []), {
-            verdict: unifiedNeedsL3Approval ? 'verified' : effectiveVerdict,
-            evidence: evidence.slice(0, 600), attempt: nextAttempts,
+            verdict: effectiveVerdict, evidence: evidence.slice(0, 600), attempt: nextAttempts,
             verificationRunId: latest.verificationRunId || '', at: nowIso,
             isolatedVerifier: Boolean(actor.verifierSession),
             ...(reviewedSha ? { reviewedSha } : {}),
-            ...(findingSummary ? { findingCounts: findingSummary.counts } : {}),
-            ...(unifiedNeedsL3Approval ? { awaitingL3Approval: true } : {}),
             ...(latest.headSha || latest.verificationPrecheck?.headSha ? { headSha: latest.headSha || latest.verificationPrecheck.headSha } : {}),
             ...(severityEval.effectiveSeverity ? { effectiveSeverity: severityEval.effectiveSeverity } : {}),
             ...(severityEval.advisoryFindings.length > 0 ? { advisoryFindings: severityEval.advisoryFindings } : {}),
+            ...(criticReview ? { premergeCritic: criticReview } : {}),
             ...(internalDesignReview ? { internalDesignReview } : {}),
             ...(boundedPivot ? { boundedPivot: true } : {}),
           }].slice(-4),
@@ -1085,7 +1061,6 @@ function createSuperMasterVerificationHandlers({
           effectiveVerdict,
           nextAttempts,
           escalatedByCircuitBreaker,
-          unifiedMergeEligible: Boolean(unifiedMergeState && unifiedMergeState.status === 'merge_eligible' && unifiedMergeState.reviewerVerified === true),
         },
       };
     });
@@ -1107,22 +1082,12 @@ function createSuperMasterVerificationHandlers({
       await store.updateSession(actor.verifierSession.sessionId, { archivedAt: nowIso, hidden: true });
       await store.deletePendingTurnsForSession(actor.verifierSession.hostId, actor.verifierSession.sessionId);
     }
+    if (verifyResult.applied && verifyResult.effectiveVerdict === 'premerge_reviewed') {
+      updatedWo = await advancePremerge(store, updatedWo);
+      verifyResult.effectiveVerdict = updatedWo.verificationStatus;
+    }
     if (verifyResult.applied && verifyResult.effectiveVerdict === 'escalated') {
       await notifyVerificationEscalation(store, updatedWo, sendToGroup);
-    }
-    let mergeDispatch = null;
-    if (verifyResult.applied && verifyResult.unifiedMergeEligible && verifyResult.effectiveVerdict === 'verified') {
-      const { hostMap, nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
-      const accessibleHosts = Array.from(hostMap.values())
-        .filter((h) => canMemberAccessAgentNode(actor.member, h.hostId, currentNodes.get(h.hostId) || null))
-        .map((h) => mergeAgentWithHeartbeat(currentNodes.get(h.hostId) || null, h, Date.now(), actor.member));
-      mergeDispatch = await dispatchHostPrMerge({
-        store,
-        workOrder: updatedWo,
-        hosts: accessibleHosts,
-        send: sendToGroup,
-      });
-      if (mergeDispatch?.workOrder) updatedWo = mergeDispatch.workOrder;
     }
     if (actor.verifierSession && verifyResult.effectiveVerdict === 'rejected') {
       updatedWo = await returnVerifierRework(store, updatedWo, actor);
@@ -1232,40 +1197,7 @@ function createSuperMasterVerificationHandlers({
         escalationTier: updatedWo.escalationTier || '',
         verificationAttempts: verifyResult.nextAttempts,
         escalatedByCircuitBreaker: verifyResult.escalatedByCircuitBreaker,
-        ...(mergeDispatch ? { mergeDispatch: { dispatched: mergeDispatch.dispatched === true, reason: mergeDispatch.reason || '', requestId: mergeDispatch.requestId || '', hostId: mergeDispatch.hostId || '' } } : {}),
       },
-    };
-  }
-
-  async function handleWorkOrderMergeResult(request) {
-    const sessionId = sanitizeId(request.params && request.params.sessionId);
-    const workOrderId = sanitizeId(request.params && request.params.workOrderId);
-    if (!sessionId || !workOrderId) {
-      return { status: 400, jsonBody: { error: 'Missing sessionId or workOrderId', code: 'INVALID_MERGE_RESULT' } };
-    }
-    const store = getStore();
-    const hostAuth = await authenticateHostRequestAsync(request, store);
-    if (!hostAuth) {
-      return { status: 401, jsonBody: { error: 'Invalid host token.', code: 'UNAUTHORIZED' } };
-    }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {
-      return { status: 400, jsonBody: { error: 'Invalid JSON body.', code: 'INVALID_MERGE_RESULT' } };
-    }
-    const result = await recordHostPrMergeResult({
-      store,
-      roomId: sessionId,
-      workOrderId,
-      hostId: hostAuth.hostId,
-      body,
-      send: sendToGroup,
-    });
-    return {
-      status: result.status || (result.ok ? 200 : 400),
-      headers: { 'Cache-Control': 'no-store' },
-      jsonBody: result,
     };
   }
 
@@ -1275,7 +1207,6 @@ function createSuperMasterVerificationHandlers({
     triggerSuperMasterWorkOrderVerification: wakeLeadOnTerminal,
     reconcileSerialVerification,
     handleVerifyWorkOrder,
-    handleWorkOrderMergeResult,
     returnVerifierRework,
     wakeTriage,
     wakeFollowup,

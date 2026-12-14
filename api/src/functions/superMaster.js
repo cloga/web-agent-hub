@@ -54,7 +54,8 @@ const {
   validateSuperMasterAskPayload,
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
-const { VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, dispatchHostPrMerge } = require('../lib/superMasterVerifier');
+const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { awaitingPremergeApproval, currentProof, samePr, verifyPullRequest, premergeFallback } = require('../lib/workOrderPremerge');
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
 const { recordAnswerReceipt, summarizeAskTelemetry } = require('../lib/superMasterAskTelemetry');
@@ -966,34 +967,21 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       const projection = await contextualInboxOrder(store, member, currentNodes, currentSession, latest);
       const stateError = humanDecisionStateError(latest, body, projection);
       if (stateError) return { abort: true, result: { error: stateError } };
-      if (body.action === 'approve' && isUnifiedPremergeOrder(latest)
-        && latest.mergeState?.status === 'awaiting_l3_approval') {
-        const explicitApprovedSha = normalizeFullSha(body.approvedHeadSha || '');
-        const latestHeadSha = normalizeFullSha(latest.headSha || '');
-        if (!explicitApprovedSha) {
-          return {
-            abort: true,
-            result: {
-              error: {
-                status: 409,
-                code: 'APPROVAL_HEAD_REQUIRED',
-                error: 'L3 unified pre-merge approval requires explicit full 40-character approvedHeadSha.',
-              },
-            },
-          };
-        }
-        if (!latestHeadSha || explicitApprovedSha !== latestHeadSha) {
-          return {
-            abort: true,
-            result: {
-              error: {
-                status: 409,
-                code: 'APPROVAL_HEAD_MISMATCH',
-                error: 'The approved HEAD no longer matches the delivery HEAD.',
-              },
-            },
-          };
-        }
+      const premergeApproval = body.action === 'approve' && awaitingPremergeApproval(latest);
+      if (premergeApproval && (member.role !== 'owner'
+        || latest.premergeReview.runId !== latest.verificationRunId || body.approvedHeadSha !== latest.premergeReview.headSha
+        || latest.headSha !== latest.premergeReview.headSha)) {
+        return { abort: true, result: { error: { status: 409, code: 'PREMERGE_APPROVAL_MISMATCH',
+          error: 'The repository owner must approve the exact current reviewed PR head.' } } };
+      }
+      if (premergeApproval) {
+        const proof = currentProof(latest);
+        const ci = samePr(proof, latest.premergeReview) ? await verifyPullRequest(proof) : null;
+        if (ci?.state === 'in_flight') return { abort: true, result: { error: { status: 409, code: 'PREMERGE_CI_PENDING',
+          error: 'CI is still running for the exact reviewed PR head.' } } };
+        if (ci?.state !== 'ready') return { patch: premergeFallback(ci?.reason || 'stale_premerge_approval_evidence'),
+          result: { error: { status: 409, code: 'PREMERGE_APPROVAL_STALE',
+            error: 'Premerge evidence is no longer current. Full independent acceptance is required.' } } };
       }
       const decision = {
         id: body.idempotencyKey, fingerprint, action: body.action, note: (body.note || '').trim(),
@@ -1008,6 +996,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
           : body.action === 'approve' ? {
             humanApprovedAt: now, approvalNote: decision.note, approvedHeadSha: latest.headSha || '',
             pendingHumanApproval: false, pendingApproval: false,
+            ...(premergeApproval ? { verificationStatus: 'premerge_reviewed', escalationTier: '', verificationAlertPending: false } : {}),
           } : {};
       return { patch: {
         ...fields, humanDecisionVersion: (latest.humanDecisionVersion || 0) + 1,
@@ -1040,27 +1029,6 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       order = finished.workOrder;
       decision = order.humanDecisions.find((entry) => entry.id === decision.id);
     }
-    let mergeDispatch = null;
-    if (body.action === 'approve' && !claim.result.deduplicated && isUnifiedPremergeOrder(order)
-      && order.mergeState?.status === 'awaiting_l3_approval'
-      && order.mergeState?.reviewerVerified === true
-      && normalizeFullSha(body.approvedHeadSha)
-      && normalizeFullSha(body.approvedHeadSha) === normalizeFullSha(order.headSha)
-      && normalizeFullSha(order.approvedHeadSha)
-      && normalizeFullSha(order.approvedHeadSha) === normalizeFullSha(order.headSha)
-      && normalizeFullSha(order.mergeState.reviewedHeadSha) === normalizeFullSha(order.headSha)) {
-      const hostHeartbeats = await store.listHosts();
-      const accessibleHosts = hostHeartbeats
-        .filter((h) => canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null))
-        .map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));
-      mergeDispatch = await dispatchHostPrMerge({
-        store,
-        workOrder: order,
-        hosts: accessibleHosts,
-        send: sendToGroup,
-      });
-      if (mergeDispatch?.workOrder) order = mergeDispatch.workOrder;
-    }
     const projection = await contextualInboxOrder(store, member, nodeMap, session, order);
     order = { ...order, ...workOrderInboxState(order, Date.now(), projection) };
     const recipients = decisionRecipients(order, session, member, nodeMap);
@@ -1071,7 +1039,6 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       jsonBody: {
         ...(decision.error || {}), workOrder: order,
         decision, deduplicated: claim.result.deduplicated === true, syncPending,
-        ...(mergeDispatch ? { mergeDispatch: { dispatched: mergeDispatch.dispatched === true, reason: mergeDispatch.reason || '', requestId: mergeDispatch.requestId || '', hostId: mergeDispatch.hostId || '' } } : {}),
       },
     };
   } catch (error) {

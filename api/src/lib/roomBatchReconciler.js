@@ -14,6 +14,7 @@ const {
   sessionGroup,
 } = require('./protocol');
 const { isWorkOrderTimeout } = require('./superMaster');
+const { awaitingPremergeApproval } = require('./workOrderPremerge');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, hasLeadTriageHandbackIntent,
   hasAutonomyExhaustionSignal } = require('./leadTriage');
 const {
@@ -803,7 +804,8 @@ function createRoomBatchReconciler({
                       delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: reworkHostId,
                     });
                   } else if (!['running', 'queued', 'retrying'].includes(next.status)
-                    && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus)) {
+                    && (['pending_delivery', 'pending_verification', 'premerge_reviewed'].includes(next.verificationStatus)
+                      || awaitingPremergeApproval(next))) {
                     await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
                   } else if (next.verificationStatus === 'verifying') {
                     await reconcileVerificationRun({

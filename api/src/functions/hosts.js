@@ -313,10 +313,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     controlPlane,
     roles: Array.isArray(node?.roles) ? node.roles : [],
     mutedDefects: Array.isArray(node?.mutedDefects) ? node.mutedDefects : [],
-    capabilities: {
-      ...((hb && hb.capabilities && typeof hb.capabilities === 'object' && !Array.isArray(hb.capabilities)) ? hb.capabilities : {}),
-      ...((node && node.capabilities && typeof node.capabilities === 'object' && !Array.isArray(node.capabilities)) ? node.capabilities : {}),
-    },
+    capabilities: (node && node.capabilities) || (hb && hb.capabilities) || {},
     ...(member && member.role === ROLES.OWNER && hb && hb.azureAuth
       ? { azureAuth: sanitizeAzureAuth(hb.azureAuth) } : {}),
     ...(member && member.role === ROLES.OWNER && hb && hb.githubAuth
@@ -470,14 +467,8 @@ async function handleHostHeartbeat(request) {
     machine: String(body.machine || '').trim().slice(0, 64),
     startedAt,
     askRuntimeId: startedAt && isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
+    workOrderPremergeVersion: body.workOrderPremergeVersion === 2 ? 2 : 0,
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
-    ...(body.capabilities && typeof body.capabilities === 'object' && !Array.isArray(body.capabilities) ? {
-      capabilities: {
-        ...(typeof body.capabilities.unifiedPremerge === 'boolean' ? { unifiedPremerge: body.capabilities.unifiedPremerge } : {}),
-        ...(Number.isSafeInteger(body.capabilities.unifiedPremergeContractVersion) && body.capabilities.unifiedPremergeContractVersion >= 1
-          ? { unifiedPremergeContractVersion: body.capabilities.unifiedPremergeContractVersion } : {}),
-      },
-    } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
   });
   if (!record) {

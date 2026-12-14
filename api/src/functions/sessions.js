@@ -132,7 +132,6 @@ const {
   executionModeLabel,
   buildWorkOrderPrompt,
   buildWorkOrderAppendPrompt,
-  negotiateVerificationStrategy,
   detectBlockedWorkOrderReply,
   formatWorkOrderCompletionSummary,
   formatWorkOrderAppendSummary,
@@ -140,6 +139,10 @@ const {
 const { getStore } = require('../lib/store');
 const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require('../lib/sessionFavorites');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
+const { PREMERGE, selectVerificationStrategy } = require('../lib/workOrderPremerge');
+
+const premergeTurn = (order) => order.verificationStrategy === PREMERGE
+  ? { verificationStrategy: PREMERGE, projectRepo: order.configSnapshot.projectRepo } : {};
 const { contextForSession } = require('../lib/azureRouting');
 const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
@@ -205,7 +208,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
   if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };
-  const delivery = envelope.payload?.queuePressure
+  const delivery = (envelope.payload?.queuePressure || envelope.payload?.verificationStrategy === PREMERGE)
     ? sendToUser({ userId: `host:${safeHostId}`, message: envelope })
     : sendToGroup({ group: hostGroup(safeHostId), message: envelope });
   return delivery.catch(() => ({ sent: false, reason: 'dispatch_exception' }));
@@ -441,7 +444,6 @@ const {
   triggerSuperMasterWorkOrderVerification,
   reconcileSerialVerification,
   handleVerifyWorkOrder,
-  handleWorkOrderMergeResult,
   returnVerifierRework,
   wakeTriage,
   wakeFollowup,
@@ -4723,7 +4725,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         const mode = order.configSnapshot.executionMode;
         const contEffort = order.reasoningEffort || order.configSnapshot?.reasoningEffort || '';
         const result = await dispatchTurnStartReliably(store, hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
-          prompt: execPrompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
+          prompt: execPrompt, attachments: [], ...premergeTurn(claim.workOrder), ...(snapshot.model ? { model: snapshot.model } : {}),
           ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
@@ -5002,19 +5004,11 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     ? actor.superMasterSessionId
     : (session.isSuperMaster ? session.sessionId : '');
   const isSuperMasterWorkOrder = Boolean(dispatchedBySuperMasterSessionId || session.isSuperMaster);
-  const smPolicyForStrategy = isSuperMasterWorkOrder ? await loadSuperMasterPolicy(store, member) : null;
-  const targetHostRecords = targetHostIds.map((hid) => (
-    mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, nowMs, member)
-  ));
-  const verificationStrategy = isSuperMasterWorkOrder
-    ? negotiateVerificationStrategy({
-      isSuperMasterWorkOrder,
-      taskType,
-      executionMode,
-      targetHosts: targetHostRecords,
-      parallelVerification: smPolicyForStrategy?.parallelVerification !== false,
-    })
-    : '';
+  const verificationStrategy = selectVerificationStrategy({
+    repo: effectiveProjectRepo?.repo, taskType, executionMode, dispatcher: dispatchedBySuperMasterSessionId,
+    parallelVerification: superMasterPolicy?.parallelVerification,
+    hosts: targetHostIds.map(hostId => hostMap.get(hostId)),
+  });
 
   let workOrder = {
     workOrderId,
@@ -5034,6 +5028,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       } : {}),
     } : {}),
     ownerKind,
+    ...(isSuperMasterWorkOrder ? { verificationStrategy } : {}),
     ...(automaticActor && body.automationMeta ? { automationMeta: body.automationMeta } : {}),
     ...(continuationOf && !automaticActor && plannedDispatches.length ? { continuationDispatchPending: true } : {}),
     ...(dispatchKeyInfo.key ? { dispatchKey: dispatchKeyInfo.key } : {}),
@@ -5046,7 +5041,6 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     ...(followupSourceRef ? { followupOf: { roomId: followupSourceRef.roomId, workOrderId: followupSourceRef.workOrderId, followupId: followupSourceRef.followupId } } : {}),
     ...(dispatchedBySuperMasterSessionId ? {
       dispatchedBySuperMasterSessionId,
-      ...(verificationStrategy ? { verificationStrategy } : {}),
       verificationStatus: allImmediatelyTerminal ? 'pending_verification' : 'pending_delivery',
       verificationEvidence: '',
       verificationAttempts: continuationSource?.verificationAttempts || 0,
@@ -5186,6 +5180,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       {
         prompt: execPrompt,
         attachments: [],
+        ...premergeTurn(workOrder),
         ...(item.nodeSnap.model ? { model: item.nodeSnap.model } : {}),
         ...(item.nodeSnap.workspacePath ? { workspacePath: item.nodeSnap.workspacePath } : {}),
         ...(item.nodeSnap.workspacePath || (effectiveProjectRepo && effectiveProjectRepo.repo) ? { requireWorkspacePath: true } : {}),
@@ -5304,7 +5299,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
       senderName: member.displayName || member.memberId,
     });
     const delivered = await dispatchTurnStartReliably(store, node.hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
-      prompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
+      prompt, attachments: [], ...premergeTurn(order), ...(snapshot.model ? { model: snapshot.model } : {}),
       ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
       executionMode: order.configSnapshot.executionMode, deliveryMode: 'queue',
@@ -5742,6 +5737,7 @@ async function handleRetryWorkOrder(request) {
       {
         prompt: execPrompt,
         attachments: [],
+        ...premergeTurn(updatedWo),
         ...(item.nodeSnap.model ? { model: item.nodeSnap.model } : {}),
         ...(item.nodeSnap.workspacePath ? { workspacePath: item.nodeSnap.workspacePath } : {}),
         ...(item.nodeSnap.workspacePath || (frozenProjectRepo && frozenProjectRepo.repo) ? { requireWorkspacePath: true } : {}),
@@ -6349,6 +6345,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     {
       prompt: execPrompt,
       attachments: [],
+      ...premergeTurn(workOrder),
       ...(nodeSnap.model ? { model: nodeSnap.model } : {}),
       ...(nodeSnap.workspacePath ? { workspacePath: nodeSnap.workspacePath } : {}),
       ...(nodeSnap.workspacePath || (snap.projectRepo && snap.projectRepo.repo) ? { requireWorkspacePath: true } : {}),
@@ -6894,13 +6891,6 @@ app.http('sessionWorkOrdersVerify', {
   handler: handleVerifyWorkOrder,
 });
 
-app.http('sessionWorkOrdersMergeResult', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/merge-result',
-  handler: handleWorkOrderMergeResult,
-});
-
 app.http('sessionWorkOrdersFollowupGet', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -6981,7 +6971,6 @@ module.exports = {
   appendHumanDecisionRework,
   handleStopWorkOrder,
   handleVerifyWorkOrder,
-  handleWorkOrderMergeResult,
   handleGetWorkOrderFollowup,
   handleUpsertWorkOrderFollowup,
   handleCancelWorkOrderFollowup,

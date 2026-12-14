@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { DeltaBatcher } from './deltaBatcher.mjs';
 import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
 import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
+import { mergePremerge, preparePremerge } from './workOrderPremerge.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
@@ -30,7 +31,6 @@ import {
 
 import { ToolTrace } from './tool-trace.mjs';
 import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
-import { UNIFIED_PREMERGE_CONTRACT_VERSION, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 
 const TOOL_SUMMARY_LIMIT = 160;
@@ -89,7 +89,6 @@ export class WebAgentHubBridge {
     workspacesBaseRoot = '',
     managedReposRoot = '',
     cloneManagedRepoImpl = cloneManagedRepo,
-    executeHostPrMergeImpl = executeHostPrMerge,
     getModels = null,
     getWorkspaceTree = null,
     getMcpServers = null,
@@ -142,13 +141,10 @@ export class WebAgentHubBridge {
     this.startedAt = startedAt ? String(startedAt).trim().slice(0, 40) : new Date().toISOString();
     this.askRuntimeId = crypto.randomUUID();
     this._seenBoundedAsks = new Map();
-    this._inFlightMergeRequests = new Set();
-    this._completedMergeRequests = new Map();
     this.workspacesMap = workspacesMap;
     this.workspacesBaseRoot = workspacesBaseRoot;
     this.managedReposRoot = managedReposRoot ? path.resolve(managedReposRoot) : defaultManagedReposRoot();
     this.cloneManagedRepoImpl = typeof cloneManagedRepoImpl === 'function' ? cloneManagedRepoImpl : cloneManagedRepo;
-    this.executeHostPrMergeImpl = typeof executeHostPrMergeImpl === 'function' ? executeHostPrMergeImpl : executeHostPrMerge;
     this.getModels = typeof getModels === 'function' ? getModels : null;
     this.getWorkspaceTree = typeof getWorkspaceTree === 'function' ? getWorkspaceTree : null;
     this.getMcpServers = typeof getMcpServers === 'function' ? getMcpServers : null;
@@ -502,6 +498,7 @@ export class WebAgentHubBridge {
         drainingSessionIds,
         activeTurnIds,
         version: this.version,
+        workOrderPremergeVersion: 2,
         machine: this.machine,
         startedAt: this.startedAt,
         ...(this.runner?.askAttemptEvidence === true ? { askRuntimeId: this.askRuntimeId } : {}),
@@ -514,10 +511,6 @@ export class WebAgentHubBridge {
         ...(mcpServers.length > 0 ? { mcpServers } : {}),
         ...(Array.isArray(scheduledResult) && scheduledResult.length > 0 ? { scheduledTasks: scheduledResult } : {}),
         ...(updateStatus && typeof updateStatus === 'object' ? { updateStatus } : {}),
-        capabilities: {
-          unifiedPremerge: true,
-          unifiedPremergeContractVersion: UNIFIED_PREMERGE_CONTRACT_VERSION,
-        },
         ...(controlPlane ? { controlPlane } : {}),
       };
 
@@ -1836,8 +1829,45 @@ export class WebAgentHubBridge {
     await this.handleEnvelope(frame.data, { fromHub: frame.from === 'server' });
   }
 
+  async _mergeWorkOrderPr(payload) {
+    const binding = { roomId: payload?.roomId, workOrderId: payload?.workOrderId, commandId: payload?.commandId,
+      attemptId: crypto.randomUUID() };
+    const route = '/api/hosts/work-order-premerge';
+    const read = await this._hubApiRequest('POST', route, { ...binding, action: 'read' });
+    if (!read.ok) {
+      if (![403, 409].includes(read.httpStatus)) this.logger.warn('[web-agent-hub] Work-order merge authorization unavailable.');
+      return;
+    }
+    let failed = false;
+    try {
+      const { identity, workspacePath: workspaceDir } = read.data;
+      const githubContext = await this._githubContextForTurn({ projectRepo: { repo: identity.repo } }, workspaceDir);
+      const state = await mergePremerge({
+        identity, workspaceDir, githubContext,
+        claim: async () => {
+          if (this.draining || this.stopped) return false;
+          const res = await this._hubApiRequest('POST', route, { ...binding, action: 'claim' }, { timeoutMs: 16_000 });
+          if (res.ok && res.data.state === 'in_flight') return 'in_flight';
+          return res.ok && res.data.claimed === true;
+        },
+      });
+      if (state === 'in_flight') return;
+    } catch (error) {
+      failed = true;
+      this.logger.warn(`[web-agent-hub] Work-order premerge stopped: ${error.message}`);
+    }
+    const result = await this._hubApiRequest('POST', route, { ...binding, action: 'result', failed }, { timeoutMs: 16_000 });
+    if (!result.ok && ![403, 409].includes(result.httpStatus)) this.logger.warn('[web-agent-hub] Work-order merge outcome not acknowledged.');
+  }
+
   async handleEnvelope(env, { fromHub = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    if (env.type === 'work_order.merge_pr') {
+      if (fromHub && env.hostId === this.hostId && !this.draining) await this._mergeWorkOrderPr(env.payload);
+      return;
+    }
+    if (env.type === 'turn.start' && env.payload?.verificationStrategy === 'hub_unified_premerge'
+      && (!fromHub || env.hostId !== this.hostId)) return;
     if (env.type === 'turn.start' && env.payload?.queuePressure != null
       && (!fromHub || env.hostId !== this.hostId)) return;
 
@@ -2037,12 +2067,6 @@ export class WebAgentHubBridge {
 
     if (env.type === 'repo.init') {
       await this._handleRepoInit(env);
-      return;
-    }
-
-    if (env.type === 'work_order.merge_pr') {
-      if (!fromHub) return;
-      await this._handleWorkOrderMergePr(env);
       return;
     }
 
@@ -2606,6 +2630,7 @@ export class WebAgentHubBridge {
     workOrderId,
     verdict = '',
     evidence = '',
+    criticReview,
     sourceMessageId = '',
     superMasterSessionId = '',
     blockerCategory,
@@ -2630,6 +2655,7 @@ export class WebAgentHubBridge {
       {
         verdict: String(verdict || '').trim().toLowerCase(),
         evidence: String(evidence || '').trim(),
+        ...(criticReview ? { criticReview } : {}),
         sourceMessageId: String(sourceMessageId || '').trim(),
         ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
         ...(blockerCategory !== undefined ? { blockerCategory } : {}),
@@ -3131,6 +3157,16 @@ export class WebAgentHubBridge {
             repo: { type: 'string', description: '可选：绑定仓库（owner/repo）' },
             criteriaDigest: { type: 'string', description: '可选：验收标准摘要绑定' },
             expectedCursor: { type: 'number', description: '可选：in_progress 期望游标序号' },
+            criticReview: {
+              type: 'object',
+              properties: {
+                verdict: { type: 'string', enum: ['PASS', 'BLOCK'] },
+                headSha: { type: 'string' },
+                findingSeverities: { type: 'array', items: { type: 'string', enum: ['P0', 'P1', 'P2'] } },
+              },
+              required: ['verdict', 'headSha', 'findingSeverities'],
+              additionalProperties: false,
+            },
             blockerCategory: {
               type: 'string',
               enum: [
@@ -3163,6 +3199,7 @@ export class WebAgentHubBridge {
             workOrderId: args.workOrderId,
             verdict: args.verdict,
             evidence: args.evidence,
+            criticReview: args.criticReview,
             blockerCategory: args.blockerCategory,
             checkedControlPlanes: args.checkedControlPlanes,
             whyNotSelfHealable: args.whyNotSelfHealable,
@@ -4075,76 +4112,6 @@ export class WebAgentHubBridge {
     }
   }
 
-  async _handleWorkOrderMergePr(env) {
-    const payload = (env && env.payload && typeof env.payload === 'object') ? env.payload : {};
-    const requestId = String(payload.requestId || '').trim();
-    const roomId = String(payload.roomId || env?.sessionId || '').trim();
-    const workOrderId = String(payload.workOrderId || '').trim();
-    if (!requestId || !roomId || !workOrderId) return;
-
-    if (this._inFlightMergeRequests.has(requestId)) {
-      return;
-    }
-    if (this._completedMergeRequests.has(requestId)) {
-      const cached = this._completedMergeRequests.get(requestId);
-      this.publishToSession(roomId, 'work_order.merge_pr_result', '', { ...cached, hostId: this.hostId, deduplicated: true });
-      return;
-    }
-
-    this._inFlightMergeRequests.add(requestId);
-    let result;
-    try {
-      const repo = String(payload.repo || '').trim();
-      const profileId = repo
-        ? (resolveGitHubProfileForRepo(repo, this.githubBindings, this.githubPromptOptions) || 'default')
-        : 'default';
-      result = await this.executeHostPrMergeImpl(payload, {
-        profileId,
-        logger: this.logger,
-      });
-    } catch (err) {
-      result = {
-        ok: false,
-        merged: false,
-        requestId,
-        expectedHeadSha: String(payload.expectedHeadSha || ''),
-        headSha: String(payload.expectedHeadSha || ''),
-        code: 'MERGE_EXCEPTION',
-        error: err && err.message ? String(err.message).slice(0, 400) : 'Host PR merge failed unexpectedly.',
-      };
-    } finally {
-      this._inFlightMergeRequests.delete(requestId);
-    }
-
-    if (result && result.ok === true && result.merged === true) {
-      if (this._completedMergeRequests.size >= 128) {
-        const oldestKey = this._completedMergeRequests.keys().next().value;
-        if (oldestKey) this._completedMergeRequests.delete(oldestKey);
-      }
-      this._completedMergeRequests.set(requestId, result);
-    }
-
-    try {
-      await this._fetchWithTimeout(
-        `${this.hubUrl}/api/sessions/${encodeURIComponent(roomId)}/work-orders/${encodeURIComponent(workOrderId)}/merge-result`,
-        {
-          method: 'POST',
-          headers: this._authHeaders(),
-          body: JSON.stringify(result),
-        },
-        this.httpTimeoutMs,
-      );
-    } catch (err) {
-      this.logger.warn('[web-agent-hub] Failed to post work_order.merge_pr result to Hub:', err?.message || err);
-    }
-    this.publishToSession(roomId, 'work_order.merge_pr_result', '', {
-      ...result,
-      hostId: this.hostId,
-      roomId,
-      workOrderId,
-    });
-  }
-
   emitMcpStatus(sessionId, turnId, statusPayload = {}) {
     if (!sessionId || !statusPayload || typeof statusPayload !== 'object') return;
     const serverId = String(statusPayload.serverId || statusPayload.serverName || '').trim().slice(0, 120);
@@ -4786,6 +4753,26 @@ export class WebAgentHubBridge {
           : []);
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId);
       activeState.githubProfileId = githubContext?.profileId || '';
+      if (payload.verificationStrategy === 'hub_unified_premerge' && executionMode === 'autopilot' && !isSuperMasterTurn) {
+        hubTools.push({
+          name: 'report_pr_ready',
+          description: 'Once all five PR CI jobs are green, run local fast and risk checks on the exact open PR head in an isolated worktree, then report pr_ready. Do not review or merge.',
+          parameters: {
+            type: 'object',
+            properties: { prNumber: { type: 'integer', minimum: 1 }, worktreePath: { type: 'string' } },
+            required: ['prNumber', 'worktreePath'],
+            additionalProperties: false,
+          },
+          execute: async ({ prNumber, worktreePath }) => {
+            touchActivity();
+            const proof = await preparePremerge({ prNumber, worktreePath, workspaceDir, githubContext, signal: abortController.signal });
+            const report = await this._hubApiRequest('POST', '/api/hosts/work-order-premerge',
+              { action: 'pr_ready', sessionId, turnId, proof }, { signal: abortController.signal });
+            if (!report.ok) throw new Error(report.error);
+            return report.data;
+          },
+        });
+      }
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
       const deliveryBinding = normalizeDeliveryBinding({
