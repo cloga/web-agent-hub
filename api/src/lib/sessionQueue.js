@@ -802,14 +802,15 @@ function createQueueService({
       return { tier: 'pre_start_auto_retry', autoRetryCount: nextRetry, notBeforeAt, recoveryMeta };
     }
 
-    const reason = receipt.failurePhase === 'native_context' ? 'native_context' : isPreStartZero
+    const parkedReason = ['native_context', 'model_pending'].includes(receipt.failurePhase) ? receipt.failurePhase : '';
+    const reason = parkedReason || (isPreStartZero
       ? 'pre_start_retries_exhausted'
-      : (receipt.failurePhase === 'orphan' ? 'orphan' : 'mid_turn');
-    const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(receipt.failurePhase)
+      : (receipt.failurePhase === 'orphan' ? 'orphan' : 'mid_turn'));
+    const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context', 'model_pending'].includes(receipt.failurePhase)
       ? receipt.failurePhase
       : (reason === 'orphan' ? 'orphan' : 'mid_turn');
     const zeroSideEffect = Boolean((isPreStartZero && reason === 'pre_start_retries_exhausted')
-      || (reason === 'native_context' && receipt.zeroSideEffect === true));
+      || (parkedReason && receipt.zeroSideEffect === true));
     const errorSummary = String(receipt.error || receipt.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
 
     const { session: updated, result: outcome } = await store.mutateSession(sessionId, (latest) => {
@@ -897,7 +898,7 @@ function createQueueService({
     }
     const isZeroSideEffect = Boolean(
       meta && meta.zeroSideEffect === true
-      && (['pre_start', 'native_context'].includes(meta.failurePhase) || meta.reason === 'pre_start_retries_exhausted'),
+      && (['pre_start', 'native_context', 'model_pending'].includes(meta.failurePhase) || meta.reason === 'pre_start_retries_exhausted'),
     );
     const nowIso = new Date(now).toISOString();
     const resumeItemId = `q_resume_${crypto.randomBytes(10).toString('hex')}`;

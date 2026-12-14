@@ -42,5 +42,5 @@ npm run verify:fast
 
 1. **轻量 `wakeOnTerminal`（默认 `false`）**：在 `dispatch_task` 与 `POST /work-orders` / `POST /followup` 提供单布尔入口，复用 PR1 持久登记、取消、查询与真实回合回执，不授新权；普通未登记工单保持静默；内部处理隐藏不刷屏，全部完成仅 1 句里程碑，红点仅限全部完成或真实 L3 且尊重静默偏好。
 2. **60 秒固定有界合批窗口（`FOLLOWUP_BATCH_WINDOW_MS = 60_000`）**：`api/src/lib/workOrderFollowupBatch.js` 按 `(ownerMemberId, ownerSuperMasterSessionId, projectRepo, toolScope)` 严格隔离合批，截止时间锚定首批到达时间防止饥饿；5~6 张并发同域工单仅唤醒一次且逐项可追踪清账；真实 L3 人工边界与 `#31` 总账波次走紧急旁路零延迟。
-3. **仅自动唤醒的合规模型路由（`resolveAutoWakeModelRouting`）**：严禁修改主对话/全局/默认手动模型；低风险对账优先 `gemini-4-neon`，高风险/复杂排障优先 `gpt-6.3-astra`；严格区分 `modelsSource: 'live' | 'fallback'`（绝不信任静态回退目录）、区分 `requestedModel` 与 `confirmedModel`、尊重显式模型锁，高风险缺授权绝不静默降级而保留待核/合规改派原因。
+3. **Wake model preflight (`resolveAutoWakeModelRouting`)**: The Hub sends requirements and any exact locked request, not a catalog choice. Host display lists are not authorization. A capable target checks its own account catalog before selection and again before sending; a target without preflight leaves the follow-up pending. Requested, selected, and runtime-observed identities remain separate.
 4. **供另单 15 分钟无模型巡检复用的入口（`detectAndRedeliverMissedFollowups`）**：不新建定时器，复用共享原单/轮次键（`originRoundKey`）、共用 3 次无进展补发上限与 30 分钟冷却（`FOLLOWUP_REDELIVERY_COOLDOWN_MS`）。

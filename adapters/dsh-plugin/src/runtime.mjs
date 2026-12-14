@@ -670,7 +670,12 @@ export function createCordisRunner(ctx) {
       throw new Error('DSH Desktop Cordis runtime does not expose native MCP toggle RPCs yet.');
     },
 
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, strictModelObservation = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, roleModelIntent, autoWakeModelRouting, strictModelObservation = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus }) {
+      if (roleModelIntent && (!model || autoWakeModelRouting)) {
+        throw Object.assign(new Error('The DSH runtime cannot verify the required model capabilities for automatic routing.'), {
+          failurePhase: 'model_pending', zeroSideEffect: true,
+        });
+      }
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }

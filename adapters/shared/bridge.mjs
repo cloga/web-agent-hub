@@ -485,6 +485,7 @@ export class WebAgentHubBridge {
           : (Array.isArray(modelsResult?.models) ? modelsResult.models : []),
         ...(modelsResult && !Array.isArray(modelsResult) && (modelsResult.modelsSource === 'live' || modelsResult.modelsSource === 'fallback')
           ? { modelsSource: modelsResult.modelsSource } : {}),
+        targetModelPreflight: modelsResult?.targetModelPreflight === true,
         workspaces: Object.keys(this.workspacesMap),
         ...(mcpServers.length > 0 ? { mcpServers } : {}),
         ...(Array.isArray(scheduledResult) && scheduledResult.length > 0 ? { scheduledTasks: scheduledResult } : {}),
@@ -4071,7 +4072,7 @@ export class WebAgentHubBridge {
     let tail = progress.slice(-Math.max(0, 1800 - suffix.length));
     // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
     if (/^[\uDC00-\uDFFF]/u.test(tail)) tail = tail.slice(1);
-    const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(failurePhase) ? failurePhase : '';
+    const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context', 'model_pending'].includes(failurePhase) ? failurePhase : '';
     const safeZeroSideEffect = typeof zeroSideEffect === 'boolean' ? zeroSideEffect : undefined;
     await this._persistMessageWithRetry(sessionId, {
       turnId,
@@ -4373,6 +4374,7 @@ export class WebAgentHubBridge {
         groupTimeline: payload.groupTimeline || null,
         model: payload.model,
         ...(payload.roleModelIntent ? { roleModelIntent: payload.roleModelIntent } : {}),
+        ...(payload.autoWakeModelRouting ? { autoWakeModelRouting: true } : {}),
         strictModelObservation: isSuperMasterTurn || Boolean(payload.roleModelIntent || payload.autoWakeModelRouting),
         ...(nativeContextEligible ? {
           nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
@@ -4492,7 +4494,8 @@ export class WebAgentHubBridge {
         : (dshSessionId || '');
       const observedModel = String(result?.effectiveModel || '').slice(0, 80);
       const confirmedModel = observedModel !== 'auto' && result?.modelConfirmed !== false ? observedModel : '';
-      const requestedModel = String(result?.requestedModel || payload.model || '').slice(0, 80);
+      const requestedModel = String(payload.model || '').slice(0, 129);
+      const selectedModel = String(result?.selectedModel || '').slice(0, 129);
       const modelConfirmed = Boolean(confirmedModel);
 
       const steeredTurnIds = Array.isArray(activeState.steeredTurnIds) ? activeState.steeredTurnIds.slice(0, 10) : [];
@@ -4538,6 +4541,7 @@ export class WebAgentHubBridge {
         ...(nativeContextEligible && result?.nativeContext === true ? { nativeContext: true } : {}),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
+        ...(selectedModel ? { selectedModel } : {}),
         modelConfirmed,
       });
 
@@ -4552,6 +4556,7 @@ export class WebAgentHubBridge {
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
+        ...(selectedModel ? { selectedModel } : {}),
         modelConfirmed,
       });
     } catch (err) {
@@ -4568,7 +4573,7 @@ export class WebAgentHubBridge {
       const zeroSideEffect = Boolean(err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0);
       const failurePhase = zeroSideEffect && err && err.failurePhase === 'pre_start'
         ? 'pre_start'
-        : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
+        : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context', 'model_pending'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
         timedOut,
