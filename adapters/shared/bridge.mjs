@@ -29,7 +29,7 @@ import {
 } from './attachments.mjs';
 
 import { ToolTrace } from './tool-trace.mjs';
-import { createInteractiveWrap } from './interactive-wrap.mjs';
+import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 
 const TOOL_SUMMARY_LIMIT = 160;
 
@@ -1822,7 +1822,20 @@ export class WebAgentHubBridge {
     if (env.type === 'turn.queue_pressure') {
       if (env.hostId !== this.hostId || !env.turnId || !env.sessionId) return;
       const active = this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId);
-      if (active?.sessionId === env.sessionId) active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
+      if (active) {
+        if (active.sessionId === env.sessionId) active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
+        return;
+      }
+      for (const queue of this.sessionQueues.values()) {
+        const index = queue.findIndex((turn) => turn.turnId === env.turnId && turn.sessionId === env.sessionId);
+        if (index < 0) continue;
+        const turn = queue[index];
+        if (isInteractiveSuperMaster(turn.payload)) {
+          const queuePressure = newerQueuePressure(turn.payload.queuePressure?.queueVersion ?? -1, env.payload);
+          if (queuePressure) queue[index] = { ...turn, payload: { ...turn.payload, queuePressure } };
+        }
+        break;
+      }
       return;
     }
 

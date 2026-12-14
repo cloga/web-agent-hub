@@ -280,18 +280,38 @@ test('confirmed unavailable read targets trip the circuit, not transient failure
     calls.push(args);
     const outcome = args.requiredMcp
       ? { status: 'mcp_unavailable', failureReason: 'mcp_inventory_unknown' }
-      : { status: 'failed', preflightFailure: 'readonly_unsupported' };
+      : { status: 'failed', preflightFailure: args.workspaceId ? 'workspace_unavailable' : 'readonly_unsupported' };
     return { ok: false, run: { results: [outcome] } };
   } });
   wrap.start();
   const input = { targets: ['a'], projectRepo: 'org/repo' };
   await ask.execute({ ...input, requiredMcp: 'unknown' });
   await ask.execute({ ...input, requiredMcp: 'unknown' });
+  await ask.execute({ ...input, workspaceId: 'not-yet-reported' });
+  await ask.execute({ ...input, workspaceId: 'not-yet-reported' });
   assert.match(await ask.execute(input), /unavailable.*verified/is);
   await assert.rejects(ask.execute({ ...input, question: 'Same path, new wording' }), /unavailable/i);
   assert.equal(wrap.telemetry.probeCircuitBroken, true);
   await ask.execute({ ...input, projectRepo: 'org/other' });
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 6);
+  wrap.stop();
+});
+
+test('disappearing pressure after grace but before the first tool boundary sends no nudge', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = [];
+  const wrap = createInteractiveWrap({
+    turnId: 'live', signal: new AbortController().signal, queueGraceMs: 60_000,
+    onRequest: (label) => requests.push(label),
+  });
+  wrap.start();
+  wrap.updateQueuePressure('live', { queuedTurns: 1, queueVersion: 1 });
+  t.mock.timers.tick(60_000);
+  wrap.updateQueuePressure('live', { queuedTurns: 0, queueVersion: 2 });
+  assert.equal(wrap.denyTool('view'), undefined);
+  assert.equal(wrap.takeNotice(), undefined);
+  assert.equal(wrap.telemetry.queuePressure, 0);
+  assert.deepEqual(requests, []);
   wrap.stop();
 });
 

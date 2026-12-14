@@ -17,7 +17,8 @@ const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed',
 const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
 const HUB_READ_TOOLS = new Set(['get_global_directory', 'get_task_status', 'read_session_reference', 'ask_agents', 'manage_task_followup']);
 const UNAVAILABLE_CODES = new Set(['UNKNOWN_TOOL', 'HOST_UNSUPPORTED', 'TOOL_CONTEXT_UNAVAILABLE', -32601]);
-const UNAVAILABLE_PREFLIGHT = new Set(['readonly_unsupported', 'workspace_unavailable', 'bounded_unsupported']);
+const UNAVAILABLE_PREFLIGHT = new Set(['readonly_unsupported', 'bounded_unsupported']);
+const PROBE_VIEW_OPTIONS = new Set(['page', 'perPage', 'per_page', 'pageSize', 'page_size', 'limit', 'offset', 'cursor']);
 
 function probeKey(name, args, hub) {
   if (hub ? !HUB_READ_TOOLS.has(name) : !isBuiltinReadTool(name)
@@ -29,7 +30,7 @@ function probeKey(name, args, hub) {
     ? [Array.isArray(args.targets) ? [...new Set(args.targets.map(normalize))].sort() : [],
       normalize(args.projectRepo).toLowerCase(), normalize(args.workspaceId),
       normalize(args.requiredMcp).toLowerCase(), normalize(args.receiptRunId), args.waitMode === 'background']
-    : args;
+    : Object.fromEntries(Object.entries(args).filter(([key]) => !PROBE_VIEW_OPTIONS.has(key)));
   const serialized = JSON.stringify(target, (_key, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]])) : value);
@@ -44,6 +45,12 @@ function unavailableHubProbe(name, result) {
     outcome?.status === 'failed' && UNAVAILABLE_PREFLIGHT.has(outcome.preflightFailure));
 }
 
+export function newerQueuePressure(previousVersion, snapshot) {
+  if (!Number.isSafeInteger(snapshot?.queueVersion) || snapshot.queueVersion <= previousVersion
+    || !Number.isSafeInteger(snapshot.queuedTurns) || snapshot.queuedTurns < 0 || snapshot.queuedTurns > 20) return;
+  return { queuedTurns: snapshot.queuedTurns, queueVersion: snapshot.queueVersion };
+}
+
 export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs = DEFAULT_QUEUE_GRACE_MS }) {
   if (!Number.isSafeInteger(queueGraceMs) || queueGraceMs < 1 || queueGraceMs >= WRAP_MS) {
     throw new RangeError('Interactive queue grace must be a positive integer below 150000 ms.');
@@ -54,10 +61,8 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
   let requested = false;
   let noticeTaken = false;
   let graceElapsed = false;
-  let queueVersion = -1;
-  let queuedTurns = 0;
+  let queuePressure;
   let pressureCount = 0;
-  let pressureNoticed = false;
   let probeNoticed = false;
   let inFlight = 0;
   let dispatched = false;
@@ -72,11 +77,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
   let probeCircuitBroken = false;
 
   const pressureInstruction = () => `${pressureCount} queued ${pressureCount === 1 ? 'message is' : 'messages are'} waiting for this turn. ${FINISH_INSTRUCTION}`;
-  const requestPressure = () => {
-    if (stopped || !graceElapsed || !queuedTurns || pressureCount || inFlight) return;
-    pressureCount = queuedTurns;
-    onRequest(`有 ${pressureCount} 条消息排队；本轮将尽快安全收尾。`);
-  };
+  const pressureReady = () => graceElapsed && !inFlight && queuePressure?.queuedTurns > 0;
   const markUnavailable = (key) => {
     if (!key || stopped) return;
     unavailable.add(key);
@@ -100,8 +101,9 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
   const takeNotice = () => {
     if (stopped || inFlight > 0) return;
     const notices = [];
-    if (pressureCount && !pressureNoticed) {
-      pressureNoticed = true;
+    if (!pressureCount && pressureReady()) {
+      pressureCount = queuePressure.queuedTurns;
+      onRequest(`有 ${pressureCount} 条消息排队；本轮将尽快安全收尾。`);
       notices.push(pressureInstruction());
     }
     if (requested && !noticeTaken) {
@@ -114,7 +116,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
     }
     return notices.length ? notices.join('\n\n') : undefined;
   };
-  const finishReason = () => requested ? WRAP_INSTRUCTION : pressureCount ? FINISH_INSTRUCTION : undefined;
+  const finishReason = () => requested ? WRAP_INSTRUCTION : pressureCount || pressureReady() ? FINISH_INSTRUCTION : undefined;
 
   return {
     turnId,
@@ -125,7 +127,6 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
       if (supportsQueuePressure) {
         pressureTimer = setTimeout(() => {
           graceElapsed = true;
-          requestPressure();
         }, queueGraceMs);
         pressureTimer.unref?.();
       }
@@ -137,12 +138,8 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
       timer.unref?.();
     },
     updateQueuePressure(activeTurnId, snapshot) {
-      if (activeTurnId !== turnId || stopped || signal.aborted
-        || !Number.isSafeInteger(snapshot?.queueVersion) || snapshot.queueVersion <= queueVersion
-        || !Number.isSafeInteger(snapshot.queuedTurns) || snapshot.queuedTurns < 0 || snapshot.queuedTurns > 20) return;
-      queueVersion = snapshot.queueVersion;
-      queuedTurns = snapshot.queuedTurns;
-      requestPressure();
+      if (activeTurnId !== turnId || stopped || signal.aborted) return;
+      queuePressure = newerQueuePressure(queuePressure?.queueVersion ?? -1, snapshot) || queuePressure;
     },
     stop,
     takeNotice,
@@ -150,7 +147,8 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
       if (!timer || stopped) return;
       if (unavailable.has(probeKey(name, args, registeredHubTool))) return takeNotice() || PROBE_INSTRUCTION;
       if (!(registeredHubTool && isHandoffTool(name)) && finishReason()) {
-        return requested ? WRAP_INSTRUCTION : takeNotice() || FINISH_INSTRUCTION;
+        if (requested && !pressureReady()) return WRAP_INSTRUCTION;
+        return takeNotice() || finishReason();
       }
     },
     observeNativeFailure(name, args, code) {
@@ -186,7 +184,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
               && (dispatch
                 ? !dispatched && !registered && !args.followupOf && args.taskType === 'research' && args.executionMode === 'readonly'
                 : !registered && !args.replace);
-            if (!allowed) throw new Error(finish || PROBE_INSTRUCTION);
+            if (!allowed) throw new Error(takeNotice() || finish || PROBE_INSTRUCTION);
             finalHandoffStarted = true;
             if (dispatch && !args.idempotencyKey) args = { ...args, idempotencyKey: `interactive-wrap-${turnId}` };
           }
@@ -235,7 +233,6 @@ export function createInteractiveWrap({ turnId, signal, onRequest, queueGraceMs 
                   unconfirmedHandoff = true;
                 }
               }
-              requestPressure();
             }
           }
           const notice = takeNotice();

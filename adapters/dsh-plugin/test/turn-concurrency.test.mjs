@@ -497,11 +497,12 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       isSuperMaster: true, sessionRole: 'super_master', turnProfile: 'super_master_interactive',
       sourceMessageId: 'human', member: { role: 'owner', workspaceKey: 'family' },
     };
+    const epoch = 'sm_epoch_3';
     const signal = (turnId, queuedTurns, queueVersion, hostId = 'host') => h.bridge.handleEnvelope({
       type: 'turn.queue_pressure', hostId, sessionId: 'room', turnId, payload: { queuedTurns, queueVersion },
     });
     const nudges = () => h.events.filter((event) => /条消息排队/.test(event.payload.label || ''));
-    const a = h.start('A', '', { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 1 } });
+    const a = h.start('A', epoch, { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 1 } });
     await until(() => starts.length === 1);
     starts[0].admit?.();
     t.mock.timers.tick(74_999);
@@ -520,12 +521,12 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     starts[0].finish();
     await a;
 
-    const b = h.start('B', '', payload);
+    const b = h.start('B', epoch, payload);
     await until(() => starts.length === 2);
     starts[1].admit?.();
     const nativeProbe = { owner: 'demo', repo: 'sample', operation: 'logs' };
     assert.match(await starts[1].boundary('github-get_log', nativeProbe, 'UNKNOWN_TOOL'), /confirmed unavailable/);
-    assert.match(starts[1].deny('github-get_log', { ...nativeProbe }), /Do not retry/);
+    assert.match(starts[1].deny('github-get_log', { ...nativeProbe, page: 2 }), /Do not retry/);
     assert.equal(starts[1].deny('github-get_log', { ...nativeProbe, repo: 'other' }), undefined);
     t.mock.timers.tick(75_000);
     await signal('A', 2, 99);
@@ -536,10 +537,19 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await signal('B', 2, 6);
     assert.match(await starts[1].boundary(), /2 queued messages/);
     assert.deepEqual(nudges().map((event) => event.turnId), ['A', 'B']);
+    await h.start('C', epoch, { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 10 } });
+    await signal('C', 0, 11);
+    assert.equal(starts.length, 2, 'the Hub successor is buffered while the preceding local turn finishes');
     starts[1].finish();
     await b;
+    await until(() => starts.length === 3);
+    starts[2].admit?.();
+    t.mock.timers.tick(75_000);
+    assert.equal(await starts[2].boundary(), undefined, 'the buffered successor uses the newest zero-depth snapshot');
+    starts[2].finish();
+    await until(() => !h.bridge.hasActiveWork());
     assert.deepEqual(saves.map((body) =>
-      [body.turnTelemetry.queuePressure, body.turnTelemetry.probeCircuitBroken]), [[1, false], [2, true]]);
+      [body.turnTelemetry.queuePressure, body.turnTelemetry.probeCircuitBroken]), [[1, false], [2, true], [0, false]]);
   });
 }
 
