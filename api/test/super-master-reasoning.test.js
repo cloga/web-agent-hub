@@ -671,3 +671,46 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
   assert.ok(dreamBody.prompt.length <= 1800, `Dreaming prompt exceeded 1800: ${dreamBody.prompt.length}`);
   assert.ok(dreamBody.prompt.includes('"reasoningTelemetry"'), 'Dreaming metadata should include reasoningTelemetry');
 });
+
+test('verifier caps Stage-1-passing L1 docs/tests-only work orders at medium and fails closed otherwise (#85)', () => {
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Update README', stage1Passed: true, riskTier: 'L1', changedFiles: ['README.md', 'docs/guide.md'],
+  }), 'medium');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Add unit tests', stage1Passed: true, changedFiles: ['api/test/foo.test.js', 'web/app.test.js'], requestedEffort: 'xhigh',
+  }), 'medium');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: '纯测试补齐回归', stage1Passed: true,
+  }), 'medium');
+  // Fail-closed cases: mixed prod file, protected path, Stage-1 failed, high-risk, or re-review stay high/xhigh
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Mixed edit', stage1Passed: true, changedFiles: ['README.md', 'api/src/lib/workOrders.js'],
+  }), 'high');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Workflow edit', stage1Passed: true, changedFiles: ['.github/workflows/ci.yml'],
+  }), 'high');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Docs failed stage 1', stage1Passed: false, riskTier: 'L1', changedFiles: ['README.md'],
+  }), 'high');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Docs omitted stage 1', riskTier: 'L1', changedFiles: ['README.md'],
+  }), 'high');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Docs approval gated', stage1Passed: true, riskTier: 'L1', changedFiles: ['README.md'], requiresHumanApproval: true,
+  }), 'high');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Nested dot-slash workflow', stage1Passed: true, changedFiles: ['././.github/workflows/README.md'],
+  }), 'high');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Absolute path doc', stage1Passed: true, changedFiles: ['/etc/foo.md'],
+  }), 'high');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: '纯测试补齐回归', stage1Passed: true, detectedFiles: ['api/src/lib/workOrders.js'],
+  }), 'high');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Docs ACL security note', stage1Passed: true, riskTier: 'L1', changedFiles: ['README.md'],
+  }), 'xhigh');
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    title: 'Docs re-review', stage1Passed: true, riskTier: 'L1', changedFiles: ['README.md'], verificationAttempts: 1,
+  }), 'xhigh');
+});

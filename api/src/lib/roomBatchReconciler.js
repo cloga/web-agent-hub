@@ -762,9 +762,10 @@ function createRoomBatchReconciler({
             if (next.verificationReworkPending) {
               const member = loadMembers().find((m) => m.memberId === room.memberId);
               if (!member) throw new Error('Verification rework owner is unavailable.');
+              const reworkHostId = next.verifierHostId || room.hostId || '';
               await returnVerifierRework(store, next, {
-                ok: true, actorType: 'host', member, hostId: next.verifierHostId,
-                delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: next.verifierHostId,
+                ok: true, actorType: 'host', member, hostId: reworkHostId,
+                delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: reworkHostId,
               });
             } else if (!['running', 'queued', 'retrying'].includes(next.status)
               && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus)) {
