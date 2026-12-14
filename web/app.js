@@ -11740,12 +11740,13 @@
   const serverQueue = QueueManager.createServerQueue({ api, onSnapshot: applyQueueSnapshot });
 
   function applyQueueSnapshot(snapshot) {
-    const index = state.sessions.findIndex((item) => item?.sessionId === snapshot.sessionId && item.isSuperMaster);
-    const session = state.sessions[index];
     const runner = snapshot.activeRunner;
-    if (session && runner?.hostId === session.hostId && Number.isSafeInteger(runner.runnerEpoch)
-      && runner.runnerEpoch > Number(session.runnerEpoch || 1)) {
-      state.sessions[index] = { ...session, activeRunner: runner, runnerEpoch: runner.runnerEpoch };
+    if (Number.isSafeInteger(runner?.runnerEpoch)) {
+      const index = state.sessions.findIndex((item) => item?.sessionId === snapshot.sessionId && item.isSuperMaster);
+      const session = state.sessions[index];
+      if (session && runner.hostId === session.hostId && runner.runnerEpoch > Number(session.runnerEpoch || 1)) {
+        state.sessions[index] = { ...session, activeRunner: runner, runnerEpoch: runner.runnerEpoch };
+      }
     }
     state.queueLocks ||= new Map();
     state.queuePausedMap ||= new Map();
