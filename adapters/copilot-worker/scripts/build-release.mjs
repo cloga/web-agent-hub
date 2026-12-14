@@ -29,6 +29,7 @@ const INCLUDE_FILES = [
   'adapters/shared/azureAuth.mjs',
   'adapters/shared/azureProcess.mjs',
   'adapters/shared/bridge.mjs',
+  'adapters/shared/ask-read-scope.mjs',
   'adapters/shared/capabilityPacks.mjs',
   'adapters/shared/deltaBatcher.mjs',
   'adapters/shared/gitRepo.mjs',

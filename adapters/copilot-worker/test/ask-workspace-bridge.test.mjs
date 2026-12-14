@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -83,6 +84,58 @@ test('_handleSuperMasterAsk resolves registered workspace, forwards workspaceId 
         return { text: 'readonly answer' };
       },
     },
+  });
+
+  await t.test('multi-repository scoped ask isolates sessions and suppresses partial answers after revocation', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-scoped-ask-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const workspaceTree = ['alpha', 'beta'].map((name) => {
+      const workspace = path.join(root, name);
+      fs.mkdirSync(workspace);
+      fs.writeFileSync(path.join(workspace, 'data.txt'), name);
+      return { workspaceId: name, path: workspace };
+    });
+    const calls = [];
+    const replies = [];
+    let allowedRequests = 2;
+    const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+      getWorkspaceTree: async () => workspaceTree,
+      githubPromptOptions: { env: {} },
+      logger: { warn() {} },
+      _hubApiRequest: async (method, _url, body) => {
+        if (method === 'GET') return { ok: allowedRequests-- > 0, data: { ok: true } };
+        replies.push(body);
+        return { ok: true };
+      },
+      runner: {
+        supportsAskReadScope: true,
+        runTurn: async (ctx) => {
+          calls.push(ctx);
+          assert.equal(ctx.disableMcp, true);
+          assert.equal(ctx.autoApprove, false);
+          const evidence = await ctx.askReadTools.find(({ name }) => name === 'ask_read_file').execute({ path: 'data.txt' });
+          assert.equal(evidence.text, ctx.prompt);
+          return evidence;
+        },
+      },
+    });
+    const payload = {
+      runId: 'scoped-run', deadlineAt: new Date(Date.now() + 20000).toISOString(),
+      allowWrite: false, member: { memberId: 'owner', role: 'owner' },
+      workspaceScopes: workspaceTree.map(({ workspaceId, path: workspace }) => ({
+        workspaceId, paths: ['data.txt'], prompt: workspaceId,
+        fingerprint: crypto.createHash('sha256').update(JSON.stringify([workspaceId, workspace, ''])).digest('hex'),
+      })),
+    };
+    await bridge._handleSuperMasterAsk({ payload });
+    assert.equal(replies.at(-1).status, 'ok');
+    assert.notEqual(calls[0].sessionId, calls[1].sessionId);
+    assert.deepEqual(calls.map(({ workspaceDir }) => workspaceDir), workspaceTree.map((ws) => ws.path));
+    allowedRequests = 1;
+    await bridge._handleSuperMasterAsk({ payload });
+    assert.equal(calls.length, 3);
+    assert.equal(replies.at(-1).status, 'failed');
+    assert.equal(replies.at(-1).answer, '');
   });
 
   // 1. Valid match by projectRepo + workspaceId

@@ -1520,8 +1520,11 @@ export function createCopilotRunner({
       let lastActivity = Date.now();
       let awaitingApprovalCount = 0;
       const readonly = execMode === 'readonly' || restrictedLocalEdit;
-      const sdkTools = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
-        ? ctx.hubTools.filter((spec) => !readonly || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly')).map((spec) => ({
+      const workspaceTools = isAsk && Array.isArray(ctx.askReadTools) ? ctx.askReadTools : null;
+      const toolSpecs = workspaceTools || (!isAsk && !isNoTools && Array.isArray(ctx.hubTools)
+        ? ctx.hubTools.filter((spec) => !readonly || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly')) : []);
+      const workspaceToolNames = new Set(workspaceTools?.map(({ name }) => name));
+      const sdkTools = toolSpecs.map((spec) => ({
           name: spec.name,
           description: spec.description || spec.name,
           parameters: spec.parameters || { type: 'object', properties: {} },
@@ -1531,11 +1534,10 @@ export function createCopilotRunner({
             const res = await spec.execute(args || {});
             return typeof res === 'string' ? res : JSON.stringify(res);
           },
-        }))
-        : [];
+      }));
       const systemPromptText = [
         typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
-        toolPolicyPrompt({ executionMode: execMode, localEditPolicy }),
+        workspaceTools ? '' : toolPolicyPrompt({ executionMode: execMode, localEditPolicy }),
       ].filter(Boolean).join('\n\n');
       const denyTool = (message) => ({
         kind: 'denied-by-permission-request-hook',
@@ -1572,13 +1574,15 @@ export function createCopilotRunner({
           disabledMcpServers: mcpScope.disabledMcpServers,
           ...(scopedBuiltinGitHub ? { githubMcpToolConfig: { enableAllTools: false } } : {}),
         } : disabledMcpServers.length > 0 ? { disabledMcpServers } : {}),
-        ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
+        ...(isNoTools || workspaceTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
         ...((readonly || isNoTools) ? {
           hooks: {
             onPreToolUse: ({ toolName } = {}) => {
               const rawToolName = String(toolName || '').trim();
               const lowerToolName = rawToolName.toLowerCase();
+              if (workspaceTools) return workspaceToolNames.has(rawToolName) ? undefined
+                : { permissionDecision: 'deny', permissionDecisionReason: 'Tool is outside the authorized repository read scope.' };
               if (isNoTools) {
                 logAndRecordDenial({
                   phase: 'pre_tool_use',
@@ -1634,6 +1638,8 @@ export function createCopilotRunner({
           const reqToolName = String((req && req.toolName) || '').trim();
           const reqKind = String((req && req.kind) || '').trim().toLowerCase();
           const toolName = reqToolName || reqKind || 'tool';
+          if (workspaceTools) return reqKind === 'custom-tool' && !req.serverName && workspaceToolNames.has(reqToolName)
+            ? { kind: 'approve-once' } : denyTool('Tool is outside the authorized repository read scope.');
           if (execMode === 'no_tools') {
             logAndRecordDenial({
               phase: 'permission_request',
@@ -1979,6 +1985,7 @@ export function createCopilotRunner({
   }
 
   return {
+    supportsAskReadScope: true,
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
     },

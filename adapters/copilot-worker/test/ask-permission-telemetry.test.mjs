@@ -171,6 +171,23 @@ test('isAsk real SDK pipeline preserves native read/url/mcp kinds and approves s
   assert.equal(res.telemetry.preToolUseDenials, 0);
 });
 
+test('workspace asks expose only request-owned read tools, without native file or MCP permissions', async (t) => {
+  const { runner, clients } = createMockSdkHarness(t);
+  const tool = { name: 'ask_read_file', execute: async () => ({ text: 'synthetic' }) };
+  await runner.runTurn({
+    isSuperMasterAsk: true, sessionId: 'repository-ask', prompt: 'Read evidence',
+    disableMcp: true, askReadTools: [tool], member: { memberId: 'owner', role: 'owner' }, onDelta() {},
+  });
+  const opts = clients[0].sessions[0];
+  assert.deepEqual(opts.availableTools, []);
+  assert.deepEqual(opts.tools.map(({ name }) => name), ['ask_read_file']);
+  assert.equal(await opts.tools[0].handler({ path: 'example.txt' }), '{"text":"synthetic"}');
+  for (const [toolName, kind] of [['view', 'read'], ['powershell', 'shell'], ['github-get_file_contents', 'mcp']]) {
+    assert.equal(opts.hooks.onPreToolUse({ toolName }).permissionDecision, 'deny');
+    assert.equal((await opts.onPermissionRequest({ toolName, kind })).kind, 'denied-by-permission-request-hook');
+  }
+});
+
 test('onPreToolUse fails closed on dangerous tools and Hub orchestration tools in isAsk without false positives', async (t) => {
   const { runner, clients } = createMockSdkHarness(t);
   await runner.runTurn({

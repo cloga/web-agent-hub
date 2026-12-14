@@ -6,7 +6,7 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.74';
+export const RUNTIME_VERSION = '0.2.76';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -495,7 +495,7 @@ export function createCordisRunner(ctx) {
           execute: async (args) => {
             const active = activeByDshSession.get(dshSessionId);
             if (active && isRestrictedToolMode(active)
-              && (active.executionMode === 'no_tools' || !isToolAllowedUnderLocalEditPolicy(toolName, 'readonly'))) {
+              && (active.executionMode === 'no_tools' || (!spec.askReadScope && !isToolAllowedUnderLocalEditPolicy(toolName, 'readonly')))) {
               throw new Error('Read-only policy denied this tool. Continue using read-only tools.');
             }
             const liveSpec = (active && Array.isArray(active.hubTools)
@@ -597,6 +597,7 @@ export function createCordisRunner(ctx) {
   }
 
   return {
+    supportsAskReadScope: true,
     getActiveTurn(dshSessionId) {
       return activeByDshSession.get(dshSessionId) || null;
     },
@@ -670,7 +671,7 @@ export function createCordisRunner(ctx) {
       throw new Error('DSH Desktop Cordis runtime does not expose native MCP toggle RPCs yet.');
     },
 
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], askReadTools, onDelta, onTool, onMcpStatus }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -680,17 +681,29 @@ export function createCordisRunner(ctx) {
       }
       signal?.throwIfAborted();
       const restricted = isRestrictedToolMode({ executionMode, localEditPolicy });
+      const workspaceTools = isSuperMasterAsk && Array.isArray(askReadTools) ? askReadTools : null;
+      const readNames = new Set(workspaceTools?.map(({ name }) => name));
       const allowedTool = (name) => executionMode !== 'no_tools'
-        && (isSuperMasterAsk ? isBuiltinReadTool(name) : isToolAllowedUnderLocalEditPolicy(name, 'readonly'));
-      const effectiveHubTools = isSuperMasterAsk || executionMode === 'no_tools' ? []
-        : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
+        && (workspaceTools ? readNames.has(name)
+          : isSuperMasterAsk ? isBuiltinReadTool(name) : isToolAllowedUnderLocalEditPolicy(name, 'readonly'));
+      const effectiveHubTools = workspaceTools ? workspaceTools.map((spec) => ({ ...spec, askReadScope: true }))
+        : isSuperMasterAsk || executionMode === 'no_tools' ? []
+          : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
       const epochKey = Number(sessionEpoch) > 0 ? `${sessionId}#e${Math.floor(Number(sessionEpoch))}` : sessionId;
       const dshSessionId = externalSessionId && !isSuperMasterAsk ? String(externalSessionId) : toDshSessionId(epochKey);
       let askHandle;
       let cleanup;
+      const releaseWorkspaceTools = () => {
+        if (!workspaceTools) return;
+        const registrations = registeredHubTools.get(dshSessionId);
+        registeredHubTools.delete(dshSessionId);
+        for (const dispose of registrations?.values() || []) {
+          if (typeof dispose === 'function') dispose();
+        }
+      };
       const disposeAsk = () => {
         if (!askHandle) return;
-        cleanup ??= Promise.resolve().then(() => askHandle.dispose());
+        cleanup ??= Promise.resolve().then(() => askHandle.dispose()).finally(releaseWorkspaceTools);
         return cleanup;
       };
       const open = async () => {
@@ -710,6 +723,7 @@ export function createCordisRunner(ctx) {
         return await pending;
       } finally {
         if (isSuperMasterAsk) activeAsks.delete(pending);
+        releaseWorkspaceTools();
       }
 
       async function execute() {
@@ -739,7 +753,10 @@ export function createCordisRunner(ctx) {
             toolDisposers.push(scopedTools.presentAs('native'));
             const ownHubNames = new Set((registeredHubTools.get(dshSessionId) || new Map()).keys());
             const allow = scopedTools.schemas(agent).map((spec) => spec.name)
-              .filter((name) => allowedTool(name) && !ownHubNames.has(name));
+              .filter((name) => allowedTool(name) && (workspaceTools ? ownHubNames.has(name) : !ownHubNames.has(name)));
+            if (workspaceTools && allow.length !== readNames.size) {
+              throw new Error('DSH cannot expose only the request-owned workspace read tools.');
+            }
             toolDisposers.push(scopedTools.restrict({ allow }));
             toolDisposers.push(scopedTools.guard((exec) => allowedTool(exec.name)
               ? undefined : 'Read-only policy denied this call. Continue with view/grep/glob/web_fetch.'));
@@ -819,7 +836,7 @@ export function createCordisRunner(ctx) {
           activeByDshSession.set(effectiveSessionId, { sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools });
           const cleanSysPrompt = [
             typeof systemPrompt === 'string' ? systemPrompt.trim() : '',
-            toolPolicyPrompt({ executionMode, localEditPolicy }),
+            workspaceTools ? '' : toolPolicyPrompt({ executionMode, localEditPolicy }),
           ].filter(Boolean).join('\n\n');
           const withSystemPrompt = cleanSysPrompt
             ? `${cleanSysPrompt}\n\n[人类当前提问]\n${prompt}`

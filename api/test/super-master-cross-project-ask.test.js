@@ -37,7 +37,7 @@ const {
   buildSuperMasterAskPrompt,
   summarizeMcpHealth,
 } = require('../src/lib/superMaster');
-const { handleSuperMasterAsk } = require('../src/functions/superMaster');
+const { handleSuperMasterAsk, handleSuperMasterRunReply, handleSuperMasterRunScope } = require('../src/functions/superMaster');
 
 function makeReq({ method = 'POST', url = 'http://localhost/api/super-master/ask', headers = {}, body = null } = {}) {
   const headerMap = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
@@ -162,6 +162,7 @@ test('handleSuperMasterAsk routes projectRepo/workspaceId, allows built-in githu
     allowedMembers: ['*'],
     hiddenWorkspaces: { kid: ['ws-secret'] },
   });
+
   await store.upsertHost({
     hostId: 'host-copilot-match',
     displayName: 'Copilot Match',
@@ -213,6 +214,7 @@ test('handleSuperMasterAsk routes projectRepo/workspaceId, allows built-in githu
     displayName: 'Copilot Ambiguous',
     adapterType: 'copilot-cli',
     lastSeenAt: nowIso,
+    askWorkspaceScope: 1,
     controlPlane: { sdkAvailable: true, readonlyCapable: true },
     mcpServers: [],
     workspaceTree: [
@@ -316,8 +318,9 @@ test('handleSuperMasterAsk routes projectRepo/workspaceId, allows built-in githu
   assert.equal(disambigRes.status, 200);
   assert.equal(disambigRes.jsonBody.run.results[0].status, 'pending');
   assert.equal(dispatchedEnvelopes.length, 1);
-  assert.equal(dispatchedEnvelopes[0].message.payload.workspaceId, 'ws-b');
-  assert.equal(dispatchedEnvelopes[0].message.payload.workspacePath, '/repos/private-org/secret-app-b');
+  assert.equal(dispatchedEnvelopes[0].message.payload.workspaceScopes[0].workspaceId, 'ws-b');
+  assert.deepEqual(dispatchedEnvelopes[0].message.payload.workspaceScopes[0].paths, ['.']);
+  assert.equal(dispatchedEnvelopes[0].message.payload.workspacePath, undefined);
 
   // Non-owner ACL: kid has ws-secret in hiddenWorkspaces -> fail closed
   dispatchedEnvelopes.length = 0;
@@ -350,4 +353,57 @@ test('handleSuperMasterAsk routes projectRepo/workspaceId, allows built-in githu
   assert.equal(aclRes.jsonBody.run.results[0].status, 'failed');
   assert.match(aclRes.jsonBody.run.results[0].error, /未找到|无权访问/);
   assert.equal(dispatchedEnvelopes.filter((e) => e.message.type === 'super_master.ask').length, 0);
+});
+
+test('automatic multi-repository dispatch sends isolated prompts and rejects revoked replies', async (t) => {
+  const previous = process.env.HUB_HOST_TOKENS_JSON;
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'host-a': 'synthetic-ask-token' });
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOST_TOKENS_JSON;
+    else process.env.HUB_HOST_TOKENS_JSON = previous;
+  });
+  dispatchedEnvelopes.length = 0;
+  resetStoreForTest();
+  const store = getStore();
+  const node = { agentId: 'host-a', adapterType: 'dsh', allowedMembers: ['*'], hiddenWorkspaces: { kid: ['hidden'] } };
+  await store.saveAgentNode(node);
+  await store.upsertHost({
+    hostId: 'host-a', adapterType: 'dsh', askWorkspaceScope: 1, controlPlane: { scopedTools: true, readonlyCapable: true },
+    workspaceTree: ['first', 'second', 'hidden'].map((repo) => ({
+      workspaceId: repo, path: `/synthetic/${repo}`, git: { repo: `org/${repo}` },
+    })),
+  });
+  const session = await store.createSession({ memberId: 'kid', hostId: 'host-a', isSuperMaster: true });
+  const source = await store.appendMessage(session.sessionId, { role: 'user', senderType: 'member', content: 'Compare.' });
+  const query = (repo) => ({ projectRepo: `org/${repo}`, question: `Read ${repo} evidence only`, paths: ['src'] });
+  const ask = (workspaceQueries) => handleSuperMasterAsk(makeReq({
+    headers: { cookie: memberCookie('kid') },
+    body: {
+      superMasterSessionId: session.sessionId, sourceMessageId: source.messageId,
+      question: 'Compare.', workspaceQueries, async: true, overallTimeoutMs: 20000,
+    },
+  }));
+  assert.equal((await ask([query('first'), query('hidden')])).jsonBody.code, 'ASK_WORKSPACE_UNAVAILABLE');
+  assert.equal(dispatchedEnvelopes.length, 0);
+  const dispatched = await ask([query('first'), query('second')]);
+  assert.equal(dispatched.status, 200);
+  assert.equal(dispatched.jsonBody.pending, true);
+  const [delivery] = dispatchedEnvelopes;
+  const scopes = delivery.message.payload.workspaceScopes;
+  assert.deepEqual(scopes.map((s) => s.workspaceId), ['first', 'second']);
+  assert.doesNotMatch(scopes[0].prompt, /second/);
+  assert.doesNotMatch(scopes[1].prompt, /first/);
+  assert.doesNotMatch(JSON.stringify(delivery), /\/synthetic\/|org\/hidden/);
+
+  const hostRequest = (body) => ({
+    ...makeReq({ headers: { authorization: 'Bearer synthetic-ask-token', 'x-hub-host-id': 'host-a' }, body }),
+    params: { runId: dispatched.jsonBody.runId },
+  });
+  assert.equal((await handleSuperMasterRunScope(hostRequest())).status, 200);
+  await store.saveAgentNode({ ...node, hiddenWorkspaces: { kid: ['first', 'hidden'] } });
+  assert.equal((await handleSuperMasterRunScope(hostRequest())).status, 403);
+  await handleSuperMasterRunReply(hostRequest({ status: 'ok', answer: 'synthetic private answer' }));
+  const run = await store.getSuperMasterRun(dispatched.jsonBody.runId);
+  assert.equal(run.results[0].status, 'failed');
+  assert.equal(run.results[0].answer, '');
 });

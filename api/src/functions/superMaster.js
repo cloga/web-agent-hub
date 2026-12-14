@@ -30,6 +30,7 @@ const {
   loadGithubReadinessBindings,
 } = require('./hosts');
 const { matchWorkspaceForRepo } = require('../lib/groupChat');
+const { validateWorkspaceQueries, workspaceFingerprint, selectAskWorkspaceRoutes } = require('../lib/askWorkspaceRouting');
 const {
   resolveDerivedRoleReasoningEffort,
   summarizeReasoningTelemetry,
@@ -1175,6 +1176,20 @@ async function publishSuperMasterRun(store, run, { createCard = true, context = 
   return warnings;
 }
 
+function askWorkspaceDispatch(target, validated, prompt) {
+  if (!target.workspaceScopes) return {
+    question: validated.question,
+    prompt: prompt || buildSuperMasterAskPrompt(validated),
+    purpose: validated.purpose,
+  };
+  return {
+    workspaceScopes: target.workspaceScopes.map(({ question, ...scope }) => ({
+      ...scope,
+      prompt: buildSuperMasterAskPrompt({ question, projectRepo: scope.projectRepo }),
+    })),
+  };
+}
+
 async function handleSuperMasterAsk(request, context = console) {
   const startedAt = Date.now();
   let body = {};
@@ -1194,6 +1209,15 @@ async function handleSuperMasterAsk(request, context = console) {
   if (!validated.ok) {
     return { status: validated.status, jsonBody: { error: validated.error, code: validated.code } };
   }
+  const scoped = validateWorkspaceQueries(body);
+  if (!scoped.ok || (!validated.targets.length && body.targets != null
+    && (!Array.isArray(body.targets) || body.targets.length))) {
+    return { status: 400, jsonBody: { error: 'Invalid workspace queries or unsupported combination with MCP or legacy bindings.', code: 'INVALID_WORKSPACE_QUERIES' } };
+  }
+  for (const query of scoped.queries) {
+    const checked = validateSuperMasterAskPayload({ ...body, question: query.question });
+    if (!checked.ok) return { status: checked.status, jsonBody: { error: checked.error, code: checked.code } };
+  }
   const deadline = startedAt + validated.timeoutMs;
 
   const member = auth.member;
@@ -1202,6 +1226,33 @@ async function handleSuperMasterAsk(request, context = console) {
   const nowIso = new Date(now).toISOString();
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
   const readonlyFailures = await loadReadonlyCapabilityFailures(store, member.memberId);
+  let scopedRoutes = null;
+  if (scoped.queries.length) {
+    const searchHosts = validated.targets.length ? validated.targets : [...new Set([...nodeMap.keys(), ...hbMap.keys()])];
+    const catalog = searchHosts.flatMap((hostId) => {
+      const node = nodeMap.get(hostId);
+      const heartbeat = hbMap.get(hostId);
+      if ((!node && !heartbeat) || !canMemberAccessAgentNode(member, hostId, node)) return [];
+      const host = mergeAgentWithHeartbeat(node, heartbeat, now, member);
+      return host.workspaceTree.filter((workspace) => workspace.workspaceId && workspace.path)
+        .map((workspace) => ({
+          hostId, workspace, online: host.online,
+          supportsScope: heartbeat?.askWorkspaceScope === 1
+            && resolveReadonlyCapability(host, readonlyFailures.get(hostId)).readonlyCapable !== false,
+        }));
+    });
+    const route = selectAskWorkspaceRoutes(scoped.queries, catalog);
+    if (!route.ok) return {
+      status: 409,
+      jsonBody: {
+        error: 'The requested workspace scope is unavailable, ambiguous, duplicate, or unsupported.',
+        code: route.code,
+        ...(route.workspaceMap ? { workspaceMap: route.workspaceMap } : {}),
+      },
+    };
+    scopedRoutes = route.scopes;
+    validated.targets = [...scopedRoutes.keys()];
+  }
 
   const runId = `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const results = [];
@@ -1287,6 +1338,22 @@ async function handleSuperMasterAsk(request, context = console) {
       }
       matchedWorkspace = wsCheck.workspace;
     }
+    if (matchedWorkspace && !validated.requiredMcp && hbMap.get(targetHostId)?.askWorkspaceScope !== 1) {
+      results.push(normalizeSuperMasterAskResult({
+        status: 'failed',
+        error: 'The target host does not support authorized workspace reads.',
+        checkedAt: nowIso,
+      }, { hostId: targetHostId, displayName: merged.displayName }));
+      continue;
+    }
+    const workspaceScopes = scopedRoutes?.get(targetHostId)
+      || (matchedWorkspace && !validated.requiredMcp ? [{
+        workspaceId: String(matchedWorkspace.workspaceId),
+        projectRepo: matchedWorkspace.git?.repo || '',
+        fingerprint: workspaceFingerprint(matchedWorkspace),
+        paths: ['.'],
+        question: validated.question,
+      }] : null);
 
     results.push({
       hostId: targetHostId,
@@ -1300,7 +1367,8 @@ async function handleSuperMasterAsk(request, context = console) {
     toDispatch.push({
       hostId: targetHostId,
       displayName: merged.displayName,
-      ...(matchedWorkspace ? {
+      ...(workspaceScopes ? { workspaceScopes } : {}),
+      ...(matchedWorkspace && !workspaceScopes ? {
         workspaceId: String(matchedWorkspace.workspaceId),
         workspacePath: String(matchedWorkspace.path).trim(),
         projectRepo: validated.projectRepo || (matchedWorkspace.git && matchedWorkspace.git.repo) || '',
@@ -1326,6 +1394,7 @@ async function handleSuperMasterAsk(request, context = console) {
     purpose: validated.purpose,
   });
 
+  const scopedTargets = toDispatch.filter((target) => target.workspaceScopes);
   const runRecord = await store.saveSuperMasterRun({
     runId,
     superMasterSessionId: smSession.sessionId,
@@ -1340,6 +1409,10 @@ async function handleSuperMasterAsk(request, context = console) {
     executionMode: 'readonly',
     allowWrite: false,
     targets: validated.targets,
+    ...(scopedTargets.length ? {
+      workspaceScopeBindings: Object.fromEntries(scopedTargets.map(({ hostId, workspaceScopes }) =>
+        [hostId, workspaceScopes.map(({ workspaceId, fingerprint }) => ({ workspaceId, fingerprint }))])),
+    } : {}),
     status: toDispatch.length > 0 ? 'running' : 'partial',
     results,
     createdAt: nowIso,
@@ -1368,9 +1441,7 @@ async function handleSuperMasterAsk(request, context = console) {
             runId,
             superMasterSessionId: smSession.sessionId,
             sourceMessageId: auth.sourceMessageId,
-            question: validated.question,
-            prompt: buildSuperMasterAskPrompt(validated),
-            purpose: validated.purpose,
+            ...askWorkspaceDispatch(target, validated),
             ...askBudget,
             ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
             ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
@@ -1402,7 +1473,10 @@ async function handleSuperMasterAsk(request, context = console) {
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
-      jsonBody: { ok: true, pending, runId, run: buildCollabRunSummary(latest), ...(warnings.length ? { warnings } : {}) },
+      jsonBody: {
+        ok: pending || !scopedRoutes || latest.results.every((r) => r.status === 'ok'),
+        pending, runId, run: buildCollabRunSummary(latest), ...(warnings.length ? { warnings } : {}),
+      },
     };
   }
 
@@ -1423,9 +1497,7 @@ async function handleSuperMasterAsk(request, context = console) {
                   runId,
                   superMasterSessionId: smSession.sessionId,
                   sourceMessageId: auth.sourceMessageId,
-                  question: validated.question,
-                  prompt: askPrompt,
-                  purpose: validated.purpose,
+                  ...askWorkspaceDispatch(target, validated, askPrompt),
                   ...askBudget,
                   ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
                   ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
@@ -1532,6 +1604,34 @@ async function handleSuperMasterAsk(request, context = console) {
   };
 }
 
+async function hasCurrentAskWorkspaceAccess(store, run, hostId) {
+  const bindings = run.workspaceScopeBindings?.[hostId];
+  if (!Array.isArray(bindings) || !bindings.length || !(Date.parse(run.deadlineAt) > Date.now())) return false;
+  const member = findMemberById(run.memberId);
+  if (!member) return false;
+  const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
+  const node = nodeMap.get(hostId);
+  const hb = hbMap.get(hostId);
+  if (!hb || hb.askWorkspaceScope !== 1 || !canMemberAccessAgentNode(member, hostId, node)) return false;
+  const host = mergeAgentWithHeartbeat(node, hb, Date.now(), member);
+  return host.online && bindings.every(({ workspaceId, fingerprint }) => {
+    const matches = host.workspaceTree.filter((ws) => ws.workspaceId === workspaceId);
+    return matches.length === 1 && workspaceFingerprint(matches[0]) === fingerprint;
+  });
+}
+
+async function handleSuperMasterRunScope(request) {
+  const store = getStore();
+  const host = await authenticateHostRequestAsync(request, store);
+  if (!host) return { status: 401, jsonBody: { error: 'Invalid host token.' } };
+  const run = await store.getSuperMasterRun(sanitizeId(request.params?.runId));
+  if (!run?.results.some((r) => r.hostId === host.hostId && r.status === 'pending')
+    || !await hasCurrentAskWorkspaceAccess(store, run, host.hostId)) {
+    return { status: 403, jsonBody: { error: 'The authorized ask workspace scope is no longer available.' } };
+  }
+  return { status: 200, jsonBody: { ok: true }, headers: { 'Cache-Control': 'no-store' } };
+}
+
 async function handleSuperMasterRunReply(request) {
   const runId = sanitizeId(request.params && request.params.runId);
   if (!runId) return { status: 400, jsonBody: { error: 'Missing runId' } };
@@ -1562,6 +1662,10 @@ async function handleSuperMasterRunReply(request) {
   const idx = existingResults.findIndex((r) => r && sanitizeId(r.hostId) === hostId);
   if (idx < 0) {
     return { status: 403, jsonBody: { error: '该宿主机不在本次 Super Master 询问目标列表中。' } };
+  }
+  if (Object.hasOwn(run.workspaceScopeBindings || {}, hostId) && (body.status === undefined || body.status === 'ok')
+    && !await hasCurrentAskWorkspaceAccess(store, run, hostId)) {
+    body = { status: 'failed', answer: '', error: 'The authorized ask workspace scope is no longer available.' };
   }
 
   const receiptId = crypto.randomUUID();
@@ -1665,7 +1769,10 @@ async function handleSuperMasterRunGet(request) {
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { ok: true, pending, run: buildCollabRunSummary(latest), ...(warnings.length ? { warnings } : {}) },
+    jsonBody: {
+      ok: pending || !latest.workspaceScopeBindings || latest.results.every((r) => r.status === 'ok'),
+      pending, run: buildCollabRunSummary(latest), ...(warnings.length ? { warnings } : {}),
+    },
   };
 }
 
@@ -1978,6 +2085,13 @@ app.http('superMasterRunReply', {
   handler: handleSuperMasterRunReply,
 });
 
+app.http('superMasterRunScope', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'super-master/runs/{runId}/scope',
+  handler: handleSuperMasterRunScope,
+});
+
 async function handleSuperMasterReasoningTelemetry(request) {
   const member = authenticateMemberRequest(request);
   if (!member) {
@@ -2056,5 +2170,6 @@ module.exports = {
   handleSuperMasterReasoningTelemetry,
   handleSuperMasterAsk,
   handleSuperMasterRunReply,
+  handleSuperMasterRunScope,
   handleSuperMasterRunGet,
 };

@@ -9,6 +9,7 @@ import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile,
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
+import { askReadTools, createAskReadScope } from './ask-read-scope.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   ensureWorkspaceDir,
@@ -69,7 +70,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.74',
+    version = '0.2.76',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -477,6 +478,7 @@ export class WebAgentHubBridge {
         drainingSessionIds,
         activeTurnIds,
         version: this.version,
+        askWorkspaceScope: this.runner.supportsAskReadScope === true ? 1 : 0,
         machine: this.machine,
         startedAt: this.startedAt,
         models: Array.isArray(modelsResult) ? modelsResult : [],
@@ -2559,6 +2561,7 @@ export class WebAgentHubBridge {
     requiredMcp = '',
     projectRepo = '',
     workspaceId = '',
+    workspaceQueries,
     reasoningEffort = '',
     purpose = '',
     sourceDomain = '',
@@ -2581,6 +2584,7 @@ export class WebAgentHubBridge {
       ...(requiredMcp ? { requiredMcp: String(requiredMcp).trim() } : {}),
       ...(projectRepo ? { projectRepo: String(projectRepo).trim() } : {}),
       ...(workspaceId ? { workspaceId: String(workspaceId).trim() } : {}),
+      ...(workspaceQueries !== undefined ? { workspaceQueries } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(purpose ? { purpose: String(purpose).trim() } : {}),
       ...(sourceDomain ? { sourceDomain: String(sourceDomain).trim() } : {}),
@@ -2620,7 +2624,8 @@ export class WebAgentHubBridge {
     }
     return {
       ...(res.data && typeof res.data === 'object' ? res.data : {}),
-      ok: res.ok && res.data?.ok !== false,
+      ok: res.ok && res.data?.ok !== false && (workspaceQueries === undefined
+        || (res.data?.run?.checkedCount > 0 && res.data.run.checkedCount === res.data.run.okCount)),
       httpStatus: res.httpStatus,
       ...(res.error ? { error: res.error } : {}),
       ...(res.code ? { code: res.code } : {}),
@@ -2652,24 +2657,37 @@ export class WebAgentHubBridge {
       },
       {
         name: 'ask_agents',
-        description: '并行向 1~N 个在线且通过 ACL 校验的 Agent 发起只读询问（不改代码、发邮件或新建定时任务），自动收回带来源与时间戳的原始回执，并显式标出离线/未登录/超时来源。支持通过 projectRepo / workspaceId 路由到目标项目工作区，并支持内置只读 github-mcp-server 查询私有仓库。',
+        description: 'Ask authorized online agents read-only questions. For local repository evidence use workspaceQueries: the server selects one authorized workspace per query, and each repository gets a separate read-only session. Use requiredMcp separately for MCP-only asks.',
         parameters: {
           type: 'object',
           properties: {
             targets: {
               type: 'array',
               items: { type: 'string' },
-              description: '目标 Agent 的 hostId 列表（1~8 个）',
+              description: 'Target host IDs (1–8). Omit for automatic authorized workspace routing with workspaceQueries.',
             },
             question: { type: 'string', description: '只读查询问题（不夹带跨项目私密正文或写操作指令）' },
             requiredMcp: { type: 'string', description: '可选：要求目标节点可用的 MCP 名称，支持内置只读 github-mcp-server（查私有/企业 GitHub 仓库文件、commits、PR、Issues、Actions）以及 workiq 等 MCP' },
             projectRepo: { type: 'string', description: '可选：目标项目仓库（如 "org/repo" 或仓库名），用于将只读询问路由到目标节点对应的本地工作区并绑定仓库级 GitHub profile' },
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID（当同一节点存在多个匹配仓库的工作区时用于消歧）' },
+            workspaceQueries: {
+              type: 'array', minItems: 1, maxItems: 8,
+              description: 'Local evidence routes. Give each repository only its own question and needed relative files or directories. Do not mix with requiredMcp or top-level bindings.',
+              items: {
+                type: 'object', additionalProperties: false, required: ['question', 'paths'],
+                properties: {
+                  projectRepo: { type: 'string', description: 'Prefer owner/repo to a short name.' },
+                  workspaceId: { type: 'string', description: 'Exact workspace ID when disambiguation is needed.' },
+                  question: { type: 'string' },
+                  paths: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'string' } },
+                },
+              },
+            },
             reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: '可选：目标查询推理深度，默认 low' },
             purpose: { type: 'string', description: '可选：本次查询目的简述' },
             timeoutMs: { type: 'number', minimum: 5000, maximum: 120000, default: 75000, description: '可选：等待回执超时毫秒数，默认 75000，最高 120000' },
           },
-          required: ['targets', 'question'],
+          required: ['question'],
           additionalProperties: false,
         },
         execute: async (args = {}) => {
@@ -2683,6 +2701,7 @@ export class WebAgentHubBridge {
             requiredMcp: args.requiredMcp || '',
             projectRepo: args.projectRepo || '',
             workspaceId: args.workspaceId || '',
+            workspaceQueries: args.workspaceQueries,
             reasoningEffort: args.reasoningEffort || '',
             purpose: args.purpose || '',
             timeoutMs: args.timeoutMs,
@@ -3085,8 +3104,95 @@ export class WebAgentHubBridge {
     ];
   }
 
+  async _handleScopedWorkspaceAsk(payload) {
+    const scopes = payload.workspaceScopes;
+    const url = `/api/super-master/runs/${encodeURIComponent(payload.runId)}`;
+    const budget = Math.min(120000, Number(payload.timeoutMs) || 25000, Date.parse(payload.deadlineAt) - Date.now());
+    if (!(budget > 0)) return;
+    const signal = AbortSignal.timeout(budget);
+    const sources = [];
+    const answers = [];
+    try {
+      if (this.runner.supportsAskReadScope !== true || !Array.isArray(scopes) || !scopes.length
+        || scopes.length > 8 || !payload.member?.memberId || payload.requiredMcp || payload.allowWrite !== false) {
+        throw new Error('Read-only workspace scope is not supported by this host.');
+      }
+      for (const scope of scopes) {
+        signal.throwIfAborted();
+        const access = await this._hubApiRequest('GET', `${url}/scope`, null, { signal });
+        if (!access.ok || access.data?.ok !== true) throw new Error('The authorized ask workspace scope is no longer available.');
+        const tree = await this.getWorkspaceTree?.();
+        const matches = Array.isArray(tree) ? tree.filter((ws) => String(ws.workspaceId) === scope.workspaceId) : [];
+        const ws = matches.length === 1 ? matches[0] : null;
+        const fingerprint = ws && crypto.createHash('sha256')
+          .update(JSON.stringify([String(ws.workspaceId), ws.path, String(ws.git?.repo || '').toLowerCase()])).digest('hex');
+        if (!ws?.path || fingerprint !== scope.fingerprint || !scope.prompt) {
+          throw new Error('The registered workspace no longer matches the authorized ask scope.');
+        }
+        const root = validateRequestedWorkspacePath(ws.path, { role: payload.member.role, allowedWorkspacePaths: [ws.path] });
+        if (path.relative(path.resolve(ws.path), root)) throw new Error('Linked workspace roots are not supported.');
+        const otherRoots = tree.filter((other) => other && other !== ws && typeof other.path === 'string').map((other) => other.path);
+        const readScope = await createAskReadScope(root, scope.paths, otherRoots, signal);
+        const repo = ws.git?.repo || '';
+        const profile = resolveGitHubProfileForRepo(repo, this.githubBindings, this.githubPromptOptions);
+        const profileConfig = profile && profile !== 'default'
+          ? resolveGitHubProfile(profile, { ...this.githubPromptOptions, create: false }).configDir : '';
+        const id = `smask_${payload.runId}_${crypto.randomBytes(6).toString('hex')}`;
+        let text = '';
+        let hasEvidence = false;
+        let denied = false;
+        const result = await this.runner.runTurn({
+          sessionId: id, hubSessionId: id, turnId: id,
+          prompt: scope.prompt,
+          systemPrompt: `Use only ask_list_directory and ask_read_file. Authorized repository-relative paths: ${JSON.stringify(scope.paths)}.`,
+          workspaceDir: root, member: payload.member, signal,
+          executionMode: 'readonly', autoApprove: false, isSuperMasterAsk: true, disableMcp: true,
+          reasoningEffort: payload.reasoningEffort,
+          ...(profileConfig ? { githubConfigDir: profileConfig } : {}),
+          askReadTools: askReadTools(readScope).map((tool) => ({
+            ...tool,
+            execute: async (args) => {
+              try {
+                const evidence = await tool.execute(args);
+                hasEvidence = true;
+                return evidence;
+              } catch (error) {
+                denied = true;
+                throw error;
+              }
+            },
+          })),
+          onDelta: (chunk) => { text += String(chunk || ''); },
+          onTool: () => {},
+          onApproval: async () => ({ approved: false }),
+          onQuestion: async () => ({ answer: '' }),
+        });
+        const answer = String(result?.text || text).trim();
+        if (denied || !hasEvidence || !answer) throw new Error('The scoped ask did not produce verified local read evidence.');
+        sources.push(repo || scope.workspaceId);
+        answers.push(`${repo || scope.workspaceId}: ${answer.slice(0, Math.floor(1100 / scopes.length))}`);
+      }
+      signal.throwIfAborted();
+      const reply = await this._hubApiRequest('POST', `${url}/reply`, {
+        status: 'ok', deadlineBound: true, answer: answers.join('\n\n'), sources,
+      }, { signal });
+      if (!reply.ok) this.logger.warn('[web-agent-hub] Scoped ask reply was not accepted.');
+    } catch (error) {
+      if (signal.aborted) return;
+      this.logger.warn('[web-agent-hub] Scoped workspace ask failed:', error?.name || 'Error');
+      const reply = await this._hubApiRequest('POST', `${url}/reply`, {
+        status: 'failed', deadlineBound: true, answer: '', error: 'Authorized workspace read failed or is no longer available.',
+      }, { signal });
+      if (!reply.ok) this.logger.warn('[web-agent-hub] Scoped ask failure reply was not accepted.');
+    }
+  }
+
   async _handleSuperMasterAsk(env) {
     const payload = (env && env.payload) || {};
+    if (payload.runId && Object.hasOwn(payload, 'workspaceScopes')) {
+      await this._handleScopedWorkspaceAsk(payload);
+      return;
+    }
     const runId = String(payload.runId || '').trim();
     const prompt = String(payload.prompt || payload.question || '').trim();
     if (!runId || !prompt) return;
@@ -3155,9 +3261,6 @@ export class WebAgentHubBridge {
             }
             candidatePath = ws.path;
             resolvedWorkspaceId = String(ws.workspaceId || '').trim();
-          } else if (requestedWorkspacePath) {
-            candidatePath = requestedWorkspacePath;
-            resolvedWorkspaceId = requestedWorkspaceId;
           } else {
             throw new Error(`未在本机已注册工作区中找到指定工作区「${requestedWorkspaceId}」，已拦截静默回退。`);
           }
@@ -3177,15 +3280,14 @@ export class WebAgentHubBridge {
             } else {
               throw new Error(`本机存在多个匹配仓库「${requestedProjectRepo}」的工作区，请补充 workspaceId 精确指定。`);
             }
-          } else if (registeredTree.length === 0 && requestedWorkspacePath) {
-            candidatePath = requestedWorkspacePath;
           } else {
             throw new Error(`未在本机已注册工作区中找到匹配项目仓库「${requestedProjectRepo}」的工作区，已拦截静默回退。`);
           }
         } else {
           const byPath = registeredTree.find((ws) => samePath(ws.path, requestedWorkspacePath));
-          if (byPath) resolvedWorkspaceId = String(byPath.workspaceId || '').trim();
-          candidatePath = requestedWorkspacePath;
+          if (!byPath) throw new Error('安全策略拦截：非管理员仅可使用已授权的工作区目录；请求路径未注册。');
+          resolvedWorkspaceId = String(byPath.workspaceId || '').trim();
+          candidatePath = byPath.path;
         }
         workspaceDir = validateRequestedWorkspacePath(candidatePath, {
           role: member && member.role ? member.role : 'family',

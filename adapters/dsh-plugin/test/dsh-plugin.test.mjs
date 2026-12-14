@@ -3620,6 +3620,43 @@ test('Super Master ask aborts at the earlier deadline and never posts late succe
   assert.deepEqual(failureReceipt, ['error', true, false]);
 });
 
+test('DSH workspace asks register only request-owned read tools and deny ambient tools', async () => {
+  const registered = new Map();
+  let allowed = [];
+  let guard;
+  let executed = false;
+  const tools = {
+    get: (name) => registered.get(name),
+    register: (spec) => { registered.set(spec.name, spec); return () => registered.delete(spec.name); },
+    presentAs: () => () => {},
+    schemas: () => (guard ? allowed : ['view', 'powershell', ...registered.keys()]).map((name) => ({ name })),
+    restrict: ({ allow }) => { allowed = allow; return () => {}; },
+    guard: (fn) => { guard = fn; return () => { guard = null; }; },
+  };
+  const runner = createCordisRunner({
+    on: () => () => {},
+    agents: { async create(opts) {
+      await opts.setup({ tools });
+      return {
+        agent: { ctx: { tools }, followup() {}, async whenIdle() {
+          assert.deepEqual(allowed, ['ask_read_file']);
+          assert.ok(guard({ name: 'view' }));
+          assert.ok(guard({ name: 'powershell' }));
+          assert.equal(guard({ name: 'ask_read_file' }), undefined);
+          assert.equal(await registered.get('ask_read_file').execute({ path: 'data.txt' }), '{"text":"synthetic"}');
+        } },
+        dispose() {},
+      };
+    } },
+  });
+  await runner.runTurn({
+    sessionId: 'scoped-ask', isSuperMasterAsk: true, prompt: 'Read evidence', onDelta() {}, onTool() {},
+    askReadTools: [{ name: 'ask_read_file', execute: async () => { executed = true; return { text: 'synthetic' }; } }],
+  });
+  assert.equal(executed, true);
+  assert.equal(registered.size, 0);
+});
+
 test('DSH refuses targeted asks before opening a preset with unscoped MCP servers', async () => {
   const runner = createCordisRunner({
     on: () => () => {},

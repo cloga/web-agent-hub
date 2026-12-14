@@ -1318,7 +1318,7 @@ function validateSuperMasterAskPayload(body = {}) {
   }
   const rawTargets = Array.isArray(body.targets) ? body.targets : [];
   const targets = Array.from(new Set(rawTargets.map((t) => sanitizeId(t)).filter(Boolean))).slice(0, MAX_ASK_TARGETS);
-  if (targets.length === 0) {
+  if (targets.length === 0 && !Object.hasOwn(body, 'workspaceQueries')) {
     return { ok: false, status: 400, code: 'MISSING_TARGETS', error: '请至少指定 1 个目标 Agent（targets）。' };
   }
   const requiredMcp = String(body.requiredMcp || '').trim().toLowerCase().slice(0, 64);
