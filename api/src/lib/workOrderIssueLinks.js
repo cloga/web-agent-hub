@@ -1,12 +1,13 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 
 const MAX_PRS_PER_ORDER = 4;
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const partition = (repo) => `ledger_issue_${hash(repo)}`;
 const orderKey = (roomId, workOrderId) => `order_${hash([roomId, workOrderId])}`;
 const issuePrefix = (number) => `issue_${number}_`;
+const publishedLink = (entity) => entity?.payloadJson ? JSON.parse(entity.payloadJson) : null;
 
 function mergeLink(current, input) {
   if (!current) return input;
@@ -26,8 +27,7 @@ async function readEntity(table, partitionKey, rowKey) {
 }
 
 async function getAzureLink(table, repo, roomId, workOrderId) {
-  const entity = await readEntity(table, partition(repo), orderKey(roomId, workOrderId));
-  return entity ? JSON.parse(entity.payloadJson) : null;
+  return publishedLink(await readEntity(table, partition(repo), orderKey(roomId, workOrderId)));
 }
 
 async function* listAzureLinks(table, { repo, number }) {
@@ -35,8 +35,8 @@ async function* listAzureLinks(table, { repo, number }) {
   const prefix = issuePrefix(number);
   const filter = `PartitionKey eq '${partitionKey}' and RowKey ge '${prefix}' and RowKey lt '${prefix}~'`;
   for await (const row of table.listEntities({ queryOptions: { filter, select: ['forwardKey'] } })) {
-    const forward = await readEntity(table, partitionKey, row.forwardKey);
-    if (forward) yield JSON.parse(forward.payloadJson);
+    const link = publishedLink(await readEntity(table, partitionKey, row.forwardKey));
+    if (link) yield link;
   }
 }
 
@@ -45,19 +45,32 @@ async function saveAzureLink(table, input, authorize) {
   const rowKey = orderKey(input.roomId, input.workOrderId);
   for (let attempt = 0; attempt < 8; attempt++) {
     const entity = await readEntity(table, partitionKey, rowKey);
-    const current = entity ? JSON.parse(entity.payloadJson) : null;
+    const current = publishedLink(entity);
     const next = mergeLink(current, input);
     if (!await authorize()) return { denied: true };
     if (!next) return { conflict: true };
     if (next === current) return { link: current };
-    const forward = { partitionKey, rowKey, payloadJson: JSON.stringify(next) };
+    const pendingId = randomUUID();
+    const pending = { partitionKey, rowKey, pendingId, pendingJson: JSON.stringify(next),
+      ...(current ? { payloadJson: entity.payloadJson } : {}) };
     try {
       if (entity) {
         if (!entity.etag || entity.etag === '*') throw new Error('Issue link update requires a storage ETag.');
-        await table.updateEntity(forward, 'Replace', { etag: entity.etag });
+        await table.updateEntity(pending, 'Replace', { etag: entity.etag });
+      } else {
+        await table.createEntity(pending);
+      }
+      const staged = await readEntity(table, partitionKey, rowKey);
+      if (staged?.pendingId !== pendingId) continue;
+      if (!staged.etag || staged.etag === '*') throw new Error('Issue link publication requires a storage ETag.');
+      // A durable intent is invisible until fresh authorization accepts that exact staged version.
+      if (!await authorize()) return { denied: true };
+      const forward = { partitionKey, rowKey, payloadJson: staged.pendingJson };
+      if (current) {
+        await table.updateEntity(forward, 'Replace', { etag: staged.etag });
       } else {
         await table.submitTransaction([
-          ['create', forward],
+          ['update', forward, 'Replace', { etag: staged.etag }],
           ['create', { partitionKey, rowKey: `${issuePrefix(input.issue.number)}${rowKey}`, forwardKey: rowKey }],
         ]);
       }
@@ -80,9 +93,9 @@ function* listMemoryLinks(partitions, { repo, number }) {
 }
 
 async function saveMemoryLink(partitions, input, authorize) {
-  if (!await authorize()) return { denied: true };
   const { issue, roomId, workOrderId } = input;
   const key = orderKey(roomId, workOrderId);
+  if (!await authorize()) return { denied: true };
   const rows = partitions.get(issue.repo) || new Map();
   const current = rows.get(key);
   const next = mergeLink(current, input);

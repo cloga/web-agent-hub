@@ -174,18 +174,19 @@
       });
     }
 
-    async lookup(issue, focus = true) {
+    async lookup(issue, focus = true, page = 1) {
       this.query.value = issue;
-      const token = this.begin(() => this.lookup(issue, false), focus);
+      const token = this.begin(() => this.lookup(issue, false, page), focus);
       try {
-        const data = await this.api(`${endpoint}/github-issue?issue=${encodeURIComponent(issue)}`, { timeoutMs: 12000 });
+        const suffix = page > 1 ? `&prPage=${page}` : '';
+        const data = await this.api(`${endpoint}/github-issue?issue=${encodeURIComponent(issue)}${suffix}`, { timeoutMs: 12000 });
         if (token !== this.epoch) return;
         if (!data?.issue || !Array.isArray(data.workOrders) || !Array.isArray(data.pullRequests)) {
           throw new Error('Invalid Issue lookup response');
         }
         this.query.value = data.issue.key;
-        this.refresh = () => this.lookup(data.issue.key, false);
-        this.renderLookup(data);
+        this.refresh = () => this.lookup(data.issue.key, false, data.pullRequestPage?.page || 1);
+        this.renderLookup(data, page > 1);
       } catch (error) {
         if (token !== this.epoch) return;
         this.frame();
@@ -193,7 +194,7 @@
       }
     }
 
-    renderLookup({ issue, workOrders, pullRequests }) {
+    renderLookup({ issue, workOrders, pullRequests, pullRequestPage }, focusPrs) {
       this.frame();
       const title = element('h4');
       title.append(evidenceLink(issue.key, issue.url));
@@ -214,7 +215,19 @@
         }), feedback);
         this.panel.append(card);
       }
-      this.panel.append(element('h4', `PR 与部署记录（${pullRequests.length}）`));
+      const prTitle = element('h4', `PR 与部署记录（${pullRequestPage?.total ?? pullRequests.length}）`);
+      prTitle.tabIndex = -1;
+      this.panel.append(prTitle);
+      if (pullRequestPage?.pages > 1) {
+        const { page, pages } = pullRequestPage;
+        const nav = element('div', '', 'ledger-issue-controls');
+        const prev = button('上一页 PR', () => this.lookup(issue.key, false, page - 1));
+        const next = button('下一页 PR', () => this.lookup(issue.key, false, page + 1));
+        prev.disabled = page === 1;
+        next.disabled = page === pages;
+        nav.append(prev, element('span', `${page} / ${pages}`), next);
+        this.panel.append(nav);
+      }
       for (const pr of pullRequests.length ? pullRequests : [{}]) {
         const card = element('article', '', 'ledger-issue-card');
         const heading = element('h4');
@@ -230,6 +243,7 @@
         }
         this.panel.append(card);
       }
+      if (focusPrs) prTitle.focus();
     }
   }
 

@@ -8645,12 +8645,18 @@
           renderSuperMasterLedgerError();
         },
         openSource: async (order) => {
+          let detail;
+          if (order.ownerKind === 'room') {
+            const data = await api(`/api/sessions/${encodeURIComponent(order.roomId)}/work-orders/${encodeURIComponent(order.workOrderId)}`);
+            detail = data?.workOrder;
+            if (detail?.workOrderId !== order.workOrderId) throw new Error('无法读取来源工单。');
+          }
           await selectSession(order.roomId);
           if (state.activeSessionId !== order.roomId) throw new Error('无法打开来源会话。');
           closeSuperMasterLedgerModal();
           if (order.ownerKind === 'room') {
+            upsertRoomWorkOrder(order.roomId, detail);
             setRoomActiveTab('workorders', { workOrderId: order.workOrderId });
-            await loadRoomWorkOrders(order.roomId);
           } else if (!order.sourceMessageId || !jumpToMessageById(order.sourceMessageId)) {
             await openSuperMasterLedgerModal(order.workOrderId);
           }
@@ -16638,7 +16644,8 @@
       const list = Array.isArray(data && data.workOrders) ? data.workOrders : [];
       const merged = list.map((order) => mergeWorkOrderSnapshot(findCachedWorkOrderById(order.workOrderId), order));
       for (const order of getRoomWorkOrders(roomId)) {
-        if (String(order.updatedAt || order.createdAt || '') > requestStartedAt
+        if (((state.activeSessionId === roomId && state.activeWorkOrderId === order.workOrderId)
+          || String(order.updatedAt || order.createdAt || '') > requestStartedAt)
           && !merged.some((item) => item.workOrderId === order.workOrderId)) merged.push(order);
       }
       state.roomWorkOrders.set(roomId, merged);

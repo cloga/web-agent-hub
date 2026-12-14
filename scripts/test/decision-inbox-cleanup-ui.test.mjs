@@ -48,8 +48,9 @@ test('Issue ledger links an order, finds two sources and shows independent evide
           });
           await page.route('**/api/pubsub/negotiate', (route) => route.fulfill({ json: { mode: 'polling' } }));
           await page.route('**/api/sessions/team/**', (route) => route.fulfill({
-            json: { messages: [], workOrders: [workOrders[1]], queuedTurns: [] },
+            json: { messages: [], workOrders: [], queuedTurns: [] },
           }));
+          await page.route('**/api/sessions/team/work-orders/order-b', (route) => route.fulfill({ json: { workOrder: workOrders[1] } }));
           const openLedger = async () => {
             await page.evaluate(renderLocalState, 'idle');
             await page.evaluate(() => window.uxFixture.state.sessions.push({ sessionId: 'team', kind: 'room', title: 'Synthetic room' }));

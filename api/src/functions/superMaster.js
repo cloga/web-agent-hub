@@ -585,8 +585,12 @@ async function handleLedgerOrderIssue(request, context) {
 
 async function handleLedgerIssueLookup(request, context) {
   if (!authenticateMemberRequest(request)) return ledgerIssueResponse(401, { code: 'UNAUTHORIZED', error: 'Unauthorized' });
-  const ref = parseIssueRef(new URL(request.url).searchParams.get('issue'));
-  if (!ref) return ledgerIssueResponse(400, { code: 'INVALID_LEDGER_ISSUE', error: 'Use owner/repo#number.' });
+  const params = new URL(request.url).searchParams;
+  const ref = parseIssueRef(params.get('issue'));
+  const requestedPage = Number(params.get('prPage') ?? 1);
+  if (!ref || !Number.isSafeInteger(requestedPage) || requestedPage < 1) {
+    return ledgerIssueResponse(400, { code: 'INVALID_LEDGER_ISSUE', error: 'Use owner/repo#number and a positive PR page.' });
+  }
   try {
     const store = getStore();
     const readSource = await ledgerIssueAccess(request, store);
@@ -612,13 +616,20 @@ async function handleLedgerIssueLookup(request, context) {
     if (!workOrders.length) return unavailableIssueLink();
     if (unavailable) return ledgerIssueFailure(context);
     if (!issue) return unavailableIssueLink();
-    const numbers = (orders) => [...new Set(orders.flatMap((order) => order.prNumbers))].sort((a, b) => a - b);
-    const evidence = await Promise.all(numbers(workOrders).slice(0, MAX_EVIDENCE_PRS).map(reader.pullRequestEvidence));
+    const pullPage = (orders) => {
+      const numbers = [...new Set(orders.flatMap((order) => order.prNumbers))].sort((a, b) => a - b);
+      const pages = Math.max(1, Math.ceil(numbers.length / MAX_EVIDENCE_PRS));
+      const page = Math.min(requestedPage, pages);
+      return { page, pages, total: numbers.length,
+        numbers: numbers.slice((page - 1) * MAX_EVIDENCE_PRS, page * MAX_EVIDENCE_PRS) };
+    };
+    const evidence = await Promise.all(pullPage(workOrders).numbers.map(reader.pullRequestEvidence));
     workOrders = await readOrders();
     if (!workOrders.length) return unavailableIssueLink();
     const byNumber = new Map(evidence.map((pr) => [pr.number, pr]));
-    const pullRequests = numbers(workOrders).map((number) => byNumber.get(number) || unknownPullRequest(number));
-    return ledgerIssueResponse(200, { issue, workOrders, pullRequests });
+    const { numbers, ...pagination } = pullPage(workOrders);
+    const pullRequests = numbers.map((number) => byNumber.get(number) || unknownPullRequest(number));
+    return ledgerIssueResponse(200, { issue, workOrders, pullRequests, pullRequestPage: pagination });
   } catch (error) {
     return ledgerIssueFailure(context, error);
   }

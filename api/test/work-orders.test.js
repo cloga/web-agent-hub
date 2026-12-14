@@ -153,8 +153,8 @@ test('Issue ledger persists scoped links and keeps verification and delivery evi
     makeReq({ params: { roomId, workOrderId }, body, headers: { cookie } }),
     { method: body ? 'PUT' : 'GET' },
   );
-  const lookup = (key, cookie = ownerCookie) => handleLedgerIssueLookup({
-    headers: { cookie }, url: `http://localhost/?issue=${encodeURIComponent(key)}`,
+  const lookup = (key, cookie = ownerCookie, prPage = 1) => handleLedgerIssueLookup({
+    headers: { cookie }, url: `http://localhost/?issue=${encodeURIComponent(key)}&prPage=${prPage}`,
   });
   for (const [roomId, workOrderId, status, verificationStatus, slug] of [
     ['room_a', 'wo_a', 'completed', 'verified', repo],
@@ -188,7 +188,7 @@ test('Issue ledger persists scoped links and keeps verification and delivery evi
       number: 98, state: 'closed', labels: [{ name: 'P1' }], html_url: `https://github.com/${repo}/issues/98`,
     });
     if (path === '/issues/11') return json({ number: 11, pull_request: {} });
-    if (/^\/pulls\/(11|12)$/.test(path)) {
+    if (/^\/pulls\/1[1-5]$/.test(path)) {
       const number = Number(path.split('/').at(-1));
       const n = number - 10;
       return json({
@@ -233,6 +233,10 @@ test('Issue ledger persists scoped links and keeps verification and delivery evi
   const forward = await handleLedgerOrderIssue(orderRequest('room_b', 'wo_b'));
   assert.equal(forward.jsonBody.link.issue.key, issue);
   assert.deepEqual(forward.jsonBody.link.prNumbers, [12]);
+  assert.equal((await save('room_b', 'wo_b', issue, [13, 14, 15])).status, 200);
+  const nextPage = (await lookup(issue, ownerCookie, 2)).jsonBody;
+  assert.deepEqual(nextPage.pullRequestPage, { page: 2, pages: 2, total: 5 });
+  assert.deepEqual(nextPage.pullRequests.map((pr) => [pr.number, pr.merge.status]), [[15, 'merged']]);
   const cookieFor = (id) => buildSessionCookie(signSessionToken(id), { secure: false }).split(';')[0];
   assert.deepEqual((await lookup(issue, cookieFor('member-a'))).jsonBody.pullRequests.map((pr) => pr.number), [11]);
   const countBeforeDenied = githubCalls.length;
@@ -264,7 +268,7 @@ test('Issue ledger persists scoped links and keeps verification and delivery evi
 
 test('Azure Issue ledger atomically indexes concurrent writes and keeps other Issue and repository keys separate', async () => {
   const entities = new Map();
-  let transactionFailure = false, etag = 0, batches = 0;
+  let transactionFailure = false, revokeAfterStaging = false, allowed = true, etag = 0, batches = 0;
   const statusError = (statusCode) => Object.assign(new Error(`Test storage response ${statusCode}`), { statusCode });
   const key = ({ partitionKey, rowKey }) => `${partitionKey}/${rowKey}`;
   const table = {
@@ -273,14 +277,21 @@ test('Azure Issue ledger atomically indexes concurrent writes and keeps other Is
       if (!item) throw statusError(404);
       return { ...item };
     },
+    async createEntity(row) {
+      if (entities.has(key(row))) throw statusError(409);
+      entities.set(key(row), { ...row, etag: String(++etag) });
+      if (revokeAfterStaging) allowed = false;
+    },
     async submitTransaction(actions) {
       batches++;
-      assert.deepEqual(actions.map(([action]) => action), ['create', 'create']);
-      const rows = actions.map(([, row]) => row);
-      assert.equal(rows[0].partitionKey, rows[1].partitionKey);
+      assert.deepEqual(actions.map(([action]) => action), ['update', 'create']);
+      const [[, forward, mode, condition], [, index]] = actions;
+      assert.equal(mode, 'Replace');
+      assert.equal(forward.partitionKey, index.partitionKey);
       if (transactionFailure) throw statusError(500);
-      if (rows.some((row) => entities.has(key(row)))) throw statusError(409);
-      for (const row of rows) entities.set(key(row), { ...row, etag: String(++etag) });
+      if (entities.has(key(index))) throw statusError(409);
+      if (entities.get(key(forward)).etag !== condition.etag) throw statusError(412);
+      for (const row of [forward, index]) entities.set(key(row), { ...row, etag: String(++etag) });
     },
     async updateEntity(row, mode, condition) {
       assert.equal(mode, 'Replace');
@@ -320,6 +331,14 @@ test('Azure Issue ledger atomically indexes concurrent writes and keeps other Is
   await save(record('fixture/other', 9, [31]));
   assert.equal((await list(repo, 9)).length, 1);
   assert.deepEqual((await list('fixture/other', 9))[0].prNumbers, [31]);
+  revokeAfterStaging = true;
+  assert.deepEqual(await save(record(repo, 20, [], 'revoked-order'), async () => allowed), { denied: true });
+  assert.equal(await open().getWorkOrderIssueLink(repo, 'synthetic-room', 'revoked-order'), null);
+  assert.deepEqual(await list(repo, 20), []);
+  revokeAfterStaging = false;
+  assert.ok((await save(record(repo, 21, [], 'revoked-order'))).link);
+  assert.deepEqual(await list(repo, 20), []);
+  assert.equal((await list(repo, 21)).length, 1);
   transactionFailure = true;
   await assert.rejects(save(record(repo, 10, [], 'failed-order')), { statusCode: 500 });
   assert.equal(await open().getWorkOrderIssueLink(repo, 'synthetic-room', 'failed-order'), null);
