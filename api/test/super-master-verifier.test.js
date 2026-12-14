@@ -1096,7 +1096,7 @@ for (const recovery of ['repair', 'sweep']) test(`proactive verifier restart sur
   }));
   const finding = {
     defect: 'stalled_verification', roomId: 'sm_parent', workOrderId: 'wo_delivery',
-    targetHostId: initial.workOrder.verifierHostId,
+    targetHostId: initial.workOrder.verifierHostId, dispatchKey: 'restart-after-outage',
   };
   const enqueue = f.store.enqueuePendingTurn.bind(f.store);
   let unavailable = true;
@@ -1119,6 +1119,12 @@ for (const recovery of ['repair', 'sweep']) test(`proactive verifier restart sur
     await sessions.reconcileAllExpiredRoomBatches(f.store);
     const resumed = await f.store.getWorkOrder('sm_parent', 'wo_delivery');
     assert.equal(resumed.verificationStatus, 'verifying');
+    assert.equal(resumed.verificationAutoRestartPending, false);
+    assert.equal(resumed.proactiveRepairReceipt.dispatchKey, finding.dispatchKey);
+    const scan = await require('../src/lib/superMasterProactive').scanSuperMasterProactive({
+      store: f.store, member: auth.findMemberById('owner'), nowMs: Date.now(),
+    });
+    assert.ok(!scan.findings.some(item => item.defect === 'stalled_verification'));
     assert.equal(resumed.verificationRunId, pending.verificationRunId);
     assert.ok(await f.store.getPendingTurn(resumed.verifierHostId, `t_${pending.verificationRunId}`));
     return;
@@ -2092,13 +2098,14 @@ test('quarter-hour sweep respects live turns, then recovers a retired turn throu
 });
 
 test('quarter-hour sweep does not revive revoked, stopped or already handled handbacks', async t => {
-  for (const state of ['revoked', 'stopped', 'verified', 'legacy', 'approval', 'append', 'new-delivery']) {
+  for (const state of ['revoked', 'stopped', 'verified', 'legacy', 'approval', 'append', 'new-delivery', 'continuation']) {
     await t.test(state, async t => {
       const { f, active, turns, fail } = await interruptedHandback(t);
       assert.equal((await fail(f.smSession, turns()[0].turnId)).status, 201);
       if (state === 'revoked') await f.store.deleteAgentNode('sm-host');
       const patch = { stopped: { stoppedAt: new Date().toISOString() }, verified: { verificationStatus: 'verified' },
         append: { appends: [{ appendId: 'new', status: 'completed' }] },
+        continuation: { continuationReservation: { key: 'continued', replacement: { roomId: active.roomId, workOrderId: 'next' } } },
         'new-delivery': { verificationDeliveryKey: '2:0' },
         legacy: { triageParentHandbackLeaseUntil: undefined }, approval: { pendingHumanApproval: true } }[state];
       if (patch) await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch }));

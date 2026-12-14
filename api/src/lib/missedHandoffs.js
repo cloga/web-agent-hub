@@ -10,6 +10,7 @@ const PAGE_SIZE = 32;
 
 function eligible(order) {
   return order && !hasHandbackBoundary(order) && !order.humanApprovedAt
+    && !order.continuationReservation && !order.supersededByWorkOrderId
     && !['running', 'queued', 'retrying'].includes(order.status)
     && !order.appends?.some(a => ['running', 'queued', 'retrying'].includes(a.status))
     && !order.verificationReworkPending && (!order.verificationAutoRestartPending

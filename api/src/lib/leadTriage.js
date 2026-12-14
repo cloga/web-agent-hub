@@ -169,6 +169,7 @@ function handbackDelivery(order) {
   ])).digest('hex');
 }
 const needsLeadTriageHandback = (order) => isIncompleteForHandback(order)
+  && !order.continuationReservation && !order.supersededByWorkOrderId
   && (Number(order.triageParentHandbackAttempt || 0) < handbackAttempt(order)
     || (order.handoffRecovery?.pendingAttempt === handbackAttempt(order)
       && order.triageParentDelivery === handbackDelivery(order)));
@@ -249,7 +250,8 @@ function leadTriageOrderContext(order) {
 }
 
 async function authorizeLeadTriageHandback(store, session, order, meta, member, nodeMap) {
-  if (!order || hasHandbackBoundary(order) || handbackAttempt(order) !== meta.triageAttempts
+  if (!order || hasHandbackBoundary(order) || order.continuationReservation || order.supersededByWorkOrderId
+    || handbackAttempt(order) !== meta.triageAttempts
     || (meta.delivery && meta.delivery !== handbackDelivery(order))
     || (order.handoffRecovery?.count || 0) !== (meta.recoveryCount || 0)
     || !sameOrder(order, meta)) return false;

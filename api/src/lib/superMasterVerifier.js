@@ -370,11 +370,21 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   };
   if (!await authorizeDispatch()) return { workOrder: await store.getWorkOrder(roomId, marked.workOrderId) };
   await dispatch(store, marked.verifierHostId, envelope, { authorizeDispatch });
-  const result = await store.mutateWorkOrder(roomId, marked.workOrderId, (latest) => (
-    !latest.stoppedAt && latest.verificationRunId === marked.verificationRunId && latest.verificationStatus === 'preparing'
-      ? { patch: { verificationStatus: 'verifying', verificationDispatchedAt: new Date().toISOString() } }
-      : { abort: true }
-  ));
+  const result = await store.mutateWorkOrder(roomId, marked.workOrderId, (latest) => {
+    if (latest.stoppedAt || latest.verificationRunId !== marked.verificationRunId
+      || latest.verificationStatus !== 'preparing') return { abort: true };
+    const verificationDispatchedAt = new Date().toISOString();
+    const patch = { verificationStatus: 'verifying', verificationDispatchedAt };
+    if (latest.verificationAutoRestartPending && latest.verificationRestartOfRunId !== latest.verificationRunId) {
+      patch.verificationAutoRestartPending = false;
+      if (latest.verificationRestartDispatchKey) patch.proactiveRepairReceipt = {
+        dispatchKey: latest.verificationRestartDispatchKey, defect: 'stalled_verification',
+        targetHostId: latest.verificationRestartHostId, verificationRunId: latest.verificationRunId,
+        completedAt: verificationDispatchedAt,
+      };
+    }
+    return { patch };
+  });
   await send({
     group: sessionGroup(smSession.sessionId),
     message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: result.workOrder }, { sessionId: smSession.sessionId }),
