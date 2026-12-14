@@ -131,6 +131,7 @@ const {
   executionModeLabel,
   buildWorkOrderPrompt,
   buildWorkOrderAppendPrompt,
+  negotiateVerificationStrategy,
   detectBlockedWorkOrderReply,
   formatWorkOrderCompletionSummary,
   formatWorkOrderAppendSummary,
@@ -437,6 +438,7 @@ const {
   triggerSuperMasterWorkOrderVerification,
   reconcileSerialVerification,
   handleVerifyWorkOrder,
+  handleWorkOrderMergeResult,
   returnVerifierRework,
   wakeTriage,
   wakeFollowup,
@@ -4801,6 +4803,19 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     ? actor.superMasterSessionId
     : (session.isSuperMaster ? session.sessionId : '');
   const isSuperMasterWorkOrder = Boolean(dispatchedBySuperMasterSessionId || session.isSuperMaster);
+  const smPolicyForStrategy = isSuperMasterWorkOrder ? await loadSuperMasterPolicy(store, member) : null;
+  const targetHostRecords = targetHostIds.map((hid) => (
+    mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, nowMs, member)
+  ));
+  const verificationStrategy = isSuperMasterWorkOrder
+    ? negotiateVerificationStrategy({
+      isSuperMasterWorkOrder,
+      taskType,
+      executionMode,
+      targetHosts: targetHostRecords,
+      parallelVerification: smPolicyForStrategy?.parallelVerification !== false,
+    })
+    : '';
 
   let workOrder = {
     workOrderId,
@@ -4832,6 +4847,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     ...(followupSourceRef ? { followupOf: { roomId: followupSourceRef.roomId, workOrderId: followupSourceRef.workOrderId, followupId: followupSourceRef.followupId } } : {}),
     ...(dispatchedBySuperMasterSessionId ? {
       dispatchedBySuperMasterSessionId,
+      ...(verificationStrategy ? { verificationStrategy } : {}),
       verificationStatus: allImmediatelyTerminal ? 'pending_verification' : 'pending_delivery',
       verificationEvidence: '',
       verificationAttempts: continuationSource?.verificationAttempts || 0,
@@ -6630,6 +6646,13 @@ app.http('sessionWorkOrdersVerify', {
   handler: handleVerifyWorkOrder,
 });
 
+app.http('sessionWorkOrdersMergeResult', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'sessions/{sessionId}/work-orders/{workOrderId}/merge-result',
+  handler: handleWorkOrderMergeResult,
+});
+
 app.http('sessionWorkOrdersFollowupGet', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -6709,6 +6732,7 @@ module.exports = {
   appendHumanDecisionRework,
   handleStopWorkOrder,
   handleVerifyWorkOrder,
+  handleWorkOrderMergeResult,
   handleGetWorkOrderFollowup,
   handleUpsertWorkOrderFollowup,
   handleCancelWorkOrderFollowup,

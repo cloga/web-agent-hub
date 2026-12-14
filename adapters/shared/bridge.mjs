@@ -30,6 +30,7 @@ import {
 
 import { ToolTrace } from './tool-trace.mjs';
 import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
+import { UNIFIED_PREMERGE_CONTRACT_VERSION, executeHostPrMerge } from './premerge.mjs';
 
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
@@ -79,7 +80,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.84',
+    version = '0.2.85',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -87,6 +88,7 @@ export class WebAgentHubBridge {
     workspacesBaseRoot = '',
     managedReposRoot = '',
     cloneManagedRepoImpl = cloneManagedRepo,
+    executeHostPrMergeImpl = executeHostPrMerge,
     getModels = null,
     getWorkspaceTree = null,
     getMcpServers = null,
@@ -139,10 +141,13 @@ export class WebAgentHubBridge {
     this.startedAt = startedAt ? String(startedAt).trim().slice(0, 40) : new Date().toISOString();
     this.askRuntimeId = crypto.randomUUID();
     this._seenBoundedAsks = new Map();
+    this._inFlightMergeRequests = new Set();
+    this._completedMergeRequests = new Map();
     this.workspacesMap = workspacesMap;
     this.workspacesBaseRoot = workspacesBaseRoot;
     this.managedReposRoot = managedReposRoot ? path.resolve(managedReposRoot) : defaultManagedReposRoot();
     this.cloneManagedRepoImpl = typeof cloneManagedRepoImpl === 'function' ? cloneManagedRepoImpl : cloneManagedRepo;
+    this.executeHostPrMergeImpl = typeof executeHostPrMergeImpl === 'function' ? executeHostPrMergeImpl : executeHostPrMerge;
     this.getModels = typeof getModels === 'function' ? getModels : null;
     this.getWorkspaceTree = typeof getWorkspaceTree === 'function' ? getWorkspaceTree : null;
     this.getMcpServers = typeof getMcpServers === 'function' ? getMcpServers : null;
@@ -508,6 +513,10 @@ export class WebAgentHubBridge {
         ...(mcpServers.length > 0 ? { mcpServers } : {}),
         ...(Array.isArray(scheduledResult) && scheduledResult.length > 0 ? { scheduledTasks: scheduledResult } : {}),
         ...(updateStatus && typeof updateStatus === 'object' ? { updateStatus } : {}),
+        capabilities: {
+          unifiedPremerge: true,
+          unifiedPremergeContractVersion: UNIFIED_PREMERGE_CONTRACT_VERSION,
+        },
         ...(controlPlane ? { controlPlane } : {}),
       };
 
@@ -2027,6 +2036,12 @@ export class WebAgentHubBridge {
 
     if (env.type === 'repo.init') {
       await this._handleRepoInit(env);
+      return;
+    }
+
+    if (env.type === 'work_order.merge_pr') {
+      if (!fromHub) return;
+      await this._handleWorkOrderMergePr(env);
       return;
     }
 
@@ -3990,6 +4005,76 @@ export class WebAgentHubBridge {
         error: err && err.message ? String(err.message).slice(0, 300) : '克隆仓库失败',
       });
     }
+  }
+
+  async _handleWorkOrderMergePr(env) {
+    const payload = (env && env.payload && typeof env.payload === 'object') ? env.payload : {};
+    const requestId = String(payload.requestId || '').trim();
+    const roomId = String(payload.roomId || env?.sessionId || '').trim();
+    const workOrderId = String(payload.workOrderId || '').trim();
+    if (!requestId || !roomId || !workOrderId) return;
+
+    if (this._inFlightMergeRequests.has(requestId)) {
+      return;
+    }
+    if (this._completedMergeRequests.has(requestId)) {
+      const cached = this._completedMergeRequests.get(requestId);
+      this.publishToSession(roomId, 'work_order.merge_pr_result', '', { ...cached, hostId: this.hostId, deduplicated: true });
+      return;
+    }
+
+    this._inFlightMergeRequests.add(requestId);
+    let result;
+    try {
+      const repo = String(payload.repo || '').trim();
+      const profileId = repo
+        ? (resolveGitHubProfileForRepo(repo, this.githubBindings, this.githubPromptOptions) || 'default')
+        : 'default';
+      result = await this.executeHostPrMergeImpl(payload, {
+        profileId,
+        logger: this.logger,
+      });
+    } catch (err) {
+      result = {
+        ok: false,
+        merged: false,
+        requestId,
+        expectedHeadSha: String(payload.expectedHeadSha || ''),
+        headSha: String(payload.expectedHeadSha || ''),
+        code: 'MERGE_EXCEPTION',
+        error: err && err.message ? String(err.message).slice(0, 400) : 'Host PR merge failed unexpectedly.',
+      };
+    } finally {
+      this._inFlightMergeRequests.delete(requestId);
+    }
+
+    if (result && result.ok === true && result.merged === true) {
+      if (this._completedMergeRequests.size >= 128) {
+        const oldestKey = this._completedMergeRequests.keys().next().value;
+        if (oldestKey) this._completedMergeRequests.delete(oldestKey);
+      }
+      this._completedMergeRequests.set(requestId, result);
+    }
+
+    try {
+      await this._fetchWithTimeout(
+        `${this.hubUrl}/api/sessions/${encodeURIComponent(roomId)}/work-orders/${encodeURIComponent(workOrderId)}/merge-result`,
+        {
+          method: 'POST',
+          headers: this._authHeaders(),
+          body: JSON.stringify(result),
+        },
+        this.httpTimeoutMs,
+      );
+    } catch (err) {
+      this.logger.warn('[web-agent-hub] Failed to post work_order.merge_pr result to Hub:', err?.message || err);
+    }
+    this.publishToSession(roomId, 'work_order.merge_pr_result', '', {
+      ...result,
+      hostId: this.hostId,
+      roomId,
+      workOrderId,
+    });
   }
 
   emitMcpStatus(sessionId, turnId, statusPayload = {}) {

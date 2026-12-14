@@ -54,7 +54,7 @@ const {
   validateSuperMasterAskPayload,
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
-const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, dispatchHostPrMerge } = require('../lib/superMasterVerifier');
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
 const { recordAnswerReceipt, summarizeAskTelemetry } = require('../lib/superMasterAskTelemetry');
@@ -966,6 +966,35 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       const projection = await contextualInboxOrder(store, member, currentNodes, currentSession, latest);
       const stateError = humanDecisionStateError(latest, body, projection);
       if (stateError) return { abort: true, result: { error: stateError } };
+      if (body.action === 'approve' && isUnifiedPremergeOrder(latest)
+        && latest.mergeState?.status === 'awaiting_l3_approval') {
+        const explicitApprovedSha = normalizeFullSha(body.approvedHeadSha || '');
+        const latestHeadSha = normalizeFullSha(latest.headSha || '');
+        if (!explicitApprovedSha) {
+          return {
+            abort: true,
+            result: {
+              error: {
+                status: 409,
+                code: 'APPROVAL_HEAD_REQUIRED',
+                error: 'L3 unified pre-merge approval requires explicit full 40-character approvedHeadSha.',
+              },
+            },
+          };
+        }
+        if (!latestHeadSha || explicitApprovedSha !== latestHeadSha) {
+          return {
+            abort: true,
+            result: {
+              error: {
+                status: 409,
+                code: 'APPROVAL_HEAD_MISMATCH',
+                error: 'The approved HEAD no longer matches the delivery HEAD.',
+              },
+            },
+          };
+        }
+      }
       const decision = {
         id: body.idempotencyKey, fingerprint, action: body.action, note: (body.note || '').trim(),
         memberId: member.memberId, at: now, headSha: latest.headSha || '',
@@ -1011,6 +1040,27 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       order = finished.workOrder;
       decision = order.humanDecisions.find((entry) => entry.id === decision.id);
     }
+    let mergeDispatch = null;
+    if (body.action === 'approve' && !claim.result.deduplicated && isUnifiedPremergeOrder(order)
+      && order.mergeState?.status === 'awaiting_l3_approval'
+      && order.mergeState?.reviewerVerified === true
+      && normalizeFullSha(body.approvedHeadSha)
+      && normalizeFullSha(body.approvedHeadSha) === normalizeFullSha(order.headSha)
+      && normalizeFullSha(order.approvedHeadSha)
+      && normalizeFullSha(order.approvedHeadSha) === normalizeFullSha(order.headSha)
+      && normalizeFullSha(order.mergeState.reviewedHeadSha) === normalizeFullSha(order.headSha)) {
+      const hostHeartbeats = await store.listHosts();
+      const accessibleHosts = hostHeartbeats
+        .filter((h) => canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null))
+        .map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));
+      mergeDispatch = await dispatchHostPrMerge({
+        store,
+        workOrder: order,
+        hosts: accessibleHosts,
+        send: sendToGroup,
+      });
+      if (mergeDispatch?.workOrder) order = mergeDispatch.workOrder;
+    }
     const projection = await contextualInboxOrder(store, member, nodeMap, session, order);
     order = { ...order, ...workOrderInboxState(order, Date.now(), projection) };
     const recipients = decisionRecipients(order, session, member, nodeMap);
@@ -1021,6 +1071,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       jsonBody: {
         ...(decision.error || {}), workOrder: order,
         decision, deduplicated: claim.result.deduplicated === true, syncPending,
+        ...(mergeDispatch ? { mergeDispatch: { dispatched: mergeDispatch.dispatched === true, reason: mergeDispatch.reason || '', requestId: mergeDispatch.requestId || '', hostId: mergeDispatch.hostId || '' } } : {}),
       },
     };
   } catch (error) {

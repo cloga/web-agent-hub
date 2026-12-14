@@ -27,6 +27,8 @@ const EVENT_TYPES = Object.freeze({
   ROOM_HANDOFF: 'room.handoff',
   ROOM_BATCH: 'room.batch',
   ROOM_WORK_ORDER: 'room.work_order',
+  WORK_ORDER_MERGE_PR: 'work_order.merge_pr',
+  WORK_ORDER_MERGE_PR_RESULT: 'work_order.merge_pr_result',
   SUPER_MASTER_ASK: 'super_master.ask',
   SUPER_MASTER_BOUND_ASK: 'super_master.ask_bound',
   SUPER_MASTER_BOUNDED_ASK: 'super_master.ask_bounded',
