@@ -7,7 +7,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>Web Agent Hub</title>
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=20261214compactcomposer1" />
+    <link rel="stylesheet" href="/styles.css?v=20261214issueledger1" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -1197,9 +1197,15 @@
           </div>
         </div>
         <div class="sm-modal-body">
+          <form id="sm-ledger-issue-search" class="ledger-issue-controls">
+            <input id="sm-ledger-issue-query" type="text" aria-label="按 GitHub Issue 反查" placeholder="owner/repo#123"
+              maxlength="170" autocomplete="off" autocapitalize="none" spellcheck="false" required />
+            <button type="submit" class="btn-ghost-sm">反查</button>
+          </form>
           <div id="sm-ledger-filters" class="sm-ledger-filters" role="tablist" aria-label="任务台账筛选"></div>
           <p id="sm-ledger-error" class="error-text hidden" role="alert"></p>
           <div id="sm-ledger-list" class="sm-ledger-list" role="list"></div>
+          <section id="sm-ledger-issue-panel" class="ledger-issue-panel hidden" aria-label="GitHub Issue 台账" tabindex="-1"></section>
         </div>
       </div>
     </div>
@@ -1334,8 +1340,9 @@
     <script src="/sandbox-rpg.js?v=20261212sandbox3" defer></script>
     <script src="/azure-auth.js?v=20261214azurewait1" defer></script>
     <script src="/github-auth.js?v=20261214centralclient3" defer></script>
-    <script src="/decision-inbox.js?v=20261214releaseboundary1" defer></script>
+    <script src="/decision-inbox.js?v=20261214issueledger1" defer></script>
+    <script src="/ledger-issue.js?v=20261214issueledger1" defer></script>
     <script src="/super-master-source-failure.js?v=20261214mcpsource1" defer></script>
-    <script src="/app.js?v=20261214compactcomposer1" defer></script>
+    <script src="/app.js?v=20261214issueledger1" defer></script>
   </body>
 </html>

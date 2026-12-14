@@ -7,6 +7,7 @@ const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
+const issueLinks = require('./workOrderIssueLinks');
 const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed } = require('./superMasterSourceAttempt');
@@ -694,6 +695,7 @@ class MemoryStore {
     this.shares = new Map();
     this.workOrders = new Map();
     this._workOrderVersions = new Map();
+    this.workOrderIssueLinks = new Map();
     this.bulkResolveRequests = new Map();
     this.superMasterRuns = new Map();
     this.superMasterAskScopes = new Map();
@@ -1041,6 +1043,18 @@ class MemoryStore {
       .map((r) => JSON.parse(JSON.stringify(r)))
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
+
+  async getWorkOrderIssueLink(repo, roomId, workOrderId) {
+    return issueLinks.getMemoryLink(this.workOrderIssueLinks, repo, roomId, workOrderId);
+  }
+
+  listWorkOrderIssueLinks(issue) {
+    return issueLinks.listMemoryLinks(this.workOrderIssueLinks, issue);
+  }
+
+  saveWorkOrderIssueLink(input, authorize) {
+    return issueLinks.saveMemoryLink(this.workOrderIssueLinks, input, authorize);
   }
 
   async getBulkResolveRequest(memberId, key) {
@@ -2532,6 +2546,21 @@ class AzureStorageStore {
     return out
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
+
+  async getWorkOrderIssueLink(repo, roomId, workOrderId) {
+    await this._ensureInit();
+    return issueLinks.getAzureLink(this.sessionsTable, repo, roomId, workOrderId);
+  }
+
+  async *listWorkOrderIssueLinks(issue) {
+    await this._ensureInit();
+    yield* issueLinks.listAzureLinks(this.sessionsTable, issue);
+  }
+
+  async saveWorkOrderIssueLink(input, authorize) {
+    await this._ensureInit();
+    return issueLinks.saveAzureLink(this.sessionsTable, input, authorize);
   }
 
   async getBulkResolveRequest(memberId, key) {

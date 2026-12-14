@@ -6,6 +6,7 @@ const {
   authenticateHostRequestAsync,
   authenticateMemberRequest,
   canMemberAccessAgentNode,
+  canMemberAccessSession,
   findMemberById,
   loadMembers,
 } = require('../lib/auth');
@@ -24,7 +25,9 @@ const {
 } = require('../lib/superMasterMemory');
 const { sendToGroup } = require('../lib/webPubSub');
 const { azureDirectorySummary } = require('../lib/azureAuth');
-const { githubDirectorySummary } = require('../lib/githubAuth');
+const { githubDirectorySummary, normalizeRepo } = require('../lib/githubAuth');
+const { createGitHubIssueReader, parseIssueRef, unknownPullRequest, MAX_EVIDENCE_PRS } = require('../lib/githubIssueEvidence');
+const { MAX_PRS_PER_ORDER } = require('../lib/workOrderIssueLinks');
 const {
   mergeAgentWithHeartbeat,
   loadGithubReadinessBindings,
@@ -478,6 +481,172 @@ async function handleSuperMasterWorkOrders(request, context) {
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: { error: 'Task ledger unavailable. Retry the request.', code: 'WORK_ORDER_LEDGER_UNAVAILABLE' },
     };
+  }
+}
+
+const ledgerIssueResponse = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
+const unavailableIssueLink = () => ledgerIssueResponse(404, {
+  code: 'LEDGER_ISSUE_NOT_FOUND', error: 'No accessible work order or GitHub reference was found.',
+});
+const ledgerIssueFailure = (context, error) => {
+  if (error) context?.error?.('Issue ledger request failed', error);
+  return ledgerIssueResponse(503, {
+    code: 'LEDGER_ISSUE_UNAVAILABLE', error: 'The Issue ledger could not verify or save the result. Retry the request.',
+  });
+};
+const repoSlug = (value) => normalizeRepo(typeof value === 'string' ? value : value?.repo);
+
+async function ledgerIssueAccess(request, store) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return null;
+  const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+  return async (roomId, workOrderId) => {
+    const session = await store.getSession(roomId);
+    if (!session || !canMemberAccessSessionRecord(member, session, nodes)
+      || !canMemberAccessSession(member, session, nodes.get(session.hostId), nodes)
+      || (session.kind !== 'room' && !session.isSuperMaster)
+      || [VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) return null;
+    const order = await store.getWorkOrder(roomId, workOrderId);
+    if (!order || order.roomId !== roomId || isInternalWorkOrder(order) || !canAccessWorkOrder(member, order, nodes)) return null;
+    const repo = repoSlug(order.configSnapshot?.projectRepo || order.projectRepo);
+    if (repo && (session.kind === 'room' || session.projectRepo) && repo !== repoSlug(session.projectRepo)) return null;
+    if (member.role !== 'owner' && workOrderTargetIds(order).some((id) => {
+      const node = nodes.get(id);
+      const workspaceId = order.configSnapshot?.nodes?.[id]?.workspaceId || order.nodes?.[id]?.workspaceId;
+      return workspaceId && node?.hiddenWorkspaces?.[member.memberId]?.includes(workspaceId);
+    })) return null;
+    return { order, session, repo };
+  };
+}
+
+const sameIssueSource = (source, link) => source?.repo === link.issue.repo
+  && (source.order.createdAt || '') === link.sourceCreatedAt;
+
+function ledgerIssueOrder({ order, session }, link) {
+  return {
+    roomId: session.sessionId, workOrderId: order.workOrderId, ownerKind: session.kind === 'room' ? 'room' : 'super_master',
+    title: order.title || order.workOrderId, roomTitle: session.title || '', prNumbers: link?.prNumbers || [],
+    execution: { status: order.status || 'unknown', source: 'work_order', observedAt: order.updatedAt || '' },
+    acceptance: {
+      status: order.verificationStatus || 'unknown', source: 'work_order_verification',
+      ...(order.verificationStatus === 'verified' && order.verifiedAt ? { observedAt: order.verifiedAt } : {}),
+    },
+  };
+}
+
+async function handleLedgerOrderIssue(request, context) {
+  if (!authenticateMemberRequest(request)) return ledgerIssueResponse(401, { code: 'UNAUTHORIZED', error: 'Unauthorized' });
+  const { roomId, workOrderId } = request.params || {};
+  if (!roomId || sanitizeId(roomId) !== roomId || !workOrderId || sanitizeId(workOrderId) !== workOrderId) return unavailableIssueLink();
+  try {
+    const store = getStore();
+    const readSource = async () => (await ledgerIssueAccess(request, store))?.(roomId, workOrderId);
+    const source = await readSource();
+    if (!source) return unavailableIssueLink();
+    const { repo, order } = source;
+    if (request.method === 'GET') {
+      const view = new URL(request.url || 'http://localhost/').searchParams.get('view');
+      if (view === 'source') return ledgerIssueResponse(200, { workOrder: ledgerIssueOrder(source) });
+      const stored = repo ? await store.getWorkOrderIssueLink(repo, roomId, workOrderId) : null;
+      if (!stored) {
+        const current = await readSource();
+        return current?.repo === repo
+          ? ledgerIssueResponse(200, { repo, link: null, workOrder: ledgerIssueOrder(current) }) : unavailableIssueLink();
+      }
+      if (!sameIssueSource(source, stored)) return unavailableIssueLink();
+      const { issue, unavailable } = await createGitHubIssueReader(repo).getIssue(stored.issue);
+      const current = await readSource();
+      if (!sameIssueSource(current, stored)) return unavailableIssueLink();
+      if (unavailable) return ledgerIssueFailure(context);
+      return issue ? ledgerIssueResponse(200, {
+        repo, link: { issue, prNumbers: stored.prNumbers }, workOrder: ledgerIssueOrder(current, stored),
+      }) : unavailableIssueLink();
+    }
+    const invalid = () => ledgerIssueResponse(400, {
+      code: 'INVALID_LEDGER_ISSUE', error: `Use owner/repo#number and at most ${MAX_PRS_PER_ORDER} positive PR numbers.`,
+    });
+    let body;
+    try { body = await request.json(); } catch { return invalid(); }
+    const ref = parseIssueRef(body?.issue);
+    const prNumbers = body?.prNumbers === undefined ? [] : body.prNumbers;
+    if (!ref || !Array.isArray(prNumbers) || prNumbers.length > MAX_PRS_PER_ORDER
+      || prNumbers.some((number) => !Number.isSafeInteger(number) || number <= 0)) return invalid();
+    if (ref.repo !== repo) return unavailableIssueLink();
+    const reader = createGitHubIssueReader(repo);
+    const { issue, unavailable } = await reader.getIssue(ref);
+    const input = { issue: ref, roomId, workOrderId, sourceCreatedAt: order.createdAt || '',
+      prNumbers: [...new Set(prNumbers)].sort((a, b) => a - b), linkedAt: new Date().toISOString() };
+    const authorize = async () => sameIssueSource(await readSource(), input);
+    if (!await authorize()) return unavailableIssueLink();
+    if (unavailable) return ledgerIssueFailure(context);
+    if (!issue) return unavailableIssueLink();
+    const prs = await Promise.all(input.prNumbers.map(reader.getPullRequest));
+    if (!await authorize()) return unavailableIssueLink();
+    if (prs.some((pr) => pr.unavailable)) return ledgerIssueFailure(context);
+    if (prs.some((pr) => !pr.value)) return unavailableIssueLink();
+    const saved = await store.saveWorkOrderIssueLink(input, authorize);
+    const current = await readSource();
+    if (saved.denied || !sameIssueSource(current, input)) return unavailableIssueLink();
+    if (saved.conflict) return ledgerIssueResponse(409, {
+      code: 'LEDGER_ISSUE_CONFLICT', error: 'This work order already has a different Issue or the PR limit was exceeded.',
+    });
+    return ledgerIssueResponse(200, {
+      repo, link: { issue, prNumbers: saved.link.prNumbers }, workOrder: ledgerIssueOrder(current, saved.link),
+    });
+  } catch (error) {
+    return ledgerIssueFailure(context, error);
+  }
+}
+
+async function handleLedgerIssueLookup(request, context) {
+  if (!authenticateMemberRequest(request)) return ledgerIssueResponse(401, { code: 'UNAUTHORIZED', error: 'Unauthorized' });
+  const params = new URL(request.url).searchParams;
+  const ref = parseIssueRef(params.get('issue'));
+  const requestedPage = Number(params.get('prPage') ?? 1);
+  if (!ref || !Number.isSafeInteger(requestedPage) || requestedPage < 1) {
+    return ledgerIssueResponse(400, { code: 'INVALID_LEDGER_ISSUE', error: 'Use owner/repo#number and a positive PR page.' });
+  }
+  try {
+    const store = getStore();
+    const readSource = await ledgerIssueAccess(request, store);
+    if (!readSource) return unavailableIssueLink();
+    const links = [];
+    for await (const link of store.listWorkOrderIssueLinks(ref)) {
+      if (link.issue.key === ref.key && sameIssueSource(await readSource(link.roomId, link.workOrderId), link)) links.push(link);
+    }
+    if (!links.length) return unavailableIssueLink();
+    const reader = createGitHubIssueReader(ref.repo);
+    const { issue, unavailable } = await reader.getIssue(ref);
+    const readOrders = async () => {
+      const current = await ledgerIssueAccess(request, store);
+      const orders = [];
+      if (!current) return orders;
+      for (const link of links) {
+        const source = await current(link.roomId, link.workOrderId);
+        if (sameIssueSource(source, link)) orders.push(ledgerIssueOrder(source, link));
+      }
+      return orders;
+    };
+    let workOrders = await readOrders();
+    if (!workOrders.length) return unavailableIssueLink();
+    if (unavailable) return ledgerIssueFailure(context);
+    if (!issue) return unavailableIssueLink();
+    const pullPage = (orders) => {
+      const numbers = [...new Set(orders.flatMap((order) => order.prNumbers))].sort((a, b) => a - b);
+      const pages = Math.max(1, Math.ceil(numbers.length / MAX_EVIDENCE_PRS));
+      const page = Math.min(requestedPage, pages);
+      return { page, pages, total: numbers.length,
+        numbers: numbers.slice((page - 1) * MAX_EVIDENCE_PRS, page * MAX_EVIDENCE_PRS) };
+    };
+    const evidence = await Promise.all(pullPage(workOrders).numbers.map(reader.pullRequestEvidence));
+    workOrders = await readOrders();
+    if (!workOrders.length) return unavailableIssueLink();
+    const byNumber = new Map(evidence.map((pr) => [pr.number, pr]));
+    const { numbers, ...pagination } = pullPage(workOrders);
+    const pullRequests = numbers.map((number) => byNumber.get(number) || unknownPullRequest(number));
+    return ledgerIssueResponse(200, { issue, workOrders, pullRequests, pullRequestPage: pagination });
+  } catch (error) {
+    return ledgerIssueFailure(context, error);
   }
 }
 
@@ -2115,6 +2284,20 @@ app.http('superMasterWorkOrders', {
   handler: handleSuperMasterWorkOrders,
 });
 
+app.http('ledgerOrderIssue', {
+  methods: ['GET', 'PUT'],
+  authLevel: 'anonymous',
+  route: 'super-master/work-orders/{roomId}/{workOrderId}/github-issue',
+  handler: handleLedgerOrderIssue,
+});
+
+app.http('ledgerIssueLookup', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'super-master/work-orders/github-issue',
+  handler: handleLedgerIssueLookup,
+});
+
 app.http('superMasterWorkOrderDecision', {
   methods: ['POST'],
   authLevel: 'anonymous',
@@ -2235,6 +2418,8 @@ module.exports = {
   handleSuperMasterPatrolPresets,
   handleSuperMasterDirectory,
   handleSuperMasterWorkOrders,
+  handleLedgerOrderIssue,
+  handleLedgerIssueLookup,
   handleSuperMasterWorkOrderDecision,
   handleSuperMasterWorkOrdersBulkResolve,
   handleSuperMasterPolicyGet,
