@@ -359,6 +359,19 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
           await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r' });
           await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
         },
+        async tapSummary() {
+          const point = await evaluate(`(() => {
+            const summary = document.querySelector('.sm-collab-summary');
+            summary.scrollIntoView({ block: 'center' });
+            const { x, y, height, width } = summary.getBoundingClientRect();
+            return { x: x + width / 2, y: y + height / 2 };
+          })()`);
+          await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+          await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        },
+        async setTimezone(timezoneId) {
+          await send('Emulation.setTimezoneOverride', { timezoneId });
+        },
       });
       if (verifyDispatchOwnershipPage) await verifyDispatchOwnershipPage(evaluate, viewport);
       await evaluate(`document.querySelector('.sidebar').classList.add('open')`);

@@ -1,0 +1,8 @@
+# Collaboration receipts and linked ledger entries
+
+- **verified_at:** 2026-12-14
+- **Recheck when:** the ask receipt starts publishing work-order keys or attempt-bound execution state, or #27 changes timestamp formatting.
+- **Sources:** [WAI disclosure](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/), [Primer Details](https://primer.style/product/components/details/), [#83](https://github.com/cloga/web-agent-hub/pull/83), [#87](https://github.com/cloga/web-agent-hub/issues/87).
+- **Decision:** Keep the existing native summary and visible-message grouping. Successful receipts start closed; a new exception opens by default, unless the user has chosen otherwise. Source errors appear only with their source. A deadline says nothing about whether the source is still executing. Batch and source clocks reuse the ledger's browser-local formatter; permission telemetry is out of scope.
+- **Association:** `buildCollabRunSummary` passes through `relatedWorkOrders`; the existing Web navigators read `roomId` and `targetSessionId`. Show a ledger entry only for an exact, unique pair in the already authorized ledger snapshot; keep execution and acceptance separate. Main's ask creation does not populate that relation, so unlinked history stays unlinked. Do not join by time, host, title, or turn alone; do not fetch to resolve a missing link, infer cancellation, or build #98's persistence here.
+- **Regression:** `npm run test:web` exercises the synthetic success + timeout at 360/390/1280px in Chromium, including keyboard/touch, local time, linked and unmatched orders, duplicate/reconnect/late receipts, and paging/focus. The ledger event regression uses `node --test scripts/test/super-master-ledger.test.mjs`.

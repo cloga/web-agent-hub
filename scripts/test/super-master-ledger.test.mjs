@@ -289,7 +289,7 @@ test('late collaboration events patch the matching batch and reject stale live o
   const row = { _collabRuns: [partial, neighbor], firstElementChild: { open: true } };
   c.els.messages = { children: [row] };
   c.hasActiveSelectionInMessages = () => false;
-  c.buildSuperMasterRunCard = (runs) => ({ _collabRuns: runs, firstElementChild: { open: false } });
+  c.buildSuperMasterRunCard = (runs, { wasOpen }) => ({ _collabRuns: runs, firstElementChild: { open: wasOpen } });
   let patches = 0;
   c.patchSuperMasterRunCard = (row, candidate) => {
     patches++;
