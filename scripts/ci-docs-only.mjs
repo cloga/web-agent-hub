@@ -10,8 +10,9 @@ export function isDocsDiff(raw) {
   if (fields.pop() !== '' || fields.length === 0 || fields.length % 2 !== 0) return false;
   for (let i = 0; i < fields.length; i += 2) {
     const file = fields[i + 1].toLowerCase();
-    // Keep verify-fast's scripts/test guardrail precedence, but do not inherit its broad docs/.copilot exemptions.
-    if (!regularDocChange.test(fields[i]) || /[\\\p{Cc}\uFFFD]/u.test(file) || file.startsWith('scripts/test/')
+    // Markdown can configure automation or live in a path that verify-fast routes to checks.
+    if (!regularDocChange.test(fields[i]) || /[\\\p{Cc}\uFFFD]/u.test(file)
+      || /^(?:\.github|\.copilot|scripts\/(?:test|ux-probe))\//.test(file)
       || !(file.endsWith('.md') || /^docs\/.+\.(?:markdown|rst|adoc)$/.test(file))) return false;
   }
   return true;

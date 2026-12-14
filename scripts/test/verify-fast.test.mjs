@@ -23,6 +23,7 @@ test('only known documentation paths and regular non-executable additions or edi
   assert.equal(isDocsDiff(docs.map(add).join('')), true);
   for (const file of [
     'web/app.js', '.github/workflows/ci.yml', 'package-lock.json', '.copilot/settings.txt', 'scripts/test/README.md',
+    'scripts/ux-probe/README.md', '.github/copilot-instructions.md', '.copilot/skills/example/SKILL.md',
     ...['run.sh', 'runtime.mjs', 'page.html', 'theme.css', 'config.json', 'config.yaml', 'tool.toml', 'unknown']
       .map((name) => `docs/${name}`),
   ]) {
@@ -86,6 +87,11 @@ test('cloud docs fast path requires a complete, docs-only PR diff', (t) => {
     assert.equal(result.status, 1, JSON.stringify(overrides));
     assert.match(result.stdout, /Running browser shards/);
   }
+
+  const unrelated = git('commit-tree', `${base}^{tree}`, '-m', 'unrelated PR base');
+  const unreadable = classify(docHead, unrelated)();
+  assert.equal(unreadable.status, 1);
+  assert.match(unreadable.stdout, /could not read a complete PR diff/);
 
   git('switch', '--quiet', '--detach', docHead);
   git('mv', 'docs/old.md', 'docs/new.md');
