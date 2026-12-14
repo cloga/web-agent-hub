@@ -13,7 +13,7 @@
 // - Activity lease (3600s base / 3600s cap) + idle timeout (600s) + cancellation
 
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { withAbortSignal } from '../../shared/abortable.mjs';
 import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
@@ -830,6 +830,36 @@ export function createCopilotRunner({
       fs.renameSync(tmp, sessionMapPath);
     } catch (err) {
       logger.warn('[copilot-worker] failed to persist session map:', err && err.message ? err.message : err);
+    }
+  };
+  const nativeBindingPath = (runnerKey) => path.join(`${sessionMapPath}.native-context`, createHash('sha256').update(runnerKey).digest('hex'));
+  const blockedNativeBindings = new Set();
+  const readNativeBinding = (runnerKey) => {
+    if (blockedNativeBindings.has(runnerKey)) return '!checkpoint';
+    if (!sessionMapPath) return '';
+    try {
+      return fs.readFileSync(nativeBindingPath(runnerKey), 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    }
+  };
+  const writeNativeBinding = (runnerKey, value) => {
+    if (value === '!checkpoint') blockedNativeBindings.add(runnerKey);
+    if (!sessionMapPath) return false;
+    const file = nativeBindingPath(runnerKey);
+    const temp = `${file}.${randomUUID()}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(temp, value, 'utf8');
+      fs.renameSync(temp, file);
+      return true;
+    } catch (error) {
+      logger.warn('[copilot-worker] failed to persist native context binding:', error.message);
+      try { fs.rmSync(temp, { force: true }); } catch (cleanupError) {
+        logger.warn('[copilot-worker] failed to remove temporary native binding:', cleanupError.message);
+      }
+      return false;
     }
   };
   const activeSdkSessions = new Map(); // runner/queue key -> live CopilotSession (native steer & live MCP RPC)
@@ -1844,9 +1874,6 @@ export function createCopilotRunner({
           return false;
         }
       };
-      if (nativeContextSessionId && !await readNativeCompactionState()) {
-        throw new Error('SDK compaction is pending, failed, or could not be verified; a checkpoint is needed.');
-      }
       const pendingCompactions = new Set();
       const mcpMeta = { servers: new Map() };
       const trackedCtx = {
@@ -1919,6 +1946,14 @@ export function createCopilotRunner({
           .filter((a) => a && a.localPath)
           .map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
         if (typeof ctx.onTool === 'function') ctx.onTool('正在思考…');
+        if (nativeContextSessionId && (!await readNativeCompactionState()
+          || nativeCompactionFailed || pendingCompactions.size > 0)) {
+          throw Object.assign(new Error('SDK compaction is pending, failed, or unverified; a checkpoint is needed.'), {
+            failurePhase: 'native_context', zeroSideEffect: true,
+          });
+        }
+        if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
+        if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         enteredSendAndWait = true;
         const sendPromise = Promise.resolve(
           session.sendAndWait(
@@ -1969,6 +2004,7 @@ export function createCopilotRunner({
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
+        if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
         err.telemetry = telemetry.snapshot();
         err.failurePhase = 'mid_turn';
@@ -2106,24 +2142,38 @@ export function createCopilotRunner({
       };
       const restricted = isRestrictedToolMode(effectiveCtx) || effectiveCtx.disableMcp === true || Boolean(effectiveCtx.requiredMcp);
       const nativeEligible = !effectiveCtx.isSuperMasterAsk && effectiveCtx.nativeContextEligible === true;
-      // Older queued envelopes can predate the first native attestation; retain it with the epoch-scoped runner map.
-      const bindingKey = `:native-context:${effectiveCtx.sessionId}`;
-      const localBinding = nativeEligible ? sessionMap.get(bindingKey) : '';
+      // Re-read the epoch binding: a replacement worker can start before its predecessor drains.
+      const bindingKey = effectiveCtx.sessionId;
       const nativeFailure = (message) => Object.assign(new Error(message), { failurePhase: 'native_context', zeroSideEffect: true });
+      const getNativeBinding = () => {
+        try {
+          return readNativeBinding(bindingKey);
+        } catch (error) {
+          throw nativeFailure(`Could not read the native context binding: ${error.message}`);
+        }
+      };
+      const localBinding = nativeEligible ? getNativeBinding() : '';
       if (nativeEligible && (effectiveCtx.nativeContextNeedsCheckpoint || localBinding === '!checkpoint')) {
         throw nativeFailure('This Super Master runner needs a context checkpoint before it can continue.');
       }
       if (nativeEligible && localBinding) effectiveCtx.nativeContextSessionId ||= localBinding;
+      if (nativeEligible) effectiveCtx.assertNativeContextBinding = (openedId) => {
+        const latestBinding = getNativeBinding();
+        if (latestBinding && latestBinding !== openedId) {
+          throw nativeFailure('This Super Master runner needs a context checkpoint before it can continue.');
+        }
+      };
       const needsNativeResume = nativeEligible && Boolean(effectiveCtx.nativeContextSessionId);
       if (needsNativeResume && engine !== 'sdk' && !restricted) {
-        persistSessionId(bindingKey, '!checkpoint');
+        writeNativeBinding(bindingKey, '!checkpoint');
         throw nativeFailure('The active Super Master context requires the Copilot SDK; a checkpoint is needed before continuing.');
       }
       if (engine === 'sdk' || restricted) {
         try {
           const result = await runViaSdk(effectiveCtx);
-          if (nativeEligible && result.nativeContext) persistSessionId(bindingKey, result.externalSessionId);
-          else if (needsNativeResume) persistSessionId(bindingKey, '!checkpoint');
+          if (nativeEligible && result.nativeContext) {
+            if (!writeNativeBinding(bindingKey, result.externalSessionId)) delete result.nativeContext;
+          } else if (needsNativeResume) writeNativeBinding(bindingKey, '!checkpoint');
           return attachModel(result);
         } catch (err) {
           if (effectiveCtx.signal && effectiveCtx.signal.aborted) {
@@ -2131,7 +2181,7 @@ export function createCopilotRunner({
           }
           const msg = err && err.message ? err.message : String(err || '');
           if (needsNativeResume) {
-            persistSessionId(bindingKey, '!checkpoint');
+            writeNativeBinding(bindingKey, '!checkpoint');
             if (err?.failurePhase !== 'mid_turn') {
               throw nativeFailure(formatCopilotError(msg, copilotBin));
             }

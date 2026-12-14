@@ -306,7 +306,18 @@ test('runner native context resumes after restart and fences older queued envelo
               ? [{ type: 'session.compaction_complete', data: { success: false } }] : [] };
           } },
         },
-        on(cb) { this.emit = cb; return () => {}; },
+        on(cb) {
+          this.emit = cb;
+          if (outcome === 'start-during-read') {
+            const read = this.rpc.eventLog.read;
+            this.rpc.eventLog.read = async (args) => {
+              const staleSnapshot = await read(args);
+              this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'running' } });
+              return staleSnapshot;
+            };
+          }
+          return () => {};
+        },
         async sendAndWait({ attachments }) {
           sent++;
           assert.equal(attachments[0].displayName, 'evidence.txt');
@@ -331,10 +342,13 @@ test('runner native context resumes after restart and fences older queued envelo
   for (outcome of ['unknown', 'ignored-config', 'compaction-failed', 'compaction-pending']) {
     assert.equal((await makeRunner().runTurn({ ...resumed, sessionId: outcome })).nativeContext, undefined);
   }
+  outcome = 'start-during-read';
+  await assert.rejects(makeRunner().runTurn({ ...resumed, sessionId: 'race' }), { failurePhase: 'native_context' });
+  const replacement = makeRunner();
   outcome = 'late-failure';
   await assert.rejects(makeRunner().runTurn(turn), { failurePhase: 'native_context', zeroSideEffect: true });
   outcome = 'ok';
-  await assert.rejects(makeRunner().runTurn(turn), /needs a context checkpoint/);
+  await assert.rejects(replacement.runTurn(turn), /needs a context checkpoint/);
   outcome = 'missing';
   await assert.rejects(makeRunner().runTurn({ ...resumed, sessionId: 'missing' }), { failurePhase: 'native_context' });
   assert.equal(initialized, 1);
