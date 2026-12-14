@@ -434,6 +434,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const dispatch = a.tool('dispatch_task');
     const args = {
       targetHostId: 'worker', prompt: 'Investigate', taskType: 'research', executionMode: 'readonly',
+      idempotencyKey: 'same-investigation',
       followup: { nextGoal: 'Report the evidence', precondition: { kind: 'terminal' } },
     };
     const handoff = dispatch(args);
@@ -441,8 +442,11 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     t.mock.timers.tick(149999);
     assert.equal(wrapRequests().length, 0);
     assert.equal(a.deny('view'), undefined);
+    const lastActivity = h.bridge.activeTurns.get('A').lastActivityAt;
     t.mock.timers.tick(1);
     assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A']);
+    assert.equal(h.bridge.activeTurns.get('A').lastActivityAt, lastActivity, '150s advisory is not activity');
+    assert.equal(h.bridge.activeSessionTurns.get('room').lastActivityAt, lastActivity);
     assert.equal(a.deny('view'), undefined);
     assert.equal(await a.boundary(), undefined, 'no wrap context while an atomic tool is in flight');
     assert.equal(h.events.some((e) => /^turn\.(done|error)$/.test(e.type)), false);
@@ -451,7 +455,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(starts.length, 1);
     receipt({ workOrder: { workOrderId: 'wo_background', followupHook: { followupId: 'fu_A', status: 'registered' } } });
     assert.match(await handoff, /fu_A[\s\S]*150 seconds/);
-    assert.ok(dispatchKey);
+    assert.equal(dispatchKey, args.idempotencyKey);
     assert.match(JSON.stringify(await dispatch(args)), /wo_background/);
     assert.equal(dispatches, 1);
     a.finish();
@@ -541,9 +545,12 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       workOrderId: 'wo_existing', action: 'register', nextGoal: 'Report the evidence',
     });
     await enteredAtomic.promise;
+    const lastActivity = h.bridge.activeTurns.get('A').lastActivityAt;
     t.mock.timers.tick(1);
     assert.equal(await starts[0].boundary(), undefined);
     assert.deepEqual(nudges().map((event) => event.turnId), ['A']);
+    assert.equal(h.bridge.activeTurns.get('A').lastActivityAt, lastActivity, '75s advisory is not activity');
+    assert.equal(h.bridge.activeSessionTurns.get(`room#p:${epoch}`).lastActivityAt, lastActivity);
     releaseAtomic.resolve();
     assert.match(await atomic, /1 queued message/);
     await signal('A', 3, 5);

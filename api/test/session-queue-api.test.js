@@ -258,7 +258,8 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
           if (mode === 'dispatch') {
             const [first, retry] = await Promise.all([
               tool('dispatch_task')({ ...research, followup }),
-              tool('dispatch_task')({ ...research, prompt: `${research.prompt} `, followup }),
+              tool('dispatch_task')({ ...research, title: '派单任务', prompt: `${research.prompt} `,
+                targetHostId: `${research.targetHostId}!`, followup }),
             ]);
             assert.equal(first.ok, true);
             assert.equal(retry.deduplicated, true);
@@ -301,7 +302,7 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     await deliver(b);
     const c = starts('home-pc').at(-1);
     await deliver(c);
-    assert.deepEqual(timeline, ['start A', 'finish A', 'start B', 'finish B', 'start C', 'finish C']);
+    assert.deepEqual(timeline, ['start A', 'finish A', 'start B', 'finish B', 'start C', 'finish C'], turnError);
     assert.deepEqual(transportCalls, { probe: 1, dispatch: mode === 'dispatch' ? 2 : 0, register: mode === 'dispatch' ? 0 : 1 });
     assert.equal(starts('researcher').length, 1);
     const inFlight = await store.getWorkOrder('s', orderId);

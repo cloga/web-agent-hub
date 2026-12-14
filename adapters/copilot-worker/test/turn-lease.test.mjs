@@ -520,9 +520,11 @@ test('cancellation during a dispatch never confirms a late follow-up receipt', a
   await assert.rejects(dispatch.execute(args), /no longer active/);
 });
 
-test('concurrent follow-up replacements record receipts in submission order', async (t) => {
+test('concurrent follow-up replacements use canonical IDs and reactivate a verified receipt', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const wrap = createInteractiveWrap({ turnId: 'ordered', signal: new AbortController().signal, onRequest() {} });
+  const wrap = createInteractiveWrap({
+    turnId: 'ordered', sessionId: 'room', signal: new AbortController().signal, onRequest() {},
+  });
   t.after(wrap.stop);
   const pending = Promise.withResolvers();
   const calls = [];
@@ -530,7 +532,7 @@ test('concurrent follow-up replacements record receipts in submission order', as
     name: 'manage_task_followup',
     async execute({ nextGoal }) {
       calls.push(nextGoal);
-      if (nextGoal === 'first') await pending.promise;
+      if (calls.length === 1) await pending.promise;
       return { ok: true, receipt: { persisted: true, registered: true, status: 'registered', followupId: `fu_${nextGoal}` } };
     },
   });
@@ -538,13 +540,19 @@ test('concurrent follow-up replacements record receipts in submission order', as
   t.mock.timers.tick(150_000);
   const args = { action: 'register', workOrderId: 'wo_followup' };
   const first = followup.execute({ ...args, nextGoal: 'first' });
-  const replacement = followup.execute({ ...args, nextGoal: 'second', replace: true });
+  const replacement = followup.execute({
+    ...args, roomId: 'room!', workOrderId: 'wo_followup!', nextGoal: 'second', replace: true,
+  });
   await nextTurn();
   pending.resolve();
   await Promise.all([first, replacement]);
   assert.deepEqual(calls, ['first', 'second']);
   assert.match(wrap.handoffStatus, /已替换（回执：fu_first）/);
   assert.match(wrap.handoffStatus, /已登记（回执：fu_second）/);
+  await followup.execute({ ...args, nextGoal: 'first', replace: true });
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_first）/);
+  assert.match(wrap.handoffStatus, /已替换（回执：fu_second）/);
+  assert.equal(wrap.telemetry.handoff, 'registered');
 });
 
 test('soft wrap distinguishes cancelled, blocked and consumed receipts from another active handoff', async (t) => {

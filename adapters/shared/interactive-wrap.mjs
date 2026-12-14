@@ -13,6 +13,8 @@ const START_INSTRUCTION = `This interactive turn uses advisory reminders for que
 const isWorkOrderEdit = (name) => name === 'append_task' || name === 'verify_task';
 const hasGoal = (spec) => typeof spec?.nextGoal === 'string' && spec.nextGoal.trim().length > 0;
 const receiptId = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:-]{1,128}$/.test(value) ? value : '';
+const canonicalHubId = (value) => String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
+const followupTarget = (roomId, workOrderId) => JSON.stringify(['followup', canonicalHubId(roomId), canonicalHubId(workOrderId)]);
 const LIVE_FOLLOWUP_STATES = new Set(['registered', 'wake_pending', 'enqueued', 'received']);
 const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed', '已处置'], ['blocked', '已阻塞']]);
 const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
@@ -30,8 +32,7 @@ export function askProjectRepoInput(raw) {
 
 // Keep in sync with validateSuperMasterAskPayload: cap the effective targets before sorting.
 export function canonicalAskScope({ targets, projectRepo, workspaceId, requiredMcp }) {
-  const ids = (Array.isArray(targets) ? targets : []).map((value) =>
-    String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64));
+  const ids = (Array.isArray(targets) ? targets : []).map(canonicalHubId);
   const repoInput = askProjectRepoInput(projectRepo);
   const repo = repoInput.replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
     .replace(/^git@github\.com:/i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
@@ -198,11 +199,12 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
     stop,
     takeNotice,
     submitDispatch(roomId, body, send) {
-      const payload = { ...body, idempotencyKey: undefined, explicitApproval: undefined };
-      const idempotencyKey = body.idempotencyKey || `interactive-wrap-${stableHash([turnId, roomId, payload])}`;
-      // Forward each retry to the service for authorization and durable deduplication.
-      return serialize(JSON.stringify(['dispatch', roomId, idempotencyKey.slice(0, 120)]),
-        () => send({ ...body, idempotencyKey }));
+      const room = canonicalHubId(roomId);
+      // Unkeyed requests that could deduplicate share a lane; the API owns the full canonical identity.
+      const lane = body.idempotencyKey
+        ? ['dispatch-key', room, body.idempotencyKey.slice(0, 120)]
+        : ['dispatch', room, canonicalHubId(body.targetHostId), body.prompt.slice(0, 6000).trim()];
+      return serialize(JSON.stringify(lane), () => send(body));
     },
     denyTool(name, registeredHubTool = false, args) {
       if (inactive()) return INACTIVE_TURN;
@@ -266,15 +268,17 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
                   : receipt?.persisted === true && receipt.registered === true
                     && LIVE_FOLLOWUP_STATES.has(receipt.status) && receiptId(receipt.followupId));
                 if (id) {
-                  const workOrderId = order?.workOrderId || receipt?.workOrderId || args.workOrderId;
-                  if (registration && args.replace && workOrderId) {
-                    for (const [previous, target] of receipts) {
-                      if (target === workOrderId && previous !== id && !closedReceipts.has(previous)) {
+                  const room = order?.roomId || receipt?.roomId || args.roomId || sessionId;
+                  const target = followupTarget(room, order?.workOrderId || receipt?.workOrderId || args.workOrderId);
+                  if (registration && args.replace) {
+                    for (const [previous, previousTarget] of receipts) {
+                      if (previousTarget === target && previous !== id && !closedReceipts.has(previous)) {
                         closedReceipts.set(previous, '已替换');
                       }
                     }
                   }
-                  receipts.set(id, workOrderId);
+                  if (registration) closedReceipts.delete(id);
+                  receipts.set(id, target);
                 } else {
                   unconfirmedHandoff = true;
                 }
@@ -297,10 +301,9 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
       return {
         ...wrapped,
         execute(args = {}) {
-          if (String(args.action || '').trim().toLowerCase() !== 'register') return wrapped.execute(args);
-          const roomId = String(args.roomId || sessionId).trim();
-          const workOrderId = String(args.workOrderId || '').trim();
-          return serialize(JSON.stringify(['followup', roomId, workOrderId]), () => wrapped.execute(args));
+          const action = String(args.action || 'get').trim().toLowerCase();
+          if (action === 'get') return wrapped.execute(args);
+          return serialize(followupTarget(args.roomId || sessionId, args.workOrderId), () => wrapped.execute(args));
         },
       };
     },

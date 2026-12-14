@@ -4502,7 +4502,7 @@ export class WebAgentHubBridge {
     });
   }
 
-  _publishToolProgress(sessionId, turnId, label, metadata = {}, lifecycle) {
+  _publishToolProgress(sessionId, turnId, label, metadata = {}, lifecycle, { recordActivity = true } = {}) {
     const text = summarizeToolLabel(label);
     if (!text) return;
     let running = metadata && metadata.participantId
@@ -4520,9 +4520,11 @@ export class WebAgentHubBridge {
     let trace = { traceRevision: 0 };
     if (running && running.turnId === turnId) {
       running.tool = text;
-      running.lastActivityAt = Date.now();
-      const activeTurn = this.activeTurns.get(turnId);
-      if (activeTurn) activeTurn.lastActivityAt = running.lastActivityAt;
+      if (recordActivity) {
+        running.lastActivityAt = Date.now();
+        const activeTurn = this.activeTurns.get(turnId);
+        if (activeTurn) activeTurn.lastActivityAt = running.lastActivityAt;
+      }
       const step = running.trace.record(lifecycle);
       trace = { ...running.trace.summary(), traceStartedAt: running.startedAt, ...(step ? { step } : {}) };
     }
@@ -4540,7 +4542,7 @@ export class WebAgentHubBridge {
       signal: abortController.signal,
       queueGraceMs: this.interactiveQueueGraceMs,
       onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
-        participantId ? { participantId } : {}),
+        participantId ? { participantId } : {}, undefined, { recordActivity: false }),
     }) : undefined;
     const acceptsQueuePressure = env[TRUSTED_PRESSURE_START] === true;
     if (acceptsQueuePressure) interactiveWrap?.updateQueuePressure(env.turnId, env.payload.queuePressure);
