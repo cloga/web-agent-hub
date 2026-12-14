@@ -1,8 +1,9 @@
 'use strict';
 
 const {
-  appendReceiptId, appendTarget, findBoundAppend, isActiveAppend, settleAppend, verifiedDelivery,
+  appendTarget, findBoundAppend, getAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
 } = require('../lib/workOrderAppendLifecycle');
+const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy } = require('../lib/hostCapacity');
 
 const crypto = require('node:crypto');
@@ -1215,9 +1216,6 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
   };
-  const appendOrder = !isRoom && session.workOrderId && session.workOrderRoomId && body.turnId
-    ? await store.getWorkOrder(session.workOrderRoomId, session.workOrderId) : null;
-  const boundAppend = findBoundAppend(appendOrder, hostAuth.hostId, sessionId, body.turnId);
   let message;
   if (session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     const persisted = await withSuperMasterLease(store, sessionId, async (latest) => {
@@ -1288,13 +1286,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         await reconcileSerialVerification(store, ref, sessionId, body.turnId);
       }
     }
-  } else if (boundAppend) {
-    const receiptId = appendReceiptId(body.turnId);
-    message = await store.getMessage(sessionId, boundAppend.receiptMessageId || receiptId)
-      || persistedMessage || await store.appendMessage(sessionId, {
-        ...entry, messageId: receiptId,
-        executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
-      }, { insertOnly: true });
+  } else if (!isRoom && session.workOrderId && session.workOrderRoomId) {
+    message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
+      ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
+    }, persistedMessage);
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
@@ -3582,7 +3577,7 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   for (const append of (workOrder.appends || []).filter(isActiveAppend)) {
     const { hostId, sessionId } = appendTarget(workOrder, append);
     if (!hostId || !sessionId || !append.turnId) continue;
-    const receipt = await store.getMessage(sessionId, appendReceiptId(append.turnId));
+    const receipt = await getAppendReceipt(store, sessionId, append.turnId);
     const offline = append.execSessionId && isHostOfflineBeyondGrace(hostMap.get(hostId), append.startedAt || append.createdAt, nowMs, graceMs);
     if (!receipt && !offline) continue;
     const result = await handleAppendMessage({ params: { sessionId }, json: async () => receipt || {
@@ -5439,6 +5434,15 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     runId: actor.verifierSession.verificationRunId,
     appendId: existing.verificationReworkAppendId, turnId: existing.verificationReworkTurnId,
   } : null);
+  const serialTrigger = serialSource(actor);
+  const canStartSerialRework = (order) => order.verificationStatus === 'rejected'
+    && order.verificationSerialRework?.sourceMessageId === serialTrigger.messageId
+    && order.verificationSerialRework.turnId === order.verificationSerial?.turnId
+    && matchesSerialSource(order, actor, serialTrigger);
+  const staleSerialRework = () => ({ status: 409, jsonBody: {
+    code: 'STALE_VERIFICATION_RUN', error: 'This serial verification trigger has no active rework decision.',
+  } });
+  if (serialTrigger && !matchesSerialSource(existing, actor, serialTrigger)) return staleSerialRework();
   if (reworkIntent && (existing.verificationRunId !== reworkIntent.runId
     || existing.verificationReworkRunId !== reworkIntent.runId || !existing.verificationReworkPending)) {
     return { status: 200, jsonBody: { workOrder: existing, superseded: true } };
@@ -5494,7 +5498,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   const sourceMessageId = String(body.sourceMessageId || '').trim().slice(0, 80);
   const appendKeyInfo = computeAppendKey({
     workOrderId,
-    idempotencyKey: body.idempotencyKey,
+    idempotencyKey: serialTrigger ? `serial_rework_${existing.verificationSerial.turnId}` : body.idempotencyKey,
     sourceMessageId,
     content,
   });
@@ -5515,6 +5519,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       },
     };
   }
+  if (serialTrigger && !canStartSerialRework(existing)) return staleSerialRework();
 
   const targetIds = Array.isArray(existing.targetHostIds) ? existing.targetHostIds : Object.keys(existing.nodes || {});
   const targetHostId = targetIds[0] || '';
@@ -5571,7 +5576,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     turnId,
     targetHostId,
     execSessionId: node.execSessionId,
-    ...(reworkActor || actor.verifierSession ? { rework: true } : {}),
+    ...(reworkActor || actor.verifierSession || serialTrigger ? { rework: true } : {}),
     content,
     sourceMessageId,
     idempotencyKey: appendKeyInfo.key,
@@ -5580,7 +5585,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     completedAt: '',
     status: initialAppendStatus,
     route,
-    ...(reworkActor || actor.verifierSession ? { dispatchStatus: 'pending' } : {}),
+    ...(reworkActor || actor.verifierSession || serialTrigger ? { dispatchStatus: 'pending' } : {}),
     resultPreview: '',
     error: '',
     requestedBy: {
@@ -5617,6 +5622,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     if (raceDup) {
       return { abort: true, result: { deduplicated: true, append: raceDup } };
     }
+    if (serialTrigger && !canStartSerialRework(latest)) return { abort: true, result: { staleSerialRework: true } };
     const nextNodes = latest.nodes || {};
     const latestNode = nextNodes[targetHostId];
     if (latestNode?.execSessionId !== appendRecord.execSessionId
@@ -5639,6 +5645,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
         stoppedAt: '',
         ...(acceptedDelivery ? { acceptedDelivery } : {}),
         ...resetHumanDecisionState(),
+        ...(serialTrigger ? { verificationSerialRework: null } : {}),
         verificationStatus: latest.dispatchedBySuperMasterSessionId || reworkActor?.humanDecision || acceptedDelivery ? 'pending_delivery' : '',
         verificationPrecheck: null,
       },
@@ -5653,6 +5660,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     code: 'STALE_HUMAN_DECISION', error: 'Delivery changed before human rework could start. Create a continuation after reviewing the new evidence.',
   } };
   if (mutRes?.superseded) return { status: 200, jsonBody: { workOrder: updatedWo, superseded: true } };
+  if (mutRes?.staleSerialRework) return staleSerialRework();
   if (mutRes?.staleExecution) return { status: 409, jsonBody: {
     code: 'WORK_ORDER_NOT_APPENDABLE', error: 'The execution node changed before the append was saved.',
   } };
@@ -5718,7 +5726,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   const node = workOrder.nodes?.[targetHostId];
   if (!node?.execSessionId) throw new Error('Pending work-order append has no execution session.');
   const authorizeDispatch = async () => {
-    if (await store.getMessage(node.execSessionId, appendReceiptId(append.turnId))) return false;
+    if (await getAppendReceipt(store, node.execSessionId, append.turnId)) return false;
     return authorizeWorkOrderTurnDispatch(store, workOrder, {
       hostId: targetHostId, execSessionId: node.execSessionId, turnId: append.turnId,
     }, (latest) => {

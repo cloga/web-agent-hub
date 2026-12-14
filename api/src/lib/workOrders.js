@@ -116,6 +116,17 @@ function latestDeliveryAppend(appends, predicate = () => true) {
   return deliveryAppends(appends).findLast(predicate);
 }
 
+function pendingAppendEvidence(order) {
+  const [acceptedBatch, acceptedCount] = String(order.acceptedDelivery?.deliveryKey || '').split(':').map(Number);
+  return deliveryAppends(order.appends)
+    .slice(acceptedBatch === Number(order.batchAttempt || 1) ? acceptedCount : 0)
+    .filter((append) => append.execSessionId)
+    .map((append) => ({
+      appendId: append.appendId, status: append.status, requirement: String(append.content || '').slice(0, 1000),
+      evidence: String(append.resultPreview || append.error || '').slice(0, 1600),
+    }));
+}
+
 function summarizeWorkOrder(workOrder) {
   if (!workOrder || typeof workOrder !== 'object') return null;
   const nodes = workOrder.nodes && typeof workOrder.nodes === 'object' ? workOrder.nodes : {};
@@ -712,6 +723,7 @@ module.exports = {
   deriveWorkOrderStatus,
   deliveryAppends,
   latestDeliveryAppend,
+  pendingAppendEvidence,
   summarizeWorkOrder,
   compactWorkOrderForStatus,
   compactStoredWorkOrderForStatus,
