@@ -34,7 +34,32 @@ export function observeRuntime(page, findings, getState = () => 'live') {
   });
 }
 
-export async function runProbe({ url, browser, readySelector, timeoutMs = 15000, screenshotDir } = {}) {
+async function waitForLayout(page, timeoutMs) {
+  await page.evaluate(async (timeout) => {
+    const settled = async () => {
+      for (;;) {
+        // Read after the frame's other callbacks, including work queued by animationend.
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 0))));
+        const finite = document.getAnimations().filter((animation) =>
+          (animation.pending || ['running', 'paused'].includes(animation.playState)) &&
+          Number.isFinite(animation.effect?.getComputedTiming().endTime));
+        if (!finite.length) return;
+        await Promise.allSettled(finite.map((animation) => animation.finished));
+      }
+    };
+    let deadline;
+    try {
+      await Promise.race([
+        settled(),
+        new Promise((_, reject) => {
+          deadline = setTimeout(() => reject(new Error('Layout did not settle before the deadline.')), timeout);
+        }),
+      ]);
+    } finally { clearTimeout(deadline); }
+  }, Math.min(timeoutMs, 600));
+}
+
+export async function runProbe({ url, browser, readySelector, timeoutMs = 15000, screenshotDir, settleMs } = {}) {
   let local, ownedBrowser;
   const report = { schemaVersion: 1, generatedAt: new Date().toISOString(), mode: url ? 'live' : 'local',
     target: url ? safeUrl(url) : 'local web/', status: 'fail', viewports: [],
@@ -46,7 +71,7 @@ export async function runProbe({ url, browser, readySelector, timeoutMs = 15000,
     if (!url) { local = await serveLocalSite(); url = local.url; }
     if (!browser) browser = ownedBrowser = await launchBrowser();
     if (screenshotDir) await fs.mkdir(screenshotDir, { recursive: true });
-    for (const viewport of viewports) {
+    const inspectViewport = async (viewport) => {
       const result = { ...viewport, findings: [], snapshots: [] };
       report.viewports.push(result);
       const context = await browser.newContext({ viewport, isMobile: viewport.width === 390,
@@ -85,8 +110,10 @@ export async function runProbe({ url, browser, readySelector, timeoutMs = 15000,
               await page.locator('#admin-modal:not(.hidden)').waitFor();
             }
           }
-          // Allow transitions and deferred errors to settle before measuring hit targets.
-          await page.waitForTimeout(350);
+          if (local || settleMs !== undefined) await waitForLayout(page, timeoutMs);
+          // Keep the conservative deferred-error window for live deployments.
+          const settle = settleMs ?? (local ? 0 : 350);
+          if (settle) await page.waitForTimeout(settle);
           const snapshot = await page.evaluate(inspectPage);
           if ((!readySelector && !snapshot.metrics.controls) || !snapshot.metrics.textSamples) {
             throw new Error('Empty UI coverage: expected visible controls and measurable text.');
@@ -106,13 +133,21 @@ export async function runProbe({ url, browser, readySelector, timeoutMs = 15000,
       } catch (error) {
         result.findings.push({ category: 'runtime', code: 'page-not-ready', severity: 'error', state, message: message(error.message) });
       } finally { await context.close(); }
+    };
+    if (local || settleMs !== undefined) {
+      const results = await Promise.allSettled(viewports.map(inspectViewport));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+    } else {
+      for (const viewport of viewports) await inspectViewport(viewport);
     }
     if (local?.unexpected.length) {
       report.viewports[0].findings.push(...local.unexpected.map((text) => ({
         category: 'runtime', code: 'fixture-request-error', severity: 'error', state: 'local', message: message(text),
       })));
     }
-    report.status = report.viewports.some(({ findings }) => findings.some(({ severity }) => severity === 'error')) ? 'fail' : 'pass';
+    const coverageComplete = report.viewports.length === viewports.length;
+    const hasErrors = report.viewports.some(({ findings }) => findings.some(({ severity }) => severity === 'error'));
+    if (coverageComplete && !hasErrors) report.status = 'pass';
   } catch (error) {
     report.fatalError = message(error.message);
   } finally {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import http from 'node:http';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
@@ -52,8 +52,19 @@ const pages = {
     #dim { color: #292929; background: #222; }
     .clip { width: 50px; overflow: hidden; } #clipped { width: 150px; }
   `, `console.error('Synthetic console failure');
-    setTimeout(() => { throw new Error('Synthetic page failure'); }, 10);
-    fetch('/broken-resource');`),
+    let timerFired = false, responseReceived = false;
+    function markReady() {
+      if (timerFired && responseReceived) document.querySelector('main').dataset.ready = '';
+    }
+    setTimeout(() => {
+      timerFired = true;
+      markReady();
+      throw new Error('Synthetic page failure');
+    }, 10);
+    fetch('/broken-resource').then((response) => response.text()).then(() => {
+      responseReceived = true;
+      markReady();
+    });`),
   '/healthy': fixture(`
     <p>Readable primary text</p><button>Continue</button>
     <button disabled style="color:#333;background:#333">Inactive</button>
@@ -72,8 +83,19 @@ const pages = {
   '/viewport-clipping': fixture(`<p>Ready</p>
     <button id="bottom-clipped">Bottom action</button><button id="top-clipped">Top action</button>
     <button id="fully-clipped">Inaccessible action</button>`,
-  'button { position:fixed; height:40px; } #bottom-clipped { bottom:-32px; } #top-clipped { top:-32px; right:0; } #fully-clipped { top:-60px; }'),
+  `button { position:fixed; height:40px; }
+    @keyframes clip-on-finish { from { bottom: 0; } to { bottom: -32px; } }
+    #bottom-clipped { animation: clip-on-finish 450ms steps(1, end) both; }
+    #top-clipped { top:-32px; right:0; } #fully-clipped { top:-60px; }`),
   '/error-prefixes': fixture('<p>TypeError:undefined ReferenceError:foo</p><p>Cannot read <span>properties of</span> missing</p>'),
+  '/chained-animations': fixture('<p>Ready</p><button id="chained">Chained action</button>', `
+    @keyframes first { from { opacity: .9; } to { opacity: 1; } }
+    @keyframes second { from { bottom: 0; } to { bottom: -32px; } }
+    #chained { position: fixed; bottom: 0; height: 40px; animation: first 160ms; }
+    #chained.second { animation: second 120ms steps(1, end) both; }
+  `, `document.querySelector('#chained').addEventListener('animationend', (event) => {
+    if (event.animationName === 'first') requestAnimationFrame(() => event.target.classList.add('second'));
+  });`),
   '/continuous-codes': fixture('<p>HTTP500</p><p>Type<span>Error:</span>undefined</p><p>status-<span>unavailable</span></p>'),
   '/fixed-ancestors': fixture(`<p>Ready</p>
     <div style="position:fixed;top:-100px"><div><button id="toolbar-top">Stop</button></div></div>
@@ -101,6 +123,14 @@ const pages = {
     </div>`),
 };
 
+const probeFixture = async (pathname, options) => {
+  const report = await runProbe({
+    browser, url: `${origin}${pathname}`, readySelector: 'main', settleMs: 0, ...options,
+  });
+  assert.deepEqual(report.viewports.map(({ width }) => width), [390, 1280]);
+  return report;
+};
+
 test('deployment runner context is evaluated only after a runner is assigned', () => {
   const workflow = readFileSync(new URL('../../.github/workflows/deploy-swa.yml', import.meta.url), 'utf8');
   const job = workflow.split(/\r?\n {2}post-deploy-ux-probe:\r?\n/)[1];
@@ -109,115 +139,125 @@ test('deployment runner context is evaluated only after a runner is assigned', (
   assert.doesNotMatch(config, /\$\{\{\s*runner\./, 'runner context is unavailable in jobs.<job_id>.env');
 });
 
-test('fully offscreen fixed ancestors cannot hide their nested controls', async () => {
-  const report = await runProbe({ browser, url: `${origin}/fixed-ancestors`, readySelector: 'main' });
-  assert.equal(report.status, 'fail');
-  for (const viewport of report.viewports) {
-    for (const selector of ['#toolbar-top', '#toolbar-bottom', '#toolbar-left', '#toolbar-right', '#offscreen-scroll-container']) {
-      assert.ok(viewport.findings.some((f) => f.code === 'control-clipped' && f.selector === selector), `${viewport.width}: ${selector}`);
+describe('isolated browser probes', { concurrency: 4 }, () => {
+  test('current real web shell covers login, chat, streaming, readonly, approval, sidebar and modal', async () => {
+    const report = await runProbe({ browser });
+    assert.equal(report.status, 'pass', JSON.stringify(report, null, 2));
+    for (const viewport of report.viewports) {
+      assert.deepEqual(viewport.snapshots.map(({ state }) => state),
+        ['login', 'idle', 'streaming', 'readonly', 'approval', 'sidebar', 'modal']);
+      assert.ok(viewport.snapshots.every(({ metrics }) => metrics.controls > 0));
+      assert.ok(viewport.snapshots.find(({ state }) => state === 'streaming').metrics.controls >= 6);
     }
-  }
-});
+    assert.deepEqual(report.viewports.flatMap(({ findings }) => findings), []);
+  });
 
-test('scrollable content inside an onscreen fixed panel remains recoverable', async () => {
-  const report = await runProbe({ browser, url: `${origin}/fixed-scroll`, readySelector: 'main' });
-  assert.equal(report.status, 'pass', JSON.stringify(report));
-  assert.deepEqual(report.viewports.flatMap(({ findings }) => findings), []);
-});
-
-test('partially visible horizontal controls can be recovered by their onscreen fixed scroller', async () => {
-  const report = await runProbe({ browser, url: `${origin}/fixed-horizontal-scroll`, readySelector: 'main' });
-  assert.equal(report.status, 'pass', JSON.stringify(report));
-  assert.deepEqual(report.viewports.flatMap(({ findings }) => findings), []);
-});
-
-test('a scroll container cannot recover leading-edge clipping beyond its actual scroll range', async () => {
-  const report = await runProbe({ browser, url: `${origin}/unreachable-scroll-edges`, readySelector: 'main' });
-  assert.equal(report.status, 'fail');
-  for (const viewport of report.viewports) {
-    for (const selector of ['#unreachable-left', '#unreachable-top']) {
-      assert.ok(viewport.findings.some((f) => f.code === 'control-clipped' && f.selector === selector), `${viewport.width}: ${selector}`);
+  test('non-scroll-recoverable fixed controls clipped vertically are detected', async () => {
+    const report = await probeFixture('/viewport-clipping');
+    for (const viewport of report.viewports) {
+      for (const selector of ['#bottom-clipped', '#top-clipped', '#fully-clipped']) {
+        assert.ok(viewport.findings.some((f) => f.code === 'control-clipped' && f.selector === selector), selector);
+      }
     }
-  }
-});
+  });
 
-test('non-scroll-recoverable fixed controls clipped vertically are detected', async () => {
-  const report = await runProbe({ browser, url: `${origin}/viewport-clipping`, readySelector: 'main' });
-  for (const viewport of report.viewports) {
-    for (const selector of ['#bottom-clipped', '#top-clipped', '#fully-clipped']) {
-      assert.ok(viewport.findings.some((f) => f.code === 'control-clipped' && f.selector === selector), selector);
+  test('layout sampling waits for an animation started by animationend', async () => {
+    const report = await probeFixture('/chained-animations');
+    for (const viewport of report.viewports) {
+      assert.ok(viewport.findings.some(({ code, selector }) => code === 'control-clipped' && selector === '#chained'),
+        `${viewport.width}: ${JSON.stringify(viewport.findings)}`);
     }
-  }
-});
+  });
 
-test('adjacent inline text preserves technical tokens and HTTP spacing is optional', async () => {
-  const report = await runProbe({ browser, url: `${origin}/continuous-codes`, readySelector: 'main' });
-  for (const viewport of report.viewports) {
-    for (const token of ['HTTP500', 'TypeError:', 'status-unavailable']) {
-      assert.ok(viewport.findings.some((f) => f.code === 'internal-code' && f.message.endsWith(token)), token);
+  test('a blank or unready deployment cannot pass', async () => {
+    const report = await probeFixture('/blank', { readySelector: undefined, timeoutMs: 200 });
+    assert.equal(report.status, 'fail');
+    assert.ok(report.viewports.every(({ findings }) => findings.some(({ code }) => code === 'page-not-ready')));
+  });
+
+  test('fully offscreen fixed ancestors cannot hide their nested controls', async () => {
+    const report = await probeFixture('/fixed-ancestors');
+    assert.equal(report.status, 'fail');
+    for (const viewport of report.viewports) {
+      for (const selector of ['#toolbar-top', '#toolbar-bottom', '#toolbar-left', '#toolbar-right', '#offscreen-scroll-container']) {
+        assert.ok(viewport.findings.some((f) => f.code === 'control-clipped' && f.selector === selector), `${viewport.width}: ${selector}`);
+      }
     }
-  }
-});
+  });
 
-test('error prefixes need no whitespace and visible inline markup cannot hide a technical string', async () => {
-  const report = await runProbe({ browser, url: `${origin}/error-prefixes`, readySelector: 'main' });
-  for (const viewport of report.viewports) {
-    for (const token of ['TypeError:', 'ReferenceError:', 'Cannot read properties of']) {
-      assert.ok(viewport.findings.some((f) => f.code === 'internal-code' && f.message.endsWith(token)), token);
+  test('scrollable content inside an onscreen fixed panel remains recoverable', async () => {
+    const report = await probeFixture('/fixed-scroll');
+    assert.equal(report.status, 'pass', JSON.stringify(report));
+    assert.deepEqual(report.viewports.flatMap(({ findings }) => findings), []);
+  });
+
+  test('partially visible horizontal controls can be recovered by their onscreen fixed scroller', async () => {
+    const report = await probeFixture('/fixed-horizontal-scroll');
+    assert.equal(report.status, 'pass', JSON.stringify(report));
+    assert.deepEqual(report.viewports.flatMap(({ findings }) => findings), []);
+  });
+
+  test('a scroll container cannot recover leading-edge clipping beyond its actual scroll range', async () => {
+    const report = await probeFixture('/unreachable-scroll-edges');
+    assert.equal(report.status, 'fail');
+    for (const viewport of report.viewports) {
+      for (const selector of ['#unreachable-left', '#unreachable-top']) {
+        assert.ok(viewport.findings.some((f) => f.code === 'control-clipped' && f.selector === selector), `${viewport.width}: ${selector}`);
+      }
     }
-  }
-});
+  });
 
-test('both viewports detect every injected runtime, layout, contrast and leak defect', async () => {
-  const report = await runProbe({ browser, url: `${origin}/broken`, readySelector: 'main' });
-  assert.equal(report.status, 'fail');
-  assert.deepEqual(report.viewports.map(({ width, height }) => [width, height]), [[390, 844], [1280, 800]]);
-  for (const viewport of report.viewports) {
-    const codes = new Set(viewport.findings.map((item) => item.code));
-    for (const code of ['console-error', 'page-error', 'http-server-error', 'control-overlap', 'control-clipped', 'control-obscured', 'low-contrast', 'internal-code']) {
-      assert.ok(codes.has(code), `${viewport.width}: missing ${code}`);
+  test('adjacent inline text preserves technical tokens and HTTP spacing is optional', async () => {
+    const report = await probeFixture('/continuous-codes');
+    for (const viewport of report.viewports) {
+      for (const token of ['HTTP500', 'TypeError:', 'status-unavailable']) {
+        assert.ok(viewport.findings.some((f) => f.code === 'internal-code' && f.message.endsWith(token)), token);
+      }
     }
-    assert.equal(codes.has('horizontal-overflow'), viewport.width === 390);
-    assert.ok(viewport.findings.some((item) => item.code === 'low-contrast' && item.selector === '#dim'));
-    for (const token of ['status-unavailable', 'active-turns', 'dirty-worktree', 'busy-or-stopped',
-      'HTTP 500', 'TypeError:', 'ReferenceError:', 'Cannot read properties of']) {
-      assert.ok(viewport.findings.some((item) => item.code === 'internal-code' && item.message.endsWith(token)), token);
+  });
+
+  test('error prefixes need no whitespace and visible inline markup cannot hide a technical string', async () => {
+    const report = await probeFixture('/error-prefixes');
+    for (const viewport of report.viewports) {
+      for (const token of ['TypeError:', 'ReferenceError:', 'Cannot read properties of']) {
+        assert.ok(viewport.findings.some((f) => f.code === 'internal-code' && f.message.endsWith(token)), token);
+      }
     }
-  }
-  assert.match(markdownReport(report), /FAIL/);
-  assert.ok(report.viewports.every(({ findings }) => findings.every(({ severity }) => ['error', 'warning'].includes(severity))));
-});
+  });
 
-test('hidden, disabled, nested and scroll-offscreen controls do not trigger false positives', async () => {
-  const report = await runProbe({ browser, url: `${origin}/healthy`, readySelector: 'main' });
-  assert.equal(report.status, 'pass', JSON.stringify(report, null, 2));
-  assert.deepEqual(report.viewports.flatMap(({ findings }) => findings), []);
-});
+  test('both viewports detect every injected runtime, layout, contrast and leak defect', async () => {
+    const report = await probeFixture('/broken', { readySelector: 'main[data-ready]' });
+    assert.equal(report.status, 'fail');
+    assert.deepEqual(report.viewports.map(({ width, height }) => [width, height]), [[390, 844], [1280, 800]]);
+    for (const viewport of report.viewports) {
+      const codes = new Set(viewport.findings.map((item) => item.code));
+      for (const code of ['console-error', 'page-error', 'http-server-error', 'control-overlap', 'control-clipped', 'control-obscured', 'low-contrast', 'internal-code']) {
+        assert.ok(codes.has(code), `${viewport.width}: missing ${code}`);
+      }
+      assert.equal(codes.has('horizontal-overflow'), viewport.width === 390);
+      assert.ok(viewport.findings.some((item) => item.code === 'low-contrast' && item.selector === '#dim'));
+      for (const token of ['status-unavailable', 'active-turns', 'dirty-worktree', 'busy-or-stopped',
+        'HTTP 500', 'TypeError:', 'ReferenceError:', 'Cannot read properties of']) {
+        assert.ok(viewport.findings.some((item) => item.code === 'internal-code' && item.message.endsWith(token)), token);
+      }
+    }
+    assert.match(markdownReport(report), /FAIL/);
+    assert.ok(report.viewports.every(({ findings }) => findings.every(({ severity }) => ['error', 'warning'].includes(severity))));
+  });
 
-test('normal text uses 4.5, large text uses 3, transparent ancestors are composited', async () => {
-  const report = await runProbe({ browser, url: `${origin}/contrast`, readySelector: 'main' });
-  for (const viewport of report.viewports) {
-    const contrast = viewport.findings.filter(({ code }) => code === 'low-contrast');
-    assert.ok(contrast.some(({ selector, details }) => selector === '#normal' && details.threshold === 4.5));
-    assert.ok(contrast.some(({ selector }) => selector === '#alpha'));
-    assert.ok(!contrast.some(({ selector }) => selector === '#large'));
-  }
-});
+  test('hidden, disabled, nested and scroll-offscreen controls do not trigger false positives', async () => {
+    const report = await probeFixture('/healthy');
+    assert.equal(report.status, 'pass', JSON.stringify(report, null, 2));
+    assert.deepEqual(report.viewports.flatMap(({ findings }) => findings), []);
+  });
 
-test('a blank or unready deployment cannot pass', async () => {
-  const report = await runProbe({ browser, url: `${origin}/blank`, timeoutMs: 200 });
-  assert.equal(report.status, 'fail');
-  assert.ok(report.viewports.every(({ findings }) => findings.some(({ code }) => code === 'page-not-ready')));
-});
-
-test('current real web shell covers login, chat, streaming, readonly, approval, sidebar and modal', async () => {
-  const report = await runProbe({ browser });
-  assert.equal(report.status, 'pass', JSON.stringify(report, null, 2));
-  for (const viewport of report.viewports) {
-    assert.deepEqual(viewport.snapshots.map(({ state }) => state),
-      ['login', 'idle', 'streaming', 'readonly', 'approval', 'sidebar', 'modal']);
-    assert.ok(viewport.snapshots.every(({ metrics }) => metrics.controls > 0));
-    assert.ok(viewport.snapshots.find(({ state }) => state === 'streaming').metrics.controls >= 6);
-  }
-  assert.deepEqual(report.viewports.flatMap(({ findings }) => findings), []);
+  test('normal text uses 4.5, large text uses 3, transparent ancestors are composited', async () => {
+    const report = await probeFixture('/contrast');
+    for (const viewport of report.viewports) {
+      const contrast = viewport.findings.filter(({ code }) => code === 'low-contrast');
+      assert.ok(contrast.some(({ selector, details }) => selector === '#normal' && details.threshold === 4.5));
+      assert.ok(contrast.some(({ selector }) => selector === '#alpha'));
+      assert.ok(!contrast.some(({ selector }) => selector === '#large'));
+    }
+  });
 });
