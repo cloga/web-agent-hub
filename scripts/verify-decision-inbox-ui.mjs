@@ -475,7 +475,7 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
     })()`);
     const source = `${fixture} .inbox-details > details:last-child > summary`;
     await activate(source);
-    await activate(`${fixture} button[aria-label="复制当前验收说明"]`, viewport > 768 ? 'Enter' : '');
+    await activate(`${fixture} button[aria-label="复制留存验收说明"]`, viewport > 768 ? 'Enter' : '');
     const metrics = await evaluate(`(async () => {
       const { app, check, card, disclosure, evidence, list } = acceptanceFixture;
       const source = disclosure('查看验收原文');
@@ -485,11 +485,16 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
       const focused = disclosure('阅读最近一轮说明').querySelector('summary');
       focused.focus(); list.scrollTop += 45;
       const scroll = list.scrollTop;
+      const table = card('accepted').querySelector('.md-table-wrap');
+      table.scrollLeft = 85;
+      const tableScroll = table.scrollLeft;
+      check(innerWidth > 768 || tableScroll > 0, 'narrow fixture exercises a nonzero horizontal offset');
       document.getElementById('sm-ledger-refresh-btn').click();
       await app.smPanelState.loadPromise;
       check(acceptanceFixture.reads === 1 && disclosure('查看验收详情').open && disclosure('阅读最近一轮说明').open
         && disclosure('查看验收原文').open && document.activeElement === disclosure('阅读最近一轮说明').querySelector('summary')
-        && list.scrollTop === scroll, 'real ledger Refresh preserves disclosures, focus and scroll');
+        && list.scrollTop === scroll && card('accepted').querySelector('.md-table-wrap').scrollLeft === tableScroll,
+        'real ledger Refresh preserves disclosures, focus, vertical scrolling and the horizontal table offset');
       const metrics = [];
       for (const theme of ['tech', 'business', 'playful']) {
         document.documentElement.dataset.theme = theme;
@@ -520,7 +525,7 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
       const { app, check, card, disclosure } = acceptanceFixture;
       acceptanceFixture.denyClipboard();
       const raw = disclosure('查看验收原文');
-      raw.querySelector('button[aria-label="复制当前验收说明"]').click();
+      raw.querySelector('button[aria-label="复制留存验收说明"]').click();
       await new Promise((resolve) => setTimeout(resolve, 0));
       check(raw.textContent.includes('复制失败，请选中文本手动复制') && !acceptanceFixture.legacyCopyAttempts,
         'strict source copy never reports success via the normalizing legacy path');

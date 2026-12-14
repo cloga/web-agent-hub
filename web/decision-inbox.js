@@ -138,7 +138,7 @@
     const evidence = order.verificationEvidence || '';
     const note = previewNotice(evidence, 2000);
     const quote = excerpt(evidence);
-    const reviewReason = quote ? `验收说明：「${quote}」` : note;
+    const reviewReason = quote ? `留存说明：「${quote}」` : note;
     if (order.bucket === 'needs_decision') {
       if (brief.decisionKind === 'circuit_breaker') {
         return [
@@ -207,7 +207,7 @@
     }
     if (order.verificationStatus === 'rejected') {
       return ['暂未通过验收，不等于功能失败。', reviewReason || (evidence
-        ? '具体差异以本轮验收说明为准。' : '未返回具体差异或缺项。'), '当前无待你处理的决定；后续安排未确认。'];
+        ? '台账未明确具体差异；下方可查阅留存说明。' : '未返回具体差异或缺项。'), '当前无待你处理的决定；后续安排未确认。'];
     }
     if (['completed', 'done'].includes(order.status)) {
       return ['执行已结束，未确认验收通过。', '完成记录不是验收或上线凭证。', '验收接手方和后续安排未确认；当前无待你处理的决定。'];
@@ -290,6 +290,9 @@
       const mayRestoreFocus = this.list.contains?.(focused);
       const selection = focused?.dataset?.inboxInput ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
       const scrollTop = this.renderedBucket === this.selected ? this.list.scrollTop : 0;
+      const tableSelector = '.inbox-markdown .md-table-wrap';
+      const tableScroll = new Map([...this.list.querySelectorAll(tableSelector)]
+        .filter((node) => node.scrollLeft).map((node) => [node.dataset.inboxFocus, node.scrollLeft]));
       this.renderedBucket = this.selected;
       this.tabs.textContent = '';
       TABS.forEach(([key, label, countKey], index) => {
@@ -338,6 +341,11 @@
         const node = [...this.list.querySelectorAll('[data-inbox-focus]')].find((candidate) => candidate.dataset.inboxFocus === focusKey);
         node?.focus({ preventScroll: true });
         if (node && selection) node.setSelectionRange(...selection);
+      }
+      if (tableScroll.size) {
+        for (const table of this.list.querySelectorAll(tableSelector)) {
+          if (tableScroll.has(table.dataset.inboxFocus)) table.scrollLeft = tableScroll.get(table.dataset.inboxFocus);
+        }
       }
       this.list.scrollTop = scrollTop;
     }
@@ -410,7 +418,7 @@
     source(parent, order, history, criteria) {
       const add = (title, text) => this.rawSection(parent, title, text);
       parent.append(element('p', 'inbox-preview-note', '这里只显示台账已返回的文字。交付摘要和历史可能是预览，不保证包含完整材料。'));
-      add('当前验收说明', order.verificationEvidence);
+      add('留存验收说明', order.verificationEvidence);
       for (const [index, entry] of history.entries()) {
         const title = index === 0 ? '最近一轮' : `往前第 ${index + 1} 轮`;
         add(`${title}记录`, [entry.at || entry.createdAt, entry.verdict, entry.status].filter(Boolean).join('\n'));
@@ -475,7 +483,8 @@
       const currentNotice = evidence && previewNotice(evidence, 2000);
       if (currentNotice && !values.includes(currentNotice)) rounds.append(element('p', 'inbox-preview-note', currentNotice));
       if (evidence && !sameReview) {
-        rounds.append(this.disclosure(key, 'current', '阅读当前验收说明', (details) => this.readable(details, evidence)));
+        rounds.append(element('p', 'inbox-preview-note', '台账未确认这份说明属于哪一轮。'));
+        rounds.append(this.disclosure(key, 'retained', '阅读本单留存说明', (details) => this.readable(details, evidence)));
       }
       if (latest) {
         const roundKey = (entry) => {

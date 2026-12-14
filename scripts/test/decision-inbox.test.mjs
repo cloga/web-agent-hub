@@ -117,8 +117,24 @@ test('a later dispatch failure is not part of an older verifier round', () => {
   }]);
   const acceptance = openSection(list.children[0], '查看验收详情');
   const rounds = acceptance.children.find((child) => child.children[0]?.textContent === '验收经过');
-  assert.match(openSection(rounds, '阅读当前验收说明').textContent, new RegExp(failure));
+  assert.match(openSection(rounds, '阅读本单留存说明').textContent, new RegExp(failure));
   assert.doesNotMatch(openSection(rounds, '阅读最近一轮说明').textContent, new RegExp(failure));
+});
+
+test('retained evidence on a new delivery is not presented as the current round', () => {
+  const { list, inbox } = makeInbox();
+  const evidence = '上一版通过。';
+  inbox.render([{
+    roomId: 'sm', workOrderId: 'new-delivery', status: 'running', bucket: 'in_flight',
+    verificationStatus: 'pending_delivery', verificationEvidence: evidence,
+  }]);
+  const acceptance = openSection(list.children[0], '查看验收详情');
+  const rounds = acceptance.children.find((child) => child.children[0]?.textContent === '验收经过');
+  assert.match(rounds.textContent, /未确认.*属于哪一轮/);
+  assert.match(openSection(rounds, '阅读本单留存说明').textContent, new RegExp(evidence));
+  const raw = openSection(acceptance, '查看验收原文');
+  assert.match(raw.textContent, /留存验收说明上一版通过/);
+  assert.doesNotMatch(raw.textContent, /当前验收说明/);
 });
 
 test('every backend decision brief is accepted intact by the browser projection', () => {
