@@ -643,6 +643,72 @@ test('Copilot result read revalidates the Owner after awaiting the target', asyn
   assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).jsonBody.status, 'revoked');
 });
 
+for (const backend of ['memory', 'azure']) {
+  test(`Copilot ${backend}: cancellation during final eligibility check wins over claim`, async (t) => {
+    const { store } = setup(t);
+    const startedAt = new Date().toISOString();
+    await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+    if (backend === 'azure') {
+      const table = store.sessionsTable = tableMock();
+      store._ensureInit = async () => {};
+      const update = table.updateEntity;
+      table.updateEntity = (row, mode, options) => update({ ...row, timestamp: new Date().toISOString() }, mode, options);
+    }
+    const { jsonBody: { operationId } } = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+    const poll = () => request({}, 'owner', { operationId });
+    const list = store.listHosts.bind(store);
+    let checks = 0;
+    store.listHosts = async () => {
+      if (++checks === 2) assert.equal((await copilotAuth.cancelProbe(poll())).jsonBody.status, 'cancelled');
+      return list();
+    };
+    const body = { operationId, startedAt };
+    assert.equal((await copilotAuth.claimProbe(hostRequest(body))).status, 409);
+    assert.equal((await copilotAuth.finishProbe(hostRequest({ ...body, status: 'reported_authenticated' }))).status, 409);
+    assert.equal((await copilotAuth.getProbe(poll())).jsonBody.status, 'cancelled');
+  });
+}
+
+test('Copilot Azure: cancellation wins an ETag conflict at execution grant', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  const table = store.sessionsTable = tableMock();
+  store._ensureInit = async () => {};
+  const { jsonBody: { operationId } } = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  const ownerRequest = () => request({}, 'owner', { operationId });
+  const update = table.updateEntity;
+  let conflicted = false;
+  table.updateEntity = async (row, mode, options) => {
+    if (JSON.parse(row.payloadJson).claimConfirmed && !conflicted) {
+      conflicted = true;
+      assert.equal((await copilotAuth.cancelProbe(ownerRequest())).jsonBody.status, 'cancelled');
+    }
+    return update({ ...row, timestamp: new Date().toISOString() }, mode, options);
+  };
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 409);
+  assert.equal(conflicted, true);
+  assert.equal((await copilotAuth.getProbe(ownerRequest())).jsonBody.status, 'cancelled');
+});
+
+test('Copilot Owner cannot read a result from an offline Worker or recover it on a fresh heartbeat', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  const { jsonBody: { operationId } } = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  const body = { operationId, startedAt };
+  const poll = () => copilotAuth.getProbe(request({}, 'owner', { operationId }));
+  assert.equal((await copilotAuth.claimProbe(hostRequest(body))).status, 200);
+  assert.equal((await copilotAuth.finishProbe(hostRequest({ ...body, status: 'reported_authenticated' }))).status, 200);
+  const list = store.listHosts.bind(store);
+  store.listHosts = async () => (await list()).map((host) => ({
+    ...host, lastSeenAt: new Date(Date.now() - 91000).toISOString(),
+  }));
+  try { assert.equal((await poll()).status, 404); }
+  finally { store.listHosts = list; }
+  assert.equal((await poll()).jsonBody.status, 'revoked');
+});
+
 test('Copilot claim committed by storage at expiry is not acknowledged', async (t) => {
   const { store } = setup(t);
   const startedAt = new Date().toISOString();

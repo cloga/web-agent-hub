@@ -110,7 +110,7 @@ async function ownerProbe(request, cancel) {
     await revoke(store, record);
     return error(currentMember ? 403 : 401, currentMember ? 'Forbidden' : 'Unauthorized');
   }
-  if (!host || !sameWorker(host, record) || !capable(host)) {
+  if (!host || !online(host) || !sameWorker(host, record) || !capable(host)) {
     await revoke(store, record);
     return error(404, 'probe_not_found');
   }
@@ -140,9 +140,9 @@ async function hostProbe(request, complete) {
   if (!await checkTarget()) {
     return error(404, 'probe_not_found');
   }
-  if (complete && (!record.claimed || !committedInTime(record))) return error(409, 'probe_unavailable');
+  if (complete && (!record.claimConfirmed || !committedInTime(record))) return error(409, 'probe_unavailable');
   const updated = await change(store, record, (current) => {
-    if (!open(current) || current.claimed !== complete) return null;
+    if (!open(current) || (complete ? !current.claimConfirmed : current.claimed)) return null;
     return complete ? { ...current, state: { status: body.status } } : { ...current, claimed: true };
   });
   if (!updated) return error(409, 'probe_unavailable');
@@ -151,7 +151,15 @@ async function hostProbe(request, complete) {
     || expired(committed) || (complete ? committed.state.status !== body.status : !open(committed))) {
     return error(409, 'probe_unavailable');
   }
-  return reply(200, project(committed));
+  if (complete) return reply(200, project(committed));
+
+  // Serialize the execution grant with cancellation after checking eligibility.
+  const confirmed = await change(store, record, (current) => open(current) && current.claimed && !current.claimConfirmed
+    ? { ...current, claimConfirmed: true } : null);
+  if (!confirmed) return error(409, 'probe_unavailable');
+  const grant = await getAzureOperation(store, record.operationId, scope);
+  if (!grant?.claimConfirmed || !open(grant) || !committedInTime(grant)) return error(409, 'probe_unavailable');
+  return reply(200, project(grant));
 }
 
 const getProbe = (request) => ownerProbe(request, false);
