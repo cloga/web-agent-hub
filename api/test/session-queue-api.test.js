@@ -126,6 +126,13 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(starts().at(-1).payload.turnProfile, 'super_master_interactive');
     assert.equal((await finish(starts().at(-1))).status, 201);
 
+    await store.updateSession('s', { archivedAt: new Date().toISOString() });
+    const archived = await send({ prompt: 'Do not queue into history', deliveryMode: 'steer' });
+    assert.equal(archived.status, 409);
+    assert.equal(archived.jsonBody.code, 'SUPER_MASTER_ARCHIVED');
+    assert.deepEqual((await store.getSession('s')).queuedTurns, []);
+    await store.updateSession('s', { archivedAt: '' });
+
     for (const role of ['super_master_verifier', 'super_master_lead_triage']) {
       await store.updateSession('s', { sessionRole: role });
       assert.equal((await send({ prompt: 'Internal', turnProfile: 'super_master_interactive' })).status, 403);
