@@ -39,10 +39,15 @@ function bodyFields(body, allowed) {
 }
 
 function evidenceReference(value) {
-  const cleaned = text(value, 'evidence reference', 320);
+  if (typeof value !== 'string' || value.length > 320 || SECRET.test(value)) invalid('Invalid evidence reference.');
   let url;
-  try { url = new URL(cleaned); } catch { invalid('Evidence must be an HTTPS reference.'); }
-  if (url.protocol !== 'https:' || url.username || url.password) invalid('Evidence must be an HTTPS reference without credentials.');
+  try { url = new URL(value.trim()); } catch { invalid('Evidence must be an HTTPS reference.'); }
+  const credentials = /(?:token|secret|password|signature|authorization|cookie|api[_-]?key|^sig$|^code$|^x-(?:amz|goog)-)/i;
+  const opaque = (part) => SECRET.test(part) || /(?:bearer\s|(?:token|secret|password|sig)[:=])/i.test(part);
+  if (url.protocol !== 'https:' || url.username || url.password || opaque(url.pathname) || opaque(url.hash)
+    || [...url.searchParams].some(([name, entry]) => credentials.test(name) || opaque(entry))) {
+    invalid('Evidence must be an HTTPS reference without credentials.');
+  }
   return url.href;
 }
 
@@ -66,20 +71,25 @@ async function registerCommitment(store, memberId, body, access, { proposed = fa
     messageId: key(body.sourceMessageId, 'source message'),
   };
   const itemKey = key(body.itemKey, 'stable item key').toLowerCase();
-  const id = `cm_${createHash('sha256').update(JSON.stringify([memberId, source.sessionId, source.messageId, itemKey])).digest('hex').slice(0, 32)}`;
   if (!Array.isArray(body.acceptance) || !body.acceptance.length || body.acceptance.length > 6) {
     invalid('Provide one to six explicit acceptance criteria.');
   }
   const now = new Date().toISOString();
   const item = {
-    id, source, itemKey, title: text(body.title, 'title', 120), project: text(body.project, 'project', 120),
+    source, itemKey, title: text(body.title, 'title', 120), project: text(body.project, 'project', 120),
     nextAction: text(body.nextAction, 'next action', 320), assignee: text(body.assignee, 'assignee', 100, false),
     checkCondition: text(body.checkCondition, 'check condition', 240, false), checkDate: date(body.checkDate),
     acceptance: body.acceptance.map((entry) => text(entry, 'acceptance criterion', 200)),
-    status: proposed ? 'proposed' : 'open', createdAt: now, updatedAt: now, history: [],
   };
+  const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const id = `cm_${hash([memberId, source.sessionId, source.messageId, itemKey]).slice(0, 32)}`;
+  const registrationHash = hash(item);
+  Object.assign(item, { id, registrationHash, eventSeq: 0, status: proposed ? 'proposed' : 'open', createdAt: now, updatedAt: now });
   const saved = await store.mutateCommitment(memberId, id, async (current) => {
     if (!await access.source(source)) missing();
+    if (current && current.registrationHash !== registrationHash) {
+      fail(409, 'COMMITMENT_KEY_CONFLICT', 'This item key belongs to a different registration. Use a distinct item key.');
+    }
     return current || item;
   });
   return await visible(saved, access) || missing();
@@ -147,11 +157,12 @@ async function updateCommitment(store, memberId, id, body, access) {
     }
     return {
       ...next, updatedAt: now, ...(FINISHED.has(next.status) ? { closedAt: now } : {}),
-      history: [...current.history.slice(-11), {
+      eventSeq: current.eventSeq + 1,
+      lastEvent: {
         action, at: now, ...(action === 'cancel' || action === 'defer' ? {
           reason: next.reason, checkCondition: next.checkCondition, checkDate: next.checkDate,
         } : {}),
-      }],
+      },
     };
   });
   return await visible(saved, access) || missing();
@@ -165,4 +176,13 @@ async function listCommitments(store, memberId, access, { after = '', history = 
   return { items, next: rows.length > PAGE_SIZE ? page.at(-1).id : '' };
 }
 
-module.exports = { registerCommitment, updateCommitment, listCommitments };
+async function listCommitmentHistory(store, memberId, id, access, after = '') {
+  if (!ID.test(id || '')) missing();
+  if (after && !/^[0-9]{10}$/.test(after)) invalid('Invalid history cursor.');
+  if (!await visible(await store.getCommitment(memberId, id), access)) missing();
+  const rows = await store.listCommitmentEvents(memberId, id, after, PAGE_SIZE + 1);
+  const events = rows.slice(0, PAGE_SIZE);
+  return { events, next: rows.length > PAGE_SIZE ? events.at(-1).cursor : '' };
+}
+
+module.exports = { registerCommitment, updateCommitment, listCommitments, listCommitmentHistory };

@@ -8623,6 +8623,7 @@
         tabs: els.smLedgerFilters, list: els.smLedgerList, api,
         getMemberId: () => state.member && state.member.memberId,
         sourceUrl: ({ sessionId, messageId }) => buildMessageReferenceUrl({ messageId }, { sessionId }),
+        focusOrder: openSuperMasterLedgerModal,
         chatRetry: prepareSuperMasterDecisionRetry,
         onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
         refresh: reloadSuperMasterPanelState,

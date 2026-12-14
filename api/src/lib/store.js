@@ -36,6 +36,13 @@ function commitmentPartition(memberId) {
   return `sm_commitment:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
 }
 
+function commitmentEventPrefix(id) { return `ce:${id}:`; }
+
+function commitmentEvent(item) {
+  const cursor = String(item.eventSeq).padStart(10, '0');
+  return { ...item.lastEvent, cursor };
+}
+
 const TABLES = Object.freeze({
   HOSTS: 'WebAgentHubHosts',
   SESSIONS: 'WebAgentHubSessions',
@@ -1086,8 +1093,19 @@ class MemoryStore {
 
   async listCommitmentPage(memberId, { after, history, limit }) {
     const rows = [...(this.commitments.get(commitmentPartition(memberId)) || new Map()).values()];
-    return structuredClone(rows.filter((item) => item.id > after && (history || !item.closedAt))
+    return structuredClone(rows.filter((item) => item.id && item.id > after && (history || !item.closedAt))
       .sort((a, b) => a.id.localeCompare(b.id)).slice(0, limit));
+  }
+
+  async getCommitment(memberId, id) {
+    return structuredClone(this.commitments.get(commitmentPartition(memberId))?.get(id) || null);
+  }
+
+  async listCommitmentEvents(memberId, id, after, limit) {
+    const prefix = commitmentEventPrefix(id);
+    const rows = this.commitments.get(commitmentPartition(memberId)) || new Map();
+    return structuredClone([...rows.entries()].filter(([key]) => key.startsWith(prefix) && key > `${prefix}${after}`)
+      .sort(([a], [b]) => a.localeCompare(b)).slice(0, limit).map(([, item]) => item));
   }
 
   async mutateCommitment(memberId, id, mutate) {
@@ -1099,7 +1117,13 @@ class MemoryStore {
       const snapshot = current ? structuredClone(current) : null;
       const next = await mutate(snapshot);
       if (current !== rows.get(id)) continue;
-      if (next !== snapshot) rows.set(id, structuredClone(next));
+      if (next !== snapshot) {
+        rows.set(id, structuredClone(next));
+        if (next.lastEvent) {
+          const event = commitmentEvent(next);
+          rows.set(`${commitmentEventPrefix(id)}${event.cursor}`, event);
+        }
+      }
       return structuredClone(rows.get(id));
     }
     throw new Error('Concurrent commitment update exceeded retries.');
@@ -2630,9 +2654,26 @@ class AzureStorageStore {
   }
 
   async listCommitmentPage(memberId, { after, history, limit }) {
-    await this._ensureInit();
-    const filter = `PartitionKey eq '${commitmentPartition(memberId)}' and RowKey gt '${escapeOdata(after)}'`
+    const filter = `PartitionKey eq '${commitmentPartition(memberId)}' and RowKey gt '${escapeOdata(after || 'cm_')}'`
       + (history ? '' : ' and active eq true');
+    return this._listCommitmentRows(filter, limit);
+  }
+
+  async getCommitment(memberId, id) {
+    await this._ensureInit();
+    const row = await this._getCommitmentRow(commitmentPartition(memberId), id);
+    return row ? JSON.parse(row.payloadJson) : null;
+  }
+
+  async listCommitmentEvents(memberId, id, after, limit) {
+    const prefix = commitmentEventPrefix(id);
+    const filter = `PartitionKey eq '${commitmentPartition(memberId)}' and RowKey gt '${escapeOdata(prefix + after)}'`
+      + ` and RowKey lt '${escapeOdata(prefix.slice(0, -1) + ';')}'`;
+    return this._listCommitmentRows(filter, limit);
+  }
+
+  async _listCommitmentRows(filter, limit) {
+    await this._ensureInit();
     const items = [];
     for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter } }).byPage({ maxPageSize: limit })) {
       for (const row of entity) {
@@ -2643,23 +2684,31 @@ class AzureStorageStore {
     return items;
   }
 
+  async _getCommitmentRow(partitionKey, id) {
+    try { return await this.sessionsTable.getEntity(partitionKey, id); }
+    catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
   async mutateCommitment(memberId, id, mutate) {
     await this._ensureInit();
     const partitionKey = commitmentPartition(memberId);
     for (let attempt = 0; attempt < 8; attempt++) {
-      let row;
-      try {
-        row = await this.sessionsTable.getEntity(partitionKey, id);
-      } catch (error) {
-        if (error.statusCode !== 404) throw error;
-      }
+      const row = await this._getCommitmentRow(partitionKey, id);
       const current = row ? JSON.parse(row.payloadJson) : null;
       const next = await mutate(current);
       if (next === current) return current;
       const entity = { partitionKey, rowKey: id, active: !next.closedAt, payloadJson: JSON.stringify(next) };
       try {
-        if (row) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: row.etag });
-        else await this.sessionsTable.createEntity(entity);
+        if (row) {
+          const event = commitmentEvent(next);
+          await this.sessionsTable.submitTransaction([
+            ['update', entity, 'Replace', { etag: row.etag }],
+            ['create', { partitionKey, rowKey: `${commitmentEventPrefix(id)}${event.cursor}`, payloadJson: JSON.stringify(event) }],
+          ]);
+        } else await this.sessionsTable.createEntity(entity);
       } catch (error) {
         if (error.statusCode !== 409 && error.statusCode !== 412) throw error;
         continue;
