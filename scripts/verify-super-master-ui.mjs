@@ -392,15 +392,15 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       check(!state.sessionStreams.has(old.sessionId), 'late prior-epoch realtime cannot revive a retired context');
       state.messagePaging.viewingOlder = false;
       state.messages = [
-        { messageId: 'hub-1', seq: 1, role: 'user', content: 'Repeated instruction' },
-        { messageId: 'hub-2', seq: 2, role: 'user', content: 'Repeated instruction' },
-        { messageId: 'hub-3', seq: 3, role: 'assistant', content: 'Native reply' },
+        { messageId: 'hub-1', seq: 1, role: 'user', content: 'Repeated instruction', createdAt: '2026-01-01T00:00:00Z' },
+        { messageId: 'hub-2', seq: 2, role: 'user', content: 'Repeated instruction', createdAt: '2026-01-01T00:00:05Z' },
+        { messageId: 'hub-3', seq: 3, role: 'assistant', content: 'Native reply', createdAt: '2026-01-01T00:00:09Z' },
       ];
       app.handleHubEvent({ type: 'session.history', sessionId: old.sessionId,
         payload: { messages: [
-          { messageId: 'native-1', role: 'user', content: 'Repeated instruction' },
-          { messageId: 'native-2', role: 'user', content: 'Repeated instruction' },
-          { messageId: 'native-3', role: 'assistant', content: 'Native reply' },
+          { messageId: 'native-1', role: 'user', content: 'Repeated instruction', createdAt: '2026-01-01T00:00:01Z' },
+          { messageId: 'native-2', role: 'user', content: 'Repeated instruction', createdAt: '2026-01-01T00:00:06Z' },
+          { messageId: 'native-3', role: 'assistant', content: 'Native reply', createdAt: '2026-01-01T00:00:08Z' },
         ] } });
       check(state.messages.map((message) => message.messageId).join(',') === 'hub-1,hub-2,hub-3',
         'native aliases reconcile one-to-one without duplicating or collapsing canonical durable messages');

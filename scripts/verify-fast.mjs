@@ -41,6 +41,7 @@ const webProbeScripts = new Set([
   'scripts/verify-queue-ui.mjs',
   'scripts/verify-azure-ui.mjs',
   'scripts/verify-embed-mode.mjs',
+  'scripts/verify-native-history.mjs',
   'scripts/verify-decision-inbox-ui.mjs',
   'scripts/verify-super-master-ui.mjs',
 ]);

@@ -164,6 +164,14 @@ It leaves the current composer, legacy preferences, queued/running turns and
 background policy unchanged. Activating these preferences and adding one-turn
 overrides depend on target validation and queue integration (see #91).
 
+### Native session history (2026-12-14)
+
+Copilot and DSH remove the host-generated GitHub task footer when reading
+native user history, not when running the prompt. The Web client also handles
+older adapters and pairs native echoes one-to-one within the Hub turn, keeping
+the Hub message ID, original text, reply target, and attachments. Unmatched
+native turns remain visible; replay never submits a turn or rewrites history.
+
 ## Agent Games
 
 The game lobby supports **Undercover** (existing rules and APIs unchanged),

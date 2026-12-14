@@ -2,11 +2,12 @@ import crypto from 'node:crypto';
 import { WebAgentHubBridge, buildPeerMessagePrompt } from '../../shared/bridge.mjs';
 import { withAbortSignal } from '../../shared/abortable.mjs';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
+import { stripGitHubTaskContext } from '../../shared/githubAuth.mjs';
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.84';
+export const RUNTIME_VERSION = '0.2.85';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -87,13 +88,14 @@ export async function readDshSessionHistory(ctx, dshSessionId, limit = 60) {
       if (!ev || !ev.data) continue;
       if (ev.type === 'user/message') {
         if (!isHumanUserMessage(ev.data)) continue;
-        const text = stripSystemInjections(extractTextBlocks(ev.data.content));
+        const text = stripSystemInjections(stripGitHubTaskContext(extractTextBlocks(ev.data.content)));
         if (text) {
           out.push({
             messageId: String(ev.data.id || `u_${out.length}`),
             role: 'user',
             content: text,
             createdAt: ev.time ? new Date(ev.time).toISOString() : '',
+            githubContextSanitized: true,
           });
         }
       } else if (ev.type === 'assistant/message') {
@@ -1153,7 +1155,7 @@ export function startRuntime(ctx, opts = {}) {
       if (!hubSessionId || bridge.isSessionBusy(hubSessionId)) return;
       if (event.type === 'user/message' && event.data) {
         if (!isHumanUserMessage(event.data)) return;
-        const text = stripSystemInjections(extractTextBlocks(event.data.content));
+        const text = stripSystemInjections(stripGitHubTaskContext(extractTextBlocks(event.data.content)));
         if (text) {
           bridge.publishToSession(hubSessionId, 'session.message', '', {
             message: {
@@ -1161,6 +1163,7 @@ export function startRuntime(ctx, opts = {}) {
               role: 'user',
               content: text,
               createdAt: event.time ? new Date(event.time).toISOString() : new Date().toISOString(),
+              githubContextSanitized: true,
             },
           });
         }

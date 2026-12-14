@@ -31,6 +31,28 @@ import {
 import { createCopilotHubBridge, defaultWorkspacesBaseRoot } from '../src/index.mjs';
 import { CopilotWorkerSupervisor } from '../src/supervisor.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { annotateGitHubPrompt } from '../../shared/githubAuth.mjs';
+
+test('native history omits GitHub execution context before bounding the prompt', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-native-history-'));
+  try {
+    const annotate = (text, profileId) => annotateGitHubPrompt(text, { profileId, login: 'example-user' }, { homeDir: root, env: {} });
+    const long = 'Long native prompt '.repeat(240);
+    const example = 'Example:\n```text\n' + annotate('literal', 'default') + '\n```';
+    const input = [annotate('Named profile', 'example-user'), annotate('Default profile', 'default'),
+      annotate(long, 'example-user'), example, 'Plain prompt'];
+    const file = path.join(root, 'events.jsonl');
+    fs.writeFileSync(file, input.map((content, i) => JSON.stringify({
+      type: 'user.message', id: `native-${i}`, data: { content },
+    })).join('\n'));
+    assert.match(input[0], /Active GH_CONFIG_DIR=.*remove GH_TOKEN/);
+    assert.deepEqual(readCopilotSessionHistory('.', { sessionStateRoot: root }).map((message) => message.content),
+      ['Named profile', 'Default profile', long.slice(0, 3000).trim(), example, 'Plain prompt']);
+    assert.ok(fs.readFileSync(file, 'utf8').includes('Host GitHub task context'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('sanitize: redacts tokens/keys in relay text and tool details', () => {
   const dirty = 'curl -H "Authorization: Bearer super_secret_token_123456" https://x?' + 'sig=abc123&AccountKey=mykey== gho_abcdefghijklmnopqrstuvwxyz';

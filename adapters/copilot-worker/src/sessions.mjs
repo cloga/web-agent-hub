@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
+import { stripGitHubTaskContext } from '../../shared/githubAuth.mjs';
 import { sanitizeRelayText, stripSystemInjections } from './sanitize.mjs';
 
 const require = createRequire(import.meta.url);
@@ -371,13 +372,16 @@ export function readCopilotSessionHistory(sessionId, {
       };
 
       if (etype === 'user.message') {
-        const content = stripSystemInjections(sanitizeRelayText(data.content || data.text || '', maxMessageChars));
+        const prompt = stripGitHubTaskContext(String(data.content || data.text || ''));
+        const content = stripSystemInjections(sanitizeRelayText(prompt, maxMessageChars));
         if (content) {
           out.push({
             messageId: String(ev.id || data.messageId || `u_${out.length}`),
             role: 'user',
             content,
             createdAt: ts,
+            githubContextSanitized: true,
+            ...(prompt.length > maxMessageChars ? { nativeContentTruncated: true } : {}),
           });
         }
       } else if (etype === 'assistant.message') {

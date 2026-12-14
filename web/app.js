@@ -7341,11 +7341,41 @@
     return incomplete ? '' : cleaned;
   }
 
+  function stripLegacyGitHubTaskContext(text, clipped) {
+    const marker = '[Host GitHub task context - command scoping required; not a security sandbox]';
+    const start = text.lastIndexOf(marker);
+    if (start < 0 || (start > 0 && !/\r?\n\r?\n$/.test(text.slice(0, start)))) return text;
+    const lines = text.slice(start).trimEnd().split(/\r?\n/);
+    const profile = /^Profile: ([A-Za-z0-9._-]{1,48}); hostname: github\.com; expected login: (?:[A-Za-z0-9][A-Za-z0-9_-]{0,38}|verify before writes)\.$/.exec(lines[1]);
+    if (!profile) return text;
+    const defaultScope = 'Default configuration is read-only: never login, logout, switch accounts or change its files.';
+    const scope = lines[2] || '';
+    const scopeMatches = profile[1] === 'default' ? scope === defaultScope
+      : /^Active GH_CONFIG_DIR="(?:[^"\\]|\\.)*"\. Set this on EACH gh\/Git credential-helper child command; remove GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN in that child only\.$/.test(scope);
+    const footer = [
+      'Verify gh api user --jq .login matches the expected login before any GitHub write. Missing authentication does not block read-only conversation.',
+      'Never change the parent process environment, global Git configuration, default GitHub credentials, or another profile. Never print tokens, raw authentication output, or credential files.',
+      '[/Host GitHub task context]',
+    ];
+    const body = lines.slice(3);
+    const full = scopeMatches && body.length === footer.length && body.every((line, i) => line === footer[i]);
+    // Older Copilot workers clipped at 3000 chars before removing injected prompt text.
+    const partial = clipped && (lines.length <= 3 && (profile[1] === 'default'
+      ? defaultScope.startsWith(scope) : 'Active GH_CONFIG_DIR="'.startsWith(scope) || scope.startsWith('Active GH_CONFIG_DIR="'))
+      || scopeMatches && body.length <= footer.length && body.every((line, i) =>
+        i === body.length - 1 ? footer[i].startsWith(line) : line === footer[i]));
+    return full || partial ? text.slice(0, start).trimEnd() : text;
+  }
+
   function cleanNativeUserMessage(message) {
     if (!message || message.role !== 'user') return message;
-    const content = stripPageContextFromHistory(message.content);
-    if (!content && !(message.attachments && message.attachments.length)) return null;
-    return content === message.content ? message : { ...message, content };
+    const raw = String(message.content || '');
+    const legacyClipped = !message.githubContextSanitized && raw.length === 3000;
+    const prompt = message.githubContextSanitized ? raw : stripLegacyGitHubTaskContext(raw, legacyClipped);
+    const content = stripPageContextFromHistory(prompt).replace(ATTACHMENT_BRIDGE_PREFIX_RE, '').replace(REPLY_QUOTE_PREFIX_RE, '');
+    if (!content.trim() && !message.attachments?.length) return null;
+    return { ...message, content, _nativeHistory: true,
+      nativeContentTruncated: message.nativeContentTruncated || (legacyClipped && prompt === raw) };
   }
 
   function stripSystemInjections(text) {
@@ -13490,14 +13520,11 @@
       return Boolean(a.superMasterRun?.runId && a.superMasterRun.runId === b.superMasterRun?.runId);
     }
     if (a.messageId && b.messageId && a.messageId === b.messageId) return true;
-    if (a.turnId && b.turnId && a.turnId === b.turnId && a.role === b.role) return true;
-    if (a.role === b.role) {
+    if (a.turnId && b.turnId && a.turnId === b.turnId && a.role === b.role
+      && (a.role !== 'user' || !a.messageId || !b.messageId)) return true;
+    if (a.role === b.role && a.role !== 'user') {
       if ((a.content || '') === (b.content || '')) return true;
-      if (a.role === 'user') {
-        const normA = normalizeUserTextForMatch(a.content || '');
-        const normB = normalizeUserTextForMatch(b.content || '');
-        if (normA && normA === normB) return true;
-      } else if (a.role === 'assistant') {
+      if (a.role === 'assistant') {
         const normA = normalizeAssistantTextForMatch(a.content || '');
         const normB = normalizeAssistantTextForMatch(b.content || '');
         if (normA && normA === normB) return true;
@@ -14366,7 +14393,18 @@
     }
 
     if (env.type === 'session.message') {
-      const msg = cleanNativeUserMessage(env.payload && env.payload.message);
+      const received = env.payload && env.payload.message;
+      const isNativeUser = received?.role === 'user' && !received.turnId && !received.seq && !isRoomSession(roomSession);
+      const msg = isNativeUser ? cleanNativeUserMessage(received) : received;
+      if (isNativeUser) {
+        if (msg) {
+          const previous = computeMessagesRenderSignature(state.messages);
+          const hadNewer = state.messagePaging.hasNewer;
+          state.messages = mergeVisibleMessages([msg]);
+          if (previous !== computeMessagesRenderSignature(state.messages) || hadNewer !== state.messagePaging.hasNewer) renderMessages();
+        }
+        return;
+      }
       if (msg && (msg.content || msg.superMasterRun)) {
         const previous = computeMessagesRenderSignature(state.messages);
         const hadStream = state.sessionStreams.has(targetSid);
@@ -14982,28 +15020,84 @@
   function mergePagedMessages(existing, incoming) {
     const merged = existing.slice();
     for (const message of incoming) {
-      const index = merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
-        ? isSameMessage(previous, message)
-        : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent && !previous._nativeHistory
-          ? previous.messageId === message.messageId : isSameMessage(previous, message));
+      const index = merged.findIndex((previous) => {
+        if (previous.superMasterRun || message.superMasterRun || previous.role === 'user' || message.role === 'user') {
+          return isSameMessage(previous, message);
+        }
+        return previous.messageId && message.messageId && !previous._optimistic && !previous._localSent && !previous._nativeHistory
+          ? previous.messageId === message.messageId : isSameMessage(previous, message);
+      });
       if (index < 0) merged.push(message);
       else if (message.superMasterRun) merged[index] = mergeSuperMasterRunMessage(merged[index], message);
-      else merged[index] = mergeAttachmentFields(message, merged[index]);
+      else if (message.role === 'user' && !merged[index]._nativeHistory && message._nativeHistory) {
+        merged[index] = mergeAttachmentFields(merged[index], message);
+      } else {
+        const alias = merged[index]._nativeUserMessageId;
+        merged[index] = mergeAttachmentFields(alias ? { ...message, _nativeUserMessageId: alias } : message, merged[index]);
+      }
     }
     const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
-    return merged.sort((a, b) => a.seq > 0 && b.seq > 0 ? a.seq - b.seq : position(a) - position(b));
+    merged.sort((a, b) => a.seq > 0 && b.seq > 0 ? a.seq - b.seq : position(a) - position(b));
+    return reconcileNativeUserEchoes(merged);
+  }
+
+  function reconcileNativeUserEchoes(messages) {
+    const echoes = messages.filter((message) => message.role === 'user' && message._nativeHistory && message.messageId);
+    if (!echoes.length) return messages;
+    const hubUsers = messages.filter((message) => message.role === 'user' && !message._nativeHistory
+      && !message._optimistic && (message.seq > 0 || message.turnId));
+    const firstReply = new Map();
+    for (const message of messages) {
+      if (message.role === 'assistant' && message.turnId && !firstReply.has(message.turnId)) {
+        firstReply.set(message.turnId, getMessageTimestampMs(message));
+      }
+    }
+    const hidden = new Set();
+    const aliases = new Set(hubUsers.map((message) => message._nativeUserMessageId).filter(Boolean));
+    const attachmentKey = (file) => file?.attachmentId || file?.id || file?.blobName || file?.url;
+    for (const echo of echoes) {
+      if (aliases.has(echo.messageId)) {
+        hidden.add(echo);
+        continue;
+      }
+      const text = normalizeUserTextForMatch(echo.content);
+      if (!text) continue;
+      const nativeTime = getMessageTimestampMs(echo);
+      const match = hubUsers.find((hub, index) => {
+        if (hub._nativeUserMessageId || (echo.turnId && hub.turnId && echo.turnId !== hub.turnId)) return false;
+        const hubTime = getMessageTimestampMs(hub);
+        const nextTime = getMessageTimestampMs(hubUsers[index + 1]);
+        const replyTime = firstReply.get(hub.turnId);
+        // Legacy projections have no Hub turn ID. Match only inside the Hub turn's time window.
+        if (!nativeTime || !hubTime || nativeTime < hubTime || (nextTime > hubTime && nativeTime >= nextTime)
+          || nativeTime > (replyTime || nextTime || hubTime + 30000)) return false;
+        const hubText = normalizeUserTextForMatch(hub.content);
+        if (hubText !== text && !(echo.nativeContentTruncated && text.length >= 16 && hubText.startsWith(text))) return false;
+        if (echo.replyToMessageId && echo.replyToMessageId !== hub.replyToMessageId) return false;
+        if (echo.attachments?.length && (hub.attachments?.length !== echo.attachments.length
+          || echo.attachments.some((file, i) => !attachmentKey(file) || attachmentKey(file) !== attachmentKey(hub.attachments[i])))) return false;
+        return true;
+      });
+      if (!match) continue;
+      const representative = { ...match, _nativeUserMessageId: echo.messageId };
+      messages[messages.indexOf(match)] = representative;
+      hubUsers[hubUsers.indexOf(match)] = representative;
+      aliases.add(echo.messageId);
+      hidden.add(echo);
+    }
+    return messages.filter((message) => !hidden.has(message));
   }
 
   function reconcileNativeHistory(incoming) {
     const available = state.messages.slice().reverse();
     return incoming.slice().reverse().map((message) => {
-      if (message.superMasterRun) return message;
+      if (message.superMasterRun || message.role === 'user') return message;
       let index = available.findIndex((previous) => previous.messageId === message.messageId);
       if (index >= 0) {
         const previous = available.splice(index, 1)[0];
         return mergeAttachmentFields({ ...previous, ...message }, previous);
       }
-      if (index < 0 && ['user', 'assistant'].includes(message.role)) {
+      if (index < 0 && message.role === 'assistant') {
         index = available.findIndex((previous) => isSameMessage(previous, message));
       }
       if (index < 0) return { ...message, _nativeHistory: true };
@@ -15019,7 +15113,7 @@
         : mergePendingSuperMasterRuns(paging, incoming);
       return mergePagedMessages(state.messages, incoming);
     }
-    const ids = new Set(state.messages.map((message) => message.messageId).filter(Boolean));
+    const ids = new Set(state.messages.flatMap((message) => [message.messageId, message._nativeUserMessageId]).filter(Boolean));
     const runIds = new Set(state.messages.map((message) => message.superMasterRun?.runId).filter(Boolean));
     const visible = (message) => ids.has(message.messageId) || runIds.has(message.superMasterRun?.runId);
     const offscreen = incoming.filter((message) => !visible(message));
@@ -15135,7 +15229,7 @@
       return;
     }
     let incoming = Array.isArray(data.messages) ? data.messages : [];
-    const persisted = state.messages.filter((message) => message.messageId && !message._optimistic && !message._localSent);
+    const persisted = state.messages.filter((message) => message.messageId && !message._optimistic && !message._localSent && !message._nativeHistory);
     const known = new Set(persisted.map((message) => message.messageId));
     const oldestIncoming = incoming[0];
     const olderKnown = oldestIncoming && persisted.filter((message) => message.seq > 0 && oldestIncoming.seq > 0

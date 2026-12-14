@@ -296,6 +296,25 @@ Never change the parent process environment, global Git configuration, default G
 [/Host GitHub task context]`;
 }
 
+// Only project a complete, trailing block in the native user transcript.
+// The browser recognizes the same legacy format for hosts not yet updated.
+export function stripGitHubTaskContext(text) {
+  const marker = '[Host GitHub task context - command scoping required; not a security sandbox]';
+  const start = text.lastIndexOf(marker);
+  if (start < 0 || (start > 0 && !/\r?\n\r?\n$/.test(text.slice(0, start)))) return text;
+  const lines = text.slice(start).trimEnd().split(/\r?\n/);
+  const profile = /^Profile: ([A-Za-z0-9._-]{1,48}); hostname: github\.com; expected login: (?:[A-Za-z0-9][A-Za-z0-9_-]{0,38}|verify before writes)\.$/.exec(lines[1]);
+  if (!profile || lines.length !== 6) return text;
+  const scopeMatches = profile[1] === 'default'
+    ? lines[2] === 'Default configuration is read-only: never login, logout, switch accounts or change its files.'
+    : /^Active GH_CONFIG_DIR="(?:[^"\\]|\\.)*"\. Set this on EACH gh\/Git credential-helper child command; remove GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN in that child only\.$/.test(lines[2]);
+  if (scopeMatches
+    && lines[3] === 'Verify gh api user --jq .login matches the expected login before any GitHub write. Missing authentication does not block read-only conversation.'
+    && lines[4] === 'Never change the parent process environment, global Git configuration, default GitHub credentials, or another profile. Never print tokens, raw authentication output, or credential files.'
+    && lines[5] === '[/Host GitHub task context]') return text.slice(0, start).trimEnd();
+  return text;
+}
+
 export function createGitHubAuthController(options = {}) {
   const cache = {}, active = new Map(), seen = new Set(), cancellations = new Map(), processes = new Set(), unsafeDirs = new Set();
   const localClientId = (options.env || process.env).HUB_GITHUB_OAUTH_CLIENT_ID;

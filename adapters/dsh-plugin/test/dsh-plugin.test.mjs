@@ -21,6 +21,7 @@ import {
   toDshSessionId,
 } from '../src/index.mjs';
 import { startRuntime } from '../src/runtime.mjs';
+import { annotateGitHubPrompt } from '../../shared/githubAuth.mjs';
 import {
   collectNewDeliverables,
   extractReferencedDeliverables,
@@ -1848,6 +1849,8 @@ test('collectWorkspaceTree gathers DSH workspaces, ungrouped sessions, and skips
 
 test('readDshSessionHistory extracts user and assistant messages from sessionPersistence', async () => {
   let closed = false;
+  const userText = '帮我写个周报';
+  const executionText = annotateGitHubPrompt(userText, { profileId: 'default' }, { env: {} });
   const ctx = {
     sessionPersistence: {
       async open(id, mode) {
@@ -1859,7 +1862,7 @@ test('readDshSessionHistory extracts user and assistant messages from sessionPer
               events: [
                 { type: 'user/message', time: 1699999999000, data: { id: 'sys1', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: `<system-reminder>\nCurrent working directory: ${'C:\\Example\\Workspace'}\n</system-reminder>` }] } },
                 { type: 'user/message', time: 1699999999500, data: { id: 'sys2', content: [{ type: 'text', text: '<system-reminder>Internal context</system-reminder>' }] } },
-                { type: 'user/message', time: 1700000000000, data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我写个周报' }] } },
+                { type: 'user/message', time: 1700000000000, data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: executionText }] } },
                 { type: 'tool/call', time: 1700000001000, data: { name: 'read_file' } },
                 { type: 'assistant/message', time: 1700000002000, data: { message: { id: 'a1', content: [{ type: 'text', text: '好的，这是本周周报草稿。' }] } } },
               ],
@@ -1876,7 +1879,7 @@ test('readDshSessionHistory extracts user and assistant messages from sessionPer
   assert.equal(closed, true);
   assert.equal(history.length, 2);
   assert.equal(history[0].role, 'user');
-  assert.equal(history[0].content, '帮我写个周报');
+  assert.equal(history[0].content, userText);
   assert.equal(history[1].role, 'assistant');
   assert.equal(history[1].content, '好的，这是本周周报草稿。');
 });

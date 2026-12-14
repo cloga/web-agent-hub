@@ -14,6 +14,7 @@ import { verifyQueueUi } from './verify-queue-ui.mjs';
 import { verifyAzureUi } from './verify-azure-ui.mjs';
 import { verifyCacheBusting } from './verify-repo-guardrails.mjs';
 import { verifyEmbedMode } from './verify-embed-mode.mjs';
+import { verifyNativeHistory } from './verify-native-history.mjs';
 import { verifyDecisionInboxUi } from './verify-decision-inbox-ui.mjs';
 import { verifyExperienceUi } from './verify-experience-ui.mjs';
 import { verifyMcpSourceFailureUi, verifySuperMasterCollaboration, verifySuperMasterUi } from './verify-super-master-ui.mjs';
@@ -459,6 +460,7 @@ if (!staticOnly) {
     console.log('[verify-web-mobile] Sidebar active exclusivity: Super Master/game/room/single, both adapters, stale selections and fold clicks verified.');
     await verifyLiveTurnTimers(evaluate);
     await verifyEmbedMode(evaluate, appJs, queueJs);
+    await verifyNativeHistory(evaluate, appJs, queueJs);
     await evaluate(`(async () => {
       const frame = document.createElement('iframe');
       frame.style.border = '0';
