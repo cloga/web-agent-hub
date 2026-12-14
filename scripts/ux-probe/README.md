@@ -53,4 +53,7 @@ item. Use `aria-hidden` on decorative SVGs; keep button names on the buttons.
 `npm run test:web` stubs the queue API and clicks both collapsed and expanded
 SVG paths. `node --test scripts/test/super-master-reasoning-ui.test.mjs` verifies
 the composer at 360, 390, and 1280px in light and dark themes; set
-`COMPOSER_SCREENSHOT_DIR` to retain the synthetic expanded/collapsed captures.
+`COMPOSER_SCREENSHOT_DIR` to retain the synthetic queue and open More menu
+captures. The same test checks that plain actions and execution/reasoning
+titles share 13px/1.25 site typography, an aligned text column, and unclipped
+labels; subtitles and group headings stay at 12px.

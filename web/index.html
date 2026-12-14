@@ -7,7 +7,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>Web Agent Hub</title>
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=20261214liveturn1" />
+    <link rel="stylesheet" href="/styles.css?v=20261214composer-menu1" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -588,12 +588,19 @@
                     </button>
                     <div id="composer-more-menu" class="composer-menu hidden" role="menu" aria-labelledby="composer-more-btn">
                       <button id="mcp-settings-btn" type="button" class="composer-menu-option" role="menuitem" tabindex="-1" aria-haspopup="dialog">
-                        MCP Settings
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M12 22v-5M9 8V3m6 5V3M7 8h10v4a5 5 0 0 1-10 0V8ZM5 8h14"/>
+                        </svg>
+                        <span>MCP Settings</span>
                       </button>
                       <button id="folder-btn" type="button" class="composer-menu-option" role="menuitem" tabindex="-1">
-                        上传文件夹
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
+                          <path d="m9 14 3-3 3 3m-3-3v6"/>
+                        </svg>
+                        <span>上传文件夹</span>
                       </button>
-                      <div role="group" aria-labelledby="composer-mode-status">
+                      <div class="composer-menu-group" role="group" aria-labelledby="composer-mode-status">
                       <div id="composer-mode-status" class="composer-menu-title">执行模式：Autopilot</div>
                       <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="autopilot" aria-checked="true">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
