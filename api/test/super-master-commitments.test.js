@@ -10,9 +10,10 @@ Module._load = function (name) {
 };
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
-const { handleSuperMasterCommitments: handle } = require('../src/functions/superMaster');
+const { handleSuperMasterCommitments: handle, handleSuperMasterDirectory } = require('../src/functions/superMaster');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
-const { registerCommitment, updateCommitment, listCommitments, listCommitmentHistory } = require('../src/lib/superMasterCommitments');
+const { registerCommitment, updateCommitment, listCommitments, listCommitmentHistory,
+  summarizeCommitments } = require('../src/lib/superMasterCommitments');
 Module._load = originalLoad;
 
 const input = {
@@ -101,6 +102,19 @@ test('authenticated handler follows a durable source across session replacement 
   assert.equal((await request('PATCH', { headers: hostHeaders, id, body: { action: 'confirm' } })).status, 401);
   const recovered = await request('GET', { headers: hostHeaders, query: '?superMasterSessionId=session-b&sourceMessageId=message-b' });
   assert.equal(recovered.jsonBody.items[0].id, id);
+  const directory = await handleSuperMasterDirectory({
+    headers: hostHeaders, url: 'http://localhost/api/super-master/directory?superMasterSessionId=session-b&sourceMessageId=message-b',
+  });
+  assert.equal(directory.status, 200);
+  assert.ok(Buffer.byteLength(JSON.stringify(directory.jsonBody)) < 25000);
+  assert.deepEqual(directory.jsonBody.commitmentSummary.unlinked.items, [{
+    id, status: 'proposed', nextAction: input.nextAction,
+  }]);
+  assert.equal(directory.jsonBody.commitmentSummary.due.count, 0);
+  const ownerDirectory = await handleSuperMasterDirectory({
+    headers: { cookie: cookie('owner') }, url: 'http://localhost/api/super-master/directory',
+  });
+  assert.equal(ownerDirectory.jsonBody.commitmentSummary.unlinked.count, 0);
   assert.ok(!JSON.stringify(recovered.jsonBody).includes('Synthetic source body'));
   assert.deepEqual((await request('GET', { headers: { cookie: cookie('owner') } })).jsonBody.items, []);
   assert.equal((await request('POST', { headers: { cookie: cookie('owner') }, body: input })).status, 404);
@@ -132,6 +146,7 @@ test('authenticated handler follows a durable source across session replacement 
   await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['owner'] });
   assert.deepEqual((await request('GET', { query: '?history=1' })).jsonBody.items, []);
   assert.equal((await request('GET', { id })).status, 404);
+  assert.equal((await request('GET', { query: '?view=summary' })).jsonBody.summary.unlinked.count, 0);
   assert.equal((await request('PATCH', { id, body: { action: 'cancel', reason: 'Obsolete' } })).status, 404);
   await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['member-a'] });
 
@@ -140,6 +155,27 @@ test('authenticated handler follows a durable source across session replacement 
   assert.equal(failed.status, 503);
   assert.equal(failed.jsonBody.item, undefined);
   assert.deepEqual((await request('GET')).jsonBody.items, []);
+});
+
+test('summary prioritizes overdue commitments independently of the unlinked page, bounds previews, and rechecks order ACL', async () => {
+  const store = new MemoryStore();
+  const member = 'member-a';
+  const access = { source: async () => true, order: async () => ({ status: 'running' }) };
+  await Promise.all(Array.from({ length: 15 }, (_, index) =>
+    registerCommitment(store, member, { ...input, itemKey: `candidate-${index}` }, access)));
+  const due = await registerCommitment(store, member, {
+    ...input, itemKey: 'overdue', checkDate: '2000-01-01', nextAction: '核'.repeat(65),
+  }, access);
+  await updateCommitment(store, member, due.id, { action: 'link', roomId: 'room-a', workOrderId: 'work-a' }, access);
+  const summary = await summarizeCommitments(store, member, access, '2000-01-01');
+  assert.equal(summary.unlinked.count, 12);
+  assert.equal(summary.unlinked.limited, true);
+  assert.equal(summary.unlinked.items.length, 2);
+  assert.deepEqual(summary.due.items, [{
+    id: due.id, status: 'open', checkDate: '2000-01-01', linked: true, nextAction: '核'.repeat(60),
+  }]);
+  assert.equal((await summarizeCommitments(store, member, { ...access, order: async () => null }, '2000-01-01')).due.count, 0);
+  assert.equal((await summarizeCommitments(store, member, { ...access, source: async () => false }, '2000-01-01')).unlinked.count, 0);
 });
 
 test('Azure conditional inserts converge and reload without relying on process memory', async () => {
@@ -173,10 +209,13 @@ test('Azure conditional inserts converge and reload without relying on process m
     listEntities({ queryOptions }) {
       const [, partition, after] = /PartitionKey eq '([^']+)' and RowKey gt '([^']*)'/.exec(queryOptions.filter);
       const before = /RowKey lt '([^']+)'/.exec(queryOptions.filter)?.[1];
+      const dueBy = /checkDate le '([^']+)'/.exec(queryOptions.filter)?.[1];
       return { async *byPage() {
         yield [...rows.values()].filter((row) => row.partitionKey === partition && row.rowKey > after
           && (!before || row.rowKey < before)
-          && (!queryOptions.filter.endsWith('active eq true') || row.active)).sort((a, b) => a.rowKey.localeCompare(b.rowKey));
+          && (!queryOptions.filter.includes('active eq true') || row.active)
+          && (!queryOptions.filter.includes('linked eq false') || row.linked === false)
+          && (!dueBy || (row.checkDate && row.checkDate <= dueBy))).sort((a, b) => a.rowKey.localeCompare(b.rowKey));
       } };
     },
   };
@@ -189,6 +228,7 @@ test('Azure conditional inserts converge and reload without relying on process m
   const defer = { action: 'defer', reason: 'Wait for upstream', checkDate: '2000-01-01' };
   const deferred = await updateCommitment(client(), 'member-a', item.id, defer, access);
   assert.ok(deferred.due);
+  assert.equal((await summarizeCommitments(client(), 'member-a', access, '2000-01-01')).due.items[0].id, item.id);
   for (let i = 0; i < 10; i++) {
     await updateCommitment(client(), 'member-a', item.id, { action: 'resume' }, access);
     await updateCommitment(client(), 'member-a', item.id, defer, access);
@@ -202,4 +242,16 @@ test('Azure conditional inserts converge and reload without relying on process m
   assert.deepEqual((await listCommitments(client(), 'member-a', access)).items, []);
   assert.equal((await listCommitments(client(), 'member-a', access, { history: true })).items[0].id, item.id);
   assert.deepEqual((await listCommitments(client(), 'member-b', access, { history: true })).items, []);
+
+  let pages = 0;
+  const sparse = client();
+  sparse.sessionsTable = { listEntities() { return { async *byPage() {
+    for (let i = 0; i < 3; i++) {
+      pages++;
+      yield Object.assign([], { continuationToken: 'more' });
+    }
+  } }; } };
+  const limited = await summarizeCommitments(sparse, 'member-a', access, '2000-01-01');
+  assert.equal(pages, 4, 'at most two service pages per category even if no rows match yet');
+  assert.deepEqual(limited.due, { count: 0, items: [], limited: true });
 });

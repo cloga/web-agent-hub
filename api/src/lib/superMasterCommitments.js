@@ -178,7 +178,7 @@ async function updateCommitment(store, memberId, id, body, access) {
 
 async function listCommitments(store, memberId, access, { after = '', history = false } = {}) {
   if (after && !ID.test(after)) invalid('Invalid commitment cursor.');
-  const rows = await store.listCommitmentPage(memberId, { after, history, limit: PAGE_SIZE + 1 });
+  const { items: rows } = await store.listCommitmentPage(memberId, { after, history, limit: PAGE_SIZE + 1 });
   const page = rows.slice(0, PAGE_SIZE);
   const items = (await Promise.all(page.map((item) => visible(item, access)))).filter(Boolean);
   return { items, next: rows.length > PAGE_SIZE ? page.at(-1).id : '' };
@@ -193,4 +193,21 @@ async function listCommitmentHistory(store, memberId, id, access, after = '') {
   return { events, next: rows.length > PAGE_SIZE ? events.at(-1).cursor : '' };
 }
 
-module.exports = { registerCommitment, updateCommitment, listCommitments, listCommitmentHistory };
+async function summarizeCommitments(store, memberId, access, today = new Date().toISOString().slice(0, 10)) {
+  const limit = 12;
+  const summarize = async (filter) => {
+    const { items: rows, incomplete } = await store.listCommitmentPage(memberId, {
+      after: '', history: false, limit: limit + 1, maxPages: 2, ...filter,
+    });
+    const visibleRows = (await Promise.all(rows.slice(0, limit).map((item) => visible(item, access)))).filter(Boolean);
+    return { count: visibleRows.length, limited: incomplete || rows.length > limit, items: visibleRows.slice(0, 2).map((item) => ({
+      id: item.id, status: item.status, ...(item.checkDate ? { checkDate: item.checkDate } : {}),
+      ...(item.workOrder ? { linked: true } : {}),
+      nextAction: Array.from(item.nextAction).slice(0, 60).join(''),
+    })) };
+  };
+  const [unlinked, due] = await Promise.all([summarize({ unlinked: true }), summarize({ dueBy: today })]);
+  return { unlinked, due };
+}
+
+module.exports = { registerCommitment, updateCommitment, listCommitments, listCommitmentHistory, summarizeCommitments };

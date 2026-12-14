@@ -913,6 +913,14 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     directory.delegatedWorkOrders = directory.delegatedWorkOrders.filter((order) => ids.has(order.workOrderId));
     directory.workOrderHistoryTruncated = true;
   }
+  if (overBudget() && directory.commitmentSummary?.unlinked) {
+    for (const summary of [directory.commitmentSummary.unlinked, directory.commitmentSummary.due]) {
+      if (summary.items.length) {
+        summary.items = [];
+        summary.previewsOmitted = true;
+      }
+    }
+  }
   if (overBudget()) delete directory.anomalies24h;
   if (overBudget()) {
     for (const order of directory.activeWorkOrders) delete order.summary;
@@ -986,6 +994,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
     }
     directory.delegatedWorkOrders = directory.delegatedWorkOrders.map((order) => pick(order, ['workOrderId']));
   }
+  if (overBudget() && directory.commitmentSummary) directory.commitmentSummary = { omitted: true };
   return !overBudget();
 }
 
