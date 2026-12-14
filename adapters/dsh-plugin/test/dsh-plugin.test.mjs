@@ -3507,7 +3507,9 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'dispatch_task',
         'get_global_directory',
         'get_task_status',
+        'list_commitments',
         'manage_task_followup',
+        'propose_commitment',
         'read_session_reference',
         'stop_task',
         'verify_task',
@@ -3941,6 +3943,7 @@ test('WebAgentHubBridge: Super Master localEditPolicy=orchestrate_only hard-bloc
       'view', 'read', 'read_file', 'grep', 'glob', 'web_search', 'web_fetch',
       'get_global_directory', 'ask_agents', 'dispatch_task', 'append_task',
       'get_task_status', 'manage_task_followup', 'stop_task', 'verify_task', 'read_session_reference',
+      'list_commitments', 'propose_commitment',
     ];
     for (const toolName of allowedTools) {
       const outcome = await bridge.requestWebApproval({
