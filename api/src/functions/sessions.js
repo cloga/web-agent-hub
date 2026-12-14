@@ -4717,7 +4717,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       if (!await canAccessContinuation(store, member, continuationOf, continuationRoot,
         { ...nodeSnap, kind: 'direct' }, nodeMap)) return continuationForbidden;
     }
-    if ((actor.actorType === 'host' || continuationOf) && perm.allowed && online && wsCheck.ready
+    if ((actor.delegatedBySuperMaster || continuationOf) && perm.allowed && online && wsCheck.ready
       && hostRecord?.targetModelPreflight !== true) return targetModelPending(hid);
     if (continuationOf) {
       const conflict = await reserveChild();
@@ -4838,7 +4838,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       workspaceTitle: nodeSnap.workspaceTitle,
       workspacePath: nodeSnap.workspacePath,
       execSessionId: execSession.sessionId,
-      ...((actor.actorType === 'host' || continuationOf) ? { gatedModel: true } : {}),
+      ...((actor.delegatedBySuperMaster || continuationOf) ? { gatedModel: true } : {}),
       turnId,
       attempt: 1,
       status: WORK_ORDER_NODE_STATUSES.RUNNING,
@@ -5059,7 +5059,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         deliveryMode: 'normal',
         autoApprove: executionMode === 'autopilot',
         ...(workOrderReasoningEffort ? { reasoningEffort: workOrderReasoningEffort } : {}),
-        ...(actor.actorType === 'host' ? roleModelRequirements('dispatch_task', { reasoningEffort: workOrderReasoningEffort }) : {}),
+        ...(actor.delegatedBySuperMaster ? roleModelRequirements('dispatch_task', { reasoningEffort: workOrderReasoningEffort }) : {}),
         reportFailureToHub: true,
         member: memberPayload,
       },
@@ -5956,8 +5956,8 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       },
     };
   }
-  if ((actor.actorType === 'host' || reworkActor || serialTrigger)
-    && hostRecord?.targetModelPreflight !== true) return targetModelPending(targetHostId);
+  const gatedModel = Boolean(actor.delegatedBySuperMaster || reworkIntent || serialTrigger);
+  if (gatedModel && hostRecord?.targetModelPreflight !== true) return targetModelPending(targetHostId);
 
   const hasActiveAppend = existingAppends.some(
     (a) => a && (a.status === WORK_ORDER_APPEND_STATUSES.QUEUED || a.status === WORK_ORDER_APPEND_STATUSES.RUNNING),
@@ -5975,6 +5975,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     targetHostId,
     execSessionId: node.execSessionId,
     ...(reworkActor || actor.verifierSession || serialTrigger ? { rework: true } : {}),
+    ...(gatedModel ? { gatedModel: true } : {}),
     content,
     sourceMessageId,
     idempotencyKey: appendKeyInfo.key,
@@ -6205,8 +6206,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       deliveryMode: append.route === 'queue' ? 'queue' : 'normal',
       autoApprove: frozenExecMode === 'autopilot',
       ...(appendReasoningEffort ? { reasoningEffort: appendReasoningEffort } : {}),
-      ...(append.requestedBy?.actorType === 'host' || append.rework
-        ? roleModelRequirements('dispatch_task', { reasoningEffort: appendReasoningEffort }) : {}),
+      ...(append.gatedModel ? roleModelRequirements('dispatch_task', { reasoningEffort: appendReasoningEffort }) : {}),
       reportFailureToHub: true,
       workOrderAppendId: append.appendId,
       member: memberPayload,

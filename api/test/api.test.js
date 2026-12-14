@@ -1408,6 +1408,7 @@ test('in-session reply quote: single chat, Super Master, and room persist replyT
     displayName: 'Alpha Agent',
     adapterType: 'copilot-cli',
     lastSeenAt: new Date().toISOString(),
+    targetModelPreflight: true,
   });
   resetStoreForTest(store);
 
@@ -1480,6 +1481,8 @@ test('in-session reply quote: single chat, Super Master, and room persist replyT
     assert.equal(smTurnRes.jsonBody.message.replyToMeta.senderName, 'Example-owner');
     const pendingAfterSm = await store.listPendingTurns('host-alpha');
     const smTurnEnv = pendingAfterSm.find((t) => t.turnId === smTurnRes.jsonBody.turnId).envelope;
+    assert.equal(smTurnEnv.payload.roleModelIntent, 'routine');
+    assert.equal(smTurnEnv.payload.reasoningEffort, 'high');
     assert.match(smTurnEnv.payload.prompt, /上周确认过发布窗口定在周四晚 8 点/);
     assert.match(smTurnEnv.payload.prompt, /\[用户当前回复\]\n改成周五晚 9 点同步给所有节点/);
 

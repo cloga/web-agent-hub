@@ -2122,7 +2122,7 @@ export function createCopilotRunner({
         const responseModel = response?.type === 'assistant.message' && !response.agentId && !response.agent_id
           && !response.checkpoint && !response.data?.parentToolCallId
           && originatingMessageId && response.data?.originatingMessageId === originatingMessageId
-          && typeof response.data?.model === 'string' ? response.data.model.trim() : '';
+          && typeof response.data?.model === 'string' ? response.data.model : '';
         const qualifiedResponse = qualifyModel(responseModel, response?.data?.providerId);
         const observedModel = strictModelObservation
           ? qualifiedResponse || (roleGated || responseModel === 'auto' ? '' : responseModel)

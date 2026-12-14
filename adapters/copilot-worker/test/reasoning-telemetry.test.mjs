@@ -116,7 +116,7 @@ function routingFixture(t, { mutate = () => {}, gated = false } = {}) {
               notify({ type: 'user.message', data: { clientTurnId, messageId: 'current-message' } });
               notify({ type: 'assistant.message', agentId: 'child', data: { model: 'quartz', providerId: 'other-provider', originatingMessageId: 'current-message' } });
               return { type: 'assistant.message', data: {
-                model: 'quartz', providerId: 'fixture-provider', originatingMessageId: state.responseOrigin,
+                model: 'quartz', providerId: state.model.provider.id, originatingMessageId: state.responseOrigin,
               } };
             },
           };
@@ -151,9 +151,12 @@ test('Plan A dispatches a qualified role model and reports soft, distinct execut
 });
 
 test('Plan A qualifies a unique bare catalog ID but does not confirm a response from another turn', async (t) => {
-  const { ctx, runner } = routingFixture(t, { mutate: (state) => { state.responseOrigin = 'previous-message'; } });
+  const { ctx, runner } = routingFixture(t, { mutate: (state) => {
+    state.model.provider.id = state.modelState.providerId = 'fixture:provider';
+    state.responseOrigin = 'previous-message';
+  } });
   const result = await runner.runTurn({ ...ctx, model: 'quartz' });
-  assert.equal(result.selectedModel, 'fixture-provider/quartz');
+  assert.equal(result.selectedModel, 'fixture:provider/quartz');
   assert.equal(result.effectiveModel, undefined);
   assert.equal(result.modelConfirmed, false);
 });
