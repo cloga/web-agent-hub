@@ -1264,11 +1264,15 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ? Math.round(rawDurationMs)
     : null;
   const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(body.failurePhase) ? body.failurePhase : '';
+  const nativeContextRejection = !persistedMessage && isInteractiveSuperMasterSession(session)
+    && body.role === 'system' && body.status === 'failed' && failurePhase === 'native_context'
+    && body.zeroSideEffect === true && !steeredTurnIds.length
+    && !(body.toolEvents?.length || body.artifacts?.length || body.toolCallCount > 0);
   const entry = {
     messageId: body.messageId,
     turnId: body.turnId,
     role: body.role === 'system' ? 'system' : 'assistant',
-    content,
+    content: nativeContextRejection ? require('../lib/sessionQueue').NATIVE_CONTEXT_RECOVERY_NOTICE : content,
     attachments: Array.isArray(body.attachments) ? body.attachments : [],
     artifacts: Array.isArray(body.artifacts) ? body.artifacts : [],
     toolEvents: Array.isArray(body.toolEvents) ? body.toolEvents : [],
@@ -1300,6 +1304,11 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         return { status: 201, jsonBody: { message: saved } };
       }
       const completed = latest.superMasterCompletedTurns?.[body.turnId];
+      if (!latest.archivedAt && latest.hostId === hostAuth.hostId && nativeContextRejection
+        && completed?.nativeContextReplayed && completed.hostId === hostAuth.hostId
+        && completed.epoch === (latest.superMasterHostEpoch || 0)) {
+        return { status: 201, jsonBody: { nativeContextReplayed: true } };
+      }
       if (!latest.archivedAt && latest.hostId === hostAuth.hostId && completed
         && completed.hostId === hostAuth.hostId && completed.epoch === (latest.superMasterHostEpoch || 0)
         && (completed.runnerEpoch || 1) === runnerEpoch(latest)) {
@@ -1315,6 +1324,13 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       }
       const active = { ...(latest.superMasterActiveTurns || {}) };
       const sourceMessageId = active[body.turnId]?.sourceMessageId;
+      if (nativeContextRejection && !completed) {
+        const replay = await require('./sessionQueue').recoverNativeContextTurn(store, latest, body.turnId, hostAuth.hostId);
+        if (replay) {
+          console.info('[super-master] Native context checkpoint and replay queued.', sessionId, body.turnId, runnerEpoch(replay.session));
+          return { status: 201, jsonBody: { nativeContextReplayed: true }, completedOutboxId: replay.completedOutboxId };
+        }
+      }
       const reasoningMeta = entry.role === 'assistant'
         || (entry.status === 'failed' && body.turnTelemetry?.turnProfile === 'super_master_interactive')
         ? buildMessageReasoningMeta({
@@ -1323,7 +1339,13 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           fallbackDurationMs: durationMs,
         })
         : null;
-      const entryToSave = reasoningMeta ? { ...entry, reasoningMeta } : entry;
+      const replaySourceTurnId = latest.queueActiveTurns?.[body.turnId]?.nativeReplayMessageId
+        && latest.queueActiveTurns[body.turnId].sourceTurnId;
+      const entryToSave = {
+        ...entry,
+        ...(reasoningMeta ? { reasoningMeta } : {}),
+        ...(replaySourceTurnId && entry.role === 'assistant' ? { replyToTurnId: replaySourceTurnId } : {}),
+      };
       const saved = persistedMessage || await store.appendMessage(sessionId, entryToSave);
       for (const id of steeredTurnIds) {
         if (active[id]?.steerParentTurnId === body.turnId) delete active[id];
@@ -1334,12 +1356,15 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           if (turn.steerParentTurnId === body.turnId) active[id] = { ...turn, parentFailedAt: new Date().toISOString() };
         }
       }
-      const observedNativeContextId = saved.role === 'assistant' && saved.status !== 'failed'
+      const observedNativeContextId = saved.role === 'assistant' && !['failed', 'stopped', 'cancelled'].includes(saved.status)
         && body.nativeContext === true && typeof body.externalSessionId === 'string'
         && /^[\w.-]{1,128}$/.test(body.externalSessionId) ? body.externalSessionId : '';
       const previousNativeContextId = latest.nativeContextSessionId || '';
+      const sameContextBeforeSend = previousNativeContextId && entry.role === 'system' && entry.status === 'failed'
+        && failurePhase === 'pre_start' && entry.zeroSideEffect === true
+        && (body.externalSessionId == null || body.externalSessionId === '' || body.externalSessionId === previousNativeContextId);
       const contextLost = latest.nativeContextNeedsCheckpoint === true || failurePhase === 'native_context'
-        || Boolean(previousNativeContextId && previousNativeContextId !== observedNativeContextId);
+        || Boolean(previousNativeContextId && !sameContextBeforeSend && previousNativeContextId !== observedNativeContextId);
       await store.updateSession(sessionId, {
         superMasterActiveTurns: active,
         ...(isOrdinarySuperMaster(latest) && sourceMessageId && (observedNativeContextId || contextLost) ? {
@@ -1358,6 +1383,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       return { status: 201, jsonBody: { message: saved }, sourceMessageId };
     }, { waitMs: 5000 });
     if (persisted.status !== 201) return persisted;
+    if (persisted.jsonBody.nativeContextReplayed) {
+      await require('./sessionQueue').continueNativeContextReplay(store, sessionId, hostAuth.hostId, body.turnId, persisted.completedOutboxId);
+      return { status: 201, headers: { 'Cache-Control': 'no-store' }, jsonBody: persisted.jsonBody };
+    }
     message = persisted.jsonBody.message;
     if (persisted.sourceMessageId) {
       const source = await store.getMessage(sessionId, persisted.sourceMessageId);
@@ -2386,7 +2415,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       : null;
     const replyToMessageId = replyCtx ? replyCtx.messageId : '';
     const effectiveRoomPrompt = buildPromptWithReplyQuote(prompt, replyCtx);
-    const userMessage = await store.appendMessage(sessionId, {
+      const userMessage = await store.appendMessage(sessionId, {
       ...messageIdentity,
       turnId: rootTurnId,
       role: 'user',
@@ -2777,7 +2806,11 @@ async function submitDirectTurn({
     : null;
   const replyToMessageId = replyCtx ? replyCtx.messageId : '';
   const effectivePrompt = buildPromptWithReplyQuote(prompt, replyCtx);
-  const userMessage = await store.appendMessage(sessionId, {
+  const replaySource = options.nativeReplayMessageId && await store.getMessage(sessionId, options.nativeReplayMessageId);
+  if (options.nativeReplayMessageId && (!isInteractiveSuperMasterSession(session) || replaySource?.role !== 'user' || replaySource.hidden)) {
+    return { status: 409, jsonBody: { error: '原始消息不可用，无法安全重放。' } };
+  }
+  const userMessage = replaySource || await store.appendMessage(sessionId, {
     ...messageIdentity,
     turnId,
     role: 'user',
