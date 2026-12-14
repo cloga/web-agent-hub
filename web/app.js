@@ -6623,6 +6623,21 @@
           em.textContent = inner;
         }
         parent.appendChild(em);
+      } else if (options.readOnly && (tok.startsWith('![') || match[5])) {
+        const label = tok.startsWith('![') ? match[2] || '图片' : match[5];
+        const target = String(match[6] || match[7] || '').trim();
+        const url = /^https?:\/\//i.test(target) && URL.canParse(target) ? new URL(target) : null;
+        if (url && !url.username && !url.password) {
+          const a = document.createElement('a');
+          a.href = url.href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          if (tableCell) appendTableCodeLabel(a, label);
+          else a.textContent = label;
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(label));
+        }
       } else if (tok.startsWith('![')) {
         const altText = String(match[2] || '').trim();
         const rawTarget = String(match[3] || match[4] || '').trim();
@@ -8655,6 +8670,8 @@
     if (!smPanelState.inbox) {
       smPanelState.inbox = new window.DecisionInbox({
         tabs: els.smLedgerFilters, list: els.smLedgerList, api,
+        renderMarkdown: (target, text) => renderMarkdownToElement(target, text, [], { readOnly: true, lightweightCode: true }),
+        copyText: copyRawText,
         getMemberId: () => state.member && state.member.memberId,
         chatRetry: prepareSuperMasterDecisionRetry,
         openIssue: smPanelState.issueLedger && ((order) => smPanelState.issueLedger.openOrder(order)),

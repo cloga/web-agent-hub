@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 
-export async function verifyDecisionInboxUi(evaluate, viewport, capture = async () => {}) {
+export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
+  const { capture } = controls;
   const result = await evaluate(`(async () => {
     const check = (condition, message) => { if (!condition) throw new Error(message); };
     const modal = document.getElementById('sm-ledger-modal');
@@ -73,16 +74,26 @@ export async function verifyDecisionInboxUi(evaluate, viewport, capture = async 
     inbox.render(orders);
     check(inbox.selected === 'needs_decision', 'Needs Decision selected by default');
     check(tabs.children.length === 3 && tabs.children[0].textContent.includes('2'), 'three counted tabs');
+    check(list.querySelector('.inbox-details > summary')?.textContent === '查看验收详情', 'human-first acceptance entry point');
     check(!list.querySelector('img') && list.textContent.includes('<img'), 'untrusted text is never parsed as markup');
-    check(list.textContent.includes('需你登录/给凭据') && list.textContent.includes('已查 source'), 'precise category and folded control planes');
+    const decisionDetails = list.querySelector('[data-ledger-wo-id="decision"] .inbox-details');
+    check(list.textContent.includes('需你登录/给凭据') && !decisionDetails.open
+      && !decisionDetails.querySelector('pre, .inbox-markdown'), 'precise category and lazy evidence');
+    decisionDetails.open = true; decisionDetails.dispatchEvent(new Event('toggle'));
     const brief = list.querySelector('.inbox-brief');
-    check(brief.querySelectorAll('dt').length === 3 && brief.textContent.includes('发生了什么')
-      && brief.textContent.includes('为何需你拍板') && brief.textContent.includes('建议操作'), 'three human decision statements');
+    check([...brief.querySelectorAll('dt')].map((node) => node.textContent).join('/') === '当前结果/原因或缺项/下一步', 'three human decision statements');
     check(!/wo_|[a-f0-9]{7,40}|attempt/.test(brief.textContent), 'brief never exposes machine evidence');
     check(list.querySelector('[data-decision-action="recheck"]').textContent.includes('我已完成登录'), 'auth contextual action');
     check(list.querySelector('[data-ledger-wo-id="approval"] [data-decision-action="approve"]'), 'approval contextual action');
-    check([...list.querySelectorAll('.inbox-evidence')].some((node) => node.textContent.includes('First error line')
-      && node.textContent.includes(String.fromCharCode(10))), 'technical text uses real line breaks');
+    const detailFor = (label) => [...decisionDetails.querySelectorAll('details')].find((node) => node.firstChild.textContent === label);
+    const source = detailFor('查看验收原文');
+    source.open = true; source.dispatchEvent(new Event('toggle'));
+    check([...source.querySelectorAll('.inbox-evidence')].some((node) => node.textContent === base.error)
+      && source.textContent.includes('已查 source'), 'exact technical text and folded control planes');
+    const links = detailFor('查看交付证据链接');
+    links.open = true; links.dispatchEvent(new Event('toggle'));
+    check(links.querySelector('a').href.includes('/commit/'), 'delivery HEAD anchor');
+    for (const node of [links, source, decisionDetails]) { node.open = false; node.dispatchEvent(new Event('toggle')); }
     await inbox.prepareRetry(orders[0], true);
     check(retryPrompts.length === 1 && retryPrompts[0].prompt.includes('continuationOf: sm/decision')
       && retryPrompts[0].prompt.includes('不要索取或输出凭据') && calls.length === 0, 'auth recheck prepares safe chat context without auto-sending');
@@ -106,12 +117,14 @@ export async function verifyDecisionInboxUi(evaluate, viewport, capture = async 
     check(bulkKeys[3] !== bulkKeys[4], 'a definitively rejected selection does not trap subsequent confirmations on its old key');
     check(bulkRefreshes === 5, 'each settled attempt reconciles the ledger exactly once, even on timeout');
     check(!list.querySelector('details').open, 'technical evidence folded by default');
-    check(list.querySelector('a').href.includes('/commit/'), 'delivery HEAD anchor');
     inbox.drafts.get('sm:decision').rework = true; inbox.render(orders);
     let note = list.querySelector('[data-ledger-wo-id="decision"] textarea');
     note.value = 'Keep this draft through realtime refresh'; note.dispatchEvent(new Event('input'));
+    note.focus(); note.setSelectionRange(5, 10, 'backward');
     inbox.render(orders.map((order) => ({ ...order })));
-    check(list.querySelector('[data-ledger-wo-id="decision"] textarea').value.includes('Keep this draft'), 'realtime preserves drafts');
+    note = list.querySelector('[data-ledger-wo-id="decision"] textarea');
+    check(note.value.includes('Keep this draft') && document.activeElement === note && note.selectionStart === 5
+      && note.selectionEnd === 10 && note.selectionDirection === 'backward', 'realtime preserves drafts, focus and selection');
     fail = 'defer';
     const pending = inbox.decide(orders[0], 'ack');
     await Promise.resolve();
@@ -279,8 +292,11 @@ export async function verifyDecisionInboxUi(evaluate, viewport, capture = async 
           'actual chat detail click selects ' + order.bucket + ' for ' + order.workOrderId + ', got ' + app.smPanelState.inbox.selected);
         const card = list.querySelector('[data-ledger-wo-id="' + order.workOrderId + '"]');
         check(card, 'clicked work order is visible after ledger refresh');
-        if (order.bucket === 'needs_decision') check(card.querySelector('.inbox-brief').textContent.includes('自动返工无法启动'), 'blocked rework has a plain Chinese explanation');
-        else check(!card.querySelector('.sm-ledger-pill').textContent.includes('需要拍板'), 'archived escalation never asks for a decision');
+        if (order.bucket === 'needs_decision') {
+          const details = card.querySelector('.inbox-details');
+          details.open = true; details.dispatchEvent(new Event('toggle'));
+          check(card.querySelector('.inbox-brief').textContent.includes('自动返工无法启动'), 'blocked rework has a plain Chinese explanation');
+        } else check(!card.querySelector('.sm-ledger-pill').textContent.includes('需要拍板'), 'archived escalation never asks for a decision');
       }
     } finally {
       restore();
@@ -288,6 +304,10 @@ export async function verifyDecisionInboxUi(evaluate, viewport, capture = async 
       app.state.sessions = previous.sessions;
       app.state.messages = previous.messages;
       app.renderMessages();
+    }
+    if (app.smPanelState.ledgerRefreshTimer) {
+      clearTimeout(app.smPanelState.ledgerRefreshTimer);
+      app.smPanelState.ledgerRefreshTimer = null;
     }
     app.smPanelState.activeWorkOrders = [];
     app.smPanelState.delegatedWorkOrders = [];
@@ -298,5 +318,191 @@ export async function verifyDecisionInboxUi(evaluate, viewport, capture = async 
     document.documentElement.dataset.theme = 'business';
     delete window.inboxUiFixture;
   })()`);
-  console.log(`[verify-web-mobile] Decision Inbox ${viewport}px: 3 themes, 3 buckets, 4 actions, safe retry, duplicate guard, realtime drafts, evidence and containment verified.`);
+  await verifyAcceptanceDetails(evaluate, viewport, controls);
+  console.log(`[verify-web-mobile] Decision Inbox ${viewport}px: 3 themes, 3 buckets, 4 actions, safe retry, realtime drafts, exact source, keyboard/touch, Markdown and containment verified.`);
+}
+
+async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }) {
+  const fixture = '[data-ledger-wo-id="sample-accepted"]';
+  await evaluate(`(() => {
+    const app = layoutFixture;
+    const list = document.getElementById('sm-ledger-list');
+    const modal = document.getElementById('sm-ledger-modal');
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const card = (id) => list.querySelector('[data-ledger-wo-id="sample-' + id + '"]');
+    const disclosure = (label, root = card('accepted')) =>
+      [...root.querySelectorAll('summary')].find((node) => node.textContent === label)?.parentElement;
+    const toggle = (label, root) => {
+      const details = disclosure(label, root);
+      details.open = !details.open; details.dispatchEvent(new Event('toggle'));
+    };
+    const newline = String.fromCharCode(10);
+    const commit = 'abcdef012345'.repeat(22);
+    const evidence = [
+      '# 本轮复核', '', '**已核对交付范围**，以下是合成记录。', '',
+      '- 可读的清单项', '- 第二项', '',
+      '| 检查项目 | 复核结果 | 缺少材料 | 引用链接 | 本次说明 | 同步情况 |',
+      '| --- | --- | --- | --- | --- | --- |',
+      '| 触屏操作 | 通过 | 无 | [示例报告](https://example.invalid/report) | ' + commit + ' | 待发布 |',
+      '', '![示意图](https://evidence-image.invalid/tracker.png)',
+      '[本机文件](./evidence.md) [危险地址](<javascript:alert%281%29>) [伪装站点](https://safe.invalid@wrong.invalid)',
+      '<iframe src="https://evidence-frame.invalid"></iframe><img src=x onerror=alert(1)>',
+      '', '### 后续记录', '这是额外的长说明，用于核对展开和刷新。'.repeat(28),
+      '', '末行包含字面量 ' + String.fromCharCode(92) + 'n 和尾随空格  ',
+    ].join(newline).replace('本轮复核' + newline, '本轮复核' + String.fromCharCode(13) + newline);
+    const base = { roomId: 'acceptance-fixture', ownerKind: 'super_master', createdAt: '2026-12-10T00:00:00Z' };
+    const acceptedAt = '2026-12-14T03:00:00Z';
+    const orders = [
+      { ...base, title: '当前版本已验收，等待发布', workOrderId: 'sample-accepted', status: 'completed',
+        bucket: 'completed_digest', verificationStatus: 'verified', verifiedAt: acceptedAt, updatedAt: acceptedAt,
+        headSha: commit, verificationEvidence: evidence, summary: '## 交付说明' + newline + '**只返回摘要**',
+        acceptanceCriteria: ['检查触屏和键盘交互', { text: '至少覆盖 **两种主题**' }],
+        releaseStatus: { merged: { status: 'confirmed', prNumber: 123, sha: commit }, deployed: { status: 'pending' },
+          hostUpdated: { status: 'not_applicable' } },
+        verificationHistory: [
+          { verdict: 'rejected', evidence: '第一次只收到截图，未确认键盘行为。', at: '2026-12-12T03:00:00Z', attempt: 1 },
+          { verdict: 'rejected', evidence: '第二次没有提交完整的说明。 '.repeat(60).slice(0, 600),
+            at: '2026-12-13T03:00:00Z', attempt: 2 },
+          { verdict: 'verified', evidence: evidence.slice(0, 600), at: acceptedAt, attempt: 2 },
+        ] },
+      { ...base, title: '验收说明只返回片段', workOrderId: 'sample-incomplete', status: 'completed', bucket: 'completed_digest',
+        verificationStatus: 'rejected', verificationEvidence: '提交的说明不完整。' + newline + '[已截断]' },
+      { ...base, title: '当前结果无法确认', workOrderId: 'sample-unknown', status: 'unmapped_internal_state', bucket: 'completed_digest',
+        verificationEvidence: 'PASS / 已上线', verificationHistory: [{ verdict: 'verified', evidence: '旧版本通过。' }] },
+      { ...base, title: '执行完成但没有验收', workOrderId: 'sample-delivered', status: 'done', bucket: 'completed_digest' },
+      { ...base, title: '系统排查状态', workOrderId: 'sample-triage', status: 'failed', bucket: 'in_flight',
+        triageState: 'needs_lead_triage', triageReason: '验收节点暂不可用。' },
+      { ...base, title: '两次验收没能核实', workOrderId: 'sample-human', status: 'completed', bucket: 'needs_decision',
+        verificationStatus: 'escalated', verificationAttempts: 2, verificationEvidence: '两轮提交的说明都缺最后一项。' },
+    ];
+    let reads = 0;
+    const restore = app.setSuperMasterTestHooks({ api: async (path, options) => {
+      check(path.startsWith('/api/super-master/work-orders?limit=100') && !options?.method, 'refresh uses the existing read request only');
+      reads++;
+      return { workOrders: orders, offset: 0, total: orders.length, hasMore: false };
+    } });
+    const clip = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    let copied = '';
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied = text; } } });
+    modal.classList.remove('hidden');
+    app.smPanelState.activeWorkOrders = orders;
+    app.renderSuperMasterLedgerList();
+    const inbox = app.smPanelState.inbox;
+    check(inbox.selected === 'needs_decision', 'real ledger opens needs decision');
+    toggle('查看验收详情', card('human'));
+    check(card('human').querySelector('.inbox-brief').textContent.includes('两轮提交的说明都缺最后一项')
+      && card('human').querySelector('[data-decision-action="write_direction"]'), 'two non-passes are not feature failures; human action remains');
+    toggle('查看验收详情', card('human'));
+    document.getElementById('inbox-tab-in_flight').click();
+    toggle('查看验收详情', card('triage'));
+    check(card('triage').querySelector('.inbox-brief').textContent.includes('验收节点暂不可用')
+      && !card('triage').querySelector('[data-decision-action]'), 'triage takes its reason from the record and does not request approval');
+    toggle('查看验收详情', card('triage'));
+    document.getElementById('inbox-tab-completed_digest').click();
+    inbox.render([...orders, ...Array.from({ length: 223 }, (_, index) => ({ ...orders[0], workOrderId: 'synthetic-' + index }))]);
+    check(list.querySelectorAll('.inbox-card').length === 227 && !list.querySelector('.inbox-markdown, .inbox-review, pre'),
+      'hundreds of folded cards never parse or mount heavy material');
+    inbox.render(orders);
+    for (const [id, result] of [['unknown', '当前结论未确认'], ['delivered', '执行已结束，未确认验收通过'],
+      ['incomplete', '暂未通过验收，不等于功能失败']]) {
+      toggle('查看验收详情', card(id));
+      check(card(id).querySelector('.inbox-brief').textContent.includes(result), 'structured current status wins over history and prose: ' + id);
+      if (id === 'incomplete') check(card(id).textContent.includes('来源标明已截断'), 'known truncation is disclosed');
+      toggle('查看验收详情', card(id));
+    }
+    window.acceptanceFixture = {
+      app, check, card, disclosure, modal, list, evidence,
+      get reads() { return reads; }, get copied() { return copied; },
+      clear() {
+        restore(); if (clip) Object.defineProperty(navigator, 'clipboard', clip); else delete navigator.clipboard;
+        app.smPanelState.activeWorkOrders = []; app.smPanelState.delegatedWorkOrders = [];
+        app.smPanelState.inbox = null; modal.classList.add('hidden');
+        document.documentElement.dataset.theme = 'business'; delete window.acceptanceFixture;
+      },
+    };
+  })()`);
+  try {
+    const open = `${fixture} .inbox-details > summary`;
+    await activate(open, viewport > 768 ? 'Enter' : '');
+    await evaluate(`(() => {
+      const { check, card, disclosure, reads } = acceptanceFixture;
+      const accepted = card('accepted');
+      const top = disclosure('查看验收详情');
+      check(top.open && accepted.querySelector('.inbox-brief').textContent.includes('发布环节待部署。')
+        && accepted.querySelector('[data-release-stage="merged"]').textContent === '合并：已合并', 'first screen separates acceptance from release');
+      const sections = [...top.querySelectorAll('.inbox-review summary')];
+      check(accepted.querySelector('.inbox-review-result').textContent.includes('最近一轮 · 验收通过')
+        && sections.length === 3 && sections[1].textContent.includes(new Date('2026-12-13T03:00:00Z').toLocaleString('zh-CN'))
+        && sections[2].textContent.includes(new Date('2026-12-12T03:00:00Z').toLocaleString('zh-CN'))
+        && sections.every((node) => !node.parentElement.open) && !accepted.querySelector('pre, .inbox-markdown') && reads === 0,
+        'newest first; older rounds are individually lazy: ' + JSON.stringify({
+          summaries: sections.map((node) => [node.textContent, node.parentElement.open]),
+          result: accepted.querySelector('.inbox-review-result').textContent,
+          heavyContent: Boolean(accepted.querySelector('pre, .inbox-markdown')), reads,
+        }));
+    })()`);
+    const review = `${fixture} .inbox-review details:nth-of-type(1) > summary`;
+    await activate(review, 'Space');
+    await evaluate(`(() => {
+      const { check, card, disclosure } = acceptanceFixture;
+      const latest = disclosure('阅读最近一轮说明');
+      const body = latest.querySelector('.inbox-markdown');
+      check(latest.open && body?.querySelector('h1') && body.querySelector('strong') && body.querySelector('li') && body.querySelector('table')
+        && body.querySelector('a')?.textContent === '示例报告', 'common Markdown renders in the latest evidence: ' + JSON.stringify({
+          open: latest.open, body: body && [...body.children].map((node) => node.tagName), link: body?.querySelector('a')?.textContent,
+        }));
+      check(!body.querySelector('img, iframe, script, .inline-file-link') && body.querySelectorAll('a').length === 1
+        && !performance.getEntriesByType('resource').some(({ name }) => name.includes('evidence-image.invalid')
+          || name.includes('evidence-frame.invalid')), 'untrusted text is inert and nothing external loads');
+      const prior = [...card('accepted').querySelectorAll('.inbox-review details')][1];
+      prior.open = true; prior.dispatchEvent(new Event('toggle'));
+      check(prior.textContent.includes('已达到留存长度') && prior.textContent.includes('第二次没有提交完整的说明'),
+        'older rounds show a scoped preview without changing the present verdict');
+    })()`);
+    const source = `${fixture} .inbox-details > details:last-child > summary`;
+    await activate(source);
+    await activate(`${fixture} button[aria-label="复制当前验收说明"]`, viewport > 768 ? 'Enter' : '');
+    const metrics = await evaluate(`(async () => {
+      const { app, check, card, disclosure, evidence, list } = acceptanceFixture;
+      const source = disclosure('查看验收原文');
+      check(source.open && source.querySelector('pre').textContent === evidence && acceptanceFixture.copied === evidence,
+        'raw display and clipboard retain exact returned CRLF, escaped newline and trailing spaces');
+      check(acceptanceFixture.reads === 0, 'disclosing, formatting and copying did not request anything');
+      const focused = disclosure('阅读最近一轮说明').querySelector('summary');
+      focused.focus(); list.scrollTop += 45;
+      const scroll = list.scrollTop;
+      document.getElementById('sm-ledger-refresh-btn').click();
+      await app.smPanelState.loadPromise;
+      check(acceptanceFixture.reads === 1 && disclosure('查看验收详情').open && disclosure('阅读最近一轮说明').open
+        && disclosure('查看验收原文').open && document.activeElement === disclosure('阅读最近一轮说明').querySelector('summary')
+        && list.scrollTop === scroll, 'real ledger Refresh preserves disclosures, focus and scroll');
+      const metrics = [];
+      for (const theme of ['tech', 'business', 'playful']) {
+        document.documentElement.dataset.theme = theme;
+        const accepted = card('accepted');
+        const table = accepted.querySelector('.md-table-wrap');
+        metrics.push({
+          theme,
+          pageFits: document.documentElement.scrollWidth <= innerWidth && document.body.scrollWidth <= innerWidth,
+          cardFits: [list, accepted, ...accepted.querySelectorAll('details, .inbox-markdown, pre')]
+            .every((node) => !node.clientWidth || node.scrollWidth <= node.clientWidth + 1),
+          tableLocal: table.clientWidth <= accepted.clientWidth && table.tabIndex === 0
+            && (innerWidth > 768 || table.scrollWidth > table.clientWidth),
+          noInnerVerticalScroll: accepted.querySelector('pre').scrollHeight === accepted.querySelector('pre').clientHeight,
+          targets: [...accepted.querySelectorAll('summary, button')].every((node) => !node.getClientRects().length
+            || node.getBoundingClientRect().height >= 36),
+        });
+      }
+      document.documentElement.dataset.theme = 'business';
+      list.scrollTop = 0;
+      return metrics;
+    })()`);
+    for (const row of metrics) {
+      assert.ok(row.pageFits && row.cardFits && row.tableLocal && row.noInnerVerticalScroll && row.targets,
+        `expanded details ${viewport}px: ${JSON.stringify(row)}`);
+    }
+    await capture(`acceptance-details-${viewport}`);
+  } finally {
+    await evaluate('acceptanceFixture.clear()');
+  }
 }
