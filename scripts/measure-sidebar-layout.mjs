@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
-export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage }) {
+export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage }) {
   const browserPath = [
     process.env.BROWSER_PATH,
     path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
@@ -113,6 +113,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
     if (inboxJs) await evaluate(inboxJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
+      refreshSessionsStatus, deleteWebSession,
       renderMessages, buildSuperMasterRunCard, findSuperMasterBatchFocus, handleHubEvent, upsertSessionStream,
       loadMessages, loadEarlierMessages, boundMessageWindow,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
@@ -141,6 +142,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       document.head.appendChild(fixtureStyle);
       const updatedAt = new Date(Date.now() - 13 * 60000).toISOString();
       const title = '[派单] 收紧侧边栏多级嵌套缩进并优化 Session 悬浮操作不挤标题';
+      state.member = { memberId: 'sidebar-fixture' };
       state.hosts = ['dsh', 'copilot-cli'].map((adapterType, i) => ({
         hostId: 'host-' + i, displayName: i ? ' HOST-1 ' : '完整 Agent 标题 ' + adapterType,
         adapterType, machine: 'machine-' + i, online: true, activeTurnsCount: 1,
@@ -178,6 +180,8 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       const inputMode = touch ? '(hover: none) and (pointer: coarse)' : '(hover: hover) and (pointer: fine)';
       assert.ok(await evaluate(`matchMedia(${JSON.stringify(inputMode)}).matches`),
         `${viewport}px layout fixture requires ${inputMode}.`);
+      // Real clicks in the previous viewport can leave a session row hovered.
+      if (!touch) await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: viewport - 2, y: 1 });
       await evaluate(`document.documentElement.style.setProperty('--sidebar-width', '${sidebar}px')`);
       // Exercise the real drawer width on phones, not a smaller synthetic sidebar.
       const metrics = await evaluate(`(() => {
@@ -224,29 +228,36 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
             .every((el) => (el.title || '').includes((el.querySelector('.tree-session-title')?.textContent || el.textContent).trim())),
           actionTargets: [...document.querySelectorAll('.tree-session-item button:not(.tree-session-row)')]
             .map((el) => ({ width: el.getBoundingClientRect().width, height: el.getBoundingClientRect().height })),
+          starCount: document.querySelectorAll('.workspace-sessions .favorite-star').length,
           idleActions: q('.tree-session-actions') ? getComputedStyle(q('.tree-session-actions')).opacity : null,
         };
       })()`);
       const { root } = await send('DOM.getDocument');
-      const { nodeIds } = await send('DOM.querySelectorAll', { nodeId: root.nodeId, selector: '.tree-session-item' });
+      const actionableItems = '.tree-session-item:has(.tree-session-actions)';
+      const { nodeIds } = await send('DOM.querySelectorAll', { nodeId: root.nodeId, selector: actionableItems });
       metrics.interactions = [];
       for (let index = 0; index < nodeIds.length; index++) {
         const measureInteraction = () => evaluate(`(() => {
-          const item = document.querySelectorAll('.tree-session-item')[${index}];
+          const item = document.querySelectorAll('${actionableItems}')[${index}];
           const title = item.querySelector('.tree-session-title').getBoundingClientRect();
           const actions = item.querySelector('.tree-session-actions');
+          const box = actions?.getBoundingClientRect();
+          const star = item.querySelector('.favorite-star')?.getBoundingClientRect();
+          const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
+            || a.bottom <= b.top + 0.1 || b.bottom <= a.top + 0.1;
           return {
             width: title.width,
             actions: actions ? getComputedStyle(actions).opacity : null,
             metadata: item.querySelector('.tree-session-meta') ? getComputedStyle(item.querySelector('.tree-session-meta')).visibility : null,
-            clearOfTitle: actions ? actions.getBoundingClientRect().left - parseFloat(getComputedStyle(actions, '::before').width) >= title.right - 0.1 : false,
+            clearOfTitle: box ? separate({ ...box.toJSON(), left: box.left - parseFloat(getComputedStyle(actions, '::before').width) }, title) : false,
+            starClear: !star || (separate(star, title) && (!box || separate(star, box))),
           };
         })()`);
         const idle = await measureInteraction();
         await send('CSS.forcePseudoState', { nodeId: nodeIds[index], forcedPseudoClasses: ['hover'] });
         const hover = await measureInteraction();
         await send('CSS.forcePseudoState', { nodeId: nodeIds[index], forcedPseudoClasses: [] });
-        await evaluate(`document.querySelectorAll('.tree-session-item')[${index}].querySelector('.room-edit-btn').focus()`);
+        await evaluate(`document.querySelectorAll('${actionableItems}')[${index}].querySelector('.room-edit-btn').focus()`);
         const focus = await measureInteraction();
         await evaluate('document.activeElement.blur()');
         metrics.interactions.push({ idle, hover, focus });
@@ -386,6 +397,35 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
         },
       });
       if (verifyDispatchOwnershipPage) await verifyDispatchOwnershipPage(evaluate, viewport);
+      if (verifyFavoritesPage && (viewport <= 390 || sidebar === 280)) await verifyFavoritesPage(evaluate, viewport, {
+        async activate(selector, keyboard = false) {
+          const point = await evaluate(`(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) throw new Error('Missing Favorites control: ' + ${JSON.stringify(selector)});
+            el.scrollIntoView({ block: 'center' });
+            if (${keyboard}) el.focus();
+            const rect = el.getBoundingClientRect();
+            return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+          })()`);
+          if (keyboard) {
+            const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+            await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r' });
+            await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
+          } else if (touch) {
+            await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+            await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          } else {
+            await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
+            await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+          }
+        },
+        async capture() {
+          if (!artifactDir) return;
+          fs.mkdirSync(artifactDir, { recursive: true });
+          const screenshot = await send('Page.captureScreenshot', { format: 'png' });
+          fs.writeFileSync(path.join(artifactDir, `favorites-${viewport}.png`), Buffer.from(screenshot.data, 'base64'));
+        },
+      });
       await evaluate(`document.querySelector('.sidebar').classList.add('open')`);
       results.push(metrics);
     }

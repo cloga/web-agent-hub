@@ -638,6 +638,16 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
 }
 
 class MemoryStore {
+  async getSessionFavorites(memberId) {
+    return structuredClone(this.sessionFavorites.get(memberId) ?? { revision: 0, refs: [] });
+  }
+
+  async saveSessionFavorites(memberId, revision, refs) {
+    if ((this.sessionFavorites.get(memberId)?.revision ?? 0) !== revision) return false;
+    this.sessionFavorites.set(memberId, structuredClone({ revision: revision + 1, refs }));
+    return true;
+  }
+
   async recordAnomaly(input, now = Date.now()) {
     this.anomalies ||= new Map();
     const record = anomalyInbox.normalizeAnomaly(input, now);
@@ -670,6 +680,7 @@ class MemoryStore {
   constructor() {
     this.hosts = new Map();
     this.sessions = new Map();
+    this.sessionFavorites = new Map();
     this.messages = new Map();
     this.blobs = new Map();
     this.invites = new Map();
@@ -892,6 +903,7 @@ class MemoryStore {
     workspaceTitle = '',
     workspacePath = '',
     dshSessionId = '',
+    nativeBindingGeneration = '',
     sourceSessionId = '',
     sourceSessionTitle = '',
     sourceTurnId = '',
@@ -960,6 +972,7 @@ class MemoryStore {
       workspaceTitle: String(workspaceTitle || '').slice(0, 60),
       workspacePath: String(workspacePath || '').slice(0, 260),
       dshSessionId: String(dshSessionId || '').slice(0, 100),
+      ...(nativeBindingGeneration ? { nativeBindingGeneration } : {}),
       allowPeerMessages: Boolean(allowPeerMessages),
       blockedPeerSessionIds: cleanBlockedPeers,
       ...(sourceSessionId ? { sourceSessionId: sanitizeId(sourceSessionId) } : {}),
@@ -978,6 +991,7 @@ class MemoryStore {
       queueCollapsed: false,
     };
     await require('./azureRouting').initializeSessionAzureContext(this, session);
+    if (ifNotExists && this.sessions.has(id)) return this.sessions.get(id);
     this.sessions.set(id, session);
     return session;
   }
@@ -1797,6 +1811,34 @@ class MemoryStore {
 }
 
 class AzureStorageStore {
+  async _getSessionFavoritesEntity(memberId) {
+    await this._ensureInit();
+    try { return await this.sessionsTable.getEntity('session-favorites', memberId); }
+    catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async getSessionFavorites(memberId) {
+    const entity = await this._getSessionFavoritesEntity(memberId);
+    return entity ? { revision: entity.revision, refs: JSON.parse(entity.payloadJson) } : { revision: 0, refs: [] };
+  }
+
+  async saveSessionFavorites(memberId, revision, refs) {
+    const previous = await this._getSessionFavoritesEntity(memberId);
+    if ((previous?.revision ?? 0) !== revision) return false;
+    const entity = { partitionKey: 'session-favorites', rowKey: memberId, revision: revision + 1, payloadJson: JSON.stringify(refs) };
+    try {
+      if (previous) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: previous.etag });
+      else await this.sessionsTable.createEntity(entity);
+      return true;
+    } catch (error) {
+      if (error.statusCode === (previous ? 412 : 409)) return false;
+      throw error;
+    }
+  }
+
   async recordAnomaly(input, now = Date.now()) {
     await this._ensureInit();
     const record = anomalyInbox.normalizeAnomaly(input, now);
@@ -2419,6 +2461,7 @@ class AzureStorageStore {
     workspaceTitle = '',
     workspacePath = '',
     dshSessionId = '',
+    nativeBindingGeneration = '',
     sourceSessionId = '',
     sourceSessionTitle = '',
     sourceTurnId = '',
@@ -2487,6 +2530,7 @@ class AzureStorageStore {
       workspaceTitle: String(workspaceTitle || '').slice(0, 60),
       workspacePath: String(workspacePath || '').slice(0, 260),
       dshSessionId: String(dshSessionId || '').slice(0, 100),
+      ...(nativeBindingGeneration ? { nativeBindingGeneration } : {}),
       allowPeerMessages: Boolean(allowPeerMessages),
       blockedPeerSessionIds: cleanBlockedPeers,
       ...(sourceSessionId ? { sourceSessionId: sanitizeId(sourceSessionId) } : {}),
