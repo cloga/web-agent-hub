@@ -1473,6 +1473,86 @@
     els.agentTokenBox.classList.remove('hidden');
   }
 
+  function renderCopilotAuthProbe(agent) {
+    const section = document.createElement('section');
+    section.className = 'mcp-auth-card';
+    const title = document.createElement('strong');
+    title.textContent = 'Copilot CLI 认证 · ' + agent.displayName;
+    const status = document.createElement('p');
+    status.className = 'qr-meta';
+    status.setAttribute('role', 'status');
+    const supported = agent.controlPlane?.copilotAuthProbe === true;
+    status.textContent = !agent.online ? '节点离线，无法复查。' : supported
+      ? '仅查看 Worker 的默认 SDK 认证状态；不会登录、运行模型或重试协查。'
+      : '旧版或当前运行模式不支持认证复查。';
+    section.append(title, status);
+    if (!supported || !agent.online) return section;
+
+    const controls = document.createElement('div');
+    controls.className = 'mcp-auth-card-actions';
+    const check = document.createElement('button');
+    check.type = 'button';
+    check.className = 'btn-secondary';
+    check.textContent = '复查 Copilot 认证';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'btn-secondary hidden';
+    cancel.textContent = '取消复查';
+    controls.append(check, cancel);
+    section.appendChild(controls);
+    const messages = new Map([
+      ['not_authenticated', '默认 SDK 未确认已认证；远程登录不可用，未重试协查。'],
+      ['reported_authenticated', '默认 SDK 报告已认证；未验证订阅或原协查执行环境。'],
+      ['alternate_auth', '默认 SDK 报告使用其他认证来源；未验证本人登录。'],
+      ['unsupported', '当前 SDK 未提供无推理认证复查。'],
+      ['expired', '复查超时，认证状态未知。'],
+      ['cancelled', '已取消复查。'],
+      ['dispatch_failed', '未能把复查送达目标节点。'],
+    ]);
+    let active;
+    check.addEventListener('click', async () => {
+      check.disabled = true;
+      status.textContent = '正在等待目标节点复查…';
+      try {
+        let result = await api(`/api/copilot-auth/hosts/${encodeURIComponent(agent.agentId)}/probe`, {
+          method: 'POST', body: '{}', timeoutMs: 8000, cache: 'no-store',
+        });
+        const deadline = Math.min(Date.parse(result.expiresAt), Date.now() + 45000);
+        const operation = { url: `/api/copilot-auth/probes/${encodeURIComponent(result.operationId)}`, cancelled: false };
+        active = operation;
+        cancel.classList.remove('hidden');
+        while (result.status === 'pending' && deadline > Date.now() && !operation.cancelled && section.isConnected) {
+          await new Promise((resolve) => setTimeout(resolve, 750));
+          if (operation.cancelled || !section.isConnected) break;
+          result = await api(operation.url, { cache: 'no-store', timeoutMs: 5000 });
+        }
+        if (!operation.cancelled) status.textContent = messages.get(result.status === 'pending' ? 'expired' : result.status)
+          || '无法确认认证状态；未重试协查。';
+      } catch {
+        if (!active?.cancelled) status.textContent = '复查暂不可用或已在进行；认证状态未知。';
+      } finally {
+        active = null;
+        cancel.classList.add('hidden');
+        check.disabled = false;
+      }
+    });
+    cancel.addEventListener('click', async () => {
+      if (!active || cancel.disabled) return;
+      const operation = active;
+      cancel.disabled = true;
+      try {
+        await api(operation.url, { method: 'DELETE', cache: 'no-store', timeoutMs: 5000 });
+        operation.cancelled = true;
+        if (active === operation) status.textContent = messages.get('cancelled');
+      } catch {
+        if (active === operation) status.textContent = '未能确认取消；复查仍可能进行。';
+      } finally {
+        cancel.disabled = false;
+      }
+    });
+    return section;
+  }
+
   async function loadAdminAgents() {
     els.adminError.classList.add('hidden');
     const data = await api('/api/agents/manage');
@@ -1605,6 +1685,7 @@
       }
 
       els.adminAgentList.appendChild(row);
+      if (ag.adapterType === 'copilot-cli') els.adminAgentList.appendChild(renderCopilotAuthProbe(ag));
 
       if (ag.updateAvailable) {
         const updDetails = document.createElement('details');

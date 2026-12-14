@@ -22,6 +22,7 @@ const INCLUDE_FILES = [
   'adapters/copilot-worker/src/sanitize.mjs',
   'adapters/copilot-worker/src/sdkLoader.mjs',
   'adapters/copilot-worker/src/copilotVersion.mjs',
+  'adapters/copilot-worker/src/copilotAuthStatus.mjs',
   'adapters/copilot-worker/src/sessions.mjs',
   'adapters/copilot-worker/src/supervisor.mjs',
   'adapters/shared/abortable.mjs',

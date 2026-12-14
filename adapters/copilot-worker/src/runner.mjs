@@ -39,6 +39,7 @@ import {
 } from '../../shared/policy.mjs';
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
+import { probeCopilotAuth } from './copilotAuthStatus.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
 import { BUILTIN_GITHUB_MCP, resolveAskMcpScope, verifyBuiltinGitHubMcp } from './ask-mcp-scope.mjs';
 import { parseCopilotVersion, compareCopilotVersion } from './copilotVersion.mjs';
@@ -64,7 +65,7 @@ function configuredTurnTimeoutMs() {
   return value;
 }
 
-const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|please run [`'"]?copilot login|unauthorized/i;
+const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|this session is not signed in|please run [`'"]?copilot login|unauthorized/i;
 const COPILOT_RUNTIME_BIN_RE = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i;
 const COPILOT_UNSUPPORTED_ACP_RE = /unsupported mode ['"]?--acp['"]?|only provides the SDK JSON-RPC server/i;
 const READONLY_EXCLUDED_TOOL_SET = new Set(READONLY_EXCLUDED_TOOLS.map((t) => String(t).toLowerCase()));
@@ -2014,6 +2015,17 @@ export function createCopilotRunner({
     },
     disposeMcpSessions() {
       return mcpController.disposeAll();
+    },
+    checkWorkerAuth(mod, workspaceDir, signal) {
+      const CopilotClient = mod?.CopilotClient;
+      if (typeof CopilotClient !== 'function' || typeof CopilotClient.prototype?.getAuthStatus !== 'function') {
+        return 'unsupported';
+      }
+      return probeCopilotAuth(() => new CopilotClient(buildCopilotClientOptions(mod, {
+        copilotBin, cwd: workspaceDir,
+        cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps: true, configDir }),
+        env: taskEnvironment({}),
+      })), signal);
     },
     stop() {
       return Promise.all([askPool.stop(), mcpController.disposeAll()]);

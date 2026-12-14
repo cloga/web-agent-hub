@@ -674,6 +674,7 @@ class MemoryStore {
     this.superMasterMemory = new Map();
     this.azureConfigs = new Map();
     this.azureOperations = new Map();
+    this.copilotAuthProbes = new Map();
     this.githubConfigs = new Map();
     this.githubOperations = new Map();
     this.githubStatus = new Map();

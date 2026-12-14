@@ -120,6 +120,50 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
     close: async () => { await context.close(); assert.deepEqual(errors, []); } };
 }
 
+test('Copilot Worker management runs only a targeted model-free status check on mobile and desktop', async () => {
+  const browser = await launchBrowser();
+  try {
+    for (const width of [360, 390, 1280]) {
+      const f = await fixture(browser, width);
+      try {
+        const { page } = f;
+        const hits = [];
+        await page.route('**/api/agents/manage', (route) => route.fulfill({ json: { agents: [
+          { agentId: 'pc-a', displayName: 'Dev PC', adapterType: 'copilot-cli', online: true, controlPlane: { copilotAuthProbe: true } },
+          { agentId: 'pc-b', displayName: 'Old PC', adapterType: 'copilot-cli', online: true },
+          { agentId: 'pc-c', displayName: 'DSH PC', adapterType: 'dsh', online: true },
+        ] } }));
+        await page.route('**/api/copilot-auth/**', (route) => {
+          const req = route.request();
+          const operationId = '12345678-1234-1234-1234-123456789012';
+          hits.push([req.method(), new URL(req.url()).pathname, req.postDataJSON()]);
+          return route.fulfill({ json: {
+            operationId, expiresAt: new Date(Date.now() + 30000).toISOString(),
+            status: req.method() === 'POST' ? 'pending' : 'not_authenticated',
+          } });
+        });
+        await page.evaluate(() => document.getElementById('devices-btn').click());
+        await page.locator('#tab-btn-agents').click();
+        const cards = page.locator('#admin-agent-list .mcp-auth-card');
+        await cards.first().waitFor();
+        assert.equal(await cards.count(), 2);
+        assert.equal(await page.getByRole('button', { name: '复查 Copilot 认证' }).count(), 1);
+        await page.getByRole('button', { name: '复查 Copilot 认证' }).click();
+        await cards.first().getByText('默认 SDK 未确认已认证；远程登录不可用，未重试协查。').waitFor();
+        assert.deepEqual(hits.map(([method, path]) => [method, path]), [
+          ['POST', '/api/copilot-auth/hosts/pc-a/probe'],
+          ['GET', '/api/copilot-auth/probes/12345678-1234-1234-1234-123456789012'],
+        ]);
+        assert.deepEqual(hits[0][2], {});
+        for (const card of await cards.all()) {
+          assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
+        }
+        assert.deepEqual(f.errors, []);
+      } finally { await f.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
 test('global Client ID settings refresh both login surfaces and keep legacy/offline nodes disabled', async () => {
   await Promise.all([360, 390, 1280].map(async (width) => {
       const f = await fixture(width, PROFILE_ID, true, false, true), { page } = f;

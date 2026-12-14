@@ -845,7 +845,7 @@ function normalizeControlPlaneTelemetry(raw) {
   }
   if (typeof raw.supervisorSha === 'string' && /^[a-f0-9]{12}$/.test(raw.supervisorSha)) telemetry.supervisorSha = raw.supervisorSha;
   if (typeof raw.sdkStatus === 'string' && raw.sdkStatus.trim()) telemetry.sdkStatus = raw.sdkStatus.trim().slice(0, 40);
-  for (const key of ['sdkAvailable', 'readonlyCapable', 'scopedTools']) {
+  for (const key of ['sdkAvailable', 'readonlyCapable', 'scopedTools', 'copilotAuthProbe']) {
     if (typeof raw[key] === 'boolean') telemetry[key] = raw[key];
   }
   const budget = raw.skillBudget;
