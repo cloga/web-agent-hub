@@ -357,6 +357,9 @@ The AI directory is a navigation index with an unchanged hard budget below
 characters and optional summaries capped at 60. `delegatedWorkOrders` and
 `pendingVerifications` contain only `workOrderId` references and optional
 `verificationStatus`; resolve them through `activeWorkOrders` or `get_task_status`.
+The `get_task_status` progress trace labels an omitted target or the current
+Super Master session as direct dispatch. For unclassified targets it uses a
+generic label without the target ID; the query itself is unchanged.
 Under pressure, all work-order summaries and static policy text are stripped
 before eligible terminal history and discovery previews are trimmed.
 `directoryMetadataTruncated` explicitly flags the last-resort discovery omission.

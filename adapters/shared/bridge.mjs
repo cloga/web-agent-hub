@@ -70,7 +70,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.79',
+    version = '0.2.80',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -2849,7 +2849,8 @@ export class WebAgentHubBridge {
         },
         execute: async (args = {}) => {
           const targetSid = String(args.roomId || smSid || '').trim();
-          notify(args.roomId ? `正在查询群 ${args.roomId} 的工单状态…` : '正在查询直派工单状态…');
+          const isDirect = args.roomId === undefined || (smSid !== '' && String(args.roomId ?? '').trim() === smSid);
+          notify(isDirect ? '正在查询直派工单状态…' : '正在查询工单状态…');
           const workOrderId = String(args.workOrderId || '').trim();
           return this.getWorkOrderStatus({
             sessionId: targetSid,
