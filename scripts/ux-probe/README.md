@@ -45,3 +45,12 @@ reveal the entire action within the viewport and clipping ancestors; merely
 having `overflow: auto` is not sufficient.
 
 Local six-stage CI includes the probe in stage 5 and synthetic tests in stage 6.
+
+**2026-12-14 — Chat composer icons.** Use distinct silhouettes, not color or
+emoji, to differentiate adjacent actions: lightning for Autopilot, horizontal
+sliders for adaptive reasoning, and a right-turn arrow for steering a queued
+item. Use `aria-hidden` on decorative SVGs; keep button names on the buttons.
+`npm run test:web` stubs the queue API and clicks both collapsed and expanded
+SVG paths. `node --test scripts/test/super-master-reasoning-ui.test.mjs` verifies
+the composer at 360, 390, and 1280px in light and dark themes; set
+`COMPOSER_SCREENSHOT_DIR` to retain the synthetic expanded/collapsed captures.

@@ -7555,6 +7555,10 @@
     } else if (name === 'reply') {
       add('polyline', { points: '9 14 4 9 9 4' });
       add('path', { d: 'M20 20v-7a4 4 0 0 0-4-4H4' });
+    } else if (name === 'sliders') {
+      add('path', { d: 'M3 5h18M3 12h18M3 19h18M8 3v4m8 3v4m-6 3v4' });
+    } else if (name === 'steer') {
+      add('path', { d: 'M3 20v-5a6 6 0 0 1 6-6h12m-5-5 5 5-5 5' });
     } else if (name === 'more') {
       add('circle', { cx: 5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none' });
       add('circle', { cx: 12, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none' });
@@ -8380,7 +8384,8 @@
     const isAdaptive = mode === 'adaptive';
     const isFallback = meta.effortFallback === true;
     const isOnce = meta.isOneTurnOverride === true;
-    const prefix = isFallback || eff === 'auto' ? '' : (isAdaptive ? '⚡ ' : '🔒 ');
+    const showMode = !isFallback && eff !== 'auto';
+    const prefix = showMode && !isAdaptive ? '🔒 ' : '';
     const core = `${prefix}${SM_EFFORT_TIER_TEXT[eff]}`;
     const suffixes = [];
     if (isOnce) suffixes.push('仅本轮');
@@ -8393,7 +8398,7 @@
       titleParts.push(`分类器建议：${SM_EFFORT_TIER_TEXT[meta.classifiedTier]}`);
     }
     if (isFallback) titleParts.push('模型不支持该档位，已自动降级');
-    return { text, title: titleParts.join(' · ') };
+    return { text, title: titleParts.join(' · '), showAdaptiveIcon: showMode && isAdaptive };
   }
 
   function renderSuperMasterReasoningPicker() {
@@ -10966,6 +10971,7 @@
               const badgeEl = document.createElement('span');
               badgeEl.className = 'msg-reasoning-meta';
               badgeEl.textContent = badge.text;
+              if (badge.showAdaptiveIcon) badgeEl.prepend(createActionSvg('sliders', 12));
               badgeEl.title = badge.title;
               actions.appendChild(badgeEl);
             }
@@ -11636,6 +11642,7 @@
         } catch (err) { alert(`插队发送失败：${err.message}`); }
       });
       btn.classList.add('queue-mini-btn-accent');
+      btn.prepend(createActionSvg('steer'));
       btn.disabled ||= editing;
       return btn;
     }
@@ -11654,7 +11661,7 @@
     preview.setAttribute('role', 'status');
     header.append(heading, preview);
     if (collapsed) {
-      header.appendChild(steerButton(list[0], 0, '⚡ 插队'));
+      header.appendChild(steerButton(list[0], 0, '插队'));
     } else if (list.length >= 2) {
       header.appendChild(button('清空', '清空当前会话队列', async () => {
         if (!confirm(`清空当前会话的 ${list.length} 条排队消息？`)) return;
@@ -11831,7 +11838,7 @@
         }
       });
 
-      actions.append(edit, steerButton(item, idx, '⚡ 立即插队'), cancelBtn);
+      actions.append(edit, steerButton(item, idx, '立即插队'), cancelBtn);
       row.append(badge, text, actions);
       if (!singleItem) addQueueSorting(row, actions, item, idx);
       if (isEditing) {

@@ -5358,6 +5358,9 @@ body.msg-sheet-open {
 }
 
 .queue-mini-btn-accent {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   background: var(--surface-muted);
   background: color-mix(in srgb, var(--accent) 14%, var(--surface));
   font-weight: 600;
@@ -5668,6 +5671,7 @@ body.msg-sheet-open {
 .msg-reasoning-meta {
   display: inline-flex;
   align-items: center;
+  gap: 3px;
   font-size: 11px;
   line-height: 1;
   color: var(--text-muted);
