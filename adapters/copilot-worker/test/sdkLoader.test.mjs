@@ -56,6 +56,24 @@ test('runtime-matched bundled SDK takes precedence without npm or runtime writes
   assert.equal(fs.existsSync(opts.runtimeDir), false);
 });
 
+test('role preflight ignores Desktop bundles and wrong SDK versions without replacing them', async (t) => {
+  const opts = fixture(t);
+  const desktop = path.join(opts.root, 'copilot', 'pkg', 'win32-x64', '1.0.124-2');
+  bundledSdk(desktop);
+  const wrong = sdk(path.join(opts.cwd, 'node_modules'), { name: '@github/copilot-sdk', version: '1.0.99', main: './entry.mjs' });
+  const pinned = sdk(path.join(opts.root, 'pinned', 'node_modules'), { name: '@github/copilot-sdk', version: '1.0.34', main: './entry.mjs' });
+  fs.appendFileSync(path.join(pinned, 'entry.mjs'), 'export const RuntimeConnection = { forStdio() {} };\n');
+  const imported = [];
+  await loadCopilotSdk({
+    ...opts, rolePreflight: true, copilotBin: path.join(desktop, 'prebuilds', 'win32-x64', 'copilot-runtime.exe'),
+    env: { NODE_PATH: [path.dirname(path.dirname(wrong)), path.dirname(path.dirname(pinned))].join(path.delimiter) },
+    importImpl: async (target) => { imported.push(target); return opts.importImpl(target); },
+    installImpl: () => assert.fail('approved SDK is already available'),
+  });
+  assert.deepEqual(imported, [pathToFileURL(path.join(pinned, 'entry.mjs')).href]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(wrong, 'package.json'), 'utf8')).version, '1.0.99');
+});
+
 test('Windows package discovery uses runtime version ordering and skips incompatible bundles', async (t) => {
   const opts = fixture(t);
   const root = path.join(opts.root, 'copilot', 'pkg', 'win32-x64');
@@ -717,6 +735,18 @@ test('buildCopilotClientOptions adapts SDK v4, SDK v3, legacy mocks, and copilot
   assert.equal(v3Opts.connection.kind, 'stdio');
   assert.equal(v3Opts.connection.env.GH_CONFIG_DIR, '/gh');
   assert.equal(v3Opts.connection.env.WEB_AGENT_HUB_HOST_TOKEN, undefined);
+
+  const pinnedOpts = buildCopilotClientOptions(v3Mod, {
+    bundledRuntime: true,
+    copilotBin: 'unverified-copilot',
+    cliArgs: ['--disable-builtin-mcps'],
+    cwd: 'C:\\repo',
+    env: { Copilot_Cli_Path: 'unverified-override', COPILOT_HUB_HOST_TOKEN: 'secret', GH_CONFIG_DIR: 'C:\\gh' },
+  });
+  assert.deepEqual(pinnedOpts, {
+    connection: { kind: 'stdio', env: { GH_CONFIG_DIR: 'C:\\gh' } },
+    workingDirectory: 'C:\\repo',
+  });
 
   // Bare command names are resolved via env.PATH for SDK v4/v3 so existsSync checks succeed.
   const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-copilot-bin-'));

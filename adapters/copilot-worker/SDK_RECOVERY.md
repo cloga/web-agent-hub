@@ -64,6 +64,11 @@ candidate package directories are absent does npm install
 `@github/copilot-sdk@1.0.34` into `<runtimeDir>/sdk-deps`; it never installs into
 the release tree or a live CLI profile. An incomplete managed SDK cache can be
 repaired; broken user-managed candidates still produce explicit errors.
+
+Automatic role preflight uses only the exact npm SDK (a separate
+`<runtimeDir>/sdk-deps-role-1.0.34` cache when needed), starts its bundled runtime
+without CLI path overrides, and verifies runtime `1.0.112` before opening the
+session. Manual SDK discovery remains unchanged.
 No credentials are provisioned.
 Installation can run package lifecycle scripts under the existing host account.
 Local-mode/prefix/workspace overrides prevent inherited npm location settings

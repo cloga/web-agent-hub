@@ -92,9 +92,9 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   let lastHeartbeatSdkAvailable = null;
   let sdkHeartbeatPending = false;
   let bridge = null;
-  const sdkLoader = async () => {
+  const sdkLoader = async ({ rolePreflight = false } = {}) => {
     const mod = await (overrides.sdkLoader || loadCopilotSdk)({
-      env, logger, copilotBin: resolvedCopilotBin, workerVersion: COPILOT_WORKER_VERSION,
+      env, logger, copilotBin: resolvedCopilotBin, workerVersion: COPILOT_WORKER_VERSION, rolePreflight,
     });
     if (typeof mod?.CopilotClient !== 'function') throw new Error('Copilot SDK does not export CopilotClient');
     const becameAvailable = !sdkAvailable;

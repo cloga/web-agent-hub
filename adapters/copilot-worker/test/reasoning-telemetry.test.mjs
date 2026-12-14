@@ -50,8 +50,10 @@ test('a global SDK model catalog cannot authorize a session-scoped turn', async 
   const runner = createCopilotRunner({
     logger: { log() {}, warn() {}, error() {} },
     sdkLoader: async () => ({
+      RuntimeConnection: { forStdio: (opts) => opts },
       CopilotClient: class {
         async start() {}
+        async getStatus() { return { version: '1.0.112', protocolVersion: 3 }; }
         rpc = { models: { list: async () => ({ models: [eligibleModel(pinned)] }) } };
         async createSession() {
           return { sessionId: 'target-runtime-1', on: () => () => {}, async sendAndWait() { sends += 1; } };
@@ -67,7 +69,7 @@ test('a global SDK model catalog cannot authorize a session-scoped turn', async 
   assert.equal(sends, 0);
 });
 
-function routingFixture(t, { mutate = () => {}, gated = false } = {}) {
+function routingFixture(t, { mutate = () => {}, gated = false, runtimeVersion = '1.0.112' } = {}) {
   const account = { kind: 'activeAccount', account: { host: 'https://github.com', login: 'test-user', kind: 'github', accountId: 'account-a' } };
   const model = eligibleModel('quartz');
   model.provider = { id: 'fixture-provider' };
@@ -76,13 +78,13 @@ function routingFixture(t, { mutate = () => {}, gated = false } = {}) {
   const state = {
     account, model, modelState, selected: [], sends: [], input: [], accountReads: 0,
     started: Promise.withResolvers(), complete: Promise.withResolvers(), responseOrigin: 'current-message',
+    runtimeOptions: [],
   };
-  const runner = createCopilotRunner({
-    sessionMapPath: '',
-    logger: { log() {}, warn() {}, error() {} },
-    sdkLoader: async () => ({
+  const sdk = {
+      RuntimeConnection: { forStdio(options) { state.runtimeOptions.push(options); return options; } },
       CopilotClient: class {
         async start() {}
+        async getStatus() { return { version: runtimeVersion, protocolVersion: 3 }; }
         async getAuthStatus() { return { isAuthenticated: true, host: 'https://github.com', login: 'test-user' }; }
         async createSession(opts) {
           state.input.push(opts);
@@ -124,7 +126,15 @@ function routingFixture(t, { mutate = () => {}, gated = false } = {}) {
           return session;
         }
       },
-    }),
+  };
+  const runner = createCopilotRunner({
+    sessionMapPath: '',
+    copilotBin: 'unverified-desktop-runtime',
+    logger: { log() {}, warn() {}, error() {} },
+    sdkLoader: async ({ rolePreflight }) => {
+      assert.equal(rolePreflight, true);
+      return sdk;
+    },
   });
   t.after(() => runner.stop());
   const ctx = {
@@ -139,6 +149,8 @@ test('Plan A dispatches a qualified role model and reports soft, distinct execut
   const { ctx, runner, state } = routingFixture(t);
   const result = await runner.runTurn({ ...ctx, model: 'auto' });
   assert.deepEqual(state.sends, ['Reconcile']);
+  assert.equal(state.runtimeOptions[0].path, undefined);
+  assert.equal(state.runtimeOptions[0].args, undefined);
   assert.deepEqual(state.selected, [{ modelId: 'quartz', providerId: 'fixture-provider', reasoningEffort: 'xhigh', requireAvailable: true }]);
   assert.ok(state.accountReads >= 2);
   assert.ok(state.input[0].sessionLimits.maxAiCredits > 0);
@@ -148,6 +160,23 @@ test('Plan A dispatches a qualified role model and reports soft, distinct execut
   assert.equal(result.modelPreflight.kind, 'soft');
   assert.equal(result.modelPreflight.referenceMultiplier, 0);
   assert.ok(result.modelPreflight.estimatedPromptTokens < result.modelPreflight.promptTokenLimit);
+});
+
+test('a different runtime parks before opening an SDK session', async (t) => {
+  const { ctx, runner, state } = routingFixture(t, { runtimeVersion: '1.0.124-3' });
+  await assert.rejects(runner.runTurn(ctx), { failurePhase: 'model_pending', zeroSideEffect: true });
+  assert.deepEqual(state.input, []);
+  assert.deepEqual(state.sends, []);
+});
+
+test('a tool-incapable model can only pass when the session disables tools', async (t) => {
+  const { ctx, runner, state } = routingFixture(t, {
+    mutate: (s) => { s.model.capabilities.supports.toolCalls = false; },
+  });
+  const result = await runner.runTurn({ ...ctx, executionMode: 'no_tools' });
+  assert.deepEqual(state.input[0].availableTools, []);
+  assert.deepEqual(state.sends, ['Reconcile']);
+  assert.equal(result.selectedModel, ctx.model);
 });
 
 test('Plan A qualifies a unique bare catalog ID but does not confirm a response from another turn', async (t) => {
@@ -189,6 +218,7 @@ test('Plan A refuses missing or switched account, withdrawn or costly models, in
       s.otherModels = [{ ...s.model, provider: { id: 'other-provider' } }];
     }],
     ['withdrawn', {}, (s) => { s.model.policy.state = 'disabled'; }],
+    ['native tools unavailable', {}, (s) => { s.model.capabilities.supports.toolCalls = false; }],
     ['reference multiplier', {}, (s) => { s.model.billing.multiplier = 1; }],
     ['future prompt too large', { prompt: 'a'.repeat(65000) }],
     ['system context too large', { systemPrompt: 'x'.repeat(65000) }],

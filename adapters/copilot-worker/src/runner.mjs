@@ -42,9 +42,9 @@ import {
   estimateRolePrompt, modelPending, normalizeModelId, preflightRoleModel,
   qualifyModel, ROLE_MAX_AI_CREDITS, roleReasoningEffort,
 } from './models.mjs';
-import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
+import { buildCopilotClientOptions, loadCopilotSdk, ROLE_COPILOT_RUNTIME_VERSION } from './sdkLoader.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
-import { BUILTIN_GITHUB_MCP, resolveAskMcpScope, verifyBuiltinGitHubMcp } from './ask-mcp-scope.mjs';
+import { BUILTIN_GITHUB_MCP, BUILTIN_MCP_NAMES, resolveAskMcpScope, verifyBuiltinGitHubMcp } from './ask-mcp-scope.mjs';
 import { parseCopilotVersion, compareCopilotVersion } from './copilotVersion.mjs';
 import { createMcpController, handleSdkMcpEvent, readDisabledMcpServers } from './mcp.mjs';
 import { extractToolDetail, sanitizeRelayText } from './sanitize.mjs';
@@ -1391,7 +1391,7 @@ export function createCopilotRunner({
     let mod;
     try {
       mod = await withAbortSignal(
-        () => sdkLoader ? sdkLoader({ copilotBin }) : loadCopilotSdk({ logger, copilotBin }),
+        () => sdkLoader ? sdkLoader({ copilotBin, rolePreflight: roleGated }) : loadCopilotSdk({ logger, copilotBin, rolePreflight: roleGated }),
         askSignal,
       );
     } catch (importErr) {
@@ -1407,6 +1407,9 @@ export function createCopilotRunner({
       missingErr.isSdkUnavailable = true;
       throw missingErr;
     }
+    if (roleGated && typeof mod.RuntimeConnection?.forStdio !== 'function') {
+      throw modelPending('The installed Copilot SDK cannot start the pinned role preflight runtime.');
+    }
     const { disabledMcpServers } = scoped && (!ctx.requiredMcp || ctx.disableMcp)
       ? { disabledMcpServers: [] }
       : readDisabledMcpServers(mcpController.settingsPath);
@@ -1418,12 +1421,16 @@ export function createCopilotRunner({
     }
     const effectiveDisableBuiltinMcps = disableBuiltinMcps || (scoped && !(mcpScope && mcpScope.isBuiltin));
     const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: effectiveDisableBuiltinMcps, configDir });
-    const env = (isAsk || ctx.azureConfigDir || ctx.githubConfigDir || process.platform === 'win32')
+    const env = (roleGated || isAsk || ctx.azureConfigDir || ctx.githubConfigDir || process.platform === 'win32')
       ? taskEnvironment(ctx)
       : undefined;
+    if (roleGated && configDir) {
+      for (const key of Object.keys(env)) if (key.toUpperCase() === 'COPILOT_HOME') delete env[key];
+      env.COPILOT_HOME = configDir;
+    }
     const createClient = () => {
       const client = new CopilotClient(buildCopilotClientOptions(mod, {
-        copilotBin, cliArgs, cwd: ctx.workspaceDir, env,
+        copilotBin, cliArgs, cwd: ctx.workspaceDir, env, bundledRuntime: roleGated,
       }));
       if (persistentScope) {
         const scopeIdentity = createHash('sha256')
@@ -1436,7 +1443,7 @@ export function createCopilotRunner({
       return { client, configDirectory: isAsk ? fs.mkdtempSync(path.join(os.tmpdir(), 'hub-copilot-scope-')) : '' };
     };
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
-      copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
+      roleGated, copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
       ctx.githubConfigDir, ctx.azureConfigDir,
       createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex'),
@@ -1556,6 +1563,23 @@ export function createCopilotRunner({
           }
         }
       }
+      if (roleGated) {
+        if (typeof client.getStatus !== 'function') throw modelPending('Copilot runtime version could not be verified.');
+        let version;
+        try {
+          ({ version } = await withBoundedTimeout(
+            withAbortSignal(() => client.getStatus(), ctx.signal),
+            Math.min(lifecycleTimeoutMs, 5000), 'Copilot runtime status timed out.',
+          ));
+        } catch (error) {
+          if (ctx.signal?.aborted) throw error;
+          logger.warn('[copilot-worker] Role runtime status failed.', { code: error?.code || 'unavailable' });
+          throw modelPending('Copilot runtime version could not be verified.');
+        }
+        if (version !== ROLE_COPILOT_RUNTIME_VERSION) {
+          throw modelPending(`Role model preflight requires Copilot runtime ${ROLE_COPILOT_RUNTIME_VERSION}.`);
+        }
+      }
       const execMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
       const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
       const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
@@ -1661,6 +1685,8 @@ export function createCopilotRunner({
           mcpServers: mcpScope.mcpServers,
           disabledMcpServers: mcpScope.disabledMcpServers,
           ...(scopedBuiltinGitHub ? { githubMcpToolConfig: { enableAllTools: false } } : {}),
+        } : roleGated && disableBuiltinMcps ? {
+          disabledMcpServers: [...new Set([...disabledMcpServers, ...BUILTIN_MCP_NAMES])],
         } : disabledMcpServers.length > 0 ? { disabledMcpServers } : {}),
         ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
@@ -2008,7 +2034,7 @@ export function createCopilotRunner({
       const roleInput = {
         client, session, intent: roleIntent, reasoningEffort: roleEffort,
         requestedModel: ctx.model && ctx.model !== 'auto' ? ctx.model : '',
-        tools: sdkTools.length > 0 || Boolean(ctx.requiredMcp),
+        tools: !isNoTools,
         vision: (ctx.attachments || []).some((file) => /^image\//i.test(file?.mime || '')),
         rpc: (operation) => withBoundedTimeout(
           withAbortSignal(operation, ctx.signal), Math.min(lifecycleTimeoutMs, 5000), 'Copilot model preflight timed out.',
