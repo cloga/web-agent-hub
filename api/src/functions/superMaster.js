@@ -67,10 +67,14 @@ const {
 const { CATEGORIES, summarizeAnomalies, recordAnomaly } = require('../lib/anomalyInbox');
 const { PRESETS, BOUNDARY, buildReflection } = require('../lib/autonomousPatrol');
 const {
-  BUCKETS, classifyWorkOrder, countWorkOrderBuckets, workOrderInboxState, validateHumanDecision, humanDecisionStateError,
+  BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets, summarizeStaleCleanupCandidates,
+  workOrderInboxState, validateHumanDecision, humanDecisionStateError,
   isInternalWorkOrder, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
   failureReferenceTime, normalizeReleaseStatus,
 } = require('../lib/workOrderInbox');
+const { LedgerSnapshotCache } = require('../lib/ledgerSnapshotCache');
+
+const ledgerSnapshotCache = new LedgerSnapshotCache();
 
 // In-process notification waiters so single-instance / test runs resolve immediately on reply
 const runWaiters = new Map(); // runId -> Set<() => void>
@@ -313,7 +317,7 @@ const TERMINAL_WORK_ORDER_STATUSES = new Set([
 ]);
 const PENDING_WORK_ORDER_VERIFICATIONS = new Set(['pending_verification', 'preparing', 'verifying']);
 
-async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions) {
+async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions, { projection = 'full' } = {}) {
   const sessions = allSessions || await store.listSessionsForMember(member.memberId, member.role === 'owner');
   const accessibleSessions = sessions.filter((session) => (
     ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole) && canMemberAccessSessionRecord(member, session, nodeMap)
@@ -321,7 +325,7 @@ async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions) {
   const workOrdersByOwner = await Promise.all(
     accessibleSessions.filter((session) => session.kind === 'room' || session.isSuperMaster).map(async (ownerSession) => ({
       ownerSession,
-      list: await store.listWorkOrders(ownerSession.sessionId, 200, { includeAll: true }),
+      list: await store.listWorkOrders(ownerSession.sessionId, 200, { includeAll: true, projection }),
     })),
   );
   return { accessibleSessions, workOrdersByOwner };
@@ -339,8 +343,8 @@ function canAccessWorkOrder(member, order, nodeMap) {
   return workOrderTargetIds(order).every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
 }
 
-async function loadInboxRecords(store, member, nodeMap) {
-  const { workOrdersByOwner } = await loadAccessibleWorkOrders(store, member, nodeMap);
+async function loadInboxRecords(store, member, nodeMap, { projection = 'full' } = {}) {
+  const { workOrdersByOwner } = await loadAccessibleWorkOrders(store, member, nodeMap, null, { projection });
   const records = [];
   const seen = new Set();
   for (const { ownerSession, list } of workOrdersByOwner) {
@@ -374,6 +378,16 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
   const appends = Array.isArray(wo.appends) ? wo.appends : [];
   const latestAppend = appends.at(-1);
   const ownerKind = ownerSession.isSuperMaster || wo.ownerKind === 'super_master' ? 'super_master' : 'room';
+  const validIso = (value) => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : '');
+  const latestRunningStart = (items) => items
+    .filter((item) => item?.status === 'running' && validIso(item.startedAt))
+    .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))[0]?.startedAt || '';
+  const runningAppendStart = latestRunningStart(appends);
+  const runningNodeStart = latestRunningStart(Object.values(nodes));
+  const currentRunStartedAt = runningAppendStart
+    || (wo.verificationStatus === 'verifying' ? validIso(wo.verificationStartedAt) : '')
+    || runningNodeStart
+    || (wo.status === 'running' && wo.verificationStatus !== 'pending_delivery' ? validIso(wo.startedAt) : '');
   return {
     workOrderId: wo.workOrderId,
     ownerKind,
@@ -404,6 +418,8 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
     error: String(wo.error || firstNode.error || ''),
     createdAt: wo.createdAt || '',
     updatedAt: wo.updatedAt || wo.createdAt || '',
+    ...(validIso(wo.startedAt) ? { startedAt: wo.startedAt } : {}),
+    ...(currentRunStartedAt ? { currentRunStartedAt } : {}),
     ...workOrderInboxState(wo, Date.now(), projection),
     ...(projection?.inboxLabel ? { inboxLabel: projection.inboxLabel } : {}),
     continuationOf: wo.continuationOf || null,
@@ -438,42 +454,77 @@ async function handleSuperMasterWorkOrders(request, context) {
   const offset = Number(params.get('offset') ?? 0);
   const status = params.get('status') || 'all';
   const bucket = params.get('bucket') || 'all';
+  const requestedSnapshotKey = params.get('snapshotKey') || '';
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100
     || !Number.isSafeInteger(offset) || offset < 0
     || !['all', 'active', 'pending_verification', 'terminal'].includes(status)
-    || !['all', ...BUCKETS].includes(bucket)) {
+    || !['all', ...BUCKETS].includes(bucket)
+    || (requestedSnapshotKey && !/^[a-f0-9]{64}$/.test(requestedSnapshotKey))) {
     return { status: 400, jsonBody: { error: 'Use limit=1..100, offset>=0 and a supported status.', code: 'INVALID_LEDGER_QUERY' } };
   }
   const generatedAt = new Date().toISOString();
   try {
     const store = getStore();
-    const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-    const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap), Date.parse(generatedAt));
-    const orders = [];
-    const accessibleOrders = [];
-    for (const { ownerSession, order: wo, projection } of records) {
-        accessibleOrders.push(projection);
-        const pending = PENDING_WORK_ORDER_VERIFICATIONS.has(wo.verificationStatus);
-        const terminal = TERMINAL_WORK_ORDER_STATUSES.has(String(wo.status || 'queued').toLowerCase()) && !pending;
-        if (status === 'pending_verification' && !pending) continue;
-        if (status === 'terminal' && !terminal) continue;
-        if (status === 'active' && (terminal || pending)) continue;
-        if (bucket !== 'all' && projection.bucket !== bucket) continue;
-        orders.push(summarizeWorkOrder(ownerSession, wo, projection));
+    const nowMs = Date.parse(generatedAt);
+    const revision = typeof store.getLedgerRevision === 'function' ? store.getLedgerRevision() : null;
+    let snapshot = offset > 0 ? ledgerSnapshotCache.get(store, {
+      memberId: member.memberId,
+      role: member.role,
+      status,
+      bucket,
+      snapshotKey: requestedSnapshotKey,
+      revision,
+      nowMs,
+    }) : null;
+    if (!snapshot) {
+      const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+      const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap, { projection: 'summary' }), nowMs);
+      const orders = [];
+      const accessibleOrders = [];
+      for (const { ownerSession, order: wo, projection } of records) {
+          accessibleOrders.push(projection);
+          const pending = PENDING_WORK_ORDER_VERIFICATIONS.has(wo.verificationStatus);
+          const terminal = TERMINAL_WORK_ORDER_STATUSES.has(String(wo.status || 'queued').toLowerCase()) && !pending;
+          if (status === 'pending_verification' && !pending) continue;
+          if (status === 'terminal' && !terminal) continue;
+          if (status === 'active' && (terminal || pending)) continue;
+          if (bucket !== 'all' && projection.bucket !== bucket) continue;
+          orders.push(summarizeWorkOrder(ownerSession, wo, projection));
+      }
+      sortWorkOrderSummaries(orders);
+      const total = orders.length;
+      const snapshotKey = crypto.createHash('sha256')
+        .update(JSON.stringify(orders.map(({ roomId, workOrderId }) => [roomId, workOrderId])))
+        .digest('hex');
+      const counts = countProjectedWorkOrderBuckets(accessibleOrders);
+      snapshot = { generatedAt, counts, orders, total, snapshotKey };
+      ledgerSnapshotCache.set(store, {
+        memberId: member.memberId,
+        role: member.role,
+        status,
+        bucket,
+        snapshotKey,
+        generatedAt,
+        counts,
+        orders,
+        total,
+        revision,
+        nowMs,
+      });
     }
-    sortWorkOrderSummaries(orders);
-    const total = orders.length;
-    const workOrders = orders.slice(offset, offset + limit);
-    const snapshotKey = crypto.createHash('sha256')
-      .update(JSON.stringify(orders.map(({ roomId, workOrderId }) => [roomId, workOrderId])))
-      .digest('hex');
+    const workOrders = snapshot.orders.slice(offset, offset + limit);
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: {
-        generatedAt,
-        counts: countWorkOrderBuckets(accessibleOrders, Date.parse(generatedAt)),
-        workOrders, total, limit, offset, hasMore: offset + workOrders.length < total, snapshotKey,
+        generatedAt: snapshot.generatedAt,
+        counts: snapshot.counts,
+        workOrders,
+        total: snapshot.total,
+        limit,
+        offset,
+        hasMore: offset + workOrders.length < snapshot.total,
+        snapshotKey: snapshot.snapshotKey,
       },
     };
   } catch (error) {
@@ -786,11 +837,14 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
   }
   const workOrders = [], notifications = [];
   let resolvedCount = 0, alreadyResolvedCount = 0;
-  let store, failure, remainingCount = 0;
+  let store, failure, remainingCount = 0, cleanupSummary = null;
   try {
     store = getStore();
     const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
     const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap));
+    if (body.scope === 'stale') {
+      cleanupSummary = summarizeStaleCleanupCandidates(records.map(({ projection }) => projection), { batchLimit: 100 });
+    }
     const fingerprint = JSON.stringify([body.scope, [...(body.workOrderIds || [])].sort(), (body.note || '').trim()]);
     let reservation = await store.getBulkResolveRequest(member.memberId, body.idempotencyKey);
     if (reservation && reservation.fingerprint !== fingerprint) {
@@ -920,7 +974,22 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
   if (failure) {
     return { status: failure.status || 503, jsonBody: { ...failure, workOrders, resolvedCount, alreadyResolvedCount, syncPending, refreshRequired: true } };
   }
-  return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { workOrders, resolvedCount, alreadyResolvedCount, syncPending, remainingCount } };
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      workOrders,
+      resolvedCount,
+      alreadyResolvedCount,
+      syncPending,
+      remainingCount,
+      ...(cleanupSummary ? {
+        batchLimit: cleanupSummary.batchLimit,
+        eligibleCount: Math.max(cleanupSummary.eligibleCount, resolvedCount + alreadyResolvedCount + remainingCount),
+        excludedSummary: cleanupSummary.excludedSummary,
+      } : {}),
+    },
+  };
 }
 
 async function handleSuperMasterWorkOrderDecision(request, context) {

@@ -45,12 +45,14 @@ async function loadProactiveScope(store, member, nowMs) {
     store.listSessionsForMember(member.memberId, false),
   ]);
   const nodeMap = new Map(nodes.map((n) => [n.agentId, n]));
+  const heartbeatById = new Map(heartbeats.map((h) => [h.hostId, h]));
+  const sessionById = new Map(sessions.map((s) => [s.sessionId, s]));
   const allowedHost = (id) => canMemberAccessAgentNode(member, id, nodeMap.get(id));
   const projectVisible = (id, project, workspaceId) => {
     if (member.role === 'owner') return true;
     const hidden = nodeMap.get(id)?.hiddenWorkspaces?.[member.memberId] || [];
     if (hidden.includes(workspaceId)) return false;
-    const hb = heartbeats.find((h) => h.hostId === id);
+    const hb = heartbeatById.get(id);
     const matches = (hb?.workspaceTree || []).filter((ws) => project && repoOf(ws.git?.repo) === project);
     return !matches.length || matches.some((ws) => !hidden.includes(ws.workspaceId));
   };
@@ -75,8 +77,12 @@ async function loadProactiveScope(store, member, nowMs) {
     }));
   const hostMap = new Map(hosts.map((h) => [h.hostId, h]));
   const orders = [];
-  for (const session of accessibleSessions.filter((s) => s.isSuperMaster || s.kind === 'room')) {
-    const list = await store.listWorkOrders(session.sessionId, 200, { includeAll: true });
+  const ownerSessions = accessibleSessions.filter((s) => s.isSuperMaster || s.kind === 'room');
+  const listsByOwner = await Promise.all(ownerSessions.map(async (session) => ({
+    session,
+    list: await store.listWorkOrders(session.sessionId, 200, { includeAll: true, projection: 'summary' }),
+  })));
+  for (const { session, list } of listsByOwner) {
     for (const order of list) {
       const ids = targetIds(order);
       if (!ids.length || !ids.every(allowedHost)) continue;
@@ -90,7 +96,7 @@ async function loadProactiveScope(store, member, nowMs) {
   }
   const verifierProgress = new Map();
   for (const { order, session } of orders) {
-    const verifier = sessions.find((s) => s.sessionId === order.verifierSessionId);
+    const verifier = order.verifierSessionId ? sessionById.get(order.verifierSessionId) : null;
     if (verifier?.memberId === member.memberId && verifier.sessionRole === 'super_master_verifier'
       && verifier.targetWorkOrderId === order.workOrderId && verifier.targetWorkOrderRoomId === session.sessionId
       && order.verificationRunId && verifier.verificationRunId === order.verificationRunId

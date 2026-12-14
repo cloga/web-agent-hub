@@ -119,6 +119,63 @@
     return counts;
   }
 
+  const STALE_CLEANUP_BATCH_LIMIT = 100;
+
+  function cleanupSummaryFor(input, batchLimit = STALE_CLEANUP_BATCH_LIMIT) {
+    const orders = inboxOrders(Array.isArray(input) ? input : []);
+    let eligibleCount = 0;
+    let needsDecision = 0;
+    let inFlight = 0;
+    let escalatedProtected = 0;
+    let alreadyArchived = 0;
+    let otherCompleted = 0;
+    for (const order of orders) {
+      if (order.staleEligible === true && !order.humanResolvedAt) {
+        eligibleCount += 1;
+        continue;
+      }
+      if (order.humanResolvedAt) {
+        alreadyArchived += 1;
+      } else if (order.bucket === 'needs_decision') {
+        needsDecision += 1;
+        if (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2) {
+          escalatedProtected += 1;
+        }
+      } else if (order.bucket === 'in_flight') {
+        inFlight += 1;
+      } else {
+        if (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2) {
+          escalatedProtected += 1;
+        }
+        otherCompleted += 1;
+      }
+    }
+    return {
+      batchLimit,
+      eligibleCount,
+      batchCount: Math.min(eligibleCount, batchLimit),
+      excludedSummary: {
+        total: needsDecision + inFlight + alreadyArchived + otherCompleted,
+        needsDecision,
+        inFlight,
+        escalatedProtected,
+        alreadyArchived,
+        otherCompleted,
+      },
+    };
+  }
+
+  function formatExcludedReasons(excluded) {
+    if (!excluded || typeof excluded !== 'object') return '';
+    const parts = [];
+    if (excluded.needsDecision > 0) parts.push(`待人工拍板 ${excluded.needsDecision}`);
+    if (excluded.inFlight > 0) parts.push(`活跃任务 ${excluded.inFlight}`);
+    if (excluded.alreadyArchived > 0) parts.push(`已归档 ${excluded.alreadyArchived}`);
+    if (excluded.otherCompleted > 0) parts.push(`已验收/未过期终态 ${excluded.otherCompleted}`);
+    if (excluded.escalatedProtected > 0) parts.push(`含多次验收升级保护 ${excluded.escalatedProtected}`);
+    return parts.join('、');
+  }
+
   function element(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -333,11 +390,16 @@
         || String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
       ));
       if (this.bulkPending || this.bulkRequestKey || counts.needsDecision >= 2 || visible.some((order) => order.autoArchivedReason)) {
+        const summary = cleanupSummaryFor(orders);
         const cleanup = element('div', 'inbox-cleanup');
         const button = element('button', 'btn-secondary inbox-cleanup-button', '批量清理历史项');
         button.type = 'button'; button.dataset.bulkResolve = 'stale'; button.disabled = Boolean(this.bulkPending);
         button.addEventListener('click', () => this.bulkResolve());
-        cleanup.append(button, element('span', 'sm-ledger-item-meta', '仅清理过期或已被新单接替的历史记录'));
+        const excludedReasons = formatExcludedReasons(summary.excludedSummary);
+        const hintText = summary.eligibleCount > 0
+          ? `可清理 ${summary.eligibleCount} 条（单批上限 ${summary.batchLimit} 条）${excludedReasons ? `；未纳入 ${summary.excludedSummary.total} 条（${excludedReasons}）` : ''}`
+          : `可清理 0 条（单批上限 ${summary.batchLimit} 条）；待人工拍板、多次升级项与活跃任务不会被清理`;
+        cleanup.append(button, element('span', 'sm-ledger-item-meta', hintText));
         this.list.append(cleanup);
       }
       if (this.bulkMessage) {
@@ -578,6 +640,14 @@
         `节点：${order.targetDisplayName || order.targetHostId || '—'}`,
         this.elapsed(order),
       ].filter(Boolean).join(' · ')));
+      if (triaging) {
+        const triageText = excerpt(order.triageReason) || excerpt(order.verificationEvidence) || excerpt(order.summary);
+        card.append(element(
+          'p',
+          'sm-ledger-item-summary inbox-triage-summary',
+          triageText ? `系统排查中：${triageText}` : '系统正在后台自动排查异常原因，当前无需人工操作。',
+        ));
+      }
       if (order.humanAckAt) card.append(element('span', 'sm-ledger-item-meta', `已阅${order.humanAckNote ? `：${order.humanAckNote}` : ''}`));
       if (order.humanApprovedAt) card.append(element('span', 'sm-ledger-item-meta', '已记录人类批准；不替代验收或执行审批门禁。'));
       if (order.humanResolvedAt) card.append(element('p', 'sm-ledger-item-meta', order.resolutionNote || '人类已标记解决'));
@@ -673,7 +743,7 @@
       if (['running', 'queued', 'queued_blocked', 'retrying'].includes(order.status)) {
         nav(order.status === 'queued_blocked' ? '取消排队' : '急停', () => this.stop(order));
       }
-      card.append(navigation);
+      if (navigation.children.length > 0) card.append(navigation);
       card.append(this.disclosure(key, 'acceptance', '查看验收详情',
         (details) => this.acceptanceDetails(details, order, key, brief, label), 'sm-ledger-quote-details inbox-details'));
       if (this.messages.has(key)) {
@@ -709,7 +779,17 @@
 
     async bulkResolve() {
       if (this.bulkPending) return;
-      if (!this.confirm('确定批量关闭历史项？仅归档已过期的旧异常或已由新任务接替的终态记录；不会关闭执行中、登录待办或待审批任务，也不会标记验收通过。')) return;
+      const preview = cleanupSummaryFor(this.orders);
+      const previewExcluded = formatExcludedReasons(preview.excludedSummary);
+      const confirmLines = [
+        '确定批量关闭历史项？',
+        `当前可清理候选：${preview.eligibleCount} 条（单批上限 ${preview.batchLimit} 条，本批预计处理 ${preview.batchCount} 条${preview.eligibleCount > preview.batchLimit ? `，剩余 ${preview.eligibleCount - preview.batchLimit} 条可再次清理` : ''}）。`,
+        previewExcluded
+          ? `未纳入 ${preview.excludedSummary.total} 条：${previewExcluded}。`
+          : '仅归档已过期的旧异常或已由新任务接替的终态记录。',
+        '不会关闭待人工拍板、多次升级保护项、执行中、登录待办或待审批任务，也不会标记验收通过。',
+      ];
+      if (!this.confirm(confirmLines.join('\n'))) return;
       this.bulkRequestKey ||= `bulk_${crypto.randomUUID()}`;
       this.bulkPending = true; this.bulkMessage = '正在清理历史项…'; this.render(this.orders);
       try {
@@ -722,10 +802,26 @@
           throw new Error('Invalid bulk cleanup response');
         }
         for (const order of result.workOrders) this.onUpdate(order);
-        this.bulkMessage = `已关闭 ${result.resolvedCount} 条历史项；当前决策任务不受影响。`;
-        if (result.alreadyResolvedCount) this.bulkMessage += ` 另有 ${result.alreadyResolvedCount} 条已归档。`;
-        if (result.remainingCount) this.bulkMessage += ` 还有 ${result.remainingCount} 条历史项，可再次清理。`;
-        if (result.syncPending) this.bulkMessage += ' 实时同步延迟，其他页面可能稍后才看到更新。';
+        const batchLimit = Number.isSafeInteger(result.batchLimit) && result.batchLimit > 0
+          ? result.batchLimit : STALE_CLEANUP_BATCH_LIMIT;
+        const excluded = result.excludedSummary || preview.excludedSummary;
+        const excludedReasons = formatExcludedReasons(excluded);
+        const parts = [
+          result.resolvedCount === 0 && result.remainingCount === 0
+            ? `已关闭 0 条历史项（当前无可清理候选）；当前决策任务不受影响。`
+            : `已关闭 ${result.resolvedCount} 条历史项（本次已归档 ${result.resolvedCount} 条）；当前决策任务不受影响。`,
+        ];
+        if (result.alreadyResolvedCount) parts.push(`另有 ${result.alreadyResolvedCount} 条此前已归档。`);
+        if (result.remainingCount) {
+          parts.push(`剩余可清理 ${result.remainingCount} 条（单批上限 ${batchLimit} 条，可再次清理）。`);
+        } else {
+          parts.push('剩余可清理 0 条。');
+        }
+        if (excluded && excluded.total > 0) {
+          parts.push(`未纳入 ${excluded.total} 条${excludedReasons ? `（${excludedReasons}）` : ''}。`);
+        }
+        if (result.syncPending) parts.push('实时同步延迟，其他页面可能稍后才看到更新。');
+        this.bulkMessage = parts.join(' ');
         this.bulkRequestKey = '';
       } catch (error) {
         const count = Number.isSafeInteger(error.data?.resolvedCount) && error.data.resolvedCount > 0
@@ -752,10 +848,33 @@
       }
     }
 
-    elapsed(order) {
+    elapsed(order, nowMs = Date.now()) {
+      const createdMs = Date.parse(order.createdAt);
       const end = order.humanResolvedAt || order.verifiedAt || order.updatedAt;
-      const duration = Math.max(0, (Date.parse(order.bucket === 'in_flight' ? new Date().toISOString() : end) - Date.parse(order.createdAt)) / 60000);
-      const time = end && Number.isFinite(Date.parse(end)) ? new Date(end).toLocaleString() : '';
+      const endMs = end ? Date.parse(end) : NaN;
+      const time = Number.isFinite(endMs) ? new Date(endMs).toLocaleString() : '';
+      if (order.bucket === 'in_flight') {
+        const parts = [];
+        if (Number.isFinite(createdMs)) {
+          const sinceCreatedMin = Math.floor(Math.max(0, (nowMs - createdMs) / 60000));
+          parts.push(`建单至今 ${sinceCreatedMin} 分钟`);
+        }
+        const activelyExecuting = (
+          order.status === 'running'
+          || order.verificationStatus === 'verifying'
+          || order.latestAppendStatus === 'running'
+        ) && !['queued', 'preparing'].includes(order.status);
+        const runStartRaw = order.currentRunStartedAt
+          || (order.verificationStatus !== 'pending_delivery' ? order.startedAt : '');
+        const runStartMs = runStartRaw ? Date.parse(runStartRaw) : NaN;
+        if (activelyExecuting && Number.isFinite(runStartMs) && runStartMs <= nowMs) {
+          const runMin = Math.floor(Math.max(0, (nowMs - runStartMs) / 60000));
+          parts.push(`本轮执行耗时 ${runMin} 分钟`);
+        }
+        if (time) parts.push(time);
+        return parts.join(' · ');
+      }
+      const duration = Math.max(0, (endMs - createdMs) / 60000);
       return `${Number.isFinite(duration) ? `${Math.floor(duration)} 分钟` : ''}${time ? ` · ${time}` : ''}`;
     }
 
