@@ -1943,6 +1943,8 @@ export function createCopilotRunner({
         }
       };
       const pendingCompactions = new Set();
+      const clientTurnId = ctx.strictModelObservation ? randomUUID() : '';
+      let originatingMessageId = '';
       const mcpMeta = { servers: new Map() };
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
@@ -1960,11 +1962,9 @@ export function createCopilotRunner({
           lastActivity = Date.now();
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
-          if (enteredSendAndWait && evType === 'assistant.usage' && !ev.agentId && !ev.agent_id && !ev.checkpoint
-            && (!evData.interactionType || evData.interactionType === 'conversation-agent')
-            && typeof evData.model === 'string') {
-            const usedModel = evData.model.trim();
-            if (usedModel && usedModel !== 'auto') state.turnModel = usedModel;
+          if (enteredSendAndWait && clientTurnId && evType === 'user.message' && !ev.agentId && !ev.agent_id && !ev.checkpoint
+            && evData.clientTurnId === clientTurnId && typeof evData.messageId === 'string') {
+            originatingMessageId = evData.messageId;
           }
           if (!ev?.agentId && !ev?.checkpoint) {
             if (askLifecycle && enteredSendAndWait && evType === 'assistant.turn_start' && !askTurnStarted) {
@@ -2013,22 +2013,13 @@ export function createCopilotRunner({
         }
       };
       const onAbort = () => triggerAbort(isAsk ? ctx.signal.reason : new Error('已取消执行'));
-      const turnStartedAt = Date.now();
-      const stopLease = startTurnLease({
-        ...leaseBudgets, logger, label: 'Copilot SDK', softWrapUpMs,
-        getLastActivity: () => lastActivity,
-        isAwaitingApproval: () => awaitingApprovalCount > 0,
-        onTimeout: triggerAbort,
-        // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
-        onSoftWrapUp: interactiveWrap ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
-      });
-
+      let turnStartedAt;
+      let stopLease;
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
       if (!ctx.participantId && ctx.hubSessionId) activeSessionKeys.add(ctx.hubSessionId);
       try {
         if (ctx.signal?.aborted) throw new Error('已取消执行');
         if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
-        if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
         const sdkAttachments = (ctx.attachments || [])
           .filter((a) => a && a.localPath)
           .map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
@@ -2043,6 +2034,15 @@ export function createCopilotRunner({
         if (needsModelPreflight && await readEligibleModel() !== roleModel) throw modelUnavailable();
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
+        turnStartedAt = Date.now();
+        stopLease = startTurnLease({
+          ...leaseBudgets, logger, label: 'Copilot SDK', softWrapUpMs,
+          getLastActivity: () => lastActivity,
+          isAwaitingApproval: () => awaitingApprovalCount > 0,
+          onTimeout: triggerAbort,
+          // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
+          onSoftWrapUp: interactiveWrap ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
+        });
         enteredSendAndWait = true;
         askLifecycle?.submitted();
         interactiveWrap?.start();
@@ -2050,14 +2050,16 @@ export function createCopilotRunner({
           session.sendAndWait(
             {
               prompt: String(ctx.prompt || ''),
+              ...(clientTurnId ? { clientTurnId } : {}),
               ...(sdkAttachments.length > 0 ? { attachments: sdkAttachments } : {}),
             },
             maxTurnTimeoutMs,
           ),
         );
+        if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
-        await Promise.race([sendPromise, guardPromise]);
+        const response = await Promise.race([sendPromise, guardPromise]);
         interactiveWrap?.stop();
         askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
@@ -2066,9 +2068,12 @@ export function createCopilotRunner({
         const eventsModel = !ctx.strictModelObservation && !isAsk && effectiveSdkSid && (!state.observedModel || state.observedModel === 'auto')
           ? readCopilotSessionModel(effectiveSdkSid, { sessionStateRoot })
           : '';
-        const observedModel = ctx.strictModelObservation ? state.turnModel : (state.observedModel && state.observedModel !== 'auto')
-          ? state.observedModel
-          : (eventsModel || state.observedModel || '');
+        const responseModel = response?.type === 'assistant.message' && !response.agentId && !response.agent_id
+          && !response.checkpoint && originatingMessageId && response.data?.originatingMessageId === originatingMessageId
+          && typeof response.data?.model === 'string' ? response.data.model.trim() : '';
+        const observedModel = ctx.strictModelObservation
+          ? (responseModel === 'auto' ? '' : responseModel)
+          : (state.observedModel && state.observedModel !== 'auto' ? state.observedModel : (eventsModel || state.observedModel || ''));
         let nativeContext = false;
         if (nativeContextEligible && session.sessionId && !nativeCompactionFailed
           && typeof session.rpc?.metadata?.contextInfo === 'function') {
@@ -2104,7 +2109,7 @@ export function createCopilotRunner({
         err.failurePhase = 'mid_turn';
         err.zeroSideEffect = false;
         // The SDK's own maximum-wait timer may win the race at the same deadline.
-        if (!ctx.signal?.aborted && Date.now() - turnStartedAt >= maxTurnTimeoutMs) {
+        if (turnStartedAt !== undefined && !ctx.signal?.aborted && Date.now() - turnStartedAt >= maxTurnTimeoutMs) {
           err.timedOut = true;
           err.code = 'TURN_MAX_TIMEOUT';
         }
@@ -2112,7 +2117,7 @@ export function createCopilotRunner({
         throw err;
       } finally {
         if (enteredSendAndWait) interactiveWrap?.stop();
-        stopLease();
+        stopLease?.();
         if (askAborted && askTurnStarted && aborted) {
           // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
           await withAbortSignal(() => askAborted, AbortSignal.timeout(1200)).catch((error) => {
