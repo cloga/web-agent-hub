@@ -208,10 +208,49 @@
     return trace;
   }
 
-  function attachCompletedExecutionTraces(orderedMessages, completedTraces) {
+  function attachCompletedExecutionTraces(orderedMessages, completedTraces, { isVisibleAnchor } = {}) {
+    const isVisibleAnchorMessage = (message) => {
+      if (!message || typeof message !== 'object' || message._completedExecutionTrace || message._liveTurnAnchor) {
+        return false;
+      }
+      if (message.hidden === true) return false;
+      if (typeof isVisibleAnchor === 'function' && !isVisibleAnchor(message)) return false;
+      const hasAtt = Array.isArray(message.attachments) && message.attachments.length > 0;
+      if (message.role === 'user') {
+        const cleaned = typeof stripSystemInjections === 'function'
+          ? stripSystemInjections(message.content || '')
+          : String(message.content || '').trim();
+        return Boolean(cleaned || hasAtt);
+      }
+      if (message.role === 'assistant') {
+        return Boolean(String(message.content || '').trim() || hasAtt);
+      }
+      if (message.role === 'system') {
+        return Boolean(
+          message.compactMeta
+          || message.superMasterRun
+          || message._collabRuns
+          || message.superMasterVerificationMeta
+          || message.workOrderMeta
+          || message.dispatchMeta
+          || (message.status === 'failed' && message.turnId)
+          || String(message.content || '').trim(),
+        );
+      }
+      return Boolean(String(message.content || '').trim() || hasAtt);
+    };
     const traces = new Map(completedTraces.map((trace) => [trace.turnId, trace]));
+    const visibleAssistantTurns = new Set();
+    const silentAssistantTurns = new Set();
     for (const msg of orderedMessages) {
-      if (msg?.role !== 'assistant' || !msg.turnId || !Number.isSafeInteger(msg.toolCallCount) || msg.toolCallCount <= 0) continue;
+      if (msg?.role !== 'assistant' || !msg.turnId) continue;
+      if (isVisibleAnchorMessage(msg)) {
+        visibleAssistantTurns.add(msg.turnId);
+      } else {
+        silentAssistantTurns.add(msg.turnId);
+        continue;
+      }
+      if (!Number.isSafeInteger(msg.toolCallCount) || msg.toolCallCount <= 0) continue;
       const trace = traces.get(msg.turnId);
       traces.set(msg.turnId, {
         ...trace, turnId: msg.turnId, tools: trace?.tools || [], totalCount: msg.toolCallCount,
@@ -222,14 +261,14 @@
     const out = orderedMessages.slice();
     for (const trace of traces.values()) {
       if (!trace || !trace.turnId) continue;
+      if (silentAssistantTurns.has(trace.turnId) && !visibleAssistantTurns.has(trace.turnId)) continue;
       const steered = Array.isArray(trace.steeredTurnIds) ? trace.steeredTurnIds : [];
       const anchor = out.findLastIndex((message) => message
-        && !message._completedExecutionTrace
-        && !message._liveTurnAnchor
+        && isVisibleAnchorMessage(message)
         && (message.turnId === trace.turnId || steered.includes(message.turnId)
           || (message.role === 'user' && message.turnId === trace.replyToTurnId)));
       if (anchor >= 0) {
-        out.splice(anchor + 1, 0, { _completedExecutionTrace: trace });
+        out.splice(anchor + 1, 0, { _completedExecutionTrace: trace, _traceAnchorMessage: out[anchor] });
       }
     }
     return out;
@@ -10549,8 +10588,18 @@
     const output = document.createDocumentFragment();
     let renderingMessage = null;
     let renderingMessageIndex = 0;
+    const renderedAnchors = new WeakSet();
+    const renderedAnchorRuns = new WeakSet();
     const appendRow = (row) => {
       const m = renderingMessage;
+      if (m && !m._completedExecutionTrace && !m._liveTurnAnchor) {
+        renderedAnchors.add(m);
+        if (Array.isArray(m._collabRuns)) {
+          for (const run of m._collabRuns) {
+            if (run && typeof run === 'object') renderedAnchorRuns.add(run);
+          }
+        }
+      }
       const identity = row.dataset.liveSingleStream || row.dataset.completedTraceTurnId
         ? `trace:${row.dataset.completedTraceTurnId || state.streamingTurnId || 'active'}`
         : row.dataset.liveRoomStreamTurnId
@@ -10763,6 +10812,11 @@
       renderingMessage = m;
       renderingMessageIndex = msgIdx;
       if (m && m._completedExecutionTrace) {
+        const anchorMsg = m._traceAnchorMessage;
+        const anchorRendered = !anchorMsg
+          || renderedAnchors.has(anchorMsg)
+          || Boolean(anchorMsg.superMasterRun && renderedAnchorRuns.has(anchorMsg.superMasterRun));
+        if (!anchorRendered) continue;
         const row = document.createElement('div');
         row.className = 'msg-row assistant';
         row.dataset.completedTraceTurnId = m._completedExecutionTrace.turnId;
@@ -10777,6 +10831,7 @@
         pushRoomAgentRailEntry(row, stream.displayName || stream.hostId || 'Agent', stream.text, liveTurnStatus(stream));
         continue;
       }
+      if (m.hidden === true) continue;
       const isUser = m.role === 'user';
       if (m.role === 'system' && m.compactMeta) {
         const divider = document.createElement('div');
@@ -10895,6 +10950,7 @@
         continue;
       }
       if (m.role === 'system') {
+        if (!String(m.content || '').trim() && !(m.status === 'failed' && m.turnId)) continue;
         appendRow(buildSystemEventStripRow(m));
         continue;
       }
@@ -10960,6 +11016,10 @@
         cleanedUserText = stripSystemInjections(m.content || '');
         const hasAtt = Array.isArray(m.attachments) && m.attachments.length > 0;
         if (!cleanedUserText && !hasAtt) continue;
+      } else {
+        const hasAssistantText = Boolean(String(m.content || '').trim());
+        const hasAtt = Array.isArray(m.attachments) && m.attachments.length > 0;
+        if (!hasAssistantText && !hasAtt) continue;
       }
       const row = document.createElement('div');
       row.className = `msg-row ${isUser ? 'user' : 'assistant'}${m._optimistic ? ' optimistic' : ''}`;
@@ -14576,11 +14636,18 @@
           sidebarDirty = true;
         }
       } else if (env.type === 'turn.done') {
+        const hasSilentEmptyReply = Boolean(
+          env.payload
+          && env.payload.length === 0
+          && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
+        );
         if (isRoomSession(roomSession)) {
           retireTraceTurn(targetSid, env.turnId);
-          rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), terminalTrace);
+          if (!hasSilentEmptyReply) {
+            rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), terminalTrace);
+          }
         } else {
-          clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId, terminal: terminalTrace });
+          clearSessionStream(targetSid, { preserveTrace: !hasSilentEmptyReply, expectedTurnId: env.turnId, terminal: terminalTrace });
         }
         if (isRoomSession(roomSession)) removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
         if (targetSid) {
@@ -14977,12 +15044,19 @@
       scheduleLiveStreamRender({ isRoom: activeIsRoom, turnId: env.turnId });
     } else if (env.type === 'turn.done') {
       setSessionSyncing(false);
+      const hasSilentEmptyReply = Boolean(
+        env.payload
+        && env.payload.length === 0
+        && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
+      );
       if (activeIsRoom) {
         retireTraceTurn(targetSid, env.turnId);
-        rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), terminalTrace);
+        if (!hasSilentEmptyReply) {
+          rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), terminalTrace);
+        }
         removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
       } else {
-        clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId, terminal: terminalTrace });
+        clearSessionStream(targetSid, { preserveTrace: !hasSilentEmptyReply, expectedTurnId: env.turnId, terminal: terminalTrace });
       }
       if (state.pendingApproval?.turnId === env.turnId) state.pendingApproval = null;
       if (state.pendingQuestion?.turnId === env.turnId) state.pendingQuestion = null;

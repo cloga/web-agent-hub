@@ -440,9 +440,26 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             state.completedExecutionTraces.clear();
             state.messages.push({ messageId: 'persisted-trace', turnId: 'persisted-trace', role: 'assistant',
               content: 'Persisted answer', toolCallCount: 3 });
+            state.messages.push(
+              { messageId: 'hidden-wake', turnId: 'silent-trace', role: 'system', hidden: true, content: '静默跟进唤醒' },
+              { messageId: 'silent-empty', turnId: 'silent-trace', role: 'assistant', content: '  ', attachments: [], toolCallCount: 4 },
+              { messageId: 'injected-prompt', turnId: 'injected-trace', role: 'user', content: '<system-reminder>internal</system-reminder>' },
+            );
+            state.completedExecutionTraces.set(JSON.stringify([sessionId, 'silent-trace']), {
+              sessionId, turnId: 'silent-trace', tools: [{ label: 'check' }], totalCount: 4, traceRevision: 1, traceIncomplete: false,
+            });
+            state.completedExecutionTraces.set(JSON.stringify([sessionId, 'injected-trace']), {
+              sessionId, turnId: 'injected-trace', tools: [{ label: 'wake' }], totalCount: 2, traceRevision: 1, traceIncomplete: false,
+            });
             renderMessages();
             check(messages.querySelector('[data-completed-trace-turn-id="persisted-trace"] .activity-trace-label')
               ?.textContent.includes('累计 3 次'), 'History must recover the persisted count without cached rows');
+            check(!messages.querySelector('[data-completed-trace-turn-id="silent-trace"]'),
+              'Hidden/empty silent turns must never render orphan execution traces');
+            check(!messages.querySelector('[data-completed-trace-turn-id="injected-trace"]'),
+              'Stripped system-injection turns must never render orphan execution traces');
+            check(!messages.querySelector('[data-message-id="silent-empty"]'),
+              'Empty-body assistant messages without attachments must not render blank bubbles');
             state.loadingSession = true;
             before = window.chatRenderCount;
             handleHubEvent({ type: 'session.history', sessionId, payload: { messages: structuredClone(state.messages) } });

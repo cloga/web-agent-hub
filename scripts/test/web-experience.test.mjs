@@ -475,3 +475,71 @@ test('completed execution traces attach to owning turn and skip unanchored orpha
   assert.equal(attached[2]._completedExecutionTrace.turnId, 'turn-1');
   assert.equal(attached[4]._liveTurnAnchor.stream.turnId, 'turn-2');
 });
+
+test('completed execution traces never attach to hidden, stripped-system, empty-assistant, or filtered turns while keeping visible replies', () => {
+  const stripStart = app.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const stripEnd = app.indexOf('  function normalizeUserTextForMatch(');
+  const context = vm.createContext({});
+  vm.runInContext(app.slice(stripStart, stripEnd), context);
+  vm.runInContext(helpers, context);
+
+  const messages = [
+    // Hidden internal followup wake + empty silent assistant with persisted toolCallCount
+    { role: 'system', turnId: 'turn-hidden', hidden: true, content: '重点工单跟进唤醒' },
+    { role: 'assistant', turnId: 'turn-hidden', content: '   ', attachments: [], toolCallCount: 6 },
+    // Pure system-injection user message (stripped to empty by stripSystemInjections) + empty assistant
+    { role: 'user', turnId: 'turn-injected', content: '<system-reminder>internal auto wake</system-reminder>' },
+    { role: 'assistant', turnId: 'turn-injected', content: '', attachments: [], toolCallCount: 4 },
+    // Visible user prompt whose assistant turn completed silently (empty content, no attachments)
+    { role: 'user', turnId: 'turn-silent-reply', content: '后台巡检' },
+    { role: 'assistant', turnId: 'turn-silent-reply', content: '', attachments: [], toolCallCount: 5 },
+    // Normal visible assistant reply with persisted toolCallCount
+    { role: 'user', turnId: 'turn-visible', content: '查一下状态' },
+    { role: 'assistant', turnId: 'turn-visible', content: '一切正常。', toolCallCount: 3 },
+    // Attachment-only visible assistant reply with persisted toolCallCount
+    { role: 'user', turnId: 'turn-att', content: '给我截图' },
+    { role: 'assistant', turnId: 'turn-att', content: '', attachments: [{ name: 'shot.png', url: '/shot.png' }], toolCallCount: 2 },
+    // Filtered-out system message (caller marks invisible via isVisibleAnchor)
+    { role: 'system', turnId: 'turn-filtered', content: 'noise', dispatchMeta: { workOrderId: 'wo_noise' } },
+  ];
+  const traces = [
+    { sessionId: 's1', turnId: 'turn-hidden', tools: ['a'], totalCount: 6 },
+    { sessionId: 's1', turnId: 'turn-injected', tools: ['b'], totalCount: 4 },
+    { sessionId: 's1', turnId: 'turn-silent-reply', tools: ['c'], totalCount: 5 },
+    { sessionId: 's1', turnId: 'turn-filtered', tools: ['d'], totalCount: 2 },
+  ];
+
+  const attached = context.attachCompletedExecutionTraces(messages, traces, {
+    isVisibleAnchor: (msg) => msg.turnId !== 'turn-filtered',
+  });
+  const attachedTurnIds = attached
+    .filter((entry) => entry && entry._completedExecutionTrace)
+    .map((entry) => entry._completedExecutionTrace.turnId);
+  assert.deepEqual(attachedTurnIds, ['turn-visible', 'turn-att']);
+
+  const visibleIdx = attached.findIndex((entry) => entry.role === 'assistant' && entry.turnId === 'turn-visible');
+  assert.equal(attached[visibleIdx + 1]._completedExecutionTrace.turnId, 'turn-visible');
+  assert.equal(attached[visibleIdx + 1]._completedExecutionTrace.totalCount, 3);
+  assert.equal(attached[visibleIdx + 1]._traceAnchorMessage, messages[7]);
+
+  const attIdx = attached.findIndex((entry) => entry.role === 'assistant' && entry.turnId === 'turn-att');
+  assert.equal(attached[attIdx + 1]._completedExecutionTrace.turnId, 'turn-att');
+  assert.equal(attached[attIdx + 1]._completedExecutionTrace.totalCount, 2);
+  assert.equal(attached[attIdx + 1]._traceAnchorMessage, messages[9]);
+});
+
+test('renderMessages guards hidden messages, empty assistant rows, and orphan completed execution traces', () => {
+  const renderStart = app.indexOf('  function renderMessages(');
+  const renderEnd = app.search(/\r?\n  \}\r?\n(?=\s*(?:\/\/|function ))/m) > renderStart
+    ? app.indexOf('  }', app.indexOf('ensureLiveTurnTimerTicker();', renderStart + 1000))
+    : app.indexOf('\n  }', app.indexOf('reconcileMessageRows(els.messages, output);', renderStart + 1000));
+  assert.ok(renderStart > 0 && renderEnd > renderStart);
+  const renderBody = app.slice(renderStart, renderEnd);
+  assert.match(renderBody, /if \(m\.hidden === true\) continue;/);
+  assert.match(renderBody, /\} else \{[\s\S]*?!hasAssistantText && !hasAtt[\s\S]*?continue;/);
+  assert.match(renderBody, /_traceAnchorMessage[\s\S]*?renderedAnchors/);
+});
+
+test('turn.done suppresses completed trace retention for silent empty replies', () => {
+  assert.match(app, /hasSilentEmptyReply[\s\S]*?env\.payload\.length === 0/);
+});

@@ -1564,5 +1564,64 @@ test('in-session reply quote: single chat, Super Master, and room persist replyT
   }
 });
 
+test('silent/empty assistant messages omit persisted toolCallCount and member listMessages hides hidden system rows', async () => {
+  const env = makeEnv();
+  const prevEnv = { ...process.env };
+  Object.assign(process.env, env);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+
+  try {
+    const ownerLogin = await handleLogin(makeReq({ body: { passcode: 'dad-pass' } }));
+    const ownerCookie = ownerLogin.headers['Set-Cookie'].split(';')[0];
+    const createRes = await handleCreateSession(makeReq({
+      headers: { cookie: ownerCookie },
+      body: { hostId: 'home-pc', title: 'Silent Trace Test' },
+    }));
+    assert.equal(createRes.status, 201);
+    const sessionId = createRes.jsonBody.session.sessionId;
+
+    // Append a hidden system message (e.g., silent follow-up wake)
+    const hiddenMsg = await store.appendMessage(sessionId, {
+      role: 'system',
+      content: '重点工单跟进唤醒（静默）',
+      hidden: true,
+    });
+    assert.equal(hiddenMsg.hidden, true);
+
+    // Persist an empty-content assistant message with toolCallCount > 0 (silent turn)
+    const silentReply = await handleAppendMessage(makeReq({
+      headers: { authorization: 'Bearer secret-home-token', 'x-hub-host-id': 'home-pc' },
+      params: { sessionId },
+      body: { turnId: 't_silent_1', role: 'assistant', content: '   ', attachments: [], toolCallCount: 7 },
+    }));
+    assert.equal(silentReply.status, 201);
+    assert.equal(silentReply.jsonBody.message.toolCallCount, undefined);
+
+    // Persist a visible assistant message with toolCallCount > 0
+    const visibleReply = await handleAppendMessage(makeReq({
+      headers: { authorization: 'Bearer secret-home-token', 'x-hub-host-id': 'home-pc' },
+      params: { sessionId },
+      body: { turnId: 't_visible_1', role: 'assistant', content: '已核查完成。', toolCallCount: 3 },
+    }));
+    assert.equal(visibleReply.status, 201);
+    assert.equal(visibleReply.jsonBody.message.toolCallCount, 3);
+
+    // Member timeline must hide hidden:true system messages while keeping visible replies
+    const memberList = await handleListMessages(makeReq({
+      headers: { cookie: ownerCookie },
+      params: { sessionId },
+    }));
+    assert.equal(memberList.status, 200);
+    assert.equal(memberList.jsonBody.messages.some((m) => m.messageId === hiddenMsg.messageId), false);
+    const persistedSilent = memberList.jsonBody.messages.find((m) => m.turnId === 't_silent_1');
+    assert.equal(persistedSilent.toolCallCount, undefined);
+    const persistedVisible = memberList.jsonBody.messages.find((m) => m.turnId === 't_visible_1');
+    assert.equal(persistedVisible.toolCallCount, 3);
+  } finally {
+    process.env = prevEnv;
+    resetStoreForTest(null);
+  }
+});
 
 
