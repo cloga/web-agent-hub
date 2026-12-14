@@ -3493,6 +3493,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'dispatch_task',
         'get_global_directory',
         'get_task_status',
+        'manage_task_followup',
         'read_session_reference',
         'stop_task',
         'verify_task',
@@ -3925,7 +3926,7 @@ test('WebAgentHubBridge: Super Master localEditPolicy=orchestrate_only hard-bloc
     const allowedTools = [
       'view', 'read', 'read_file', 'grep', 'glob', 'web_search', 'web_fetch',
       'get_global_directory', 'ask_agents', 'dispatch_task', 'append_task',
-      'get_task_status', 'stop_task', 'verify_task', 'read_session_reference',
+      'get_task_status', 'manage_task_followup', 'stop_task', 'verify_task', 'read_session_reference',
     ];
     for (const toolName of allowedTools) {
       const outcome = await bridge.requestWebApproval({
@@ -4515,4 +4516,40 @@ test('WebAgentHubBridge: wires native Lead Triage tools, allows max reasoningEff
   } finally {
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
+});
+
+test('manage_task_followup & dispatch_task(followup/followupOf): forwards structured payloads to Hub API', async () => {
+  const calls = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'host_sm',
+    hostToken: 'tok_test',
+    displayName: 'SM',
+    fetchImpl: async (url, init = {}) => {
+      calls.push({ url: String(url), method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, followup: { followupId: 'fu_1', status: 'registered' } }) };
+    },
+  });
+  const tools = bridge.buildSuperMasterToolSpecs({ sessionId: 'sm_1', sourceMessageId: 'msg_1' });
+  const dispatchTool = tools.find((t) => t.name === 'dispatch_task');
+  const followupTool = tools.find((t) => t.name === 'manage_task_followup');
+  assert.ok(dispatchTool && followupTool);
+
+  await dispatchTool.execute({
+    targetHostId: 'host_w',
+    prompt: 'Do A',
+    followup: { precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal: 'Do B' },
+  });
+  await followupTool.execute({ workOrderId: 'wo_1', action: 'register', precondition: { kind: 'verified' }, nextGoal: 'Do B' });
+  await followupTool.execute({ workOrderId: 'wo_1', action: 'get' });
+  await followupTool.execute({ workOrderId: 'wo_1', action: 'dispose', disposition: 'completed', note: 'done' });
+  await followupTool.execute({ workOrderId: 'wo_1', action: 'cancel', reason: 'stop' });
+
+  assert.equal(calls.length, 5);
+  assert.deepEqual(calls[0].body.followup, { precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal: 'Do B' });
+  assert.equal(calls[1].method, 'POST');
+  assert.match(calls[1].url, /\/api\/sessions\/sm_1\/work-orders\/wo_1\/followup$/);
+  assert.equal(calls[2].method, 'GET');
+  assert.equal(calls[3].body.action, 'dispose');
+  assert.equal(calls[4].method, 'DELETE');
 });

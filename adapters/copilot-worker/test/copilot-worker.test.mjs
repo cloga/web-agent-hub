@@ -2819,6 +2819,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'dispatch_task',
         'get_global_directory',
         'get_task_status',
+        'manage_task_followup',
         'read_session_reference',
         'stop_task',
         'verify_task',
@@ -3258,7 +3259,6 @@ test('copilot-worker watcher suppresses intermediate events.jsonl mirroring whil
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });
-
 
 
 

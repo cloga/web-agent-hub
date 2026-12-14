@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const { TERMINAL_STATUSES } = require('./workOrderInbox');
+const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 
 const DEFAULT_WORK_ORDER_TIMEOUT_MS = 10 * 60 * 1000;
 const MIN_WORK_ORDER_TIMEOUT_MS = 30 * 1000;
@@ -144,6 +145,7 @@ function summarizeWorkOrder(workOrder) {
     ...(Array.isArray(workOrder.acceptanceCriteria) && workOrder.acceptanceCriteria.length > 0 ? { acceptanceCriteria: workOrder.acceptanceCriteria } : {}),
     ...(workOrder.verificationStatus ? { verificationStatus: workOrder.verificationStatus } : {}),
     ...(Number.isFinite(Number(workOrder.verificationAttempts)) ? { verificationAttempts: Number(workOrder.verificationAttempts) } : {}),
+    ...(workOrder.followupHook ? { followup: summarizeFollowupHook(workOrder.followupHook) } : {}),
     ...counts,
   };
 }
@@ -155,7 +157,8 @@ function isActiveWorkOrderForStatus(wo) {
       || ['pending_delivery', 'pending_verification', 'preparing', 'verifying', 'reworking'].includes(wo.verificationStatus)))
     || (Array.isArray(wo.appends) && wo.appends.some(
       (append) => append && [WORK_ORDER_APPEND_STATUSES.QUEUED, WORK_ORDER_APPEND_STATUSES.RUNNING].includes(append.status),
-    ));
+    ))
+    || Boolean(wo.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(wo.followupHook.status));
 }
 
 function appendResultOrdering(appends) {
@@ -208,6 +211,7 @@ function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
     pendingHumanApproval: wo.pendingHumanApproval === true,
     humanResolvedAt: wo.humanResolvedAt,
     ...(wo.continuationOf ? { continuationOf: ref(wo.continuationOf) } : {}),
+    ...(wo.followupHook ? { followup: summarizeFollowupHook(wo.followupHook) } : {}),
     ...(wo.pivotRoot ? { pivotRoot: ref(wo.pivotRoot) } : {}),
     summary: { ...summary, title, status, executionMode, acceptanceCriteriaCount: acceptanceCriteria?.length || 0 },
     appendCount: summary.appendCount,
