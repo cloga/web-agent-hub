@@ -985,7 +985,14 @@
       && ['business', 'tech', 'playful'].includes(event.newValue)) applyTheme(event.newValue);
   });
   document.addEventListener('keydown', (event) => {
-    if (embedMode && event.key === 'Escape') {
+    if (event.defaultPrevented || event.key !== 'Escape') return;
+    for (const [button, menu] of [[els.composerMoreBtn, els.composerMoreMenu], [els.smReasoningBtn, els.smReasoningMenu]]) {
+      if (menu.classList.contains('hidden')) continue;
+      event.preventDefault();
+      closeComposerMenu(button, menu, true);
+      return;
+    }
+    if (embedMode) {
       if (els.sidebar.classList.contains('open')) toggleSidebar(false);
       else notifyEmbedParent('wah:close');
     }
@@ -11158,7 +11165,7 @@
       open(event.key === 'ArrowUp');
     });
     menu.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' || (event.key === 'Tab' && event.shiftKey)) {
+      if (event.key === 'Tab' && event.shiftKey) {
         event.preventDefault();
         event.stopPropagation();
         closeComposerMenu(button, menu, true);
@@ -16532,12 +16539,6 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.defaultPrevented || e.key !== 'Escape' || document.querySelector('.azure-auth-dialog[open]')) return;
-    for (const [button, menu] of [[els.composerMoreBtn, els.composerMoreMenu], [els.smReasoningBtn, els.smReasoningMenu]]) {
-      if (menu.classList.contains('hidden')) continue;
-      e.preventDefault();
-      closeComposerMenu(button, menu, true);
-      return;
-    }
     if (!els.adminModal.classList.contains('hidden')) {
       closeAdminModal();
       return;

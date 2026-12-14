@@ -306,3 +306,49 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
     await site.close();
   }
 });
+
+test('compact composer: Escape closes an open menu before dismissing embedded chat', async () => {
+  const site = await serveLocalSite();
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 420, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6000);
+    await page.goto(site.url);
+    await page.evaluate(() => {
+      const frame = document.createElement('iframe');
+      frame.src = '/?site=synthetic';
+      frame.width = '390';
+      frame.height = '780';
+      window.embedCloses = 0;
+      window.addEventListener('message', (event) => {
+        if (event.source !== frame.contentWindow) return;
+        if (event.data?.type === 'wah:close') window.embedCloses++;
+        if (event.data?.type === 'probe:checkpoint') window.embedCheckpoint = true;
+      });
+      document.body.replaceChildren(frame);
+    });
+    const frame = page.frameLocator('iframe');
+    await frame.locator('body.embed-mode').waitFor();
+    const embed = page.frames().find((item) => item.url().endsWith('?site=synthetic'));
+    await embed.evaluate(() => {
+      window.uxFixture.embedState.site = { allowedOrigins: [location.origin] };
+    });
+    await embed.evaluate(renderLocalState, 'idle');
+    const more = frame.locator('#composer-more-btn');
+    await more.click();
+    await frame.locator('#composer-mode-status').click();
+    await page.keyboard.press('Escape');
+    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    assert.equal(await embed.evaluate(() => document.activeElement?.id), 'composer-more-btn');
+    await embed.evaluate(() => parent.postMessage({ type: 'probe:checkpoint' }, location.origin));
+    await page.waitForFunction(() => window.embedCheckpoint);
+    assert.equal(await page.evaluate(() => window.embedCloses), 0);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.embedCloses > 0);
+    assert.equal(await page.evaluate(() => window.embedCloses), 1, 'only Escape without a menu dismisses the drawer');
+  } finally {
+    if (browser) await browser.close();
+    await site.close();
+  }
+});
