@@ -325,7 +325,7 @@ function isReadOnlyWorkOrder(workOrder, execMode) {
 }
 
 function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
-  const safety = '严禁跨项目切换到其他仓库、突破宿主机已有权限或修改全局 `.gitconfig`。';
+  const safety = '严禁跨项目切换到其他仓库、突破宿主机已有权限或修改全局 `.gitconfig`；Windows 查 Git 参数统一用 `git <子命令> -h`（禁止 `git <子命令> --help` 或 `git help`，避免拉起系统浏览器）。';
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
     return `[权限边界] ${isAppend ? '沿用' : '当前为'}「只读分析」模式：仅可阅读、检索与分析，不得修改文件或执行写操作。${safety}`;
   }

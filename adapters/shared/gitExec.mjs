@@ -189,3 +189,37 @@ export function* findWindowsPythonExecutables({ env = process.env, fsImpl = fs }
   yield* findExecutables(['python.exe', 'python3.exe', 'py.exe'], remaining(dirs), options);
   if (fsImpl === fs) yield* findExecutables(['python.exe', 'python3.exe', 'py.exe'], remaining(readWindowsPath(env)), options);
 }
+
+/**
+ * Returns a cloned child environment that prevents Git for Windows from
+ * launching the system browser (HTML help) when a headless agent runs
+ * `git <subcommand> --help` or `git help <subcommand>`.
+ *
+ * Uses Git's native `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` /
+ * `GIT_CONFIG_VALUE_<n>` mechanism (command-line precedence) without mutating
+ * the parent process environment or global `.gitconfig`.
+ */
+export function headlessGitEnvironment(baseEnv = process.env, { platform = process.platform } = {}) {
+  const env = baseEnv && typeof baseEnv === 'object' ? { ...baseEnv } : {};
+  if (platform !== 'win32') return env;
+
+  const findKey = (target) => Object.keys(env).find((key) => key.toLowerCase() === target.toLowerCase());
+  const countKey = findKey('GIT_CONFIG_COUNT');
+  const rawCount = countKey ? Number(env[countKey]) : 0;
+  const count = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
+
+  for (let i = 0; i < count; i += 1) {
+    const keyName = findKey(`GIT_CONFIG_KEY_${i}`);
+    if (keyName && String(env[keyName] || '').trim().toLowerCase() === 'help.format') {
+      return env;
+    }
+  }
+
+  if (countKey && countKey !== 'GIT_CONFIG_COUNT') {
+    delete env[countKey];
+  }
+  env[`GIT_CONFIG_KEY_${count}`] = 'help.format';
+  env[`GIT_CONFIG_VALUE_${count}`] = 'man';
+  env.GIT_CONFIG_COUNT = String(count + 1);
+  return env;
+}
