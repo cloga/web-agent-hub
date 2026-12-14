@@ -103,7 +103,10 @@ export async function verifyLiveTurnTimers(evaluate) {
         }
         handleHubEvent({
           type: 'turn.tool', sessionId, turnId, hostId: 'host-0',
-          payload: { label: 'Executing', queued: false },
+          payload: { label: 'Executing', queued: false, ...(!room ? {
+            traceRevision: 1, totalCount: 1,
+            step: { ordinal: 1, revision: 1, label: 'read', status: 'running' },
+          } : {}) },
         });
         await settleRender();
         check(row === document.querySelector(room ? '[data-live-room-stream-turn-id]' : '[data-live-single-stream]'),

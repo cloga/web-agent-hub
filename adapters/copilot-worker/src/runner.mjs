@@ -18,6 +18,7 @@ import { withAbortSignal } from '../../shared/abortable.mjs';
 import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
+import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -553,7 +554,7 @@ function getToolCallId(data) {
  * and emits deltas/tools while isolating subagent events (`agentId`).
  */
 export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }) {
-  if (!ev || typeof ev !== 'object') return;
+  if (!ev || typeof ev !== 'object' || ev.checkpoint === true) return;
   const etype = String(ev.type || '');
   const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
   const agentId = String(ev.agentId || ev.agent_id || '').trim();
@@ -630,34 +631,39 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     const toolName = sanitizeRelayText(rawName, 80);
     const detail = extractToolDetail(rawName || 'tool', data.arguments);
     const label = detail ? `正在调用 ${toolName || 'tool'}：${detail}` : `正在调用 ${toolName || 'tool'}…`;
-    const id = getToolCallId(data);
+    const id = getToolCallId(data === ev ? { toolCallId: data.toolCallId, callId: data.callId } : data);
     if (id) {
       const active = state.activeTools ??= new Map();
       if (!active.has(id) && active.size >= MAX_ACTIVE_TOOLS) active.delete(active.keys().next().value);
       active.set(id, { toolName, detail, label });
     }
-    onTool(label);
+    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
+    onTool(label, { id: traceId, phase: 'start', name: toolName, at: ev.timestamp });
     if (rawName === 'task_complete' && data.arguments && data.arguments.summary) {
       state.taskCompleteSummary = String(data.arguments.summary).trim();
     }
   } else if (etype === 'tool.execution_complete') {
-    const id = getToolCallId(data);
+    const id = getToolCallId(data === ev ? { toolCallId: data.toolCallId, callId: data.callId } : data);
     const active = state.activeTools;
     const toolName = sanitizeRelayText(String(data.toolName || data.name || ''), 80) || active?.get(id)?.toolName || '';
     active?.delete(id);
     const failed = data.success === false;
+    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
+    const lifecycle = { id: traceId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success };
     if (!failed && toolName === 'report_intent') {
       const pending = active?.values().next().value;
-      onTool(pending?.label || '正在思考并规划下一步…');
-    } else if (failed || toolName) {
-      const completion = failed ? (toolName ? `${toolName} 执行失败` : '工具执行失败') : `${toolName} 完成`;
+      onTool(pending?.label || '正在思考并规划下一步…', lifecycle);
+    } else if (failed || toolName || id) {
+      const completion = failed ? (toolName ? `${toolName} 执行失败` : '工具执行失败') : `${toolName || '工具'} 完成`;
       if (active?.size) {
         const names = [...new Set(Array.from(active.values(), (tool) => tool.toolName || 'tool'))];
         const shown = names.slice(0, 3).join('、') + (names.length > 3 ? '…' : '');
-        onTool(`${completion}（其余 ${active.size} 项仍在运行：${shown}）…`);
+        onTool(`${completion}（其余 ${active.size} 项仍在运行：${shown}）…`, lifecycle);
       } else {
-        onTool(`${completion}，${failed ? '正在调整方案' : '正在分析结果'}…`);
+        onTool(`${completion}，${failed ? '正在调整方案' : '正在分析结果'}…`, lifecycle);
       }
+    } else {
+      onTool('工具执行结束，正在分析结果…', lifecycle);
     }
   } else if (etype === 'session.task_complete') {
     const summary = String(data.summary || '').trim();
@@ -936,6 +942,7 @@ export function createCopilotRunner({
     let acceptingPromptOutput = false;
     let sawToolSinceLastText = false;
     let lastAcpThoughtHintAt = 0;
+    const acpToolNames = new Map();
 
     if (typeof onTool === 'function') onTool('正在启动 Copilot CLI…');
 
@@ -1034,9 +1041,18 @@ export function createCopilotRunner({
           const title = sanitizeRelayText(u.title || u.kind || '工具', 120);
           const status = String(u.status || '').toLowerCase();
           if (title) {
-            if (status === 'completed') onTool(`${title} 完成，正在分析结果…`);
-            else if (status === 'failed') onTool(`${title} 执行失败，正在调整…`);
-            else onTool(`正在调用 ${title}…`);
+            const id = getToolCallId({ toolCallId: u.toolCallId });
+            const candidate = u.kind === 'think' ? 'report_intent' : u.name || u.kind;
+            const name = typeof candidate === 'string' && /^[\w.:-]{1,80}$/.test(candidate)
+              ? candidate : acpToolNames.get(id);
+            if (id && name && (acpToolNames.has(id) || acpToolNames.size < TOOL_TRACE_ID_LIMIT)) acpToolNames.set(id, name);
+            const terminal = status === 'completed' || status === 'failed';
+            const lifecycle = terminal || status === 'in_progress'
+              ? { id, phase: terminal ? 'finish' : 'start', name,
+                ...(terminal ? { success: status === 'completed' } : {}) } : undefined;
+            if (status === 'completed') onTool(`${title} 完成，正在分析结果…`, lifecycle);
+            else if (status === 'failed') onTool(`${title} 执行失败，正在调整…`, lifecycle);
+            else onTool(`正在调用 ${title}…`, lifecycle);
           }
         }
       }

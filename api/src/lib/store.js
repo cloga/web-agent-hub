@@ -1279,6 +1279,7 @@ class MemoryStore {
         ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
         : {}),
       ...(message.role === 'system' && message.hidden === true ? { hidden: true } : {}),
+      ...(Number.isSafeInteger(message.toolCallCount) ? { toolCallCount: message.toolCallCount } : {}),
       ...(message.reasoningMeta && typeof message.reasoningMeta === 'object' && !Array.isArray(message.reasoningMeta)
         ? { reasoningMeta: message.reasoningMeta }
         : {}),
@@ -2951,6 +2952,7 @@ class AzureStorageStore {
         ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
         : {}),
       ...(hidden ? { hidden: true } : {}),
+      ...(Number.isSafeInteger(message.toolCallCount) ? { toolCallCount: message.toolCallCount } : {}),
       ...(message.reasoningMeta && typeof message.reasoningMeta === 'object' && !Array.isArray(message.reasoningMeta)
         ? { reasoningMeta: message.reasoningMeta }
         : {}),

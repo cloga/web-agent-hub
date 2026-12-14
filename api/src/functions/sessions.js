@@ -1230,6 +1230,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     attachments: Array.isArray(body.attachments) ? body.attachments : [],
     artifacts: Array.isArray(body.artifacts) ? body.artifacts : [],
     toolEvents: Array.isArray(body.toolEvents) ? body.toolEvents : [],
+    ...(body.role === 'assistant' && Number.isSafeInteger(body.toolCallCount)
+      && body.toolCallCount >= 0 && body.toolCallCount <= 4096 ? { toolCallCount: body.toolCallCount } : {}),
     ...(durationMs !== null ? { durationMs } : {}),
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
     ...(failurePhase ? { failurePhase } : {}),

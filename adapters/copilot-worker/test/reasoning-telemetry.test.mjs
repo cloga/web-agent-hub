@@ -91,11 +91,13 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   };
 
   const runner = {
-    async runTurn({ hubTools = [], onDelta }) {
+    async runTurn({ hubTools = [], onDelta, onTool }) {
       const askTool = hubTools.find((t) => t.name === 'ask_agents');
       const dispatchTool = hubTools.find((t) => t.name === 'dispatch_task');
       assert.ok(dispatchTool.parameters.properties.reasoningEffort, 'dispatch_task schema should expose reasoningEffort');
+      onTool('Calling ask_agents', { id: 'ask-1', phase: 'start', name: 'ask_agents' });
       await askTool.execute({ targets: ['h2'], question: '分析日志' });
+      onTool('Calling dispatch_task', { id: 'dispatch-1', phase: 'start', name: 'dispatch_task' });
       await dispatchTool.execute({
         targetHostId: 'h2',
         prompt: '修复 ACL 漏洞',
@@ -108,7 +110,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
         telemetry: {
           ttftMs: 420,
           durationMs: 1500,
-          toolCalls: 2,
+          toolCalls: 99,
           toolFailures: 0,
           requestedEffort: 'high',
           effectiveEffort: 'high',
@@ -131,8 +133,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
     published.push({ sessionId, type, turnId, payload });
   };
 
-  const abortController = new AbortController();
-  await bridge._executeTurn({
+  await bridge._runTurn({
     sessionId: 'sm-1',
     turnId: 't-1',
     payload: {
@@ -143,7 +144,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
       sourceMessageId: 'u-1',
       member: { memberId: 'm1', role: 'owner', workspaceKey: 'owner' },
     },
-  }, { startedAt: Date.now(), text: '', steeredTurnIds: [] }, abortController);
+  });
 
   assert.equal(dispatchedWorkOrderBody.reasoningEffort, 'high');
   assert.equal(persisted.length, 1);
@@ -161,5 +162,6 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
 
   const doneEvt = published.find((e) => e.type === 'turn.done');
   assert.ok(doneEvt?.payload?.turnTelemetry, 'turn.done must include turnTelemetry');
+  assert.equal(doneEvt.payload.totalCount, persisted[0].toolCallCount);
   assert.equal(doneEvt.payload.turnTelemetry.delegatedMaxEffort, 'xhigh');
 });
