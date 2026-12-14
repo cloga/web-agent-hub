@@ -46,7 +46,7 @@ const {
   readWorkOrderContinuation,
   loadBoundedPivotRoot,
   isWorkOrderTimeout,
-  superMasterRunnerPayload, advanceHostWatermark, runnerEpoch, isOrdinarySuperMaster,
+  superMasterRunnerPayload, advanceHostWatermark, runnerEpoch, isOrdinarySuperMaster, isInteractiveSuperMasterSession,
   selectSuperMasterHost,
   resolveReadonlyCapability,
 } = require('../lib/superMaster');
@@ -2243,6 +2243,13 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   if (body.deliveryMode === 'queue') {
     return require('./sessionQueue').enqueueSessionTurn(request, body);
   }
+  if (isInteractiveSuperMasterSession(session) && String(body.deliveryMode || '').toLowerCase() === 'steer') {
+    return require('./sessionQueue').enqueueSessionTurn(request, {
+      ...body,
+      clientItemId: body.clientItemId ?? crypto.randomUUID(),
+      replyTo: body.replyToMessageId ? { messageId: sanitizeId(body.replyToMessageId) } : null,
+    });
+  }
   if (session.isSuperMaster) {
     return submitTurnForMember(store, session, member, body, { queueIngress: true });
   }
@@ -2874,6 +2881,8 @@ async function submitDirectTurn({
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,
         ...superMasterRunnerPayload(session),
+        ...(isInteractiveSuperMasterSession(session)
+          ? { turnProfile: 'super_master_interactive' } : {}),
         reportFailureToHub: true,
         sourceMessageId: userMessage.messageId,
         superMasterSystemPrompt,
@@ -4310,7 +4319,10 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     if (predHook.successorWorkOrder?.roomId && predHook.successorWorkOrder?.workOrderId) {
       const existingSucc = await store.getWorkOrder(predHook.successorWorkOrder.roomId, predHook.successorWorkOrder.workOrderId);
       if (existingSucc) {
-        return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { workOrder: existingSucc, deduplicated: true } };
+        return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
+          workOrder: existingSucc, deduplicated: true,
+          followupDisposition: { followupId: predHook.followupId, status: predHook.status },
+        } };
       }
       return { status: 409, jsonBody: { code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up already linked to a successor work order.' } };
     }
@@ -4978,19 +4990,25 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       }
     }
   }
+  let followupDisposition;
   if (followupSource && followupSourceRef) {
-    await disposeWorkOrderFollowup(store, followupSourceRef.roomId, followupSourceRef.workOrderId, {
+    const disposed = await disposeWorkOrderFollowup(store, followupSourceRef.roomId, followupSourceRef.workOrderId, {
       disposition: 'dispatched_successor',
+      expectedFollowupId: followupSourceRef.followupId,
       successorWorkOrder: { roomId: sessionId, workOrderId: workOrder.workOrderId },
       prMergedEvidence: followupSourceRef.prMergedEvidence,
       note: `Linked successor work order ${workOrder.workOrderId}.`,
     });
+    followupDisposition = {
+      followupId: followupSourceRef.followupId,
+      status: disposed.ok ? disposed.followup.status : 'unconfirmed',
+    };
   }
 
   return {
     status: 201,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { workOrder, ...(noticeMessage ? { noticeMessage } : {}) },
+    jsonBody: { workOrder, ...(noticeMessage ? { noticeMessage } : {}), ...(followupDisposition ? { followupDisposition } : {}) },
   };
 }
 

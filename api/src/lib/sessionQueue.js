@@ -5,6 +5,8 @@ const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
+const { isInteractiveSuperMasterSession } = require('./superMaster');
+const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 
 const MAX_QUEUE_ITEMS = 20;
 const EDIT_TTL_MS = 45000;
@@ -181,6 +183,10 @@ function createQueueService({
       const now = new Date().toISOString();
       let patch = {};
       if (method === 'POST') {
+        const interactiveSuperMaster = isInteractiveSuperMasterSession(latest);
+        if (interactiveSuperMaster && latest.memberId !== member.memberId) {
+          throw new QueueError(403, 'Only the Super Master owner may send this session.');
+        }
         const key = String(body.clientItemId || '');
         if (!key || key.length > 100) throw new QueueError(400, 'clientItemId is required (maximum 100 characters).');
         const receipts = latest.queueReceipts || [];
@@ -201,11 +207,16 @@ function createQueueService({
         if (body.executionMode !== undefined && !EXECUTION_MODES.includes(body.executionMode)) {
           throw new QueueError(400, 'Invalid execution mode.');
         }
+        const reasoningEffort = interactiveSuperMaster ? String(body.reasoningEffort ?? '').trim().toLowerCase() : '';
+        if (reasoningEffort && !SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
+          throw new QueueError(400, 'Invalid Super Master reasoning effort.');
+        }
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments,
           replyTo: body.replyTo || null, model: String(body.model || '').slice(0, 100),
           ...(pageContext ? { pageContext } : {}),
           ...(body.executionMode ? { executionMode: body.executionMode } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
           clientItemId: key, createdBy: member.memberId, createdAt: now, updatedAt: now,
         });
         patch = {

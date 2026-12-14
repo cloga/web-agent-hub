@@ -20,6 +20,7 @@ const {
   STALE_ACTIVE_TURN_TTL_MS,
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
 
 const GLOBAL_BLOB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const STALE_OUTBOX_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -643,6 +644,17 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
       };
     }
     if (method === 'STEER') {
+      if (isInteractiveSuperMasterSession(session)) {
+        if (session.memberId !== member.memberId) throw new QueueError(403, 'Only the Super Master owner may send this session.');
+        if (!session.queuedTurns?.some((item) => item.id === itemId)) throw new QueueError(404, 'Queued message not found.');
+        await service.drain(sessionId);
+        const snapshot = queueSnapshot(await store.getSession(sessionId));
+        return {
+          status: 202,
+          headers: { 'Cache-Control': 'no-store' },
+          jsonBody: { ...snapshot, queued: snapshot.queuedTurns.some((item) => item.id === itemId) },
+        };
+      }
       const response = await service.drain(sessionId, { steerItemId: itemId, member });
       if (!response) throw new QueueError(409, 'Queue is being edited or dispatched in another window.');
       return {

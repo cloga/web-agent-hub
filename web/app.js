@@ -497,6 +497,7 @@
     liveStreamPendingTargets: new Map(),
     pendingAttachments: [],
     pendingReplyTo: null,
+    pendingComposerSteer: null,
     streamingTurnId: null,
     streamingText: '',
     streamingTool: '',
@@ -11636,7 +11637,10 @@
     function steerButton(item, idx, label) {
       const btn = button(label, `立即插队第 ${idx + 1} 条`, async () => {
         try {
-          await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
+          const result = await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
+          if (result.queued && state.activeSessionId === item.sessionId) {
+            showTurnRailPreview('Super Master', '消息保留在原队列位置，将按顺序执行。', 4000);
+          }
           await refreshQueue(item.sessionId);
           if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
         } catch (err) { alert(`插队发送失败：${err.message}`); }
@@ -16244,6 +16248,7 @@
   }
 
   els.promptInput.addEventListener('input', () => {
+    if (state.pendingComposerSteer?.sessionId === state.activeSessionId) state.pendingComposerSteer = null;
     autoResizePrompt();
     saveDraft(state.activeSessionId, els.promptInput.value);
     syncComposerActionButtons();
@@ -17830,6 +17835,7 @@
     deliveryMode = 'normal',
     executionModeOverride = '',
     replyTo = null,
+    retrySteerBody = null,
   }) {
     if (state.sendingTurn) return;
     state.sendingTurn = true;
@@ -17857,6 +17863,7 @@
     if (els.steerBtn) els.steerBtn.disabled = true;
     let createdFreshSessionId = '';
     let targetSessionId = '';
+    let queuedSteerBody = null;
     try {
       if (!state.activeSessionId) {
         await createNewSession();
@@ -17872,23 +17879,55 @@
       const turnReasoningOverride = (activeForTurn && activeForTurn.isSuperMaster && smPanelState.turnReasoningOverride)
         ? smPanelState.turnReasoningOverride
         : '';
-      const data = await api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
-        method: 'POST',
-        body: JSON.stringify({
-          prompt,
-          ...(pageContext ? { pageContext } : {}),
-          attachments,
-          ...(replyToMessageId ? { replyToMessageId } : {}),
-          model: state.selectedModel || undefined,
-          executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
-          deliveryMode,
-          ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
-        }),
-      });
-      if (turnReasoningOverride) {
+      const body = retrySteerBody || {
+        prompt,
+        ...(pageContext ? { pageContext } : {}),
+        attachments,
+        ...(replyToMessageId ? { replyToMessageId } : {}),
+        model: state.selectedModel || undefined,
+        executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
+        deliveryMode,
+        ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
+      };
+      if (retrySteerBody || (deliveryMode === 'steer' && activeForTurn?.isSuperMaster
+        && !isRoomSession(activeForTurn) && !activeForTurn.hidden && !activeForTurn.archivedAt
+        && !activeForTurn.rolloverTargetId && !activeForTurn.workOrderId && !activeForTurn.targetWorkOrderId
+        && (!activeForTurn.sessionRole || activeForTurn.sessionRole === 'super_master'))) {
+        queuedSteerBody = body;
+      }
+      const send = async (payload) => {
+        const result = await api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        if (queuedSteerBody) {
+          const acknowledged = result?.queued
+            ? result.queued === true && QueueManager.isQueueSnapshot(result, targetSessionId)
+            : typeof result?.turnId === 'string' && result.turnId
+              && typeof result.message?.messageId === 'string' && result.message.messageId;
+          if (!acknowledged) throw new Error('未收到有效的提交回执，请用原草稿重试。');
+        }
+        return result;
+      };
+      const data = await (queuedSteerBody
+        ? serverQueue.append(targetSessionId, queuedSteerBody, send)
+        : send(body));
+      if (queuedSteerBody && state.pendingComposerSteer?.sessionId === targetSessionId) {
+        state.pendingComposerSteer = null;
+      }
+      if (body.reasoningEffort && smPanelState.turnReasoningOverride === body.reasoningEffort) {
         smPanelState.turnReasoningOverride = '';
         els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
         renderSuperMasterReasoningPicker();
+      }
+      if (data.queued) {
+        serverQueue.accept(data, targetSessionId);
+        if (state.activeSessionId === targetSessionId) {
+          state.messages = state.messages.filter((message) => message.messageId !== optimisticId);
+          renderMessages();
+          showTurnRailPreview('Super Master', '消息已加入队列，将按顺序执行。', 4000);
+        }
+        return;
       }
       if (data.session && data.session.isSuperMaster) {
         rememberSuperMasterTransition(data.session, data.previousSession);
@@ -17990,6 +18029,12 @@
       }
     } catch (err) {
       const isTargetActive = !targetSessionId || state.activeSessionId === targetSessionId;
+      if (queuedSteerBody) {
+        const clientItemId = serverQueue.pendingAppendId(targetSessionId, queuedSteerBody);
+        state.pendingComposerSteer = clientItemId
+          ? { sessionId: targetSessionId, body: { ...queuedSteerBody, clientItemId } }
+          : null;
+      }
       if (isTargetActive) {
         const optIdx = state.messages.findIndex((m) => m.messageId === optimisticId);
         if (optIdx >= 0) state.messages.splice(optIdx, 1);
@@ -18083,9 +18128,21 @@
     } catch (err) { alert(`加入队列失败，输入内容已保留，请重试：${err.message}`); }
   }
 
-  els.composerForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    if (state.activeSessionId && (state.streamingTurnId || state.sendingTurn
+  async function submitComposerDraft(deliveryMode) {
+    let retrySteerBody = null;
+    const retry = state.pendingComposerSteer;
+    if (retry && retry.sessionId === state.activeSessionId) {
+      const body = retry.body;
+      if (body.prompt === els.promptInput.value.trim()
+        && (body.replyToMessageId || '') === (state.pendingReplyTo?.messageId || '')
+        && JSON.stringify(body.attachments) === JSON.stringify(state.pendingAttachments)) {
+        if (state.sendingTurn || isReadonlyWatchSession(getActiveSession())) return;
+        retrySteerBody = body;
+      } else {
+        state.pendingComposerSteer = null;
+      }
+    }
+    if (!retrySteerBody && deliveryMode === 'normal' && state.activeSessionId && (state.streamingTurnId || state.sendingTurn
       || state.queuedTurns.some((item) => item.sessionId === state.activeSessionId))) {
       await enqueueComposerDraft();
       return;
@@ -18093,15 +18150,16 @@
     const draft = consumeComposerDraft();
     if (!draft) return;
 
-    await dispatchTurn({ ...draft, deliveryMode: 'normal' });
+    await dispatchTurn({ ...draft, deliveryMode: retrySteerBody ? 'steer' : deliveryMode, retrySteerBody });
+  }
+
+  els.composerForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await submitComposerDraft('normal');
   });
 
   if (els.steerBtn) {
-    els.steerBtn.addEventListener('click', async () => {
-      const draft = consumeComposerDraft();
-      if (!draft) return;
-      await dispatchTurn({ ...draft, deliveryMode: 'steer' });
-    });
+    els.steerBtn.addEventListener('click', () => submitComposerDraft('steer'));
   }
 
   els.stopBtn.addEventListener('click', async () => {

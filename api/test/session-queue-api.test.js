@@ -12,6 +12,7 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const { signSessionToken } = require('../src/lib/auth');
 const { handleSessionQueue, recoverHostQueues, drainSessionQueue } = require('../src/functions/sessionQueue');
 const { handleSubmitTurn, submitTurnForMember, dispatchTurnStartReliably, handlePostMessage, handleAppendMessage, handleListMessages, handleStopSession } = require('../src/functions/sessions');
+const { handleCreateWorkOrder, handleGetWorkOrderFollowup } = require('../src/functions/sessions');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { handleAckPendingTurn, handleListPendingTurns, handleHostHeartbeat } = require('../src/functions/hosts');
 Module._load = originalLoad;
@@ -58,6 +59,89 @@ test('queue endpoints enforce authentication, session ACL, host rejection and ma
   assert.equal((await handleSessionQueue(request({ body: [] }))).status, 400);
   assert.equal((await handleSessionQueue(request({ body: { prompt: 'a' } }))).status, 400);
 });
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: only human Super Master send and queue envelopes carry the interactive budget`, async (t) => {
+    const { store, events } = await fixture(t, adapterType);
+    const starts = () => events.filter((event) => event.type === 'turn.start');
+    const send = (body) => handleSubmitTurn(request({ body }));
+    const finish = (event) => handleAppendMessage(request({ host: 'home-pc', body: { turnId: event.turnId, content: 'Done' } }));
+    assert.equal((await send({ prompt: 'Ordinary', turnProfile: 'super_master_interactive' })).status, 202);
+    assert.equal(starts().at(-1).payload.turnProfile, undefined);
+    assert.equal((await finish(starts().at(-1))).status, 201);
+
+    await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+    assert.equal((await send({ prompt: 'A', turnProfile: 'untrusted' })).status, 202);
+    const a = starts().at(-1);
+    assert.equal(a.payload.turnProfile, 'super_master_interactive');
+    assert.equal((await handleSessionQueue(request({ body: { prompt: 'B', clientItemId: 'b' } }))).status, 201);
+    const steerInput = { prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', reasoningEffort: 'high' };
+    await send(steerInput); // The write committed, but the client did not see its response.
+    const steer = await send(steerInput);
+    assert.equal(steer.status, 202);
+    assert.equal(steer.jsonBody.queued, true);
+    const session = await store.getSession('s');
+    assert.deepEqual(session.queuedTurns.map((item) => item.prompt), ['B', 'C']);
+    assert.deepEqual(Object.keys(session.queueActiveTurns), [a.turnId]);
+    const queuedSteer = await handleSessionQueue(request({ itemId: session.queuedTurns[1].id }), { operation: 'STEER' });
+    assert.equal(queuedSteer.status, 202);
+    assert.deepEqual(queuedSteer.jsonBody.queuedTurns.map((item) => item.prompt), ['B', 'C']);
+    assert.equal(starts().length, 2);
+
+    await store.upsertHost({
+      hostId: 'researcher', adapterType, lastSeen: new Date().toISOString(),
+      workspaceTree: [{ workspaceId: 'fixture', path: '/tmp/wah-research-fixture', git: { repo: 'sample/research' } }],
+    });
+    const handedOff = await handleCreateWorkOrder(request({ host: 'home-pc', body: {
+      targetHostId: 'researcher', projectRepo: 'sample/research', taskType: 'research', executionMode: 'readonly',
+      prompt: 'Investigate the synthetic fixture', sourceMessageId: a.payload.sourceMessageId, superMasterSessionId: 's',
+      followup: { precondition: { kind: 'terminal' }, nextGoal: 'Report the evidence' },
+    } }));
+    assert.equal(handedOff.status, 201, JSON.stringify(handedOff.jsonBody));
+    const orderId = handedOff.jsonBody.workOrder.workOrderId;
+    const readback = await handleGetWorkOrderFollowup({
+      ...request(), params: { sessionId: 's', workOrderId: orderId },
+    });
+    assert.equal(readback.jsonBody.receipt.persisted, true);
+    const workerStart = starts().at(-1);
+    assert.equal(workerStart.hostId, 'researcher');
+    assert.equal(workerStart.payload.turnProfile, undefined);
+
+    assert.equal((await finish(a)).status, 201);
+    const b = starts().at(-1);
+    await recoverHostQueues(store, 'home-pc', { idle: true });
+    assert.equal(b.payload.turnProfile, 'super_master_interactive');
+    assert.match(b.payload.prompt, /\n?B$/);
+    assert.equal((await finish(b)).status, 201);
+    const c = starts().at(-1);
+    assert.equal(c.payload.turnProfile, 'super_master_interactive');
+    assert.equal(c.payload.deliveryMode, 'normal');
+    assert.equal(c.payload.reasoningEffort, 'high');
+    assert.equal((await store.getSession('s')).queueActiveTurns[c.turnId].parentTurnIds, undefined);
+    assert.match(c.payload.prompt, /\n?C$/);
+    assert.equal((await finish(c)).status, 201);
+    assert.equal(starts().length, 5);
+    assert.equal(new Set(starts().map((event) => event.turnId)).size, 5);
+    assert.equal((await store.getWorkOrder('s', orderId)).status, 'running');
+
+    assert.equal((await send({ prompt: 'Standalone steer', deliveryMode: 'steer' })).status, 202);
+    assert.equal(starts().at(-1).payload.turnProfile, 'super_master_interactive');
+    assert.equal((await finish(starts().at(-1))).status, 201);
+
+    await store.updateSession('s', { archivedAt: new Date().toISOString() });
+    const archived = await send({ prompt: 'Do not queue into history', deliveryMode: 'steer' });
+    assert.equal(archived.status, 409);
+    assert.equal(archived.jsonBody.code, 'SUPER_MASTER_ARCHIVED');
+    assert.deepEqual((await store.getSession('s')).queuedTurns, []);
+    await store.updateSession('s', { archivedAt: '' });
+
+    for (const role of ['super_master_verifier', 'super_master_lead_triage']) {
+      await store.updateSession('s', { sessionRole: role });
+      assert.equal((await send({ prompt: 'Internal', turnProfile: 'super_master_interactive' })).status, 403);
+    }
+    assert.equal(starts().length, 6);
+  });
+}
 
 test('imported ungrouped DSH sessions continue without a workspace-tree entry and still honor ACL', async (t) => {
   const { store, events } = await fixture(t);

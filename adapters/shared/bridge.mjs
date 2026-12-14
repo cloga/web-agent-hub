@@ -29,6 +29,7 @@ import {
 } from './attachments.mjs';
 
 import { ToolTrace } from './tool-trace.mjs';
+import { createInteractiveWrap } from './interactive-wrap.mjs';
 
 const TOOL_SUMMARY_LIMIT = 160;
 
@@ -56,6 +57,11 @@ export function buildPeerMessagePrompt({ fromSessionId = '', fromSessionTitle = 
   ].join('\n');
 }
 
+function isInteractiveSuperMaster(payload) {
+  return payload?.turnProfile === 'super_master_interactive' && payload.isSuperMaster && payload.sourceMessageId
+    && (!payload.sessionRole || payload.sessionRole === 'super_master') && !payload.isPeerMessage;
+}
+
 export function resolveTurnQueueKey(sessionId, participantId) {
   const pid = participantId ? String(participantId).trim().slice(0, 80) : '';
   return pid ? `${sessionId}#p:${pid}` : sessionId;
@@ -70,7 +76,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.82',
+    version = '0.2.83',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -1929,7 +1935,7 @@ export class WebAgentHubBridge {
         const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
         const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
         const running = this.activeSessionTurns.get(queueKey);
-        if (running && deliveryMode === 'steer') {
+        if (running && deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
           const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, env.sessionId, env.turnId);
           if (this.activeSessionTurns.get(queueKey) !== running) return;
           const steerPrompt = annotateGitHubPrompt(annotateAzurePrompt(String((env.payload && env.payload.prompt) || '').trim(), env.payload?.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
@@ -2102,7 +2108,8 @@ export class WebAgentHubBridge {
       }
 
       if (running) {
-        if (deliveryMode === 'steer') {
+        // Neither runner guarantees same-turn delivery for these prompts.
+        if (deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
           const originalRunning = running;
           const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, sid, env.turnId);
           running = this.activeSessionTurns.get(queueKey);
@@ -4240,11 +4247,12 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
-    failurePhase = '', zeroSideEffect,
+    failurePhase = '', zeroSideEffect, handoffStatus = '',
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
-    const warning = `⚠️ ${safeMsg}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`;
+    const warning = [`⚠️ ${safeMsg}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`, handoffStatus]
+      .filter(Boolean).join('\n\n');
     const suffix = `\n\n---\n${warning}`;
     let tail = progress.slice(-Math.max(0, 1800 - suffix.length));
     // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
@@ -4427,6 +4435,7 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
     };
+    let interactiveWrap;
 
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
@@ -4537,6 +4546,11 @@ export class WebAgentHubBridge {
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
+      if (isInteractiveSuperMaster(payload)) {
+        interactiveWrap = createInteractiveWrap({
+          turnId, signal: abortController.signal, onRequest: emitTool,
+        });
+      }
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
@@ -4562,7 +4576,8 @@ export class WebAgentHubBridge {
         member,
         workspaceDir,
         signal: abortController.signal,
-        hubTools,
+        hubTools: interactiveWrap ? hubTools.map(interactiveWrap.wrapTool) : hubTools,
+        ...(interactiveWrap ? { interactiveWrap } : {}),
         sendPeerMessage: ({ targetSessionId, text: peerText, replyToMessageId = '' }) => {
           const cleanTarget = String(targetSessionId || '').trim();
           const effectiveReplyTo = replyToMessageId
@@ -4630,12 +4645,16 @@ export class WebAgentHubBridge {
         },
       });
 
+      interactiveWrap?.stop();
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
       if (abortController.signal.aborted) throw new Error('Turn cancelled before completion.');
       touchActivity();
-      const finalText = (result && result.text) || fullText || '(已完成)';
+      const finalText = [
+        result?.text || fullText || (interactiveWrap?.requested ? '未取得可确认的调查结论。' : '(已完成)'),
+        interactiveWrap?.handoffStatus,
+      ].filter(Boolean).join('\n\n');
       const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
       const newlyGenerated = collectNewDeliverables(workspaceDir, beforeDeliverables);
       const referencedFiles = extractReferencedDeliverables(finalText, workspaceDir);
@@ -4730,6 +4749,7 @@ export class WebAgentHubBridge {
         modelConfirmed,
       });
     } catch (err) {
+      interactiveWrap?.stop();
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
       const msg = err && err.message ? err.message : '执行失败';
@@ -4761,6 +4781,7 @@ export class WebAgentHubBridge {
           durationMs,
           failurePhase,
           zeroSideEffect,
+          handoffStatus: interactiveWrap?.handoffStatus,
         });
       }
     } finally {

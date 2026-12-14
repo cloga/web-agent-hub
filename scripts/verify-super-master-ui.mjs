@@ -223,6 +223,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     const archived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: 'sm-ui-new' };
     const next = { ...old, sessionId: 'sm-ui-new', previousSessionId: old.sessionId, hostId: 'host-1',
       superMasterRetiredTurns: [{ hostId: 'host-0', turnId: 'ui-auto-turn' }] };
+    let steerSession;
     const compacted = { ...old, runnerEpoch: 2 };
     const compactMessage = { messageId: 'compact-ui', role: 'system', content: 'Compacted in place',
       compactMeta: { runnerEpoch: 2 } };
@@ -230,8 +231,11 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     const pageRequests = [];
     let historyBarrier = null;
     let tail = 240;
+    let persistedSteerKey;
+    let steerRequests = 0;
+    let truncateSteerResponse = false;
     const restore = app.setSuperMasterTestHooks({
-      api: async (path, options) => {
+      api: async (path, options, originalApi) => {
         if (path === '/api/super-master/policy') return {};
         if (path.startsWith('/api/sessions/sm-ui-old/messages?')) {
           const query = new URL(path, location.origin).searchParams;
@@ -251,6 +255,31 @@ export async function verifySuperMasterUi(evaluate, viewport) {
           return { session: compacted, previousSession: old, notice: 'Context compacted', message: compactMessage };
         }
         if (path.endsWith('/turns')) {
+          if (mode === 'queued-steer') {
+            steerRequests++;
+            const body = JSON.parse(options.body);
+            check(body.deliveryMode === 'steer', 'steer uses the ordinary turn endpoint');
+            check(body.clientItemId, 'steer carries an idempotency key');
+            if (!persistedSteerKey) {
+              persistedSteerKey = body.clientItemId;
+              if (truncateSteerResponse) {
+                const fetchBefore = window.fetch;
+                window.fetch = async () => new Response(new ReadableStream({
+                  start(controller) { controller.error(new Error('Connection lost after HTTP 202 headers')); },
+                }), { status: 202 });
+                try { return await originalApi(path, options); }
+                finally { window.fetch = fetchBefore; }
+              }
+              throw new Error('Connection lost after the queue write');
+            }
+            check(body.clientItemId === persistedSteerKey, 'retry uses the original committed queue identity');
+            const snapshot = { sessionId: steerSession.sessionId, queueVersion: 1, queuedTurns: [
+              { id: 'existing', prompt: 'Earlier queued instruction' },
+              { id: 'steered', prompt: 'Queue behind the earlier instruction' },
+            ] };
+            app.serverQueue.accept(snapshot);
+            return { ...snapshot, queued: true };
+          }
           turnEntered = true;
           if (mode === 'auto-defer') await new Promise((resolve) => { release = resolve; });
           return {
@@ -407,8 +436,43 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       await app.openSuperMasterPolicyModal();
       history.value = 'sm-ui-history'; history.dispatchEvent(new Event('change'));
       check(selected === 'sm-ui-history', 'history selector opens the legacy archived session');
-      state.sessions = [old]; state.activeSessionId = old.sessionId; state.messages = [];
-      state.queuedTurns = []; input.value = '';
+      mode = 'queued-steer';
+      const savedAlert = window.alert;
+      const originalAppend = app.serverQueue.append;
+      try {
+        window.alert = () => {};
+        app.serverQueue.append = (...args) => {
+          check(args[2], 'restored steer must not use a new queue append');
+          return originalAppend(...args);
+        };
+        for (const stillStreaming of [true, false]) {
+          steerSession = { ...old, sessionId: 'sm-ui-steer-' + Math.random().toString(36).slice(2) };
+          state.sessions = [steerSession]; state.activeSessionId = steerSession.sessionId; state.messages = [];
+          state.queuedTurns = []; input.value = '';
+          state.sessionStreams.set(steerSession.sessionId, { turnId: 'running', text: 'Current answer', tool: 'Investigating', tools: [] });
+          state.streamingTurnId = 'running';
+          truncateSteerResponse = !stillStreaming;
+          persistedSteerKey = undefined;
+          steerRequests = 0;
+          await app.dispatchTurn({ prompt: 'Queue behind the earlier instruction', deliveryMode: 'steer' });
+          check(input.value === 'Queue behind the earlier instruction', 'lost queue response restores the draft');
+          if (!stillStreaming) {
+            state.sessionStreams.delete(steerSession.sessionId);
+            state.streamingTurnId = null;
+          }
+          document.getElementById('composer-form').dispatchEvent(new Event('submit', { cancelable: true }));
+          for (let i = 0; state.sendingTurn && i < 10; i++) await Promise.resolve();
+          check(steerRequests === 2 && state.queuedTurns.map((item) => item.id).join(',') === 'existing,steered',
+            'Send retries the original steer in FIFO, even after the active turn ends');
+          check(state.messages.length === 0 && (!stillStreaming || state.sessionStreams.get(steerSession.sessionId)?.tool === 'Investigating'),
+            'queue acceptance does not fabricate a user message or injected steer progress');
+        }
+      } finally {
+        window.alert = savedAlert;
+        app.serverQueue.append = originalAppend;
+      }
+      state.sessionStreams.clear(); state.streamingTurnId = null; state.queuedTurns = [];
+      state.sessions = [old]; state.activeSessionId = old.sessionId;
       mode = 'auto-defer';
       const sending = app.dispatchTurn({ prompt: 'Automatic phase instruction' });
       for (let i = 0; !turnEntered && i < 10; i++) await Promise.resolve();

@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import os from 'node:os';
 import { createCopilotRunner } from '../src/runner.mjs';
+import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
 
 const options = {
   copilotBin: 'copilot',
@@ -217,6 +218,88 @@ test('SDK soft reminder can be disabled and cleans up on early completion', asyn
   await run.tick(1000);
   assert.equal(run.sends.length, 0);
   assert.equal(run.aborts, 0);
+});
+
+test('cancelling an SDK interactive turn just before its soft deadline clears the request', async (t) => {
+  const controller = new AbortController();
+  const requests = [];
+  const interactiveWrap = createInteractiveWrap({
+    turnId: 'interactive', signal: controller.signal, onRequest: (label) => requests.push(label),
+  });
+  const run = await sdkTurn(t, { turnTimeoutMs: 200000, maxTurnTimeoutMs: 300000, idleTimeoutMs: 0 }, {
+    turnId: 'interactive', signal: controller.signal, interactiveWrap,
+  });
+  await run.tick(149999);
+  assert.equal(requests.length, 0);
+  assert.equal(run.sends.length, 0, 'interactive turns do not inherit the coding reminder');
+  controller.abort();
+  assert.ok((await run.result).error);
+  await run.tick(1);
+  assert.equal(requests.length, 0);
+  assert.equal(run.sends.length, 0);
+});
+
+for (const persisted of [true, false]) {
+  test(`soft wrap reports ${persisted ? 'a persisted' : 'an unconfirmed'} reuse receipt without retrying`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const wrap = createInteractiveWrap({ turnId: 'reuse', signal: new AbortController().signal, onRequest() {} });
+    const seen = [];
+    const register = wrap.wrapTool({
+      name: 'manage_task_followup',
+      async execute(args) {
+        seen.push(args);
+        return { ok: true, receipt: { registered: true, persisted, followupId: 'fu_reuse', status: 'registered' } };
+      },
+    });
+    wrap.start();
+    t.mock.timers.tick(150000);
+    await assert.rejects(register.execute({ action: 'get', workOrderId: 'existing' }), /150 seconds/);
+    const args = { action: 'register', workOrderId: 'existing', nextGoal: 'Report the evidence' };
+    await register.execute(args);
+    assert.match(wrap.handoffStatus, persisted ? /回执：fu_reuse/ : /未确认持久交接回执/);
+    await assert.rejects(register.execute(args), /150 seconds/);
+    assert.deepEqual(seen, [args]);
+    wrap.stop();
+  });
+}
+
+test('soft wrap distinguishes cancelled, blocked and consumed receipts from another active handoff', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({ turnId: 'cancel-receipt', signal: new AbortController().signal, onRequest() {} });
+  const followup = wrap.wrapTool({
+    name: 'manage_task_followup',
+    async execute({ action, workOrderId }) {
+      const followupId = `fu_${workOrderId}`;
+      if (action === 'cancel') return { ok: true, followup: { followupId, status: 'cancelled' } };
+      if (action === 'dispose') return { ok: true, followup: { followupId, status: 'blocked' } };
+      return { ok: true, receipt: { registered: true, persisted: true, followupId, status: 'registered' } };
+    },
+  });
+  wrap.start();
+  for (const workOrderId of ['active', 'withdrawn', 'blocked', 'consumed']) {
+    await followup.execute({ action: 'register', workOrderId, nextGoal: 'Report the evidence' });
+  }
+  await followup.execute({ action: 'cancel', workOrderId: 'withdrawn' });
+  await followup.execute({ action: 'dispose', workOrderId: 'blocked', disposition: 'blocked' });
+  const dispatch = wrap.wrapTool({
+    name: 'dispatch_task',
+    async execute() {
+      return {
+        ok: true, workOrder: { workOrderId: 'successor' },
+        followupDisposition: { followupId: 'fu_consumed', status: 'disposed' },
+      };
+    },
+  });
+  await dispatch.execute({ followupOf: { workOrderId: 'consumed', followupId: 'fu_consumed' } });
+  t.mock.timers.tick(150000);
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_active）/);
+  assert.match(wrap.handoffStatus, /已取消（回执：fu_withdrawn）/);
+  assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_withdrawn）/);
+  assert.match(wrap.handoffStatus, /已阻塞（回执：fu_blocked）/);
+  assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_blocked）/);
+  assert.match(wrap.handoffStatus, /已处置（回执：fu_consumed）/);
+  assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_consumed）/);
+  wrap.stop();
 });
 
 test('SDK reads environment budgets and clamps the maximum to the base lease', async (t) => {

@@ -437,6 +437,7 @@ async function cancelWorkOrderFollowup(store, roomId, workOrderId, { reason = 'c
 
 async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
   disposition = 'completed',
+  expectedFollowupId = '',
   successorWorkOrder = null,
   note = '',
   evidence = '',
@@ -469,6 +470,9 @@ async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
     const prev = latest.followupHook;
     if (!prev) {
       return { abort: true, result: { ok: false, status: 404, code: 'FOLLOWUP_NOT_FOUND', error: 'No follow-up hook registered.' } };
+    }
+    if (expectedFollowupId && prev.followupId !== expectedFollowupId) {
+      return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_REPLACED', error: 'Follow-up hook was replaced.' } };
     }
     if (prev.status === FOLLOWUP_STATUSES.CANCELLED) {
       return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_CANCELLED', error: 'Follow-up hook was cancelled.', followup: prev } };
