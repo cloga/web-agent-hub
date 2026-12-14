@@ -534,7 +534,7 @@ function isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy } = {})
   }
   if (workOrder.boundedPivot?.count || Number(workOrder.verificationAttempts || 0) !== 1) return false;
   const latestAppend = latestDeliveryAppend(workOrder.appends);
-  const isBlocked = workOrder.status === 'blocked' || latestAppend?.status === 'blocked';
+  const isBlocked = (latestAppend ? latestAppend.status : workOrder.status) === 'blocked';
   if (!isBlocked) return false;
   const prior = (workOrder.verificationHistory || []).at(-1);
   if (!prior || prior.verdict !== 'rejected' || prior.isolatedVerifier !== true

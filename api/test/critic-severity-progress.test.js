@@ -653,6 +653,130 @@ const BOTTLENECK_EVIDENCE = [
   'losslessBoundary: no_new_cost, external_contracts_preserved, durable_history_preserved, security_privacy_science_preserved, full_tests_and_critic_required',
 ].join('\n');
 
+test('progress cannot mutate a superseded or terminal delivery', async (t) => {
+  const { store, smSession, workOrder } = await createIntegrationFixture(t);
+  const { sessionId } = smSession;
+  const { workOrderId } = workOrder;
+  for (const [patch, code] of [
+    [{ supersededBy: 'wo_replacement' }, 'WORK_ORDER_SUPERSEDED'],
+    [{ supersededBy: '', verificationStatus: 'verified' }, 'WORK_ORDER_VERIFICATION_FINAL'],
+    [{ verificationStatus: 'escalated' }, 'WORK_ORDER_VERIFICATION_FINAL'],
+  ]) {
+    await store.mutateWorkOrder(sessionId, workOrderId, () => ({ patch }));
+    const res = await sessions.handleVerifyWorkOrder(makeReq({
+      headers: { cookie: ownerCookie() },
+      params: { sessionId, workOrderId },
+      body: { verdict: 'in_progress', evidence: 'CI check started.', objectiveEvidence: { headSha: SHA_A } },
+    }));
+    assert.equal(res.status, 409);
+    assert.equal(res.jsonBody.code, code);
+    assert.equal((await store.getWorkOrder(sessionId, workOrderId)).progressAwareness, undefined);
+  }
+});
+
+test('progress is fenced by isolated verifier ownership and rechecked inside the mutation', async (t) => {
+  const { store, smSession, workOrder } = await createIntegrationFixture(t);
+  const { sessionId } = smSession;
+  const { workOrderId } = workOrder;
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: true, verificationMode: 'strict' });
+  const { workOrder: delivered } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => ({
+    patch: { status: 'completed', nodes: { worker: { ...latest.nodes.worker, status: 'completed' } } },
+  }));
+  const routed = await sessions.triggerSuperMasterWorkOrderVerification(store, sessionId, delivered);
+  assert.ok(routed.verifierSession);
+  const humanSource = await store.appendMessage(sessionId, { role: 'user', content: 'Check CI.' });
+  const request = (sourceSession, sourceMessageId) => makeReq({
+    headers: { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'reviewer' },
+    params: { sessionId, workOrderId },
+    body: {
+      superMasterSessionId: sourceSession, sourceMessageId, verdict: 'in_progress',
+      evidence: 'CI check started.', objectiveEvidence: { headSha: SHA_A },
+    },
+  });
+  const parent = await sessions.handleVerifyWorkOrder(request(sessionId, humanSource.messageId));
+  assert.equal(parent.status, 409);
+  assert.equal(parent.jsonBody.code, 'VERIFICATION_IN_FLIGHT');
+  const isolated = request(routed.verifierSession.sessionId, routed.triggerMessageId);
+  const active = await sessions.handleVerifyWorkOrder(isolated);
+  assert.equal(active.status, 200);
+  assert.equal(active.jsonBody.progressAwareness.count, 1);
+
+  const mutate = store.mutateWorkOrder.bind(store);
+  for (const patch of [{ verificationRunId: 'vr_replaced' }, { verificationStatus: 'pending_verification' }]) {
+    const mock = t.mock.method(store, 'mutateWorkOrder', async (...args) => {
+      await mutate(sessionId, workOrderId, () => ({ patch }));
+      return mutate(...args);
+    });
+    const stale = await sessions.handleVerifyWorkOrder(isolated);
+    mock.mock.restore();
+    assert.equal(stale.status, 409);
+    assert.equal(stale.jsonBody.code, 'STALE_VERIFICATION_RUN');
+    assert.equal((await store.getWorkOrder(sessionId, workOrderId)).progressAwareness.count, 1);
+    await mutate(sessionId, workOrderId, () => ({
+      patch: { verificationRunId: routed.workOrder.verificationRunId, verificationStatus: 'verifying' },
+    }));
+  }
+});
+
+test('legacy append reconciliation ignores persisted background waits and keeps the terminal receipt', async (t) => {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  const { sessionId } = smSession;
+  const { workOrderId } = workOrder;
+  const turnId = 't_legacy_append';
+  const { findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+  await store.mutateWorkOrder(sessionId, workOrderId, (latest) => ({
+    patch: {
+      nodes: { worker: { ...latest.nodes.worker, turnId, activeAppendId: 'legacy' } },
+      appends: [{ appendId: 'legacy', turnId, status: 'running', createdAt: new Date().toISOString() }],
+    },
+  }));
+  const append = (body) => sessions.handleAppendMessage(makeReq({
+    headers: { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': 'worker' },
+    params: { sessionId: execSession.sessionId },
+    body: { turnId, role: 'assistant', status: 'completed', ...body },
+  }));
+  const wait = await append({
+    content: 'Waiting for CI.',
+    deliveryState: 'in_flight',
+    backgroundWait: { kind: 'ci', ref: 'ci-legacy', status: 'in_progress', eventId: 'wait-legacy' },
+  });
+  assert.equal(wait.status, 201);
+  const waiting = await store.getWorkOrder(sessionId, workOrderId);
+  assert.equal(waiting.appends[0].deliveryPhase, 'in_flight');
+  assert.equal(await findStoredAppendReceipt(store, waiting, waiting.appends[0]), null);
+  const reconciled = await sessions.reconcileWorkOrderLiveness(store, sessionId, waiting);
+  assert.equal(reconciled.appends[0].status, 'running');
+  const terminal = await append({ content: `Follow-up commit ${SHA_B}; tests passed.` });
+  assert.equal(terminal.status, 201);
+  const settled = await store.getWorkOrder(sessionId, workOrderId);
+  assert.equal(settled.appends[0].status, 'completed');
+  assert.match(settled.appends[0].resultPreview, new RegExp(SHA_B));
+});
+
+test('a failed latest delivery append goes to triage even if the original node was blocked', async (t) => {
+  const { store, smSession, workOrder } = await createIntegrationFixture(t);
+  const { sessionId } = smSession;
+  const { workOrderId } = workOrder;
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: true, verificationMode: 'strict' });
+  const { workOrder: failed } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => ({
+    patch: {
+      status: 'blocked',
+      verificationAttempts: 1,
+      verificationHistory: [{
+        verdict: 'rejected', isolatedVerifier: true, internalDesignReview: readInternalDesignReview(BOTTLENECK_EVIDENCE),
+      }],
+      nodes: { worker: { ...latest.nodes.worker, status: 'blocked', resultPreview: BOTTLENECK_EVIDENCE } },
+      appends: [{ appendId: 'failed', status: 'failed', error: BOTTLENECK_EVIDENCE }],
+    },
+  }));
+  const routed = await sessions.triggerSuperMasterWorkOrderVerification(store, sessionId, failed);
+  assert.equal(routed.workOrder.verificationStatus, 'needs_lead_triage');
+  assert.equal(routed.verifierSession, undefined);
+  assert.equal(routed.workOrder.verificationAttempts, 1);
+  assert.equal(routed.workOrder.boundedPivot?.count || 0, 0);
+});
+
 test('integration: blocked internal_design_bottleneck after persisted isolated rejection routes to isolated verifier (never parent) and preserves bounded pivot gates; untrusted/stock/serial stay on triage', async (t) => {
   const review = readInternalDesignReview(BOTTLENECK_EVIDENCE);
   assert.ok(review);
@@ -767,5 +891,3 @@ test('integration: blocked internal_design_bottleneck after persisted isolated r
     assert.equal(routed.workOrder.boundedPivot?.count || 0, 0);
   }
 });
-
-

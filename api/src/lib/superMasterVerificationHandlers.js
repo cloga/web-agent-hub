@@ -701,10 +701,40 @@ function createSuperMasterVerificationHandlers({
       return { status: 409, jsonBody: { code: staleSerialTrigger.code, error: staleSerialTrigger.error } };
     }
 
+    const superMasterPolicy = (session.isSuperMaster || actor.delegatedBySuperMaster
+      || existing.dispatchedBySuperMasterSessionId || existing.ownerKind === 'super_master')
+      ? await loadSuperMasterPolicy(store, actor.member)
+      : null;
+    const verificationWriteGate = (latest) => {
+      if (isStaleSerialTrigger(latest)) return staleSerialTrigger;
+      if (latest.stoppedAt || latest.verificationStatus === 'stopped') {
+        return { status: 409, code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot be verified.' };
+      }
+      if (latest.supersededBy || latest.verificationStatus === 'superseded') {
+        return { status: 409, code: 'WORK_ORDER_SUPERSEDED', error: 'Verify the replacement delivery, not the superseded timeout.' };
+      }
+      if (actor.actorType === 'host' && !actor.verifierSession && superMasterPolicy?.parallelVerification
+        && latest.verificationRunId && ['preparing', 'verifying'].includes(latest.verificationStatus)) {
+        return {
+          status: 409, code: 'VERIFICATION_IN_FLIGHT',
+          error: 'The bound isolated verifier already owns this acceptance run.',
+        };
+      }
+      return null;
+    };
+    const staleIsolatedRun = (latest) => actor.verifierSession && (
+      latest.verificationRunId !== actor.verifierSession.verificationRunId
+      || !['preparing', 'verifying'].includes(latest.verificationStatus)
+    ) ? { status: 409, code: 'STALE_VERIFICATION_RUN', error: 'This verification run is no longer active.' } : null;
+
     if (rawVerdict === 'in_progress') {
       const checkpointRes = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
-        if (latest.stoppedAt || latest.verificationStatus === 'stopped') {
-          return { abort: true, result: { status: 409, code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot record progress.' } };
+        const denied = verificationWriteGate(latest) || staleIsolatedRun(latest);
+        if (denied) return { abort: true, result: denied };
+        if (['verified', 'escalated'].includes(latest.verificationStatus)) {
+          return { abort: true, result: {
+            status: 409, code: 'WORK_ORDER_VERIFICATION_FINAL', error: 'Finalized verification cannot record progress.',
+          } };
         }
         const evalRes = evaluateProgressCheckpoint({
           priorState: latest.progressAwareness || null,
@@ -732,10 +762,6 @@ function createSuperMasterVerificationHandlers({
         progressAwareness: resMeta.progressAwareness, verificationAttempts: Number(checkpointRes.workOrder?.verificationAttempts || 0),
       } };
     }
-    const superMasterPolicy = (session.isSuperMaster || actor.delegatedBySuperMaster
-      || existing.dispatchedBySuperMasterSessionId || existing.ownerKind === 'super_master')
-      ? await loadSuperMasterPolicy(store, actor.member)
-      : null;
     if (rawVerdict !== 'escalated' && isWorkOrderTimeout(existing) && !existing.supersededBy) {
       const recovery = await wakeLeadOnTerminal(store, sessionId, existing);
       if (recovery?.handled || ['escalated', LEAD_TRIAGE].includes(recovery?.workOrder?.verificationStatus)) {
@@ -748,26 +774,8 @@ function createSuperMasterVerificationHandlers({
     const escalationMeta = normalizeEscalationMeta({ ...body, evidence });
     const nowIso = new Date().toISOString();
     const verification = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
-      if (isStaleSerialTrigger(latest)) {
-        return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
-      }
-      if (latest.stoppedAt || latest.verificationStatus === 'stopped') {
-        return { abort: true, result: { strictGate: {
-          allowed: false, status: 409, code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot be verified.',
-        } } };
-      }
-      if (latest.supersededBy) {
-        return { abort: true, result: { strictGate: {
-          allowed: false, status: 409, code: 'WORK_ORDER_SUPERSEDED', error: 'Verify the replacement delivery, not the superseded timeout.',
-        } } };
-      }
-      if (actor.actorType === 'host' && !actor.verifierSession && superMasterPolicy?.parallelVerification
-        && latest.verificationRunId && ['preparing', 'verifying'].includes(latest.verificationStatus)) {
-        return { abort: true, result: { strictGate: {
-          allowed: false, status: 409, code: 'VERIFICATION_IN_FLIGHT',
-          error: 'The bound isolated verifier already owns this acceptance run.',
-        } } };
-      }
+      const denied = verificationWriteGate(latest);
+      if (denied) return { abort: true, result: { strictGate: { allowed: false, ...denied } } };
       if (rawVerdict !== 'escalated' && isWorkOrderDeliveryInFlight(latest)) {
         return { abort: true, result: { strictGate: {
           allowed: false, status: 409, code: 'DELIVERY_IN_FLIGHT',
@@ -819,10 +827,8 @@ function createSuperMasterVerificationHandlers({
           },
         };
       }
-      if (actor.verifierSession && (latest.verificationRunId !== actor.verifierSession.verificationRunId
-        || !['preparing', 'verifying'].includes(latest.verificationStatus))) {
-        return { abort: true, result: { strictGate: { allowed: false, status: 409, code: 'STALE_VERIFICATION_RUN', error: 'This verification run is no longer active.' } } };
-      }
+      const staleRun = staleIsolatedRun(latest);
+      if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
       const prevAttempts = Number(latest.verificationAttempts || 0);
       let nextAttempts = prevAttempts;
       let effectiveVerdict = rawVerdict;

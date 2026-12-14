@@ -13,7 +13,7 @@
 
 1. **Trusted delivery state (`in_flight` / `has_result` / `failed_or_timed_out`)**:
    - Only authenticated host structured payloads (`deliveryState: 'in_flight'` + `backgroundWait: { kind, ref, status }`) keep a node/append in `running` without triggering premature verification; prose-only "waiting for CI/Critic" claims are ignored and treated as terminal `has_result`.
-   - `persistExecutionReceipt` skips `insertOnly` terminal append receipt persistence for `in_flight` wait heartbeats so #59 append reconciliation never mistakes a wait heartbeat for terminal completion.
+   - `persistExecutionReceipt` records `in_flight` append wait heartbeats as non-terminal messages. Legacy append reconciliation skips those marked messages; only a terminal result can become the canonical receipt.
    - `backgroundWait.deadlineAt` is anchored at the first `in_flight` event (default 30 min, configurable via `HUB_WORK_ORDER_WAIT_MAX_MS`) and never extended by subsequent heartbeats; `reconcileWorkOrderLiveness` recovers both absolute deadline expiry (`timed_out`) and host disconnect beyond offline grace (`offline`).
    - Duplicate `eventId` payloads are idempotent no-ops; `verify_task` while `in_flight` fails closed (`409 DELIVERY_IN_FLIGHT`) without deducting `verificationAttempts`.
 2. **Critic severity grading (`P0` / `P1` / `P2`)**:
@@ -23,6 +23,8 @@
 3. **Progress-aware budget (cap 5) vs strict rejection & single pivot**:
    - `MAX_VERIFICATION_REJECTIONS = 2` and the single `boundedPivot` contract remain untouched.
    - Non-rejection `in_progress` checkpoints (`MAX_PROGRESS_CHECKPOINTS = 5`) require a new objective evidence fingerprint (`headSha` / `runId` / `prNumber` / `artifactDigest`), deduplicate `eventId`, reject no-progress (`409 NO_OBJECTIVE_PROGRESS`) and exhaustion (`409 PROGRESS_BUDGET_EXHAUSTED`), and never trigger rework.
+   - Checkpoint writes recheck the active run and its ownership inside the work-order mutation. Stopped, superseded, verified, and escalated verification states cannot record checkpoints.
+   - A blocked delivery can enter isolated review for the existing single pivot only with a matching persisted isolated rejection. A failed latest delivery append still goes to triage, even if the original node was blocked. Historical orders without the required bound record remain on the existing triage path; no retroactive rejection or pivot claim is created.
 4. **Trusted Critic evidence reuse**:
    - `evaluateTrustedCriticEvidenceReuse` requires trusted isolated readonly `PASS`, exact `headSha`, matching `criteriaDigest`, full `changedFiles` scope coverage, zero conflicting findings/blockers, and non-L3/non-protected paths. Even when reusable, `autoApprove` is always `false` and `requiresIndependentAcceptance` is always `true`.
 5. **Blocked internal-design bottleneck routing & stock-order safe recovery**:

@@ -38,7 +38,8 @@ async function findStoredAppendReceipt(store, order, append) {
     const page = await store.listMessagePage(sessionId, { limit: 100, before });
     if (!page) throw new Error('Legacy append receipt cursor is missing.');
     for (const message of [...page.messages].reverse()) {
-      if (message.turnId === append.turnId && ['assistant', 'system'].includes(message.role)) receipt = message;
+      if (message.turnId === append.turnId && !message.workOrderWait
+        && ['assistant', 'system'].includes(message.role)) receipt = message;
     }
     if (!page.hasMore || page.messages[0]?.createdAt < earliest) return receipt;
     if (!page.nextBeforeCursor || page.nextBeforeCursor === before) throw new Error('Legacy append receipt cursor did not advance.');
@@ -52,9 +53,12 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
     ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
   const append = findBoundAppend(order, hostId, sessionId, message.turnId);
   if (!append) return persisted || store.appendMessage(sessionId, message);
-  if (isTrustedInFlightWaitPayload(message)) return persisted || store.appendMessage(sessionId, message);
-  const prior = await findStoredAppendReceipt(store, order, append);
   const receiptId = appendReceiptId(message.turnId);
+  if (isTrustedInFlightWaitPayload(message)) {
+    const messageId = message.messageId === receiptId ? undefined : message.messageId;
+    return persisted || store.appendMessage(sessionId, { ...message, messageId, workOrderWait: true });
+  }
+  const prior = await findStoredAppendReceipt(store, order, append);
   if (prior?.messageId === receiptId) return prior;
   return store.appendMessage(sessionId, { ...(prior || persisted || message), messageId: receiptId }, { insertOnly: true });
 }
