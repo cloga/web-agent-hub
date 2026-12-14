@@ -8622,6 +8622,7 @@
       smPanelState.inbox = new window.DecisionInbox({
         tabs: els.smLedgerFilters, list: els.smLedgerList, api,
         getMemberId: () => state.member && state.member.memberId,
+        sourceUrl: ({ sessionId, messageId }) => buildMessageReferenceUrl({ messageId }, { sessionId }),
         chatRetry: prepareSuperMasterDecisionRetry,
         onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
         refresh: reloadSuperMasterPanelState,
@@ -8683,6 +8684,7 @@
       }
     };
     renderSuperMasterLedgerList(focusWorkOrderId);
+    if (smPanelState.inbox?.selected === 'commitments') await smPanelState.inbox.loadCommitments();
     highlightFocus();
     await loadSuperMasterPanelState();
     renderSuperMasterLedgerList(focusWorkOrderId);
@@ -8691,6 +8693,7 @@
 
   function closeSuperMasterLedgerModal() {
     if (els.smLedgerModal) els.smLedgerModal.classList.add('hidden');
+    smPanelState.inbox?.clearCommitments();
   }
 
   function renderSuperMasterPolicyForm() {
@@ -10598,6 +10601,27 @@
       if (m.content || !isUser || canReplyQuote) {
         const actions = document.createElement('div');
         actions.className = 'msg-actions';
+        const sourceSession = activeRoom;
+        if (isUser && m.content && m.messageId && m.senderId === state.member?.memberId
+          && !m._optimistic && !m._localSent && !m.peerMessageMeta && !getActiveDesktopWatchMeta()
+          && sourceSession?.isSuperMaster && !sourceSession.targetWorkOrderId) {
+          const mark = document.createElement('button');
+          mark.type = 'button';
+          mark.className = 'btn-secondary commitment-action';
+          mark.textContent = '标记待跟进';
+          mark.addEventListener('click', () => {
+            renderSuperMasterLedgerList();
+            smPanelState.inbox.markCommitment({
+              sessionId: sourceSession.sessionId, messageId: m.messageId,
+              title: String(m.content).trim().split(/\r?\n/)[0].slice(0, 120),
+            }, (id) => {
+              showMsgActionToast(`已登记待跟进：${id}`);
+              smPanelState.inbox.selected = 'commitments';
+              openSuperMasterLedgerModal();
+            });
+          });
+          actions.append(mark);
+        }
 
         let copyBtn = null;
         if (m.content) {
@@ -15673,6 +15697,7 @@
   els.logoutBtn.addEventListener('click', async () => {
     const wasGithub = state.authMethod === 'github';
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    closeSuperMasterLedgerModal();
     state.member = null;
     state.authMethod = null;
     state.sessions = [];

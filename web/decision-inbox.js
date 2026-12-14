@@ -6,6 +6,7 @@
     ['in_flight', '自动推进中', 'inFlight'],
     ['completed_digest', '静默验收摘要', 'completedDigest'],
   ];
+  const COMMITMENT_STATUS = { proposed: '待确认', open: '跟进中', deferred: '暂缓', completed: '已验收', cancelled: '已取消' };
   const STATUS = {
     running: '执行中', queued: '排队中', preparing: '准备中', retrying: '重试中',
     pending_verification: '待并行验收', verifying: '并行验收中', reworking: '自动返工中',
@@ -122,8 +123,8 @@
 
   class DecisionInbox {
     constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled = () => {},
-      confirm = (message) => root.confirm(message), getMemberId = () => '' }) {
-      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled, confirm, getMemberId });
+      confirm = (message) => root.confirm(message), getMemberId = () => '', sourceUrl }) {
+      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, onBulkSettled, confirm, getMemberId, sourceUrl });
       this.selected = '';
       this.orders = [];
       this.drafts = new Map();
@@ -158,7 +159,8 @@
       const focusKey = focused?.dataset?.inboxInput;
       const selection = focusKey ? [focused.selectionStart, focused.selectionEnd] : null;
       this.tabs.textContent = '';
-      TABS.forEach(([key, label, countKey], index) => {
+      const tabs = this.sourceUrl ? [...TABS, ['commitments', '待跟进']] : TABS;
+      tabs.forEach(([key, label, countKey], index) => {
         const button = element('button', `sm-ledger-filter-btn inbox-tab is-${key}`);
         button.type = 'button';
         button.id = `inbox-tab-${key}`;
@@ -167,21 +169,27 @@
         button.setAttribute('aria-controls', this.list.id);
         button.tabIndex = this.selected === key ? 0 : -1;
         if (this.selected === key) button.classList.add('is-active');
-        button.append(element('span', 'inbox-tab-label', label), element('span', 'inbox-count', String(counts[countKey])));
-        button.addEventListener('click', () => { this.selected = key; this.render(this.orders); });
+        button.append(element('span', 'inbox-tab-label', label));
+        if (countKey) button.append(element('span', 'inbox-count', String(counts[countKey])));
+        const select = (tab) => {
+          this.selected = tab;
+          if (tab === 'commitments') this.loadCommitments();
+          else this.render(this.orders);
+        };
+        button.addEventListener('click', () => select(key));
         button.addEventListener('keydown', (event) => {
-          const next = event.key === 'ArrowRight' ? (index + 1) % 3
-            : event.key === 'ArrowLeft' ? (index + 2) % 3 : event.key === 'Home' ? 0 : event.key === 'End' ? 2 : -1;
+          const next = event.key === 'ArrowRight' ? (index + 1) % tabs.length
+            : event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : -1;
           if (next < 0) return;
           event.preventDefault();
-          this.selected = TABS[next][0];
-          this.render(this.orders);
+          select(tabs[next][0]);
           this.tabs.children[next].focus();
         });
         this.tabs.append(button);
       });
       this.list.setAttribute('aria-labelledby', `inbox-tab-${this.selected}`);
       this.list.textContent = '';
+      if (this.selected === 'commitments') return this.renderCommitments();
       const visible = orders.filter((order) => order.bucket === this.selected).sort((a, b) => (
         Number(Boolean(a.humanAckAt)) - Number(Boolean(b.humanAckAt))
         || String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
@@ -204,6 +212,190 @@
         const input = [...this.list.querySelectorAll('[data-inbox-input]')].find((node) => node.dataset.inboxInput === focusKey);
         if (input) { input.focus(); input.setSelectionRange(...selection); }
       }
+    }
+
+    async loadCommitments({ after = '', history = this.commitmentHistory || false } = {}) {
+      const request = { memberId: this.getMemberId() };
+      this.commitmentRequest = request;
+      this.commitmentHistory = history;
+      this.commitmentPage = null;
+      this.commitmentError = '';
+      this.render(this.orders);
+      try {
+        const query = new URLSearchParams({ after, history: history ? '1' : '0' });
+        const data = await this.api(`/api/super-master/commitments?${query}`);
+        if (this.commitmentRequest === request && this.getMemberId() === request.memberId) this.commitmentPage = data;
+      } catch (error) {
+        if (this.commitmentRequest === request && this.getMemberId() === request.memberId) {
+          this.commitmentError = error.message || '无法读取待跟进。';
+        }
+      }
+      if (this.commitmentRequest === request && this.selected === 'commitments') this.render(this.orders);
+    }
+
+    commitmentButton(label, action) {
+      const button = element('button', 'btn-secondary commitment-action', label);
+      button.type = 'button';
+      button.addEventListener('click', action);
+      return button;
+    }
+
+    renderCommitments() {
+      const page = this.commitmentRequest?.memberId === this.getMemberId() ? this.commitmentPage : null;
+      const toolbar = element('div', 'commitment-actions');
+      toolbar.append(this.commitmentButton('刷新待跟进', () => this.loadCommitments()),
+        this.commitmentButton(this.commitmentHistory ? '仅看未完成' : '含历史记录',
+          () => this.loadCommitments({ history: !this.commitmentHistory })));
+      this.list.append(toolbar);
+      const status = element('p', 'sm-ledger-item-meta', this.commitmentError || (!page ? '正在读取待跟进…'
+        : page.items.length ? '' : '本页暂无可查看的事项。可从 Super Master 的原消息标记。'));
+      status.setAttribute('role', this.commitmentError ? 'alert' : 'status');
+      if (status.textContent) this.list.append(status);
+      if (!page) return;
+      const items = [...page.items].sort((a, b) => Number(b.due) - Number(a.due) || b.updatedAt.localeCompare(a.updatedAt));
+      for (const item of items) {
+        const card = element('article', 'sm-ledger-item inbox-card commitment-card');
+        card.setAttribute('role', 'listitem');
+        card.append(element('h4', 'sm-ledger-item-title', item.title),
+          element('p', 'sm-ledger-item-meta', `${COMMITMENT_STATUS[item.status]}${item.due ? ' · 到期核对' : ''} · ${item.project} · ${item.updatedAt.slice(0, 10)}`),
+          element('p', 'sm-ledger-item-text', `下一步：${item.nextAction}${item.assignee ? ` · 负责人：${item.assignee}` : ''}`),
+          element('p', 'sm-ledger-item-meta', `${item.id}${item.checkDate ? ` · 核对日期：${item.checkDate}` : ''}`));
+        if (item.checkCondition) card.append(element('p', 'sm-ledger-item-text', `核对条件：${item.checkCondition}`));
+        if (item.reason && ['deferred', 'cancelled'].includes(item.status)) card.append(element('p', 'sm-ledger-item-text', `理由：${item.reason}`));
+        const acceptance = element('details');
+        acceptance.append(element('summary', '', '验收条件与凭据'));
+        item.acceptance.forEach((value, i) => {
+          const criterion = element('p', 'sm-ledger-item-text', value);
+          if (item.evidence?.[i]) {
+            const evidence = element('a', 'commitment-action', '查看凭据');
+            evidence.href = item.evidence[i];
+            evidence.target = '_blank';
+            evidence.rel = 'noopener noreferrer';
+            criterion.append(' · ', evidence);
+          }
+
+          acceptance.append(criterion);
+        });
+        card.append(acceptance);
+        const actions = element('div', 'commitment-actions');
+        const source = element('a', 'commitment-action', '原消息');
+        source.href = this.sourceUrl(item.source);
+        actions.append(source);
+        if (item.workOrder) {
+          actions.append(this.commitmentButton('查看工单', () => this.navigate(item.workOrder.roomId, true)));
+          card.append(element('p', 'sm-ledger-item-meta', `${item.workOrder.workOrderId} · ${STATUS[item.orderStatus] || item.orderStatus}`
+            + (item.followup ? ` · 工单跟进：${item.followup.status}` : '')));
+          if (item.followup?.nextGoal) card.append(element('p', 'sm-ledger-item-text', `工单下一步：${item.followup.nextGoal}`));
+        }
+        if (['open', 'proposed', 'deferred'].includes(item.status)) {
+          const edit = (action, label, fields = []) => actions.append(this.commitmentButton(label, () =>
+            this.commitmentForm(label, fields, (values) => this.patchCommitment(item, action, values))));
+          if (item.status === 'proposed') edit('confirm', '确认跟进');
+          else {
+            if (!item.workOrder && this.orders.length) edit('link', '关联已有工单', [['order', '选择已有工单', '', true,
+              this.orders.map((order) => [JSON.stringify([order.roomId, order.workOrderId]), order.title || order.workOrderId])]]);
+            if (item.status === 'deferred') edit('resume', '恢复跟进');
+            else edit('defer', '暂缓', [['reason', '理由'], ['checkCondition', '核对条件', '', false], ['checkDate', '核对日期', '', false]]);
+            edit('complete', '凭证销项', item.acceptance.map((criterion, index) => [`e${index}`, `凭据链接（HTTPS）：${criterion}`]));
+          }
+          edit('cancel', '取消事项', [['reason', '取消理由']]);
+        }
+        card.append(actions);
+        this.list.append(card);
+      }
+      if (page.next) this.list.append(this.commitmentButton('下一页', () => this.loadCommitments({ after: page.next })));
+    }
+
+    clearCommitments() {
+      this.commitmentRequest = this.commitmentPage = null;
+      this.commitmentError = '';
+      if (this.selected === 'commitments') this.list.textContent = '';
+    }
+
+    async patchCommitment(item, action, values) {
+      let payload = values;
+      if (action === 'link') {
+        const [roomId, workOrderId] = JSON.parse(values.order);
+        payload = { roomId, workOrderId };
+      } else if (action === 'complete') payload = { evidence: item.acceptance.map((_, i) => values[`e${i}`]) };
+      await this.api(`/api/super-master/commitments/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH', body: JSON.stringify({ action, ...payload }),
+      });
+      await this.loadCommitments();
+    }
+
+    markCommitment({ sessionId, messageId, title }, onSaved) {
+      this.commitmentForm('从消息登记待跟进', [
+        ['title', '事项', title, true, null, 120], ['project', '项目', '', true, null, 120],
+        ['nextAction', '下一步'], ['assignee', '负责人（可选）', '', false, null, 100],
+        ['checkCondition', '依赖或核对条件（可选）', '', false, null, 240],
+        ['checkDate', '核对日期（可选）', '', false], ['acceptance', '验收条件（每行一条）', '', true, null, 1200],
+      ], async ({ acceptance, ...values }) => {
+        const data = new TextEncoder().encode(values.title.trim().normalize('NFKC').toLowerCase());
+        const hash = new Uint8Array(await root.crypto.subtle.digest('SHA-256', data));
+        const itemKey = `member-${Array.from(hash.slice(0, 16), (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+        const saved = await this.api('/api/super-master/commitments', {
+          method: 'POST', body: JSON.stringify({ ...values, itemKey, superMasterSessionId: sessionId,
+            sourceMessageId: messageId, acceptance: acceptance.split('\n').map((line) => line.trim()).filter(Boolean) }),
+        });
+        if (!saved.item?.id) throw new Error('未收到登记凭证，请重试。');
+        onSaved(saved.item.id);
+      });
+    }
+
+    commitmentForm(title, fields, submit) {
+      const dialog = element('dialog', 'commitment-dialog');
+      const form = element('form', 'commitment-form');
+      const heading = element('h3', '', title);
+      heading.id = 'commitment-form-title';
+      dialog.setAttribute('aria-labelledby', heading.id);
+      form.append(heading);
+      const inputs = new Map();
+      for (const [key, label, initial = '', required = true, options, maxLength = 320] of fields) {
+        const field = element('label', '', label);
+        const input = element(options ? 'select' : key === 'acceptance' ? 'textarea' : 'input');
+        if (options) for (const [value, name] of options) {
+          const option = element('option', '', name);
+          option.value = value;
+          input.append(option);
+        }
+        else {
+          if (key === 'checkDate') input.type = 'date';
+          input.value = initial;
+          input.maxLength = maxLength;
+        }
+        input.required = required;
+        inputs.set(key, input);
+        field.append(input);
+        form.append(field);
+      }
+      const feedback = element('p', 'inbox-feedback');
+      feedback.setAttribute('role', 'alert');
+      const actions = element('div', 'commitment-actions');
+      const cancel = this.commitmentButton('返回', () => dialog.close());
+      const save = element('button', 'btn-primary commitment-action', '确认');
+      save.type = 'submit';
+      actions.append(cancel, save);
+      form.append(feedback, actions);
+      dialog.append(form);
+      dialog.addEventListener('close', () => dialog.remove(), { once: true });
+      dialog.addEventListener('cancel', (event) => { if (save.disabled) event.preventDefault(); });
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (save.disabled) return;
+        feedback.textContent = '';
+        save.disabled = cancel.disabled = true;
+        try {
+          await submit(Object.fromEntries([...inputs].map(([key, input]) => [key, input.value.trim()])));
+          dialog.close();
+        } catch (error) {
+          feedback.textContent = error.message || '未保存，请重试。';
+        } finally {
+          save.disabled = cancel.disabled = false;
+        }
+      });
+      document.body.append(dialog);
+      dialog.showModal();
     }
 
     card(order) {
