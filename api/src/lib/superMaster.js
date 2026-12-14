@@ -1472,8 +1472,13 @@ function buildCollabRunSummary(run) {
   const results = Array.isArray(run && run.results)
     ? run.results.filter((r) => r && typeof r === 'object' && !Array.isArray(r))
     : [];
-  const errorFor = (r) => run.requiredMcp && r.status === 'mcp_unavailable'
-    ? sourceMcpFailureMessage(r.mcpStatus) : r.error || '';
+  const errorFor = (r) => {
+    if (run.requiredMcp) {
+      if (r.status === 'mcp_unavailable') return sourceMcpFailureMessage(r.mcpStatus);
+      if (sourceFailureReason(r) === 'unknown') return '回执未记录可核验的故障类型。';
+    }
+    return r.error || '';
+  };
   const unavailableSources = results
     .filter((r) => r && r.status !== 'ok')
     .map((r) => ({

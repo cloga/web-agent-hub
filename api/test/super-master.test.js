@@ -144,6 +144,7 @@ test('MCP source diagnostics do not promote missing inventory, legacy flags or r
   ]);
   for (const receipts of [run.results, run.unavailableSources]) {
     assert.match(receipts.find((r) => r.hostId === 'legacy-disabled').error, /尚无法确认已禁用/);
+    assert.match(receipts.find((r) => r.hostId === 'legacy').error, /未记录可核验/);
   }
 });
 
@@ -709,9 +710,9 @@ test('directory and ask preflight share SDK and scoped-tool capability evidence'
   assert.equal(result.jsonBody.pending, false);
   for (const receipt of result.jsonBody.run.results) {
     assert.equal(receipt.status, 'failed');
-    assert.match(receipt.error, /只读|SDK|scoped/);
     const explicit = ['no-sdk', 'missing-sdk', 'sdk-capability'].includes(receipt.hostId);
     assert.equal(receipt.failureReason, explicit ? 'readonly_unsupported' : 'unknown', receipt.hostId);
+    assert.match(receipt.error, explicit ? /只读|SDK|scoped/ : /未记录可核验/);
   }
 });
 
@@ -2294,6 +2295,7 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     );
     const cardMsg = msgsRes.jsonBody.messages.find((m) => m.superMasterRun && m.superMasterRun.runId === runId);
     assert.ok(cardMsg, 'Collaboration card message should be persisted on Super Master session');
+    assert.doesNotMatch(cardMsg.content, /未登录/);
     assert.equal(cardMsg.superMasterRun.unavailableCount, 3);
     assert.equal(cardMsg.superMasterRun.results.find((r) => r.hostId === 'host-unauth').failureReason, 'mcp_auth_unverified');
     assert.match(cardMsg.superMasterRun.unavailableSources.find((r) => r.hostId === 'host-unauth').error,

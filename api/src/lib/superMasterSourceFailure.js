@@ -20,7 +20,8 @@ function sourceFailureReason(result) {
         default: return 'unknown';
       }
     default:
-      return result.preflightFailure === 'readonly_unsupported' ? 'readonly_unsupported' : 'unknown';
+      return ['readonly_unsupported', 'workspace_unavailable'].includes(result.preflightFailure)
+        ? result.preflightFailure : 'unknown';
   }
 }
 
