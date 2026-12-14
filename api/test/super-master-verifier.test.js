@@ -1968,7 +1968,7 @@ for (const legacy of [false, true]) {
   });
 }
 
-test('a pending write with no confirmation cannot be replayed after its delivery row expires', async (t) => {
+test('a pending write that expires before publication fails visibly and advances without replay', async (t) => {
   const f = await appendDispatchFixture(t);
   const a = (await f.append('a')).jsonBody.append;
   const mutate = f.store.mutateWorkOrder.bind(f.store);
@@ -1986,10 +1986,73 @@ test('a pending write with no confirmation cannot be replayed after its delivery
   const b = (await f.readOrder()).appends[1];
   assert.ok(await f.store.getPendingTurn('worker', b.turnId));
   f.store.pendingTurns.get('worker').get(b.turnId).expiresAt = '2000-01-01T00:00:00Z';
+  const c = (await f.append('c')).jsonBody.append;
   assert.equal((await f.fail(a.turnId)).status, 201);
-  assert.match((await f.readOrder()).appends[1].error, /delivery unconfirmed.*Stop/i);
+  const settled = await f.readOrder();
+  assert.deepEqual(settled.appends.map(({ status }) => status), ['failed', 'failed', 'running']);
+  assert.match(settled.appends[1].error, /before publication/i);
+  assert.equal(await f.store.getPendingTurn('worker', b.turnId), null);
+  assert.ok(await f.store.getPendingTurn('worker', c.turnId));
+  assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === b.turnId), false);
+});
+
+test('a pending enqueue rejection after the write claim cannot wedge the next append', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const a = (await f.append('a')).jsonBody.append;
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  const attempted = [];
+  t.mock.method(f.store, 'enqueuePendingTurn', (hostId, turnId, envelope, options) => {
+    if (envelope.payload.prompt.includes('Follow-up b')) {
+      attempted.push(turnId);
+      throw new Error('injected enqueue rejection before write');
+    }
+    return enqueue(hostId, turnId, envelope, options);
+  });
+  await assert.rejects(f.append('b'), /injected enqueue rejection before write/);
+  const b = (await f.readOrder()).appends[1];
+  const c = (await f.append('c')).jsonBody.append;
+  assert.equal((await f.fail(a.turnId)).status, 201);
+  const settled = await f.readOrder();
+  assert.deepEqual(settled.appends.map(({ status }) => status), ['failed', 'failed', 'running']);
+  assert.equal(settled.appends[1].dispatchStatus, 'failed');
+  assert.deepEqual(attempted, [b.turnId]);
+  assert.ok(await f.store.getPendingTurn('worker', c.turnId));
   assert.equal(await f.store.getPendingTurn('worker', b.turnId), null);
   assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === b.turnId), false);
+  assert.equal((await f.fail(a.turnId)).status, 201);
+  assert.deepEqual(await f.readOrder(), settled);
+});
+
+test('settling a predecessor fences a concurrent, still-unpublished append writer', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const a = (await f.append('a')).jsonBody.append;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  t.mock.method(f.store, 'enqueuePendingTurn', async (hostId, turnId, envelope, options) => {
+    if (envelope.payload.prompt.includes('Follow-up b')) {
+      entered.resolve(turnId);
+      await release.promise;
+    }
+    return enqueue(hostId, turnId, envelope, options);
+  });
+  const appending = f.append('b');
+  const bTurnId = await Promise.race([entered.promise, appending.then(() => assert.fail('B did not reach its pending write'))]);
+  const c = (await f.append('c')).jsonBody.append;
+  try {
+    assert.equal((await f.fail(a.turnId)).status, 201);
+    assert.deepEqual((await f.readOrder()).appends.map(({ status }) => status), ['failed', 'failed', 'running']);
+  } finally {
+    release.resolve();
+    await appending;
+  }
+  assert.ok(await f.store.getPendingTurn('worker', c.turnId));
+  assert.equal(await f.store.getPendingTurn('worker', bTurnId), null);
+  assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === bTurnId), false);
+  assert.equal((await f.readOrder()).appends[1].status, 'failed');
+  assert.deepEqual((await handleListPendingTurns(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+  }))).jsonBody.pendingTurns.map(({ turnId }) => turnId).filter((turnId) => turnId === bTurnId), []);
 });
 
 test('explicit retry waits for append cancellation and does not inherit failed append outcomes', async (t) => {
@@ -3308,6 +3371,7 @@ test('sweeper durably dispatches the original automatic rework after append pers
 test('new execution invalidates previous delivery head before dispatch', async (t) => {
   const f = await fixture(t), started = await f.start();
   assert.equal((await f.verify(started)).status, 200);
+  await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId });
   const approved = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
   assert.equal(approved.headSha, SHA);
   const atDispatch = [];

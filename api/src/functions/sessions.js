@@ -6060,6 +6060,22 @@ async function removeUndeliveredAppend(store, { sessionId, hostId, turnId }) {
   });
 }
 
+async function getAppendPendingRow(store, hostId, sessionId, append) {
+  const row = await store.getPendingTurn(hostId, append.turnId);
+  const rowAppendId = row?.envelope?.payload?.workOrderAppendId;
+  return row?.sessionId === sessionId && (rowAppendId === append.appendId
+    || (!append.execSessionId && !rowAppendId)) ? row : null;
+}
+
+function confirmAppendDelivery(order, append, hostId, sessionId) {
+  const appends = order.appends.map((a) => a === append ? { ...a, dispatchStatus: 'queued', error: '' } : a);
+  const promoted = promoteQueuedAppend(order, appends, hostId, sessionId, new Date().toISOString(), { confirmedTurnId: append.turnId });
+  const nodes = promoted && !promoted.execSessionId ? { ...order.nodes, [hostId]: {
+    ...order.nodes[hostId], status: WORK_ORDER_NODE_STATUSES.RUNNING, turnId: promoted.turnId, activeAppendId: promoted.appendId,
+  } } : order.nodes;
+  return { appends, nodes };
+}
+
 async function canDeliverWorkOrderAppend(store, workOrder, append, member) {
   const { hostId, sessionId } = appendTarget(workOrder, append);
   const target = sessionId && await store.getSession(sessionId);
@@ -6067,6 +6083,8 @@ async function canDeliverWorkOrderAppend(store, workOrder, append, member) {
   if (!target || target.archivedAt || node?.execSessionId !== sessionId || target.hostId !== hostId
     || (target.workOrderId && target.workOrderId !== workOrder.workOrderId)
     || (target.workOrderRoomId && target.workOrderRoomId !== workOrder.roomId)) return false;
+  if (append.dispatchGeneration !== undefined
+    && (target.workOrderId !== workOrder.workOrderId || target.workOrderRoomId !== workOrder.roomId)) return false;
   const workspacePath = workOrder.configSnapshot?.nodes?.[hostId]?.workspacePath || node.workspacePath || '';
   return Boolean(await require('./sessionQueue').resolveQueueMember(store, member.memberId, target, hostId, {
     turnId: append.turnId, payload: { workspacePath },
@@ -6171,22 +6189,18 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     },
   );
   const markDispatched = async () => {
-    const { result } = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
+    const { result } = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, async (latest) => {
       const current = currentAppend(latest);
       if (latest.stoppedAt || latest.verificationStatus === 'stopped'
-        || !isActiveAppend(current) || current.dispatchStatus !== 'pending') return { abort: true };
-      const appends = latest.appends.map((a) => a === current ? { ...a, dispatchStatus: 'queued' } : a);
-      promoteQueuedAppend(latest, appends, targetHostId, execSessionId, new Date().toISOString(), { confirmedTurnId: current.turnId });
-      return { patch: { appends }, result: true };
+        || !isActiveAppend(current) || current.dispatchStatus !== 'pending'
+        || !await getAppendPendingRow(store, targetHostId, execSessionId, current)) return { abort: true };
+      return { patch: confirmAppendDelivery(latest, current, targetHostId, execSessionId), result: true };
     });
     return Boolean(result);
   };
   if (tracked) {
     // Both realtime delivery and pending polling are fenced by the same durable work-order marker.
-    const hasPending = async () => {
-      const pending = await store.getPendingTurn(targetHostId, append.turnId);
-      return pending?.sessionId === execSessionId && pending.envelope?.payload?.workOrderAppendId === append.appendId;
-    };
+    const readPending = () => getAppendPendingRow(store, targetHostId, execSessionId, append);
     const claimWrite = async () => {
       const { result } = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
         const current = currentAppend(latest);
@@ -6198,16 +6212,21 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       return Boolean(result);
     };
     try {
-      if (await hasPending()) await markDispatched();
+      if (await readPending()) await markDispatched();
       else if (!append.dispatchWriteStarted) await dispatchTurnStartReliably(store, targetHostId, env, {
         requireDurability: true, authorizeDispatch, beforeEnqueue: claimWrite, beforeSend: markDispatched,
       });
     } catch (error) {
-      if (!await hasPending()) throw error;
+      if (!await readPending()) throw error;
       console.warn('[work-order.append] Pending write confirmed after dispatch error.', append.appendId, error.message);
       if (await authorizeDispatch()) await markDispatched();
     }
-    return readLatest();
+    const latest = await readLatest();
+    const retired = latest.workOrder?.appends?.find((a) => a?.appendId === append.appendId && a.turnId === append.turnId);
+    if (retired && !isActiveAppend(retired) && ['pending', 'failed'].includes(retired.dispatchStatus)) {
+      await removeUndeliveredAppend(store, { sessionId: execSessionId, hostId: targetHostId, turnId: append.turnId });
+    }
+    return latest;
   }
   const delivery = await dispatchTurnStartReliably(store, targetHostId, env, {
     requireDurability: Boolean(append.dispatchStatus), authorizeDispatch,
@@ -6231,70 +6250,61 @@ async function recoverPendingWorkOrderAppends(store, order, hostId, sessionId) {
     && order.nodes?.[hostId]?.execSessionId === sessionId) {
     const pending = nextQueuedAppend(order, order.appends || [], hostId, sessionId);
     if (!pending) break;
-    if (pending.dispatchStatus === 'queued' || !pending.dispatchStatus || pending.dispatchWriteStarted) {
-      const row = await store.getPendingTurn(hostId, pending.turnId);
-      const execution = await store.getSession(sessionId);
-      const active = execution?.queueActiveTurns?.[pending.turnId];
-      const rowAppendId = row?.envelope?.payload?.workOrderAppendId;
-      let confirmed = (row?.sessionId === sessionId && (rowAppendId === pending.appendId
-        || (!pending.execSessionId && !rowAppendId)))
-        || (active?.hostId === hostId && active.deliveredAt);
-      if (confirmed && pending.dispatchStatus === 'pending') {
-        const member = findMemberById(pending.requestedBy?.memberId);
-        confirmed = member && await canDeliverWorkOrderAppend(store, order, pending, member);
-      }
-      const repaired = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
+    if (pending.dispatchStatus === 'queued' || !pending.dispatchStatus) {
+      const repaired = await store.mutateWorkOrder(order.roomId, order.workOrderId, async (latest) => {
         const current = findBoundAppend(latest, hostId, sessionId, pending.turnId);
         if (latest.stoppedAt || latest.verificationStatus === 'stopped' || current?.appendId !== pending.appendId
           || current.dispatchStatus !== pending.dispatchStatus
           || nextQueuedAppend(latest, latest.appends, hostId, sessionId) !== current) return { abort: true };
-        if (!confirmed && current.error === unconfirmed) return { abort: true };
-        const appends = latest.appends.map((a) => a !== current ? a : (confirmed
-          ? { ...a, dispatchStatus: 'queued', error: '' } : { ...a, error: unconfirmed }));
-        let nodes = latest.nodes;
-        if (confirmed) {
-          const promoted = promoteQueuedAppend(latest, appends, hostId, sessionId, new Date().toISOString(), { confirmedTurnId: current.turnId });
-          if (promoted && !promoted.execSessionId) nodes = { ...nodes, [hostId]: {
-            ...nodes[hostId], status: WORK_ORDER_NODE_STATUSES.RUNNING, turnId: promoted.turnId, activeAppendId: promoted.appendId,
-          } };
+        const active = (await store.getSession(sessionId))?.queueActiveTurns?.[current.turnId];
+        if ((active?.hostId === hostId && active.deliveredAt) || await getAppendPendingRow(store, hostId, sessionId, current)) {
+          return { patch: confirmAppendDelivery(latest, current, hostId, sessionId) };
         }
-        return { patch: { appends, nodes } };
+        if (current.error === unconfirmed) return { abort: true };
+        return { patch: { appends: latest.appends.map((a) => a === current ? { ...a, error: unconfirmed } : a) } };
       });
       return repaired.workOrder;
     }
     if (pending.dispatchGeneration === undefined || pending.dispatchStatus !== 'pending') break;
-    const room = await store.getSession(order.roomId);
     const member = findMemberById(pending.requestedBy?.memberId);
-    let error;
-    if (!room || !member) {
-      error = new Error('Append owner session or authorized requester no longer exists.');
-    } else {
-      try {
-        const dispatch = await dispatchWorkOrderAppendTurn(store, room, order, pending, order.appends.indexOf(pending) + 1, member);
-        if (!dispatch.accessDenied) return dispatch.workOrder;
-        error = new Error('Access to the bound append execution session or workspace has been revoked.');
-      } catch (dispatchError) {
-        error = dispatchError;
+    let detail = 'No valid pending delivery before publication.';
+    let accessDenied = false;
+    if (!pending.dispatchWriteStarted) {
+      const room = await store.getSession(order.roomId);
+      if (!room || !member) {
+        detail = 'Append owner session or authorized requester no longer exists.';
+      } else {
+        try {
+          const dispatch = await dispatchWorkOrderAppendTurn(store, room, order, pending, order.appends.indexOf(pending) + 1, member);
+          accessDenied = dispatch.accessDenied;
+          if (accessDenied) detail = 'Access to the bound append execution session or workspace has been revoked.';
+        } catch (error) {
+          detail = error.message;
+        }
       }
     }
-    const failed = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
+    const handoff = await store.mutateWorkOrder(order.roomId, order.workOrderId, async (latest) => {
       if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
       const current = findBoundAppend(latest, hostId, sessionId, pending.turnId);
       if (current?.appendId !== pending.appendId || current.dispatchGeneration !== pending.dispatchGeneration
-        || current.dispatchStatus !== 'pending') return { abort: true };
-      if (current.dispatchWriteStarted) {
-        return current.error === unconfirmed ? { abort: true } : {
-          patch: { appends: latest.appends.map((a) => a === current ? { ...a, error: unconfirmed } : a) },
-        };
+        || current.dispatchStatus !== 'pending' || nextQueuedAppend(latest, latest.appends, hostId, sessionId) !== current) {
+        return { abort: true };
       }
+      if (current.dispatchWriteStarted) {
+        if (!accessDenied && member && await getAppendPendingRow(store, hostId, sessionId, current)
+          && await canDeliverWorkOrderAppend(store, latest, current, member)) {
+          return { patch: confirmAppendDelivery(latest, current, hostId, sessionId) };
+        }
+      }
+      // Pending has not been published. This CAS also prevents any in-flight writer from publishing it later.
       return settleAppend(latest, current, {
         role: 'system', status: 'failed', createdAt: new Date().toISOString(),
-        executionError: `Append dispatch failed: ${error.message}`,
+        executionError: `Append dispatch failed: ${detail}`,
       }, hostId, sessionId, { dispatchFailed: true });
     });
-    order = failed.workOrder;
-    if (!failed.result?.completedAppend) break;
-    console.error('[work-order.append] Dispatch failed before host delivery.', pending.appendId, error.message);
+    order = handoff.workOrder;
+    if (!handoff.result?.completedAppend) break;
+    console.error('[work-order.append] Dispatch failed before host delivery.', pending.appendId, detail);
     await removeUndeliveredAppend(store, { sessionId, hostId, turnId: pending.turnId });
   }
   return order;

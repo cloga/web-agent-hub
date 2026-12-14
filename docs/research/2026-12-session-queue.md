@@ -50,6 +50,13 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    Verifier audit sessions reject queue writes and shared submission/recovery.
    Committed outbox retries revalidate the saved author and target permissions.
 
+Work-order appends use a separate publication fence (#122). A staged pending row
+cannot reach host polling or realtime delivery until the bound work-order CAS
+confirms it. If that CAS has not published the append and no usable row exists,
+settlement can fence the writer, record dispatch failure and advance the next
+append. Once published, missing pending/ACK evidence alone does not establish
+failure or permit replay. ACK timestamps are not used to order prior orphans.
+
 ## Rejected / deferred
 
 - Browser leader election / BroadcastChannel: neither persists across closed pages

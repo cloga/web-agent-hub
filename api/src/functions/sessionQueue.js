@@ -227,9 +227,10 @@ async function filterQueuePendingTurns(store, records) {
       if (order?.verificationStatus !== 'pending_verification' || order.verificationSerial?.turnId !== record.turnId
         || !matchesSerialSource(order, { superMasterSessionId: session.sessionId }, source)) continue;
     }
+    const appendId = record.envelope?.payload?.workOrderAppendId;
+    if (appendId && !(session?.workOrderId && session.workOrderRoomId)) continue;
     if (session?.workOrderId && session.workOrderRoomId) {
       const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
-      const appendId = record.envelope?.payload?.workOrderAppendId;
       if (appendId || order?.appends?.some((item) => item?.turnId === record.turnId)) {
         const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
         if (!isActiveAppend(append) || (appendId && append.appendId !== appendId)) {
@@ -505,6 +506,13 @@ async function recoverHostQueues(store, hostId, {
         }
         const messages = activeForHost.length ? await store.listMessages(session.sessionId, 500) : [];
         const receipts = new Map(messages.filter((m) => m.role === 'assistant' || m.role === 'system').map((m) => [m.turnId, m]));
+        for (const [turnId] of activeForHost) {
+          const append = findBoundAppend(order, hostId, session.sessionId, turnId);
+          if (append?.dispatchGeneration === undefined) continue;
+          const receipt = await findStoredAppendReceipt(store, order, append);
+          if (receipt) receipts.set(turnId, receipt);
+          else receipts.delete(turnId);
+        }
         if (sessionIdle) {
           for (const [turnId, turn] of activeForHost) {
             if (activeTurnSet && activeTurnSet.has(turnId)) continue;
