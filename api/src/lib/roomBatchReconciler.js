@@ -803,7 +803,7 @@ function createRoomBatchReconciler({
                       delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: reworkHostId,
                     });
                   } else if (!['running', 'queued', 'retrying'].includes(next.status)
-                    && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus)) {
+                    && ['pending_delivery', 'pending_verification', 'premerge_reviewed'].includes(next.verificationStatus)) {
                     await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
                   } else if (next.verificationStatus === 'verifying') {
                     await reconcileVerificationRun({

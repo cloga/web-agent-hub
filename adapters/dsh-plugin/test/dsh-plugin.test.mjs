@@ -154,6 +154,18 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   });
 }
 
+test('DSH bridge accepts work-order merge commands only from the Hub for its own host', async (t) => {
+  const bridge = new WebAgentHubBridge({ hostId: 'dsh-test', adapterType: 'dsh' });
+  const receive = t.mock.method(bridge, '_mergeWorkOrderPr', async () => {});
+  const cmd = { type: 'work_order.merge_pr', hostId: 'dsh-test', payload: { commandId: 'command' } };
+  await bridge.handleEnvelope(cmd);
+  await bridge.handleEnvelope({ ...cmd, hostId: 'other' }, { fromHub: true });
+  assert.equal(receive.mock.callCount(), 0);
+  await bridge.handleEnvelope(cmd, { fromHub: true });
+  assert.equal(receive.mock.callCount(), 1);
+  assert.deepEqual(receive.mock.calls[0].arguments, [cmd.payload]);
+});
+
 test('askAgents: clamps budgets and returns legacy synchronous results without polling', async () => {
   const bodies = [];
   const legacy = { ok: true, runId: 'legacy', run: { status: 'completed', results: [] } };

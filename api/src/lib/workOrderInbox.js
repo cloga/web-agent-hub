@@ -25,7 +25,8 @@ function isWorkOrderActive(order) {
 
 function hasLiveWork(order) {
   return isWorkOrderActive(order) || order.verificationReworkPending === true
-    || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)
+    || ['pending_verification', 'preparing', 'verifying', 'premerge_reviewed'].includes(order.verificationStatus)
+    || (order.verificationStatus === 'pending_delivery' && order.premergeDelivery?.state === 'pr_ready')
     || (order.humanDecisions || []).some((decision) => decision.status === 'pending');
 }
 

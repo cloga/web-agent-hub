@@ -14,6 +14,7 @@ const { LEAD_TRIAGE, planLeadTriage, leadTriageFailureKey } = require('./leadTri
 const { buildDecisionBrief } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const { deliveryAppends, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
+const { PREMERGE, samePr, currentProof, verifyPullRequest, observeReviewAncestry } = require('./workOrderPremerge');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
@@ -83,9 +84,9 @@ function deliveryText(workOrder) {
     || workOrder.resultPreview || workOrder.summary || '').slice(0, 12000);
 }
 
-function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.verificationHostSnapshot || [] } = {}) {
+function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.verificationHostSnapshot || [], trustedDelivery } = {}) {
   const text = deliveryText(workOrder);
-  const structured = structuredDeliveryEvidence(workOrder);
+  const structured = trustedDelivery || structuredDeliveryEvidence(workOrder);
   const matches = (regex) => Array.from(new Set(text.match(regex) || [])).slice(0, 10).map((value) => value.slice(0, 240));
   const uniq = (items) => Array.from(new Set(items.filter(Boolean).map((v) => String(v).slice(0, 240)))).slice(0, 10);
   const detectedAnchors = {
@@ -220,7 +221,9 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
   const precheck = stage1Precheck || runStage1DeterministicPrecheck(workOrder, { hostSnapshot });
   const config = workOrder.configSnapshot || {};
   const appendEvidence = pendingAppendEvidence(workOrder);
-  const reviewScope = resolveIncrementalReviewBaseline(workOrder, precheck.headSha, { isAncestor });
+  const reviewScope = workOrder.premergeFallbackReason
+    ? { mode: 'full', fallbackReason: workOrder.premergeFallbackReason }
+    : resolveIncrementalReviewBaseline(workOrder, precheck.headSha, { isAncestor });
   return {
     workOrderId: workOrder.workOrderId, roomId: workOrder.roomId,
     title: workOrder.title || '', objective: String(workOrder.prompt || '').slice(0, 6000),
@@ -230,6 +233,9 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
     baselineCommit: config.baselineCommit || '', baselineRef: config.baselineRef || '',
     deliverySummary: deliveryText(workOrder), detectedAnchors: precheck.detectedAnchors,
     headSha: precheck.headSha, stage1Precheck: precheck,
+    ...(workOrder.premergeVerification ? {
+      verificationStrategy: PREMERGE, prReady: workOrder.premergeVerification,
+    } : {}),
     reviewScope: {
       mode: reviewScope.mode,
       ...(reviewScope.diffRange ? { diffRange: reviewScope.diffRange } : {}),
@@ -372,6 +378,14 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const offlineExecution = hostSnapshot.some((h) => !h.online);
   const host = offlineExecution ? null : selectVerifierHost({ workOrder, hosts, preferredHostId: smSession.hostId });
+  const proof = currentProof(workOrder);
+  const unified = workOrder.verificationStrategy === PREMERGE && !workOrder.premergeFallbackReason && workOrder.status === 'completed';
+  const observation = unified ? await verifyPullRequest(proof) : null;
+  if (observation?.state === 'in_flight' && Date.now() - Date.parse(proof?.recordedAt) < 30 * 60_000) {
+    return { workOrder, inFlight: true };
+  }
+  const ancestry = observation?.state === 'ready' && Number(workOrder.verificationAttempts || 0) > 0
+    ? await observeReviewAncestry(workOrder, observation) : null;
   const now = new Date().toISOString();
   const claim = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
     if (preparationGuard && !preparationGuard(latest)) return { abort: true };
@@ -380,7 +394,17 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
     if (latest.verificationStatus === 'verified') return { abort: true };
     const deliveryKey = `${Number(latest.batchAttempt || 1)}:${deliveryAppends(latest.appends).length}`;
-    const precheck = runStage1DeterministicPrecheck({ ...latest, verificationHostSnapshot: hostSnapshot });
+    const latestProof = currentProof(latest);
+    const routeCandidate = latest.verificationStatus === 'preparing' && latest.verificationDeliveryKey === deliveryKey
+      ? hosts.find(h => h.hostId === latest.verifierHostId) : host;
+    const worker = hosts.find(candidate => candidate.hostId === latest.targetHostIds?.[0]);
+    const independent = routeCandidate?.readonlyCapable === true && routeCandidate.hostId !== worker?.hostId
+      && routeCandidate.machine && worker?.machine && routeCandidate.machine.toLowerCase() !== worker.machine.toLowerCase();
+    const premergeVerification = unified && observation?.state === 'ready' && independent
+      && samePr(observation, latestProof) && observation.riskTier === latestProof.riskTier
+      && latestProof.turnId === proof.turnId && !latest.premergeFallbackReason ? observation : null;
+    const precheck = runStage1DeterministicPrecheck({ ...latest, verificationHostSnapshot: hostSnapshot },
+      { trustedDelivery: premergeVerification });
     if (precheck.inFlight) return { abort: true, result: { inFlight: true } };
     if (latest.acceptedDelivery && pendingAppendEvidence(latest).length === 0) {
       const acceptedSha = normalizeFullSha(latest.acceptedDelivery.headSha);
@@ -471,6 +495,11 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verificationLeaseUntil: new Date(Date.now() + 120000).toISOString(),
         verificationDeadlineAt: new Date(Date.now() + 30 * 60000).toISOString(),
         verificationPrecheck: precheck, verificationHostSnapshot: hostSnapshot,
+        ...(latest.verificationStrategy === PREMERGE ? {
+          premergeVerification, verificationAncestry: premergeVerification ? ancestry : null,
+          premergeFallbackReason: premergeVerification ? '' : (latest.premergeFallbackReason || observation?.reason
+            || (observation?.state === 'in_flight' ? 'ci_wait_expired' : 'no_current_independent_premerge_evidence')),
+        } : {}),
         stage1ShortCircuited: false,
         ...resetHumanDecisionState(), headSha: precheck.headSha,
         ...triage,
@@ -536,7 +565,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const model = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', chosenHost);
   const { reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isVerification: true });
   const safePacketJson = JSON.stringify(packet).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-  const structured = structuredDeliveryEvidence(marked);
+  const structured = marked.premergeVerification || structuredDeliveryEvidence(marked);
   const changedFiles = Array.isArray(structured?.changedFiles) && structured.changedFiles.length
     ? structured.changedFiles
     : (Array.isArray(marked.changedFiles) && marked.changedFiles.length
@@ -569,6 +598,10 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       '',
       '<verification_task>',
       `[工单交付待验收] 请基于上方交付数据包独立只读核验每一条 DoD，并调用 verify_task（显式传入 roomId="${roomId}", workOrderId="${marked.workOrderId}"）落盘完整可核验证据。`,
+      ...(packet.prReady ? [
+        `统一合前审校：PR #${packet.prReady.prNumber}，精确范围 ${packet.prReady.baseSha}..${packet.prReady.headSha}（可用下述可信增量范围）。合入与部署待后续确定性执行，不视作已完成。`,
+        '独立审校 diff、验收标准和门禁证据。P0/P1 必须 rejected；P2 仅建议，不能替代验收标准。传入 criticReview={ verdict: PASS 或 BLOCK, headSha: 精确 40 位 SHA, findingSeverities: 每项 P0/P1/P2 }。不自行合入、不派第二次审校。',
+      ] : []),
       ...(reviewInstruction ? [reviewInstruction] : []),
       '</verification_task>',
     ].join('\n'),

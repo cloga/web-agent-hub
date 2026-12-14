@@ -55,6 +55,7 @@ const {
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { PREMERGE, currentProof, samePr } = require('../lib/workOrderPremerge');
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
 const { recordAnswerReceipt, summarizeAskTelemetry } = require('../lib/superMasterAskTelemetry');
@@ -966,6 +967,14 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       const projection = await contextualInboxOrder(store, member, currentNodes, currentSession, latest);
       const stateError = humanDecisionStateError(latest, body, projection);
       if (stateError) return { abort: true, result: { error: stateError } };
+      const premergeApproval = body.action === 'approve' && latest.verificationStrategy === PREMERGE
+        && latest.escalationMeta?.blockerCategory === 'l3_human_approval' && latest.premergeReview?.verdict === 'PASS';
+      if (premergeApproval && (member.role !== 'owner' || !samePr(currentProof(latest), latest.premergeReview)
+        || latest.premergeReview.runId !== latest.verificationRunId || body.approvedHeadSha !== latest.premergeReview.headSha
+        || latest.headSha !== latest.premergeReview.headSha)) {
+        return { abort: true, result: { error: { status: 409, code: 'PREMERGE_APPROVAL_MISMATCH',
+          error: 'The repository owner must approve the exact current reviewed PR head.' } } };
+      }
       const decision = {
         id: body.idempotencyKey, fingerprint, action: body.action, note: (body.note || '').trim(),
         memberId: member.memberId, at: now, headSha: latest.headSha || '',
@@ -979,6 +988,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
           : body.action === 'approve' ? {
             humanApprovedAt: now, approvalNote: decision.note, approvedHeadSha: latest.headSha || '',
             pendingHumanApproval: false, pendingApproval: false,
+            ...(premergeApproval ? { verificationStatus: 'premerge_reviewed', escalationTier: '', verificationAlertPending: false } : {}),
           } : {};
       return { patch: {
         ...fields, humanDecisionVersion: (latest.humanDecisionVersion || 0) + 1,

@@ -54,8 +54,8 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.84',
-  'copilot-cli': '0.2.86',
+  dsh: '0.2.85',
+  'copilot-cli': '0.2.87',
 });
 
 function parseSemverTuple(raw) {
@@ -467,6 +467,7 @@ async function handleHostHeartbeat(request) {
     machine: String(body.machine || '').trim().slice(0, 64),
     startedAt,
     askRuntimeId: startedAt && isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
+    workOrderPremergeVersion: body.workOrderPremergeVersion === 1 ? 1 : 0,
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
   });

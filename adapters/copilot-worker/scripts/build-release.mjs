@@ -42,6 +42,7 @@ const INCLUDE_FILES = [
   'adapters/shared/tool-trace.mjs',
   'adapters/shared/toolchains.mjs',
   'adapters/shared/winEnv.mjs',
+  'adapters/shared/workOrderPremerge.mjs',
 ];
 
 function getGitCommit(repoRoot) {

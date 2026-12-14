@@ -31,6 +31,12 @@ Preserve the mobile-first PWA (360–430px phones and desktop) and equivalent be
 2. **Audit runner-specific seams on both sides**: Whenever a feature touches runner execution, session history/tree sync, model discovery, approvals, interactive questions, or attachments, explicitly check and update both `adapters/dsh-plugin/src/index.mjs` and `adapters/copilot-worker/src/runner.mjs` / `index.mjs` (and run both `npm run test:dsh` and `npm run test:copilot`).
 3. **Document intentional gaps explicitly**: If an upstream runtime genuinely lacks a seam on one side (e.g., an event not exposed by one SDK), record the exact limitation and fallback rather than silently omitting that adapter.
 
+### Super Master PR-ready handoff (2026-12-14, #85)
+
+For `hub_unified_premerge`, stop the implementation turn at `report_pr_ready`; do not launch a worker Critic or merge. Both adapters run the local checks in the isolated worktree. The Hub checks the latest `main`, exact PR head and five successful jobs in the same CI attempt, then runs the isolated read-only Critic. Keep the worktree until the Hub confirms delivery. An L3 PASS still needs an owner decision for the same SHA.
+
+The host alone can claim `work_order.merge_pr`, after reclassifying the unchanged worktree and verifying strict GitHub branch protection with required Actions checks enforced for admins. GitHub's [`--match-head-commit`](https://cli.github.com/manual/gh_pr_merge) protects the head, not the base; strict protection is required for the base race. [GitHub workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs) expose `status` and `conclusion` separately. Missing/stale evidence cannot authorize a merge, an unprotected branch keeps legacy verification, and a merge receipt does not prove deployment.
+
 ## Host changes — version and build gates
 
 Cloud `web/**` and `api/**` changes auto-deploy via `.github/workflows/deploy-swa.yml` when merged to `main`, but local host adapters (`adapters/dsh-plugin/**` and `adapters/copilot-worker/**`) run on user machines and require explicit rollout hygiene:

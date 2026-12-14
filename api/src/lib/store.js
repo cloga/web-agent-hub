@@ -1922,6 +1922,8 @@ class AzureStorageStore {
       const updateStatus = Object.hasOwn(host, 'updateStatus') ? host.updateStatus : parsed.updateStatus;
       const startedAtSource = Object.hasOwn(host, 'startedAt') ? host.startedAt : parsed.startedAt;
       const askRuntimeId = Object.hasOwn(host, 'askRuntimeId') ? host.askRuntimeId : parsed.askRuntimeId;
+      const premergeVersion = Object.hasOwn(host, 'workOrderPremergeVersion')
+        ? host.workOrderPremergeVersion : parsed.workOrderPremergeVersion;
       const record = fitHostRecordToBudget({
         hostId: safeHostId,
         displayName: String(host.displayName || parsed.displayName || host.hostId).slice(0, 60),
@@ -1941,6 +1943,7 @@ class AzureStorageStore {
         machine: String(Object.hasOwn(host, 'machine') ? (host.machine || '') : (parsed.machine || '')).trim().slice(0, 64),
         startedAt: startedAtSource ? String(startedAtSource).slice(0, 40) : null,
         ...(askRuntimeId ? { askRuntimeId } : {}),
+        ...(premergeVersion === 1 ? { workOrderPremergeVersion: 1 } : {}),
         ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
         ...(updateStatus ? { updateStatus } : {}),
         lastSeenAt: now,

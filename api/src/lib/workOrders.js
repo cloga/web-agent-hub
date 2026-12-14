@@ -337,6 +337,9 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
     return '只读交付：严禁写源码或远端推送；结论区分已核实事实、第三方报告与未知项，并附文件路径或行号证据。';
   }
+  if (workOrder?.verificationStrategy === 'hub_unified_premerge') {
+    return '统一合前验收：在绑定仓库的隔离 worktree 开发，与最新 origin/main 对齐后开 PR。使用 report_pr_ready 在精确 PR head 执行 verify:fast 和风险分类，保留 worktree 供宿主复核。不要启动本地 Critic、合入、删除分支或清理 worktree；交付停在 pr_ready，由 Hub 独立合前审校和宿主确定性合入。此阶段合入和部署尚未发生，不得伪报。';
+  }
   if (taskType === 'refactor') {
     return '重构交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。';
   }

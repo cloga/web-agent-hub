@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { DeltaBatcher } from './deltaBatcher.mjs';
 import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
 import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
+import { mergePremerge, preparePremerge } from './workOrderPremerge.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
@@ -79,7 +80,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.84',
+    version = '0.2.85',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -496,6 +497,7 @@ export class WebAgentHubBridge {
         drainingSessionIds,
         activeTurnIds,
         version: this.version,
+        workOrderPremergeVersion: 1,
         machine: this.machine,
         startedAt: this.startedAt,
         ...(this.runner?.askAttemptEvidence === true ? { askRuntimeId: this.askRuntimeId } : {}),
@@ -1826,8 +1828,43 @@ export class WebAgentHubBridge {
     await this.handleEnvelope(frame.data, { fromHub: frame.from === 'server' });
   }
 
+  async _mergeWorkOrderPr(payload) {
+    const binding = { roomId: payload?.roomId, workOrderId: payload?.workOrderId, commandId: payload?.commandId,
+      attemptId: crypto.randomUUID() };
+    const route = '/api/hosts/work-order-premerge';
+    const read = await this._hubApiRequest('POST', route, { ...binding, action: 'read' });
+    if (!read.ok) {
+      if (![403, 409].includes(read.httpStatus)) this.logger.warn('[web-agent-hub] Work-order merge authorization unavailable.');
+      return;
+    }
+    let failed = false;
+    try {
+      const { identity, workspacePath: workspaceDir } = read.data;
+      const githubContext = await this._githubContextForTurn({ projectRepo: { repo: identity.repo } }, workspaceDir);
+      await mergePremerge({
+        identity, workspaceDir, githubContext,
+        claim: async () => {
+          if (this.draining || this.stopped) return false;
+          const res = await this._hubApiRequest('POST', route, { ...binding, action: 'claim' }, { timeoutMs: 16_000 });
+          return res.ok && res.data.claimed === true;
+        },
+      });
+    } catch (error) {
+      failed = true;
+      this.logger.warn(`[web-agent-hub] Work-order premerge stopped: ${error.message}`);
+    }
+    const result = await this._hubApiRequest('POST', route, { ...binding, action: 'result', failed }, { timeoutMs: 16_000 });
+    if (!result.ok && ![403, 409].includes(result.httpStatus)) this.logger.warn('[web-agent-hub] Work-order merge outcome not acknowledged.');
+  }
+
   async handleEnvelope(env, { fromHub = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    if (env.type === 'work_order.merge_pr') {
+      if (fromHub && env.hostId === this.hostId && !this.draining) await this._mergeWorkOrderPr(env.payload);
+      return;
+    }
+    if (env.type === 'turn.start' && env.payload?.verificationStrategy === 'hub_unified_premerge'
+      && (!fromHub || env.hostId !== this.hostId)) return;
     if (env.type === 'turn.start' && env.payload?.queuePressure != null
       && (!fromHub || env.hostId !== this.hostId)) return;
 
@@ -2590,6 +2627,7 @@ export class WebAgentHubBridge {
     workOrderId,
     verdict = '',
     evidence = '',
+    criticReview,
     sourceMessageId = '',
     superMasterSessionId = '',
     blockerCategory,
@@ -2605,6 +2643,7 @@ export class WebAgentHubBridge {
       {
         verdict: String(verdict || '').trim().toLowerCase(),
         evidence: String(evidence || '').trim(),
+        ...(criticReview ? { criticReview } : {}),
         sourceMessageId: String(sourceMessageId || '').trim(),
         ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
         ...(blockerCategory !== undefined ? { blockerCategory } : {}),
@@ -3057,6 +3096,16 @@ export class WebAgentHubBridge {
               description: '验收结论：verified（通过）、rejected（驳回待返工）、escalated（升级人工决策）',
             },
             evidence: { type: 'string', description: '必填：可核验的验收证据（commit SHA、测试输出、CI/部署状态或具体缺口说明）' },
+            criticReview: {
+              type: 'object',
+              properties: {
+                verdict: { type: 'string', enum: ['PASS', 'BLOCK'] },
+                headSha: { type: 'string' },
+                findingSeverities: { type: 'array', items: { type: 'string', enum: ['P0', 'P1', 'P2'] } },
+              },
+              required: ['verdict', 'headSha', 'findingSeverities'],
+              additionalProperties: false,
+            },
             blockerCategory: {
               type: 'string',
               enum: [
@@ -3089,6 +3138,7 @@ export class WebAgentHubBridge {
             workOrderId: args.workOrderId,
             verdict: args.verdict,
             evidence: args.evidence,
+            criticReview: args.criticReview,
             blockerCategory: args.blockerCategory,
             checkedControlPlanes: args.checkedControlPlanes,
             whyNotSelfHealable: args.whyNotSelfHealable,
@@ -4630,6 +4680,26 @@ export class WebAgentHubBridge {
           : []);
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId);
       activeState.githubProfileId = githubContext?.profileId || '';
+      if (payload.verificationStrategy === 'hub_unified_premerge' && executionMode === 'autopilot' && !isSuperMasterTurn) {
+        hubTools.push({
+          name: 'report_pr_ready',
+          description: 'Run the local fast and risk checks on the exact open PR head in an isolated worktree, then report pr_ready. Do not review or merge.',
+          parameters: {
+            type: 'object',
+            properties: { prNumber: { type: 'integer', minimum: 1 }, worktreePath: { type: 'string' } },
+            required: ['prNumber', 'worktreePath'],
+            additionalProperties: false,
+          },
+          execute: async ({ prNumber, worktreePath }) => {
+            touchActivity();
+            const proof = await preparePremerge({ prNumber, worktreePath, workspaceDir, githubContext, signal: abortController.signal });
+            const report = await this._hubApiRequest('POST', '/api/hosts/work-order-premerge',
+              { action: 'pr_ready', sessionId, turnId, proof }, { signal: abortController.signal });
+            if (!report.ok) throw new Error(report.error);
+            return report.data;
+          },
+        });
+      }
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
       const result = await this.runner.runTurn({

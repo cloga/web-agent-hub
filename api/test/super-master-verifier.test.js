@@ -3416,6 +3416,88 @@ test('Azure ambiguous update error after server commit preserves its referenced 
   assert.deepEqual(await store.listWorkOrders(initial.roomId, 200, { includeAll: true }), [loaded]);
 });
 
+for (const adapterType of ['copilot-cli', 'dsh']) {
+  test(`${adapterType}: one exact PR premerge review, one durable host claim and a GitHub-confirmed receipt (#85)`, async (t) => {
+    const f = await fixture(t, adapterType);
+    const { PREMERGE, REPO, REQUIRED_JOBS } = require('../src/lib/workOrderPremerge');
+    const { handlePremergeHost } = require('../src/lib/workOrderPremergeControl');
+    const prUrl = `https://github.com/${REPO}/pull/42`;
+    const base = { ref: 'main', sha: NEXT_SHA, repo: { full_name: REPO } };
+    const head = { ref: 'work/example', sha: SHA, repo: { full_name: REPO } };
+    const mergedAt = new Date().toISOString();
+    let pending = true;
+    let merged = false;
+    const pubsub = globalThis.fetch;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      const path = String(url).slice(`https://api.github.com/repos/${REPO}`.length);
+      if (!String(url).startsWith(`https://api.github.com/repos/${REPO}/`)) return pubsub(url, options);
+      const values = {
+        '/pulls/42': { number: 42, html_url: prUrl, state: merged ? 'closed' : 'open', draft: false, merged, base, head,
+          ...(merged ? { merged_at: mergedAt, merge_commit_sha: 'f'.repeat(40) } : {}) },
+        '/branches/main': { commit: { sha: NEXT_SHA } },
+        [`/compare/${NEXT_SHA}...${SHA}`]: { status: 'ahead', merge_base_commit: { sha: NEXT_SHA } },
+        [`/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${SHA}&per_page=30`]: {
+          total_count: 1, workflow_runs: [{ id: 21, event: 'pull_request', path: '.github/workflows/ci.yml',
+            head_sha: SHA, head_branch: head.ref, head_repository: { full_name: REPO }, run_attempt: 1,
+            pull_requests: [{ number: 42, base, head }], status: pending ? 'queued' : 'completed',
+            conclusion: pending ? null : 'success' }],
+        },
+        '/actions/runs/21/attempts/1/jobs?per_page=30': {
+          total_count: REQUIRED_JOBS.length, jobs: REQUIRED_JOBS.map((name, i) => ({
+            id: i + 1, name, head_sha: SHA, run_id: 21, run_attempt: 1, status: 'completed', conclusion: 'success',
+          })),
+        },
+      };
+      assert.ok(values[path], `Unexpected GitHub request: ${path}`);
+      return new Response(JSON.stringify(values[path]));
+    });
+    await f.store.upsertHost({ hostId: 'worker', adapterType, workOrderPremergeVersion: 1 });
+    await f.store.updateSession(f.execution.sessionId, { workOrderId: f.workOrder.workOrderId, workOrderRoomId: f.workOrder.roomId });
+    const callHost = (body, hostId = 'worker') => handlePremergeHost(request({
+      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId }, body,
+    }));
+    const update = (patch) => f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({ patch }));
+    await update({
+      verificationStrategy: PREMERGE, status: 'running', configSnapshot: { projectRepo: { repo: REPO }, executionMode: 'autopilot' },
+      nodes: { worker: { ...f.workOrder.nodes.worker, workspacePath: 'C:\\bound\\repo', turnId: 't_worker', status: 'running' } },
+    });
+    const prReady = {
+      action: 'pr_ready', sessionId: f.execution.sessionId, turnId: 't_worker',
+      proof: { repo: REPO, prNumber: 42, prUrl, headSha: SHA, baseSha: NEXT_SHA, riskTier: 'L2',
+        tests: { command: 'npm run verify:fast', passed: true } },
+    };
+    assert.equal((await callHost({ ...prReady, turnId: 'expired' })).status, 409);
+    assert.equal((await callHost(prReady)).status, 200);
+    const running = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+    const { workOrder } = await update({ status: 'completed', nodes: { worker: { ...running.nodes.worker, status: 'completed' } } });
+    const hosts = f.hosts.map(h => ({ ...h, machine: h.hostId, sdkAvailable: h.adapterType === 'copilot-cli' }));
+    assert.equal((await f.start({ workOrder, hosts })).inFlight, true);
+    assert.equal(f.dispatched.length, 0);
+    pending = false;
+    const started = await f.start({ workOrder, hosts });
+    assert.equal(started.workOrder.premergeVerification.headSha, SHA);
+    await f.start({ workOrder, hosts });
+    const accepted = await f.verify(started, { criticReview: { verdict: 'PASS', headSha: SHA, findingSeverities: ['P2'] } });
+    assert.equal(accepted.jsonBody.workOrder.verificationStatus, 'premerge_reviewed');
+    assert.equal(accepted.jsonBody.workOrder.acceptedDelivery, undefined);
+    const commands = f.network.filter(item => item.envelope.type === 'work_order.merge_pr');
+    assert.equal(commands.length, 1);
+    const binding = { ...commands[0].envelope.payload, attemptId: 'attempt1' };
+    assert.equal((await callHost({ ...binding, action: 'claim' }, 'reviewer')).status, 403);
+    assert.equal((await callHost({ ...binding, action: 'claim' })).jsonBody.claimed, true);
+    assert.equal((await callHost({ ...binding, action: 'claim', attemptId: 'attempt2' })).status, 409);
+    assert.equal((await callHost({ ...binding, action: 'result' })).jsonBody.status, 'claimed');
+    merged = true;
+    assert.equal((await callHost({ ...binding, action: 'result' })).jsonBody.status, 'merged');
+    const delivered = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+    assert.equal(delivered.deliveryEvidence.mergeSha, 'f'.repeat(40));
+    assert.equal(delivered.deliveryEvidence.review.headSha, SHA);
+    assert.equal(delivered.verificationStatus, 'verified');
+    assert.equal(f.dispatched.length, 1);
+    assert.equal(f.network.some(item => item.envelope.type === 'turn.start'), false);
+  });
+}
+
 test('Stage-1 trusted in_flight waits without charging budget, then verifies once CI completes green (#85)', async (t) => {
   const f = await fixture(t);
   await f.store.mutateWorkOrder(f.smSession.sessionId, f.workOrder.workOrderId, () => ({

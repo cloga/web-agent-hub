@@ -137,6 +137,10 @@ const {
 } = require('../lib/workOrders');
 const { getStore } = require('../lib/store');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
+const { PREMERGE, negotiateVerificationStrategy } = require('../lib/workOrderPremerge');
+
+const premergeTurn = (order) => order.verificationStrategy === PREMERGE
+  ? { verificationStrategy: PREMERGE, projectRepo: order.configSnapshot.projectRepo } : {};
 const { contextForSession } = require('../lib/azureRouting');
 const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
@@ -4522,7 +4526,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         const mode = order.configSnapshot.executionMode;
         const contEffort = order.reasoningEffort || order.configSnapshot?.reasoningEffort || '';
         const result = await dispatchTurnStartReliably(store, hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
-          prompt: execPrompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
+          prompt: execPrompt, attachments: [], ...premergeTurn(claim.workOrder), ...(snapshot.model ? { model: snapshot.model } : {}),
           ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
@@ -4801,6 +4805,11 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     ? actor.superMasterSessionId
     : (session.isSuperMaster ? session.sessionId : '');
   const isSuperMasterWorkOrder = Boolean(dispatchedBySuperMasterSessionId || session.isSuperMaster);
+  const verificationStrategy = await negotiateVerificationStrategy({
+    repo: effectiveProjectRepo?.repo, taskType, executionMode, dispatcher: dispatchedBySuperMasterSessionId,
+    parallelVerification: superMasterPolicy?.parallelVerification,
+    hosts: targetHostIds.map(hostId => hostMap.get(hostId)),
+  });
 
   let workOrder = {
     workOrderId,
@@ -4820,6 +4829,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       } : {}),
     } : {}),
     ownerKind,
+    ...(isSuperMasterWorkOrder ? { verificationStrategy } : {}),
     ...(automaticActor && body.automationMeta ? { automationMeta: body.automationMeta } : {}),
     ...(continuationOf && !automaticActor && plannedDispatches.length ? { continuationDispatchPending: true } : {}),
     ...(dispatchKeyInfo.key ? { dispatchKey: dispatchKeyInfo.key } : {}),
@@ -4971,6 +4981,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       {
         prompt: execPrompt,
         attachments: [],
+        ...premergeTurn(workOrder),
         ...(item.nodeSnap.model ? { model: item.nodeSnap.model } : {}),
         ...(item.nodeSnap.workspacePath ? { workspacePath: item.nodeSnap.workspacePath } : {}),
         ...(item.nodeSnap.workspacePath || (effectiveProjectRepo && effectiveProjectRepo.repo) ? { requireWorkspacePath: true } : {}),
@@ -5089,7 +5100,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
       senderName: member.displayName || member.memberId,
     });
     const delivered = await dispatchTurnStartReliably(store, node.hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
-      prompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
+      prompt, attachments: [], ...premergeTurn(order), ...(snapshot.model ? { model: snapshot.model } : {}),
       ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
       executionMode: order.configSnapshot.executionMode, deliveryMode: 'queue',
@@ -5485,6 +5496,7 @@ async function handleRetryWorkOrder(request) {
       {
         prompt: execPrompt,
         attachments: [],
+        ...premergeTurn(updatedWo),
         ...(item.nodeSnap.model ? { model: item.nodeSnap.model } : {}),
         ...(item.nodeSnap.workspacePath ? { workspacePath: item.nodeSnap.workspacePath } : {}),
         ...(item.nodeSnap.workspacePath || (frozenProjectRepo && frozenProjectRepo.repo) ? { requireWorkspacePath: true } : {}),
@@ -6092,6 +6104,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     {
       prompt: execPrompt,
       attachments: [],
+      ...premergeTurn(workOrder),
       ...(nodeSnap.model ? { model: nodeSnap.model } : {}),
       ...(nodeSnap.workspacePath ? { workspacePath: nodeSnap.workspacePath } : {}),
       ...(nodeSnap.workspacePath || (snap.projectRepo && snap.projectRepo.repo) ? { requireWorkspacePath: true } : {}),
