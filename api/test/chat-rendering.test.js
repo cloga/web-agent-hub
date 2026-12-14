@@ -55,7 +55,7 @@ test('live turns keep their anchors and label only evidenced sources at the bott
   for (const turnId of ['t_followup_a1b2', 't_followup_batch_a1b2']) {
     assert.equal(label(turnId), '后台自动跟进');
   }
-  for (const turnId of ['t_triage_handback_a1b2', 't_sm_triage_a1b2', 't_sm_verify_a1b2']) {
+  for (const turnId of ['t_triage_handback_a1b2', 't_sm_triage_a1b2', 't_sm_verify_a1b2', 't_verify_a1b2']) {
     assert.equal(label(turnId), '后台自动处理');
   }
   assert.equal(label(root), '较早消息触发');

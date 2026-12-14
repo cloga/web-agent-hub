@@ -8131,7 +8131,7 @@
 
   function unplacedLiveTurnSource(turnId, root, inRoom, paging, oldestMessageAt) {
     if (turnId?.startsWith('t_followup_')) return '后台自动跟进';
-    if (/^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_)/.test(turnId)) return '后台自动处理';
+    if (/^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) return '后台自动处理';
     if (root && paging.hasMore && oldestMessageAt) {
       // Immediate Hub turn IDs encode creation time; queued IDs and explicit room roots may not.
       const sentAt = /^t_\d{13}_[0-9a-f]{8}$/.test(root) ? Number(root.split('_')[1]) : 0;
