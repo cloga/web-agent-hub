@@ -176,9 +176,19 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
 
 async function filterQueuePendingTurns(store, records) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
+  const { appendReceiptId, findBoundAppend, isActiveAppend } = require('../lib/workOrderAppendLifecycle');
   const allowed = [];
   for (const record of records) {
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
+    if (record.envelope?.payload?.workOrderAppendId && session?.workOrderId && session.workOrderRoomId) {
+      const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
+      const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
+      if (append?.appendId !== record.envelope.payload.workOrderAppendId || !isActiveAppend(append)) {
+        await store.ackPendingTurn(record.hostId, record.turnId);
+        continue;
+      }
+      if (await store.getMessage(session.sessionId, appendReceiptId(record.turnId))) continue;
+    }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
       if (isLeadTriageHandbackMessage(source)) {

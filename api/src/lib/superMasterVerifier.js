@@ -13,6 +13,7 @@ const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, planLeadTriage, leadTriageFailureKey } = require('./leadTriage');
 const { buildDecisionBrief } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
+const { deliveryAppends, latestDeliveryAppend } = require('./workOrders');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const VERIFIER_BOUNDARY_NOTE = [
@@ -52,8 +53,7 @@ function buildVerifierSystemPrompt(policy = null, memoryBlock = '') {
 }
 
 function deliveryText(workOrder) {
-  const appends = Array.isArray(workOrder.appends) ? workOrder.appends : [];
-  const latest = appends.findLast((a) => a && ['completed', 'blocked', 'failed'].includes(a.status));
+  const latest = latestDeliveryAppend(workOrder.appends);
   const nodes = Object.values(workOrder.nodes || {});
   return String((latest && (latest.resultPreview || latest.error))
     || nodes.map((n) => n.latestAppendPreview || n.resultPreview || n.error || '').join('\n')
@@ -77,7 +77,7 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   const deliveryErrors = [
     workOrder.error,
     ...Object.values(workOrder.nodes || {}).map((node) => node.error),
-    (workOrder.appends || []).findLast((append) => ['completed', 'blocked', 'failed'].includes(append.status))?.error,
+    latestDeliveryAppend(workOrder.appends)?.error,
   ].filter(Boolean);
   if (deliveryErrors.length) blockers.push(`Delivery reports an error: ${deliveryErrors.join('; ').slice(0, 500)}`);
   if (/\[WORK_ORDER_BLOCKED\]/i.test(text)) blockers.push('Delivery explicitly reports [WORK_ORDER_BLOCKED].');
@@ -103,9 +103,13 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
 function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot }) {
   const precheck = stage1Precheck || runStage1DeterministicPrecheck(workOrder, { hostSnapshot });
   const config = workOrder.configSnapshot || {};
+  const append = latestDeliveryAppend(workOrder.appends);
   return {
     workOrderId: workOrder.workOrderId, roomId: workOrder.roomId,
     title: workOrder.title || '', objective: String(workOrder.prompt || '').slice(0, 6000),
+    ...(append?.execSessionId && append.content ? {
+      appendRequirement: { appendId: append.appendId, content: append.content.slice(0, 3000) },
+    } : {}),
     acceptanceCriteria: (workOrder.acceptanceCriteria || []).slice(0, 20).map((criterion) => String(criterion).slice(0, 1000)),
     projectRepo: (config.projectRepo && config.projectRepo.repo) || '',
     baselineCommit: config.baselineCommit || '', baselineRef: config.baselineRef || '',
@@ -235,7 +239,7 @@ async function inspectVerifierExit(store, order) {
 }
 
 async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage,
-  completedAppendIndex = 0, preparationGuard }) {
+  preparationGuard }) {
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
@@ -253,7 +257,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
     if (latest.supersededBy || latest.verificationStatus === 'superseded') return { abort: true };
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
-    const deliveryKey = `${Number(latest.batchAttempt || 1)}:${Math.max(completedAppendIndex, (latest.appends || []).filter((a) => ['completed', 'blocked', 'failed'].includes(a.status)).length)}`;
+    if (latest.verificationStatus === 'verified') return { abort: true };
+    const deliveryKey = `${Number(latest.batchAttempt || 1)}:${deliveryAppends(latest.appends).length}`;
     if (latest.verificationDeliveryKey === deliveryKey) {
       if (latest.verificationStatus !== 'preparing' || Date.parse(latest.verificationLeaseUntil || '') > Date.now()) return { abort: true };
     } else if (['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
