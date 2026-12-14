@@ -15,6 +15,7 @@ try {
   ({ reconcileAllExpiredRoomBatches: sweep } = require('../src/functions/sessions'));
   ({ MemoryStore } = require('../src/lib/store'));
   ({ reconcileMissedHandoffs } = require('../src/lib/missedHandoffs'));
+  require('../src/functions/sessionQueue');
 } finally {
   Module._load = load;
 }
@@ -147,7 +148,7 @@ test('queued work is distinguished from active registration and from a mismatche
   }
 });
 
-test('late append receipts only settle the current isolated turn and are idempotent', async (t) => {
+test('a late receipt is reported only for its current room and execution generation', async (t) => {
   const f = await fixture(t);
   const readyAt = START + 2 * QUARTER;
   const turnId = 't_current_append';
@@ -177,30 +178,47 @@ test('late append receipts only settle the current isolated turn and are idempot
 
   await f.store.updateSession(f.route.sessionId, { workOrderRoomId: f.room.sessionId });
   const queued = { ...append, appendId: 'append_next', turnId: 't_next', status: 'queued' };
-  await f.patch({ appends: [append, queued] });
-  await reconcile(readyAt + 2 * QUARTER + 1);
-  assert.deepEqual((await f.read()).appends.map(a => a.status), ['running', 'queued']);
-
-  await f.patch({ appends: [append] });
+  await f.patch({ batchAttempt: 2 });
   const getReceipt = f.store.getInsertedMessage.bind(f.store);
   const race = t.mock.method(f.store, 'getInsertedMessage', async (...args) => {
     const receipt = await getReceipt(...args);
-    await f.patch({ batchAttempt: 2, appends: [queued] });
+    await f.patch({ batchAttempt: 3, appends: [queued] });
     return receipt;
   });
-  await reconcile(readyAt + 3 * QUARTER + 1);
+  await reconcile(readyAt + 2 * QUARTER + 1);
+  assert.equal((await f.diagnostics()).length, 1);
   assert.equal((await f.read()).appends[0].status, 'queued');
   assert.equal((await f.read()).appends[0].receiptMessageId, undefined);
   race.mock.restore();
 
   const nextReceiptId = `m_wa_${createHash('sha256').update(queued.turnId).digest('hex').slice(0, 40)}`;
   await f.store.appendMessage(f.route.sessionId, { ...terminal, messageId: nextReceiptId, turnId: queued.turnId });
+  await reconcile(readyAt + 3 * QUARTER + 1);
   await reconcile(readyAt + 4 * QUARTER + 1);
-  const settled = await f.read();
-  assert.equal(settled.status, 'completed');
-  assert.equal(settled.appends[0].receiptMessageId, nextReceiptId);
-  await reconcile(readyAt + 5 * QUARTER + 1);
-  assert.deepEqual(await f.read(), settled);
+  const states = (await f.diagnostics()).map(d => JSON.parse(d.sample).state).sort();
+  assert.deepEqual(states, ['terminal_receipt', 'unconfirmed']);
+  assert.equal((await f.read()).appends[0].status, 'queued');
+  assert.equal((await f.read()).appends[0].receiptMessageId, undefined);
+});
+
+test('the original running-order receipt path still settles and posts its summary once', async (t) => {
+  const f = await fixture(t);
+  const turnId = 't_append';
+  await f.patch({
+    nodes: { [hostId]: { ...f.order.nodes[hostId], status: 'completed' } },
+    appends: [{ appendId: 'append', turnId, targetHostId: hostId, execSessionId: f.route.sessionId,
+      createdAt: iso(START), status: 'running' }],
+  });
+  await f.pulse(START + 2 * QUARTER);
+  const messageId = `m_wa_${createHash('sha256').update(turnId).digest('hex').slice(0, 40)}`;
+  await f.store.appendMessage(f.route.sessionId, { messageId, turnId, role: 'assistant', durationMs: 1200, content: 'Finished' },
+    { insertOnly: true });
+  await sweep(f.store);
+  await f.pulse(START + 3 * QUARTER);
+  await sweep(f.store);
+  assert.equal((await f.read()).appends[0].receiptMessageId, messageId);
+  assert.equal((await f.store.listMessages(f.room.sessionId)).length, 1);
+  assert.equal((await f.diagnostics()).length, 0);
 });
 
 test('an unpublished diagnostic survives a failed write and a later independent room sweep', async (t) => {
@@ -217,6 +235,45 @@ test('an unpublished diagnostic survives a failed write and a later independent 
   assert.equal((await f.diagnostics()).length, 1);
   assert.equal(retry.mock.callCount(), 1);
   assert.equal((await f.read()).status, 'running');
+});
+
+test('a committed anomaly is not counted again when its publication acknowledgement is lost', async (t) => {
+  const f = await fixture(t);
+  const record = f.store.recordAnomaly.bind(f.store);
+  const write = t.mock.method(f.store, 'recordAnomaly', async (...args) => {
+    await record(...args);
+    throw new Error('injected post-commit storage error');
+  });
+  await f.pulse(START + 2 * QUARTER);
+  await sweep(f.store);
+  await f.pulse(START + 3 * QUARTER);
+  await sweep(f.store);
+  assert.equal(write.mock.callCount(), 1);
+  assert.deepEqual((await f.diagnostics()).map(a => a.occurrences), [1]);
+});
+
+test('a different online route can recover an expired unpublished claim', async (t) => {
+  const f = await fixture(t);
+  const otherHost = 'second_executor';
+  await f.store.saveAgentNode({ agentId: otherHost, allowedMembers: [memberId] });
+  const other = await f.store.createSession({
+    hostId: otherHost, memberId, workOrderId: f.order.workOrderId, workOrderRoomId: f.room.sessionId,
+  });
+  await f.patch({
+    status: 'queued',
+    targetHostIds: [hostId, otherHost],
+    nodes: { ...f.order.nodes, [otherHost]: {
+      hostId: otherHost, execSessionId: other.sessionId, turnId: 't_other', startedAt: iso(START), status: 'queued',
+    } },
+  });
+  const write = t.mock.method(f.store, 'recordAnomaly', async () => { throw new Error('injected storage failure'); });
+  await f.pulse(START + 2 * QUARTER);
+  await sweep(f.store);
+  write.mock.restore();
+  t.mock.timers.setTime(START + 3 * QUARTER);
+  await f.store.upsertHost({ hostId: otherHost, busy: false, activeTurnsCount: 0 });
+  await sweep(f.store);
+  assert.deepEqual((await f.diagnostics()).map(a => a.hostId), [otherHost]);
 });
 
 test('rereads ACL and pause/archive state after taking the page snapshot', async (t) => {

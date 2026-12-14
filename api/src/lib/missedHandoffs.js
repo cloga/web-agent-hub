@@ -6,7 +6,7 @@ const { hasHandbackBoundary, isIncompleteForHandback, resolveLeadTriageParent, c
   handbackIds, handbackDelivery, isLeadTriageHandbackMessage } = require('./leadTriage');
 const { canMemberAccessSession, loadMembers } = require('./auth');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
-const { appendTarget, findStoredAppendReceipt, settleAppend } = require('./workOrderAppendLifecycle');
+const { appendTarget, findStoredAppendReceipt } = require('./workOrderAppendLifecycle');
 
 const INTERVAL = 15 * 60000;
 const PAGE_SIZE = 32;
@@ -105,9 +105,9 @@ async function observeExecution(store, order, route, roomMemberId, nowMs) {
         || receivedAt < since || receivedAt > nowMs || stamp(append.createdAt) < stamp(node.startedAt)) {
         return { member, state: 'unconfirmed' };
       }
-      return { member, state: 'terminal', receipt: !pending && !active && !execution.queueDispatch
-        && !execution.queueOutbox?.some(entry => entry.turnId === turnId) && !nonterminal(node.status)
-        && !order.appends.some(a => a && a !== append && nonterminal(a.status)) ? receipt : null };
+      // Running orders already go through the normal receipt handler later in the minute sweep.
+      // Other statuses have no guarded replay interface that also preserves normal completion effects.
+      return order.status === 'running' ? null : { member, state: 'terminal_receipt' };
     }
   }
 
@@ -127,39 +127,39 @@ async function reconcileExecution({ store, order, room, nowMs, nextCheckAt }) {
   for (const route of executionRoutes(order)) {
     const since = stamp(route.since || order.createdAt);
     if (!since || nowMs - since < SILENCE) continue;
+    if (diagnosticClaimed(order.executionHandoffCheck)) return;
     const observation = await observeExecution(store, order, route, room.memberId, nowMs);
-    if (!observation || (!observation.receipt && diagnosticClaimed(order.executionHandoffCheck))) continue;
+    if (!observation) continue;
     const refresh = async (latest) => {
       if (!executionOpen(latest, nowMs) || latest.roomId !== room.sessionId || executionGeneration(latest) !== key) return null;
       const current = executionRoutes(latest).find(r => routeKey(r) === routeKey(route));
       if (!current) return null;
-      const evidence = await observeExecution(store, latest, current, room.memberId, nowMs);
-      return evidence && { ...evidence, current };
+      return observeExecution(store, latest, current, room.memberId, nowMs);
     };
     const token = randomUUID();
     const { result } = await store.mutateWorkOrder(order.roomId, order.workOrderId, async latest => {
       const evidence = await refresh(latest);
       if (!evidence || evidence.member.memberId !== observation.member.memberId) return { abort: true };
-      if (evidence.receipt) {
-        if (evidence.receipt.messageId !== observation.receipt?.messageId) return { abort: true };
-        // Use the normal ledger transition, only when no successor can be promoted.
-        return settleAppend(latest, evidence.current.append, evidence.receipt, route.hostId, route.sessionId);
-      }
       const prior = latest.executionHandoffCheck;
-      if (observation.receipt || diagnosticClaimed(prior) || (prior?.key === key && prior.hostId !== route.hostId)) return { abort: true };
+      if (diagnosticClaimed(prior)) return { abort: true };
+      const retry = prior?.key === key;
       const check = {
-        key, token, hostId: route.hostId, observedAt: prior?.key === key ? prior.observedAt : nowMs, leaseUntil: nowMs + INTERVAL,
+        key, token, observedAt: retry ? prior.observedAt : nowMs, leaseUntil: nowMs + INTERVAL,
       };
-      return { patch: { executionHandoffCheck: check }, result: { check } };
+      return { patch: { executionHandoffCheck: check }, result: { check, retry } };
     });
-    if (result?.completedAppend) return;
     if (!result?.check) continue;
+    const source = `handoff_sweep:${key}`;
+    // Only an expired publication claim needs a readback. The inbox write can commit before reporting an error.
+    const published = result.retry && (await store.listAnomalies()).some(
+      a => a.source === source && a.sessionId === order.roomId && a.workOrderId === order.workOrderId,
+    );
     const latest = await store.getWorkOrder(order.roomId, order.workOrderId);
     const evidence = await refresh(latest);
-    if (!evidence || evidence.receipt || evidence.member.memberId !== observation.member.memberId
-      || latest.executionHandoffCheck?.token !== token) continue;
-    await store.recordAnomaly({
-      category: 'work_order_failure', severity: 'warning', source: `handoff_sweep:${key}`,
+    if (!evidence || evidence.member.memberId !== observation.member.memberId
+      || latest.executionHandoffCheck?.token !== token || Date.now() >= result.check.leaseUntil) continue;
+    if (!published) await store.recordAnomaly({
+      category: 'work_order_failure', severity: 'warning', source,
       message: 'Work order execution needs verification; no work was replayed.',
       memberId: evidence.member.memberId, hostId: route.hostId, sessionId: order.roomId, workOrderId: order.workOrderId,
       sample: { state: evidence.state, nextCheckAt },
