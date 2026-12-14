@@ -48,6 +48,10 @@ function findOriginalUserMessage(messages, sourceTurnId, turnId) {
   return null;
 }
 
+function isNativeReplaySource(message) {
+  return message?.role === 'user' && !message.hidden && !message.superMasterVerificationMeta;
+}
+
 function buildRecoveredQueueItem(userMsg, {
   id,
   sessionId,
@@ -750,7 +754,7 @@ function createQueueService({
         || (queuedActive.nativeContextRetries || 0) >= NATIVE_CONTEXT_RETRY_LIMIT
         || latest.queuePaused) return { abort: true };
       const source = await store.getMessage(sessionId, active.sourceMessageId);
-      if (source?.role !== 'user' || source.hidden || source.superMasterVerificationMeta) return { abort: true };
+      if (!isNativeReplaySource(source)) return { abort: true };
       const member = await resolveMember(queuedActive.memberId || latest.memberId, latest);
       if (!member || member.memberId !== latest.memberId) return { abort: true };
       const transition = await prepareNativeCheckpoint(latest, member, turnId);
@@ -909,7 +913,8 @@ function createQueueService({
       || (reason === 'native_context' && receipt.zeroSideEffect === true));
     const errorSummary = String(receipt.error || receipt.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
     const shouldPause = (latest.queuedTurns || []).length > 0
-      || (reason === 'native_context' && zeroSideEffect && isInteractiveSuperMasterSession(latest));
+      || (reason === 'native_context' && zeroSideEffect && isInteractiveSuperMasterSession(latest)
+        && isNativeReplaySource(originalUserMsg));
     const paused = shouldPause ? {
       reason,
       interruptedTurnId: safeTurnId,
@@ -1350,5 +1355,6 @@ module.exports = {
   PRE_START_MAX_AUTO_RETRIES,
   PRE_START_RETRY_DELAYS_MS,
   NATIVE_CONTEXT_RECOVERY_NOTICE,
+  isNativeReplaySource,
   RESUME_INTERRUPTED_PREFIX,
 };

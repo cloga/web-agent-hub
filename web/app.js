@@ -9835,11 +9835,23 @@
     });
   }
 
+  function isOlderRunnerSnapshot(record, current) {
+    return current?.isSuperMaster && Number(record.runnerEpoch || 1) < Number(current.runnerEpoch || 1);
+  }
+
+  function mergeSessionList(incoming) {
+    const currentById = new Map(state.sessions.map((session) => [session.sessionId, session]));
+    return incoming.map((session) => {
+      const current = currentById.get(session.sessionId);
+      return isOlderRunnerSnapshot(session, current) ? current : session;
+    });
+  }
+
   function rememberSuperMasterTransition(session, previousSession) {
     for (const record of [previousSession, session].filter(Boolean)) {
       const index = state.sessions.findIndex((s) => s.sessionId === record.sessionId);
       const current = index >= 0 ? state.sessions[index] : null;
-      if (current?.isSuperMaster && Number(record.runnerEpoch || 1) < Number(current.runnerEpoch || 1)) continue;
+      if (isOlderRunnerSnapshot(record, current)) continue;
       if (current && current.hostId !== record.hostId) {
         const stream = state.sessionStreams.get(record.sessionId);
         if (stream && !record.superMasterActiveTurns?.[stream.turnId]) {
@@ -14549,6 +14561,7 @@
           && turn.hostId === (env.hostId || superMaster.hostId)))) return;
     const checkpointRecovery = env.type === 'turn.error' && superMaster && !isRoomSession(superMaster)
       && (!superMaster.sessionRole || superMaster.sessionRole === 'super_master')
+      && env.payload?.turnTelemetry?.turnProfile === 'super_master_interactive'
       && env.payload?.failurePhase === 'native_context' && env.payload.zeroSideEffect === true;
 
     if (env.type === 'room.work_order') {
@@ -15167,9 +15180,9 @@
     const data = await fetchSidebarSessions();
     if (!data) return;
     const incoming = Array.isArray(data.sessions) ? data.sessions : [];
-    state.sessions = incoming;
+    state.sessions = mergeSessionList(incoming);
     if (state.activeSessionId) {
-      const active = incoming.find((s) => s.sessionId === state.activeSessionId);
+      const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
       if (active) {
         markSessionRead(active.sessionId, { dshSessionId: active.dshSessionId || '', updatedAt: active.updatedAt, clearErrorAttention: false });
       }
@@ -15181,7 +15194,7 @@
     const requestStartedAt = Date.now();
     const data = embedMode ? await loadEmbedConfig() : await fetchSidebarSessions();
     if (!data) return;
-    state.sessions = data.sessions || [];
+    state.sessions = mergeSessionList(data.sessions || []);
     for (const s of state.sessions) {
       if (isRoomSession(s)) {
         pruneCompletedRoomStreams(s.sessionId, s.sessionId === state.activeSessionId ? state.messages : [], {
