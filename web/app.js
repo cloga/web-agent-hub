@@ -14418,8 +14418,7 @@
           };
           const paging = state.messagePaging;
           const firstTime = getMessageTimestampMs(state.messages[0]);
-          const beforeWindow = paging.hasMore && run.createdAt && firstTime
-            && getMessageTimestampMs(message) < firstTime;
+          const beforeWindow = paging.hasMore && firstTime && Date.parse(message._provisionalCollab) < firstTime;
           if (paging.viewingOlder || beforeWindow) {
             paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [], [message]);
             if (beforeWindow || paging.hasNewer) return;
@@ -14915,11 +14914,11 @@
         pending.push(message);
         return false;
       }
-      const time = getMessageTimestampMs(message);
-      if ((!firstMessage && !lastMessage && !reachedStart) || !message._provisionalCollab
+      const time = Date.parse(message._provisionalCollab);
+      if ((!firstMessage && !lastMessage && !reachedStart) || !Number.isFinite(time)
           || (!reachedStart && (!firstTime || time < firstTime)) || time > lastTime) return true;
       // A page range can make a receipt visible without proving its adjacency.
-      pending.push({ ...message, _provisionalCollab: message.createdAt, _unplacedCollab: true });
+      pending.push({ ...message, _unplacedCollab: true });
       return false;
     });
     return pending.length ? mergePagedMessages(pending, incoming) : incoming;

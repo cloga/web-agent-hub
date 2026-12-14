@@ -333,7 +333,7 @@ test('an offscreen receipt waits for its page instead of bridging an unloaded me
   c.state.messagePaging = { hasMore: true };
   c.state.messages = [{ messageId: 'latest', role: 'user', createdAt: '2026-01-02T00:00:00Z' }];
   const run = { runId: 'older', status: 'completed', okCount: 1, createdAt: '2026-01-01T00:00:00Z' };
-  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', payload: { run } });
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: run.createdAt, payload: { run } });
   assert.equal(c.state.messages.length, 1);
   assert.equal(calls.messages, 0);
   assert.equal(c.mergeVisibleMessages(c.state.messages).length, 1);
@@ -344,14 +344,14 @@ test('an offscreen receipt waits for its page instead of bridging an unloaded me
   assert.equal(page[0].superMasterRun, run);
   assert.equal(c.state.messagePaging.pendingRuns.length, 0);
   const delayed = { ...run, runId: 'delayed', createdAt: '2026-01-01T00:30:00Z' };
-  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', payload: { run: delayed } });
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: delayed.createdAt, payload: { run: delayed } });
   const earlier = { messageId: 'before', role: 'assistant', createdAt: '2026-01-01T00:00:00Z' };
   const later = { messageId: 'after', role: 'assistant', createdAt: '2026-01-01T01:00:00Z' };
   const restored = c.mergePendingSuperMasterRuns(c.state.messagePaging, [earlier, later], earlier, later);
   assert.equal(restored.length, 3);
   assert.equal(restored[1].superMasterRun, delayed);
   assert.equal(restored[1]._unplacedCollab, true);
-  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', payload: { run: delayed } });
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: delayed.createdAt, payload: { run: delayed } });
   const gap = c.mergePendingSuperMasterRuns(c.state.messagePaging, [earlier], earlier, later, true);
   assert.equal(gap[1].superMasterRun, delayed);
   c.state.messagePaging.viewingOlder = true;
@@ -389,13 +389,13 @@ test('returning to the latest page restores unpublished runs without claiming ad
   load(c, 'mergePendingSuperMasterRuns', 'mergeVisibleMessages', 'mergePagedMessages', 'mergeSuperMasterRunMessage',
     'preferSuperMasterRun', 'isSameMessage', 'getMessageTimestampMs');
   const message = (id, time) => ({ messageId: id, role: 'assistant', createdAt: `2026-01-01T${time}:00Z` });
-  const receipt = (id, time) => ({
-    ...message(`smrun_${id}`, time), role: 'system', _provisionalCollab: `2026-01-01T${time}:00Z`,
+  const receipt = (id, started, published) => ({
+    ...message(`smrun_${id}`, started), role: 'system', _provisionalCollab: `2026-01-01T${published}:00Z`,
     superMasterRun: { runId: id, status: 'running', turnId: 'turn' },
   });
-  const earlier = receipt('outside', '00:00');
-  const between = receipt('between', '01:30');
-  const after = receipt('after', '03:00');
+  const earlier = receipt('outside', '00:00', '00:30');
+  const between = receipt('between', '00:30', '01:30');
+  const after = receipt('after', '01:45', '03:00');
   c.state.messages = [];
   c.state.messagePaging = { pendingRuns: [earlier, between, after], hasMore: true };
   const incoming = [message('first', '01:00'), message('last', '02:00')];
