@@ -10,12 +10,33 @@ function appendTarget(order, append) {
   return { hostId, sessionId: append.execSessionId || order.nodes?.[hostId]?.execSessionId };
 }
 
+function currentAppendGeneration(order, append) {
+  return append.dispatchGeneration === undefined || append.dispatchGeneration === Number(order.batchAttempt || 1);
+}
+
 function findBoundAppend(order, hostId, sessionId, turnId) {
   return turnId && order?.appends?.find((append) => {
-    if (append?.turnId !== turnId) return false;
+    if (append?.turnId !== turnId || !currentAppendGeneration(order, append)) return false;
     const target = appendTarget(order, append);
-    return target.hostId === hostId && target.sessionId === sessionId;
+    return target.hostId === hostId && target.sessionId === sessionId && order.nodes?.[hostId]?.execSessionId === sessionId;
   });
+}
+
+function nextQueuedAppend(order, appends, hostId, sessionId, nodeSettled = false) {
+  const sameExecution = (a) => a && currentAppendGeneration(order, a)
+    && appendTarget(order, a).hostId === hostId && appendTarget(order, a).sessionId === sessionId;
+  const queued = appends.find((a) => sameExecution(a) && a.status === 'queued');
+  if (!queued || appends.some((a) => sameExecution(a) && a.status === 'running')
+    || (!nodeSettled && order.nodes[hostId]?.status === 'running')) return null;
+  return queued;
+}
+
+function promoteQueuedAppend(order, appends, hostId, sessionId, startedAt, nodeSettled = false) {
+  const queued = nextQueuedAppend(order, appends, hostId, sessionId, nodeSettled);
+  if (!queued || (queued.dispatchStatus !== 'queued' && (queued.execSessionId || queued.dispatchStatus))) return null;
+  const running = { ...queued, status: 'running', startedAt: queued.startedAt || startedAt };
+  appends[appends.indexOf(queued)] = running;
+  return running;
 }
 
 function appendReceiptId(turnId) {
@@ -45,12 +66,14 @@ async function findStoredAppendReceipt(store, order, append) {
   }
 }
 
-async function persistExecutionReceipt(store, session, hostId, message, persisted = null) {
+async function persistExecutionReceipt(store, session, hostId, message, persisted = null, knownOrder) {
   const { sessionId, workOrderRoomId, workOrderId } = session;
-  const order = workOrderRoomId && workOrderId && message.turnId
-    ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
+  const order = knownOrder !== undefined ? knownOrder : (workOrderRoomId && workOrderId && message.turnId
+    ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null);
   const append = findBoundAppend(order, hostId, sessionId, message.turnId);
-  if (!append) return persisted || store.appendMessage(sessionId, message);
+  if (!append || (append.dispatchGeneration !== undefined && append.dispatchStatus !== 'queued')) {
+    return persisted || store.appendMessage(sessionId, message);
+  }
   const prior = await findStoredAppendReceipt(store, order, append);
   const receiptId = appendReceiptId(message.turnId);
   if (prior?.messageId === receiptId) return prior;
@@ -67,7 +90,7 @@ function readAppendOutcome(message) {
     resultPreview: failed ? '' : content.trim().slice(0, 2400),
     error: failed ? (message.executionError || content || 'Execution failed.').slice(0, 400)
       : blocked?.blocked ? (blocked.reason || content || 'Execution blocked.').slice(0, 400) : '',
-    receiptMessageId: message.messageId,
+    ...(message.messageId ? { receiptMessageId: message.messageId } : {}),
   };
 }
 
@@ -86,8 +109,9 @@ function deliveryKey(order) {
   return `${Number(order.batchAttempt || 1)}:${deliveryAppends(order.appends).length}`;
 }
 
-function settleAppend(order, targetAppend, message, hostId, sessionId) {
-  if (!isActiveAppend(targetAppend)) return { abort: true };
+function settleAppend(order, targetAppend, message, hostId, sessionId, { dispatchFailed = false } = {}) {
+  if (!isActiveAppend(targetAppend) || (targetAppend.dispatchGeneration !== undefined
+    && targetAppend.dispatchStatus === 'pending' && !dispatchFailed)) return { abort: true };
   const index = order.appends.indexOf(targetAppend);
   const appends = [...order.appends];
   const nodes = { ...order.nodes };
@@ -95,15 +119,10 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
   const outcome = readAppendOutcome(message);
   const acceptedDelivery = verifiedDelivery(order);
   const isolatedFailure = Boolean(acceptedDelivery && outcome.status !== 'completed' && !targetAppend.rework);
-  appends[index] = { ...targetAppend, ...outcome, ...(isolatedFailure ? { isolatedFailure: true } : {}) };
-
-  const sameExecution = (a) => a && appendTarget(order, a).sessionId === sessionId;
-  const queued = appends.findIndex((a) => sameExecution(a) && a.status === 'queued');
-  let running = appends.find((a) => sameExecution(a) && a.status === 'running');
-  if (queued >= 0 && !running && (!targetAppend.execSessionId || node.status !== 'running')) {
-    running = { ...appends[queued], status: 'running', startedAt: appends[queued].startedAt || message.createdAt };
-    appends[queued] = running;
-  }
+  appends[index] = { ...targetAppend, ...outcome, ...(isolatedFailure ? { isolatedFailure: true } : {}),
+    ...(dispatchFailed ? { dispatchStatus: 'failed' } : {}) };
+  const running = promoteQueuedAppend(order, appends, hostId, sessionId, message.createdAt, !targetAppend.execSessionId)
+    || appends.find((a) => a?.status === 'running' && a === findBoundAppend(order, hostId, sessionId, a.turnId));
   // Rows dispatched before append identity was stored still encode the active turn on the node.
   if (!targetAppend.execSessionId && !isolatedFailure) {
     const legacyRunner = running && !running.execSessionId ? running : null;
@@ -138,5 +157,5 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
 
 module.exports = {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
-  persistExecutionReceipt, settleAppend, verifiedDelivery,
+  nextQueuedAppend, persistExecutionReceipt, promoteQueuedAppend, settleAppend, verifiedDelivery,
 };

@@ -1313,6 +1313,31 @@ test('direct session terminal completion clears prior orphaned queueActiveTurns 
   assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'next queued').length, 1);
 });
 
+test('late ACK does not let terminal settlement remove a newer unacknowledged turn', async (t) => {
+  const { store } = await fixture(t);
+  const first = await handleSubmitTurn(request({ body: { prompt: 'first turn' } }));
+  const firstId = first.jsonBody.turnId;
+  const laterId = 't_later_no_pending';
+  await store.mutateSession('s', (latest) => ({ patch: { queueActiveTurns: {
+    ...latest.queueActiveTurns,
+    [firstId]: { ...latest.queueActiveTurns[firstId], createdAt: '2026-01-01T00:00:00Z' },
+    [laterId]: { hostId: 'home-pc', createdAt: '2026-01-01T00:00:01Z' },
+  } } }));
+  assert.equal(await store.getPendingTurn('home-pc', laterId), null);
+  const ack = request({ host: 'home-pc' });
+  ack.params.turnId = firstId;
+  assert.equal((await handleAckPendingTurn(ack)).jsonBody.acked, true);
+  assert.ok(Date.parse((await store.getSession('s')).queueActiveTurns[firstId].deliveredAt)
+    > Date.parse('2026-01-01T00:00:01Z'));
+
+  assert.equal((await handleAppendMessage(request({
+    host: 'home-pc', body: { turnId: firstId, content: 'first finished' },
+  }))).status, 201);
+  const active = (await store.getSession('s')).queueActiveTurns;
+  assert.equal(active[firstId], undefined);
+  assert.equal(active[laterId]?.hostId, 'home-pc');
+});
+
 test('busy host heartbeat reclaims idle sessions only after grace and a second idle observation', async (t) => {
   const { store, events } = await fixture(t);
   await store.createSession({

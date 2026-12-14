@@ -1844,6 +1844,111 @@ for (const reconnect of [false, true]) test(`the sweep recovers a persisted ${re
   assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).triageAttempts, settled.triageAttempts);
 });
 
+async function appendDispatchFixture(t) {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: roomId, workOrderId });
+  const append = (key) => sessions.handleAppendWorkOrder(request({
+    headers: { cookie: cookie() }, params: { sessionId: roomId, workOrderId },
+    body: { content: `Follow-up ${key}`, idempotencyKey: key },
+  }));
+  const fail = (turnId, sessionId = f.execution.sessionId) => sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+    params: { sessionId },
+    body: { turnId, role: 'system', status: 'failed', content: 'Synthetic runner failure.' },
+  }));
+  return { ...f, append, fail, readOrder: () => f.store.getWorkOrder(roomId, workOrderId) };
+}
+
+for (const permanent of [false, true]) {
+  test(`queued append ${permanent ? 'fails visibly and advances' : 'retries the same turn'} after pre-dispatch failure`, async (t) => {
+    const f = await appendDispatchFixture(t);
+    const a = (await f.append('a')).jsonBody.append;
+    const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+    let bTurnId;
+    const bSends = () => f.network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === bTurnId);
+    t.mock.method(f.store, 'enqueuePendingTurn', async (hostId, turnId, envelope, options) => {
+      if (envelope.payload.prompt.includes('Follow-up b') && (!bTurnId || permanent)) {
+        bTurnId = turnId;
+        throw new Error('injected before pending write');
+      }
+      return enqueue(hostId, turnId, envelope, options);
+    });
+    await assert.rejects(f.append('b'), /injected before pending write/);
+    const b = (await f.readOrder()).appends[1];
+    assert.equal(b.turnId, bTurnId);
+    assert.equal(await f.store.getPendingTurn('worker', bTurnId), null);
+    assert.equal(bSends().length, 0);
+    const c = (await f.append('c')).jsonBody.append;
+    assert.equal((await f.fail(a.turnId)).status, 201);
+    const settled = await f.readOrder();
+    assert.deepEqual(settled.appends.map(({ status }) => status),
+      permanent ? ['failed', 'failed', 'running'] : ['failed', 'running', 'queued']);
+    assert.equal(bSends().length, permanent ? 0 : 1);
+    if (permanent) assert.match(settled.appends[1].error, /injected before pending write/);
+    else assert.equal((await f.store.getPendingTurn('worker', bTurnId)).turnId, bTurnId);
+    assert.equal(Boolean(await f.store.getPendingTurn('worker', c.turnId)), permanent);
+    assert.equal((await f.fail(a.turnId)).status, 201);
+    assert.deepEqual(await f.readOrder(), settled);
+    assert.equal(bSends().length, permanent ? 0 : 1);
+    if (!permanent) {
+      assert.equal((await f.fail(bTurnId)).status, 201);
+      assert.equal((await f.readOrder()).appends[2].status, 'running');
+      assert.ok(await f.store.getPendingTurn('worker', c.turnId));
+    }
+  });
+}
+
+test('a committed append pending write with a lost response is not redelivered on promotion', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const a = (await f.append('a')).jsonBody.append;
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  const visibleBeforeConfirmation = [];
+  t.mock.method(f.store, 'enqueuePendingTurn', async (...args) => {
+    const row = await enqueue(...args);
+    visibleBeforeConfirmation.push(await sessionQueue.filterQueuePendingTurns(f.store, [row]));
+    throw new Error('injected loss of successful pending response');
+  });
+  const submitted = await f.append('b');
+  assert.equal(submitted.status, 200);
+  const b = submitted.jsonBody.append;
+  const row = await f.store.getPendingTurn('worker', b.turnId);
+  assert.equal((await sessionQueue.filterQueuePendingTurns(f.store, [row]))[0].turnId, b.turnId);
+  assert.equal((await f.fail(a.turnId)).status, 201);
+  assert.equal((await f.readOrder()).appends[1].status, 'running');
+  assert.deepEqual(visibleBeforeConfirmation, [[]]);
+});
+
+for (const fence of ['same', 'generation', 'binding']) {
+  test(`append failure receipt reconciliation respects ${fence} execution evidence`, async (t) => {
+    const f = await appendDispatchFixture(t);
+    const a = (await f.append('a')).jsonBody.append;
+    const b = (await f.append('b')).jsonBody.append;
+    const outage = t.mock.method(sessionQueue, 'settleSessionQueue', async () => { throw new Error('interrupted after receipt'); });
+    await assert.rejects(f.fail(a.turnId), /interrupted after receipt/);
+    outage.mock.restore();
+    const { roomId, workOrderId } = f.workOrder;
+    if (fence !== 'same') {
+      await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: fence === 'generation'
+        ? { batchAttempt: 2 }
+        : { nodes: { worker: { ...order.nodes.worker, execSessionId: 'exec_replacement' } } } }));
+    }
+    const before = await f.readOrder();
+    assert.equal((await f.fail(a.turnId)).status, 201);
+    const after = await f.readOrder();
+    if (fence === 'same') {
+      assert.equal(after.appends[0].status, 'failed');
+      assert.ok(after.appends[0].receiptMessageId);
+      assert.equal(after.appends[1].turnId, b.turnId);
+      assert.equal(after.appends[1].status, 'running');
+    } else {
+      assert.deepEqual(after, before);
+    }
+    assert.equal((await f.fail(a.turnId)).status, 201);
+    assert.deepEqual(await f.readOrder(), after);
+  });
+}
+
 test('an unreadable terminal receipt does not prevent reconciliation in another room', async (t) => {
   const f = await fixture(t);
   const { roomId, workOrderId } = f.workOrder;

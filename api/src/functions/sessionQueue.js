@@ -235,6 +235,8 @@ async function filterQueuePendingTurns(store, records) {
         continue;
       }
       if (await findStoredAppendReceipt(store, order, append)) continue;
+      if (append.dispatchGeneration !== undefined && (append.dispatchStatus === 'pending'
+        || session.queueActiveTurns?.[record.turnId]?.deliveredAt)) continue;
     }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
@@ -303,8 +305,6 @@ async function submitSessionTurn(store, sessionId, member, body, options) {
 const TURN_ID_EPOCH_RE = /^t_(\d{13})_/;
 
 function resolveActiveTurnTimestampMs(turnId, turn) {
-  const delivered = turn?.deliveredAt ? Date.parse(turn.deliveredAt) : NaN;
-  if (Number.isFinite(delivered)) return delivered;
   const created = turn?.createdAt ? Date.parse(turn.createdAt) : NaN;
   if (Number.isFinite(created)) return created;
   const match = TURN_ID_EPOCH_RE.exec(String(turnId || ''));
