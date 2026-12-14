@@ -114,7 +114,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
       renderMessages, buildSuperMasterRunCard, findSuperMasterBatchFocus, handleHubEvent, upsertSessionStream,
-      loadMessages, loadEarlierMessages, boundMessageWindow,
+      loadMessages, loadEarlierMessages, boundMessageWindow, refreshSessionsStatus, loadSessions,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
       renderHostUpdateBanner,
       renderQueueBanner, renderStreamingControls,

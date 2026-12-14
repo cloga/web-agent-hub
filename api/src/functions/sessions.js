@@ -1272,7 +1272,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     messageId: body.messageId,
     turnId: body.turnId,
     role: body.role === 'system' ? 'system' : 'assistant',
-    content: nativeContextRejection ? require('../lib/sessionQueue').NATIVE_CONTEXT_RECOVERY_NOTICE : content,
+    content,
     attachments: Array.isArray(body.attachments) ? body.attachments : [],
     artifacts: Array.isArray(body.artifacts) ? body.artifacts : [],
     toolEvents: Array.isArray(body.toolEvents) ? body.toolEvents : [],
@@ -1324,7 +1324,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       }
       const active = { ...(latest.superMasterActiveTurns || {}) };
       const sourceMessageId = active[body.turnId]?.sourceMessageId;
-      if (nativeContextRejection && !completed) {
+      const { isNativeReplaySource, NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
+      const canReplayNativeSource = nativeContextRejection && !completed && sourceMessageId
+        && isNativeReplaySource(await store.getMessage(sessionId, sourceMessageId));
+      if (canReplayNativeSource) {
         const replay = await require('./sessionQueue').recoverNativeContextTurn(store, latest, body.turnId, hostAuth.hostId);
         if (replay) {
           console.info('[super-master] Native context checkpoint and replay queued.', sessionId, body.turnId, runnerEpoch(replay.session));
@@ -1343,6 +1346,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         && latest.queueActiveTurns[body.turnId].sourceTurnId;
       const entryToSave = {
         ...entry,
+        ...(canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {}),
         ...(reasoningMeta ? { reasoningMeta } : {}),
         ...(replaySourceTurnId && entry.role === 'assistant' ? { replyToTurnId: replaySourceTurnId } : {}),
       };

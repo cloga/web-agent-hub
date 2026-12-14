@@ -232,6 +232,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     let mode = 'busy', release, releaseSelection, calls = 0, selected = '', preview = '', turnEntered = false, selectionEntered = false;
     const pageRequests = [];
     let historyBarrier = null;
+    let releaseSessionList;
     let tail = 240;
     let persistedSteerKey;
     let steerRequests = 0;
@@ -239,6 +240,11 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     const restore = app.setSuperMasterTestHooks({
       api: async (path, options, originalApi) => {
         if (path === '/api/super-master/policy') return {};
+        if (path === '/api/sessions') {
+          const sessions = state.sessions.map((session) => session.sessionId === old.sessionId ? compacted : session);
+          await new Promise((resolve) => { releaseSessionList = resolve; });
+          return { sessions };
+        }
         if (path.startsWith('/api/sessions/sm-ui-old/messages?')) {
           const query = new URL(path, location.origin).searchParams;
           check(query.get('limit') === '60', 'history always requests a bounded 60-message page');
@@ -407,12 +413,23 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       check(state.messages.map((message) => message.messageId).join(',') === 'hub-1,hub-2,hub-3',
         'native aliases reconcile one-to-one without duplicating or collapsing canonical durable messages');
       app.handleHubEvent({ type: 'turn.error', sessionId: old.sessionId, hostId: old.hostId, turnId: 'native-rejected',
-        payload: { participantId: 'sm_epoch_2', message: 'A checkpoint is needed', failurePhase: 'native_context', zeroSideEffect: true } });
+        payload: { participantId: 'sm_epoch_2', message: 'A checkpoint is needed', failurePhase: 'native_context',
+          zeroSideEffect: true, turnTelemetry: { turnProfile: 'super_master_interactive' } } });
       check(!state.messages.some((message) => message.turnId === 'native-rejected'), 'recovering native context has no error bubble');
+      const staleStatus = app.refreshSessionsStatus();
       app.handleHubEvent({ type: 'session.queue.updated', sessionId: old.sessionId, payload: {
         sessionId: old.sessionId, queueVersion: ${++nativeReplayQueueVersion}, queuedTurns: [],
         activeRunner: { hostId: old.hostId, runnerEpoch: 3 },
       } });
+      releaseSessionList();
+      await staleStatus;
+      check(state.sessions.find((session) => session.sessionId === old.sessionId)?.runnerEpoch === 3,
+        'late session status cannot roll back the accepted runner');
+      const staleList = app.loadSessions('', { skipAutoSelect: true });
+      releaseSessionList();
+      await staleList;
+      check(state.sessions.find((session) => session.sessionId === old.sessionId)?.activeRunner?.runnerEpoch === 3,
+        'session-list reload preserves the newest binding');
       await app.loadMessages(old.sessionId, { isPoll: true });
       app.handleHubEvent({ type: 'turn.delta', sessionId: old.sessionId, hostId: old.hostId, turnId: 'native-rejected',
         payload: { participantId: 'sm_epoch_2', delta: 'Obsolete epoch output' } });

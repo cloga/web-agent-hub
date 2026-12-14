@@ -21,7 +21,7 @@ const {
   handleListMessages, handleStopSession,
   triggerSuperMasterWorkOrderVerification,
 } = require('../src/functions/sessions');
-const { loadSuperMasterActiveWorkOrders } = require('../src/lib/superMasterSessions');
+const { loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery } = require('../src/lib/superMasterSessions');
 const { handleSessionQueue } = require('../src/functions/sessionQueue');
 
 const req = (body = {}, headers = {}, params = {}) => ({ headers, params, json: async () => body });
@@ -420,6 +420,19 @@ test('native context recovery does not rotate away another dispatched Super Mast
   assert.ok(current.queueActiveTurns[other.jsonBody.turnId]);
   assert.equal(sent.filter((event) => event.type === 'turn.start').length, 2);
   assert.equal((await reply(other.jsonBody.turnId, 'a', 'Independent result')).status, 201);
+});
+
+test('native context rejection of a hidden follow-up does not offer a human replay', async (t) => {
+  const { store, reply, sent } = await fixture(t);
+  const turnId = 't_hidden_followup';
+  const source = await store.appendMessage('sm', { turnId, role: 'system', hidden: true, content: 'Internal wake' });
+  await recordSuperMasterDelivery(store, await store.getSession('sm'), source, turnId, 'queue', { registerQueueActive: true });
+  const result = await reply(turnId, 'a', 'Internal checkpoint required', 'sm', nativeContextLoss);
+  assert.equal(result.status, 201);
+  assert.equal(result.jsonBody.nativeContextReplayed, undefined);
+  assert.equal(result.jsonBody.message.content, 'Internal checkpoint required');
+  assert.equal(Boolean((await store.getSession('sm')).queuePaused), false);
+  assert.equal(sent.some((event) => event.type === 'turn.start'), false);
 });
 
 test('native context proof survives a zero-effect pre-start rejection but fails closed on a different SDK ID', async (t) => {
