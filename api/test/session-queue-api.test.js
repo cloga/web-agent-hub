@@ -271,6 +271,65 @@ for (const isSuperMaster of [false, true]) {
   });
 }
 
+test('a lone quoted failure can be recovered from its reloaded message without touching other turns', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.upsertHost({
+    hostId: 'home-pc', adapterType: 'copilot-cli', askRuntimeId: 'fixture-runtime',
+    modelRecoveryCatalog: { source: 'live', models: ['new-model'], disabled: [] },
+  });
+  const old = 'gemini-4-carbon';
+  const ask = 'Check item two.';
+  const quote = await store.appendMessage('s', {
+    role: 'assistant', content: 'Synthetic long answer. '.repeat(60),
+  });
+  const submit = () => handleSubmitTurn(request({
+    body: { prompt: ask, replyToMessageId: quote.messageId, model: old },
+  }));
+  const fail = async (turnId) => {
+    const error = `Model "${old}" is not available.`;
+    const result = await handleAppendMessage(request({ host: 'home-pc', body: {
+      role: 'system', status: 'failed', turnId, content: error, error, failurePhase: 'pre_start', zeroSideEffect: true,
+    } }));
+    assert.equal(result.status, 201);
+  };
+  const timeline = async () => (await handleListMessages(request())).jsonBody;
+  const action = (turnId, action = 'resume_with_model') => handleSessionQueue(request({ body: {
+    turnId, action, ...(action === 'resume_with_model' ? { model: 'new-model' } : {}),
+  } }), { operation: 'RECOVER' });
+  const initial = await submit();
+  assert.equal(initial.status, 202);
+  await fail(initial.jsonBody.turnId);
+  const before = await timeline();
+  assert.deepEqual(before.session.queuedTurns, []);
+  const pause = before.messageModelRecovery;
+  assert.equal(pause?.interruptedTurnId, initial.jsonBody.turnId);
+  assert.equal(pause.failedModel, old);
+  assert.ok(before.messages.some(({ messageId }) => messageId === pause.failureMessageId));
+  assert.equal((await action(pause.interruptedTurnId)).status, 200);
+  const replacement = events.find(({ type }) => type === 'turn.model_recovery');
+  const original = events.find(({ turnId }) => turnId === initial.jsonBody.turnId);
+  assert.equal(replacement.payload.prompt, original.payload.prompt);
+  assert.match(replacement.payload.prompt, /Synthetic long answer/);
+  assert.ok(replacement.payload.prompt.endsWith(ask));
+  assert.equal((await handleAppendMessage(request({ host: 'home-pc', body: {
+    turnId: replacement.turnId, content: 'Synthetic replacement complete.',
+  } }))).status, 201);
+  const reloaded = await timeline();
+  assert.equal(reloaded.messageModelRecovery, null);
+  assert.deepEqual(reloaded.messages.filter(({ role }) => role === 'user')
+    .map(({ content, replyToMessageId }) => [content, replyToMessageId]), [[ask, quote.messageId]]);
+  assert.equal((await action(pause.interruptedTurnId)).status, 409);
+  assert.equal((await action(pause.interruptedTurnId, 'skip_and_continue')).status, 409);
+
+  const later = await submit();
+  assert.equal(later.status, 202);
+  await fail(later.jsonBody.turnId);
+  assert.equal((await action(pause.interruptedTurnId)).status, 409);
+  assert.equal((await action(pause.interruptedTurnId, 'skip_and_continue')).status, 409);
+  assert.equal((await timeline()).messageModelRecovery.interruptedTurnId, later.jsonBody.turnId);
+  assert.equal(events.filter(({ type }) => type === 'turn.model_recovery').length, 1);
+});
+
 test('imported ungrouped DSH sessions continue without a workspace-tree entry and still honor ACL', async (t) => {
   const { store, events } = await fixture(t);
   await store.updateSession('s', { workspaceId: '__ungrouped__', workspacePath: '', dshSessionId: 'existing-dsh-session' });

@@ -59,6 +59,9 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    the original pause. The pause fences later input until a confirmed completion
    or explicit skip; an unknown outcome is not replayable. Recovery neither
    updates chat preferences nor participates in automatic routing.
+   The latest message page projects the current failure receipt for reloads
+   without a queue snapshot. It is not a second recovery authority: a newer
+   queue snapshot replaces it, and every action still checks the exact turn.
 8. The recovery picker uses a separate SDK catalog snapshot, not the static
    Copilot picker or the auto-wake routing catalog. Empty live lists stay empty;
    policy-disabled and ambiguous IDs cannot be sent. The same runtime rechecks

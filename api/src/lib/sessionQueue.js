@@ -121,6 +121,7 @@ function queueSnapshot(session) {
   const queuePaused = session.queuePaused ? {
     ...publicPause,
     failedModel: publicPause.failedModel || rejectedModel(publicPause.errorSummary),
+    ...(recoveryContext?.failureMessageId ? { failureMessageId: recoveryContext.failureMessageId } : {}),
   } : null;
   return {
     sessionId: session.sessionId,

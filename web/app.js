@@ -9758,10 +9758,11 @@
 
     const activeSessionId = state.activeSessionId;
     const readonly = isReadonlyWatchSession(getActiveSession());
-    const paused = state.queuePausedMap?.get(activeSessionId) || null;
+    const paused = currentMessagePause(activeSessionId);
     const isFailedSystem = Boolean(msg && msg.role === 'system' && msg.status === 'failed' && msg.turnId);
     const meta = msg && msg.recoveryMeta && typeof msg.recoveryMeta === 'object' ? msg.recoveryMeta : null;
-    if (isFailedSystem && !readonly && paused?.interruptedTurnId === msg.turnId) {
+    if (isFailedSystem && !readonly && paused?.interruptedTurnId === msg.turnId
+      && (!paused.failureMessageId || paused.failureMessageId === msg.messageId)) {
       row.appendChild(buildQueueRecoveryActions(activeSessionId, paused, 'system-event-actions'));
     } else if (isFailedSystem && !readonly && !paused && meta?.canResume === true && !meta.paused
       && meta.reason !== 'pre_start_auto_retry' && state.messages.at(-1)?.turnId === msg.turnId) {
@@ -11393,15 +11394,20 @@
   let queueEdit = null;
   let queueEditAcquiring = false;
   const queueDrafts = new Map();
+  const queuePauseVersions = new Map();
   const serverQueue = QueueManager.createServerQueue({ api, onSnapshot: applyQueueSnapshot });
 
   function applyQueueSnapshot(snapshot) {
     state.queueLocks ||= new Map();
     state.queuePausedMap ||= new Map();
     const prevPaused = state.queuePausedMap.get(snapshot.sessionId) || null;
-    const nextPaused = snapshot.queuePaused || null;
+    const previousMessagePause = currentMessagePause(snapshot.sessionId);
+    const nextPaused = Object.hasOwn(snapshot, 'queuePaused') ? snapshot.queuePaused || null : prevPaused;
     state.queueLocks.set(snapshot.sessionId, snapshot.editLock);
-    state.queuePausedMap.set(snapshot.sessionId, nextPaused);
+    if (Object.hasOwn(snapshot, 'queuePaused')) {
+      state.queuePausedMap.set(snapshot.sessionId, nextPaused);
+      queuePauseVersions.set(snapshot.sessionId, snapshot.queueVersion);
+    }
     state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId)
       .concat(snapshot.queuedTurns.map((item) => ({ ...item, sessionId: snapshot.sessionId })));
     if (snapshot.sessionId !== state.activeSessionId) return;
@@ -11415,7 +11421,8 @@
       }
     }
     renderQueueBanner();
-    if (JSON.stringify(prevPaused) !== JSON.stringify(nextPaused) && typeof renderMessages === 'function') {
+    if (JSON.stringify(previousMessagePause) !== JSON.stringify(currentMessagePause(snapshot.sessionId))
+      && typeof renderMessages === 'function') {
       renderMessages();
     }
     if (snapshot.queueError) queueEditError(`队列暂停：${typeof snapshot.queueError === 'string'
@@ -11453,8 +11460,16 @@
     }
   }
 
+  function currentMessagePause(sessionId) {
+    const projection = state.messageModelRecovery;
+    if (projection?.sessionId === sessionId && projection.pause.queueVersion > (queuePauseVersions.get(sessionId) ?? -1)) {
+      return projection.pause;
+    }
+    return state.queuePausedMap?.get(sessionId) || null;
+  }
+
   function isCurrentQueuePause(sessionId, pause) {
-    const current = state.queuePausedMap?.get(sessionId);
+    const current = currentMessagePause(sessionId);
     return state.activeSessionId === sessionId && current?.interruptedTurnId === pause.interruptedTurnId
       && current.pausedAt === pause.pausedAt && !current.recoveryTurnId;
   }
@@ -15185,7 +15200,8 @@
     if (data.session?.queuedTurns) serverQueue.accept({
       sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
       queueVersion: data.session.queueVersion, queueCollapsed: data.session.queueCollapsed,
-      queueError: data.session.queueError, queuePaused: data.session.queuePaused || null,
+      queueError: data.session.queueError,
+      ...(Object.hasOwn(data.session, 'queuePaused') ? { queuePaused: data.session.queuePaused } : {}),
     }, sessionId);
     if (
       requestSeq !== state.loadMessagesSeq
@@ -15195,6 +15211,11 @@
     ) {
       return;
     }
+    const previousMessagePause = currentMessagePause(sessionId);
+    const pause = data.messageModelRecovery;
+    state.messageModelRecovery = pause?.canChangeModel && pause.failureMessageId && Number.isSafeInteger(pause.queueVersion)
+      ? { sessionId, pause } : null;
+    const messagePauseChanged = JSON.stringify(previousMessagePause) !== JSON.stringify(currentMessagePause(sessionId));
     let incoming = Array.isArray(data.messages) ? data.messages : [];
     const persisted = state.messages.filter((message) => message.messageId && !message._optimistic && !message._localSent);
     const known = new Set(persisted.map((message) => message.messageId));
@@ -15367,6 +15388,7 @@
     if (
       isPoll
       && nextSignature === prevSignature
+      && !messagePauseChanged
       && paging.hasMore === prevHasMore && paging.hasNewer === prevHasNewer
       && !prunedRoom
       && !clearedSingleStream

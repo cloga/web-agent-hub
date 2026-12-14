@@ -1142,12 +1142,19 @@ async function handleListMessages(request) {
     }
     responseSession = { ...responseSession, ...computeRoomBusyMeta(responseSession, completedTurnIds, hostMap) };
   }
+  const queue = require('../lib/sessionQueue').queueSnapshot(responseSession);
+  const modelRecovery = queue.queuePaused;
+  const messageModelRecovery = modelRecovery?.canChangeModel && modelRecovery.failureMessageId
+    && responseSession.queuePaused.recoveryContext?.memberId === member?.memberId
+    && messages.some((message) => message.messageId === modelRecovery.failureMessageId)
+    ? { ...modelRecovery, queueVersion: queue.queueVersion } : null;
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
-      session: { ...responseSession, ...require('../lib/sessionQueue').queueSnapshot(responseSession) },
+      session: { ...responseSession, ...queue },
       ...(page || {}), messages, syncRequested, liveSyncRequested,
+      ...(member && !before && !after ? { messageModelRecovery } : {}),
     },
   };
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 export async function verifyQueueUi(evaluate, viewport) {
   const result = await evaluate(`(async () => {
-    const { state, renderQueueBanner, renderStreamingControls, renderApproval, handleHubEvent, renderSessions, renderMessages } = layoutFixture;
+    const { state, renderQueueBanner, renderStreamingControls, renderApproval, handleHubEvent, renderSessions, renderMessages, loadMessages } = layoutFixture;
     const check = (condition, message) => { if (!condition) throw new Error('Queue: ' + message); };
     const q = (selector) => document.querySelector(selector);
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -20,7 +20,8 @@ export async function verifyQueueUi(evaluate, viewport) {
     };
     const keys = ['queuedTurns', 'activeSessionId', 'editingQueueItemId', 'queueEditDraft',
       'queueCollapsed', 'streamingTurnId', 'sendingTurn', 'hosts', 'sessions', 'pendingApproval',
-      'pendingAttachments', 'pendingReplyTo', 'messages', 'selectedModel', 'executionMode'];
+      'pendingAttachments', 'pendingReplyTo', 'messages', 'selectedModel', 'executionMode',
+      'messageModelRecovery', 'messagePaging', 'loadMessagesSeq'];
     const snapshot = Object.fromEntries(keys.map((key) => [key, state[key]]));
     const theme = document.documentElement.dataset.theme;
     const prompt = q('#prompt-input').value;
@@ -36,6 +37,7 @@ export async function verifyQueueUi(evaluate, viewport) {
     let editLock = null;
     let collapsed = false;
     let queuePaused = null;
+    let messageOnlyHistory = null;
     let modelCatalog = null;
     let failAppend = false;
     let failSave = false;
@@ -47,7 +49,8 @@ export async function verifyQueueUi(evaluate, viewport) {
     });
     const serverSnapshot = () => ({
       sessionId: 'queue-session', queuedTurns: server.map((item) => ({ ...item })),
-      editLock, queueVersion: ++revision, queueCollapsed: collapsed, queuePaused,
+      editLock, queueVersion: ++revision, queueCollapsed: collapsed,
+      ...(!messageOnlyHistory ? { queuePaused } : {}),
     });
     window.alert = (message) => alerts.push(message);
     window.fetch = async (url, options = {}) => {
@@ -57,7 +60,10 @@ export async function verifyQueueUi(evaluate, viewport) {
         ok: true, json: async () => ({ hosts: [{ ...state.hosts[0], modelRecoveryCatalog: modelCatalog }] }),
       };
       if (method === 'GET' && requestUrl.split('?', 1)[0] === sessionPath + '/messages') return {
-        ok: true, json: async () => ({ messages: [], session: state.sessions[0] }),
+        ok: true, json: async () => ({
+          messages: messageOnlyHistory || [], session: state.sessions[0],
+          ...(messageOnlyHistory ? { messageModelRecovery: queuePaused ? { ...queuePaused, queueVersion: revision } : null } : {}),
+        }),
       };
       const request = { url: requestUrl, method, body: null };
       requests.push(request);
@@ -109,6 +115,7 @@ export async function verifyQueueUi(evaluate, viewport) {
         if (body.queueCollapsed !== undefined) collapsed = body.queueCollapsed;
       }
       const data = serverSnapshot();
+      if (itemId === 'recover') data.queuePaused = queuePaused;
       return { ok: true, json: async () => data };
     };
     const reset = (adapter, count = 9) => {
@@ -425,6 +432,40 @@ export async function verifyQueueUi(evaluate, viewport) {
         check(requests.filter((r) => r.url === queuePath + '/recover').length === (isSuperMaster ? 2 : 1),
           'double-click submits once');
       }
+      reset('copilot-cli', 0);
+      state.streamingTurnId = null;
+      const shortPrompt = 'Check item two.';
+      messageOnlyHistory = [
+        { role: 'assistant', messageId: 'm_long', seq: 1, content: 'Synthetic long answer. '.repeat(60) },
+        { role: 'system', status: 'failed', turnId: 't_old', messageId: 'm_old', seq: 2, content: 'Historical failure' },
+        { role: 'user', turnId: 't_quoted', messageId: 'm_short', seq: 3, content: shortPrompt,
+          replyToMessageId: 'm_long', replyToMeta: { messageId: 'm_long', preview: 'Synthetic long answer.' } },
+        { role: 'system', status: 'failed', turnId: 't_quoted', messageId: 'm_duplicate', seq: 4, content: 'Duplicate card' },
+        { role: 'system', status: 'failed', turnId: 't_quoted', messageId: 'm_quoted_failure', seq: 5,
+          content: 'Model "gemini-4-carbon" is not available.' },
+      ];
+      queuePaused = { pausedAt: '2026-12-14T01:00:00Z', interruptedTurnId: 't_quoted', failureMessageId: 'm_quoted_failure',
+        failedModel: 'gemini-4-carbon', canChangeModel: true, reason: 'model_recovery' };
+      await loadMessages('queue-session');
+      check(q('#queue-banner').classList.contains('hidden'), 'no queue controls are needed for a lone failure');
+      check(document.querySelectorAll('.system-event-actions').length === 1,
+        'the exact failure receipt is actionable without a queue snapshot, not historical or duplicate cards');
+      const card = q('.system-event-actions');
+      check(card.closest('.system-event-row').textContent.includes('gemini-4-carbon'), 'correct failure card');
+      card.querySelector('[data-queue-recover="resume_with_model"]').click();
+      await settle();
+      const dialog = q('.queue-model-dialog[open]');
+      check(dialog && !dialog.querySelector('select').disabled, 'message-only recovery can pick a live model after reload');
+      dialog.querySelector('select').value = 'new-model';
+      dialog.querySelector('select').dispatchEvent(new Event('change'));
+      dialog.querySelector('.queue-recover-btn-primary').click();
+      await settle();
+      check(!dialog.open && !q('.system-event-actions'), 'completed recovery hides the actions on retained history');
+      card.querySelector('[data-queue-recover="skip_and_continue"]').click();
+      await settle();
+      check(requests.filter((r) => r.url === queuePath + '/recover').length === 3, 'a stale card cannot submit a skip');
+      const quoted = state.messages.find(({ messageId }) => messageId === 'm_short');
+      check(quoted?.content === shortPrompt && quoted.replyToMessageId === 'm_long', 'reload preserves the exact short input and quote ID');
       return { viewport: innerWidth, themes: 3, adapters: 2, interactions: 'passed' };
     } finally {
       if (state.editingQueueItemId) {
