@@ -9,10 +9,15 @@
   const STATUS = {
     running: '执行中', queued: '排队中', preparing: '准备中', retrying: '重试中',
     pending_verification: '待并行验收', verifying: '并行验收中', reworking: '自动返工中',
-    pending_delivery: '返工执行中', verified: '验收通过', escalated: '需要拍板',
+    pending_delivery: '待新交付', verified: '验收通过', escalated: '需要拍板',
     rejected: '验收驳回', completed: '已交付 · 未验收', blocked: '执行阻塞', failed: '执行失败',
-    stopped: '已停止', cancelled: '已取消', timed_out: '执行超时', offline: '节点离线',
+    stopped: '已停止', cancelled: '已取消', canceled: '已取消', timed_out: '执行超时', offline: '节点离线',
+    done: '已交付 · 未验收', partial: '部分交付', error: '执行失败',
   };
+  const REVIEW_RESULTS = new Map([
+    ['verified', '验收通过'], ['rejected', '暂未通过验收'], ['escalated', '已升级处理'],
+    ['needs_lead_triage', '转入系统排查'], ['stopped', '验收已停止'],
+  ]);
 
   const MACHINE_TEXT = /(?:\b(?:legacy_sm_verify_|sm_verify_|wo_)[\w-]*|\b[a-f0-9]{7,64}\b|工单验收驳回|工单终态与交付核查|attempt\s*\d|\\n)/i;
   const RELEASE_STAGES = [
@@ -42,7 +47,8 @@
         }
       }
       const suffix = detailParts.length ? ` (${detailParts.join(' · ')})` : '';
-      return { key, status, label: `${title}：${labels[status]}${suffix}` };
+      const plainLabel = `${title}：${labels[status]}`;
+      return { key, status, plainLabel, label: plainLabel + suffix };
     });
   }
   const BRIEFS = {
@@ -120,10 +126,132 @@
     return node;
   }
 
+  function excerpt(text) {
+    if (typeof text !== 'string') return '';
+    const line = text.trim().split(/\r?\n/, 1)[0].trim();
+    return line.length <= 100 && /[\u3400-\u9fff]/u.test(line)
+      && !MACHINE_TEXT.test(line) && !/[<>{}`[\]|\\:#*]/.test(line) ? line : '';
+  }
+
+  function acceptanceOverview(order, brief, label, stages) {
+    const category = order.escalationMeta?.blockerCategory;
+    const evidence = order.verificationEvidence || '';
+    const note = previewNotice(evidence, 2000);
+    const quote = excerpt(evidence);
+    const reviewReason = quote ? `留存说明：「${quote}」` : note;
+    if (order.bucket === 'needs_decision') {
+      if (brief.decisionKind === 'circuit_breaker') {
+        return [
+          Number(order.verificationAttempts) >= 2 ? '多轮验收未通过，自动返工已暂停。' : '自动处理已暂停。',
+          reviewReason || '未过验收不一定表示功能失败；记录未说明具体差异。',
+          '由你决定是否补充材料或调整方向，也可以关闭这条记录。',
+        ];
+      }
+      if (brief.decisionKind === 'manual_review' && category !== 'self_heal_exhausted') {
+        return ['当前需要人工复核。', '台账未说明具体阻塞原因。', '由你核对已有记录，再决定是否提供新方向。'];
+      }
+      if (brief.decisionKind === 'timeout_retry') {
+        return [
+          order.escalationMeta?.reworkFailed === true ? '自动返工无法启动。'
+            : order.status === 'timed_out' ? '执行超时，已有交付仍需核对。' : '执行未能继续，已有交付仍需核对。',
+          '台账未确认原任务可以直接续跑。', '由你决定是否到会话重检、拆单重派或关闭。',
+        ];
+      }
+      return [brief.whatHappened, brief.whyNeedYou, brief.whatToDo];
+    }
+
+    if (order.bucket === 'in_flight') {
+      if (order.triageState === 'needs_lead_triage') {
+        const reason = excerpt(order.triageReason);
+        return ['系统正在排查，尚无验收结论。', reason ? `排查记录：「${reason}」` : '当前记录未说明具体原因。',
+          '由系统查明原因；当前不需要你批准，也未确认会重跑。'];
+      }
+      if (order.verificationReworkPending || order.verificationStatus === 'reworking') {
+        return [order.verificationReworkPending ? '返工待处理，尚未通过验收。' : '返工处理中，尚未通过验收。',
+          '已有返工安排，但还没有新的验收结论。', '由执行方处理返工；当前不需要你拍板。'];
+      }
+      if (order.verificationStatus === 'pending_delivery') {
+        return ['等待新的交付。', '这次交付还没有新的验收结论。', '由执行方处理；当前不需要你拍板。'];
+      }
+      if (['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)) {
+        return [order.verificationStatus === 'verifying' ? '正在验收，尚无结论。' : '等待验收。',
+          ['completed', 'done'].includes(order.status) ? '执行已结束，但这次交付还没有验收结论。' : '当前仍缺少本轮验收结论。',
+          '由验收方核对；当前不需要你批准。'];
+      }
+      if (['running', 'queued', 'preparing', 'retrying'].includes(order.status)) {
+        return [`${STATUS[order.status]}，尚未确认验收。`, '当前记录只确认了执行进度。',
+          '由执行方处理；当前不需要你拍板。'];
+      }
+      return ['尚无可确认的当前结论。', '当前记录未说明推进到哪一步。', '暂无已确认的接手方或需要你处理的操作。'];
+    }
+
+    if (order.verificationStatus === 'stopped') {
+      return ['验收已停止，未确认通过。', '本次验收未继续，不等于验收驳回。', '本单当前无需操作；可按需查阅留存记录。'];
+    }
+    if (order.humanResolvedAt || ['stale', 'superseded'].includes(order.autoArchivedReason) || order.supersededByWorkOrderId || order.supersededBy) {
+      const verified = order.verificationStatus === 'verified';
+      return [
+        `${label}${verified ? '；已有验收通过记录。' : '；不代表验收通过。'}`,
+        order.humanResolvedAt ? '有人工关闭记录。' : order.autoArchivedReason === 'stale'
+          ? '这条历史异常已过期。' : '原任务已归档；其历史验收记录不代表接替任务的状态。',
+        '本单无需操作；可按需查阅留存记录。',
+      ];
+    }
+    if (order.verificationStatus === 'verified') {
+      const [merged, deployed, host] = stages;
+      const next = merged.status === 'pending' ? '发布环节待合并。'
+        : deployed.status === 'pending' ? '发布环节待部署。'
+          : deployed.status === 'unconfirmed' ? '如需确认是否上线，请看部署记录。'
+            : host.status === 'pending' ? '发布环节仍待宿主更新。' : '验收环节无需操作。';
+      return ['验收通过。', '通过记录只确认验收，不替代合并、部署或宿主更新证据。', next];
+    }
+    if (order.verificationStatus === 'rejected') {
+      return ['暂未通过验收，不等于功能失败。', reviewReason || (evidence
+        ? '台账未明确具体差异；下方可查阅留存说明。' : '未返回具体差异或缺项。'), '当前无待你处理的决定；后续安排未确认。'];
+    }
+    if (['completed', 'done'].includes(order.status)) {
+      return ['执行已结束，未确认验收通过。', '完成记录不是验收或上线凭证。', '验收接手方和后续安排未确认；当前无待你处理的决定。'];
+    }
+    const outcome = Object.hasOwn(STATUS, order.status) ? `${STATUS[order.status]}，未确认验收通过。` : '当前结论未确认。';
+    return [outcome, '当前没有可确认的验收通过记录。', '后续安排未确认；当前无待你处理的决定。'];
+  }
+
+  function evidenceLinks(order) {
+    const anchors = element('div', 'inbox-anchors');
+    const text = `${order.verificationEvidence || ''}\n${order.summary || ''}`;
+    const urls = [...new Set(text.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull\/\d+|commit\/[a-f0-9]{7,40}|actions\/runs\/\d+)/gi) || [])].slice(0, 4);
+    if (order.headSha && /^[\w.-]+\/[\w.-]+$/.test(order.projectRepo || '') && /^[a-f0-9]{7,40}$/i.test(order.headSha)) {
+      urls.unshift(`https://github.com/${order.projectRepo}/commit/${order.headSha}`);
+    }
+    for (const url of new Set(urls)) {
+      const link = element('a', '', url.includes('/pull/') ? `拉取请求 #${url.split('/').at(-1)}`
+        : url.includes('/commit/') ? `提交 ${url.split('/').at(-1).slice(0, 7)}` : 'CI 运行记录');
+      link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+      anchors.append(link);
+    }
+    return anchors;
+  }
+
+  function reviewTime(entry) {
+    const at = entry.at || entry.createdAt;
+    return at && Number.isFinite(Date.parse(at)) ? new Date(at).toLocaleString('zh-CN') : '时间未记录';
+  }
+
+  function criteriaText(item) {
+    return typeof item === 'string' ? item : item?.text || item?.description || item?.title || '';
+  }
+
+  function previewNotice(text, limit) {
+    if (/(?:\[(?:truncated|(?:已)?截断)\]|【(?:已)?截断】)\s*$/i.test(text)) return '来源标明已截断，只能核对已显示的内容。';
+    if (text.length >= limit) return '已达到留存长度，后续内容未确认。';
+    return '';
+  }
+
   class DecisionInbox {
     constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkSettled = () => {},
-      confirm = (message) => root.confirm(message), getMemberId = () => '' }) {
-      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkSettled, confirm, getMemberId });
+      confirm = (message) => root.confirm(message), getMemberId = () => '', renderMarkdown, copyText }) {
+      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkSettled, confirm, getMemberId,
+        renderMarkdown, copyText });
       this.selected = '';
       this.orders = [];
       this.drafts = new Map();
@@ -131,10 +259,13 @@
       this.requests = new Map();
       this.messages = new Map();
       this.expanded = new Set();
+      this.disclosures = new Map();
       this.previousNeeds = 0;
     }
 
     render(orders, { focusWorkOrderId = '' } = {}) {
+      for (const [id, disclosure] of this.disclosures) this.saveDisclosure(id, disclosure);
+      this.disclosures.clear();
       orders = inboxOrders(orders);
       this.orders = orders;
       for (const order of orders) {
@@ -155,8 +286,14 @@
         this.selected = orders.find((order) => order.workOrderId === focusWorkOrderId)?.bucket || this.selected;
       }
       const focused = document.activeElement;
-      const focusKey = focused?.dataset?.inboxInput;
-      const selection = focusKey ? [focused.selectionStart, focused.selectionEnd] : null;
+      const focusKey = focused?.dataset?.inboxFocus;
+      const mayRestoreFocus = this.list.contains?.(focused);
+      const selection = focused?.dataset?.inboxInput ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+      const scrollTop = this.renderedBucket === this.selected ? this.list.scrollTop : 0;
+      const tableSelector = '.inbox-markdown .md-table-wrap';
+      const tableScroll = new Map([...this.list.querySelectorAll(tableSelector)]
+        .filter((node) => node.scrollLeft).map((node) => [node.dataset.inboxFocus, node.scrollLeft]));
+      this.renderedBucket = this.selected;
       this.tabs.textContent = '';
       TABS.forEach(([key, label, countKey], index) => {
         const button = element('button', `sm-ledger-filter-btn inbox-tab is-${key}`);
@@ -200,10 +337,208 @@
       }
       for (const order of visible) this.list.append(this.card(order));
       if (!visible.length) this.list.append(element('p', 'mcp-settings-empty', '此栏暂无工单。'));
-      if (focusKey) {
-        const input = [...this.list.querySelectorAll('[data-inbox-input]')].find((node) => node.dataset.inboxInput === focusKey);
-        if (input) { input.focus(); input.setSelectionRange(...selection); }
+      if (mayRestoreFocus && focusKey) {
+        const node = [...this.list.querySelectorAll('[data-inbox-focus]')].find((candidate) => candidate.dataset.inboxFocus === focusKey);
+        node?.focus({ preventScroll: true });
+        if (node && selection) node.setSelectionRange(...selection);
       }
+      if (tableScroll.size) {
+        for (const table of this.list.querySelectorAll(tableSelector)) {
+          if (tableScroll.has(table.dataset.inboxFocus)) table.scrollLeft = tableScroll.get(table.dataset.inboxFocus);
+        }
+      }
+      this.list.scrollTop = scrollTop;
+    }
+
+    saveDisclosure(id, disclosure) {
+      if (disclosure.open) this.expanded.add(id); else this.expanded.delete(id);
+    }
+
+    disclosure(key, part, title, fill, className = '') {
+      const id = JSON.stringify([key, part]);
+      const details = element('details', `inbox-disclosure ${className}`.trim());
+      const summary = element('summary', 'inbox-evidence-summary', title);
+      summary.dataset.inboxFocus = id;
+      details.append(summary);
+      this.disclosures.set(id, details);
+      let rendered = false;
+      const open = () => {
+        if (!details.open || rendered) return;
+        rendered = true;
+        fill(details);
+        const inner = [...details.querySelectorAll('a, button, [tabindex]')].filter((node) => !node.dataset.inboxFocus);
+        for (const [index, node] of inner.entries()) {
+          node.dataset.inboxFocus = JSON.stringify([id, index, node.getAttribute('href') || '', node.getAttribute('aria-label') || '']);
+        }
+      };
+      details.open = this.expanded.has(id);
+      open();
+      details.addEventListener('toggle', () => {
+        if (this.disclosures.get(id) !== details) return;
+        this.saveDisclosure(id, details);
+        open();
+      });
+      return details;
+    }
+
+    readable(parent, text) {
+      const body = element('div', 'md-body inbox-markdown');
+      if (this.renderMarkdown) this.renderMarkdown(body, text);
+      else body.textContent = text;
+      for (const wrap of body.querySelectorAll('.md-table-wrap')) {
+        wrap.tabIndex = 0;
+        wrap.setAttribute('role', 'region');
+        wrap.setAttribute('aria-label', '验收表格，可横向滚动');
+      }
+      parent.append(body);
+    }
+
+    rawSection(parent, label, text) {
+      if (typeof text !== 'string' || !text.length) return;
+      const section = element('section', 'inbox-source-section');
+      const head = element('div', 'inbox-source-head');
+      head.append(element('h5', 'inbox-evidence-heading', label));
+      if (this.copyText) {
+        const copy = element('button', 'btn-ghost-sm', '复制');
+        copy.type = 'button';
+        copy.setAttribute('aria-label', `复制${label}`);
+        const status = element('span', 'inbox-source-message');
+        status.setAttribute('role', 'status');
+        copy.addEventListener('click', async () => {
+          const ok = await this.copyText(text);
+          status.textContent = ok ? '已复制' : '复制失败，请选中文本手动复制。';
+          if (copy.isConnected && document.activeElement === document.body) copy.focus({ preventScroll: true });
+        });
+        head.append(copy, status);
+      }
+      section.append(head, element('pre', 'inbox-evidence', text));
+      parent.append(section);
+    }
+
+    source(parent, order, history, criteria) {
+      const add = (title, text) => this.rawSection(parent, title, text);
+      parent.append(element('p', 'inbox-preview-note', '这里只显示台账已返回的文字。交付摘要和历史可能是预览，不保证包含完整材料。'));
+      add('留存验收说明', order.verificationEvidence);
+      for (const [index, entry] of history.entries()) {
+        const title = index === 0 ? '最近一轮' : `往前第 ${index + 1} 轮`;
+        add(`${title}记录`, [entry.at || entry.createdAt, entry.verdict, entry.status].filter(Boolean).join('\n'));
+        add(`${title}证据`, entry.evidence);
+        if (entry.reason !== entry.evidence) add(`${title}原因`, entry.reason);
+      }
+      add('交付摘要', order.summary);
+      criteria.forEach((value, index) => add(`验收标准 ${index + 1}`, value));
+      add('错误信息', order.error);
+      add('排查说明', order.triageReason);
+      add('阻塞核查', order.escalationMeta?.whyNotSelfHealable);
+      const planes = order.escalationMeta?.checkedControlPlanes;
+      if (Array.isArray(planes)) add('已检查的控制面', planes.map((plane) => `已查 ${plane}`).join('\n'));
+      add('任务记录', [
+        `任务：${order.workOrderId}`, order.headSha && `交付 Commit：${order.headSha}`,
+        order.verifiedAt && `验收时间：${order.verifiedAt}`,
+        order.supersededByWorkOrderId && `接替任务：${order.supersededByWorkOrderId}`,
+        order.humanApprovedAt && `人工批准时间：${order.humanApprovedAt}`,
+        order.approvedHeadSha && `批准 Commit：${order.approvedHeadSha}`,
+      ].filter(Boolean).join('\n'));
+      const release = order.releaseStatus || order.releaseEvidence || order.deliveryEvidence;
+      if (release) {
+        const fields = ['status', 'prNumber', 'sha', 'commit', 'manifestCommit', 'version', 'manifestVersion', 'hostVersion',
+          'sha256', 'manifestSha256', 'verifiedAt', 'note'];
+        const record = Object.fromEntries(RELEASE_STAGES.filter(([key]) => release[key]).map(([key]) => [
+          key, Object.fromEntries(fields.filter((field) => ['string', 'number'].includes(typeof release[key][field]))
+            .map((field) => [field, release[key][field]])),
+        ]));
+        if (Object.keys(record).length) add('发布记录', JSON.stringify(record, null, 2));
+      }
+    }
+
+    acceptanceDetails(parent, order, key, brief, label) {
+      const stages = releaseStagesFor(order);
+      const overview = element('dl', 'inbox-brief');
+      const values = acceptanceOverview(order, brief, label, stages);
+      ['当前结果', '原因或缺项', '下一步'].forEach((title, index) => {
+        overview.append(element('dt', '', title), element('dd', '', values[index]));
+      });
+      parent.append(overview);
+      if (order.releaseStatus || order.releaseEvidence || order.deliveryEvidence || order.bucket === 'completed_digest'
+        || ['completed', 'done'].includes(order.status) || order.verificationStatus === 'verified') {
+        const row = element('div', 'inbox-release-status');
+        row.setAttribute('aria-label', '发布状态边界');
+        for (const stage of stages) {
+          const pill = element('span', `inbox-release-pill is-${stage.status}`, stage.plainLabel);
+          pill.dataset.releaseStage = stage.key;
+          row.append(pill);
+        }
+        parent.append(row);
+      }
+
+      // The service appends verdicts in order. The rejection counter is not a round number.
+      const history = (Array.isArray(order.verificationHistory) ? order.verificationHistory : []).filter(Boolean).reverse();
+      const latest = history[0];
+      const evidence = order.verificationEvidence || '';
+      const sameReview = Boolean(latest?.evidence && latest.at && latest.at === order.verifiedAt
+        && latest.verdict === order.verificationStatus && latest.verificationRunId && latest.verificationRunId === order.verificationRunId
+        && latest.evidence === evidence.slice(0, 600));
+      const rounds = element('section', 'inbox-review');
+      rounds.append(element('h5', 'inbox-evidence-heading', '验收经过'));
+      const currentNotice = evidence && previewNotice(evidence, 2000);
+      if (currentNotice && !values.includes(currentNotice)) rounds.append(element('p', 'inbox-preview-note', currentNotice));
+      if (evidence && !sameReview) {
+        rounds.append(element('p', 'inbox-preview-note', '台账未确认这份说明属于哪一轮。'));
+        rounds.append(this.disclosure(key, 'retained', '阅读本单留存说明', (details) => this.readable(details, evidence)));
+      }
+      if (latest) {
+        const roundKey = (entry) => {
+          const at = entry.at || entry.createdAt;
+          return JSON.stringify(['round', entry.verificationRunId, at, entry.attempt, at || entry.verificationRunId
+            ? null : history.length - history.indexOf(entry)]);
+        };
+        const labelFor = (entry) => `${REVIEW_RESULTS.get(entry.verdict || entry.status) || '结果未确认'} · ${reviewTime(entry)}`;
+        const review = (details, entry, text, isCurrent = false) => {
+          if (entry.reason && entry.reason !== text) this.readable(details, entry.reason);
+          const note = !isCurrent && previewNotice(text, 600);
+          if (note) details.append(element('p', 'inbox-preview-note', note));
+          if (text) this.readable(details, text);
+          else if (!entry.reason) details.append(element('p', 'inbox-preview-note', '这轮未返回验收说明。'));
+        };
+        rounds.append(element('p', 'inbox-review-result', `最近一轮 · ${labelFor(latest)}`));
+        const reason = excerpt(latest.reason || (sameReview ? evidence : latest.evidence));
+        if (reason && !values.some((value) => value.includes(`「${reason}」`))) {
+          rounds.append(element('p', 'inbox-preview-note', `本轮记录：「${reason}」`));
+        }
+        rounds.append(this.disclosure(key, roundKey(latest), '阅读最近一轮说明', (details) => {
+          review(details, latest, sameReview ? evidence : latest.evidence || '', sameReview);
+        }));
+        if (history.length > 1) {
+          rounds.append(element('h5', 'inbox-evidence-heading', '过往验收'));
+          for (const entry of history.slice(1)) {
+            rounds.append(this.disclosure(key, roundKey(entry), labelFor(entry), (details) => review(details, entry, entry.evidence || '')));
+          }
+        }
+      } else if (!evidence) {
+        rounds.append(element('p', 'inbox-preview-note', '这条记录没有返回验收说明或轮次。'));
+      }
+      parent.append(rounds);
+      const criteria = (Array.isArray(order.acceptanceCriteria) ? order.acceptanceCriteria : []).map(criteriaText);
+      if (criteria.length) parent.append(this.disclosure(key, 'criteria', '查看验收标准', (details) => {
+        const items = element('ol', 'inbox-criteria');
+        for (const text of criteria) {
+          const item = element('li');
+          this.readable(item, text || '未记录此项标准。');
+          items.append(item);
+        }
+        details.append(items);
+      }));
+      if (order.summary) parent.append(this.disclosure(key, 'delivery', '查看交付说明', (details) => {
+        details.append(element('p', 'inbox-preview-note', '这是台账返回的交付摘要，可能不是全文。'));
+        this.readable(details, order.summary);
+      }));
+      if (order.headSha || /https:\/\/github\.com\//i.test(`${evidence}\n${order.summary || ''}`)) {
+        parent.append(this.disclosure(key, 'links', '查看交付证据链接', (details) => {
+          const links = evidenceLinks(order);
+          details.append(links.children.length ? links : element('p', 'inbox-preview-note', '没有可识别的提交、拉取请求或 CI 链接。'));
+        }));
+      }
+      parent.append(this.disclosure(key, 'source', '查看验收原文', (details) => this.source(details, order, history, criteria)));
     }
 
     card(order) {
@@ -213,17 +548,20 @@
       card.setAttribute('role', 'listitem');
       card.setAttribute('aria-busy', String(this.pending.has(key)));
       const head = element('div', 'sm-ledger-item-head');
-      const brief = briefFor(order);
+      const brief = order.bucket === 'needs_decision' ? briefFor(order) : null;
       const safeTitle = String(order.title || '').replace(/\b(?:wo_|sm_verify_|legacy_sm_verify_)[\w-]*|\b[a-f0-9]{7,64}\b/gi, '').trim();
       head.append(element('h4', 'sm-ledger-item-title', safeTitle || '待处理任务'));
       const triaging = order.bucket === 'in_flight' && order.triageState === 'needs_lead_triage';
-      const label = triaging ? '自治排障中' : order.bucket === 'needs_decision' ? brief.badgeLabel
+      const humanLabel = brief?.decisionKind === 'timeout_retry' && order.status !== 'timed_out' ? '执行中断 · 待决定'
+        : brief?.decisionKind === 'circuit_breaker' ? '自动恢复已暂停' : brief?.badgeLabel;
+      const label = triaging ? '自治排障中' : brief ? humanLabel
         : order.humanResolvedAt ? '人工归档 · 非自动验收'
           : order.autoArchivedReason === 'superseded' || order.supersededByWorkOrderId || order.supersededBy ? '已由新任务接替'
             : order.autoArchivedReason === 'stale' ? '历史异常（已过期）'
               : order.verificationStatus === 'escalated'
                 ? order.bucket === 'completed_digest' ? '已归档' : STATUS[order.status] || '系统自动推进中'
-                : STATUS[order.verificationStatus] || STATUS[order.status] || order.status;
+                : (Object.hasOwn(STATUS, order.verificationStatus) && STATUS[order.verificationStatus])
+                  || (Object.hasOwn(STATUS, order.status) && STATUS[order.status]) || '状态未确认';
       head.append(element('span', triaging ? 'sm-ledger-pill inbox-triage-badge' : 'sm-ledger-pill', label));
       card.append(head);
       card.append(element('p', 'sm-ledger-item-meta', [
@@ -231,72 +569,9 @@
         `节点：${order.targetDisplayName || order.targetHostId || '—'}`,
         this.elapsed(order),
       ].filter(Boolean).join(' · ')));
-      const hasReleaseInput = Boolean(order.releaseStatus || order.releaseEvidence || order.deliveryEvidence);
-      const showReleaseBoundary = hasReleaseInput
-        || order.bucket === 'completed_digest'
-        || order.status === 'completed'
-        || order.verificationStatus === 'verified';
-      if (showReleaseBoundary) {
-        const releaseRow = element('div', 'inbox-release-status');
-        releaseRow.setAttribute('aria-label', '发布状态边界');
-        for (const stage of releaseStagesFor(order)) {
-          const pill = element('span', `inbox-release-pill is-${stage.status}`, stage.label);
-          pill.dataset.releaseStage = stage.key;
-          releaseRow.append(pill);
-        }
-        card.append(releaseRow);
-      }
-      if (order.bucket === 'needs_decision') {
-        const block = element('dl', 'inbox-brief');
-        for (const [label, field] of [['发生了什么', 'whatHappened'], ['为何需你拍板', 'whyNeedYou'], ['建议操作', 'whatToDo']]) {
-          block.append(element('dt', '', label), element('dd', '', brief[field]));
-        }
-        card.append(block);
-      }
       if (order.humanAckAt) card.append(element('span', 'sm-ledger-item-meta', `已阅${order.humanAckNote ? `：${order.humanAckNote}` : ''}`));
       if (order.humanApprovedAt) card.append(element('span', 'sm-ledger-item-meta', '已记录人类批准；不替代验收或执行审批门禁。'));
       if (order.humanResolvedAt) card.append(element('p', 'sm-ledger-item-meta', order.resolutionNote || '人类已标记解决'));
-      const anchors = element('div', 'inbox-anchors');
-      const text = `${order.verificationEvidence || ''}\n${order.summary || ''}`;
-      const urls = [...new Set(text.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull\/\d+|commit\/[a-f0-9]{7,40}|actions\/runs\/\d+)/gi) || [])].slice(0, 4);
-      if (order.headSha && /^[\w.-]+\/[\w.-]+$/.test(order.projectRepo || '') && /^[a-f0-9]{7,40}$/i.test(order.headSha)) {
-        urls.unshift(`https://github.com/${order.projectRepo}/commit/${order.headSha}`);
-      }
-      for (const url of new Set(urls)) {
-        const link = element('a', '', url.includes('/pull/') ? `PR #${url.split('/').at(-1)}` : url.includes('/commit/') ? `Commit ${url.split('/').at(-1).slice(0, 7)}` : 'CI 记录');
-        link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer';
-        anchors.append(link);
-      }
-      const details = element('details', 'sm-ledger-quote-details is-evidence');
-      details.open = this.expanded.has(key);
-      details.addEventListener('toggle', () => {
-        if (details.open) this.expanded.add(key); else this.expanded.delete(key);
-      });
-      details.append(element('summary', 'inbox-evidence-summary', '查看技术详情 / 验收原文'));
-      const section = (title, text) => {
-        if (!text) return;
-        details.append(element('h5', 'inbox-evidence-heading', title),
-          element('pre', 'inbox-evidence', String(text).replace(/(?:\\r?\\n)/g, '\n')));
-      };
-      section('错误信息', order.error);
-      section('验收结论', order.verificationEvidence);
-      section('验收历史', (order.verificationHistory || []).map((entry, index) => (
-        `第 ${index + 1} 次 · ${STATUS[entry.verdict] || entry.verdict || entry.status || '验收记录'}\n${entry.evidence || entry.reason || ''}`
-      )).join('\n\n'));
-      section('交付摘要', order.summary);
-      section('验收标准（DoD）', (order.acceptanceCriteria || []).map((item, index) => (
-        `${index + 1}. ${typeof item === 'string' ? item : item.text || item.description || item.title || '待核对'}`
-      )).join('\n'));
-      section('阻塞核查', order.escalationMeta?.whyNotSelfHealable);
-      section('已检查的控制面', (order.escalationMeta?.checkedControlPlanes || []).map((plane) => `已查 ${plane}`).join('\n'));
-      section('任务记录', [
-        `任务：${order.workOrderId}`, order.headSha && `交付 Commit：${order.headSha}`,
-        order.verifiedAt && `验收时间：${order.verifiedAt}`,
-        order.supersededByWorkOrderId && `接替任务：${order.supersededByWorkOrderId}`,
-        order.humanApprovedAt && `人工批准时间：${order.humanApprovedAt}`,
-        order.approvedHeadSha && `批准 Commit：${order.approvedHeadSha}`,
-      ].filter(Boolean).join('\n'));
-      if (anchors.children.length) details.append(element('h5', 'inbox-evidence-heading', 'PR / Commit / CI 链接'), anchors);
       const retryPayload = this.requests.get(key);
       if (retryPayload) {
         const recovery = element('div', 'inbox-recovery');
@@ -304,6 +579,7 @@
         const retry = element('button', 'btn-secondary', '重试原决策');
         retry.type = 'button'; retry.disabled = this.pending.has(key);
         retry.dataset.decisionRetry = key;
+        retry.dataset.inboxFocus = JSON.stringify([key, 'retry']);
         retry.addEventListener('click', () => {
           this.drafts.set(key, { note: retryPayload.note, rework: retryPayload.action === 'reject_rework' });
           this.decide(order, retryPayload.action);
@@ -320,6 +596,7 @@
         note.placeholder = draft.rework ? '写一句具体返工意见（必填）' : '简短备注（可选）';
         note.setAttribute('aria-label', '决策备注或返工意见');
         note.dataset.inboxInput = key;
+        note.dataset.inboxFocus = JSON.stringify([key, 'note']);
         note.addEventListener('input', () => { draft.note = note.value; });
         note.disabled = this.pending.has(key);
         if (draft.rework) card.append(note);
@@ -327,6 +604,7 @@
         const add = (action, label) => {
           const button = element('button', action === 'approve' || action === 'reject_rework' ? 'btn-primary' : 'btn-ghost-sm', label);
           button.type = 'button'; button.dataset.decisionAction = action;
+          button.dataset.inboxFocus = JSON.stringify([key, action]);
           button.disabled = this.pending.has(key) || Boolean(order.pendingHumanDecision);
           button.addEventListener('click', () => this.decide(order, action));
           actions.append(button);
@@ -334,6 +612,7 @@
         const direction = (label) => {
           const button = element('button', 'btn-primary', label);
           button.type = 'button'; button.dataset.decisionAction = 'write_direction';
+          button.dataset.inboxFocus = JSON.stringify([key, 'write_direction']);
           button.disabled = this.pending.has(key) || Boolean(order.pendingHumanDecision);
           button.addEventListener('click', () => {
             draft.rework = true;
@@ -345,12 +624,14 @@
         if (['timeout_retry', 'host_offline'].includes(brief.decisionKind)) {
           const button = element('button', 'btn-primary', brief.decisionKind === 'timeout_retry' ? '去聊天重派/拆单' : '去聊天重检续跑');
           button.type = 'button'; button.dataset.decisionAction = 'chat_retry';
+          button.dataset.inboxFocus = JSON.stringify([key, 'chat_retry']);
           button.disabled = this.pending.has(key) || Boolean(order.pendingHumanDecision);
           button.addEventListener('click', () => this.prepareRetry(order));
           actions.append(button);
         } else if (brief.decisionKind === 'auth_or_credential') {
           const button = element('button', 'btn-primary', '我已完成登录，重检');
           button.type = 'button'; button.dataset.decisionAction = 'recheck';
+          button.dataset.inboxFocus = JSON.stringify([key, 'recheck']);
           button.disabled = this.pending.has(key) || Boolean(order.pendingHumanDecision);
           button.addEventListener('click', () => this.prepareRetry(order, true));
           actions.append(button);
@@ -367,6 +648,7 @@
       const nav = (label, callback) => {
         const button = element('button', 'btn-ghost-sm', label);
         button.type = 'button';
+        button.dataset.inboxFocus = JSON.stringify([key, label]);
         button.addEventListener('click', async () => {
           button.disabled = true;
           try { await callback(); } catch (error) {
@@ -381,7 +663,8 @@
       if (this.openIssue && order.roomId) nav('GitHub Issue', () => this.openIssue(order));
       if (['running', 'queued', 'retrying'].includes(order.status)) nav('急停', () => this.stop(order));
       card.append(navigation);
-      card.append(details);
+      card.append(this.disclosure(key, 'acceptance', '查看验收详情',
+        (details) => this.acceptanceDetails(details, order, key, brief, label), 'sm-ledger-quote-details inbox-details'));
       if (this.messages.has(key)) {
         const message = element('p', 'inbox-feedback', this.messages.get(key));
         message.setAttribute('role', 'status');

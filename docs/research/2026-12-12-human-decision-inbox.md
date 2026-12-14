@@ -33,3 +33,10 @@ Request-level reservations also retain empty selections and already-resolved no-
 - Broad fuzzy-title matching: could suppress an unrelated blocker; prefer explicit lineage and conservative substantive topics.
 - Raw log truncation or JSON evidence dumps: hides the decision and can cut an identifier mid-word.
 - Host-side rollout, new notification SDKs or a parallel chat composer: unnecessary; reuse cloud projection and the existing draft composer.
+
+## 2026-12-14 — Acceptance details (issue #111)
+
+- Use the [GOV.UK summary list](https://design-system.service.gov.uk/components/summary-list/) for the current result, reason, and next step. Use [Details](https://design-system.service.gov.uk/components/details/) for secondary material and the [WAI-ARIA disclosure pattern](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/) for native keyboard operation and expanded state. Keep one card, its existing category and actions, and one summary; history is not the current verdict.
+- The ledger returns an execution summary that may be a preview, a verifier note limited to 2,000 characters, and up to four stored verdicts with evidence previews of up to 600 characters. Show scope explicitly without deriving a verdict, root cause, or re-run promise from prose. Distinguish user decisions, system triage, acceptance, and release evidence.
+- Scope: `web/decision-inbox.js`, scoped CSS, cache stamps, and read-only options on the existing `web/app.js` Markdown renderer. Render heavy material only on open. Allow explicit HTTP(S) links but no inline media or host-file actions; provide exact per-field text separately. Keep requests, authorization, actions, and buckets untouched.
+- Red → green: `node --test web/markdown-table.test.mjs` and `node scripts/verify-web-mobile.mjs`, then `npm run verify:fast -- --browser=auto` on the final commit. Exercise long synthetic content, exact copy, spillover, focus, touch, and refresh at 360/390/1280px in all themes.

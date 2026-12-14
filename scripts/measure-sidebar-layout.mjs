@@ -342,11 +342,35 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
         const screenshot = await send('Page.captureScreenshot', { format: 'png' });
         fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
       });
-      if (verifyInboxPage) await verifyInboxPage(evaluate, viewport, async (name) => {
-        if (!artifactDir) return;
-        fs.mkdirSync(artifactDir, { recursive: true });
-        const screenshot = await send('Page.captureScreenshot', { format: 'png' });
-        fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
+      if (verifyInboxPage) await verifyInboxPage(evaluate, viewport, {
+        async capture(name) {
+          if (!artifactDir) return;
+          fs.mkdirSync(artifactDir, { recursive: true });
+          const screenshot = await send('Page.captureScreenshot', { format: 'png' });
+          fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
+        },
+        async activate(selector, keyName = '') {
+          const { x, y } = await evaluate(`(() => {
+            const node = document.querySelector(${JSON.stringify(selector)});
+            node.scrollIntoView({ block: 'center' });
+            if (${Boolean(keyName)}) node.focus({ preventScroll: true });
+            const rect = node.getBoundingClientRect();
+            return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+          })()`);
+          if (keyName) {
+            const key = keyName === 'Space' ? { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' }
+              : { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' };
+            await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown' });
+            await send('Input.dispatchKeyEvent', { key: key.key, code: key.code, windowsVirtualKeyCode: key.windowsVirtualKeyCode, type: 'keyUp' });
+          } else if (touch) {
+            await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+            await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          } else {
+            await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+            await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+          }
+          await evaluate('new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+        },
       });
       if (verifyExperiencePage) await verifyExperiencePage(evaluate, viewport);
       if (verifyHandoverPage) await verifyHandoverPage(evaluate, viewport, {
