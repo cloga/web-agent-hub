@@ -235,9 +235,44 @@ function humanDecisionStateError(order, body, projected = order) {
   return null;
 }
 
+const RELEASE_STAGE_KEYS = Object.freeze(['merged', 'deployed', 'hostUpdated']);
+const RELEASE_STAGE_STATUSES = new Set(['confirmed', 'not_applicable', 'pending', 'unconfirmed']);
+
+function normalizeReleaseStage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'unconfirmed' };
+  }
+  const status = RELEASE_STAGE_STATUSES.has(raw.status) ? raw.status : 'unconfirmed';
+  const result = { status };
+  if (Number.isSafeInteger(Number(raw.prNumber)) && Number(raw.prNumber) > 0) {
+    result.prNumber = Number(raw.prNumber);
+  }
+  const sha = String(raw.sha || raw.commit || raw.manifestCommit || '').trim();
+  if (/^[0-9a-f]{7,64}$/i.test(sha)) result.sha = sha.slice(0, 40);
+  const version = String(raw.version || raw.manifestVersion || raw.hostVersion || '').trim();
+  if (/^v?\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) result.version = version.replace(/^v/, '');
+  const sha256 = String(raw.sha256 || raw.manifestSha256 || '').trim();
+  if (/^[0-9a-f]{12,64}$/i.test(sha256)) result.sha256 = sha256.slice(0, 64);
+  const verifiedAt = String(raw.verifiedAt || '').trim();
+  if (verifiedAt && Number.isFinite(Date.parse(verifiedAt))) result.verifiedAt = verifiedAt;
+  const note = String(raw.note || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+  if (note) result.note = note;
+  return result;
+}
+
+function normalizeReleaseStatus(order = {}) {
+  const source = (order && typeof order === 'object'
+    && (order.releaseStatus || order.releaseEvidence || order.deliveryEvidence)) || {};
+  const out = {};
+  for (const key of RELEASE_STAGE_KEYS) {
+    out[key] = normalizeReleaseStage(source[key]);
+  }
+  return out;
+}
+
 module.exports = {
   BUCKETS, classifyWorkOrder, countWorkOrderBuckets, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, projectWorkOrderInbox, buildDecisionBrief,
   hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
-  failureReferenceTime,
+  failureReferenceTime, normalizeReleaseStatus,
 };

@@ -54,7 +54,7 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.72',
+  dsh: '0.2.73',
   'copilot-cli': '0.2.74',
 });
 
