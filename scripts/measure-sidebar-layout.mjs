@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
-export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage }) {
+export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs, inboxJs, reasoningPickerJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage }) {
   const browserPath = [
     process.env.BROWSER_PATH,
     path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
@@ -111,6 +111,7 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
     await evaluate(queueJs);
     if (azureJs) await evaluate(azureJs);
     if (inboxJs) await evaluate(inboxJs);
+    await evaluate(reasoningPickerJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
       renderMessages, handleHubEvent, upsertSessionStream, loadMessages, loadEarlierMessages, boundMessageWindow,

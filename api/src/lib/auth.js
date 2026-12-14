@@ -455,6 +455,7 @@ module.exports = {
   parseSwaClientPrincipal,
   authenticateSwaGitHubOwner,
   authenticateMemberWithMethod,
+  getHeader,
   authenticateMemberRequest,
   authenticateHostRequest,
   authenticateHostRequestAsync,

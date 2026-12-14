@@ -38,6 +38,8 @@ const azureJs = fs.readFileSync(azureJsPath, 'utf8');
 const embedJs = fs.readFileSync(embedJsPath, 'utf8');
 const inboxJsPath = path.join(root, 'web', 'decision-inbox.js');
 const inboxJs = fs.readFileSync(inboxJsPath, 'utf8');
+const reasoningPickerJsPath = path.join(root, 'web', 'super-master-reasoning-picker.js');
+const reasoningPickerJs = fs.readFileSync(reasoningPickerJsPath, 'utf8');
 
 const errors = [];
 
@@ -93,7 +95,7 @@ const errors = [];
 }
 
 // 1. JS syntax check
-for (const file of [appJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, inboxJsPath]) {
+for (const file of [appJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, inboxJsPath, reasoningPickerJsPath]) {
   try {
     execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
   } catch (err) {
@@ -109,6 +111,7 @@ for (const [name, src] of [
   ['web/azure-auth.js', azureJs],
   ['web/embed.js', embedJs],
   ['web/decision-inbox.js', inboxJs],
+  ['web/super-master-reasoning-picker.js', reasoningPickerJs],
 ]) {
   if (/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src)) {
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
@@ -373,7 +376,7 @@ for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
 // Real five-level rendering is the gate: CSS arithmetic alone misses flex/grid
 // min-content sizing, transparent action slots, scrollbars, and touch overrides.
 if (!staticOnly) {
-  const layouts = await measureSidebarLayout({ html, css, appJs, queueJs, azureJs, inboxJs,
+  const layouts = await measureSidebarLayout({ html, css, appJs, queueJs, azureJs, inboxJs, reasoningPickerJs,
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,

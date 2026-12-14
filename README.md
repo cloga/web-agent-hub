@@ -386,6 +386,25 @@ for at most one automatic attempt per node/defect in 24 hours. This is a prompt
 contract, not a new server-side scheduler or rate limiter; existing approval,
 credential and escalation gates still apply.
 
+### Super Master reasoning
+
+The composer picker changes only the persisted reasoning mode. Read `GET
+/api/super-master/policy`, then send `PATCH /api/super-master/policy` with
+`{ "reasoningEffort": "adaptive" }` and the returned `ETag` as `If-Match`.
+On `412`, refresh and review the current policy before retrying. Full `PUT`
+remains supported; send `If-Match` to protect edits based on an earlier read.
+The [HTTP conditional request](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/If-Match)
+is backed by [Azure Table conditional writes](https://learn.microsoft.com/en-us/javascript/api/@azure/data-tables/updatetableentityoptions).
+
+A one-turn override is captured on submission (including queueing) and retained
+if that turn is resumed or retried. The following turn uses policy unless it
+has its own override. `auto` leaves effort unset for the model; `adaptive`
+uses the Hub classifier. Long history alone does not elevate a simple
+acknowledgment, but safety and complex context still apply. Explicit levels
+lock the Super Master turn, not the independent floors for downstream roles.
+Copilot applies supported levels; the DSH runtime currently has no per-turn
+effort control and uses its own default.
+
 ### Super Master handover and phase rollover
 
 Primary Super Master sessions persist per-host `hostWatermarks`, a

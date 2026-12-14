@@ -3,6 +3,7 @@
 const { isDeployed, allowDevDefaults } = require('./deploymentEnvironment');
 const crypto = require('node:crypto');
 const { sanitizeId } = require('./protocol');
+const { normalizeSuperMasterEffort } = require('./superMasterReasoning');
 const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig } = require('./githubAuth');
@@ -29,6 +30,19 @@ function readPersistedHost(host) {
 function superMasterMemoryPartition(memberId) {
   if (typeof memberId !== 'string' || !memberId) throw new Error('Invalid memberId');
   return `sm_memory:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
+}
+
+function superMasterPolicySnapshot(policy, version = 'default') {
+  return { policy, etag: `"${version}"` };
+}
+
+function buildSuperMasterPolicyWrite(memberId, input, previous = null) {
+  return superMasterPolicySnapshot({
+    ...previous,
+    ...input,
+    memberId,
+    updatedAt: input.updatedAt || new Date().toISOString(),
+  }, crypto.randomUUID());
 }
 
 const TABLES = Object.freeze({
@@ -1066,10 +1080,11 @@ class MemoryStore {
   }
 
   async getSuperMasterPolicy(memberId) {
-    const mid = sanitizeId(memberId);
-    if (!mid) return null;
-    const rec = this.superMasterPolicies.get(mid);
-    return rec ? JSON.parse(JSON.stringify(rec)) : null;
+    return (await this.getSuperMasterPolicySnapshot(memberId)).policy;
+  }
+
+  async getSuperMasterPolicySnapshot(memberId) {
+    return structuredClone(this.superMasterPolicies.get(sanitizeId(memberId)) || superMasterPolicySnapshot(null));
   }
 
   async listSuperMasterMemory(memberId) {
@@ -1128,16 +1143,17 @@ class MemoryStore {
   }
 
   async saveSuperMasterPolicy(memberId, policy) {
+    return (await this.writeSuperMasterPolicy(memberId, policy)).policy;
+  }
+
+  async writeSuperMasterPolicy(memberId, input, { ifMatch, patch = false } = {}) {
     const mid = sanitizeId(memberId);
     if (!mid) throw new Error('Invalid memberId');
-    const now = new Date().toISOString();
-    const record = {
-      ...(policy && typeof policy === 'object' ? policy : {}),
-      memberId: mid,
-      updatedAt: (policy && policy.updatedAt) || now,
-    };
-    this.superMasterPolicies.set(mid, JSON.parse(JSON.stringify(record)));
-    return JSON.parse(JSON.stringify(record));
+    const current = this.superMasterPolicies.get(mid) || superMasterPolicySnapshot(null);
+    if (ifMatch !== undefined && ifMatch !== current.etag) return null;
+    const next = buildSuperMasterPolicyWrite(mid, input, patch ? current.policy : null);
+    this.superMasterPolicies.set(mid, structuredClone(next));
+    return next;
   }
 
   async saveGame(game) {
@@ -1255,6 +1271,8 @@ class MemoryStore {
       ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
       ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 80) } : {}),
       ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
+      ...(message.role === 'user' && normalizeSuperMasterEffort(message.reasoningEffort)
+        ? { reasoningEffort: normalizeSuperMasterEffort(message.reasoningEffort) } : {}),
       ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
       ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
@@ -2570,15 +2588,28 @@ class AzureStorageStore {
   }
 
   async getSuperMasterPolicy(memberId) {
-    await this._ensureInit();
-    const mid = sanitizeId(memberId);
-    if (!mid) return null;
+    return (await this.getSuperMasterPolicySnapshot(memberId)).policy;
+  }
+
+  async _getSuperMasterPolicyEntity(mid) {
     try {
-      const entity = await this.sessionsTable.getEntity('smp', mid);
-      return JSON.parse(entity.payloadJson);
-    } catch {
+      return await this.sessionsTable.getEntity('smp', mid);
+    } catch (error) {
+      if (error.statusCode !== 404 || error.code === 'TableNotFound') throw error;
       return null;
     }
+  }
+
+  _superMasterPolicySnapshot(entity) {
+    if (!entity) return superMasterPolicySnapshot(null);
+    const version = entity.policyVersion || crypto.createHash('sha256').update(entity.etag).digest('hex');
+    return superMasterPolicySnapshot(JSON.parse(entity.payloadJson), version);
+  }
+
+  async getSuperMasterPolicySnapshot(memberId) {
+    await this._ensureInit();
+    const mid = sanitizeId(memberId);
+    return this._superMasterPolicySnapshot(mid ? await this._getSuperMasterPolicyEntity(mid) : null);
   }
 
   async listSuperMasterMemory(memberId) {
@@ -2621,22 +2652,36 @@ class AzureStorageStore {
   }
 
   async saveSuperMasterPolicy(memberId, policy) {
+    return (await this.writeSuperMasterPolicy(memberId, policy)).policy;
+  }
+
+  async writeSuperMasterPolicy(memberId, input, { ifMatch, patch = false } = {}) {
     await this._ensureInit();
     const mid = sanitizeId(memberId);
     if (!mid) throw new Error('Invalid memberId');
-    const now = new Date().toISOString();
-    const record = {
-      ...(policy && typeof policy === 'object' ? policy : {}),
-      memberId: mid,
-      updatedAt: (policy && policy.updatedAt) || now,
+    const conditional = ifMatch !== undefined;
+    const current = conditional ? await this._getSuperMasterPolicyEntity(mid) : null;
+    const snapshot = this._superMasterPolicySnapshot(current);
+    if (conditional && ifMatch !== snapshot.etag) return null;
+    const next = buildSuperMasterPolicyWrite(mid, input, patch ? snapshot.policy : null);
+    const payloadJson = JSON.stringify(next.policy);
+    if (payloadJson.length > 30000) throw new Error('Super Master policy exceeds storage size limit.');
+    const entity = {
+      partitionKey: 'smp', rowKey: mid, updatedAt: next.policy.updatedAt,
+      policyVersion: next.etag.slice(1, -1), payloadJson,
     };
-    await this.sessionsTable.upsertEntity({
-      partitionKey: 'smp',
-      rowKey: mid,
-      updatedAt: record.updatedAt,
-      payloadJson: JSON.stringify(record).slice(0, 30000),
-    }, 'Replace');
-    return record;
+    try {
+      if (!conditional) await this.sessionsTable.upsertEntity(entity, 'Replace');
+      else if (current) {
+        if (!current.etag) throw new Error('Stored Super Master policy is missing its Azure ETag.');
+        await this.sessionsTable.updateEntity(entity, 'Replace', { etag: current.etag });
+      } else await this.sessionsTable.createEntity(entity);
+    } catch (error) {
+      if (conditional && (current ? [404, 412].includes(error.statusCode) && error.code !== 'TableNotFound'
+        : error.statusCode === 409 && error.code === 'EntityAlreadyExists')) return null;
+      throw error;
+    }
+    return next;
   }
 
   createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
@@ -2921,6 +2966,8 @@ class AzureStorageStore {
       ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
       ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 80) } : {}),
       ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
+      ...(message.role === 'user' && normalizeSuperMasterEffort(message.reasoningEffort)
+        ? { reasoningEffort: normalizeSuperMasterEffort(message.reasoningEffort) } : {}),
       ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
       ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),

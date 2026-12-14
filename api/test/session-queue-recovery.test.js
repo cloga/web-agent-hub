@@ -39,6 +39,7 @@ function makeFixture(overrides = {}) {
         ...(body.replyToMessageId ? { replyToMessageId: body.replyToMessageId } : {}),
         ...(body.model ? { requestedModel: body.model } : {}),
         ...(body.executionMode ? { executionMode: body.executionMode } : {}),
+        ...(body.reasoningEffort ? { reasoningEffort: body.reasoningEffort } : {}),
         ...(body.pageContext ? { pageContext: body.pageContext } : {}),
         senderId: member.memberId,
       });
@@ -59,7 +60,7 @@ function makeFixture(overrides = {}) {
 
 test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, respects notBeforeAt, is idempotent, then pauses', async () => {
   const f = makeFixture();
-  await f.store.createSession({ sessionId: 's1', memberId: 'owner', hostId: 'h1' });
+  await f.store.createSession({ sessionId: 's1', memberId: 'owner', hostId: 'h1', isSuperMaster: true });
   const t0 = Date.parse('2026-12-14T00:00:00.000Z');
 
   // Original user message with persisted metadata (pageContext is execution-only per page-context contract)
@@ -74,6 +75,7 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
     replyToMeta: { messageId: 'm_quote', senderName: 'Owner', preview: 'quoted' },
     requestedModel: 'gpt-5',
     executionMode: 'autopilot',
+    reasoningEffort: 'auto',
     senderId: 'owner',
   });
   // Existing follow-up item in queue
@@ -119,7 +121,9 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
   assert.equal(after1.queuedTurns[0].replyTo.messageId, 'm_quote');
   assert.equal(after1.queuedTurns[0].model, 'gpt-5');
   assert.equal(after1.queuedTurns[0].executionMode, 'autopilot');
+  assert.equal(after1.queuedTurns[0].reasoningEffort, 'auto');
   assert.equal(after1.queuedTurns[1].prompt, 'second task');
+  assert.equal(after1.queuedTurns[1].reasoningEffort, undefined);
   assert.equal(after1.queuePaused, null);
 
   // drain() before notBeforeAt (t0 + 5000) must NOT skip head to pop 'second task'
@@ -198,6 +202,7 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
   await f.service.recover('s1', f.member, { action: 'resume_interrupted', now: t0 + 101000 });
   assert.equal(f.sent.length, 3);
   assert.equal(f.sent[2].envelope.payload.prompt, 'original task');
+  assert.equal(f.sent[2].envelope.payload.reasoningEffort, 'auto');
   assert.equal((await f.store.getSession('s1')).queuePaused, null);
 });
 

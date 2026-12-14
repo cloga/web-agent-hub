@@ -53,6 +53,7 @@ const browserAuthPaths = new Set(['web/github-auth.js', 'scripts/test/github-aut
 const browserProbePaths = new Set(['web/styles.css', 'web/index.html', ...webProbeScripts]);
 const browserSuitePaths = new Set([
   'web/decision-inbox.js',
+  'web/super-master-reasoning-picker.js',
   'scripts/test/decision-inbox-cleanup-ui.test.mjs',
   'scripts/test/super-master-memory-ui.test.mjs',
   'scripts/test/super-master-reasoning-ui.test.mjs',

@@ -548,6 +548,7 @@
     loadMessagesSeq: 0,
     ackSeq: 1,
     sendingTurn: false,
+    queueingDraft: false,
     autoScrollPinned: true,
     isProgrammaticScroll: false,
     hiddenAt: 0,
@@ -8240,8 +8241,8 @@
     lastSyncAt: 0,
     syncing: false,
     inbox: null,
-    turnReasoningOverride: '',
-    reasoningSaving: false,
+    policyEtag: '',
+    draftPolicyEtag: '',
     delegatedWorkOrders: [],
     activeWorkOrders: [],
     pendingVerifications: [],
@@ -8313,14 +8314,23 @@
     renderSuperMasterReasoningPicker();
   }
 
-  const SM_REASONING_LABELS = Object.freeze({
-    adaptive: '⚡ 动态',
-    xhigh: '🔒 极高',
-    high: '🔒 高',
-    medium: '🔒 中',
-    low: '🔒 低',
-    auto: '默认',
+  const { labels: SM_REASONING_LABELS } = window.SuperMasterReasoningPicker;
+  const reasoningPicker = window.SuperMasterReasoningPicker.create({
+    elements: els,
+    activeSession: () => state.gameRoom?.active ? null : getActiveSession(),
+    panel: smPanelState,
+    api,
+    loadPolicy: loadSuperMasterPolicy,
+    onSaved: (data, baseEtag) => {
+      applySuperMasterPolicy(data);
+      if (smPanelState.draftPolicy && smPanelState.draftPolicyEtag === baseEtag) {
+        smPanelState.draftPolicy.reasoningEffort = data.policy.reasoningEffort;
+        smPanelState.draftPolicyEtag = data.etag;
+      }
+    },
+    notify: showMsgActionToast,
   });
+  const renderSuperMasterReasoningPicker = reasoningPicker.render;
 
   const SM_EFFORT_TIER_TEXT = Object.freeze({
     xhigh: '极高',
@@ -8354,88 +8364,15 @@
     return { text, title: titleParts.join(' · ') };
   }
 
-  function closeSuperMasterReasoningMenu() {
-    if (els.smReasoningMenu) els.smReasoningMenu.classList.add('hidden');
-    if (els.smReasoningBtn) els.smReasoningBtn.setAttribute('aria-expanded', 'false');
-  }
-
-  function renderSuperMasterReasoningPicker() {
-    if (!els.smReasoningPicker || !els.smReasoningBtn || !els.smReasoningBtnLabel) return;
-    const active = getActiveSession();
-    const isSm = Boolean(active && active.isSuperMaster && !(state.gameRoom && state.gameRoom.active));
-    els.smReasoningPicker.classList.toggle('hidden', !isSm);
-    if (!isSm) {
-      closeSuperMasterReasoningMenu();
-      return;
+  function applySuperMasterPolicy(data) {
+    if (!data.policy || !data.etag) throw new Error('未取得完整的 Super Master 策略。');
+    smPanelState.policy = data.policy;
+    smPanelState.policyEtag = data.etag;
+    smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
+    if (Array.isArray(data.actions) && data.actions.length > 0) {
+      smPanelState.policyActions = data.actions;
     }
-    const policyEffort = (smPanelState.policy && smPanelState.policy.reasoningEffort) || 'high';
-    const override = smPanelState.turnReasoningOverride || '';
-    const current = override || policyEffort;
-    const baseLabel = SM_REASONING_LABELS[current] || SM_REASONING_LABELS.high;
-    els.smReasoningBtnLabel.textContent = override ? `${baseLabel} · 本轮` : baseLabel;
-    els.smReasoningBtn.classList.toggle('is-override', Boolean(override));
-    els.smReasoningBtn.disabled = Boolean(smPanelState.reasoningSaving);
-    els.smReasoningBtn.title = override
-      ? `仅本轮覆写：${baseLabel}（发后自动恢复持久化策略：${SM_REASONING_LABELS[policyEffort] || policyEffort}）`
-      : `Super Master 推理深度（持久化策略：${baseLabel}）`;
-    if (els.smReasoningOnceToggle) {
-      els.smReasoningOnceToggle.checked = Boolean(override) || els.smReasoningOnceToggle.checked;
-    }
-    if (els.smReasoningMenu) {
-      els.smReasoningMenu.querySelectorAll('.composer-reasoning-option').forEach((opt) => {
-        const val = opt.getAttribute('data-effort');
-        opt.setAttribute('aria-checked', String(val === current));
-      });
-    }
-  }
-
-  async function persistSuperMasterReasoningEffort(nextEffort) {
-    const valid = Object.hasOwn(SM_REASONING_LABELS, nextEffort);
-    if (!valid || smPanelState.reasoningSaving) return;
-    const prevPolicy = smPanelState.policy ? JSON.parse(JSON.stringify(smPanelState.policy)) : null;
-    const base = prevPolicy || {
-      reasoningEffort: 'high',
-      localEditPolicy: 'orchestrate_only',
-      delegationMode: 'strict',
-      verificationMode: 'strict',
-      actionRules: {},
-      customGuards: [],
-      capabilityPacks: [],
-    };
-    smPanelState.reasoningSaving = true;
-    smPanelState.turnReasoningOverride = '';
-    if (els.smReasoningOnceToggle) els.smReasoningOnceToggle.checked = false;
-    smPanelState.policy = { ...base, reasoningEffort: nextEffort };
-    if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = nextEffort;
-    renderSuperMasterReasoningPicker();
-    try {
-      const data = await api('/api/super-master/policy', {
-        method: 'PUT',
-        body: JSON.stringify({
-          reasoningEffort: nextEffort,
-          localEditPolicy: base.localEditPolicy || 'orchestrate_only',
-          delegationMode: base.delegationMode || 'strict',
-          verificationMode: base.verificationMode || 'strict',
-          actionRules: base.actionRules || {},
-          customGuards: Array.isArray(base.customGuards) ? base.customGuards : [],
-          capabilityPacks: Array.isArray(base.capabilityPacks) ? base.capabilityPacks : [],
-        }),
-      });
-      if (data && data.policy) {
-        smPanelState.policy = data.policy;
-        if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = data.policy.reasoningEffort;
-        smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
-      }
-    } catch (err) {
-      if (prevPolicy) {
-        smPanelState.policy = prevPolicy;
-        if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = prevPolicy.reasoningEffort;
-      }
-      showMsgActionToast((err && err.message) || '保存推理深度失败');
-    } finally {
-      smPanelState.reasoningSaving = false;
-      renderSuperMasterReasoningPicker();
-    }
+    renderSuperMasterTopbarBadges();
   }
 
   async function loadSuperMasterPolicy() {
@@ -8443,19 +8380,7 @@
     smPanelState.policyLoading = true;
     smPanelState.policyLoadPromise = (async () => {
       try {
-        const data = await api('/api/super-master/policy');
-        if (data && data.policy) {
-          smPanelState.policy = data.policy;
-          if (!smPanelState.draftPolicy) {
-            smPanelState.draftPolicy = JSON.parse(JSON.stringify(data.policy));
-          } else {
-            smPanelState.draftPolicy.reasoningEffort = data.policy.reasoningEffort;
-          }
-          if (data.activeGuardCount !== undefined) {
-            smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
-          }
-          renderSuperMasterTopbarBadges();
-        }
+        applySuperMasterPolicy(await api('/api/super-master/policy'));
       } finally {
         smPanelState.policyLoading = false;
       }
@@ -9065,18 +8990,12 @@
     els.smPolicyModal.classList.remove('hidden');
     void loadSuperMasterMemory();
     try {
-      const data = await api('/api/super-master/policy');
-      if (data && data.policy) {
-        smPanelState.policy = data.policy;
-        smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
-        if (Array.isArray(data.actions) && data.actions.length > 0) {
-          smPanelState.policyActions = data.actions;
-        }
-      }
-    } catch {
-      // use cached policy
+      await loadSuperMasterPolicy();
+    } catch (error) {
+      showMsgActionToast(error.message || '刷新 Super Master 策略失败');
     }
     smPanelState.draftPolicy = JSON.parse(JSON.stringify(smPanelState.policy));
+    smPanelState.draftPolicyEtag = smPanelState.policyEtag;
     renderSuperMasterPolicyForm();
     renderSuperMasterCapabilityPacks();
     renderSuperMasterTopbarBadges();
@@ -9103,10 +9022,14 @@
     if (els.smPolicySaveBtn) els.smPolicySaveBtn.disabled = true;
     if (els.smPolicyStatus) els.smPolicyStatus.textContent = '正在保存…';
     try {
+      const etag = smPanelState.draftPolicyEtag;
+      if (!etag) throw new Error('未取得策略版本，请重新打开配置面板后再保存。');
       const data = await api('/api/super-master/policy', {
         method: 'PUT',
+        headers: { 'If-Match': etag },
         body: JSON.stringify({
-          reasoningEffort: (smPanelState.policy && smPanelState.policy.reasoningEffort) || smPanelState.draftPolicy.reasoningEffort || 'high',
+          reasoningEffort: smPanelState.draftPolicy.reasoningEffort || 'high',
+          parallelVerification: smPanelState.draftPolicy.parallelVerification !== false,
           localEditPolicy: smPanelState.draftPolicy.localEditPolicy || 'orchestrate_only',
           delegationMode: smPanelState.draftPolicy.delegationMode || 'strict',
           verificationMode: smPanelState.draftPolicy.verificationMode || 'strict',
@@ -9115,11 +9038,9 @@
           capabilityPacks: smPanelState.draftPolicy.capabilityPacks || [],
         }),
       });
-      if (data && data.policy) {
-        smPanelState.policy = data.policy;
-        smPanelState.draftPolicy = JSON.parse(JSON.stringify(data.policy));
-        smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
-      }
+      applySuperMasterPolicy(data);
+      smPanelState.draftPolicy = JSON.parse(JSON.stringify(data.policy));
+      smPanelState.draftPolicyEtag = data.etag;
       let hostSwitched = false;
       let modelFallbackNotice = '';
       const activeSm = getActiveSession();
@@ -9159,8 +9080,17 @@
         }
       }
     } catch (err) {
+      let detail = err.message || '保存失败';
+      if (err.status === 412) {
+        try {
+          await loadSuperMasterPolicy();
+          detail = '其他端已修改策略；当前草稿仍保留，请重新打开配置面板、核对最新策略后再修改。';
+        } catch (refreshError) {
+          detail += `（刷新失败：${refreshError.message}）`;
+        }
+      }
       if (els.smPolicyError) {
-        els.smPolicyError.textContent = (err && err.message) || '保存失败';
+        els.smPolicyError.textContent = detail;
         els.smPolicyError.classList.remove('hidden');
       }
       if (els.smPolicyStatus) els.smPolicyStatus.textContent = '';
@@ -17363,7 +17293,7 @@
     executionModeOverride = '',
     replyTo = null,
   }) {
-    if (state.sendingTurn) return;
+    if (state.sendingTurn || state.queueingDraft) return;
     state.sendingTurn = true;
     const replyToMessageId = (replyTo && replyTo.messageId) ? String(replyTo.messageId) : '';
     const replyToMeta = replyToMessageId
@@ -17401,9 +17331,7 @@
       renderMessages({ forceScroll: true });
 
       const activeForTurn = state.sessions.find((s) => s.sessionId === targetSessionId);
-      const turnReasoningOverride = (activeForTurn && activeForTurn.isSuperMaster && smPanelState.turnReasoningOverride)
-        ? smPanelState.turnReasoningOverride
-        : '';
+      const turnReasoningOverride = activeForTurn?.isSuperMaster ? reasoningPicker.overrideFor(targetSessionId) : null;
       const data = await api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
         method: 'POST',
         body: JSON.stringify({
@@ -17414,14 +17342,10 @@
           model: state.selectedModel || undefined,
           executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
           deliveryMode,
-          ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
+          ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride.effort } : {}),
         }),
       });
-      if (turnReasoningOverride) {
-        smPanelState.turnReasoningOverride = '';
-        if (els.smReasoningOnceToggle) els.smReasoningOnceToggle.checked = false;
-        renderSuperMasterReasoningPicker();
-      }
+      reasoningPicker.consume(turnReasoningOverride);
       if (data.session && data.session.isSuperMaster) {
         rememberSuperMasterTransition(data.session, data.previousSession);
         if (data.session.sessionId !== targetSessionId) {
@@ -17591,7 +17515,10 @@
 
   async function enqueueComposerDraft() {
     const sessionId = state.activeSessionId;
-    if (!sessionId || isReadonlyWatchSession(getActiveSession())) return;
+    const active = getActiveSession();
+    if (!sessionId || state.queueingDraft || isReadonlyWatchSession(active)) return;
+    const turnReasoningOverride = active?.isSuperMaster ? reasoningPicker.overrideFor(sessionId) : null;
+    if (state.sendingTurn && turnReasoningOverride) return;
     const raw = els.promptInput.value;
     const attachments = state.pendingAttachments.slice();
     const replyTo = state.pendingReplyTo;
@@ -17600,23 +17527,31 @@
       return;
     }
     if (!raw.trim() && !attachments.length) return;
+    state.queueingDraft = true;
     try {
       await serverQueue.append(sessionId, {
         prompt: raw.trim(), attachments, replyTo: replyTo || null,
         pageContext: snapshotPageContext(),
         model: state.selectedModel || null,
         executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot',
+        ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       });
+      reasoningPicker.consume(turnReasoningOverride);
       if (state.activeSessionId === sessionId && els.promptInput.value === raw
         && state.pendingReplyTo === replyTo && state.pendingAttachments.length === attachments.length
         && attachments.every((item, index) => state.pendingAttachments[index] === item)) {
         consumeComposerDraft();
       }
-    } catch (err) { alert(`加入队列失败，输入内容已保留，请重试：${err.message}`); }
+    } catch (err) {
+      alert(`加入队列失败，输入内容已保留，请重试：${err.message}`);
+    } finally {
+      state.queueingDraft = false;
+    }
   }
 
   els.composerForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (state.queueingDraft) return;
     if (state.activeSessionId && (state.streamingTurnId || state.sendingTurn
       || state.queuedTurns.some((item) => item.sessionId === state.activeSessionId))) {
       await enqueueComposerDraft();
@@ -17630,6 +17565,7 @@
 
   if (els.steerBtn) {
     els.steerBtn.addEventListener('click', async () => {
+      if (state.queueingDraft || state.sendingTurn) return;
       const draft = consumeComposerDraft();
       if (!draft) return;
       await dispatchTurn({ ...draft, deliveryMode: 'steer' });
@@ -20663,52 +20599,7 @@
     }
   }
 
-  if (els.smReasoningBtn && els.smReasoningMenu) {
-    els.smReasoningBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const willOpen = els.smReasoningMenu.classList.contains('hidden');
-      if (willOpen) {
-        renderSuperMasterReasoningPicker();
-        els.smReasoningMenu.classList.remove('hidden');
-        els.smReasoningBtn.setAttribute('aria-expanded', 'true');
-      } else {
-        closeSuperMasterReasoningMenu();
-      }
-    });
-    els.smReasoningMenu.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const opt = e.target.closest('.composer-reasoning-option');
-      if (!opt) return;
-      const nextEffort = String(opt.getAttribute('data-effort') || '').trim().toLowerCase();
-      if (!Object.hasOwn(SM_REASONING_LABELS, nextEffort)) return;
-      const onceOnly = Boolean(els.smReasoningOnceToggle && els.smReasoningOnceToggle.checked);
-      closeSuperMasterReasoningMenu();
-      if (onceOnly) {
-        smPanelState.turnReasoningOverride = nextEffort;
-        renderSuperMasterReasoningPicker();
-      } else {
-        persistSuperMasterReasoningEffort(nextEffort).catch(() => {});
-      }
-    });
-    if (els.smReasoningOnceToggle) {
-      els.smReasoningOnceToggle.addEventListener('change', () => {
-        if (!els.smReasoningOnceToggle.checked && smPanelState.turnReasoningOverride) {
-          smPanelState.turnReasoningOverride = '';
-          renderSuperMasterReasoningPicker();
-        }
-      });
-    }
-    document.addEventListener('click', () => {
-      if (!els.smReasoningMenu.classList.contains('hidden')) {
-        closeSuperMasterReasoningMenu();
-      }
-    });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !els.smReasoningMenu.classList.contains('hidden')) {
-        closeSuperMasterReasoningMenu();
-      }
-    });
-  }
+  reasoningPicker.bind(document);
 
   startFrontendVersionChecks();
   bootstrap().catch((err) => showBootError(err && err.message));

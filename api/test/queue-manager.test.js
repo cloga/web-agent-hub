@@ -119,9 +119,14 @@ test('real enqueue helper retains composer on failure and never clears another s
     pendingReplyTo: { messageId: 'quote' }, selectedModel: 'm', executionMode: 'hitl',
   };
   const els = { promptInput: { value: 'draft' } };
+  const smPanelState = { turnReasoningOverride: { sessionId: 'a', effort: 'low' } };
   const sent = [];
   const context = actualFunctions(['enqueueComposerDraft'], {
-    state, els, getActiveSession: () => ({}), isReadonlyWatchSession: () => false,
+    state, els, getActiveSession: () => ({ sessionId: 'a', isSuperMaster: true }), isReadonlyWatchSession: () => false,
+    reasoningPicker: {
+      overrideFor: () => smPanelState.turnReasoningOverride,
+      consume(selection) { if (selection === smPanelState.turnReasoningOverride) smPanelState.turnReasoningOverride = null; },
+    },
     snapshotPageContext: () => ({ path: '/at-enqueue' }),
     alert() {}, consumeComposerDraft() { consume++; },
     serverQueue: { async append(sessionId, body) {
@@ -132,6 +137,7 @@ test('real enqueue helper retains composer on failure and never clears another s
     } },
   });
   await context.enqueueComposerDraft();
+  assert.equal(smPanelState.turnReasoningOverride.effort, 'low');
   assert.equal(els.promptInput.value, 'draft');
   assert.equal(state.pendingAttachments.length, 1);
   assert.equal(consume, 0);
@@ -141,6 +147,8 @@ test('real enqueue helper retains composer on failure and never clears another s
   assert.equal(sent[1].body.replyTo.messageId, 'quote');
   assert.equal(sent[1].body.model, 'm');
   assert.equal(sent[1].body.pageContext.path, '/at-enqueue');
+  assert.equal(sent[1].body.reasoningEffort, 'low');
+  assert.equal(smPanelState.turnReasoningOverride, null);
   assert.equal(els.promptInput.value, 'other session draft');
   assert.equal(consume, 0);
 });
@@ -431,6 +439,7 @@ test('real dispatchTurn protects destination session on success and rollback aft
     state,
     els,
     api: () => new Promise((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; }),
+    reasoningPicker: { consume() {} },
     mergeAttachmentFields: (a) => a,
     isSameMessage: (a, b) => a.messageId === b.messageId,
     readDraft: (sid) => drafts.get(sid) || '',

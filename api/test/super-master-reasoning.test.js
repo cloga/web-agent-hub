@@ -29,10 +29,14 @@ const {
   normalizeSuperMasterPolicy,
   validateSuperMasterPolicyInput,
 } = require('../src/lib/superMaster');
-const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { AzureStorageStore, MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { handleSubmitTurn, handleAppendMessage, handleCreateWorkOrder } = require('../src/functions/sessions');
-const { handleSuperMasterAsk, handleSuperMasterReasoningTelemetry } = require('../src/functions/superMaster');
+const { handleSessionQueue, settleSessionQueue } = require('../src/functions/sessionQueue');
+const {
+  handleSuperMasterAsk, handleSuperMasterReasoningTelemetry,
+  handleSuperMasterPolicyGet, handleSuperMasterPolicyPut, handleSuperMasterPolicyPatch,
+} = require('../src/functions/superMaster');
 const { startIsolatedVerification } = require('../src/lib/superMasterVerifier');
 const { wakeLeadTriage, LEAD_TRIAGE } = require('../src/lib/leadTriage');
 const { runSuperMasterCadence } = require('../src/lib/superMasterCadence');
@@ -103,6 +107,78 @@ test('classifySuperMasterTurnEffort is deterministic, fail-high (>= medium), and
   }
   const avgMs = (performance.now() - t0) / 200;
   assert.ok(avgMs < 2, `Expected classifier avg < 2ms, got ${avgMs.toFixed(3)}ms`);
+});
+
+test('long history alone does not elevate acknowledgment, but short contextual instructions retain depth', () => {
+  const recentMessages = Array.from({ length: 12 }, () => ({ role: 'assistant', content: '节点在线。' }));
+  const classify = (prompt, extra = {}) => classifySuperMasterTurnEffort({ prompt, historyCount: 80, recentMessages, ...extra });
+  assert.equal(classify('收到。').classifierReason, 'quick_ack');
+  assert.equal(classify('继续').classifiedTier, 'high');
+  assert.equal(classify('确认', { hasWorkOrderContext: true }).classifiedTier, 'high');
+  assert.equal(classify('可以', { recentMessages: [{ role: 'assistant', content: '是否执行生产部署及回滚方案？' }] }).classifiedTier, 'xhigh');
+});
+
+test('policy writes from the same revision cannot overwrite each other, and effort patch preserves other fields', async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const { cookie, member } = makeMemberHeader();
+  const req = (body, tag) => ({
+    headers: new Headers({ cookie, ...(tag ? { 'If-Match': tag } : {}) }),
+    json: async () => body,
+  });
+  const initial = await handleSuperMasterPolicyPut(req({ parallelVerification: false, localEditPolicy: 'readonly' }));
+  assert.equal(initial.status, 200);
+  const firstView = await handleSuperMasterPolicyGet(req());
+  const secondView = await handleSuperMasterPolicyGet(req());
+  const tag = firstView.headers.ETag;
+  assert.match(tag, /^"[^"]+"$/);
+  assert.equal(tag, secondView.headers.ETag);
+  assert.equal((await handleSuperMasterPolicyPatch(req({ reasoningEffort: 'auto' }))).status, 428);
+  assert.equal((await handleSuperMasterPolicyPatch({ ...req({ reasoningEffort: 'auto' }, tag), headers: new Headers() })).status, 401);
+  const changed = await handleSuperMasterPolicyPatch(req({ reasoningEffort: 'auto', parallelVerification: true }, tag));
+  assert.equal(changed.status, 200);
+  assert.equal(changed.jsonBody.policy.parallelVerification, false);
+  assert.equal(changed.jsonBody.policy.localEditPolicy, 'readonly');
+  assert.equal((await handleSuperMasterPolicyPut(req({ reasoningEffort: 'high' }, tag))).status, 412);
+  assert.equal((await handleSuperMasterPolicyPatch(req({ reasoningEffort: 'bogus' }, changed.headers.ETag))).status, 400);
+  const results = await Promise.all(['low', 'medium'].map((reasoningEffort) =>
+    handleSuperMasterPolicyPatch(req({ reasoningEffort }, changed.headers.ETag))));
+  assert.deepEqual(results.map((result) => result.status).sort(), [200, 412]);
+  assert.equal((await store.getSuperMasterPolicy(member.memberId)).parallelVerification, false);
+});
+
+test('Azure policy patch uses conditional create and native ETag CAS without masking storage failures', async () => {
+  const store = Object.create(AzureStorageStore.prototype);
+  store._ensureInit = async () => {};
+  const conflict = (statusCode, code) => Object.assign(new Error(code), { statusCode, code });
+  let entity = null;
+  let n = 0;
+  store.sessionsTable = {
+    async getEntity() {
+      if (!entity) throw conflict(404, 'EntityNotFound');
+      return entity;
+    },
+    async createEntity(next) {
+      if (entity) throw conflict(409, 'EntityAlreadyExists');
+      entity = { ...next, etag: `W/"${++n}"` };
+    },
+    async updateEntity(next, mode, { etag }) {
+      assert.equal(mode, 'Replace');
+      if (etag !== entity.etag) throw conflict(412, 'UpdateConditionNotSatisfied');
+      entity = { ...next, etag: `W/"${++n}"` };
+    },
+  };
+  const write = (etag, input, patch) => store.writeSuperMasterPolicy('owner-1', input, { ifMatch: etag, patch });
+  const empty = await store.getSuperMasterPolicySnapshot('owner-1');
+  const creates = await Promise.all([write(empty.etag, { parallelVerification: false }), write(empty.etag, { parallelVerification: true })]);
+  assert.equal(creates.filter(Boolean).length, 1);
+  const current = await store.getSuperMasterPolicySnapshot('owner-1');
+  const patches = await Promise.all(['auto', 'low'].map((reasoningEffort) => write(current.etag, { reasoningEffort }, true)));
+  assert.equal(patches.filter(Boolean).length, 1);
+  const saved = await store.getSuperMasterPolicySnapshot('owner-1');
+  assert.equal(saved.policy.parallelVerification, current.policy.parallelVerification);
+  store.sessionsTable.updateEntity = async () => { throw conflict(503, 'ServerBusy'); };
+  await assert.rejects(write(saved.etag, { reasoningEffort: 'medium' }, true), /ServerBusy/);
 });
 
 test('resolveSuperMasterTurnReasoning enforces strict priority and Shadow classification', () => {
@@ -384,6 +460,8 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
   assert.equal(turnRes.status, 202);
   const turnStartEnv = published.find((p) => p.message?.type === 'turn.start')?.message;
   assert.equal(turnStartEnv.payload.reasoningEffort, 'xhigh');
+  const origin = (await store.listMessages(smSession.sessionId)).find((msg) => msg.turnId === turnRes.jsonBody.turnId);
+  assert.equal(origin.reasoningEffort, 'adaptive', 'persist the selection, not the classified tier');
 
   // 2. Host appends assistant message with turnTelemetry -> merged into whitelisted reasoningMeta
   const appendRes = await handleAppendMessage({
@@ -415,6 +493,34 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
   assert.equal(savedMeta.effectiveEffort, 'xhigh');
   assert.equal(savedMeta.ttftMs, 840);
   assert.equal(savedMeta.delegatedMaxEffort, 'high');
+
+  const queuedSession = await store.createSession({
+    sessionId: 'sm-queue-test', hostId, memberId: member.memberId, title: 'Queue test', isSuperMaster: true,
+  });
+  const queuedRequest = (body) => ({
+    method: 'POST', params: { sessionId: queuedSession.sessionId }, headers: new Headers({ cookie }),
+    json: async () => body,
+  });
+  const bad = { prompt: 'Invalid input', clientItemId: 'invalid-effort', reasoningEffort: ['low'] };
+  assert.equal((await handleSessionQueue(queuedRequest(bad))).status, 400);
+  assert.equal((await handleSubmitTurn(queuedRequest(bad))).status, 400);
+  assert.equal((await store.listMessages(queuedSession.sessionId)).length, 0);
+  const autoQueued = { prompt: '评审生产部署回滚方案', clientItemId: 'auto-effort', reasoningEffort: 'auto' };
+  assert.equal((await handleSessionQueue(queuedRequest(autoQueued))).status, 201);
+  const autoStart = published.find(({ message }) =>
+    message?.type === 'turn.start' && message.sessionId === queuedSession.sessionId)?.message;
+  assert.ok(autoStart);
+  assert.equal(Object.hasOwn(autoStart.payload, 'reasoningEffort'), false, 'auto leaves the model default even for risky text');
+  assert.equal((await store.listMessages(queuedSession.sessionId))[0].reasoningEffort, 'auto');
+  const queueNext = await handleSessionQueue(queuedRequest({ prompt: 'next', clientItemId: 'no-effort' }));
+  assert.equal(queueNext.status, 201);
+  const nextItem = queueNext.jsonBody.queuedTurns.find((item) => item.clientItemId === 'no-effort');
+  assert.ok(nextItem);
+  assert.equal(Object.hasOwn(nextItem, 'reasoningEffort'), false);
+  await settleSessionQueue(store, queuedSession.sessionId, [autoStart.turnId], hostId);
+  const nextStart = published.find(({ message }) =>
+    message?.type === 'turn.start' && message.sessionId === queuedSession.sessionId && message.turnId !== autoStart.turnId)?.message;
+  assert.equal(nextStart?.payload.reasoningEffort, 'low', 'the next dispatched turn uses persisted policy');
 
   // 3. GET /api/super-master/reasoning-telemetry requires auth and returns member-scoped privacy-free summary
   const unauthTel = await handleSuperMasterReasoningTelemetry({ headers: { get: () => null } });

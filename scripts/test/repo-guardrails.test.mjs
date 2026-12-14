@@ -102,10 +102,10 @@ function writeVersions(root, { worker = '1.2.3', bridge = '4.5.6', recommendedWo
 }
 
 function html({ css = '1', queue = '1', azure = '1', github = '1', inbox = '1', app = '1', qr = '1' } = {}) {
-  return `<link href="/styles.css?v=${css}"><script src="/queue-manager.js?v=${queue}"></script><script src="/azure-auth.js?v=${azure}"></script><script src="/github-auth.js?v=${github}"></script><script src="/decision-inbox.js?v=${inbox}"></script><script src="/app.js?v=${app}"></script><script src="/qr.js?v=${qr}"></script>`;
+  return `<link href="/styles.css?v=${css}"><script src="/queue-manager.js?v=${queue}"></script><script src="/azure-auth.js?v=${azure}"></script><script src="/github-auth.js?v=${github}"></script><script src="/decision-inbox.js?v=${inbox}"></script><script src="/super-master-reasoning-picker.js?v=1"></script><script src="/app.js?v=${app}"></script><script src="/qr.js?v=${qr}"></script>`;
 }
 
-const assets = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
+const assets = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'super-master-reasoning-picker.js', 'app.js', 'qr.js'];
 
 test('release dependency scan follows both entry points, multiline re-exports, side effects, shared modules and cycles without executing code', (t) => {
   const root = fixture(t);

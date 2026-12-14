@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
+const { parseSuperMasterTurnOverride } = require('./superMasterReasoning');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 
@@ -65,6 +66,7 @@ function buildRecoveredQueueItem(userMsg, {
   const model = String(userMsg.requestedModel || '').slice(0, 100);
   const executionMode = typeof userMsg.executionMode === 'string' && EXECUTION_MODES.includes(userMsg.executionMode)
     ? userMsg.executionMode : '';
+  const reasoningEffort = parseSuperMasterTurnOverride(userMsg.reasoningEffort);
   let pageContext;
   if (userMsg.pageContext) {
     try {
@@ -82,6 +84,7 @@ function buildRecoveredQueueItem(userMsg, {
     model,
     ...(pageContext ? { pageContext } : {}),
     ...(executionMode ? { executionMode } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(clientItemId ? { clientItemId: String(clientItemId).slice(0, 100) } : {}),
     createdBy: String(createdBy || userMsg.senderId || '').slice(0, 80),
     createdAt: nowIso,
@@ -201,11 +204,14 @@ function createQueueService({
         if (body.executionMode !== undefined && !EXECUTION_MODES.includes(body.executionMode)) {
           throw new QueueError(400, 'Invalid execution mode.');
         }
+        const reasoningEffort = latest.isSuperMaster ? parseSuperMasterTurnOverride(body.reasoningEffort) : '';
+        if (reasoningEffort === null) throw new QueueError(400, 'Invalid reasoning effort.');
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments,
           replyTo: body.replyTo || null, model: String(body.model || '').slice(0, 100),
           ...(pageContext ? { pageContext } : {}),
           ...(body.executionMode ? { executionMode: body.executionMode } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
           clientItemId: key, createdBy: member.memberId, createdAt: now, updatedAt: now,
         });
         patch = {

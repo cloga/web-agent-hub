@@ -3217,8 +3217,8 @@ test('Super Master 4 behavior configs: defaults, validation, persistence, turn.s
     assert.equal(env2.payload.executionMode, 'autopilot');
     assert.equal(env2.payload.autoApprove, true);
     assert.equal(env2.payload.localEditPolicy, 'allow_edit');
-    assert.equal(env2.payload.reasoningEffort, 'medium');
-    assert.equal(env2.payload.reasoningEffortSource, 'auto:standard_coordination');
+    assert.equal(Object.hasOwn(env2.payload, 'reasoningEffort'), false);
+    assert.equal(env2.payload.reasoningEffortSource, 'model_default');
   } finally {
     process.env = prevEnv;
     resetStoreForTest(null);

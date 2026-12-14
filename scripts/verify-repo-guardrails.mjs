@@ -14,7 +14,7 @@ const ENTRY_POINTS = [
   'adapters/copilot-worker/src/supervisor.mjs',
 ];
 const RELEASE_SCRIPT = 'adapters/copilot-worker/scripts/build-release.mjs';
-const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
+const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'super-master-reasoning-picker.js', 'app.js', 'qr.js'];
 export const PUBLIC_ROOT_COMMIT = '9e0a70a3f472e38c0f36276d7166b467cacdb1c6';
 const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 

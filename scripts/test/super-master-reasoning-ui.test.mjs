@@ -23,6 +23,7 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
 
         let savedPolicy = {
           reasoningEffort: 'xhigh',
+          parallelVerification: false,
           localEditPolicy: 'orchestrate_only',
           delegationMode: 'strict',
           verificationMode: 'strict',
@@ -30,8 +31,10 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
           customGuards: [],
           capabilityPacks: [],
         };
-        const policyPuts = [];
+        let version = 1;
+        const policyPatches = [];
         const turnPosts = [];
+        const queuePosts = [];
 
         await page.route('**/api/toolkit-catalog', (route) => route.fulfill({ json: { toolkits: [] } }));
         await page.route('**/api/realtime/negotiate**', (route) => route.fulfill({
@@ -42,12 +45,17 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
           const req = route.request();
           const url = new URL(req.url());
           if (url.pathname.endsWith('/policy')) {
-            if (req.method() === 'PUT') {
+            if (req.method() === 'PATCH') {
               const body = req.postDataJSON();
-              policyPuts.push(body);
+              policyPatches.push({ body, etag: req.headers()['if-match'] });
+              if (req.headers()['if-match'] !== `"${version}"`) {
+                await route.fulfill({ status: 412, json: { error: '其他端已修改策略，请刷新后重试。' } });
+                return;
+              }
               savedPolicy = { ...savedPolicy, ...body };
+              version++;
             }
-            await route.fulfill({ json: { ok: true, policy: savedPolicy, activeGuardCount: 0 } });
+            await route.fulfill({ json: { ok: true, policy: savedPolicy, etag: `"${version}"`, activeGuardCount: 0 } });
             return;
           }
           if (url.pathname.endsWith('/work-orders')) {
@@ -56,9 +64,13 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
           }
           await route.fulfill({ json: { ok: true, workOrders: [], items: [], policy: savedPolicy, tasks: [] } });
         });
-        await page.route('**/api/sessions/sm-1/queue**', (route) => route.fulfill({
-          json: { queued: [], active: [] },
-        }));
+        await page.route('**/api/sessions/sm-1/queue**', (route) => {
+          if (route.request().method() === 'POST') queuePosts.push(route.request().postDataJSON());
+          return route.fulfill({ json: {
+            sessionId: 'sm-1', queueVersion: queuePosts.length,
+            queuedTurns: queuePosts.map((item, index) => ({ ...item, id: `q${index}`, sessionId: 'sm-1' })),
+          } });
+        });
         await page.route('**/api/sessions/sm-1/turns', async (route) => {
           const body = route.request().postDataJSON();
           turnPosts.push(body);
@@ -164,7 +176,9 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         // 6. Verify assistant message effective effort badge is rendered
         await page.locator('.msg-reasoning-meta').filter({ hasText: '⚡ 高' }).waitFor({ timeout: 5000 });
 
-        // 7. Persistent switch to adaptive calls PUT /api/super-master/policy and menu stays inside viewport
+        // Change policy from another client before the picker writes its cached revision.
+        savedPolicy = { ...savedPolicy, reasoningEffort: 'medium' };
+        version++;
         await page.locator('#sm-reasoning-btn').click();
         await page.locator('#sm-reasoning-menu:not(.hidden)').waitFor();
         const menuOverflow = await page.evaluate(() => {
@@ -174,8 +188,14 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         assert.equal(menuOverflow, false, `${width}px: reasoning menu must stay within viewport`);
 
         await page.locator('.composer-reasoning-option[data-effort="adaptive"]').click();
+        await page.locator('#sm-reasoning-btn-label').filter({ hasText: '🔒 中' }).waitFor();
+        assert.deepEqual(policyPatches.at(-1), { body: { reasoningEffort: 'adaptive' }, etag: '"1"' });
+        await page.getByText('其他端已修改策略，请刷新后重试。', { exact: true }).waitFor();
+        await page.locator('#sm-reasoning-btn').click();
+        await page.locator('.composer-reasoning-option[data-effort="adaptive"]').click();
         await page.locator('#sm-reasoning-btn-label').filter({ hasText: '⚡ 动态' }).waitFor();
-        assert.equal(policyPuts.at(-1)?.reasoningEffort, 'adaptive');
+        assert.deepEqual(policyPatches.at(-1), { body: { reasoningEffort: 'adaptive' }, etag: '"2"' });
+        assert.equal(savedPolicy.parallelVerification, false);
 
         // 8. One-turn override: toggle "仅本轮覆写" -> pick low -> submit turn -> sends reasoningEffort='low' & auto-resets!
         await page.locator('#sm-reasoning-btn').click();
@@ -187,6 +207,19 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         await page.locator('#send-btn').click();
         await page.locator('#sm-reasoning-btn-label').filter({ hasText: /^⚡ 动态$/ }).waitFor({ timeout: 5000 });
         assert.equal(turnPosts.at(-1)?.reasoningEffort, 'low');
+
+        await page.locator('#sm-reasoning-btn').click();
+        await page.locator('#sm-reasoning-once-toggle').check();
+        await page.locator('.composer-reasoning-option[data-effort="auto"]').click();
+        await page.locator('#prompt-input').fill('有覆写的排队消息');
+        await page.locator('#send-btn').click();
+        await page.locator('#sm-reasoning-btn-label').filter({ hasText: /^⚡ 动态$/ }).waitFor();
+        assert.equal(queuePosts[0]?.reasoningEffort, 'auto');
+        await page.locator('#prompt-input').fill('没有覆写的排队消息');
+        await page.locator('#send-btn').click();
+        await page.waitForFunction(() => document.getElementById('prompt-input').value === '');
+        assert.equal(queuePosts.length, 2);
+        assert.equal(Object.hasOwn(queuePosts[1], 'reasoningEffort'), false);
 
         assert.deepEqual(runtimeErrors, [], `${width}px: zero pageerror expected`);
       } finally {

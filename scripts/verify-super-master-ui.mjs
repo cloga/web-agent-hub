@@ -26,7 +26,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     let tail = 240;
     const restore = app.setSuperMasterTestHooks({
       api: async (path, options) => {
-        if (path === '/api/super-master/policy') return {};
+        if (path === '/api/super-master/policy') return { policy: app.smPanelState.policy, etag: '"ui-policy"' };
         if (path.startsWith('/api/sessions/sm-ui-old/messages?')) {
           const query = new URL(path, location.origin).searchParams;
           check(query.get('limit') === '60', 'history always requests a bounded 60-message page');

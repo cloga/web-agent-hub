@@ -5,6 +5,7 @@ const { app } = require('@azure/functions');
 const {
   authenticateHostRequestAsync,
   authenticateMemberRequest,
+  getHeader,
   canMemberAccessAgentNode,
   findMemberById,
   loadMembers,
@@ -1674,22 +1675,24 @@ async function handleSuperMasterPolicyGet(request) {
   if (!caller.ok) {
     return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   }
-  const raw = typeof store.getSuperMasterPolicy === 'function'
-    ? await store.getSuperMasterPolicy(caller.member.memberId).catch(() => null)
-    : null;
+  return superMasterPolicyResponse(await store.getSuperMasterPolicySnapshot(caller.member.memberId));
+}
+
+function superMasterPolicyResponse({ policy: raw, etag }) {
   const policy = normalizeSuperMasterPolicy(raw);
   return {
     status: 200,
-    headers: { 'Cache-Control': 'no-store' },
+    headers: { 'Cache-Control': 'no-store', ETag: etag },
     jsonBody: {
       policy,
+      etag,
       activeGuardCount: countActiveSuperMasterGuards(policy),
       actions: SUPER_MASTER_POLICY_ACTIONS,
     },
   };
 }
 
-async function handleSuperMasterPolicyPut(request) {
+async function writeSuperMasterPolicy(request, patch) {
   const store = getStore();
   let body = {};
   try {
@@ -1701,24 +1704,30 @@ async function handleSuperMasterPolicyPut(request) {
   if (!caller.ok) {
     return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   }
-  const validated = validateSuperMasterPolicyInput(body);
+  const ifMatch = getHeader(request, 'if-match') || undefined;
+  if (patch && !ifMatch) {
+    return { status: 428, jsonBody: { error: '读取最新策略后再切换推理深度。', code: 'POLICY_VERSION_REQUIRED' } };
+  }
+  if (patch && typeof body?.reasoningEffort !== 'string') {
+    return { status: 400, jsonBody: { error: 'reasoningEffort is required.', code: 'INVALID_REASONING_EFFORT' } };
+  }
+  const validated = validateSuperMasterPolicyInput(patch ? { reasoningEffort: body.reasoningEffort } : body);
   if (!validated.ok) {
     return { status: validated.status, jsonBody: { error: validated.error, code: validated.code } };
   }
-  const saved = typeof store.saveSuperMasterPolicy === 'function'
-    ? await store.saveSuperMasterPolicy(caller.member.memberId, validated.policy)
-    : validated.policy;
-  const policy = normalizeSuperMasterPolicy(saved);
-  return {
-    status: 200,
-    headers: { 'Cache-Control': 'no-store' },
-    jsonBody: {
-      policy,
-      activeGuardCount: countActiveSuperMasterGuards(policy),
-      actions: SUPER_MASTER_POLICY_ACTIONS,
-    },
-  };
+  const saved = await store.writeSuperMasterPolicy(caller.member.memberId,
+    patch ? { reasoningEffort: validated.policy.reasoningEffort } : validated.policy, { ifMatch, patch });
+  if (!saved) {
+    return {
+      status: 412,
+      jsonBody: { error: '其他端已修改 Super Master 策略，请刷新后重试。', code: 'POLICY_VERSION_CONFLICT' },
+    };
+  }
+  return superMasterPolicyResponse(saved);
 }
+
+const handleSuperMasterPolicyPut = (request) => writeSuperMasterPolicy(request, false);
+const handleSuperMasterPolicyPatch = (request) => writeSuperMasterPolicy(request, true);
 
 async function handleSuperMasterProactiveScan(request) {
   const store = getStore();
@@ -1963,6 +1972,13 @@ app.http('superMasterPolicyPut', {
   handler: handleSuperMasterPolicyPut,
 });
 
+app.http('superMasterPolicyPatch', {
+  methods: ['PATCH'],
+  authLevel: 'anonymous',
+  route: 'super-master/policy',
+  handler: handleSuperMasterPolicyPatch,
+});
+
 app.http('superMasterAsk', {
   methods: ['POST'],
   authLevel: 'anonymous',
@@ -2052,6 +2068,7 @@ module.exports = {
   handleSuperMasterWorkOrdersBulkResolve,
   handleSuperMasterPolicyGet,
   handleSuperMasterPolicyPut,
+  handleSuperMasterPolicyPatch,
   handleSuperMasterReasoningTelemetry,
   handleSuperMasterAsk,
   handleSuperMasterRunReply,

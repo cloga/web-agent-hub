@@ -22,7 +22,8 @@ const XHIGH_ROOT_CAUSE_RE = /(?:根因|定因|死锁|竞态|超时架构|root\s*
 const HIGH_WORK_ORDER_RE = /(?:验收|工单.{0,12}(?:结论|汇总|状态)|回执|综合.{0,8}结论|work\s*order|verif(?:y|ication)|acceptance\s*criteria)/i;
 const HIGH_ANALYSIS_RE = /(?:对比|比较|排查|报错|异常|派单|拆解|方案|审查|代码评审|review|diff\b|pr\s*#?\d+|bug\b|error\b|stack\s*trace|traceback|compare|troubleshoot|dispatch)/i;
 
-const QUICK_ACK_RE = /^(?:好|好的|收到|确认|谢谢|多谢|行|可以|继续|嗯|明白了|了解|取消|ok|okay|yes|no|thanks|thx|lgtm|cancel|continue)[!！。.,，\s]*$/i;
+const QUICK_ACK_RE = /^(?:好|好的|收到|确认|谢谢|多谢|行|可以|嗯|明白了|了解|ok|okay|yes|no|thanks|thx|lgtm)[!！。.,，\s]*$/i;
+const CONTEXTUAL_INSTRUCTION_RE = /^(?:继续|取消|照做|按这个做|按方案执行|continue|cancel|proceed|do it)[!！。.,，\s]*$/i;
 
 const PURE_DOCS_TWEAK_RE = /(?:纯文档|仅文档|文档微调|文案微调|改错别字|错别字|typo|copy\s*tweak|docs?\s*only|readme\s*only)/i;
 const NON_DOC_WORK_RE = /(?:代码|接口|api\b|函数|测试|test\b|重构|架构|安全|acl\b|认证|权限|部署|发布|deploy|migration|scheduler|runner|bridge)/i;
@@ -41,6 +42,11 @@ function normalizeSuperMasterEffort(raw) {
   return SUPER_MASTER_REASONING_EFFORTS.includes(val) ? val : '';
 }
 
+function parseSuperMasterTurnOverride(raw) {
+  if (raw == null || (typeof raw === 'string' && !raw.trim())) return '';
+  return typeof raw === 'string' ? normalizeSuperMasterEffort(raw) || null : null;
+}
+
 function maxReasoningEffort(a, b) {
   const ea = normalizeConcreteEffort(a);
   const eb = normalizeConcreteEffort(b);
@@ -49,35 +55,37 @@ function maxReasoningEffort(a, b) {
   return EFFORT_RANK[ea] >= EFFORT_RANK[eb] ? ea : eb;
 }
 
+function xhighTurnReason(text) {
+  if (XHIGH_TRIAGE_RE.test(text)) return 'failure_or_critic_triage';
+  if (XHIGH_SECURITY_RE.test(text)) return 'security_or_acl_gate';
+  if (XHIGH_DEPLOY_RE.test(text)) return 'deploy_or_migration';
+  if (XHIGH_ARCH_RE.test(text)) return 'architecture_or_refactor';
+  if (XHIGH_MULTI_PR_RE.test(text)) return 'multi_pr_orchestration';
+  if (XHIGH_ROOT_CAUSE_RE.test(text)) return 'root_cause_diagnosis';
+  return '';
+}
+
 function classifySuperMasterTurnEffort(input = {}) {
   const text = String(input.prompt || '').trim();
   const attachments = Array.isArray(input.attachments) ? input.attachments : [];
   const historyCount = Math.max(0, Number(input.historyCount) || 0);
   const recentMessages = Array.isArray(input.recentMessages) ? input.recentMessages : [];
   const recentWorkOrderEfforts = Array.isArray(input.recentWorkOrderEfforts) ? input.recentWorkOrderEfforts : [];
-
   if (
     input.hasConsecutiveFailures
     || input.hasCriticRejection
     || input.hasCircuitBreaker
-    || XHIGH_TRIAGE_RE.test(text)
   ) {
     return { classifiedTier: 'xhigh', classifierReason: 'failure_or_critic_triage' };
   }
-  if (XHIGH_SECURITY_RE.test(text)) {
-    return { classifiedTier: 'xhigh', classifierReason: 'security_or_acl_gate' };
-  }
-  if (XHIGH_DEPLOY_RE.test(text)) {
-    return { classifiedTier: 'xhigh', classifierReason: 'deploy_or_migration' };
-  }
-  if (XHIGH_ARCH_RE.test(text)) {
-    return { classifiedTier: 'xhigh', classifierReason: 'architecture_or_refactor' };
-  }
-  if (XHIGH_MULTI_PR_RE.test(text)) {
-    return { classifiedTier: 'xhigh', classifierReason: 'multi_pr_orchestration' };
-  }
-  if (XHIGH_ROOT_CAUSE_RE.test(text)) {
-    return { classifiedTier: 'xhigh', classifierReason: 'root_cause_diagnosis' };
+  const quickAck = QUICK_ACK_RE.test(text);
+  const context = quickAck || CONTEXTUAL_INSTRUCTION_RE.test(text)
+    ? [input.quotedContext, ...recentMessages.slice(-2).map((message) => message?.content)]
+      .filter((value) => typeof value === 'string').map((value) => value.slice(0, 800)).join('\n')
+    : '';
+  const xhighReason = xhighTurnReason(text) || xhighTurnReason(context);
+  if (xhighReason) {
+    return { classifiedTier: 'xhigh', classifierReason: xhighReason };
   }
 
   if (attachments.length > 0) {
@@ -90,8 +98,11 @@ function classifySuperMasterTurnEffort(input = {}) {
   ) {
     return { classifiedTier: 'high', classifierReason: 'work_order_synthesis' };
   }
-  if (HIGH_ANALYSIS_RE.test(text)) {
+  if (HIGH_ANALYSIS_RE.test(text) || HIGH_ANALYSIS_RE.test(context) || HIGH_WORK_ORDER_RE.test(context)) {
     return { classifiedTier: 'high', classifierReason: 'analysis_or_review' };
+  }
+  if (quickAck) {
+    return { classifiedTier: 'medium', classifierReason: 'quick_ack' };
   }
   if (historyCount >= 12 || recentMessages.length >= 12) {
     return { classifiedTier: 'high', classifierReason: 'long_history_context' };
@@ -102,9 +113,6 @@ function classifySuperMasterTurnEffort(input = {}) {
     return { classifiedTier: 'high', classifierReason: 'multi_part_or_long_prompt' };
   }
 
-  if (QUICK_ACK_RE.test(text)) {
-    return { classifiedTier: 'medium', classifierReason: 'quick_ack' };
-  }
   return { classifiedTier: 'medium', classifierReason: 'status_lookup' };
 }
 
@@ -408,6 +416,7 @@ module.exports = {
   maxReasoningEffort,
   normalizeConcreteEffort,
   normalizeSuperMasterEffort,
+  parseSuperMasterTurnOverride,
   classifySuperMasterTurnEffort,
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,

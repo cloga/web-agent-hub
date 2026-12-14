@@ -32,7 +32,6 @@ const {
 const {
   DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY,
   buildSuperMasterSystemPrompt,
-  resolveSuperMasterTurnEffort,
   evaluateStrictDelegationGate,
   normalizeAcceptanceCriteria,
   normalizeSuperMasterPolicy,
@@ -50,6 +49,7 @@ const {
 } = require('../lib/superMasterSessions');
 const {
   SUPER_MASTER_REASONING_EFFORTS,
+  parseSuperMasterTurnOverride,
   CONCRETE_REASONING_EFFORTS,
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
@@ -2247,6 +2247,16 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   if (session.isSuperMaster && session.memberId !== member.memberId) {
     return { status: 403, jsonBody: { error: 'Only the Super Master owner may send or migrate this session.' } };
   }
+  const rawTurnReasoningOverride = session.isSuperMaster ? parseSuperMasterTurnOverride(body.reasoningEffort) : '';
+  if (rawTurnReasoningOverride === null) {
+    return {
+      status: 400,
+      jsonBody: {
+        error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
+        code: 'INVALID_REASONING_EFFORT',
+      },
+    };
+  }
 
   const rawMode = String(body.executionMode || '').toLowerCase();
   const isProjectDiscussionRoom = session.kind === 'room' && Boolean(session.projectRepo && session.projectRepo.repo);
@@ -2666,7 +2676,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       && session.queueDispatch?.leaseOwner === options.preparationOwner) {
       return submitDirectTurn({
         store, session, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
-        executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
+        executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn, rawTurnReasoningOverride,
       });
     }
     return withSuperMasterLease(store, sessionId, async (latest) => {
@@ -2699,7 +2709,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
           })
           : await submitDirectTurn({
           store, session: target, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
-          executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
+          executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn, rawTurnReasoningOverride,
         });
         if (notice) result.jsonBody.systemMessages = [notice, ...(result.jsonBody.systemMessages || [])];
         return result;
@@ -2709,13 +2719,13 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   }
   return submitDirectTurn({
     store, session, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
-    executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
+    executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn, rawTurnReasoningOverride,
   });
 }
 
 async function submitDirectTurn({
   store, session, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
-  executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
+  executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn, rawTurnReasoningOverride,
 }) {
   const sessionId = session.sessionId;
   let history = session.isSuperMaster ? (await store.listMessagePage(sessionId, { limit: 80 })).messages : [];
@@ -2744,6 +2754,7 @@ async function submitDirectTurn({
     attachments,
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
     ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
+    ...(rawTurnReasoningOverride ? { reasoningEffort: rawTurnReasoningOverride } : {}),
     ...(executionMode ? { executionMode } : {}),
   });
 
@@ -2764,18 +2775,6 @@ async function submitDirectTurn({
   let effectiveSuperMasterModel = '';
   let superMasterModelFallbackNotice = '';
   if (isSuperMasterTurn) {
-    const rawTurnReasoningOverride = body.reasoningEffort !== undefined && body.reasoningEffort !== null
-      ? String(body.reasoningEffort).trim().toLowerCase()
-      : '';
-    if (rawTurnReasoningOverride && !SUPER_MASTER_REASONING_EFFORTS.includes(rawTurnReasoningOverride)) {
-      return {
-        status: 400,
-        jsonBody: {
-          error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
-          code: 'INVALID_REASONING_EFFORT',
-        },
-      };
-    }
     const rawPolicy = typeof store.getSuperMasterPolicy === 'function'
       ? await store.getSuperMasterPolicy(member.memberId).catch(() => null)
       : null;
@@ -2798,21 +2797,12 @@ async function submitDirectTurn({
       historyCount: Array.isArray(history) ? history.length : 0,
       recentMessages: recentHistory,
       hasWorkOrderContext,
+      quotedContext: replyCtx?.excerpt,
     });
-    if (superMasterReasoningRouting.selectedMode === 'auto') {
-      const effortResolved = resolveSuperMasterTurnEffort(normPolicy, {
-        prompt: effectivePrompt,
-        attachments,
-        pageContext,
-      });
-      superMasterReasoningEffort = effortResolved.reasoningEffort;
-      superMasterReasoningEffortSource = effortResolved.reasoningEffortSource;
-    } else {
-      superMasterReasoningEffort = superMasterReasoningRouting.requestedEffort;
-      superMasterReasoningEffortSource = superMasterReasoningRouting.selectedMode === 'adaptive'
-        ? `adaptive:${superMasterReasoningRouting.classifierReason}`
+    superMasterReasoningEffort = superMasterReasoningRouting.requestedEffort;
+    superMasterReasoningEffortSource = superMasterReasoningRouting.selectedMode === 'auto' ? 'model_default'
+      : superMasterReasoningRouting.selectedMode === 'adaptive' ? `adaptive:${superMasterReasoningRouting.classifierReason}`
         : (superMasterReasoningRouting.isOneTurnOverride ? 'turn_override' : 'policy');
-    }
     const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
     effectiveSuperMasterModel = modelRes.effectiveModel;
     if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;
