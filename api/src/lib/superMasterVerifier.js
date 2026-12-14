@@ -234,7 +234,8 @@ async function inspectVerifierExit(store, order) {
   return { child, ended };
 }
 
-async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage, completedAppendIndex = 0 }) {
+async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage,
+  completedAppendIndex = 0, preparationGuard }) {
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
@@ -248,6 +249,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const host = offlineExecution ? null : selectVerifierHost({ workOrder, hosts, preferredHostId: smSession.hostId });
   const now = new Date().toISOString();
   const claim = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
+    if (preparationGuard && !preparationGuard(latest)) return { abort: true };
     if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
     if (latest.supersededBy || latest.verificationStatus === 'superseded') return { abort: true };
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
@@ -360,6 +362,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, marked.workOrderId);
+    if (preparationGuard && (!preparationGuard(current, marked.verificationLeaseUntil)
+      || Date.parse(marked.verificationLeaseUntil) <= Date.now())) return false;
     if (!current || current.stoppedAt || !['preparing', 'verifying'].includes(current.verificationStatus)
       || current.verificationRunId !== marked.verificationRunId) {
       await store.updateSession(verifierId, { hidden: true, archivedAt: new Date().toISOString() });
@@ -371,6 +375,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   if (!await authorizeDispatch()) return { workOrder: await store.getWorkOrder(roomId, marked.workOrderId) };
   await dispatch(store, marked.verifierHostId, envelope, { authorizeDispatch });
   const result = await store.mutateWorkOrder(roomId, marked.workOrderId, (latest) => {
+    if (preparationGuard && !preparationGuard(latest, marked.verificationLeaseUntil)) return { abort: true };
     if (latest.stoppedAt || latest.verificationRunId !== marked.verificationRunId
       || latest.verificationStatus !== 'preparing') return { abort: true };
     const verificationDispatchedAt = new Date().toISOString();

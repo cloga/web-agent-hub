@@ -250,7 +250,7 @@ function leadTriageOrderContext(order) {
 }
 
 async function authorizeLeadTriageHandback(store, session, order, meta, member, nodeMap) {
-  if (!order || hasHandbackBoundary(order) || order.continuationReservation || order.supersededByWorkOrderId
+  if (!order || hasHandbackBoundary(order) || order.supersededByWorkOrderId
     || handbackAttempt(order) !== meta.triageAttempts
     || (meta.delivery && meta.delivery !== handbackDelivery(order))
     || (order.handoffRecovery?.count || 0) !== (meta.recoveryCount || 0)

@@ -47,9 +47,12 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
     if (child && (child.memberId !== member.memberId || !await authorized(child))) return;
     if (!await authorized(parent)) return;
     if (!ended && order.verificationStatus === 'preparing') {
-      const current = await store.getWorkOrder(order.roomId, order.workOrderId);
-      if (missedExit(current, nowMs) && current.verificationStatus === 'preparing'
-        && handbackDelivery(current) === handbackDelivery(order)) await resumePreparation(store, order.roomId, current);
+      const preparationGuard = (current, lease = order.verificationLeaseUntil) =>
+        eligible(current) && current.verificationStatus === 'preparing' && current.verificationLeaseUntil === lease
+        && current.verifierSessionId === order.verifierSessionId && current.verifierHostId === order.verifierHostId
+        && handbackDelivery(current) === handbackDelivery(order)
+        && !current.verificationHistory?.some(h => h.verificationRunId === order.verificationRunId && h.verdict);
+      await resumePreparation(store, order.roomId, order, { preparationGuard });
       return;
     }
     if (!ended) return;

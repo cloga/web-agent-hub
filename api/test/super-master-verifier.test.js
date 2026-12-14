@@ -2503,6 +2503,26 @@ test('sweeper reconciles offline and 30-minute expired verifier runs without sta
   }
 });
 
+test('sweeper declines preparation when a continuation wins the claim race', async t => {
+  const f = await fixture(t);
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: true });
+  await assert.rejects(f.start({ dispatch: async () => { throw new Error('interrupted'); } }), /interrupted/);
+  const { roomId, workOrderId } = f.workOrder;
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  await mutate(roomId, workOrderId, () => ({ patch: { verificationLeaseUntil: new Date(0).toISOString() } }));
+  t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+    await mutate(roomId, workOrderId, () => ({ patch: { continuationReservation: {
+      key: 'replacement', replacement: { roomId, workOrderId: 'next' },
+    } } }));
+    return mutate(...args);
+  }, { times: 1 });
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  const current = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.ok(current.continuationReservation);
+  assert.equal(current.verificationLeaseUntil, new Date(0).toISOString());
+  assert.equal(f.network.length, 0);
+});
+
 test('sweeper resumes an expired preparing lease using stable verifier identifiers', async (t) => {
   const f = await fixture(t);
   await f.store.saveSuperMasterPolicy('owner', { parallelVerification: true });
