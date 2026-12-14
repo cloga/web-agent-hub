@@ -135,7 +135,7 @@ test('real enqueue helper retains composer on failure and never clears another s
   };
   const els = { promptInput: { value: 'draft' } };
   const sent = [];
-  const context = actualFunctions(['enqueueComposerDraft'], {
+  const context = actualFunctions(['getComposerReasoningOverride', 'enqueueComposerDraft'], {
     state, els, getActiveSession: () => ({}), isReadonlyWatchSession: () => false,
     snapshotPageContext: () => ({ path: '/at-enqueue' }),
     alert() {}, consumeComposerDraft() { consume++; },
@@ -443,9 +443,10 @@ test('real dispatchTurn protects destination session on success and rollback aft
     promptInput: { value: '' },
     chatTitle: { textContent: '新对话' },
   };
-  const context = actualFunctions(['dispatchTurn'], {
+  const context = actualFunctions(['getComposerReasoningOverride', 'dispatchTurn'], {
     state,
     els,
+    getActiveSession: () => state.sessions.find((session) => session.sessionId === state.activeSessionId),
     api: () => new Promise((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; }),
     mergeAttachmentFields: (a) => a,
     isSameMessage: (a, b) => a.messageId === b.messageId,
