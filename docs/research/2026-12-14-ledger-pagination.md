@@ -17,6 +17,7 @@ Windows 11 build 26300, Core Ultra 7 165H, Node 26.13.0 and Chromium 145.0.7632.
 | `d84a948` | >3s | 30/30 | 2 (at cutoff) | 10 / 20,200 (at cutoff) | 296,484 (at cutoff) |
 | `9a03b4d` | >3s | 6/30 censored, one additional measured at 3.324s | 1 | 5 / 10,100 | 118,009 |
 | `0e1133a` | 1.352s | 0/30 | 1 | 5 / 10,100 | 118,009 |
+| `ebd64f4` | 0.372s | 0/30 | 1 | 5 / 10,100 | 118,009 |
 
 ## Azure storage acceptance not yet covered
 
