@@ -146,7 +146,7 @@ const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVer
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
   LEAD_TRIAGE_INCOMPLETE, leadContinuationAuthorized, isLeadTriageHandbackMessage,
   authorizeLeadTriageHandback, canAccessLeadTriage, isCurrentLeadTriage, isPendingTriageRecovery,
-  handbackDelivery } = require('../lib/leadTriage');
+  handbackDelivery, hasHandbackBoundary } = require('../lib/leadTriage');
 const { canAccessContinuation, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
 
 const HOST_ONLINE_TTL_MS = 90 * 1000;
@@ -3721,6 +3721,17 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
     const { hostId, sessionId } = appendTarget(workOrder, append);
     if (!hostId || !sessionId || !append.turnId) continue;
     const receipt = await findStoredAppendReceipt(store, workOrder, append);
+    if (!receipt && append.triageRecovery && append.dispatchStatus === 'pending') {
+      const member = loadMembers().find((candidate) => candidate.memberId === append.requestedBy?.memberId);
+      const owner = member && isHostOnline(hostMap.get(hostId), nowMs) && await store.getSession(roomId);
+      if (owner && !hasHandbackBoundary(workOrder)
+        && (append.requestedBy.actorType !== 'host'
+          || (await checkSuperMasterPolicyGate(store, { delegatedBySuperMaster: true, member }, 'append_task')).allowed)) {
+        const index = workOrder.appends.findIndex((entry) => entry.appendId === append.appendId);
+        ({ workOrder } = await dispatchWorkOrderAppendTurn(store, owner, workOrder, append, index + 1, member));
+      }
+      continue;
+    }
     const offline = append.execSessionId && isHostOfflineBeyondGrace(hostMap.get(hostId), append.startedAt || append.createdAt, nowMs, graceMs);
     if (!receipt && !offline) continue;
     const result = await handleAppendMessage({ params: { sessionId }, json: async () => receipt || {
@@ -5956,9 +5967,11 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       return { abort: true, result: { accessDenied: true } };
     }
     const busy = latestNode.status === WORK_ORDER_NODE_STATUSES.RUNNING || latestAppends.some(isActiveAppend);
+    const recovery = scopedRecovery || isPendingTriageRecovery(latest);
     const added = {
       ...appendRecord, status: busy ? WORK_ORDER_APPEND_STATUSES.QUEUED : WORK_ORDER_APPEND_STATUSES.RUNNING,
       route: busy ? 'queue' : 'resume', startedAt: busy ? '' : nowIso,
+      ...(recovery ? { triageRecovery: true, dispatchStatus: 'pending' } : {}),
     };
     latestAppends.push(added);
     const nextStatus = deriveWorkOrderStatus(nextNodes, targetIds, latestAppends);
@@ -5972,7 +5985,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
         ...resetHumanDecisionState(),
         ...(serialTrigger ? { verificationSerialRework: null } : {}),
         ...(!reworkIntent && latest.verificationReworkPending ? { verificationReworkPending: false } : {}),
-        ...(scopedRecovery || isPendingTriageRecovery(latest) ? { verificationIsolatedAppendId: added.appendId } : {}),
+        ...(recovery ? { verificationIsolatedAppendId: added.appendId } : {}),
         verificationStatus: latest.dispatchedBySuperMasterSessionId || reworkActor?.humanDecision || acceptedDelivery ? 'pending_delivery' : '',
         verificationPrecheck: null,
       },
@@ -6087,10 +6100,21 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     }, (latest) => {
       const current = latest.appends?.find((a) => a.appendId === append.appendId && a.turnId === append.turnId);
       return authorized && isActiveAppend(current) && latest.nodes?.[targetHostId]?.execSessionId === node.execSessionId
+        && (!append.triageRecovery || !hasHandbackBoundary(latest))
         && (!append.dispatchStatus || latest.verificationRunId === workOrder.verificationRunId);
     });
   };
+  const markQueued = async () => {
+    const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
+      if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
+      return { patch: { appends: (latest.appends || []).map((a) =>
+        a.appendId === append.appendId && a.turnId === append.turnId && isActiveAppend(a)
+          ? { ...a, dispatchStatus: 'queued' } : a) } };
+    });
+    return { workOrder: result.workOrder };
+  };
   if (!await authorizeDispatch()) return readLatest();
+  if (append.triageRecovery && await store.getPendingTurn(targetHostId, append.turnId)) return markQueued();
   const frozenExecMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   const nodeSnap = (snap.nodes && snap.nodes[targetHostId]) || {
     workspacePath: node.workspacePath || '',
@@ -6158,13 +6182,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   });
   if (delivery.reason === 'already_delivered') return readLatest();
   if (!append.dispatchStatus) return { workOrder };
-  const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
-    if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
-    return { patch: { appends: (latest.appends || []).map((a) =>
-      a.appendId === append.appendId && a.turnId === append.turnId && ['queued', 'running'].includes(a.status)
-        ? { ...a, dispatchStatus: 'queued' } : a) } };
-  });
-  return { workOrder: result.workOrder };
+  return markQueued();
 }
 
 async function handleStopWorkOrder(request) {

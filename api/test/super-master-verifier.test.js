@@ -1873,13 +1873,25 @@ test('114: two unresolved rounds with a bound same-order recovery trigger one si
   assert.equal((await submit()).jsonBody.code, 'READONLY_HOST_UNAVAILABLE');
   assert.equal((await load()).appends?.length || 0, 0);
   await f.store.upsertHost({ ...handbackHost, controlPlane: { readonlyCapable: true } });
-  const append = await submit();
-  assert.equal(append.status, 200);
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  const interrupted = t.mock.method(f.store, 'enqueuePendingTurn', (hostId, ...args) => {
+    if (hostId === 'worker') throw new Error('synthetic append queue interruption');
+    return enqueue(hostId, ...args);
+  });
+  await assert.rejects(submit, /synthetic append queue interruption/);
+  interrupted.mock.restore();
+  const reserved = (await load()).appends.at(-1);
+  assert.equal(reserved.dispatchStatus, 'pending');
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  const recovered = (await load()).appends.at(-1);
+  assert.equal(recovered.turnId, reserved.turnId);
+  assert.equal(recovered.dispatchStatus, 'queued');
+  assert.equal(turns().filter((envelope) => envelope.turnId === recovered.turnId).length, 1);
   const before = turns().filter((envelope) => envelope.sessionId.startsWith('sm_verify_')).length;
   const complete = () => sessions.handleAppendMessage(request({
     headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
     params: { sessionId: f.execution.sessionId },
-    body: { turnId: append.jsonBody.append.turnId, role: 'assistant', status: 'completed', content: EVIDENCE },
+    body: { turnId: recovered.turnId, role: 'assistant', status: 'completed', content: EVIDENCE },
   }));
   await Promise.all([complete(), complete(), finish()]);
   const latest = await load();

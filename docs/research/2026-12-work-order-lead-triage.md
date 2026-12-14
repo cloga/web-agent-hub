@@ -75,5 +75,7 @@ do not carry the tail. Missing evidence remains in flight and spends no
 rework. Two unsuccessful triage rounds do not establish human exhaustion
 while the ledger still supports an authorized same-order append. Reuse one
 readonly handback and verify the resulting delivery in a fresh isolated run.
+If recovery stops between reserving and queuing the append, the existing
+sweep resumes the same turn after rechecking authorization.
 The synthetic `114:` regressions exercise binding, privacy and replay; no new
 retry service or automatic authorization is added.
