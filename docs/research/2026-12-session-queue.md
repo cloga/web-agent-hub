@@ -63,9 +63,32 @@ addressed to the authenticated host user, not a client-writable group. Both
 adapters report a pre-start terminal failure when Stop removes a local append
 or a matching authentic start arrives after Stop. The shared bridge keeps an
 in-process, time- and size-bounded cancellation fence keyed by session and turn.
-On a miss, an authenticated point check of the pending turn prevents stale
-append delivery after a bridge handoff or fence expiry without consuming the ACK.
 ACK timestamps are not used to order prior orphans.
+
+### #122 admission and receipt pivot
+
+Verified 2026-12-14; recheck when changing `adapters/shared/bridge.mjs` admission,
+`api/src/functions/hosts.js` polling, or adapter drain ownership.
+
+- Use the serial-processing model of [Service Bus sessions](https://learn.microsoft.com/en-us/azure/service-bus-messaging/message-sessions)
+  without adding a broker: each session admits append IDs in arrival order, including
+  historical and rework envelopes. The authenticated point read is non-consuming.
+  Stop fences and invalidates matching checks via a separate control path.
+  Admission yields after runner handoff, not after execution.
+- Follow [outbox retry semantics](https://learn.microsoft.com/en-us/azure/architecture/databases/guide/transactional-out-box-cosmos):
+  successful execution dedup is not receipt delivery. The host retains pre-start
+  cancellation receipts in a bounded in-process outbox, retries with backoff,
+  and flushes due receipts on heartbeat and reconnect. The API deduplicates
+  append receipts by stable turn identity. This does not claim delivery across
+  abrupt process loss.
+- [Azure Table continuation](https://learn.microsoft.com/en-us/rest/api/storageservices/query-timeout-and-pagination)
+  is independent of host page size. Preserve the existing creation-sorted storage
+  scan and fill the response after authorization. Pending publication, ACL denial,
+  and filtering are not execution receipts.
+
+The shared DSH/Copilot concurrency and MemoryStore verifier suites enforce these
+contracts, including consecutive 503s and 20 retained denied rows preceding an
+eligible turn. Neither broker infrastructure nor a new persistent schema is needed.
 
 ## Rejected / deferred
 

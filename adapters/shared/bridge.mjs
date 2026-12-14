@@ -36,7 +36,10 @@ const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
 const PRESTART_CANCEL_TTL_MS = 30 * 60_000;
 const MAX_PRESTART_CANCELS = 2000;
+const MAX_CANCEL_RECEIPTS = 2000;
+const CANCEL_RECEIPT_BATCH = 8;
 const TRUSTED_PRESSURE_START = Symbol('trusted-pressure-start');
+const ADMITTED_APPEND_START = Symbol('admitted-append-start');
 
 function turnEnvelopeKey({ sessionId, turnId }) {
   return typeof sessionId === 'string' && sessionId.trim() && typeof turnId === 'string' && turnId.trim()
@@ -86,7 +89,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.85',
+    version = '0.2.86',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -225,6 +228,10 @@ export class WebAgentHubBridge {
     this._seenTurnIds = new Map(); // turnId -> seenAtMs (idempotent deduplication across WS + Outbox pull)
     this._prestartQueuePressure = new Map();
     this._prestartCancels = new Map();
+    this._appendAdmissions = new Map();
+    this._cancelReceipts = new Map();
+    this._cancelReceiptTimer = null;
+    this._cancelReceiptFlush = false;
     this._lastWorkspaceTree = null;
     this._mcpServerCache = new Map(); // serverId -> { serverId, displayName, status, authenticated, checkedAt, error }
     this._lastHeartbeatOkAt = 0;
@@ -329,6 +336,7 @@ export class WebAgentHubBridge {
 
   async sendHeartbeat() {
     this._notifyActiveSessions();
+    void this._flushCancelReceipts();
     if (!this.hubUrl || !this.hostToken || this._heartbeatInFlight) return;
     this._heartbeatInFlight = true;
     const TIMEOUT = Symbol('heartbeat-collect-timeout');
@@ -719,7 +727,7 @@ export class WebAgentHubBridge {
 
   _checkDrainComplete() {
     if (!this.draining || this._drainingResolved) return;
-    if (this.hasActiveWork()) return;
+    if (this.hasActiveWork() || [...this._cancelReceipts.values()].some((receipt) => receipt.sentAt == null)) return;
     this._drainingResolved = true;
     const cb = this._onDrained;
     this._onDrained = null;
@@ -1203,6 +1211,13 @@ export class WebAgentHubBridge {
     this.stopped = true;
     this._prestartQueuePressure.clear();
     this._prestartCancels.clear();
+    for (const queue of this._appendAdmissions.values()) {
+      for (const entry of queue.values()) entry.cancel();
+    }
+    this._appendAdmissions.clear();
+    clearTimeout(this._cancelReceiptTimer);
+    this._cancelReceiptTimer = null;
+    this._cancelReceipts.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
     if (this.heartbeatTimer) {
@@ -1315,10 +1330,10 @@ export class WebAgentHubBridge {
       .catch(() => false);
   }
 
-  async _confirmAppendStart({ sessionId, turnId, payload }) {
+  async _confirmAppendStart({ sessionId, turnId, payload }, signal) {
     try {
       const res = await this._fetchWithTimeout(`${this.hubUrl}/api/hosts/pending-turns?turnId=${encodeURIComponent(turnId)}`, {
-        method: 'GET', headers: this._authHeaders(),
+        method: 'GET', headers: this._authHeaders(), signal,
       }, this.ackTimeoutMs);
       if (!res?.ok) throw new Error(`HTTP ${res?.status ?? 'unknown'}`);
       const { pendingTurns } = await res.json();
@@ -1326,9 +1341,61 @@ export class WebAgentHubBridge {
       return pendingTurns.some((record) => record?.hostId === this.hostId && record.sessionId === sessionId
         && record.turnId === turnId && record.envelope?.payload?.workOrderAppendId === payload.workOrderAppendId);
     } catch (error) {
-      this.logger.warn('[web-agent-hub] Append start authorization failed:', error.message);
+      if (!signal.aborted) this.logger.warn('[web-agent-hub] Append start authorization failed:', error.message);
       return false;
     }
+  }
+
+  async _admitAppendStart(env, key) {
+    const { sessionId, turnId } = env;
+    if (this._isPrestartCancelled(key)) {
+      return this._reportCancelledAppend(env, '已取消尚未启动的任务');
+    }
+    const queue = this._appendAdmissions.get(sessionId) || new Map();
+    if (queue.has(key)) return;
+    this._appendAdmissions.set(sessionId, queue);
+    const predecessor = [...queue.values()].at(-1)?.admitted;
+    const controller = new AbortController();
+    let cancel;
+    const cancelled = new Promise((resolve) => {
+      cancel = () => {
+        controller.abort();
+        resolve(false);
+      };
+    });
+    let advance;
+    const admitted = new Promise((resolve) => { advance = resolve; });
+    queue.set(key, { env, cancel, admitted });
+    try {
+      await predecessor;
+      const blocked = () => this.stopped || this.draining || controller.signal.aborted || this._isPrestartCancelled(key);
+      if (blocked()) return;
+      if (!this._hasSeenTurn(turnId) && !await Promise.race([
+        this._confirmAppendStart(env, controller.signal), cancelled,
+      ])) return;
+      if (blocked()) return;
+      // Advance the admission lane after handoff to the runner queue, not after execution.
+      return this.handleEnvelope(env, { fromHub: true, [ADMITTED_APPEND_START]: true });
+    } finally {
+      queue.delete(key);
+      if (!queue.size && this._appendAdmissions.get(sessionId) === queue) this._appendAdmissions.delete(sessionId);
+      advance();
+    }
+  }
+
+  _isPrestartCancelled(key) {
+    const now = Date.now();
+    const receipt = this._cancelReceipts.get(key);
+    return this._prestartCancels.get(key) > now
+      || Boolean(receipt && (receipt.sentAt == null || receipt.sentAt + PRESTART_CANCEL_TTL_MS > now));
+  }
+
+  _rememberPrestartCancel(key) {
+    this._prestartCancels.delete(key);
+    if (this._prestartCancels.size >= MAX_PRESTART_CANCELS) {
+      this._prestartCancels.delete(this._prestartCancels.keys().next().value);
+    }
+    this._prestartCancels.set(key, Date.now() + PRESTART_CANCEL_TTL_MS);
   }
 
   async pullPendingTurns() {
@@ -1348,7 +1415,7 @@ export class WebAgentHubBridge {
         if (this.stopped || this.draining) break;
         const env = item && item.envelope && typeof item.envelope === 'object' ? item.envelope : null;
         if (!env || env.type !== 'turn.start' || !env.turnId) continue;
-        if (this._hasSeenTurn(env.turnId)) {
+        if (this._hasSeenTurn(env.turnId) && !this._isPrestartCancelled(turnEnvelopeKey(env))) {
           this._ackPendingTurn(env.turnId);
           continue;
         }
@@ -1445,6 +1512,7 @@ export class WebAgentHubBridge {
           group: `host:${this.hostId}`,
           ackId: joinAckId,
         });
+        void this._flushCancelReceipts();
         if (!this.draining) {
           this.pullPendingTurns().catch(() => {});
         }
@@ -1851,7 +1919,7 @@ export class WebAgentHubBridge {
     await this.handleEnvelope(frame.data, { fromHub: frame.from === 'server' });
   }
 
-  async handleEnvelope(env, { fromHub = false } = {}) {
+  async handleEnvelope(env, { fromHub = false, [ADMITTED_APPEND_START]: appendAdmitted = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
     if (env.type === 'turn.start' && env.payload?.queuePressure != null
       && (!fromHub || env.hostId !== this.hostId)) return;
@@ -1991,6 +2059,7 @@ export class WebAgentHubBridge {
           const idx = q.findIndex((item) => item && item.turnId === env.turnId && item.sessionId === env.sessionId);
           if (idx >= 0) {
             const [removed] = q.splice(idx, 1);
+            if (trustedCancel) this._rememberPrestartCancel(key);
             if (q.length === 0) this.sessionQueues.delete(queueKey);
             const removedPid = removed && removed.payload && removed.payload.participantId
               ? String(removed.payload.participantId)
@@ -2002,42 +2071,30 @@ export class WebAgentHubBridge {
             });
             this._notifyActiveSessions();
             this._maybeReleaseDrainingSession(env.sessionId);
-            this._checkDrainComplete();
             if (trustedCancel) await this._reportCancelledAppend(removed, message);
+            this._checkDrainComplete();
             return;
           }
         }
       }
       if (trustedCancel && !this._hasSeenTurn(env.turnId)) {
-        // Group publishers can cancel neither a future start nor create a terminal receipt.
-        this._prestartCancels.delete(key);
-        if (this._prestartCancels.size >= MAX_PRESTART_CANCELS) {
-          this._prestartCancels.delete(this._prestartCancels.keys().next().value);
+        this._rememberPrestartCancel(key);
+        const admission = this._appendAdmissions.get(env.sessionId)?.get(key);
+        if (admission) {
+          admission.cancel();
+          await this._reportCancelledAppend(admission.env, '已取消尚未启动的任务');
         }
-        this._prestartCancels.set(key, Date.now() + PRESTART_CANCEL_TTL_MS);
       }
       return;
     }
 
     if (env.type === 'turn.start') {
       const key = turnEnvelopeKey(env);
-      const isFenced = () => this._prestartCancels.get(key) > Date.now();
-      if (env.payload?.requireAppendStartCheck === true) {
-        if (!fromHub || env.hostId !== this.hostId || !key || this.draining) return;
-        if (!isFenced() && !this._hasSeenTurn(env.turnId)) {
-          const confirmed = await this._confirmAppendStart(env);
-          if (!confirmed && !isFenced()) return;
-        }
-        if (this.stopped || this.draining) return;
+      if (env.payload?.workOrderAppendId || env.payload?.requireAppendStartCheck === true) {
+        if (!fromHub || env.hostId !== this.hostId || !key || this.draining || !env.payload.workOrderAppendId) return;
+        if (!appendAdmitted) return this._admitAppendStart(env, key);
       }
-      if (isFenced()) {
-        if (!this.draining && fromHub && env.hostId === this.hostId && !this._hasSeenTurn(env.turnId)) {
-          this._markTurnSeen(env.turnId);
-          this._ackPendingTurn(env.turnId);
-          await this._reportCancelledAppend(env, '已取消尚未启动的任务');
-        }
-        return;
-      }
+      if (this._isPrestartCancelled(key)) return;
       this._prestartCancels.delete(key);
     }
 
@@ -4368,14 +4425,73 @@ export class WebAgentHubBridge {
     throw lastError || new Error('云端落库消息失败');
   }
 
-  async _reportCancelledAppend({ sessionId, turnId, payload }, message) {
+  async _reportCancelledAppend(env, message) {
+    const { sessionId, turnId, payload } = env;
     if (!payload?.workOrderAppendId || !payload.reportFailureToHub) return;
-    await this._reportTurnFailure(sessionId, turnId, message, payload.model || '', String(payload.participantId || ''), {
-      failurePhase: 'pre_start', zeroSideEffect: true,
+    const key = turnEnvelopeKey(env);
+    if (this.stopped || !key) return;
+    const now = Date.now();
+    for (const [id, receipt] of this._cancelReceipts) {
+      if (receipt.sentAt != null && (receipt.sentAt + PRESTART_CANCEL_TTL_MS <= now
+        || this._cancelReceipts.size >= MAX_CANCEL_RECEIPTS)) this._cancelReceipts.delete(id);
+    }
+    if (this._cancelReceipts.has(key)) return;
+    if (this._cancelReceipts.size >= MAX_CANCEL_RECEIPTS) {
+      this.logger.warn('[web-agent-hub] Cancel receipt outbox is full:', sessionId, turnId);
+      return;
+    }
+    this._cancelReceipts.set(key, {
+      sessionId, attempts: 0, nextAttemptAt: now,
+      body: this._turnFailureMessage(turnId, message, payload.model || '', payload.participantId || '', {
+        failurePhase: 'pre_start', zeroSideEffect: true,
+      }),
+    });
+    await this._flushCancelReceipts();
+  }
+
+  async _flushCancelReceipts() {
+    if (this.stopped || this._cancelReceiptFlush || !this._cancelReceipts.size) return;
+    clearTimeout(this._cancelReceiptTimer);
+    this._cancelReceiptTimer = null;
+    const now = Date.now();
+    const pending = [...this._cancelReceipts.values()]
+      .filter((receipt) => receipt.sentAt == null && receipt.nextAttemptAt <= now)
+      .slice(0, CANCEL_RECEIPT_BATCH);
+    this._cancelReceiptFlush = true;
+    try {
+      await Promise.all(pending.map(async (receipt) => {
+        try {
+          await this._persistMessageWithRetry(receipt.sessionId, receipt.body, { maxAttempts: 1 });
+          receipt.sentAt = Date.now();
+        } catch (error) {
+          receipt.attempts += 1;
+          receipt.nextAttemptAt = Date.now() + Math.min(30_000, 300 * 2 ** (receipt.attempts - 1));
+          this.logger.warn('[web-agent-hub] Cancel receipt will be retried:', receipt.body.turnId, error.message);
+        }
+      }));
+    } finally {
+      this._cancelReceiptFlush = false;
+      if (!this.stopped) {
+        const next = Math.min(...[...this._cancelReceipts.values()]
+          .filter((receipt) => receipt.sentAt == null).map((receipt) => receipt.nextAttemptAt));
+        if (Number.isFinite(next)) {
+          this._cancelReceiptTimer = setTimeout(() => void this._flushCancelReceipts(), Math.max(0, next - Date.now()));
+          this._cancelReceiptTimer.unref?.();
+        }
+        this._checkDrainComplete();
+      }
+    }
+  }
+
+  async _reportTurnFailure(sessionId, ...args) {
+    await this._persistMessageWithRetry(sessionId, this._turnFailureMessage(...args), {
+      maxAttempts: 2, baseDelayMs: 300,
+    }).catch((err) => {
+      this.logger.warn('[web-agent-hub] failed to persist turn failure:', err && err.message ? err.message : err);
     });
   }
 
-  async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
+  _turnFailureMessage(turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
     failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
   } = {}) {
@@ -4389,7 +4505,7 @@ export class WebAgentHubBridge {
     if (/^[\uDC00-\uDFFF]/u.test(tail)) tail = tail.slice(1);
     const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(failurePhase) ? failurePhase : '';
     const safeZeroSideEffect = typeof zeroSideEffect === 'boolean' ? zeroSideEffect : undefined;
-    await this._persistMessageWithRetry(sessionId, {
+    return {
       turnId,
       role: 'system',
       status: 'failed',
@@ -4403,9 +4519,7 @@ export class WebAgentHubBridge {
       ...(turnTelemetry ? { turnTelemetry } : {}),
       ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}),
       ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 80), modelConfirmed: false } : {}),
-    }, { maxAttempts: 2, baseDelayMs: 300 }).catch((err) => {
-      this.logger.warn('[web-agent-hub] failed to persist turn failure:', err && err.message ? err.message : err);
-    });
+    };
   }
 
   _publishToolProgress(sessionId, turnId, label, metadata = {}, lifecycle) {

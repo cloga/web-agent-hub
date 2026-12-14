@@ -242,9 +242,9 @@ async function filterQueuePendingTurns(store, records) {
           await store.ackPendingTurn(record.hostId, record.turnId);
           continue;
         }
-        if (await findStoredAppendReceipt(store, order, append)) continue;
         if (append.dispatchGeneration !== undefined && (append.dispatchStatus === 'pending'
           || session.queueActiveTurns?.[record.turnId]?.deliveredAt)) continue;
+        if (await findStoredAppendReceipt(store, order, append)) continue;
       }
     }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
@@ -275,7 +275,7 @@ async function filterQueuePendingTurns(store, records) {
         return { patch: { queueActiveTurns: current.queueActiveTurns || {} }, result: true };
       });
       if (!authorized) {
-        if (requiresAppendStartCheck) continue;
+        if (appendId || requiresAppendStartCheck) continue;
         if (isInternalHandbackTurn(record.turnId)) {
           await store.ackPendingTurn(record.hostId, record.turnId);
           if (!await store.getPendingTurn(record.hostId, record.turnId)) {

@@ -54,8 +54,8 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.85',
-  'copilot-cli': '0.2.86',
+  dsh: '0.2.86',
+  'copilot-cli': '0.2.87',
 });
 
 function parseSemverTuple(raw) {
@@ -541,12 +541,24 @@ async function handleListPendingTurns(request) {
   if (turnId != null && (!turnId || sanitizeId(turnId) !== turnId)) {
     return { status: 400, jsonBody: { error: 'Invalid turnId.' } };
   }
-  const pendingTurns = turnId
-    ? [await store.getPendingTurn(hostAuth.hostId, turnId)].filter(Boolean)
-    : typeof store.listPendingTurns === 'function' ? await store.listPendingTurns(hostAuth.hostId, { limit: 20 }) : [];
-  let queueAuthorized = await require('./sessionQueue').filterQueuePendingTurns(store, pendingTurns);
-  // A point admission probe does not ACK; a failed response must leave the handoff recoverable.
-  if (turnId && queueAuthorized.length && !await store.getPendingTurn(hostAuth.hostId, turnId)) queueAuthorized = [];
+  const { filterQueuePendingTurns } = require('./sessionQueue');
+  const queueAuthorized = [];
+  if (turnId) {
+    const record = await store.getPendingTurn(hostAuth.hostId, turnId);
+    if (record) {
+      const allowed = await filterQueuePendingTurns(store, [record]);
+      // A point admission probe never consumes an eligible handoff.
+      if (allowed.length && await store.getPendingTurn(hostAuth.hostId, turnId)) queueAuthorized.push(...allowed);
+    }
+  } else if (typeof store.listPendingTurns === 'function') {
+    const pageSize = 20;
+    const candidates = await store.listPendingTurns(hostAuth.hostId, { all: true });
+    for (let offset = 0; offset < candidates.length && queueAuthorized.length < pageSize;) {
+      const remaining = pageSize - queueAuthorized.length;
+      queueAuthorized.push(...await filterQueuePendingTurns(store, candidates.slice(offset, offset + remaining)));
+      offset += remaining;
+    }
+  }
   const authorizedPendingTurns = await Promise.all(queueAuthorized.map(async (record) => ({
     ...record, envelope: await authorizeStoredHostEnvelope(store, record.envelope, hostAuth.hostId),
   })));

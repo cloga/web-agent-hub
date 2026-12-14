@@ -50,6 +50,12 @@ function harness(t, adapterType, options = {}) {
   });
   bridge.publishToSession = (sessionId, type, turnId, payload) => events.push({ sessionId, type, turnId, payload });
   const pubsub = (data, from = 'server') => bridge._handlePubSubMessage({ type: 'message', from, data });
+  const pendingStart = (turnId, payload) => {
+    const scope = { hostId: 'host', sessionId: 'room', turnId };
+    const envelope = { type: 'turn.start', ...scope, payload: { prompt: turnId, ...payload } };
+    pendingTurns.push({ ...scope, envelope });
+    return envelope;
+  };
   const start = (turnId, participantId = '', extra = {}, from) => {
     const envelope = {
       type: 'turn.start', hostId: 'host', sessionId: 'room', turnId,
@@ -65,7 +71,7 @@ function harness(t, adapterType, options = {}) {
     await Promise.all(promises);
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { bridge, calls, events, requests, pendingTurns, gates, start, pubsub, warnings, steers };
+  return { bridge, calls, events, requests, pendingTurns, pendingStart, gates, start, pubsub, warnings, steers };
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
@@ -129,7 +135,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const h = harness(t, adapterType);
     h.start('a');
     await until(() => h.calls.length === 1);
-    await h.start('b', '', { deliveryMode: 'queue', reportFailureToHub: true, workOrderAppendId: 'app_b' });
+    await h.pubsub(h.pendingStart('b', { deliveryMode: 'queue', reportFailureToHub: true, workOrderAppendId: 'app_b' }));
     await h.start('c', '', { deliveryMode: 'queue' });
     const cancel = (turnId) => h.pubsub({
       type: 'turn.cancel', hostId: 'host', sessionId: 'room', turnId,
@@ -186,10 +192,11 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await h.pubsub(cancel, 'group');
     await h.pubsub({ ...cancel, hostId: 'other-host' });
     await h.pubsub({ ...cancel, sessionId: 'other-session' });
-    h.start('allowed', '', { reportFailureToHub: true, workOrderAppendId: 'app_allowed' }, 'server');
+    const admitted = h.pubsub(h.pendingStart('allowed', { reportFailureToHub: true, workOrderAppendId: 'app_allowed' }));
     await until(() => h.calls.length === 1);
     assert.equal(h.calls[0].turnId, 'allowed');
     h.gates.get('allowed')();
+    await admitted;
   });
 
   test(`${adapterType}: a replacement without the Stop memo checks the hub before accepting a delayed append`, async (t) => {
@@ -216,6 +223,110 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     replacement.gates.get('ready')();
     await until(() => !replacement.bridge.hasActiveWork());
     assert.deepEqual(replacement.calls.map(({ turnId }) => turnId), ['current', 'ready']);
+  });
+
+  test(`${adapterType}: #122 pivot admits legacy and rework appends only with the exact authenticated row`, async (t) => {
+    const h = harness(t, adapterType);
+    h.start('current');
+    await until(() => h.calls.length === 1);
+    const start = (turnId, extra = {}) => ({
+      type: 'turn.start', hostId: 'host', sessionId: 'room', turnId,
+      payload: { prompt: turnId, workOrderAppendId: `app_${turnId}`, ...extra },
+    });
+    const denied = start('legacy');
+    await h.pubsub(denied);
+    const rework = start('rework', { reportFailureToHub: true, deliveryMode: 'queue' });
+    const { hostId, sessionId, turnId } = rework;
+    h.pendingTurns.push({ hostId, sessionId: 'another-room', turnId, envelope: rework });
+    await h.pubsub(rework);
+    h.pendingTurns[0].sessionId = sessionId;
+    await h.pubsub(rework, 'group');
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 0);
+    assert.equal(h.requests.filter(({ url }) => url.includes('?turnId=')).length, 2);
+    assert.equal(h.requests.some(({ url }) => url.endsWith('/legacy/ack') || url.endsWith('/rework/ack')), false);
+    await h.pubsub(rework);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+    h.gates.get('current')();
+    await until(() => h.gates.has('rework'));
+    h.gates.get('rework')();
+    await until(() => !h.bridge.hasActiveWork());
+    assert.deepEqual(h.calls.map(({ turnId: id }) => id), ['current', 'rework']);
+  });
+
+  test(`${adapterType}: #122 pivot retries a Stop receipt after consecutive unavailable responses`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const receipts = [];
+    const h = harness(t, adapterType, {
+      fetchImpl: async (url, init) => {
+        if (url.endsWith('/sessions/room/messages')) {
+          receipts.push(JSON.parse(init.body));
+          if (receipts.length < 3) return { ok: false, status: 503 };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    });
+    const scope = { hostId: 'host', sessionId: 'room', turnId: 'late' };
+    const start = { type: 'turn.start', ...scope, payload: {
+      prompt: 'Stopped', workOrderAppendId: 'app_late', requireAppendStartCheck: true, reportFailureToHub: true,
+    } };
+    await h.pubsub({ type: 'turn.cancel', ...scope });
+    const blocked = h.pubsub(start);
+    await until(() => receipts.length === 1);
+    t.mock.timers.tick(1000);
+    await until(() => receipts.length === 2);
+    t.mock.timers.tick(2000);
+    await h.bridge.sendHeartbeat();
+    await until(() => receipts.length === 3);
+    await blocked;
+    await h.pubsub(start);
+    assert.equal(receipts.length, 3, 'a successful receipt is not replayed by a duplicate start');
+    assert.deepEqual(receipts[2], receipts[0]);
+    assert.equal(receipts[2].failurePhase, 'pre_start');
+    assert.equal(receipts[2].zeroSideEffect, true);
+    assert.deepEqual(h.calls, []);
+  });
+
+  test(`${adapterType}: #122 pivot preserves FIFO admission while Stop preempts in-flight and waiting checks`, async (t) => {
+    const checked = [];
+    const replies = new Map(['first', 'second', 'third', 'fourth'].map((id) => [id, Promise.withResolvers()]));
+    const scope = (turnId) => ({ hostId: 'host', sessionId: 'room', turnId });
+    const envelope = (turnId) => ({ type: 'turn.start', ...scope(turnId), payload: {
+      prompt: turnId, workOrderAppendId: `app_${turnId}`, requireAppendStartCheck: true, reportFailureToHub: true,
+    } });
+    const admit = (id) => replies.get(id).resolve({ ok: true, json: async () => ({
+      pendingTurns: [{ ...scope(id), envelope: envelope(id) }],
+    }) });
+    const h = harness(t, adapterType, {
+      fetchImpl: async (url) => {
+        const id = new URL(url).searchParams.get('turnId');
+        if (id) {
+          checked.push(id);
+          return replies.get(id).promise;
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    });
+    h.start('current');
+    await until(() => h.calls.length === 1);
+    const pending = [...replies.keys()].map((id) => h.pubsub(envelope(id)));
+    try {
+      await until(() => checked.includes('first'));
+      admit('fourth');
+      await h.pubsub({ type: 'turn.cancel', ...scope('first') }, 'group');
+      assert.deepEqual(checked, ['first']);
+      await h.pubsub({ type: 'turn.cancel', ...scope('second') });
+      await h.pubsub({ type: 'turn.cancel', ...scope('first') });
+      await until(() => checked.includes('third'));
+      assert.deepEqual(checked, ['first', 'third']);
+      admit('third');
+      await Promise.all(pending);
+      assert.deepEqual(h.bridge.sessionQueues.get('room').map(({ turnId }) => turnId), ['third', 'fourth']);
+      admit('first');
+      await setImmediate();
+      assert.deepEqual(h.bridge.sessionQueues.get('room').map(({ turnId }) => turnId), ['third', 'fourth']);
+    } finally {
+      for (const id of replies.keys()) admit(id);
+    }
   });
 
   test(`${adapterType}: cancel and native/fallback steer never affect a sibling participant`, async (t) => {

@@ -2182,6 +2182,34 @@ test('host start admission checks the exact pending append without consuming del
   assert.deepEqual((await probe(a.turnId)).jsonBody.pendingTurns, []);
 });
 
+test('#122 pivot: host polling scans past a full page of retained denied appends without settling them', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const ready = (await f.append('ready')).jsonBody.append;
+  const { roomId, workOrderId } = f.workOrder;
+  const row = await f.store.getPendingTurn('worker', ready.turnId);
+  const rejected = [];
+  for (let i = 0; i < 20; i += 1) {
+    const append = { ...ready, appendId: `app_staged_${i}`, turnId: `t_staged_${i}`, status: 'queued', dispatchStatus: 'pending' };
+    rejected.push(append);
+    await f.store.enqueuePendingTurn(row.hostId, append.turnId, {
+      ...row.envelope, turnId: append.turnId,
+      payload: { ...row.envelope.payload, workOrderAppendId: append.appendId },
+    }, { retainUntilSettled: true });
+    f.store.pendingTurns.get(row.hostId).get(append.turnId).createdAt = '2000-01-01T00:00:00.000Z';
+  }
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({
+    patch: { appends: [...rejected, ...order.appends] },
+  }));
+  const poll = await handleListPendingTurns(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+  }));
+  assert.equal(poll.status, 200);
+  assert.deepEqual(poll.jsonBody.pendingTurns.map(({ turnId }) => turnId), [ready.turnId]);
+  assert.deepEqual((await f.readOrder()).appends.slice(0, 20), rejected);
+  for (const { turnId } of rejected) assert.ok(await f.store.getPendingTurn(row.hostId, turnId));
+  assert.equal((await f.store.listMessages(row.sessionId, 50)).some(({ status }) => status === 'failed'), false);
+});
+
 test('explicit retry waits for append cancellation and does not inherit failed append outcomes', async (t) => {
   const f = await appendDispatchFixture(t);
   const a = (await f.append('a')).jsonBody.append;

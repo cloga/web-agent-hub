@@ -814,7 +814,7 @@ class MemoryStore {
     return { ...record };
   }
 
-  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '' } = {}) {
+  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '', all = false } = {}) {
     const safeHostId = sanitizeId(hostId);
     if (!safeHostId) return [];
     const bucket = this.pendingTurns.get(safeHostId);
@@ -829,6 +829,7 @@ class MemoryStore {
       if (!sessionId || rec.sessionId === sessionId) out.push({ ...rec });
     }
     out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    if (all) return out;
     const cap = Math.max(1, Math.min(50, Number(limit) || 20));
     return out.slice(0, cap);
   }
@@ -2175,7 +2176,7 @@ class AzureStorageStore {
     return record;
   }
 
-  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '' } = {}) {
+  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '', all = false } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
     if (!safeHostId) return [];
@@ -2212,6 +2213,7 @@ class AzureStorageStore {
       await this.messagesTable.deleteEntity(pk, rk).catch(() => {});
     }
     out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    if (all) return out;
     const cap = Math.max(1, Math.min(50, Number(limit) || 20));
     return out.slice(0, cap);
   }
