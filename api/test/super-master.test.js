@@ -675,12 +675,18 @@ test('supervisor telemetry survives heartbeat and directory allowlists without l
 });
 
 test('directory and ask preflight share SDK and scoped-tool capability evidence', async (t) => {
-  const { store, cookie, ask } = await createAskFixture(t, ['no-sdk', 'unscoped-dsh', 'recent-failure']);
+  const { store, cookie, ask } = await createAskFixture(t, ['no-sdk', 'missing-sdk', 'sdk-capability', 'unscoped-dsh', 'recent-failure']);
   const missing = await handleHostHeartbeat(makeReq({
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'no-sdk' },
     body: { controlPlane: { sdkAvailable: false, readonlyCapable: false, scopedTools: false } },
   }));
   assert.equal(missing.jsonBody.host.controlPlane.sdkAvailable, false);
+  const statusOnly = await handleHostHeartbeat(makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'missing-sdk' },
+    body: { controlPlane: { sdkStatus: 'not-installed' } },
+  }));
+  assert.deepEqual(statusOnly.jsonBody.host.controlPlane, { sdkStatus: 'not-installed' });
+  await store.upsertHost({ hostId: 'sdk-capability', capabilities: { sdkAvailable: false } });
   await store.saveAgentNode({ ...await store.getAgentNode('unscoped-dsh'), adapterType: 'dsh' });
   const failed = await store.createSession({
     sessionId: 'previous-verifier', hostId: 'recent-failure', memberId: 'owner',
@@ -701,7 +707,8 @@ test('directory and ask preflight share SDK and scoped-tool capability evidence'
   for (const receipt of result.jsonBody.run.results) {
     assert.equal(receipt.status, 'failed');
     assert.match(receipt.error, /只读|SDK|scoped/);
-    assert.equal(receipt.failureReason, receipt.hostId === 'no-sdk' ? 'readonly_unsupported' : 'unknown', receipt.hostId);
+    const explicit = ['no-sdk', 'missing-sdk', 'sdk-capability'].includes(receipt.hostId);
+    assert.equal(receipt.failureReason, explicit ? 'readonly_unsupported' : 'unknown', receipt.hostId);
   }
 });
 

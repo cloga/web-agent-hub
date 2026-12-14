@@ -1249,10 +1249,7 @@ async function handleSuperMasterAsk(request, context = console) {
     }
 
     if (resolveReadonlyCapability(merged, readonlyFailures.get(targetHostId)).readonlyCapable === false) {
-      const telemetry = hbMap.get(targetHostId)?.controlPlane;
-      const confirmedUnsupported = telemetry?.readonlyCapable === false
-        || (merged.adapterType === 'copilot-cli' && telemetry?.sdkAvailable === false)
-        || (merged.adapterType === 'dsh' && telemetry?.scopedTools === false);
+      const confirmedUnsupported = resolveReadonlyCapability(merged, null, { explicitOnly: true }).readonlyCapable === false;
       results.push({ ...normalizeSuperMasterAskResult({
         status: 'failed',
         error: '目标节点不支持只读隔离：需要可用的 Copilot SDK 或 DSH scoped tools 支持，请选择其他节点。',

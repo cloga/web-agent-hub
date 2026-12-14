@@ -875,7 +875,7 @@ function normalizeControlPlaneTelemetry(raw) {
   return Object.keys(telemetry).length > 0 ? telemetry : null;
 }
 
-function resolveReadonlyCapability(host, failure = null) {
+function resolveReadonlyCapability(host, failure = null, { explicitOnly = false } = {}) {
   const signals = [host, host.capabilities || {}, host.controlPlane || {}];
   const flag = (key) => signals.some((s) => s[key] === false) ? false
     : signals.some((s) => s[key] === true) ? true : null;
@@ -886,14 +886,15 @@ function resolveReadonlyCapability(host, failure = null) {
   let readonlyCapable = flag('readonlyCapable');
   const scopedTools = flag('scopedTools');
   // A new runtime with explicit positive telemetry can supersede an old failure.
-  const recovered = failure?.at && Date.parse(host.startedAt || '') > Date.parse(failure.at)
+  const recovered = !explicitOnly && failure?.at && Date.parse(host.startedAt || '') > Date.parse(failure.at)
     && (host.adapterType === 'copilot-cli' ? sdkAvailable === true : scopedTools === true);
-  if (failure?.at && !recovered) {
+  if (!explicitOnly && failure?.at && !recovered) {
     if (failure.sdkAvailable === false) sdkAvailable = false;
     readonlyCapable = false;
   }
-  if (failure?.verifierNoVerdictAt || flag('readonly') === false || (host.adapterType === 'copilot-cli' && sdkAvailable === false)
-    || (host.adapterType === 'dsh' && scopedTools !== true)) readonlyCapable = false;
+  if ((!explicitOnly && failure?.verifierNoVerdictAt) || flag('readonly') === false
+    || (host.adapterType === 'copilot-cli' && sdkAvailable === false)
+    || (host.adapterType === 'dsh' && (scopedTools === false || (!explicitOnly && scopedTools !== true)))) readonlyCapable = false;
   else if (readonlyCapable === null && (host.adapterType === 'copilot-cli' ? sdkAvailable === true : scopedTools === true)) {
     readonlyCapable = true;
   }
