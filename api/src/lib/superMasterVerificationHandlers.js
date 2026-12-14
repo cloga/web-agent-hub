@@ -33,7 +33,7 @@ const {
   superMasterRunnerPayload,
 } = require('./superMaster');
 const { recoverTimedOutWorkOrder, TIMEOUT_SUGGESTION } = require('./superMasterTimeout');
-const { resolveSuperMasterTurnReasoning } = require('./superMasterReasoning');
+const { resolveSuperMasterTurnReasoning, roleModelRequirements, resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const {
   withSuperMasterLease,
   compactSuperMaster,
@@ -245,7 +245,7 @@ function createSuperMasterVerificationHandlers({
     return result;
   }
 
-  async function reconcileSerialVerification(store, ref, sessionId, turnId) {
+  async function reconcileSerialVerification(store, ref, sessionId, turnId, receipt) {
     const order = await store.getWorkOrder(ref.roomId, ref.workOrderId);
     const matches = (latest) => latest?.verificationStatus === 'pending_verification'
       && latest.verificationSerial?.sessionId === sessionId && latest.verificationSerial?.turnId === turnId
@@ -253,6 +253,14 @@ function createSuperMasterVerificationHandlers({
       && latest.verificationSerial.deliveryKey === serialDeliveryParts(latest).join(':')
       && !latest.stoppedAt && !latest.supersededBy && !latest.humanResolvedAt;
     if (!matches(order)) return order;
+    if (receipt?.turnId === turnId && receipt.status === 'failed' && receipt.role === 'system'
+      && receipt.failurePhase === 'model_pending' && receipt.zeroSideEffect === true) {
+      const parked = await store.mutateWorkOrder(ref.roomId, ref.workOrderId, (latest) => matches(latest) ? {
+        patch: { verificationStatus: 'model_pending', verificationSerial: null,
+          verificationEvidence: 'The verifier could not admit the required model.' },
+      } : { abort: true });
+      return parked.workOrder;
+    }
     return routeTriage(store, order, `serial-no-verdict:${turnId}`, '主会话验收已结束或过期，但未记录验收结果。', matches);
   }
 
@@ -496,6 +504,10 @@ function createSuperMasterVerificationHandlers({
       recentWorkOrderEfforts: [markedWo.reasoningEffort || markedWo.configSnapshot?.reasoningEffort].filter(Boolean),
     });
     const smReasoningEffort = smReasoning.requestedEffort || legacyEffort;
+    const verifierFloor = resolveDerivedRoleReasoningEffort('verifier', {
+      title: markedWo.title, prompt: markedWo.prompt, acceptanceCriteria: markedWo.acceptanceCriteria,
+      verificationAttempts: markedWo.verificationAttempts, boundedPivotCount: markedWo.boundedPivot?.count,
+    });
     const { hostMap: smHostMap, nodeMap: smNodeMap } = await loadNodeAndHostMaps(store);
     const smModelRes = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', smHostMap.get(smSession.hostId) || null);
 
@@ -521,6 +533,8 @@ function createSuperMasterVerificationHandlers({
         superMasterSystemPrompt,
         localEditPolicy: smLocalEditPolicy,
         ...(smReasoningEffort ? { reasoningEffort: smReasoningEffort } : {}),
+        ...roleModelRequirements('verifier', { reasoningEffort: smReasoningEffort, reasoningFloor: verifierFloor,
+          classifiedTier: verifierFloor }),
         ...(smReasoningEffortSource ? { reasoningEffortSource: smReasoningEffortSource } : {}),
         ...(smCapabilityPacks.length > 0 ? { capabilityPacks: smCapabilityPacks } : {}),
       },
@@ -544,7 +558,7 @@ function createSuperMasterVerificationHandlers({
       const context = await prepareSuperMasterHandover(store, latest, member, smNodeMap, history);
       Object.assign(envelope.payload, superMasterRunnerPayload(latest));
       envelope.payload.prompt = [context, triggerPrompt].filter(Boolean).join('\n\n');
-      await dispatchTurnStartReliably(store, latest.hostId, envelope, {
+      const delivery = await dispatchTurnStartReliably(store, latest.hostId, envelope, {
         requireDurability: true, beforeSend: async () => {
           await recordSuperMasterDelivery(store, latest, triggerMsg, turnId, 'queue', smReasoning);
           const binding = await store.mutateWorkOrder(roomId, markedWo.workOrderId, (order) => currentDelivery(order) ? ({
@@ -556,6 +570,13 @@ function createSuperMasterVerificationHandlers({
           return Boolean(binding.result);
         },
       });
+      if (delivery?.definiteNoSend && delivery.failurePhase === 'model_pending') {
+        const parked = await store.mutateWorkOrder(roomId, markedWo.workOrderId, (order) => currentDelivery(order) ? {
+          patch: { verificationStatus: 'model_pending', verificationSerial: null,
+            verificationEvidence: 'The target host cannot verify automatic role model requirements before execution.' },
+        } : { abort: true });
+        return { status: 202, parkedOrder: parked.workOrder };
+      }
       await sendToGroup({
         group: sessionGroup(smSessionId),
         message: buildEnvelope('session.message', { message: triggerMsg },
@@ -566,7 +587,7 @@ function createSuperMasterVerificationHandlers({
     if (dispatched.status !== 202) throw new Error('Super Master is busy handing over; verification notification must be retried.');
     if (dispatched.alreadyNotified) return null;
 
-    return { workOrder: markedWo, triggerMessageId: triggerMsg.messageId, turnId };
+    return { workOrder: dispatched.parkedOrder || markedWo, triggerMessageId: triggerMsg.messageId, turnId };
   }
 
   async function returnVerifierRework(store, workOrder, actor) {
@@ -598,6 +619,7 @@ function createSuperMasterVerificationHandlers({
     }, { ...actor, verifierSession: null, reworkIntent: {
       runId, appendId: workOrder.verificationReworkAppendId, turnId: workOrder.verificationReworkTurnId,
     } }, store);
+    if (rework.jsonBody?.code === 'TARGET_MODEL_PREFLIGHT_UNSUPPORTED') return workOrder;
     const result = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
       if (latest.stoppedAt || latest.verificationStatus === 'stopped'
         || latest.verificationReworkRunId !== runId) return { abort: true };

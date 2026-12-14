@@ -38,7 +38,10 @@ import {
   READONLY_EXCLUDED_TOOLS,
   toolPolicyPrompt,
 } from '../../shared/policy.mjs';
-import { normalizeModelId } from './models.mjs';
+import {
+  estimateRolePrompt, modelPending, normalizeModelId, preflightRoleModel,
+  qualifyModel, ROLE_MAX_AI_CREDITS, roleReasoningEffort,
+} from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
 import { BUILTIN_GITHUB_MCP, resolveAskMcpScope, verifyBuiltinGitHubMcp } from './ask-mcp-scope.mjs';
@@ -138,7 +141,7 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {})
   return isToolAllowedUnderLocalEditPolicy(effectiveToolName, 'readonly') === true;
 }
 
-const TELEMETRY_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4 });
+const TELEMETRY_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4, max: 5 });
 
 function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = '' } = {}) {
   const deniedTools = [];
@@ -165,7 +168,7 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
         firstDeltaAt = Date.now();
       }
     },
-    setRequestedEffort(effort) {
+    setEffectiveEffort(effort) {
       const norm = TELEMETRY_EFFORT_RANK[String(effort || '').trim().toLowerCase()]
         ? String(effort).trim().toLowerCase()
         : 'auto';
@@ -224,12 +227,6 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
       };
     },
   };
-}
-
-function modelPending(message = 'No target model can be verified against this turn’s capability and budget requirements.') {
-  return Object.assign(new Error(message), {
-    code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'model_pending', zeroSideEffect: true,
-  });
 }
 
 export function isCopilotAuthError(message) {
@@ -875,6 +872,7 @@ export function createCopilotRunner({
     }
   };
   const activeSdkSessions = new Map(); // runner/queue key -> live CopilotSession (native steer & live MCP RPC)
+  const activeSdkSteers = new Map();
   let skillBudgetInfo = null;
   const mcpController = createMcpController({
     sdkLoader,
@@ -1384,6 +1382,8 @@ export function createCopilotRunner({
 
   async function runViaSdk(ctx, retryDisconnected = true) {
     const isAsk = ctx.isSuperMasterAsk === true;
+    const roleIntent = ctx.roleModelIntent || ctx.autoWakeModelRouting?.intent || '';
+    const roleGated = Boolean(ctx.roleModelIntent || ctx.autoWakeModelRouting);
     const scoped = isAsk || ctx.disableMcp === true || Boolean(ctx.requiredMcp);
     const persistentScope = scoped && !isAsk;
     const askSignal = scoped ? ctx.signal : undefined;
@@ -1447,7 +1447,7 @@ export function createCopilotRunner({
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
     const effectiveStartTimeoutMs = safeStartupTimeoutMs || lifecycleTimeoutMs;
     const initialRawEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-    const initialEffort = ['low', 'medium', 'high', 'xhigh'].includes(initialRawEffort)
+    const initialEffort = Object.hasOwn(TELEMETRY_EFFORT_RANK, initialRawEffort)
       ? initialRawEffort
       : (isAsk ? 'low' : 'auto');
     const telemetry = createTurnTelemetryTracker(Date.now(), { requestedEffort: initialEffort });
@@ -1563,9 +1563,10 @@ export function createCopilotRunner({
       const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : (isAsk ? 'low' : '');
-      const safeModel = normalizeModelId(ctx.model || defaultModel, {
+      const safeModel = roleGated ? '' : normalizeModelId(ctx.model || defaultModel, {
         preserveProvider: Boolean(ctx.model && ctx.strictModelObservation),
       });
+      const roleEffort = roleGated ? roleReasoningEffort(roleIntent, rawReasoningEffort) : '';
       const isNoTools = execMode === 'no_tools';
       const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || ctx.isSuperMasterAsk === true)
         ? []
@@ -1649,7 +1650,8 @@ export function createCopilotRunner({
           infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
         } : {}),
         ...(safeModel ? { model: safeModel } : {}),
-        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(!roleGated && reasoningEffort ? { reasoningEffort } : {}),
+        ...(roleGated ? { sessionLimits: { maxAiCredits: ROLE_MAX_AI_CREDITS } } : {}),
         ...(scoped ? {
           configDirectory,
           enableConfigDiscovery: false,
@@ -1896,7 +1898,7 @@ export function createCopilotRunner({
           }
         }
       }
-      if (!isAsk && session && session.sessionId) {
+      if (!roleGated && !isAsk && session && session.sessionId) {
         persistSessionId(ctx.sessionId, String(session.sessionId));
       }
 
@@ -1925,7 +1927,8 @@ export function createCopilotRunner({
         }
       };
       const pendingCompactions = new Set();
-      const clientTurnId = ctx.strictModelObservation ? randomUUID() : '';
+      const strictModelObservation = roleGated || ctx.strictModelObservation;
+      const clientTurnId = strictModelObservation ? randomUUID() : '';
       let originatingMessageId = '';
       const mcpMeta = { servers: new Map() };
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
@@ -1941,6 +1944,7 @@ export function createCopilotRunner({
       };
       const unsub = typeof session.on === 'function'
         ? session.on((ev) => {
+          if (roleGated && !enteredSendAndWait) return;
           lastActivity = Date.now();
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
@@ -1997,6 +2001,58 @@ export function createCopilotRunner({
       const onAbort = () => triggerAbort(isAsk ? ctx.signal.reason : new Error('已取消执行'));
       let turnStartedAt;
       let stopLease;
+      let admission;
+      let steering = false;
+      let finished = false;
+      let estimatedPromptTokens;
+      const roleInput = {
+        client, session, intent: roleIntent, reasoningEffort: roleEffort,
+        requestedModel: ctx.model && ctx.model !== 'auto' ? ctx.model : '',
+        tools: sdkTools.length > 0 || Boolean(ctx.requiredMcp),
+        vision: (ctx.attachments || []).some((file) => /^image\//i.test(file?.mime || '')),
+        rpc: (operation) => withBoundedTimeout(
+          withAbortSignal(operation, ctx.signal), Math.min(lifecycleTimeoutMs, 5000), 'Copilot model preflight timed out.',
+        ),
+      };
+      const runPreflight = async (input) => {
+        try {
+          return await preflightRoleModel({ ...roleInput, ...input });
+        } catch (error) {
+          if (error?.code === 'ROLE_MODEL_UNAVAILABLE' || ctx.signal?.aborted) throw error;
+          logger.warn('[copilot-worker] Session model preflight RPC failed.', { code: error?.code || 'unavailable' });
+          throw modelPending('The Copilot runtime could not complete its live account and model checks.');
+        }
+      };
+      const steer = async (prompt, request = {}) => {
+        if (finished || aborted || !enteredSendAndWait || steering || typeof session.send !== 'function') return false;
+        if (request.runningTurnId && request.runningTurnId !== ctx.turnId) return false;
+        if (!roleGated && (request.roleModelIntent || request.autoWakeModelRouting)) return false;
+        if (!admission) {
+          await session.send({ prompt, mode: 'immediate' });
+          return true;
+        }
+        steering = true;
+        try {
+          const incomingIntent = request.roleModelIntent || request.autoWakeModelRouting?.intent;
+          if (request.autoWakeModelRouting && !incomingIntent) return false;
+          if (request.model && request.model !== 'auto'
+            && request.model !== admission.selectedModel && request.model !== admission.catalogId) return false;
+          if (incomingIntent) roleReasoningEffort(incomingIntent, roleEffort);
+          if (request.reasoningEffort && request.reasoningEffort !== roleEffort) return false;
+          const nextEstimate = estimatedPromptTokens + Buffer.byteLength(prompt);
+          await runPreflight({ previous: admission, estimatedPromptTokens: nextEstimate, checkExistingContext: true });
+          if (finished || aborted || ctx.signal?.aborted) return false;
+          estimatedPromptTokens = nextEstimate;
+          await session.send({ prompt, mode: 'immediate' });
+          return true;
+        } catch (error) {
+          if (error?.code !== 'ROLE_MODEL_UNAVAILABLE') throw error;
+          logger.warn('[copilot-worker] Steering model preflight refused:', error.message);
+          return false;
+        } finally {
+          steering = false;
+        }
+      };
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
       if (!ctx.participantId && ctx.hubSessionId) activeSessionKeys.add(ctx.hubSessionId);
       try {
@@ -2013,6 +2069,17 @@ export function createCopilotRunner({
           });
         }
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
+        if (roleGated) {
+          if (sdkAttachments.length !== (ctx.attachments || []).length) {
+            throw modelPending('Copilot could not verify all attachments before sending.');
+          }
+          estimatedPromptTokens = await estimateRolePrompt({
+            prompt: ctx.prompt, systemPrompt: systemPromptText, tools: sdkTools, attachments: sdkAttachments,
+          });
+          admission = await runPreflight({ estimatedPromptTokens, checkExistingContext: isResumedSession });
+          telemetry.setEffectiveEffort(roleEffort);
+          if (!isAsk && session.sessionId) persistSessionId(ctx.sessionId, String(session.sessionId));
+        }
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         turnStartedAt = Date.now();
         stopLease = startTurnLease({
@@ -2021,12 +2088,15 @@ export function createCopilotRunner({
           isAwaitingApproval: () => awaitingApprovalCount > 0,
           onTimeout: triggerAbort,
           // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
-          onSoftWrapUp: interactiveWrap ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
+          onSoftWrapUp: interactiveWrap ? undefined : steer,
         });
         enteredSendAndWait = true;
         askLifecycle?.submitted();
         interactiveWrap?.start();
-        if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
+        if (!isAsk) for (const key of activeSessionKeys) {
+          activeSdkSessions.set(key, session);
+          activeSdkSteers.set(key, steer);
+        }
         const sendPromise = Promise.resolve(
           session.sendAndWait(
             {
@@ -2040,19 +2110,22 @@ export function createCopilotRunner({
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         const response = await Promise.race([sendPromise, guardPromise]);
+        finished = true;
         interactiveWrap?.stop();
         askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
         if (state.errors.length > 0) throw new Error(state.errors[0]);
         finalizeCopilotText(state, ctx);
-        const eventsModel = !ctx.strictModelObservation && !isAsk && effectiveSdkSid && (!state.observedModel || state.observedModel === 'auto')
+        const eventsModel = !strictModelObservation && !isAsk && effectiveSdkSid && (!state.observedModel || state.observedModel === 'auto')
           ? readCopilotSessionModel(effectiveSdkSid, { sessionStateRoot })
           : '';
         const responseModel = response?.type === 'assistant.message' && !response.agentId && !response.agent_id
-          && !response.checkpoint && originatingMessageId && response.data?.originatingMessageId === originatingMessageId
+          && !response.checkpoint && !response.data?.parentToolCallId
+          && originatingMessageId && response.data?.originatingMessageId === originatingMessageId
           && typeof response.data?.model === 'string' ? response.data.model.trim() : '';
-        const observedModel = ctx.strictModelObservation
-          ? (responseModel === 'auto' ? '' : responseModel)
+        const qualifiedResponse = qualifyModel(responseModel, response?.data?.providerId);
+        const observedModel = strictModelObservation
+          ? qualifiedResponse || (roleGated || responseModel === 'auto' ? '' : responseModel)
           : (state.observedModel && state.observedModel !== 'auto' ? state.observedModel : (eventsModel || state.observedModel || ''));
         let nativeContext = false;
         if (nativeContextEligible && session.sessionId && !nativeCompactionFailed
@@ -2078,13 +2151,18 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
+          ...(admission ? { selectedModel: admission.selectedModel, modelPreflight: admission.modelPreflight } : {}),
           ...(nativeContext ? { nativeContext: true } : {}),
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
-        if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
+        if (!enteredSendAndWait && ['native_context', 'model_pending'].includes(error?.failurePhase)) throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
         err.telemetry = telemetry.snapshot();
+        if (admission) {
+          err.selectedModel = admission.selectedModel;
+          err.modelPreflight = admission.modelPreflight;
+        }
         err.failurePhase = 'mid_turn';
         err.zeroSideEffect = false;
         // The SDK's own maximum-wait timer may win the race at the same deadline.
@@ -2095,6 +2173,7 @@ export function createCopilotRunner({
         triggerAbort(err);
         throw err;
       } finally {
+        finished = true;
         if (enteredSendAndWait) interactiveWrap?.stop();
         stopLease?.();
         if (askAborted && askTurnStarted && aborted) {
@@ -2105,15 +2184,20 @@ export function createCopilotRunner({
         }
         for (const key of activeSessionKeys) {
           if (activeSdkSessions.get(key) === session) activeSdkSessions.delete(key);
+          if (activeSdkSteers.get(key) === steer) activeSdkSteers.delete(key);
         }
         if (ctx.signal) ctx.signal.removeEventListener('abort', onAbort);
         if (typeof unsub === 'function') unsub();
       }
     } catch (error) {
-      reconnect = retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
+      reconnect = retryDisconnected && !enteredSendAndWait && lease?.reused && !askSession && !askSignal?.aborted
         && /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i.test(error?.message || '');
       if (!reconnect) {
         if (error && typeof error === 'object') {
+          if (roleGated && !enteredSendAndWait && !ctx.signal?.aborted
+            && (isCopilotAuthError(error.message) || error.failurePhase === 'pre_start')) {
+            throw modelPending('The Copilot runtime could not start an authenticated role preflight.');
+          }
           if (!error.telemetry) {
             error.telemetry = telemetry.snapshot();
           }
@@ -2172,11 +2256,9 @@ export function createCopilotRunner({
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
     },
-    async steer(sessionId, { prompt }) {
-      const liveSession = activeSdkSessions.get(sessionId);
-      if (!liveSession || typeof liveSession.send !== 'function') return false;
-      await liveSession.send({ prompt: String(prompt || ''), mode: 'immediate' });
-      return true;
+    async steer(sessionId, { prompt, ...request }) {
+      const steer = activeSdkSteers.get(sessionId);
+      return steer ? steer(String(prompt || ''), request) : false;
     },
     listMcpServers(opts) {
       return mcpController.listMcpServers(opts);
@@ -2203,8 +2285,9 @@ export function createCopilotRunner({
       if (ownerOnly && (!turnCtx.member || turnCtx.member.role !== 'owner')) {
         throw new Error('安全策略拦截：Copilot 节点默认仅允许管理员（owner）使用。');
       }
-      if (turnCtx.autoWakeModelRouting || (turnCtx.roleModelIntent && (!turnCtx.model || turnCtx.model === 'auto'))) {
-        throw modelPending('The Copilot runtime cannot verify account authorization and the assembled turn budget before sending.');
+      const roleGated = Boolean(turnCtx.roleModelIntent || turnCtx.autoWakeModelRouting);
+      if (roleGated && engine !== 'sdk') {
+        throw modelPending('The Copilot SDK is required for role model preflight.');
       }
       if (turnCtx.externalSessionId && !turnCtx.isSuperMasterAsk) {
         const safeSid = String(turnCtx.externalSessionId).replace(/[^a-zA-Z0-9._-]/g, '');
@@ -2273,6 +2356,8 @@ export function createCopilotRunner({
             throw err;
           }
           const msg = err && err.message ? err.message : String(err || '');
+          if (err?.failurePhase === 'model_pending') throw err;
+          if (roleGated && err?.isSdkUnavailable) throw modelPending('The Copilot SDK is required for role model preflight.');
           if (needsNativeResume) {
             writeNativeBinding(bindingKey, '!checkpoint');
             if (err?.failurePhase !== 'mid_turn') {

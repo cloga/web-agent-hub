@@ -1401,7 +1401,7 @@ async function createAskFixture(t, targets) {
   const tokenHash = `sha256:${require('node:crypto').createHash('sha256').update(token).digest('hex')}`;
   for (const hostId of targets) {
     await store.saveAgentNode({ agentId: hostId, displayName: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'], tokenHash });
-    await store.upsertHost({ hostId, displayName: hostId, adapterType: 'copilot-cli' });
+    await store.upsertHost({ hostId, displayName: hostId, adapterType: 'copilot-cli', targetModelPreflight: true });
   }
   const session = await store.createSession({
     sessionId: 'sess_sm_batch1', hostId: targets[0], memberId: 'owner', isSuperMaster: true, title: 'Super Master',
@@ -1428,7 +1428,7 @@ test('source attempts bind the exact target and accept only claimed, host-confir
   for (const hostId of ['worker', 'legacy']) {
     const heartbeat = await handleHostHeartbeat(makeReq({
       headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
-      body: { adapterType: 'copilot-cli',
+      body: { adapterType: 'copilot-cli', targetModelPreflight: true,
         startedAt: new Date().toISOString(),
         ...(hostId === 'worker' ? { askRuntimeId: runtimeId } : {}),
         workspaceTree: [{ workspaceId: 'ws', path, git: { repo: 'sample/example' } }] },
@@ -1512,7 +1512,7 @@ const REPLACEMENT_RUNTIME = '9cb1a38f-bff5-4809-a27f-66a579223ba4';
 const sourceWorkspace = { workspaceId: 'ws', path: '/fixtures/workspace', git: { repo: 'sample/example' } };
 const sourceHeartbeat = (startedAt, askRuntimeId, workspaceTree = [sourceWorkspace]) => handleHostHeartbeat(makeReq({
   headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
-  body: { adapterType: 'copilot-cli', startedAt, askRuntimeId, workspaceTree },
+  body: { adapterType: 'copilot-cli', startedAt, askRuntimeId, workspaceTree, targetModelPreflight: true },
 }));
 
 async function sourceAttemptForTest(ask, store) {
@@ -2750,6 +2750,7 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     await store.upsertHost({
       hostId: 'host-online',
       displayName: 'WorkIQ 在线节点',
+      targetModelPreflight: true,
       adapterType: 'copilot-cli',
       mcpServers: [{ serverId: 'workiq', displayName: 'WorkIQ', status: 'connected', authenticated: true, checkedAt: now }],
     });
@@ -2949,7 +2950,7 @@ test('Scenario 2 & Phase 1 delegation: Super Master can dispatch/append/stop wor
       allowedMembers: ['owner'],
       tokenHash: smTokenHash,
     });
-    await store.upsertHost({ hostId: 'host-sm', displayName: 'Super Master Host', adapterType: 'copilot-cli' });
+    await store.upsertHost({ hostId: 'host-sm', displayName: 'Super Master Host', adapterType: 'copilot-cli', targetModelPreflight: true });
 
     await store.saveAgentNode({
       agentId: 'host-dev',
@@ -2961,6 +2962,7 @@ test('Scenario 2 & Phase 1 delegation: Super Master can dispatch/append/stop wor
     await store.upsertHost({
       hostId: 'host-dev',
       displayName: 'Dev Worker',
+      targetModelPreflight: true,
       adapterType: 'dsh',
       workspaceTree: [
         {
@@ -3176,7 +3178,7 @@ test('Phase A: Opt-in permission guardrails (default-allow -> deny/confirm gates
       allowedMembers: ['owner'],
       tokenHash: smTokenHash,
     });
-    await store.upsertHost({ hostId: 'host-sm', displayName: 'Super Master Host', adapterType: 'copilot-cli' });
+    await store.upsertHost({ hostId: 'host-sm', displayName: 'Super Master Host', adapterType: 'copilot-cli', targetModelPreflight: true });
 
     await store.saveAgentNode({
       agentId: 'host-dev',
@@ -3188,6 +3190,7 @@ test('Phase A: Opt-in permission guardrails (default-allow -> deny/confirm gates
     await store.upsertHost({
       hostId: 'host-dev',
       displayName: 'Dev Worker',
+      targetModelPreflight: true,
       adapterType: 'dsh',
       workspaceTree: [
         {
@@ -3556,6 +3559,7 @@ test('Workspace Git/Push health reporting in global directory & Work Order block
     await store.upsertHost({
       hostId: 'host-proxy',
       displayName: 'Proxy Blocked Host',
+      targetModelPreflight: true,
       adapterType: 'copilot-cli',
       version: '0.2.39',
       workspaceTree: [
@@ -3923,6 +3927,7 @@ test('Super Master 4 behavior configs: defaults, validation, persistence, turn.s
     await store.upsertHost({
       hostId: 'host-sm',
       displayName: 'SM Node',
+      targetModelPreflight: true,
       adapterType: 'copilot-cli',
       busy: false,
       lastSeenAt: now,
@@ -4055,6 +4060,7 @@ test('GET /api/super-master/directory retains pending verification and only the 
     await store.upsertHost({
       hostId: 'host-dev',
       displayName: '开发机 A',
+      targetModelPreflight: true,
       adapterType: 'copilot-cli',
     });
 
@@ -4187,6 +4193,7 @@ test('Super Master direct work order (decoupled from room): enforces projectRepo
     await store.upsertHost({
       hostId: 'host-sm',
       displayName: 'SM Host',
+      targetModelPreflight: true,
       adapterType: 'dsh',
       lastSeenAt: nowIso,
       workspaceTree: [],
@@ -4202,6 +4209,7 @@ test('Super Master direct work order (decoupled from room): enforces projectRepo
     await store.upsertHost({
       hostId: 'host-worker',
       displayName: 'Worker Node',
+      targetModelPreflight: true,
       adapterType: 'copilot-cli',
       lastSeenAt: nowIso,
       workspaceTree: [
@@ -4460,6 +4468,7 @@ test('Super Master explicit roomId dispatch, completion receipt, and verify do n
     await store.upsertHost({
       hostId: 'host-sm',
       displayName: 'SM Host',
+      targetModelPreflight: true,
       adapterType: 'dsh',
       lastSeenAt: nowIso,
       workspaceTree: [],
@@ -4474,6 +4483,7 @@ test('Super Master explicit roomId dispatch, completion receipt, and verify do n
     await store.upsertHost({
       hostId: 'host-worker',
       displayName: 'Worker Node',
+      targetModelPreflight: true,
       adapterType: 'copilot-cli',
       lastSeenAt: nowIso,
       workspaceTree: [

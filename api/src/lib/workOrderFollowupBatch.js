@@ -290,6 +290,7 @@ async function dispatchBatchBucket({
       ...superMasterRunnerPayload(runner),
       ...(modelRouting.requestedModel ? { model: modelRouting.requestedModel } : {}),
       roleModelIntent: modelRouting.intent,
+      reasoningEffort: modelRouting.intent === 'strong' ? 'xhigh' : 'medium',
       autoWakeModelRouting: modelRouting,
       workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true,
@@ -331,7 +332,7 @@ async function dispatchBatchBucket({
     }
     if (!bound) return { saved: false };
 
-    await dispatch(store, parent.hostId, envelope, {
+    const delivery = await dispatch(store, parent.hostId, envelope, {
       requireDurability: true,
       authorizeDispatch,
       registerActive: false,
@@ -339,6 +340,10 @@ async function dispatchBatchBucket({
         await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
       },
     });
+    if (delivery?.definiteNoSend && !delivery.pollable) {
+      await releaseUnsentBatch(boundAt);
+      return { saved: false };
+    }
     return { saved: true };
   }, { waitMs: 5000 });
 

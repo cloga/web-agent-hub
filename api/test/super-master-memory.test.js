@@ -195,7 +195,7 @@ test('first turns in new, rollover and switched-host sessions inherit only the s
       ['switched-host-session', 'dsh', 'dsh'],
     ]) {
       await store.saveAgentNode({ agentId: hostId, adapterType, allowedMembers: ['owner'] });
-      await store.upsertHost({ hostId, adapterType });
+      await store.upsertHost({ hostId, adapterType, targetModelPreflight: true });
       await store.createSession({ sessionId, hostId, memberId: 'owner', isSuperMaster: true });
       const request = req('POST', 'owner', { prompt: 'Check status' });
       request.params = { sessionId };

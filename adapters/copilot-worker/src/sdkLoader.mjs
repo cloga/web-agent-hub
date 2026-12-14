@@ -11,9 +11,10 @@ import { sanitizeRelayText } from './sanitize.mjs';
 import { parseCopilotVersion, compareCopilotVersion } from './copilotVersion.mjs';
 
 const SDK_PACKAGE = '@github/copilot-sdk';
-const SDK_SPEC = `${SDK_PACKAGE}@^1.0.34`;
+const workerPackage = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const SDK_SPEC = `${SDK_PACKAGE}@${workerPackage.optionalDependencies[SDK_PACKAGE]}`;
 const INSTALL_TIMEOUT_MS = 180000;
-const WORKER_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const WORKER_VERSION = workerPackage.version;
 const FAILURE_COOLDOWN_MS = 10 * 60 * 1000;
 const installations = new Map();
 const failures = new Map();

@@ -379,6 +379,7 @@ const SUPER_MASTER_POLICY_DECISIONS = Object.freeze(['allow', 'confirm', 'deny']
 const {
   SUPER_MASTER_REASONING_EFFORTS,
   DEFAULT_SUPER_MASTER_REASONING_EFFORT,
+  sanitizeModelPreflight,
 } = require('./superMasterReasoning');
 
 const LOW_EFFORT_PROMPT_RE = /^(?:(?:你好|在吗|嗨|哈喽|早|晚安|谢谢|收到|好的|ok|okay|hi|hello|ping)[!！。.？?~～\s]*|(?:帮我)?(?:查一下?|看看|看一下?|列出|列出一下|汇总一下?|同步一下?)?(?:全局)?(?:状态|进度|台账|列表|在线|节点|工单|任务|版本|有哪些|怎么样了?)[吗呢?？。.！!\s]*)$/iu;
@@ -1384,6 +1385,10 @@ function validateSuperMasterAskPayload(body = {}) {
   if (!SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
     return { ok: false, status: 400, code: 'INVALID_REASONING_EFFORT', error: 'Invalid Super Master ask reasoningEffort.' };
   }
+  const model = typeof body.model === 'string' ? body.model.trim() : '';
+  if ((body.model != null && typeof body.model !== 'string') || model.length > 129 || /[\0\r\n]/.test(model)) {
+    return { ok: false, status: 400, code: 'INVALID_MODEL', error: 'Invalid Super Master ask model.' };
+  }
   const asyncMode = body.async === true;
   const waitMode = body.waitMode;
   if (waitMode !== undefined && (!asyncMode || !['fast', 'background'].includes(waitMode))) {
@@ -1401,6 +1406,7 @@ function validateSuperMasterAskPayload(body = {}) {
     requiredMcp,
     projectRepo,
     workspaceId,
+    ...(model ? { model } : {}),
     ...(reasoningEffort !== 'auto' && reasoningEffort !== 'adaptive' ? { reasoningEffort } : {}),
     sourceDomain,
     targetDomain,
@@ -1469,10 +1475,17 @@ function normalizeSuperMasterAskResult(result, target) {
   const status = allowed.includes(rawStatus) ? rawStatus : 'failed';
   const error = valid && typeof result.error === 'string' ? result.error.trim().slice(0, 240) : '';
   const emptyAnswer = status === 'ok' && !answer;
+  const modelPreflight = sanitizeModelPreflight(valid ? result.modelPreflight : null);
   return {
     hostId: target.hostId,
     displayName: target.displayName || target.hostId,
     status: emptyAnswer ? 'failed' : status,
+    ...(valid && status === 'failed' && result.failurePhase === 'model_pending'
+      ? { failurePhase: 'model_pending', ...(result.zeroSideEffect === true ? { zeroSideEffect: true } : {}) } : {}),
+    ...(valid && typeof result.selectedModel === 'string' && result.selectedModel ? { selectedModel: result.selectedModel.slice(0, 129) } : {}),
+    ...(valid && typeof result.effectiveModel === 'string' && result.effectiveModel ? { effectiveModel: result.effectiveModel.slice(0, 129) } : {}),
+    ...(valid && result.modelConfirmed === true && typeof result.effectiveModel === 'string' && result.effectiveModel ? { modelConfirmed: true } : {}),
+    ...(modelPreflight ? { modelPreflight } : {}),
     answer,
     sources: valid && Array.isArray(result.sources)
       ? result.sources.filter((s) => typeof s === 'string').map((s) => s.trim().slice(0, 120)).filter(Boolean).slice(0, 10)
@@ -1489,6 +1502,7 @@ function buildCollabRunSummary(run) {
     : [];
   const errorFor = (r) => {
     if (r.status === 'timeout') return '等待截止前未收到有效回执。';
+    if (r.failurePhase === 'model_pending') return '目标未能通过自动角色模型准入。';
     if (run.requiredMcp) {
       if (r.status === 'mcp_unavailable') return sourceMcpFailureMessage(r.mcpStatus);
       if (r.status === 'failed' && sourceFailureReason(r) === 'unknown' && !r.preflightFailure && !r.stages?.dispatch) {
@@ -1558,8 +1572,9 @@ function buildCollabRunSummary(run) {
       displayName: r.displayName || r.hostId,
       status: r.status,
       ...observed(r),
-      ...(r.status === 'failed' && ['readonly_unsupported', 'bounded_version_unsupported'].includes(r.preflightFailure)
+      ...(r.status === 'failed' && ['readonly_unsupported', 'bounded_version_unsupported', 'model_pending'].includes(r.preflightFailure)
         ? { preflightFailure: r.preflightFailure } : {}),
+      ...(r.failurePhase === 'model_pending' ? { failurePhase: r.failurePhase, ...(r.zeroSideEffect === true ? { zeroSideEffect: true } : {}) } : {}),
       ...(run.requiredMcp && !['ok', 'pending', 'running'].includes(r.status)
         ? { failureReason: sourceFailureReason(r) } : {}),
       answer: String(r.answer || '').slice(0, 1200),

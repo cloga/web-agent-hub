@@ -51,7 +51,7 @@ async function fixture(t, adapterType = 'dsh') {
   });
   const store = new MemoryStore();
   resetStoreForTest(store);
-  await store.upsertHost({ hostId: 'home-pc', adapterType, lastSeen: new Date().toISOString() });
+  await store.upsertHost({ hostId: 'home-pc', adapterType, targetModelPreflight: true, lastSeen: new Date().toISOString() });
   await store.createSession({ sessionId: 's', memberId: 'owner', hostId: 'home-pc', agentType: adapterType === 'dsh' ? 'dsh' : 'copilot' });
   return { store, events, destinations };
 }
@@ -66,6 +66,23 @@ test('queue endpoints enforce authentication, session ACL, host rejection and ma
   }
   assert.equal((await handleSessionQueue(request({ body: [] }))).status, 400);
   assert.equal((await handleSessionQueue(request({ body: { prompt: 'a' } }))).status, 400);
+});
+
+test('ordinary Super Master model admission holds on a legacy host without blocking manual exact selection', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  await store.upsertHost({ hostId: 'home-pc', targetModelPreflight: false });
+  const automatic = await handleSubmitTurn(request({ body: { prompt: 'Check the current status', model: 'auto' } }));
+  assert.equal(automatic.status, 202);
+  assert.equal(automatic.jsonBody.dispatchFailure, 'model_pending');
+  assert.equal(await store.getPendingTurn('home-pc', automatic.jsonBody.turnId), null);
+  const receipt = (await store.listMessages('s')).find((m) => m.turnId === automatic.jsonBody.turnId && m.role === 'system');
+  assert.equal(receipt.failurePhase, 'model_pending');
+  assert.equal(receipt.zeroSideEffect, true);
+  const manual = await handleSubmitTurn(request({ body: { prompt: 'Check the current status', model: 'Provider/Exact' } }));
+  const turn = events.find((event) => event.turnId === manual.jsonBody.turnId && event.type === 'turn.start');
+  assert.equal(turn.payload.model, 'Provider/Exact');
+  assert.equal(turn.payload.roleModelIntent, undefined);
 });
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
@@ -104,7 +121,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(starts().length, 2);
 
     await store.upsertHost({
-      hostId: 'researcher', adapterType, lastSeen: new Date().toISOString(),
+      hostId: 'researcher', adapterType, targetModelPreflight: true, lastSeen: new Date().toISOString(),
       workspaceTree: [{ workspaceId: 'fixture', path: '/tmp/wah-research-fixture', git: { repo: 'sample/research' } }],
     });
     const handedOff = await handleCreateWorkOrder(request({ host: 'home-pc', body: {
@@ -207,7 +224,7 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     }
     await store.saveSuperMasterPolicy('owner', { parallelVerification: false });
     await store.upsertHost({
-      hostId: 'researcher', adapterType, lastSeen: new Date().toISOString(),
+      hostId: 'researcher', adapterType, targetModelPreflight: true, lastSeen: new Date().toISOString(),
       workspaceTree: [{ workspaceId: 'fixture', path: root, git: { repo: 'sample/research' } }],
     });
     await store.upsertHost({
@@ -348,6 +365,7 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
       assert.equal(inFlight.followupHook.status, 'registered');
     }
     assert.equal(messages.find((msg) => msg.role === 'assistant' && msg.turnId === b.turnId).reasoningMeta.queueWaitMs, 1000);
+    if (adapterType === 'dsh') await store.upsertHost({ hostId: 'home-pc', targetModelPreflight: false });
     const worker = starts('researcher')[0];
     assert.equal((await finish(worker, 'Research completed with evidence')).status, 201);
     await reconcileAllExpiredRoomBatches(store);

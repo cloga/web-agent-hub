@@ -1943,10 +1943,11 @@ test('createUserPromptMessage includes native DSH ImageBlock when provided', () 
 test('DSH leaves automatic model routing pending before touching an agent', async () => {
   const ctx = createFakeCordisContext();
   ctx.agents = { get: () => assert.fail('an unverified model must not open an agent') };
-  await assert.rejects(createCordisRunner(ctx).runTurn({
-    sessionId: 'target-dsh', prompt: 'Reconcile', roleModelIntent: 'strong',
-    autoWakeModelRouting: true, model: 'fiction-b/spindle',
-  }), { failurePhase: 'model_pending', zeroSideEffect: true });
+  for (const routing of [{ autoWakeModelRouting: true }, { roleModelIntent: 'strong' }]) {
+    await assert.rejects(createCordisRunner(ctx).runTurn({
+      sessionId: 'target-dsh', prompt: 'Reconcile', model: 'fiction-b/spindle', ...routing,
+    }), { failurePhase: 'model_pending', zeroSideEffect: true });
+  }
 });
 
 test('DSH does not send a frozen qualified model until the existing agent accepts selection', async () => {

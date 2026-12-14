@@ -369,7 +369,18 @@ function createQueueService({
             ? { ...prepared.envelope, payload: { ...prepared.envelope.payload, queuePressure: queuePressureSnapshot(latest) } }
             : prepared.envelope;
           const result = await dispatch(store, entry.hostId, envelope, { authorizeDispatch });
-          deliveries.push({ turnId: entry.turnId, sent: Boolean(result?.sent) });
+          deliveries.push({ turnId: entry.turnId, sent: Boolean(result?.sent), pollable: Boolean(result?.pollable),
+            ...(result?.definiteNoSend && !result.pollable ? { dispatchFailure: result.failurePhase } : {}) });
+          if (result?.definiteNoSend && !result.pollable && result.failurePhase === 'model_pending') {
+            const receipt = await store.appendMessage(sessionId, {
+              messageId: sanitizeId(`m_model_hold_${entry.turnId}`),
+              turnId: entry.turnId, role: 'system', status: 'failed',
+              failurePhase: 'model_pending', zeroSideEffect: true,
+              content: 'The target host cannot verify automatic role model requirements before execution.',
+            });
+            await settle(sessionId, [entry.turnId], entry.hostId, { failureRecovery: { receipt }, localNoSend: true });
+            continue;
+          }
         }
         const { session: delivered, result: clearedError } = await store.mutateSession(sessionId, (latest) => {
           if (!latest.queueOutbox?.some((item) => item.turnId === entry.turnId && item.leaseOwner === owner)) return { abort: true };
@@ -693,6 +704,8 @@ function createQueueService({
       return { ...response, jsonBody: {
         ...response.jsonBody,
         realtimeDispatched: sent.size > 0,
+        ...(deliveries.some((d) => d.pollable) ? { durablyDispatched: true } : {}),
+        ...(deliveries.some((d) => d.dispatchFailure === 'model_pending') ? { dispatchFailure: 'model_pending' } : {}),
         ...(response.jsonBody.turns ? { turns: response.jsonBody.turns.map((turn) => ({
           ...turn, realtimeDispatched: sent.has(turn.turnId),
         })) } : {}),
@@ -916,7 +929,7 @@ function createQueueService({
     };
   }
 
-  async function settle(sessionId, turnIds, hostId, { priorOrphanTurnIds = [], failureRecovery = null } = {}) {
+  async function settle(sessionId, turnIds, hostId, { priorOrphanTurnIds = [], failureRecovery = null, localNoSend = false } = {}) {
     const recoveryTurnId = failureRecovery
       ? sanitizeId(failureRecovery.turnId || failureRecovery.receipt?.turnId || turnIds[0])
       : '';
@@ -952,6 +965,10 @@ function createQueueService({
       const outbox = (latest.queueOutbox || []).filter((entry) => entry.hostId !== hostId || !completed.has(entry.turnId));
       const settledChanged = changed || outbox.length !== (latest.queueOutbox || []).length;
       const basePatch = settledChanged ? { queueActiveTurns: active, queueOutbox: outbox } : {};
+      if (localNoSend && latest.superMasterActiveTurns?.[parentTurnId]) {
+        const { [parentTurnId]: abandoned, ...remaining } = latest.superMasterActiveTurns;
+        basePatch.superMasterActiveTurns = remaining;
+      }
       const recoveryPlan = wantsRecovery ? buildFailureRecoveryPlan(latest, {
         safeTurnId: recoveryTurnId,
         receipt: failureRecovery.receipt,

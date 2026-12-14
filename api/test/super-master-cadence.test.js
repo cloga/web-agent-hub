@@ -26,7 +26,7 @@ async function fixture() {
 async function healthyHost(store, hostId, memberId) {
   await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: [memberId] });
   await store.upsertHost({
-    hostId, adapterType: 'copilot-cli', version: '99.0.0',
+    hostId, adapterType: 'copilot-cli', version: '99.0.0', targetModelPreflight: true,
     controlPlane: { sdkAvailable: true, readonlyCapable: true, autoUpdateEnabled: true },
     workspaceTree: [{ workspaceId: 'ws', path: 'C:\\work\\repo', git: { repo: 'org/repo', pushHealth: 'ok' } }],
   });

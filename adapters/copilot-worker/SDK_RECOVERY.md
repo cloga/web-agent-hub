@@ -61,7 +61,7 @@ the shared bridge's telemetry allowlist predates SDK capability fields; other
 requests and the DSH bridge are unchanged.
 Only when no usable bundled SDK exists and all user-managed
 candidate package directories are absent does npm install
-`@github/copilot-sdk@^1.0.34` into `<runtimeDir>/sdk-deps`; it never installs into
+`@github/copilot-sdk@1.0.34` into `<runtimeDir>/sdk-deps`; it never installs into
 the release tree or a live CLI profile. An incomplete managed SDK cache can be
 repaired; broken user-managed candidates still produce explicit errors.
 No credentials are provisioned.

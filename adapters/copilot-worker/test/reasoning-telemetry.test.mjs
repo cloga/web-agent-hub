@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
+import path from 'node:path';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createCopilotRunner } from '../src/runner.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { selectRoleModel } from '../../shared/policy.mjs';
@@ -42,7 +44,7 @@ test('role model routing is invariant to unrelated target catalogs, opaque renam
   }
 });
 
-test('a stable SDK model catalog does not authorize dispatch without an assembled-turn budget', async () => {
+test('a global SDK model catalog cannot authorize a session-scoped turn', async () => {
   const pinned = 'fiction-a/quartz';
   let sends = 0;
   const runner = createCopilotRunner({
@@ -63,6 +65,160 @@ test('a stable SDK model catalog does not authorize dispatch without an assemble
     strictModelObservation: true, member: { role: 'owner' }, executionMode: 'readonly',
   }), { code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'model_pending', zeroSideEffect: true });
   assert.equal(sends, 0);
+});
+
+function routingFixture(t, { mutate = () => {}, gated = false } = {}) {
+  const account = { kind: 'activeAccount', account: { host: 'https://github.com', login: 'test-user', kind: 'github', accountId: 'account-a' } };
+  const model = eligibleModel('quartz');
+  model.provider = { id: 'fixture-provider' };
+  model.capabilities.limits = { max_prompt_tokens: 64000, max_context_window_tokens: 65000, max_output_tokens: 1000 };
+  const modelState = { modelId: model.id, providerId: model.provider.id, reasoningEffort: 'xhigh' };
+  const state = {
+    account, model, modelState, selected: [], sends: [], input: [], accountReads: 0,
+    started: Promise.withResolvers(), complete: Promise.withResolvers(), responseOrigin: 'current-message',
+  };
+  const runner = createCopilotRunner({
+    sessionMapPath: '',
+    logger: { log() {}, warn() {}, error() {} },
+    sdkLoader: async () => ({
+      CopilotClient: class {
+        async start() {}
+        async getAuthStatus() { return { isAuthenticated: true, host: 'https://github.com', login: 'test-user' }; }
+        async createSession(opts) {
+          state.input.push(opts);
+          let notify;
+          const session = {
+            sessionId: 'preflight-session',
+            rpc: {
+              accounts: { get: async (req) => {
+                assert.deepEqual(req, { query: { kind: 'activeAccount' } });
+                state.accountReads++;
+                return state.account;
+              } },
+              model: {
+                list: async (req) => {
+                  assert.deepEqual(req, { skipCache: true });
+                  return { list: [state.model, ...(state.otherModels || [])] };
+                },
+                switchTo: async (req) => {
+                  state.selected.push(req);
+                  return { modelState: state.modelState };
+                },
+                getCurrent: async () => state.modelState,
+              },
+            },
+            on(listener) { notify = listener; return () => {}; },
+            async send({ prompt }) { state.sends.push(prompt); },
+            async sendAndWait({ prompt, clientTurnId }) {
+              state.sends.push(prompt);
+              state.started.resolve();
+              if (gated) await state.complete.promise;
+              notify({ type: 'user.message', data: { clientTurnId, messageId: 'current-message' } });
+              notify({ type: 'assistant.message', agentId: 'child', data: { model: 'quartz', providerId: 'other-provider', originatingMessageId: 'current-message' } });
+              return { type: 'assistant.message', data: {
+                model: 'quartz', providerId: 'fixture-provider', originatingMessageId: state.responseOrigin,
+              } };
+            },
+          };
+          mutate(state, session);
+          return session;
+        }
+      },
+    }),
+  });
+  t.after(() => runner.stop());
+  const ctx = {
+    sessionId: 'preflight-turn', turnId: 'logical-1', prompt: 'Reconcile',
+    roleModelIntent: 'strong', model: 'fixture-provider/quartz',
+    member: { role: 'owner' }, executionMode: 'readonly',
+  };
+  return { ctx, runner, state };
+}
+
+test('Plan A dispatches a qualified role model and reports soft, distinct execution evidence', async (t) => {
+  const { ctx, runner, state } = routingFixture(t);
+  const result = await runner.runTurn({ ...ctx, model: 'auto' });
+  assert.deepEqual(state.sends, ['Reconcile']);
+  assert.deepEqual(state.selected, [{ modelId: 'quartz', providerId: 'fixture-provider', reasoningEffort: 'xhigh', requireAvailable: true }]);
+  assert.ok(state.accountReads >= 2);
+  assert.ok(state.input[0].sessionLimits.maxAiCredits > 0);
+  assert.equal(result.selectedModel, 'fixture-provider/quartz');
+  assert.equal(result.effectiveModel, 'fixture-provider/quartz');
+  assert.equal(result.modelConfirmed, true);
+  assert.equal(result.modelPreflight.kind, 'soft');
+  assert.equal(result.modelPreflight.referenceMultiplier, 0);
+  assert.ok(result.modelPreflight.estimatedPromptTokens < result.modelPreflight.promptTokenLimit);
+});
+
+test('Plan A qualifies a unique bare catalog ID but does not confirm a response from another turn', async (t) => {
+  const { ctx, runner } = routingFixture(t, { mutate: (state) => { state.responseOrigin = 'previous-message'; } });
+  const result = await runner.runTurn({ ...ctx, model: 'quartz' });
+  assert.equal(result.selectedModel, 'fixture-provider/quartz');
+  assert.equal(result.effectiveModel, undefined);
+  assert.equal(result.modelConfirmed, false);
+});
+
+test('the materialized attachment contributes its actual size to the Plan A budget', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'copilot-attachment-preflight-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'fixture.txt');
+  await writeFile(file, Buffer.alloc(64000));
+  const { ctx, runner, state } = routingFixture(t);
+  await assert.rejects(runner.runTurn({
+    ...ctx, attachments: [{ localPath: file, filename: 'fixture.txt', size: 1 }],
+  }), { failurePhase: 'model_pending', zeroSideEffect: true });
+  assert.deepEqual(state.sends, []);
+});
+
+test('Plan A refuses missing or switched account, withdrawn or costly models, insufficient capacity or reasoning', async (t) => {
+  const cases = [
+    ['missing account', {}, (s) => { s.account = { kind: 'activeAccount' }; }],
+    ['account mismatch', {}, (s) => { s.account.account.login = 'wrong-user'; }],
+    ['account changes during refresh', {}, (s, session) => {
+      const { list } = session.rpc.model;
+      session.rpc.model.list = (request) => {
+        s.account.account.accountId = 'account-b';
+        return list(request);
+      };
+    }],
+    ['provider lock mismatch', { model: 'other-provider/quartz' }],
+    ['ambiguous bare lock', { model: 'quartz' }, (s) => {
+      s.otherModels = [{ ...s.model, provider: { id: 'other-provider' } }];
+    }],
+    ['withdrawn', {}, (s) => { s.model.policy.state = 'disabled'; }],
+    ['reference multiplier', {}, (s) => { s.model.billing.multiplier = 1; }],
+    ['future prompt too large', { prompt: 'a'.repeat(65000) }],
+    ['system context too large', { systemPrompt: 'x'.repeat(65000) }],
+    ['missing attachment', { attachments: [{ localPath: 'no-such-preflight-file.txt' }] }],
+    ['below hard floor', { reasoningEffort: 'high' }],
+    ['applied effort mismatch', {}, (s) => { s.modelState.reasoningEffort = 'high'; }],
+    ['old SDK runtime', {}, (_s, session) => { delete session.rpc.accounts; }],
+  ];
+  for (const [name, overrides, mutate] of cases) await t.test(name, async (subtest) => {
+    const { ctx, runner, state } = routingFixture(subtest, { mutate });
+    await assert.rejects(runner.runTurn({ ...ctx, ...overrides }), {
+      code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'model_pending', zeroSideEffect: true,
+    });
+    assert.deepEqual(state.sends, []);
+  });
+});
+
+test('steering an admitted turn rechecks the exact model and account before sending', { timeout: 5000 }, async (t) => {
+  const { ctx, runner, state } = routingFixture(t, { gated: true });
+  const running = runner.runTurn(ctx);
+  try {
+    await Promise.race([state.started.promise, running]);
+    assert.equal(await runner.steer(ctx.sessionId, { prompt: 'Allowed', turnId: ctx.turnId }), true);
+    state.model.billing.multiplier = 1;
+    assert.equal(await runner.steer(ctx.sessionId, { prompt: 'Price changed', turnId: ctx.turnId }), false);
+    state.model.billing.multiplier = 0;
+    state.account.account.accountId = 'account-b';
+    assert.equal(await runner.steer(ctx.sessionId, { prompt: 'Wrong account', turnId: ctx.turnId }), false);
+  } finally {
+    state.complete.resolve();
+    await running;
+  }
+  assert.deepEqual(state.sends, ['Reconcile', 'Allowed']);
 });
 
 test('SDK refuses steer before explicit turn admission and allows it once the prompt is sent', { timeout: 5000 }, async () => {
@@ -231,6 +387,10 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   const persisted = [];
   const published = [];
   let dispatchedWorkOrderBody = null;
+  const modelPreflight = {
+    kind: 'soft', estimatedPromptTokens: 11000, promptTokenLimit: 16000,
+    referenceMultiplier: 0, maxAiCredits: 1, reasoningEffort: 'high',
+  };
 
   const fakeFetch = async (url, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : null;
@@ -257,7 +417,10 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   };
 
   const runner = {
-    async runTurn({ hubTools = [], onDelta, onTool }) {
+    async runTurn({ hubTools = [], onDelta, onTool, model, roleModelIntent, strictModelObservation }) {
+      assert.equal(model, 'auto');
+      assert.equal(roleModelIntent, 'routine');
+      assert.equal(strictModelObservation, true);
       const askTool = hubTools.find((t) => t.name === 'ask_agents');
       const dispatchTool = hubTools.find((t) => t.name === 'dispatch_task');
       assert.ok(dispatchTool.parameters.properties.reasoningEffort, 'dispatch_task schema should expose reasoningEffort');
@@ -273,6 +436,10 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
       onDelta('已完成派单。');
       return {
         text: '已完成派单。',
+        selectedModel: 'fixture-provider/quartz',
+        effectiveModel: 'fixture-provider/spindle',
+        modelConfirmed: true,
+        modelPreflight,
         telemetry: {
           ttftMs: 420,
           durationMs: 1500,
@@ -305,6 +472,8 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
     payload: {
       prompt: 'SECRET_USER_PROMPT',
       isSuperMaster: true,
+      roleModelIntent: 'routine',
+      model: 'auto',
       localEditPolicy: 'orchestrate_only',
       reasoningEffort: 'high',
       sourceMessageId: 'u-1',
@@ -330,4 +499,10 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   assert.ok(doneEvt?.payload?.turnTelemetry, 'turn.done must include turnTelemetry');
   assert.equal(doneEvt.payload.totalCount, persisted[0].toolCallCount);
   assert.equal(doneEvt.payload.turnTelemetry.delegatedMaxEffort, 'xhigh');
+  for (const receipt of [persisted[0], doneEvt.payload]) {
+    assert.equal(receipt.requestedModel, 'auto');
+    assert.equal(receipt.selectedModel, 'fixture-provider/quartz');
+    assert.equal(receipt.effectiveModel, 'fixture-provider/spindle');
+    assert.deepEqual(receipt.modelPreflight, modelPreflight);
+  }
 });

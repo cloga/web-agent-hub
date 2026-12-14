@@ -164,6 +164,7 @@ test('handleSuperMasterAsk routes projectRepo/workspaceId, allows built-in githu
   });
   await store.upsertHost({
     hostId: 'host-copilot-match',
+    targetModelPreflight: true,
     displayName: 'Copilot Match',
     adapterType: 'copilot-cli',
     lastSeenAt: nowIso,
@@ -210,6 +211,7 @@ test('handleSuperMasterAsk routes projectRepo/workspaceId, allows built-in githu
   });
   await store.upsertHost({
     hostId: 'host-copilot-ambig',
+    targetModelPreflight: true,
     displayName: 'Copilot Ambiguous',
     adapterType: 'copilot-cli',
     lastSeenAt: nowIso,
