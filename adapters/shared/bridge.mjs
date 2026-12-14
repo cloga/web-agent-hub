@@ -4526,6 +4526,7 @@ export class WebAgentHubBridge {
         attachments: outputAttachments,
         durationMs,
         ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),
+        ...(toolTrace.traceIncomplete ? {} : { toolCallCount: toolTrace.totalCount }),
         turnTelemetry,
         ...(confirmedReadMessageIds.length > 0 ? { readMessageIds: confirmedReadMessageIds } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
