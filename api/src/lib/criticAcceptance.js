@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { readInternalDesignReview } = require('./superMaster');
+const { latestDeliveryAppend } = require('./workOrders');
 
 const MAX_PROGRESS_CHECKPOINTS = 5;
 const DEFAULT_BACKGROUND_WAIT_MAX_MS = 30 * 60 * 1000;
@@ -512,6 +514,38 @@ function evaluateTrustedCriticEvidenceReuse({
   };
 }
 
+function deliveryBlockedText(workOrder) {
+  const latestAppend = latestDeliveryAppend(workOrder?.appends);
+  const nodes = Object.values(workOrder?.nodes || {});
+  return String(
+    (latestAppend && (latestAppend.resultPreview || latestAppend.error))
+    || nodes.map((n) => n?.latestAppendPreview || n?.resultPreview || n?.error || '').join('\n')
+    || workOrder?.resultPreview || workOrder?.summary || '',
+  ).slice(0, 12000);
+}
+
+// Route a blocked delivery to isolated verification ONLY when parallelVerification is active,
+// the single bounded pivot is unspent, and a persisted prior isolated-verifier rejection
+// already established the same internal_design_bottleneck key (never prose-only self-claims).
+function isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy } = {}) {
+  if (!workOrder || typeof workOrder !== 'object' || !policy?.parallelVerification) return false;
+  if (workOrder.stoppedAt || workOrder.supersededBy || workOrder.pendingHumanApproval || workOrder.pendingApproval) {
+    return false;
+  }
+  if (workOrder.boundedPivot?.count || Number(workOrder.verificationAttempts || 0) !== 1) return false;
+  const latestAppend = latestDeliveryAppend(workOrder.appends);
+  const isBlocked = workOrder.status === 'blocked' || latestAppend?.status === 'blocked';
+  if (!isBlocked) return false;
+  const prior = (workOrder.verificationHistory || []).at(-1);
+  if (!prior || prior.verdict !== 'rejected' || prior.isolatedVerifier !== true
+    || prior.internalDesignReview?.finding !== 'internal_design_bottleneck'
+    || !prior.internalDesignReview?.design) {
+    return false;
+  }
+  const currentReview = readInternalDesignReview(deliveryBlockedText(workOrder));
+  return Boolean(currentReview && currentReview.design === prior.internalDesignReview.design);
+}
+
 module.exports = {
   MAX_PROGRESS_CHECKPOINTS,
   DEFAULT_BACKGROUND_WAIT_MAX_MS,
@@ -526,4 +560,5 @@ module.exports = {
   evaluateProgressCheckpoint,
   computeCriteriaDigest,
   evaluateTrustedCriticEvidenceReuse,
+  isEligibleIsolatedBottleneckBlockedDelivery,
 };

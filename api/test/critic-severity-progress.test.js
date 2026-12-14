@@ -29,7 +29,9 @@ const {
   evaluateProgressCheckpoint,
   computeCriteriaDigest,
   evaluateTrustedCriticEvidenceReuse,
+  isEligibleIsolatedBottleneckBlockedDelivery,
 } = require('../src/lib/criticAcceptance');
+const { readInternalDesignReview } = require('../src/lib/superMaster');
 
 const SHA_A = '1111111111111111111111111111111111111111';
 const SHA_B = '2222222222222222222222222222222222222222';
@@ -642,4 +644,128 @@ test('integration: bound append in_flight wait does not persist a premature term
   assert.equal(order.appends.at(-1).deliveryPhase, 'has_result');
   assert.equal(order.appends.at(-1).backgroundWait, null);
 });
+
+const BOTTLENECK_EVIDENCE = [
+  `[WORK_ORDER_BLOCKED] Same internal row-capacity bottleneck reproduced at commit ${SHA_A}.`,
+  'reviewFinding: internal_design_bottleneck',
+  'internalDesign: single-table-row-v1',
+  'alternativeArchitecture: Move immutable historical payloads to existing blob storage and atomically CAS only a bounded index pointer.',
+  'losslessBoundary: no_new_cost, external_contracts_preserved, durable_history_preserved, security_privacy_science_preserved, full_tests_and_critic_required',
+].join('\n');
+
+test('integration: blocked internal_design_bottleneck after persisted isolated rejection routes to isolated verifier (never parent) and preserves bounded pivot gates; untrusted/stock/serial stay on triage', async (t) => {
+  const review = readInternalDesignReview(BOTTLENECK_EVIDENCE);
+  assert.ok(review);
+
+  // Case 1: Eligible blocked delivery after 1st persisted isolated-verifier rejection -> routes to isolated verifier -> 2nd isolated verdict claims boundedPivot (1/1)
+  {
+    const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+    await store.saveSuperMasterPolicy('owner', { parallelVerification: true, verificationMode: 'strict' });
+    await store.mutateWorkOrder(smSession.sessionId, workOrder.workOrderId, () => ({
+      patch: {
+        status: 'blocked',
+        verificationStatus: 'pending_delivery',
+        verificationAttempts: 1,
+        boundedPivot: { count: 0 },
+        verificationHistory: [{
+          verdict: 'rejected',
+          isolatedVerifier: true,
+          attempt: 1,
+          evidence: BOTTLENECK_EVIDENCE,
+          internalDesignReview: review,
+        }],
+        nodes: {
+          worker: {
+            hostId: 'worker', displayName: 'Worker', status: 'blocked',
+            turnId: 't_exec_1', execSessionId: execSession.sessionId,
+            resultPreview: BOTTLENECK_EVIDENCE, error: 'internal row capacity bottleneck',
+          },
+        },
+      },
+    }));
+
+    const latest = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+    assert.equal(isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy: { parallelVerification: true } }), true);
+    assert.equal(isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy: { parallelVerification: false } }), false);
+
+    const routed = await sessions.triggerSuperMasterWorkOrderVerification(store, smSession.sessionId, latest);
+    assert.ok(routed?.verifierSession, 'Must route to isolated readonly verifier, not routeTriage or parent');
+    assert.equal(routed.workOrder.verificationStatus, 'verifying');
+    assert.equal(routed.workOrder.triageState, '');
+    assert.equal((await store.listMessages(smSession.sessionId, 20)).length, 0, 'Must stay silent in parent session');
+
+    // Isolated verifier independently validates and submits 2nd rejection with matching internalDesignReview -> claims single boundedPivot
+    const verifyRes = await sessions.handleVerifyWorkOrder(makeReq({
+      headers: { authorization: `Bearer ${HOST_TOKEN}`, 'x-hub-host-id': routed.workOrder.verifierHostId },
+      params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+      body: {
+        superMasterSessionId: routed.verifierSession.sessionId,
+        sourceMessageId: routed.triggerMessageId,
+        verdict: 'rejected',
+        evidence: BOTTLENECK_EVIDENCE,
+      },
+    }));
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.jsonBody.verdict, 'rejected');
+    assert.equal(verifyRes.jsonBody.escalatedByCircuitBreaker, false);
+    assert.equal(verifyRes.jsonBody.workOrder.boundedPivot.count, 1);
+    assert.equal(verifyRes.jsonBody.workOrder.boundedPivot.design, 'single-table-row-v1');
+  }
+
+  // Case 2: Prose-only / stock blocked order WITHOUT prior persisted isolated-verifier rejection stays on routeTriage (never fabricates eligibility)
+  {
+    const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+    await store.saveSuperMasterPolicy('owner', { parallelVerification: true, verificationMode: 'strict' });
+    await store.mutateWorkOrder(smSession.sessionId, workOrder.workOrderId, () => ({
+      patch: {
+        status: 'blocked',
+        verificationStatus: 'pending_delivery',
+        verificationAttempts: 0,
+        verificationHistory: [],
+        nodes: {
+          worker: {
+            hostId: 'worker', displayName: 'Worker', status: 'blocked',
+            turnId: 't_exec_1', execSessionId: execSession.sessionId,
+            resultPreview: BOTTLENECK_EVIDENCE, error: 'self-claimed bottleneck',
+          },
+        },
+      },
+    }));
+    const latest = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+    assert.equal(isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy: { parallelVerification: true } }), false);
+    const routed = await sessions.triggerSuperMasterWorkOrderVerification(store, smSession.sessionId, latest);
+    assert.equal(routed.workOrder.verificationStatus, 'needs_lead_triage');
+    assert.equal(Number(routed.workOrder.verificationAttempts || 0), 0);
+    assert.equal(routed.workOrder.boundedPivot?.count || 0, 0);
+  }
+
+  // Case 3: Serial mode (parallelVerification=false) with blocked bottleneck stays on routeTriage (never lets parent main session sign pivot)
+  {
+    const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+    await store.saveSuperMasterPolicy('owner', { parallelVerification: false, verificationMode: 'strict' });
+    await store.mutateWorkOrder(smSession.sessionId, workOrder.workOrderId, () => ({
+      patch: {
+        status: 'blocked',
+        verificationStatus: 'pending_delivery',
+        verificationAttempts: 1,
+        verificationHistory: [{
+          verdict: 'rejected', isolatedVerifier: true, attempt: 1,
+          evidence: BOTTLENECK_EVIDENCE, internalDesignReview: review,
+        }],
+        nodes: {
+          worker: {
+            hostId: 'worker', displayName: 'Worker', status: 'blocked',
+            turnId: 't_exec_1', execSessionId: execSession.sessionId,
+            resultPreview: BOTTLENECK_EVIDENCE, error: 'internal row capacity bottleneck',
+          },
+        },
+      },
+    }));
+    const latest = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+    const routed = await sessions.triggerSuperMasterWorkOrderVerification(store, smSession.sessionId, latest);
+    assert.equal(routed.workOrder.verificationStatus, 'needs_lead_triage');
+    assert.equal(routed.workOrder.boundedPivot?.count || 0, 0);
+  }
+});
+
 

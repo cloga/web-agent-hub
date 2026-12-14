@@ -63,6 +63,7 @@ const {
   isWorkOrderDeliveryInFlight,
   evaluateCriticSeverity,
   evaluateProgressCheckpoint,
+  isEligibleIsolatedBottleneckBlockedDelivery,
 } = require('./criticAcceptance');
 
 async function loadSuperMasterPolicy(store, member) {
@@ -315,9 +316,11 @@ function createSuperMasterVerificationHandlers({
     const executionFailed = (order) => !['running', 'queued', 'retrying'].includes(order.status)
       && !order.appends?.some((append) => ['running', 'queued'].includes(append.status))
       && (failureStatuses.includes(order.status) || failureStatuses.includes(latestDeliveryAppend(order.appends)?.status));
-    if (executionFailed(workOrder) && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
+    const routeBlockedToIsolatedVerifier = isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy });
+    if (executionFailed(workOrder) && !routeBlockedToIsolatedVerifier && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行未完成，请核查失败节点和工作区。',
-        (latest) => executionFailed(latest) && !latest.pendingHumanApproval && !latest.pendingApproval) };
+        (latest) => executionFailed(latest) && !isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })
+          && !latest.pendingHumanApproval && !latest.pendingApproval) };
     }
     if (policy.parallelVerification) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
