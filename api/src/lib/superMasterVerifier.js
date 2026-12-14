@@ -13,7 +13,7 @@ const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, planLeadTriage, leadTriageFailureKey } = require('./leadTriage');
 const { buildDecisionBrief } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
-const { deliveryAppends, latestDeliveryAppend } = require('./workOrders');
+const { deliveryAppends, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const VERIFIER_BOUNDARY_NOTE = [
@@ -103,13 +103,11 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
 function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot }) {
   const precheck = stage1Precheck || runStage1DeterministicPrecheck(workOrder, { hostSnapshot });
   const config = workOrder.configSnapshot || {};
-  const append = latestDeliveryAppend(workOrder.appends);
+  const appendEvidence = pendingAppendEvidence(workOrder);
   return {
     workOrderId: workOrder.workOrderId, roomId: workOrder.roomId,
     title: workOrder.title || '', objective: String(workOrder.prompt || '').slice(0, 6000),
-    ...(append?.execSessionId && append.content ? {
-      appendRequirement: { appendId: append.appendId, content: append.content.slice(0, 3000) },
-    } : {}),
+    ...(appendEvidence.length ? { appendEvidence } : {}),
     acceptanceCriteria: (workOrder.acceptanceCriteria || []).slice(0, 20).map((criterion) => String(criterion).slice(0, 1000)),
     projectRepo: (config.projectRepo && config.projectRepo.repo) || '',
     baselineCommit: config.baselineCommit || '', baselineRef: config.baselineRef || '',

@@ -1228,7 +1228,7 @@ class MemoryStore {
     const existingSeq = existingIdx >= 0 && Number.isInteger(list[existingIdx].seq) && list[existingIdx].seq > 0
       ? list[existingIdx].seq
       : 0;
-    const explicitSeq = Number.isInteger(Number(message.seq)) && Number(message.seq) > 0
+    const explicitSeq = !insertOnly && Number.isInteger(Number(message.seq)) && Number(message.seq) > 0
       ? Math.floor(Number(message.seq))
       : 0;
     const maxListSeq = list.reduce((mx, m) => Math.max(mx, Number.isInteger(m && m.seq) ? m.seq : 0), 0);
@@ -1298,6 +1298,10 @@ class MemoryStore {
       ...(existingIdx < 0 ? contextPressurePatch(latest, entry) : {}),
     } }));
     return entry;
+  }
+
+  async getInsertedMessage(sessionId, messageId) {
+    return this.getMessage(sessionId, messageId);
   }
 
   async getMessage(sessionId, messageId) {
@@ -2882,7 +2886,7 @@ class AzureStorageStore {
     await this._ensureMessagePageSession(sessionId);
     const createdAt = message.createdAt || new Date().toISOString();
     const messageId = sanitizeId(message.messageId) || `m_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const explicitSeq = Number.isInteger(Number(message.seq)) && Number(message.seq) > 0
+    const explicitSeq = !insertOnly && Number.isInteger(Number(message.seq)) && Number(message.seq) > 0
       ? Math.floor(Number(message.seq))
       : 0;
     let seq = explicitSeq;
@@ -2986,7 +2990,7 @@ class AzureStorageStore {
         if (entity.payloadBlobKey) {
           await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
         }
-        const existing = await this.getMessage(sessionId, messageId);
+        const existing = await this.getInsertedMessage(sessionId, messageId);
         if (!existing) throw error;
         return existing;
       }
@@ -3020,6 +3024,7 @@ class AzureStorageStore {
           const buf = await client.downloadToBuffer();
           return JSON.parse(buf.toString('utf8'));
         }
+
         if (unpacked.json) {
           return JSON.parse(unpacked.json);
         }
@@ -3028,6 +3033,24 @@ class AzureStorageStore {
       }
     }
     return null;
+  }
+
+  async getInsertedMessage(sessionId, messageId) {
+    await this._ensureInit();
+    let entity;
+    try {
+      entity = await this.messagesTable.getEntity(sanitizeId(sessionId), `once_${sanitizeId(messageId)}`);
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+    const payload = unpackMessagePayloadFromTable(entity);
+    if (payload.mode === 'blob' && payload.blobKey) {
+      const buffer = await this.blobContainer.getBlockBlobClient(payload.blobKey).downloadToBuffer();
+      return JSON.parse(buffer.toString('utf8'));
+    }
+    if (!payload.json) throw new Error('Stored insert-only message payload is missing.');
+    return JSON.parse(payload.json);
   }
 
   async listMessages(sessionId, limit = 100) {
