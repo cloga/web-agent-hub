@@ -6,7 +6,7 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.85';
+export const RUNTIME_VERSION = '0.2.86';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -676,7 +676,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, askLifecycle, interactiveWrap }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -866,12 +866,34 @@ export function createCordisRunner(ctx) {
             onTool(`正在调用 ${event.data.name}…`, {
               id: event.data.callId, phase: 'start', name: event.data.name, at: event.time,
             });
+            if (typeof onDeliveryLifecycle === 'function') {
+              if (event.data.deliveryLifecycle && typeof event.data.deliveryLifecycle === 'object') {
+                onDeliveryLifecycle(event.data.deliveryLifecycle);
+              } else if (/(?:subagent|job_|critic|verify)/i.test(String(event.data.name))) {
+                // DSH tool/call exposes generic tool activity, not a delivery-bound job lifecycle.
+                onDeliveryLifecycle({
+                  kind: 'background_job',
+                  ref: String(event.data.callId || event.data.name).slice(0, 120),
+                  status: 'in_progress',
+                  source: {
+                    adapter: 'dsh',
+                    channel: 'tool_activity',
+                    authoritative: false,
+                    deliveryBound: false,
+                    unsupportedReason: 'dsh_tool_activity_not_delivery_bound',
+                  },
+                });
+              }
+            }
           } else if (event.type === 'tool/result') {
             const message = event.data?.message;
             const failed = message?.isError === true || Boolean(event.data?.error);
             onTool(failed ? '工具执行失败，正在调整方案…' : '工具执行完成，正在分析结果…', {
               id: message?.callId, phase: 'finish', at: event.time, success: failed ? false : message ? true : undefined,
             });
+            if (typeof onDeliveryLifecycle === 'function' && event.data?.deliveryLifecycle && typeof event.data.deliveryLifecycle === 'object') {
+              onDeliveryLifecycle(event.data.deliveryLifecycle);
+            }
             if (typeof onMcpStatus === 'function' && event.data) {
               const errText = String(event.data.error || (event.data.result && event.data.result.error) || '');
               if (errText && /\b(401|unauthorized|needs[-_ ]?auth|oauth|token\s+expired|sign[- ]?in\s+required)\b/i.test(errText)) {

@@ -71,6 +71,13 @@ const {
   flushCoalescedFollowupBatches,
   detectAndRedeliverMissedFollowups,
 } = require('./workOrderFollowupBatch');
+const {
+  isWorkOrderDeliveryInFlight,
+  evaluateCriticSeverity,
+  evaluateProgressCheckpoint,
+  validateDeliveryBindingMatch,
+  isEligibleIsolatedBottleneckBlockedDelivery,
+} = require('./criticAcceptance');
 
 async function loadSuperMasterPolicy(store, member) {
   const raw = typeof store.getSuperMasterPolicy === 'function'
@@ -334,9 +341,11 @@ function createSuperMasterVerificationHandlers({
     const executionFailed = (order) => !['running', 'queued', 'retrying'].includes(order.status)
       && !order.appends?.some((append) => ['running', 'queued'].includes(append.status))
       && (failureStatuses.includes(order.status) || failureStatuses.includes(latestDeliveryAppend(order.appends)?.status));
-    if (executionFailed(workOrder) && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
+    const routeBlockedToIsolatedVerifier = isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy });
+    if (executionFailed(workOrder) && !routeBlockedToIsolatedVerifier && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行未完成，请核查失败节点和工作区。',
-        (latest) => executionFailed(latest) && !latest.pendingHumanApproval && !latest.pendingApproval) };
+        (latest) => executionFailed(latest) && !isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })
+          && !latest.pendingHumanApproval && !latest.pendingApproval) };
     }
     if (policy.parallelVerification) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
@@ -351,7 +360,10 @@ function createSuperMasterVerificationHandlers({
           ok: true, actorType: 'host', member, hostId: smSession.hostId,
           delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: smSession.hostId,
         }),
-        preparationGuard: opts.preparationGuard,
+        preparationGuard: routeBlockedToIsolatedVerifier
+          ? (latest, leaseUntil) => isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })
+            && (!opts.preparationGuard || opts.preparationGuard(latest, leaseUntil))
+          : opts.preparationGuard,
       });
     }
     const visited = new Set();
@@ -655,11 +667,11 @@ function createSuperMasterVerificationHandlers({
     }
 
     const rawVerdict = String(body.verdict || '').trim().toLowerCase();
-    if (!['verified', 'rejected', 'escalated'].includes(rawVerdict)) {
+    if (!['verified', 'rejected', 'escalated', 'in_progress'].includes(rawVerdict)) {
       return {
         status: 400,
         jsonBody: {
-          error: 'verdict 必须为 verified、rejected 或 escalated。',
+          error: 'verdict 必须为 verified、rejected、escalated 或 in_progress。',
           code: 'INVALID_VERDICT',
         },
       };
@@ -697,6 +709,141 @@ function createSuperMasterVerificationHandlers({
       || existing.dispatchedBySuperMasterSessionId || existing.ownerKind === 'super_master')
       ? await loadSuperMasterPolicy(store, actor.member)
       : null;
+    const verificationWriteGate = (latest) => {
+      if (isStaleSerialTrigger(latest)) return staleSerialTrigger;
+      if (latest.stoppedAt || latest.verificationStatus === 'stopped') {
+        return { status: 409, code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot be verified.' };
+      }
+      if (latest.supersededBy || latest.verificationStatus === 'superseded') {
+        return { status: 409, code: 'WORK_ORDER_SUPERSEDED', error: 'Verify the replacement delivery, not the superseded timeout.' };
+      }
+      if (actor.actorType === 'host' && !actor.verifierSession
+        && latest.verificationRunId && ['preparing', 'verifying'].includes(latest.verificationStatus)) {
+        return {
+          status: 409, code: 'VERIFICATION_IN_FLIGHT',
+          error: 'The bound isolated verifier already owns this acceptance run.',
+        };
+      }
+      return null;
+    };
+    const staleIsolatedRun = (latest) => actor.verifierSession && (
+      latest.verificationRunId !== actor.verifierSession.verificationRunId
+      || !['preparing', 'verifying'].includes(latest.verificationStatus)
+    ) ? { status: 409, code: 'STALE_VERIFICATION_RUN', error: 'This verification run is no longer active.' } : null;
+
+    const verifyCurrentAcceptanceAuthority = async (latest) => {
+      const freshRoom = typeof store.getSession === 'function' ? await store.getSession(sessionId) : session;
+      if (!freshRoom || !canMemberAccessSession(actor.member, freshRoom)) {
+        return {
+          status: 403,
+          code: 'AUTHORITY_REVOKED',
+          error: '当前会话授权已失效，无法提交正式验收结论。',
+        };
+      }
+      if (actor.actorType === 'host') {
+        const { nodeMap: freshNodeMap } = await loadNodeAndHostMaps(store);
+        const currentNode = freshNodeMap.get(actor.hostId) || null;
+        if (!canMemberAccessAgentNode(actor.member, actor.hostId, currentNode)) {
+          return {
+            status: 403,
+            code: 'AUTHORITY_REVOKED',
+            error: '当前宿主机授权已失效或已变更，无法提交正式验收结论。',
+          };
+        }
+        if (actor.verifierSession) {
+          const freshVerifier = typeof store.getSession === 'function'
+            ? await store.getSession(actor.verifierSession.sessionId)
+            : actor.verifierSession;
+          if (!freshVerifier || freshVerifier.archivedAt
+            || freshVerifier.sessionRole !== VERIFIER_ROLE
+            || freshVerifier.targetWorkOrderId !== latest.workOrderId
+            || freshVerifier.targetWorkOrderRoomId !== sessionId
+            || freshVerifier.hostId !== actor.hostId
+            || (latest.verifierHostId && latest.verifierHostId !== actor.hostId)) {
+            return {
+              status: 403,
+              code: 'AUTHORITY_REVOKED',
+              error: '独立验收会话归属或授权已失效，无法继续写入验收结果。',
+            };
+          }
+        }
+      }
+      return null;
+    };
+
+    const currentDeliveryKeyOf = (order) => {
+      const [batchAttempt, appendCount] = serialDeliveryParts(order);
+      return `${batchAttempt}:${appendCount}`;
+    };
+
+    if (rawVerdict === 'in_progress') {
+      const checkpointRes = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
+        const authorityDenied = await verifyCurrentAcceptanceAuthority(latest);
+        if (authorityDenied) return { abort: true, result: authorityDenied };
+        const denied = verificationWriteGate(latest) || staleIsolatedRun(latest);
+        if (denied) return { abort: true, result: denied };
+        if (['verified', 'escalated'].includes(latest.verificationStatus)) {
+          return { abort: true, result: {
+            status: 409, code: 'WORK_ORDER_VERIFICATION_FINAL', error: 'Finalized verification cannot record progress.',
+          } };
+        }
+        const objectiveEvidence = body.objectiveEvidence || {
+          headSha: body.headSha, runId: body.runId, prNumber: body.prNumber, artifactDigest: body.artifactDigest, repo: body.repo,
+        };
+        const bindingCheck = validateDeliveryBindingMatch({
+          workOrder: latest,
+          body,
+          objectiveEvidence,
+          allowHeadAdvance: true,
+        });
+        if (!bindingCheck.allowed) return { abort: true, result: bindingCheck };
+        const evalRes = evaluateProgressCheckpoint({
+          priorState: latest.progressAwareness || null,
+          eventId: body.eventId,
+          objectiveEvidence,
+          deliveryKey: currentDeliveryKeyOf(latest),
+          verificationRunId: latest.verificationRunId || '',
+          expectedCursor: body.expectedCursor,
+          nowMs: Date.now(),
+        });
+        if (!evalRes.accepted) {
+          return {
+            patch: { progressAwareness: evalRes.state },
+            result: { status: 409, code: evalRes.code, error: evalRes.error, progressAwareness: evalRes.state },
+          };
+        }
+        if (evalRes.isDuplicate) {
+          return { abort: true, result: { status: 200, deduplicated: true, progressAwareness: evalRes.state } };
+        }
+        const nowCheckpointIso = new Date().toISOString();
+        const shouldSupersedeDiagnosticPrecheck = Boolean(
+          latest.verificationPrecheck
+          && latest.verificationPrecheck.passed === false
+          && latest.verificationPrecheck.diagnosticOnly === true
+          && !latest.verificationPrecheck.supersededAt,
+        );
+        return {
+          patch: {
+            progressAwareness: evalRes.state,
+            ...(evalRes.state.lastHeadSha ? { headSha: evalRes.state.lastHeadSha } : {}),
+            ...(shouldSupersedeDiagnosticPrecheck ? {
+              verificationPrecheck: {
+                ...latest.verificationPrecheck,
+                supersededAt: nowCheckpointIso,
+                supersededByEventId: String(body.eventId || ''),
+              },
+            } : {}),
+          },
+          result: { status: 200, deduplicated: false, progressAwareness: evalRes.state },
+        };
+      });
+      const resMeta = checkpointRes.result || { status: 404, code: 'NOT_FOUND', error: '派单记录不存在。' };
+      if (resMeta.status >= 400) return { status: resMeta.status, jsonBody: { code: resMeta.code, error: resMeta.error, progressAwareness: resMeta.progressAwareness } };
+      return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
+        workOrder: checkpointRes.workOrder, verdict: 'in_progress', deduplicated: Boolean(resMeta.deduplicated),
+        progressAwareness: resMeta.progressAwareness, verificationAttempts: Number(checkpointRes.workOrder?.verificationAttempts || 0),
+      } };
+    }
     if (rawVerdict !== 'escalated' && isWorkOrderTimeout(existing) && !existing.supersededBy) {
       const recovery = await wakeLeadOnTerminal(store, sessionId, existing);
       if (recovery?.handled || ['escalated', LEAD_TRIAGE].includes(recovery?.workOrder?.verificationStatus)) {
@@ -708,27 +855,43 @@ function createSuperMasterVerificationHandlers({
     }
     const escalationMeta = normalizeEscalationMeta({ ...body, evidence });
     const nowIso = new Date().toISOString();
+    const evidenceDigest = crypto.createHash('sha256').update(evidence).digest('hex').slice(0, 16);
     const verification = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
-      if (isStaleSerialTrigger(latest)) {
-        return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
+      const verifyEventId = String(body.eventId || '').trim().slice(0, 120);
+      const replayScope = actor.verifierSession?.verificationRunId || latest.verificationRunId || currentDeliveryKeyOf(latest);
+      const autoReplayEligible = rawVerdict === 'rejected' || Boolean(actor.verifierSession);
+      const replayKey = autoReplayEligible ? `${replayScope}:${rawVerdict}:${verifyEventId || evidenceDigest}` : '';
+      if (
+        (verifyEventId && Array.isArray(latest.verificationEventIds) && latest.verificationEventIds.includes(verifyEventId))
+        || (replayKey && Array.isArray(latest.verificationReplayKeys) && latest.verificationReplayKeys.includes(replayKey))
+      ) {
+        return { abort: true, result: { duplicate: true, effectiveVerdict: latest.verificationStatus, nextAttempts: Number(latest.verificationAttempts || 0) } };
       }
-      if (latest.stoppedAt || latest.verificationStatus === 'stopped') {
+      const authorityDenied = await verifyCurrentAcceptanceAuthority(latest);
+      if (authorityDenied) return { abort: true, result: { strictGate: { allowed: false, ...authorityDenied } } };
+      const denied = verificationWriteGate(latest);
+      if (denied) return { abort: true, result: { strictGate: { allowed: false, ...denied } } };
+      if (rawVerdict !== 'escalated' && isWorkOrderDeliveryInFlight(latest)) {
         return { abort: true, result: { strictGate: {
-          allowed: false, status: 409, code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot be verified.',
+          allowed: false, status: 409, code: 'DELIVERY_IN_FLIGHT',
+          error: '交付仍处于受信任的后台等待（in_flight）状态，不触发过早验收且不扣减拒绝预算。',
         } } };
       }
-      if (latest.supersededBy) {
-        return { abort: true, result: { strictGate: {
-          allowed: false, status: 409, code: 'WORK_ORDER_SUPERSEDED', error: 'Verify the replacement delivery, not the superseded timeout.',
-        } } };
-      }
-      if (actor.actorType === 'host' && !actor.verifierSession && superMasterPolicy?.parallelVerification
-        && latest.verificationRunId && ['preparing', 'verifying'].includes(latest.verificationStatus)) {
-        return { abort: true, result: { strictGate: {
-          allowed: false, status: 409, code: 'VERIFICATION_IN_FLIGHT',
-          error: 'The bound isolated verifier already owns this acceptance run.',
-        } } };
-      }
+      const bindingCheck = validateDeliveryBindingMatch({
+        workOrder: latest,
+        body,
+        objectiveEvidence: body.objectiveEvidence || null,
+        allowHeadAdvance: false,
+      });
+      if (!bindingCheck.allowed) return { abort: true, result: { strictGate: bindingCheck } };
+      const severityEval = evaluateCriticSeverity({
+        verdict: rawVerdict,
+        evidence,
+        severity: body.severity,
+        findings: body.findings,
+        workOrder: latest,
+      });
+      if (!severityEval.allowed) return { abort: true, result: { strictGate: severityEval } };
       let directoryEvidence = {};
       if (rawVerdict === 'escalated' && escalationMeta.blockerCategory === 'host_offline_unreachable') {
         directoryEvidence = await listRepositoryEvidence(store, actor.member,
@@ -762,10 +925,8 @@ function createSuperMasterVerificationHandlers({
           },
         };
       }
-      if (actor.verifierSession && (latest.verificationRunId !== actor.verifierSession.verificationRunId
-        || !['preparing', 'verifying'].includes(latest.verificationStatus))) {
-        return { abort: true, result: { strictGate: { allowed: false, status: 409, code: 'STALE_VERIFICATION_RUN', error: 'This verification run is no longer active.' } } };
-      }
+      const staleRun = staleIsolatedRun(latest);
+      if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
       const prevAttempts = Number(latest.verificationAttempts || 0);
       let nextAttempts = prevAttempts;
       let effectiveVerdict = rawVerdict;
@@ -884,6 +1045,11 @@ function createSuperMasterVerificationHandlers({
           escalationMeta: unifiedNeedsL3Approval ? { blockerCategory: 'l3_human_approval' } : null,
           ...routing,
           verifiedAt: nowIso,
+          ...(verifyEventId ? { verificationEventIds: [...(latest.verificationEventIds || []), verifyEventId].slice(-32) } : {}),
+          ...(replayKey ? { verificationReplayKeys: [...(latest.verificationReplayKeys || []), replayKey].slice(-32) } : {}),
+          ...(severityEval.advisoryFindings.length > 0 && effectiveVerdict === 'verified'
+            ? { verificationAdvisoryFindings: severityEval.advisoryFindings }
+            : {}),
           verificationSerialRework: serialTrigger && effectiveVerdict === 'rejected'
             ? { sourceMessageId: serialTrigger.messageId, turnId: latest.verificationSerial.turnId } : null,
           ...(effectiveVerdict === 'verified' && !unifiedNeedsL3Approval ? { acceptedDelivery: verifiedDelivery({
@@ -907,6 +1073,9 @@ function createSuperMasterVerificationHandlers({
             ...(reviewedSha ? { reviewedSha } : {}),
             ...(findingSummary ? { findingCounts: findingSummary.counts } : {}),
             ...(unifiedNeedsL3Approval ? { awaitingL3Approval: true } : {}),
+            ...(latest.headSha || latest.verificationPrecheck?.headSha ? { headSha: latest.headSha || latest.verificationPrecheck.headSha } : {}),
+            ...(severityEval.effectiveSeverity ? { effectiveSeverity: severityEval.effectiveSeverity } : {}),
+            ...(severityEval.advisoryFindings.length > 0 ? { advisoryFindings: severityEval.advisoryFindings } : {}),
             ...(internalDesignReview ? { internalDesignReview } : {}),
             ...(boundedPivot ? { boundedPivot: true } : {}),
           }].slice(-4),

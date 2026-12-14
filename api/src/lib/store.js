@@ -131,6 +131,7 @@ function messageExecutionMeta(message) {
     ...(typeof message.zeroSideEffect === 'boolean' ? { zeroSideEffect: message.zeroSideEffect } : {}),
     ...(recoveryMeta ? { recoveryMeta } : {}),
     ...(executionMode ? { executionMode } : {}),
+    ...(message.workOrderWait === true ? { workOrderWait: true } : {}),
   };
 }
 

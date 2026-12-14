@@ -20,6 +20,7 @@ const {
   latestDeliveryAppend,
   pendingAppendEvidence,
 } = require('./workOrders');
+const { evaluateTrustedCriticEvidenceReuse, isEligibleIsolatedBottleneckBlockedDelivery } = require('./criticAcceptance');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
@@ -128,6 +129,7 @@ function buildVerifierSystemPrompt(policy = null, memoryBlock = '', { verificati
     ...(verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE ? [
       '4. Unified Pre-Merge Single Review (hub_unified_premerge): perform ONE combined independent readonly Critic + DoD review on the PR head SHA before merge (base..headSha, or verified priorReviewedSha..headSha + prior rejection items on rework). Grade concrete findings with P0/P1/P2: any P0/P1 MUST reject; advisory-only P2 neither blocks by itself nor auto-approves. Never merge the PR yourself; upon verified PASS, the Hub triggers deterministic zero-LLM host merge (or routes L3 to the Decision Inbox).',
     ] : []),
+    `${verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE ? '5' : '4'}. Severity & evidence reuse: P0/P1 substantive or gate defects must block (never downgrade explicit requirements or gate failures to P2); pure advisory P2 notes must not hard-block. Reusable trusted Critic evidence is supporting input only (never auto-approve); re-verify uncovered scope, conflicts, or high-risk changes independently.`,
     '',
     '[Lossless Refactor & Bounded Pivot Protocol]',
     LOSSLESS_INTERNAL_REFACTOR_POLICY,
@@ -263,10 +265,15 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   if (structured?.tests?.passed === false) {
     blockers.push('Structured test evidence reports failure.');
   }
+  const latestAppend = latestDeliveryAppend(workOrder.appends);
   const deliveryErrors = [
     workOrder.error,
-    ...Object.values(workOrder.nodes || {}).map((node) => node.error),
-    latestDeliveryAppend(workOrder.appends)?.error,
+    ...Object.entries(workOrder.nodes || {}).flatMap(([hostId, node]) => {
+      const current = latestDeliveryAppend(workOrder.appends,
+        (a) => a.targetHostId === hostId && a.execSessionId === node.execSessionId);
+      return current?.status === 'completed' ? [] : [node.error];
+    }),
+    latestAppend?.error,
   ].filter(Boolean);
   if (deliveryErrors.length) blockers.push(`Delivery reports an error: ${deliveryErrors.join('; ').slice(0, 500)}`);
   if (/\[WORK_ORDER_BLOCKED\]/i.test(text)) blockers.push('Delivery explicitly reports [WORK_ORDER_BLOCKED].');
@@ -284,8 +291,13 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   const structuredSha = normalizeFullSha(structured?.headSha || structured?.commitSha || '');
   const passed = !inFlight && blockers.length === 0;
   const nonTerminalOrderStatus = ['running', 'queued', 'retrying'].includes(workOrder.status);
+  const currentDeliveryKey = `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`;
+  const hasHardGateBlocker = blockers.some((b) => /CI check\b|Structured CI status|Structured test evidence|Delivery reports an error|explicit error or failing test|测试失败|门禁(?:失败|故障)|ACL/i.test(String(b || '')));
   return {
     passed, inFlight, warnings, blockers, detectedAnchors,
+    evaluatedAt: new Date().toISOString(),
+    deliveryKey: currentDeliveryKey,
+    diagnosticOnly: !passed && !hasHardGateBlocker,
     shortCircuitReason: !inFlight && blockers.length ? blockers.join(' ').slice(0, 800) : '',
     headSha: nonTerminalOrderStatus ? ''
       : (structuredSha || text.match(/\b(?:head(?:sha)?|commit)\s*[:=]?\s*([a-f0-9]{40})\b/i)?.[1]
@@ -361,11 +373,25 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
   const config = workOrder.configSnapshot || {};
   const appendEvidence = pendingAppendEvidence(workOrder);
   const reviewScope = resolveIncrementalReviewBaseline(workOrder, precheck.headSha, { isAncestor });
+  const criticEvidenceReuse = workOrder.trustedCriticEvidence
+    ? evaluateTrustedCriticEvidenceReuse({
+      workOrder: { ...workOrder, verificationPrecheck: precheck },
+      candidateEvidence: workOrder.trustedCriticEvidence,
+      currentHeadSha: precheck.headSha,
+      changedFiles: workOrder.changedFiles || precheck.detectedAnchors.files,
+      riskTier: workOrder.riskTier || 'L2',
+    })
+    : null;
   return {
     workOrderId: workOrder.workOrderId, roomId: workOrder.roomId,
     ...(workOrder.verificationStrategy ? { verificationStrategy: workOrder.verificationStrategy } : {}),
     title: workOrder.title || '', objective: String(workOrder.prompt || '').slice(0, 6000),
     ...(appendEvidence.length ? { appendEvidence } : {}),
+    ...(criticEvidenceReuse ? { criticEvidenceReuse } : {}),
+    ...(workOrder.progressAwareness ? { progressAwareness: {
+      count: workOrder.progressAwareness.count, maxCount: workOrder.progressAwareness.maxCount,
+      noProgressCount: workOrder.progressAwareness.noProgressCount,
+    } } : {}),
     acceptanceCriteria: (workOrder.acceptanceCriteria || []).slice(0, 20).map((criterion) => String(criterion).slice(0, 1000)),
     projectRepo: (config.projectRepo && config.projectRepo.repo) || '',
     baselineCommit: config.baselineCommit || '', baselineRef: config.baselineRef || '',
@@ -542,7 +568,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       ? `${latest.workOrderId.slice(0, semanticLimit - 9)}_${crypto.createHash('sha256').update(latest.workOrderId).digest('hex').slice(0, 8)}`
       : latest.workOrderId;
     const runId = recovering ? latest.verificationRunId : sanitizeId(`sm_verify_${semanticId}${suffix}`);
-    if (!offlineExecution && !precheck.passed) {
+    const bypassStage1ForEligibleBottleneck = isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy });
+    if (!offlineExecution && !precheck.passed && !bypassStage1ForEligibleBottleneck) {
       const nextAttempts = Number(latest.verificationAttempts || 0) + 1;
       const evidence = `[Stage-1 Precheck Blocked] ${precheck.shortCircuitReason || precheck.blockers.join(' ')}`.slice(0, 2000);
       const circuitBroken = nextAttempts >= MAX_VERIFICATION_REJECTIONS;
