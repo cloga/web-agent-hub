@@ -44,7 +44,7 @@ export function resolveAzExecutable({ env = process.env, platform = process.plat
 
 export function launchAzureProcess(args, {
   executable = resolveAzExecutable(), env = process.env, platform = process.platform,
-  spawnImpl = spawn, timeoutMs = 8000, onData = null, onEnding = null, captureStdout = true,
+  spawnImpl = spawn, timeoutMs = 8000, deadline, onData = null, onEnding = null, captureStdout = true,
   killImpl = (pid, signal) => process.kill(pid, signal),
   terminationTimeoutMs = 2000, terminationPollMs = 25,
 } = {}) {
@@ -65,8 +65,9 @@ export function launchAzureProcess(args, {
   let output = '';
   let finishProcess;
   let treePending = false;
+  let exited = false;
   const cancel = () => {
-    if (settled || cancelled) return;
+    if (settled || cancelled || exited) return;
     cancelled = true;
     treePending = true;
     if (!Number.isSafeInteger(child?.pid) || child.pid <= (platform === 'win32' ? 0 : 1)) {
@@ -127,14 +128,22 @@ export function launchAzureProcess(args, {
         onData?.(text);
       });
       child.stderr?.on('data', (data) => onData?.(String(data)));
-      if (onEnding) child.once('exit', onEnding);
+      child.once('exit', (code) => {
+        if (settled || treePending) return;
+        exited = true;
+        clearTimeout(timer);
+        onEnding?.();
+        // Stdio may still be open after exit. Don't kill a PID that could be reused.
+        timer = setTimeout(() => finish(code, 'AZURE_TERMINATION_UNCONFIRMED', true), 8000);
+        timer.unref?.();
+      });
       child.on('error', () => { if (!treePending) finish(null, 'AZURE_CLI_UNAVAILABLE'); });
       child.on('close', (code) => { if (!treePending) finish(code); });
       timer = setTimeout(() => {
         timedOut = true;
         onEnding?.();
         cancel();
-      }, timeoutMs);
+      }, deadline === undefined ? timeoutMs : Math.max(0, deadline - Date.now()));
       timer.unref?.();
     } catch { finish(null, 'AZURE_CLI_UNAVAILABLE'); }
   });

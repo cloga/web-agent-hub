@@ -240,7 +240,7 @@ function azureDeliveryFixture(t, adapterType, respond, { lifetime = 60_000, laun
     async fetchImpl(url, init) {
       if (url.endsWith('/auth-status')) {
         const state = JSON.parse(init.body);
-        const call = { state, body: init.body, at: Date.now(), signal: init.signal };
+        const call = { state, body: init.body, at: Date.now(), signal: init.signal, redirect: init.redirect };
         posts.push(call);
         return respond(call, posts);
       }
@@ -346,6 +346,7 @@ for (const [trigger, code, terminal] of [['clean exit', 0, 'succeeded'], ['faile
   test(`Azure status aborts code delivery on ${trigger} before process cleanup`, async (t) => {
     const child = Object.assign(new EventEmitter(), { pid: 1234, stdout: new EventEmitter() });
     const killer = new EventEmitter();
+    let kills = 0;
     const f = azureDeliveryFixture(t, 'copilot', ({ state, signal }) => {
       if (state.status !== 'code_ready') return { ok: true };
       return new Promise((_resolve, reject) => {
@@ -355,16 +356,24 @@ for (const [trigger, code, terminal] of [['clean exit', 0, 'succeeded'], ['faile
       lifetime: 15_400,
       launchFixture: (args, settings) => launchAzureProcess(args, {
         ...settings, executable: { command: 'fake-az' }, platform: 'win32',
-        spawnImpl: (command) => command === 'fake-az' ? child : killer,
+        spawnImpl(command) {
+          if (command !== 'fake-az') { kills++; return killer; }
+          if (trigger === 'timeout') t.mock.timers.tick(100);
+          return child;
+        },
       }),
     });
     await flushAzure();
     child.stdout.emit('data', 'https://microsoft.com/devicelogin enter code FIXTURE1.');
     await flushAzure();
-    if (trigger === 'timeout') await f.tick(400);
-    else child.emit('exit', code);
+    if (trigger === 'timeout') await f.tick(300);
+    else {
+      child.emit('exit', code);
+      await f.tick(401);
+    }
     await flushAzure();
     assert.equal(f.posts[1].signal.aborted, true);
+    assert.equal(kills, trigger === 'timeout' ? 1 : 0);
     assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'code_ready']);
     if (trigger === 'timeout') killer.emit('close', 0);
     else child.emit('close', code);
@@ -400,7 +409,7 @@ test('Azure status caps code delivery at three attempts and cleans up the proces
   assert.equal(f.processes[0].cancels, 1);
 });
 
-for (const status of [400, 401, 403, 404, 409, 501, 'TLS error']) {
+for (const status of [307, 400, 401, 403, 404, 409, 501, 'TLS error']) {
   test(`Azure status does not retry permanent ${status} failures`, async (t) => {
     const f = azureDeliveryFixture(t, 'copilot', () => {
       if (status === 'TLS error') throw new TypeError('Synthetic TLS error', { cause: { code: 'CERT_HAS_EXPIRED' } });
@@ -410,6 +419,7 @@ for (const status of [400, 401, 403, 404, 409, 501, 'TLS error']) {
     await f.tick(1000);
     assert.equal((await f.outcome)?.code, 'AZURE_STATUS_DELIVERY_FAILED');
     assert.equal(f.posts.length, 1);
+    if (status === 307) assert.equal(f.posts[0].redirect, 'manual');
     assert.equal(f.processes.length, 0);
   });
 }

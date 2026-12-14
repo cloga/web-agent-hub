@@ -166,7 +166,7 @@ export async function postAzureStatus(fetchImpl, url, headers, body, { deadline,
       Math.min(8000, remaining));
     let res;
     try {
-      res = await fetchImpl(url, { method: 'POST', headers, body, signal: attemptSignal });
+      res = await fetchImpl(url, { method: 'POST', redirect: 'manual', headers, body, signal: attemptSignal });
       attemptSignal.throwIfAborted();
       if (res?.ok) return;
       if (!RETRYABLE_STATUS.has(res?.status)) break;
@@ -279,8 +279,8 @@ export function createAzureAuthController(options = {}) {
       await report(operation, 'pending');
       await operation.gate;
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
-      const timeToRun = operation.expiresAt - Date.now() - terminalDeliveryReserveMs;
-      if (timeToRun <= 0) { await report(operation, 'timed_out', { error: 'timeout' }); return; }
+      const progressDeadline = operation.expiresAt - terminalDeliveryReserveMs;
+      if (Date.now() >= progressDeadline) { await report(operation, 'timed_out', { error: 'timeout' }); return; }
       if (action === 'login') {
         let buffered = '', codeSent = false;
         const args = ['login', '--use-device-code', '--allow-no-subscriptions', '--output', 'none'];
@@ -288,7 +288,8 @@ export function createAzureAuthController(options = {}) {
         const proc = launch(args, {
           executable: options.executable || (options.launch ? undefined : resolveAzExecutable(options)),
           env: azureChildEnvironment(operation.configDir, options.env),
-          timeoutMs: Math.min(options.loginTimeoutMs ?? 8 * 60 * 1000, timeToRun), captureStdout: false,
+          deadline: Math.min(progressDeadline, Date.now() + (options.loginTimeoutMs ?? 8 * 60 * 1000)),
+          captureStdout: false,
           ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
           ...(options.platform ? { platform: options.platform } : {}),
           onEnding: () => operation.progressDelivery.abort(),
