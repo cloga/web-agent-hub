@@ -478,7 +478,7 @@ export class WebAgentHubBridge {
         drainingSessionIds,
         activeTurnIds,
         version: this.version,
-        askWorkspaceScope: this.runner.supportsAskReadScope === true ? 1 : 0,
+        askWorkspaceScope: this.runner?.supportsAskReadScope === true ? 1 : 0,
         machine: this.machine,
         startedAt: this.startedAt,
         models: Array.isArray(modelsResult) ? modelsResult : [],
@@ -3113,7 +3113,7 @@ export class WebAgentHubBridge {
     const sources = [];
     const answers = [];
     try {
-      if (this.runner.supportsAskReadScope !== true || !Array.isArray(scopes) || !scopes.length
+      if (this.runner?.supportsAskReadScope !== true || !Array.isArray(scopes) || !scopes.length
         || scopes.length > 8 || !payload.member?.memberId || payload.requiredMcp || payload.allowWrite !== false) {
         throw new Error('Read-only workspace scope is not supported by this host.');
       }

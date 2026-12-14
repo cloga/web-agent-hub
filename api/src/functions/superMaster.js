@@ -1218,6 +1218,8 @@ async function handleSuperMasterAsk(request, context = console) {
     const checked = validateSuperMasterAskPayload({ ...body, question: query.question });
     if (!checked.ok) return { status: checked.status, jsonBody: { error: checked.error, code: checked.code } };
   }
+  const workspaceScopeRequired = scoped.queries.length > 0
+    || Boolean(!validated.requiredMcp && (validated.projectRepo || validated.workspaceId));
   const deadline = startedAt + validated.timeoutMs;
 
   const member = auth.member;
@@ -1409,6 +1411,7 @@ async function handleSuperMasterAsk(request, context = console) {
     executionMode: 'readonly',
     allowWrite: false,
     targets: validated.targets,
+    ...(workspaceScopeRequired ? { workspaceScopeRequired: true } : {}),
     ...(scopedTargets.length ? {
       workspaceScopeBindings: Object.fromEntries(scopedTargets.map(({ hostId, workspaceScopes }) =>
         [hostId, workspaceScopes.map(({ workspaceId, fingerprint }) => ({ workspaceId, fingerprint }))])),
@@ -1474,7 +1477,7 @@ async function handleSuperMasterAsk(request, context = console) {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: {
-        ok: pending || !scopedRoutes || latest.results.every((r) => r.status === 'ok'),
+        ok: pending || !workspaceScopeRequired || latest.results.every((r) => r.status === 'ok'),
         pending, runId, run: buildCollabRunSummary(latest), ...(warnings.length ? { warnings } : {}),
       },
     };
@@ -1597,7 +1600,7 @@ async function handleSuperMasterAsk(request, context = console) {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
-      ok: true,
+      ok: !workspaceScopeRequired || summary.okCount === summary.checkedCount,
       run: summary,
       ...(warnings.length ? { warnings } : {}),
     },
@@ -1770,7 +1773,7 @@ async function handleSuperMasterRunGet(request) {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
-      ok: pending || !latest.workspaceScopeBindings || latest.results.every((r) => r.status === 'ok'),
+      ok: pending || !latest.workspaceScopeRequired || latest.results.every((r) => r.status === 'ok'),
       pending, run: buildCollabRunSummary(latest), ...(warnings.length ? { warnings } : {}),
     },
   };
