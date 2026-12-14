@@ -24,8 +24,6 @@ const {
 
 const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
 const FOLLOWUP_REDELIVERY_COOLDOWN_MS = 30 * 60 * 1000;
-const AUTO_WAKE_LOW_RISK_MODEL = 'gemini-4-neon';
-const AUTO_WAKE_HIGH_RISK_MODEL = 'gpt-6.3-astra';
 
 function isUrgentFollowupTrigger(order, hook) {
   if (!order || !hook) return false;
@@ -50,113 +48,27 @@ function classifyFollowupRiskClass(order, hook) {
   return 'low';
 }
 
-function liveEntitledModelsOf(hostRecord) {
-  if (!hostRecord || typeof hostRecord !== 'object') return [];
-  if (hostRecord.modelsSource !== 'live') return [];
-  const list = Array.isArray(hostRecord.models) ? hostRecord.models : [];
-  return [...new Set(list.map((m) => String(m || '').trim()).filter(Boolean))];
-}
-
-function findLiveEntitledModel(liveModels, target) {
-  const clean = String(target || '').trim();
-  if (!clean || !Array.isArray(liveModels) || liveModels.length === 0) return '';
-  const exact = liveModels.find((m) => m === clean);
-  if (exact) return exact;
-  const suffix = `/${clean}`;
-  return liveModels.find((m) => m.endsWith(suffix)) || '';
-}
-
 function resolveAutoWakeModelRouting({
   riskClass = 'low',
   hostRecord = null,
-  candidateHosts = [],
   session = {},
   policy = {},
 } = {}) {
-  const isHighRisk = riskClass === 'high';
-  const liveModels = liveEntitledModelsOf(hostRecord);
-  const lockedModel = String(
+  const requestedModel = String(
     (session?.modelLocked && session?.preferredModel)
     || policy?.lockedAutoWakeModel
+    || (session?.preferredModel !== 'auto' && session?.preferredModel)
     || '',
   ).trim();
-
-  if (lockedModel) {
-    const matchedLocked = findLiveEntitledModel(liveModels, lockedModel);
-    if (matchedLocked) {
-      return {
-        allowed: true,
-        riskClass,
-        requestedModel: lockedModel,
-        confirmedModel: matchedLocked,
-        source: 'explicit_lock',
-        code: 'OK',
-      };
-    }
-    return {
-      allowed: false,
-      riskClass,
-      requestedModel: lockedModel,
-      confirmedModel: '',
-      source: 'explicit_lock',
-      code: liveModels.length ? 'EXPLICIT_MODEL_LOCK_UNENTITLED' : 'MODEL_ENTITLEMENT_UNCONFIRMED',
-      reason: liveModels.length
-        ? `Locked model ${lockedModel} is not in live-entitled models on target host.`
-        : 'Target host has no live-confirmed model entitlement catalog.',
-    };
-  }
-
-  const preferred = isHighRisk ? AUTO_WAKE_HIGH_RISK_MODEL : AUTO_WAKE_LOW_RISK_MODEL;
-  if (!liveModels.length) {
-    return {
-      allowed: false,
-      riskClass,
-      requestedModel: preferred,
-      confirmedModel: '',
-      source: isHighRisk ? 'auto_wake_high_risk' : 'auto_wake_low_risk',
-      code: 'MODEL_ENTITLEMENT_UNCONFIRMED',
-      reason: 'Target host model catalog is missing or static fallback (not live-entitled).',
-    };
-  }
-
-  const matchedPreferred = findLiveEntitledModel(liveModels, preferred);
-  if (matchedPreferred) {
-    return {
-      allowed: true,
-      riskClass,
-      requestedModel: preferred,
-      confirmedModel: matchedPreferred,
-      source: isHighRisk ? 'auto_wake_high_risk' : 'auto_wake_low_risk',
-      code: 'OK',
-    };
-  }
-
-  if (isHighRisk) {
-    const reroute = (Array.isArray(candidateHosts) ? candidateHosts : []).find((candidate) => (
-      candidate?.hostId && candidate.hostId !== hostRecord?.hostId
-      && candidate.online !== false
-      && Boolean(findLiveEntitledModel(liveEntitledModelsOf(candidate), preferred))
-    ));
-    return {
-      allowed: false,
-      riskClass,
-      requestedModel: preferred,
-      confirmedModel: '',
-      source: 'auto_wake_high_risk',
-      code: 'HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE',
-      reason: `High-risk auto-wake requires live-entitled ${preferred}; silent downgrade is prohibited.`,
-      ...(reroute ? { rerouteHostId: reroute.hostId } : {}),
-    };
-  }
-
+  const allowed = hostRecord?.targetModelPreflight === true;
   return {
-    allowed: true,
+    allowed,
     riskClass,
-    requestedModel: preferred,
-    confirmedModel: liveModels[0],
-    source: 'auto_wake_live_fallback',
-    code: 'OK_LIVE_FALLBACK',
-    reason: `Preferred ${preferred} unavailable; using live-entitled ${liveModels[0]}.`,
+    requestedModel,
+    intent: riskClass === 'high' ? 'strong' : 'routine',
+    source: requestedModel ? 'explicit_request' : 'target_preflight',
+    code: allowed ? 'TARGET_PREFLIGHT_REQUIRED' : 'TARGET_PREFLIGHT_UNSUPPORTED',
+    ...(!allowed ? { reason: 'The target host cannot verify model requirements before execution.' } : {}),
   };
 }
 
@@ -244,7 +156,6 @@ async function dispatchBatchBucket({
 
   const allHosts = typeof store.listHosts === 'function' ? await store.listHosts() : [];
   const hostRecord = allHosts.find((h) => h && h.hostId === parent.hostId) || null;
-  const resolvedCandidates = candidateHosts.length > 0 ? candidateHosts : allHosts;
   const highestRisk = authorizedOrders.some((o) => classifyFollowupRiskClass(o, o.followupHook) === 'high') ? 'high' : 'low';
   const contextPreview = await buildRunnerContext(parent);
   if (!contextPreview) return { dispatched: false, count: 0 };
@@ -252,7 +163,6 @@ async function dispatchBatchBucket({
   const modelRouting = resolveAutoWakeModelRouting({
     riskClass: highestRisk,
     hostRecord,
-    candidateHosts: resolvedCandidates,
     session: parent,
     policy: contextPreview.policy || {},
   });
@@ -387,7 +297,6 @@ async function dispatchBatchBucket({
       modelRouting: {
         riskClass: modelRouting.riskClass,
         requestedModel: modelRouting.requestedModel,
-        confirmedModel: modelRouting.confirmedModel,
         source: modelRouting.source,
       },
       quietPolicy,
@@ -409,7 +318,8 @@ async function dispatchBatchBucket({
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...runnerContext,
       ...superMasterRunnerPayload(runner),
-      model: modelRouting.confirmedModel,
+      ...(modelRouting.requestedModel ? { model: modelRouting.requestedModel } : {}),
+      roleModelIntent: modelRouting.intent,
       autoWakeModelRouting: modelRouting,
       workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true,
@@ -636,11 +546,8 @@ async function detectAndRedeliverMissedFollowups({
 module.exports = {
   FOLLOWUP_BATCH_WINDOW_MS,
   FOLLOWUP_REDELIVERY_COOLDOWN_MS,
-  AUTO_WAKE_LOW_RISK_MODEL,
-  AUTO_WAKE_HIGH_RISK_MODEL,
   isUrgentFollowupTrigger,
   classifyFollowupRiskClass,
-  liveEntitledModelsOf,
   resolveAutoWakeModelRouting,
   computeFollowupQuietNotificationPolicy,
   batchScopeKeyOf,

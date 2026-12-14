@@ -82,8 +82,7 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
       adapterType: 'dsh',
       online: true,
       lastSeenAt: nowIso,
-      models: ['google/gemini-4-neon', 'openai/gpt-6.3-astra'],
-      modelsSource: 'live',
+      targetModelPreflight: true,
       capabilities: { github: true, scopedTools: true },
       workspaceTree: [{ workspaceId: 'ws_syn', title: 'syn', path: '/tmp/syn', git: { repo: 'cloga/synthetic-repo', pushHealth: 'healthy', canCreatePr: true, canGitPush: true } }],
     });
