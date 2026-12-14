@@ -7,6 +7,8 @@ const isHandoffTool = (name) => name === 'dispatch_task' || name === 'manage_tas
 const hasGoal = (spec) => typeof spec?.nextGoal === 'string' && spec.nextGoal.trim().length > 0;
 const receiptId = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:-]{1,128}$/.test(value) ? value : '';
 const LIVE_FOLLOWUP_STATES = new Set(['registered', 'wake_pending', 'enqueued', 'received']);
+const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed', '已处置']]);
+const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
 
 export function createInteractiveWrap({ turnId, signal, onRequest }) {
   let timer;
@@ -17,9 +19,20 @@ export function createInteractiveWrap({ turnId, signal, onRequest }) {
   let dispatched = false;
   let registered = false;
   let finalHandoffStarted = false;
-  let handoffStatus = '';
+  let pendingHandoffs = 0;
+  let unconfirmedHandoff = false;
+  let finalStatus;
+  const receipts = new Map();
+  const closedReceipts = new Map();
+
+  const summarizeHandoffs = () => [
+    ...Array.from(receipts.keys(), (id) => `持久跟进${closedReceipts.get(id) || '已登记'}（回执：${id}）。`),
+    (pendingHandoffs || unconfirmedHandoff) ? UNCONFIRMED_HANDOFF : '',
+  ].filter(Boolean).join('\n\n');
 
   const stop = () => {
+    if (stopped) return;
+    finalStatus = summarizeHandoffs();
     stopped = true;
     clearTimeout(timer);
     signal.removeEventListener('abort', stop);
@@ -49,7 +62,7 @@ export function createInteractiveWrap({ turnId, signal, onRequest }) {
       if (requested && !stopped && !(registeredHubTool && isHandoffTool(name))) return WRAP_INSTRUCTION;
     },
     get requested() { return requested; },
-    get handoffStatus() { return requested ? handoffStatus : ''; },
+    get handoffStatus() { return finalStatus ?? summarizeHandoffs(); },
     wrapTool(spec) {
       const { name, execute } = spec;
       return {
@@ -57,8 +70,10 @@ export function createInteractiveWrap({ turnId, signal, onRequest }) {
         async execute(args = {}) {
           if (!timer || stopped || signal.aborted) throw new Error('This interactive turn is no longer active.');
           const dispatch = name === 'dispatch_task';
-          const registration = name === 'manage_task_followup' && args.action === 'register';
+          const action = name === 'manage_task_followup' ? String(args.action || '').trim().toLowerCase() : '';
+          const registration = action === 'register';
           const handoff = (dispatch && hasGoal(args.followup)) || (registration && hasGoal(args));
+          const handoffWrite = handoff || ((dispatch || registration) && args.wakeOnTerminal === true);
           if (requested) {
             const allowed = handoff && !inFlight && !finalHandoffStarted
               && (dispatch
@@ -71,27 +86,45 @@ export function createInteractiveWrap({ turnId, signal, onRequest }) {
           dispatched ||= dispatch;
           registered ||= registration;
           inFlight++;
+          if (handoffWrite) pendingHandoffs++;
           let result;
           try {
             result = await execute(args);
           } finally {
             inFlight--;
-            if (handoff && !stopped) {
+            if (!stopped) {
               const order = result?.workOrder;
-              const hook = order?.followupHook;
-              const receipt = result?.receipt;
-              const id = result?.ok === true && (dispatch
-                ? receiptId(order?.workOrderId) && LIVE_FOLLOWUP_STATES.has(hook?.status) && receiptId(hook.followupId)
-                : receipt?.persisted === true && receipt.registered === true && receiptId(receipt.followupId));
-              handoffStatus = id
-                ? `持久跟进已登记（回执：${id}）。`
-                : '未确认持久交接回执；不会自动重派或重试登记。';
+              const hook = order?.followupHook || result?.followup;
+              const closed = CLOSED_FOLLOWUP_LABELS.get(hook?.status);
+              const closedId = receiptId(hook?.followupId);
+              if (result?.ok === true && closed && closedId) closedReceipts.set(closedId, closed);
+              if (handoffWrite) {
+                pendingHandoffs--;
+                const receipt = result?.receipt;
+                const id = result?.ok === true && (dispatch
+                  ? receiptId(order?.workOrderId) && LIVE_FOLLOWUP_STATES.has(hook?.status) && receiptId(hook.followupId)
+                  : receipt?.persisted === true && receipt.registered === true
+                    && LIVE_FOLLOWUP_STATES.has(receipt.status) && receiptId(receipt.followupId));
+                if (id) {
+                  const workOrderId = order?.workOrderId || receipt?.workOrderId || args.workOrderId;
+                  if (registration && args.replace && workOrderId) {
+                    for (const [previous, target] of receipts) {
+                      if (target === workOrderId && previous !== id && !closedReceipts.has(previous)) {
+                        closedReceipts.set(previous, '已替换');
+                      }
+                    }
+                  }
+                  receipts.set(id, workOrderId);
+                } else {
+                  unconfirmedHandoff = true;
+                }
+              }
             }
           }
           const notice = takeNotice();
           if (!notice) return result;
           const text = typeof result === 'string' ? result : JSON.stringify(result);
-          return [text, handoff ? handoffStatus : '', notice].filter(Boolean).join('\n\n');
+          return [text, handoffWrite ? summarizeHandoffs() : '', notice].filter(Boolean).join('\n\n');
         },
       };
     },

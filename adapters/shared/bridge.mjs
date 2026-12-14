@@ -57,6 +57,11 @@ export function buildPeerMessagePrompt({ fromSessionId = '', fromSessionTitle = 
   ].join('\n');
 }
 
+function isInteractiveSuperMaster(payload) {
+  return payload?.turnProfile === 'super_master_interactive' && payload.isSuperMaster && payload.sourceMessageId
+    && (!payload.sessionRole || payload.sessionRole === 'super_master') && !payload.isPeerMessage;
+}
+
 export function resolveTurnQueueKey(sessionId, participantId) {
   const pid = participantId ? String(participantId).trim().slice(0, 80) : '';
   return pid ? `${sessionId}#p:${pid}` : sessionId;
@@ -1930,7 +1935,7 @@ export class WebAgentHubBridge {
         const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
         const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
         const running = this.activeSessionTurns.get(queueKey);
-        if (running && deliveryMode === 'steer') {
+        if (running && deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
           const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, env.sessionId, env.turnId);
           if (this.activeSessionTurns.get(queueKey) !== running) return;
           const steerPrompt = annotateGitHubPrompt(annotateAzurePrompt(String((env.payload && env.payload.prompt) || '').trim(), env.payload?.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
@@ -2103,7 +2108,8 @@ export class WebAgentHubBridge {
       }
 
       if (running) {
-        if (deliveryMode === 'steer') {
+        // Neither runner guarantees same-turn delivery for these prompts.
+        if (deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
           const originalRunning = running;
           const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, sid, env.turnId);
           running = this.activeSessionTurns.get(queueKey);
@@ -4540,9 +4546,7 @@ export class WebAgentHubBridge {
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
-      if (payload.turnProfile === 'super_master_interactive' && isSuperMasterTurn && payload.sourceMessageId
-        && (!payload.sessionRole || payload.sessionRole === 'super_master')
-        && !payload.isPeerMessage) {
+      if (isInteractiveSuperMaster(payload)) {
         interactiveWrap = createInteractiveWrap({
           turnId, signal: abortController.signal, onRequest: emitTool,
         });

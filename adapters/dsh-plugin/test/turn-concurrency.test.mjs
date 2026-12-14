@@ -256,7 +256,7 @@ test('both adapters report objective heartbeat counters without an artificial li
   }
 });
 
-function interactiveRunner(adapterType, started) {
+function interactiveRunner(adapterType, started, onCancel = () => assert.fail('Budget must not cancel the DSH agent')) {
   if (adapterType === 'copilot-cli') {
     return createCopilotRunner({
       engine: 'sdk', copilotBin: 'copilot', sessionMapPath: '', skillDirectories: [],
@@ -298,19 +298,31 @@ function interactiveRunner(adapterType, started) {
   };
   let idle;
   let turnNumber = 0;
+  const pending = new Set(['unrelated']);
   const agent = {
     ctx: { tools }, session: { id: 'native' },
+    inbox: { remove: (id) => pending.delete(id) },
     followup(message) {
       const { content } = message;
       const turn = ++turnNumber;
       const sessionEvent = (type, data) => emit('session/event', agent.session, { type, data });
       const stream = (frame) => emit('agent/assistant-stream', { agent, frame });
+      let claimed = false;
+      const claim = () => {
+        if (claimed) return;
+        claimed = true;
+        sessionEvent('turn/start', { turn });
+        pending.delete(message.id);
+        emit('agent/inbox/claimed', { agent, message, turn });
+      };
+      pending.add(message.id);
       idle = new Promise((resolve) => started({
         prompt: content[0].text, instructions: content[0].text,
         tool: (name) => registry.get(name).execute,
         deny: (name) => [...guards].map((guard) => guard({ name })).find(Boolean),
+        claim,
         admit() {
-          sessionEvent('turn/start', { turn });
+          claim();
           sessionEvent('user/message', message);
           stream({ type: 'start', turn, attemptId: `here-${turn}` });
           stream({ type: 'chunk', attemptId: `other-${turn}`, chunk: { type: 'text-delta', text: 'STALE' } });
@@ -320,10 +332,16 @@ function interactiveRunner(adapterType, started) {
           sessionEvent('turn/end', { turn, reason: { kind: 'completed' } });
           resolve();
         },
+        failUnadmitted(kind) {
+          pending.add(message.id);
+          sessionEvent('turn/end', { turn, reason: { kind } });
+          resolve();
+          return [...pending];
+        },
       }));
     },
     whenIdle: () => idle,
-    cancel: () => assert.fail('Budget must not cancel the DSH agent'),
+    cancel: onCancel,
   };
   return createCordisRunner({
     on(name, listener) {
@@ -400,7 +418,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(a.boundary?.(), undefined, 'no wrap context while an atomic tool is in flight');
     assert.equal(h.events.some((e) => /^turn\.(done|error)$/.test(e.type)), false);
     await h.start('B', '', payload);
-    await h.start('C', '', payload);
+    await h.start('C', '', { ...payload, deliveryMode: 'steer' });
     assert.equal(starts.length, 1);
     receipt({ workOrder: { workOrderId: 'wo_background', followupHook: { followupId: 'fu_A', status: 'registered' } } });
     assert.match(await handoff, /fu_A/);
@@ -419,6 +437,10 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     starts[1].finish();
     await until(() => starts.length === 3);
     starts[2].admit?.();
+    t.mock.timers.tick(149999);
+    assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A']);
+    t.mock.timers.tick(1);
+    assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A', 'C']);
     starts[2].finish();
     await until(() => !h.bridge.hasActiveWork());
     completeBackground();
@@ -429,40 +451,75 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   });
 }
 
-test('a runtime failure after soft wrap preserves the unconfirmed handoff status', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  let context;
-  let finish;
-  const saves = [];
-  const h = harness(t, 'dsh', {
-    runner: {
-      async runTurn(ctx) {
-        context = ctx;
-        ctx.interactiveWrap.start();
-        await new Promise((resolve) => { finish = resolve; });
-        throw new Error('Synthetic runtime failure');
+for (const cancel of [false, true]) {
+  test(`DSH removes a claimed prompt returned after ${cancel ? 'explicit cancellation' : 'pre-admission failure'}`, async (t) => {
+    let turn;
+    const cancellations = [];
+    const runner = interactiveRunner('dsh', (value) => { turn = value; }, (...args) => cancellations.push(args));
+    const h = harness(t, 'dsh', { runner });
+    const active = h.start('unadmitted', '', {
+      isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive', reportFailureToHub: true,
+    });
+    await until(() => !!turn);
+    t.after(() => turn.finish());
+    turn.claim();
+    if (cancel) {
+      await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: 'room', turnId: 'unadmitted', payload: {} });
+      await until(() => cancellations.length === 1);
+      assert.deepEqual(cancellations, [[{ kind: 'user' }, { keepInbox: true }]]);
+    }
+    assert.deepEqual(turn.failUnadmitted(cancel ? 'aborted' : 'error'), ['unrelated']);
+    await active;
+    assert.equal(h.events.filter((e) => e.type === 'turn.done').length, 0);
+    assert.equal(h.events.filter((e) => e.type === 'turn.error').length, 1);
+  });
+}
+
+for (const pending of [false, true]) {
+  test(`a runtime failure after soft wrap reports a ${pending ? 'pending' : 'failed'} handoff as unconfirmed`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let context;
+    let finish;
+    let failReceipt;
+    const saves = [];
+    const h = harness(t, 'dsh', {
+      runner: {
+        async runTurn(ctx) {
+          context = ctx;
+          ctx.interactiveWrap.start();
+          await new Promise((resolve) => { finish = resolve; });
+          throw new Error('Synthetic runtime failure');
+        },
       },
-    },
-    fetchImpl: async (url, init) => {
-      if (url.endsWith('/followup')) return { ok: false, status: 503, json: async () => ({ error: 'Unavailable' }) };
-      if (url.endsWith('/messages')) saves.push(JSON.parse(init.body));
-      return { ok: true, status: 200, json: async () => ({}) };
-    },
-  });
-  const active = h.start('failure', '', {
-    isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive', reportFailureToHub: true,
-  });
-  await until(() => !!finish);
-  try {
+      fetchImpl: async (url, init) => {
+        if (url.endsWith('/followup')) {
+          const failure = { ok: false, status: 503, json: async () => ({ error: 'Unavailable' }) };
+          if (!pending) return failure;
+          return new Promise((resolve) => { failReceipt = () => resolve(failure); });
+        }
+        if (url.endsWith('/messages')) saves.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    const active = h.start('failure', '', {
+      isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive', reportFailureToHub: true,
+    });
+    await until(() => !!finish);
     t.mock.timers.tick(150000);
-    await context.hubTools.find((tool) => tool.name === 'manage_task_followup').execute({
+    const handoff = context.hubTools.find((tool) => tool.name === 'manage_task_followup').execute({
       action: 'register', workOrderId: 'existing', nextGoal: 'Report the evidence',
     });
-  } finally {
-    finish();
-    await active;
-  }
-  assert.equal(saves.length, 1);
-  assert.equal(saves[0].status, 'failed');
-  assert.match(saves[0].content, /未确认持久交接回执/);
-});
+    try {
+      if (pending) await until(() => !!failReceipt);
+      else await handoff;
+    } finally {
+      finish();
+      await active;
+      failReceipt?.();
+    }
+    await handoff;
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].status, 'failed');
+    assert.match(saves[0].content, /未确认持久交接回执/);
+  });
+}
