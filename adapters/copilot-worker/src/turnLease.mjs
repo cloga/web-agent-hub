@@ -1,4 +1,4 @@
-export const DEFAULT_SOFT_WRAP_UP_MS = 1800 * 1000;
+export const DEFAULT_SOFT_WRAP_UP_MS = 0;
 export const DEFAULT_MAX_TURN_TIMEOUT_MS = 3600 * 1000;
 export const DEFAULT_LEASE_EXTEND_MS = 900 * 1000;
 export const DEFAULT_ACTIVE_GRACE_MS = 180 * 1000;
