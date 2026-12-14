@@ -1699,7 +1699,7 @@ for (const unavailable of ['offline worker', 'missing frozen workspace']) test(`
     }));
     if (attempt === 2) {
       const missingWorkspace = unavailable === 'missing frozen workspace';
-      const workspace = { workspaceId: 'ws_114_missing', workspacePath: 'C:\\fixture\\repo' };
+      const workspace = { workspaceId: 'ws_114_missing', workspacePath: 'C:\\work\\repo' };
       await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId,
         ...(missingWorkspace ? workspace : {}) });
       await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, (current) => ({ patch: {
