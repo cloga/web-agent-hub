@@ -361,6 +361,46 @@ test('PR2-AC4 reusable 15m patrol entry: enforces 30m cooldown and shared max 3 
   assert.equal(sent.length, 3);
 });
 
+test('an interrupted batch bind leaves no pollable turn and the next flush sends both items only once', async () => {
+  const { store, sm, orders } = await seedMultiOrderFixture(2);
+  const now = Date.now();
+  const sent = [];
+  for (const order of orders) {
+    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      precondition: { kind: 'verified' }, nextGoal: 'Follow up after durable binding',
+      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: now,
+    });
+  }
+  const opts = {
+    store, dispatch: makeDispatchRecorder(store, sent), authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ member: { memberId: 'owner', role: 'owner' }, policy: {} }),
+  };
+  const current = () => Promise.all(orders.map((order) => store.getWorkOrder(sm.sessionId, order.workOrderId)));
+  const mutate = store.mutateWorkOrder.bind(store);
+  let bound = 0;
+  store.mutateWorkOrder = (roomId, workOrderId, change) => mutate(roomId, workOrderId, (order) => {
+    const result = change(order);
+    if (result?.patch?.followupHook?.status === FOLLOWUP_STATUSES.ENQUEUED && ++bound === 2) {
+      throw new Error('injected batch binding interruption');
+    }
+    return result;
+  });
+  const readyAt = now + FOLLOWUP_BATCH_WINDOW_MS;
+  try {
+    await assert.rejects(flushCoalescedFollowupBatches({ ...opts, orders: await current(), nowMs: readyAt }),
+      /injected batch binding interruption/);
+  } finally {
+    store.mutateWorkOrder = mutate;
+  }
+  assert.deepEqual(await store.listPendingTurns(sm.hostId), []);
+  assert.ok((await current()).every(({ followupHook: hook }) => hook.wakeAttempts === 0));
+  await flushCoalescedFollowupBatches({ ...opts, orders: await current(), nowMs: readyAt + 1 });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].envelope.payload.prompt.includes('"batchCount":2'), true);
+  assert.ok((await current()).every(({ followupHook: hook }) =>
+    hook.wakeTurnId === sent[0].envelope.turnId && hook.wakeAttempts === 1));
+});
+
 test('patrol does not replace a sent batch without a receipt, and reconciles a late model refusal once', async () => {
   const { store, sm, orders } = await seedMultiOrderFixture(2);
   const now = Date.now();

@@ -1396,9 +1396,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
-    if (workOrder && workOrder.verificationRunId === session.verificationRunId) {
+    if (workOrder && workOrder.verificationRunId === session.verificationRunId
+      && workOrder.verifierSessionId === sessionId && workOrder.verifierHostId === hostAuth.hostId) {
       await reconcileVerificationRun({
-        store, workOrder, hosts: [], send: sendToGroup, endedWithoutVerdict: true,
+        store, workOrder, hosts: [], send: sendToGroup, endedWithoutVerdict: true, exitReceipt: message,
         wakeTriage: (order) => wakeTriage(store, order),
       });
     }

@@ -497,6 +497,7 @@ test('truncated or bad-signature .git/index is classified as corrupt and rebuilt
   const syncReal = (options = {}) => syncSingleCapabilityPack({
     workspaceDir, homeDir: workspaceDir, pack: { id: 'pack', repo: 'owner/pack' },
     execGh: async () => assert.fail('unexpected gh probe'),
+    timeoutMs: 30000,
     ...options,
   });
 
@@ -541,6 +542,7 @@ test('skip-worktree or assume-unchanged cannot mask a deleted tracked file as ca
   const syncReal = (options = {}) => syncSingleCapabilityPack({
     workspaceDir, homeDir: workspaceDir, pack: { id: 'pack', repo: 'owner/pack' },
     execGh: async () => assert.fail('unexpected gh probe'),
+    timeoutMs: 30000,
     ...options,
   });
 

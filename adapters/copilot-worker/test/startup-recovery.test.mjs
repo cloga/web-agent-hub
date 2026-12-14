@@ -201,6 +201,7 @@ test('SDK mid-turn failure inside sendAndWait conservatively marks failurePhase=
 test('WebAgentHubBridge forwards failurePhase and zeroSideEffect on turn.error and _reportTurnFailure even after status onTool labels', async () => {
   const published = [];
   const persisted = [];
+  const requestedModel = `${'p'.repeat(64)}/${'m'.repeat(64)}`;
   const bridge = new WebAgentHubBridge({
     hubUrl: 'https://hub.example.test',
     hostId: 'h_test',
@@ -231,6 +232,7 @@ test('WebAgentHubBridge forwards failurePhase and zeroSideEffect on turn.error a
     turnId: 't_bridge_pre_1',
     payload: {
       prompt: 'check status',
+      model: requestedModel,
       reportFailureToHub: true,
       member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
     },
@@ -246,4 +248,7 @@ test('WebAgentHubBridge forwards failurePhase and zeroSideEffect on turn.error a
   assert.equal(persisted[0].body.status, 'failed');
   assert.equal(persisted[0].body.failurePhase, 'pre_start');
   assert.equal(persisted[0].body.zeroSideEffect, true);
+  assert.equal(persisted[0].body.requestedModel, requestedModel);
+  assert.equal(persisted[0].body.effectiveModel, undefined);
+  assert.equal(persisted[0].body.modelConfirmed, false);
 });

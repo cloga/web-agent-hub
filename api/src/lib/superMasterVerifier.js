@@ -495,10 +495,10 @@ async function inspectVerifierExit(store, order) {
   const turnId = sanitizeId(`t_${order.verificationRunId}`);
   const page = await store.listMessagePage(child.sessionId, { limit: 8 });
   // The shared bridge persists successful final replies with durationMs and no status.
-  const ended = page.messages.some(m => m.turnId === turnId && ((m.role === 'assistant'
+  const receipts = page.messages.filter(m => m.turnId === turnId && ((m.role === 'assistant'
     && (m.status === 'completed' || (!m.status && Number.isFinite(m.durationMs))))
     || (['assistant', 'system'].includes(m.role) && m.status === 'failed')));
-  return { child, ended };
+  return { child, ended: receipts.length > 0, receipt: receipts.length === 1 ? receipts[0] : null };
 }
 
 async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage,
@@ -773,7 +773,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
 }
 
 async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTriage, nowMs = Date.now(), endedWithoutVerdict = false,
-  guard = () => true }) {
+  exitReceipt, guard = () => true }) {
   if (!workOrder.stoppedAt && !workOrder.supersededBy && workOrder.triageState === LEAD_TRIAGE) {
     await archiveVerifierSession(store, workOrder);
     await wakeTriage?.(workOrder);
@@ -785,9 +785,22 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
   const offline = (!host || !host.online) && Number.isFinite(since) && nowMs - since >= 5 * 60000;
   const expired = Date.parse(workOrder.verificationDeadlineAt || '') <= nowMs;
   if (!endedWithoutVerdict && !offline && !expired) return workOrder;
+  const receipt = exitReceipt ?? (await inspectVerifierExit(store, workOrder))?.receipt;
+  const modelHold = receipt?.turnId === sanitizeId(`t_${workOrder.verificationRunId}`)
+    && receipt.role === 'system' && receipt.status === 'failed'
+    && receipt.failurePhase === 'model_pending' && receipt.zeroSideEffect === true;
   const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
     if (!guard(latest) || latest.stoppedAt || latest.verificationRunId !== workOrder.verificationRunId
       || !['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
+    if (modelHold) return {
+      patch: {
+        verificationStatus: 'model_pending',
+        verificationEvidence: String(receipt.content || 'Verifier could not admit the required model.').slice(0, 600),
+        verificationLeaseUntil: '',
+        verificationDeadlineAt: '',
+      },
+      result: { parked: true },
+    };
     const cooldown = endedWithoutVerdict
       || (expired && !offline && host?.online === true && latest.verificationStatus === 'verifying');
     const reason = endedWithoutVerdict ? '独立验收退出但未记录结果。'
@@ -799,6 +812,7 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
         verificationCooldownAt: new Date(nowMs).toISOString() } : {}),
     }, result: { routed: true } } : { abort: true };
   });
+  if (result.result?.parked) await archiveVerifierSession(store, result.workOrder);
   if (result.result?.routed) {
     await archiveVerifierSession(store, result.workOrder);
     if (result.workOrder.triageState === LEAD_TRIAGE) await wakeTriage?.(result.workOrder);

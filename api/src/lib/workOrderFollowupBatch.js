@@ -188,12 +188,13 @@ async function dispatchBatchBucket({
   };
 
   const recordBatchEnqueued = async (nowIso) => {
-    let okCount = 0;
     for (const order of claimedOrders) {
       const nextAttempt = Number(order.followupHook.wakeAttempts || 0) + 1;
       const res = await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => {
         const h = cur.followupHook;
-        if (!h || h.wakeLeaseUntil !== leaseUntil) return { abort: true };
+        if (h?.status !== FOLLOWUP_STATUSES.WAKE_PENDING || h.followupId !== order.followupHook.followupId
+          || h.wakeLeaseUntil !== leaseUntil || isOrderStoppedOrSuperseded(cur)
+          || shouldDeferToLeadTriage(cur)) return { abort: true };
         return {
           patch: {
             followupHook: {
@@ -220,9 +221,22 @@ async function dispatchBatchBucket({
           result: true,
         };
       });
-      if (res.result) okCount += 1;
+      if (!res.result) return false;
     }
-    return okCount > 0;
+    return true;
+  };
+  const releaseUnsentBatch = async (boundAt) => {
+    for (const order of claimedOrders) {
+      await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => {
+        const h = cur.followupHook;
+        if (h?.followupId !== order.followupHook.followupId) return { abort: true };
+        if (boundAt && h.status === FOLLOWUP_STATUSES.ENQUEUED && h.wakeTurnId === turnId && h.updatedAt === boundAt) {
+          return { patch: { followupHook: { ...order.followupHook, wakeLeaseUntil: 0 } } };
+        }
+        return h.status === FOLLOWUP_STATUSES.WAKE_PENDING && h.wakeLeaseUntil === leaseUntil
+          ? { patch: { followupHook: { ...h, wakeLeaseUntil: 0 } } } : { abort: true };
+      });
+    }
   };
 
   const { saved } = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
@@ -307,28 +321,29 @@ async function dispatchBatchBucket({
     });
     envelope.payload.queueBinding = queueRoutingBinding(runner, envelope);
 
-    let ok = false;
+    // The host can poll the outbox as soon as the pending row exists.
+    const boundAt = new Date(nowMs).toISOString();
+    let bound = false;
+    try {
+      bound = await recordBatchEnqueued(boundAt);
+    } finally {
+      if (!bound) await releaseUnsentBatch(boundAt);
+    }
+    if (!bound) return { saved: false };
+
     await dispatch(store, parent.hostId, envelope, {
       requireDurability: true,
       authorizeDispatch,
       registerActive: false,
       beforeSend: async () => {
         await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
-        ok = await recordBatchEnqueued(new Date(nowMs).toISOString());
-        return ok;
       },
     });
-    return { saved: ok };
+    return { saved: true };
   }, { waitMs: 5000 });
 
   if (!saved) {
-    for (const order of claimedOrders) {
-      await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => (
-        cur.followupHook?.wakeLeaseUntil === leaseUntil
-          ? { patch: { followupHook: { ...cur.followupHook, wakeLeaseUntil: 0 } } }
-          : { abort: true }
-      ));
-    }
+    await releaseUnsentBatch();
     return { dispatched: false, count: 0 };
   }
   return { dispatched: true, count: claimedOrders.length, turnId, modelRouting };
