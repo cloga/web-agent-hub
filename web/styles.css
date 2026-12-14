@@ -5608,9 +5608,17 @@ body.msg-sheet-open {
   inset-inline-end: 0;
 }
 
+.composer-menu-group {
+  margin-block-start: 4px;
+  padding-block-start: 4px;
+  border-block-start: 1px solid var(--border);
+}
+
 .composer-menu-title {
   padding: 6px 10px;
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.25;
   color: var(--text-muted);
 }
 
@@ -5624,11 +5632,16 @@ body.msg-sheet-open {
   border-radius: 8px;
   background: transparent;
   color: var(--text);
+  font: 600 0.8125rem/1.25 var(--font-sans);
   text-align: left;
 }
 
-.composer-menu-option:hover {
+.composer-menu-option:is(:hover, :focus-visible) {
   background: var(--surface-muted);
+}
+
+.composer-menu-option:focus-visible {
+  outline-offset: -2px;
 }
 
 .composer-menu-option[aria-checked="true"] {
@@ -5690,6 +5703,11 @@ body.msg-sheet-open {
   flex-shrink: 0;
 }
 
+#sm-reasoning-options .composer-menu-option:not(:has(svg))::before {
+  content: "";
+  flex: 0 0 15px;
+}
+
 .composer-mode-option-text {
   display: flex;
   flex-direction: column;
@@ -5698,15 +5716,13 @@ body.msg-sheet-open {
 }
 
 .composer-mode-option-text strong {
-  font-size: 0.8125rem;
-  font-weight: 600;
-  line-height: 1.25;
+  font-weight: inherit;
 }
 
 .composer-mode-option-text small {
   font-size: 0.75rem;
+  font-weight: 400;
   color: var(--text-muted);
-  line-height: 1.25;
 }
 
 .composer-icon-btn {

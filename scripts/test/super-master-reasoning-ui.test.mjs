@@ -28,13 +28,54 @@ async function assertComposerBounds(page, width, { oneRow = false } = {}) {
   if (oneRow) assert.ok(layout.oneRow && layout.height <= 44, `${width}px: ${JSON.stringify(layout)}`);
 }
 
-test('compact composer: shared keyboard and touch layout with legacy Super Master reasoning behavior', async () => {
+async function assertMenuTypography(menu, width, count) {
+  const { fontFamily, title, options, fits } = await menu.evaluate((panel) => {
+    const type = (el) => {
+      const { fontFamily, fontSize, lineHeight, fontWeight } = getComputedStyle(el);
+      return { fontFamily, fontSize, lineHeight, fontWeight };
+    };
+    const bounds = panel.getBoundingClientRect();
+    return {
+      fontFamily: getComputedStyle(document.body).fontFamily,
+      title: type(panel.querySelector('.composer-menu-title')),
+      fits: bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight
+        && panel.scrollWidth <= panel.clientWidth + 1,
+      options: [...panel.querySelectorAll('.composer-menu-option')].filter((el) => el.getClientRects().length).map((el) => {
+        const label = el.querySelector('strong') ?? el.querySelector('span') ?? el;
+        const subtitle = el.querySelector('small');
+        const box = el.getBoundingClientRect();
+        const range = document.createRange();
+        const lines = [label, ...(subtitle ? [subtitle] : [])].flatMap((node) => {
+          range.selectNodeContents(node);
+          return [...range.getClientRects()];
+        });
+        return { label: label.textContent.trim(), ...type(label), subtitle: subtitle && type(subtitle),
+          x: lines[0]?.left, height: box.height, fits: lines.length === (subtitle ? 2 : 1)
+            && lines.every((line) => line.left >= box.left && line.right <= Math.min(box.right, bounds.right)
+              && line.top >= Math.max(box.top, bounds.top) && line.bottom <= Math.min(box.bottom, bounds.bottom)) };
+      }),
+    };
+  });
+  assert.equal(options.length, count);
+  for (const { label, subtitle, x, height, fits: textFits, ...type } of options) {
+    const info = `${width}px ${label}`;
+    assert.deepEqual(type, { fontFamily, fontSize: '13px', lineHeight: '16.25px', fontWeight: '600' }, info);
+    if (subtitle) assert.deepEqual(subtitle, { ...title, fontWeight: '400' }, `${info}: secondary typography`);
+    assert.ok(textFits && height >= (width <= 390 ? 44 : 36), `${info}: intact text and touch target`);
+    assert.ok(Math.abs(x - options[0].x) < 1, `${info}: labels share a leading edge`);
+  }
+  assert.deepEqual(title, { fontFamily, fontSize: '12px', lineHeight: '15px', fontWeight: '600' });
+  assert.ok(fits, `${width}px: menu stays inside the viewport`);
+  return options.map(({ label, fontFamily, fontSize, lineHeight, fontWeight }) => ({ label, fontFamily, fontSize, lineHeight, fontWeight }));
+}
+
+test('compact composer: shared keyboard and touch layout with legacy Super Master reasoning behavior', async (t) => {
   const site = await serveLocalSite();
   let browser;
   try {
     browser = await launchBrowser();
     for (const width of [360, 390, 1280]) {
-      const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: width <= 390, serviceWorkers: 'block' });
       try {
         const page = await context.newPage();
         page.setDefaultTimeout(6000);
@@ -149,10 +190,10 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         await page.keyboard.press('Enter');
         await moreMenu.waitFor({ state: 'visible' });
         assert.equal(await page.locator(':focus').getAttribute('id'), 'mcp-settings-btn');
-        if (width <= 390) {
-          assert.ok(await moreMenu.getByRole('menuitemradio').evaluateAll((buttons) =>
-            buttons.every((btn) => btn.offsetWidth >= 44 && btn.offsetHeight >= 44)));
-        }
+        const moreStyles = await assertMenuTypography(moreMenu, width, 5);
+        assert.ok(await moreMenu.getByRole('group').evaluate((group) => parseFloat(getComputedStyle(group).borderTopWidth) > 0),
+          'execution modes are separated from composer actions');
+        t.diagnostic(`${width}px More (no clipping/wrapping): ${JSON.stringify(moreStyles)}`);
         await page.keyboard.press('Escape');
         assert.equal(await more.getAttribute('aria-expanded'), 'false');
         assert.equal(await page.locator(':focus').getAttribute('id'), 'composer-more-btn');
@@ -243,11 +284,8 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         const adaptive = reasoningMenu.getByRole('menuitemradio', { name: /^动态/ });
         assert.equal(await adaptive.locator('svg[aria-hidden="true"] path').getAttribute('d'), slider);
         assert.equal(await page.locator(':focus').getAttribute('id'), 'sm-reasoning-once-toggle');
-        const menuOverflow = await page.evaluate(() => {
-          const menu = document.getElementById('sm-reasoning-menu').getBoundingClientRect();
-          return menu.left < 0 || menu.right > window.innerWidth + 1;
-        });
-        assert.equal(menuOverflow, false, `${width}px: reasoning menu must stay within viewport`);
+        const reasoningStyles = await assertMenuTypography(reasoningMenu, width, 7);
+        t.diagnostic(`${width}px reasoning override: ${JSON.stringify(reasoningStyles[0])}`);
 
         await page.keyboard.press('ArrowDown');
         await page.keyboard.press('Enter');
@@ -300,6 +338,13 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
                 `${theme}-${width}-${collapsed ? 'collapsed' : 'expanded'}.png`) });
             }
           }
+          if (width <= 390) await more.tap();
+          else await more.click();
+          await assertMenuTypography(moreMenu, width, 5);
+          if (process.env.COMPOSER_SCREENSHOT_DIR) {
+            await page.screenshot({ path: path.join(process.env.COMPOSER_SCREENSHOT_DIR, `${theme}-${width}-more.png`) });
+          }
+          await page.keyboard.press('Escape');
         }
         await page.evaluate((theme) => {
           if (theme === null) document.documentElement.removeAttribute('data-theme');
