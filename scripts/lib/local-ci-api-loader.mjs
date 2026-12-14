@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { isBuiltin } from 'node:module';
 import path from 'node:path';
-import { opaqueTests } from './local-ci-api-opaque.mjs';
+import { auditedTestDigests, opaqueTests } from './local-ci-api-opaque.mjs';
 import { parse } from './vendor/acorn/acorn.mjs';
 
 export const apiTestFile = /^api\/test\/[\w-]+\.test\.js$/;
@@ -62,7 +62,7 @@ function memberName(node) {
   return node.computed ? node.property.value : node.property.name;
 }
 
-function staticLoads(source, sourceType) {
+function staticLoads(source, sourceType, auditedStub) {
   const read = (mode) => parse(source, { ecmaVersion: 'latest', sourceType: mode, allowHashBang: true });
   let tree;
   try {
@@ -99,6 +99,7 @@ function staticLoads(source, sourceType) {
     }
     if (type === 'MemberExpression') {
       const name = memberName(node);
+      if (auditedStub && name === '_load' && identifier(node.object, 'Module')) return;
       if (name === 'require' || opaqueNames.has(name)) throw new Error(`opaque loader access: ${name}`);
     }
     if (type === 'Identifier') {
@@ -130,9 +131,10 @@ function manifest(entries, file) {
   return data;
 }
 
-function resolve(specifier, kind, file, paths, dependencies, platform) {
+function resolve(specifier, kind, file, paths, dependencies, platform, auditedStub) {
   const fail = (reason) => { throw new Error(`${reason}: ${JSON.stringify(specifier)}`); };
-  if (['vm', 'module', 'fs', 'fs/promises'].includes(specifier.replace(/^node:/, ''))) fail('opaque loader');
+  const builtinName = specifier.replace(/^node:/, '');
+  if (['vm', 'fs', 'fs/promises'].includes(builtinName) || (builtinName === 'module' && !auditedStub)) fail('opaque loader');
   if (isBuiltin(specifier)) return;
   if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
     if (dependencies.has(specifier)) return;
@@ -170,17 +172,19 @@ export function selectApiGraphTests(entries, changed, platform = process.platfor
     if (!apiModule.test(file)) continue;
     if (apiTestFile.test(file)) tests.add(file);
     const source = bytes.toString('utf8');
-    const pin = opaqueTests.get(file);
+    const pin = auditedTestDigests.get(file);
     if (pin) {
       const digest = createHash('sha256').update(source.replaceAll('\r\n', '\n')).digest('hex');
-      if (relevant.includes(file) || pin !== digest) throw new Error(`opaque API test changed: ${file}`);
-      mandatory.add(file);
-      continue;
+      if (relevant.includes(file) || pin !== digest) throw new Error(`audited API test changed: ${file}`);
+      if (opaqueTests.has(file)) {
+        mandatory.add(file);
+        continue;
+      }
     }
     try {
       const mode = file.endsWith('.mjs') ? 'module' : file.endsWith('.cjs') ? 'commonjs' : defaultMode;
-      for (const [specifier, kind] of staticLoads(source, mode)) {
-        const dependency = resolve(specifier, kind, file, paths, dependencies, platform);
+      for (const [specifier, kind] of staticLoads(source, mode, Boolean(pin))) {
+        const dependency = resolve(specifier, kind, file, paths, dependencies, platform, Boolean(pin));
         if (!dependency) continue;
         if (!reverse.has(dependency)) reverse.set(dependency, new Set());
         reverse.get(dependency).add(file);

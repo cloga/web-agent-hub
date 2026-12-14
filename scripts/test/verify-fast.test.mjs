@@ -535,7 +535,7 @@ test('API graph keeps opaque tests and their consumers in every slice and reject
     changed, 'api/test/indirect.test.js', opaque,
   ]);
   entries.set(opaque, { bytes: Buffer.from('const x = 1;') });
-  assert.throws(() => selectApiGraphTests(entries, [changed]), /opaque API test changed/);
+  assert.throws(() => selectApiGraphTests(entries, [changed]), /audited API test changed/);
 });
 
 test('API slice follows transitive dependencies and includes changed or new tests', (t) => {
@@ -690,8 +690,8 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
       const fs = require('node:fs');
       const file = require.resolve('../src/lib/quote-fixture');
       const bytes = fs.readFileSync(file);
-      fs.appendFileSync(file, '// Concurrent edit');
-      fs.writeFileSync(file, bytes);
+      fs.appendFileSync(file, '// Concurrent edit', { flush: true });
+      fs.writeFileSync(file, bytes, { flush: true });
     }
   });\n`;
   const audited = [quotes, input].map((file, index) =>

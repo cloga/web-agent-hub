@@ -79,7 +79,8 @@ run even when their test files live in the other suite.
 For Git-discovered, API-only changes, local fast mode follows static CommonJS
 and ESM dependencies in reverse to run affected API tests, including changed
 and newly added standalone tests. Pinned legacy tests with opaque dependencies
-run in every slice. A changed pin, unknown dependency, removal or rename,
+run in every slice; unchanged, audited Azure loader stubs keep their static
+edges. A changed pin, unknown dependency, removal or rename,
 non-JavaScript input, or missing test consumer triggers the full API unit stage
 with a reason. Slices run real tests without receipt reuse, retain the export
 guard, and fail if the Git or graph inputs change during execution. Cloud CI

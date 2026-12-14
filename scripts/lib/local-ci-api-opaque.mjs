@@ -1,6 +1,6 @@
-// These existing tests use loader stubs, VM/source text, or code outside the API
-// graph. Run them in every slice, and fall back if any of their audited bytes change.
-export const opaqueTests = new Map([
+// Pin legacy loader behavior. Except for the mandatory tests, these stubs only
+// intercept @azure/functions and forward other requests to the original loader.
+export const auditedTestDigests = new Map([
   ['anomaly-inbox', '7d1905e5af99fb49d52825bd7f9e1710257a24f4994705a479962e7f9fe9c5a9'],
   ['azure-auth', 'a1607b72eb6f376a106fecf1fe30af93c042e3f98f4f731cfd9e1183d0bcda92'],
   ['chat-rendering', '8a8ebecc6fb059778819f4fe3531df3c305ba423f7f4676df4c33ea2322a862d'],
@@ -34,3 +34,9 @@ export const opaqueTests = new Map([
   ['work-orders', '66c7d6303d327e314469b7a53c039135fe646c8a3e673a20eca2aac8fabe49cd'],
   ['zpf-autonomy-chain', 'ce43dfa8ad05490b42f34a3144937352c66df64bd46eefd480a410cca7ce65c7'],
 ].map(([name, sha]) => [`api/test/${name}.test.js`, sha]));
+
+// These tests use source text, computed loads, or code outside the API graph.
+export const opaqueTests = new Set([
+  'chat-rendering', 'export-opensource', 'opensource-readiness', 'page-context', 'passkey', 'queue-manager',
+  'session-queue-api', 'super-master', 'super-master-cross-project-ask', 'work-order-quotes',
+].map((name) => `api/test/${name}.test.js`));
