@@ -1,9 +1,82 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+
+test('negotiated source runs require a durable claim and report only attested outcomes across delivery loss', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-attempt-ws-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pathHash = createHash('sha256').update(dir).digest('hex');
+  const runtimeId = randomUUID();
+  const claimId = randomUUID();
+  let claims = new Set();
+  const messages = [];
+  let executed = 0;
+  let outcome = 'failed';
+  let loseProof = true;
+  const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+    hostId: 'target', askRuntimeId: runtimeId, logger: { warn() {} },
+    getWorkspaceTree: () => [{ workspaceId: 'ws', path: dir, git: { repo: 'sample/example' } }],
+    _githubContextForTurn: async () => null,
+    _hubApiRequest: async (_method, _url, body) => {
+      messages.push(body);
+      if (body.kind === 'attempt.claim') {
+        if (claims.has(body.attempt.id)) return { ok: false, httpStatus: 409 };
+        claims.add(body.attempt.id);
+        return { ok: true, data: { ok: true, claimId } };
+      }
+      if (body.kind === 'attempt.terminal' && loseProof) {
+        loseProof = false;
+        return { ok: false, httpStatus: 0 };
+      }
+      return { ok: true };
+    },
+    runner: {
+      askAttemptEvidence: true,
+      runTurn: async ({ askLifecycle }) => {
+        executed++;
+        askLifecycle.submitted();
+        if (outcome) askLifecycle.terminal(outcome);
+        throw new Error('Untrusted diagnostic text');
+      },
+    },
+  });
+  const env = {
+    hostId: 'target', payload: {
+      runId: 'run', question: 'Synthetic question', projectRepo: 'sample/example',
+      workspaceId: 'ws', workspacePath: dir, requiredMcp: '', timeoutMs: 2000,
+      attempt: { hostId: 'target', runtimeId, pathHash, id: randomUUID(), workspaceId: 'ws',
+        repo: 'sample/example', toolScope: 'adapter-readonly-v1', requiredMcp: '' },
+    },
+  };
+  await Promise.all([bridge._handleSuperMasterAsk(env), bridge._handleSuperMasterAsk(env)]);
+  assert.equal(executed, 1);
+  const proofs = messages.filter((m) => m.kind === 'attempt.terminal');
+  assert.equal(proofs.length, 2, 'retry evidence transport, not execution');
+  assert.deepEqual(proofs[0], proofs[1]);
+  assert.equal(proofs[0].attempt.claimId, claimId);
+  const { attempt: _attempt, ...dispatched } = env.payload;
+  assert.equal(proofs[0].attempt.dispatchHash, createHash('sha256').update(JSON.stringify(dispatched)).digest('hex'));
+  assert.equal(proofs[0].outcome, 'failed');
+  assert.doesNotMatch(JSON.stringify(proofs[0]), /Synthetic question|Untrusted diagnostic/);
+  assert.equal(messages.find((m) => m.status === 'error')?.attempt.claimId, claimId);
+
+  messages.length = 0;
+  outcome = '';
+  const next = { ...env, payload: { ...env.payload, attempt: { ...env.payload.attempt, id: randomUUID() } } };
+  await bridge._handleSuperMasterAsk(next);
+  assert.equal(executed, 2);
+  assert.equal(messages.filter((m) => m.kind === 'attempt.terminal').length, 0,
+    'a thrown error after submission does not attest that execution stopped');
+  messages.length = 0;
+  bridge.askRuntimeId = randomUUID();
+  await bridge._handleSuperMasterAsk(next);
+  assert.equal(messages.length, 0, 'a replacement runtime never claims the old runtime’s envelope');
+  assert.equal(executed, 2);
+});
 
 test('ask_agents tool schema exposes projectRepo/workspaceId and forwards them in askAgents', async () => {
   const requests = [];

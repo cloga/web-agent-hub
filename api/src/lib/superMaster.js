@@ -2,6 +2,7 @@
 
 const { sanitizeId } = require('./protocol');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
+const { sourceFailureReason, sourceMcpFailureMessage } = require('./superMasterSourceFailure');
 
 const SUPER_MASTER_COMPACT_MESSAGES = 40;
 const SUPER_MASTER_COMPACT_BYTES = 80 * 1024;
@@ -874,7 +875,7 @@ function normalizeControlPlaneTelemetry(raw) {
   return Object.keys(telemetry).length > 0 ? telemetry : null;
 }
 
-function resolveReadonlyCapability(host, failure = null) {
+function resolveReadonlyCapability(host, failure = null, { explicitOnly = false } = {}) {
   const signals = [host, host.capabilities || {}, host.controlPlane || {}];
   const flag = (key) => signals.some((s) => s[key] === false) ? false
     : signals.some((s) => s[key] === true) ? true : null;
@@ -885,14 +886,15 @@ function resolveReadonlyCapability(host, failure = null) {
   let readonlyCapable = flag('readonlyCapable');
   const scopedTools = flag('scopedTools');
   // A new runtime with explicit positive telemetry can supersede an old failure.
-  const recovered = failure?.at && Date.parse(host.startedAt || '') > Date.parse(failure.at)
+  const recovered = !explicitOnly && failure?.at && Date.parse(host.startedAt || '') > Date.parse(failure.at)
     && (host.adapterType === 'copilot-cli' ? sdkAvailable === true : scopedTools === true);
-  if (failure?.at && !recovered) {
+  if (!explicitOnly && failure?.at && !recovered) {
     if (failure.sdkAvailable === false) sdkAvailable = false;
     readonlyCapable = false;
   }
-  if (failure?.verifierNoVerdictAt || flag('readonly') === false || (host.adapterType === 'copilot-cli' && sdkAvailable === false)
-    || (host.adapterType === 'dsh' && scopedTools !== true)) readonlyCapable = false;
+  if ((!explicitOnly && failure?.verifierNoVerdictAt) || flag('readonly') === false
+    || (host.adapterType === 'copilot-cli' && sdkAvailable === false)
+    || (host.adapterType === 'dsh' && (scopedTools === false || (!explicitOnly && scopedTools !== true)))) readonlyCapable = false;
   else if (readonlyCapable === null && (host.adapterType === 'copilot-cli' ? sdkAvailable === true : scopedTools === true)) {
     readonlyCapable = true;
   }
@@ -1419,23 +1421,17 @@ function summarizeMcpHealth(mcpServers = [], requiredMcp = '', node = null) {
     return {
       ok: false,
       status: 'not_configured',
-      error: `节点未上报 ${requiredMcp} MCP 状态或未配置该能力`,
+      error: sourceMcpFailureMessage('not_configured'),
       server: null,
     };
   }
   if (match.authenticated || match.status === 'connected') {
     return { ok: true, status: 'connected', server: match };
   }
-  const reasonMap = {
-    auth_required: `${match.displayName || requiredMcp} 尚未登录认证（auth_required）`,
-    disabled: `${match.displayName || requiredMcp} 已禁用（disabled）`,
-    connecting: `${match.displayName || requiredMcp} 正在连接中（connecting）`,
-    error: `${match.displayName || requiredMcp} 状态异常（${match.error || 'error'}）`,
-  };
   return {
     ok: false,
     status: match.status || 'unknown',
-    error: reasonMap[match.status] || `${match.displayName || requiredMcp} 当前不可用（${match.status || 'unknown'}）`,
+    error: sourceMcpFailureMessage(match.status),
     server: match,
   };
 }
@@ -1485,13 +1481,20 @@ function buildCollabRunSummary(run) {
   const results = Array.isArray(run && run.results)
     ? run.results.filter((r) => r && typeof r === 'object' && !Array.isArray(r))
     : [];
+  const errorFor = (r) => {
+    if (run.requiredMcp) {
+      if (r.status === 'mcp_unavailable') return sourceMcpFailureMessage(r.mcpStatus);
+      if (sourceFailureReason(r) === 'unknown') return '回执未记录可核验的故障类型。';
+    }
+    return r.error || '';
+  };
   const unavailableSources = results
     .filter((r) => r && r.status !== 'ok')
     .map((r) => ({
       hostId: r.hostId,
       displayName: r.displayName || r.hostId,
       status: r.status,
-      error: r.error || '',
+      error: errorFor(r),
       checkedAt: r.checkedAt || run.completedAt || run.updatedAt || '',
     }));
   const okCount = results.filter((r) => r && r.status === 'ok').length;
@@ -1511,9 +1514,11 @@ function buildCollabRunSummary(run) {
       hostId: r.hostId,
       displayName: r.displayName || r.hostId,
       status: r.status,
+      ...(run.requiredMcp && !['ok', 'pending', 'running'].includes(r.status)
+        ? { failureReason: sourceFailureReason(r) } : {}),
       answer: String(r.answer || '').slice(0, 1200),
       sources: Array.isArray(r.sources) ? r.sources.slice(0, 10) : [],
-      error: String(r.error || '').slice(0, 200),
+      error: String(errorFor(r)).slice(0, 200),
       checkedAt: r.checkedAt || '',
     })),
     relatedWorkOrders: Array.isArray(run.relatedWorkOrders) ? run.relatedWorkOrders.slice(0, 10) : [],

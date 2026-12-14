@@ -142,6 +142,70 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
   }
 }
 
+export async function verifyMcpSourceFailureUi(evaluate, viewport) {
+  await evaluate(`(() => {
+    const app = layoutFixture;
+    const { activeSessionId, selectedHostId } = app.state;
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const failed = { hostId: 'other-host', displayName: 'Failed host', status: 'mcp_unavailable',
+      failureReason: 'mcp_inventory_unknown', error: 'sign-in required', checkedAt: '2026-01-01T00:00:00Z' };
+    const run = { runId: 'mixed', requiredMcp: 'synthetic-service', okCount: 1, unavailableCount: 1,
+      unavailableSources: [failed], results: [
+        { hostId: 'host-0', status: 'ok', answer: 'First answer retained' }, failed,
+      ] };
+    const pending = { hostId: 'other-host', displayName: 'Failed host', status: 'pending' };
+    const nextRun = { runId: 'next', requiredMcp: 'synthetic-service', status: 'running',
+      unavailableSources: [pending], results: [pending] };
+    const mountCard = () => {
+      const row = app.buildSuperMasterRunCard([run, nextRun]);
+      document.getElementById('messages').appendChild(row);
+      row.querySelector('details').open = true;
+      return row;
+    };
+    app.state.selectedHostId = 'host-0';
+    let row;
+    try {
+      row = mountCard();
+      check(row.querySelector('.sm-source-quote').textContent.includes('First answer retained'), 'success receipt preserved');
+      check(row.textContent.includes('Failed host') && row.textContent.includes('synthetic-service')
+        && row.textContent.includes('MCP 不可用') && !/sign-in required|未登录/.test(row.textContent),
+        'missing inventory renders no claim that login is required');
+      const hint = row.querySelector('.sm-source-diagnosis button');
+      check(row.querySelectorAll('button').length === 1 && hint.offsetHeight >= 36, 'only a touch-sized local action');
+      check(row.querySelectorAll('.sm-collab-batch-label').length === 2
+        && row.querySelectorAll('.sm-source-diagnosis').length === 1
+        && row.textContent.includes('正在等待节点回执'), 'pending source in another batch has no failure action');
+      check(row.scrollWidth <= row.clientWidth + 1, 'MCP source card fits viewport');
+      hint.click(); hint.click();
+      check(hint.getAttribute('aria-expanded') === 'true', 'repeat clicks only toggle local guidance');
+      hint.click();
+      check(hint.getAttribute('aria-expanded') === 'false' && row.querySelector('.sm-pill.is-warn'), 'ignore leaves receipt failed');
+      const oldBatch = hint.closest('.sm-collab-body');
+      row.remove(); row = mountCard();
+      const replacement = row.querySelector('.sm-source-diagnosis button');
+      check(replacement.getAttribute('aria-expanded') === 'false',
+        'identical receipt preserves local dismissal across renders');
+      check(app.findSuperMasterBatchFocus(oldBatch, replacement.closest('.sm-collab-body'), hint) === replacement,
+        'focus returns only to the same receipt');
+      failed.checkedAt = '2026-01-01T00:00:01Z';
+      failed.status = 'timeout';
+      failed.failureReason = 'timeout';
+      row.remove(); row = mountCard();
+      const newer = row.querySelector('.sm-source-diagnosis button');
+      check(newer.getAttribute('aria-expanded') === 'true',
+        'new receipt does not inherit dismissal');
+      check(!app.findSuperMasterBatchFocus(oldBatch, newer.closest('.sm-collab-body'), hint),
+        'new receipt does not inherit focus');
+      check(app.state.activeSessionId === activeSessionId && app.state.selectedHostId === 'host-0',
+        'local hint never selects or manages the current host');
+    } finally {
+      row?.remove();
+      app.state.selectedHostId = selectedHostId;
+    }
+  })()`);
+  console.log(`[verify-super-master-ui] ${viewport}px: mixed MCP receipts, scoped local dismissal and containment verified.`);
+}
+
 export async function verifySuperMasterUi(evaluate, viewport) {
   const result = await evaluate(`(async () => {
     const app = layoutFixture;

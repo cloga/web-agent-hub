@@ -3702,6 +3702,52 @@ for (const phase of ['open', 'idle', 'done', 'shutdown']) {
   });
 }
 
+test('DSH attests cancellation only after the request agent emits turn end and becomes idle', async () => {
+  for (const confirmed of [false, true]) {
+    const observations = [];
+    const handlers = new Map();
+    const idle = Promise.withResolvers();
+    const waiting = Promise.withResolvers();
+    const scope = {
+      presentAs: () => () => {},
+      schemas: () => [{ name: 'view' }],
+      restrict: () => () => {},
+      guard: () => () => {},
+    };
+    const handle = {
+      agent: {
+        session: { id: 'isolated-ask' },
+        ctx: { tools: scope },
+        followup() {},
+        whenIdle() { waiting.resolve(); return idle.promise; },
+        cancel() {
+          const event = { type: 'turn/end', data: { reason: { kind: 'aborted' } } };
+          handlers.get('session/event')({ id: confirmed ? 'isolated-ask' : 'different-ask' }, event);
+          idle.resolve();
+        },
+      },
+      dispose() {},
+    };
+    const runner = createCordisRunner({
+      on(event, handler) { handlers.set(event, handler); return () => handlers.delete(event); },
+      agents: { create: () => handle },
+    });
+    const controller = new AbortController();
+    const ask = runner.runTurn({
+      isSuperMasterAsk: true, sessionId: 'ask', signal: controller.signal, onDelta() {}, onTool() {},
+      askLifecycle: {
+        submitted() { observations.push('sent'); },
+        terminal(outcome) { observations.push(outcome); },
+      },
+    });
+    await waiting.promise;
+    controller.abort(new Error('deadline'));
+    await assert.rejects(ask, /deadline/);
+    assert.deepEqual(observations, confirmed ? ['sent', 'cancelled'] : ['sent']);
+    await runner.dispose();
+  }
+});
+
 test('capabilityPacks: syncs read-only into workspace .hub-capabilities, caches within TTL, and degrades gracefully offline', async () => {
   const { syncCapabilityPacks, formatCapabilityPacksPromptAppendix } = await import('../../shared/capabilityPacks.mjs');
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cap-packs-'));

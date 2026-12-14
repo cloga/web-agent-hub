@@ -129,6 +129,41 @@ pauses for the edited session until save, cancel, or removal; manual steer is al
 disabled while editing. Queued messages remain in memory, not across page reloads.
 These controls apply equally to DSH and Copilot sessions without adapter updates.
 
+The chat toolbar keeps one-tap file attachment and moves folder upload, MCP
+Settings, and execution mode into **More**. Its badge identifies the selected
+execution mode. The reasoning icon names the current choice on focus and in
+its menu. Single chat still follows its runtime settings; Super Master keeps
+its existing reasoning policy and one-turn override until target-capability
+and queue integration are available. Menu buttons support Enter/Space, arrow
+navigation, and Escape to return focus without interrupting an active turn.
+
+### Session chat preference storage
+
+The session author can save requested preferences on an editable Hub-created
+direct session (single chat or ordinary Super Master, not an imported session)
+through `PATCH /api/sessions/{sessionId}`:
+
+```json
+{
+  "chatPreferences": {
+    "model": { "expectedRevision": 0, "value": { "mode": "pinned", "id": "provider/model" } },
+    "reasoning": { "expectedRevision": 0, "value": { "mode": "model-default" } }
+  }
+}
+```
+
+Send only the fields being edited, separately from other session settings. The
+session list and successful PATCH return each saved field as `{revision, value}`;
+an absent field starts at revision `0`. A stale revision yields `409` without
+applying any field in the patch. A `null` value clears the override, not its
+revision. Model intent can be `automatic` or `pinned`; reasoning intent can be
+`adaptive`, `model-default`, or `pinned` with an `effort`.
+
+This is a storage contract, not a capability catalog or a dispatch override.
+It leaves the current composer, legacy preferences, queued/running turns and
+background policy unchanged. Activating these preferences and adding one-turn
+overrides depend on target validation and queue integration (see #91).
+
 ## Agent Games
 
 The game lobby supports **Undercover** (existing rules and APIs unchanged),
@@ -330,6 +365,9 @@ The AI directory is a navigation index with an unchanged hard budget below
 characters and optional summaries capped at 60. `delegatedWorkOrders` and
 `pendingVerifications` contain only `workOrderId` references and optional
 `verificationStatus`; resolve them through `activeWorkOrders` or `get_task_status`.
+The `get_task_status` progress trace labels an omitted target or the current
+Super Master session as direct dispatch. For unclassified targets it uses a
+generic label without the target ID; the query itself is unchanged.
 Under pressure, all work-order summaries and static policy text are stripped
 before eligible terminal history and discovery previews are trimmed.
 `directoryMetadataTruncated` explicitly flags the last-resort discovery omission.

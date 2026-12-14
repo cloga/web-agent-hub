@@ -54,6 +54,7 @@ const {
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue } = require('../lib/superMasterSourceAttempt');
 const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
 const { scanSuperMasterProactive } = require('../lib/superMasterProactive');
 const {
@@ -1143,6 +1144,12 @@ function settleSuperMasterRun(run) {
   };
 }
 
+function collaborationCardText(summary) {
+  return summary.unavailableCount > 0
+    ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个未返回结果）。`
+    : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`;
+}
+
 async function publishSuperMasterRun(store, run, { createCard = true, context = console } = {}) {
   const summary = buildCollabRunSummary(run);
   const deadline = Date.now() + 2000;
@@ -1160,9 +1167,7 @@ async function publishSuperMasterRun(store, run, { createCard = true, context = 
         role: 'system',
         senderType: 'system',
         senderName: 'Super Master 协作核查',
-        content: summary.unavailableCount > 0
-          ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个离线/未登录/超时）。`
-          : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`,
+        content: collaborationCardText(summary),
         superMasterRun: summary,
       });
     }, deadline),
@@ -1255,11 +1260,13 @@ async function handleSuperMasterAsk(request, context = console) {
     }
 
     if (resolveReadonlyCapability(merged, readonlyFailures.get(targetHostId)).readonlyCapable === false) {
-      results.push(normalizeSuperMasterAskResult({
+      const confirmedUnsupported = resolveReadonlyCapability(merged, null, { explicitOnly: true }).readonlyCapable === false;
+      results.push({ ...normalizeSuperMasterAskResult({
         status: 'failed',
         error: '目标节点不支持只读隔离：需要可用的 Copilot SDK 或 DSH scoped tools 支持，请选择其他节点。',
         checkedAt: nowIso,
-      }, { hostId: targetHostId, displayName: merged.displayName }));
+      }, { hostId: targetHostId, displayName: merged.displayName }),
+      ...(confirmedUnsupported ? { preflightFailure: 'readonly_unsupported' } : {}) });
       continue;
     }
 
@@ -1284,11 +1291,11 @@ async function handleSuperMasterAsk(request, context = console) {
     if (validated.projectRepo || validated.workspaceId) {
       const wsCheck = resolveAskTargetWorkspace(merged, validated);
       if (!wsCheck.ok) {
-        results.push(normalizeSuperMasterAskResult({
+        results.push({ ...normalizeSuperMasterAskResult({
           status: 'failed',
           error: wsCheck.error,
           checkedAt: nowIso,
-        }, { hostId: targetHostId, displayName: merged.displayName }));
+        }, { hostId: targetHostId, displayName: merged.displayName }), preflightFailure: 'workspace_unavailable' });
         continue;
       }
       matchedWorkspace = wsCheck.workspace;
@@ -1303,7 +1310,7 @@ async function handleSuperMasterAsk(request, context = console) {
       error: '',
       checkedAt: nowIso,
     });
-    toDispatch.push({
+    const target = {
       hostId: targetHostId,
       displayName: merged.displayName,
       ...(matchedWorkspace ? {
@@ -1311,7 +1318,11 @@ async function handleSuperMasterAsk(request, context = console) {
         workspacePath: String(matchedWorkspace.path).trim(),
         projectRepo: validated.projectRepo || (matchedWorkspace.git && matchedWorkspace.git.repo) || '',
       } : {}),
-    });
+    };
+    const attempt = smSession.sessionRole !== VERIFIER_ROLE
+      ? createSourceAttempt(target, matchedWorkspace, hbMap.get(targetHostId)?.askRuntimeId, validated.requiredMcp)
+      : null;
+    toDispatch.push(attempt ? { ...target, attempt } : target);
   }
 
   // If every requested target was forbidden by ACL, return 403 explicitly
@@ -1331,6 +1342,43 @@ async function handleSuperMasterAsk(request, context = console) {
     question: validated.question,
     purpose: validated.purpose,
   });
+  const deadlineAt = new Date(deadline).toISOString();
+  const prompt = buildSuperMasterAskPrompt(validated);
+  const dispatches = new Map(toDispatch.map((target) => {
+    const payload = {
+      runId,
+      superMasterSessionId: smSession.sessionId,
+      sourceMessageId: auth.sourceMessageId,
+      question: validated.question,
+      prompt,
+      purpose: validated.purpose,
+      requiredMcp: validated.requiredMcp,
+      timeoutMs: validated.timeoutMs,
+      deadlineAt,
+      reasoningEffort: resolvedAskEffort,
+      ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
+      ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
+      ...(target.projectRepo ? { projectRepo: target.projectRepo } : {}),
+      executionMode: 'readonly',
+      allowWrite: false,
+      disableSkills: true,
+      member: {
+        memberId: member.memberId, displayName: member.displayName, role: member.role, workspaceKey: member.workspaceKey,
+      },
+    };
+    if (target.attempt) {
+      const { id, runtimeId, hostId, workspaceId, repo, pathHash, toolScope, requiredMcp } = target.attempt;
+      target.attempt.memberRole = payload.member.role;
+      target.attempt.memberWorkspaceKey = payload.member.workspaceKey;
+      target.attempt.dispatchHash = hashSourceValue(JSON.stringify(payload));
+      payload.attempt = { id, runtimeId, hostId, workspaceId, repo, pathHash, toolScope, requiredMcp };
+    }
+    return [target.hostId, buildEnvelope(
+      target.attempt ? EVENT_TYPES.SUPER_MASTER_BOUND_ASK : EVENT_TYPES.SUPER_MASTER_ASK,
+      payload, { sessionId: smSession.sessionId, hostId: target.hostId },
+    )];
+  }));
+  const sourceAttempts = toDispatch.flatMap((target) => target.attempt ? [target.attempt] : []);
 
   const runRecord = await store.saveSuperMasterRun({
     runId,
@@ -1348,21 +1396,16 @@ async function handleSuperMasterAsk(request, context = console) {
     targets: validated.targets,
     status: toDispatch.length > 0 ? 'running' : 'partial',
     results,
+    ...(sourceAttempts.length ? { sourceAttempts } : {}),
     createdAt: nowIso,
     completedAt: toDispatch.length > 0 ? '' : nowIso,
-    deadlineAt: new Date(deadline).toISOString(),
+    deadlineAt,
     ...(validated.async ? {
       async: true,
       overallTimeoutMs: validated.overallTimeoutMs,
     } : {}),
   });
 
-  const askBudget = {
-    requiredMcp: validated.requiredMcp,
-    timeoutMs: validated.timeoutMs,
-    deadlineAt: runRecord.deadlineAt,
-    reasoningEffort: resolvedAskEffort,
-  };
   if (validated.async) {
     const dispatchDeadline = Math.min(deadline, Date.now() + 3000);
     const dispatched = await Promise.all(toDispatch.map(async (target) => {
@@ -1370,25 +1413,7 @@ async function handleSuperMasterAsk(request, context = console) {
         const delivery = await withAskDeadline((signal) => sendToGroup({
           group: hostGroup(target.hostId),
           fetchImpl: (url, options) => fetch(url, { ...options, signal }),
-          message: buildEnvelope(EVENT_TYPES.SUPER_MASTER_ASK, {
-            runId,
-            superMasterSessionId: smSession.sessionId,
-            sourceMessageId: auth.sourceMessageId,
-            question: validated.question,
-            prompt: buildSuperMasterAskPrompt(validated),
-            purpose: validated.purpose,
-            ...askBudget,
-            ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
-            ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
-            ...(target.projectRepo ? { projectRepo: target.projectRepo } : {}),
-            executionMode: 'readonly',
-            allowWrite: false,
-            disableSkills: true,
-            member: {
-              memberId: member.memberId, displayName: member.displayName,
-              role: member.role, workspaceKey: member.workspaceKey,
-            },
-          }, { sessionId: smSession.sessionId, hostId: target.hostId }),
+          message: dispatches.get(target.hostId),
         }), dispatchDeadline);
         if (!delivery?.sent) throw new Error(`Target delivery failed: ${delivery?.error || delivery?.reason || delivery?.status || 'empty transport response'}`);
         return null;
@@ -1414,7 +1439,6 @@ async function handleSuperMasterAsk(request, context = console) {
 
   let settled = [];
   if (toDispatch.length > 0) {
-    const askPrompt = buildSuperMasterAskPrompt(validated);
     settled = await Promise.allSettled(
       toDispatch.map(async (target) => {
         try {
@@ -1423,31 +1447,7 @@ async function handleSuperMasterAsk(request, context = console) {
             const delivery = await sendToGroup({
               group: hostGroup(hostId),
               fetchImpl: (url, options) => fetch(url, { ...options, signal }),
-              message: buildEnvelope(
-                EVENT_TYPES.SUPER_MASTER_ASK,
-                {
-                  runId,
-                  superMasterSessionId: smSession.sessionId,
-                  sourceMessageId: auth.sourceMessageId,
-                  question: validated.question,
-                  prompt: askPrompt,
-                  purpose: validated.purpose,
-                  ...askBudget,
-                  ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
-                  ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
-                  ...(target.projectRepo ? { projectRepo: target.projectRepo } : {}),
-                  executionMode: 'readonly',
-                  allowWrite: false,
-                  disableSkills: true,
-                  member: {
-                    memberId: member.memberId,
-                    displayName: member.displayName,
-                    role: member.role,
-                    workspaceKey: member.workspaceKey,
-                  },
-                },
-                { sessionId: smSession.sessionId, hostId },
-              ),
+              message: dispatches.get(hostId),
             });
             if (!delivery || !delivery.sent) {
               throw new Error(`Target delivery failed: ${(delivery && (delivery.error || delivery.reason || delivery.status)) || 'empty transport response'}`);
@@ -1495,10 +1495,6 @@ async function handleSuperMasterAsk(request, context = console) {
   }
 
   // Persist a lightweight collaboration card message in the Super Master session and push live update
-  const cardText = summary.unavailableCount > 0
-    ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个离线/未登录/超时）。`
-    : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`;
-
   const notifications = await Promise.allSettled([
     withAskDeadline(() => store.appendMessage(smSession.sessionId, {
       messageId: `smrun_${runId}`,
@@ -1506,7 +1502,7 @@ async function handleSuperMasterAsk(request, context = console) {
       role: 'system',
       senderType: 'system',
       senderName: 'Super Master 协作核查',
-      content: cardText,
+      content: collaborationCardText(summary),
       superMasterRun: summary,
     }), finalizationDeadline),
 
@@ -1536,6 +1532,28 @@ async function handleSuperMasterAsk(request, context = console) {
       ...(warnings.length ? { warnings } : {}),
     },
   };
+}
+
+async function authorizeSourceClaim(store, run, attempt) {
+  if (run.executionMode !== 'readonly' || run.allowWrite !== false
+    || run.requiredMcp !== attempt.requiredMcp) return false;
+  const [{ hbMap, nodeMap }, session, message] = await Promise.all([
+    loadHostAndNodeMaps(store),
+    store.getSession(run.superMasterSessionId),
+    findHumanSourceMessage(store, run.superMasterSessionId, run.sourceMessageId),
+  ]);
+  const member = findMemberById(run.memberId);
+  if (!member || member.role !== attempt.memberRole || member.workspaceKey !== attempt.memberWorkspaceKey
+    || !session?.isSuperMaster || [LEAD_TRIAGE_ROLE, VERIFIER_ROLE].includes(session.sessionRole)
+    || (session.memberId !== member.memberId && member.role !== 'owner') || !message) return false;
+  const hb = hbMap.get(attempt.hostId);
+  const node = nodeMap.get(attempt.hostId) || null;
+  if (hb?.askRuntimeId !== attempt.runtimeId || !canMemberAccessAgentNode(member, attempt.hostId, node)) return false;
+  const host = mergeAgentWithHeartbeat(node, hb, Date.now(), member);
+  if (!host.online || resolveReadonlyCapability(host).readonlyCapable === false
+    || (attempt.requiredMcp && !summarizeMcpHealth(host.mcpServers, attempt.requiredMcp, host).ok)) return false;
+  const { workspace } = resolveAskTargetWorkspace(host, { projectRepo: attempt.repo, workspaceId: attempt.workspaceId });
+  return Boolean(workspace && workspace.git?.repo === attempt.repo && hashSourceValue(workspace.path.trim()) === attempt.pathHash);
 }
 
 async function handleSuperMasterRunReply(request) {
@@ -1569,6 +1587,16 @@ async function handleSuperMasterRunReply(request) {
   if (idx < 0) {
     return { status: 403, jsonBody: { error: '该宿主机不在本次 Super Master 询问目标列表中。' } };
   }
+  if (body.kind === 'attempt.claim' || body.kind === 'attempt.terminal') {
+    return recordSourceAttemptEvent(store, runId, hostId, body,
+      (latest, attempt) => authorizeSourceClaim(store, latest, attempt));
+  }
+  if (body.kind !== undefined) {
+    return { status: 400, jsonBody: { code: 'INVALID_ATTEMPT_EVENT', error: 'Invalid source attempt event.' } };
+  }
+  if (!acceptsSourceReply(run, hostId, body.attempt)) {
+    return { status: 409, jsonBody: { code: 'ASK_ATTEMPT_CONFLICT', error: 'Reply is not bound to the claimed source attempt.' } };
+  }
 
   const receiptId = crypto.randomUUID();
   const receipt = { ...normalizeSuperMasterAskResult({
@@ -1576,7 +1604,8 @@ async function handleSuperMasterRunReply(request) {
     status: body.status === undefined ? 'ok' : body.status === 'pending' ? 'failed' : body.status,
     checkedAt: body.checkedAt || new Date().toISOString(),
   }, existingResults[idx]), receiptId };
-  const deadlineBound = body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
+  const acceptsReceipt = (latest) => acceptsSourceReply(latest, hostId, body.attempt, receipt.status);
+  const deadlineBound = Boolean(body.attempt) || body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
   const replyExpired = (latest) => {
     const deadline = Date.parse(latest?.deadlineAt || '');
     return !Number.isFinite(deadline) || deadline <= Date.now();
@@ -1592,7 +1621,7 @@ async function handleSuperMasterRunReply(request) {
   const ownsReservation = (r) => isPendingTarget(r) && r.pendingReply?.id === receiptId;
   if (deadlineBound) {
     const reserved = await store.mutateSuperMasterRun(runId, (latest) => {
-      if (replyExpired(latest) || !latest.results.some((r) => isPendingTarget(r) && !r.pendingReply)) return null;
+      if (replyExpired(latest) || !acceptsReceipt(latest) || !latest.results.some((r) => isPendingTarget(r) && !r.pendingReply)) return null;
       return { ...latest, results: latest.results.map((r) => isPendingTarget(r)
         ? { ...r, pendingReply: { id: receiptId } } : r) };
     });
@@ -1608,6 +1637,14 @@ async function handleSuperMasterRunReply(request) {
     }
   }
   const updated = await store.mutateSuperMasterRun(runId, (latest) => {
+    if (!acceptsReceipt(latest)) {
+      if (!latest.results.some(ownsReservation)) return null;
+      return { ...latest, results: latest.results.map((r) => {
+        if (!ownsReservation(r)) return r;
+        const { pendingReply, ...target } = r;
+        return target;
+      }) };
+    }
     const canAccept = deadlineBound
       ? (r) => !replyExpired(latest) && ownsReservation(r) && r.pendingReply.receipt?.receiptId === receiptId
       : (r) => isTarget(r) && !r.pendingReply && !r.receiptId && (

@@ -105,6 +105,76 @@ test('classifySuperMasterTurnEffort is deterministic, fail-high (>= medium), and
   assert.ok(avgMs < 2, `Expected classifier avg < 2ms, got ${avgMs.toFixed(3)}ms`);
 });
 
+for (const [source, withHistory] of [
+  ['historyCount', (count) => ({ historyCount: count })],
+  ['recentMessages', (count) => ({
+    recentMessages: Array.from({ length: count }, () => ({ role: 'user', content: 'Status update' })),
+  })],
+]) {
+  for (const count of [11, 12, 48]) {
+    test(`adaptive keeps acknowledgments at medium with ${source}=${count}`, () => {
+      for (const prompt of ['收到。', 'OK!']) {
+        const { classifiedTier, classifierReason, requestedEffort } = resolveSuperMasterTurnReasoning({
+          policyEffort: 'adaptive',
+          prompt,
+          ...withHistory(count),
+        });
+        assert.deepEqual({ classifiedTier, classifierReason, requestedEffort }, {
+          classifiedTier: 'medium', classifierReason: 'quick_ack', requestedEffort: 'medium',
+        }, prompt);
+      }
+
+      assert.deepEqual(classifySuperMasterTurnEffort({ prompt: 'OK, check status', ...withHistory(count) }), count >= 12
+        ? { classifiedTier: 'high', classifierReason: 'long_history_context' }
+        : { classifiedTier: 'medium', classifierReason: 'status_lookup' });
+    });
+  }
+}
+
+test('long history calibration preserves independent escalation and reason precedence', () => {
+  const paddedAck = `OK${'.'.repeat(118)}`;
+  for (const [input, classifiedTier, classifierReason] of [
+    [{ prompt: 'OK', attachments: [{ name: 'notes.txt' }], hasWorkOrderContext: true }, 'high', 'has_attachments'],
+    [{ prompt: '收到', hasWorkOrderContext: true }, 'high', 'work_order_synthesis'],
+    [{ prompt: 'OK', recentWorkOrderEfforts: ['medium', 'high'] }, 'high', 'work_order_synthesis'],
+    [{ prompt: '收到', hasConsecutiveFailures: true, attachments: [{ name: 'notes.txt' }] }, 'xhigh', 'failure_or_critic_triage'],
+    [{ prompt: 'OK, check permission' }, 'xhigh', 'security_or_acl_gate'],
+    [{ prompt: 'OK, review the plan' }, 'high', 'analysis_or_review'],
+    [{ prompt: paddedAck }, 'high', 'long_history_context'],
+  ]) {
+    assert.deepEqual(classifySuperMasterTurnEffort({ historyCount: 48, ...input }), {
+      classifiedTier, classifierReason,
+    }, classifierReason);
+  }
+
+  for (const prompt of [paddedAck, 'First? Second?', '- First\n- Second']) {
+    assert.deepEqual(classifySuperMasterTurnEffort({ historyCount: 11, prompt }), {
+      classifiedTier: 'high', classifierReason: 'multi_part_or_long_prompt',
+    });
+  }
+});
+
+test('long-history acknowledgment leaves manual, auto, and turn overrides in control', () => {
+  for (const [policyEffort, turnOverrideEffort, requestedEffort] of [
+    ['high', '', 'high'],
+    ['auto', '', ''],
+    ['high', 'adaptive', 'medium'],
+    ['adaptive', 'low', 'low'],
+    ['adaptive', 'auto', ''],
+  ]) {
+    assert.deepEqual(resolveSuperMasterTurnReasoning({
+      prompt: 'OK', historyCount: 48, policyEffort, turnOverrideEffort,
+    }), {
+      policyMode: policyEffort,
+      selectedMode: turnOverrideEffort || policyEffort,
+      isOneTurnOverride: Boolean(turnOverrideEffort),
+      classifiedTier: 'medium',
+      classifierReason: 'quick_ack',
+      requestedEffort,
+    }, `${policyEffort} / ${turnOverrideEffort || 'no override'}`);
+  }
+});
+
 test('resolveSuperMasterTurnReasoning enforces strict priority and Shadow classification', () => {
   // Adaptive drives effective effort from classifiedTier (>= medium)
   const adaptiveRes = resolveSuperMasterTurnReasoning({

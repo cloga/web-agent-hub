@@ -3,7 +3,31 @@ import assert from 'node:assert/strict';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
 
-test('Super Master inline reasoning picker: single source of truth, persistent + one-turn override, badge, and 360/390/1280 layout', async () => {
+async function assertComposerBounds(page, width, { oneRow = false } = {}) {
+  const layout = await page.locator('.composer-toolbar').evaluate((bar) => {
+    const toolbar = bar.getBoundingClientRect();
+    const input = document.getElementById('prompt-input').getBoundingClientRect();
+    const controls = [...bar.querySelectorAll('button, select')].filter((el) => el.getClientRects().length);
+    const boxes = controls.map((el) => el.getBoundingClientRect());
+    return {
+      height: toolbar.height,
+      oneRow: boxes.length > 0 && boxes.every((box) =>
+        Math.abs((box.top + box.bottom) - (boxes[0].top + boxes[0].bottom)) < 2),
+      minTarget: Math.min(...boxes.map((box) => Math.min(box.width, box.height))),
+      noOverflow: input.bottom <= toolbar.top && bar.scrollWidth <= bar.clientWidth + 1
+        && document.documentElement.scrollWidth <= innerWidth + 1
+        && boxes.every((box) => box.left >= toolbar.left - 1 && box.right <= toolbar.right + 1
+          && box.top >= toolbar.top - 1 && box.bottom <= toolbar.bottom + 1),
+      noOverlap: boxes.every((box, i) => boxes.slice(i + 1).every((next) =>
+        box.right <= next.left + 1 || next.right <= box.left + 1 || box.bottom <= next.top + 1 || next.bottom <= box.top + 1)),
+    };
+  });
+  assert.ok(layout.noOverflow && layout.noOverlap, `${width}px: ${JSON.stringify(layout)}`);
+  if (width <= 390) assert.ok(layout.minTarget >= 44, `${width}px: ${JSON.stringify(layout)}`);
+  if (oneRow) assert.ok(layout.oneRow && layout.height <= 44, `${width}px: ${JSON.stringify(layout)}`);
+}
+
+test('compact composer: shared keyboard and touch layout with legacy Super Master reasoning behavior', async () => {
   const site = await serveLocalSite();
   let browser;
   try {
@@ -12,6 +36,7 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
       const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
       try {
         const page = await context.newPage();
+        page.setDefaultTimeout(6000);
         const runtimeErrors = [];
         page.on('pageerror', (err) => runtimeErrors.push(err.message));
         await page.addInitScript(() => {
@@ -32,12 +57,17 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
         };
         const policyPuts = [];
         const turnPosts = [];
+        const hostCommands = [];
 
         await page.route('**/api/toolkit-catalog', (route) => route.fulfill({ json: { toolkits: [] } }));
         await page.route('**/api/realtime/negotiate**', (route) => route.fulfill({
           status: 503,
           json: { error: 'disabled in ui test' },
         }));
+        await page.route('**/api/pubsub/command', (route) => {
+          hostCommands.push(route.request().postDataJSON());
+          return route.fulfill({ json: { ok: true } });
+        });
         await page.route('**/api/super-master/**', async (route) => {
           const req = route.request();
           const url = new URL(req.url());
@@ -95,14 +125,65 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
 
         await page.goto(site.url);
         await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(() => window.uxFixture.renderHosts());
+        await assertComposerBounds(page, width, { oneRow: true });
 
-        // 1. Verify #sm-behavior-reasoning-select is completely removed from #sm-policy-modal
+        const more = page.locator('#composer-more-btn');
+        const moreMenu = page.locator('#composer-more-menu');
+        const reasoning = page.locator('#sm-reasoning-btn');
+        const reasoningMenu = page.locator('#sm-reasoning-menu');
+        const prompt = page.locator('#prompt-input');
+        const model = page.locator('#model-select');
         assert.equal(await page.locator('#sm-behavior-reasoning-select').count(), 0);
 
-        // 2. Verify #sm-reasoning-picker is hidden on regular session
-        assert.equal(await page.locator('#sm-reasoning-picker').evaluate((el) => el.classList.contains('hidden')), true);
+        assert.equal(await model.isDisabled(), true);
+        assert.match(await model.getAttribute('aria-label'), /模型列表不可用/);
+        assert.match(await reasoning.getAttribute('aria-label'), /不可调整/);
+        const chooser = page.waitForEvent('filechooser');
+        await page.locator('#attach-btn').click();
+        await chooser;
 
-        // 3. Add a Super Master session to uxFixture and click the sidebar .sm-entry-btn to select it
+        await prompt.fill('Preserve this synthetic draft');
+        await more.focus();
+        await page.keyboard.press('Enter');
+        await moreMenu.waitFor({ state: 'visible' });
+        assert.equal(await page.locator(':focus').getAttribute('id'), 'mcp-settings-btn');
+        if (width <= 390) {
+          assert.ok(await moreMenu.getByRole('menuitemradio').evaluateAll((buttons) =>
+            buttons.every((btn) => btn.offsetWidth >= 44 && btn.offsetHeight >= 44)));
+        }
+        await page.keyboard.press('Escape');
+        assert.equal(await more.getAttribute('aria-expanded'), 'false');
+        assert.equal(await page.locator(':focus').getAttribute('id'), 'composer-more-btn');
+        await page.keyboard.press('Space');
+        await page.keyboard.press('End');
+        await page.keyboard.press('ArrowUp');
+        assert.equal(await page.locator(':focus').getAttribute('data-mode'), 'hitl');
+        await page.keyboard.press('Enter');
+        assert.match(await more.getAttribute('aria-label'), /改前确认/);
+        assert.equal(await page.evaluate(() => localStorage.getItem('hub_exec_mode_v2')), 'hitl');
+        await more.click();
+        const mcpCommand = page.waitForRequest((req) => req.url().endsWith('/api/pubsub/command'));
+        await page.locator('#mcp-settings-btn').click();
+        assert.deepEqual((await mcpCommand).postDataJSON(), { hostId: 'host-0', sessionId: 'chat', type: 'mcp.list', payload: {} });
+        await page.locator('#mcp-settings-modal').waitFor({ state: 'visible' });
+        assert.equal(await page.locator(':focus').getAttribute('id'), 'mcp-settings-close');
+        await page.keyboard.press('Escape');
+        await page.locator('#mcp-settings-modal').waitFor({ state: 'hidden' });
+        assert.equal(await page.locator(':focus').getAttribute('id'), 'composer-more-btn');
+        await more.click();
+        await page.locator('#chat-title').click();
+        assert.equal(await more.getAttribute('aria-expanded'), 'false');
+        assert.equal(await prompt.inputValue(), 'Preserve this synthetic draft');
+
+        await reasoning.focus();
+        await page.keyboard.press('Enter');
+        assert.equal(await page.locator(':focus').getAttribute('aria-disabled'), 'true');
+        assert.equal(await reasoningMenu.getByRole('menuitemradio').count(), 0);
+        await page.keyboard.press('Escape');
+        assert.equal(await page.evaluate(() => document.activeElement?.id), 'sm-reasoning-btn');
+
+        // Use the ordinary session selection flow for Super Master.
         const diag = await page.evaluate(() => {
           const { state, renderSessions } = window.uxFixture;
           state.member = { memberId: 'owner-1', displayName: 'Owner', role: 'owner' };
@@ -112,7 +193,7 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
             adapterType: 'copilot-cli',
             online: true,
             workspaceTree: [],
-            models: ['gpt-5'],
+            models: ['ExampleProvider/A-very-long-model-name-for-testing-truncation'],
           }];
           state.sessions.unshift({
             sessionId: 'sm-1',
@@ -141,58 +222,135 @@ test('Super Master inline reasoning picker: single source of truth, persistent +
 
         await page.locator('#sm-reasoning-picker:not(.hidden)').waitFor({ timeout: 8000 });
 
-        // 4. Verify initial persisted xhigh is preserved and displayed
-        await page.locator('#sm-reasoning-btn-label').filter({ hasText: '🔒 极高' }).waitFor({ timeout: 5000 });
-
-        // 5. Verify picker is to the left of #model-select in .composer-tools-right with zero overflow
-        const orderCheck = await page.evaluate(() => {
-          const picker = document.getElementById('sm-reasoning-picker');
-          const modelSel = document.getElementById('model-select');
-          const pRect = picker.getBoundingClientRect();
-          const mRect = modelSel.getBoundingClientRect();
-          const toolsRight = document.querySelector('.composer-tools-right').getBoundingClientRect();
-          return {
-            leftOfModel: modelSel.classList.contains('hidden') || pRect.right <= mRect.left + 2,
-            noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1,
-            insideComposer: pRect.left >= toolsRight.left - 1 && pRect.right <= toolsRight.right + 1,
-          };
-        });
-        assert.equal(orderCheck.leftOfModel, true, `${width}px: picker must be left of #model-select`);
-        assert.equal(orderCheck.noOverflow, true, `${width}px: zero horizontal overflow`);
-        assert.equal(orderCheck.insideComposer, true, `${width}px: picker inside .composer-tools-right`);
+        await page.getByRole('button', { name: /推理深度：极高/ }).waitFor();
+        assert.equal((await reasoning.textContent()).trim(), '', 'reasoning is icon only');
+        const modelId = 'ExampleProvider/A-very-long-model-name-for-testing-truncation';
+        await model.selectOption(modelId);
+        assert.equal(await model.getAttribute('aria-label'), `当前 Agent 模型：${modelId}`);
+        assert.ok((await model.boundingBox()).x < (await reasoning.boundingBox()).x, 'model precedes reasoning');
+        await assertComposerBounds(page, width, { oneRow: true });
 
         // 6. Verify assistant message effective effort badge is rendered
         await page.locator('.msg-reasoning-meta').filter({ hasText: '⚡ 高' }).waitFor({ timeout: 5000 });
 
         // 7. Persistent switch to adaptive calls PUT /api/super-master/policy and menu stays inside viewport
-        await page.locator('#sm-reasoning-btn').click();
-        await page.locator('#sm-reasoning-menu:not(.hidden)').waitFor();
+        await reasoning.focus();
+        await page.keyboard.press('Space');
+        await reasoningMenu.waitFor();
+        assert.equal(await page.locator(':focus').getAttribute('id'), 'sm-reasoning-once-toggle');
         const menuOverflow = await page.evaluate(() => {
           const menu = document.getElementById('sm-reasoning-menu').getBoundingClientRect();
           return menu.left < 0 || menu.right > window.innerWidth + 1;
         });
         assert.equal(menuOverflow, false, `${width}px: reasoning menu must stay within viewport`);
 
-        await page.locator('.composer-reasoning-option[data-effort="adaptive"]').click();
-        await page.locator('#sm-reasoning-btn-label').filter({ hasText: '⚡ 动态' }).waitFor();
+        await page.keyboard.press('ArrowDown');
+        await page.keyboard.press('Enter');
+        await page.getByRole('button', { name: /推理深度：动态/ }).waitFor();
         assert.equal(policyPuts.at(-1)?.reasoningEffort, 'adaptive');
 
-        // 8. One-turn override: toggle "仅本轮覆写" -> pick low -> submit turn -> sends reasoningEffort='low' & auto-resets!
-        await page.locator('#sm-reasoning-btn').click();
-        await page.locator('#sm-reasoning-once-toggle').check();
+        // The layout change must not change the existing request or reset timing.
+        await reasoning.click();
+        await page.locator('#sm-reasoning-once-toggle').click();
         await page.locator('.composer-reasoning-option[data-effort="low"]').click();
-        await page.locator('#sm-reasoning-btn-label').filter({ hasText: '🔒 低 · 本轮' }).waitFor();
+        await page.getByRole('button', { name: /推理深度：低 · 仅本轮/ }).waitFor();
 
-        await page.locator('#prompt-input').fill('快速确认一下');
+        await prompt.fill('Synthetic quick check');
         await page.locator('#send-btn').click();
-        await page.locator('#sm-reasoning-btn-label').filter({ hasText: /^⚡ 动态$/ }).waitFor({ timeout: 5000 });
+        await page.getByRole('button', { name: /推理深度：动态 · Super Master 策略/ }).waitFor();
         assert.equal(turnPosts.at(-1)?.reasoningEffort, 'low');
+        assert.equal(turnPosts.at(-1)?.model, modelId);
+        assert.equal(turnPosts.at(-1)?.executionMode, 'hitl');
+
+        await page.setViewportSize({ width, height: 420 });
+        await page.evaluate(() => {
+          const app = window.uxFixture;
+          app.state.streamingTurnId = 't_sm_1';
+          app.state.pendingApproval = { title: 'Synthetic approval', summary: 'Confirm the local check' };
+          app.state.pendingAttachments = [{ name: 'synthetic.txt', url: '/synthetic.txt', size: 12, mimeType: 'text/plain' }];
+          app.state.pendingReplyTo = { messageId: 'm_a_1', senderName: 'Probe', snippet: 'Synthetic quote' };
+          if (innerWidth <= 390) document.documentElement.style.fontSize = '200%';
+          app.renderPendingAttachments();
+          app.renderReplyQuoteBanner();
+          app.renderApproval();
+          app.syncComposerActionButtons();
+        });
+        await prompt.fill('Synthetic draft while streaming');
+        for (const selector of ['#send-btn[aria-label="排队"]', '#steer-btn', '#stop-btn',
+          '.approval-banner', '#pending-attachments', '.reply-quote-banner']) {
+          await page.locator(selector).waitFor({ state: 'visible' });
+        }
+        await assertComposerBounds(page, width);
+        await reasoning.click();
+        const menuBox = await reasoningMenu.boundingBox();
+        assert.ok(menuBox.y >= 0 && menuBox.y + menuBox.height <= 420, `short viewport menu: ${JSON.stringify(menuBox)}`);
+        await page.locator('#sm-reasoning-status').click();
+        await page.keyboard.down('Escape');
+        await page.keyboard.down('Escape');
+        await page.keyboard.up('Escape');
+        assert.equal(await reasoning.getAttribute('aria-expanded'), 'false', 'Escape closes an open menu even after its heading is clicked');
+        assert.equal(await page.evaluate(() => document.activeElement?.id), 'sm-reasoning-btn');
+        await page.locator('#stop-btn').waitFor({ state: 'visible' });
+        assert.ok(!hostCommands.some(({ type }) => type === 'turn.cancel'), 'Escape closes the menu, not the turn');
+        assert.equal(await prompt.inputValue(), 'Synthetic draft while streaming');
+
+        await page.evaluate(renderLocalState, 'readonly');
+        await page.locator('#readonly-watch-banner').waitFor({ state: 'visible' });
+        await more.waitFor({ state: 'hidden' });
 
         assert.deepEqual(runtimeErrors, [], `${width}px: zero pageerror expected`);
       } finally {
         await context.close();
       }
     }
+  } finally {
+    if (browser) await browser.close();
+    await site.close();
+  }
+});
+
+test('compact composer: Escape closes an open menu before dismissing embedded chat', async () => {
+  const site = await serveLocalSite();
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 420, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6000);
+    await page.goto(site.url);
+    await page.evaluate(() => {
+      const frame = document.createElement('iframe');
+      frame.src = '/?site=synthetic';
+      frame.width = '390';
+      frame.height = '780';
+      window.embedCloses = 0;
+      window.addEventListener('message', (event) => {
+        if (event.source !== frame.contentWindow) return;
+        if (event.data?.type === 'wah:close') window.embedCloses++;
+        if (event.data?.type === 'probe:checkpoint') window.embedCheckpoint = true;
+      });
+      document.body.replaceChildren(frame);
+    });
+    const frame = page.frameLocator('iframe');
+    await frame.locator('body.embed-mode').waitFor();
+    const embed = page.frames().find((item) => item.url().endsWith('?site=synthetic'));
+    await embed.evaluate(() => {
+      window.uxFixture.embedState.site = { allowedOrigins: [location.origin] };
+    });
+    await embed.evaluate(renderLocalState, 'idle');
+    const more = frame.locator('#composer-more-btn');
+    await more.click();
+    await frame.locator('#composer-mode-status').click();
+    await page.keyboard.down('Escape');
+    await page.keyboard.down('Escape');
+    await page.keyboard.up('Escape');
+    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    assert.equal(await embed.evaluate(() => document.activeElement?.id), 'composer-more-btn');
+    await embed.evaluate(() => parent.postMessage({ type: 'probe:checkpoint' }, location.origin));
+    await page.waitForFunction(() => window.embedCheckpoint);
+    assert.equal(await page.evaluate(() => window.embedCloses), 0);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.embedCloses > 0);
+    assert.equal(await page.evaluate(() => window.embedCloses), 1, 'only Escape without a menu dismisses the drawer');
   } finally {
     if (browser) await browser.close();
     await site.close();
