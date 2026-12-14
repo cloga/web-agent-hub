@@ -9288,6 +9288,15 @@ body.msg-sheet-open {
 .inbox-tab.is-needs_decision { box-shadow: inset 0 -2px var(--danger); }
 .inbox-tab.is-in_flight { box-shadow: inset 0 -2px var(--accent); }
 .inbox-tab.is-completed_digest { box-shadow: inset 0 -2px var(--online); }
+.inbox-tab.is-commitments { box-shadow: inset 0 -2px var(--text-muted); }
+.commitment-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.commitment-action { display: inline-flex; align-items: center; min-height: 36px; max-width: 100%; }
+.commitment-card summary { min-height: 36px; align-content: center; cursor: pointer; }
+.commitment-dialog { box-sizing: border-box; width: min(440px, calc(100vw - 24px)); max-height: 90dvh; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); overflow: auto; overflow-wrap: anywhere; }
+.commitment-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.commitment-form, .commitment-form label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.commitment-form h3, .commitment-form p { margin: 0; }
+.commitment-form input, .commitment-form select, .commitment-form textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 36px; font-size: 16px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px; }
 .inbox-count { font-variant-numeric: tabular-nums; flex-shrink: 0; }
 .inbox-card { overflow-wrap: anywhere; }
 .inbox-card.is-needs_decision { border-left: 3px solid var(--danger); }
@@ -9327,7 +9336,7 @@ body.msg-sheet-open {
   .inbox-desktop-title { display: none; }
   .inbox-note { font-size: 16px; }
   .inbox-tab { flex-direction: column; padding: 6px 3px; gap: 2px; }
-  .inbox-tab-label { white-space: nowrap; font-size: 12px; }
+  .inbox-tab-label { font-size: 12px; }
   .inbox-brief { grid-template-columns: minmax(0, 1fr); gap: 3px; }
   .inbox-brief dd { margin-bottom: 7px; }
   .inbox-card .sm-ledger-item-actions { flex-wrap: wrap; min-width: 0; }

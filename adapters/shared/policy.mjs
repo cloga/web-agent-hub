@@ -41,6 +41,8 @@ const ACTIONS_MUTATION_RE = /(?:^|[-_.:/])(?:rerun|cancel|trigger|dispatch)(?:$|
 
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'get_global_directory',
+  'list_commitments',
+  'propose_commitment',
   'ask_agents',
   'dispatch_task',
   'append_task',
