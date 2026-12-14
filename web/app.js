@@ -1978,7 +1978,7 @@
     if (!sessionId) return 0;
     let count = 0;
     for (const entry of state.roomStreams.values()) {
-      if (entry && entry.sessionId === sessionId) count += 1;
+      if (entry && entry.sessionId === sessionId && !entry.unsynced) count += 1;
     }
     return count;
   }
@@ -2022,9 +2022,15 @@
     const batchId = (batch && batch.batchId) || '';
     const chainEnded = stopped || phase === 'done';
 
-    let removed = false;
+    let changed = false;
+    let activityChanged = false;
     for (const [turnId, entry] of state.roomStreams.entries()) {
       if (!entry || entry.sessionId !== sessionId) continue;
+      const replyToTurnId = roomSess?.turnRoots?.[turnId];
+      if (replyToTurnId && !entry.replyToTurnId) {
+        entry.replyToTurnId = replyToTurnId;
+        changed = true;
+      }
       let shouldDelete = doneTurnIds.has(turnId);
       const matchesBatch = Boolean(batchId && entry.batchId === batchId);
       if (!shouldDelete && chainEnded && matchesBatch) shouldDelete = true;
@@ -2034,19 +2040,20 @@
           shouldDelete = true;
         }
       }
-      if (!shouldDelete && serverIdle && !entry.observedAt) {
-        if (serverSnapshotAt === null || Number(entry.startedAt || 0) < serverSnapshotAt) {
-          shouldDelete = true;
-        }
+      if (!shouldDelete && serverIdle && !entry.unsynced
+        && (serverSnapshotAt === null || Number(entry.observedAt || entry.startedAt || 0) < serverSnapshotAt)) {
+        // The server can exclude offline hosts from its busy count without a turn outcome.
+        entry.unsynced = true;
+        activityChanged = true;
       }
       if (shouldDelete) {
         retireTraceTurn(sessionId, turnId);
         rememberCompletedTrace(sessionId, turnId, entry, null);
         state.roomStreams.delete(turnId);
-        removed = true;
+        activityChanged = true;
       }
     }
-    if (removed) {
+    if (activityChanged) {
       const remaining = countLiveRoomStreams(sessionId);
       if (roomSess) {
         roomSess.updatedAt = new Date().toISOString();
@@ -2055,7 +2062,7 @@
         renderSessions();
       }
     }
-    return removed;
+    return changed || activityChanged;
   }
 
   function removeRoomStream(sessionId, turnId, hostId = '', participantId = '') {
@@ -8113,6 +8120,7 @@
   }
 
   function liveTurnStatus(stream) {
+    if (stream.unsynced) return '回合状态待同步';
     if (stream.queued) return '排队中';
     if (stream.awaiting) return '已发送，等待宿主机响应…';
     if (state.pendingApproval?.turnId === stream.turnId) return '等待审批';
@@ -8139,10 +8147,10 @@
       status.append(pulse, label);
       row.appendChild(status);
     }
-    const waiting = stream.queued || stream.awaiting;
+    const waiting = stream.queued || stream.awaiting || stream.unsynced;
     status.classList.toggle('is-queued', Boolean(waiting));
     const label = status.querySelector('[role="status"]');
-    const text = liveTurnStatus(stream);
+    const text = `${liveTurnStatus(stream)}${row._liveTurn.unplaced ? ' · 未关联消息' : ''}`;
     if (label.textContent !== text) label.textContent = text;
     const timer = status.querySelector('.turn-elapsed.is-live');
     if (waiting) timer?.remove();
@@ -8273,11 +8281,11 @@
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
-      after.get(anchor).push({ _liveTurnAnchor: { stream, progress, covered: duplicates } });
+      after.get(anchor).push({ _liveTurnAnchor: { stream, progress, covered: duplicates, unplaced: !anchor } });
     }
-    return [...(after.get(null) || []), ...ordered.flatMap((msg) => [
+    return [...ordered.flatMap((msg) => [
       ...(covered.has(msg) ? [] : [msg]), ...(after.get(msg) || []),
-    ])];
+    ]), ...(after.get(null) || [])];
   }
 
   function updateLiveStreamRowInPlace(row, stream) {
@@ -11875,7 +11883,7 @@
 
   function syncComposerActionButtons() {
     const inRoom = isRoomSession(getActiveSession());
-    const busy = inRoom ? getActiveRoomStreams().length > 0 : Boolean(state.streamingTurnId);
+    const busy = inRoom ? countLiveRoomStreams(state.activeSessionId) > 0 : Boolean(state.streamingTurnId);
     const hasDraft = hasComposerDraft();
     const showSend = !busy || hasDraft;
     const showSteer = busy && !inRoom && hasDraft;
@@ -12928,7 +12936,7 @@
       if (state.fallbackPollTimer) return;
       const activeSess = getActiveSession();
       const awaitingReply = Boolean(state.streamingTurnId)
-        || getActiveRoomStreams().length > 0
+        || countLiveRoomStreams(state.activeSessionId) > 0
         || isRoomSessionBusyOnServer(activeSess)
         || Date.now() < state.pendingReplyPollUntil;
       if (awaitingReply) {
@@ -13586,7 +13594,7 @@
       if (document.visibilityState !== 'visible' || !state.activeSessionId) return;
       const activeSess = getActiveSession();
       const awaitingReply = Boolean(state.streamingTurnId)
-        || getActiveRoomStreams().length > 0
+        || countLiveRoomStreams(state.activeSessionId) > 0
         || isRoomSessionBusyOnServer(activeSess)
         || Date.now() < state.pendingReplyPollUntil;
       // In polling mode (!wsConnected), still refresh the active session every 5s even when idle
@@ -13901,6 +13909,7 @@
       const info = getHostInfo(hostId || (meta && meta.hostId) || '');
       entry = {
         sessionId: targetSid, participantId: pid, hostId: hostId || (meta && meta.hostId) || '',
+        replyToTurnId: roomSession?.turnRoots?.[turnId] || '',
         displayName: (meta && meta.displayName) || (info && info.displayName) || pid || 'Agent',
         adapterType: (meta && meta.adapterType) || (info && info.adapterType) || 'dsh',
         sameHostShared: Boolean(meta && meta.sameHostShared),
@@ -13918,6 +13927,7 @@
     return {
       ...(stream.awaiting ? { awaiting: false, startedAt: Date.now() } : {}),
       ...(stream.queued ? { queued: false } : {}),
+      ...(stream.unsynced ? { unsynced: false } : {}),
       ...(eventAt !== null ? { eventAt: Math.max(stream.eventAt || 0, eventAt) } : {}),
       ...(Number.isSafeInteger(startedAt) && startedAt > 0 && !stream.traceStartedAt
         ? { traceStartedAt: startedAt, startedAt } : {}),
@@ -13931,6 +13941,9 @@
       const key = turnId || `room_${p.participantId || env.hostId || 'agent'}`;
       const existed = state.roomStreams.has(key);
       const rs = ensureRoomStream(targetSid, roomSession, turnId, env.hostId, p.participantId);
+      const wasUnsynced = rs.unsynced;
+      const eventAt = executionStepAt(env.ts);
+      if (wasUnsynced && eventAt !== null && eventAt < rs.eventAt) return true;
       rs.queued = false;
       if (p.replyToTurnId) rs.replyToTurnId = p.replyToTurnId;
       Object.assign(rs, observeLiveTurn(rs, env), mergeStreamText(rs, p, env.type === 'turn.state'), { observedAt: Date.now() });
@@ -13940,9 +13953,9 @@
       }
       if (isActive) {
         setSessionSyncing(false);
-        if (!existed) renderStreamingControls();
+        if (!existed || wasUnsynced) renderStreamingControls();
         scheduleLiveStreamRender({ isRoom: true, turnId: key });
-      } else if (!existed) renderSessions();
+      } else if (!existed || wasUnsynced) renderSessions();
       return true;
     }
     return false;
@@ -14014,13 +14027,17 @@
     }
   }
 
+  function isDesktopMirrorTurn(session, turnId) {
+    return Boolean(session?.dshSessionId && turnId === `app_${session.dshSessionId}`);
+  }
+
   function clearSessionStream(sessionId, { preserveTrace = false, expectedTurnId = '', terminal = null } = {}) {
     if (!sessionId) return;
     const stream = state.sessionStreams.get(sessionId);
-    retireTraceTurn(sessionId, expectedTurnId || stream?.turnId);
     const turnId = expectedTurnId || stream?.turnId;
-    if (preserveTrace) {
-      rememberCompletedTrace(sessionId, turnId, stream?.turnId === turnId ? stream : null, terminal);
+    if (!isDesktopMirrorTurn(state.sessions?.find((session) => session.sessionId === sessionId), turnId)) {
+      retireTraceTurn(sessionId, turnId);
+      if (preserveTrace) rememberCompletedTrace(sessionId, turnId, stream?.turnId === turnId ? stream : null, terminal);
     }
     if (expectedTurnId && stream && stream.turnId !== expectedTurnId) return;
     state.sessionStreams.delete(sessionId);
@@ -14097,6 +14114,9 @@
         const key = env.turnId || `room_${p.participantId || env.hostId || 'agent'}`;
         const existed = state.roomStreams.has(key);
         const rs = ensureRoomStream(targetSid, roomSession, env.turnId, env.hostId, p.participantId);
+        const wasUnsynced = rs.unsynced;
+        const eventAt = executionStepAt(env.ts);
+        if (wasUnsynced && eventAt !== null && eventAt < rs.eventAt) return;
         if (p.queued && existed && !rs.queued && !rs.awaiting && rs.observedAt) return;
         if (p.replyToTurnId) rs.replyToTurnId = p.replyToTurnId;
         rs.tool = String(p.label || '正在处理…');
@@ -14105,9 +14125,9 @@
         rs.queued = Boolean(p.queued);
         if (isActive) {
           setSessionSyncing(false);
-          if (!existed) renderStreamingControls();
+          if (!existed || wasUnsynced) renderStreamingControls();
           scheduleLiveStreamRender({ isRoom: true, turnId: key });
-        } else if (!existed) renderSessions();
+        } else if (!existed || wasUnsynced) renderSessions();
         return;
       }
       if (p.queued) {
@@ -14270,8 +14290,17 @@
             state.messages.push(msg);
           }
         }
-        if (isTurnTerminalMessage(msg)) {
+        const current = state.sessionStreams.get(targetSid);
+        const closesMirrorPreview = !msg.turnId && msg.role === 'assistant' && !msg.superMasterRun
+          && !msg.dispatchMeta && env.hostId === roomSession?.hostId
+          && isDesktopMirrorTurn(roomSession, current?.turnId)
+          && (executionStepAt(env.ts) ?? 0) >= (current.eventAt || 0);
+        if (closesMirrorPreview) {
+          clearSessionStream(targetSid, { expectedTurnId: current.turnId });
+          renderStreamingControls();
+        } else if (isTurnTerminalMessage(msg)) {
           if (isRoomSession(roomSession)) {
+            retireTraceTurn(targetSid, msg.turnId);
             pruneCompletedRoomStreams(targetSid, [msg]);
           } else {
             clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: msg.turnId });
@@ -15108,6 +15137,7 @@
         if (data.session.autoSummarizeAll !== undefined) existing.autoSummarizeAll = data.session.autoSummarizeAll;
         existing.activeBatch = data.session.activeBatch || null;
         existing.chainPhase = data.session.chainPhase || '';
+        if (data.session.turnRoots) existing.turnRoots = data.session.turnRoots;
         if (metaChanged) {
           renderSessions();
         }
@@ -17893,42 +17923,49 @@
         const roomSessForTurn = state.sessions.find((s) => s.sessionId === targetSessionId);
         const dispatchedBatchId = (data.activeBatch && data.activeBatch.batchId) || '';
         for (const t of data.turns) {
+          if (state.retiredTraceTurns.has(JSON.stringify([targetSessionId, t.turnId]))) continue;
           const pid = t.participantId || t.hostId;
           const pMeta = roomSessForTurn ? resolveRoomParticipantMeta(roomSessForTurn, pid) : null;
+          const existing = state.roomStreams.get(t.turnId);
           state.roomStreams.set(t.turnId, {
             sessionId: targetSessionId,
-            replyToTurnId: t.replyToTurnId || data.turnId || '',
-            batchId: dispatchedBatchId,
             participantId: pid,
             hostId: t.hostId,
             displayName: t.displayName || (pMeta && pMeta.displayName) || pid,
             adapterType: t.adapterType || (pMeta && pMeta.adapterType) || 'dsh',
             sameHostShared: Boolean(pMeta && pMeta.sameHostShared),
             queued: false,
-            awaiting: true,
             text: '',
             tool: '已派发，等待响应…',
-            startedAt: (state.roomStreams.get(t.turnId) || {}).startedAt || Date.now(),
+            startedAt: Date.now(),
+            ...existing,
+            awaiting: existing ? Boolean(existing.awaiting) : true,
+            replyToTurnId: t.replyToTurnId || data.turnId || existing?.replyToTurnId || '',
+            batchId: dispatchedBatchId || existing?.batchId || '',
           });
         }
         const roomSess = state.sessions.find((s) => s.sessionId === targetSessionId);
         if (roomSess) {
           roomSess.updatedAt = new Date().toISOString();
-          roomSess.busy = data.turns.length > 0;
-          roomSess.activeTurnCount = data.turns.length;
+          roomSess.activeTurnCount = countLiveRoomStreams(targetSessionId);
+          roomSess.busy = roomSess.activeTurnCount > 0;
           roomSess.activeBatch = data.activeBatch || null;
           roomSess.chainPhase = data.activeBatch ? 'worker_batch' : '';
           renderSessions();
           if (isTargetActive) renderRoomBatchBanner(roomSess);
         }
       } else if (deliveryMode !== 'steer' || !state.sessionStreams.has(targetSessionId)) {
-        upsertSessionStream(targetSessionId, () => ({
-          turnId: data.turnId,
-          awaiting: true,
-          text: '',
-          tool: '已发送到宿主机，等待响应…',
-          tools: [],
-        }));
+        const existing = state.sessionStreams.get(targetSessionId);
+        if (!state.retiredTraceTurns.has(JSON.stringify([targetSessionId, data.turnId]))
+          && (!existing || (existing.turnId !== data.turnId && existing.startedAt < getMessageTimestampMs(optimisticMsg)))) {
+          upsertSessionStream(targetSessionId, () => ({
+            turnId: data.turnId,
+            awaiting: true,
+            text: '',
+            tool: '已发送到宿主机，等待响应…',
+            tools: [],
+          }));
+        }
       } else {
         upsertSessionStream(targetSessionId, (s) => {
           const label = '⚡ 已插队注入新指令，正在转向…';
@@ -18082,7 +18119,7 @@
     state.stoppingTurn = true;
     try {
       if (isRoomSession(activeSess)) {
-        const turns = getActiveRoomStreams().map((rs) => ({ hostId: rs.hostId, turnId: rs.turnId }));
+        const turns = getActiveRoomStreams().filter((rs) => !rs.unsynced).map((rs) => ({ hostId: rs.hostId, turnId: rs.turnId }));
         await api(`/api/sessions/${encodeURIComponent(activeSess.sessionId)}/stop`, {
           method: 'POST', body: JSON.stringify({ turns }),
         });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 export async function verifyLiveTurnProgress(evaluate, viewport) {
   const failures = await evaluate(`(async () => {
-    const { state, renderMessages, renderSessions, handleHubEvent, upsertSessionStream, loadMessages } = layoutFixture;
+    const { state, renderMessages, renderSessions, dispatchTurn, handleHubEvent, upsertSessionStream, loadMessages } = layoutFixture;
     const failures = [];
     const restore = Object.fromEntries(['member', 'activeSessionId', 'autoScrollPinned', 'loadingSession',
       'pendingApproval', 'pendingQuestion', 'syncingSessionState', 'streamingTurnId', 'streamingText',
@@ -48,12 +48,24 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           messages: [{ messageId: 'root', role: 'user', turnId: root, createdAt: at(-5000), content: 'Synthetic prompt' }],
         });
         const fetch = window.fetch;
-        window.fetch = async (url) => {
+        let roomSnapshot;
+        const ackTurn = sessionId + '-acked';
+        const ackRoot = room ? sessionId + '-ack-prompt' : ackTurn;
+        window.fetch = async (url, options) => {
           if (url === '/api/sessions/' + sessionId + '/queue') return {
             ok: true, json: async () => ({ sessionId, queueVersion: Date.now(), queuedTurns: [] }),
           };
+          if (url === '/api/sessions/' + sessionId + '/turns' && options?.method === 'POST') {
+            const text = 'Progress before acknowledgement';
+            event('turn.delta', { delta: text, textEpoch: 0, textEnd: text.length }, ackTurn, 5);
+            return { ok: true, json: async () => ({
+              turnId: ackRoot, message: { role: 'user', messageId: 'ack-prompt', turnId: ackRoot,
+                content: 'Acknowledged prompt', createdAt: at(4) },
+              ...(room ? { turns: [{ turnId: ackTurn, replyToTurnId: ackRoot, hostId: 'host-0', participantId: 'agent-a' }] } : {}),
+            }) };
+          }
           if (url !== '/api/sessions/' + sessionId + '/messages?limit=60') throw new Error('Unexpected request: ' + url);
-          return { ok: true, json: async () => ({ messages: [] }) };
+          return { ok: true, json: async () => ({ messages: [], ...(roomSnapshot ? { session: roomSnapshot } : {}) }) };
         };
         try {
           if (room) {
@@ -125,6 +137,16 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             event('turn.approval_request', { approvalId: 'synthetic-approval' }, otherTurn);
             await settle();
             check(status(otherTurn) === '等待审批' && status().includes('1 项运行中'), 'approval is participant-scoped');
+            roomSnapshot = { ...state.sessions[0], busy: false, activeTurnCount: 0, turnRoots: { [turnId]: root, [otherTurn]: root } };
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            await loadMessages(sessionId, { isPoll: true });
+            check(status().includes('待同步') && !row().querySelector('[data-turn-started-at]'),
+              'new room idle snapshot suspends the timer without inventing a terminal result');
+            roomSnapshot = undefined;
+            event('turn.state', { ...stale, text: '', textEpoch: 1, textEnd: 0 }, turnId, 2);
+            event('turn.delta', { delta: '', textEpoch: 1, textEnd: 0 }, otherTurn, 2);
+            await settle();
+            check(status().includes('1 项运行中') && status(otherTurn) === '等待审批', 'realtime restores the same participant streams');
           }
           const observed = room ? state.roomStreams.get(turnId) : state.sessionStreams.get(sessionId);
           if (room) state.roomStreams.delete(turnId);
@@ -158,6 +180,23 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             check(!row(otherTurn) && document.getElementById('messages').textContent.includes('Synthetic failure'),
               'scoped failure removes the second timer and displays the actual failure');
           }
+          if (mode === 'single' && adapter === 'dsh') {
+            state.sessions[0].dshSessionId = 'synthetic-desktop';
+            for (let i = 0; i < 2; i++) {
+              const text = 'Native desktop reply ' + i;
+              event('turn.delta', { delta: text }, 'app_synthetic-desktop', 20 + i * 2);
+              await settle();
+              check(row()?.querySelector('[data-live-stream-bubble]')?.textContent === text, 'reused desktop stream ID starts another preview');
+              event('session.message', { message: { role: 'assistant', messageId: 'native-' + i,
+                content: text, createdAt: at(21 + i * 2) } }, '', 21 + i * 2);
+              check(!row() && bubbles(text).length === 1, 'mirrored reply ends its preview without retiring the desktop session');
+            }
+          }
+          await dispatchTurn({ prompt: 'Acknowledged prompt' });
+          await settle();
+          check(row(ackTurn)?.querySelector('[data-live-stream-bubble]')?.textContent === 'Progress before acknowledgement'
+            && status(ackTurn).includes('进行中') && before(bubble('Acknowledged prompt'), row(ackTurn)),
+          'late send acknowledgement adds ownership without resetting streamed progress');
         } finally {
           await settle();
           window.fetch = fetch;

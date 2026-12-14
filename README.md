@@ -146,8 +146,11 @@ accounted for. Group Chat still shows each participant separately; Super Master
 collaboration receipts remain separate from chat execution.
 
 On reconnect, unkeyed native history can follow a direct turn only within a
-visible, timestamped prompt window. Unattributed progress is not assigned to
-the latest prompt. The live timer is not an accessibility announcement.
+visible, timestamped prompt window. Unattributed progress stays visible but
+is marked as unlinked rather than assigned to the latest prompt. If the room
+reports idle without a per-turn outcome, its unconfirmed streams stop timing
+until realtime activity resumes or a terminal result arrives.
+The live timer is not an accessibility announcement.
 These rules address the gaps identified on 2026-12-14 using [AI SDK request status](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot#status)
 and [WCAG 2.2 status messages](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html).
 

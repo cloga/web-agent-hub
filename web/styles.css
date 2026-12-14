@@ -7265,7 +7265,7 @@ body.msg-sheet-open {
   opacity: 0.7;
 }
 
-.activity-status.is-queued .activity-label {
+.activity-status.is-queued .activity-text {
   color: var(--text-muted);
 }
 
