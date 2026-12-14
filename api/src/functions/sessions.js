@@ -153,7 +153,10 @@ const HOST_ONLINE_TTL_MS = 90 * 1000;
 const ROOM_TIMELINE_LIST_LIMIT = 500;
 const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 
-async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeEnqueue, beforeSend } = {}) {
+async function dispatchTurnStartReliably(store, targetHostId, envelope, {
+  ttlMs = PENDING_TURN_TTL_MS, retainUntilSettled = false, registerActive = true,
+  requireDurability = false, authorizeDispatch, beforeEnqueue, beforeSend,
+} = {}) {
   const safeHostId = sanitizeId(targetHostId);
   envelope = await prepareHostEnvelope(store, safeHostId, envelope);
   const turnId = envelope && envelope.turnId ? String(envelope.turnId) : '';
@@ -186,7 +189,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs 
     }
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     if (beforeEnqueue && await beforeEnqueue() === false) return { sent: false, reason: 'already_delivered' };
-    const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, { ttlMs });
+    const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, { ttlMs, retainUntilSettled });
     if (requireDurability && !pending) throw new Error('Pending-turn write did not persist a delivery.');
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
@@ -1386,6 +1389,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     }, persistedMessage, order);
     if (ignoreAppendSettlement) {
       console.warn('[work-order.append] Ignoring terminal state for an undispatched or superseded append.', tracked.appendId);
+    } else if (tracked) {
+      await store.ackPendingTurn(hostAuth.hostId, body.turnId);
     }
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
@@ -3718,9 +3723,10 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   const graceMs = resolveWorkOrderOfflineGraceMs();
   let hostMap = options.hostMap;
   if (!hostMap) ({ hostMap } = await loadNodeAndHostMaps(store));
-  for (const append of (workOrder.appends || []).filter(isActiveAppend)) {
+  for (const append of (workOrder.appends || []).filter((item) => isActiveAppend(item)
+    || (item?.cancelRequestedAt && !item.receiptMessageId))) {
     const { hostId, sessionId } = appendTarget(workOrder, append);
-    if (!hostId || !sessionId || !append.turnId) continue;
+    if (!hostId || !sessionId || findBoundAppend(workOrder, hostId, sessionId, append.turnId) !== append) continue;
     const receipt = await findStoredAppendReceipt(store, workOrder, append);
     if (!receipt) continue;
     const result = await handleAppendMessage({ params: { sessionId }, json: async () => receipt }, {
@@ -6062,6 +6068,8 @@ async function removeUndeliveredAppend(store, { sessionId, hostId, turnId }) {
 
 async function getAppendPendingRow(store, hostId, sessionId, append) {
   const row = await store.getPendingTurn(hostId, append.turnId);
+  // An expiring row cannot authorize publication: it may expire before the CAS commits.
+  if (append.dispatchStatus === 'pending' && row?.expiresAt !== '') return null;
   const rowAppendId = row?.envelope?.payload?.workOrderAppendId;
   return row?.sessionId === sessionId && (rowAppendId === append.appendId
     || (!append.execSessionId && !rowAppendId)) ? row : null;
@@ -6214,7 +6222,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     try {
       if (await readPending()) await markDispatched();
       else if (!append.dispatchWriteStarted) await dispatchTurnStartReliably(store, targetHostId, env, {
-        requireDurability: true, authorizeDispatch, beforeEnqueue: claimWrite, beforeSend: markDispatched,
+        retainUntilSettled: true, requireDurability: true, authorizeDispatch, beforeEnqueue: claimWrite, beforeSend: markDispatched,
       });
     } catch (error) {
       if (!await readPending()) throw error;
@@ -6366,10 +6374,11 @@ async function handleStopWorkOrder(request) {
   const nowIso = new Date().toISOString();
   const cancelled = [];
   const cancelTargets = [];
-  const { workOrder: updatedWo } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+  const { workOrder: updatedWo, result: stopResult } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
     const nextNodes = { ...(latest.nodes || {}) };
     const nextAppends = Array.isArray(latest.appends) ? latest.appends.map((a) => ({ ...a })) : [];
     const targetIds = Array.isArray(latest.targetHostIds) ? latest.targetHostIds : Object.keys(nextNodes);
+    const retired = [];
 
     for (const hid of targetIds) {
       const n = nextNodes[hid];
@@ -6392,17 +6401,18 @@ async function handleStopWorkOrder(request) {
       const a = nextAppends[i];
       if (!a) continue;
       if (a.status === WORK_ORDER_APPEND_STATUSES.QUEUED || a.status === WORK_ORDER_APPEND_STATUSES.RUNNING) {
-        const primaryHid = targetIds[0] || '';
-        const primaryNode = primaryHid ? nextNodes[primaryHid] : null;
-        if (primaryNode && primaryNode.execSessionId && a.turnId) {
-          cancelTargets.push({ hostId: primaryHid, execSessionId: primaryNode.execSessionId, turnId: a.turnId });
+        const target = appendTarget(latest, a);
+        const published = mayHaveDispatchedAppend(a);
+        if (target.hostId && target.sessionId && a.turnId) {
+          cancelTargets.push({ hostId: target.hostId, execSessionId: target.sessionId, turnId: a.turnId });
+          if (a.dispatchGeneration !== undefined) retired.push({ ...target, turnId: a.turnId, published });
         }
         nextAppends[i] = {
           ...a,
           status: WORK_ORDER_APPEND_STATUSES.FAILED,
           completedAt: nowIso,
           error: '已急停取消',
-          ...(mayHaveDispatchedAppend(a) ? { cancelRequestedAt: nowIso } : {}),
+          ...(published ? { cancelRequestedAt: nowIso } : {}),
         };
       }
     }
@@ -6442,7 +6452,7 @@ async function handleStopWorkOrder(request) {
         verificationReworkPending: false,
         verificationAutoRestartPending: false,
       },
-      result: { stopped: true },
+      result: { stopped: true, retired },
     };
   });
 
@@ -6470,6 +6480,11 @@ async function handleStopWorkOrder(request) {
       ),
     }).catch((error) => console.error('[work-order] Stop cancel delivery failed.', item.execSessionId, error.message));
     cancelled.push(item);
+  }
+
+  for (const target of stopResult?.retired || []) {
+    if (target.published) await store.ackPendingTurn(target.hostId, target.turnId);
+    else await removeUndeliveredAppend(store, target);
   }
 
   if (updatedWo) {

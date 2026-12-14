@@ -48,6 +48,16 @@ const MAX_DIRECT_ATTACHMENT_BYTES = 100 * 1024 * 1024; // 100 MB direct Blob SAS
 const MESSAGE_TABLE_CHUNK_CHARS = 28000;
 const MESSAGE_TABLE_MAX_CHUNKS = 12;
 
+function pendingTurnExpiry(now, ttlMs, retainUntilSettled) {
+  if (retainUntilSettled) return '';
+  const boundedTtl = Math.max(30 * 1000, Math.min(7 * 86400000, Number(ttlMs) || 15 * 60 * 1000));
+  return new Date(now + boundedTtl).toISOString();
+}
+
+function isLivePendingTurn(record) {
+  return record.expiresAt === '' || Date.parse(record.expiresAt) > Date.now();
+}
+
 function compareMessages(a, b) {
   const sa = Number(a.seq) || 0, sb = Number(b.seq) || 0;
   return sa > 0 && sb > 0 && sa !== sb ? sa - sb
@@ -781,19 +791,18 @@ class MemoryStore {
 
   async cleanupQueueOutboxBlobs() {}
 
-  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000 } = {}) {
+  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs, retainUntilSettled = false } = {}) {
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId || (envelope && envelope.turnId));
     if (!safeHostId || !safeTurnId || !envelope || typeof envelope !== 'object') return null;
     envelope = await require('./authRouting').prepareHostEnvelope(this, safeHostId, envelope);
     const now = Date.now();
-    const boundedTtl = Math.max(30 * 1000, Math.min(7 * 86400000, Number(ttlMs) || 15 * 60 * 1000));
     const record = {
       hostId: safeHostId,
       turnId: safeTurnId,
       sessionId: sanitizeId(envelope.sessionId || ''),
       createdAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + boundedTtl).toISOString(),
+      expiresAt: pendingTurnExpiry(now, ttlMs, retainUntilSettled),
       envelope,
     };
     let bucket = this.pendingTurns.get(safeHostId);
@@ -827,7 +836,7 @@ class MemoryStore {
   async getPendingTurn(hostId, turnId) {
     const bucket = this.pendingTurns.get(sanitizeId(hostId));
     const record = bucket && bucket.get(sanitizeId(turnId));
-    return record && Date.parse(record.expiresAt) > Date.now() ? structuredClone(record) : null;
+    return record && isLivePendingTurn(record) ? structuredClone(record) : null;
   }
 
   async ackPendingTurn(hostId, turnId) {
@@ -2128,20 +2137,19 @@ class AzureStorageStore {
     }
   }
 
-  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs = 15 * 60 * 1000 } = {}) {
+  async enqueuePendingTurn(hostId, turnId, envelope, { ttlMs, retainUntilSettled = false } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId || (envelope && envelope.turnId));
     if (!safeHostId || !safeTurnId || !envelope || typeof envelope !== 'object') return null;
     envelope = await require('./authRouting').prepareHostEnvelope(this, safeHostId, envelope);
     const now = Date.now();
-    const boundedTtl = Math.max(30 * 1000, Math.min(7 * 86400000, Number(ttlMs) || 15 * 60 * 1000));
     const record = {
       hostId: safeHostId,
       turnId: safeTurnId,
       sessionId: sanitizeId(envelope.sessionId || ''),
       createdAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + boundedTtl).toISOString(),
+      expiresAt: pendingTurnExpiry(now, ttlMs, retainUntilSettled),
       envelope,
     };
     const rawJson = JSON.stringify(record);
@@ -2217,7 +2225,7 @@ class AzureStorageStore {
       if (error.statusCode === 404) return null;
       throw error;
     }
-    if (!(Date.parse(entity.expiresAt) > Date.now())) return null;
+    if (!isLivePendingTurn(entity)) return null;
     const packed = unpackMessagePayloadFromTable(entity);
     let json = packed.json;
     if (packed.mode === 'blob') {
@@ -2225,7 +2233,7 @@ class AzureStorageStore {
     }
     if (!json) return null;
     const record = JSON.parse(json);
-    return Date.parse(record.expiresAt) > Date.now() ? record : null;
+    return isLivePendingTurn(record) ? record : null;
   }
 
   async ackPendingTurn(hostId, turnId) {

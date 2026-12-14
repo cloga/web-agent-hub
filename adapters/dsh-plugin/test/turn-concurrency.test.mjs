@@ -124,6 +124,30 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     });
   }
 
+  test(`${adapterType}: Stop stores one terminal receipt for a locally removed work-order append`, async (t) => {
+    const h = harness(t, adapterType);
+    h.start('a');
+    await until(() => h.calls.length === 1);
+    await h.start('b', '', { deliveryMode: 'queue', reportFailureToHub: true, workOrderAppendId: 'app_b' });
+    await h.start('c', '', { deliveryMode: 'queue' });
+    const cancel = (turnId) => h.pubsub({
+      type: 'turn.cancel', hostId: 'host', sessionId: 'room', turnId,
+      payload: { reason: 'work_order_stop', workOrderId: 'wo_test' },
+    });
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 2);
+    await cancel('b');
+    await cancel('b');
+    await cancel('c');
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 0);
+    const receipts = h.requests.filter(({ url, body }) => url.endsWith('/sessions/room/messages') && body?.status === 'failed');
+    assert.deepEqual(receipts.map(({ body }) => ({
+      turnId: body.turnId, role: body.role, failurePhase: body.failurePhase, zeroSideEffect: body.zeroSideEffect,
+    })), [{ turnId: 'b', role: 'system', failurePhase: 'pre_start', zeroSideEffect: true }]);
+    h.gates.get('a')();
+    await until(() => !h.bridge.hasActiveWork());
+    assert.deepEqual(h.calls.map(({ turnId }) => turnId), ['a']);
+  });
+
   test(`${adapterType}: cancel and native/fallback steer never affect a sibling participant`, async (t) => {
     const h = harness(t, adapterType);
     h.start('a', 'a');

@@ -228,7 +228,10 @@ async function filterQueuePendingTurns(store, records) {
         || !matchesSerialSource(order, { superMasterSessionId: session.sessionId }, source)) continue;
     }
     const appendId = record.envelope?.payload?.workOrderAppendId;
-    if (appendId && !(session?.workOrderId && session.workOrderRoomId)) continue;
+    if (appendId && !(session?.workOrderId && session.workOrderRoomId)) {
+      if (record.expiresAt === '') await store.ackPendingTurn(record.hostId, record.turnId);
+      continue;
+    }
     if (session?.workOrderId && session.workOrderRoomId) {
       const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
       if (appendId || order?.appends?.some((item) => item?.turnId === record.turnId)) {

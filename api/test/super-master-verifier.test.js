@@ -1996,6 +1996,39 @@ test('a pending write that expires before publication fails visibly and advances
   assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === b.turnId), false);
 });
 
+test('a pending append remains receivable across a TTL sweep during the publication CAS', async (t) => {
+  const f = await appendDispatchFixture(t);
+  const a = (await f.append('a')).jsonBody.append;
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  let sweeps = 0;
+  let stopBeforeCommit = true;
+  t.mock.method(f.store, 'mutateWorkOrder', (roomId, workOrderId, cb, options) => mutate(
+    roomId, workOrderId, async (order) => {
+      const result = await cb(order);
+      const b = result?.patch?.appends?.find((append) => append.idempotencyKey === 'b');
+      if (b?.dispatchStatus === 'queued' && order.appends[1]?.dispatchStatus === 'pending') {
+        if (stopBeforeCommit) throw new Error('injected confirmation write failure');
+        sweeps += 1;
+        const row = await f.store.getPendingTurn('worker', b.turnId);
+        assert.ok(row);
+        await f.store.listPendingTurns('worker', { now: Date.parse(row.createdAt) + 8 * 86400000 });
+      }
+      return result;
+    }, options,
+  ));
+  await assert.rejects(f.append('b'), /injected confirmation write failure/);
+  const b = (await f.readOrder()).appends[1];
+  await f.append('c');
+  stopBeforeCommit = false;
+  assert.equal((await f.fail(a.turnId)).status, 201);
+  assert.equal(sweeps, 1);
+  assert.deepEqual((await f.readOrder()).appends.map(({ status }) => status), ['failed', 'running', 'queued']);
+  const deliverable = await sessionQueue.filterQueuePendingTurns(f.store, await f.store.listPendingTurns('worker'));
+  assert.ok(deliverable.some(({ turnId }) => turnId === b.turnId));
+  assert.equal((await f.fail(b.turnId)).status, 201);
+  assert.equal(await f.store.getPendingTurn('worker', b.turnId), null);
+});
+
 test('a pending enqueue rejection after the write claim cannot wedge the next append', async (t) => {
   const f = await appendDispatchFixture(t);
   const a = (await f.append('a')).jsonBody.append;
@@ -2066,9 +2099,17 @@ test('explicit retry waits for append cancellation and does not inherit failed a
     nodes: { worker: { ...order.nodes.worker, status: 'failed' } }, configSnapshot: { executionMode: 'autopilot' },
   } }));
   assert.equal((await f.action(sessions.handleRetryWorkOrder)).status, 409);
+  assert.ok(await f.store.getPendingTurn('worker', b.turnId));
   assert.equal((await f.action(sessions.handleStopWorkOrder)).status, 200);
+  assert.equal(await f.store.getPendingTurn('worker', b.turnId), null);
+  await sessionQueue.recoverHostQueues(f.store, 'worker', { idle: true, activeSessionIds: new Set(), activeTurnIds: new Set() });
   assert.equal((await f.action(sessions.handleRetryWorkOrder)).status, 409);
-  assert.equal((await f.fail(b.turnId)).status, 201);
+  const outage = t.mock.method(sessionQueue, 'settleSessionQueue', async () => { throw new Error('interrupted after cancellation receipt'); });
+  await assert.rejects(f.fail(b.turnId), /interrupted after cancellation receipt/);
+  outage.mock.restore();
+  assert.equal(Boolean((await f.readOrder()).appends[1].receiptMessageId), false);
+  assert.equal((await f.action(sessions.handleGetWorkOrder)).status, 200);
+  assert.ok((await f.readOrder()).appends[1].receiptMessageId);
   assert.equal((await f.action(sessions.handleRetryWorkOrder)).status, 202);
   const retried = await f.readOrder();
   assert.equal(retried.batchAttempt, 2);

@@ -79,7 +79,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.84',
+    version = '0.2.85',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -1967,13 +1967,20 @@ export class WebAgentHubBridge {
             const removedPid = removed && removed.payload && removed.payload.participantId
               ? String(removed.payload.participantId)
               : '';
+            const message = '已取消排队中的任务';
             this.publishToSession(env.sessionId, 'turn.error', env.turnId, {
-              message: '已取消排队中的任务',
+              message,
               ...(removedPid ? { participantId: removedPid } : {}),
             });
             this._notifyActiveSessions();
             this._maybeReleaseDrainingSession(env.sessionId);
             this._checkDrainComplete();
+            if (fromHub && env.hostId === this.hostId && env.payload?.reason === 'work_order_stop'
+              && removed.payload?.workOrderAppendId && removed.payload.reportFailureToHub) {
+              await this._reportTurnFailure(env.sessionId, env.turnId, message, removed.payload.model || '', removedPid, {
+                failurePhase: 'pre_start', zeroSideEffect: true,
+              });
+            }
             break;
           }
         }

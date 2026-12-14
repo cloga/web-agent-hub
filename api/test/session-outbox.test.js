@@ -343,6 +343,17 @@ for (const backend of ['memory', 'azure']) {
     assert.equal((await store.listPendingTurns('host', { now: Date.now() + 6 * 86400000 })).length, 1);
     assert.equal((await store.listPendingTurns('host', { now: Date.now() + 8 * 86400000 })).length, 0);
   });
+
+  test(`${backend}: retained pending handoff survives TTL sweeps until explicitly removed`, async () => {
+    const store = backend === 'memory' ? new MemoryStore() : azureFixture().store;
+    const envelope = { type: 'turn.start', sessionId: 's', turnId: 'turn', payload: { prompt: 'x'.repeat(350000) } };
+    await store.enqueuePendingTurn('host', 'turn', envelope, { retainUntilSettled: true });
+    const later = Date.now() + 8 * 86400000;
+    assert.deepEqual((await store.listPendingTurns('host', { now: later })).map((row) => row.envelope), [envelope]);
+    assert.deepEqual((await store.getPendingTurn('host', 'turn')).envelope, envelope);
+    assert.equal(await store.ackPendingTurn('host', 'turn'), true);
+    assert.equal(await store.getPendingTurn('host', 'turn'), null);
+  });
 }
 
 test('AzureStorageStore.upsertHost uses ETag CAS with 409/412 retry to prevent lost updates', async () => {
