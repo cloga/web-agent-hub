@@ -1073,8 +1073,8 @@ class MemoryStore {
     return rec ? materializeAskReplies(JSON.parse(JSON.stringify(rec)), rec.updatedAt) : null;
   }
 
-  async reserveSuperMasterAsk(run, scopes) {
-    const existing = this.superMasterRuns.get(run.runId);
+  async reserveSuperMasterAsk(run, scopes, replayKey) {
+    const existing = this.superMasterRuns.get(this.superMasterAskScopes.get(replayKey) || run.runId);
     if (existing) return { existing: structuredClone(materializeAskReplies(existing, existing.updatedAt)) };
     const blocked = [];
     for (const { key, hostId } of scopes) {
@@ -1086,6 +1086,7 @@ class MemoryStore {
     }
     if (blocked.length) return { blocked: [...new Set(blocked)] };
     for (const { key } of scopes) this.superMasterAskScopes.set(key, run.runId);
+    if (replayKey) this.superMasterAskScopes.set(replayKey, run.runId);
     return { created: await this.saveSuperMasterRun(run) };
   }
 
@@ -2571,7 +2572,7 @@ class AzureStorageStore {
     return record;
   }
 
-  async reserveSuperMasterAsk(run, scopes) {
+  async reserveSuperMasterAsk(run, scopes, replayKey) {
     await this._ensureInit();
     const partitionKey = 'smr';
     const get = async (id) => {
@@ -2583,8 +2584,12 @@ class AzureStorageStore {
       }
     };
     const readRun = (entity) => entity && materializeAskReplies(JSON.parse(entity.payloadJson), entity.timestamp);
+    const readReplay = async () => {
+      const pointer = replayKey && await get(replayKey);
+      return readRun(await get(pointer?.runId || run.runId));
+    };
     for (let i = 0; i < SUPER_MASTER_RUN_CAS_ATTEMPTS; i++) {
-      const existing = readRun(await get(run.runId));
+      const existing = await readReplay();
       if (existing) return { existing };
       const pointers = await Promise.all(scopes.map(({ key }) => get(key)));
       const previous = new Map(await Promise.all([...new Set(pointers.filter(Boolean).map((p) => p.runId))]
@@ -2594,7 +2599,7 @@ class AzureStorageStore {
         return pointer && !sourceScopeCanAdvance(previous.get(pointer.runId), hostId, run) ? [pointer.runId] : [];
       });
       if (blocked.length) {
-        const concurrentReplay = readRun(await get(run.runId));
+        const concurrentReplay = await readReplay();
         return concurrentReplay ? { existing: concurrentReplay } : { blocked: [...new Set(blocked)] };
       }
       const record = { ...run, updatedAt: new Date().toISOString() };
@@ -2604,6 +2609,7 @@ class AzureStorageStore {
         const entity = { partitionKey, rowKey: key, runId: run.runId };
         return pointer ? ['update', entity, 'Replace', { etag: pointer.etag }] : ['create', entity];
       });
+      if (replayKey) actions.push(['create', { partitionKey, rowKey: replayKey, runId: run.runId }]);
       actions.push(['create', serializeSuperMasterRunEntity(record)]);
       try {
         await this.sessionsTable.submitTransaction(actions);

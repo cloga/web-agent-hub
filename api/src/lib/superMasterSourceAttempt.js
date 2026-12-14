@@ -65,6 +65,7 @@ async function recordSourceAttemptEvent(store, runId, hostId, body, authorizeCla
       patch = { startedMs: askElapsed(run, now) };
     } else {
       if (!acceptsSourceReply(run, hostId, body.attempt) || attempt.terminal || now >= deadline + TERMINAL_WINDOW_MS
+        || (attempt.startedMs !== undefined && body.outcome === 'not_started')
         || (body.outcome !== 'completed' && run.results.some((r) => r.hostId === hostId && r.status === 'ok'))) return null;
       patch = { terminal: { outcome: body.outcome, observedAt: new Date(now).toISOString() } };
     }

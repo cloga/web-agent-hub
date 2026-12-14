@@ -28,6 +28,8 @@ const { githubDirectorySummary } = require('../lib/githubAuth');
 const {
   mergeAgentWithHeartbeat,
   loadGithubReadinessBindings,
+  filterWorkspaceTreeForMember,
+  supportsBoundedAskReplies,
 } = require('./hosts');
 const { matchWorkspaceForRepo } = require('../lib/groupChat');
 const {
@@ -1153,7 +1155,32 @@ function collaborationCardText(summary) {
   return `Super Master 只读核查：${counts.join('，')}。`;
 }
 
+async function canReadBoundedRun(store, run, member, onlyHostId) {
+  if (!member || member.memberId !== run.memberId) return false;
+  const sources = run.results.filter((r) => !(r.status === 'forbidden' && r.stages?.dispatch === 'not_sent')
+    && (!onlyHostId || onlyHostId === r.hostId));
+  const routes = (run.sourceRoutes || []).filter((r) => !onlyHostId || onlyHostId === r.hostId);
+  const [session, hosts, ...nodes] = await Promise.all([
+    store.getSession(run.superMasterSessionId),
+    routes.length ? store.listHosts() : [],
+    ...sources.map((r) => store.getAgentNode(r.hostId)),
+  ]);
+  if (!session?.isSuperMaster || session.memberId !== member.memberId) return false;
+  return sources.every((source, i) => {
+    const node = nodes[i];
+    if (!canMemberAccessAgentNode(member, source.hostId, node)) return false;
+    const route = routes.find((r) => r.hostId === source.hostId);
+    if (!route) return true;
+    if (!node && member.role !== 'owner') return false;
+    const hb = hosts.find((h) => h.hostId === source.hostId);
+    const tree = filterWorkspaceTreeForMember(hb?.workspaceTree || [], member, node);
+    const { workspace } = resolveAskTargetWorkspace({ workspaceTree: tree }, route);
+    return Boolean(workspace && hashSourceValue(workspace.path.trim()) === route.pathHash);
+  });
+}
+
 async function publishSuperMasterRun(store, run, { createCard = true, context = console } = {}) {
+  if (run.askWaitMode && !await canReadBoundedRun(store, run, findMemberById(run.memberId))) return ['receipt_scope_changed'];
   const summary = buildCollabRunSummary(run);
   const deadline = Date.now() + 2000;
   const notifications = await Promise.allSettled([
@@ -1191,7 +1218,7 @@ async function publishSuperMasterRun(store, run, { createCard = true, context = 
   return warnings;
 }
 
-async function handleSuperMasterAsk(request, context = console) {
+async function handleSuperMasterAsk(request, context = console, requireBounded = false) {
   const startedAt = Date.now();
   let body = {};
   try {
@@ -1215,6 +1242,9 @@ async function handleSuperMasterAsk(request, context = console) {
   const member = auth.member;
   const smSession = auth.superMasterSession;
   const waitMode = smSession.sessionRole !== VERIFIER_ROLE ? validated.waitMode : undefined;
+  if (requireBounded && !waitMode && smSession.sessionRole !== VERIFIER_ROLE) {
+    return { status: 400, jsonBody: { code: 'INVALID_ASK_WAIT_MODE', error: 'Asynchronous wait mode required.' } };
+  }
   if (waitMode && smSession.memberId !== member.memberId) {
     return { status: 403, jsonBody: { code: 'ASK_RUN_SCOPE_MISMATCH', error: 'Forbidden' } };
   }
@@ -1224,9 +1254,10 @@ async function handleSuperMasterAsk(request, context = console) {
   const readonlyFailures = await loadReadonlyCapabilityFailures(store, member.memberId);
 
   const scopeIdentity = [member.memberId, smSession.sessionId, validated.question, validated.requiredMcp];
+  const requestKey = waitMode ? hashSourceValue(JSON.stringify([...scopeIdentity, auth.sourceMessageId,
+    [...validated.targets].sort(), validated.projectRepo, validated.workspaceId])) : '';
   const runId = waitMode
-    ? `smr_${hashSourceValue(JSON.stringify([...scopeIdentity, auth.sourceMessageId,
-      [...validated.targets].sort(), validated.projectRepo, validated.workspaceId])).slice(0, 60)}`
+    ? `smr_${validated.requestId || requestKey.slice(0, 60)}`
     : `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const results = [];
   const toDispatch = [];
@@ -1335,9 +1366,11 @@ async function handleSuperMasterAsk(request, context = console) {
     const attempt = smSession.sessionRole !== VERIFIER_ROLE
       ? createSourceAttempt(target, matchedWorkspace, hbMap.get(targetHostId)?.askRuntimeId, validated.requiredMcp)
       : null;
-    if (waitMode === 'background' && !attempt) {
+    const boundedCapable = waitMode && supportsBoundedAskReplies(merged.adapterType, hbMap.get(targetHostId));
+    if ((waitMode === 'fast' && !attempt && !boundedCapable)
+      || (waitMode === 'background' && (!attempt || !boundedCapable))) {
       results.at(-1).status = 'failed';
-      results.at(-1).preflightFailure = 'background_unsupported';
+      results.at(-1).preflightFailure = 'bounded_unsupported';
       continue;
     }
     toDispatch.push(attempt ? { ...target, attempt } : target);
@@ -1393,7 +1426,8 @@ async function handleSuperMasterAsk(request, context = console) {
       payload.attempt = { id, runtimeId, hostId, workspaceId, repo, pathHash, toolScope, requiredMcp };
     }
     return [target.hostId, buildEnvelope(
-      target.attempt ? EVENT_TYPES.SUPER_MASTER_BOUND_ASK : EVENT_TYPES.SUPER_MASTER_ASK,
+      target.attempt ? EVENT_TYPES.SUPER_MASTER_BOUND_ASK
+        : waitMode ? EVENT_TYPES.SUPER_MASTER_BOUNDED_ASK : EVENT_TYPES.SUPER_MASTER_ASK,
       payload, { sessionId: smSession.sessionId, hostId: target.hostId },
     )];
   }));
@@ -1419,7 +1453,11 @@ async function handleSuperMasterAsk(request, context = console) {
     createdAt: nowIso,
     completedAt: toDispatch.length > 0 ? '' : nowIso,
     deadlineAt,
-    ...(waitMode ? { askWaitMode: waitMode, askStartedAt: startedAt } : {}),
+    ...(waitMode ? { askWaitMode: waitMode, askStartedAt: startedAt, askRequestKey: requestKey,
+      sourceRoutes: toDispatch.filter((target) => target.workspaceId).map((target) => ({
+        hostId: target.hostId, workspaceId: target.workspaceId, projectRepo: target.projectRepo,
+        pathHash: hashSourceValue(target.workspacePath),
+      })) } : {}),
     ...(validated.async ? {
       async: true,
       overallTimeoutMs: validated.overallTimeoutMs,
@@ -1431,16 +1469,19 @@ async function handleSuperMasterAsk(request, context = console) {
       hostId: target.hostId,
       key: `scope_${hashSourceValue(JSON.stringify([...scopeIdentity, target.hostId, target.workspaceId || '']))}`,
     }));
-    const reserved = await store.reserveSuperMasterAsk(record, scopes);
+    const reserved = await store.reserveSuperMasterAsk(record, scopes, `scope_replay_${requestKey}`);
     if (reserved.blocked) {
       return { status: 409, jsonBody: { code: 'ASK_SCOPE_UNRESOLVED',
         relatedRunIds: reserved.blocked, error: '已有相同来源的只读核查尚未确认结束，请回查原批次。' } };
     }
     if (reserved.existing) {
-      if (forbiddenCount > 0) return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: '无权回查原批次。' } };
+      if (reserved.existing.askRequestKey !== requestKey
+        || !await canReadBoundedRun(store, reserved.existing, member)) {
+        return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: '无权回查原批次。' } };
+      }
       const existing = settleSuperMasterRun(reserved.existing);
       return { status: 200, headers: { 'Cache-Control': 'no-store' },
-        jsonBody: { ok: true, runId, pending: existing.status === 'running', run: buildCollabRunSummary(existing) } };
+        jsonBody: { ok: true, runId: existing.runId, pending: existing.status === 'running', run: buildCollabRunSummary(existing) } };
     }
     runRecord = reserved.created;
   } else {
@@ -1652,18 +1693,19 @@ async function handleSuperMasterRunReply(request) {
   }
   if (run.askWaitMode) {
     const member = findMemberById(run.memberId);
-    const [session, node] = await Promise.all([store.getSession(run.superMasterSessionId), store.getAgentNode(hostId)]);
-    if (!session?.isSuperMaster || session.memberId !== member?.memberId || !canMemberAccessAgentNode(member, hostId, node)) {
+    if (!await canReadBoundedRun(store, run, member, hostId)) {
       return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
     }
   }
 
   const receiptId = crypto.randomUUID();
-  const receipt = { ...normalizeSuperMasterAskResult({
+  const normalized = normalizeSuperMasterAskResult({
     ...body,
     status: body.status === undefined ? 'ok' : body.status === 'pending' ? 'failed' : body.status,
     checkedAt: body.checkedAt || new Date().toISOString(),
-  }, existingResults[idx]), receiptId };
+  }, existingResults[idx]);
+  const receipt = { ...normalized, receiptId,
+    ...(run.askWaitMode && normalized.status !== 'ok' ? { answer: '', sources: [], error: '' } : {}) };
   const acceptsReceipt = (latest) => acceptsSourceReply(latest, hostId, body.attempt, receipt.status);
   const deadlineBound = Boolean(run.askWaitMode || body.attempt) || body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
   const replyExpired = (latest) => {
@@ -1775,13 +1817,17 @@ async function handleSuperMasterRunGet(request) {
   if (run.memberId !== member.memberId && (scope !== null || run.askWaitMode || member.role !== 'owner')) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
-  if (scope !== null || run.askWaitMode) {
+  if (run.askWaitMode) {
+    if (!await canReadBoundedRun(store, run, member)) {
+      return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    }
+  } else if (scope !== null) {
     const [session, ...checked] = await Promise.all([
       store.getSession(run.superMasterSessionId),
       ...run.results.filter((r) => r.status !== 'forbidden')
         .map(async (r) => canMemberAccessAgentNode(member, r.hostId, await store.getAgentNode(r.hostId))),
     ]);
-    if (!session?.isSuperMaster || (run.askWaitMode && session.memberId !== member.memberId) || checked.includes(false)) {
+    if (!session?.isSuperMaster || checked.includes(false)) {
       return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
     }
   }
@@ -2102,6 +2148,13 @@ app.http('superMasterAsk', {
   authLevel: 'anonymous',
   route: 'super-master/ask',
   handler: handleSuperMasterAsk,
+});
+
+app.http('superMasterBoundedAsk', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'super-master/ask-bounded',
+  handler: (request, context) => handleSuperMasterAsk(request, context, true),
 });
 
 app.http('superMasterRunReply', {

@@ -82,6 +82,11 @@ function isHostUpdateAvailable(adapterType, hb) {
   return compareSemver(current, recommended) < 0;
 }
 
+function supportsBoundedAskReplies(adapterType, hb) {
+  const minimum = { dsh: '0.2.81', 'copilot-cli': '0.2.82' }[adapterType];
+  return Boolean(minimum && compareSemver(hb?.version, minimum) >= 0);
+}
+
 function sanitizeIsoTimestamp(raw) {
   const s = String(raw || '').trim().slice(0, 40);
   if (!s) return null;
@@ -987,6 +992,7 @@ module.exports = {
   sanitizeAzureAuth,
   ONLINE_TTL_MS,
   RECOMMENDED_ADAPTER_VERSIONS,
+  supportsBoundedAskReplies,
   getOnboardingDocUrl,
   getHubRepoSlug,
   filterWorkspaceTreeForMember,

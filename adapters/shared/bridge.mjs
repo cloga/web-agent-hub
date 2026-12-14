@@ -2036,8 +2036,9 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (env.type === 'super_master.ask' || env.type === 'super_master.ask_bound') {
+    if (['super_master.ask', 'super_master.ask_bound', 'super_master.ask_bounded'].includes(env.type)) {
       if ((env.type === 'super_master.ask_bound') !== Boolean(env.payload?.attempt)) return;
+      if (env.type === 'super_master.ask_bounded' && env.payload?.boundedAsk !== true) return;
       await this._handleSuperMasterAsk(env);
       return;
     }
@@ -2595,6 +2596,7 @@ export class WebAgentHubBridge {
       ? Math.min(120000, Math.max(5000, Number(timeoutMs)))
       : 75000;
     const deadline = Date.now() + Math.min(overallTimeoutMs, waitMode === 'background' ? 5000 : 25000);
+    const requestId = crypto.randomUUID().replace(/-/g, '');
     const body = {
       superMasterSessionId: sessionId,
       sourceMessageId: String(sourceMessageId || '').trim(),
@@ -2604,6 +2606,7 @@ export class WebAgentHubBridge {
       allowWrite: false,
       async: true,
       waitMode,
+      requestId,
       overallTimeoutMs,
       ...(requiredMcp ? { requiredMcp: String(requiredMcp).trim() } : {}),
       ...(projectRepo ? { projectRepo: String(projectRepo).trim() } : {}),
@@ -2614,9 +2617,13 @@ export class WebAgentHubBridge {
       ...(targetDomain ? { targetDomain: String(targetDomain).trim() } : {}),
       timeoutMs: Math.min(25000, overallTimeoutMs),
     };
-    let res = await this._hubApiRequest('POST', '/api/super-master/ask', body, {
+    let res = await this._hubApiRequest('POST', '/api/super-master/ask-bounded', body, {
       timeoutMs: Math.min(15000, Math.max(1, deadline - Date.now())),
     });
+    if (!res.ok && (res.httpStatus === 0 || res.httpStatus >= 500)) {
+      return { ok: false, httpStatus: res.httpStatus, code: 'ASK_AGENTS_POST_UNCONFIRMED',
+        error: '询问提交未确认；请回查批次，不要重新派发。', receiptRunId: `smr_${requestId}` };
+    }
     const runId = res.data?.runId || res.data?.run?.runId;
     const isPending = () => res.ok && res.data?.ok !== false && (res.data?.pending === true
       || ['pending', 'running'].includes(res.data?.run?.status || res.data?.status));
@@ -2638,18 +2645,33 @@ export class WebAgentHubBridge {
       if (waitMode === 'background' && hasHandoff()) return finishPending();
       const remaining = deadline - Date.now();
       if (remaining <= 0) return finishPending();
-      const cadence = res.data?.run?.elapsedMs === undefined ? 1000 : 2000;
-      await new Promise((resolve) => setTimeout(resolve, Math.min(cadence, remaining)));
+      const scoped = Number.isFinite(res.data?.run?.elapsedMs);
+      const cadence = scoped ? 2000 : 1000;
+      const delay = Math.min(cadence, remaining);
+      if (scoped && waitMode === 'background' && remaining <= cadence) {
+        if (remaining <= 1) return finishPending();
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
       if (Date.now() >= deadline) continue;
+      const scopeQuery = scoped ? `?${new URLSearchParams({ superMasterSessionId: sessionId })}` : '';
       const poll = await this._hubApiRequest(
-        'GET', `/api/super-master/runs/${encodeURIComponent(runId)}`, null,
+        'GET', `/api/super-master/runs/${encodeURIComponent(runId)}${scopeQuery}`, null,
         { timeoutMs: Math.min(15000, Math.max(1, deadline - Date.now())) },
       );
+      if (poll.httpStatus === 401 || poll.httpStatus === 403 || (scoped && poll.httpStatus >= 400 && poll.httpStatus < 500)) {
+        return { ok: false, httpStatus: poll.httpStatus, code: poll.code || 'ASK_RECEIPT_ACCESS_DENIED',
+          error: '无法继续访问本批次回执。' };
+      }
+      if (scoped && poll.ok && poll.data?.receiptScopeVerified !== true) {
+        return { ok: false, code: 'ASK_RECEIPT_SCOPE_UNCONFIRMED', error: '服务端未确认原批次属于当前会话。' };
+      }
       if (poll.httpStatus === 0 && Date.now() >= deadline) return finishPending();
       res = {
         ...poll,
         data: poll.ok ? { ...poll.data, runId } : { ...res.data, ...poll.data },
       };
+      if (waitMode === 'background' && scoped && delay === remaining && isPending()) return finishPending();
     }
     return {
       ...(res.data && typeof res.data === 'object' ? res.data : {}),

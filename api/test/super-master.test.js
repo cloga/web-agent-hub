@@ -1658,6 +1658,7 @@ test('bounded ask returns the fast source at 25 seconds and keeps the original a
   const dispatched = [];
   for (const [hostId, adapterType] of [['fast', 'dsh'], ['slow', 'copilot-cli']]) {
     await store.upsertHost({ hostId, adapterType, askRuntimeId: crypto.randomUUID(),
+      version: '0.9.0',
       startedAt: new Date().toISOString(), workspaceTree: [sourceWorkspace] });
   }
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
@@ -1673,7 +1674,7 @@ test('bounded ask returns the fast source at 25 seconds and keeps the original a
       const url = new URL(path, 'https://hub.example.test');
       const req = makeReq({ url: url.href, body, headers: { cookie },
         params: { runId: url.pathname.split('/').at(-1) } });
-      const { status, jsonBody } = await (method === 'POST' ? handleSuperMasterAsk(req) : handleSuperMasterRunGet(req));
+      const { status, jsonBody } = await (method === 'POST' ? handleSuperMasterAsk(req, console, true) : handleSuperMasterRunGet(req));
       return { ok: status < 400, httpStatus: status, code: jsonBody.code, data: jsonBody };
     },
   });
@@ -1708,6 +1709,14 @@ test('bounded ask returns the fast source at 25 seconds and keeps the original a
   assert.equal(partial.waitOutcome, 'handoff_confirmed');
   const sameMessage = bridge.askAgents({ ...scope, waitMode: 'background' });
   assert.equal((await sameMessage).runId, runId);
+  await store.upsertHost({ hostId: 'fast', workspaceTree: [] });
+  const revoked = await bridge.askAgents({ ...scope, receiptRunId: runId });
+  assert.equal(revoked.httpStatus, 403);
+  assert.equal(revoked.run, undefined);
+  const revokedReplay = await bridge.askAgents({ ...scope, waitMode: 'background' });
+  assert.equal(revokedReplay.httpStatus, 403);
+  assert.equal(revokedReplay.run, undefined);
+  await store.upsertHost({ hostId: 'fast', workspaceTree: [sourceWorkspace] });
   const duplicate = await bridge.askAgents({ ...scope, targets: ['slow'], sourceMessageId: next, waitMode: 'background' });
   assert.equal(duplicate.code, 'ASK_SCOPE_UNRESOLVED');
   assert.deepEqual(duplicate.relatedRunIds, [runId]);
@@ -1776,6 +1785,26 @@ test('bounded ask storage atomically fences overlapping Azure reservations and r
   });
   assert.equal((await store.reserveSuperMasterAsk(later, scopes)).created.runId, 'smr_b');
   assert.equal((await store.reserveSuperMasterAsk(original, scopes)).existing.runId, 'smr_a');
+});
+
+test('bounded ask uses a rollback-safe event for upgraded unbound targets only', async (t) => {
+  const { store, ask, reply } = await createAskFixture(t, ['modern', 'legacy']);
+  await store.upsertHost({ hostId: 'modern', version: '0.9.0' });
+  const events = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    events.push(JSON.parse(options.body));
+    return { ok: true, status: 202 };
+  });
+  const requestId = 'e8c9c2a452674c8abf20a6b6da811345';
+  const { jsonBody: { runId, run } } = await ask({ async: true, waitMode: 'fast', requestId, overallTimeoutMs: 65000 });
+  assert.equal(runId, `smr_${requestId}`);
+  assert.equal(run.results.find((r) => r.hostId === 'legacy').executionState, 'unknown');
+  assert.equal(run.results.find((r) => r.hostId === 'legacy').status, 'failed');
+  assert.deepEqual(events.map((event) => event.type), ['super_master.ask_bounded']);
+  assert.equal((await reply(runId, 'modern', { status: 'forbidden', error: 'Synthetic private diagnostic',
+    answer: 'Synthetic answer that must not be retained', deadlineBound: true })).status, 200);
+  const stored = await store.getSuperMasterRun(runId);
+  assert.doesNotMatch(JSON.stringify(stored), /Synthetic private diagnostic|Synthetic answer that must not be retained/);
 });
 
 test('async ask dispatches both adapter types without waiting, polls terminal results and upserts one card', async (t) => {

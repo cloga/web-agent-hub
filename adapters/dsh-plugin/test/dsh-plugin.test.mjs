@@ -65,16 +65,16 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const bridge = new WebAgentHubBridge({
       adapterType, hubUrl: 'https://hub.example.test', hostId: 'fixture', workspacesMap: { owner: dir },
       fetchImpl: async (url, opts) => {
-        if (url.endsWith('/api/super-master/ask')) {
+        if (url.endsWith('/api/super-master/ask-bounded')) {
           calls.push(opts.method);
           started.resolve();
           return { ok: true, status: 200, json: async () => ({ pending: true, run: {
             ...confirmed, elapsedMs: 0, results: [{ status: 'pending', executionState: 'unknown' }],
           } }) };
         }
-        if (url.endsWith('/api/super-master/runs/original')) {
+        if (url.includes('/api/super-master/runs/original?')) {
           calls.push(opts.method);
-          return { ok: true, status: 200, json: async () => ({ pending: true, run: confirmed }) };
+          return { ok: true, status: 200, json: async () => ({ pending: true, receiptScopeVerified: true, run: confirmed }) };
         }
         return { ok: true, status: 200, json: async () => ({}) };
       },
@@ -231,6 +231,49 @@ test('bounded ask: an older server cannot confirm scoped receipt access', async 
   assert.equal(receipt.run, undefined);
 });
 
+test('bounded ask: a denial or missing scope acknowledgement redacts cached answers', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+  for (const [status, code] of [[403, 'ASK_RECEIPT_ACCESS_DENIED'], [200, 'ASK_RECEIPT_SCOPE_UNCONFIRMED']]) {
+    const bridge = new WebAgentHubBridge({
+      fetchImpl: async (url, opts) => {
+        if (opts.method === 'GET') {
+          assert.match(url, /superMasterSessionId=sm$/);
+          return { ok: status === 200, status, json: async () => ({}) };
+        }
+        return { ok: true, status: 200, json: async () => ({ pending: true, run: {
+          runId: 'original', elapsedMs: 2, results: [{ status: 'ok', answer: 'Synthetic private answer' }],
+        } }) };
+      },
+    });
+    const pending = bridge.askAgents({ superMasterSessionId: 'sm' });
+    await new Promise(setImmediate);
+    t.mock.timers.tick(2000);
+    const answer = await pending;
+    assert.equal(answer.code, code);
+    assert.equal(answer.run, undefined);
+  }
+});
+
+test('bounded ask: background polls once even if dispatch consumes three of five seconds', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+  const calls = [];
+  const bridge = new WebAgentHubBridge({
+    fetchImpl: async (_url, opts) => {
+      calls.push(opts.method);
+      if (opts.method === 'POST') await new Promise((resolve) => setTimeout(resolve, 3000));
+      return { ok: true, status: 200, json: async () => ({ pending: true, receiptScopeVerified: true, run: {
+        runId: 'original', elapsedMs: 3000, deadlineAt: new Date(75000).toISOString(),
+        results: [{ status: 'pending', executionState: opts.method === 'GET' ? 'still_running' : 'unknown' }],
+      } }) };
+    },
+  });
+  const pending = bridge.askAgents({ superMasterSessionId: 'sm', waitMode: 'background' });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(3000);
+  assert.equal((await pending).waitOutcome, 'handoff_confirmed');
+  assert.deepEqual(calls, ['POST', 'GET']);
+});
+
 test('askAgents: bounds each HTTP request and preserves polling errors', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
   let calls = 0;
@@ -298,9 +341,11 @@ test('askAgents: initial request and response-body reads obey their HTTP deadlin
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
   for (const stage of ['fetch', 'json']) {
     let signal;
+    let requestId;
     const bridge = new WebAgentHubBridge({
       fetchImpl: async (_url, opts) => {
         signal = opts.signal;
+        requestId = JSON.parse(opts.body).requestId;
         const wait = () => new Promise((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(new Error(`${stage} aborted`)), { once: true });
         });
@@ -314,7 +359,8 @@ test('askAgents: initial request and response-body reads obey their HTTP deadlin
     t.mock.timers.tick(1);
     const answer = await result;
     assert.equal(answer.ok, false);
-    assert.match(answer.error, new RegExp(`${stage} aborted`));
+    assert.equal(answer.code, 'ASK_AGENTS_POST_UNCONFIRMED');
+    assert.equal(answer.receiptRunId, `smr_${requestId}`);
   }
 });
 
@@ -3580,8 +3626,8 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
       ],
     );
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
-    const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask'));
-    assert.ok(askCall, 'ask_agents must call POST /api/super-master/ask');
+    const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask-bounded'));
+    assert.ok(askCall, 'ask_agents must call POST /api/super-master/ask-bounded');
     assert.equal(askCall.body.superMasterSessionId, 's_super_master_1');
     assert.equal(askCall.body.sourceMessageId, 'msg_sm_human_1');
     const dispatchCall = apiCalls.find((c) => c.url.includes('/api/sessions/room_proj/work-orders'));

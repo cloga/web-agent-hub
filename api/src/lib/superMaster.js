@@ -1380,6 +1380,10 @@ function validateSuperMasterAskPayload(body = {}) {
   if (waitMode !== undefined && (!asyncMode || !['fast', 'background'].includes(waitMode))) {
     return { ok: false, status: 400, code: 'INVALID_ASK_WAIT_MODE', error: 'Invalid asynchronous ask wait mode.' };
   }
+  const requestId = body.requestId;
+  if (requestId !== undefined && (!waitMode || typeof requestId !== 'string' || !/^[0-9a-f]{32}$/.test(requestId))) {
+    return { ok: false, status: 400, code: 'INVALID_ASK_REQUEST_ID', error: 'Invalid asynchronous ask request ID.' };
+  }
   const rawTimeout = Number(asyncMode ? body.overallTimeoutMs ?? body.timeoutMs : body.timeoutMs);
   const timeoutMs = Number.isFinite(rawTimeout)
     ? Math.max(MIN_ASK_TIMEOUT_MS, Math.min(asyncMode ? MAX_ASYNC_ASK_TIMEOUT_MS : MAX_ASK_TIMEOUT_MS, Math.floor(rawTimeout)))
@@ -1397,6 +1401,7 @@ function validateSuperMasterAskPayload(body = {}) {
     targetDomain,
     timeoutMs,
     ...(waitMode ? { waitMode } : {}),
+    ...(requestId ? { requestId } : {}),
     ...(asyncMode ? { async: true, overallTimeoutMs: timeoutMs } : {}),
     purpose: String(body.purpose || '').trim().slice(0, 120),
   };
@@ -1482,13 +1487,20 @@ function buildCollabRunSummary(run) {
     if (r.status === 'timeout') return '等待截止前未收到有效回执。';
     if (run.requiredMcp) {
       if (r.status === 'mcp_unavailable') return sourceMcpFailureMessage(r.mcpStatus);
-      if (sourceFailureReason(r) === 'unknown') return '回执未记录可核验的故障类型。';
+      if (r.status === 'failed' && sourceFailureReason(r) === 'unknown' && !r.preflightFailure && !r.stages?.dispatch) {
+        return '回执未记录可核验的故障类型。';
+      }
     }
-    if (run.askWaitMode && r.status === 'failed') {
-      if (r.preflightFailure === 'background_unsupported') return '目标不支持可验证的后台只读交接。';
+    if (run.askWaitMode) {
+      if (r.status === 'offline') return '目标在派发时离线。';
+      if (r.status === 'forbidden') return '当前用户无权访问此来源。';
+      if (r.status === 'mcp_unavailable') return sourceMcpFailureMessage(r.mcpStatus);
+      if (r.status !== 'failed') return '';
+      if (r.preflightFailure === 'bounded_unsupported') return '目标不支持有界只读回执。';
       if (r.stages?.dispatch === 'unconfirmed') return '未能确认询问已送达目标。';
       return '目标未返回有效结果。';
     }
+    if (run.requiredMcp && sourceFailureReason(r) === 'unknown') return '回执未记录可核验的故障类型。';
     return r.error || '';
   };
   const unavailableSources = results
