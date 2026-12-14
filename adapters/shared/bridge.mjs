@@ -3377,7 +3377,8 @@ export class WebAgentHubBridge {
     let submitted = false;
     let startReported = false;
     let outcome = '';
-    let observation;
+    let replyBody;
+    let telemetry;
     try {
       if (isExpired()) return;
       if (attempt) {
@@ -3438,26 +3439,35 @@ export class WebAgentHubBridge {
       });
       if (isExpired()) return;
       const finalAnswer = String((result && result.text) || answerText || '').trim();
-      observation = await this._postSuperMasterAnswer(replyPath, {
+      telemetry = result?.telemetry;
+      replyBody = {
         status: 'ok',
         ...(witness ? { attempt: witness } : {}),
         deadlineBound: true,
         answer: finalAnswer,
         checkedAt: new Date().toISOString(),
         sources: [this.displayName || this.hostId],
-      }, { signal: abortController.signal, isExpired, telemetry: result?.telemetry });
+      };
     } catch (err) {
       if (isExpired()) return;
-      observation = await this._postSuperMasterAnswer(replyPath, {
+      telemetry = err?.telemetry;
+      replyBody = {
         status: 'error',
         ...(witness ? { attempt: witness } : {}),
         deadlineBound: true,
         answer: answerText.trim(),
         error: err && err.message ? String(err.message).slice(0, 240) : '只读查询执行失败',
         checkedAt: checkedAt,
-      }, { signal: abortController.signal, isExpired, telemetry: err?.telemetry });
+      };
     } finally {
-      clearTimeout(timer);
+      let observation;
+      try {
+        if (replyBody) observation = await this._postSuperMasterAnswer(replyPath, replyBody, {
+          signal: abortController.signal, isExpired, telemetry,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
       if (witness && (!submitted || outcome)) {
         const proof = { kind: 'attempt.terminal', attempt: witness, outcome: submitted ? outcome : 'not_started' };
         let report = await this._hubApiRequest('POST', replyPath, proof, { timeoutMs: 2000 });

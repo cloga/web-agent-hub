@@ -3689,6 +3689,7 @@ test('Super Master ask aborts at the earlier deadline and never posts late succe
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-01-01T00:00:00Z') });
   const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
     hostId: 'host', workspacesBaseRoot: wsDir,
+    logger: { info() {}, warn() {} },
     _githubContextForTurn: async () => null,
     _hubApiRequest: async () => assert.fail('must not reply after deadline'),
   });
