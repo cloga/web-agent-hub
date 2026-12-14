@@ -121,11 +121,9 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
 }
 
 test('Copilot Worker management runs only a targeted model-free status check on mobile and desktop', async () => {
-  const browser = await launchBrowser();
-  try {
-    for (const width of [360, 390, 1280]) {
-      const f = await fixture(browser, width);
-      try {
+  for (const width of [360, 390, 1280]) {
+    const f = await fixture(width);
+    try {
         const { page } = f;
         const hits = [];
         await page.route('**/api/agents/manage', (route) => route.fulfill({ json: { agents: [
@@ -159,9 +157,8 @@ test('Copilot Worker management runs only a targeted model-free status check on 
           assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
         }
         assert.deepEqual(f.errors, []);
-      } finally { await f.close(); }
-    }
-  } finally { await browser.close(); }
+    } finally { await f.close(); }
+  }
 });
 
 test('global Client ID settings refresh both login surfaces and keep legacy/offline nodes disabled', async () => {
