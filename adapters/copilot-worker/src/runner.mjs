@@ -1829,6 +1829,25 @@ export function createCopilotRunner({
       };
       const effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       let nativeCompactionFailed = false;
+      const readNativeCompactionState = async () => {
+        if (typeof session.rpc?.eventLog?.read !== 'function') return false;
+        try {
+          const { events, cursorStatus } = await withBoundedTimeout(session.rpc.eventLog.read({
+            direction: 'backward', max: 1, agentScope: 'primary',
+            types: ['session.compaction_start', 'session.compaction_complete'],
+          }), Math.min(lifecycleTimeoutMs, 2000), 'SDK compaction journal read timed out.');
+          if (cursorStatus !== 'ok' || !Array.isArray(events)) return false;
+          const last = events.at(-1);
+          return !last || (last.type === 'session.compaction_complete' && last.data?.success === true);
+        } catch (error) {
+          logger.warn('[copilot-worker] SDK compaction journal could not be verified:', error.message);
+          return false;
+        }
+      };
+      if (nativeContextSessionId && !await readNativeCompactionState()) {
+        throw new Error('SDK compaction is pending, failed, or could not be verified; a checkpoint is needed.');
+      }
+      const pendingCompactions = new Set();
       const mcpMeta = { servers: new Map() };
       const trackedCtx = {
         ...ctx,
@@ -1842,8 +1861,12 @@ export function createCopilotRunner({
           lastActivity = Date.now();
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
-          if (!ev.agentId && !ev.checkpoint && evType === 'session.compaction_complete' && evData.success !== true) {
-            nativeCompactionFailed = true;
+          if (!ev?.agentId && !ev?.checkpoint) {
+            if (evType === 'session.compaction_start') pendingCompactions.add(evData.compactionAttemptId || '');
+            if (evType === 'session.compaction_complete') {
+              pendingCompactions.delete(evData.compactionAttemptId || '');
+              if (evData.success !== true) nativeCompactionFailed = true;
+            }
           }
           if (evType === 'tool.execution_start') {
             telemetry.recordToolStart(evData.toolName || evData.name || '');
@@ -1931,7 +1954,8 @@ export function createCopilotRunner({
             nativeContext = Number.isFinite(promptTokenLimit) && promptTokenLimit > 0
               && Number.isFinite(compactionThreshold)
               && Math.abs(compactionThreshold - promptTokenLimit * nativeCompactionRatio) <= 1
-              && !nativeCompactionFailed;
+              && await readNativeCompactionState()
+              && !nativeCompactionFailed && pendingCompactions.size === 0;
           } catch (error) {
             logger.warn('[copilot-worker] SDK native context could not be verified:', error.message);
           }
@@ -2081,19 +2105,37 @@ export function createCopilotRunner({
         return { ...res, modelConfirmed: confirmed };
       };
       const restricted = isRestrictedToolMode(effectiveCtx) || effectiveCtx.disableMcp === true || Boolean(effectiveCtx.requiredMcp);
-      const needsNativeResume = !effectiveCtx.isSuperMasterAsk
-        && effectiveCtx.nativeContextEligible === true && Boolean(effectiveCtx.nativeContextSessionId);
+      const nativeEligible = !effectiveCtx.isSuperMasterAsk && effectiveCtx.nativeContextEligible === true;
+      // Older queued envelopes can predate the first native attestation; retain it with the epoch-scoped runner map.
+      const bindingKey = `:native-context:${effectiveCtx.sessionId}`;
+      const localBinding = nativeEligible ? sessionMap.get(bindingKey) : '';
+      const nativeFailure = (message) => Object.assign(new Error(message), { failurePhase: 'native_context', zeroSideEffect: true });
+      if (nativeEligible && (effectiveCtx.nativeContextNeedsCheckpoint || localBinding === '!checkpoint')) {
+        throw nativeFailure('This Super Master runner needs a context checkpoint before it can continue.');
+      }
+      if (nativeEligible && localBinding) effectiveCtx.nativeContextSessionId ||= localBinding;
+      const needsNativeResume = nativeEligible && Boolean(effectiveCtx.nativeContextSessionId);
       if (needsNativeResume && engine !== 'sdk' && !restricted) {
-        throw new Error('The active Super Master context requires the Copilot SDK; a checkpoint is needed before continuing.');
+        persistSessionId(bindingKey, '!checkpoint');
+        throw nativeFailure('The active Super Master context requires the Copilot SDK; a checkpoint is needed before continuing.');
       }
       if (engine === 'sdk' || restricted) {
         try {
-          return attachModel(await runViaSdk(effectiveCtx));
+          const result = await runViaSdk(effectiveCtx);
+          if (nativeEligible && result.nativeContext) persistSessionId(bindingKey, result.externalSessionId);
+          else if (needsNativeResume) persistSessionId(bindingKey, '!checkpoint');
+          return attachModel(result);
         } catch (err) {
           if (effectiveCtx.signal && effectiveCtx.signal.aborted) {
             throw err;
           }
           const msg = err && err.message ? err.message : String(err || '');
+          if (needsNativeResume) {
+            persistSessionId(bindingKey, '!checkpoint');
+            if (err?.failurePhase !== 'mid_turn') {
+              throw nativeFailure(formatCopilotError(msg, copilotBin));
+            }
+          }
           if (isCopilotAuthError(msg)) {
             err.message = formatCopilotError(msg, copilotBin);
             throw err;

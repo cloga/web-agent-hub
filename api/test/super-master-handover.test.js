@@ -329,7 +329,12 @@ test('native context loss rotates at the next idle turn without redispatching th
     nativeContext: true, externalSessionId: 'native-session',
   });
   const lost = await submit('Recover this instruction');
-  await reply(lost.jsonBody.turnId, 'a', 'Could not resume', 'sm', { status: 'failed' });
+  const failure = await reply(lost.jsonBody.turnId, 'a', 'Could not resume', 'sm', {
+    role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true,
+  });
+  assert.equal(failure.status, 201);
+  assert.equal((await store.getMessage('sm', failure.jsonBody.message.messageId)).recoveryMeta.reason, 'native_context');
+  assert.equal((await store.getSession('sm')).queuedTurns?.length || 0, 0);
   await submit('Next instruction');
   const starts = sent.filter((event) => event.type === 'turn.start');
   assert.equal(starts.length, 3);

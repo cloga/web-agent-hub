@@ -845,7 +845,8 @@ async function wakeWorkOrderFollowup({
     }
     const context = await buildRunnerContext(runner);
     if (!context || !(await authorizeDispatch())) return {};
-    const { policy, handoverContext, ...runnerContext } = context;
+    const { runnerSession, policy, handoverContext, ...runnerContext } = context;
+    runner = runnerSession || runner;
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current)) return {};
     const curHook = current.followupHook;

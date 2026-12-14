@@ -1221,7 +1221,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const durationMs = body.durationMs != null && Number.isFinite(rawDurationMs) && rawDurationMs >= 0 && rawDurationMs <= 86400000
     ? Math.round(rawDurationMs)
     : null;
-  const failurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(body.failurePhase) ? body.failurePhase : '';
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(body.failurePhase) ? body.failurePhase : '';
   const entry = {
     messageId: body.messageId,
     turnId: body.turnId,
@@ -1293,7 +1293,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         && body.nativeContext === true && typeof body.externalSessionId === 'string'
         && /^[\w.-]{1,128}$/.test(body.externalSessionId) ? body.externalSessionId : '';
       const previousNativeContextId = latest.nativeContextSessionId || '';
-      const contextLost = Boolean(previousNativeContextId && previousNativeContextId !== observedNativeContextId);
+      const contextLost = latest.nativeContextNeedsCheckpoint === true || failurePhase === 'native_context'
+        || Boolean(previousNativeContextId && previousNativeContextId !== observedNativeContextId);
       await store.updateSession(sessionId, {
         superMasterActiveTurns: active,
         ...(isOrdinarySuperMaster(latest) && sourceMessageId && (observedNativeContextId || contextLost) ? {

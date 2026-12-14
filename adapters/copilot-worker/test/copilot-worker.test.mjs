@@ -268,7 +268,10 @@ test('runner (SDK primary): streams deltas, supports native steer, isolates suba
   assert.equal(res.effectiveModel, 'gemini-4-neon');
 });
 
-test('runner native context resumes the hub-attested session after restart and never resends on failure', async () => {
+test('runner native context resumes after restart and fences older queued envelopes without resending', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-native-context-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const sessionMapPath = path.join(tmpDir, 'sessions.json');
   let initialized = 0;
   let sent = 0;
   let outcome = 'ok';
@@ -289,25 +292,33 @@ test('runner native context resumes the hub-attested session after restart and n
     session() {
       return {
         sessionId: 'native-existing',
-        rpc: { metadata: { contextInfo: async (params) => {
-          assert.equal(params.resolveOutputTokenLimit, false);
-          return { contextInfo: outcome === 'unknown' ? null : {
-            compactionThreshold: outcome === 'ignored-config' ? 80_000 : 81_000,
-            promptTokenLimit: 100_000,
-          } };
-        } } },
+        rpc: {
+          metadata: { contextInfo: async (params) => {
+            assert.equal(params.resolveOutputTokenLimit, false);
+            return { contextInfo: outcome === 'unknown' ? null : {
+              compactionThreshold: outcome === 'ignored-config' ? 80_000 : 81_000,
+              promptTokenLimit: 100_000,
+            } };
+          } },
+          eventLog: { read: async ({ max }) => {
+            assert.equal(max, 1);
+            return { cursorStatus: 'ok', events: outcome === 'late-failure'
+              ? [{ type: 'session.compaction_complete', data: { success: false } }] : [] };
+          } },
+        },
         on(cb) { this.emit = cb; return () => {}; },
         async sendAndWait({ attachments }) {
           sent++;
           assert.equal(attachments[0].displayName, 'evidence.txt');
           if (outcome === 'compaction-failed') this.emit({ type: 'session.compaction_complete', data: { success: false } });
+          if (outcome === 'compaction-pending') this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'running' } });
           this.emit({ type: 'assistant.message', data: { messageId: 'm', content: 'Finished' } });
         },
       };
     }
   }
   const makeRunner = () => createCopilotRunner({
-    engine: 'sdk', copilotBin: 'runtime-for-sdk-test', sdkLoader: async () => ({ CopilotClient: Client }),
+    engine: 'sdk', copilotBin: 'runtime-for-sdk-test', sessionMapPath, sdkLoader: async () => ({ CopilotClient: Client }),
   });
   const turn = {
     sessionId: 'native-hub', prompt: 'Check the attachment', nativeContextEligible: true,
@@ -315,15 +326,19 @@ test('runner native context resumes the hub-attested session after restart and n
     attachments: [{ filename: 'evidence.txt', localPath: path.join(os.tmpdir(), 'evidence.txt') }],
   };
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
+  assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   const resumed = { ...turn, nativeContextSessionId: 'native-existing' };
-  assert.equal((await makeRunner().runTurn(resumed)).nativeContext, true);
-  for (outcome of ['unknown', 'ignored-config', 'compaction-failed']) {
-    assert.equal((await makeRunner().runTurn(resumed)).nativeContext, undefined);
+  for (outcome of ['unknown', 'ignored-config', 'compaction-failed', 'compaction-pending']) {
+    assert.equal((await makeRunner().runTurn({ ...resumed, sessionId: outcome })).nativeContext, undefined);
   }
+  outcome = 'late-failure';
+  await assert.rejects(makeRunner().runTurn(turn), { failurePhase: 'native_context', zeroSideEffect: true });
+  outcome = 'ok';
+  await assert.rejects(makeRunner().runTurn(turn), /needs a context checkpoint/);
   outcome = 'missing';
-  await assert.rejects(makeRunner().runTurn(resumed), /Session not found/);
+  await assert.rejects(makeRunner().runTurn({ ...resumed, sessionId: 'missing' }), { failurePhase: 'native_context' });
   assert.equal(initialized, 1);
-  assert.equal(sent, 5);
+  assert.equal(sent, 6);
 });
 
 test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {

@@ -22,6 +22,7 @@ function superMasterRunnerPayload(session) {
     ...(isOrdinarySuperMaster(session) ? {
       nativeContextEligible: true,
       nativeContextSessionId: session.nativeContextSessionId || undefined,
+      nativeContextNeedsCheckpoint: session.nativeContextNeedsCheckpoint === true || undefined,
     } : {}),
   };
 }

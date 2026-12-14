@@ -4071,7 +4071,7 @@ export class WebAgentHubBridge {
     let tail = progress.slice(-Math.max(0, 1800 - suffix.length));
     // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
     if (/^[\uDC00-\uDFFF]/u.test(tail)) tail = tail.slice(1);
-    const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan'].includes(failurePhase) ? failurePhase : '';
+    const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(failurePhase) ? failurePhase : '';
     const safeZeroSideEffect = typeof zeroSideEffect === 'boolean' ? zeroSideEffect : undefined;
     await this._persistMessageWithRetry(sessionId, {
       turnId,
@@ -4378,6 +4378,7 @@ export class WebAgentHubBridge {
         model: payload.model,
         ...(nativeContextEligible ? {
           nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
+          nativeContextNeedsCheckpoint: payload.nativeContextNeedsCheckpoint,
         } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
@@ -4567,7 +4568,7 @@ export class WebAgentHubBridge {
       const zeroSideEffect = Boolean(err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0);
       const failurePhase = zeroSideEffect && err && err.failurePhase === 'pre_start'
         ? 'pre_start'
-        : (err && ['pre_start', 'mid_turn', 'orphan'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
+        : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
         timedOut,
