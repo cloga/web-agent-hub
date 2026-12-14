@@ -605,6 +605,44 @@ for (const complete of [false, true]) {
   });
 }
 
+test('Copilot claim is denied when the heartbeat becomes stale during committed readback', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  const table = store.sessionsTable = tableMock();
+  store._ensureInit = async () => {};
+  const update = table.updateEntity, get = table.getEntity, list = store.listHosts.bind(store);
+  let stale = false;
+  table.updateEntity = (row, mode, options) => update({ ...row, timestamp: new Date().toISOString() }, mode, options);
+  table.getEntity = async (partition, key) => {
+    const row = await get(partition, key);
+    if (row.payloadJson && JSON.parse(row.payloadJson).claimed) stale = true;
+    return row;
+  };
+  store.listHosts = async () => (await list()).map((host) => stale
+    ? { ...host, lastSeenAt: new Date(Date.now() - 91000).toISOString() } : host);
+  const { jsonBody: { operationId } } = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 409);
+});
+
+test('Copilot result read revalidates the Owner after awaiting the target', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  const { jsonBody: { operationId } } = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 200);
+  assert.equal((await copilotAuth.finishProbe(hostRequest({ operationId, startedAt, status: 'reported_authenticated' }))).status, 200);
+  const members = process.env.HUB_MEMBERS_JSON, list = store.listHosts.bind(store);
+  store.listHosts = async () => {
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'family' }]);
+    return list();
+  };
+  try {
+    assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).status, 403);
+  } finally { process.env.HUB_MEMBERS_JSON = members; store.listHosts = list; }
+  assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).jsonBody.status, 'revoked');
+});
+
 test('Copilot claim committed by storage at expiry is not acknowledged', async (t) => {
   const { store } = setup(t);
   const startedAt = new Date().toISOString();
