@@ -100,6 +100,7 @@ function fixture() {
   };
   const context = vm.createContext({
     embedMode: false,
+    document: { activeElement: null },
     state: {
       member: {}, activeSessionId: 'other', roomWorkOrders: new Map(), expandedMessageDetails: new Map(),
       sessions: [{ sessionId: 'sm', isSuperMaster: true }],
@@ -108,7 +109,7 @@ function fixture() {
       loading: false, error: '', lastSyncAt: 0, syncing: false,
       activeWorkOrders: [], delegatedWorkOrders: [], pendingVerifications: [],
     },
-    els: { smLedgerError: error, smLedgerModal: { classList: { contains: () => false } } },
+    els: { smLedgerError: error, smLedgerModal: { contains: () => false, classList: { contains: () => false } } },
     refreshRenderedSmVerificationCards() { calls.cards++; },
     renderSuperMasterTopbarBadges() { calls.badges++; },
     renderSuperMasterLedgerList() { calls.ledger++; },
@@ -180,7 +181,7 @@ test('work-order links open the focused ledger outside rooms and preserve room n
 
 test('focused ledger clears hiding filters and locates the target after asynchronous loading', async () => {
   const calls = [];
-  const modal = { classList: { remove: (name) => calls.push(['modal', name]) } };
+  const modal = { classList: { contains: () => true, remove: (name) => calls.push(['modal', name]) } };
   let items = [];
   const card = {
     dataset: { ledgerWoId: 'target' }, offsetWidth: 100,
@@ -189,14 +190,17 @@ test('focused ledger clears hiding filters and locates the target after asynchro
     querySelectorAll: () => [],
   };
   const c = vm.createContext({
-    els: { smLedgerModal: modal, smLedgerList: { querySelectorAll: () => items } },
+    document: { activeElement: null },
+    state: { activeSessionId: 'sm' },
+    els: { smLedgerModal: modal, smLedgerList: { querySelectorAll: () => items },
+      smLedgerClose: { focus: () => calls.push(['focus']) } },
     smPanelState: { ledgerFilter: 'in_progress' },
     renderSuperMasterLedgerList: () => assert.equal(c.smPanelState.ledgerFilter, 'all'),
     loadSuperMasterPanelState: async () => { items = [card]; },
   });
   load(c, 'openSuperMasterLedgerModal');
   await c.openSuperMasterLedgerModal('target');
-  assert.deepEqual(calls, [['modal', 'hidden'], ['scroll'], ['highlight', 'is-focus-highlight']]);
+  assert.deepEqual(calls, [['modal', 'hidden'], ['focus'], ['scroll'], ['highlight', 'is-focus-highlight']]);
 });
 
 test('host update deferrals use Chinese text while unknown errors retain a bounded summary', () => {
@@ -302,10 +306,15 @@ test('late collaboration events patch the matching batch and reject stale live o
   c.state.messages = [{
     messageId: 'stored-card', superMasterRun: partial,
   }, { messageId: 'neighbor', superMasterRun: neighbor }];
-  const row = { _collabRuns: [partial, neighbor], firstElementChild: { open: true } };
+  const row = { dataset: { renderKey: 'receipt' }, _collabRuns: [partial, neighbor], firstElementChild: { open: true },
+    _captureCollabDisclosure() {} };
   c.els.messages = { children: [row] };
   c.hasActiveSelectionInMessages = () => false;
-  c.buildSuperMasterRunCard = (runs) => ({ _collabRuns: runs, firstElementChild: { open: false } });
+  c.restoreMessageDetails = (candidate, key) => { candidate.firstElementChild.dataset.collapseKey = key; };
+  c.buildSuperMasterRunCard = (runs) => ({
+    _collabRuns: runs, firstElementChild: { open: false, dataset: {} },
+    _restoreCollabDisclosure(wasOpen) { this.firstElementChild.open = wasOpen; },
+  });
   let patches = 0;
   c.patchSuperMasterRunCard = (row, candidate) => {
     patches++;
@@ -478,6 +487,17 @@ test('a newly published receipt stays after intervening messages despite its ear
   const stored = { messageId: 'smrun_run', seq: 2, role: 'system', createdAt: run.createdAt, superMasterRun: run };
   assert.equal(JSON.stringify(c.mergePagedMessages(c.state.messages, [stored]).map((m) => m.messageId)),
     JSON.stringify(['reply', 'smrun_run']));
+});
+
+test('a received snapshot with attempt evidence beats an otherwise identical timeout snapshot', () => {
+  const c = vm.createContext({});
+  load(c, 'preferSuperMasterRun');
+  const timeout = { status: 'partial', completedAt: '2026-01-01T00:01:00Z', results: [
+    { hostId: 'source', status: 'timeout', checkedAt: '2026-01-01T00:01:00Z', executionState: 'unknown' },
+  ] };
+  const terminal = { ...timeout, results: [{ ...timeout.results[0], executionState: 'confirmed_stopped' }] };
+  assert.equal(c.preferSuperMasterRun(timeout, terminal), terminal);
+  assert.equal(c.preferSuperMasterRun(terminal, timeout), terminal);
 });
 
 test('legacy collaboration runs cannot bridge a known turn, message or session boundary', () => {
