@@ -16532,6 +16532,12 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.defaultPrevented || e.key !== 'Escape' || document.querySelector('.azure-auth-dialog[open]')) return;
+    for (const [button, menu] of [[els.composerMoreBtn, els.composerMoreMenu], [els.smReasoningBtn, els.smReasoningMenu]]) {
+      if (menu.classList.contains('hidden')) continue;
+      e.preventDefault();
+      closeComposerMenu(button, menu, true);
+      return;
+    }
     if (!els.adminModal.classList.contains('hidden')) {
       closeAdminModal();
       return;

@@ -181,7 +181,7 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         assert.equal(await page.locator(':focus').getAttribute('aria-disabled'), 'true');
         assert.equal(await reasoningMenu.getByRole('menuitemradio').count(), 0);
         await page.keyboard.press('Escape');
-        assert.equal(await page.locator(':focus').getAttribute('id'), 'sm-reasoning-btn');
+        assert.equal(await page.evaluate(() => document.activeElement?.id), 'sm-reasoning-btn');
 
         // Use the ordinary session selection flow for Super Master.
         const diag = await page.evaluate(() => {
@@ -284,7 +284,10 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         await reasoning.click();
         const menuBox = await reasoningMenu.boundingBox();
         assert.ok(menuBox.y >= 0 && menuBox.y + menuBox.height <= 420, `short viewport menu: ${JSON.stringify(menuBox)}`);
+        await page.locator('#sm-reasoning-status').click();
         await page.keyboard.press('Escape');
+        assert.equal(await reasoning.getAttribute('aria-expanded'), 'false', 'Escape closes an open menu even after its heading is clicked');
+        assert.equal(await page.evaluate(() => document.activeElement?.id), 'sm-reasoning-btn');
         await page.locator('#stop-btn').waitFor({ state: 'visible' });
         assert.ok(!hostCommands.some(({ type }) => type === 'turn.cancel'), 'Escape closes the menu, not the turn');
         assert.equal(await prompt.inputValue(), 'Synthetic draft while streaming');
