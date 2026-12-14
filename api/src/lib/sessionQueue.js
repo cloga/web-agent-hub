@@ -799,6 +799,7 @@ function createQueueService({
         return {
           patch: queuePatch(current, {
             ...handledPatch,
+            queueAutoRetriedTurns: [...(current.queueAutoRetriedTurns || []), safeTurnId].slice(-30),
             queuedTurns: [retryItem, ...queue],
             queueCollapsed: false,
             queuePaused: null,
@@ -844,7 +845,9 @@ function createQueueService({
       pausedAt: nowIso,
     };
     return {
-      patch: paused ? queuePatch(current, { ...handledPatch, queuePaused: paused, queueCollapsed: false }) : handledPatch,
+      // Mandatory bounded pause metadata uses the headroom above the queue growth budget.
+      patch: paused ? { ...handledPatch, queuePaused: paused, queueCollapsed: false,
+        queueVersion: Number(current.queueVersion || 0) + 1 } : handledPatch,
       recovery: { tier: 'tier2_pause', reason, paused: Boolean(paused), recoveryMeta },
     };
   }
@@ -857,15 +860,17 @@ function createQueueService({
     if (!current) throw new QueueError(404, 'Session not found.');
 
     if (action === 'skip_and_continue') {
+      const target = sanitizeId(turnId) || current.queuePaused?.interruptedTurnId || '';
       const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
         if (!latest.queuePaused && !latest.queueError) return { abort: true };
+        if ((latest.queuePaused?.interruptedTurnId || '') !== target) return { abort: true };
         return {
           patch: queuePatch(latest, { queuePaused: null, queueError: '' }),
           result: true,
         };
       });
       if (changed) await broadcast(updated);
-      await drain(sessionId, { now });
+      if (changed || !target) await drain(sessionId, { now });
       return queueSnapshot(await store.getSession(sessionId));
     }
 
@@ -923,7 +928,9 @@ function createQueueService({
           result: true,
         };
       }
-      if (queue.some((item) => item.retryOfTurnId === targetTurnId)
+      if (latest.queueAutoRetriedTurns?.includes(targetTurnId)
+        || failedReceipt?.recoveryMeta?.reason === 'pre_start_auto_retry'
+        || queue.some((item) => item.retryOfTurnId && item.sourceTurnId === sourceTurnId)
         || Object.values(latest.queueActiveTurns || {}).some((turn) => turn.sourceTurnId === sourceTurnId && turn.autoRetryCount)) {
         throw new QueueError(409, 'An automatic retry is already scheduled or running.');
       }

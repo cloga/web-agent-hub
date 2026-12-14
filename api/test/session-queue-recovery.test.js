@@ -141,6 +141,8 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
   });
   assert.equal(r2.tier, 'pre_start_auto_retry');
   assert.equal(r2.autoRetryCount, 2);
+  await assert.rejects(() => f.service.recover('s1', f.member, { action: 'resume_interrupted', turnId: 't_orig' }),
+    /automatic retry/i);
 
   // Before 15s backoff -> blocked
   assert.equal(await f.service.drain('s1', { now: t0 + 20000 }), null);
@@ -220,6 +222,8 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
 
   // drain() is blocked
   assert.equal(await f.service.drain('s2'), null);
+  await f.service.recover('s2', f.member, { action: 'skip_and_continue', turnId: 't_previous' });
+  assert.equal((await f.store.getSession('s2')).queuePaused?.interruptedTurnId, 't_mid');
   assert.equal(f.sent.length, 0);
 
   // resume_interrupted prepends anti-duplicate-side-effect prefix and dispatches immediately
@@ -261,6 +265,24 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
   assert.equal((await f.store.getSession('s2')).queuePaused, null);
   assert.equal(f.sent.length, 3);
   assert.equal(f.sent[2].envelope.payload.prompt, 'third task');
+});
+
+test('failure still settles atomically at the queue growth budget', async () => {
+  const f = makeFixture();
+  await f.store.createSession({ sessionId: 's_full', memberId: 'owner', hostId: 'h1' });
+  await f.service.mutate('s_full', f.member, 'POST', '', { prompt: 'follow-up', clientItemId: 'next' });
+  await f.store.updateSession('s_full', { padding: '', queueActiveTurns: { t_active: { hostId: 'h1' } } });
+  const current = await f.store.getSession('s_full');
+  await f.store.updateSession('s_full', { padding: 'x'.repeat(279975 - JSON.stringify(current).length) });
+  const receipt = await f.store.appendMessage('s_full', {
+    turnId: 't_active', role: 'system', status: 'failed', content: 'Interrupted while running.',
+  });
+  await f.service.settle('s_full', ['t_active'], 'h1', { receipt });
+  const settled = await f.store.getSession('s_full');
+  assert.deepEqual(settled.queueActiveTurns, {});
+  assert.equal(settled.queuePaused?.interruptedTurnId, 't_active');
+  await f.service.drain('s_full');
+  assert.equal(f.sent.length, 0);
 });
 
 test('Clearing the queue clears queuePaused; background/workOrder/verifier/leadTriage/cancelled turns never pause or auto-retry', async () => {
