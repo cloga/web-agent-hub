@@ -81,6 +81,34 @@ if ([...selected].some((check) => ![
   process.exit(2);
 }
 const wants = (...checks) => !selection || checks.some((check) => selected.has(check));
+const apiFilesArg = process.argv.find((arg) => arg.startsWith('--local-api-files='));
+const receiptArg = process.argv.find((arg) => arg.startsWith('--local-api-receipt='));
+const localApiFiles = apiFilesArg?.slice('--local-api-files='.length).split(',');
+let apiReceipt;
+let receiptRunner;
+if (apiFilesArg || receiptArg) {
+  try {
+    const { isCi, receiptTest, runWithApiReceipt } = await import('./lib/local-ci-api-receipt.mjs');
+    if (selection !== '--fast-stages=api' || isCi(ciEnv) || !localApiFiles?.length ||
+        localApiFiles.some((file) => !/^[\w-]+\.test\.js$/.test(file)) ||
+        new Set(localApiFiles).size !== localApiFiles.length) throw new Error('invalid local-only API file selection');
+    if (receiptArg) {
+      apiReceipt = JSON.parse(receiptArg.slice('--local-api-receipt='.length));
+      const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+      if (localApiFiles.length !== 1 || localApiFiles[0] !== receiptTest ||
+          ![apiReceipt?.head, apiReceipt?.baseline, apiReceipt?.mergeBase].every((id) => oid.test(id)) ||
+          typeof apiReceipt.baselineRef !== 'string' || apiReceipt.baselineRef.startsWith('-') ||
+          typeof apiReceipt.force !== 'boolean' ||
+          !Array.isArray(apiReceipt.args) || !apiReceipt.args.every((arg) => typeof arg === 'string')) {
+        throw new Error('invalid local API receipt context');
+      }
+      receiptRunner = runWithApiReceipt;
+    }
+  } catch (error) {
+    console.error(`[verify-ci-local] ${error.message}`);
+    process.exit(2);
+  }
+}
 const wantsBrowser = wants('browser', 'browser-probes', 'browser-auth', 'browser-suites');
 const isFastNonBrowser = Boolean(selection && !wantsBrowser);
 const runParallel = isFastNonBrowser && ciEnv.HUB_LOCAL_CI_SERIAL !== '1';
@@ -486,27 +514,38 @@ try {
 
   const runStage1 = async () => {
     await stage(1, apiUnits ? 'API unit tests' : 'API browser test', async () => {
-      const hasAzureFn = fs.existsSync(path.join(root, 'api', 'node_modules', '@azure', 'functions'));
-      const apiEnv = { ...ciEnv };
-      if (!hasAzureFn) {
-        stubRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-azure-stub-'));
-        const azFnDir = path.join(stubRoot, '@azure', 'functions');
-        fs.mkdirSync(azFnDir, { recursive: true });
-        fs.writeFileSync(path.join(azFnDir, 'index.js'), 'module.exports = { app: { http() {} } };\n', 'utf8');
-        apiEnv.NODE_PATH = apiEnv.NODE_PATH ? `${stubRoot}${path.delimiter}${apiEnv.NODE_PATH}` : stubRoot;
-        emitStageLog(1, '[verify-ci-local] api/node_modules/@azure/functions not found; using temporary offline stub.');
-      }
       const filter = !apiUnits ? [`--test-name-pattern=^${browserPrefix}`]
         : !apiBrowser ? [`--test-skip-pattern=^${browserPrefix}`] : [];
       const files = [];
-      if (wants('api')) files.push(...listTests('api/test', '.test.js'));
+      if (localApiFiles) files.push(...localApiFiles.map((file) => path.join(root, 'api', 'test', file)));
+      else if (wants('api')) files.push(...listTests('api/test', '.test.js'));
       else {
         const names = new Set(wants('api-web-contracts') ? apiWebContracts : []);
         if (wants('api-page-context')) names.add('page-context.test.js');
         if (apiBrowser) names.add(apiBrowserTest);
         files.push(...[...names].map((file) => path.join(root, 'api', 'test', file)));
       }
-      await runNode([...testArgs, ...filter, ...files], apiEnv, 1);
+      const command = [...testArgs, ...filter, ...files];
+      const report = (message) => emitStageLog(1, message);
+      const run = async () => {
+        const apiEnv = { ...ciEnv };
+        const hasAzureFn = fs.existsSync(path.join(root, 'api', 'node_modules', '@azure', 'functions'));
+        if (!hasAzureFn) {
+          stubRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-azure-stub-'));
+          const azFnDir = path.join(stubRoot, '@azure', 'functions');
+          fs.mkdirSync(azFnDir, { recursive: true });
+          fs.writeFileSync(path.join(azFnDir, 'index.js'), 'module.exports = { app: { http() {} } };\n', 'utf8');
+          apiEnv.NODE_PATH = apiEnv.NODE_PATH ? `${stubRoot}${path.delimiter}${apiEnv.NODE_PATH}` : stubRoot;
+          report('[verify-ci-local] api/node_modules/@azure/functions not found; using temporary offline stub.');
+        }
+        await runNode(command, apiEnv, 1);
+      };
+      if (apiReceipt) {
+        await receiptRunner({ root, env: ciEnv, context: apiReceipt, command, signal: controller.signal, log: report, run });
+      } else {
+        await run();
+        if (localApiFiles) report(`[verify-fast] API test files: ran=${files.length} reused=0`);
+      }
     });
   };
 

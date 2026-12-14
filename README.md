@@ -76,6 +76,14 @@ fast mode runs all non-browser core checks; pass `--base HEAD~1` explicitly to
 check just the last commit and worktree changes. Affected API/Web contract tests
 run even when their test files live in the other suite.
 
+Local fast mode can select existing standalone API tests or the audited
+Werewolf engine consumers. New, removed, mixed or unrecognized inputs keep
+the original checks. A receipt can skip only the audited work-order quote
+suite on an identical clean repeat in the same worktree, for up to 30 minutes.
+`npm run verify:fast -- --no-reuse` forces real execution. The CLI reports
+executed and reused files separately; CI, full validation and independent
+review are not satisfied by a local receipt.
+
 Use `npm run verify:fast -- --with-browser` for probe changes or browser debugging,
 or `npm run verify:fast -- --full` to reproduce all six stages locally (equivalent
 to `node scripts/verify-ci-local.mjs`, with sanitized child environment). See the
