@@ -277,6 +277,7 @@ async function dispatchBatchBucket({
     return { dispatched: false, count: 0, modelRouting };
   }
 
+  const leaseStartedAt = Date.now();
   const leaseUntil = nowMs + FOLLOWUP_LEASE_MS;
   const claimedOrders = [];
   for (const order of authorizedOrders) {
@@ -316,7 +317,7 @@ async function dispatchBatchBucket({
   const authorizeDispatch = async () => {
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
     if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId) return false;
-    if (nowMs >= leaseUntil) return false;
+    if ((Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     return true;
   };
 
@@ -545,6 +546,7 @@ async function detectAndRedeliverMissedFollowups({
   authorizeRunner,
   buildRunnerContext,
   candidateHosts = [],
+  resolvePrMergedEvidence = null,
 }) {
   let scanned = 0;
   let redelivered = 0;
@@ -556,6 +558,28 @@ async function detectAndRedeliverMissedFollowups({
     if (!hook || TERMINAL_FOLLOWUP_STATUSES.has(hook.status)) continue;
     if (shouldDeferToLeadTriage(order)) continue;
     scanned += 1;
+
+    // Trusted PR merge transition after A already verified (no second terminal event on A)
+    if (hook.precondition?.kind === 'pr_merged' && !hook.preconditionSatisfied
+      && order.verificationStatus === 'verified' && typeof resolvePrMergedEvidence === 'function') {
+      const probeEvidence = await resolvePrMergedEvidence(order, hook.precondition);
+      const { hasTrustedPrMergedEvidence } = require('./workOrderFollowup');
+      if (hasTrustedPrMergedEvidence(probeEvidence, hook.precondition)) {
+        const mergeAnchor = String(probeEvidence.mergeCommitSha || probeEvidence.mergedAt || '').trim();
+        const mergeEventKey = `pr_merged:${hook.precondition.repo}#${hook.precondition.prNumber}:${mergeAnchor}`;
+        if (hook.wakeEventKey !== mergeEventKey) {
+          const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId, {
+            eventKey: mergeEventKey,
+            prMergedEvidence: probeEvidence,
+            nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+          });
+          if (marked.triggered && marked.workOrder) {
+            toFlush.push(marked.workOrder);
+            continue;
+          }
+        }
+      }
+    }
 
     if (![FOLLOWUP_STATUSES.ENQUEUED, FOLLOWUP_STATUSES.RECEIVED].includes(hook.status)) continue;
 

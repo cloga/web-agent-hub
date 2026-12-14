@@ -364,7 +364,40 @@ async function registerWorkOrderFollowup(store, roomId, workOrderId, options = {
   });
 
   if (!workOrder) return { ok: false, status: 404, code: 'NOT_FOUND', error: 'Work order not found.' };
-  return { ...result, workOrder };
+  const receipt = result?.ok
+    ? await readVerifiedFollowupReceipt(store, roomId, workOrderId, result.followup?.followupId)
+    : { registered: false, persisted: false, followupId: '', reason: result?.code || 'registration_failed' };
+  return { ...result, receipt, workOrder };
+}
+
+async function readVerifiedFollowupReceipt(store, roomId, workOrderId, expectedFollowupId = '') {
+  if (!store || typeof store.getWorkOrder !== 'function' || !roomId || !workOrderId) {
+    return { registered: false, persisted: false, followupId: '', reason: 'invalid_target' };
+  }
+  const persisted = await store.getWorkOrder(roomId, workOrderId);
+  const hook = persisted?.followupHook;
+  if (!persisted || !hook || !hook.followupId) {
+    return { registered: false, persisted: false, followupId: '', reason: 'not_persisted' };
+  }
+  if (expectedFollowupId && hook.followupId !== expectedFollowupId) {
+    return { registered: false, persisted: false, followupId: '', reason: 'followup_id_mismatch' };
+  }
+  if (hook.status === FOLLOWUP_STATUSES.CANCELLED) {
+    return { registered: false, persisted: true, followupId: hook.followupId, status: hook.status, reason: 'cancelled' };
+  }
+  return {
+    registered: true,
+    persisted: true,
+    roomId: persisted.roomId,
+    workOrderId: persisted.workOrderId,
+    followupId: hook.followupId,
+    status: hook.status,
+    precondition: hook.precondition,
+    preconditionSatisfied: Boolean(hook.preconditionSatisfied),
+    nextGoal: hook.nextGoal,
+    registeredAt: hook.registeredAt,
+    ...(hook.successorWorkOrder ? { successorWorkOrder: hook.successorWorkOrder } : {}),
+  };
 }
 
 async function cancelWorkOrderFollowup(store, roomId, workOrderId, { reason = 'cancelled' } = {}) {
@@ -408,10 +441,28 @@ async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
   note = '',
   evidence = '',
   prMergedEvidence = null,
+  verifySuccessorExists = false,
 } = {}) {
   const normDisp = String(disposition || 'completed').trim().toLowerCase();
   if (!['dispatched_successor', 'completed', 'no_action', 'blocked'].includes(normDisp)) {
     return { ok: false, status: 400, code: 'INVALID_DISPOSITION', error: 'disposition must be dispatched_successor, completed, no_action, or blocked.' };
+  }
+  let existingSuccessorRecord = null;
+  if (successorWorkOrder && successorWorkOrder.roomId && successorWorkOrder.workOrderId) {
+    const sRoom = sanitizeId(successorWorkOrder.roomId);
+    const sWo = sanitizeId(successorWorkOrder.workOrderId);
+    if (sRoom === sanitizeId(roomId) && sWo === sanitizeId(workOrderId)) {
+      return { ok: false, status: 400, code: 'INVALID_SUCCESSOR', error: 'A work order cannot link itself as its own successor.' };
+    }
+    if (verifySuccessorExists && typeof store.getWorkOrder === 'function') {
+      existingSuccessorRecord = await store.getWorkOrder(sRoom, sWo);
+      if (!existingSuccessorRecord) {
+        return { ok: false, status: 404, code: 'SUCCESSOR_NOT_FOUND', error: 'Referenced successor work order does not exist.' };
+      }
+      if (isOrderStoppedOrSuperseded(existingSuccessorRecord)) {
+        return { ok: false, status: 409, code: 'SUCCESSOR_STOPPED', error: 'Referenced successor work order is stopped or superseded.' };
+      }
+    }
   }
   const nowIso = new Date().toISOString();
   const { workOrder, result } = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
@@ -429,6 +480,19 @@ async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
         return { abort: true, result: { ok: true, deduplicated: true, followup: prev } };
       }
       return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up hook is already disposed.', followup: prev } };
+    }
+    if (existingSuccessorRecord && prev.projectRepo
+      && normalizeRepo(existingSuccessorRecord.configSnapshot?.projectRepo?.repo) !== normalizeRepo(prev.projectRepo)) {
+      return {
+        abort: true,
+        result: {
+          ok: false,
+          status: 403,
+          code: 'FOLLOWUP_REPO_MISMATCH',
+          error: `Successor work order repo does not match bound follow-up repo (${prev.projectRepo}).`,
+          followup: prev,
+        },
+      };
     }
     const mergedEvidence = prMergedEvidence || prev.prMergedEvidence || latest.prMergedEvidence || null;
     const isAdvancing = normDisp === 'dispatched_successor' || Boolean(successorWorkOrder);
@@ -700,6 +764,7 @@ async function wakeWorkOrderFollowup({
     return res.workOrder;
   }
 
+  const leaseStartedAt = Date.now();
   const leaseUntil = nowMs + FOLLOWUP_LEASE_MS;
   const nextAttempt = Number(hook.wakeAttempts || 0) + 1;
   const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
@@ -729,7 +794,7 @@ async function wakeWorkOrderFollowup({
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current) || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current)
-      || Date.now() >= leaseUntil) return false;
+      || (Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     const resolved = await resolveFollowupOwnerSession(store, current);
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
       && await authorizeRunner(resolved, current);
@@ -920,6 +985,7 @@ async function reconcileWorkOrderFollowup({
   dispatch,
   authorizeRunner,
   buildRunnerContext,
+  resolvePrMergedEvidence = null,
 }) {
   const hook = order?.followupHook;
   if (!hook || TERMINAL_FOLLOWUP_STATUSES.has(hook.status)) return order;
@@ -927,6 +993,30 @@ async function reconcileWorkOrderFollowup({
     return (await cancelWorkOrderFollowup(store, order.roomId, order.workOrderId, { reason: 'work_order_stopped_or_superseded' })).workOrder;
   }
   if (shouldDeferToLeadTriage(order)) return order;
+
+  // Re-drive PR-merged follow-up when A already finished & verified while PR was Draft/OPEN,
+  // and PR later transitions to MERGED with no second terminal event on A.
+  if (hook.precondition?.kind === 'pr_merged' && !hook.preconditionSatisfied
+    && order.verificationStatus === 'verified' && typeof resolvePrMergedEvidence === 'function') {
+    const probeEvidence = await resolvePrMergedEvidence(order, hook.precondition);
+    if (hasTrustedPrMergedEvidence(probeEvidence, hook.precondition)) {
+      const mergeAnchor = String(probeEvidence.mergeCommitSha || probeEvidence.mergedAt || '').trim();
+      const mergeEventKey = `pr_merged:${hook.precondition.repo}#${hook.precondition.prNumber}:${mergeAnchor}`;
+      if (hook.wakeEventKey !== mergeEventKey) {
+        const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId, {
+          eventKey: mergeEventKey,
+          prMergedEvidence: probeEvidence,
+          nowMs,
+        });
+        if (marked.triggered) {
+          return wakeWorkOrderFollowup({
+            store, order: marked.workOrder, dispatch, authorizeRunner, buildRunnerContext, nowMs,
+          });
+        }
+        return marked.workOrder || order;
+      }
+    }
+  }
 
   if (hook.status === FOLLOWUP_STATUSES.REGISTERED) {
     const evaluated = evaluateAuthoritativeTrigger(order, hook);
@@ -1037,6 +1127,7 @@ module.exports = {
   evaluateAuthoritativeTrigger,
   buildInitialFollowupHook,
   registerWorkOrderFollowup,
+  readVerifiedFollowupReceipt,
   cancelWorkOrderFollowup,
   disposeWorkOrderFollowup,
   reserveFollowupSuccessor,
