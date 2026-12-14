@@ -205,7 +205,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
   if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };
-  const delivery = envelope.payload?.queuePressure
+  const delivery = (envelope.payload?.queuePressure || envelope.payload?.verificationStrategy === PREMERGE)
     ? sendToUser({ userId: `host:${safeHostId}`, message: envelope })
     : sendToGroup({ group: hostGroup(safeHostId), message: envelope });
   return delivery.catch(() => ({ sent: false, reason: 'dispatch_exception' }));
