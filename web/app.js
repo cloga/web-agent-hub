@@ -2031,6 +2031,10 @@
         entry.replyToTurnId = replyToTurnId;
         changed = true;
       }
+      if (phase === 'lead_summary' && turnId === summaryTurnId && !entry.automaticRoomSummary) {
+        entry.automaticRoomSummary = true;
+        changed = true;
+      }
       let shouldDelete = doneTurnIds.has(turnId);
       const matchesBatch = Boolean(batchId && entry.batchId === batchId);
       if (!shouldDelete && chainEnded && matchesBatch) shouldDelete = true;

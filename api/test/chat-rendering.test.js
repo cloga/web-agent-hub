@@ -82,34 +82,44 @@ test('real browser: live activity announces its source without moving or clippin
         const root = 't_1767225590000_1234abcd';
         const earlier = { messageId: 'earlier', role: 'user', turnId: root, content: 'Earlier prompt',
           createdAt: '2025-12-31T23:59:50.001Z', seq: 1 };
+        const latest = { messageId: 'latest', role: 'user', turnId: 'latest', content: 'Later prompt',
+          createdAt: '2026-01-01T00:00:00.000Z', seq: 2 };
+        const roomTurn = 't_1767225601000_2345bcde';
+        const opaqueRoot = 't_q_0123456789abcdef01234567';
         try {
+          await page.route('**/api/sessions/chat/queue', (route) =>
+            route.fulfill({ json: { sessionId: 'chat', queuedTurns: [], queueVersion: 1 } }));
           await page.route('**/api/sessions/chat/messages**', (route) => {
-            assert.equal(new URL(route.request().url()).searchParams.get('before'), 'earlier-cursor');
-            return route.fulfill({ json: { messages: [earlier], hasMore: false } });
+            const before = new URL(route.request().url()).searchParams.get('before');
+            if (before === 'earlier-cursor') return route.fulfill({ json: { messages: [earlier], hasMore: false } });
+            assert.equal(before, null);
+            return route.fulfill({ json: { messages: [latest], hasMore: true, nextBeforeCursor: 'earlier-cursor',
+              session: { sessionId: 'chat', kind: 'room', busy: true, activeTurnCount: 1, chainPhase: 'lead_summary',
+                activeBatch: { summaryTurnId: roomTurn }, turnRoots: { [roomTurn]: opaqueRoot } },
+            } });
           });
           await page.goto(site.url);
           await page.evaluate(renderLocalState, 'idle');
           for (const mode of ['single', 'super-master', 'room']) {
             for (const [scenario, suffix] of [['anchored', ''], ['followup', ' · 后台自动跟进'],
               ['triage', ' · 后台自动处理'], ['paged', ' · 较早消息触发'], ['unknown', ' · 来源暂不明确'],
-              ...(mode === 'room' ? [['summary', ' · 后台自动处理']] : [])]) {
-              await page.evaluate(({ mode, scenario, earlier }) => {
+              ...(mode === 'room' ? [['summary', ' · 后台自动处理'], ['summary-rejoin', ' · 后台自动处理']] : [])]) {
+              await page.evaluate(({ mode, scenario, earlier, latest, roomTurn, opaqueRoot }) => {
                 const { state, handleHubEvent, renderMessages } = window.uxFixture;
-                const rootId = ['summary', 'unknown'].includes(scenario) ? 't_q_0123456789abcdef01234567' : earlier.turnId;
+                const rootId = ['summary', 'summary-rejoin', 'unknown'].includes(scenario) ? opaqueRoot : earlier.turnId;
                 const turnId = scenario === 'followup' ? 't_followup_batch_f00d'
                   : scenario === 'triage' ? 't_triage_handback_f00d'
-                    : mode === 'room' ? 't_1767225601000_2345bcde' : rootId;
+                    : mode === 'room' ? roomTurn : rootId;
                 const sessionId = 'chat';
                 const hostId = 'host-0';
                 state.sessions[0] = { ...state.sessions[0], kind: mode === 'room' ? 'room' : 'direct',
                   isSuperMaster: mode === 'super-master', participants: [hostId],
+                  chainPhase: '', activeBatch: null,
                   turnRoots: ['followup', 'triage', 'summary'].includes(scenario) ? {} : { [turnId]: rootId } };
                 Object.assign(state, {
-                  messages: [...(scenario === 'anchored' ? [earlier] : []), {
-                    messageId: 'latest', role: 'user', turnId: 'latest', content: 'Later prompt',
-                    createdAt: '2026-01-01T00:00:00.000Z', seq: 2,
-                  }],
-                  messagePaging: { hasMore: ['paged', 'summary', 'unknown'].includes(scenario), nextBeforeCursor: 'earlier-cursor' },
+                  messages: [...(scenario === 'anchored' ? [earlier] : []), latest],
+                  messagePaging: { hasMore: ['paged', 'summary', 'summary-rejoin', 'unknown'].includes(scenario),
+                    nextBeforeCursor: 'earlier-cursor' },
                   roomStreams: new Map(), sessionStreams: new Map(), streamingTurnId: null,
                 });
                 const event = (type, payload) => handleHubEvent({
@@ -126,7 +136,7 @@ test('real browser: live activity announces its source without moving or clippin
                     text: 'Live progress', textEpoch: 0, textEnd: 13, totalCount: 1, traceRevision: 1,
                     tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'Reading' }] });
                 }
-              }, { mode, scenario, earlier });
+              }, { mode, scenario, earlier, latest, roomTurn, opaqueRoot });
 
               const expected = `${scenario === 'unknown' ? '排队中' : '进行中 · 1 项运行中'}${suffix}`;
               const row = page.locator('[data-live-single-stream], [data-live-room-stream-turn-id]');
@@ -137,6 +147,13 @@ test('real browser: live activity announces its source without moving or clippin
                 const bubble = row.locator('[data-live-stream-bubble]');
                 await bubble.waitFor({ state: 'visible' });
                 assert.equal(await bubble.textContent(), 'Live progress', fixture);
+              }
+              if (scenario === 'summary-rejoin') {
+                const live = await row.elementHandle();
+                assert.equal(await status.textContent(), '进行中 · 1 项运行中 · 来源暂不明确', fixture);
+                await page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
+                assert.ok(await live.evaluate((el) => el.isConnected), `${fixture}: new source evidence keeps the live row`);
+                await live.dispose();
               }
               assert.equal(await status.textContent(), expected, fixture);
               assert.equal(await row.evaluate((el) => el.previousElementSibling?.dataset.messageId),
