@@ -48,11 +48,13 @@ function harness(t, adapterType, options = {}) {
     ...options,
   });
   bridge.publishToSession = (sessionId, type, turnId, payload) => events.push({ sessionId, type, turnId, payload });
-  const start = (turnId, participantId = '', extra = {}) => {
-    const promise = bridge.handleEnvelope({
-      type: 'turn.start', sessionId: 'room', turnId,
+  const pubsub = (data, from = 'server') => bridge._handlePubSubMessage({ type: 'message', from, data });
+  const start = (turnId, participantId = '', extra = {}, from) => {
+    const envelope = {
+      type: 'turn.start', hostId: 'host', sessionId: 'room', turnId,
       payload: { prompt: turnId, ...(participantId ? { participantId } : {}), ...extra },
-    });
+    };
+    const promise = from ? pubsub(envelope, from) : bridge.handleEnvelope(envelope);
     promises.push(promise);
     return promise;
   };
@@ -62,7 +64,7 @@ function harness(t, adapterType, options = {}) {
     await Promise.all(promises);
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { bridge, calls, events, requests, gates, start, warnings, steers };
+  return { bridge, calls, events, requests, gates, start, pubsub, warnings, steers };
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
@@ -498,13 +500,31 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       sourceMessageId: 'human', member: { role: 'owner', workspaceKey: 'family' },
     };
     const epoch = 'sm_epoch_3';
-    const signal = (turnId, queuedTurns, queueVersion, hostId = 'host') => h.bridge.handleEnvelope({
-      type: 'turn.queue_pressure', hostId, sessionId: 'room', turnId, payload: { queuedTurns, queueVersion },
+    await h.start('legacy', epoch, { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 1 } }, 'group');
+    assert.equal(starts.length, 0, 'an unverifiable pressure-bearing start is not admitted');
+    const legacy = h.start('legacy', epoch, payload, 'group');
+    await until(() => starts.length === 1);
+    const unverified = starts[0];
+    unverified.admit?.();
+    t.mock.timers.tick(75_000);
+    assert.equal(await unverified.boundary(), undefined, 'old Hub starts do not request pressure');
+    await h.pubsub({
+      type: 'turn.queue_pressure', hostId: 'host', sessionId: 'room', turnId: 'legacy',
+      payload: { queuedTurns: 1, queueVersion: 2 },
     });
+    assert.equal(await unverified.boundary(), undefined, 'a newer snapshot cannot bind to an unverified start');
+    unverified.finish();
+    await legacy;
+    starts.pop();
+    saves.length = 0;
+    const signal = (turnId, queuedTurns, queueVersion, hostId = 'host', from = 'server') => h.pubsub({
+      type: 'turn.queue_pressure', hostId, sessionId: 'room', turnId, payload: { queuedTurns, queueVersion },
+    }, from);
     const nudges = () => h.events.filter((event) => /条消息排队/.test(event.payload.label || ''));
-    const a = h.start('A', epoch, { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 1 } });
+    const a = h.start('A', epoch, { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 1 } }, 'server');
     await until(() => starts.length === 1);
     starts[0].admit?.();
+    await signal('A', 0, 100, 'host', 'group');
     t.mock.timers.tick(74_999);
     assert.equal(await starts[0].boundary(), undefined);
     const atomic = starts[0].tool('manage_task_followup')({
@@ -521,7 +541,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     starts[0].finish();
     await a;
 
-    const b = h.start('B', epoch, payload);
+    const b = h.start('B', epoch, payload, 'server');
     await until(() => starts.length === 2);
     starts[1].admit?.();
     const nativeProbe = { owner: 'demo', repo: 'sample' };
@@ -542,13 +562,14 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     t.mock.timers.tick(75_000);
     await signal('A', 2, 99);
     await signal('B', 2, 99, 'wrong-host');
+    await signal('B', 2, 100, 'host', 'group');
     assert.equal(await starts[1].boundary(), undefined);
     assert.deepEqual(nudges().map((event) => event.turnId), ['A']);
     await signal('B', 2, 6);
     await signal('B', 2, 6);
     assert.match(await starts[1].boundary('view', {}, 'TRANSIENT'), /2 queued messages/);
     assert.deepEqual(nudges().map((event) => event.turnId), ['A', 'B']);
-    await h.start('C', epoch, { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 10 } });
+    await h.start('C', epoch, { ...payload, queuePressure: { queuedTurns: 1, queueVersion: 10 } }, 'server');
     await signal('C', 0, 11);
     assert.equal(starts.length, 2, 'the Hub successor is buffered while the preceding local turn finishes');
     starts[1].finish();
@@ -584,13 +605,14 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const pending = h.bridge.pullPendingTurns();
     await requested.promise;
     const scope = { hostId: 'host', sessionId: 'room', turnId: 'recovered' };
-    const signal = (partialScope, queuedTurns, queueVersion) => h.bridge.handleEnvelope({
+    const signal = (partialScope, queuedTurns, queueVersion, from) => h.pubsub({
       type: 'turn.queue_pressure', ...scope, ...partialScope, payload: { queuedTurns, queueVersion },
-    });
+    }, from);
     await signal({}, 0, 11);
     await signal({}, 1, 10);
     await signal({ sessionId: 'wrong-room' }, 2, 12);
     await signal({ hostId: 'wrong-host' }, 3, 13);
+    await signal({}, 4, 14, 'group');
     response.resolve({ ok: true, json: async () => ({ pendingTurns: [{ envelope: {
       type: 'turn.start', ...scope, payload: {
         prompt: 'Recover', participantId: 'sm_epoch_3', sourceMessageId: 'human',

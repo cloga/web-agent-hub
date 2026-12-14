@@ -37,8 +37,11 @@ async function fixture(t, adapterType = 'dsh') {
   delete process.env.HUB_HOST_TOKENS_JSON;
   process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://queue-test.webpubsub.azure.com;AccessKey=test-only;Version=1.0;';
   const events = [];
-  t.mock.method(globalThis, 'fetch', async (_url, init) => {
-    events.push(JSON.parse(init.body));
+  const destinations = new Map();
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const event = JSON.parse(init.body);
+    events.push(event);
+    destinations.set(event, new URL(url).pathname);
     return { ok: true, status: 202 };
   });
   t.after(() => {
@@ -50,7 +53,7 @@ async function fixture(t, adapterType = 'dsh') {
   resetStoreForTest(store);
   await store.upsertHost({ hostId: 'home-pc', adapterType, lastSeen: new Date().toISOString() });
   await store.createSession({ sessionId: 's', memberId: 'owner', hostId: 'home-pc', agentType: adapterType === 'dsh' ? 'dsh' : 'copilot' });
-  return { store, events };
+  return { store, events, destinations };
 }
 
 test('queue endpoints enforce authentication, session ACL, host rejection and malformed bodies', async (t) => {
@@ -67,12 +70,13 @@ test('queue endpoints enforce authentication, session ACL, host rejection and ma
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`${adapterType}: only human Super Master send and queue envelopes carry the interactive budget`, async (t) => {
-    const { store, events } = await fixture(t, adapterType);
+    const { store, events, destinations } = await fixture(t, adapterType);
     const starts = () => events.filter((event) => event.type === 'turn.start');
     const send = (body) => handleSubmitTurn(request({ body }));
     const finish = (event) => handleAppendMessage(request({ host: 'home-pc', body: { turnId: event.turnId, content: 'Done' } }));
     assert.equal((await send({ prompt: 'Ordinary', turnProfile: 'super_master_interactive' })).status, 202);
     assert.equal(starts().at(-1).payload.turnProfile, undefined);
+    assert.match(destinations.get(starts().at(-1)), /\/groups\/host%3Ahome-pc\/:send$/);
     assert.equal((await finish(starts().at(-1))).status, 201);
 
     await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
@@ -83,6 +87,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const pressure = events.find((event) => event.type === 'turn.queue_pressure');
     assert.equal(pressure?.turnId, a.turnId);
     assert.equal(pressure.hostId, 'home-pc');
+    assert.match(destinations.get(pressure), /\/users\/host%3Ahome-pc\/:send$/);
     assert.deepEqual(Object.keys(pressure.payload).sort(), ['queueVersion', 'queuedTurns']);
     assert.equal(pressure.payload.queuedTurns, 1);
     const steerInput = { prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', reasoningEffort: 'high' };
@@ -123,6 +128,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(b.payload.turnProfile, 'super_master_interactive');
     assert.equal(b.payload.queuedAt, session.queuedTurns[0].createdAt);
     assert.equal(b.payload.queuePressure.queuedTurns, 1);
+    assert.match(destinations.get(b), /\/users\/host%3Ahome-pc\/:send$/);
     assert.match(b.payload.prompt, /\n?B$/);
     assert.equal((await finish(b)).status, 201);
     const c = starts().at(-1);
@@ -158,7 +164,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
 for (const mode of ['dispatch', 'reuse', 'registration failure']) {
   test(`slow interactive investigation: ${mode}, FIFO, and durable wake only after terminal evidence`, async (t) => {
     const adapterType = mode === 'reuse' ? 'copilot-cli' : 'dsh';
-    const { store, events } = await fixture(t, adapterType);
+    const { store, events, destinations } = await fixture(t, adapterType);
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'home-pc': 'host-dev-token', researcher: 'fixture-worker-token' });
     const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
@@ -267,9 +273,12 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
       if (type === 'turn.error') turnError = payload.message;
     };
     t.after(() => bridge.stop());
+    const deliver = (data) => bridge._handlePubSubMessage({
+      type: 'message', from: destinations.get(data).includes('/users/') ? 'server' : 'group', data,
+    });
     assert.equal((await send('A')).status, 202);
     const a = starts('home-pc').at(-1);
-    const running = bridge.handleEnvelope(a);
+    const running = deliver(a);
     await Promise.race([
       probeFinished.promise,
       running.then(() => assert.fail(turnError || 'Probe did not reach the unavailable boundary')),
@@ -278,14 +287,14 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     assert.equal((await handleSessionQueue(request({ body: { clientItemId: 'c', prompt: 'C' } }))).status, 201);
     const pressure = events.filter((event) => event.type === 'turn.queue_pressure' && event.turnId === a.turnId);
     assert.deepEqual(pressure.map((event) => event.payload.queuedTurns), [1, 2]);
-    for (const event of pressure) await bridge.handleEnvelope(event);
+    for (const event of pressure) await deliver(event);
     t.mock.timers.tick(1000);
     closeForeground.resolve();
     await running;
     const b = starts('home-pc').at(-1);
-    await bridge.handleEnvelope(b);
+    await deliver(b);
     const c = starts('home-pc').at(-1);
-    await bridge.handleEnvelope(c);
+    await deliver(c);
     assert.deepEqual(timeline, ['start A', 'finish A', 'start B', 'finish B', 'start C', 'finish C']);
     assert.deepEqual(transportCalls, { probe: 1, dispatch: mode === 'dispatch' ? 1 : 0, register: mode === 'dispatch' ? 0 : 1 });
     assert.equal(starts('researcher').length, 1);

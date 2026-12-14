@@ -34,6 +34,7 @@ import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQue
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
+const TRUSTED_PRESSURE_START = Symbol('trusted-pressure-start');
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -1328,7 +1329,7 @@ export class WebAgentHubBridge {
         }
         recovered += 1;
         this.logger.info(`[web-agent-hub] recovering unacked turn ${env.turnId} (session=${env.sessionId || ''})`);
-        this.handleEnvelope(env).catch((err) => {
+        this.handleEnvelope(env, { fromHub: true }).catch((err) => {
           this.logger.error('[web-agent-hub] recovered envelope error:', err);
         });
       }
@@ -1502,8 +1503,7 @@ export class WebAgentHubBridge {
           this._probeExternalDrainingSessions({ force: true });
           return;
         }
-        if (frame.type !== 'message' || !frame.data) return;
-        this.handleEnvelope(frame.data).catch((err) => {
+        this._handlePubSubMessage(frame).catch((err) => {
           this.logger.error('[web-agent-hub] envelope error:', err);
         });
       });
@@ -1820,22 +1820,32 @@ export class WebAgentHubBridge {
     return { profileId, configDir, ...(expectedLogin ? { login: expectedLogin } : {}) };
   }
 
-  async handleEnvelope(env) {
+  async _handlePubSubMessage(frame) {
+    if (frame.type !== 'message' || !frame.data) return;
+    // Azure marks management sends to a user as server messages; clients can only publish to groups.
+    await this.handleEnvelope(frame.data, { fromHub: frame.from === 'server' });
+  }
+
+  async handleEnvelope(env, { fromHub = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    if (env.type === 'turn.start' && env.payload?.queuePressure != null
+      && (!fromHub || env.hostId !== this.hostId)) return;
 
     if (env.type === 'turn.queue_pressure') {
-      if (env.hostId !== this.hostId || typeof env.turnId !== 'string' || !env.turnId
+      if (!fromHub || env.hostId !== this.hostId || typeof env.turnId !== 'string' || !env.turnId
         || typeof env.sessionId !== 'string' || !env.sessionId) return;
       const active = this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId);
       if (active) {
-        if (active.sessionId === env.sessionId) active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
+        if (active.acceptsQueuePressure && active.sessionId === env.sessionId) {
+          active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
+        }
         return;
       }
       for (const queue of this.sessionQueues.values()) {
         const index = queue.findIndex((turn) => turn.turnId === env.turnId && turn.sessionId === env.sessionId);
         if (index < 0) continue;
         const turn = queue[index];
-        if (isInteractiveSuperMaster(turn.payload)) {
+        if (turn[TRUSTED_PRESSURE_START]) {
           const queuePressure = newerQueuePressure(turn.payload.queuePressure?.queueVersion ?? -1, env.payload);
           if (queuePressure) queue[index] = { ...turn, payload: { ...turn.payload, queuePressure } };
         }
@@ -1942,7 +1952,6 @@ export class WebAgentHubBridge {
     }
 
     if (env.type === 'turn.cancel') {
-      if (env.sessionId && env.turnId) this._prestartQueuePressure.delete(JSON.stringify([env.sessionId, env.turnId]));
       const active = env.turnId ? this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId) : null;
       if (active && typeof active.cancel === 'function') {
         active.cancel();
@@ -2102,6 +2111,9 @@ export class WebAgentHubBridge {
 
     if (env.type === 'turn.start') {
       const sid = env.sessionId;
+      if (fromHub && env.hostId === this.hostId && isInteractiveSuperMaster(env.payload)) {
+        env = { ...env, [TRUSTED_PRESSURE_START]: true };
+      }
       const queueKey = resolveTurnQueueKey(sid, env.payload?.participantId);
       const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
       let running = sid ? this.activeSessionTurns.get(queueKey) : null;
@@ -2124,8 +2136,7 @@ export class WebAgentHubBridge {
         const key = JSON.stringify([sid, env.turnId]);
         const pendingPressure = this._prestartQueuePressure.get(key);
         this._prestartQueuePressure.delete(key);
-        if (pendingPressure?.expiresAt > Date.now() && (!env.hostId || env.hostId === this.hostId)
-          && isInteractiveSuperMaster(env.payload)) {
+        if (env[TRUSTED_PRESSURE_START] && pendingPressure?.expiresAt > Date.now()) {
           const queuePressure = newerQueuePressure(env.payload.queuePressure?.queueVersion ?? -1, pendingPressure.snapshot);
           if (queuePressure) env = { ...env, payload: { ...env.payload, queuePressure } };
         }
@@ -4369,7 +4380,8 @@ export class WebAgentHubBridge {
       onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
         participantId ? { participantId } : {}),
     }) : undefined;
-    interactiveWrap?.updateQueuePressure(env.turnId, env.payload.queuePressure);
+    const acceptsQueuePressure = env[TRUSTED_PRESSURE_START] === true;
+    if (acceptsQueuePressure) interactiveWrap?.updateQueuePressure(env.turnId, env.payload.queuePressure);
     const activeState = {
       sessionId: env.sessionId,
       participantId,
@@ -4384,6 +4396,7 @@ export class WebAgentHubBridge {
       startedAt,
       lastActivityAt: startedAt,
       interactiveWrap,
+      acceptsQueuePressure,
     };
     // Reserve the participant before workspace discovery or any other asynchronous setup.
     this.activeSessionTurns.set(queueKey, activeState);
@@ -4411,7 +4424,7 @@ export class WebAgentHubBridge {
   async _executeTurn(env, activeState, abortController) {
     const { sessionId, turnId, payload = {} } = env;
     const { interactiveWrap } = activeState;
-    const queuedAt = interactiveWrap ? Date.parse(payload.queuedAt) : NaN;
+    const queuedAt = activeState.acceptsQueuePressure ? Date.parse(payload.queuedAt) : NaN;
     const interactiveTelemetry = (durationMs) => interactiveWrap ? {
       turnProfile: 'super_master_interactive',
       durationMs,
@@ -4486,6 +4499,7 @@ export class WebAgentHubBridge {
       participantId,
       member,
       interactiveWrap,
+      acceptsQueuePressure: activeState.acceptsQueuePressure,
       cancel: cancelTurn,
       startedAt,
       lastActivityAt: startedAt,

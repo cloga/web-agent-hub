@@ -136,7 +136,7 @@ const {
   formatWorkOrderAppendSummary,
 } = require('../lib/workOrders');
 const { getStore } = require('../lib/store');
-const { sendToGroup } = require('../lib/webPubSub');
+const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
 const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
@@ -187,10 +187,10 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs 
   }
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
   if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };
-  return sendToGroup({
-    group: hostGroup(safeHostId),
-    message: envelope,
-  }).catch(() => ({ sent: false, reason: 'dispatch_exception' }));
+  const delivery = envelope.payload?.queuePressure
+    ? sendToUser({ userId: `host:${safeHostId}`, message: envelope })
+    : sendToGroup({ group: hostGroup(safeHostId), message: envelope });
+  return delivery.catch(() => ({ sent: false, reason: 'dispatch_exception' }));
 }
 
 function buildGroupTimelinePayload(ctx, participantId) {

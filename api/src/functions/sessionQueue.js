@@ -6,8 +6,8 @@ const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById } = require('../lib/auth');
 const { getStore } = require('../lib/store');
-const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup, sanitizeId } = require('../lib/protocol');
-const { sendToGroup } = require('../lib/webPubSub');
+const { EVENT_TYPES, buildEnvelope, sessionGroup, sanitizeId } = require('../lib/protocol');
+const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const {
   createQueueService,
   queueSnapshot,
@@ -46,8 +46,8 @@ async function publishQueuePressure(session, turnId, hostId) {
   const active = session.queueActiveTurns?.[turnId];
   if (!active?.interactivePressure || active.hostId !== hostId || active.cancelRequestedAt) return;
   try {
-    const result = await sendToGroup({
-      group: hostGroup(hostId),
+    const result = await sendToUser({
+      userId: `host:${hostId}`,
       signal: AbortSignal.timeout(2000),
       message: buildEnvelope(EVENT_TYPES.TURN_QUEUE_PRESSURE, queuePressureSnapshot(session),
         { sessionId: session.sessionId, turnId, hostId }),
