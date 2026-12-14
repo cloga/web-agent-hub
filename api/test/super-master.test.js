@@ -1440,7 +1440,7 @@ test('source attempts bind the exact target and accept only claimed, host-confir
     if (['super_master.ask', 'super_master.ask_bound'].includes(event.type)) deliveries.set(event.hostId, event);
     return { ok: true, status: 202 };
   });
-  const res = await ask({ targets: ['legacy', 'worker'], async: true, projectRepo: 'sample/example',
+  const res = await ask({ targets: ['legacy', 'worker'], async: true, overallTimeoutMs: 75000, projectRepo: 'sample/example',
     workspaceId: 'ws', question: 'Synthetic question does not belong in the snapshot',
     askRuntimeId: otherRuntime, sourceAttempts: [{ hostId: 'sm' }] });
   assert.equal(res.status, 200);
