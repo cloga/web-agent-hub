@@ -8,10 +8,13 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { detectChanges, runFast, selectChecks } from '../verify-fast.mjs';
 import { shouldExcludeRelPath, transformExportedFile } from '../export-opensource-repo.mjs';
-import { hasUnresolvedApiLoader } from '../lib/local-ci-api-loader.mjs';
+import { apiGraphInputs, selectApiGraphTests } from '../lib/local-ci-api-loader.mjs';
 import { apiGitStatus, apiPlanSnapshot, apiPlanStamp, readApiPlanInputs } from '../lib/local-ci-api-receipt.mjs';
 
 const core = ['api', 'adapters', 'web', 'guardrails'];
+const fastSupportFiles = ['verify-fast.mjs', 'verify-ci-local.mjs', 'export-opensource-repo.mjs', 'source-sanitization.mjs',
+  'lib/local-ci-lock.mjs', 'lib/local-ci-api-loader.mjs', 'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs',
+  'lib/local-ci-api-opaque.mjs', 'lib/vendor/acorn/acorn.mjs'];
 
 test('routes changed paths, deduplicating in execution order', () => {
   for (const [files, expected] of [
@@ -35,15 +38,15 @@ test('routes changed paths, deduplicating in execution order', () => {
     [['scripts/verify-azure-ui.mjs'], ['web', 'guardrails']],
     [['scripts/verify-embed-mode.mjs'], ['web', 'guardrails']],
     [['scripts/verify-decision-inbox-ui.mjs'], ['web', 'guardrails']],
-    [['scripts/verify-ci-local.mjs'], ['web', 'guardrails']],
+    [['scripts/verify-ci-local.mjs'], ['api', 'web', 'guardrails']],
     [['.github/workflows/ci.yml'], ['web', 'guardrails']],
     [['.github/workflows/deploy-swa.yml'], ['web', 'guardrails']],
     [['config/human-approval-paths.json'], ['guardrails']],
     [['scripts/agent-risk-tier.mjs'], ['guardrails']],
     [['scripts/verify-repo-guardrails.mjs'], ['guardrails']],
-    [['scripts/verify-fast.mjs'], ['guardrails']],
-    [['scripts/lib/local-ci-api-loader.mjs'], ['guardrails']],
-    [['scripts/lib/local-ci-lock.mjs'], ['guardrails']],
+    [['scripts/verify-fast.mjs'], ['api', 'guardrails']],
+    [['scripts/lib/local-ci-api-loader.mjs'], ['api', 'guardrails']],
+    [['scripts/lib/local-ci-lock.mjs'], ['api', 'guardrails']],
     [['scripts/test/example.test.mjs'], ['guardrails']],
     [['package.json'], core],
     [['package-lock.json'], core],
@@ -254,12 +257,12 @@ test('missing Git or an unusable merge base falls back to all non-browser checks
 test('Git mode passes the selected merge base to cache checks and normalizes duplicate paths', () => {
   const head = 'a'.repeat(40);
   const ancestor = 'b'.repeat(40);
-  const git = (_command, args) => ({
-    status: 0,
-    stdout: args[0] === 'rev-parse' ? head : args[0] === 'merge-base' ? ancestor
-      : args[0] === 'ls-files' ? 'Web/styles.css\0'
-        : args.includes('--cached') ? 'M\0web\\styles.css\0' : 'M\0web/styles.css\0',
-  });
+  const git = (_command, args) => {
+    const command = args[0] === '-c' ? args[4] : args[0];
+    return { status: 0, stdout: command === 'rev-parse' ? head : command === 'merge-base' ? ancestor
+      : command === 'ls-files' ? 'Web/styles.css\0'
+        : args.includes('--cached') ? 'M\0web\\styles.css\0' : 'M\0web/styles.css\0' };
+  };
   const { output, children, options } = harness({ git });
   assert.equal(runFast(['--base', 'release'], options), 0);
   assert.equal(children[0][2].env.REPO_GUARDRAILS_BASE, ancestor);
@@ -303,9 +306,10 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   const cwd = mkdtempSync(path.join(tmpdir(), 'wah-fast-cli-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const dir of ['scripts/lib', 'scripts/test', 'api/test', 'web', 'home']) mkdirSync(path.join(cwd, dir), { recursive: true });
-  for (const file of ['verify-fast.mjs', 'verify-ci-local.mjs', 'export-opensource-repo.mjs', 'source-sanitization.mjs',
-    'lib/local-ci-lock.mjs', 'lib/local-ci-api-loader.mjs', 'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
-    copyFileSync(new URL(`../${file}`, import.meta.url), path.join(cwd, 'scripts', file));
+  for (const file of fastSupportFiles) {
+    const destination = path.join(cwd, 'scripts', file);
+    mkdirSync(path.dirname(destination), { recursive: true });
+    copyFileSync(new URL(`../${file}`, import.meta.url), destination);
   }
   const file = (name, source) => writeFileSync(path.join(cwd, 'scripts', name), source);
   file('verify-web-mobile.mjs', `
@@ -414,10 +418,7 @@ function apiFixture(t) {
     const url = new URL(`../../${name}`, import.meta.url);
     write(name, readFileSync(url));
   };
-  for (const name of ['verify-fast.mjs', 'verify-ci-local.mjs', 'export-opensource-repo.mjs', 'source-sanitization.mjs', 'lib/local-ci-lock.mjs',
-    'lib/local-ci-api-loader.mjs', 'lib/local-ci-api-receipt.mjs', 'lib/local-ci-api-audit.mjs']) {
-    copy(`scripts/${name}`);
-  }
+  for (const name of fastSupportFiles) copy(`scripts/${name}`);
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => /^(path|systemroot|windir|comspec|temp|tmp|tmpdir|localappdata)$/i.test(name)));
   Object.assign(env, { HOME: location, USERPROFILE: location, GIT_CONFIG_NOSYSTEM: '1', HUB_LOCAL_CI_NO_LOCK: '1' });
@@ -427,13 +428,13 @@ function apiFixture(t) {
     git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
       '-c', 'commit.gpgsign=false', 'commit', '-qm', 'API fast fixture');
   };
-  const cli = (args = [], options = {}, checkout = cwd) => {
-    const result = spawnSync(process.execPath, [path.join(checkout, 'scripts', 'verify-fast.mjs'), ...args],
+  const cli = (args = [], options = {}, checkout = cwd, script = 'verify-fast.mjs') => {
+    const result = spawnSync(process.execPath, [path.join(checkout, 'scripts', script), ...args],
       { cwd: checkout, env: { ...env, ...options }, encoding: 'utf8' });
     return { status: result.status, output: result.stdout + result.stderr };
   };
-  const concurrentCli = () => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [path.join(cwd, 'scripts', 'verify-fast.mjs')], { cwd, env });
+  const concurrentCli = (args, script) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(cwd, 'scripts', script), ...args], { cwd, env });
     let output = '';
     child.stdout.on('data', (data) => { output += data; });
     child.stderr.on('data', (data) => { output += data; });
@@ -487,17 +488,7 @@ test('API slice rejects a plan captured before HEAD moved or after a dirty file 
   assert.throws(() => apiPlanSnapshot(cwd, env, plan), /API verification plan is stale/);
 });
 
-test('JS loader scanner allows static single-literal loaders and fails closed on dynamic or aliased forms', () => {
-  for (const safe of [
-    "const p = require('node:path');\n",
-    "const s = require.resolve('../src/functions/sessions');\n",
-    "async function f() { return await import('./helper.mjs'); }\n",
-    "const orig = Module._load; Module._load = function (req) { return orig.apply(this, arguments); };\n",
-    "// require(x) process.getBuiltinModule(x) globalThis['require']\n/* import(y) */\nconst msg = \"require(x)\";\n",
-    "const re = /require\\(x\\)/; const ok = require('node:fs');\n",
-  ]) {
-    assert.equal(hasUnresolvedApiLoader(safe).unresolved, false, safe);
-  }
+test('AST loader detection fails closed on aliased and computed loaders', () => {
   for (const unsafe of [
     "const r = require; r('node:path');\n",
     "const load = module.require; load('node:path');\n",
@@ -515,73 +506,163 @@ test('JS loader scanner allows static single-literal loaders and fails closed on
     "require(`node:${'path'}`);\n",
     "const unclosed = 'broken\n",
   ]) {
-    assert.equal(hasUnresolvedApiLoader(unsafe).unresolved, true, unsafe);
+    const file = 'api/test/consumer.test.js';
+    const entries = new Map([[file, { bytes: Buffer.from(unsafe) }]]);
+    assert.throws(() => selectApiGraphTests(entries, [file]), /loader|dynamic|AST parse error/, unsafe);
   }
 });
 
-test('API slice runs changed tests and Werewolf consumers, not unrelated API files', (t) => {
+test('API graph normalizes Git paths and resolved module paths together on Windows', () => {
+  const entries = new Map([
+    ['api/src/lib/Actual.js', 'module.exports = 1;'],
+    ['api/test/case.test.js', "require('../SRC/lib/actual');"],
+  ].map(([file, code]) => [file, { bytes: Buffer.from(code) }]));
+  const changed = ['API\\SRC\\LIB\\ACTUAL.JS'];
+  assert.deepEqual(selectApiGraphTests(entries, changed, 'win32').apiFiles, ['api/test/case.test.js']);
+  assert.throws(() => selectApiGraphTests(entries, changed, 'linux'), /outside the audited API graph/);
+});
+
+test('API slice follows transitive dependencies and includes changed or new tests', (t) => {
   const { write, git, commit, cli } = apiFixture(t);
-  const testFiles = ['games', 'prompt-golden-evals', 'sandbox-rpg-api', 'sandbox-rpg', 'werewolf'];
-  const engine = 'api/src/lib/gameWerewolf.js';
+  const engine = 'api/src/lib/engine.js';
   write(engine, 'module.exports = () => 1;\n');
-  for (const name of testFiles) {
-    write(`api/test/${name}.test.js`, `require('../src/lib/gameWerewolf'); console.log('SLICE_${name}');\n`);
-  }
+  write('api/src/lib/wrapper.js', [
+    '// import(variable);',
+    'const text = `require(variable)`;',
+    String.raw`if (text) /require\(variable\)|import/.test(text);`,
+    "module.exports = require('./engine');",
+  ].join('\n'));
+  write('api/test/consumer.test.js', "require('../src/lib/wrapper'); console.log('TRANSITIVE_API_RAN');\n");
   commit();
   git('update-ref', 'refs/remotes/origin/main', 'HEAD');
   write(engine, 'module.exports = () => 1;\n// Engine change\n');
   git('add', engine);
-  const source = cli();
-  assert.equal(source.status, 0, source.output);
-  for (const name of testFiles) assert.match(source.output, new RegExp(`SLICE_${name}`));
-  assert.doesNotMatch(source.output, /UNRELATED_API_RAN/);
-
-  write('api/test/werewolf.test.js', "console.log('MIXED_API_RAN');\n");
+  write('api/test/changed.test.js', "console.log('NEW_STAGED_API_RAN');\n");
+  git('add', 'api/test/changed.test.js');
+  write('api/test/new.test.js', "console.log('NEW_UNTRACKED_API_RAN');\n");
   const mixed = cli();
   assert.equal(mixed.status, 0, mixed.output);
-  assert.match(mixed.output, /API fallback: mixed source and test inputs/);
-  assert.match(mixed.output, /UNRELATED_API_RAN/);
+  assert.match(mixed.output, /API slice: api\/test\/changed\.test\.js, api\/test\/consumer\.test\.js, api\/test\/new\.test\.js/);
+  assert.match(mixed.output, /TRANSITIVE_API_RAN/);
+  assert.match(mixed.output, /NEW_STAGED_API_RAN/);
+  assert.match(mixed.output, /NEW_UNTRACKED_API_RAN/);
+  assert.doesNotMatch(mixed.output, /UNRELATED_API_RAN/);
+  assert.match(cli([], { CI: 'true' }).output, /UNRELATED_API_RAN/);
 
-  git('restore', '--staged', '--worktree', engine);
-  write('api/test/werewolf.test.js', "require('node:assert/strict').fail('visible slice failure');\n");
+  write('api/test/new.test.js', "require('node:assert/strict').fail('visible slice failure');\n");
   const negative = cli();
   assert.notEqual(negative.status, 0, negative.output);
   assert.match(negative.output, /visible slice failure/);
   assert.doesNotMatch(negative.output, /UNRELATED_API_RAN/);
+});
 
-  git('restore', '--worktree', 'api/test/werewolf.test.js');
-  write(engine, "module.exports = () => 1;\nrequire(process.env.UNKNOWN_LOADER || 'node:path');\n");
-  const dynamic = cli();
-  assert.equal(dynamic.status, 0, dynamic.output);
-  assert.match(dynamic.output, /API fallback:.*load/i);
-  assert.match(dynamic.output, /UNRELATED_API_RAN/);
+test('API slice finds CJS, ESM re-exports, literal import and require.resolve edges', (t) => {
+  const { write, git, commit, cli } = apiFixture(t);
+  write('api/src/lib/value.cjs', 'module.exports = 1;\n');
+  write('api/src/lib/esm.mjs', "import value from './value.cjs'; export default value;\n");
+  write('api/src/lib/reexport.mjs', "export { default } from './esm.mjs';\n");
+  write('api/test/import.test.js', "require('node:test')('esm bridge', async () => import('../src/lib/reexport.mjs'));\n");
+  write('api/test/resolve.test.js', "require.resolve('../src/lib/value.cjs');\n");
+  commit();
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  write('api/src/lib/value.cjs', 'module.exports = 2;\n');
+  const result = cli();
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /API slice: api\/test\/import\.test\.js, api\/test\/resolve\.test\.js/);
+  assert.doesNotMatch(result.output, /UNRELATED_API_RAN/);
+});
 
-  git('restore', '--worktree', engine);
-  for (const snippet of [
-    "require(`node:${'path'}`);\n",
-    "const r = require; r('node:path');\n",
-    "const load = module.require; load('node:path');\n",
-    "void globalThis['require'];\n",
-    "const target = 'node:path'; require/*c*/(target);\n",
-    "const part = 'path'; require('node:'.concat(part));\n",
-    "const target = 'node:path'; require.resolve(target);\n",
-    "process.getBuiltinModule('node:fs');\n",
+test('API slice falls back on zero hits, package scope changes, deletes and renames', (t) => {
+  const { write, git, commit, cli } = apiFixture(t);
+  const source = 'api/src/lib/no-consumer.js';
+  write(source, 'module.exports = 1;\n');
+  write('api/package.json', '{}\n');
+  commit();
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  write(source, 'module.exports = 2;\n');
+  const noHit = cli();
+  assert.equal(noHit.status, 0, noHit.output);
+  assert.match(noHit.output, /API fallback:.*no affected API tests/);
+  assert.match(noHit.output, /UNRELATED_API_RAN/);
+  git('restore', source);
+  write('api/package.json', '{"type":"commonjs"}\n');
+  assert.match(cli().output, /API fallback:.*api\/package\.json/);
+  git('restore', 'api/package.json');
+  git('rm', source);
+  assert.match(cli().output, /API fallback:.*deleted or renamed/);
+  git('restore', '--staged', '--worktree', source);
+  git('mv', source, 'api/src/lib/moved.js');
+  assert.match(cli().output, /API fallback:.*deleted or renamed/);
+});
+
+test('API plans honor Git operation state, hidden inputs, and non-selected graph input drift', (t) => {
+  const { cwd, env, write, git, commit, cli } = apiFixture(t);
+  const source = 'api/src/lib/engine.js';
+  const other = 'api/src/lib/other.js';
+  write(source, 'module.exports = 1;\n');
+  write(other, 'module.exports = 1;\n');
+  write('api/test/consumer.test.js', "require('../src/lib/engine');\n");
+  write('.gitignore', 'api/src/lib/ignored.js\n');
+  commit();
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  write(source, 'module.exports = 2;\n');
+  write(other, 'module.exports = 2;\n');
+  const head = git('rev-parse', 'HEAD');
+  const graphPlan = () => ({
+    head, baseline: head, baselineRef: 'origin/main', mergeBase: head, graph: true,
+    stamp: apiPlanStamp(apiGitStatus(cwd, env)),
+    inputsDigest: readApiPlanInputs(cwd, apiGraphInputs(cwd)).inputsDigest,
+  });
+  const plan = graphPlan();
+  write(other, 'module.exports = 3;\n');
+  assert.throws(() => apiPlanSnapshot(cwd, env, plan), /plan is stale/);
+  const after = graphPlan();
+  write('api/src/lib/ignored.js', 'module.exports = 4;\n');
+  assert.throws(() => apiPlanSnapshot(cwd, env, after), /plan is stale/);
+  git('update-index', '--assume-unchanged', other);
+  assert.match(cli(['--dry-run']).output, /API fallback: Git index contains hidden/);
+  git('update-index', '--no-assume-unchanged', other);
+  write('.git/MERGE_HEAD', `${head}\n`);
+  assert.match(cli(['--dry-run']).output, /API fallback: Git operation in progress \(MERGE_HEAD\)/);
+});
+
+test('API slice fails closed for opaque loaders even in an otherwise unrelated source file', (t) => {
+  const { write, git, commit, cli } = apiFixture(t);
+  const engine = 'api/src/lib/engine.js';
+  const opaque = 'api/src/lib/opaque.js';
+  write(engine, 'module.exports = 1;\n');
+  write(opaque, 'module.exports = 1;\n');
+  write('api/test/consumer.test.js', "require('../src/lib/engine');\n");
+  commit();
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  write(engine, 'module.exports = 2;\n');
+  for (const [snippet, reason] of [
+    ["const target = 'node:path'; require(target);", /dynamic require/],
+    ["async function load(target) { return import(target); }", /dynamic import/],
+    ["require('node:module').register('./hooks.mjs');", /register/],
+    ["require('node:module').registerHooks({});", /registerHooks/],
+    ["const fs = require('node:fs'); fs.readFileSync(unknown);", /readFileSync/],
+    ["const vm = require('node:vm'); vm.runInThisContext(code);", /node:vm/],
+    ["require('#alias');", /unresolved package/],
+    ["const invalid = ;", /AST parse error/],
   ]) {
-    write('api/test/werewolf.test.js', snippet);
-    const computed = cli();
-    assert.equal(computed.status, 0, `${snippet}\n${computed.output}`);
-    assert.match(computed.output, /API fallback: unresolved API loaders/, snippet);
-    assert.match(computed.output, /UNRELATED_API_RAN/, snippet);
+    write(opaque, snippet);
+    const result = cli(['--dry-run']);
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /API fallback:.*opaque\.js/);
+    assert.match(result.output, reason);
+    assert.doesNotMatch(result.output, /API slice:/);
   }
-  git('restore', '--worktree', 'api/test/werewolf.test.js');
-  git('mv', 'api/test/werewolf.test.js', 'api/test/moved.test.js');
-  const rename = cli();
-  assert.equal(rename.status, 0, rename.output);
-  assert.match(rename.output, /UNRELATED_API_RAN/);
+  git('restore', opaque);
+  write(opaque, "require(process.env.UNKNOWN_LOADER || 'node:path');\n");
+  const mixed = cli();
+  assert.equal(mixed.status, 0, mixed.output);
+  assert.match(mixed.output, /dynamic require/);
+  assert.match(mixed.output, /UNRELATED_API_RAN/);
 });
 
 test('API receipt skips a real clean repeat and rejects invalid or ineligible evidence', async (t) => {
-  const { cwd, location, write, git, commit, cli, concurrentCli } = apiFixture(t);
+  const { cwd, location, env, write, git, commit, cli: fast, concurrentCli } = apiFixture(t);
   const quotes = 'api/test/work-order-quotes.test.js';
   const quoteFixture = 'api/test/fixtures/work-order-quotes.json';
   const input = 'api/src/lib/quote-fixture.js';
@@ -611,6 +692,18 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
   git('update-ref', 'refs/remotes/origin/main', 'HEAD');
   write(quoteFixture, '{"attachment":"next.txt"}\n');
   commit();
+  const runner = 'verify-ci-local.mjs';
+  const receiptArgs = (checkout = cwd, force = false) => {
+    const ref = (...args) => git('-C', checkout, ...args);
+    const inputs = [quotes, quoteFixture, input];
+    return ['--fast-stages=api', '--local-api-files=work-order-quotes.test.js', `--local-api-plan=${JSON.stringify({
+      head: ref('rev-parse', 'HEAD'), baseline: ref('rev-parse', 'origin/main'), baselineRef: 'origin/main',
+      mergeBase: ref('merge-base', 'HEAD', 'origin/main'), stamp: apiPlanStamp(apiGitStatus(checkout, env)),
+      inputs, inputsDigest: readApiPlanInputs(checkout, inputs).inputsDigest, args: [], receipt: true, force,
+    })}`];
+  };
+  const cli = (args = [], options = {}, checkout = cwd) =>
+    fast(receiptArgs(checkout, args.includes('--no-reuse')), options, checkout, runner);
   const expectRun = (result) => {
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /API test files: ran=1 reused=0/);
@@ -620,19 +713,23 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
     assert.match(result.output, /API test files: ran=0 reused=1/);
     assert.doesNotMatch(result.output, /quote fixture actually executed/);
   };
+  const full = fast();
+  assert.equal(full.status, 0, full.output);
+  assert.match(full.output, /API fallback:.*work-order-quotes\.json/);
+  assert.match(full.output, /UNRELATED_API_RAN/);
   expectRun(cli());
   expectHit(cli());
-  const exportFailure = cli([], { HUB_EXPORT_EXTRA_FORBIDDEN_TERMS: '["next.txt"]' });
+  const exportFailure = fast([], { HUB_EXPORT_EXTRA_FORBIDDEN_TERMS: '["next.txt"]' });
   assert.equal(exportFailure.status, 1, exportFailure.output);
   assert.match(exportFailure.output, /API export guard failed:.*instance-term/);
   assert.doesNotMatch(exportFailure.output, /reused=1|CHECKS PASSED/);
   expectHit(cli([], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false' }));
-  assert.doesNotMatch(cli(['--dry-run']).output, /API test files:|CHECKS PASSED/);
-  assert.doesNotMatch(cli(['--files', quotes]).output, /reused=1/);
-  assert.doesNotMatch(cli([], { CI: 'true' }).output, /reused=1/);
+  assert.doesNotMatch(fast(['--dry-run']).output, /API test files:|CHECKS PASSED/);
+  assert.doesNotMatch(fast(['--files', quotes]).output, /reused=1/);
+  assert.doesNotMatch(fast([], { CI: 'true' }).output, /reused=1/);
   expectHit(cli());
   expectRun(cli(['--no-reuse']));
-  const simultaneous = await Promise.all([concurrentCli(), concurrentCli()]);
+  const simultaneous = await Promise.all([concurrentCli(receiptArgs(), runner), concurrentCli(receiptArgs(), runner)]);
   simultaneous.sort((a, b) => Number(a.output.includes('reused=1')) - Number(b.output.includes('reused=1')));
   expectRun(simultaneous[0]);
   expectHit(simultaneous[1]);

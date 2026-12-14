@@ -100,8 +100,10 @@ if (apiFilesArg || planArg) {
         typeof apiPlan.baselineRef !== 'string' || apiPlan.baselineRef.startsWith('-') ||
         !/^[a-f0-9]{64}$/.test(apiPlan.stamp) ||
         !/^[a-f0-9]{64}$/.test(apiPlan.inputsDigest) ||
-        !Array.isArray(apiPlan.inputs) || !apiPlan.inputs.every((file) => inputPattern.test(file)) ||
-        !localApiFiles.every((file) => apiPlan.inputs.includes(`api/test/${file}`)) ||
+        (apiPlan.graph === true ? apiPlan.receipt || apiPlan.inputs !== undefined
+          : apiPlan.graph !== undefined || !Array.isArray(apiPlan.inputs) ||
+            !apiPlan.inputs.every((file) => inputPattern.test(file)) ||
+            !localApiFiles.every((file) => apiPlan.inputs.includes(`api/test/${file}`))) ||
         typeof apiPlan.force !== 'boolean' || typeof apiPlan.receipt !== 'boolean' ||
         !Array.isArray(apiPlan.args) || !apiPlan.args.every((arg) => typeof arg === 'string') ||
         (apiPlan.receipt && (localApiFiles.length !== 1 || localApiFiles[0] !== receiptTest))) {
