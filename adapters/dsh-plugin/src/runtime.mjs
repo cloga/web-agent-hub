@@ -952,7 +952,10 @@ export function startRuntime(ctx, opts = {}) {
     workspacesMap,
     workspacesBaseRoot,
     managedReposRoot,
-    getModels: () => collectAvailableModels(ctx),
+    getModels: async () => {
+      const models = await collectAvailableModels(ctx);
+      return { models, modelsSource: models.length > 0 ? 'live' : 'fallback' };
+    },
     getWorkspaceTree: () => collectWorkspaceTree(ctx, { managedReposRoot }),
     getMcpServers: async () => {
       const getSvc = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];

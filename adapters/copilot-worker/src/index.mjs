@@ -236,7 +236,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     workspacesMap,
     workspacesBaseRoot,
     managedReposRoot,
-    getModels: () => [...DEFAULT_COPILOT_MODELS],
+    getModels: () => ({ models: [...DEFAULT_COPILOT_MODELS], modelsSource: 'fallback' }),
     onActiveSessions: sendActiveSessionsSnapshot,
     getControlPlaneInfo: () => {
       const skillBudget = typeof runner.getSkillBudgetInfo === 'function' ? runner.getSkillBudgetInfo() : null;

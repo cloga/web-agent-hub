@@ -225,7 +225,9 @@ function buildInitialFollowupHook(order, spec, {
   ownerMemberId,
   ownerSuperMasterSessionId,
   source = {},
-  nowIso = new Date().toISOString(),
+  nowMs = Date.now(),
+  nowIso = new Date(nowMs).toISOString(),
+  wakeOnTerminal = false,
 } = {}) {
   const followupId = `fu_${createHash('sha256')
     .update(`${order.roomId}:${order.workOrderId}:${spec.dedupeKey}`)
@@ -253,9 +255,11 @@ function buildInitialFollowupHook(order, spec, {
     precondition: spec.precondition,
     nextGoal: spec.nextGoal,
     dedupeKey: spec.dedupeKey,
+    wakeOnTerminal: Boolean(wakeOnTerminal || spec.wakeOnTerminal),
     status: FOLLOWUP_STATUSES.REGISTERED,
     registeredAt: nowIso,
     updatedAt: nowIso,
+    wakeQueuedAtMs: 0,
     wakeEventKey: '',
     wakeTrigger: '',
     wakeReason: '',
@@ -282,6 +286,7 @@ function buildInitialFollowupHook(order, spec, {
   const immediate = evaluateAuthoritativeTrigger(order, base);
   if (immediate && !immediate.cancel) {
     base.status = FOLLOWUP_STATUSES.WAKE_PENDING;
+    base.wakeQueuedAtMs = nowMs;
     base.wakeEventKey = immediate.eventKey;
     base.wakeTrigger = immediate.trigger;
     base.wakeReason = immediate.reason || '';
@@ -299,8 +304,12 @@ async function registerWorkOrderFollowup(store, roomId, workOrderId, options = {
   const existing = await store.getWorkOrder(roomId, workOrderId);
   if (!existing) return { ok: false, status: 404, code: 'NOT_FOUND', error: 'Work order not found.' };
   const boundRepo = existing.configSnapshot?.projectRepo?.repo || existing.projectRepo?.repo || '';
-  const spec = normalizeFollowupSpec(options, { boundRepo });
-  const nowIso = new Date().toISOString();
+  const normalizedInput = options.wakeOnTerminal && !options.nextGoal
+    ? { ...options, precondition: options.precondition || { kind: 'verified' }, nextGoal: '核对工单终态/验收/阻塞回执并决定后续动作' }
+    : options;
+  const spec = normalizeFollowupSpec(normalizedInput, { boundRepo });
+  const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
   const { workOrder, result } = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
     if (isOrderStoppedOrSuperseded(latest)) {
@@ -339,7 +348,9 @@ async function registerWorkOrderFollowup(store, roomId, workOrderId, options = {
       ownerMemberId: options.ownerMemberId,
       ownerSuperMasterSessionId: options.ownerSuperMasterSessionId,
       source: options.source,
+      nowMs,
       nowIso,
+      wakeOnTerminal: Boolean(options.wakeOnTerminal),
     });
     return {
       patch: { followupHook: hook },
@@ -557,8 +568,8 @@ async function releaseFollowupSuccessorReservation(store, roomId, workOrderId, s
   return workOrder;
 }
 
-async function markFollowupWakePending(store, roomId, workOrderId, { trigger = '', eventKey = '', reason = '', prMergedEvidence = null } = {}) {
-  const nowIso = new Date().toISOString();
+async function markFollowupWakePending(store, roomId, workOrderId, { trigger = '', eventKey = '', reason = '', prMergedEvidence = null, nowMs = Date.now() } = {}) {
+  const nowIso = new Date(nowMs).toISOString();
   const isRecovery = RECOVERY_WAKE_TRIGGERS.has(trigger);
   const { workOrder, result } = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
     const prev = latest.followupHook;
@@ -611,6 +622,7 @@ async function markFollowupWakePending(store, roomId, workOrderId, { trigger = '
     const next = {
       ...prev,
       status: FOLLOWUP_STATUSES.WAKE_PENDING,
+      wakeQueuedAtMs: Number(prev.wakeQueuedAtMs) > 0 && prev.status === FOLLOWUP_STATUSES.WAKE_PENDING ? prev.wakeQueuedAtMs : nowMs,
       wakeEventKey: effEventKey,
       wakeTrigger: effTrigger,
       wakeReason: redact(reason || evaluated?.reason || '', 400),
@@ -868,29 +880,37 @@ async function wakeWorkOrderFollowup({
 async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, message = {}) {
   if (!meta?.roomId || !meta?.workOrderId) return null;
   const nowIso = new Date().toISOString();
-  const { workOrder } = await store.mutateWorkOrder(meta.roomId, meta.workOrderId, (latest) => {
-    const cur = latest.followupHook;
-    if (!cur || TERMINAL_FOLLOWUP_STATUSES.has(cur.status)) return { abort: true };
-    if (meta.followupId && cur.followupId !== meta.followupId) return { abort: true };
-    if (cur.wakeTurnId && turnId && cur.wakeTurnId !== turnId) return { abort: true };
-    if (cur.status === FOLLOWUP_STATUSES.RECEIVED) return { abort: true };
-    const next = {
-      ...cur,
-      status: FOLLOWUP_STATUSES.RECEIVED,
-      receivedAt: nowIso,
-      receivedMessageId: sanitizeId(message.messageId || ''),
-      wakeLeaseUntil: 0,
-      updatedAt: nowIso,
-      auditTrail: appendAudit(cur.auditTrail, {
-        state: FOLLOWUP_STATUSES.RECEIVED,
-        at: nowIso,
-        reason: message.status === 'failed' ? 'wake_turn_failed' : 'wake_turn_completed_undisposed',
-        turnId,
-      }),
-    };
-    return { patch: { followupHook: next } };
-  });
-  return workOrder;
+  const targets = Array.isArray(meta.batchItems) && meta.batchItems.length > 0
+    ? meta.batchItems
+    : [{ roomId: meta.roomId, workOrderId: meta.workOrderId, followupId: meta.followupId }];
+  let lastOrder = null;
+  for (const target of targets) {
+    if (!target?.roomId || !target?.workOrderId) continue;
+    const { workOrder } = await store.mutateWorkOrder(target.roomId, target.workOrderId, (latest) => {
+      const cur = latest.followupHook;
+      if (!cur || TERMINAL_FOLLOWUP_STATUSES.has(cur.status)) return { abort: true };
+      if (target.followupId && cur.followupId !== target.followupId) return { abort: true };
+      if (cur.wakeTurnId && turnId && cur.wakeTurnId !== turnId) return { abort: true };
+      if (cur.status === FOLLOWUP_STATUSES.RECEIVED) return { abort: true };
+      const next = {
+        ...cur,
+        status: FOLLOWUP_STATUSES.RECEIVED,
+        receivedAt: nowIso,
+        receivedMessageId: sanitizeId(message.messageId || ''),
+        wakeLeaseUntil: 0,
+        updatedAt: nowIso,
+        auditTrail: appendAudit(cur.auditTrail, {
+          state: FOLLOWUP_STATUSES.RECEIVED,
+          at: nowIso,
+          reason: message.status === 'failed' ? 'wake_turn_failed' : 'wake_turn_completed_undisposed',
+          turnId,
+        }),
+      };
+      return { patch: { followupHook: next } };
+    });
+    if (workOrder) lastOrder = workOrder;
+  }
+  return lastOrder;
 }
 
 async function reconcileWorkOrderFollowup({
@@ -1012,6 +1032,7 @@ module.exports = {
   normalizeRepo,
   normalizeFollowupSpec,
   hasTrustedPrMergedEvidence,
+  isOrderStoppedOrSuperseded,
   shouldDeferToLeadTriage,
   evaluateAuthoritativeTrigger,
   buildInitialFollowupHook,
