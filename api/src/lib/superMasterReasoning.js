@@ -191,6 +191,13 @@ function resolveDerivedRoleReasoningEffort(role, context = {}) {
   return requested || 'high';
 }
 
+function resolveRoleModelIntent({ role, requestedModel, preferredModel, frozen, classifiedTier, reasoningEffort } = {}) {
+  if (frozen || requestedModel || (preferredModel && preferredModel !== 'auto')) return '';
+  const strong = [classifiedTier, reasoningEffort].some((effort) => EFFORT_RANK[effort] >= EFFORT_RANK.xhigh);
+  if (role === 'lead_triage' || strong) return 'strong';
+  return ['conversation', 'dispatch_task', 'patrol', 'summary'].includes(role) ? 'routine' : '';
+}
+
 function boundedInt(value, max = 86400000) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
@@ -411,6 +418,7 @@ module.exports = {
   classifySuperMasterTurnEffort,
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
+  resolveRoleModelIntent,
   sanitizeTurnTelemetry,
   buildMessageReasoningMeta,
   summarizeReasoningTelemetry,
