@@ -80,7 +80,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
 
     await store.upsertHost({
       hostId: 'researcher', adapterType, lastSeen: new Date().toISOString(),
-      workspaceTree: [{ workspaceId: 'fixture', path: 'C:\\fixture', git: { repo: 'sample/research' } }],
+      workspaceTree: [{ workspaceId: 'fixture', path: '/tmp/wah-research-fixture', git: { repo: 'sample/research' } }],
     });
     const handedOff = await handleCreateWorkOrder(request({ host: 'home-pc', body: {
       targetHostId: 'researcher', projectRepo: 'sample/research', taskType: 'research', executionMode: 'readonly',
