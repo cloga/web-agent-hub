@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 
+let progressFixtureRun = 0;
+
 export async function verifyLiveTurnProgress(evaluate, viewport) {
   const failures = await evaluate(`(async () => {
     const { state, renderMessages, renderSessions, dispatchTurn, handleHubEvent, upsertSessionStream, loadMessages } = layoutFixture;
@@ -12,7 +14,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
     for (const adapter of ['copilot-cli', 'dsh']) {
       for (const mode of ['single', 'super-master', 'room']) {
         const room = mode === 'room';
-        const sessionId = [adapter, mode, innerWidth].join('-');
+        const sessionId = [adapter, mode, ${viewport}, ${++progressFixtureRun}].join('-');
         const turnId = sessionId + '-a';
         const otherTurn = sessionId + '-b';
         const root = room ? sessionId + '-prompt' : turnId;
@@ -105,14 +107,14 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           check(bubbles(first.content).length === 2, 'identical text in old history is not collapsed into this turn');
           check(status().includes('进行中') && status().includes('1 项运行中') && !status().includes('complete'),
             'one of two same-name calls is still running; observed: ' + status());
-          check(live?.querySelectorAll('details.activity-trace').length === 1
+          const trace = live?.querySelector('details.activity-trace');
+          check(trace && live.querySelectorAll('details.activity-trace').length === 1
             && live?.querySelectorAll('.turn-elapsed.is-live').length === 1, 'one trace and one live timer');
           check(!room || (row(otherTurn)?.textContent.includes('agent-b') && live?.querySelector('.msg-lead-badge')
             && live?.querySelector('.msg-same-host-badge')), 'same-host room participants retain their identity and badges');
           check(document.documentElement.scrollWidth <= innerWidth, 'no horizontal overflow');
-          if (!live) continue;
+          if (!trace) continue;
 
-          const trace = live.querySelector('details');
           trace.open = true;
           trace.querySelector('summary').focus({ preventScroll: true });
           const stale = { active: true, startedAt: now - 4000, traceRevision: 2, totalCount: 2,
