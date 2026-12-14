@@ -432,6 +432,23 @@ test('a rebroadcast updates a known older receipt without appending it to the la
   assert.equal(restored._provisionalCollab, undefined);
 });
 
+test('a rebroadcast from before the loaded window stays standalone without a known placement', () => {
+  const { context: c } = fixture();
+  load(c, 'groupSuperMasterMessages', 'getMessageTimestampMs');
+  c.state.activeSessionId = 'sm';
+  c.state.messagePaging = { hasMore: true };
+  c.state.messages = [
+    { role: 'user', messageId: 'prompt', turnId: 'later', createdAt: '2026-01-01T00:10:00Z' },
+    { role: 'system', messageId: 'smrun_now', turnId: 'later', createdAt: '2026-01-01T00:12:00Z',
+      superMasterRun: { runId: 'now', status: 'completed' } },
+  ];
+  const run = { runId: 'unknown', status: 'completed', createdAt: '2026-01-01T00:09:00Z' };
+  c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: '2026-01-01T00:13:00Z', payload: { run } });
+  const cards = c.groupSuperMasterMessages(c.state.messages, 'sm').filter((item) => item._collabRuns);
+  assert.equal(cards.length, 2);
+  assert.equal(cards[1]._collabRuns[0], run);
+});
+
 test('a newly published receipt stays after intervening messages despite its earlier start time', () => {
   const { context: c } = fixture();
   load(c, 'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'mergePagedMessages', 'getMessageTimestampMs', 'isSameMessage');

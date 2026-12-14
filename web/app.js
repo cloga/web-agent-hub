@@ -14424,6 +14424,7 @@
           };
           const firstTime = getMessageTimestampMs(state.messages[0]);
           const beforeWindow = paging.hasMore && firstTime && Date.parse(message._provisionalCollab) < firstTime;
+          if (paging.hasMore && firstTime && Date.parse(run.createdAt) < firstTime) message._unplacedCollab = true;
           if (paging.viewingOlder || beforeWindow) {
             paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [], [message]);
             if (beforeWindow || paging.hasNewer) return;
