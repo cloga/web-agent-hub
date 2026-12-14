@@ -10,10 +10,10 @@ export function isDocsDiff(raw) {
   if (fields.pop() !== '' || fields.length === 0 || fields.length % 2 !== 0) return false;
   for (let i = 0; i < fields.length; i += 2) {
     const file = fields[i + 1].toLowerCase();
-    // Markdown can configure automation or live in a path that verify-fast routes to checks.
+    // Hidden paths and instruction files can configure automation rather than document it.
     if (!regularDocChange.test(fields[i]) || /[\\\p{Cc}\uFFFD]/u.test(file)
-      || /^(?:\.github|\.copilot|scripts\/(?:test|ux-probe))\//.test(file)
-      || /(?:^|\/)(?:agents|claude)\.md$/.test(file)
+      || /(?:^|\/)\./.test(file) || /^scripts\/(?:test|ux-probe)\//.test(file)
+      || /(?:^|\/)(?:agents|claude|skill)\.md$/.test(file)
       || !(file.endsWith('.md') || /^docs\/.+\.(?:markdown|rst|adoc)$/.test(file))) return false;
   }
   return true;
@@ -24,6 +24,12 @@ function git(...args) {
   return !result.error && result.status === 0 && !result.stderr ? result.stdout : null;
 }
 
+function readDiff(...revs) {
+  // No rename detection: even an unrecognized rename has a deletion, which prevents the exemption.
+  return git('diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff', '--ignore-submodules=none',
+    ...revs, '--');
+}
+
 function classify({ GITHUB_EVENT_NAME: event, PR_BASE_SHA: base, PR_HEAD_SHA: head }) {
   if (event !== 'pull_request') return 'not a pull request';
   if (!sha.test(base) || !sha.test(head)) return 'missing or invalid PR commit SHA';
@@ -31,11 +37,14 @@ function classify({ GITHUB_EVENT_NAME: event, PR_BASE_SHA: base, PR_HEAD_SHA: he
     !== `false\n${base}\n${head}`) {
     return 'checkout does not contain the expected PR merge parents and history';
   }
-  // No rename detection: even an unrecognized rename has a deletion, which prevents the exemption.
-  const raw = git('diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff', '--ignore-submodules=none',
-    `${base}...${head}`, '--');
-  if (raw === null) return 'could not read a complete PR diff';
-  return isDocsDiff(raw) ? null : 'PR diff is empty or not strictly documentation';
+  const pr = readDiff(`${base}...${head}`);
+  if (pr === null) return 'could not read a complete PR diff';
+  if (!isDocsDiff(pr)) return 'PR diff is empty or not strictly documentation';
+
+  // A base-side rename can move a PR edit to a different path in the merged checkout.
+  const merged = readDiff(base, 'HEAD');
+  if (merged === null) return 'could not read a complete merged checkout diff';
+  return isDocsDiff(merged) ? null : 'merged checkout diff is empty or not strictly documentation';
 }
 
 if (!process.argv[1] || import.meta.url === pathToFileURL(process.argv[1]).href) {

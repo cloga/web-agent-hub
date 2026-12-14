@@ -24,7 +24,8 @@ test('only known documentation paths and regular non-executable additions or edi
   for (const file of [
     'web/app.js', '.github/workflows/ci.yml', 'package-lock.json', '.copilot/settings.txt', 'scripts/test/README.md',
     'scripts/ux-probe/README.md', '.github/copilot-instructions.md', '.copilot/skills/example/SKILL.md',
-    'AGENTS.md', 'docs/nested/Agents.MD', 'CLAUDE.md',
+    '.agents/skills/review/SKILL.md', '.claude/skills/review/SKILL.md', 'docs/.tool/profile.md',
+    'AGENTS.md', 'docs/nested/Agents.MD', 'CLAUDE.md', 'scripts/review/SKILL.md',
     ...['run.sh', 'runtime.mjs', 'page.html', 'theme.css', 'config.json', 'config.yaml', 'tool.toml', 'unknown']
       .map((name) => `docs/${name}`),
   ]) {
@@ -58,16 +59,17 @@ test('cloud docs fast path requires a complete, docs-only PR diff', (t) => {
   write('web/app.js');
   git('add', '.');
   const base = commit('base');
+  const classifyCheckout = (head, prBase, overrides = {}) => {
+    const result = spawnSync(process.execPath, ['--input-type=module'], {
+      cwd, encoding: 'utf8', input: classifier,
+      env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', PR_BASE_SHA: prBase, PR_HEAD_SHA: head, ...overrides },
+    });
+    assert.ifError(result.error);
+    return result;
+  };
   const classify = (head, prBase) => {
     git('switch', '--quiet', '--detach', git('commit-tree', `${head}^{tree}`, '-p', prBase, '-p', head, '-m', 'test merge'));
-    return (overrides = {}) => {
-      const result = spawnSync(process.execPath, ['--input-type=module'], {
-        cwd, encoding: 'utf8', input: classifier,
-        env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', PR_BASE_SHA: prBase, PR_HEAD_SHA: head, ...overrides },
-      });
-      assert.ifError(result.error);
-      return result;
-    };
+    return (overrides) => classifyCheckout(head, prBase, overrides);
   };
   write('README.MD');
   write('docs/old.md', 'updated documentation');
@@ -99,10 +101,25 @@ test('cloud docs fast path requires a complete, docs-only PR diff', (t) => {
   const rename = classify(commit('rename docs'), docHead)();
   assert.equal(rename.status, 1);
   assert.match(rename.stdout, /Running browser shards/);
+
+  git('switch', '--quiet', '--detach', base);
+  mkdirSync(path.join(cwd, '.github'));
+  git('mv', 'docs/old.md', '.github/copilot-instructions.md');
+  const movedBase = commit('base moves guide to Copilot instructions');
+  git('merge', '--no-ff', '--no-edit', docHead);
+  assert.match(git('diff', '--name-only', `${movedBase}...${docHead}`), /^docs\/old\.md$/m);
+  assert.match(git('diff', '--name-only', movedBase, 'HEAD'), /^\.github\/copilot-instructions\.md$/m);
+  const mergeChangesInstructions = classifyCheckout(docHead, movedBase);
+  assert.equal(mergeChangesInstructions.status, 1);
+  assert.match(mergeChangesInstructions.stdout, /merged checkout diff/);
+
   git('switch', '--quiet', '--detach', base);
   write('web/app.js', 'parallel code change');
   git('add', '.');
   const advancedBase = commit('base changes code');
+  git('merge', '--no-ff', '--no-edit', docHead);
+  assert.equal(classifyCheckout(docHead, advancedBase).status, 0, 'unrelated base-only code does not disable the docs path');
+
   git('switch', '--quiet', '--detach', base);
   write('web/app.js', 'parallel code change');
   write('docs/parallel.md');
