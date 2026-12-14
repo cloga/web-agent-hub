@@ -22,6 +22,20 @@ function appendReceiptId(turnId) {
   return `m_wa_${createHash('sha256').update(turnId).digest('hex').slice(0, 40)}`;
 }
 
+function getAppendReceipt(store, sessionId, turnId) {
+  return store.getInsertedMessage(sessionId, appendReceiptId(turnId));
+}
+
+async function persistExecutionReceipt(store, session, hostId, message, persisted = null) {
+  const { sessionId, workOrderRoomId, workOrderId } = session;
+  const order = workOrderRoomId && workOrderId && message.turnId
+    ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
+  const append = findBoundAppend(order, hostId, sessionId, message.turnId);
+  if (!append) return persisted || store.appendMessage(sessionId, message);
+  return await getAppendReceipt(store, sessionId, message.turnId)
+    || await store.appendMessage(sessionId, { ...(persisted || message), messageId: appendReceiptId(message.turnId) }, { insertOnly: true });
+}
+
 function readAppendOutcome(message) {
   const content = String(message.content || '');
   const failed = message.role === 'system' || ['failed', 'cancelled', 'stopped'].includes(message.status);
@@ -65,22 +79,22 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
   const sameExecution = (a) => a && appendTarget(order, a).sessionId === sessionId;
   const queued = appends.findIndex((a) => sameExecution(a) && a.status === 'queued');
   let running = appends.find((a) => sameExecution(a) && a.status === 'running');
-  const hasRemaining = queued >= 0 || Boolean(running);
   if (queued >= 0 && !running && (!targetAppend.execSessionId || node.status !== 'running')) {
     running = { ...appends[queued], status: 'running', startedAt: appends[queued].startedAt || message.createdAt };
     appends[queued] = running;
   }
   // Rows dispatched before append identity was stored still encode the active turn on the node.
   if (!targetAppend.execSessionId && !isolatedFailure) {
+    const legacyRunner = running && !running.execSessionId ? running : null;
     nodes[hostId] = {
       ...node,
-      status: hasRemaining ? 'running' : outcome.status,
-      turnId: running?.turnId || node.turnId,
-      activeAppendId: running?.appendId || '',
-      completedAt: hasRemaining ? node.completedAt : outcome.completedAt,
+      status: legacyRunner ? 'running' : outcome.status,
+      turnId: legacyRunner?.turnId || node.turnId,
+      activeAppendId: legacyRunner?.appendId || '',
+      completedAt: legacyRunner ? node.completedAt : outcome.completedAt,
       effectiveModel: message.effectiveModel || node.effectiveModel || '',
       latestAppendPreview: outcome.resultPreview,
-      error: hasRemaining ? '' : outcome.error,
+      error: legacyRunner ? '' : outcome.error,
     };
   }
   const status = deriveWorkOrderStatus(nodes, order.targetHostIds, appends);
@@ -101,4 +115,6 @@ function settleAppend(order, targetAppend, message, hostId, sessionId) {
   };
 }
 
-module.exports = { appendReceiptId, appendTarget, findBoundAppend, isActiveAppend, settleAppend, verifiedDelivery };
+module.exports = {
+  appendTarget, findBoundAppend, getAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
+};

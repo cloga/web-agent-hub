@@ -1,5 +1,7 @@
 'use strict';
 
+const { findBoundAppend, getAppendReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById } = require('../lib/auth');
 const { getStore } = require('../lib/store');
@@ -176,7 +178,6 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
 
 async function filterQueuePendingTurns(store, records) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
-  const { appendReceiptId, findBoundAppend, isActiveAppend } = require('../lib/workOrderAppendLifecycle');
   const allowed = [];
   for (const record of records) {
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
@@ -187,7 +188,7 @@ async function filterQueuePendingTurns(store, records) {
         await store.ackPendingTurn(record.hostId, record.turnId);
         continue;
       }
-      if (await store.getMessage(session.sessionId, appendReceiptId(record.turnId))) continue;
+      if (await getAppendReceipt(store, session.sessionId, record.turnId)) continue;
     }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
@@ -456,7 +457,7 @@ async function recoverHostQueues(store, hostId, {
                 await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
                 continue;
               }
-              const receipt = await store.appendMessage(session.sessionId, {
+              const receipt = await persistExecutionReceipt(store, session, hostId, {
                 messageId: `m_cancel_${turnId}`, turnId, role: 'system', status: 'cancelled',
                 content: '回合已取消（宿主机已确认空闲）。', createdAt: turn.cancelRequestedAt,
               });
@@ -470,7 +471,7 @@ async function recoverHostQueues(store, hostId, {
             const result = await require('./sessions').handleAppendMessage({
               params: { sessionId: session.sessionId },
               json: async () => receipt,
-            }, { authenticatedHost: { hostId }, persistedMessage: receipt });
+            }, { authenticatedHost: { hostId }, persistedMessage: receipt, store });
             if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
           }
         }
@@ -494,7 +495,7 @@ async function recoverHostQueues(store, hostId, {
                 const result = await require('./sessions').handleAppendMessage({
                   params: { sessionId: session.sessionId },
                   json: async () => ({ ...receipt, steeredTurnIds }),
-                }, { authenticatedHost: { hostId }, persistedMessage: receipt });
+                }, { authenticatedHost: { hostId }, persistedMessage: receipt, store });
                 if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
               }
             }
@@ -548,7 +549,7 @@ async function recoverHostQueues(store, hostId, {
             continue;
           }
           const pauseInteractiveQueue = isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
-          const receipt = await store.appendMessage(session.sessionId, {
+          const receipt = await persistExecutionReceipt(store, session, hostId, {
             messageId: `m_orphan_${turnId}`,
             turnId,
             role: 'system',
@@ -564,7 +565,7 @@ async function recoverHostQueues(store, hostId, {
           const result = await require('./sessions').handleAppendMessage({
             params: { sessionId: session.sessionId },
             json: async () => receipt,
-          }, { authenticatedHost: { hostId }, persistedMessage: receipt });
+          }, { authenticatedHost: { hostId }, persistedMessage: receipt, store });
           if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
         }
         await drainSessionQueue(store, session.sessionId, { now });

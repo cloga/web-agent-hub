@@ -67,14 +67,17 @@ function azureFixture() {
 }
 
 test('Azure insert-only terminal receipts return the winning payload to concurrent callbacks', async () => {
-  const { store, rows } = azureFixture();
+  const { store, rows, blobs } = azureFixture();
   await store.createSession({ sessionId: 'exec', hostId: 'host', memberId: 'owner' });
-  const receipt = { messageId: 'm_receipt', turnId: 'turn', role: 'system', status: 'failed' };
+  const receipt = { messageId: 'm_receipt', turnId: 'turn', role: 'system', status: 'failed', content: 'a'.repeat(350000) };
   const outputs = await Promise.all(['First failure', 'Second failure'].map((executionError) =>
     store.appendMessage('exec', { ...receipt, executionError }, { insertOnly: true })));
   assert.deepEqual(outputs[0], outputs[1]);
-  assert.deepEqual(await store.getMessage('exec', receipt.messageId), outputs[0]);
+  assert.deepEqual(await store.getInsertedMessage('exec', receipt.messageId), outputs[0]);
   assert.equal([...rows.values()].filter((row) => row.messageId === 'm_receipt').length, 1);
+  assert.equal(blobs.size, 1);
+  blobs.clear();
+  await assert.rejects(store.getInsertedMessage('exec', receipt.messageId), /referenced payload Blob exists/);
 });
 
 for (const size of [16384, 40000, 350000]) {
