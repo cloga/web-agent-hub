@@ -1496,7 +1496,10 @@ function buildCollabRunSummary(run) {
       if (r.status === 'forbidden') return '当前用户无权访问此来源。';
       if (r.status === 'mcp_unavailable') return sourceMcpFailureMessage(r.mcpStatus);
       if (r.status !== 'failed') return '';
-      if (r.preflightFailure === 'bounded_unsupported') return '目标不支持有界只读回执。';
+      if (r.preflightFailure === 'bounded_unsupported' || r.preflightFailure === 'bounded_version_unsupported') {
+        return '目标不支持有界只读回执。';
+      }
+      if (r.preflightFailure === 'bounded_unconfirmed') return '缺少目标运行时或工作区证据，未派发有界只读询问。';
       if (r.stages?.dispatch === 'unconfirmed') return '未能确认询问已送达目标。';
       return '目标未返回有效结果。';
     }
@@ -1551,6 +1554,8 @@ function buildCollabRunSummary(run) {
       displayName: r.displayName || r.hostId,
       status: r.status,
       ...observed(r),
+      ...(r.status === 'failed' && ['readonly_unsupported', 'bounded_version_unsupported'].includes(r.preflightFailure)
+        ? { preflightFailure: r.preflightFailure } : {}),
       ...(run.requiredMcp && !['ok', 'pending', 'running'].includes(r.status)
         ? { failureReason: sourceFailureReason(r) } : {}),
       answer: String(r.answer || '').slice(0, 1200),

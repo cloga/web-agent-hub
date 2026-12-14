@@ -31,6 +31,14 @@ const ASK_MEDIUM_RE = /(?:代码|源码|分析|日志|根因|报错|排查|异�
 
 const CORRECTION_RE = /(?:不对|错了|重新|重来|不是这个|漏了|没修好|不对劲|再试|没解决|搞错了|返工|wrong|redo|retry|fix\s+again|missed|incorrect|not\s+what\s+i|try\s+again)/i;
 
+const INTERACTIVE_PROFILE = 'super_master_interactive';
+const HANDOFF_OUTCOMES = new Set(['none', 'registered', 'unconfirmed', 'partial', 'closed']);
+const CLASSIFIER_REASONS = new Set([
+  'failure_or_critic_triage', 'security_or_acl_gate', 'deploy_or_migration', 'architecture_or_refactor',
+  'multi_pr_orchestration', 'root_cause_diagnosis', 'has_attachments', 'work_order_synthesis', 'analysis_or_review',
+  'long_history_context', 'multi_part_or_long_prompt', 'quick_ack', 'status_lookup',
+]);
+
 function normalizeConcreteEffort(raw) {
   const val = String(raw || '').trim().toLowerCase();
   return CONCRETE_REASONING_EFFORTS.includes(val) ? val : '';
@@ -220,6 +228,18 @@ function sanitizeTurnTelemetry(raw) {
   const delEffort = normalizeConcreteEffort(raw.delegatedMaxEffort);
   if (delEffort) out.delegatedMaxEffort = delEffort;
 
+  if (raw.turnProfile === INTERACTIVE_PROFILE) {
+    out.turnProfile = INTERACTIVE_PROFILE;
+    const queueWaitMs = Number.isFinite(raw.queueWaitMs) ? boundedInt(raw.queueWaitMs) : null;
+    if (queueWaitMs !== null) out.queueWaitMs = queueWaitMs;
+    if (typeof raw.softWrap === 'boolean') out.softWrap = raw.softWrap;
+    if (Number.isSafeInteger(raw.queuePressure) && raw.queuePressure >= 0 && raw.queuePressure <= 20) {
+      out.queuePressure = raw.queuePressure;
+    }
+    if (HANDOFF_OUTCOMES.has(raw.handoff)) out.handoff = raw.handoff;
+    if (typeof raw.probeCircuitBroken === 'boolean') out.probeCircuitBroken = raw.probeCircuitBroken;
+  }
+
   return Object.keys(out).length > 0 ? out : null;
 }
 
@@ -236,8 +256,7 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
     if (selectedMode) meta.selectedMode = selectedMode;
     const classifiedTier = normalizeConcreteEffort(routing.classifiedTier);
     if (classifiedTier) meta.classifiedTier = classifiedTier;
-    const reason = String(routing.classifierReason || '').trim().replace(/[^a-z0-9_:-]/gi, '').slice(0, 40);
-    if (reason) meta.classifierReason = reason;
+    if (CLASSIFIER_REASONS.has(routing.classifierReason)) meta.classifierReason = routing.classifierReason;
     const req = normalizeConcreteEffort(routing.requestedEffort);
     if (req) meta.requestedEffort = req;
     else if (selectedMode === 'auto') meta.requestedEffort = 'auto';
@@ -252,6 +271,9 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
     if (safeTelemetry.toolCalls !== undefined) meta.toolCalls = safeTelemetry.toolCalls;
     if (safeTelemetry.toolFailures !== undefined) meta.toolFailures = safeTelemetry.toolFailures;
     if (safeTelemetry.delegatedMaxEffort) meta.delegatedMaxEffort = safeTelemetry.delegatedMaxEffort;
+    for (const key of ['turnProfile', 'queueWaitMs', 'softWrap', 'queuePressure', 'handoff', 'probeCircuitBroken']) {
+      if (safeTelemetry[key] !== undefined) meta[key] = safeTelemetry[key];
+    }
   }
 
   if (!meta.effectiveEffort) {
@@ -263,8 +285,9 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
   }
 
   // Enforce strict < 400 byte budget
-  if (Buffer.byteLength(JSON.stringify(meta)) >= 400) {
-    delete meta.classifierReason;
+  for (const key of ['classifierReason', 'delegatedMaxEffort', 'ttftMs']) {
+    if (Buffer.byteLength(JSON.stringify(meta)) < 400) break;
+    delete meta[key];
   }
   return Object.keys(meta).length > 0 ? meta : null;
 }
@@ -286,6 +309,12 @@ function summarizeReasoningTelemetry(messages = []) {
   const tierCounts = { low: 0, medium: 0, high: 0, xhigh: 0, auto: 0 };
   const ttfts = [];
   const durations = [];
+  const interactiveDurations = [];
+  const interactiveQueueWaits = [];
+  const interactive = {
+    sampleCount: 0, softWrapCount: 0, queuePressureCount: 0,
+    handoffRegisteredCount: 0, handoffUnconfirmedCount: 0, probeCircuitBrokenCount: 0,
+  };
 
   let sampleCount = 0;
   let underProvisionedCount = 0;
@@ -296,10 +325,21 @@ function summarizeReasoningTelemetry(messages = []) {
 
   for (let i = 0; i < list.length; i += 1) {
     const msg = list[i];
-    if (!msg || msg.role !== 'assistant' || !msg.reasoningMeta || typeof msg.reasoningMeta !== 'object') {
+    const meta = msg?.reasoningMeta;
+    if (!meta || typeof meta !== 'object') continue;
+    if (meta.turnProfile === INTERACTIVE_PROFILE && (msg.role === 'assistant' || (msg.role === 'system' && msg.status === 'failed'))) {
+      interactive.sampleCount += 1;
+      if (Number.isFinite(meta.durationMs) && meta.durationMs >= 0) interactiveDurations.push(meta.durationMs);
+      if (Number.isFinite(meta.queueWaitMs) && meta.queueWaitMs >= 0) interactiveQueueWaits.push(meta.queueWaitMs);
+      if (meta.softWrap === true) interactive.softWrapCount += 1;
+      if (meta.queuePressure > 0) interactive.queuePressureCount += 1;
+      if (['registered', 'partial', 'closed'].includes(meta.handoff)) interactive.handoffRegisteredCount += 1;
+      if (['unconfirmed', 'partial'].includes(meta.handoff)) interactive.handoffUnconfirmedCount += 1;
+      if (meta.probeCircuitBroken === true) interactive.probeCircuitBrokenCount += 1;
+    }
+    if (msg.role !== 'assistant') {
       continue;
     }
-    const meta = msg.reasoningMeta;
     sampleCount += 1;
 
     const eff = Object.hasOwn(tierCounts, meta.effectiveEffort) ? meta.effectiveEffort : 'auto';
@@ -377,6 +417,11 @@ function summarizeReasoningTelemetry(messages = []) {
     tierShare,
     ttftMs: { p50: percentile(ttfts, 50), p95: percentile(ttfts, 95) },
     durationMs: { p50: percentile(durations, 50), p95: percentile(durations, 95) },
+    interactive: {
+      ...interactive,
+      durationP95Ms: percentile(interactiveDurations, 95),
+      queueWaitP95Ms: percentile(interactiveQueueWaits, 95),
+    },
     underProvisionedCount,
     underProvisionedRate: roundRate(underProvisionedCount, sampleCount),
     overProvisionedCount,

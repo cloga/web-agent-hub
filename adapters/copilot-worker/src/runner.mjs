@@ -1176,7 +1176,7 @@ export function createCopilotRunner({
 
       if (typeof onTool === 'function') onTool('正在思考…');
       acceptingPromptOutput = true;
-      interactiveWrap?.start();
+      interactiveWrap?.start({ supportsQueuePressure: false });
       const promptRes = await callRpc('session/prompt', {
         sessionId: acpSessionId,
         prompt: promptBlocks,
@@ -1313,7 +1313,7 @@ export function createCopilotRunner({
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      interactiveWrap?.start();
+      interactiveWrap?.start({ supportsQueuePressure: false });
       stopLease = startTurnLease({
         ...leaseBudgets, logger, label: 'Copilot CLI',
         getLastActivity: () => lastActivity,
@@ -1656,10 +1656,10 @@ export function createCopilotRunner({
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
         ...((readonly || isNoTools || interactiveWrap) ? {
           hooks: {
-            onPreToolUse: ({ toolName } = {}) => {
+            onPreToolUse: ({ toolName, toolArgs } = {}) => {
               const rawToolName = String(toolName || '').trim();
               const lowerToolName = rawToolName.toLowerCase();
-              const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName));
+              const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
               if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
               if (!readonly && !isNoTools) return;
               if (isNoTools) {
@@ -1705,6 +1705,7 @@ export function createCopilotRunner({
             },
             ...(interactiveWrap ? {
               onPostToolUse: wrapAtToolBoundary,
+              // The SDK failure hook's text may come from tool output, not the transport.
               onPostToolUseFailure: wrapAtToolBoundary,
             } : {}),
           },

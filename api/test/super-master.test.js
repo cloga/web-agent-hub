@@ -1652,6 +1652,37 @@ test('async ask budgets are opt-in, bounded and accept both timeout aliases', ()
   }
 });
 
+test('bounded ask distinguishes unsupported versions from missing runtime or version evidence', async (t) => {
+  const { store, ask } = await createAskFixture(t, ['sm', 'old', 'missing-runtime', 'missing-version']);
+  const startedAt = new Date().toISOString();
+  for (const [hostId, version, askRuntimeId] of [
+    ['old', '0.2.81', SOURCE_RUNTIME],
+    ['missing-runtime', '0.9.0', undefined],
+    ['missing-version', undefined, SOURCE_RUNTIME],
+  ]) {
+    await store.upsertHost({ hostId, version, askRuntimeId, startedAt, workspaceTree: [sourceWorkspace] });
+  }
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    assert.doesNotMatch(JSON.parse(init.body).type, /^super_master\.ask/);
+    return { ok: true, status: 202 };
+  });
+  const result = await ask({
+    targets: ['old', 'missing-runtime', 'missing-version'],
+    async: true, waitMode: 'background', projectRepo: 'sample/example',
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(Object.fromEntries(result.jsonBody.run.results.map((source) => [
+    source.hostId, [source.status, source.preflightFailure],
+  ])), {
+    old: ['failed', 'bounded_version_unsupported'],
+    'missing-runtime': ['failed', undefined],
+    'missing-version': ['failed', undefined],
+  });
+  assert.equal(buildCollabRunSummary({ askWaitMode: 'background', results: [
+    { hostId: 'legacy', status: 'failed', preflightFailure: 'bounded_unsupported' },
+  ] }).results[0].preflightFailure, undefined, 'legacy rows do not establish why preflight failed');
+});
+
 test('bounded ask returns the fast source at 25 seconds and keeps the original attempt fenced', async (t) => {
   const { store, cookie, session, reply } = await createAskFixture(t, ['sm', 'fast', 'slow']);
   const crypto = require('node:crypto');

@@ -239,6 +239,108 @@ test('cancelling an SDK interactive turn just before its soft deadline clears th
   assert.equal(run.sends.length, 0);
 });
 
+test('interactive pressure honors revisions and releases a single notice after an atomic operation', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = [];
+  const wrap = createInteractiveWrap({
+    turnId: 'live', signal: new AbortController().signal, onRequest: (label) => requests.push(label),
+  });
+  const work = Promise.withResolvers();
+  const verify = wrap.wrapTool({ name: 'verify_task', execute: () => work.promise });
+  wrap.start();
+  const pending = verify.execute();
+  wrap.updateQueuePressure('live', { queuedTurns: 1, queueVersion: 1 });
+  wrap.updateQueuePressure('live', { queuedTurns: 0, queueVersion: 2 });
+  wrap.updateQueuePressure('live', { queuedTurns: 1, queueVersion: 1 });
+  t.mock.timers.tick(75_000);
+  wrap.updateQueuePressure('stale', { queuedTurns: 2, queueVersion: 99 });
+  assert.equal(wrap.denyTool('view'), undefined);
+  assert.equal(requests.length, 0);
+  wrap.updateQueuePressure('live', { queuedTurns: 2, queueVersion: 3 });
+  assert.equal(wrap.takeNotice(), undefined);
+  assert.equal(requests.length, 0);
+  work.resolve({ ok: true });
+  assert.match(await pending, /2 queued messages/);
+  assert.equal(requests.length, 1);
+  wrap.updateQueuePressure('live', { queuedTurns: 3, queueVersion: 4 });
+  assert.equal(wrap.takeNotice(), undefined);
+  assert.equal(wrap.telemetry.queuePressure, 2);
+  t.mock.timers.tick(75_000);
+  assert.match(wrap.takeNotice(), /150 seconds/);
+  assert.equal(requests.length, 2);
+  wrap.stop();
+});
+
+test('confirmed unavailable read targets trip the circuit, not transient failures or different targets', async () => {
+  const wrap = createInteractiveWrap({
+    turnId: 'probe', signal: new AbortController().signal, onRequest() {},
+  });
+  const calls = [];
+  const ask = wrap.wrapTool({ name: 'ask_agents', execute(args) {
+    calls.push(args);
+    const outcome = args.requiredMcp
+      ? { status: 'mcp_unavailable', failureReason: 'mcp_inventory_unknown' }
+      : { status: 'failed', preflightFailure: args.workspaceId ? 'workspace_unavailable' : 'readonly_unsupported' };
+    return { ok: false, run: { results: [outcome] } };
+  } });
+  wrap.start();
+  const input = { targets: ['a'], projectRepo: 'org/repo' };
+  await ask.execute({ ...input, requiredMcp: 'unknown' });
+  await ask.execute({ ...input, requiredMcp: 'unknown' });
+  await ask.execute({ ...input, workspaceId: 'not-yet-reported' });
+  await ask.execute({ ...input, workspaceId: 'not-yet-reported' });
+  assert.match(await ask.execute(input), /unavailable.*verified/is);
+  await assert.rejects(ask.execute({ ...input, question: 'Same path, new wording' }), /unavailable/i);
+  assert.equal(wrap.telemetry.probeCircuitBroken, true);
+  await ask.execute({ ...input, projectRepo: 'org/other' });
+  assert.equal(calls.length, 6);
+  wrap.stop();
+});
+
+test('ask probe circuit uses the API-normalized repository and only the first eight valid distinct targets', async (t) => {
+  const wrap = createInteractiveWrap({
+    turnId: 'probe-scope', signal: new AbortController().signal, onRequest() {},
+  });
+  t.after(() => wrap.stop());
+  wrap.start();
+  const targets = ['a'.repeat(64), 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  const mcp = 'm'.repeat(64);
+  const unavailable = { status: 'failed', preflightFailure: 'readonly_unsupported' };
+  const ask = wrap.wrapTool({ name: 'ask_agents', execute({ targets: list }) {
+    return list[0] === 'reachable'
+      ? { ok: true, run: { results: [{ status: 'ok' }] } }
+      : { ok: false, run: { results: [unavailable] } };
+  } });
+  const input = { targets, projectRepo: 'org/repo', requiredMcp: mcp, workspaceId: 'ws' };
+  assert.match(await ask.execute(input), /confirmed unavailable/);
+  const equivalent = {
+    ...input, targets: ['', '!!!', '?b?', `${targets[0]}extra`, ...targets, 'reachable'],
+    requiredMcp: ` ${mcp.toUpperCase()}ignored `,
+  };
+  await assert.rejects(ask.execute({ ...equivalent, projectRepo: { repo: ' https://www.github.com/ORG/Repo.git ' } }),
+    /confirmed unavailable/);
+  await assert.rejects(ask.execute({ ...equivalent, projectRepo: '/org/repo/' }), /confirmed unavailable/);
+  assert.equal((await ask.execute({ ...input, targets: ['reachable', ...targets] })).ok, true);
+});
+
+test('disappearing pressure after grace but before the first tool boundary sends no nudge', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = [];
+  const wrap = createInteractiveWrap({
+    turnId: 'live', signal: new AbortController().signal, queueGraceMs: 60_000,
+    onRequest: (label) => requests.push(label),
+  });
+  wrap.start();
+  wrap.updateQueuePressure('live', { queuedTurns: 1, queueVersion: 1 });
+  t.mock.timers.tick(60_000);
+  wrap.updateQueuePressure('live', { queuedTurns: 0, queueVersion: 2 });
+  assert.equal(wrap.denyTool('view'), undefined);
+  assert.equal(wrap.takeNotice(), undefined);
+  assert.equal(wrap.telemetry.queuePressure, 0);
+  assert.deepEqual(requests, []);
+  wrap.stop();
+});
+
 for (const persisted of [true, false]) {
   test(`soft wrap reports ${persisted ? 'a persisted' : 'an unconfirmed'} reuse receipt without retrying`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });

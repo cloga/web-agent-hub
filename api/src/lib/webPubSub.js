@@ -65,32 +65,20 @@ function createClientAccessUrl({
   };
 }
 
-async function sendToGroup({
+async function sendMessage({
   connectionString = process.env.WEB_PUBSUB_CONNECTION_STRING,
   hub = process.env.WEB_PUBSUB_HUB || DEFAULT_PUBSUB_HUB,
-  group,
+  recipient,
   message,
   signal,
   fetchImpl = globalThis.fetch,
 }) {
-  if (message && ['room.work_order', 'turn.start'].includes(message.type)) {
-    if (message.type === 'room.work_order' && message.payload?.workOrder) {
-      const { workOrderInboxState } = require('./workOrderInbox');
-      message = { ...message, payload: { ...message.payload, workOrder: {
-        ...message.payload.workOrder, ...workOrderInboxState(message.payload.workOrder),
-      } } };
-    }
-    const { prepareHostEnvelope } = require('./authRouting');
-    const targetHostId = typeof group === 'string' && group.startsWith('host:') ? group.slice(5) : message.hostId;
-    message = await prepareHostEnvelope(require('./store').getStore(), targetHostId, message);
-  }
   const parsed = parseConnectionString(connectionString);
   if (!parsed || !fetchImpl) return { sent: false, reason: 'pubsub_not_configured' };
 
-  const path = `/api/hubs/${encodeURIComponent(hub)}/groups/${encodeURIComponent(group)}/:send?api-version=2024-01-01`;
-  const url = `${parsed.httpOrigin}${path}`;
+  const aud = `${parsed.httpOrigin}/api/hubs/${encodeURIComponent(hub)}/${recipient}/:send`;
+  const url = `${aud}?api-version=2024-01-01`;
   const now = Math.floor(Date.now() / 1000);
-  const aud = `${parsed.httpOrigin}/api/hubs/${encodeURIComponent(hub)}/groups/${encodeURIComponent(group)}/:send`;
   const jwt = signHs256Jwt({ aud, iat: now, exp: now + 300 }, parsed.accessKey);
 
   const res = await fetchImpl(url, {
@@ -110,9 +98,29 @@ async function sendToGroup({
   return { sent: true, status: res.status };
 }
 
+async function sendToGroup({ group, message, ...options }) {
+  if (message && ['room.work_order', 'turn.start'].includes(message.type)) {
+    if (message.type === 'room.work_order' && message.payload?.workOrder) {
+      const { workOrderInboxState } = require('./workOrderInbox');
+      message = { ...message, payload: { ...message.payload, workOrder: {
+        ...message.payload.workOrder, ...workOrderInboxState(message.payload.workOrder),
+      } } };
+    }
+    const { prepareHostEnvelope } = require('./authRouting');
+    const targetHostId = typeof group === 'string' && group.startsWith('host:') ? group.slice(5) : message.hostId;
+    message = await prepareHostEnvelope(require('./store').getStore(), targetHostId, message);
+  }
+  return sendMessage({ ...options, recipient: `groups/${encodeURIComponent(group)}`, message });
+}
+
+function sendToUser({ userId, ...options }) {
+  return sendMessage({ ...options, recipient: `users/${encodeURIComponent(userId)}` });
+}
+
 module.exports = {
   parseConnectionString,
   signHs256Jwt,
   createClientAccessUrl,
   sendToGroup,
+  sendToUser,
 };

@@ -117,6 +117,10 @@ function queueSnapshot(session) {
   };
 }
 
+function queuePressureSnapshot(session) {
+  return { queuedTurns: (session.queuedTurns || []).length, queueVersion: Number(session.queueVersion || 0) };
+}
+
 function queuePatch(session, patch) {
   const result = { ...patch, queueVersion: Number(session.queueVersion || 0) + 1 };
   const prevQueuedLen = JSON.stringify(session.queuedTurns || []).length;
@@ -161,6 +165,7 @@ function createQueueService({
   submit,
   dispatch,
   publish,
+  publishPressure,
   resolveMember,
   outboxRetryBaseMs = OUTBOX_RETRY_BASE_MS,
   outboxRetryMaxMs = OUTBOX_RETRY_MAX_MS,
@@ -290,10 +295,16 @@ function createQueueService({
         && latest.activeHopChain?.rootTurnId === latest.queueDispatch.turnId) {
         patch.activeHopChain = { ...latest.activeHopChain, stopped: true, phase: 'done', activeTurns: {} };
       }
-      return { patch: queuePatch(latest, patch), result: true };
+      return {
+        patch: queuePatch(latest, patch),
+        result: { pressureChanged: patch.queuedTurns && patch.queuedTurns.length !== (latest.queuedTurns || []).length },
+      };
     });
     if (!session) throw new QueueError(404, 'Session not found.');
-    if (result) await broadcast(session);
+    if (result) {
+      await broadcast(session);
+      if (result.pressureChanged && isInteractiveSuperMasterSession(session)) await publishPressure?.(session);
+    }
     return queueSnapshot(session);
   }
 
@@ -352,7 +363,10 @@ function createQueueService({
         const active = latest.queueActiveTurns?.[entry.turnId];
         if (active && !active.cancelRequestedAt && !active.deliveredAt
           && !await store.getPendingTurn(entry.hostId, entry.turnId)) {
-          const result = await dispatch(store, entry.hostId, prepared.envelope, { authorizeDispatch });
+          const envelope = prepared.envelope.payload?.turnProfile === 'super_master_interactive'
+            ? { ...prepared.envelope, payload: { ...prepared.envelope.payload, queuePressure: queuePressureSnapshot(latest) } }
+            : prepared.envelope;
+          const result = await dispatch(store, entry.hostId, envelope, { authorizeDispatch });
           deliveries.push({ turnId: entry.turnId, sent: Boolean(result?.sent) });
         }
         const { session: delivered, result: clearedError } = await store.mutateSession(sessionId, (latest) => {
@@ -593,6 +607,7 @@ function createQueueService({
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
           messageCreatedAt: claim.reservation.createdAt,
+          ...(claim.item.createdAt && !claim.reservation.inputOutboxId ? { queuedAt: claim.item.createdAt } : {}),
           ...(session.isSuperMaster ? {
             afterPreparation: async (response) => {
               await store.putQueueOutbox(sessionId, claim.reservation.outboxId, {
@@ -642,6 +657,7 @@ function createQueueService({
         for (const entry of envelopes) active[entry.turnId] = {
           hostId: entry.hostId,
           createdAt: active[entry.turnId]?.createdAt || nowIso,
+          ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' ? { interactivePressure: true } : {}),
           ...(claim.reservation.memberId ? { memberId: String(claim.reservation.memberId).slice(0, 80) } : {}),
           ...(Number.isInteger(Number(claim.reservation.autoRetryCount)) && Number(claim.reservation.autoRetryCount) > 0
             ? { autoRetryCount: Number(claim.reservation.autoRetryCount) } : {}),
@@ -968,6 +984,7 @@ function createQueueService({
 module.exports = {
   createQueueService,
   queueSnapshot,
+  queuePressureSnapshot,
   liveEditLock,
   hasActiveTurns,
   queueRoutingBinding,

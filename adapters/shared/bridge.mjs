@@ -29,9 +29,12 @@ import {
 } from './attachments.mjs';
 
 import { ToolTrace } from './tool-trace.mjs';
-import { createInteractiveWrap } from './interactive-wrap.mjs';
+import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 
 const TOOL_SUMMARY_LIMIT = 160;
+const PRESTART_PRESSURE_TTL_MS = 30_000;
+const MAX_PRESTART_PRESSURE = 256;
+const TRUSTED_PRESSURE_START = Symbol('trusted-pressure-start');
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -76,7 +79,8 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.83',
+    version = '0.2.84',
+    interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -159,6 +163,11 @@ export class WebAgentHubBridge {
     this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
     this.heartbeatTimeoutMs = Math.max(50, Number(heartbeatTimeoutMs) || 10000);
     this.httpTimeoutMs = Math.max(50, Number(httpTimeoutMs) || 15000);
+    this.interactiveQueueGraceMs = interactiveQueueGraceMs === undefined ? undefined : Number(interactiveQueueGraceMs);
+    if (this.interactiveQueueGraceMs !== undefined && (!Number.isSafeInteger(this.interactiveQueueGraceMs)
+      || this.interactiveQueueGraceMs < 1 || this.interactiveQueueGraceMs >= 150_000)) {
+      throw new RangeError('WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS must be an integer from 1 to 149999.');
+    }
     this.ackTimeoutMs = Math.max(50, Number(ackTimeoutMs) || 8000);
     this.staleTurnIdleMs = staleTurnIdleMs === 0 ? 0 : Math.max(100, Number(staleTurnIdleMs) || 45 * 60 * 1000);
     this.staleTurnCheckIntervalMs = Math.max(100, Number(staleTurnCheckIntervalMs) || 60 * 1000);
@@ -207,6 +216,7 @@ export class WebAgentHubBridge {
     this._heartbeatInFlight = false;
     this._pullPendingInFlight = false;
     this._seenTurnIds = new Map(); // turnId -> seenAtMs (idempotent deduplication across WS + Outbox pull)
+    this._prestartQueuePressure = new Map();
     this._lastWorkspaceTree = null;
     this._mcpServerCache = new Map(); // serverId -> { serverId, displayName, status, authenticated, checkedAt, error }
     this._lastHeartbeatOkAt = 0;
@@ -1183,6 +1193,7 @@ export class WebAgentHubBridge {
 
   stop() {
     this.stopped = true;
+    this._prestartQueuePressure.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
     if (this.heartbeatTimer) {
@@ -1318,7 +1329,7 @@ export class WebAgentHubBridge {
         }
         recovered += 1;
         this.logger.info(`[web-agent-hub] recovering unacked turn ${env.turnId} (session=${env.sessionId || ''})`);
-        this.handleEnvelope(env).catch((err) => {
+        this.handleEnvelope(env, { fromHub: true }).catch((err) => {
           this.logger.error('[web-agent-hub] recovered envelope error:', err);
         });
       }
@@ -1492,8 +1503,7 @@ export class WebAgentHubBridge {
           this._probeExternalDrainingSessions({ force: true });
           return;
         }
-        if (frame.type !== 'message' || !frame.data) return;
-        this.handleEnvelope(frame.data).catch((err) => {
+        this._handlePubSubMessage(frame).catch((err) => {
           this.logger.error('[web-agent-hub] envelope error:', err);
         });
       });
@@ -1810,8 +1820,53 @@ export class WebAgentHubBridge {
     return { profileId, configDir, ...(expectedLogin ? { login: expectedLogin } : {}) };
   }
 
-  async handleEnvelope(env) {
+  async _handlePubSubMessage(frame) {
+    if (frame.type !== 'message' || !frame.data) return;
+    // Azure marks management sends to a user as server messages; clients can only publish to groups.
+    await this.handleEnvelope(frame.data, { fromHub: frame.from === 'server' });
+  }
+
+  async handleEnvelope(env, { fromHub = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    if (env.type === 'turn.start' && env.payload?.queuePressure != null
+      && (!fromHub || env.hostId !== this.hostId)) return;
+
+    if (env.type === 'turn.queue_pressure') {
+      if (!fromHub || env.hostId !== this.hostId || typeof env.turnId !== 'string' || !env.turnId
+        || typeof env.sessionId !== 'string' || !env.sessionId) return;
+      const active = this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId);
+      if (active) {
+        if (active.acceptsQueuePressure && active.sessionId === env.sessionId) {
+          active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
+        }
+        return;
+      }
+      for (const queue of this.sessionQueues.values()) {
+        const index = queue.findIndex((turn) => turn.turnId === env.turnId && turn.sessionId === env.sessionId);
+        if (index < 0) continue;
+        const turn = queue[index];
+        if (turn[TRUSTED_PRESSURE_START]) {
+          const queuePressure = newerQueuePressure(turn.payload.queuePressure?.queueVersion ?? -1, env.payload);
+          if (queuePressure) queue[index] = { ...turn, payload: { ...turn.payload, queuePressure } };
+        }
+        return;
+      }
+      if (!this.draining && !this._seenTurnIds.has(env.turnId)) {
+        // A live update can beat turn.start, including an in-flight outbox response.
+        const key = JSON.stringify([env.sessionId, env.turnId]);
+        const now = Date.now();
+        const previous = this._prestartQueuePressure.get(key);
+        const snapshot = newerQueuePressure(previous?.expiresAt > now ? previous.snapshot.queueVersion : -1, env.payload);
+        if (snapshot) {
+          this._prestartQueuePressure.delete(key);
+          if (this._prestartQueuePressure.size >= MAX_PRESTART_PRESSURE) {
+            this._prestartQueuePressure.delete(this._prestartQueuePressure.keys().next().value);
+          }
+          this._prestartQueuePressure.set(key, { snapshot, expiresAt: now + PRESTART_PRESSURE_TTL_MS });
+        }
+      }
+      return;
+    }
 
     if (['github.auth_start', 'github.auth_cancel', 'github.auth_action'].includes(env.type)) {
       const request = env.payload;
@@ -2056,6 +2111,9 @@ export class WebAgentHubBridge {
 
     if (env.type === 'turn.start') {
       const sid = env.sessionId;
+      if (fromHub && env.hostId === this.hostId && isInteractiveSuperMaster(env.payload)) {
+        env = { ...env, [TRUSTED_PRESSURE_START]: true };
+      }
       const queueKey = resolveTurnQueueKey(sid, env.payload?.participantId);
       const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
       let running = sid ? this.activeSessionTurns.get(queueKey) : null;
@@ -2075,6 +2133,13 @@ export class WebAgentHubBridge {
         }
         this._markTurnSeen(env.turnId);
         this._ackPendingTurn(env.turnId);
+        const key = JSON.stringify([sid, env.turnId]);
+        const pendingPressure = this._prestartQueuePressure.get(key);
+        this._prestartQueuePressure.delete(key);
+        if (env[TRUSTED_PRESSURE_START] && pendingPressure?.expiresAt > Date.now()) {
+          const queuePressure = newerQueuePressure(env.payload.queuePressure?.queueVersion ?? -1, pendingPressure.snapshot);
+          if (queuePressure) env = { ...env, payload: { ...env.payload, queuePressure } };
+        }
       }
       const rawPrompt = String((env.payload && env.payload.prompt) || '').trim();
       const peerCmdMatch = !env.payload?.isPeerMessage
@@ -2643,7 +2708,7 @@ export class WebAgentHubBridge {
       waitMode,
       overallTimeoutMs,
       ...(requiredMcp ? { requiredMcp: String(requiredMcp).trim() } : {}),
-      ...(projectRepo ? { projectRepo: String(projectRepo).trim() } : {}),
+      ...(projectRepo ? { projectRepo: askProjectRepoInput(projectRepo) } : {}),
       ...(workspaceId ? { workspaceId: String(workspaceId).trim() } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(purpose ? { purpose: String(purpose).trim() } : {}),
@@ -2657,12 +2722,10 @@ export class WebAgentHubBridge {
     if (!res.ok && (res.httpStatus === 0 || res.httpStatus >= 500)) {
       // Same normalized receipt key as the bounded API, including on an exact replay.
       const id = (value) => String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
-      const repo = String(body.projectRepo || '').replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
-        .replace(/^git@github\.com:/i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+      const scope = canonicalAskScope(body);
       const key = crypto.createHash('sha256').update(JSON.stringify([
         id(sessionId), body.sourceMessageId.slice(0, 80), body.question,
-        [...new Set(body.targets.map(id).filter(Boolean))].slice(0, 8).sort(),
-        String(body.requiredMcp || '').toLowerCase().slice(0, 64), repo, body.workspaceId || '',
+        scope.targets, scope.requiredMcp, scope.repo, scope.workspaceId,
       ])).digest('hex').slice(0, 60);
       return { ok: false, httpStatus: res.httpStatus, code: 'ASK_AGENTS_POST_UNCONFIRMED',
         error: '询问提交未确认；请回查批次，不要重新派发。', receiptRunId: `smr_${key}` };
@@ -4247,7 +4310,7 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
-    failurePhase = '', zeroSideEffect, handoffStatus = '',
+    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
@@ -4270,6 +4333,7 @@ export class WebAgentHubBridge {
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
+      ...(turnTelemetry ? { turnTelemetry } : {}),
       ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}),
       ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 80), modelConfirmed: false } : {}),
     }, { maxAttempts: 2, baseDelayMs: 300 }).catch((err) => {
@@ -4309,6 +4373,15 @@ export class WebAgentHubBridge {
     const queueKey = resolveTurnQueueKey(env.sessionId, participantId);
     const abortController = new AbortController();
     const startedAt = Date.now();
+    const interactiveWrap = isInteractiveSuperMaster(env.payload) ? createInteractiveWrap({
+      turnId: env.turnId,
+      signal: abortController.signal,
+      queueGraceMs: this.interactiveQueueGraceMs,
+      onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
+        participantId ? { participantId } : {}),
+    }) : undefined;
+    const acceptsQueuePressure = env[TRUSTED_PRESSURE_START] === true;
+    if (acceptsQueuePressure) interactiveWrap?.updateQueuePressure(env.turnId, env.payload.queuePressure);
     const activeState = {
       sessionId: env.sessionId,
       participantId,
@@ -4322,6 +4395,8 @@ export class WebAgentHubBridge {
       trace: new ToolTrace(),
       startedAt,
       lastActivityAt: startedAt,
+      interactiveWrap,
+      acceptsQueuePressure,
     };
     // Reserve the participant before workspace discovery or any other asynchronous setup.
     this.activeSessionTurns.set(queueKey, activeState);
@@ -4331,6 +4406,7 @@ export class WebAgentHubBridge {
     try {
       return await this._executeTurn(env, activeState, abortController);
     } finally {
+      interactiveWrap?.stop();
       this._preparingTurns.delete(env.turnId);
       if (this.activeSessionTurns.get(queueKey) === activeState) {
         this.activeSessionTurns.delete(queueKey);
@@ -4347,6 +4423,14 @@ export class WebAgentHubBridge {
 
   async _executeTurn(env, activeState, abortController) {
     const { sessionId, turnId, payload = {} } = env;
+    const { interactiveWrap } = activeState;
+    const queuedAt = activeState.acceptsQueuePressure ? Date.parse(payload.queuedAt) : NaN;
+    const interactiveTelemetry = (durationMs) => interactiveWrap ? {
+      turnProfile: 'super_master_interactive',
+      durationMs,
+      ...(Number.isFinite(queuedAt) ? { queueWaitMs: Math.max(0, activeState.startedAt - queuedAt) } : {}),
+      ...interactiveWrap.telemetry,
+    } : undefined;
     const participantId = payload.participantId ? String(payload.participantId).trim().slice(0, 80) : '';
     const runnerSessionId = resolveTurnQueueKey(sessionId, participantId);
     const member = payload.member || { memberId: 'family', role: 'family', workspaceKey: 'family' };
@@ -4383,7 +4467,9 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       });
       if (payload.reportFailureToHub) {
-        await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId);
+        await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
+          turnTelemetry: interactiveTelemetry(Date.now() - activeState.startedAt),
+        });
       }
       return;
     }
@@ -4412,6 +4498,8 @@ export class WebAgentHubBridge {
       sessionId,
       participantId,
       member,
+      interactiveWrap,
+      acceptsQueuePressure: activeState.acceptsQueuePressure,
       cancel: cancelTurn,
       startedAt,
       lastActivityAt: startedAt,
@@ -4435,8 +4523,6 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
     };
-    let interactiveWrap;
-
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
       if (rawAttachments.length > 0) {
@@ -4546,11 +4632,6 @@ export class WebAgentHubBridge {
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
-      if (isInteractiveSuperMaster(payload)) {
-        interactiveWrap = createInteractiveWrap({
-          turnId, signal: abortController.signal, onRequest: emitTool,
-        });
-      }
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
@@ -4646,6 +4727,7 @@ export class WebAgentHubBridge {
       });
 
       interactiveWrap?.stop();
+      const runnerCompletedAt = Date.now();
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
@@ -4712,6 +4794,7 @@ export class WebAgentHubBridge {
         effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
+        ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
       };
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
         ? timelineHydration.confirmedReadMessageIds
@@ -4757,6 +4840,7 @@ export class WebAgentHubBridge {
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();
       const timedOut = Boolean(err && err.timedOut);
       const durationMs = Math.max(0, Date.now() - startedAt);
+      const turnTelemetry = interactiveTelemetry(durationMs);
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)
         : 0;
@@ -4770,6 +4854,7 @@ export class WebAgentHubBridge {
         durationMs,
         failurePhase,
         zeroSideEffect,
+        ...(turnTelemetry ? { turnTelemetry } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(participantId ? { participantId } : {}),
       });
@@ -4782,6 +4867,7 @@ export class WebAgentHubBridge {
           failurePhase,
           zeroSideEffect,
           handoffStatus: interactiveWrap?.handoffStatus,
+          turnTelemetry,
         });
       }
     } finally {
