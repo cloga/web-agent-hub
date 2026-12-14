@@ -7,6 +7,7 @@ const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { isInteractiveSuperMasterSession, runnerEpoch } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
+const { prepareHostEnvelope, sameHostAuthBinding } = require('./authRouting');
 
 const MAX_QUEUE_ITEMS = 20;
 const EDIT_TTL_MS = 45000;
@@ -166,6 +167,25 @@ function unconfirmedRecoveryPause(session, turnId, errorSummary) {
 
 function isModelRecoveryPause(pause) {
   return pause?.reason === 'model_recovery' || Boolean(rejectedModel(pause?.errorSummary));
+}
+
+function retireOutboxTurn(session, turnId) {
+  const active = { ...session.queueActiveTurns };
+  const turn = active[turnId];
+  if (turn?.cancelRequestedAt || turn?.recoveryAuthorizedAt) return { queueActiveTurns: active };
+  delete active[turnId];
+  const patch = { queueActiveTurns: active };
+  if (turn?.modelRecovery && session.superMasterActiveTurns?.[turnId]) {
+    const smActive = { ...session.superMasterActiveTurns };
+    delete smActive[turnId];
+    patch.superMasterActiveTurns = smActive;
+  }
+  if (turn?.modelRecovery && session.queuePaused?.recoveryTurnId === turnId) {
+    const { recoveryTurnId, ...pause } = session.queuePaused;
+    patch.queuePaused = pause;
+    patch.queueRecoveredTurns = (session.queueRecoveredTurns || []).filter((id) => id !== pause.interruptedTurnId);
+  }
+  return patch;
 }
 
 function queueRoutingBinding(session, envelope) {
@@ -433,14 +453,10 @@ function createQueueService({
           }
           const { session: rejected, result: changed } = await store.mutateSession(sessionId, (latest) => {
             if (!latest.queueOutbox?.some((item) => item.turnId === entry.turnId && item.leaseOwner === owner)) return { abort: true };
-            const active = { ...(latest.queueActiveTurns || {}) };
-            // Stop still needs a terminal receipt or idle-host confirmation before advancing.
-            if (!active[entry.turnId]?.cancelRequestedAt) delete active[entry.turnId];
             const patch = {
-              queueActiveTurns: active,
+              ...retireOutboxTurn(latest, entry.turnId),
               queueOutbox: latest.queueOutbox.filter((item) => item.turnId !== entry.turnId),
               queueError: error.message,
-              ...unconfirmedRecoveryPause(latest, entry.turnId, error.message),
             };
             if (latest.activeHopChain?.activeTurns?.[entry.turnId]) {
               const activeTurns = { ...latest.activeHopChain.activeTurns };
@@ -466,13 +482,10 @@ function createQueueService({
           const detail = String(error?.message || 'dispatch error').slice(0, 220);
           const { session: abandoned, result: removed } = await store.mutateSession(sessionId, (latest) => {
             if (!latest.queueOutbox?.some((item) => item.turnId === entry.turnId && item.leaseOwner === owner)) return { abort: true };
-            const active = { ...(latest.queueActiveTurns || {}) };
-            if (!active[entry.turnId]?.cancelRequestedAt) delete active[entry.turnId];
             const patch = {
-              queueActiveTurns: active,
+              ...retireOutboxTurn(latest, entry.turnId),
               queueOutbox: latest.queueOutbox.filter((item) => item.turnId !== entry.turnId),
               queueError: `Outbox delivery abandoned after ${attempts} attempts: ${detail}`.slice(0, 300),
-              ...unconfirmedRecoveryPause(latest, entry.turnId, 'Delivery is unconfirmed; review the original session before continuing.'),
             };
             if (latest.activeHopChain?.activeTurns?.[entry.turnId]) {
               const activeTurns = { ...latest.activeHopChain.activeTurns };
@@ -663,10 +676,17 @@ function createQueueService({
             const bindingSession = (session.kind !== 'room' && hostId !== session.hostId)
               ? ((await store.getSession(sessionId)) || session)
               : session;
-            envelopes.push({ hostId, turnId: envelope.turnId, envelope: {
+            let preparedEnvelope = {
               ...envelope,
               payload: { ...envelope.payload, queueBinding: queueRoutingBinding(bindingSession, envelope) },
-            } });
+            };
+            if (preparedEnvelope.payload.interactiveQueueTurn) {
+              preparedEnvelope = await prepareHostEnvelope(store, hostId, preparedEnvelope);
+              if (recovery && !sameHostAuthBinding(originalEnvelope, preparedEnvelope)) {
+                throw new QueueError(409, 'GitHub or Azure binding changed since the failed turn. Nothing was sent.');
+              }
+            }
+            envelopes.push({ hostId, turnId: envelope.turnId, envelope: preparedEnvelope });
             return { sent: false, reason: 'prepared_outbox' };
           },
         });
@@ -939,7 +959,7 @@ function createQueueService({
         pausedAt: nowIso,
         errorSummary,
         ...(modelRecovery ? {
-          failedModel: failedModel || recoveryContext?.model || '',
+          failedModel,
           canChangeModel,
           ...(canChangeModel ? { recoveryContext: {
             ...recoveryContext,
@@ -1048,7 +1068,7 @@ function createQueueService({
       || paused.failurePhase !== 'pre_start' || paused.zeroSideEffect !== true)) {
       throw new QueueError(409, 'The failed turn may have run or its execution context is missing. Review it before taking further action.');
     }
-    if (withModel && (model === failedModel || model === context.model)) {
+    if (withModel && model === failedModel) {
       throw new QueueError(409, 'Choose a different model; this model was rejected for the interrupted turn.');
     }
     if (withModel && member.memberId !== context.memberId) {
@@ -1097,7 +1117,12 @@ function createQueueService({
       await broadcast(updated);
       await drain(sessionId, { now });
     }
-    return queueSnapshot(await store.getSession(sessionId));
+    const latest = await store.getSession(sessionId);
+    if (withModel && changed && !latest.queuePaused?.recoveryTurnId
+      && latest.queuePaused?.interruptedTurnId === targetTurnId && latest.queueError) {
+      throw new QueueError(409, latest.queueError);
+    }
+    return queueSnapshot(latest);
   }
 
   return {

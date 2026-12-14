@@ -138,7 +138,7 @@ const {
 const { getStore } = require('../lib/store');
 const { sendToGroup } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
-const { prepareHostEnvelope } = require('../lib/authRouting');
+const { prepareHostEnvelope, sameHostAuthBinding } = require('../lib/authRouting');
 const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
@@ -153,8 +153,21 @@ const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 
 async function dispatchTurnStartReliably(store, targetHostId, envelope, { ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend } = {}) {
   const safeHostId = sanitizeId(targetHostId);
+  const storedEnvelope = envelope;
   envelope = await prepareHostEnvelope(store, safeHostId, envelope);
   const turnId = envelope && envelope.turnId ? String(envelope.turnId) : '';
+  if (storedEnvelope?.payload?.interactiveQueueTurn && !sameHostAuthBinding(storedEnvelope, envelope)) {
+    if (storedEnvelope.type === EVENT_TYPES.TURN_MODEL_RECOVERY) {
+      throw new (require('../lib/sessionQueue').QueueError)(403, 'The execution identity changed before recovery delivery.');
+    }
+    // The normal turn can use current bindings, but this preparation is no longer replayable.
+    await store.mutateSession(envelope.sessionId, (latest) => {
+      const active = latest.queueActiveTurns?.[turnId];
+      if (!active?.recoveryContext) return { abort: true };
+      const { recoveryContext, ...entry } = active;
+      return { patch: { queueActiveTurns: { ...latest.queueActiveTurns, [turnId]: entry } } };
+    });
+  }
   if (requireDurability && (!safeHostId || !turnId || typeof store?.enqueuePendingTurn !== 'function')) {
     throw new Error('Verification dispatch requires a valid durable pending-turn queue.');
   }
@@ -2899,7 +2912,7 @@ async function submitDirectTurn({
       model: resolvedTurnModel,
       executionMode: effectiveExecutionMode,
       deliveryMode,
-      ...(recoverableInput ? { interactiveQueueTurn: true } : {}),
+      ...(recoverableInput || recoveryContext ? { interactiveQueueTurn: true } : {}),
       ...(options.modelRecovery ? { modelRecoveryRuntimeId: options.modelRecovery.runtimeId } : {}),
       reportFailureToHub: true,
       autoApprove: effectiveExecutionMode === 'autopilot',

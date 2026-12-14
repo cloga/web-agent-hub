@@ -23,6 +23,7 @@ const {
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { isInteractiveSuperMasterSession, superMasterRunnerPayload } = require('../lib/superMaster');
+const { prepareHostEnvelope, authorizeStoredHostEnvelope, sameHostAuthBinding } = require('../lib/authRouting');
 
 async function validateModelRecovery(store, session, member, context, model, expectedRuntimeId) {
   if (!isRecoveryModelId(model) || !isInteractiveHumanSession(session) || session.kind === 'room'
@@ -176,6 +177,7 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
         || host.adapterType !== 'copilot-cli' || host.draining || !(Date.now() - Date.parse(host.lastSeenAt) <= 90000)
         || (session.isSuperMaster ? superMasterRunnerPayload(session).sessionEpoch : 0) !== (envelope.payload.sessionEpoch || 0)
         || catalog?.source !== 'live' || !catalog.models.includes(model) || catalog.disabled.includes(model)) return null;
+      if (!sameHostAuthBinding(envelope, await prepareHostEnvelope(store, targetHostId, { ...envelope }))) return null;
     }
     const pid = envelope?.payload?.participantId;
     const target = session.kind === 'room' ? session.participantConfigs?.[pid] || {} : session;
@@ -208,11 +210,24 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
 }
 
 async function authorizeRecoveryPendingTurn(store, session, pending) {
-  const turn = session?.queueActiveTurns?.[pending.turnId];
-  const denied = session?.queueOutbox?.some((ref) => ref.hostId === pending.hostId && ref.turnId === pending.turnId && ref.deniedAt);
-  if (!turn || denied || turn.hostId !== pending.hostId || turn.cancelRequestedAt || !turn.modelRecovery
-    || !isInteractiveHumanSession(session)) return false;
-  return Boolean(await resolveQueueMember(store, turn.memberId, session, pending.hostId, pending.envelope));
+  if (!session) return null;
+  const { result } = await store.mutateSession(session.sessionId, async (current) => {
+    const turn = current.queueActiveTurns?.[pending.turnId];
+    const denied = current.queueOutbox?.some((ref) => ref.hostId === pending.hostId && ref.turnId === pending.turnId && ref.deniedAt);
+    if (!turn || denied || turn.hostId !== pending.hostId || turn.cancelRequestedAt || !turn.modelRecovery
+      || !isInteractiveHumanSession(current)
+      || !await resolveQueueMember(store, turn.memberId, current, pending.hostId, pending.envelope)) return { abort: true };
+    const authorized = await authorizeStoredHostEnvelope(store, pending.envelope, pending.hostId);
+    if (!sameHostAuthBinding(pending.envelope, authorized)) return { abort: true };
+    return {
+      patch: { queueActiveTurns: {
+        ...current.queueActiveTurns,
+        [pending.turnId]: { ...turn, recoveryAuthorizedAt: turn.recoveryAuthorizedAt || new Date().toISOString() },
+      } },
+      result: authorized,
+    };
+  });
+  return result || null;
 }
 
 function serviceFor(store, overrides = {}) {

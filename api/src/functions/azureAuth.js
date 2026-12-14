@@ -80,10 +80,8 @@ async function handleAzureTaskContext(request) {
   }
   const session = await store.getSession(sessionId);
   if (pending.envelope.type === EVENT_TYPES.TURN_MODEL_RECOVERY) {
-    if (!await require('./sessionQueue').authorizeRecoveryPendingTurn(store, session, pending)) {
-      return response(403, { error: 'model_recovery_not_authorized' });
-    }
-    const envelope = await require('../lib/authRouting').authorizeStoredHostEnvelope(store, pending.envelope, hostAuth.hostId);
+    const envelope = await require('./sessionQueue').authorizeRecoveryPendingTurn(store, session, pending);
+    if (!envelope) return response(403, { error: 'model_recovery_not_authorized' });
     return response(200, { azureContext: envelope.payload.azureContext || null, envelope });
   }
   const member = session && findMemberById(session.memberId);

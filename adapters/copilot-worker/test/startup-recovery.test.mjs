@@ -85,6 +85,8 @@ test('model recovery confirms the exact SDK provider before the only send and re
 
 test('only the bound bridge authorizes and executes a model recovery once', async (t) => {
   const calls = [];
+  let releaseAuthorization;
+  const delayed = new Promise((resolve) => { releaseAuthorization = resolve; });
   const bridge = new WebAgentHubBridge({
     adapterType: 'copilot-cli', hubUrl: 'https://hub.example.test', hostId: 'fixture', hostToken: 'fixture',
     runner: { supportsModelRecovery: true },
@@ -94,6 +96,10 @@ test('only the bound bridge authorizes and executes a model recovery once', asyn
       }
       if (url.includes('/task-context?')) {
         calls.push('authorize');
+        if (url.includes('stopped-recovery')) {
+          await delayed;
+          return { ok: true, json: async () => ({ azureContext: null, envelope: stopped }) };
+        }
         return { ok: true, json: async () => ({ azureContext: null, envelope: registered }) };
       }
       calls.push('ack');
@@ -106,6 +112,7 @@ test('only the bound bridge authorizes and executes a model recovery once', asyn
     payload: { model: 'new-model', modelRecoveryRuntimeId: bridge.askRuntimeId, prompt: 'registered input' },
   };
   const stale = { ...registered, payload: { ...registered.payload, modelRecoveryRuntimeId: 'retired-runtime' } };
+  const stopped = { ...registered, turnId: 'stopped-recovery' };
   t.mock.method(bridge, '_runTurn', async (envelope) => { calls.push(envelope.payload.prompt); });
   await bridge.handleEnvelope(stale);
   assert.equal(await bridge.pullPendingTurns(), 0);
@@ -116,7 +123,38 @@ test('only the bound bridge authorizes and executes a model recovery once', asyn
   ]);
   assert.deepEqual(calls.filter((call) => call === 'registered input'), ['registered input']);
   assert.equal(calls.includes('realtime input'), false);
-  assert.equal(calls.filter((call) => call === 'authorize').length, 2);
+  assert.equal(calls.filter((call) => call === 'authorize').length, 1);
+  calls.length = 0;
+  const preparing = bridge.handleEnvelope(stopped);
+  await bridge.handleEnvelope({ ...stopped, type: 'turn.cancel' });
+  releaseAuthorization();
+  await preparing;
+  assert.deepEqual(calls, ['authorize']);
+  assert.equal(bridge._hasSeenTurn(stopped.turnId), false);
+});
+
+test('model recovery reports a pre-send failure rather than dropping an unavailable attachment', async (t) => {
+  const bridge = new WebAgentHubBridge({
+    adapterType: 'copilot-cli', hubUrl: 'https://hub.example.test', hostId: 'fixture',
+    runner: { async runTurn() { assert.fail('the prompt must not be sent without its attachment'); } },
+    getWorkspaceTree: () => [{ path: os.tmpdir() }],
+    logger: makeSilentLogger(),
+  });
+  t.after(() => bridge.stop());
+  t.mock.method(bridge, '_materializeAttachments', async () => [{ filename: 'fixture.txt', error: 'expired' }]);
+  const failure = t.mock.method(bridge, '_reportTurnFailure', async () => {});
+  await bridge._runTurn({
+    type: 'turn.model_recovery', turnId: 'attachment-recovery', sessionId: 'synthetic-chat', hostId: 'fixture',
+    payload: {
+      prompt: 'synthetic input', model: 'new-model', workspacePath: os.tmpdir(),
+      attachments: [{ filename: 'fixture.txt' }], reportFailureToHub: true,
+    },
+  });
+  assert.equal(failure.mock.calls.length, 1);
+  const [, , message, , , evidence] = failure.mock.calls[0].arguments;
+  assert.match(message, /original attachment/);
+  assert.equal(evidence.failurePhase, 'pre_start');
+  assert.equal(evidence.zeroSideEffect, true);
 });
 
 test('SDK client.start() cleans up stuck child and retries once with short backoff, succeeding on 2nd attempt', async () => {

@@ -73,4 +73,11 @@ async function authorizeStoredHostEnvelope(store, envelope, hostId = envelope?.h
   return projectGithubEnvelope(store, hostId, azure, true);
 }
 
-module.exports = { prepareHostEnvelope, authorizeStoredHostEnvelope };
+function sameHostAuthBinding(before, after) {
+  const { azureContext: a, githubContext: g } = before?.payload || {};
+  const { azureContext: b, githubContext: h } = after?.payload || {};
+  return a?.profileId === b?.profileId && a?.subscriptionId === b?.subscriptionId && a?.tenantId === b?.tenantId
+    && g?.profileId === h?.profileId && g?.repo === h?.repo;
+}
+
+module.exports = { prepareHostEnvelope, authorizeStoredHostEnvelope, sameHostAuthBinding };

@@ -150,7 +150,9 @@ for (const isSuperMaster of [false, true]) {
     const catalog = { source: 'live', models: ['new-model', 'third-model'], disabled: ['blocked-model'] };
     const catalogHost = { hostId: 'home-pc', adapterType: 'copilot-cli', askRuntimeId: 'current-runtime' };
     await store.upsertHost({ ...catalogHost, modelRecoveryCatalog: catalog });
-    await store.updateSession('s', { isSuperMaster, preferredModel: 'old-model' });
+    await store.updateSession('s', { isSuperMaster, preferredModel: 'old-model', projectRepo: { repo: 'sample/recovery' } });
+    const setBinding = (profileId) => store.saveAzureConfig('owner', { bindings: { 'sample/recovery': { profileId } } });
+    await setBinding('original');
     const quoted = await store.appendMessage('s', {
       messageId: 'm_original_quote', role: 'assistant', content: 'synthetic context to quote',
     });
@@ -186,7 +188,31 @@ for (const isSuperMaster of [false, true]) {
     await store.upsertHost({ ...catalogHost, modelRecoveryCatalog: { ...catalog, source: 'fallback' } });
     assert.equal((await recover('new-model')).status, 409);
     await store.upsertHost({ ...catalogHost, modelRecoveryCatalog: catalog });
-    if (!isSuperMaster) {
+    await setBinding('changed');
+    const changedBinding = await recover('new-model');
+    assert.equal(changedBinding.status, 409);
+    assert.match(changedBinding.jsonBody.error, /GitHub or Azure binding changed/);
+    await setBinding('original');
+    if (isSuperMaster) {
+      const enqueue = store.enqueuePendingTurn.bind(store);
+      let bindingChangedDuringHandoff = false;
+      store.enqueuePendingTurn = async (hostId, turnId, envelope, options) => {
+        const result = await enqueue(hostId, turnId, envelope, options);
+        if (!bindingChangedDuringHandoff && envelope.type === 'turn.model_recovery') {
+          bindingChangedDuringHandoff = true;
+          await setBinding('changed');
+        }
+        return result;
+      };
+      assert.equal((await recover('new-model')).status, 409);
+      assert.equal(bindingChangedDuringHandoff, true);
+      const session = await store.getSession('s');
+      assert.deepEqual(session.superMasterActiveTurns, {});
+      assert.deepEqual(session.queueActiveTurns, {});
+      assert.equal(session.queuePaused.interruptedTurnId, originalId);
+      assert.equal(session.queuePaused.recoveryTurnId, undefined);
+      await setBinding('original');
+    } else {
       const put = store.putQueueOutbox.bind(store);
       let stopped = false;
       store.putQueueOutbox = async (sessionId, outboxId, input) => {
@@ -216,12 +242,16 @@ for (const isSuperMaster of [false, true]) {
     assert.match(first.payload.prompt, /synthetic context to quote/);
     if (isSuperMaster) assert.match(first.payload.prompt, /Super Master Handover Context/);
     assert.deepEqual(first.payload.attachments, preparedOriginal.payload.attachments);
+    assert.equal(first.payload.azureContext.profileId, 'original');
     assert.equal((await store.listMessages('s', 50)).filter(({ role }) => role === 'user').length, 1);
     const taskContext = () => handleAzureTaskContext({
       ...request({ host: 'home-pc' }),
       url: `https://fixture.invalid/api/hosts/azure/task-context?sessionId=s&turnId=${first.turnId}`,
     });
     assert.equal((await taskContext()).jsonBody.envelope.payload.model, 'new-model');
+    await setBinding('changed');
+    assert.equal((await taskContext()).status, 403);
+    await setBinding('original');
     await store.upsertHost({ ...catalogHost, askRuntimeId: 'other-runtime', modelRecoveryCatalog: catalog });
     assert.equal((await taskContext()).status, 403);
     await store.upsertHost({ ...catalogHost, modelRecoveryCatalog: catalog });

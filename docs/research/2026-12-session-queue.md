@@ -53,8 +53,9 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    original interactive dispatch. Only a proven pre-send failure can replay the
    prepared prompt, quote, attachments and Super Master handover with another
    model. Retain the original outbox only for capable hosts and while referenced
-   by an active turn or pause. Revalidate runner, author and session before
-   delivery; newer user input prevents replay. Stop before dispatch restores
+   by an active turn or pause. Revalidate runner, author, session and the
+   original GitHub and Azure bindings before delivery. Newer user input or
+   missing attachments prevents replay. Stop before dispatch restores
    the original pause. The pause fences later input until a confirmed completion
    or explicit skip; an unknown outcome is not replayable. Recovery neither
    updates chat preferences nor participates in automatic routing.

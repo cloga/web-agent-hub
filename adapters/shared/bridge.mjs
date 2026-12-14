@@ -1837,9 +1837,19 @@ export class WebAgentHubBridge {
       return this.azureAuth.action(request);
     }
 
-    if ((recovery || env.payload?.azureContext != null) && !this._authorizedAzureEnvelopes.has(env)) {
+    if (recovery) {
+      if (this._hasSeenTurn(env.turnId) || this._preparingTurns.has(env.turnId)) return;
+      const { turnId, sessionId } = env;
+      let cancelled = false;
+      this._preparingTurns.set(turnId, { sessionId, cancel: () => { cancelled = true; } });
+      try {
+        env = await this._authorizeAzureTaskContext(env);
+      } finally {
+        this._preparingTurns.delete(turnId);
+      }
+      if (cancelled || this.stopped || !matchesRecoveryRuntime(env)) return;
+    } else if (env.payload?.azureContext != null && !this._authorizedAzureEnvelopes.has(env)) {
       env = await this._authorizeAzureTaskContext(env);
-      if (recovery && !matchesRecoveryRuntime(env)) return;
     }
 
     if (env.type === 'host.drain.released') {
@@ -4463,6 +4473,11 @@ export class WebAgentHubBridge {
         emitTool('宿主机已收到，正在准备执行…');
       }
       const downloaded = await this._materializeAttachments(rawAttachments, workspaceDir, turnId);
+      if (env.type === 'turn.model_recovery'
+        && (downloaded.length !== rawAttachments.length || downloaded.some((attachment) => !attachment.localPath || attachment.error))) {
+        throw Object.assign(new Error('Could not load every original attachment. Restore access and retry; no prompt was sent.'),
+          { failurePhase: 'pre_start', zeroSideEffect: true });
+      }
       touchActivity();
       const timelineHydration = await this._hydrateGroupTimeline({
         sessionId,
