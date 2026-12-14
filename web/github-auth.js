@@ -144,26 +144,37 @@
       const key = this.key({ sessionId, hostId, profileId: payload.profileId });
       let entry = this.entries.get(key);
       const evidenceAt = Date.parse(envelope.ts) || Date.now();
-      if (entry && evidenceAt < (entry.evidenceAt || 0)) return false;
+      const previousEvidenceAt = entry?.evidenceAt || 0;
+      if (entry && evidenceAt < previousEvidenceAt) return false;
+      const authenticated = payload.status === 'authenticated';
+      const created = !entry;
       if (!entry) {
         if (this.entries.size >= 128) {
-          const removable = [...this.entries].find(([, item]) => !item.active);
+          const removable = [...this.entries].find(([, item]) => !item.active && item.dismissed)
+            || [...this.entries].find(([, item]) => !item.active);
           if (!removable) return false;
           this.entries.delete(removable[0]);
         }
-        entry = { sessionId, hostId, profileId: payload.profileId, status: 'auth_required' };
+        entry = { sessionId, hostId, profileId: payload.profileId, status: authenticated ? 'succeeded' : 'auth_required', dismissed: authenticated };
         this.entries.set(key, entry);
       }
       entry.evidenceAt = evidenceAt;
       entry.displayName = typeof payload.displayName === 'string' ? payload.displayName.slice(0, 80) : this.hostName(hostId);
       if (typeof payload.repo === 'string') entry.repo = payload.repo.slice(0, 140);
       if (!entry.active && !entry.submitting) {
-        const authenticated = payload.status === 'authenticated';
-        entry.status = authenticated ? 'succeeded' : 'auth_required';
-        entry.login = authenticated && typeof payload.login === 'string' ? payload.login.slice(0, 39) : '';
+        if (authenticated) {
+          entry.status = 'succeeded';
+          entry.login = typeof payload.login === 'string' ? payload.login.slice(0, 39) : '';
+          if (!entry.interactiveSuccess) entry.dismissed = true;
+        } else {
+          entry.status = 'auth_required';
+          entry.login = '';
+          entry.interactiveSuccess = false;
+          if (!created && entry.dismissed && evidenceAt > previousEvidenceAt) entry.dismissed = false;
+        }
       }
-      if (entry.status === 'auth_required') this.loadCardHosts();
-      this.changed();
+      if (!entry.dismissed && entry.status === 'auth_required') this.loadCardHosts();
+      if (!created || !entry.dismissed) this.changed();
       return true;
     }
     restoreSession(session) {
@@ -239,7 +250,11 @@
           actions.append(button('刷新宿主状态', () => this.loadCardHosts()));
           actions.append(login);
         }
-        if (!entry.active && !entry.submitting) actions.append(button('忽略', () => { entry.dismissed = true; this.changed(); }));
+        if (!entry.active && !entry.submitting) actions.append(button('忽略', () => {
+          entry.dismissed = true;
+          entry.interactiveSuccess = false;
+          this.changed();
+        }));
         card.append(actions);
         if (entry.notice) card.append(node('p', entry.notice, 'settings-hint'));
         if (entry.error) card.append(node('p', entry.error, 'mcp-auth-card-error'));
@@ -402,6 +417,7 @@
           this.endOperation(entry, state.status);
           entry.notice = '';
           entry.login = typeof state.profile?.login === 'string' ? state.profile.login : '';
+          if (state.status === 'succeeded' && !entry.settings) entry.interactiveSuccess = true;
           entry.evidenceAt = Math.max(entry.evidenceAt || 0, Date.parse(state.profile?.checkedAt) || Date.now());
           await this.load();
         }

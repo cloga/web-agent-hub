@@ -874,4 +874,59 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });
+
+  test('authenticated status and session restore never pop up noisy signed-in cards while newer auth_required re-opens', async () => {
+    const f = await fixture(390), { page } = f;
+    try {
+      const card = page.locator('#messages .github-auth-card');
+      // 1) Direct authenticated event with no prior auth_required card must not render any card.
+      const authEvent = {
+        type: 'github.auth_status',
+        hostId: 'host-0',
+        sessionId: 'chat',
+        ts: '2026-12-10T10:00:00.000Z',
+        payload: { profileId: PROFILE_ID, status: 'authenticated', login: LOGIN, repo: PROJECT_REPO, displayName: 'Dev PC' },
+      };
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), authEvent);
+      assert.equal(await card.count(), 0);
+
+      // 2) Out-of-order older auth_required must not pop up a card.
+      const staleRequired = {
+        ...required,
+        ts: '2026-12-10T09:59:00.000Z',
+      };
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), staleRequired);
+      assert.equal(await card.count(), 0);
+
+      // 3) restoreSession via HTTP loadMessages with authenticated snapshot must not render any card.
+      await page.route(/\/api\/sessions\/chat\/messages(\?|$)/, (route) => route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({
+          session: { sessionId: 'chat', hostId: 'host-0', githubAuthStatuses: [authEvent] },
+          messages: [],
+        }),
+      }));
+      await page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
+      assert.equal(await card.count(), 0);
+
+      // 4) Newer auth_required timestamp re-opens the login guidance card.
+      const newerRequired = {
+        ...required,
+        ts: '2026-12-10T10:05:00.000Z',
+      };
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), newerRequired);
+      await card.waitFor();
+      assert.equal(await card.count(), 1);
+      assert.equal(await card.getByRole('button', { name: '登录 GitHub', exact: true }).isVisible(), true);
+
+      // 5) Subsequent background authenticated event auto-dismisses the card without leaving "已登录 + 忽略" noise.
+      const resolvedAuth = {
+        ...authEvent,
+        ts: '2026-12-10T10:06:00.000Z',
+      };
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), resolvedAuth);
+      assert.equal(await card.count(), 0);
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
 });
