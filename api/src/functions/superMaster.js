@@ -542,6 +542,8 @@ async function handleLedgerOrderIssue(request, context) {
     if (!source) return unavailableIssueLink();
     const { repo, order } = source;
     if (request.method === 'GET') {
+      const view = new URL(request.url || 'http://localhost/').searchParams.get('view');
+      if (view === 'source') return ledgerIssueResponse(200, { workOrder: ledgerIssueOrder(source) });
       const stored = repo ? await store.getWorkOrderIssueLink(repo, roomId, workOrderId) : null;
       if (!stored) {
         const current = await readSource();

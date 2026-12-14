@@ -265,6 +265,16 @@ test('Issue ledger persists scoped links and keeps verification and delivery evi
   privateIssue = true;
   assert.equal((await handleLedgerOrderIssue(orderRequest('room_a', 'wo_a'))).status, 404);
   assert.equal((await lookup(issue)).status, 404);
+  const countBeforeSource = githubCalls.length;
+  const sourceOnly = (roomId, workOrderId) => handleLedgerOrderIssue({
+    ...orderRequest(roomId, workOrderId), url: 'http://localhost/?view=source',
+  });
+  const sourceSnapshot = await sourceOnly('room_a', 'wo_a');
+  assert.equal(sourceSnapshot.status, 200);
+  assert.equal(sourceSnapshot.jsonBody.workOrder.acceptance.status, 'verified');
+  assert.equal(Object.hasOwn(sourceSnapshot.jsonBody, 'link'), false);
+  assert.equal((await sourceOnly('room_b', 'wo_b')).status, 404, 'Source detail still checks the revoked repository');
+  assert.equal(githubCalls.length, countBeforeSource, 'Source-only detail has no upstream dependency');
   privateIssue = false;
   t.mock.method(store, 'saveWorkOrderIssueLink', async () => { throw new Error('synthetic storage failure'); });
   const failed = await save('room_a', 'wo_a', issue, [12]);

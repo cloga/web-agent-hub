@@ -116,12 +116,32 @@
       }
     }
 
-    renderOrder(path, { repo, link, workOrder: order }) {
+    async openSource(order, focus = true) {
+      const path = `${endpoint}/${encodeURIComponent(order.roomId)}/${encodeURIComponent(order.workOrderId)}/github-issue`;
+      const token = this.begin(() => this.openSource(order, false), focus);
+      try {
+        const data = await this.api(`${path}?view=source`, { timeoutMs: 12000 });
+        if (token !== this.epoch) return;
+        if (data?.workOrder?.workOrderId !== order.workOrderId) throw new Error('Invalid work order response');
+        this.renderSource(data.workOrder);
+        this.panel.append(button('查看 Issue 关联', () => this.openOrder(order)));
+      } catch (error) {
+        if (token !== this.epoch) return;
+        this.frame();
+        this.panel.append(this.failure(error));
+      }
+    }
+
+    renderSource(order) {
       this.frame();
       this.panel.append(element('h4', order.title),
         element('p', `工单：${order.workOrderId}${order.roomTitle ? ` · ${order.roomTitle}` : ''}`),
         stage('执行', label(execution, order.execution?.status), '来源工单', '', order.execution?.observedAt),
         stage('验收', label(acceptance, order.acceptance?.status), '工单验收记录', '', order.acceptance?.observedAt));
+    }
+
+    renderOrder(path, { repo, link, workOrder: order }) {
+      this.renderSource(order);
       if (!repo) {
         this.panel.append(element('p', '此工单没有可用的 GitHub 仓库绑定。'));
         return;
@@ -214,7 +234,7 @@
           stage('执行', label(execution, order.execution?.status), '来源工单', '', order.execution?.observedAt),
           stage('验收', label(acceptance, order.acceptance?.status), '工单验收记录', '', order.acceptance?.observedAt));
         if (order.prNumbers.length) card.append(element('p', order.prNumbers.map((number) => `PR #${number}`).join('、')));
-        card.append(button('打开来源工单', () => this.openOrder(order)));
+        card.append(button('打开来源工单', () => this.openSource(order)));
         this.panel.append(card);
       }
       const prTitle = element('h4', `PR 与部署记录（${pullRequestPage?.total ?? pullRequests.length}）`);

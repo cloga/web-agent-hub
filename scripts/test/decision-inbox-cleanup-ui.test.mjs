@@ -48,8 +48,11 @@ test('Issue ledger links an order, finds two sources and shows independent evide
           });
           let legacyRoomRequests = 0;
           await page.route('**/api/sessions/team/**', (route) => { legacyRoomRequests++; return route.abort(); });
-          await page.route('**/api/super-master/work-orders/team/order-b/github-issue', async (route) => {
+          await page.route((url) => url.pathname === '/api/super-master/work-orders/team/order-b/github-issue', async (route) => {
             assert.equal(route.request().method(), 'GET');
+            if (new URL(route.request().url()).searchParams.get('view') === 'source') {
+              return route.fulfill({ json: { workOrder: workOrders[1] } });
+            }
             await route.fulfill({ json: { repo, link: { issue, prNumbers: [12] }, workOrder: workOrders[1] } });
           });
           const openLedger = async () => {
@@ -84,6 +87,7 @@ test('Issue ledger links an order, finds two sources and shows independent evide
           await panel.locator('article').filter({ hasText: 'Synthetic fix' }).getByRole('button', { name: '打开来源工单' }).click();
           await panel.getByText('工单：order-b', { exact: true }).waitFor();
           assert.ok((await panel.innerText()).includes('执行：受阻'));
+          await panel.getByRole('button', { name: '查看 Issue 关联' }).click();
           assert.equal(await panel.getByRole('link', { name: issue.key }).getAttribute('href'), issue.url);
           assert.equal(legacyRoomRequests, 0, 'Historical source navigation does not invoke liveness routes');
         } finally {
