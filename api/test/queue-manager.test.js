@@ -111,6 +111,21 @@ test('real snapshot helper preserves active draft and background-session collaps
   assert.deepEqual(state.queuedTurns.map((item) => item.id), ['new-other', 'one']);
 });
 
+test('real queue snapshots can only advance the matching Super Master runner', () => {
+  const state = { activeSessionId: 'other', queuedTurns: [],
+    sessions: [{ sessionId: 'sm', hostId: 'a', isSuperMaster: true, runnerEpoch: 2 },
+      { sessionId: 'single', hostId: 'a' }] };
+  const { applyQueueSnapshot } = actualFunctions(['applyQueueSnapshot'], { state });
+  const apply = (sessionId, hostId, runnerEpoch) => applyQueueSnapshot(
+    snapshot(sessionId, 1, [], { activeRunner: { hostId, runnerEpoch } }),
+  );
+  apply('sm', 'a', 3);
+  apply('sm', 'a', 2);
+  apply('sm', 'foreign', 4);
+  apply('single', 'a', 4);
+  assert.deepEqual(state.sessions.map((session) => session.runnerEpoch), [3, undefined]);
+});
+
 test('real enqueue helper retains composer on failure and never clears another session draft', async () => {
   let fail = true;
   let consume = 0;

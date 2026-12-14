@@ -5,7 +5,7 @@ const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
-const { isInteractiveSuperMasterSession } = require('./superMaster');
+const { isInteractiveSuperMasterSession, runnerEpoch } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 
 const MAX_QUEUE_ITEMS = 20;
@@ -24,6 +24,9 @@ const OUTBOX_RETRY_MAX_MS = 120000;
 const OUTBOX_MAX_ATTEMPTS = 8;
 const PRE_START_MAX_AUTO_RETRIES = 2;
 const PRE_START_RETRY_DELAYS_MS = Object.freeze([5000, 15000]);
+const NATIVE_CONTEXT_RETRY_LIMIT = 1;
+const NATIVE_CONTEXT_RECOVERY_NOTICE = '上下文自动恢复未成功。请选择「继续刚才那条」重新建立上下文，或跳过该回合。';
+const FRESH_PAGE_CONTEXT_NOTICE = '原回合的页面上下文无法恢复。请跳过该回合，并带当前页面上下文重新提交。';
 const RESUME_INTERRUPTED_PREFIX = '【续跑提示】上一回合在执行中途中断。请先核查已完成的工单、文件改动或外部操作，避免重复副作用，再继续完成未完部分：\n\n';
 
 function isInteractiveHumanSession(session) {
@@ -44,6 +47,16 @@ function findOriginalUserMessage(messages, sourceTurnId, turnId) {
     if (byTurn) return byTurn;
   }
   return null;
+}
+
+function isNativeReplaySource(message) {
+  return message?.role === 'user' && !message.hidden && !message.superMasterVerificationMeta;
+}
+
+function needsFreshPageContext(session, receipt, active) {
+  return isInteractiveSuperMasterSession(session) && receipt.role === 'system' && receipt.status === 'failed'
+    && receipt.zeroSideEffect === true && (receipt.failurePhase === 'native_context' && active?.pageContextFree !== true
+      || receipt.failurePhase === 'pre_start' && active?.pageContextFree === false);
 }
 
 function buildRecoveredQueueItem(userMsg, {
@@ -114,6 +127,7 @@ function queueSnapshot(session) {
     queueCollapsed: Boolean(session.queueCollapsed),
     queueError: session.queueError || '',
     queuePaused: session.queuePaused || null,
+    ...(isInteractiveSuperMasterSession(session) && session.activeRunner ? { activeRunner: session.activeRunner } : {}),
   };
 }
 
@@ -167,6 +181,7 @@ function createQueueService({
   publish,
   publishPressure,
   resolveMember,
+  prepareNativeCheckpoint,
   outboxRetryBaseMs = OUTBOX_RETRY_BASE_MS,
   outboxRetryMaxMs = OUTBOX_RETRY_MAX_MS,
   outboxMaxAttempts = OUTBOX_MAX_ATTEMPTS,
@@ -233,7 +248,8 @@ function createQueueService({
         if (method === 'DELETE') {
           if (lock && !ownsLock) throw new QueueError(409, 'Queue is being edited in another window.');
           if (preparing) throw new QueueError(409, 'A queued message is being dispatched.');
-          patch = { queuedTurns: [], queueCollapsed: false, queueEditLock: null, queueDispatch: null, queueError: '', queuePaused: null };
+          patch = { queuedTurns: queue.filter((item) => item.nativeReplayMessageId),
+            queueCollapsed: false, queueEditLock: null, queueDispatch: null, queueError: '', queuePaused: null };
         } else if (method === 'PATCH' && typeof body.queueCollapsed === 'boolean') {
           patch = { queueCollapsed: body.queueCollapsed };
         } else {
@@ -241,6 +257,9 @@ function createQueueService({
         }
       } else {
         if (index < 0) throw new QueueError(404, 'Queued message not found.');
+        if (queue[index].nativeReplayMessageId) {
+          throw new QueueError(409, '正在恢复刚才的消息，不能编辑、移除或越过该消息。');
+        }
         if (preparing && (latest.queueDispatch.itemId === itemId || body.editLock || body.targetIndex !== undefined)) {
           throw new QueueError(409, 'Queued message is being dispatched.');
         }
@@ -278,6 +297,9 @@ function createQueueService({
             if (lock && !ownsLock) throw new QueueError(409, 'Queue is being edited in another window.');
             if (!Number.isInteger(body.targetIndex) || body.targetIndex < 0 || body.targetIndex >= queue.length) {
               throw new QueueError(400, 'Queue targetIndex is out of range.');
+            }
+            if (queue[body.targetIndex].nativeReplayMessageId) {
+              throw new QueueError(409, '正在恢复刚才的消息，不能越过该消息。');
             }
             queue.splice(body.targetIndex, 0, queue.splice(index, 1)[0]);
             patch.queuedTurns = queue;
@@ -528,7 +550,9 @@ function createQueueService({
       const previous = latest.queueDispatch;
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
-      if (liveEditLock(latest, now)) return { abort: true };
+      const replay = latest.queuedTurns?.[0]?.nativeReplayMessageId;
+      if (replay && steerItemId) throw new QueueError(409, '正在恢复刚才的消息，请稍后插队。');
+      if (!replay && liveEditLock(latest, now)) return { abort: true };
       if (!previous && !steerItemId && latest.queuePaused) return { abort: true };
       if (!previous && ((!steerItemId && hasActiveTurns(latest))
         || (latest.queueOutbox || []).length)) return { abort: true };
@@ -584,6 +608,8 @@ function createQueueService({
     };
     const { session, result } = await store.mutateSession(sessionId, (latest) =>
       latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS
+        || (isInteractiveSuperMasterSession(latest)
+          && (latest.queuedTurns || []).some((item) => item.nativeReplayMessageId))
         ? { abort: true } : { patch: { queueDispatch: reservation }, result: true });
     if (!result) {
       await store.deleteQueueOutbox(sessionId, inputOutboxId);
@@ -608,6 +634,8 @@ function createQueueService({
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
           messageCreatedAt: claim.reservation.createdAt,
+          ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
+            ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.item.createdAt && !claim.reservation.inputOutboxId ? { queuedAt: claim.item.createdAt } : {}),
           ...(session.isSuperMaster ? {
             afterPreparation: async (response) => {
@@ -658,18 +686,25 @@ function createQueueService({
         for (const entry of envelopes) active[entry.turnId] = {
           hostId: entry.hostId,
           createdAt: active[entry.turnId]?.createdAt || nowIso,
-          ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' ? { interactivePressure: true } : {}),
+          ...(entry.envelope.payload?.turnProfile === 'super_master_interactive'
+            ? { interactivePressure: true, pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
           ...(claim.reservation.memberId ? { memberId: String(claim.reservation.memberId).slice(0, 80) } : {}),
           ...(Number.isInteger(Number(claim.reservation.autoRetryCount)) && Number(claim.reservation.autoRetryCount) > 0
             ? { autoRetryCount: Number(claim.reservation.autoRetryCount) } : {}),
           ...(claim.reservation.sourceTurnId ? { sourceTurnId: sanitizeId(claim.reservation.sourceTurnId) } : {}),
+          ...(!claim.reservation.inputOutboxId && claim.item.nativeContextRetries
+            ? { nativeContextRetries: claim.item.nativeContextRetries } : {}),
+          ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
+            ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
           ...(claim.reservation.deliveryMode === 'steer' ? { parentTurnIds: parents } : {}),
         };
         return {
           patch: queuePatch(latest, {
             queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
-            queueDispatch: null, queueEditLock: null, queueError: '',
+            queueDispatch: null,
+            queueEditLock: !claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId ? liveEditLock(latest) : null,
+            queueError: '',
             queueActiveTurns: active,
             queueOutbox: [...(latest.queueOutbox || []), ...envelopes.map(({ hostId, turnId }) => ({
               outboxId: claim.reservation.outboxId, turnId, hostId, itemId: claim.item.id,
@@ -724,7 +759,82 @@ function createQueueService({
     }
   }
 
-  function buildFailureRecoveryPlan(latest, {
+  async function recoverNativeContext(session, turnId, hostId) {
+    const sessionId = session.sessionId;
+    const epoch = runnerEpoch(session);
+    const { session: updated, result } = await store.mutateSession(sessionId, async (latest) => {
+      const active = latest.superMasterActiveTurns?.[turnId];
+      const queuedActive = latest.queueActiveTurns?.[turnId];
+      if (!isInteractiveSuperMasterSession(latest) || latest.hostId !== hostId
+        || !session.superMasterLease || latest.superMasterLease?.token !== session.superMasterLease.token
+        || latest.superMasterLease.expiresAt <= Date.now() || runnerEpoch(latest) !== epoch
+        || active?.hostId !== hostId || active.runnerEpoch !== epoch || !active.sourceMessageId
+        || queuedActive?.hostId !== hostId || queuedActive.cancelRequestedAt
+        || queuedActive.pageContextFree !== true
+        || (queuedActive.nativeContextRetries || 0) >= NATIVE_CONTEXT_RETRY_LIMIT
+        || latest.queuePaused) return { abort: true };
+      const source = await store.getMessage(sessionId, active.sourceMessageId);
+      if (!isNativeReplaySource(source)) return { abort: true };
+      const member = await resolveMember(queuedActive.memberId || latest.memberId, latest);
+      if (!member || member.memberId !== latest.memberId) return { abort: true };
+      const transition = await prepareNativeCheckpoint(latest, member, turnId);
+      if (!transition) return { abort: true };
+
+      const smActive = { ...latest.superMasterActiveTurns };
+      const queueActive = { ...latest.queueActiveTurns };
+      delete smActive[turnId];
+      delete queueActive[turnId];
+      const outbox = latest.queueOutbox || [];
+      const completedOutbox = outbox.find((entry) => entry.turnId === turnId && entry.hostId === hostId);
+      const retryItem = buildRecoveredQueueItem(source, {
+        id: `q_native_${crypto.randomUUID()}`, sessionId, createdBy: member.memberId,
+        nowIso: new Date().toISOString(),
+        extra: {
+          nativeContextRetries: (queuedActive.nativeContextRetries || 0) + 1,
+          nativeReplayMessageId: source.messageId,
+          sourceTurnId: source.turnId,
+          ...(queuedActive.autoRetryCount ? { autoRetryCount: queuedActive.autoRetryCount } : {}),
+          ...(active.reasoning?.isOneTurnOverride ? { reasoningEffort: active.reasoning.selectedMode } : {}),
+        },
+      });
+      // Retire the rejected turn, rotate the epoch and insert its replay in the
+      // same CAS so a concurrent drain cannot overtake the original prompt.
+      try {
+        return {
+          patch: queuePatch(latest, {
+            ...transition,
+            superMasterActiveTurns: smActive,
+            queueActiveTurns: queueActive,
+            queueOutbox: outbox.filter((entry) => entry !== completedOutbox),
+            superMasterCompletedTurns: Object.fromEntries([...Object.entries(latest.superMasterCompletedTurns || {}),
+              [turnId, { hostId, epoch: latest.superMasterHostEpoch || 0, runnerEpoch: epoch, nativeContextReplayed: true }],
+            ].slice(-50)),
+            queuedTurns: [retryItem, ...(latest.queuedTurns || [])],
+            queuePaused: null,
+            queueError: '',
+          }),
+          result: { completedOutboxId: completedOutbox?.outboxId },
+        };
+      } catch (error) {
+        if (!(error instanceof QueueError) || error.status !== 413) throw error;
+        console.warn('[session.queue] Native context replay exceeds queue storage budget.', sessionId, turnId);
+        return { abort: true };
+      }
+    });
+    return result ? { session: updated, ...result } : null;
+  }
+
+  async function continueNativeContextReplay(sessionId, completedOutboxId) {
+    try {
+      if (completedOutboxId) await cleanupOutboxes(sessionId, { completedOutboxIds: [completedOutboxId] });
+      await broadcast(await store.getSession(sessionId));
+    } catch (error) {
+      console.warn('[session.queue] Native context replay queue notification or cleanup failed.', sessionId, error.message);
+    }
+    await drain(sessionId);
+  }
+
+  async function buildFailureRecoveryPlan(latest, {
     safeTurnId,
     receipt,
     activeTurn = null,
@@ -741,12 +851,15 @@ function createQueueService({
 
     const effectiveActiveTurn = latest.queueActiveTurns?.[safeTurnId] || activeTurn || null;
     const sourceTurnId = sanitizeId(effectiveActiveTurn?.sourceTurnId) || safeTurnId;
-    const originalUserMsg = findOriginalUserMessage(messages, sourceTurnId, safeTurnId);
+    const sourceMessageId = effectiveActiveTurn?.nativeReplayMessageId;
+    const originalUserMsg = (sourceMessageId && await store.getMessage(latest.sessionId, sourceMessageId))
+      || findOriginalUserMessage(messages, sourceTurnId, safeTurnId);
     const nowIso = new Date(now).toISOString();
     const isPreStartZero = receipt.failurePhase === 'pre_start' && receipt.zeroSideEffect === true;
+    const requireNewPage = needsFreshPageContext(latest, receipt, effectiveActiveTurn);
     const prevAutoRetryCount = Math.max(0, Number(effectiveActiveTurn?.autoRetryCount || 0));
 
-    if (isPreStartZero && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
+    if (isPreStartZero && !requireNewPage && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
       const queue = [...(latest.queuedTurns || [])];
       if (queue.some((item) => item.retryOfTurnId === safeTurnId)) return null;
       const nextRetry = prevAutoRetryCount + 1;
@@ -767,6 +880,8 @@ function createQueueService({
           retryOfTurnId: safeTurnId,
           notBeforeAt,
           ...(requireSettleConfirm ? { awaitingSettleConfirm: true } : {}),
+          ...(effectiveActiveTurn?.nativeContextRetries ? { nativeContextRetries: effectiveActiveTurn.nativeContextRetries } : {}),
+          ...(sourceMessageId ? { nativeReplayMessageId: sourceMessageId } : {}),
         },
       });
       const recoveryMeta = {
@@ -818,14 +933,18 @@ function createQueueService({
     const zeroSideEffect = Boolean((isPreStartZero && reason === 'pre_start_retries_exhausted')
       || (reason === 'native_context' && receipt.zeroSideEffect === true));
     const errorSummary = String(receipt.error || receipt.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-    const hasQueued = (latest.queuedTurns || []).length > 0;
-    const paused = hasQueued ? {
+    const canResume = Boolean(originalUserMsg && !requireNewPage);
+    const shouldPause = (latest.queuedTurns || []).length > 0
+      || ((reason === 'native_context' || requireNewPage) && zeroSideEffect && isInteractiveSuperMasterSession(latest)
+        && isNativeReplaySource(originalUserMsg));
+    const paused = shouldPause ? {
       reason,
       interruptedTurnId: safeTurnId,
       sourceTurnId,
       sourceMessageId: originalUserMsg?.messageId || '',
       failurePhase,
       zeroSideEffect,
+      ...(requireNewPage ? { canResume: false } : {}),
       autoRetryCount: prevAutoRetryCount,
       pausedAt: nowIso,
       errorSummary,
@@ -838,7 +957,7 @@ function createQueueService({
       failurePhase,
       zeroSideEffect,
       autoRetryCount: prevAutoRetryCount,
-      canResume: Boolean(originalUserMsg),
+      canResume,
       paused: Boolean(paused),
       pausedAt: nowIso,
     };
@@ -907,7 +1026,7 @@ function createQueueService({
       failurePhase,
       zeroSideEffect,
       autoRetryCount,
-      canResume: Boolean(originalUserMsg),
+      canResume: paused?.canResume !== false && Boolean(originalUserMsg),
       paused: Boolean(paused),
       pausedAt: paused?.pausedAt || receipt.createdAt || new Date(now).toISOString(),
     };
@@ -925,7 +1044,7 @@ function createQueueService({
     const messages = wantsRecovery ? await store.listMessages(sessionId, 500) : [];
     const retryItemId = wantsRecovery ? `q_retry_${crypto.randomBytes(10).toString('hex')}` : '';
 
-    const result = await store.mutateSession(sessionId, (latest) => {
+    const result = await store.mutateSession(sessionId, async (latest) => {
       const active = { ...(latest.queueActiveTurns || {}) };
       const parentTurnId = turnIds[0];
       const parentIsActiveForHost = active[parentTurnId]?.hostId === hostId;
@@ -949,7 +1068,7 @@ function createQueueService({
       const outbox = (latest.queueOutbox || []).filter((entry) => entry.hostId !== hostId || !completed.has(entry.turnId));
       const settledChanged = changed || outbox.length !== (latest.queueOutbox || []).length;
       const basePatch = settledChanged ? { queueActiveTurns: active, queueOutbox: outbox } : {};
-      const recoveryPlan = wantsRecovery ? buildFailureRecoveryPlan(latest, {
+      const recoveryPlan = wantsRecovery ? await buildFailureRecoveryPlan(latest, {
         safeTurnId: recoveryTurnId,
         receipt: failureRecovery.receipt,
         activeTurn: recoveryActiveTurn,
@@ -1058,8 +1177,8 @@ function createQueueService({
     if (!isInteractiveHumanSession(current)) return null;
     const messages = await store.listMessages(sessionId, 500);
     const retryItemId = `q_retry_${crypto.randomBytes(10).toString('hex')}`;
-    const { session: updated, result: applied } = await store.mutateSession(sessionId, (latest) => {
-      const plan = buildFailureRecoveryPlan(latest, {
+    const { session: updated, result: applied } = await store.mutateSession(sessionId, async (latest) => {
+      const plan = await buildFailureRecoveryPlan(latest, {
         safeTurnId,
         receipt,
         activeTurn,
@@ -1149,10 +1268,12 @@ function createQueueService({
       ? paused
       : (failedReceipt?.recoveryMeta || failedReceipt || null);
     const sourceTurnId = sanitizeId(meta?.sourceTurnId) || targetTurnId;
-    const originalUserMsg = findOriginalUserMessage(messages, sourceTurnId, targetTurnId);
-    if (!originalUserMsg) {
+    const originalUserMsg = (meta?.sourceMessageId && await store.getMessage(sessionId, meta.sourceMessageId))
+      || findOriginalUserMessage(messages, sourceTurnId, targetTurnId);
+    if (originalUserMsg?.role !== 'user') {
       throw new QueueError(404, 'Original interrupted user message not found.');
     }
+    if (meta?.canResume === false) throw new QueueError(409, FRESH_PAGE_CONTEXT_NOTICE);
     const isZeroSideEffect = Boolean(
       meta && meta.zeroSideEffect === true
       && (['pre_start', 'native_context'].includes(meta.failurePhase) || meta.reason === 'pre_start_retries_exhausted'),
@@ -1171,13 +1292,14 @@ function createQueueService({
         recoverOfTurnId: targetTurnId,
       },
     });
-    const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
+    const { session: updated, result: changed } = await store.mutateSession(sessionId, async (latest) => {
       const latestPausedTurnId = sanitizeId(latest.queuePaused?.interruptedTurnId);
       if (latest.queuePaused && latestPausedTurnId !== targetTurnId) {
         return { abort: true };
       }
       const recovered = Array.isArray(latest.queueRecoveredTurns) ? latest.queueRecoveredTurns : [];
       const queue = [...(latest.queuedTurns || [])];
+      if (latest.queuePaused?.canResume === false) throw new QueueError(409, FRESH_PAGE_CONTEXT_NOTICE);
       const alreadyQueued = queue.some((item) => item.recoverOfTurnId === targetTurnId);
       const alreadyRecovered = recovered.includes(targetTurnId);
       const pausedForTarget = Boolean(latest.queuePaused && latestPausedTurnId === targetTurnId);
@@ -1191,9 +1313,23 @@ function createQueueService({
           result: true,
         };
       }
-      queue.unshift(resumeItem);
+      if (queue[0]?.nativeReplayMessageId) throw new QueueError(409, '正在恢复刚才的消息，请稍后重试。');
+      let transition = null;
+      if (isInteractiveSuperMasterSession(latest)
+        && (latest.nativeContextNeedsCheckpoint || meta?.failurePhase === 'native_context' || meta?.reason === 'native_context')) {
+        if (latest.memberId !== member.memberId) throw new QueueError(403, 'Only the Super Master owner may recover this session.');
+        if (latest.superMasterLease?.expiresAt > Date.now()) {
+          throw new QueueError(409, '当前上下文正在变更，请刷新后重试。');
+        }
+        transition = await prepareNativeCheckpoint(latest, member);
+        if (!transition) throw new QueueError(409, '暂时无法安全重建上下文，请等待运行中的回合完成后重试。');
+      }
+      queue.unshift(transition && isZeroSideEffect ? {
+        ...resumeItem, nativeReplayMessageId: originalUserMsg.messageId, nativeContextRetries: NATIVE_CONTEXT_RETRY_LIMIT,
+      } : resumeItem);
       return {
         patch: queuePatch(latest, {
+          ...transition,
           queuedTurns: queue,
           ...(pausedForTarget ? { queuePaused: null } : {}),
           queueError: '',
@@ -1213,6 +1349,8 @@ function createQueueService({
     drain,
     submitImmediate,
     settle,
+    recoverNativeContext,
+    continueNativeContextReplay,
     flushOutbox,
     cleanupOutboxes,
     denyPending,
@@ -1242,5 +1380,9 @@ module.exports = {
   OUTBOX_MAX_ATTEMPTS,
   PRE_START_MAX_AUTO_RETRIES,
   PRE_START_RETRY_DELAYS_MS,
+  NATIVE_CONTEXT_RECOVERY_NOTICE,
+  FRESH_PAGE_CONTEXT_NOTICE,
+  needsFreshPageContext,
+  isNativeReplaySource,
   RESUME_INTERRUPTED_PREFIX,
 };

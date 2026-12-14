@@ -21,7 +21,8 @@ const {
   handleListMessages, handleStopSession,
   triggerSuperMasterWorkOrderVerification,
 } = require('../src/functions/sessions');
-const { loadSuperMasterActiveWorkOrders } = require('../src/lib/superMasterSessions');
+const { loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery } = require('../src/lib/superMasterSessions');
+const { handleSessionQueue } = require('../src/functions/sessionQueue');
 
 const req = (body = {}, headers = {}, params = {}) => ({ headers, params, json: async () => body });
 const msg = (messageId, role, content, turnId = messageId) => ({ messageId, role, content, turnId });
@@ -325,25 +326,192 @@ test('native context passes the old pressure boundary, preserves the transcript,
   assert.match(JSON.stringify(compacted.jsonBody.session.compactCheckpoint), /Keep this unanswered message/);
 });
 
-test('native context loss rotates at the next idle turn without redispatching the failed turn', async (t) => {
-  const { store, submit, reply, sent } = await fixture(t);
+const nativeContextLoss = { role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true };
+
+test('native context loss checkpoints and silently replays once ahead of the FIFO queue', async (t) => {
+  const { store, submit, reply, sent, headers } = await fixture(t);
   const initial = await submit('Start the runner');
   await reply(initial.jsonBody.turnId, 'a', 'Ready', 'sm', {
     nativeContext: true, externalSessionId: 'native-session',
   });
   const lost = await submit('Recover this instruction');
-  const failure = await reply(lost.jsonBody.turnId, 'a', 'Could not resume', 'sm', {
-    role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true,
+  for (const [i, prompt] of ['After the retry', 'Last in queue'].entries()) {
+    const queued = await handleSubmitTurn(req({ prompt, deliveryMode: 'queue', clientItemId: `tail_${i}` }, headers, { sessionId: 'sm' }));
+    assert.ok(queued.status < 300);
+  }
+  const fail = () => reply(lost.jsonBody.turnId, 'a', 'Could not resume', 'sm', nativeContextLoss);
+  const receipts = await Promise.all([fail(), fail()]);
+  assert.ok(receipts.every((receipt) => receipt.status === 201 && receipt.jsonBody.nativeContextReplayed));
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  assert.equal(starts().length, 3);
+  const replay = starts().at(-1);
+  assert.notEqual(replay.turnId, lost.jsonBody.turnId);
+  assert.equal(replay.payload.runnerEpoch, 2);
+  assert.equal(replay.payload.nativeContextSessionId, undefined);
+  assert.equal(replay.payload.sourceMessageId, lost.jsonBody.message.messageId);
+  assert.match(replay.payload.prompt, /Recover this instruction/);
+  const current = await store.getSession('sm');
+  assert.equal(current.nativeContextSessionId, '');
+  assert.equal(current.nativeContextNeedsCheckpoint, false);
+  assert.equal(current.queuePaused, null);
+  assert.ok(sent.some((event) => event.type === 'session.queue.updated' && event.payload.activeRunner?.runnerEpoch === 2));
+  assert.match(JSON.stringify(current.compactCheckpoint), /Recover this instruction/);
+  assert.deepEqual(current.queuedTurns.map((item) => item.prompt), ['After the retry', 'Last in queue']);
+  const history = await store.listMessages('sm');
+  assert.equal(history.filter((message) => message.role === 'user' && message.content === 'Recover this instruction').length, 1);
+  assert.equal(history.some((message) => message.status === 'failed'), false);
+  const completed = await reply(replay.turnId, 'a', 'Replayed successfully', 'sm', {
+    nativeContext: true, externalSessionId: 'fresh-native-session',
   });
+  assert.equal(completed.jsonBody.message.replyToTurnId, lost.jsonBody.turnId);
+  assert.match(starts().at(-1).payload.prompt, /After the retry/);
+  await reply(starts().at(-1).turnId, 'a', 'Queue item completed', 'sm', { nativeContext: true, externalSessionId: 'fresh-native-session' });
+  assert.match(starts().at(-1).payload.prompt, /Last in queue/);
+});
+
+test('native context retry exhaustion pauses in Chinese and manual recover checkpoints before replay', async (t) => {
+  const { store, submit, reply, sent, headers } = await fixture(t);
+  const lost = await submit('Try only once automatically');
+  await reply(lost.jsonBody.turnId, 'a', 'Could not resume', 'sm', nativeContextLoss);
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  assert.equal(starts().length, 2);
+  const replay = starts().at(-1);
+  const failure = await reply(replay.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
   assert.equal(failure.status, 201);
-  assert.equal((await store.getMessage('sm', failure.jsonBody.message.messageId)).recoveryMeta.reason, 'native_context');
-  assert.equal((await store.getSession('sm')).queuedTurns?.length || 0, 0);
-  await submit('Next instruction');
+  assert.match(failure.jsonBody.message.content, /上下文.*继续刚才那条/);
+  assert.equal(starts().length, 2);
+  const paused = await store.getSession('sm');
+  assert.equal(paused.runnerEpoch, 2);
+  assert.equal(paused.queuePaused.interruptedTurnId, replay.turnId);
+  assert.equal(paused.nativeContextNeedsCheckpoint, true);
+  const recovered = await handleSessionQueue(req({ action: 'resume_interrupted', turnId: replay.turnId }, headers, { sessionId: 'sm' }),
+    { operation: 'RECOVER' });
+  assert.equal(recovered.status, 200);
+  assert.equal(starts().length, 3);
+  assert.equal(starts().at(-1).payload.runnerEpoch, 3);
+  assert.equal(starts().at(-1).payload.nativeContextNeedsCheckpoint, undefined);
+  assert.equal(starts().at(-1).payload.sourceMessageId, lost.jsonBody.message.messageId);
+  assert.equal((await store.getSession('sm')).queuePaused, null);
+});
+
+test('native context replay stays ahead of a waiting message with an edit lease', async (t) => {
+  const { store, submit, reply, sent, headers } = await fixture(t);
+  const lost = await submit('This prompt must not be changed');
+  await handleSubmitTurn(req({ prompt: 'Waiting', deliveryMode: 'queue', clientItemId: 'waiting' }, headers, { sessionId: 'sm' }));
+  const [waiting] = (await store.getSession('sm')).queuedTurns;
+  const edit = (itemId, body) => handleSessionQueue(req(body, headers, { sessionId: 'sm', itemId }), { operation: 'PATCH' });
+  assert.equal((await edit(waiting.id, { editLock: 'acquire', lockToken: 'waiting-edit' })).status, 200);
+  const ack = store.ackPendingTurn.bind(store);
+  let markCommitted;
+  let releaseAck;
+  const committed = new Promise((resolve) => { markCommitted = resolve; });
+  const ackGate = new Promise((resolve) => { releaseAck = resolve; });
+  store.ackPendingTurn = async (hostId, turnId) => {
+    if (turnId === lost.jsonBody.turnId) {
+      markCommitted();
+      await ackGate;
+    }
+    return ack(hostId, turnId);
+  };
+  const recovery = reply(lost.jsonBody.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  await Promise.race([committed, recovery]);
+  try {
+    const [replay] = (await store.getSession('sm')).queuedTurns;
+    assert.notEqual(replay.id, waiting.id);
+    assert.equal((await edit(replay.id, { prompt: 'Do not dispatch this edit' })).status, 409);
+    assert.equal((await edit(waiting.id, { targetIndex: 0, lockToken: 'waiting-edit' })).status, 409);
+  } finally {
+    releaseAck();
+    await recovery;
+  }
   const starts = sent.filter((event) => event.type === 'turn.start');
-  assert.equal(starts.length, 3);
-  assert.equal(starts.at(-1).payload.runnerEpoch, 2);
-  assert.equal(starts.at(-1).payload.nativeContextSessionId, undefined);
-  assert.match(starts.at(-1).payload.prompt, /Recover this instruction/);
+  assert.equal(starts.length, 2);
+  assert.match(starts.at(-1).payload.prompt, /This prompt must not be changed/);
+  const updated = await store.getSession('sm');
+  assert.deepEqual(updated.queuedTurns.map((item) => item.id), [waiting.id]);
+  assert.equal(updated.queueEditLock.itemId, waiting.id);
+});
+
+test('native context never replays without the execution-only page snapshot', async (t) => {
+  const { store, reply, sent, headers } = await fixture(t);
+  const submitted = await handleSubmitTurn(req({ prompt: 'Summarize this page', pageContext: { title: 'Transient snapshot' } },
+    headers, { sessionId: 'sm' }));
+  const { turnId } = submitted.jsonBody;
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  assert.match(starts()[0].payload.prompt, /Transient snapshot/);
+  await store.ackPendingTurn('a', turnId);
+  const failure = await reply(turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  assert.equal(failure.jsonBody.nativeContextReplayed, undefined);
+  assert.match(failure.jsonBody.message.content, /页面上下文.*重新提交/);
+  assert.equal((await store.getSession('sm')).queuePaused.canResume, false);
+  const recovered = await handleSessionQueue(req({ action: 'resume_interrupted', turnId }, headers, { sessionId: 'sm' }),
+    { operation: 'RECOVER' });
+  assert.equal(recovered.status, 409);
+  const skipped = await handleSessionQueue(req({ action: 'skip_and_continue', turnId }, headers, { sessionId: 'sm' }),
+    { operation: 'RECOVER' });
+  assert.equal(skipped.status, 200);
+  assert.equal((await handleSessionQueue(req({ action: 'resume_interrupted', turnId }, headers, { sessionId: 'sm' }),
+    { operation: 'RECOVER' })).status, 409);
+  assert.equal(starts().length, 1);
+  assert.equal(JSON.stringify(await store.listMessages('sm')).includes('Transient snapshot'), false);
+});
+
+test('native context recovery does not replay a possibly side-effecting or mid-turn failure', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  for (const extra of [{ ...nativeContextLoss, zeroSideEffect: false }, { ...nativeContextLoss, failurePhase: 'mid_turn' }]) {
+    const turn = await submit('Do not silently replay');
+    const count = sent.filter((event) => event.type === 'turn.start').length;
+    const receipt = await reply(turn.jsonBody.turnId, 'a', 'A real error', 'sm', extra);
+    assert.equal(receipt.status, 201);
+    assert.equal(receipt.jsonBody.nativeContextReplayed, undefined);
+    assert.equal((await store.getSession('sm')).runnerEpoch, 1 + Number(extra.failurePhase === 'mid_turn'));
+    assert.equal(sent.filter((event) => event.type === 'turn.start').length, count);
+  }
+});
+
+test('native context recovery does not rotate away another dispatched Super Master turn', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  const rejected = await submit('First concurrently submitted message');
+  const other = await submit('Independent in-flight message');
+  const failure = await reply(rejected.jsonBody.turnId, 'a', 'Could not resume', 'sm', nativeContextLoss);
+  assert.equal(failure.status, 201);
+  assert.equal(failure.jsonBody.nativeContextReplayed, undefined);
+  const current = await store.getSession('sm');
+  assert.equal(current.runnerEpoch, 1);
+  assert.ok(current.superMasterActiveTurns[other.jsonBody.turnId]);
+  assert.ok(current.queueActiveTurns[other.jsonBody.turnId]);
+  assert.equal(sent.filter((event) => event.type === 'turn.start').length, 2);
+  assert.equal((await reply(other.jsonBody.turnId, 'a', 'Independent result')).status, 201);
+});
+
+test('native context rejection of a hidden follow-up does not offer a human replay', async (t) => {
+  const { store, reply, sent } = await fixture(t);
+  const turnId = 't_hidden_followup';
+  const source = await store.appendMessage('sm', { turnId, role: 'system', hidden: true, content: 'Internal wake' });
+  await recordSuperMasterDelivery(store, await store.getSession('sm'), source, turnId, 'queue', { registerQueueActive: true });
+  const result = await reply(turnId, 'a', 'Internal checkpoint required', 'sm', nativeContextLoss);
+  assert.equal(result.status, 201);
+  assert.equal(result.jsonBody.nativeContextReplayed, undefined);
+  assert.equal(result.jsonBody.message.content, 'Internal checkpoint required');
+  assert.equal(Boolean((await store.getSession('sm')).queuePaused), false);
+  assert.equal(sent.some((event) => event.type === 'turn.start'), false);
+});
+
+test('native context proof survives a zero-effect pre-start rejection but fails closed on a different SDK ID', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  const initial = await submit('Establish a native binding');
+  await reply(initial.jsonBody.turnId, 'a', 'Ready', 'sm', { nativeContext: true, externalSessionId: 'native-session' });
+  const preStart = await submit('Temporary preflight error');
+  await reply(preStart.jsonBody.turnId, 'a', 'Not started', 'sm', { ...nativeContextLoss, failurePhase: 'pre_start' });
+  const unchanged = await store.getSession('sm');
+  assert.equal(unchanged.nativeContextSessionId, 'native-session');
+  assert.notEqual(unchanged.nativeContextNeedsCheckpoint, true);
+  const next = await submit('Existing context still usable');
+  assert.equal(sent.filter((event) => event.type === 'turn.start').at(-1).payload.nativeContextSessionId, 'native-session');
+  await reply(next.jsonBody.turnId, 'a', 'Different session', 'sm', { nativeContext: true, externalSessionId: 'forked-session' });
+  const rejected = await store.getSession('sm');
+  assert.equal(rejected.nativeContextSessionId, '');
+  assert.equal(rejected.nativeContextNeedsCheckpoint, true);
 });
 
 test('native context retains a separate hub safety ceiling', () => {

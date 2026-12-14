@@ -206,6 +206,21 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs) {
       check(!doc.getElementById('question-banner').classList.contains('hidden'), 'assistant question card');
       f.state.pendingQuestion = null;
       f.renderQuestion();
+      const drawer = doc.querySelector('.sidebar');
+      const waitForDrawer = async (open, width) => {
+        const label = 'drawer ' + (open ? 'opens' : 'closes') + ' at ' + width;
+        check(drawer.classList.contains('open') === open, label + ': toggle state');
+        const reachedEdge = () => {
+          const { left, right } = drawer.getBoundingClientRect();
+          return open ? Math.abs(left) <= 1 : right <= 1;
+        };
+        // The CSS transition can start on a later frame than the click.
+        const deadline = win.performance.now() + 1000;
+        while (!reachedEdge() && win.performance.now() < deadline) {
+          await new Promise((resolve) => win.setTimeout(resolve, 16));
+        }
+        check(reachedEdge(), label + ': ' + drawer.getBoundingClientRect().left);
+      };
       for (const width of [360, 390, 1280]) {
         frame.style.width = width + 'px';
         await new Promise((resolve) => win.requestAnimationFrame(() => win.requestAnimationFrame(resolve)));
@@ -246,9 +261,9 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs) {
           }
         }
         doc.getElementById('menu-btn').click();
-        await new Promise((resolve) => win.setTimeout(resolve, 220));
-        check(doc.querySelector('.sidebar').getBoundingClientRect().left >= -1, 'drawer opens at ' + width);
+        await waitForDrawer(true, width);
         doc.getElementById('sidebar-close-btn').click();
+        await waitForDrawer(false, width);
       }
       f.state.streamingTurnId = null;
       await f.createNewSession();

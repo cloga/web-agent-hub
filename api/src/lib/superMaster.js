@@ -74,7 +74,7 @@ function superMasterConversation(messages) {
 function unfinishedSuperMasterMessages(messages) {
   const conversation = superMasterConversation(messages);
   const answered = new Set(conversation.filter((m) => m.role === 'assistant' && m.status !== 'failed')
-    .flatMap((m) => [m.turnId, ...(m.steeredTurnIds || [])]).filter(Boolean));
+    .flatMap((m) => [m.turnId, m.replyToTurnId, ...(m.steeredTurnIds || [])]).filter(Boolean));
   return conversation.filter((m, index) => m.role === 'user' && (m.turnId
     ? !answered.has(m.turnId)
     : !conversation.slice(index + 1).some((reply) => reply.role === 'assistant' && reply.status !== 'failed')));

@@ -9835,10 +9835,23 @@
     });
   }
 
+  function isOlderRunnerSnapshot(record, current) {
+    return current?.isSuperMaster && Number(record.runnerEpoch || 1) < Number(current.runnerEpoch || 1);
+  }
+
+  function mergeSessionList(incoming) {
+    const currentById = new Map(state.sessions.map((session) => [session.sessionId, session]));
+    return incoming.map((session) => {
+      const current = currentById.get(session.sessionId);
+      return isOlderRunnerSnapshot(session, current) ? current : session;
+    });
+  }
+
   function rememberSuperMasterTransition(session, previousSession) {
     for (const record of [previousSession, session].filter(Boolean)) {
       const index = state.sessions.findIndex((s) => s.sessionId === record.sessionId);
       const current = index >= 0 ? state.sessions[index] : null;
+      if (isOlderRunnerSnapshot(record, current)) continue;
       if (current && current.hostId !== record.hostId) {
         const stream = state.sessionStreams.get(record.sessionId);
         if (stream && !record.superMasterActiveTurns?.[stream.turnId]) {
@@ -11739,6 +11752,14 @@
   const serverQueue = QueueManager.createServerQueue({ api, onSnapshot: applyQueueSnapshot });
 
   function applyQueueSnapshot(snapshot) {
+    const runner = snapshot.activeRunner;
+    if (Number.isSafeInteger(runner?.runnerEpoch)) {
+      const index = state.sessions.findIndex((item) => item?.sessionId === snapshot.sessionId && item.isSuperMaster);
+      const session = state.sessions[index];
+      if (session && runner.hostId === session.hostId && runner.runnerEpoch > Number(session.runnerEpoch || 1)) {
+        state.sessions[index] = { ...session, activeRunner: runner, runnerEpoch: runner.runnerEpoch };
+      }
+    }
     state.queueLocks ||= new Map();
     state.queuePausedMap ||= new Map();
     const prevPaused = state.queuePausedMap.get(snapshot.sessionId) || null;
@@ -12039,7 +12060,8 @@
         skipBtn.addEventListener('click', () => {
           recoverSessionQueue(state.activeSessionId, 'skip_and_continue', queuePaused.interruptedTurnId || '');
         });
-        actions.append(resumeBtn, skipBtn);
+        if (queuePaused.canResume !== false) actions.appendChild(resumeBtn);
+        actions.appendChild(skipBtn);
         pausedBar.appendChild(actions);
       }
       header.after(pausedBar);
@@ -14538,6 +14560,10 @@
           && Number(env.payload.participantId.slice(9)) !== Number(superMaster.runnerEpoch || 1))
         || superMaster.superMasterRetiredTurns?.some((turn) => turn.turnId === env.turnId
           && turn.hostId === (env.hostId || superMaster.hostId)))) return;
+    const checkpointRecovery = env.type === 'turn.error' && superMaster && !isRoomSession(superMaster)
+      && (!superMaster.sessionRole || superMaster.sessionRole === 'super_master')
+      && env.payload?.turnTelemetry?.turnProfile === 'super_master_interactive'
+      && env.payload?.failurePhase === 'native_context' && env.payload.zeroSideEffect === true;
 
     if (env.type === 'room.work_order') {
       const p = env.payload || {};
@@ -14661,7 +14687,7 @@
           rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), null);
         } else clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId });
         if (isRoomSession(roomSession)) removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
-        if (targetSid) {
+        if (targetSid && !checkpointRecovery) {
           state.sessionAttention.set(targetSid, { kind: 'error', label: '执行出错，需关注' });
           markSessionUnread(targetSid);
         }
@@ -15091,6 +15117,13 @@
       if (state.pendingQuestion?.turnId === env.turnId) state.pendingQuestion = null;
       renderApproval();
       renderQuestion();
+      if (checkpointRecovery) {
+        // The hub publishes the queue outcome and persists only failures that need attention.
+        renderStreamingControls();
+        renderMessages();
+        loadMessages(targetSid, { isPoll: true }).catch(() => {}).finally(() => refreshQueue(targetSid));
+        return;
+      }
       const errHostId = env.hostId || (errStream && errStream.hostId) || state.selectedHostId || '';
       const errHost = state.hosts.find((h) => h && h.hostId === errHostId) || null;
       const baseName = (errHost && errHost.displayName) || (errStream && errStream.displayName) || errHostId || 'Agent';
@@ -15148,9 +15181,9 @@
     const data = await fetchSidebarSessions();
     if (!data) return;
     const incoming = Array.isArray(data.sessions) ? data.sessions : [];
-    state.sessions = incoming;
+    state.sessions = mergeSessionList(incoming);
     if (state.activeSessionId) {
-      const active = incoming.find((s) => s.sessionId === state.activeSessionId);
+      const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
       if (active) {
         markSessionRead(active.sessionId, { dshSessionId: active.dshSessionId || '', updatedAt: active.updatedAt, clearErrorAttention: false });
       }
@@ -15162,7 +15195,7 @@
     const requestStartedAt = Date.now();
     const data = embedMode ? await loadEmbedConfig() : await fetchSidebarSessions();
     if (!data) return;
-    state.sessions = data.sessions || [];
+    state.sessions = mergeSessionList(data.sessions || []);
     for (const s of state.sessions) {
       if (isRoomSession(s)) {
         pruneCompletedRoomStreams(s.sessionId, s.sessionId === state.activeSessionId ? state.messages : [], {
