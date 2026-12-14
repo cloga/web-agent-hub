@@ -42,6 +42,7 @@ const {
 } = require('../src/functions/superMaster');
 const {
   handleCreateSession,
+  handleListSessions,
   handleUpdateSession,
   handleSubmitTurn,
   handleAppendMessage,
@@ -3043,6 +3044,129 @@ test('Workspace Git/Push health reporting in global directory & Work Order block
     process.env = prevEnv;
     resetStoreForTest(null);
   }
+});
+
+async function chatPreferenceFixture(t) {
+  const prevEnv = { ...process.env };
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => { process.env = prevEnv; resetStoreForTest(null); });
+  process.env.HUB_SESSION_SECRET = 'chat-preferences-test-secret';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', role: 'owner' },
+    { memberId: 'other', role: 'family', allowedHosts: ['desktop', 'worker'] },
+  ]);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(new URL(url).hostname, 'pubsub.example.test');
+    sent.push(JSON.parse(options.body));
+    return { ok: true, status: 202 };
+  });
+  const workspaceTree = [{ workspaceId: 'ws', sessions: [{ sessionId: 'copilot-watch' }] }];
+  for (const [hostId, adapterType] of [['desktop', 'dsh'], ['worker', 'copilot-cli']]) {
+    await store.upsertHost({ hostId, adapterType, workspaceTree, models: ['Legacy/Manual'],
+      controlPlane: { sdkAvailable: true, readonlyCapable: true } });
+  }
+  const create = (sessionId, config = {}) => store.createSession({
+    sessionId, memberId: 'owner', hostId: 'desktop', title: sessionId, ...config,
+  });
+  await create('single');
+  await create('other-chat');
+  await create('sm', { hostId: 'worker', isSuperMaster: true, preferredModel: 'Legacy/Manual' });
+  const req = (sessionId, body, memberId = 'owner') => makeReq({
+    headers: { cookie: makeAuthCookie(memberId) }, params: { sessionId }, body,
+  });
+  const update = (sessionId, chatPreferences, memberId) => handleUpdateSession(req(sessionId, { chatPreferences }, memberId));
+  return { store, create, req, update, sent };
+}
+
+test('chat preferences round-trip per session without changing legacy DSH or Copilot turn envelopes', async (t) => {
+  const { store, req, update, sent } = await chatPreferenceFixture(t);
+  const policy = await store.saveSuperMasterPolicy('owner', { reasoningEffort: 'xhigh', localEditPolicy: 'orchestrate_only' });
+  const pinned = { mode: 'pinned', id: 'OtherProvider/SameModel' };
+  const adaptive = { mode: 'adaptive' };
+  const savedSingle = await update('single', { model: { expectedRevision: 0, value: pinned } });
+  const savedSuperMaster = await update('sm', { reasoning: { expectedRevision: 0, value: adaptive } });
+  assert.equal(savedSingle.status, 200);
+  assert.equal(savedSuperMaster.status, 200);
+
+  const list = await handleListSessions(req());
+  const sessions = Object.fromEntries(list.jsonBody.sessions.map((session) => [session.sessionId, session]));
+  assert.deepEqual(sessions.single.chatPreferences, { model: { revision: 1, value: pinned } });
+  assert.equal(sessions['other-chat'].chatPreferences, undefined);
+  assert.deepEqual(sessions.sm.chatPreferences, { reasoning: { revision: 1, value: adaptive } });
+  assert.equal(sessions.sm.preferredModel, 'Legacy/Manual');
+  assert.deepEqual(await store.getSuperMasterPolicy('owner'), policy);
+  assert.equal(sent.length, 0, 'saving preferences must not dispatch a turn');
+
+  assert.equal((await handleSubmitTurn(req('single', { prompt: 'Check the legacy single chat path' }))).status, 202);
+  assert.equal((await handleSubmitTurn(req('sm', { prompt: 'Check the legacy Super Master path' }))).status, 202);
+  const turns = sent.filter((event) => event.type === 'turn.start');
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns.map((event) => [event.hostId, event.payload.model, event.payload.reasoningEffort]), [
+    ['desktop', undefined, undefined], ['worker', 'Legacy/Manual', 'xhigh'],
+  ]);
+  assert.equal(turns[1].payload.executionMode, 'readonly');
+  assert.ok(turns.every((event) => !Object.hasOwn(event.payload, 'chatPreferences')));
+});
+
+test('chat preferences merge disjoint concurrent edits and reject stale edits atomically', async (t) => {
+  const { store, req, update } = await chatPreferenceFixture(t);
+  const model = { expectedRevision: 0, value: { mode: 'automatic' } };
+  const reasoning = { expectedRevision: 0, value: { mode: 'pinned', effort: 'xhigh' } };
+  const results = await Promise.all([
+    update('single', { model }),
+    update('single', { reasoning }),
+    handleUpdateSession(req('single', { blockedPeerSessionIds: ['blocked'] })),
+  ]);
+  assert.deepEqual(results.map((result) => result.status), [200, 200, 200]);
+  const stale = await update('single', {
+    model: { expectedRevision: 0, value: null },
+    reasoning: { expectedRevision: 1, value: { mode: 'model-default' } },
+  });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.jsonBody.code, 'CHAT_PREFERENCES_CONFLICT');
+  const { chatPreferences, blockedPeerSessionIds } = await store.getSession('single');
+  assert.deepEqual(chatPreferences, {
+    model: { revision: 1, value: model.value },
+    reasoning: { revision: 1, value: reasoning.value },
+  });
+  assert.deepEqual(blockedPeerSessionIds, ['blocked']);
+
+  const clear = await update('single', { model: { expectedRevision: 1, value: null } });
+  assert.deepEqual(clear.jsonBody.session.chatPreferences.model, { revision: 2, value: null });
+  assert.equal((await update('single', { model })).status, 409, 'clearing must not reset the revision');
+});
+
+test('chat preferences reject mixed, invalid and non-interactive writes', async (t) => {
+  const { store, create, req, update } = await chatPreferenceFixture(t);
+  const preferences = { model: { expectedRevision: 0, value: { mode: 'automatic' } } };
+  for (const config of [
+    { sessionId: 'room', kind: 'room' },
+    { sessionId: 'watch', hostId: 'worker', dshSessionId: 'copilot-watch' },
+    { sessionId: 'verifier', isSuperMaster: true, sessionRole: 'super_master_verifier' },
+    { sessionId: 'work', workOrderId: 'bound-order' },
+  ]) {
+    await create(config.sessionId, config);
+    assert.equal((await update(config.sessionId, preferences)).status, 403, config.sessionId);
+  }
+  await store.upsertHost({ hostId: 'worker', workspaceTree: [] });
+  assert.equal((await update('watch', preferences)).status, 403, 'a persisted import stays outside the editable scope after discovery drops it');
+  await store.updateSession('other-chat', { archivedAt: '2026-01-01T00:00:00Z' });
+  assert.equal((await update('other-chat', preferences)).status, 403);
+  assert.equal((await update('single', preferences, 'other')).status, 403);
+  assert.equal((await handleUpdateSession(req('sm', { chatPreferences: preferences, preferredModel: 'Other' }))).status, 400);
+  for (const bad of [
+    {},
+    { model: { value: { mode: 'automatic' } } },
+    { model: { expectedRevision: 0, value: { mode: 'pinned', id: ' Provider/Model ' } } },
+    { reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'auto' } } },
+    { reasoning: { expectedRevision: 0, value: { mode: 'model-default', effort: 'low' } } },
+  ]) assert.equal((await update('single', bad)).status, 400);
+  assert.equal((await update('single!', preferences)).status, 400, 'never write to a normalized alias');
+  assert.equal((await store.getSession('single')).chatPreferences, undefined);
+  assert.equal((await store.getSession('sm')).preferredModel, 'Legacy/Manual');
 });
 
 test('Super Master preferredModel cross-host fallback & capabilityPacks policy validation and prompt injection', async () => {
