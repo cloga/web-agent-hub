@@ -374,6 +374,82 @@ test('workspace Git inspection yields and preserves synchronous injected mocks',
   assert.equal(mocked.branch, 'mock-branch');
 });
 
+const ghLoginStatus = 'Logged in to github.com account example-owner (keyring)';
+const ghLoggedOut = 'You are not logged into any accounts on github.com';
+
+function mockGitHubHttpsWorkspace(runGh) {
+  return (binary, args, options) => {
+    if (binary === 'gh') return runGh(args, options);
+    if (args.includes('--is-inside-work-tree')) return 'true';
+    if (args.includes('symbolic-ref')) return 'refs/heads/main';
+    if (args.includes('get-url')) return 'https://github.com/example-owner/project.git';
+    return '';
+  };
+}
+
+test('workspace gh auth tolerates a 5-second probe and shares the result across workspaces', async (t) => {
+  const dirs = [temporary(t), temporary(t), temporary(t)];
+  let calls = 0;
+  const opts = { execFileSyncImpl: mockGitHubHttpsWorkspace((_args, { timeout }) => {
+    calls++;
+    if (timeout <= 5000) throw Object.assign(new Error('probe timed out'), { code: 'ETIMEDOUT' });
+    return ghLoginStatus;
+  }) };
+  const results = await Promise.all(dirs.slice(0, 2).map((dir) => inspectGitWorkspace(dir, opts)));
+  results.push(await inspectGitWorkspace(dirs[2], opts));
+  for (const result of results) {
+    assert.equal(result.pushHealth, 'ok');
+    assert.equal(result.ghUser, 'example-owner');
+  }
+  assert.equal(calls, 1);
+});
+
+test('workspace gh auth reports transient errors as unknown and retries within seconds', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const dir = temporary(t);
+  const otherDir = temporary(t);
+  for (const failure of [
+    { code: 'ETIMEDOUT' },
+    { killed: true, signal: 'SIGTERM', stdout: ghLoginStatus },
+    { code: 1, stderr: 'Timeout trying to log in to github.com account example-owner' },
+    { code: 1, stderr: 'Failed to log in to github.com account example-owner\n  - Error: HTTP 503: unavailable' },
+  ]) {
+    let calls = 0;
+    const opts = { execFileSyncImpl: mockGitHubHttpsWorkspace(() => {
+      if (++calls === 1) throw Object.assign(new Error('probe failed'), failure);
+      return ghLoginStatus;
+    }) };
+    for (const workspace of [dir, otherDir]) {
+      const result = await inspectGitWorkspace(workspace, opts);
+      assert.equal(result.pushHealth, 'unknown');
+      assert.equal(result.canGitPush, false);
+      assert.equal(result.ghUser, undefined);
+      assert.doesNotMatch(result.pushHealthReason, /未登录|未安装/);
+    }
+    assert.equal(calls, 1);
+    t.mock.timers.tick(10_000);
+    assert.equal((await inspectGitWorkspace(dir, opts)).pushHealth, 'ok');
+    assert.equal(calls, 2);
+  }
+});
+
+test('workspace gh auth warns on confirmed missing installation or login', async (t) => {
+  const dir = temporary(t);
+  for (const failure of [
+    { code: 'ENOENT' },
+    { code: 1, stderr: ghLoggedOut },
+    { code: 1, stderr: 'You are not logged into any GitHub hosts. To log in, run: gh auth login' },
+    { code: 1, stderr: 'Failed to log in to github.com account example-owner\n  - Error: HTTP 401: Bad credentials' },
+  ]) {
+    const result = await inspectGitWorkspace(dir, { execFileSyncImpl: mockGitHubHttpsWorkspace(() => {
+      throw Object.assign(new Error('probe failed'), failure);
+    }) });
+    assert.equal(result.pushHealth, 'warning');
+    assert.equal(result.canGitPush, false);
+    assert.match(result.pushHealthReason, /未安装或未登录 github\.com/);
+  }
+});
+
 test('workspace Git inspection reports only the effective push transport', async (t) => {
   const git = resolveGitExecutable();
   const scp = 'git@github.com:example/project.git';
@@ -465,7 +541,7 @@ test('workspace Git inspection reports only the effective push transport', async
       cacheTtlMs: 0,
       env: {}, probeSsh: async () => 'example',
       execFileSyncImpl(_binary, args) {
-        if (args[0] !== '-C') return ''; // no authenticated gh
+        if (args[0] !== '-C') throw Object.assign(new Error('not logged in'), { code: 1, stderr: ghLoggedOut });
         if (args.includes('--is-inside-work-tree')) return 'true';
         if (args.includes('symbolic-ref') || args.includes('--abbrev-ref')) {
           if (failure === 'branch-timeout' || failure === 'branch-failure') {

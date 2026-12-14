@@ -2682,7 +2682,12 @@ test('gitRepo & bridge: validates repo URLs, inspects local git metadata without
 
     // Git/Push health detection: ok (matching ghUser), warning (mismatched ghUser), blocked (proxy remote / insteadOf)
     const makeMockExec = ({ remoteUrl, insteadOf = '', ghOut = '' }) => (cmd, args) => {
-      if (cmd === 'gh') return ghOut;
+      if (cmd === 'gh') {
+        if (ghOut) return ghOut;
+        throw Object.assign(new Error('not logged in'), {
+          code: 1, stderr: 'You are not logged into any accounts on github.com',
+        });
+      }
       if (args.includes('--is-inside-work-tree')) return 'true\n';
       if (args.includes('get-url')) return `${remoteUrl}\n`;
       if (args.includes('symbolic-ref')) return 'refs/heads/main\n';
