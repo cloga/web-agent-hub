@@ -85,6 +85,28 @@ test('SDK activity renews the base lease and uses the maximum SDK wait', async (
   assert.equal(run.unsubscribed, true);
 });
 
+test('SDK default does not send a soft wrap-up after 30 minutes of active work', async (t) => {
+  const previous = process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS;
+  delete process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS;
+  t.after(() => {
+    if (previous !== undefined) process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS = previous;
+  });
+  const run = await sdkTurn(t, {
+    turnTimeoutMs: 2_400_000, maxTurnTimeoutMs: 3_600_000,
+    idleTimeoutMs: undefined, softWrapUpMs: undefined,
+  });
+  for (let i = 0; i < 6; i++) {
+    await run.tick(5 * 60_000);
+    run.activity();
+  }
+  await run.tick(1);
+  run.activity('still working');
+  run.complete();
+  assert.equal((await run.result).value?.text, 'still working');
+  assert.equal(run.aborts, 0);
+  assert.deepEqual(run.sends, []);
+});
+
 test('SDK default hard cap stops active turns at 3600s and reports its configured duration', async (t) => {
   const previous = process.env.COPILOT_TURN_TIMEOUT_MS;
   const previousMax = process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
@@ -147,8 +169,14 @@ test('runner rejects invalid environment turn budgets instead of disabling the f
   }
 });
 
-test('SDK sends one immediate soft wrap-up; failed steer does not fail the turn', async (t) => {
-  const run = await sdkTurn(t, { idleTimeoutMs: 0 });
+test('SDK sends one immediate soft wrap-up when explicitly enabled; failed steer does not fail the turn', async (t) => {
+  const previous = process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS;
+    else process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS = previous;
+  });
+  process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS = '50';
+  const run = await sdkTurn(t, { idleTimeoutMs: 0, softWrapUpMs: undefined });
   run.session.send = (payload) => { run.sends.push(payload); throw new Error('steer unavailable'); };
   await run.tick(50);
   assert.equal(run.sends.length, 1);
