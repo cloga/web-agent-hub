@@ -2868,54 +2868,58 @@ test('deliverables & file.fetch: allows html/json/py/log/yaml via explicit fetch
 
 test('deliverables in git repos: skips clean/tracked repo docs (md/html/yml) updated by git or source edits, keeps untracked outputs and binary deliverables', async () => {
   const { execFileSync } = await import('node:child_process');
-  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-git-deliv-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-git-deliv-'));
+  // A valid repo path whose spelling changes if Git's absolute output is trimmed.
+  const repoDir = path.join(tmpDir, 'repo\u00a0');
+  const workspace = path.join(repoDir, 'workspace');
   try {
+    fs.mkdirSync(workspace, { recursive: true });
     execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
 
-    fs.mkdirSync(path.join(repoDir, 'docs'), { recursive: true });
-    fs.mkdirSync(path.join(repoDir, 'web'), { recursive: true });
-    fs.mkdirSync(path.join(repoDir, 'reports'), { recursive: true });
-    fs.writeFileSync(path.join(repoDir, 'docs', 'agent-onboarding.md'), '# v1\n');
-    fs.writeFileSync(path.join(repoDir, 'web', 'index.html'), '<html>v1</html>\n');
-    fs.writeFileSync(path.join(repoDir, 'reports', 'deck.docx'), 'docx-v1');
+    fs.mkdirSync(path.join(workspace, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(workspace, 'web'), { recursive: true });
+    fs.mkdirSync(path.join(workspace, 'reports'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, 'docs', 'agent-onboarding.md'), '# v1\n');
+    fs.writeFileSync(path.join(workspace, 'web', 'index.html'), '<html>v1</html>\n');
+    fs.writeFileSync(path.join(workspace, 'reports', 'deck.docx'), 'docx-v1');
     execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
 
-    const before = snapshotWorkspaceDeliverables(repoDir);
+    const before = snapshotWorkspaceDeliverables(workspace);
 
     // 1. Clean tracked file updated via git commit (simulates git pull / checkout during a turn)
-    fs.writeFileSync(path.join(repoDir, 'docs', 'agent-onboarding.md'), '# v2 pulled from origin\n');
-    execFileSync('git', ['add', 'docs/agent-onboarding.md'], { cwd: repoDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(workspace, 'docs', 'agent-onboarding.md'), '# v2 pulled from origin\n');
+    execFileSync('git', ['add', 'docs/agent-onboarding.md'], { cwd: workspace, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'pull docs'], { cwd: repoDir, stdio: 'ignore' });
 
     // 2. Dirty tracked web/html source edit -> should NOT be auto-attached as a deliverable
-    fs.writeFileSync(path.join(repoDir, 'web', 'index.html'), '<html>v2 edited</html>\n');
+    fs.writeFileSync(path.join(workspace, 'web', 'index.html'), '<html>v2 edited</html>\n');
 
     // 3. Stage the tracked binary edit so Git reports it independently of worktree stat detection.
-    fs.writeFileSync(path.join(repoDir, 'reports', 'deck.docx'), 'docx-v2-updated');
-    execFileSync('git', ['add', 'reports/deck.docx'], { cwd: repoDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(workspace, 'reports', 'deck.docx'), 'docx-v2-updated');
+    execFileSync('git', ['add', 'reports/deck.docx'], { cwd: workspace, stdio: 'ignore' });
 
     // 4. Newly created untracked markdown report -> SHOULD be collected
-    fs.mkdirSync(path.join(repoDir, 'output'), { recursive: true });
-    fs.writeFileSync(path.join(repoDir, 'output', 'analysis.md'), '# Generated Report\n');
+    fs.mkdirSync(path.join(workspace, 'output'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, 'output', 'analysis.md'), '# Generated Report\n');
 
-    const auto = collectNewDeliverables(repoDir, before).map((f) => f.relativePath).sort();
+    const auto = collectNewDeliverables(workspace, before).map((f) => f.relativePath).sort();
     assert.deepEqual(auto, ['output/analysis.md', 'reports/deck.docx']);
 
     // Explicit markdown link to a tracked doc still works via extractReferencedDeliverables
-    const explicit = extractReferencedDeliverables('详见 [Onboarding](docs/agent-onboarding.md)', repoDir);
+    const explicit = extractReferencedDeliverables('详见 [Onboarding](docs/agent-onboarding.md)', workspace);
     assert.equal(explicit.length, 1);
     assert.equal(explicit[0].relativePath, 'docs/agent-onboarding.md');
 
     // Fallback when git binary is unavailable: still skips pre-existing tracked markdown/html
-    const fallbackAuto = collectNewDeliverables(repoDir, before, {
+    const fallbackAuto = collectNewDeliverables(workspace, before, {
       execFileSyncImpl: () => { throw new Error('ENOENT'); },
     }).map((f) => f.relativePath).sort();
     assert.deepEqual(fallbackAuto, ['output/analysis.md', 'reports/deck.docx']);
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
