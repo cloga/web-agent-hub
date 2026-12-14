@@ -2046,6 +2046,7 @@ export function createCopilotRunner({
         enteredSendAndWait = true;
         askLifecycle?.submitted();
         interactiveWrap?.start();
+        if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
         const sendPromise = Promise.resolve(
           session.sendAndWait(
             {
@@ -2056,7 +2057,6 @@ export function createCopilotRunner({
             maxTurnTimeoutMs,
           ),
         );
-        if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         const response = await Promise.race([sendPromise, guardPromise]);
