@@ -4648,7 +4648,8 @@ export class WebAgentHubBridge {
         model: payload.model,
         ...(payload.roleModelIntent ? { roleModelIntent: payload.roleModelIntent } : {}),
         ...(payload.autoWakeModelRouting ? { autoWakeModelRouting: true } : {}),
-        strictModelObservation: isSuperMasterTurn || Boolean(payload.roleModelIntent || payload.autoWakeModelRouting),
+        strictModelObservation: isSuperMasterTurn || payload.strictModelObservation === true
+          || Boolean(payload.roleModelIntent || payload.autoWakeModelRouting),
         ...(nativeContextEligible ? {
           nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
           nativeContextNeedsCheckpoint: payload.nativeContextNeedsCheckpoint,

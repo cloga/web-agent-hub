@@ -533,9 +533,12 @@ export function createCordisRunner(ctx) {
       }
       const liveTools = (live.ctx && live.ctx.tools) || live.tools || null;
       registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound);
-      if (requestedModel && effectiveSelection && live.model && typeof live.model.select === 'function') {
+      if (requestedModel && effectiveSelection) {
+        if (typeof live.model?.select !== 'function') {
+          throw new Error('当前会话不能验证指定模型，未发送请求。');
+        }
         try {
-          live.model.select(effectiveSelection);
+          await live.model.select(effectiveSelection);
         } catch (err) {
           throw new Error(`切换模型 ${requestedModel} 失败：${err && err.message ? err.message : err}`);
         }
