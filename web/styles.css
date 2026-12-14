@@ -9210,6 +9210,41 @@ body.msg-sheet-open {
 #sm-ledger-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; padding: 0 2px 4px; }
 #sm-ledger-list > * { flex-shrink: 0; }
 #sm-ledger-badge { background: var(--danger); color: #fff; }
+.ledger-issue-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+}
+.ledger-issue-controls > label { flex: 1 1 160px; min-width: 0; }
+.ledger-issue-controls input {
+  flex: 1 1 150px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-muted);
+  color: var(--text);
+  font-size: 16px;
+}
+.ledger-issue-panel {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  overflow-wrap: anywhere;
+}
+.ledger-issue-panel h4, .ledger-issue-panel p { margin: 6px 0; }
+.ledger-issue-panel a { color: var(--accent); }
+.ledger-issue-card {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
 .inbox-tab { flex: 1 1 0; justify-content: center; min-width: 0; min-height: 40px; white-space: normal; border: 0; border-radius: 8px; }
 .inbox-tab-label { min-width: 0; overflow-wrap: anywhere; }
 .inbox-tab.is-needs_decision { box-shadow: inset 0 -2px var(--danger); }

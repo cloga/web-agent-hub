@@ -8608,7 +8608,7 @@
   function renderSuperMasterLedgerError() {
     if (!els.smLedgerError) return;
     els.smLedgerError.textContent = smPanelState.error;
-    els.smLedgerError.classList.toggle('hidden', !smPanelState.error);
+    els.smLedgerError.classList.toggle('hidden', !smPanelState.error || Boolean(smPanelState.issueLedger?.active));
   }
 
   async function syncSuperMasterAndSessionState({ force = false } = {}) {
@@ -8634,11 +8634,24 @@
   function renderSuperMasterLedgerList(focusWorkOrderId = '') {
     if (!els.smLedgerList) return;
     renderSuperMasterLedgerError();
+    if (!smPanelState.issueLedger && window.LedgerIssue) {
+      smPanelState.issueLedger = new window.LedgerIssue({
+        api,
+        search: document.getElementById('sm-ledger-issue-search'),
+        panel: document.getElementById('sm-ledger-issue-panel'),
+        setOpen: (open) => {
+          els.smLedgerFilters.classList.toggle('hidden', open);
+          els.smLedgerList.classList.toggle('hidden', open);
+          renderSuperMasterLedgerError();
+        },
+      });
+    }
     if (!smPanelState.inbox) {
       smPanelState.inbox = new window.DecisionInbox({
         tabs: els.smLedgerFilters, list: els.smLedgerList, api,
         getMemberId: () => state.member && state.member.memberId,
         chatRetry: prepareSuperMasterDecisionRetry,
+        openIssue: smPanelState.issueLedger && ((order) => smPanelState.issueLedger.openOrder(order)),
         onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
         refresh: reloadSuperMasterPanelState,
         onBulkSettled: () => {
@@ -8682,7 +8695,10 @@
 
   async function openSuperMasterLedgerModal(focusWorkOrderId = '') {
     if (!els.smLedgerModal) return;
-    if (focusWorkOrderId) smPanelState.ledgerFilter = 'all';
+    if (focusWorkOrderId) {
+      smPanelState.ledgerFilter = 'all';
+      smPanelState.issueLedger?.reset();
+    }
     if (els.smLedgerError) els.smLedgerError.classList.add('hidden');
     els.smLedgerModal.classList.remove('hidden');
     const highlightFocus = () => {
@@ -8706,6 +8722,7 @@
   }
 
   function closeSuperMasterLedgerModal() {
+    smPanelState.issueLedger?.reset();
     if (els.smLedgerModal) els.smLedgerModal.classList.add('hidden');
   }
 
@@ -9201,7 +9218,10 @@
   }
 
   if (els.smLedgerBtn) els.smLedgerBtn.addEventListener('click', () => { openSuperMasterLedgerModal(); });
-  if (els.smLedgerRefreshBtn) els.smLedgerRefreshBtn.addEventListener('click', () => { loadSuperMasterPanelState(); });
+  if (els.smLedgerRefreshBtn) els.smLedgerRefreshBtn.addEventListener('click', () => {
+    if (smPanelState.issueLedger?.active) smPanelState.issueLedger.refresh();
+    else loadSuperMasterPanelState();
+  });
   if (els.smLedgerClose) els.smLedgerClose.addEventListener('click', closeSuperMasterLedgerModal);
   if (els.smLedgerModal) {
     els.smLedgerModal.addEventListener('click', (e) => {
