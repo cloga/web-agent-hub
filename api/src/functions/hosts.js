@@ -54,8 +54,8 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.84',
-  'copilot-cli': '0.2.86',
+  dsh: '0.2.85',
+  'copilot-cli': '0.2.87',
 });
 
 function parseSemverTuple(raw) {
@@ -313,7 +313,10 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     controlPlane,
     roles: Array.isArray(node?.roles) ? node.roles : [],
     mutedDefects: Array.isArray(node?.mutedDefects) ? node.mutedDefects : [],
-    capabilities: (node && node.capabilities) || (hb && hb.capabilities) || {},
+    capabilities: {
+      ...((hb && hb.capabilities && typeof hb.capabilities === 'object' && !Array.isArray(hb.capabilities)) ? hb.capabilities : {}),
+      ...((node && node.capabilities && typeof node.capabilities === 'object' && !Array.isArray(node.capabilities)) ? node.capabilities : {}),
+    },
     ...(member && member.role === ROLES.OWNER && hb && hb.azureAuth
       ? { azureAuth: sanitizeAzureAuth(hb.azureAuth) } : {}),
     ...(member && member.role === ROLES.OWNER && hb && hb.githubAuth
@@ -468,6 +471,13 @@ async function handleHostHeartbeat(request) {
     startedAt,
     askRuntimeId: startedAt && isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
+    ...(body.capabilities && typeof body.capabilities === 'object' && !Array.isArray(body.capabilities) ? {
+      capabilities: {
+        ...(typeof body.capabilities.unifiedPremerge === 'boolean' ? { unifiedPremerge: body.capabilities.unifiedPremerge } : {}),
+        ...(Number.isSafeInteger(body.capabilities.unifiedPremergeContractVersion) && body.capabilities.unifiedPremergeContractVersion >= 1
+          ? { unifiedPremergeContractVersion: body.capabilities.unifiedPremergeContractVersion } : {}),
+      },
+    } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
   });
   if (!record) {

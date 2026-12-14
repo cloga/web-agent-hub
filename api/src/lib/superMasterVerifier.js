@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
-const { sanitizeId, buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
+const { sanitizeId, buildEnvelope, EVENT_TYPES, sessionGroup, hostGroup } = require('./protocol');
 const {
   LOSSLESS_INTERNAL_REFACTOR_POLICY, MAX_VERIFICATION_REJECTIONS, normalizeSuperMasterPolicy, resolveSuperMasterEffectiveModel,
   resolveReadonlyCapability, loadReadonlyCapabilityFailures, loadBoundedPivotRoot, resolveSuperMasterTurnEffort,
@@ -13,17 +13,88 @@ const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, planLeadTriage, leadTriageFailureKey } = require('./leadTriage');
 const { buildDecisionBrief } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
-const { deliveryAppends, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
+const {
+  VERIFICATION_STRATEGIES,
+  isHostUnifiedPremergeCapable,
+  deliveryAppends,
+  latestDeliveryAppend,
+  pendingAppendEvidence,
+} = require('./workOrders');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
+const PR_URL_RE = /^https:\/\/github\.com\/([a-z0-9][\w.-]*\/[a-z0-9][\w.-]*)\/pull\/([1-9]\d*)(?:\/.*)?$/i;
+const RISK_TIERS = new Set(['L1', 'L2', 'L3']);
 const IN_FLIGHT_CI_STATUSES = new Set(['pending', 'queued', 'in_progress', 'running', 'waiting', 'requested', 'in_flight']);
 const FAILED_CI_STATUSES = new Set(['failure', 'failed', 'error', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+const MERGE_LEASE_MS = 120 * 1000;
 
 function normalizeFullSha(value) {
   const raw = String(value || '').trim();
   return FULL_SHA_RE.test(raw) ? raw.toLowerCase() : '';
+}
+
+function isUnifiedPremergeOrder(workOrder) {
+  return workOrder?.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE;
+}
+
+function normalizePrReadyEvidence(workOrder) {
+  const structured = structuredDeliveryEvidence(workOrder);
+  if (!structured) return null;
+  const prNumberRaw = Number(structured.prNumber);
+  const prNumber = Number.isSafeInteger(prNumberRaw) && prNumberRaw > 0 ? prNumberRaw : 0;
+  const prUrl = String(structured.prUrl || '').trim();
+  const prUrlMatch = PR_URL_RE.exec(prUrl);
+  const repoFromUrl = prUrlMatch ? prUrlMatch[1] : '';
+  const prNumberFromUrl = prUrlMatch ? Number(prUrlMatch[2]) : 0;
+  const boundRepo = String(workOrder?.configSnapshot?.projectRepo?.repo || workOrder?.projectRepo?.repo || '').trim();
+  const repo = String(structured.repo || repoFromUrl || boundRepo).trim();
+  const headSha = normalizeFullSha(structured.headSha || structured.commitSha || '');
+  const riskTierRaw = String(structured.riskTier || workOrder?.riskTier || '').trim().toUpperCase();
+  const riskTier = RISK_TIERS.has(riskTierRaw) ? riskTierRaw : '';
+  const checkRuns = Array.isArray(structured.checkRuns)
+    ? structured.checkRuns
+    : (Array.isArray(structured.checks) ? structured.checks : []);
+  const requiredChecks = Array.isArray(structured.requiredChecks)
+    ? structured.requiredChecks.map((name) => String(name || '').trim()).filter(Boolean)
+    : [];
+  return {
+    state: String(structured.state || structured.status || '').trim().toLowerCase(),
+    prNumber,
+    prNumberFromUrl,
+    prUrl,
+    prUrlValid: Boolean(prUrlMatch),
+    repoFromUrl,
+    boundRepo,
+    repo,
+    headSha,
+    riskTier,
+    requiresHumanApproval: structured.requiresHumanApproval === true || riskTier === 'L3',
+    checkRuns,
+    requiredChecks,
+  };
+}
+
+function evaluatePremergeFindings({ findings = null, evidence = '' } = {}) {
+  const counts = { P0: 0, P1: 0, P2: 0 };
+  if (Array.isArray(findings) && findings.length > 0) {
+    for (const item of findings) {
+      const sev = String((item && typeof item === 'object' ? item.severity : item) || '').trim().toUpperCase();
+      if (sev === 'P0' || sev === 'P1' || sev === 'P2') counts[sev] += 1;
+    }
+  } else {
+    const text = String(evidence || '');
+    for (const line of text.split(/\r?\n/)) {
+      const match = /(?:^|\s|[-*•])(?:\[(P[012])\]|\b(P[012])\s*[:：]|\bseverity\s*[:=]\s*(P[012])\b)/i.exec(line);
+      if (!match) continue;
+      const sev = (match[1] || match[2] || match[3] || '').toUpperCase();
+      if (sev === 'P0' || sev === 'P1' || sev === 'P2') counts[sev] += 1;
+    }
+  }
+  const hasBlockingFindings = counts.P0 > 0 || counts.P1 > 0;
+  const advisoryOnlyP2 = !hasBlockingFindings && counts.P2 > 0;
+  return { counts, hasBlockingFindings, advisoryOnlyP2 };
 }
 
 function structuredDeliveryEvidence(workOrder) {
@@ -44,7 +115,7 @@ const VERIFIER_BOUNDARY_NOTE = [
   'Verifier classification: [WORK_ORDER_BLOCKED] for internal row capacity or lock contention alone is internal_design_bottleneck, not a human blocker. Independently inspect the prior two Critic repair attempts and persisted pivot history, propose a concrete alternative internal architecture and return rejected with the complete evidence markers; never directly escalate this case before its eligible bounded pivot.',
 ].join('\n');
 
-function buildVerifierSystemPrompt(policy = null, memoryBlock = '') {
+function buildVerifierSystemPrompt(policy = null, memoryBlock = '', { verificationStrategy = VERIFICATION_STRATEGIES.LEGACY_DUAL } = {}) {
   const normPolicy = normalizeSuperMasterPolicy({ ...(policy || {}), localEditPolicy: 'orchestrate_only', verificationMode: 'strict' });
   const lines = [
     '[Super Master Isolated Verifier — Strict Readonly Acceptance]',
@@ -54,6 +125,9 @@ function buildVerifierSystemPrompt(policy = null, memoryBlock = '') {
     '1. A Stage-1 precheck pass or failure is diagnostic input, not approval; independently validate every DoD item against verifiable evidence (commit SHA, PR, test/CI output, deployed artifact or file:line).',
     '2. Record complete, self-contained evidence via verify_task before ending the turn. Rejected work is automatically returned for rework; do not append it twice. Verified and rejected outcomes stay silent in the parent chat; only verified human boundaries escalate to the Decision Inbox.',
     '3. Judge claims independently on evidence: if delivery claims completion without verifiable proof, reject with specific gaps.',
+    ...(verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE ? [
+      '4. Unified Pre-Merge Single Review (hub_unified_premerge): perform ONE combined independent readonly Critic + DoD review on the PR head SHA before merge (base..headSha, or verified priorReviewedSha..headSha + prior rejection items on rework). Grade concrete findings with P0/P1/P2: any P0/P1 MUST reject; advisory-only P2 neither blocks by itself nor auto-approves. Never merge the PR yourself; upon verified PASS, the Hub triggers deterministic zero-LLM host merge (or routes L3 to the Decision Inbox).',
+    ] : []),
     '',
     '[Lossless Refactor & Bounded Pivot Protocol]',
     LOSSLESS_INTERNAL_REFACTOR_POLICY,
@@ -120,10 +194,64 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   });
   const structuredCiStatus = String(structured?.ciStatus || '').trim().toLowerCase();
   const structuredState = String(structured?.state || structured?.status || '').trim().toLowerCase();
+  const unified = isUnifiedPremergeOrder(workOrder);
+  const prReady = unified ? normalizePrReadyEvidence(workOrder) : null;
+  let unifiedPendingRequired = false;
+  if (unified) {
+    if (!prReady) {
+      blockers.push('Unified pre-merge delivery requires structured pr_ready evidence.');
+    } else {
+      if (!prReady.prNumber) blockers.push('Unified pre-merge delivery is missing a valid prNumber.');
+      if (!prReady.prUrlValid) blockers.push('Unified pre-merge delivery is missing a valid GitHub prUrl.');
+      if (prReady.prNumber && prReady.prNumberFromUrl && prReady.prNumber !== prReady.prNumberFromUrl) {
+        blockers.push(`PR number #${prReady.prNumber} does not match prUrl #${prReady.prNumberFromUrl}.`);
+      }
+      if (prReady.boundRepo && prReady.repoFromUrl && prReady.boundRepo.toLowerCase() !== prReady.repoFromUrl.toLowerCase()) {
+        blockers.push(`PR repository ${prReady.repoFromUrl} does not match bound repository ${prReady.boundRepo}.`);
+      }
+      if (!prReady.headSha) blockers.push('Unified pre-merge delivery requires a full 40-character headSha.');
+      if (!prReady.riskTier) blockers.push('Unified pre-merge delivery requires a valid riskTier (L1/L2/L3).');
+      const passedNames = new Set();
+      const pendingNames = new Set();
+      for (const check of checkRuns) {
+        if (!check || typeof check !== 'object') continue;
+        const name = String(check.name || '').trim();
+        const rawCheckSha = String(check.headSha || check.head_sha || check.commitSha || '').trim();
+        if (rawCheckSha) {
+          const checkSha = normalizeFullSha(rawCheckSha);
+          if (!checkSha || (prReady.headSha && checkSha !== prReady.headSha)) {
+            blockers.push(`CI check ${name || 'unknown'} head SHA ${rawCheckSha.slice(0, 12)} does not match ${prReady.headSha.slice(0, 7) || 'headSha'}.`);
+            continue;
+          }
+        }
+        const status = String(check.status || '').trim().toLowerCase();
+        const conclusion = String(check.conclusion || '').trim().toLowerCase();
+        if (IN_FLIGHT_CI_STATUSES.has(status)) {
+          if (name) pendingNames.add(name.toLowerCase());
+        } else if (status === 'completed' && PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
+          if (name) passedNames.add(name.toLowerCase());
+        } else if (status !== 'completed') {
+          blockers.push(`CI check ${name || 'unknown'} has unrecognized status ${status || 'missing'}.`);
+        }
+      }
+      if (checkRuns.length === 0 && structuredState !== 'in_flight' && !IN_FLIGHT_CI_STATUSES.has(structuredCiStatus)) {
+        blockers.push('Unified pre-merge delivery is missing PR CI check runs for headSha.');
+      }
+      for (const reqName of prReady.requiredChecks) {
+        const key = reqName.toLowerCase();
+        if (passedNames.has(key)) continue;
+        if (pendingNames.has(key)) {
+          unifiedPendingRequired = true;
+        } else if (structuredState !== 'in_flight' && !IN_FLIGHT_CI_STATUSES.has(structuredCiStatus)) {
+          blockers.push(`Required CI check ${reqName} has not passed for headSha.`);
+        }
+      }
+    }
+  }
   const inFlight = activeOrderStatus || (
     failedChecks.length === 0
     && !FAILED_CI_STATUSES.has(structuredCiStatus)
-    && (structuredState === 'in_flight' || IN_FLIGHT_CI_STATUSES.has(structuredCiStatus) || pendingChecks.length > 0)
+    && (structuredState === 'in_flight' || IN_FLIGHT_CI_STATUSES.has(structuredCiStatus) || pendingChecks.length > 0 || unifiedPendingRequired)
   );
   if (workOrder.status !== 'completed') blockers.push(`Terminal delivery is ${workOrder.status || 'unknown'}, not completed.`);
   if (FAILED_CI_STATUSES.has(structuredCiStatus)) {
@@ -162,6 +290,18 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
     headSha: nonTerminalOrderStatus ? ''
       : (structuredSha || text.match(/\b(?:head(?:sha)?|commit)\s*[:=]?\s*([a-f0-9]{40})\b/i)?.[1]
         || detectedAnchors.commits.find((sha) => sha.length === 40) || detectedAnchors.commits[0] || ''),
+    ...(unified && prReady ? {
+      prReady: {
+        prNumber: prReady.prNumber,
+        prUrl: prReady.prUrl,
+        prUrlValid: prReady.prUrlValid,
+        repo: prReady.repo,
+        headSha: prReady.headSha,
+        riskTier: prReady.riskTier,
+        requiresHumanApproval: prReady.requiresHumanApproval,
+        requiredChecks: prReady.requiredChecks,
+      },
+    } : {}),
   };
 }
 
@@ -223,6 +363,7 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
   const reviewScope = resolveIncrementalReviewBaseline(workOrder, precheck.headSha, { isAncestor });
   return {
     workOrderId: workOrder.workOrderId, roomId: workOrder.roomId,
+    ...(workOrder.verificationStrategy ? { verificationStrategy: workOrder.verificationStrategy } : {}),
     title: workOrder.title || '', objective: String(workOrder.prompt || '').slice(0, 6000),
     ...(appendEvidence.length ? { appendEvidence } : {}),
     acceptanceCriteria: (workOrder.acceptanceCriteria || []).slice(0, 20).map((criterion) => String(criterion).slice(0, 1000)),
@@ -230,6 +371,7 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
     baselineCommit: config.baselineCommit || '', baselineRef: config.baselineRef || '',
     deliverySummary: deliveryText(workOrder), detectedAnchors: precheck.detectedAnchors,
     headSha: precheck.headSha, stage1Precheck: precheck,
+    ...(precheck.prReady ? { prReady: precheck.prReady } : {}),
     reviewScope: {
       mode: reviewScope.mode,
       ...(reviewScope.diffRange ? { diffRange: reviewScope.diffRange } : {}),
@@ -532,7 +674,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     superMasterVerificationMeta: { workOrderId: marked.workOrderId, roomId, verificationRunId: marked.verificationRunId },
   });
   const systemPrompt = buildVerifierSystemPrompt(policy,
-    await loadSuperMasterMemoryBlock(store, smSession.memberId));
+    await loadSuperMasterMemoryBlock(store, smSession.memberId),
+    { verificationStrategy: marked.verificationStrategy || VERIFICATION_STRATEGIES.LEGACY_DUAL });
   const model = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', chosenHost);
   const { reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isVerification: true });
   const safePacketJson = JSON.stringify(packet).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
@@ -659,9 +802,302 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
   return result.workOrder;
 }
 
+function selectMergeHost({ workOrder, hosts = [] }) {
+  const eligible = hosts.filter((h) => h && h.online === true && isHostUnifiedPremergeCapable(h)
+    && h.health !== 'unhealthy' && h.health !== 'failed');
+  if (!eligible.length) return null;
+  const executors = new Set(workOrder.targetHostIds || Object.keys(workOrder.nodes || {}));
+  const preferred = eligible.filter((h) => executors.has(h.hostId));
+  const pool = preferred.length ? preferred : eligible;
+  return pool.sort((a, b) => compareHostCapacity(a, b) || a.hostId.localeCompare(b.hostId))[0];
+}
+
+function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
+  if (!isUnifiedPremergeOrder(workOrder)) {
+    return { eligible: false, reason: 'strategy_not_unified' };
+  }
+  if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') {
+    return { eligible: false, reason: 'work_order_stopped' };
+  }
+  if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') {
+    return { eligible: false, reason: 'work_order_superseded' };
+  }
+  if (['running', 'queued', 'retrying'].includes(workOrder.status)) {
+    return { eligible: false, reason: 'work_order_active' };
+  }
+  const precheck = workOrder.verificationPrecheck || runStage1DeterministicPrecheck(workOrder);
+  if (!precheck || precheck.inFlight || !precheck.passed) {
+    return { eligible: false, reason: precheck?.inFlight ? 'ci_in_flight' : 'stage1_not_passed' };
+  }
+  const prReady = precheck.prReady || normalizePrReadyEvidence(workOrder);
+  const currentHeadSha = normalizeFullSha(workOrder.headSha || prReady?.headSha || '');
+  const prUrlOk = Boolean(prReady?.prUrl && PR_URL_RE.test(prReady.prUrl));
+  if (!prReady || !prReady.prNumber || !prUrlOk || !prReady.repo || !currentHeadSha || !prReady.riskTier) {
+    return { eligible: false, reason: 'invalid_pr_ready_evidence' };
+  }
+  if (prReady.headSha && prReady.headSha !== currentHeadSha) {
+    return { eligible: false, reason: 'stale_head' };
+  }
+  const existingMerge = workOrder.mergeState || null;
+  if (existingMerge?.status === 'stale_head') {
+    return { eligible: false, reason: 'stale_head' };
+  }
+  const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
+  const latestVerified = [...history].reverse().find((entry) => (
+    entry && entry.verdict === 'verified' && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
+  ));
+  const trustedMergeReviewedSha = existingMerge?.reviewerVerified === true
+    ? normalizeFullSha(existingMerge.reviewedHeadSha || '')
+    : '';
+  const latestVerifiedSha = normalizeFullSha(latestVerified?.reviewedSha || '');
+  const reviewedSha = trustedMergeReviewedSha || latestVerifiedSha;
+  const reviewerVerified = Boolean(
+    (existingMerge?.reviewerVerified === true || latestVerified)
+    && reviewedSha && reviewedSha === currentHeadSha,
+  );
+  if (!reviewerVerified) {
+    return { eligible: false, reason: reviewedSha && reviewedSha !== currentHeadSha ? 'stale_head' : 'missing_independent_review' };
+  }
+  if (existingMerge?.status === 'merged' && normalizeFullSha(existingMerge.headSha) === currentHeadSha) {
+    return { eligible: false, reason: 'already_merged', duplicate: true };
+  }
+  if (existingMerge?.status === 'merging' && normalizeFullSha(existingMerge.headSha) === currentHeadSha
+    && Date.parse(existingMerge.leaseUntil || '') > nowMs) {
+    return { eligible: false, reason: 'merge_in_flight', duplicate: true };
+  }
+  const isL3 = prReady.riskTier === 'L3' || prReady.requiresHumanApproval === true
+    || workOrder.pendingHumanApproval === true || workOrder.pendingApproval === true;
+  if (isL3) {
+    const approvedSha = normalizeFullSha(workOrder.approvedHeadSha || '');
+    if (!workOrder.humanApprovedAt || !approvedSha || approvedSha !== currentHeadSha) {
+      return {
+        eligible: false,
+        reason: approvedSha && approvedSha !== currentHeadSha ? 'l3_approval_head_mismatch' : 'awaiting_l3_approval',
+        requiresL3Approval: true,
+        prReady: { ...prReady, headSha: currentHeadSha },
+      };
+    }
+  }
+  const requestId = sanitizeId(`merge_${workOrder.workOrderId}_${currentHeadSha.slice(0, 12)}`);
+  return {
+    eligible: true,
+    requestId,
+    isL3,
+    payload: {
+      requestId,
+      roomId: workOrder.roomId,
+      workOrderId: workOrder.workOrderId,
+      repo: prReady.repo,
+      prNumber: prReady.prNumber,
+      prUrl: prReady.prUrl,
+      expectedHeadSha: currentHeadSha,
+      riskTier: prReady.riskTier,
+      verificationRunId: workOrder.verificationRunId || '',
+      ...(isL3 ? { approvedHeadSha: currentHeadSha } : {}),
+      ...(Array.isArray(prReady.requiredChecks) && prReady.requiredChecks.length
+        ? { requiredChecks: prReady.requiredChecks } : {}),
+    },
+  };
+}
+
+async function dispatchHostPrMerge({ store, workOrder, hosts = [], send, nowMs = Date.now() }) {
+  const plan = planHostPrMerge(workOrder, { nowMs });
+  if (!plan.eligible) {
+    return { dispatched: false, ...plan, workOrder };
+  }
+  const targetHost = selectMergeHost({ workOrder, hosts });
+  if (!targetHost) {
+    return { dispatched: false, reason: 'no_capable_merge_host', workOrder };
+  }
+  const nowIso = new Date(nowMs).toISOString();
+  const leaseUntil = new Date(nowMs + MERGE_LEASE_MS).toISOString();
+  const claim = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
+    const rechecked = planHostPrMerge(latest, { nowMs });
+    if (!rechecked.eligible || rechecked.requestId !== plan.requestId) {
+      return { abort: true, result: { ...rechecked, dispatched: false } };
+    }
+    return {
+      patch: {
+        mergeState: {
+          status: 'merging',
+          requestId: rechecked.requestId,
+          hostId: targetHost.hostId,
+          repo: rechecked.payload.repo,
+          prNumber: rechecked.payload.prNumber,
+          prUrl: rechecked.payload.prUrl,
+          headSha: rechecked.payload.expectedHeadSha,
+          reviewedHeadSha: rechecked.payload.expectedHeadSha,
+          reviewerVerified: true,
+          riskTier: rechecked.payload.riskTier,
+          ...(rechecked.isL3 ? { approvedHeadSha: rechecked.payload.expectedHeadSha } : {}),
+          dispatchedAt: nowIso,
+          leaseUntil,
+          error: '',
+        },
+      },
+      result: { claimed: true, payload: rechecked.payload },
+    };
+  });
+  if (!claim.result?.claimed) {
+    return { dispatched: false, ...(claim.result || {}), workOrder: claim.workOrder || workOrder };
+  }
+  const envelope = buildEnvelope(EVENT_TYPES.WORK_ORDER_MERGE_PR, claim.result.payload, {
+    sessionId: workOrder.roomId,
+    hostId: targetHost.hostId,
+  });
+  let sent;
+  try {
+    sent = await send({ group: hostGroup(targetHost.hostId), message: envelope });
+  } catch (err) {
+    sent = { sent: false, error: err?.message || 'Host merge dispatch failed.' };
+  }
+  if (sent && sent.sent === false) {
+    const failed = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
+      if (latest.mergeState?.requestId !== plan.requestId || latest.mergeState?.status !== 'merging') return { abort: true };
+      return {
+        patch: {
+          mergeState: {
+            ...latest.mergeState,
+            status: 'dispatch_failed',
+            leaseUntil: '',
+            error: String(sent.error || sent.reason || 'Host merge command was not delivered.').slice(0, 400),
+          },
+        },
+      };
+    });
+    return { dispatched: false, reason: 'dispatch_failed', workOrder: failed.workOrder || claim.workOrder };
+  }
+  return {
+    dispatched: true,
+    requestId: plan.requestId,
+    hostId: targetHost.hostId,
+    payload: claim.result.payload,
+    workOrder: claim.workOrder,
+  };
+}
+
+async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, body = {}, send, nowIso = new Date().toISOString() }) {
+  const requestId = sanitizeId(body.requestId || '');
+  const expectedHeadSha = normalizeFullSha(body.expectedHeadSha || body.headSha || '');
+  const mergeCommitSha = normalizeFullSha(body.mergeCommitSha || '');
+  if (!requestId || !expectedHeadSha) {
+    return { ok: false, status: 400, code: 'INVALID_MERGE_RESULT', error: 'Missing requestId or full 40-character headSha.' };
+  }
+  const updated = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
+    const ms = latest.mergeState;
+    if (!ms || ms.requestId !== requestId) {
+      return { abort: true, result: { ok: false, status: 409, code: 'STALE_MERGE_REQUEST', error: 'Merge requestId does not match the active merge state.' } };
+    }
+    if (hostId && ms.hostId && ms.hostId !== hostId) {
+      return { abort: true, result: { ok: false, status: 403, code: 'MERGE_HOST_MISMATCH', error: 'Merge result came from an unexpected host.' } };
+    }
+    if (ms.status === 'merged' && normalizeFullSha(ms.headSha) === expectedHeadSha) {
+      return { abort: true, result: { ok: true, deduplicated: true } };
+    }
+    const currentHeadSha = normalizeFullSha(latest.headSha || ms.headSha || '');
+    if (currentHeadSha !== expectedHeadSha || normalizeFullSha(ms.headSha) !== expectedHeadSha) {
+      return {
+        patch: {
+          verificationStatus: 'pending_verification',
+          acceptedDelivery: null,
+          humanApprovedAt: '',
+          approvedHeadSha: '',
+          mergeState: {
+            ...ms,
+            status: 'stale_head',
+            reviewerVerified: false,
+            reviewedHeadSha: '',
+            leaseUntil: '',
+            failedAt: nowIso,
+            code: 'STALE_HEAD',
+            error: 'PR head SHA changed before merge confirmation; prior verdict and L3 approval invalidated.',
+          },
+        },
+        result: { ok: false, status: 409, code: 'STALE_HEAD', error: 'PR head SHA changed.' },
+      };
+    }
+    if (body.ok === true && body.merged === true && mergeCommitSha && normalizeFullSha(body.headSha || expectedHeadSha) === expectedHeadSha) {
+      const verifiedAt = body.verifiedAt && Number.isFinite(Date.parse(body.verifiedAt)) ? body.verifiedAt : nowIso;
+      return {
+        patch: {
+          verificationStatus: 'verified',
+          pendingHumanApproval: false,
+          pendingApproval: false,
+          mergeState: {
+            ...ms,
+            status: 'merged',
+            leaseUntil: '',
+            mergeCommitSha,
+            mergedAt: verifiedAt,
+            code: '',
+            error: '',
+          },
+          releaseStatus: {
+            ...(latest.releaseStatus || {}),
+            merged: {
+              status: 'confirmed',
+              prNumber: ms.prNumber,
+              sha: mergeCommitSha,
+              verifiedAt,
+            },
+          },
+        },
+        result: { ok: true, merged: true },
+      };
+    }
+    const code = String(body.code || 'MERGE_FAILED').trim().slice(0, 64);
+    const isStale = code === 'STALE_HEAD';
+    return {
+      patch: {
+        ...(isStale ? {
+          verificationStatus: 'pending_verification',
+          acceptedDelivery: null,
+          humanApprovedAt: '',
+          approvedHeadSha: '',
+        } : {}),
+        mergeState: {
+          ...ms,
+          status: isStale ? 'stale_head' : 'failed',
+          ...(isStale ? { reviewerVerified: false, reviewedHeadSha: '' } : {}),
+          leaseUntil: '',
+          failedAt: nowIso,
+          code,
+          error: String(body.error || 'Host PR merge failed.').slice(0, 600),
+        },
+      },
+      result: { ok: true, merged: false, code },
+    };
+  });
+  if (!updated.workOrder) {
+    return { ok: false, status: 404, code: 'NOT_FOUND', error: 'Work order not found.' };
+  }
+  if (updated.result?.status >= 400) {
+    return { ...updated.result, workOrder: updated.workOrder };
+  }
+  if (typeof send === 'function') {
+    await send({
+      group: sessionGroup(roomId),
+      message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: updated.workOrder }, { sessionId: roomId }),
+    }).catch(() => {});
+    if (updated.workOrder.dispatchedBySuperMasterSessionId && updated.workOrder.dispatchedBySuperMasterSessionId !== roomId) {
+      await send({
+        group: sessionGroup(updated.workOrder.dispatchedBySuperMasterSessionId),
+        message: buildEnvelope(
+          EVENT_TYPES.ROOM_WORK_ORDER,
+          { workOrder: updated.workOrder },
+          { sessionId: updated.workOrder.dispatchedBySuperMasterSessionId },
+        ),
+      }).catch(() => {});
+    }
+  }
+  return { ok: true, status: 200, ...(updated.result || {}), workOrder: updated.workOrder };
+}
+
 module.exports = {
-  VERIFIER_ROLE, normalizeFullSha, buildVerifierSystemPrompt, deliveryText, runStage1DeterministicPrecheck,
+  VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, normalizePrReadyEvidence, evaluatePremergeFindings,
+  buildVerifierSystemPrompt, deliveryText, runStage1DeterministicPrecheck,
   resolveIncrementalReviewBaseline, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,
+  selectMergeHost, planHostPrMerge, dispatchHostPrMerge, recordHostPrMergeResult,
   resetHumanDecisionState, archiveVerifierSession, inspectVerifierExit,
 };

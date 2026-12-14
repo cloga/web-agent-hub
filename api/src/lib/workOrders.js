@@ -12,6 +12,36 @@ const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
 const MAX_WORK_ORDER_OFFLINE_GRACE_MS = 24 * 60 * 60 * 1000;
 const AUTO_DEDUP_WINDOW_MS = 60 * 1000;
 const WORK_ORDER_DISPATCH_HEADER = '[群聊派单执行指令]';
+const VERIFICATION_STRATEGIES = Object.freeze({
+  LEGACY_DUAL: 'legacy_dual',
+  HUB_UNIFIED_PREMERGE: 'hub_unified_premerge',
+});
+const UNIFIED_PREMERGE_CONTRACT_VERSION = 1;
+
+function isHostUnifiedPremergeCapable(host) {
+  if (!host || typeof host !== 'object') return false;
+  const cp = host.controlPlane && typeof host.controlPlane === 'object' ? host.controlPlane : null;
+  const cap = host.capabilities && typeof host.capabilities === 'object' ? host.capabilities : null;
+  const enabled = cp?.unifiedPremerge === true || cap?.unifiedPremerge === true;
+  if (!enabled) return false;
+  const version = Number(cp?.unifiedPremergeContractVersion ?? cap?.unifiedPremergeContractVersion ?? 0);
+  return Number.isSafeInteger(version) && version >= UNIFIED_PREMERGE_CONTRACT_VERSION;
+}
+
+function negotiateVerificationStrategy({
+  isSuperMasterWorkOrder = false,
+  taskType = '',
+  executionMode = 'hitl',
+  targetHosts = [],
+  parallelVerification = true,
+} = {}) {
+  if (!isSuperMasterWorkOrder || !parallelVerification) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
+  if (isReadOnlyWorkOrder({ taskType }, executionMode)) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
+  if (!Array.isArray(targetHosts) || targetHosts.length === 0) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
+  return targetHosts.every((host) => isHostUnifiedPremergeCapable(host))
+    ? VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
+    : VERIFICATION_STRATEGIES.LEGACY_DUAL;
+}
 
 const HIGH_RISK_ACTION_PATTERNS = [
   { id: 'force_push', regex: /\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|-f\b)/i },
@@ -168,6 +198,8 @@ function summarizeWorkOrder(workOrder) {
     ...(Array.isArray(workOrder.acceptanceCriteria) && workOrder.acceptanceCriteria.length > 0 ? { acceptanceCriteria: workOrder.acceptanceCriteria } : {}),
     ...(workOrder.verificationStatus ? { verificationStatus: workOrder.verificationStatus } : {}),
     ...(Number.isFinite(Number(workOrder.verificationAttempts)) ? { verificationAttempts: Number(workOrder.verificationAttempts) } : {}),
+    ...(workOrder.verificationStrategy ? { verificationStrategy: workOrder.verificationStrategy } : {}),
+    ...(workOrder.mergeState ? { mergeState: workOrder.mergeState } : {}),
     ...(workOrder.followupHook ? { followup: summarizeFollowupHook(workOrder.followupHook) } : {}),
     ...counts,
   };
@@ -226,6 +258,8 @@ function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
     executionMode,
     verificationStatus: wo.verificationStatus,
     verificationAttempts: summary.verificationAttempts,
+    ...(wo.verificationStrategy ? { verificationStrategy: wo.verificationStrategy } : {}),
+    ...(wo.mergeState ? { mergeState: wo.mergeState } : {}),
     headSha: wo.headSha,
     targetHostIds: Array.isArray(wo.targetHostIds) ? wo.targetHostIds : nodeEntries.map(([id]) => id),
     createdAt: wo.createdAt,
@@ -336,6 +370,12 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
   const taskType = String((workOrder && workOrder.taskType) || '').trim().toLowerCase();
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
     return '只读交付：严禁写源码或远端推送；结论区分已核实事实、第三方报告与未知项，并附文件路径或行号证据。';
+  }
+  if (workOrder && workOrder.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE) {
+    const prefix = taskType === 'refactor'
+      ? '统一合前审校重构交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；'
+      : '统一合前审校实现交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；';
+    return `${prefix}推送前执行 git fetch origin && git rebase origin/main，运行 npm run verify:fast（仅修改 web/ 或浏览器探针时加 --browser=auto）与 node scripts/agent-risk-tier.mjs --base origin/main --json；开出 PR 并等待该精确 headSha 的云端必需 CI 全绿后，交付 pr_ready 结构化证据（prNumber、prUrl、headSha、riskTier 与该 SHA 的 CI 检查结果）。不要在本会话重复启动本地 Critic，也不要自行合入 PR——由 Hub 执行单次独立只读合前审校并在通过后下发零 LLM 确定性合入。`;
   }
   if (taskType === 'refactor') {
     return '重构交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。';
@@ -710,6 +750,10 @@ function formatWorkOrderAppendSummary(workOrder, append, appendIndex = 1) {
 module.exports = {
   DEFAULT_WORK_ORDER_TIMEOUT_MS,
   DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS,
+  VERIFICATION_STRATEGIES,
+  UNIFIED_PREMERGE_CONTRACT_VERSION,
+  isHostUnifiedPremergeCapable,
+  negotiateVerificationStrategy,
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,
   TERMINAL_NODE_STATUSES,
