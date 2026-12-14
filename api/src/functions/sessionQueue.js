@@ -355,19 +355,22 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
       }
     }
   }
-  await service.settle(sessionId, turnIds, hostId, { priorOrphanTurnIds });
-  if (receipt && receipt.role === 'system' && receipt.status === 'failed' && parentTurnId && !isInternalHandbackTurn(parentTurnId)) {
-    try {
-      await service.applyFailureRecovery(sessionId, {
+  const shouldRecoverFailure = Boolean(
+    receipt && receipt.role === 'system' && receipt.status === 'failed'
+    && parentTurnId && !isInternalHandbackTurn(parentTurnId),
+  );
+  const settled = await service.settle(sessionId, turnIds, hostId, {
+    priorOrphanTurnIds,
+    ...(shouldRecoverFailure ? {
+      failureRecovery: {
         turnId: parentTurnId,
         receipt,
         activeTurn: activeTurnSnapshot,
         now,
-      });
-    } catch (error) {
-      console.error('[session.queue] Failure recovery state transition failed.', sessionId, parentTurnId, error.message);
-    }
-  }
+      },
+    } : {}),
+  });
+  if (!settled?.session) return;
   // Host retrying a terminal report is safe: the successor was registered by the same CAS that consumed its item.
   try {
     await service.drain(sessionId, { now });
