@@ -14,10 +14,11 @@ function createPullInventory(repo, fetcher = fetch) {
   const pullPath = `${prefix}/pulls`;
   const pullUrl = number => `https://github.com/${repo}/pull/${number}`;
 
-  async function get(path, now) {
+  async function get(path, now, signal) {
     try {
+      const timeout = AbortSignal.timeout(2500);
       const response = await fetcher(`${API}${path}`, {
-        method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(2500),
+        method: 'GET', redirect: 'manual', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
       });
       if (response.ok && response.status === 200) {
@@ -42,6 +43,7 @@ function createPullInventory(repo, fetcher = fetch) {
       }
       return { reason: 'github_unavailable' };
     } catch (error) {
+      signal?.throwIfAborted();
       if (error instanceof SyntaxError) return { reason: 'invalid_response' };
       if (error instanceof TypeError || ['AbortError', 'TimeoutError'].includes(error.name)) {
         return { reason: 'github_unavailable' };
@@ -61,15 +63,15 @@ function createPullInventory(repo, fetcher = fetch) {
       ...(priorities.size === 1 ? { priority: [...priorities][0] } : {}) };
   }
 
-  async function isPublic(now) {
-    const data = await get(prefix, now);
+  async function isPublic(now, signal) {
+    const data = await get(prefix, now, signal);
     if (data.reason) return data;
     return normalizeRepo(data.body?.full_name) === repo && data.body.private === false && data.body.visibility === 'public'
       ? { public: true } : { reason: 'permission' };
   }
 
-  async function page(number, now) {
-    const data = await get(`${pullPath}?${query}${number > 1 ? `&page=${number}` : ''}`, now);
+  async function page(number, now, signal) {
+    const data = await get(`${pullPath}?${query}${number > 1 ? `&page=${number}` : ''}`, now, signal);
     if (data.reason) return data;
     const pulls = Array.isArray(data.body) && data.body.map(pull);
     if (!pulls || pulls.includes(null)) return { reason: 'invalid_response' };
@@ -89,20 +91,21 @@ function createPullInventory(repo, fetcher = fetch) {
     return { pulls, next: number + 1 };
   }
 
-  async function gates(pr, now) {
-    const data = await get(`${pullPath}/${pr.number}`, now);
+  async function gates(pr, now, signal) {
+    const data = await get(`${pullPath}/${pr.number}`, now, signal);
     if (data.reason) return data;
     const current = pull(data.body);
-    if (current?.sha !== pr.sha || current.draft !== pr.draft) return { reason: 'inventory_changed' };
+    if (!current || current.number !== pr.number) return { reason: 'inventory_changed' };
+    if (current.sha !== pr.sha || current.draft !== pr.draft) return { current };
     const conflict = data.body.mergeable === false ? true : data.body.mergeable === true ? false : null;
     const branchPolicy = 'unknown';
-    const checks = await get(`${prefix}/commits/${pr.sha}/check-runs?per_page=100&filter=latest`, now);
+    const checks = await get(`${prefix}/commits/${pr.sha}/check-runs?per_page=100&filter=latest`, now, signal);
     if (checks.reason === 'rate_limit') return { ...checks, sha: pr.sha, conflict, branchPolicy };
     const rows = checks.body?.check_runs;
     const exact = Array.isArray(rows) && rows.every(run => run?.head_sha === pr.sha);
     const complete = exact && rows.length === checks.body.total_count && !/rel="next"/.test(checks.link);
     const checkFailure = exact && rows.some(run => failure.has(run.conclusion));
-    const statuses = await get(`${prefix}/commits/${pr.sha}/status?per_page=100`, now);
+    const statuses = await get(`${prefix}/commits/${pr.sha}/status?per_page=100`, now, signal);
     const status = statuses.body;
     const exactStatus = status?.sha === pr.sha && normalizeRepo(status.repository?.full_name) === repo
       && status.repository.private === false;

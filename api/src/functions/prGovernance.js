@@ -40,8 +40,8 @@ async function handlePrGovernance(request, context) {
     if (!access.public) return respond(200, { repo, health: { ...snapshot.health,
       status: access.reason === 'permission' ? 'permission' : 'unknown', reason: access.reason }, pulls: [], total: null, page: 1 });
     if (snapshot.health.status !== 'complete') return respond(200, { repo, ...snapshot });
-    const fresh = await repositoryEvidence(store, repo, value.pulls, now, () => current, { authorizationOnly: true });
-    if (!(await scope()).repos.has(repo)) return unavailable();
+    const fresh = await repositoryEvidence(store, repo, value.pulls, now, scope, { authorizationOnly: true });
+    if (fresh.reason === 'permission') return unavailable();
     if (!authorized()) return denied();
     return respond(200, { repo, ...projectSnapshot(value, now, page, fresh.byNumber) });
   } catch (error) {

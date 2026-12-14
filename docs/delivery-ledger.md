@@ -31,7 +31,10 @@ SWA, also the existing minute timer on compatible Functions hosts) claims one
 15-minute window per repository. If no server trigger is running, the next
 snapshot becomes unknown; the browser is not a fallback scheduler. The scan
 persists coverage, the last attempt and last complete time separately. A short
-page budget resumes long listings across windows without a PR count cap.
+page budget resumes long listings across windows without a PR count cap. Two
+matching traversals compare open membership, not mutable head or Draft metadata.
+Snapshot reads have independent deadlines so a stalled read does not block the
+other repositories.
 Observed CI (check runs and commit statuses) and conflict checks rotate through
 the inventory and are unknown when not observed. Previously proven Ready
 candidates are rechecked before ordinary rotation. No model, source ledger
@@ -44,12 +47,16 @@ takeover evidence. A successful partial inventory can recheck previously listed
 PRs against the current custody ledger without inferring which PRs are missing.
 A failed read or missed custody observation breaks continuity. The report calls out
 handoff verification at 2h, continuation review at 24h, and an overdue
-disposition at 48h. A durable reciprocal continuation linked to a different
-open PR can prove replacement. Arbitrary notes, a generic resolution, and a PR
-missing from the listing cannot prove a freeze or an authorized closure.
+disposition at 48h. A durable reciprocal continuation linked to a different,
+positively observed open PR can prove replacement; a cached listing alone cannot.
+A validated same-repository follow-up can prove handoff without proving that the
+original PR is resolved. Arbitrary notes, a generic resolution, and a PR missing
+from the listing cannot prove a freeze or an authorized closure.
 
 The Ready classifier requires an exact-head isolated verification and approval
 receipt, conflict and CI observations, and affirmative branch-policy proof.
+Isolated Critic verdicts use the head recorded in the bound verifier packet, so
+clearing mutable delivery fields for rework does not hide a same-head rejection.
 The first two receipt types can be read from the ledger. The public GitHub
 reader does **not** establish all applicable branch rules, so production Ready
 remains **unknown** even if those receipts exist and observed checks are green.

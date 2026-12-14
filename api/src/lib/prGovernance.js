@@ -43,23 +43,22 @@ function freshCursor() {
 }
 
 function matchesPage(prs, previous) {
-  return prs.length === previous?.length && prs.every((pr, index) => {
-    const before = previous[index];
-    return pr.number === before.number && pr.sha === before.sha && pr.draft === before.draft && pr.priority === before.priority;
-  });
+  return prs.length === previous?.length && prs.every((pr, index) => pr.number === previous[index].number);
 }
 
-async function advanceRepository({ storage, reader, loadEvidence, now,
+async function advanceRepository({ storage, snapshot, reader, loadEvidence, now, signal,
   pageBudget = PAGE_BUDGET, gateBudget = GATE_BUDGET, hasTime = () => true }) {
-  const { tag, value: old } = await storage.load();
+  const { tag, value: old } = snapshot ?? await storage.load(signal);
   const slot = slotOf(now);
   if (old?.slot >= slot || old?.retryAt > now) return null;
   const value = { ...old, slot, lastAttemptAt: now, status: 'scanning',
     nextCheckAt: (slot + 1) * INTERVAL, retryAt: null, reason: null };
-  let version = await storage.save(value, tag);
+  signal?.throwIfAborted();
+  let version = await storage.save(value, tag, signal);
   if (!version) return null;
   const persist = async () => {
-    version = await storage.save(value, version);
+    signal?.throwIfAborted();
+    version = await storage.save(value, version, signal);
     return Boolean(version);
   };
   const incomplete = async (result, reset) => {
@@ -71,11 +70,12 @@ async function advanceRepository({ storage, reader, loadEvidence, now,
     if (result.retryAt) value.nextCheckAt = Math.max(value.nextCheckAt, Math.ceil(result.retryAt / INTERVAL) * INTERVAL);
     return await persist() ? value : null;
   };
-  const recordCustody = async (pulls, complete) => {
+  const recordCustody = async (pulls, complete, openNumbers) => {
     let source;
     try {
-      source = await loadEvidence(pulls, now);
+      source = await loadEvidence(pulls, now, { openNumbers });
     } catch (error) {
+      signal?.throwIfAborted();
       console.warn('[pr-governance] Ledger observation deferred.', error.name);
       return incomplete({ reason: 'ledger_unavailable' }, false);
     }
@@ -83,6 +83,7 @@ async function advanceRepository({ storage, reader, loadEvidence, now,
     const prior = new Map((old?.status === 'complete' || old?.status === 'partial'
       ? old.custody || old.pulls || [] : []).map(pr => [pr.number, pr]));
     const gates = new Map();
+    const updated = new Map();
     const tracked = pulls.filter(pr => {
       const before = prior.get(pr.number);
       return !pr.draft && before?.sha === pr.sha && before.readySince != null;
@@ -94,8 +95,10 @@ async function advanceRepository({ storage, reader, loadEvidence, now,
       (_, i) => candidates[(offset + i) % candidates.length]);
     for (const pr of [...tracked, ...rotation]) {
       if (!hasTime()) break;
-      const result = await reader.gates(pr, now);
+      signal?.throwIfAborted();
+      const result = await reader.gates(pr, now, signal);
       if (result.reason === 'inventory_changed') return incomplete(result, true);
+      if (result.current) updated.set(pr.number, result.current);
       if (result.reason === 'rate_limit') {
         value.retryAt = result.retryAt;
         value.nextCheckAt = Math.max(value.nextCheckAt, Math.ceil(result.retryAt / INTERVAL) * INTERVAL);
@@ -106,9 +109,14 @@ async function advanceRepository({ storage, reader, loadEvidence, now,
     }
     const observed = pulls.filter(pr => complete || source.byNumber.has(pr.number))
       .map(pr => {
-        const evidence = source.byNumber.get(pr.number) || { state: 'unlinked' };
+        const current = updated.get(pr.number) || pr;
+        let evidence = source.byNumber.get(pr.number) || { state: 'unlinked' };
+        if (current.sha !== pr.sha) evidence = { ...evidence, mergeEvidence: undefined, criticBlocked: false };
+        if (!complete && evidence.state === 'lost' && prior.get(pr.number)?.state === 'disposed') {
+          evidence = { ...evidence, state: 'unknown' };
+        }
         const gate = gates.get(pr.number) || {};
-        return observePull(pr, evidence, {
+        return observePull(current, evidence, {
           ...gate, ready: evidence.mergeEvidence === 'review_and_approval' && gate.branchPolicy === 'satisfied',
         }, prior.get(pr.number), now);
       });
@@ -128,15 +136,19 @@ async function advanceRepository({ storage, reader, loadEvidence, now,
     return await persist() ? value : null;
   };
 
-  const access = await reader.isPublic(now);
+  signal?.throwIfAborted();
+  const access = await reader.isPublic(now, signal);
   if (!access.public) return incomplete(access, access.reason === 'permission');
   let cursor = value.cursor || freshCursor();
-  let pagesRead = 0;
+  const observedOpen = new Set();
+  let pagesRead = false;
   value.cursor = cursor;
   for (let count = 0; count < pageBudget && hasTime(); count++) {
-    const data = await reader.page(cursor.page, now);
+    signal?.throwIfAborted();
+    const data = await reader.page(cursor.page, now, signal);
     if (data.reason) return incomplete(data, ['invalid_response', 'permission'].includes(data.reason));
-    pagesRead++;
+    pagesRead = true;
+    for (const pr of data.pulls) observedOpen.add(pr.number);
     const index = cursor.page - 1;
     if (cursor.pass === 1) {
       cursor.pages.push(data.pulls);
@@ -154,12 +166,13 @@ async function advanceRepository({ storage, reader, loadEvidence, now,
       if (!matchesPage(data.pulls, cursor.pages[index]) || last !== (data.next === null)) {
         return incomplete({ reason: 'inventory_changed' }, true);
       }
+      cursor.pages[index] = data.pulls;
       if (last) return recordCustody(cursor.pages.flat(), true);
       cursor.page = data.next;
     }
   }
   // Partial inventory cannot prove an omission. Recheck custody independently for the last complete inventory.
-  return pagesRead ? recordCustody(old?.pulls || [], false) : incomplete({ reason: 'sweep_budget' }, false);
+  return pagesRead ? recordCustody(old?.pulls || [], false, observedOpen) : incomplete({ reason: 'sweep_budget' }, false);
 }
 
 module.exports = { INTERVAL, MAX_CONTINUITY_GAP, observePull, advanceRepository };

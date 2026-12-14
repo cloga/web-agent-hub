@@ -7,28 +7,46 @@ const { repositoryState } = require('./prGovernanceState');
 
 const localRuns = new WeakMap();
 
+async function bounded(ms, work) {
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new DOMException('PR governance I/O deadline exceeded.', 'TimeoutError');
+      controller.abort(error);
+      reject(error);
+    }, ms);
+  });
+  try { return await Promise.race([timeout, work(controller.signal)]); }
+  finally { clearTimeout(timer); }
+}
+
 async function sweep(store, now, readerFor, scope, clock) {
-  const { repos } = await scope();
+  const { repos } = await bounded(2500, scope);
   const due = [];
-  for (const repo of repos) {
-    const storage = repositoryState(store, repo);
-    try {
-      const { value } = await storage.load();
-      if (value?.retryAt > now) continue;
-      if (!(value?.slot >= Math.floor(now / INTERVAL))) due.push({ repo, storage, lastAttemptAt: value?.lastAttemptAt ?? -1 });
-    } catch (error) {
-      console.warn('[pr-governance] Snapshot read deferred.', error.name);
+  const queue = repos.values();
+  const slot = Math.floor(now / INTERVAL);
+  await Promise.all(Array.from({ length: Math.min(4, repos.size) }, async () => {
+    for (const repo of queue) {
+      const storage = repositoryState(store, repo);
+      try {
+        const snapshot = await bounded(1000, signal => storage.load(signal));
+        if (!(snapshot.value?.retryAt > now || snapshot.value?.slot >= slot)) due.push({ repo, storage, snapshot });
+      } catch (error) {
+        console.warn('[pr-governance] Snapshot read deferred.', error.name);
+      }
     }
-  }
-  due.sort((a, b) => a.lastAttemptAt - b.lastAttemptAt || a.repo.localeCompare(b.repo));
+  }));
+  const attemptedAt = entry => entry.snapshot.value?.lastAttemptAt ?? -1;
+  due.sort((a, b) => attemptedAt(a) - attemptedAt(b) || a.repo.localeCompare(b.repo));
   const deadline = clock() + 6000;
-  for (const { repo, storage } of due) {
+  for (const { repo, storage, snapshot } of due) {
     if (clock() >= deadline) break;
     try {
-      await advanceRepository({
-        storage, reader: readerFor(repo), now, hasTime: () => clock() < deadline,
-        loadEvidence: (pulls, observedAt) => repositoryEvidence(store, repo, pulls, observedAt, scope),
-      });
+      await bounded(12000, signal => advanceRepository({
+        storage, snapshot, reader: readerFor(repo), signal, now, hasTime: () => clock() < deadline,
+        loadEvidence: (pulls, observedAt, options) => repositoryEvidence(store, repo, pulls, observedAt, scope, { ...options, signal }),
+      }));
     } catch (error) {
       console.warn('[pr-governance] Repository observation deferred.', error.name);
     }

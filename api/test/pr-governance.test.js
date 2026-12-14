@@ -2,6 +2,8 @@
 
 const assert = require('node:assert/strict');
 const { Readable } = require('node:stream');
+const Module = require('node:module');
+const { createHash } = require('node:crypto');
 const test = require('node:test');
 const { observePull, advanceRepository, INTERVAL } = require('../src/lib/prGovernance');
 const { createPullInventory } = require('../src/lib/prGovernanceGitHub');
@@ -122,6 +124,43 @@ test('a cooling repository and a spent sweep budget do not consume other reposit
   await runPrGovernanceSweep(store, t0, options);
   await runPrGovernanceSweep(store, t0 + 300000, options);
   assert.deepEqual(called, repos.slice(1));
+});
+
+test('a stalled Azure snapshot read is cancelled without blocking another repository', { timeout: 4000 }, async () => {
+  const slowKey = createHash('sha256').update(repo).digest('hex');
+  let release;
+  const slow = new Promise(resolve => { release = resolve; });
+  let cancelled = false;
+  const missing = () => Object.assign(new Error('BlobNotFound'), { statusCode: 404, code: 'BlobNotFound' });
+  const store = {
+    _ensureInit: async () => {}, workOrderIssueLinks: new Map(),
+    blobContainer: { getBlockBlobClient: name => ({
+      async download(offset, count, { abortSignal } = {}) {
+        if (name.includes(slowKey)) {
+          abortSignal?.addEventListener('abort', () => { cancelled = true; release(); }, { once: true });
+          await slow;
+        }
+        throw missing();
+      },
+      async uploadData() { return { etag: '"fenced"' }; },
+    }) },
+  };
+  const observed = [];
+  const tick = runPrGovernanceSweep(store, t0, {
+    scope: async () => ({ repos: new Set([repo, 'next/project']) }),
+    readerFor: name => ({
+      async isPublic() { observed.push(name); return { public: true }; },
+      async page() { return { pulls: [], next: null }; },
+    }),
+  });
+  let cleanup;
+  try {
+    await Promise.race([tick, new Promise((_, reject) => {
+      cleanup = setTimeout(() => reject(new Error('Stalled read prevented sweep completion')), 2500);
+    })]);
+  } finally { clearTimeout(cleanup); release(); }
+  assert.deepEqual(observed, ['next/project']);
+  assert.equal(cancelled, true);
 });
 
 test('regular partial inventory reads recheck custody; a gap does not extend an existing clock', async () => {
@@ -274,6 +313,180 @@ test('a shifted page or dropped project permission never publishes an empty or p
   assert.equal(denied.lastCompleteAt, undefined);
 });
 
+test('stable paginated membership publishes the latest metadata despite intervening head and draft changes', async () => {
+  const { reader, secondPage } = fixture();
+  const storage = repositoryState({}, repo);
+  const scan = now => advanceRepository({ storage, reader, now, pageBudget: 2, gateBudget: 0,
+    loadEvidence: async () => ({ byNumber: new Map() }) });
+  assert.equal((await scan(t0)).status, 'partial');
+  const latest = { number: 12, draft: false, sha: 'b'.repeat(40), priority: 'P0' };
+  secondPage({ pulls: [latest], next: null });
+  const result = await scan(t0 + INTERVAL);
+  assert.equal(result.status, 'complete');
+  assert.equal(result.pulls[1].sha, latest.sha);
+  assert.equal(result.pulls[1].draft, false);
+  assert.ok(result.pulls[1].flags.includes('p0'));
+});
+
+test('a same-PR head change during the gate probe invalidates old signals without discarding the inventory', async () => {
+  const updated = { ...pull(7), head: { sha: 'b'.repeat(40) } };
+  const reader = createPullInventory(repo, async url => {
+    const path = new URL(url).pathname;
+    if (path === `/repos/${repo}`) return Response.json({ full_name: repo, private: false, visibility: 'public' });
+    if (path.endsWith('/pulls')) return Response.json([pull(7)]);
+    assert.ok(path.endsWith('/pulls/7'), 'Old head checks must not be read');
+    return Response.json(updated);
+  });
+  const result = await advanceRepository({
+    storage: repositoryState({}, repo), reader, now: t0,
+    loadEvidence: async () => ({ byNumber: new Map([[7, { ...lost, criticBlocked: true }]]) }),
+  });
+  assert.equal(result.status, 'complete');
+  assert.equal(result.pulls[0].sha, updated.head.sha);
+  assert.equal(result.pulls[0].ci, 'unknown');
+  assert.ok(!result.pulls[0].flags.includes('critic_blocked'));
+  assert.equal(result.pulls[0].lostSince, t0);
+});
+
+function ledgerFixture() {
+  const member = { memberId: 'member', role: 'member', allowedHosts: [] };
+  const node = { agentId: 'host', allowedMembers: [member.memberId] };
+  const room = { memberId: member.memberId, sessionId: 'room', kind: 'room', projectRepo: { repo }, participants: ['host'] };
+  const anchor = { ...room, sessionId: 'anchor', participants: [] };
+  const orders = new Map();
+  const store = {
+    workOrderIssueLinks: new Map(),
+    listSessionsForMember: async () => [room, anchor],
+    listAgentNodes: async () => [structuredClone(node)],
+    getSession: async () => room,
+    getWorkOrder: async (roomId, id) => roomId === room.sessionId ? orders.get(id) : null,
+  };
+  const scope = () => scopeFor(store, [member]);
+  async function add(id, number, patch = {}) {
+    const order = { roomId: room.sessionId, workOrderId: id, createdAt: new Date(t0).toISOString(),
+      configSnapshot: { projectRepo: { repo } }, targetHostIds: ['host'], status: 'completed', ...patch };
+    orders.set(id, order);
+    if (number) await saveMemoryLink(store.workOrderIssueLinks, {
+      roomId: room.sessionId, workOrderId: id, sourceCreatedAt: order.createdAt, prNumbers: [number],
+      issue: { repo, number, key: `${repo}#${number}` },
+    }, async () => true);
+    return order;
+  }
+  return { store, scope, add, node };
+}
+
+test('a partial listing cannot treat a no-longer-observed cached successor as a replacement', async () => {
+  const { store, scope, add } = ledgerFixture();
+  const original = await add('original', 7);
+  await add('successor', 12, { continuationOf: { roomId: 'room', workOrderId: 'original' } });
+  const { reader, secondPage } = fixture();
+  const storage = repositoryState(store, repo);
+  const scan = (now, pageBudget) => advanceRepository({
+    storage, reader, now, pageBudget, gateBudget: 0,
+    loadEvidence: (pulls, at, options) => repositoryEvidence(store, repo, pulls, at, scope, options),
+  });
+  assert.equal((await scan(t0, 4)).pulls[0].lostSince, t0);
+  original.supersededAt = new Date(t0 + INTERVAL).toISOString();
+  original.supersededBy = { roomId: 'room', workOrderId: 'successor' };
+  secondPage({ pulls: [], next: null });
+  const partial = await scan(t0 + INTERVAL, 1);
+  assert.equal(partial.custody[0].state, 'lost');
+  assert.equal(partial.custody[0].lostSince, t0);
+  const complete = await scan(t0 + 2 * INTERVAL, 3);
+  assert.equal(complete.pulls[0].lostSince, t0);
+});
+
+test('snapshot route suppresses source evidence revoked during its read even if another binding keeps the repo visible', async t => {
+  const { store, scope, add, node } = ledgerFixture();
+  await add('original', 7);
+  const now = Date.now();
+  const scan = await advanceRepository({
+    storage: repositoryState(store, repo), reader: fixture().reader, now, gateBudget: 0,
+    loadEvidence: (pulls, at) => repositoryEvidence(store, repo, pulls, at, scope),
+  });
+  assert.deepEqual(scan.pulls[0].issues, [7]);
+  const getWorkOrder = store.getWorkOrder;
+  store.getWorkOrder = async (...args) => {
+    node.allowedMembers = [];
+    return getWorkOrder(...args);
+  };
+  const originalLoad = Module._load;
+  const source = require('../src/lib/prGovernanceSources');
+  const file = require.resolve('../src/functions/prGovernance');
+  Module._load = function (request, parent, ...args) {
+    if (parent?.filename === file) {
+      if (request === '@azure/functions') return { app: { http() {} } };
+      if (request === '../lib/auth') return { authenticateMemberRequest: () => ({ role: 'owner' }) };
+      if (request === '../lib/store') return { getStore: () => store };
+      if (request === '../lib/prGovernanceSources') return { ...source, scopeFor: scope };
+    }
+    return originalLoad.call(this, request, parent, ...args);
+  };
+  let handler;
+  try { handler = require(file).handlePrGovernance; }
+  finally { Module._load = originalLoad; delete require.cache[file]; }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ full_name: repo, private: false, visibility: 'public' }));
+  const response = await handler({ url: `https://example.test/api/governance?repo=${repo}` });
+  assert.equal(response.status, 200);
+  assert.equal(response.jsonBody.openTotal, 2);
+  assert.equal(response.jsonBody.pulls[0].state, 'unknown');
+  assert.equal(response.jsonBody.pulls[0].issues, undefined);
+});
+
+function isolatedPacket(store, order, headSha) {
+  const { roomId, workOrderId, verificationRunId } = order;
+  const at = new Date(t0).toISOString();
+  const run = { sessionRole: 'super_master_verifier', sessionId: verificationRunId, verificationRunId,
+    targetWorkOrderId: workOrderId, targetWorkOrderRoomId: roomId };
+  store.getSession = async () => run;
+  store.getMessage = async () => ({
+    messageId: `packet_${verificationRunId}`, createdAt: at, role: 'system', senderType: 'system',
+    superMasterVerificationMeta: { roomId, workOrderId, verificationRunId },
+    content: JSON.stringify({ roomId, workOrderId, projectRepo: repo, headSha }),
+  });
+  return run;
+}
+
+test('rework clearing mutable delivery SHA does not hide an isolated rejection for the packet head', async () => {
+  const { store, scope, add } = ledgerFixture();
+  const at = new Date(t0).toISOString();
+  const order = await add('original', 7, { headSha: '', verificationRunId: 'v1', verifierSessionId: 'v1',
+    verificationReworkPending: true, verificationHistory: [
+      { at, verificationRunId: 'v1', isolatedVerifier: true, verdict: 'rejected' },
+    ] });
+  const run = isolatedPacket(store, order, sha);
+  const inspect = async head => (await repositoryEvidence(store, repo, [{ ...pr, sha: head }], t0, scope)).byNumber.get(7);
+  assert.equal((await inspect(sha)).criticBlocked, true);
+  assert.equal((await inspect('b'.repeat(40))).criticBlocked, false);
+  run.targetWorkOrderId = 'different';
+  assert.equal((await inspect(sha)).criticBlocked, false);
+});
+
+test('a same-repo reciprocal followup counts as a handoff without disposing the open PR', async () => {
+  const { store, scope, add, node } = ledgerFixture();
+  const at = new Date(t0).toISOString();
+  await add('original', 7, { followupHook: { status: 'disposed', followupId: 'fu',
+    successorWorkOrder: { roomId: 'room', workOrderId: 'successor' },
+    disposition: { status: 'dispatched_successor', at },
+  } });
+  const successor = await add('successor', null, { targetHostIds: [], followupOf: {
+    roomId: 'room', workOrderId: 'original', followupId: 'fu',
+  } });
+  const inspect = async () => (await repositoryEvidence(store, repo, [pr], t0, scope)).byNumber.get(7);
+  const handedOff = await inspect();
+  assert.equal(handedOff.handoffMissing, false);
+  assert.equal(handedOff.state, 'lost');
+  successor.followupOf.followupId = 'other-hook';
+  assert.equal((await inspect()).handoffMissing, true);
+  successor.followupOf.followupId = 'fu';
+  successor.configSnapshot.projectRepo.repo = 'other/project';
+  assert.equal((await inspect()).handoffMissing, true);
+  successor.configSnapshot.projectRepo.repo = repo;
+  node.hiddenWorkspaces = { member: ['hidden'] };
+  successor.nodes = { host: { workspaceId: 'hidden' } };
+  assert.equal((await inspect()).handoffMissing, true);
+});
+
 test('terminal record without handoff is not an empty running label, and takeover requires a bound delivery', async () => {
   const store = { getSession: async () => null, getPendingTurn: async () => null };
   const source = { roomId: 'room', workOrderId: 'order', status: 'completed', updatedAt: new Date(t0).toISOString() };
@@ -291,11 +504,14 @@ test('terminal record without handoff is not an empty running label, and takeove
 
 test('an expired ACK and a non-reciprocal replacement do not hide an exact-head isolated Critic block', async () => {
   const store = { getSession: async () => null, getPendingTurn: async () => null };
-  const order = { status: 'completed', headSha: sha, verificationRunId: 'v1', verificationReworkPending: true,
-    verificationHistory: [{ verificationRunId: 'v1', verdict: 'rejected', isolatedVerifier: true },
-      { verificationRunId: 'v1', verdict: 'verified', isolatedVerifier: false }],
+  const at = new Date(t0).toISOString();
+  const order = { roomId: 'room', workOrderId: 'order', projectRepo: { repo }, status: 'completed',
+    headSha: sha, verificationRunId: 'v1', verificationReworkPending: true,
+    verificationHistory: [{ at, verificationRunId: 'v1', verdict: 'rejected', isolatedVerifier: true },
+      { at, verificationRunId: 'v1', verdict: 'verified', isolatedVerifier: false }],
     supersededBy: { roomId: 'other', workOrderId: 'hypothetical' },
-    followupHook: { status: 'received', receivedMessageId: 'receipt', receivedAt: new Date(t0).toISOString() } };
+    followupHook: { status: 'received', receivedMessageId: 'receipt', receivedAt: at } };
+  isolatedPacket(store, order, sha);
   assert.equal((await orderEvidence(store, order, t0 + 1)).handoffMissing, false);
   const evidence = await orderEvidence(store, order, t0 + INTERVAL);
   assert.equal(evidence.state, 'unknown');
@@ -306,13 +522,16 @@ test('an expired ACK and a non-reciprocal replacement do not hide an exact-head 
 
 test('only an isolated verdict and an approval for the same head supply ledger merge evidence', async () => {
   const at = new Date(t0).toISOString();
-  const order = { status: 'completed', verificationStatus: 'verified', verifiedAt: at,
+  const order = { roomId: 'room', workOrderId: 'order', projectRepo: { repo }, status: 'completed',
+    verificationStatus: 'verified', verifiedAt: at,
     approvedHeadSha: sha, humanApprovedAt: at, headSha: sha, verificationRunId: 'v1',
     verificationHistory: [{ at, verificationRunId: 'v1', verdict: 'verified', isolatedVerifier: true }] };
-  assert.equal((await orderEvidence({}, order, t0)).approved, true);
-  assert.equal((await orderEvidence({}, { ...order, headSha: 'b'.repeat(40) }, t0)).approved, false);
+  const store = {};
+  isolatedPacket(store, order, sha);
+  assert.equal((await orderEvidence(store, order, t0)).approved, true);
+  assert.equal((await orderEvidence(store, { ...order, headSha: 'b'.repeat(40) }, t0)).approved, false);
   const verificationHistory = [{ ...order.verificationHistory[0], isolatedVerifier: false }];
-  assert.equal((await orderEvidence({}, { ...order, verificationHistory }, t0)).approved, false);
+  assert.equal((await orderEvidence(store, { ...order, verificationHistory }, t0)).approved, false);
 });
 
 test('a running sweep uses current owner membership and the published index; withdrawn node access becomes unknown', async () => {
