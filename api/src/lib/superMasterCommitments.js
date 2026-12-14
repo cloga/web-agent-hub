@@ -94,11 +94,12 @@ async function registerCommitment(store, memberId, body, access, { proposed = fa
   }));
   Object.assign(item, { id, registrationHash, eventSeq: 0, status: proposed ? 'proposed' : 'open', createdAt: now, updatedAt: now });
   const saved = await store.mutateCommitment(memberId, id, async (current) => {
-    if (!await access.source(source)) missing();
+    const sourceCreatedAt = await access.source(current?.source || source);
+    if (!sourceCreatedAt) missing();
     if (current && current.registrationHash !== registrationHash) {
       fail(409, 'COMMITMENT_KEY_CONFLICT', 'This item key belongs to a different registration. Use a distinct item key.');
     }
-    return current || item;
+    return current || { ...item, source: { ...source, createdAt: sourceCreatedAt } };
   });
   return await visible(saved, access) || missing();
 }

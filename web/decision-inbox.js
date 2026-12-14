@@ -173,13 +173,9 @@
         button.append(element('span', 'inbox-tab-label', label));
         if (countKey) button.append(element('span', 'inbox-count', String(counts[countKey])));
         if (key === 'commitments') {
-          const summary = this.commitmentSummaryRequest?.memberId === this.getMemberId() ? this.commitmentSummary : null;
-          if (summary) {
-            const count = (bucket) => `${bucket.count}${bucket.limited ? '+' : ''}`;
-            const label = summary.unavailable ? '摘要未加载'
-              : `未派 ${count(summary.unlinked)} · 到期 ${count(summary.due)}`;
-            button.append(element('span', 'sm-ledger-item-meta', label));
-          }
+          this.commitmentBadge = element('span', 'sm-ledger-item-meta');
+          button.append(this.commitmentBadge);
+          this.renderCommitmentBadge();
         }
         const select = (tab) => {
           this.selected = tab;
@@ -224,10 +220,20 @@
       }
     }
 
+    renderCommitmentBadge() {
+      if (!this.commitmentBadge) return;
+      const summary = this.commitmentSummaryRequest?.memberId === this.getMemberId() ? this.commitmentSummary : null;
+      const count = (bucket) => `${bucket.count}${bucket.limited ? '+' : ''}`;
+      this.commitmentBadge.textContent = !summary ? '' : summary.unavailable ? '摘要未加载'
+        : `未派 ${count(summary.unlinked)} · 到期 ${count(summary.due)}`;
+      this.commitmentBadge.hidden = !summary;
+    }
+
     async loadCommitmentSummary() {
       const request = { memberId: this.getMemberId() };
       this.commitmentSummaryRequest = request;
       this.commitmentSummary = null;
+      this.renderCommitmentBadge();
       const current = () => this.commitmentSummaryRequest === request && this.getMemberId() === request.memberId;
       try {
         const { summary } = await this.api('/api/super-master/commitments?view=summary');
@@ -235,7 +241,7 @@
       } catch {
         if (current()) this.commitmentSummary = { unavailable: true };
       }
-      if (current()) this.render(this.orders);
+      if (current()) this.renderCommitmentBadge();
     }
 
     async loadCommitments({ after = '', history = this.commitmentHistory || false } = {}) {
@@ -361,6 +367,7 @@
     clearCommitments() {
       this.commitmentRequest = this.commitmentPage = null;
       this.commitmentSummaryRequest = this.commitmentSummary = null;
+      this.renderCommitmentBadge();
       this.commitmentError = '';
       if (this.selected === 'commitments') this.list.textContent = '';
     }

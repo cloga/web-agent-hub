@@ -8693,9 +8693,9 @@
     };
     renderSuperMasterLedgerList(focusWorkOrderId);
     highlightFocus();
+    smPanelState.inbox?.loadCommitmentSummary();
     await Promise.all([
       loadSuperMasterPanelState(),
-      smPanelState.inbox?.loadCommitmentSummary(),
       smPanelState.inbox?.selected === 'commitments' ? smPanelState.inbox.loadCommitments() : null,
     ]);
     renderSuperMasterLedgerList(focusWorkOrderId);

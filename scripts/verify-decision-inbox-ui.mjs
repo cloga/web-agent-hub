@@ -258,6 +258,9 @@ export async function verifyDecisionInboxUi(evaluate, viewport, capture = async 
     ];
     const restore = app.setSuperMasterTestHooks({
       api: async (path) => {
+        if (path === '/api/super-master/commitments?view=summary') {
+          return { summary: { unlinked: { count: 0 }, due: { count: 0 } } };
+        }
         check(path.startsWith('/api/super-master/work-orders?'), 'detail navigation only refreshes the ledger');
         return { workOrders: clickOrders, offset: 0, total: clickOrders.length, hasMore: false };
       },

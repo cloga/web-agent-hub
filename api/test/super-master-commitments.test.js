@@ -8,7 +8,7 @@ Module._load = function (name) {
   if (name === '@azure/functions') return { app: { http() {} } };
   return originalLoad.apply(this, arguments);
 };
-const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { MemoryStore, AzureStorageStore, resetStoreForTest, packMessagePayloadForTable } = require('../src/lib/store');
 const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
 const { handleSuperMasterCommitments: handle, handleSuperMasterDirectory } = require('../src/functions/superMaster');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
@@ -115,6 +115,14 @@ test('authenticated handler follows a durable source across session replacement 
     headers: { cookie: cookie('owner') }, url: 'http://localhost/api/super-master/directory',
   });
   assert.equal(ownerDirectory.jsonBody.commitmentSummary.unlinked.count, 0);
+  const pointLookup = t.mock.method(store, 'getMessageBySource', async () => { throw new Error('injected point read failure'); });
+  const degradedDirectory = await handleSuperMasterDirectory({
+    headers: hostHeaders, url: 'http://localhost/api/super-master/directory?superMasterSessionId=session-b&sourceMessageId=message-b',
+  });
+  assert.equal(degradedDirectory.status, 200);
+  assert.deepEqual(degradedDirectory.jsonBody.commitmentSummary, { unavailable: true });
+  assert.deepEqual(degradedDirectory.jsonBody.activeWorkOrders, directory.jsonBody.activeWorkOrders);
+  pointLookup.mock.restore();
   assert.ok(!JSON.stringify(recovered.jsonBody).includes('Synthetic source body'));
   assert.deepEqual((await request('GET', { headers: { cookie: cookie('owner') } })).jsonBody.items, []);
   assert.equal((await request('POST', { headers: { cookie: cookie('owner') }, body: input })).status, 404);
@@ -126,6 +134,29 @@ test('authenticated handler follows a durable source across session replacement 
   const existingHook = await registerWorkOrderFollowup(store, 'session-b', 'real-order', {
     nextGoal: 'Review authoritative receipt', precondition: { kind: 'verified' },
     ownerMemberId: session.memberId, ownerSuperMasterSessionId: 'session-b',
+  });
+
+  test('Azure source ACL reads are direct point lookups for both message row formats', async () => {
+    const createdAt = '2026-01-03T01:02:03.004Z';
+    const message = { messageId: 'message-a', createdAt, role: 'user' };
+    const calls = [];
+    let existing = '20260103010203004_message-a';
+    const store = Object.assign(Object.create(AzureStorageStore.prototype), {
+      _ensureInit: async () => {},
+      messagesTable: {
+        async getEntity(partition, rowKey) {
+          calls.push([partition, rowKey]);
+          if (rowKey !== existing) throw Object.assign(new Error('missing'), { statusCode: 404 });
+          return packMessagePayloadForTable(JSON.stringify(message)).fields;
+        },
+      },
+    });
+    assert.deepEqual(await store.getMessageBySource('session-a', 'message-a', createdAt), message);
+    assert.deepEqual(calls.splice(0), [['session-a', existing]]);
+    existing = 'once_message-a';
+    assert.deepEqual(await store.getMessageBySource('session-a', 'message-a', createdAt), message);
+    assert.deepEqual(calls.splice(0), [['session-a', '20260103010203004_message-a'], ['session-a', existing]]);
+    assert.equal(await store.getMessageBySource('session-a', 'message-a', '2026-01-03T02:00:00Z'), null);
   });
   assert.ok(existingHook.ok);
   const link = { action: 'link', roomId: 'session-b', workOrderId: 'real-order' };

@@ -267,6 +267,7 @@ async function resolveSuperMasterCaller(request, store, { body = null, requireSo
     hostAuth,
     superMasterSession: smSession,
     sourceMessageId,
+    sourceMessage: srcMsg,
   };
 }
 
@@ -1032,12 +1033,9 @@ async function handleSuperMasterDirectory(request) {
     });
   }
 
-  const commitmentAccess = buildCommitmentAccess(store, member, nodeMap);
-  const canReadCommitments = auth.mode === 'member' || (!auth.superMasterSession?.targetWorkOrderId
-    && await commitmentAccess.source({ sessionId: auth.superMasterSession?.sessionId, messageId: auth.sourceMessageId }));
   const jsonBody = {
     anomalies24h: await compactAnomalies(store, member, nodeMap),
-    ...(canReadCommitments ? { commitmentSummary: await loadCommitmentSummary(store, member, commitmentAccess, nowIso.slice(0, 10)) } : {}),
+    ...await loadDirectoryCommitmentSummary(store, auth, nodeMap, nowIso.slice(0, 10)),
     generatedAt: nowIso,
     memberId: member.memberId,
     policy,
@@ -1835,14 +1833,14 @@ function buildCommitmentAccess(store, principal, nodeMap) {
     && canMemberAccessSession(principal, session, nodeMap.get(session.hostId), nodeMap);
   const sourceCache = new Map();
   return {
-    source({ sessionId, messageId }) {
-      const key = `${sessionId}/${messageId}`;
+    source({ sessionId, messageId, createdAt }) {
+      const key = `${sessionId}/${messageId}/${createdAt || ''}`;
       if (!sourceCache.has(key)) sourceCache.set(key, (async () => {
         const session = await store.getSession(sessionId);
         if (!session?.isSuperMaster || session.targetWorkOrderId || !hasSessionAccess(session)) return false;
-        const message = await store.getMessage(sessionId, messageId);
-        return message?.messageId === messageId && message.role === 'user' && message.senderId === principal.memberId
-          && ['member', 'human', 'user'].includes(message.senderType) && !message.peerMessageMeta && !message.hidden;
+        const message = createdAt ? await store.getMessageBySource(sessionId, messageId, createdAt)
+          : await store.getMessage(sessionId, messageId);
+        return isCommitmentSource(message, messageId, principal.memberId) ? message.createdAt : false;
       })());
       return sourceCache.get(key);
     },
@@ -1856,11 +1854,24 @@ function buildCommitmentAccess(store, principal, nodeMap) {
   };
 }
 
-async function loadCommitmentSummary(store, member, access, today) {
-  try { return await summarizeCommitments(store, member.memberId, access, today); }
+function isCommitmentSource(message, messageId, memberId) {
+  return message?.messageId === messageId && message.role === 'user' && message.senderId === memberId
+    && typeof message.createdAt === 'string' && Number.isFinite(Date.parse(message.createdAt))
+    && ['member', 'human', 'user'].includes(message.senderType) && !message.peerMessageMeta && !message.hidden;
+}
+
+async function loadDirectoryCommitmentSummary(store, auth, nodeMap, today) {
+  const member = auth.member;
+  const access = buildCommitmentAccess(store, member, nodeMap);
+  try {
+    if (auth.mode !== 'member' && (!isCommitmentSource(auth.sourceMessage, auth.sourceMessageId, member.memberId)
+      || !await access.source({ sessionId: auth.superMasterSession.sessionId, messageId: auth.sourceMessageId,
+        createdAt: auth.sourceMessage.createdAt }))) return {};
+    return { commitmentSummary: await summarizeCommitments(store, member.memberId, access, today) };
+  }
   catch {
     console.warn('[super-master-commitments] Summary unavailable.');
-    return { unavailable: true };
+    return { commitmentSummary: { unavailable: true } };
   }
 }
 
@@ -1886,7 +1897,9 @@ async function handleSuperMasterCommitments(request) {
     const principal = actor.member;
     const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
     const access = buildCommitmentAccess(store, principal, nodeMap);
-    if (!member && !await access.source({ sessionId: actor.superMasterSession.sessionId, messageId: actor.sourceMessageId })) {
+    if (!member && (!isCommitmentSource(actor.sourceMessage, actor.sourceMessageId, principal.memberId)
+      || !await access.source({ sessionId: actor.superMasterSession.sessionId, messageId: actor.sourceMessageId,
+        createdAt: actor.sourceMessage.createdAt }))) {
       return respond(403, { ok: false, code: 'COMMITMENT_SOURCE_DENIED', error: 'Current human source required.' });
     }
     if (method === 'GET') {

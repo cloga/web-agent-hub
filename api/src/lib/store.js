@@ -43,6 +43,10 @@ function commitmentEvent(item) {
   return { ...item.lastEvent, cursor };
 }
 
+function messageTableRowKey(createdAt, messageId) {
+  return `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
+}
+
 const TABLES = Object.freeze({
   HOSTS: 'WebAgentHubHosts',
   SESSIONS: 'WebAgentHubSessions',
@@ -1357,6 +1361,11 @@ class MemoryStore {
 
   async getInsertedMessage(sessionId, messageId) {
     return this.getMessage(sessionId, messageId);
+  }
+
+  async getMessageBySource(sessionId, messageId, createdAt) {
+    const message = await this.getMessage(sessionId, messageId);
+    return message?.createdAt === createdAt ? message : null;
   }
 
   async getMessage(sessionId, messageId) {
@@ -3083,8 +3092,7 @@ class AzureStorageStore {
         : {}),
       createdAt,
     };
-    const rowKey = insertOnly ? `once_${messageId}`
-      : `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
+    const rowKey = insertOnly ? `once_${messageId}` : messageTableRowKey(createdAt, messageId);
     const serialized = JSON.stringify(entry);
     const packed = packMessagePayloadForTable(serialized);
     const entity = {
@@ -3160,6 +3168,24 @@ class AzureStorageStore {
       } catch {
         // skip corrupted entity
       }
+    }
+    return null;
+  }
+
+  async getMessageBySource(sessionId, messageId, createdAt) {
+    await this._ensureInit();
+    const sid = sanitizeId(sessionId);
+    const mid = sanitizeId(messageId);
+    if (!sid || !mid || typeof createdAt !== 'string' || !Number.isFinite(Date.parse(createdAt))) return null;
+    for (const key of [messageTableRowKey(createdAt, mid), `once_${mid}`]) {
+      let entity;
+      try { entity = await this.messagesTable.getEntity(sid, key); }
+      catch (error) {
+        if (error.statusCode === 404) continue;
+        throw error;
+      }
+      const message = await this._decodeInsertedMessage(entity);
+      if (message.messageId === mid && message.createdAt === createdAt) return message;
     }
     return null;
   }
