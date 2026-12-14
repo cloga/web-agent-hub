@@ -30,6 +30,8 @@ import {
 import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
 import {
+  GITHUB_MCP_READ_TOOLS,
+  isGitHubMcpTool,
   isSuperMasterRestrictedLocalEditPolicy,
   isToolAllowedUnderLocalEditPolicy,
   SUPER_MASTER_HUB_ORCHESTRATION_TOOLS,
@@ -86,7 +88,8 @@ function sanitizeTelemetryToken(value, maxLen = MAX_TELEMETRY_TOOL_NAME_LEN) {
 function isPreToolUseUnsafeReadonlyTool(toolName) {
   const lower = String(toolName || '').trim().toLowerCase();
   if (!lower) return false;
-  return READONLY_EXCLUDED_TOOL_SET.has(lower) || PRE_TOOL_USE_UNSAFE_RE.test(lower);
+  return READONLY_EXCLUDED_TOOL_SET.has(lower) || PRE_TOOL_USE_UNSAFE_RE.test(lower)
+    || (isGitHubMcpTool(lower) && !isToolAllowedUnderLocalEditPolicy(lower, 'readonly'));
 }
 
 function extractHookMcpServerPrefix(toolName) {
@@ -1677,7 +1680,7 @@ export function createCopilotRunner({
           enableSessionStore: persistentScope,
           mcpServers: mcpScope.mcpServers,
           disabledMcpServers: mcpScope.disabledMcpServers,
-          ...(scopedBuiltinGitHub ? { githubMcpToolConfig: { enableAllTools: false } } : {}),
+          ...(scopedBuiltinGitHub ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
         } : disabledMcpServers.length > 0 ? { disabledMcpServers } : {}),
         ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),

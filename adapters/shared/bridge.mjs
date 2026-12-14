@@ -3555,7 +3555,9 @@ export class WebAgentHubBridge {
         sessionId: askSessionId,
         hubSessionId: askSessionId,
         turnId: askTurnId,
-        prompt: annotateGitHubPrompt(annotateAzurePrompt(prompt, payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions),
+        prompt: annotateGitHubPrompt(annotateAzurePrompt(prompt, payload.azureContext, this.azurePromptOptions), githubContext, {
+          ...this.githubPromptOptions, readOnly: true,
+        }),
         ...(githubContext && githubContext.profileId !== 'default' ? { githubConfigDir: githubContext.configDir } : {}),
         ...(payload.azureContext ? { azureConfigDir: resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir } : {}),
         attachments: [],

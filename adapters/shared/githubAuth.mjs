@@ -285,6 +285,9 @@ export function resolveGitHubProfileForRepo(repo, bindings = {}, profileOptions)
 
 export function annotateGitHubPrompt(prompt, context, options = {}) {
   if (context == null) return prompt;
+  if (options.readOnly) {
+    return `${prompt}\n\nUse the scoped GitHub MCP for GitHub queries if available; otherwise report that it is unavailable. Do not invoke the gh CLI or shell, change GitHub state, or print credentials.`;
+  }
   const { configDir } = resolveGitHubProfile(context.profileId, options);
   const login = safeLogin(context.login);
   return `${prompt}\n\n[Host GitHub task context - command scoping required; not a security sandbox]

@@ -25,7 +25,7 @@ export function isBuiltinReadTool(name) {
 
 export const READONLY_EXCLUDED_TOOLS = Object.freeze([
   'powershell', 'bash', 'shell', 'cmd', 'exec', 'execute', 'terminal',
-  'pwsh', 'run_command', 'run_in_terminal', 'run_code', 'python', 'node',
+  'pwsh', 'run_command', 'run_in_terminal', 'run_code', 'python', 'node', 'gh', 'gh_cli', 'gh-cli',
   'write_powershell', 'read_powershell', 'stop_powershell',
   'edit', 'create', 'write', 'write_file', 'edit_file', 'create_file',
   'delete', 'delete_file', 'remove', 'remove_file', 'apply_patch',
@@ -35,9 +35,21 @@ export const READONLY_EXCLUDED_TOOLS = Object.freeze([
 ]);
 
 const UNSAFE_READONLY_TOOL_RE = /(?:^|[-_.:/])(powershell|pwsh|bash|shell|cmd|exec|execute|terminal|write|edit|create|delete|remove|patch|apply|replace|insert|update|push|merge|upload|send|post)(?:$|[-_.:/])/i;
-const GITHUB_READ_TOOL_RE = /^(?:github-mcp-server[-_.]|github[-_.]|mcp__github(?:-mcp-server)?__)(?:get_|list_|search_|actions_(?:list|get)$|(?:issue|pull_request)_read$)/;
 const GITHUB_TOOL_PREFIX_RE = /^(?:github-mcp-server[-_.]|github[-_.]|mcp__github(?:-mcp-server)?__)/;
+export const GITHUB_MCP_READ_TOOLS = Object.freeze([
+  'get_file_contents', 'list_branches', 'search_code', 'search_repositories',
+  'get_copilot_space', 'list_copilot_spaces', 'search_users',
+  'issue_read', 'list_issues', 'search_issues',
+  'pull_request_read', 'list_pull_requests', 'search_pull_requests',
+  'get_commit', 'list_commits',
+  'actions_get', 'actions_list', 'get_job_logs',
+]);
+const GITHUB_MCP_READ_TOOL_SET = new Set(GITHUB_MCP_READ_TOOLS);
 const ACTIONS_MUTATION_RE = /(?:^|[-_.:/])(?:rerun|cancel|trigger|dispatch)(?:$|[-_.:/])/i;
+
+export function isGitHubMcpTool(name) {
+  return GITHUB_TOOL_PREFIX_RE.test(name);
+}
 
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'get_global_directory',
@@ -65,7 +77,7 @@ export function isToolAllowedUnderLocalEditPolicy(toolName, localEditPolicy) {
   if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return true;
   if (UNSAFE_READONLY_TOOL_RE.test(name) || ACTIONS_MUTATION_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name)) return false;
   if (SAFE_READ_TOOLS.has(name)) return true;
-  return GITHUB_READ_TOOL_RE.test(name);
+  return isGitHubMcpTool(name) && GITHUB_MCP_READ_TOOL_SET.has(name.replace(GITHUB_TOOL_PREFIX_RE, ''));
 }
 
 export function isRestrictedToolMode({ executionMode, localEditPolicy } = {}) {
@@ -94,8 +106,12 @@ export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolic
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !req.serverName;
     if (!name || ACTIONS_MUTATION_RE.test(name)) return false;
     const serverName = String(req.serverName || '').trim().toLowerCase();
+    const githubServer = serverName === 'github' || serverName === 'github-mcp-server';
+    if (githubServer) {
+      return isToolAllowedUnderLocalEditPolicy(isGitHubMcpTool(name) ? name : `${serverName}-${name}`, 'readonly');
+    }
     const qualifiedName = serverName && serverName !== name ? `${serverName}-${name}` : name;
-    if (GITHUB_TOOL_PREFIX_RE.test(qualifiedName) || GITHUB_TOOL_PREFIX_RE.test(name) || name.startsWith('actions_')) {
+    if (isGitHubMcpTool(qualifiedName) || isGitHubMcpTool(name) || name.startsWith('actions_')) {
       return isToolAllowedUnderLocalEditPolicy(qualifiedName, 'readonly');
     }
     return req.readOnly === true || isToolAllowedUnderLocalEditPolicy(qualifiedName, localEditPolicy);
