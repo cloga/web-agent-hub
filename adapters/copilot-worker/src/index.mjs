@@ -92,8 +92,38 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const fetchImpl = overrides.fetchImpl || globalThis.fetch;
   let sdkAvailable = false;
   let lastHeartbeatSdkAvailable = null;
-  let sdkHeartbeatPending = false;
+  let lastHeartbeatAuthStatus = null;
+  let heartbeatRefreshPending = false;
+  let heartbeatRefreshScheduled = false;
+  let lastAuthEvidence = null;
+  let runtimeAuthStatus = null;
   let bridge = null;
+  const getCopilotAuthStatus = () => {
+    const probe = checkCopilotCliAuth({ env, configDir: env.COPILOT_WORKER_CONFIG_DIR || '' });
+    if (probe.source === 'unknown') return runtimeAuthStatus || 'unknown';
+    const evidence = `${probe.source}:${probe.fingerprint || ''}`;
+    if (lastAuthEvidence !== null && evidence !== lastAuthEvidence) runtimeAuthStatus = null;
+    lastAuthEvidence = evidence;
+    return runtimeAuthStatus || (probe.ok ? 'authenticated' : 'auth_required');
+  };
+  const requestHeartbeatRefresh = () => {
+    if (!bridge || bridge.stopped) return;
+    heartbeatRefreshPending = true;
+    if (bridge._heartbeatInFlight || heartbeatRefreshScheduled) return;
+    heartbeatRefreshScheduled = true;
+    setImmediate(() => {
+      heartbeatRefreshScheduled = false;
+      if (heartbeatRefreshPending && !bridge.stopped) {
+        bridge.sendHeartbeat().catch(() => logger.warn('[copilot-worker] Heartbeat refresh failed.'));
+      }
+    }).unref?.();
+  };
+  const reportCopilotAuthStatus = (status) => {
+    getCopilotAuthStatus();
+    if (status === 'auth_required' && runtimeAuthStatus !== status) logger.warn('[copilot-worker] copilot_auth_required');
+    runtimeAuthStatus = status;
+    if (status !== lastHeartbeatAuthStatus) requestHeartbeatRefresh();
+  };
   const sdkLoader = async () => {
     const mod = await (overrides.sdkLoader || loadCopilotSdk)({
       env, logger, copilotBin: resolvedCopilotBin, workerVersion: COPILOT_WORKER_VERSION,
@@ -101,15 +131,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     if (typeof mod?.CopilotClient !== 'function') throw new Error('Copilot SDK does not export CopilotClient');
     const becameAvailable = !sdkAvailable;
     sdkAvailable = true;
-    if (becameAvailable && bridge && !bridge.stopped) {
-      if (bridge._heartbeatInFlight) {
-        sdkHeartbeatPending = true;
-      } else if (lastHeartbeatSdkAvailable === false) {
-        setImmediate(() => {
-          if (bridge && !bridge.stopped) bridge.sendHeartbeat().catch(() => {});
-        }).unref?.();
-      }
-    }
+    if (becameAvailable && lastHeartbeatSdkAvailable === false) requestHeartbeatRefresh();
     return mod;
   };
 
@@ -128,6 +150,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     ...(env.COPILOT_WORKER_SESSION_IDLE_MS !== undefined ? { turnSessionIdleMs: Number(env.COPILOT_WORKER_SESSION_IDLE_MS) } : {}),
     ...(env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS !== undefined ? { skillBudgetCacheTtlMs: Number(env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS) } : {}),
     ...(env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES !== undefined ? { autopilotMaxContinues: env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES } : {}),
+    onAuthStatus: reportCopilotAuthStatus,
     logger,
   });
 
@@ -240,9 +263,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       emit: (payload) => bridge._emitCopilotAuthStatus(payload),
       onSucceeded: async () => {
         await runner.invalidateAuthCache?.();
-        if (bridge && !bridge.stopped) {
-          void bridge.sendHeartbeat().catch(() => {});
-        }
+        reportCopilotAuthStatus('authenticated');
       },
       logger,
     });
@@ -301,8 +322,10 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     fetchImpl: (url, options) => {
       if (url === `${hubUrl.replace(/\/+$/, '')}/api/hosts/heartbeat` && options?.method === 'POST') {
         const body = JSON.parse(options.body);
+        heartbeatRefreshPending = false;
         lastHeartbeatSdkAvailable = sdkAvailable;
-        body.controlPlane = { ...body.controlPlane, sdkAvailable, readonlyCapable: sdkAvailable };
+        lastHeartbeatAuthStatus = getCopilotAuthStatus();
+        body.controlPlane = { ...body.controlPlane, sdkAvailable, readonlyCapable: sdkAvailable, copilotAuthStatus: lastHeartbeatAuthStatus };
         return fetchImpl(url, { ...options, body: JSON.stringify(body) });
       }
       return fetchImpl(url, options);
@@ -311,8 +334,8 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const origSendHeartbeat = bridge.sendHeartbeat.bind(bridge);
   bridge.sendHeartbeat = async (...args) => {
     await origSendHeartbeat(...args);
-    if (sdkHeartbeatPending && sdkAvailable && lastHeartbeatSdkAvailable !== true && !bridge.stopped && !bridge._heartbeatInFlight) {
-      sdkHeartbeatPending = false;
+    while (heartbeatRefreshPending && !bridge.stopped && !bridge._heartbeatInFlight) {
+      heartbeatRefreshPending = false;
       await origSendHeartbeat(...args);
     }
   };
@@ -372,12 +395,14 @@ if (isMain && process.env.NODE_ENV !== 'test') {
     env: resolvedEnv,
     configDir: resolvedEnv.COPILOT_WORKER_CONFIG_DIR || '',
   });
-  if (!authStatus.ok) {
+  if (authStatus.source === 'none') {
     const bin = resolveLatestCopilotBin({ env: resolvedEnv });
     const loginCmd = bin === 'copilot' || isCopilotRuntimeBin(bin) ? 'copilot login --device-code' : `& "${bin}" login`;
     console.warn(
-      `[copilot-worker] WARNING: Copilot CLI does not appear to be logged in (no logged_in_users in ${authStatus.configPath} and no COPILOT_GITHUB_TOKEN/GH_TOKEN). Run: ${loginCmd}`,
+      `[copilot-worker] WARNING: Copilot CLI is not configured for sign-in. Run: ${loginCmd}`,
     );
+  } else if (authStatus.source === 'unknown') {
+    console.warn('[copilot-worker] Could not determine Copilot CLI sign-in from local configuration.');
   }
   let supervisorUpdateStatus = {
     managed: typeof process.send === 'function',

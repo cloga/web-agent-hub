@@ -4142,6 +4142,23 @@ body.is-resizing-sidebar {
   font-variant-numeric: tabular-nums;
 }
 
+.agent-status-badge.auth-required,
+.machine-status-dot.auth-required,
+.status-dot.auth-required {
+  background: var(--attention);
+}
+
+.agent-type-pill.auth-required,
+.machine-group-header .machine-toggle .machine-group-count.auth-required,
+.status-dot.auth-required + .status-text {
+  color: color-mix(in srgb, var(--attention) 70%, var(--text));
+  opacity: 1;
+}
+
+.machine-group-header .machine-toggle .machine-group-count.auth-required {
+  background: color-mix(in srgb, var(--attention) 14%, var(--surface));
+}
+
 /* Messages */
 .messages-stage {
   position: relative;

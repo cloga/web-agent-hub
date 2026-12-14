@@ -86,8 +86,13 @@ function normalizeHostCapacity(host = {}, { legacyBusy = false } = {}) {
   };
 }
 
+function isCopilotAuthRequired(host = {}) {
+  return host.adapterType === 'copilot-cli' && host.controlPlane?.copilotAuthStatus === 'auth_required';
+}
+
 function isHostExecutionHealthy(host = {}, { requireSdk = false } = {}) {
   return host.health !== 'unhealthy' && host.health !== 'failed'
+    && !isCopilotAuthRequired(host)
     && (!requireSdk || (host.sdkAvailable !== false && host.capabilities?.sdkAvailable !== false
     && host.controlPlane?.sdkAvailable !== false
     && !['missing', 'unavailable', 'not-installed'].includes(host.controlPlane?.sdkStatus)));
@@ -144,7 +149,7 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
 }
 
 module.exports = {
-  HOST_ONLINE_TTL_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
+  HOST_ONLINE_TTL_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isCopilotAuthRequired, isHostExecutionHealthy,
   normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, projectHostTelemetry, createHostLoadComparator,
   hasRepoWriteToolchains,
 };

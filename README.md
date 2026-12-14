@@ -376,6 +376,13 @@ without it, their existing heartbeat shape is unchanged. Telemetry is advisory,
 not proof that an update or self-heal succeeded. The API persists only allowlisted
 telemetry and exposes `agents[].controlPlane` in `get_global_directory`, adding
 server-derived update capability, heartbeat liveness and version comparisons.
+Copilot also reports `copilotAuthStatus` (`authenticated`, `auth_required`, or
+`unknown`) without sending account or credential information. An actual
+sign-in error takes precedence over stale local configuration until in-chat
+Copilot login or a turn succeeds, or local credential evidence changes. An
+online host that reports `auth_required` stays accessible for chat and history, but shows an amber
+sign-in warning and is excluded from automatic turn placement. Older workers
+without this field and DSH agents retain their existing behavior.
 SDK dependency recovery serializes installers through an OS-owned local endpoint:
 a named pipe on Windows (avoiding reserved TCP ranges), or a loopback listener on
 other platforms. The lock is released automatically if its worker exits.

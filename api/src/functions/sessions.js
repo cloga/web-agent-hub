@@ -8,7 +8,7 @@ const {
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
-const { compareHostCapacity, isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
+const { compareHostCapacity, isCopilotAuthRequired, isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
 const { reportedTurnState } = require('../lib/turnLiveness');
 const { selectDequeueHost } = require('../lib/workOrderDequeueRouting');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
@@ -773,10 +773,13 @@ async function handleCreateSession(request) {
   let hostId = sanitizeId(body.hostId || '');
   if (!hostId && isSuperMaster) {
     const candidateIds = Array.from(new Set([...nodeMap.keys(), ...hostMap.keys()]))
-      .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
-      .filter((id) => isHostExecutionHealthy(hostMap.get(id) || {}, { requireSdk: true }));
+      .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
     const onlineCandidate = selectSuperMasterHost(eligibleSuperMasterHosts(member, hostMap, nodeMap))?.hostId;
-    hostId = onlineCandidate || candidateIds[0] || sanitizeId(member.allowedHosts[0] || 'home-pc', 'home-pc');
+    const fallbackCandidate = candidateIds.find((id) => isHostExecutionHealthy(hostMap.get(id), { requireSdk: true }));
+    if (!onlineCandidate && !fallbackCandidate && candidateIds.some((id) => isCopilotAuthRequired(hostMap.get(id)))) {
+      return { status: 409, jsonBody: { error: '没有可自动分配的 Agent：Copilot 未登录，请在宿主机终端执行 copilot login。' } };
+    }
+    hostId = onlineCandidate || fallbackCandidate || sanitizeId(member.allowedHosts[0] || 'home-pc', 'home-pc');
   }
   if (!hostId) {
     hostId = sanitizeId(member.allowedHosts[0] || 'home-pc', 'home-pc');
@@ -2740,10 +2743,13 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       ? (allParticipantInfos.find((p) => p.participantId === effectiveLead)
         || { participantId: effectiveLead, hostId: resolveParticipantHostId(effectiveLead, roomCfgs) })
       : null;
+    const leadHost = leadInfoObj && hostMap.get(leadInfoObj.hostId);
+    const leadAuthRequired = isCopilotAuthRequired(leadHost || undefined);
     const isLeadOnlineAndReady = Boolean(
       effectiveLead
       && leadInfoObj
-      && isHostOnline(hostMap.get(leadInfoObj.hostId))
+      && isHostOnline(leadHost)
+      && !leadAuthRequired
       && canMemberDispatchHost(
         member,
         leadInfoObj.hostId,
@@ -2756,7 +2762,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         if (pid === effectiveLead) return false;
         const info = allParticipantInfos.find((p) => p.participantId === pid)
           || { participantId: pid, hostId: resolveParticipantHostId(pid, roomCfgs) };
-        return isHostOnline(hostMap.get(info.hostId))
+        const host = hostMap.get(info.hostId);
+        return isHostOnline(host) && !isCopilotAuthRequired(host)
           && canMemberDispatchHost(member, info.hostId, info, nodeMap).allowed;
       });
       if (onlineCandidates.length > 0) {
@@ -2814,7 +2821,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       const newLeadInfo = allParticipantInfos.find((p) => p.participantId === effectiveLead) || { participantId: effectiveLead };
       await store.appendMessage(sessionId, {
         role: 'system',
-        content: `🔄 原群主「${oldLeadInfo.displayName || leadSwitchedFrom}」当前离线，已自动随机切换群主为「${newLeadInfo.displayName || effectiveLead}」。`,
+        content: `🔄 原群主「${oldLeadInfo.displayName || leadSwitchedFrom}」当前${leadAuthRequired ? ' Copilot 未登录' : '离线'}，已自动随机切换群主为「${newLeadInfo.displayName || effectiveLead}」。`,
         senderType: 'system',
         senderName: '系统提示',
         replyToTurnId: rootTurnId,
@@ -2847,8 +2854,13 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         skippedHosts.push({ participantId: tid, hostId: backingHostId, displayName: info.displayName || tid, reason: perm.reason });
         continue;
       }
-      if (!isHostOnline(hostMap.get(backingHostId))) {
+      const host = hostMap.get(backingHostId);
+      if (!isHostOnline(host)) {
         skippedHosts.push({ participantId: tid, hostId: backingHostId, displayName: info.displayName || tid, reason: '节点当前离线' });
+        continue;
+      }
+      if ((reason === 'lead_default' || reason === 'mention_all') && isCopilotAuthRequired(host)) {
+        skippedHosts.push({ participantId: tid, hostId: backingHostId, displayName: info.displayName || tid, reason: 'Copilot 未登录' });
         continue;
       }
       eligibleTargets.push(info);

@@ -762,6 +762,9 @@ function normalizeControlPlaneTelemetry(raw) {
   }
   if (typeof raw.supervisorSha === 'string' && /^[a-f0-9]{12}$/.test(raw.supervisorSha)) telemetry.supervisorSha = raw.supervisorSha;
   if (typeof raw.sdkStatus === 'string' && raw.sdkStatus.trim()) telemetry.sdkStatus = raw.sdkStatus.trim().slice(0, 40);
+  if (['authenticated', 'auth_required', 'unknown'].includes(raw.copilotAuthStatus)) {
+    telemetry.copilotAuthStatus = raw.copilotAuthStatus;
+  }
   for (const key of ['sdkAvailable', 'readonlyCapable', 'scopedTools']) {
     if (typeof raw[key] === 'boolean') telemetry[key] = raw[key];
   }
@@ -916,6 +919,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
     directory.agents = directory.agents.map((agent) => {
       const controlPlane = pick(agent.controlPlane, [
         'autoUpdateEnabled', 'autoUpdateCapable', 'canDispatchSelfHeal', 'toolchains', 'probes', 'ghPrOwners', 'canCreatePr',
+        'copilotAuthStatus',
       ]);
       return {
         ...pick(agent, ['hostId', 'displayName', 'online', 'adapterType', 'version', 'recommendedVersion',

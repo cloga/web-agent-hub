@@ -24,6 +24,7 @@ import {
   createCopilotRunner,
   extractAcpModel,
   formatCopilotError,
+  isCopilotAuthError,
   loadAcpMcpServers,
   processCopilotJsonlEvent,
   resolveDisableBuiltinMcps,
@@ -916,6 +917,7 @@ test('worker heartbeat: reports actual runtime and updater modes with cached ski
         COPILOT_HUB_URL: 'https://hub.example',
         COPILOT_HUB_HOST_TOKEN: 'test-token',
         COPILOT_HUB_WORKSPACES_ROOT: root,
+        COPILOT_WORKER_CONFIG_DIR: root,
       }, {
         runner: { getSkillBudgetInfo: () => summary },
         getWorkspaceTree: () => [],
@@ -927,15 +929,95 @@ test('worker heartbeat: reports actual runtime and updater modes with cached ski
       const toolchains = { node: '22.14', git: '2.47', python: '3.12', gh: 'auth:example-owner' };
       bridge.getToolchains = () => toolchains;
       await bridge.sendHeartbeat();
-      assert.deepEqual(payload.controlPlane, { ...expected, toolchains, sdkAvailable: false, readonlyCapable: false });
+      const capabilities = { sdkAvailable: false, readonlyCapable: false, copilotAuthStatus: 'auth_required' };
+      assert.deepEqual(payload.controlPlane, { ...expected, toolchains, ...capabilities });
       summary = { totalSkills: 3, totalChars: 300, budgetChars: 15000, exceeded: false };
       await bridge.sendHeartbeat();
-      assert.deepEqual(payload.controlPlane, { ...expected, toolchains, skillBudget: summary, sdkAvailable: false, readonlyCapable: false });
+      assert.deepEqual(payload.controlPlane, { ...expected, toolchains, skillBudget: summary, ...capabilities });
       bridge.stop();
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('worker heartbeat: runtime sign-out overrides stale config and recovers without a restart', { timeout: 5000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-auth-heartbeat-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configPath = path.join(root, 'config.json');
+  const writeConfig = (login, theme) =>
+    fs.writeFileSync(configPath, JSON.stringify({ loggedInUsers: [{ login }], theme }));
+  writeConfig('fixture-account', 'light');
+  let failure = 'This session is not signed in.';
+  let starts = 0;
+  let releaseHeartbeat;
+  let nextHeartbeat;
+  const heartbeats = [];
+  const bridge = createCopilotHubBridge({
+    NODE_ENV: 'test', COPILOT_HUB_URL: 'https://hub.example', COPILOT_HUB_HOST_TOKEN: 'test-token',
+    COPILOT_HUB_WORKSPACES_ROOT: root, COPILOT_WORKER_CONFIG_DIR: root,
+  }, {
+    getWorkspaceTree: () => [],
+    getToolchains: () => null,
+    logger: { warn() {}, info() {} },
+    sdkLoader: async () => ({ CopilotClient: class {
+      async start() {
+        starts++;
+        if (failure) throw new Error(failure);
+      }
+      async stop() {}
+      async createSession() {
+        return { on: () => () => {}, sendAndWait: async () => {} };
+      }
+    } }),
+    fetchImpl: async (_url, opts) => {
+      heartbeats.push(JSON.parse(opts.body).controlPlane);
+      nextHeartbeat?.();
+      if (heartbeats.length === 1) await new Promise((resolve) => { releaseHeartbeat = resolve; });
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  t.after(() => bridge.stop());
+  const turn = () => bridge.runner.runTurn({
+    sessionId: 'auth-health', prompt: 'ping', member: { role: 'owner' }, workspaceDir: root,
+  });
+  const signOut = () => assert.rejects(turn(), {
+    authFailure: true, authRequired: { kind: 'copilot' }, failurePhase: 'pre_start',
+    zeroSideEffect: false, message: /登录 Copilot.*copilot login --device-code/,
+  });
+  const pending = bridge.sendHeartbeat();
+  await new Promise((resolve) => { nextHeartbeat = resolve; });
+  try {
+    assert.equal(heartbeats[0].copilotAuthStatus, 'authenticated');
+    await signOut();
+    await signOut();
+    assert.equal(starts, 2, 'each failed turn makes one start attempt');
+    assert.equal(heartbeats.length, 1, 'do not overlap an in-flight heartbeat');
+  } finally {
+    releaseHeartbeat();
+  }
+  await pending;
+  assert.equal(heartbeats.length, 2, 'coalesce repeated failures into one immediate follow-up');
+  assert.equal(heartbeats[1].copilotAuthStatus, 'auth_required');
+  assert.doesNotMatch(JSON.stringify(heartbeats), /fixture-account|not signed in|fingerprint/);
+
+  writeConfig('fixture-account', 'dark');
+  await bridge.sendHeartbeat();
+  assert.equal(heartbeats.at(-1).copilotAuthStatus, 'auth_required', 'unrelated settings cannot clear runtime failure');
+  writeConfig('fixture-refreshed-account', 'dark');
+  await bridge.sendHeartbeat();
+  assert.equal(heartbeats.at(-1).copilotAuthStatus, 'authenticated', 'new credentials can recover before another turn');
+
+  let sent = new Promise((resolve) => { nextHeartbeat = resolve; });
+  await signOut();
+  await sent;
+  assert.equal(heartbeats.at(-1).copilotAuthStatus, 'auth_required');
+  await bridge.sendHeartbeat();
+  sent = new Promise((resolve) => { nextHeartbeat = resolve; });
+  failure = '';
+  await turn();
+  await sent;
+  assert.equal(heartbeats.at(-1).copilotAuthStatus, 'authenticated', 'a successful turn overrides unchanged config');
 });
 
 function warmupBridge(t, env = {}, overrides = {}) {
@@ -1064,6 +1146,7 @@ test('worker heartbeat: forwards only public supervisor fingerprint and upgrade 
   let payload;
   const bridge = createCopilotHubBridge({
     COPILOT_HUB_URL: 'https://hub.example', COPILOT_HUB_HOST_TOKEN: 'test-token', COPILOT_HUB_WORKSPACES_ROOT: root,
+    COPILOT_WORKER_CONFIG_DIR: root,
   }, {
     runner: {}, getWorkspaceTree: () => [], getUpdateStatus: () => ({ ...fields, targetPath: 'private' }),
     fetchImpl: async (_url, opts) => {
@@ -1076,7 +1159,7 @@ test('worker heartbeat: forwards only public supervisor fingerprint and upgrade 
     await bridge.sendHeartbeat();
     assert.deepEqual(payload.controlPlane, {
       runtimeMode: 'local-checkout', autoUpdateEnabled: false, ...fields,
-      sdkAvailable: false, readonlyCapable: false,
+      sdkAvailable: false, readonlyCapable: false, copilotAuthStatus: 'auth_required',
     });
   } finally {
     bridge.stop();
@@ -1228,7 +1311,7 @@ test('checkCopilotCliAuth: detects persisted config login, env token, or missing
       JSON.stringify({ logged_in_users: [{ host: 'https://github.com', login: 'bob' }] }),
       'utf8',
     );
-    const legacyRes = checkCopilotCliAuth({ env: {}, configDir: tmpRoot });
+    const legacyRes = checkCopilotCliAuth({ env: { COPILOT_HOME: tmpRoot } });
     assert.equal(legacyRes.ok, true);
     assert.equal(legacyRes.source, 'config');
 
@@ -1250,6 +1333,8 @@ test('checkCopilotCliAuth: detects persisted config login, env token, or missing
     assert.equal(jsoncRes.ok, true);
     assert.equal(jsoncRes.source, 'config');
     assert.equal(jsoncRes.usersCount, 1);
+    fs.writeFileSync(path.join(tmpRoot, 'config.json'), '{');
+    assert.equal(checkCopilotCliAuth({ env: {}, configDir: tmpRoot }).source, 'unknown');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -1276,7 +1361,7 @@ test('runner (ACP): translates Authentication required into actionable login gui
         if (msg.method === 'initialize') {
           child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
         } else if (msg.method === 'session/new') {
-          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } })}\n`);
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'This session is not signed in.' } })}\n`);
         }
       }
       buf = '';
@@ -1301,8 +1386,18 @@ test('runner (ACP): translates Authentication required into actionable login gui
       onDelta: () => {},
       onTool: () => {},
     }),
-    /Copilot CLI 尚未登录认证.*C:\\tools\\copilot\.exe" login/,
+    { authFailure: true, authRequired: { kind: 'copilot' }, zeroSideEffect: false, message: /Copilot CLI 尚未登录认证.*C:\\tools\\copilot\.exe" login/ },
   );
+});
+
+test('Copilot session sign-out is an authentication error, not ordinary business text', () => {
+  for (const message of ['This session is not signed in.', 'session is not signed in', 'not signed in', 'RPC error: This session is not signed in.', '\x1b[31mNot logged in.\x1b[0m']) {
+    assert.equal(isCopilotAuthError(message), true, message);
+    assert.match(formatCopilotError(message), /登录 Copilot.*copilot login --device-code/);
+  }
+  for (const message of ['The customer is not signed in.', 'Users not signed in can view this page.', 'not signed in to the billing portal', 'gh: HTTP 401 Unauthorized']) {
+    assert.equal(isCopilotAuthError(message), false, message);
+  }
 });
 
 test('collectCopilotWorkspaceTree: enriches workspaces with git metadata and merges managedReposRoot', async () => {

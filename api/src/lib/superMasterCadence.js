@@ -2,7 +2,7 @@
 
 const { randomUUID, createHash } = require('node:crypto');
 const { loadMembers, canMemberAccessAgentNode } = require('./auth');
-const { compareHostCapacity } = require('./hostCapacity');
+const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { sanitizeId } = require('./protocol');
 const { scanSuperMasterProactive, loadProactiveScope, DAY_MS } = require('./superMasterProactive');
 const { resolveReadonlyCapability } = require('./superMaster');
@@ -165,7 +165,7 @@ function routeReadonly(scope, project = '') {
       || (host.adapterType === 'dsh' && signals.scopedTools === false))
     && !(host.adapterType === 'copilot-cli'
       && resolveReadonlyCapability(host).sdkAvailable === false)
-    && host.capabilities?.github !== false && !['failed', 'unhealthy'].includes(host.health))
+    && host.capabilities?.github !== false && isHostExecutionHealthy(host))
     .sort((a, b) => compareHostCapacity(a, b) || a.hostId.localeCompare(b.hostId));
   for (const host of candidates) {
     const workspace = (host.workspaceTree || []).find((ws) => /^[\w.-]+\/[\w.-]+$/.test(ws.git?.repo || '')

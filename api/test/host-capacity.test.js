@@ -3,7 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  normalizeHostCapacity, compareHostCapacity, normalizeHostHeartbeatTelemetry, projectHostTelemetry, createHostLoadComparator,
+  normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
+  normalizeHostHeartbeatTelemetry, projectHostTelemetry, createHostLoadComparator,
 } = require('../src/lib/hostCapacity');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
 
@@ -44,12 +45,27 @@ test('automatic game lineups rank active turns on both adapters and reserve virt
       { hostId: 'large', adapterType, online: true, activeTurnsCount: 8 },
       { hostId: 'bad', adapterType, online: true, activeTurnsCount: 0, controlPlane: { sdkAvailable: false } },
     ];
+    if (adapterType === 'copilot-cli') {
+      agents.push({ hostId: 'signed-out', adapterType, online: true, activeTurnsCount: 0,
+        controlPlane: { sdkAvailable: true, copilotAuthStatus: 'auth_required' } });
+    }
     const before = structuredClone(agents);
     const lineup = pickRandomLineup({ availableAgents: agents, aiCount: 3 });
     assert.equal(lineup[0].hostId, 'small');
     assert.deepEqual(lineup.map((seat) => seat.hostId).sort(), ['medium', 'small', 'small']);
     assert.deepEqual(agents, before);
   }
+});
+
+test('Copilot execution health degrades only on explicit sign-out, independently of connectivity or SDK readiness', () => {
+  const host = { online: true, adapterType: 'copilot-cli' };
+  for (const requireSdk of [true, false]) {
+    for (const copilotAuthStatus of [undefined, 'unknown', 'authenticated', 'auth_required']) {
+      assert.equal(isHostExecutionHealthy({ ...host, controlPlane: { sdkAvailable: true, copilotAuthStatus } },
+        { requireSdk }), copilotAuthStatus !== 'auth_required');
+    }
+  }
+  assert.equal(isHostExecutionHealthy({ ...host, adapterType: 'dsh', controlPlane: { copilotAuthStatus: 'auth_required' } }), true);
 });
 
 test('routing compares active counts without ranking draining or legacy limits', () => {

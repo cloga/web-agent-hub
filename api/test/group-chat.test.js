@@ -1284,7 +1284,18 @@ test('groupChat mandatory lead: random default, offline auto-failover, and @all 
     const persistedAfterFailover = await store.getSession(room.sessionId);
     assert.equal(persistedAfterFailover.leadHostId, otherOnline);
 
-    // 3. @all when only the lead is online -> dispatches directly to the lead once with NO duplicate summary batch
+    // An online but signed-out lead cannot receive automatic turns or @all.
+    await store.upsertHost({ hostId: 'lead-1', controlPlane: { copilotAuthStatus: 'auth_required' } });
+    await store.updateSession(room.sessionId, { leadHostId: 'lead-1' });
+    const signedOutLead = await handleSubmitTurn(makeReq({
+      headers: { cookie: ownerCookie },
+      params: { sessionId: room.sessionId },
+      body: { prompt: '请继续安排下一步' },
+    }));
+    assert.equal(signedOutLead.jsonBody.leadHostId, otherOnline);
+    assert.deepEqual(signedOutLead.jsonBody.turns.map((turn) => turn.hostId), [otherOnline]);
+
+    // 3. @all when only the lead can execute -> dispatches to the lead once without a summary batch.
     const soloAllTurn = await handleSubmitTurn(
       makeReq({
         headers: { cookie: ownerCookie },
@@ -1295,10 +1306,11 @@ test('groupChat mandatory lead: random default, offline auto-failover, and @all 
     assert.equal(soloAllTurn.status, 202);
     assert.equal(soloAllTurn.jsonBody.turns.length, 1);
     assert.equal(soloAllTurn.jsonBody.turns[0].hostId, otherOnline);
+    assert.match(soloAllTurn.jsonBody.skippedHosts.find((host) => host.hostId === 'lead-1').reason, /Copilot 未登录/);
     assert.equal(soloAllTurn.jsonBody.activeBatch, undefined);
 
     // 4. Bring lead-1 back online -> @all dispatches BOTH online members (lead-1 + lead otherOnline) in parallel blind-answer round 1, then otherOnline summarizes once all finish
-    await store.upsertHost({ hostId: 'lead-1', displayName: '群主1', adapterType: 'copilot-cli', lastSeenAt: nowIso });
+    await store.upsertHost({ hostId: 'lead-1', lastSeenAt: nowIso, controlPlane: { copilotAuthStatus: 'authenticated' } });
     const allWithSummaryTurn = await handleSubmitTurn(
       makeReq({
         headers: { cookie: ownerCookie },

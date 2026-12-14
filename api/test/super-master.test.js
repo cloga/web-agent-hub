@@ -615,15 +615,16 @@ test('escalation API enforces repository-wide liveness, bounded metadata and int
   }
 });
 
-test('directory reports counts without limits and Super Master placement accepts 4, 8 and 16 active turns', async (t) => {
-  const { store, cookie, session } = await createAskFixture(t, ['four', 'eight', 'sixteen', 'no-sdk']);
+test('directory reports counts without limits and Super Master placement skips SDK or sign-in failures', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['four', 'eight', 'sixteen', 'no-sdk', 'signed-out']);
   const cases = [
-    ['four', 4, 4], ['eight', 8, 32], ['sixteen', 16, 32], ['no-sdk', null, 4],
+    ['four', 4, 4], ['eight', 8, 32], ['sixteen', 16, 32], ['no-sdk', null, 4], ['signed-out', 0, 4],
   ];
   for (const [hostId, activeTurnsCount, maxRecommendedConcurrency] of cases) {
     await store.upsertHost({
       hostId, adapterType: 'copilot-cli', activeTurnsCount, maxRecommendedConcurrency,
       ...(hostId === 'no-sdk' ? { busy: true, controlPlane: { sdkAvailable: false } } : {}),
+      ...(hostId === 'signed-out' ? { controlPlane: { sdkAvailable: true, copilotAuthStatus: 'auth_required' } } : {}),
     });
   }
   const result = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
@@ -671,6 +672,17 @@ test('Super Master directory exposes bounded, non-secret Hub readiness in both v
   }
 });
 
+test('automatic Super Master placement does not fall back to a signed-out host', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['signed-out']);
+  await store.deleteSession(session.sessionId);
+  await store.upsertHost({
+    hostId: 'signed-out', controlPlane: { sdkAvailable: true, copilotAuthStatus: 'auth_required' },
+  });
+  const result = await handleCreateSession(makeReq({ headers: { cookie }, body: { isSuperMaster: true } }));
+  assert.equal(result.status, 409);
+  assert.match(result.jsonBody.error, /copilot login/);
+});
+
 test('directory controlPlane uses server-derived capabilities and allowlisted heartbeat telemetry for both adapters', async (t) => {
   const { store, cookie } = await createAskFixture(t, ['worker-dsh', 'worker-copilot', 'legacy', 'other']);
   const directory = () => handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
@@ -683,6 +695,7 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
         adapterType, version: '0.1.0',
         controlPlane: {
           runtimeMode: 'http-release', autoUpdateEnabled: false, sdkStatus: 'available',
+          ...(adapterType === 'copilot-cli' ? { copilotAuthStatus: 'auth_required' } : {}),
           skillBudget: { totalSkills: 4, totalChars: 20000, budgetChars: 15000, exceeded: true, descriptions: ['must not persist'] },
           toolchains: { node: '22.14', git: '2.47', python: null, gh: 'auth:alice', az: '2.67', path: 'must not persist', token: 'must not persist' },
           privatePath: 'must not persist', canDispatchSelfHeal: false, updateAvailable: false,
@@ -692,6 +705,7 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
     assert.equal(response.status, 200);
     const expected = {
       runtimeMode: 'http-release', autoUpdateEnabled: false, sdkStatus: 'available',
+      ...(adapterType === 'copilot-cli' ? { copilotAuthStatus: 'auth_required' } : {}),
       skillBudget: { totalSkills: 4, totalChars: 20000, budgetChars: 15000, exceeded: true },
       toolchains: { node: '22.14', git: '2.47', python: null, gh: 'auth:alice', az: '2.67' },
       ghPrOwners: ['alice'], canCreatePr: true,
@@ -700,6 +714,7 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
     const result = await directory();
     assert.equal(result.status, 200);
     const card = result.jsonBody.agents.find((agent) => agent.hostId === hostId);
+    assert.equal(card.online, true);
     assert.equal(card.sdkAvailable, true);
     assert.equal(card.readonlyCapable, adapterType === 'copilot-cli');
     assert.deepEqual(card.controlPlane, {
@@ -720,11 +735,13 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
   assert.ok(!Object.hasOwn(legacy.controlPlane, 'runtimeMode'));
   assert.ok(!Object.hasOwn(legacy.controlPlane, 'autoUpdateEnabled'));
   assert.ok(!Object.hasOwn(legacy.controlPlane, 'skillBudget'));
+  assert.ok(!Object.hasOwn(legacy.controlPlane, 'copilotAuthStatus'));
   assert.equal(result.jsonBody.agents.find((agent) => agent.hostId === 'other').controlPlane.autoUpdateCapable, false);
   const malformed = await handleHostHeartbeat(makeReq({
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker-copilot' },
     body: { controlPlane: {
       runtimeMode: 'untrusted-mode', autoUpdateEnabled: 'yes', sdkStatus: '中'.repeat(1000),
+      copilotAuthStatus: { status: 'auth_required', secret: 'must not persist' },
       skillBudget: { totalSkills: -1, totalChars: 12, budgetChars: 10, exceeded: 'yes' },
       nested: { secret: 'must not persist' },
     } },
