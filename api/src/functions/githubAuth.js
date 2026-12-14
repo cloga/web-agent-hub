@@ -12,7 +12,7 @@ const {
   PROFILE_STATUSES, OPERATION_STATUSES, TERMINAL, safeOperationStatus, safeLogin,
 } = require('../lib/githubAuth');
 
-const response = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
+const response = (status, jsonBody, headers = {}) => ({ status, headers: { 'Cache-Control': 'no-store', ...headers }, jsonBody });
 const validId = (id) => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(id) && !['.', '..'].includes(id);
 const expired = (r) => {
   const deadline = Date.parse(r.expiresAt);
@@ -164,7 +164,31 @@ async function startOperation(request, login) {
     ...(body.sessionId ? { sessionId: body.sessionId } : {}), ...(repo ? { repo } : {}),
   };
   record.state = safeOperationStatus({ status: 'pending' }, record);
-  if (!await store.createGithubOperation(record)) return response(409, { error: 'profile_busy' });
+  if (!await store.createGithubOperation(record)) {
+    let active = null;
+    if (typeof store.getActiveGithubOperation === 'function') {
+      try { active = await store.getActiveGithubOperation(hostId, body.profileId); }
+      catch { /* Best-effort metadata lookup; fall back to minimal 409 profile_busy. */ }
+    }
+    if (active && active.memberId === caller.member.memberId && active.hostId === hostId && active.profileId === body.profileId) {
+      const deadline = Date.parse(active.expiresAt);
+      if (Number.isFinite(deadline) && deadline > Date.now()) {
+        const retryAfterSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+        return response(409, {
+          error: 'profile_busy',
+          expiresAt: active.expiresAt,
+          retryAfterSec,
+          activeOperation: {
+            operationId: active.operationId,
+            action: active.action,
+            status: active.state?.status || 'pending',
+            expiresAt: active.expiresAt,
+          },
+        }, { 'Retry-After': String(retryAfterSec) });
+      }
+    }
+    return response(409, { error: 'profile_busy' });
+  }
   let sent = false;
   try { sent = await dispatch(record, login ? EVENT_TYPES.GITHUB_AUTH_START : EVENT_TYPES.GITHUB_AUTH_ACTION, payload); }
   catch { /* A transport exception is reported and the durable state is failed below. */ }

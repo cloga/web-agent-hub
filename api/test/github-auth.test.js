@@ -669,3 +669,72 @@ test('dispatch failures are durable and do not relay transport secrets; revoked 
   assert.equal((await handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded', profile: profile() }))).status, 404);
   assert.equal((await handlers.handleGithubStatus(hostRequest({ sessionId: 'mine', profileId: 'work', repo: 'acme/repo', status: 'auth_required' }))).status, 404);
 });
+
+test('409 profile_busy returns safe retry metadata for same owner only and allows retry after expiry (MemoryStore + AzureStorageStore)', async (t) => {
+  const { store: memStore } = setup(t);
+  const azureTable = tableMock();
+  const hostsTable = tableMock();
+  const azureStore = Object.assign(Object.create(AzureStorageStore.prototype), {
+    sessionsTable: azureTable,
+    hostsTable,
+    _ensureInit: async () => {},
+    getAgentNode: async () => null,
+    listHosts: async () => [{
+      hostId: 'pc',
+      lastSeenAt: new Date().toISOString(),
+      githubAuth: { deviceLoginConfigured: true },
+    }],
+    getGithubConfig: async () => ({ bindings: {} }),
+  });
+
+  for (const [label, store] of [['MemoryStore', memStore], ['AzureStorageStore', azureStore]]) {
+    resetStoreForTest(store);
+    if (label === 'MemoryStore') {
+      await store.upsertHost({ hostId: 'pc', githubAuth: { deviceLoginConfigured: true } });
+    }
+    const started = await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', { hostId: 'pc' }));
+    assert.equal(started.status, 202, `${label}: initial start`);
+    const opId = started.jsonBody.operationId;
+    const expiresAt = started.jsonBody.expiresAt;
+
+    // Transition active operation to code_ready with userCode to ensure 409 never leaks device codes or memberId.
+    const codeRes = await handlers.handleUpdateGithubOperation(opRequest(opId, {
+      status: 'code_ready',
+      verificationUri: 'https://github.com/login/device',
+      userCode: 'WXYZ-9876',
+      deviceCode: 'SECRET_CODE',
+    }));
+    assert.equal(codeRes.status, 200, `${label}: code_ready update`);
+
+    // Same owner gets 409 with expiresAt, retryAfterSec, Retry-After header, and safe activeOperation.
+    const busySame = await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', { hostId: 'pc' }));
+    assert.equal(busySame.status, 409, `${label}: same owner conflict`);
+    assert.equal(busySame.jsonBody.error, 'profile_busy');
+    assert.equal(busySame.jsonBody.expiresAt, expiresAt);
+    assert.ok(Number.isInteger(busySame.jsonBody.retryAfterSec) && busySame.jsonBody.retryAfterSec >= 1);
+    assert.equal(busySame.headers['Retry-After'], String(busySame.jsonBody.retryAfterSec));
+    assert.deepEqual(busySame.jsonBody.activeOperation, {
+      operationId: opId,
+      action: 'login',
+      status: 'code_ready',
+      expiresAt,
+    });
+    assert.doesNotMatch(JSON.stringify(busySame.jsonBody), /WXYZ-9876|SECRET_CODE|memberId/);
+
+    // Different owner gets minimal 409 without leaking any activeOperation or timing metadata.
+    const busyOther = await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner2', { hostId: 'pc' }));
+    assert.equal(busyOther.status, 409, `${label}: cross-owner conflict`);
+    assert.deepEqual(busyOther.jsonBody, { error: 'profile_busy' });
+    assert.equal(busyOther.headers['Retry-After'], undefined);
+
+    // Once the lock expires, getActiveGithubOperation returns null and a new operation succeeds.
+    await store.updateGithubOperation(opId, (current) => ({
+      ...current,
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+    }));
+    assert.equal(await store.getActiveGithubOperation('pc', 'work'), null, `${label}: expired lock is inactive`);
+    const restarted = await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', { hostId: 'pc' }));
+    assert.equal(restarted.status, 202, `${label}: restart after expiry`);
+    assert.notEqual(restarted.jsonBody.operationId, opId);
+  }
+});

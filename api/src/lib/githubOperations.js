@@ -43,6 +43,20 @@ async function getGithubOperation(store, id) {
   const row = await entity(store, id);
   return row ? JSON.parse(row.payloadJson) : null;
 }
+async function getActiveGithubOperation(store, hostId, profileId) {
+  const key = slotKey({ hostId, profileId });
+  if (!store.sessionsTable) {
+    const record = store.githubOperations.get(store.githubOperations.get(key));
+    return live(record) ? structuredClone(record) : null;
+  }
+  await store._ensureInit();
+  const slot = await entity(store, key);
+  if (!slot?.operationId) return null;
+  const operation = await entity(store, slot.operationId);
+  if (!operation) return null;
+  const record = JSON.parse(operation.payloadJson);
+  return live(record) ? record : null;
+}
 async function updateGithubOperation(store, id, mutate) {
   if (!uuid(id)) return null;
   if (!store.sessionsTable) {
@@ -144,5 +158,5 @@ async function updateGithubProfile(store, hostId, rawProfile) {
   throw new Error('GitHub profile update contention.');
 }
 
-module.exports = { createGithubOperation, getGithubOperation, updateGithubOperation,
+module.exports = { createGithubOperation, getGithubOperation, getActiveGithubOperation, updateGithubOperation,
   claimGithubStatus, finishGithubStatus, updateGithubProfile };

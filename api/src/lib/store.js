@@ -1600,6 +1600,7 @@ class MemoryStore {
 
   createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
   getGithubOperation(id) { return githubOperations.getGithubOperation(this, id); }
+  getActiveGithubOperation(hostId, profileId) { return githubOperations.getActiveGithubOperation(this, hostId, profileId); }
   updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
   claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }
   finishGithubStatus(...args) { return githubOperations.finishGithubStatus(this, ...args); }
@@ -3654,6 +3655,7 @@ class AzureStorageStore {
 
   createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
   getGithubOperation(id) { return githubOperations.getGithubOperation(this, id); }
+  getActiveGithubOperation(hostId, profileId) { return githubOperations.getActiveGithubOperation(this, hostId, profileId); }
   updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
   claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }
   finishGithubStatus(...args) { return githubOperations.finishGithubStatus(this, ...args); }

@@ -45,6 +45,7 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
   let state = 'code_ready', failure = false, verificationUri = 'https://github.com/login/device', expiryMs = 60000;
   let deviceCode = 'ABCD-1234';
   let cancelFailures = 0, pendingCancellations = 0;
+  let busyResponse = null;
   const operations = new Map(), hostStates = new Map(), profiles = new Map();
   let bindings = {}, oauthClientId = '';
   const oauthStatus = () => ({ oauthClientId, hubDeviceLoginConfigured: Boolean(oauthClientId),
@@ -83,13 +84,28 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
       status = cancelFailures > 0 ? 503 : 202;
       if (cancelFailures > 0) { cancelFailures--; response = { error: 'cancel_dispatch_failed' }; }
       else if (pendingCancellations > 0) { pendingCancellations--; response = { cancelDelivered: false }; }
+      else { busyResponse = null; response = { cancelRequested: true, cancelDelivered: true }; }
     }
     else if (request.method() === 'POST') {
-      status = failure ? 503 : 202;
-      const operationId = `12345678-1234-1234-1234-${String(operations.size + 1).padStart(12, '0')}`;
-      operations.set(operationId, { operationId, hostId: match[1], profileId: body.profileId, action: body.action || 'login' });
-      response = failure ? { error: 'dispatch_failed' }
-        : { operationId, expiresAt: new Date(await page.evaluate(() => Date.now()) + expiryMs).toISOString() };
+      if (busyResponse) {
+        status = 409;
+        const payload = typeof busyResponse === 'function' ? await busyResponse(await page.evaluate(() => Date.now()), match[1], body) : busyResponse;
+        if (payload.activeOperation?.operationId && !operations.has(payload.activeOperation.operationId)) {
+          operations.set(payload.activeOperation.operationId, {
+            operationId: payload.activeOperation.operationId,
+            hostId: match[1],
+            profileId: body.profileId,
+            action: payload.activeOperation.action || body.action || 'login',
+          });
+        }
+        response = payload;
+      } else {
+        status = failure ? 503 : 202;
+        const operationId = `12345678-1234-1234-1234-${String(operations.size + 1).padStart(12, '0')}`;
+        operations.set(operationId, { operationId, hostId: match[1], profileId: body.profileId, action: body.action || 'login' });
+        response = failure ? { error: 'dispatch_failed' }
+          : { operationId, expiresAt: new Date(await page.evaluate(() => Date.now()) + expiryMs).toISOString() };
+      }
     } else {
       const { action, ...operation } = operations.get(path.split('/').at(-1));
       const current = hostStates.get(operation.hostId) || state;
@@ -116,6 +132,7 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
     setCode: (value) => { deviceCode = value; },
     failCancel: (count) => { cancelFailures = count; },
     deferCancel: (count) => { pendingCancellations = count; },
+    setBusy: (value) => { busyResponse = value; },
     fail: () => { failure = true; },
     close: async () => { await context.close(); assert.deepEqual(errors, []); } };
 }
@@ -742,6 +759,118 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await window.uxFixture.sendApprovalDecision('rejected');
       });
       assert.equal(await page.evaluate(() => window.uxFixture.state.pendingApproval.approvalId), 'retry');
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
+
+  test('409 profile_busy renders Chinese countdown, supports cancel/resume and legacy fallback across settings and chat', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+      const busyOpId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+      // 1) Settings dialog + host card: 409 with expiresAt + activeOperation
+      f.setBusy((now) => {
+        const expiresAt = new Date(now + 65000).toISOString();
+        return {
+          error: 'profile_busy',
+          expiresAt,
+          retryAfterSec: 65,
+          activeOperation: { operationId: busyOpId, action: 'login', status: 'code_ready', expiresAt },
+        };
+      });
+      await page.evaluate(() => document.getElementById('devices-btn').click());
+      await page.locator('#tab-btn-agents').click();
+      const panel = page.locator('#github-auth-panel');
+      const hostCard = panel.locator('.azure-host').first();
+      await hostCard.getByRole('button', { name: '登录', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
+      await dialog.getByText(/该账号当前有进行中的认证操作，约 01:05 后自动释放可重试/).waitFor();
+      assert.doesNotMatch(await dialog.textContent(), /profile_busy/);
+      assert.equal(await dialog.getByRole('button', { name: '取消原操作', exact: true }).isVisible(), true);
+      assert.equal(await dialog.getByRole('button', { name: '恢复查看原操作', exact: true }).isVisible(), true);
+
+      // Countdown decrements in real time on both dialog and host card notice
+      await page.clock.fastForward(5000);
+      await dialog.getByText(/约 01:00 后自动释放可重试/).waitFor();
+      const hostNotice = hostCard.locator('.github-host-notice');
+      assert.match(await hostNotice.textContent(), /约 01:00 后自动释放可重试/);
+      assert.doesNotMatch(await hostNotice.textContent(), /profile_busy/);
+
+      // Reaching 0 switches to expired hint and hides busy actions
+      await page.clock.fastForward(61000);
+      await dialog.getByText(/原认证锁已到期，现在可以重试/).waitFor();
+      assert.match(await hostNotice.textContent(), /原认证锁已到期，现在可以重试/);
+      assert.equal(await dialog.getByRole('button', { name: '取消原操作', exact: true }).isVisible(), false);
+      assert.equal(await dialog.getByRole('button', { name: '重试', exact: true }).isVisible(), true);
+
+      // Trigger busy again, then cancel original operation and retry immediately
+      await dialog.getByRole('button', { name: '重试', exact: true }).click();
+      await dialog.getByText(/约 01:05 后自动释放可重试/).waitFor();
+      await dialog.getByRole('button', { name: '取消原操作', exact: true }).click();
+      await dialog.getByText(/已取消原操作，现在可以重试/).waitFor();
+      assert.ok(f.calls.some((call) => call.path.endsWith(`/operations/${busyOpId}/cancel`)));
+      f.setState('code_ready');
+      await dialog.getByRole('button', { name: '重试', exact: true }).click();
+      await dialog.locator('.github-device-code').waitFor();
+      assert.equal(await dialog.locator('.github-device-code').textContent(), 'ABCD-1234');
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+
+      // 2) Resume original operation from host card busy actions
+      f.setBusy((now) => {
+        const expiresAt = new Date(now + 45000).toISOString();
+        return {
+          error: 'profile_busy',
+          expiresAt,
+          retryAfterSec: 45,
+          activeOperation: { operationId: busyOpId, action: 'login', status: 'code_ready', expiresAt },
+        };
+      });
+      await hostCard.getByRole('button', { name: '登录', exact: true }).click();
+      await dialog.getByText(/约 00:45 后自动释放可重试/).waitFor();
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      f.setState('code_ready');
+      await hostCard.getByRole('button', { name: '恢复查看原操作', exact: true }).click();
+      await dialog.locator('.github-device-code').waitFor();
+      assert.equal(await dialog.locator('.github-device-code').textContent(), 'ABCD-1234');
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+
+      // 3) Legacy fallback: 409 without expiresAt or activeOperation
+      f.setBusy({ error: 'profile_busy' });
+      await hostCard.getByRole('button', { name: '登录', exact: true }).click();
+      await dialog.getByText(/最长 10 分钟后自动释放/).waitFor();
+      assert.doesNotMatch(await dialog.textContent(), /profile_busy/);
+      assert.equal(await dialog.getByRole('button', { name: '取消原操作', exact: true }).isVisible(), false);
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await page.locator('#admin-modal-close').click();
+
+      // 4) Chat card at 360px mobile viewport: countdown + cancel + no horizontal overflow
+      f.setBusy((now) => {
+        const expiresAt = new Date(now + 30000).toISOString();
+        return {
+          error: 'profile_busy',
+          expiresAt,
+          retryAfterSec: 30,
+          activeOperation: { operationId: busyOpId, action: 'login', status: 'code_ready', expiresAt },
+        };
+      });
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+      const chatCard = page.locator('#messages .github-auth-card');
+      await chatCard.getByRole('button', { name: '登录 GitHub', exact: true }).click();
+      await chatCard.getByText(/约 00:30 后自动释放可重试/).waitFor();
+      assert.doesNotMatch(await chatCard.textContent(), /profile_busy/);
+      const chatOverflow = await chatCard.evaluate((el) => {
+        const bounds = el.getBoundingClientRect();
+        return [...el.querySelectorAll('button, a[href]')].some((btn) => {
+          const r = btn.getBoundingClientRect();
+          return r.left < bounds.left || r.right > bounds.right || r.height < 30;
+        });
+      });
+      assert.equal(chatOverflow, false, '360px chat card profile_busy buttons must not overflow');
+      await page.clock.fastForward(4000);
+      await chatCard.getByText(/约 00:26 后自动释放可重试/).waitFor();
+      await chatCard.getByRole('button', { name: '取消原操作', exact: true }).click();
+      await chatCard.getByText(/已取消原操作，现在可以重试/).waitFor();
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });
