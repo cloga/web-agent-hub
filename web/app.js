@@ -8129,6 +8129,19 @@
     return running ? `进行中 · ${running} 项运行中` : '进行中';
   }
 
+  function unplacedLiveTurnSource(turnId, root, inRoom, paging, oldestMessageAt) {
+    if (turnId?.startsWith('t_followup_')) return '后台自动跟进';
+    if (/^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_)/.test(turnId)) return '后台自动处理';
+    if (root && paging.hasMore && oldestMessageAt) {
+      // Immediate Hub turn IDs encode creation time; queued IDs and explicit room roots may not.
+      const sentAt = /^t_\d{13}_[0-9a-f]{8}$/.test(root) ? Number(root.split('_')[1]) : 0;
+      if (sentAt ? sentAt < oldestMessageAt : !paging.hasNewer && (inRoom || /^t_q_[0-9a-f]{24}$/.test(root))) {
+        return '较早消息触发';
+      }
+    }
+    return '后台运行中';
+  }
+
   function renderLiveTurnContent(row, stream) {
     let status = row.querySelector('[data-live-stream-status]');
     if (!status) {
@@ -8147,7 +8160,8 @@
     const waiting = stream.queued || stream.awaiting || stream.unsynced;
     status.classList.toggle('is-queued', Boolean(waiting));
     const label = status.querySelector('[role="status"]');
-    const text = `${liveTurnStatus(stream)}${row._liveTurn.unplaced ? ' · 未关联消息' : ''}`;
+    const sourceLabel = row._liveTurn.sourceLabel;
+    const text = sourceLabel ? `${liveTurnStatus(stream)} · ${sourceLabel}` : liveTurnStatus(stream);
     if (label.textContent !== text) label.textContent = text;
     const timer = status.querySelector('.turn-elapsed.is-live');
     if (waiting) timer?.remove();
@@ -8223,7 +8237,7 @@
     });
   }
 
-  function orderChatMessages(messages, streams, inRoom) {
+  function orderChatMessages(messages, streams, inRoom, paging) {
     const prompts = new Map(messages.filter((msg) => msg.role === 'user' && msg.turnId).map((msg) => [msg.turnId, msg]));
     const rootOf = (entry) => entry.steeredTurnIds?.findLast((id) => prompts.has(id)) || entry.turnId;
     const replies = new Map();
@@ -8268,6 +8282,9 @@
         covered.add(msg);
       }
     }
+    const oldestMessageAt = paging.hasMore && streams.length ? getMessageTimestampMs(messages.find(
+      (msg) => msg.messageId && !msg._optimistic && !msg._localSent && getMessageTimestampMs(msg),
+    )) : 0;
     for (const stream of streams) {
       const root = inRoom ? stream.replyToTurnId : rootOf(stream);
       const owned = (msg) => msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta
@@ -8278,7 +8295,8 @@
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
-      after.get(anchor).push({ _liveTurnAnchor: { stream, progress, covered: duplicates, unplaced: !anchor } });
+      const sourceLabel = anchor ? '' : unplacedLiveTurnSource(stream.turnId, root, inRoom, paging, oldestMessageAt);
+      after.get(anchor).push({ _liveTurnAnchor: { stream, progress, covered: duplicates, sourceLabel } });
     }
     return {
       entries: [...ordered.flatMap((msg) => [
@@ -10277,7 +10295,7 @@
       return row;
     };
 
-    const { entries, prompts, roots } = orderChatMessages(state.messages, liveStreams, inRoomRender);
+    const { entries, prompts, roots } = orderChatMessages(state.messages, liveStreams, inRoomRender, state.messagePaging);
     const orderedMessages = groupSuperMasterMessages(
       attachCompletedExecutionTraces(entries, completedTraces), state.activeSessionId, state.messages,
     );

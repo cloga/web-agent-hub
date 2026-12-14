@@ -31,6 +31,130 @@ test('message signatures detect equal-length edits and attachment/metadata chang
   }
 });
 
+test('live turns keep their anchors and label only evidenced sources at the bottom', () => {
+  const start = source.indexOf('  function unplacedLiveTurnSource(');
+  const end = source.indexOf('  function renderLiveTurnContent(', start);
+  const orderStart = source.indexOf('  function coveredAssistantProgress(');
+  const orderEnd = source.indexOf('  function updateLiveStreamRowInPlace(', orderStart);
+  const readTime = source.indexOf('  function getMessageTimestampMs(');
+  const order = vm.runInNewContext(`${source.slice(start, end)}\n${source.slice(orderStart, orderEnd)}
+    ${source.slice(readTime, source.indexOf('  function mergeMessages(', readTime))}\norderChatMessages`);
+  const oldestAt = 1767225600000;
+  const root = 't_1767225590000_1234abcd';
+  const page = { hasMore: true };
+  const newest = { messageId: 'newer', role: 'user', turnId: 'recent', createdAt: new Date(oldestAt).toISOString() };
+  const older = { ...newest, messageId: 'older', turnId: root, createdAt: new Date(oldestAt - 9999).toISOString() };
+  const entries = (turnId, { messages = [newest], inRoom = false, replyToTurnId, paging = page } = {}) =>
+    order(messages, [{ turnId, replyToTurnId }], inRoom, paging).entries;
+  const label = (turnId, options) => entries(turnId, options).at(-1)._liveTurnAnchor.sourceLabel;
+
+  const anchored = entries(root, { messages: [older, newest] });
+  assert.equal(anchored[0], older);
+  assert.equal(anchored[1]._liveTurnAnchor.sourceLabel, '');
+  assert.equal(anchored[2], newest);
+  for (const turnId of ['t_followup_a1b2', 't_followup_batch_a1b2']) {
+    assert.equal(label(turnId), '后台自动跟进');
+  }
+  for (const turnId of ['t_triage_handback_a1b2', 't_sm_triage_a1b2', 't_sm_verify_a1b2']) {
+    assert.equal(label(turnId), '后台自动处理');
+  }
+  assert.equal(label(root), '较早消息触发');
+  assert.equal(label('t_q_0123456789abcdef01234567'), '较早消息触发');
+  assert.equal(label('t_q_0123456789abcdef01234567', { paging: { hasMore: true, hasNewer: true } }), '后台运行中');
+  assert.equal(label('room-turn', { inRoom: true, replyToTurnId: root }), '较早消息触发');
+  assert.equal(label('room-turn', { inRoom: true, replyToTurnId: 'opaque-root' }), '较早消息触发');
+  assert.equal(label(root, { paging: {} }), '后台运行中');
+  assert.equal(label('t_1767225610000_1234abcd'), '后台运行中', 'a new send is not from an older page');
+  assert.equal(label('app_hub-'.padEnd(40, 'a')), '后台运行中', 'native streams have no known Hub prompt');
+  assert.equal(label('room-turn', { inRoom: true }), '后台运行中', 'a room turn without a root is not a known prompt');
+});
+
+test('real browser: live activity announces its source without moving or clipping the row', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const browser = await launchBrowser();
+  try {
+    const site = await serveLocalSite();
+    try {
+      for (const width of [360, 1280]) {
+        const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+        const root = 't_1767225590000_1234abcd';
+        const earlier = { messageId: 'earlier', role: 'user', turnId: root, content: 'Earlier prompt',
+          createdAt: '2025-12-31T23:59:50.001Z', seq: 1 };
+        try {
+          await page.route('**/api/sessions/chat/messages**', (route) => {
+            assert.equal(new URL(route.request().url()).searchParams.get('before'), 'earlier-cursor');
+            return route.fulfill({ json: { messages: [earlier], hasMore: false } });
+          });
+          await page.goto(site.url);
+          await page.evaluate(renderLocalState, 'idle');
+          for (const mode of ['single', 'super-master', 'room']) {
+            for (const [scenario, suffix] of [['anchored', ''], ['followup', ' · 后台自动跟进'], ['paged', ' · 较早消息触发']]) {
+              await page.evaluate(({ mode, scenario, earlier }) => {
+                const { state, handleHubEvent, renderMessages } = window.uxFixture;
+                const turnId = scenario === 'followup' ? 't_followup_batch_f00d'
+                  : mode === 'room' ? 't_1767225601000_2345bcde' : earlier.turnId;
+                const sessionId = 'chat';
+                const hostId = 'host-0';
+                state.sessions[0] = { ...state.sessions[0], kind: mode === 'room' ? 'room' : 'direct',
+                  isSuperMaster: mode === 'super-master', participants: [hostId],
+                  turnRoots: scenario === 'followup' ? {} : { [turnId]: earlier.turnId } };
+                Object.assign(state, {
+                  messages: [...(scenario === 'anchored' ? [earlier] : []), {
+                    messageId: 'latest', role: 'user', turnId: 'latest', content: 'Later prompt',
+                    createdAt: '2026-01-01T00:00:00.000Z', seq: 2,
+                  }],
+                  messagePaging: { hasMore: scenario === 'paged', nextBeforeCursor: 'earlier-cursor' },
+                  roomStreams: new Map(), sessionStreams: new Map(), streamingTurnId: null,
+                });
+                renderMessages();
+                handleHubEvent({ type: 'turn.state', sessionId, turnId, hostId, ts: new Date().toISOString(),
+                  payload: { active: true, participantId: hostId, startedAt: Date.now() - 4000,
+                    text: 'Live progress', textEpoch: 0, textEnd: 13, totalCount: 1, traceRevision: 1,
+                    tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'Reading' }] } });
+              }, { mode, scenario, earlier });
+
+              const expected = `进行中 · 1 项运行中${suffix}`;
+              const row = page.locator('[data-live-single-stream], [data-live-room-stream-turn-id]');
+              const status = row.getByRole('status');
+              await status.waitFor({ state: 'visible' });
+              const fixture = `${width}px ${mode}/${scenario}`;
+              assert.equal(await status.textContent(), expected, fixture);
+              assert.equal(await row.locator('[data-live-stream-bubble]').textContent(), 'Live progress', fixture);
+              assert.equal(await row.evaluate((el) => el.previousElementSibling?.dataset.messageId),
+                scenario === 'anchored' ? 'earlier' : 'latest', fixture);
+              assert.ok(await status.evaluate((el) => {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const statusBounds = el.getBoundingClientRect();
+                const rowBounds = el.closest('.msg-row').getBoundingClientRect();
+                return [...range.getClientRects()].every((rect) => rect.left >= statusBounds.left - 1
+                  && rect.right <= statusBounds.right + 1 && rect.bottom <= statusBounds.bottom + 1)
+                  && statusBounds.right <= rowBounds.right + 1 && document.documentElement.scrollWidth <= innerWidth;
+              }), `${fixture}: status text is fully visible with no horizontal overflow`);
+              if (scenario === 'paged') {
+                const live = await row.elementHandle();
+                await page.evaluate(() => window.uxFixture.loadEarlierMessages());
+                assert.equal(await status.textContent(), '进行中 · 1 项运行中', fixture);
+                assert.ok(await live.evaluate((el) => el.isConnected && el.previousElementSibling?.dataset.messageId === 'earlier'),
+                  `${fixture}: loading the prompt reanchors the same live row`);
+                await live.dispose();
+              }
+            }
+          }
+        } finally {
+          await page.close();
+        }
+      }
+      assert.deepEqual(site.unexpected, []);
+    } finally {
+      await site.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test('real browser: chat updates retain disclosures, DOM identity, and scroll position', { timeout: 120000 }, async () => {
   const { measureSidebarLayout } = await import('../../scripts/measure-sidebar-layout.mjs');
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
