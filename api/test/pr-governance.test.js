@@ -77,6 +77,22 @@ test('rate limit uses Retry-After or reset, and a denied listing is not an empty
   assert.equal((await reader(502).page(1, t0)).reason, 'github_unavailable');
 });
 
+test('external commit status failure overrides green check runs for the exact head', async () => {
+  const reader = createPullInventory(repo, async input => {
+    const path = new URL(input).pathname;
+    if (path.endsWith('/pulls/7')) return Response.json({ ...pull(7, true), mergeable: true });
+    if (path.endsWith('/check-runs')) {
+      return Response.json({ check_runs: [{ head_sha: sha, status: 'completed', conclusion: 'success' }], total_count: 1 });
+    }
+    assert.ok(path.endsWith(`/commits/${sha}/status`));
+    return Response.json({ sha, repository: { full_name: repo, private: false }, state: 'failure',
+      statuses: [{ state: 'failure' }], total_count: 1 });
+  });
+  const result = await reader.gates(pr, t0);
+  assert.equal(result.ci, 'failed');
+  assert.equal(result.branchPolicy, 'unknown');
+});
+
 function fixture() {
   const calls = [];
   let pageTwo = { pulls: [{ ...pr, number: 12 }], next: null };
@@ -90,6 +106,71 @@ function fixture() {
   };
   return { calls, reader, secondPage(response) { pageTwo = response; } };
 }
+
+test('a cooling repository and a spent sweep budget do not consume other repositories in the same slot', async () => {
+  const store = { workOrderIssueLinks: new Map() };
+  const repos = [repo, 'other/project', 'third/project'];
+  const scope = async () => ({ repos: new Set(repos) });
+  const called = [];
+  let time = 0;
+  const cooling = repositoryState(store, repo);
+  await cooling.save({ retryAt: t0 + hour }, null);
+  const options = { scope, clock: () => time, readerFor: name => ({
+    async isPublic() { called.push(name); return { public: true }; },
+    async page() { time += 7000; return { pulls: [], next: null }; },
+  }) };
+  await runPrGovernanceSweep(store, t0, options);
+  await runPrGovernanceSweep(store, t0 + 300000, options);
+  assert.deepEqual(called, repos.slice(1));
+});
+
+test('regular partial inventory reads recheck custody; a gap does not extend an existing clock', async () => {
+  const { reader } = fixture();
+  const storage = repositoryState({}, repo);
+  const scan = (now, pageBudget) => advanceRepository({
+    storage, reader, loadEvidence: async () => ({ byNumber: new Map([[7, lost]]) }), now, pageBudget, gateBudget: 0,
+  });
+  await scan(t0, 4);
+  for (let slot = 1; slot <= 192; slot++) await scan(t0 + slot * INTERVAL, 2);
+  let { value } = await storage.load();
+  assert.equal(value.pulls[0].lostSince, t0);
+  assert.ok(['check_handoff', 'review_continuation', 'disposition_overdue'].every(flag => value.pulls[0].flags.includes(flag)));
+  await scan(t0 + 194 * INTERVAL, 4);
+  ({ value } = await storage.load());
+  assert.equal(value.pulls[0].lostSince, t0 + 194 * INTERVAL);
+});
+
+test('rotating GitHub probes do not starve a previously proven exact-SHA Ready candidate', async () => {
+  const inventory = [1, 2, 3].map(number => ({ number, draft: false, sha }));
+  let branchPolicy = 'satisfied';
+  const reader = { isPublic: async () => ({ public: true }), page: async () => ({ pulls: inventory, next: null }),
+    gates: async () => ({ sha, ci: 'observed_pass', conflict: false, branchPolicy }) };
+  const storage = repositoryState({}, repo);
+  const scan = now => advanceRepository({ storage, reader, now, gateBudget: 1,
+    loadEvidence: async () => ({ byNumber: new Map([[1, { ...lost, mergeEvidence: 'review_and_approval' }]]) }),
+  });
+  await scan(t0);
+  await scan(t0 + INTERVAL);
+  const final = await scan(t0 + 2 * INTERVAL);
+  assert.equal(final.pulls[0].readySince, t0);
+  assert.ok(final.pulls[0].flags.includes('ready_overdue'));
+  branchPolicy = 'unknown';
+  const unavailable = await scan(t0 + 3 * INTERVAL);
+  assert.equal(unavailable.pulls[0].gateStatus, 'unknown');
+  assert.equal(unavailable.pulls[0].readySince, null);
+  assert.ok(!unavailable.pulls[0].flags.includes('ready_overdue'));
+});
+
+test('snapshot read strips cached source findings and reverse links when source access changes', async () => {
+  const cached = { status: 'complete', lastCompleteAt: t0, missingFromList: [44], pulls: [
+    { ...pr, state: 'lost', issues: [4], flags: ['handoff_missing', 'critic_blocked', 'ci_failed'], lostSince: t0, ci: 'failed' },
+  ] };
+  const view = projectSnapshot(cached, t0, 1, new Map([[7, { state: 'unknown' }], [44, { state: 'unknown' }]]));
+  assert.equal(view.pulls.length, 1);
+  assert.deepEqual(view.pulls[0].flags, ['ci_failed', 'source_unknown']);
+  assert.equal(view.pulls[0].lostSince, null);
+  assert.equal(view.pulls[0].issues, undefined);
+});
 
 test('one fenced attempt per slot, restart resumes both traversals, identical numbers in other repos never alias', async () => {
   const { calls, reader } = fixture();
@@ -177,14 +258,16 @@ test('Azure storage recreation uses the remote ETag to fence a stale attempt and
 test('a shifted page or dropped project permission never publishes an empty or partial success', async () => {
   const { reader, secondPage } = fixture();
   const storage = repositoryState({}, repo);
+  let allowed = true;
   const scan = (now, pageBudget) => advanceRepository({
-    storage, reader, loadEvidence: async () => ({ reason: 'permission' }), now, pageBudget,
+    storage, reader, loadEvidence: async () => allowed ? { byNumber: new Map() } : { reason: 'permission' }, now, pageBudget,
   });
   await scan(t0, 3);
   secondPage({ pulls: [], next: null });
   const changed = await scan(t0 + INTERVAL, 1);
   assert.equal(changed.reason, 'inventory_changed');
   assert.equal(changed.lastCompleteAt, undefined);
+  allowed = false;
   const denied = await scan(t0 + 2 * INTERVAL, 5);
   assert.equal(denied.status, 'permission');
   assert.equal(denied.cursor, null);
@@ -204,6 +287,32 @@ test('terminal record without handoff is not an empty running label, and takeove
   store.getSession = async () => child;
   assert.equal((await orderEvidence(store, bound, t0 + INTERVAL)).state, 'active');
   assert.equal((await orderEvidence(store, bound, t0 + 3 * INTERVAL)).state, 'unknown');
+});
+
+test('an expired ACK and a non-reciprocal replacement do not hide an exact-head isolated Critic block', async () => {
+  const store = { getSession: async () => null, getPendingTurn: async () => null };
+  const order = { status: 'completed', headSha: sha, verificationRunId: 'v1', verificationReworkPending: true,
+    verificationHistory: [{ verificationRunId: 'v1', verdict: 'rejected', isolatedVerifier: true },
+      { verificationRunId: 'v1', verdict: 'verified', isolatedVerifier: false }],
+    supersededBy: { roomId: 'other', workOrderId: 'hypothetical' },
+    followupHook: { status: 'received', receivedMessageId: 'receipt', receivedAt: new Date(t0).toISOString() } };
+  assert.equal((await orderEvidence(store, order, t0 + 1)).handoffMissing, false);
+  const evidence = await orderEvidence(store, order, t0 + INTERVAL);
+  assert.equal(evidence.state, 'unknown');
+  assert.equal(evidence.handoffMissing, true);
+  assert.equal(evidence.verdict, 'rejected');
+  assert.equal(evidence.sha, sha);
+});
+
+test('only an isolated verdict and an approval for the same head supply ledger merge evidence', async () => {
+  const at = new Date(t0).toISOString();
+  const order = { status: 'completed', verificationStatus: 'verified', verifiedAt: at,
+    approvedHeadSha: sha, humanApprovedAt: at, headSha: sha, verificationRunId: 'v1',
+    verificationHistory: [{ at, verificationRunId: 'v1', verdict: 'verified', isolatedVerifier: true }] };
+  assert.equal((await orderEvidence({}, order, t0)).approved, true);
+  assert.equal((await orderEvidence({}, { ...order, headSha: 'b'.repeat(40) }, t0)).approved, false);
+  const verificationHistory = [{ ...order.verificationHistory[0], isolatedVerifier: false }];
+  assert.equal((await orderEvidence({}, { ...order, verificationHistory }, t0)).approved, false);
 });
 
 test('a running sweep uses current owner membership and the published index; withdrawn node access becomes unknown', async () => {
@@ -228,9 +337,16 @@ test('a running sweep uses current owner membership and the published index; wit
   await Promise.all([runPrGovernanceSweep(store, t0, { readerFor: () => reader, scope }),
     runPrGovernanceSweep(store, t0 + 1000, { readerFor: () => reader, scope })]);
   assert.deepEqual(calls, [1, 2, 1, 2]);
-  assert.deepEqual((await repositoryState(store, repo).load()).value.pulls.map(pr => [pr.number, pr.state]),
+  const { value } = await repositoryState(store, repo).load();
+  assert.deepEqual(value.pulls.map(pr => [pr.number, pr.state]),
     [[7, 'lost'], [12, 'unlinked']]);
+  const lookup = () => repositoryEvidence(store, repo, value.pulls, t0, scope, { authorizationOnly: true });
+  assert.deepEqual(projectSnapshot(value, t0, 1, (await lookup()).byNumber).pulls[0].issues, [1]);
   node.allowedMembers = [];
   assert.equal((await repositoryEvidence(store, repo, [pr], t0 + INTERVAL, scope)).byNumber.get(7).state, 'unknown');
+  const hidden = projectSnapshot(value, t0, 1, (await lookup()).byNumber);
+  assert.equal(hidden.pulls[0].issues, undefined);
+  assert.equal(hidden.pulls[0].lostSince, null);
+  assert.equal(hidden.openTotal, 2);
   assert.deepEqual([...(await scopeFor(store, [])).repos], []);
 });

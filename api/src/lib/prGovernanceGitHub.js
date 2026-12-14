@@ -95,15 +95,24 @@ function createPullInventory(repo, fetcher = fetch) {
     const current = pull(data.body);
     if (current?.sha !== pr.sha || current.draft !== pr.draft) return { reason: 'inventory_changed' };
     const conflict = data.body.mergeable === false ? true : data.body.mergeable === true ? false : null;
+    const branchPolicy = 'unknown';
     const checks = await get(`${prefix}/commits/${pr.sha}/check-runs?per_page=100&filter=latest`, now);
-    if (checks.reason) return { ...checks, sha: pr.sha, conflict };
+    if (checks.reason === 'rate_limit') return { ...checks, sha: pr.sha, conflict, branchPolicy };
     const rows = checks.body?.check_runs;
     const exact = Array.isArray(rows) && rows.every(run => run?.head_sha === pr.sha);
     const complete = exact && rows.length === checks.body.total_count && !/rel="next"/.test(checks.link);
-    const ci = exact && rows.some(run => failure.has(run.conclusion)) ? 'failed'
-      : complete && rows.length && rows.every(run => run.status === 'completed' && run.conclusion === 'success') ? 'observed_pass'
-        : 'unknown';
-    return { sha: pr.sha, conflict, ci };
+    const checkFailure = exact && rows.some(run => failure.has(run.conclusion));
+    const statuses = await get(`${prefix}/commits/${pr.sha}/status?per_page=100`, now);
+    const status = statuses.body;
+    const exactStatus = status?.sha === pr.sha && normalizeRepo(status.repository?.full_name) === repo
+      && status.repository.private === false;
+    const statusComplete = exactStatus && Array.isArray(status.statuses) && status.statuses.length === status.total_count
+      && !/rel="next"/.test(statuses.link);
+    const statusPass = statusComplete && (status.state === 'success' || status.total_count === 0);
+    const ci = checkFailure || (exactStatus && status.state === 'failure') ? 'failed'
+      : complete && statusPass && (rows.length || status.total_count)
+        && rows.every(run => run.status === 'completed' && run.conclusion === 'success') ? 'observed_pass' : 'unknown';
+    return { sha: pr.sha, conflict, ci, branchPolicy, ...(statuses.reason === 'rate_limit' ? statuses : {}) };
   }
 
   return { isPublic, page, gates, pullUrl };

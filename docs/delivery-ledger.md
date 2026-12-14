@@ -32,22 +32,26 @@ SWA, also the existing minute timer on compatible Functions hosts) claims one
 snapshot becomes unknown; the browser is not a fallback scheduler. The scan
 persists coverage, the last attempt and last complete time separately. A short
 page budget resumes long listings across windows without a PR count cap.
-Observed CI and conflict checks rotate through the inventory and are unknown
-when not observed; "CI passed" is not "Ready". No model, source ledger mutation,
-GitHub write, alert fan-out, or business dispatch is involved.
+Observed CI (check runs and commit statuses) and conflict checks rotate through
+the inventory and are unknown when not observed. Previously proven Ready
+candidates are rechecked before ordinary rotation. No model, source ledger
+mutation, GitHub write, alert fan-out, or business dispatch is involved.
 
 An explicit source link plus the absence of valid takeover in the readable
 ledger can start a loss clock at the first reliable observation. Comments,
 heartbeats, unchanged delivery records and empty running labels are not new
-takeover evidence. An unknown gap breaks continuity. The report calls out
+takeover evidence. A successful partial inventory can recheck previously listed
+PRs against the current custody ledger without inferring which PRs are missing.
+A failed read or missed custody observation breaks continuity. The report calls out
 handoff verification at 2h, continuation review at 24h, and an overdue
 disposition at 48h. A durable reciprocal continuation linked to a different
 open PR can prove replacement. Arbitrary notes, a generic resolution, and a PR
 missing from the listing cannot prove a freeze or an authorized closure.
 
-The classifier tests the 30-minute Ready threshold given positive same-head
-merge-gate proof. The public reader does **not** establish all applicable
-branch rules, approvals, and independent review requirements, so production
-Ready remains **unknown** rather than starting from green observed checks.
-The next integration needs a scoped, exact-head gate receipt from an
-authorized read-only source; no new credential or infrastructure is introduced.
+The Ready classifier requires an exact-head isolated verification and approval
+receipt, conflict and CI observations, and affirmative branch-policy proof.
+The first two receipt types can be read from the ledger. The public GitHub
+reader does **not** establish all applicable branch rules, so production Ready
+remains **unknown** even if those receipts exist and observed checks are green.
+The remaining input is an exact-head branch-policy receipt from an authorized
+read-only source; no new credential or infrastructure is introduced.

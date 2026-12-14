@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession, loadMembers } = require('./auth');
 const { normalizeRepo } = require('./githubAuth');
 const { listPublishedRepositoryLinks } = require('./workOrderIssueLinks');
@@ -7,6 +8,7 @@ const { appendTarget } = require('./workOrderAppendLifecycle');
 const { TERMINAL_STATUSES, isInternalWorkOrder } = require('./workOrderInbox');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
+const { FOLLOWUP_MISSED_CHECK_MS } = require('./workOrderFollowup');
 const { isSha } = require('./prGovernanceGitHub');
 
 const OPEN_EXECUTION = new Set(['queued', 'running', 'retrying']);
@@ -57,6 +59,20 @@ async function liveExecution(store, order, hostId, sessionId, turnId, now) {
 }
 
 async function orderEvidence(store, order, now) {
+  const terminal = TERMINAL_STATUSES.has(order.status);
+  const hook = order.followupHook;
+  const receiptAt = Date.parse(hook?.receivedAt);
+  const acknowledged = hook?.status === 'received' && Boolean(hook.receivedMessageId)
+    && receiptAt <= now && now - receiptAt < FOLLOWUP_MISSED_CHECK_MS;
+  const disposition = hook?.status === 'disposed' && ['completed', 'no_action'].includes(hook.disposition?.status)
+    && Date.parse(hook.disposition.at) <= now && Boolean(hook.disposition.evidence);
+  const review = order.verificationRunId && order.verificationHistory?.findLast(entry =>
+    entry.verificationRunId === order.verificationRunId && entry.isolatedVerifier === true);
+  const sha = isSha(order.headSha) ? order.headSha.toLowerCase() : null;
+  const evidence = { handoffMissing: terminal && !acknowledged && !disposition, verdict: review?.verdict, sha,
+    approved: Boolean(sha && order.approvedHeadSha?.toLowerCase() === sha && Date.parse(order.humanApprovedAt) <= now
+      && !order.pendingHumanApproval && !order.pendingApproval && order.verificationStatus === 'verified'
+      && review?.verdict === 'verified' && Date.parse(review.at) <= now) };
   const turns = [];
   for (const [hostId, node] of Object.entries(order.nodes || {})) {
     if (OPEN_EXECUTION.has(node?.status)) turns.push([hostId, node.execSessionId, node.turnId]);
@@ -67,20 +83,16 @@ async function orderEvidence(store, order, now) {
     turns.push([hostId, sessionId, append.turnId]);
   }
   const proofs = await Promise.all(turns.map(args => liveExecution(store, order, ...args, now)));
-  if (proofs.includes(true)) return { state: 'active' };
+  if (proofs.includes(true)) return { ...evidence, state: 'active' };
   if (proofs.includes(null) || ['preparing', 'verifying', 'reworking'].includes(order.verificationStatus)
     || order.verificationReworkPending || order.continuationReservation
-    || ['enqueued', 'received'].includes(order.followupHook?.status)) return { state: 'unknown' };
-  const state = TERMINAL_STATUSES.has(order.status) ? 'lost'
+    || hook?.status === 'enqueued' || acknowledged) return { ...evidence, state: 'unknown' };
+  const state = terminal ? 'lost'
     : OPEN_EXECUTION.has(order.status) ? 'unconfirmed' : 'unknown';
-  return { state, handoffMissing: TERMINAL_STATUSES.has(order.status) && !order.humanResolvedAt
-    && !order.followupHook?.disposition && !order.supersededBy,
-    verdict: order.verificationHistory?.findLast(entry => entry.verificationRunId === order.verificationRunId
-      && entry.isolatedVerifier === true)?.verdict,
-    sha: isSha(order.headSha) ? order.headSha.toLowerCase() : null };
+  return { ...evidence, state };
 }
 
-async function repositoryEvidence(store, repo, pulls, now, scope = () => scopeFor(store)) {
+async function repositoryEvidence(store, repo, pulls, now, scope = () => scopeFor(store), { authorizationOnly = false } = {}) {
   const current = await scope();
   if (!current.repos.has(repo)) return { reason: 'permission' };
   const byPull = new Map(pulls.map(pr => [pr.number, pr]));
@@ -103,30 +115,36 @@ async function repositoryEvidence(store, repo, pulls, now, scope = () => scopeFo
       && (!(session.kind === 'room' || session.projectRepo) || repoSlug(session.projectRepo) === repo)
       && [...targets].every(id => allowedTarget(member, current.nodes, id,
         order.configSnapshot?.nodes?.[id]?.workspaceId || order.nodes?.[id]?.workspaceId));
-    const evidence = valid && link.prNumbers.some(number => byPull.has(number))
+    const evidence = valid && !authorizationOnly && link.prNumbers.some(number => byPull.has(number))
       ? await orderEvidence(store, order, now) : { state: valid ? 'linked' : 'unknown' };
     if (valid) linkedOrders.set(sourceKey(order), { order, numbers: link.prNumbers });
     for (const number of link.prNumbers) {
       if (!groups.has(number)) groups.set(number, []);
-      groups.get(number).push({ ...evidence, order: valid ? order : null, issue: valid ? link.issue.number : null });
+      groups.get(number).push({ ...evidence, order: valid ? order : null, issue: valid ? link.issue.number : null,
+        ref: valid ? JSON.stringify([link.roomId, link.workOrderId, link.sourceCreatedAt, link.issue.key]) : null });
     }
   }
   const byNumber = new Map();
   for (const [number, evidence] of groups) {
     const scored = evidence.map(entry => {
-      if (entry.state !== 'lost' || !entry.order?.supersededAt || !entry.order.supersededBy) return entry;
+      if ((!authorizationOnly && entry.state !== 'lost') || !entry.order?.supersededAt || !entry.order.supersededBy) return entry;
       const successor = linkedOrders.get(sourceKey(entry.order.supersededBy));
       const replacements = successor?.numbers.filter(pr => pr !== number && byPull.has(pr));
       if (replacements?.length !== 1 || successor.numbers.includes(number)
         || !successor.order.continuationOf || sourceKey(successor.order.continuationOf) !== sourceKey(entry.order)) return entry;
-      return { ...entry, state: 'disposed', replacement: replacements[0], handoffMissing: false };
+      return { ...entry, state: authorizationOnly ? 'linked' : 'disposed',
+        replacement: replacements[0], handoffMissing: false };
     });
     const state = ['unknown', 'active', 'unconfirmed', 'lost', 'disposed', 'linked']
       .find(state => scored.some(entry => entry.state === state));
     const replacements = new Set(scored.map(entry => entry.replacement).filter(Boolean));
-    byNumber.set(number, { state, handoffMissing: scored.some(entry => entry.handoffMissing),
+    const key = evidence.every(entry => entry.ref) ? createHash('sha256')
+      .update(JSON.stringify(evidence.map(entry => entry.ref).sort())).digest('hex') : null;
+    byNumber.set(number, { state, key, handoffMissing: scored.some(entry => entry.handoffMissing),
       issues: [...new Set(scored.map(entry => entry.issue).filter(Number.isSafeInteger))],
-      ...(state === 'disposed' && replacements.size === 1 ? { replacement: [...replacements][0] } : {}),
+      ...((state === 'disposed' || authorizationOnly) && replacements.size === 1 ? { replacement: [...replacements][0] } : {}),
+      ...(evidence.some(entry => entry.sha === byPull.get(number)?.sha && entry.approved)
+        ? { mergeEvidence: 'review_and_approval' } : {}),
       criticBlocked: evidence.some(entry => entry.sha === byPull.get(number)?.sha
         && ['rejected', 'escalated'].includes(entry.verdict)) });
   }

@@ -4,7 +4,7 @@ const { app } = require('@azure/functions');
 const { authenticateMemberRequest } = require('../lib/auth');
 const { normalizeRepo } = require('../lib/githubAuth');
 const { getStore } = require('../lib/store');
-const { scopeFor } = require('../lib/prGovernanceSources');
+const { repositoryEvidence, scopeFor } = require('../lib/prGovernanceSources');
 const { createPullInventory } = require('../lib/prGovernanceGitHub');
 const { repositoryState } = require('../lib/prGovernanceState');
 const { projectSnapshot } = require('../lib/prGovernanceRuntime');
@@ -24,8 +24,8 @@ async function handlePrGovernance(request, context) {
   }
   try {
     const store = getStore();
-    const scope = async () => (await scopeFor(store)).repos;
-    const repos = await scope();
+    const scope = () => scopeFor(store);
+    const { repos } = await scope();
     if (!authorized()) return denied();
     if (!repo) return respond(200, { repositories: [...repos].sort() });
     const unavailable = () => respond(404, { code: 'PR_GOVERNANCE_REPO_UNAVAILABLE', error: 'No accessible project binding.' });
@@ -33,12 +33,17 @@ async function handlePrGovernance(request, context) {
     const now = Date.now();
     const { value } = await repositoryState(store, repo).load();
     const access = value?.retryAt > now ? { reason: 'rate_limit' } : await createPullInventory(repo).isPublic(now);
-    if (!(await scope()).has(repo)) return unavailable();
+    const current = await scope();
+    if (!current.repos.has(repo)) return unavailable();
     if (!authorized()) return denied();
     const snapshot = projectSnapshot(value, now, page);
     if (!access.public) return respond(200, { repo, health: { ...snapshot.health,
       status: access.reason === 'permission' ? 'permission' : 'unknown', reason: access.reason }, pulls: [], total: null, page: 1 });
-    return respond(200, { repo, ...snapshot });
+    if (snapshot.health.status !== 'complete') return respond(200, { repo, ...snapshot });
+    const fresh = await repositoryEvidence(store, repo, value.pulls, now, () => current, { authorizationOnly: true });
+    if (!(await scope()).repos.has(repo)) return unavailable();
+    if (!authorized()) return denied();
+    return respond(200, { repo, ...projectSnapshot(value, now, page, fresh.byNumber) });
   } catch (error) {
     context?.error?.('[pr-governance] Snapshot unavailable.', error.name);
     return respond(503, { code: 'PR_GOVERNANCE_UNAVAILABLE', error: 'PR governance evidence is temporarily unavailable.' });
