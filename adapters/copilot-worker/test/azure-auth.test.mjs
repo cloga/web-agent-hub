@@ -229,7 +229,7 @@ function azureDeliveryFixture(t, adapterType, respond, { lifetime = 60_000 } = {
         let finish;
         const proc = { completion: new Promise((resolve) => { finish = resolve; }),
           showCode: () => onData('https://microsoft.com/devicelogin enter code FIXTURE1.'),
-          finish: () => finish({ code: 0 }),
+          finish: (code = 0) => finish({ code }),
           timeout: () => finish({ code: null, timedOut: true }),
           cancels: 0,
           cancel() { this.cancels++; finish({ code: null, cancelled: true }); } };
@@ -307,11 +307,15 @@ for (const adapterType of ['copilot', 'dsh']) {
     assert.deepEqual(f.claims, ['azure.auth_start']);
   });
 
-  for (const trigger of ['cancel', 'stop', 'process timeout']) {
+  for (const [trigger, terminal] of [
+    ['cancel', 'cancelled'], ['stop', 'cancelled'], ['process timeout', 'timed_out'],
+    ['successful exit', 'succeeded'], ['failed exit', 'failed'],
+  ]) {
     test(`Azure status ${adapterType} ${trigger} interrupts code backoff but delivers terminal status`, async (t) => {
-      const terminal = trigger === 'process timeout' ? 'timed_out' : 'cancelled';
       const f = azureDeliveryFixture(t, adapterType, ({ state }, posts) => {
-        if (state.status === 'code_ready') return { status: 503 };
+        if (state.status === 'code_ready') {
+          throw new TypeError('Synthetic lost ACK', { cause: { code: 'ECONNRESET' } });
+        }
         if (state.status === terminal && posts.filter((post) => post.state.status === terminal).length === 1) {
           return { status: 408 };
         }
@@ -322,8 +326,10 @@ for (const adapterType of ['copilot', 'dsh']) {
       await flushAzure();
       if (trigger === 'cancel') assert.equal(await f.cancel(), true);
       else if (trigger === 'stop') f.bridge.stop();
-      else f.processes[0].timeout();
+      else if (trigger === 'process timeout') f.processes[0].timeout();
+      else f.processes[0].finish(trigger === 'successful exit' ? 0 : 1);
       await flushAzure();
+      assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'code_ready', terminal]);
       await f.tick(250);
       assert.ifError(await f.outcome);
       assert.deepEqual(f.posts.map(({ state }) => state.status), ['pending', 'code_ready', terminal, terminal]);

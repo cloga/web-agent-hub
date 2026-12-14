@@ -306,10 +306,10 @@ export function createAzureAuthController(options = {}) {
         });
         operation.processes.add(proc);
         const result = await proc.completion;
+        operation.progressDelivery.abort();
         operation.processes.delete(proc);
         operation.terminationUnconfirmed = result.terminationUnconfirmed;
         if (result.terminationUnconfirmed) unsafeDirs.add(operation.configDir);
-        if (result.timedOut) operation.progressDelivery.abort();
         await delivery;
         if (result.terminationUnconfirmed) throw new Error('Azure process termination unconfirmed.');
         if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
