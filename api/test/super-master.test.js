@@ -134,7 +134,7 @@ test('MCP source diagnostics do not promote missing inventory, legacy flags or r
     results: [
       claimed,
       { hostId: 'unknown', status: 'mcp_unavailable', mcpStatus: 'not_configured' },
-      { hostId: 'legacy-disabled', status: 'mcp_unavailable', mcpStatus: 'disabled' },
+      { hostId: 'legacy-disabled', status: 'mcp_unavailable', mcpStatus: 'disabled', error: 'server disabled' },
       { hostId: 'connecting', status: 'mcp_unavailable', mcpStatus: 'connecting' },
       { hostId: 'unsupported', status: 'failed', preflightFailure: 'readonly_unsupported' },
     ],
@@ -142,6 +142,9 @@ test('MCP source diagnostics do not promote missing inventory, legacy flags or r
   assert.deepEqual(run.results.map((r) => r.failureReason), [
     'unknown', 'mcp_inventory_unknown', 'mcp_disabled_unverified', 'mcp_connecting', 'readonly_unsupported',
   ]);
+  for (const receipts of [run.results, run.unavailableSources]) {
+    assert.match(receipts.find((r) => r.hostId === 'legacy-disabled').error, /尚无法确认已禁用/);
+  }
 });
 
 test('ask timeout clamps to the gateway-safe budget and malformed receipts never become successful answers', () => {
@@ -2277,6 +2280,7 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     assert.match(byHost.get('host-online').answer, /生产发布评审/);
     assert.equal(byHost.get('host-unauth').status, 'mcp_unavailable');
     assert.equal(byHost.get('host-unauth').failureReason, 'mcp_auth_unverified');
+    assert.match(byHost.get('host-unauth').error, /尚无法确认需要登录/);
     assert.equal(byHost.get('host-offline').status, 'offline');
     assert.equal(byHost.get('host-offline').failureReason, 'offline');
     assert.equal(byHost.get('host-owner-only').status, 'forbidden');
@@ -2292,6 +2296,8 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     assert.ok(cardMsg, 'Collaboration card message should be persisted on Super Master session');
     assert.equal(cardMsg.superMasterRun.unavailableCount, 3);
     assert.equal(cardMsg.superMasterRun.results.find((r) => r.hostId === 'host-unauth').failureReason, 'mcp_auth_unverified');
+    assert.match(cardMsg.superMasterRun.unavailableSources.find((r) => r.hostId === 'host-unauth').error,
+      /尚无法确认需要登录/);
 
     // Verify GET /api/super-master/runs/{runId}
     const getRunRes = await handleSuperMasterRunGet(

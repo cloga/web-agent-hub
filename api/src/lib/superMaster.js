@@ -2,7 +2,7 @@
 
 const { sanitizeId } = require('./protocol');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
-const { sourceFailureReason } = require('./superMasterSourceFailure');
+const { sourceFailureReason, sourceMcpFailureMessage } = require('./superMasterSourceFailure');
 
 const SUPER_MASTER_COMPACT_MESSAGES = 40;
 const SUPER_MASTER_COMPACT_BYTES = 80 * 1024;
@@ -1412,23 +1412,17 @@ function summarizeMcpHealth(mcpServers = [], requiredMcp = '', node = null) {
     return {
       ok: false,
       status: 'not_configured',
-      error: `节点未上报 ${requiredMcp} MCP 状态或未配置该能力`,
+      error: sourceMcpFailureMessage('not_configured'),
       server: null,
     };
   }
   if (match.authenticated || match.status === 'connected') {
     return { ok: true, status: 'connected', server: match };
   }
-  const reasonMap = {
-    auth_required: `${match.displayName || requiredMcp} 尚未登录认证（auth_required）`,
-    disabled: `${match.displayName || requiredMcp} 已禁用（disabled）`,
-    connecting: `${match.displayName || requiredMcp} 正在连接中（connecting）`,
-    error: `${match.displayName || requiredMcp} 状态异常（${match.error || 'error'}）`,
-  };
   return {
     ok: false,
     status: match.status || 'unknown',
-    error: reasonMap[match.status] || `${match.displayName || requiredMcp} 当前不可用（${match.status || 'unknown'}）`,
+    error: sourceMcpFailureMessage(match.status),
     server: match,
   };
 }
@@ -1478,13 +1472,15 @@ function buildCollabRunSummary(run) {
   const results = Array.isArray(run && run.results)
     ? run.results.filter((r) => r && typeof r === 'object' && !Array.isArray(r))
     : [];
+  const errorFor = (r) => run.requiredMcp && r.status === 'mcp_unavailable'
+    ? sourceMcpFailureMessage(r.mcpStatus) : r.error || '';
   const unavailableSources = results
     .filter((r) => r && r.status !== 'ok')
     .map((r) => ({
       hostId: r.hostId,
       displayName: r.displayName || r.hostId,
       status: r.status,
-      error: r.error || '',
+      error: errorFor(r),
       checkedAt: r.checkedAt || run.completedAt || run.updatedAt || '',
     }));
   const okCount = results.filter((r) => r && r.status === 'ok').length;
@@ -1508,7 +1504,7 @@ function buildCollabRunSummary(run) {
         ? { failureReason: sourceFailureReason(r) } : {}),
       answer: String(r.answer || '').slice(0, 1200),
       sources: Array.isArray(r.sources) ? r.sources.slice(0, 10) : [],
-      error: String(r.error || '').slice(0, 200),
+      error: String(errorFor(r)).slice(0, 200),
       checkedAt: r.checkedAt || '',
     })),
     relatedWorkOrders: Array.isArray(run.relatedWorkOrders) ? run.relatedWorkOrders.slice(0, 10) : [],
