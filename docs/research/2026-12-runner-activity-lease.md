@@ -27,3 +27,17 @@ The adapter previously killed productive work at 2400s, including through the SD
 - Unlimited heartbeats or approval extensions: no absolute recovery bound.
 - ACP/CLI soft steering: no verified immediate-send seam in these paths; lease/cap and progress recovery have parity. DSH uses its own runner lifecycle, not Copilot timers; shared failure persistence applies to both adapters.
 - Frontend changes and automatic task resumption: outside Part 1.
+
+## Interactive Super Master soft wrap-up (issue #88, first slice)
+
+Verified 2026-12-14. Recheck when the SDK, ACP prompt or pinned DSH tool contracts change.
+
+| Runtime | Verified contract and implementation |
+| --- | --- |
+| Copilot SDK | [Steering and queueing](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/steering-and-queueing) confirms `immediate` can become a **new turn** if not consumed before completion. Do not send it for this profile. Use the existing [pre-tool admission hook](https://docs.github.com/en/copilot/how-tos/copilot-sdk/hooks/pre-tool-use) and [post-tool success/failure context](https://docs.github.com/en/copilot/how-tos/copilot-sdk/hooks/post-tool-use), confirmed in installed `@github/copilot-sdk` 1.0.34 `dist/types.d.ts`. Ordinary SDK turns retain the existing coding reminder. |
+| DSH | The pinned [`dsh-v0.3.0-rc.1` tool pipeline](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/tool-execution-pipeline.md) and [tool definitions](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/core/tools/src/contracts.ts) verify monotonic scoped guards and the captured tool definition. Use the initial prompt, guarded admission and the real Hub tool result; `followup` / `next-turn` is only used to send the original prompt. No verified DSH mid-turn steer is required. |
+| Copilot ACP / CLI | [ACP prompt lifecycle](https://agentclientprotocol.com/protocol/v1/prompt-turn) exposes a prompt, updates and permission requests, not a verified same-turn control message in this adapter. Use initial instructions and deny new ACP permission requests after expiry. CLI JSONL is observational and stdin is closed; the initial instruction is its only model-facing control. Neither path advertises Hub handoff tools. |
+
+Only authenticated direct and dequeued human turns in the ordinary Super Master session get `super_master_interactive`. Older hosts ignore this optional envelope field. The `turnId`-bound soft timer starts at runtime prompt submission, requests wrap-up once at 150 seconds even without a backlog, and never aborts a turn or releases a lock. Existing atomic calls can finish; tool boundaries prevent new synchronous probes and allow at most one final authorized handoff using the existing work-order dispatch/follow-up contract. A persisted `followupHook` from dispatch or a verified registration receipt is required to confirm follow-up; missing or failed receipts are reported without a retry. The ordinary terminal path releases the queue. No runner promises to interrupt pure reasoning or time an unobservable native tool.
+
+The fake-clock bridge and queue tests establish request timing, ordering and uniqueness with synthetic runtimes, not a production latency improvement. Queue pressure, a new hard limit, and settlement/recovery changes are out of scope.
