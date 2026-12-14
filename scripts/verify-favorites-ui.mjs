@@ -60,6 +60,10 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
         }
         const body = JSON.parse(options.body);
         if (route === '/api/sessions' && [west.key, east.key].includes(body.favoriteKey) && body.favoriteMemberId === state.member.memberId) {
+          if (fixture.delayedNotFound?.key === body.favoriteKey) {
+            await fixture.delayedNotFound.promise;
+            throw Object.assign(new Error('Unavailable'), { status: 404 });
+          }
           if (fixture.rejectNextOpen) {
             fixture.rejectNextOpen = false;
             throw Object.assign(new Error('Unavailable'), { status: 404 });
@@ -208,7 +212,7 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
       === 'SyntheticBuildMachineWithSharedPrefix-East · SyntheticAgentWithSharedPrefix-East,SyntheticBuildMachineWithSharedPrefix-West · SyntheticAgentWithSharedPrefix-West'`,
     'same-title sessions visibly distinguish both sources');
     await capture();
-    const eastOpen = '.favorite-item .favorite-open';
+    const eastOpen = `.favorite-item:has([data-favorite-control$='["synthetic-1"]']) .favorite-open`;
     await evaluate(`favoritesProbe.delayOpen = Promise.withResolvers(); favoritesProbe.delayOpenKey = JSON.stringify(['synthetic-0'])`);
     await activate(`${westRow} .favorite-open`);
     await evaluate(`document.querySelector('.sidebar').classList.add('open')`);
@@ -232,6 +236,41 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
     await evaluate(`
       favoritesProbe.opened.splice(1);
       favoritesProbe.hideWest = false;
+      document.querySelector('.sidebar').classList.add('open');
+      layoutFixture.refreshSessionsStatus();
+    `);
+    await evaluate(`
+      favoritesProbe.reorderedList = favoritesProbe.delayList = Promise.withResolvers();
+      void (favoritesProbe.earlierAclRead = layoutFixture.refreshSessionsStatus());
+    `);
+    await activate(`${westRow} [data-favorite-control^="up:"]`);
+    await evaluate(`
+      favoritesProbe.hideWest = true;
+      favoritesProbe.reorderedList.resolve();
+      favoritesProbe.earlierAclRead;
+    `);
+    await check(`!(${westVisible})`, 'a list issued before a successful edit still applies fresh revocation');
+    await evaluate(`favoritesProbe.hideWest = false; layoutFixture.refreshSessionsStatus()`);
+    await evaluate(`
+      favoritesProbe.delayedNotFound = { ...Promise.withResolvers(), key: JSON.stringify(['synthetic-0']) };
+      favoritesProbe.delayOpen = Promise.withResolvers();
+      favoritesProbe.delayOpenKey = JSON.stringify(['synthetic-1']);
+    `);
+    await activate(`${westRow} .favorite-open`);
+    await activate(eastOpen);
+    await evaluate(`
+      favoritesProbe.hideWest = true;
+      favoritesProbe.delayedNotFound.resolve();
+    `);
+    await check(`!(${westVisible})`, 'an earlier open 404 removes the affected Favorite');
+    await evaluate(`favoritesProbe.delayOpen.resolve()`);
+    await check(`favoritesProbe.opened.slice(1).map(({ id }) => id).join() === 'synthetic-1'`, 'the 404 does not cancel a newer open of another Favorite');
+    await evaluate(`
+      favoritesProbe.opened.splice(1);
+      favoritesProbe.hideWest = false;
+      favoritesProbe.delayedNotFound = null;
+      favoritesProbe.delayOpen = null;
+      favoritesProbe.delayOpenKey = null;
       document.querySelector('.sidebar').classList.add('open');
       layoutFixture.refreshSessionsStatus();
     `);

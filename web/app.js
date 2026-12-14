@@ -4600,15 +4600,18 @@
     return favorites;
   }
 
-  function applyFavorites(view, sequence, snapshot, error = '') {
-    if (currentFavorites() !== view || sequence < view.applied) return false;
-    if (snapshot && snapshot.memberId === view.member?.memberId) {
-      if (snapshot.revision < (view.snapshot?.revision ?? 0)) {
+  function applyFavorites(view, sequence, snapshot, error = '', fromList = false) {
+    if (currentFavorites() !== view) return false;
+    const superseded = sequence < view.applied;
+    const sameMember = snapshot && snapshot.memberId === view.member?.memberId;
+    if (superseded && (!fromList || !sameMember || !view.snapshot)) return false;
+    if (sameMember) {
+      if (superseded || snapshot.revision < (view.snapshot?.revision ?? 0)) {
         // Absence from a revision before the item was saved is not an ACL decision.
         const byKey = new Map(snapshot.items.map((item) => [item.key, item]));
         view.snapshot.items = view.snapshot.items.flatMap((item) => {
           const current = byKey.get(item.key);
-          if (current) return [current];
+          if (current) return [superseded ? item : current];
           return view.itemRevisions.get(item.key) > snapshot.revision ? [item] : [];
         });
       } else {
@@ -4621,6 +4624,7 @@
       view.snapshot = null;
       view.itemRevisions.clear();
     }
+    if (superseded) return false;
     view.applied = sequence;
     view.error = error;
     return true;
@@ -4632,8 +4636,14 @@
 
   function invalidateFavoriteAccess(view, message, { key, sessionId } = {}) {
     if (currentFavorites() !== view) return;
-    view.applied = view.invalidatedThrough = ++view.request;
-    view.openedBinding = null;
+    view.applied = ++view.request;
+    if (key && !sessionId) {
+      if (view.openIntent?.key === key) view.openIntent = null;
+      if (view.openedBinding?.key === key) view.openedBinding = null;
+    } else {
+      view.invalidatedThrough = view.applied;
+      view.openedBinding = null;
+    }
     if ((key || sessionId) && view.snapshot) {
       view.snapshot.items = view.snapshot.items.filter((item) =>
         !(key && item.key === key) && !(sessionId && item.sessionId === sessionId));
@@ -4654,7 +4664,7 @@
       }
       if (sequence <= view.invalidatedThrough || sequence < view.listApplied) return null;
       view.listApplied = sequence;
-      applyFavorites(view, sequence, data.favorites, data.favorites ? '' : '暂时无法读取收藏。');
+      applyFavorites(view, sequence, data.favorites, data.favorites ? '' : '暂时无法读取收藏。', true);
       const binding = view.openedBinding;
       if (binding) {
         const sameSession = (entry) => entry.key === binding.key
@@ -4795,7 +4805,7 @@
     const view = currentFavorites();
     if (!view.snapshot || navigator.onLine === false || (!item.sessionId && !item.online)) return;
     const sequence = ++view.request;
-    const intent = view.openIntent = {};
+    const intent = view.openIntent = { key: item.key };
     try {
       const { session } = await api('/api/sessions', {
         method: 'POST', timeoutMs: 10000,
