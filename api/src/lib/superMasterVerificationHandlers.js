@@ -498,7 +498,7 @@ function createSuperMasterVerificationHandlers({
       {
         prompt: triggerPrompt,
         attachments: [],
-        ...(smModelRes.effectiveModel ? { model: smModelRes.effectiveModel } : {}),
+        ...(smModelRes.preferredModel ? { model: smModelRes.preferredModel } : {}),
         executionMode: smRestrictedEdit ? 'readonly' : 'autopilot',
         deliveryMode: 'queue',
         autoApprove: !smRestrictedEdit,

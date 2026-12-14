@@ -227,6 +227,12 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
   };
 }
 
+function modelPending(message = 'No target model can be verified against this turn’s capability and budget requirements.') {
+  return Object.assign(new Error(message), {
+    code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'model_pending', zeroSideEffect: true,
+  });
+}
+
 export function isCopilotAuthError(message) {
   return COPILOT_AUTH_ERROR_RE.test(String(message || ''));
 }
@@ -1560,9 +1566,6 @@ export function createCopilotRunner({
         : (isAsk ? 'low' : '');
       let roleModel = '';
       const needsModelPreflight = Boolean(ctx.roleModelIntent && (!ctx.model || ctx.autoWakeModelRouting));
-      const modelUnavailable = () => Object.assign(new Error('No target model can be verified against this turn’s capability and budget requirements.'), {
-        code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'model_pending', zeroSideEffect: true,
-      });
       const readEligibleModel = async () => {
         if (typeof client.rpc?.models?.list === 'function') {
           try {
@@ -1581,9 +1584,11 @@ export function createCopilotRunner({
       if (needsModelPreflight) {
         if (!reasoningEffort) reasoningEffort = ctx.roleModelIntent === 'strong' ? 'xhigh' : 'medium';
         roleModel = await readEligibleModel();
-        if (!roleModel) throw modelUnavailable();
+        if (!roleModel) throw modelPending();
       }
-      const safeModel = normalizeModelId(roleModel || ctx.model || defaultModel, { preserveProvider: Boolean(roleModel) });
+      const safeModel = normalizeModelId(roleModel || ctx.model || defaultModel, {
+        preserveProvider: Boolean(roleModel || (ctx.model && ctx.strictModelObservation)),
+      });
       const isNoTools = execMode === 'no_tools';
       const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || ctx.isSuperMasterAsk === true)
         ? []
@@ -2031,7 +2036,7 @@ export function createCopilotRunner({
           });
         }
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
-        if (needsModelPreflight && await readEligibleModel() !== roleModel) throw modelUnavailable();
+        if (needsModelPreflight && await readEligibleModel() !== roleModel) throw modelPending();
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         turnStartedAt = Date.now();
@@ -2326,11 +2331,13 @@ export function createCopilotRunner({
           logger.warn('[copilot-worker] SDK package unavailable, falling back to ACP:', msg);
         }
       }
+      if ((effectiveCtx.roleModelIntent && (!effectiveCtx.model || effectiveCtx.autoWakeModelRouting))
+        || (effectiveCtx.strictModelObservation && effectiveCtx.model?.includes('/'))) {
+        throw modelPending('The Copilot SDK is required to verify this turn’s model selection.');
+      }
       if (engine === 'cli') {
-        if (effectiveCtx.roleModelIntent && (!effectiveCtx.model || effectiveCtx.autoWakeModelRouting)) throw new Error('An SDK model catalog is required for automatic routing.');
         return attachModel(await runViaCli(effectiveCtx), false);
       }
-      if (effectiveCtx.roleModelIntent && (!effectiveCtx.model || effectiveCtx.autoWakeModelRouting)) throw new Error('An SDK model catalog is required for automatic routing.');
       if (isCopilotRuntimeBin(copilotBin)) {
         throw new Error(
           formatCopilotError(

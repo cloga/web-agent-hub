@@ -122,6 +122,15 @@ test('SDK role model routing refuses steer during model preflight and allows it 
   }
 });
 
+test('role model routing parks qualified overrides rather than stripping the namespace in CLI mode', async () => {
+  const runner = createCopilotRunner({ engine: 'cli', copilotBin: 'does-not-exist-for-routing-test' });
+  await assert.rejects(runner.runTurn({
+    sessionId: 'qualified-cli', turnId: 'qualified-cli-turn', prompt: 'Check',
+    model: 'fiction-b/quartz', strictModelObservation: true,
+    member: { role: 'owner' }, executionMode: 'autopilot',
+  }), { code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'model_pending', zeroSideEffect: true });
+});
+
 test('SDK role model routing reports only a primary model attested for its invocation', async () => {
   const choices = [];
   let catalogReads = 0;
@@ -170,11 +179,11 @@ test('SDK role model routing reports only a primary model attested for its invoc
     member: { role: 'owner' }, executionMode: 'readonly',
   };
   const auto = await runner.runTurn({ ...ctx, sessionId: 'routing-auto', turnId: 'routing-1', prompt: 'attested' });
-  const manual = await runner.runTurn({ ...ctx, sessionId: 'routing-manual', turnId: 'routing-2', prompt: 'unattested', model: 'explicit-model' });
+  const manual = await runner.runTurn({ ...ctx, sessionId: 'routing-manual', turnId: 'routing-2', prompt: 'unattested', model: 'fiction-b/quartz' });
   await assert.rejects(runner.runTurn({
     ...ctx, roleModelIntent: 'strong', reasoningEffort: 'max', sessionId: 'routing-strong', turnId: 'routing-3', prompt: 'no eligible model',
   }), { code: 'ROLE_MODEL_UNAVAILABLE' });
-  assert.deepEqual(choices, ['fiction-a/quartz', 'explicit-model']);
+  assert.deepEqual(choices, ['fiction-a/quartz', 'fiction-b/quartz']);
   assert.equal(catalogReads, 3);
   assert.equal(auto.selectedModel, 'fiction-a/quartz');
   assert.equal(auto.requestedModel, undefined);
