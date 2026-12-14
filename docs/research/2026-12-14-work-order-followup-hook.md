@@ -19,7 +19,7 @@
     - `pr_merged` 前置条件严格校验 `hasTrustedPrMergedEvidence`（同仓、`prNumber` 匹配、`merged === true`、`isDraft !== true`、`state === 'merged'` 且含 `mergeCommitSha` 或 `mergedAt`）。
     - 后继派单通过 `dispatch_task(followupOf)` 原子关联并基于 `followupId` 去重，重复派单为零。
     - `#33 leadTriage` 活跃或 `hasLeadTriageHandbackIntent` 待回交时自动退让，绝不双唤醒。
-    - 15 分钟漏接/已收到未处置检查（`FOLLOWUP_MISSED_CHECK_MS`）与 60 秒短窗口合并（`FOLLOWUP_COALESCE_WINDOW_MS`），最多 3 次有界重试（`MAX_FOLLOWUP_WAKE_ATTEMPTS`），耗尽转 `blocked` 明确保留未解决，不刷屏、不重置返工或分诊预算。
+    - 15 分钟已收到未处置检查（`FOLLOWUP_MISSED_CHECK_MS`）与 60 秒合批窗口（`FOLLOWUP_COALESCE_WINDOW_MS`）。有完成回执但未处置时最多 3 次有界唤醒；只有超时、没有回执时保留原 turn，不替换已可能启动的执行。模型预检拒绝记为 `model_pending`，仅已证实零发送时退回一次唤醒次数。
 
 ## 3. 可执行回归命令
 
@@ -42,5 +42,5 @@ npm run verify:fast
 
 1. **轻量 `wakeOnTerminal`（默认 `false`）**：在 `dispatch_task` 与 `POST /work-orders` / `POST /followup` 提供单布尔入口，复用 PR1 持久登记、取消、查询与真实回合回执，不授新权；普通未登记工单保持静默；内部处理隐藏不刷屏，全部完成仅 1 句里程碑，红点仅限全部完成或真实 L3 且尊重静默偏好。
 2. **60 秒固定有界合批窗口（`FOLLOWUP_BATCH_WINDOW_MS = 60_000`）**：`api/src/lib/workOrderFollowupBatch.js` 按 `(ownerMemberId, ownerSuperMasterSessionId, projectRepo, toolScope)` 严格隔离合批，截止时间锚定首批到达时间防止饥饿；5~6 张并发同域工单仅唤醒一次且逐项可追踪清账；真实 L3 人工边界与 `#31` 总账波次走紧急旁路零延迟。
-3. **Wake model preflight (`resolveAutoWakeModelRouting`)**: The Hub sends requirements and any exact locked request, not a catalog choice. Host display lists are not authorization. A capable target checks its own account catalog before selection and again before sending; a target without preflight leaves the follow-up pending. Requested, selected, and runtime-observed identities remain separate.
+3. **Wake model preflight (`resolveAutoWakeModelRouting`)**: Single and batch wakes share intent and carry the exact locked request, never a display-catalog choice. A target without preflight leaves the follow-up pending. See the [#58 routing baseline](2026-12-14-super-master-role-model-routing.md) for unverified adapter contracts and outstanding gates.
 4. **供另单 15 分钟无模型巡检复用的入口（`detectAndRedeliverMissedFollowups`）**：不新建定时器，复用共享原单/轮次键（`originRoundKey`）、共用 3 次无进展补发上限与 30 分钟冷却（`FOLLOWUP_REDELIVERY_COOLDOWN_MS`）。

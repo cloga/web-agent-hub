@@ -28,6 +28,17 @@ test('role model routing is invariant to unrelated target catalogs, opaque renam
     assert.equal(selectRoleModel({ ...args, reasoningEffort: 'high', models: [qualified] }), '');
     assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh', models: [{ ...qualified, billing: { multiplier: 1 } }] }), '');
     assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh', models: [qualified, eligibleModel(`${prefix}/new`)] }), '');
+    const priced = { ...qualified, billing: { multiplier: 1 } };
+    for (const choice of [{ requestedModel: qualified.id }, { defaultModel: qualified.id }]) {
+      assert.equal(selectRoleModel({ ...args, ...choice, reasoningEffort: 'xhigh', models: [priced] }), '');
+    }
+    const newlyDiscovered = eligibleModel(`${prefix}/unseen`);
+    assert.equal(selectRoleModel({
+      ...args, reasoningEffort: 'xhigh', models: [priced, newlyDiscovered], defaultModel: priced.id,
+    }), newlyDiscovered.id);
+    assert.equal(selectRoleModel({
+      ...args, reasoningEffort: 'xhigh', models: [newlyDiscovered, qualified], defaultModel: qualified.id,
+    }), '');
   }
 });
 

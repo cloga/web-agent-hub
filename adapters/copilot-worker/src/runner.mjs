@@ -1571,7 +1571,7 @@ export function createCopilotRunner({
           try {
             const { models } = await withBoundedTimeout(client.rpc.models.list({}), 3000, 'SDK model catalog timed out.');
             return selectRoleModel({
-              intent: ctx.roleModelIntent, requestedModel: ctx.model, defaultModel, models, reasoningEffort,
+              intent: ctx.roleModelIntent, requestedModel: ctx.model, models, reasoningEffort,
               tools: true, vision: ctx.attachments?.some((item) => String(item?.mimeType || '').startsWith('image/')),
               minPromptTokens: Buffer.byteLength(`${ctx.systemPrompt || ''}\n${ctx.prompt || ''}`, 'utf8'),
             });
