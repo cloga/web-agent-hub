@@ -10,7 +10,7 @@ const {
   hasLeadTriageHandbackIntent,
 } = require('./leadTriage');
 const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
-const { superMasterRunnerPayload } = require('./superMaster');
+const { runnerEpoch, superMasterRunnerPayload } = require('./superMaster');
 
 const FOLLOWUP_STATUSES = Object.freeze({
   REGISTERED: 'registered',
@@ -36,7 +36,6 @@ const MAX_FOLLOWUP_WAKE_ATTEMPTS = 3;
 const MAX_AUDIT_ENTRIES = 12;
 const VERIFIER_ROLE = 'super_master_verifier';
 const RECOVERY_WAKE_TRIGGERS = new Set(['missed_enqueue_recovery', 'received_without_disposition']);
-const RESERVATION_TTL_MS = 120 * 1000;
 
 function appendAudit(trail, entry) {
   const list = Array.isArray(trail) ? trail.slice(-(MAX_AUDIT_ENTRIES - 1)) : [];
@@ -593,15 +592,14 @@ async function reserveFollowupSuccessor(store, roomId, workOrderId, {
       }
     }
     const resv = cur.successorReservation;
-    if (resv && resv.expiresAtMs > nowMs
-      && (resv.roomId !== successor.roomId || resv.workOrderId !== successor.workOrderId)) {
+    if (resv) {
       return {
         abort: true,
         result: {
           ok: false,
           status: 409,
           code: 'FOLLOWUP_IN_PROGRESS',
-          error: 'A successor work order dispatch is already in progress for this follow-up hook.',
+          error: 'A reserved successor must be reconciled before another dispatch can begin.',
           reservedSuccessor: resv,
         },
       };
@@ -610,11 +608,16 @@ async function reserveFollowupSuccessor(store, roomId, workOrderId, {
       patch: {
         followupHook: {
           ...cur,
+          ...(cur.precondition?.kind === 'pr_merged' && prMergedEvidence
+            ? { prMergedEvidence: {
+              repo: cur.precondition.repo, prNumber: cur.precondition.prNumber, state: 'merged', merged: true,
+              mergeCommitSha: String(prMergedEvidence.mergeCommitSha || '').trim().slice(0, 64),
+              mergedAt: String(prMergedEvidence.mergedAt || '').slice(0, 40),
+            }, preconditionSatisfied: true } : {}),
           successorReservation: {
             roomId: sanitizeId(successor.roomId),
             workOrderId: sanitizeId(successor.workOrderId),
             reservedAt: nowIso,
-            expiresAtMs: nowMs + RESERVATION_TTL_MS,
           },
           updatedAt: nowIso,
         },
@@ -646,7 +649,7 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
   const isRecovery = RECOVERY_WAKE_TRIGGERS.has(trigger);
   const { workOrder, result } = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
     const prev = latest.followupHook;
-    if (!prev || TERMINAL_FOLLOWUP_STATUSES.has(prev.status)
+    if (!prev || prev.wakeBatchPrepare || TERMINAL_FOLLOWUP_STATUSES.has(prev.status)
       || (guard && !guard(latest)) || (!guard && ['enqueued', 'received'].includes(prev.status))) {
       return { abort: true, result: { triggered: false, followup: prev || null } };
     }
@@ -960,7 +963,7 @@ async function wakeWorkOrderFollowup({
 function wakeOutcomeOf(message) {
   if (!message?.messageId) return '';
   if (message.status === 'failed' && message.role === 'system') {
-    if (/\b(?:model(?:\s+['"`]?[\w./:-]+['"`]?)?\s+(?:is\s+)?(?:unavailable|not available|not supported)|model_not_(?:available|found))\b/i.test(message.content || '')) {
+    if (/\b(?:model(?:\s+['"`]?[\w./:-]+['"`]?)?\s+(?:is\s+)?(?:temporarily\s+)?(?:unavailable|not available|not supported)|model_not_(?:available|found))\b/i.test(message.content || '')) {
       return 'model_unavailable';
     }
     return message.failurePhase === 'pre_start' && message.zeroSideEffect === true ? 'pre_start_failed' : 'failure_unclassified';
@@ -1006,6 +1009,34 @@ async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, me
   return lastOrder;
 }
 
+function followupSourceIncludes(source, order) {
+  if (!isFollowupWakeMessage(source)) return false;
+  const meta = source.superMasterVerificationMeta;
+  return (Array.isArray(meta.batchItems) && meta.batchItems.length ? meta.batchItems : [meta]).some((item) =>
+    item.roomId === order.roomId && item.workOrderId === order.workOrderId && item.followupId === order.followupHook.followupId);
+}
+
+async function settleBatchPreparation(store, order, committed) {
+  const prepared = order.followupHook.wakeBatchPrepare;
+  const { workOrder, result } = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
+    const hook = latest.followupHook;
+    if (hook?.status !== FOLLOWUP_STATUSES.WAKE_PENDING || hook.followupId !== order.followupHook.followupId
+      || hook.wakeBatchPrepare?.wakeTurnId !== prepared.wakeTurnId || hook.wakeLeaseUntil !== order.followupHook.wakeLeaseUntil) {
+      return { abort: true };
+    }
+    const { wakeBatchPrepare, ...rest } = hook;
+    if (!committed) return { patch: { followupHook: { ...rest, wakeLeaseUntil: 0 } }, result: true };
+    const { enqueuedAt, wakeTurnId } = prepared;
+    return { patch: { followupHook: {
+      ...rest, ...prepared, status: FOLLOWUP_STATUSES.ENQUEUED,
+      wakeAttempts: Number(hook.wakeAttempts || 0) + 1, wakeLeaseUntil: 0, recoveryWaitReason: '',
+      updatedAt: enqueuedAt, lastWakeAttemptAt: enqueuedAt,
+      auditTrail: appendAudit(hook.auditTrail, { state: FOLLOWUP_STATUSES.ENQUEUED, at: enqueuedAt, reason: 'coalesced_batch', turnId: wakeTurnId }),
+    } }, result: true };
+  });
+  return { workOrder, result };
+}
+
 async function recoverFollowupWake({ store, order, nowMs, cooldownMs, authorizeRunner, resolvePrMergedEvidence, queuedAtMs = nowMs }) {
   const hook = order.followupHook;
   const { roomId, workOrderId } = order;
@@ -1027,6 +1058,18 @@ async function recoverFollowupWake({ store, order, nowMs, cooldownMs, authorizeR
   const round = deliveryKeyOf(order);
   if ((hook.wakeRoundKey && hook.wakeRoundKey !== round)
     || (hook.originRoundKey && hook.originRoundKey !== `${roomId}:${workOrderId}:${round}`)) return wait('source_round_changed');
+  if (hook.wakeBatchPrepare) {
+    if (hook.wakeLeaseUntil > nowMs) return { workOrder: order };
+    const { wakeSessionId, wakeMessageId, wakeHostId, wakeRunnerEpoch, enqueuedAt } = hook.wakeBatchPrepare;
+    const source = await store.getMessage(wakeSessionId, wakeMessageId, { createdAt: enqueuedAt });
+    if (source && !followupSourceIncludes(source, order)) return wait('batch_intent_mismatch');
+    if (!source) {
+      const session = await store.getSession(wakeSessionId);
+      if (session?.hostId !== wakeHostId || session.archivedAt || session.rolloverTargetId
+        || runnerEpoch(session) !== wakeRunnerEpoch) return wait('batch_intent_unknown');
+    }
+    return settleBatchPreparation(store, order, Boolean(source));
+  }
 
   const resolveAuthorizedOwner = async () => {
     const owner = await resolveFollowupOwnerSession(store, order);
@@ -1067,9 +1110,11 @@ async function recoverFollowupWake({ store, order, nowMs, cooldownMs, authorizeR
     if (receipt?.turnId === wakeTurnId) {
       if (hook.status === FOLLOWUP_STATUSES.ENQUEUED) {
         const source = await store.getMessage(wakeSessionId, wakeMessageId);
-        if (isFollowupWakeMessage(source)) {
+        if (followupSourceIncludes(source, order)) {
           const settledAt = Math.min(Date.parse(receipt.createdAt) || nowMs, nowMs);
-          const received = await reconcileFollowupTurnCompleted(store, source.superMasterVerificationMeta, wakeSessionId, wakeTurnId, receipt, settledAt);
+          const received = await reconcileFollowupTurnCompleted(store, {
+            roomId, workOrderId, followupId: hook.followupId,
+          }, wakeSessionId, wakeTurnId, receipt, settledAt);
           return { workOrder: received || order };
         }
       } else {
@@ -1223,6 +1268,7 @@ module.exports = {
   markFollowupWakePending,
   resolveFollowupOwnerSession,
   hasFollowupRecoveryBoundary,
+  settleBatchPreparation,
   isFollowupWakeMessage,
   wakeWorkOrderFollowup,
   reconcileFollowupTurnCompleted,

@@ -35,21 +35,28 @@ const FOLLOWUP_SWEEP_PAGE_SIZE = 32;
 
 function hasUndisposedWake(order) {
   return !order?.stoppedAt && order?.verificationStatus !== 'stopped'
-    && ['enqueued', 'received'].includes(order?.followupHook?.status);
+    && (order?.followupHook?.wakeBatchPrepare || ['enqueued', 'received'].includes(order?.followupHook?.status));
 }
 
-async function pageUndisposedWakes(store, room, orders, nowMs) {
-  if (orders.length <= FOLLOWUP_SWEEP_PAGE_SIZE) return orders;
-  if (room.followupSweep?.nextAt > nowMs) return [];
-  const sorted = orders.sort((a, b) => a.workOrderId.localeCompare(b.workOrderId));
-  const { result } = await store.mutateSession(room.sessionId, (latest) => {
-    if (latest.followupSweep?.nextAt > nowMs) return { abort: true };
-    const next = sorted.findIndex((order) => order.workOrderId.localeCompare(latest.followupSweep?.afterId || '') > 0);
-    const start = Math.max(0, next);
-    const page = sorted.slice(start, start + FOLLOWUP_SWEEP_PAGE_SIZE);
-    return { patch: { followupSweep: { afterId: page.at(-1).workOrderId, nextAt: nowMs + 60_000 } }, result: page };
-  }, { preserveUpdatedAt: true });
-  return result || [];
+function pageUndisposedWakes(cursors, roomId, orders, nowMs) {
+  if (!orders.length) {
+    cursors.delete(roomId);
+    return orders;
+  }
+  const cursor = cursors.get(roomId);
+  if (cursor?.nextAt > nowMs) return [];
+  if (orders.length <= FOLLOWUP_SWEEP_PAGE_SIZE) {
+    cursors.delete(roomId);
+    return orders;
+  }
+  orders.sort((a, b) => a.workOrderId.localeCompare(b.workOrderId));
+  const previous = cursor?.afterId ? orders.filter(({ workOrderId }) =>
+    workOrderId.localeCompare(cursor.afterId) > 0 && workOrderId.localeCompare(cursor.upperId) <= 0) : [];
+  const cycle = previous.length ? previous : orders;
+  const upperId = previous.length ? cursor.upperId : orders.at(-1).workOrderId;
+  const page = cycle.slice(0, FOLLOWUP_SWEEP_PAGE_SIZE);
+  cursors.set(roomId, { nextAt: nowMs + 60_000, afterId: cycle.length > page.length ? page.at(-1).workOrderId : '', upperId });
+  return page;
 }
 
 function resolveLeadSummaryTimeoutMs(batchTimeoutMs = resolveBatchTimeoutMs()) {
@@ -90,6 +97,7 @@ function createRoomBatchReconciler({
   detectMissedFollowups,
   roomTimelineListLimit = 500,
 }) {
+  const followupSweepCursors = new Map();
   function pickRandomLeadHost(participants, hostMap, { excludeHostId = '', participantConfigs = {} } = {}) {
     const list = Array.isArray(participants) ? participants.filter(Boolean) : [];
     if (list.length === 0) return '';
@@ -715,6 +723,10 @@ function createRoomBatchReconciler({
     });
     const rooms = allSessions.filter((s) => s && (s.kind === 'room'
       || (s.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(s.sessionRole))));
+    const roomIds = new Set(rooms.map(({ sessionId }) => sessionId));
+    for (const id of followupSweepCursors.keys()) {
+      if (!roomIds.has(id)) followupSweepCursors.delete(id);
+    }
     let hostMap = null;
     let nodeMap = null;
     let workOrdersReconciled = 0;
@@ -732,7 +744,7 @@ function createRoomBatchReconciler({
             followupSweep.oldestUndisposedAgeMs = Math.max(followupSweep.oldestUndisposedAgeMs || 0, nowMs - since);
           }
         }
-        followupRecoveryPage.push(...await pageUndisposedWakes(store, room, outstanding, nowMs));
+        followupRecoveryPage.push(...pageUndisposedWakes(followupSweepCursors, room.sessionId, outstanding, nowMs));
         try {
           await reconcileMissedHandoffs({ store, room, orders: wos, nowMs, loadNodeAndHostMaps, wakeTriage,
             resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup });
@@ -754,8 +766,8 @@ function createRoomBatchReconciler({
             }
           }
           const runFollowupReconcile = async (targetOrder) => {
-            if (targetOrder?.followupHook
-              && !['enqueued', 'received', 'disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
+            if (targetOrder?.followupHook && !hasUndisposedWake(targetOrder)
+              && !['disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
               if (targetOrder.followupHook.wakeOnTerminal && typeof flushFollowupBatches === 'function') {
                 activeFollowupOrders.push(targetOrder);
               } else if (typeof reconcileFollowup === 'function') {

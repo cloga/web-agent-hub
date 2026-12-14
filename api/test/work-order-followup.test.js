@@ -34,6 +34,7 @@ const {
   registerWorkOrderFollowup,
   cancelWorkOrderFollowup,
   disposeWorkOrderFollowup,
+  reserveFollowupSuccessor,
   markFollowupWakePending,
   wakeWorkOrderFollowup,
   reconcileFollowupTurnCompleted,
@@ -44,7 +45,7 @@ const {
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
 const { FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
 
-async function sweepFixture(t, adapterType) {
+async function sweepFixture(t, adapterType, model = 'fixture-model') {
   const env = { ...process.env };
   process.env.HUB_SESSION_SECRET = 'isolated-followup-sweep-fixture';
   process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]);
@@ -66,22 +67,23 @@ async function sweepFixture(t, adapterType) {
     agentId: hostId, allowedMembers: ['owner'], adapterType,
     tokenHash: `sha256:${createHash('sha256').update(token).digest('hex')}`,
   });
-  await store.upsertHost({ hostId, adapterType, models: ['fixture-model'], modelsSource: 'live' });
+  await store.upsertHost({ hostId, adapterType, models: [model], modelsSource: 'live' });
   const sm = await store.createSession({
     sessionId: 'sm_sweep', isSuperMaster: true, memberId: 'owner', hostId,
-    preferredModel: 'fixture-model',
+    preferredModel: model,
   });
   await store.updateSession(sm.sessionId, { modelLocked: true, superMasterCadence: {
     tasks: { daily_proactive: { enabled: false }, weekly_dreaming: { enabled: false } },
   } });
-  const makeOrder = async (id, wakeOnTerminal) => {
+  const makeOrder = async (id, wakeOnTerminal, precondition = { kind: 'verified' }) => {
     await store.createWorkOrder(sm.sessionId, {
       workOrderId: id, roomId: sm.sessionId, ownerKind: 'super_master', status: 'completed',
       verificationStatus: 'verified', verificationRunId: `verification_${id}`,
       verificationAttempts: 2, createdBy: { memberId: 'owner' }, targetHostIds: [hostId],
+      configSnapshot: { projectRepo: { repo: 'example/project' } },
     });
     return (await registerWorkOrderFollowup(store, sm.sessionId, id, {
-      precondition: { kind: 'verified' }, nextGoal: 'Check an independent follow-up',
+      precondition, nextGoal: 'Check an independent follow-up',
       ownerMemberId: 'owner', ownerSuperMasterSessionId: sm.sessionId, wakeOnTerminal,
     })).workOrder;
   };
@@ -120,14 +122,14 @@ test('registered followup sweep does not replace a still pending batch after its
 });
 
 test('registered followup sweep does not relaunch a model rejected by the bound turn', async (t) => {
-  const f = await sweepFixture(t, 'copilot-cli');
+  const f = await sweepFixture(t, 'copilot-cli', 'gemini-4-neon');
   await f.makeOrder('single', false);
   await f.sweep();
   const first = (await f.read('single')).followupHook;
   assert.equal(first.status, 'enqueued');
   await f.complete(first.wakeTurnId, {
-    role: 'system', status: 'failed', content: 'Model fixture-model is unavailable.',
-    failurePhase: 'pre_start', zeroSideEffect: true, requestedModel: 'fixture-model', modelConfirmed: false,
+    role: 'system', status: 'failed', content: 'Model gemini-4-neon is temporarily unavailable (HTTP 503)',
+    failurePhase: 'pre_start', zeroSideEffect: true, requestedModel: 'gemini-4-neon', modelConfirmed: false,
   });
   assert.equal((await f.read('single')).followupHook.status, 'received');
   t.mock.timers.tick(FOLLOWUP_MISSED_CHECK_MS + 60_000);
@@ -137,7 +139,7 @@ test('registered followup sweep does not relaunch a model rejected by the bound 
   assert.equal(result.followupHook.recoveryWaitReason, 'model_unavailable');
   assert.equal(result.followupHook.wakeAttempts, 1);
   assert.equal(result.verificationStatus, 'verified');
-  assert.equal(f.starts[0].payload.model, 'fixture-model');
+  assert.equal(f.starts[0].payload.model, 'gemini-4-neon');
   assert.equal(f.starts.length, 1);
 });
 
@@ -168,7 +170,7 @@ test('registered followup sweep reaches old receipts past one page under concurr
   assert.equal(unknown.followupHook.recoveryWaitReason, 'turn_outcome_unknown');
 
   t.mock.timers.tick(60_000);
-  for (let i = 0; i < 32; i += 1) await addUnknown(`a_${i.toString().padStart(2, '0')}`);
+  for (let i = 0; i < 32; i += 1) await addUnknown(`zz_${i.toString().padStart(2, '0')}`);
   await Promise.all([f.sweep(), f.sweep()]);
   const resumed = (await f.read(old.workOrderId)).followupHook;
   assert.equal(resumed.wakeAttempts, 2);
@@ -178,6 +180,61 @@ test('registered followup sweep reaches old receipts past one page under concurr
   assert.equal((await f.read(old.workOrderId)).followupHook.status, 'enqueued');
   assert.equal((await f.read('b_00')).updatedAt, unknown.updatedAt);
   assert.equal((await f.store.listWorkOrders(f.sm.sessionId, 200, { includeAll: true })).length, 265);
+  await f.store.mutateWorkOrder(f.sm.sessionId, 'b_00', (current) => ({
+    patch: { followupHook: { ...current.followupHook, recoveryWaitReason: '' } },
+  }));
+  t.mock.timers.tick(60_000);
+  await addUnknown('zzz_later');
+  await f.sweep();
+  assert.equal((await f.read('b_00')).followupHook.recoveryWaitReason, 'turn_outcome_unknown', 'new higher IDs cannot prolong a cycle');
+  assert.equal((await f.store.getSession(f.sm.sessionId)).followupSweep, undefined);
+});
+
+test('registered followup sweep reads back only the selected page of a lost batch receipt', async (t) => {
+  const f = await sweepFixture(t, 'dsh');
+  for (let i = 0; i < 64; i += 1) await f.makeOrder(`batch_${i.toString().padStart(2, '0')}`, true);
+  t.mock.timers.tick(60_000);
+  await f.sweep();
+  assert.equal(f.starts.length, 1);
+  const first = (await f.read('batch_00')).followupHook;
+  const fault = t.mock.method(f.store, 'mutateWorkOrder', async () => { throw new Error('Lost batch callback'); });
+  await assert.rejects(f.complete(first.wakeTurnId), /Lost batch callback/);
+  fault.mock.restore();
+  await f.sweep();
+  const orders = () => f.store.listWorkOrders(f.sm.sessionId, 200, { includeAll: true });
+  const receivedCount = async () => (await orders()).filter((entry) => entry.followupHook?.status === 'received').length;
+  assert.equal(await receivedCount(), 32);
+  assert.equal(f.logs.at(-1).scanned, 32);
+  t.mock.timers.tick(60_000);
+  await f.sweep();
+  assert.equal(await receivedCount(), 64);
+  assert.equal(f.starts.length, 1);
+});
+
+test('registered followup sweep releases an undispatched partial batch after a crash without charging twice', async (t) => {
+  const f = await sweepFixture(t, 'dsh');
+  await f.makeOrder('batch_a', true);
+  await f.makeOrder('batch_b', true);
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  const fault = t.mock.method(f.store, 'mutateWorkOrder', (room, id, mutation, opts) => mutate(room, id, (latest) => {
+    const next = mutation(latest);
+    if (id === 'batch_b' && next?.patch?.followupHook?.wakeBatchPrepare) throw new Error('Crash during batch prepare');
+    return next;
+  }, opts));
+  t.mock.timers.tick(60_000);
+  await assert.rejects(f.sweep(), /Crash during batch prepare/);
+  fault.mock.restore();
+  assert.ok((await f.read('batch_a')).followupHook.wakeBatchPrepare);
+  assert.equal((await f.read('batch_a')).followupHook.wakeAttempts, 0);
+  assert.equal(f.starts.length, 0);
+  await cancelWorkOrderFollowup(f.store, f.sm.sessionId, 'batch_b');
+  t.mock.timers.tick(180_000);
+  await f.sweep();
+  assert.equal((await f.read('batch_a')).followupHook.wakeBatchPrepare, undefined);
+  t.mock.timers.tick(60_000);
+  await f.sweep();
+  assert.equal((await f.read('batch_a')).followupHook.wakeAttempts, 1);
+  assert.equal(f.starts.length, 1);
 });
 
 test('registered followup sweep recovers a lost hook callback and links only its persisted successor', async (t) => {
@@ -198,15 +255,14 @@ test('registered followup sweep recovers a lost hook callback and links only its
   })).code, 'FOLLOWUP_SUCCESSOR_REQUIRED');
 
   const reserved = { roomId: f.sm.sessionId, workOrderId: 'successor' };
-  await f.store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => ({
-    patch: { followupHook: { ...latest.followupHook, successorReservation: reserved } },
-  }));
+  assert.ok((await reserveFollowupSuccessor(f.store, order.roomId, order.workOrderId, { successor: reserved })).ok);
   t.mock.timers.tick(FOLLOWUP_MISSED_CHECK_MS + 60_000);
   await f.sweep();
   assert.equal((await f.read(order.workOrderId)).followupHook.recoveryWaitReason, 'successor_needs_reconciliation');
   await f.store.createWorkOrder(f.sm.sessionId, {
     workOrderId: reserved.workOrderId, status: 'running', verificationStatus: 'pending_delivery',
     targetHostIds: [f.hostId],
+    configSnapshot: order.configSnapshot,
     followupOf: { roomId: order.roomId, workOrderId: order.workOrderId, followupId: first.followupId },
   });
   await Promise.all([f.sweep(), f.sweep()]);
@@ -216,6 +272,34 @@ test('registered followup sweep recovers a lost hook callback and links only its
   assert.equal(result.followupHook.wakeAttempts, 1);
   assert.equal(result.verificationAttempts, 2);
   assert.equal((await f.read(reserved.workOrderId)).verificationStatus, 'pending_delivery');
+  assert.equal(f.starts.length, 1);
+});
+
+test('registered followup sweep retains reserved merge evidence and rejects a second successor after rollover', async (t) => {
+  const f = await sweepFixture(t, 'copilot-cli');
+  const order = await f.makeOrder('merge_source', false, { kind: 'pr_merged', prNumber: 7, repo: 'example/project' });
+  await f.sweep();
+  const hook = (await f.read(order.workOrderId)).followupHook;
+  await f.complete(hook.wakeTurnId);
+  const reserved = { roomId: f.sm.sessionId, workOrderId: 'already_persisted' };
+  const prMergedEvidence = { repo: 'example/project', prNumber: 7, state: 'merged', merged: true, mergeCommitSha: '1234567890abcdef' };
+  assert.ok((await reserveFollowupSuccessor(f.store, order.roomId, order.workOrderId, { successor: reserved, prMergedEvidence })).ok);
+  await f.store.createWorkOrder(f.sm.sessionId, {
+    workOrderId: reserved.workOrderId, status: 'running', verificationStatus: 'pending_delivery',
+    configSnapshot: order.configSnapshot, targetHostIds: [f.hostId],
+    followupOf: { roomId: order.roomId, workOrderId: order.workOrderId, followupId: hook.followupId },
+  });
+  t.mock.timers.tick(FOLLOWUP_MISSED_CHECK_MS + 60_000);
+  const next = await f.store.createSession({ sessionId: 'sm_merge_next', isSuperMaster: true, memberId: 'owner', hostId: f.hostId });
+  await f.store.updateSession(f.sm.sessionId, { archivedAt: new Date().toISOString(), nextSessionId: next.sessionId });
+  const duplicate = await reserveFollowupSuccessor(f.store, order.roomId, order.workOrderId, {
+    successor: { roomId: next.sessionId, workOrderId: 'second_successor' }, prMergedEvidence,
+  });
+  assert.equal(duplicate.code, 'FOLLOWUP_IN_PROGRESS');
+  await f.sweep();
+  const source = await f.read(order.workOrderId);
+  assert.equal(source.followupHook.successorWorkOrder.workOrderId, reserved.workOrderId);
+  assert.equal(source.followupHook.wakeAttempts, 1);
   assert.equal(f.starts.length, 1);
 });
 
