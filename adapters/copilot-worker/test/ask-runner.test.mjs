@@ -150,6 +150,14 @@ test('built-in GitHub ask fails closed with sanitized, session-specific reasons'
     await assert.rejects(ask({ requiredMcp: name }), /no verified read-only tools/);
     assert.equal(clients[0].sends, undefined);
   });
+  await t.test('connected with a mixed catalog never submits a prompt', async (t) => {
+    const { ask, clients } = fixture(t, { mcpForSession: () => ({
+      listConfigured: async () => ({ servers: [target] }),
+      listTools: async () => ({ tools: [{ name: 'get_commit' }, { name: 'get_future_tool' }] }),
+    }) });
+    await assert.rejects(ask({ requiredMcp: name }), /outside the verified read-only catalog/);
+    assert.equal(clients[0].sends, undefined);
+  });
 });
 
 test('built-in GitHub verification times out while the connection remains pending', async () => {
