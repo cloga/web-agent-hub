@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { audited, quoteFixture, receiptTest } from './lib/local-ci-api-audit.mjs';
+import { scanApiLoaders } from './lib/local-ci-api-loader.mjs';
+import { apiGitStatus, apiPlanStamp, hasGitScopeOverride, isCi, readApiPlanInputs } from './lib/local-ci-api-receipt.mjs';
+import { scanTextForFindings } from './export-opensource-repo.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const runner = path.join(path.dirname(script), 'verify-ci-local.mjs');
@@ -31,6 +36,9 @@ const guardrailPaths = new Set([
   'scripts/agent-risk-tier.mjs',
   'scripts/verify-repo-guardrails.mjs',
   'scripts/verify-fast.mjs',
+  'scripts/lib/local-ci-api-audit.mjs',
+  'scripts/lib/local-ci-api-loader.mjs',
+  'scripts/lib/local-ci-api-receipt.mjs',
   'scripts/lib/local-ci-lock.mjs',
 ]);
 const webProbeScripts = new Set([
@@ -63,6 +71,17 @@ const browserSuitePaths = new Set([
   'api/test/chat-rendering.test.js',
 ]);
 const browserSkip = 'Stage 5 Playwright browser checks skipped locally (enforced by GitHub Actions PR CI); pass --browser=auto (affected shard only) or --with-browser to run locally';
+const werewolfEngine = 'api/src/lib/gameWerewolf.js';
+const werewolfTests = ['games', 'prompt-golden-evals', 'sandbox-rpg-api', 'sandbox-rpg', 'werewolf']
+  .map((name) => `api/test/${name}.test.js`);
+const werewolfConsumers = new Set([
+  ...werewolfTests, 'api/src/functions/games.js', 'api/src/lib/gameRegistry.js', werewolfEngine,
+]);
+const contractTests = new Set(['chat-rendering', 'page-context', 'passkey', 'queue-manager']
+  .map((name) => `api/test/${name}.test.js`));
+const apiTestFile = /^api\/test\/[\w-]+\.test\.js$/;
+const loaderLine = /^[+-](?![+-]).*\b(?:require|import|exports|module|eval|Function|process|globalThis|fetch)\b/im;
+const knownDynamicApiTests = new Set(['api/test/export-opensource.test.js', 'api/test/opensource-readiness.test.js']);
 
 function normalize(file) {
   return file.replaceAll('\\', '/').replace(/^\.\/+/, '');
@@ -137,7 +156,8 @@ export function selectChecks(files, { fallback = false, browser = false } = {}) 
 }
 
 export function detectChanges({ cwd = root, base, files: explicitFiles, env = process.env, git = spawnSync } = {}) {
-  const run = (args) => git('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+  const gitEnv = { ...env, GIT_NO_REPLACE_OBJECTS: '1' };
+  const run = (args) => git('git', args, { cwd, env: gitEnv, encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
   const fallback = (reason) => ({ files: explicitFiles ?? [], reason });
   const resolve = (ref) => run(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
   const head = resolve('HEAD');
@@ -147,7 +167,7 @@ export function detectChanges({ cwd = root, base, files: explicitFiles, env = pr
     const result = resolve(ref);
     if (result.error) return fallback(`cannot read Git baseline: ${result.error.message}`);
     if (result.status === 0) {
-      const ancestor = run(['merge-base', result.stdout.trim(), 'HEAD']);
+      const ancestor = run(['merge-base', '--all', result.stdout.trim(), head.stdout.trim()]);
       if (ancestor.error) return fallback(`cannot read merge base for ${ref}: ${ancestor.error.message}`);
       if (ancestor.status !== 0 || !ancestor.stdout.trim()) {
         unusableRef ??= ref;
@@ -156,6 +176,7 @@ export function detectChanges({ cwd = root, base, files: explicitFiles, env = pr
       baseline = result.stdout.trim();
       baselineRef = ref;
       mergeBase = ancestor.stdout.trim();
+      if (mergeBase.includes('\n')) return fallback(`multiple merge bases for ${ref}`);
       break;
     }
   }
@@ -163,25 +184,102 @@ export function detectChanges({ cwd = root, base, files: explicitFiles, env = pr
     : `cannot resolve Git baseline (${base ?? 'origin/main, main or HEAD~1'})`);
   if (explicitFiles) return { files: explicitFiles, mergeBase };
 
-  const diff = ['diff', '--name-only', '--no-renames', '-z'];
+  const diff = ['diff', '--name-status', '--no-renames', '-z'];
   const sources = [
-    ['committed changes (merge base may be missing)', [...diff, `${baseline}...HEAD`, '--']],
+    ['committed changes (merge base may be missing)', [...diff, mergeBase, head.stdout.trim(), '--']],
     ['staged changes', [...diff, '--cached', '--']],
     ['unstaged changes', [...diff, '--']],
     ['untracked files', ['ls-files', '-z', '--others', '--exclude-standard', '--']],
   ];
   const files = [];
+  const structural = new Set();
   for (const [label, args] of sources) {
     const result = run(args);
     if (result.error || result.status !== 0) {
       return fallback(`cannot read ${label}: ${result.error?.message || result.stderr?.trim() || `Git status ${result.status}`}`);
     }
-    files.push(...result.stdout.split('\0').filter(Boolean));
+    const fields = result.stdout ? result.stdout.slice(0, -1).split('\0') : [];
+    if (args[0] === 'ls-files') {
+      files.push(...fields);
+      fields.forEach((file) => structural.add(normalize(file)));
+      continue;
+    }
+    if (fields.length % 2 !== 0 || !fields.every((field, index) => index % 2 || /^[ADMTUXB]$/.test(field))) {
+      return fallback(`cannot interpret ${label}`);
+    }
+    for (let index = 0; index < fields.length; index += 2) {
+      const [status, file] = [fields[index], fields[index + 1]];
+      files.push(file);
+      if (status !== 'M') structural.add(normalize(file));
+    }
   }
   if (base === undefined && baselineRef === 'HEAD~1') {
     return { files: uniquePaths(files), reason: 'main refs unavailable; HEAD~1 covers only the latest commit' };
   }
-  return { files: uniquePaths(files), mergeBase };
+  return { files: uniquePaths(files), structural, mergeBase, baseline, baselineRef, head: head.stdout.trim() };
+}
+
+function selectApiFiles(change, env, git = spawnSync) {
+  const fallback = (reason) => ({ reason });
+  const { files, structural, mergeBase } = change;
+  const relevant = files.filter((file) => !/^(?:docs\/|README\.md$)/.test(file));
+  if (!mergeBase || !structural || !relevant.length ||
+      relevant.some((file) => file !== werewolfEngine && file !== quoteFixture &&
+        (!apiTestFile.test(file) || contractTests.has(file)))) {
+    return fallback('change is outside the audited API slices');
+  }
+  if (structural.size) return fallback('added, deleted, renamed or untracked inputs');
+  if (relevant.includes(werewolfEngine) && relevant.length !== 1) return fallback('mixed source and test inputs');
+  const gitEnv = { ...env, GIT_NO_REPLACE_OBJECTS: '1' };
+  const run = (args) => git('git', args, { cwd: root, env: gitEnv, encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+  const index = run(['ls-files', '-v', '-z']);
+  if (index.status !== 0 || index.stdout.split('\0').some((entry) => entry && !entry.startsWith('H '))) {
+    return fallback('Git index contains hidden or unreadable inputs');
+  }
+  const grep = (flags, patterns) => run(['grep', '-i', '-l', '-z', flags, ...patterns.flatMap((name) => ['-e', name]), '--',
+    'api', 'web', 'adapters', 'scripts/test', ':(exclude)scripts/test/verify-fast.test.mjs']);
+  const references = (result) => result.status === 1 ? [] : result.status === 0 ? result.stdout.split('\0').filter(Boolean) : null;
+  const selected = new Set(relevant.filter((file) => apiTestFile.test(file)));
+  if (relevant.includes(quoteFixture)) selected.add(`api/test/${receiptTest}`);
+  const dynamic = scanApiLoaders(root);
+  if (!dynamic || dynamic.some((file) => !knownDynamicApiTests.has(file) || selected.has(file))) {
+    return fallback('unresolved API loaders');
+  }
+  if (selected.size) {
+    const patterns = [...selected].map((file) => path.posix.basename(file, '.js'));
+    if (relevant.includes(quoteFixture)) patterns.push(path.posix.basename(quoteFixture));
+    const found = references(grep('-F', patterns));
+    if (!found || found.some((file) => !selected.has(file))) return fallback('test file has unknown consumers');
+  }
+  if (relevant.includes(werewolfEngine)) {
+    // Check both the changed loader surface and the audited reverse consumers.
+    const patch = run(['diff', '--no-ext-diff', '--no-textconv', '--unified=0', mergeBase, '--', werewolfEngine]);
+    const staged = run(['diff', '--cached', '--no-ext-diff', '--no-textconv', '--unified=0', '--', werewolfEngine]);
+    const found = references(grep('-E', ['gameWerewolf|gameRegistry|functions/games']));
+    if ([patch, staged].some((result) => result.status !== 0 || loaderLine.test(result.stdout)) ||
+        !found || found.some((file) => !werewolfConsumers.has(file))) {
+      return fallback('Werewolf loader or consumer graph is not audited');
+    }
+    for (const file of werewolfTests) selected.add(file);
+  }
+  const apiFiles = [...selected].sort();
+  for (const file of apiFiles) {
+    try {
+      if (!lstatSync(path.join(root, file)).isFile()) return fallback('selected API test is not a regular file');
+    } catch (error) {
+      return fallback(`selected API test is unreadable (${error.code ?? 'unknown error'})`);
+    }
+  }
+  const context = { head: change.head, baseline: change.baseline, baselineRef: change.baselineRef, mergeBase };
+  try {
+    const status = apiGitStatus(root, env);
+    if (status.split('\0').some((entry) => entry && !files.includes(normalize(entry.slice(3))))) {
+      return fallback('Git changes appeared after selection');
+    }
+    return { apiFiles, relevant, context: { ...context, stamp: apiPlanStamp(status) } };
+  } catch (error) {
+    return fallback(`could not confirm the Git plan (${error.message})`);
+  }
 }
 
 export function runFast(args, { env = process.env, log = console.log, git, run = spawnSync } = {}) {
@@ -196,6 +294,7 @@ export function runFast(args, { env = process.env, log = console.log, git, run =
         'with-browser': { type: 'boolean' },
         browser: { type: 'string' },
         full: { type: 'boolean' },
+        'no-reuse': { type: 'boolean' },
       },
     }));
     if (flags.base === '') throw new Error('--base requires a nonempty ref');
@@ -210,14 +309,21 @@ export function runFast(args, { env = process.env, log = console.log, git, run =
   const childEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !/^COPILOT_WORKER_/i.test(name)));
   const explicitFiles = flags.files === undefined ? undefined
     : uniquePaths(flags.files.split(',').map((file) => file.trim()).filter(Boolean));
-  const { files, reason, mergeBase } = flags.full ? { files: [] } : explicitFiles && flags.base === undefined
-    ? { files: explicitFiles } : detectChanges({ base: flags.base, files: explicitFiles, env: childEnv, git });
+  const change = flags.full ? { files: [] } : explicitFiles && flags.base === undefined
+    ? { files: explicitFiles } : !explicitFiles && hasGitScopeOverride(childEnv)
+      ? { files: [], reason: 'Git scope is overridden by an unaudited environment setting' }
+      : detectChanges({ base: flags.base, files: explicitFiles, env: childEnv, git });
+  const { files, reason, mergeBase } = change;
   if (mergeBase) childEnv.REPO_GUARDRAILS_BASE = mergeBase;
   const browserMode = flags.full || flags['with-browser'] ? 'all' : (flags.browser ?? false);
   const selected = selectChecks(files, { fallback: Boolean(reason), browser: browserMode });
+  const api = !flags.full && !explicitFiles && !reason && !isCi(env) && selected.length === 1 && selected[0] === 'api'
+    ? selectApiFiles(change, childEnv, git) : {};
   if (reason) log(`[verify-fast] Fallback: ${reason}. Running all non-browser core checks by default.`);
   else if (!flags.full) log(`[verify-fast] ${files.length} changed file(s).`);
+  if (api.reason) log(`[verify-fast] API fallback: ${api.reason}; running the full API unit stage.`);
   log(`[verify-fast] Run: ${flags.full ? 'Full local CI (all 6 stages)' : selected.map((check) => checks[check]).join('; ') || 'none'}`);
+  if (api.apiFiles) log(`[verify-fast] API slice: ${api.apiFiles.join(', ')}`);
   const covered = new Set(selected);
   if (covered.has('browser')) {
     for (const shard of browserShards) covered.add(shard);
@@ -237,6 +343,28 @@ export function runFast(args, { env = process.env, log = console.log, git, run =
   let status = 0;
   if (selected.length) {
     const runnerArgs = flags.full ? [runner] : [runner, `--fast-stages=${selected.join(',')}`];
+    if (api.apiFiles) {
+      runnerArgs.push(`--local-api-files=${api.apiFiles.map((file) => path.posix.basename(file)).join(',')}`);
+      const receipt = api.apiFiles.length === 1 && api.apiFiles[0] === `api/test/${receiptTest}`;
+      const inputs = [...new Set([...api.relevant, ...api.apiFiles, ...(receipt ? [...audited.keys(), quoteFixture] : [])])];
+      let scanned;
+      let scannedFile = 'API inputs';
+      try {
+        scanned = readApiPlanInputs(root, inputs);
+        for (const file of api.relevant) {
+          scannedFile = file;
+          const findings = scanTextForFindings(file, scanned.entries.get(file).bytes.toString('utf8'), childEnv);
+          if (findings.length) throw new Error([...new Set(findings.map(({ ruleId }) => ruleId))].join(', '));
+        }
+      } catch (error) {
+        log(`[verify-fast] API export guard failed: ${scannedFile} (${error.code ?? error.message})`);
+        return 1;
+      }
+      runnerArgs.push(`--local-api-plan=${JSON.stringify({
+        ...api.context, inputs, inputsDigest: scanned.inputsDigest,
+        args, receipt, force: Boolean(flags['no-reuse']),
+      })}`);
+    }
     const result = run(process.execPath, runnerArgs, { cwd: root, env: childEnv, stdio: 'inherit', windowsHide: true });
     status = result.status ?? (result.signal === 'SIGINT' ? 130 : result.signal === 'SIGTERM' ? 143 : 1);
     if (status !== 0) log(`[verify-fast] Failed: ${result.error?.message || result.signal || status}`);
