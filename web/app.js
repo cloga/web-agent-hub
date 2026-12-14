@@ -588,8 +588,10 @@
     smSettingsModelHint: document.getElementById('sm-settings-model-hint'),
     smReasoningPicker: document.getElementById('sm-reasoning-picker'),
     smReasoningBtn: document.getElementById('sm-reasoning-btn'),
-    smReasoningBtnLabel: document.getElementById('sm-reasoning-btn-label'),
     smReasoningMenu: document.getElementById('sm-reasoning-menu'),
+    smReasoningStatus: document.getElementById('sm-reasoning-status'),
+    smReasoningOptions: document.getElementById('sm-reasoning-options'),
+    smReasoningUnavailable: document.getElementById('sm-reasoning-unavailable'),
     smReasoningOnceToggle: document.getElementById('sm-reasoning-once-toggle'),
     smBehaviorLocalEditSelect: document.getElementById('sm-behavior-local-edit-select'),
     smBehaviorDelegationSelect: document.getElementById('sm-behavior-delegation-select'),
@@ -827,9 +829,9 @@
     replyQuoteBanner: document.getElementById('reply-quote-banner'),
     queueBanner: document.getElementById('queue-banner'),
     composerForm: document.getElementById('composer-form'),
-    modePicker: document.getElementById('mode-picker'),
-    modeBtn: document.getElementById('mode-btn'),
-    modeMenu: document.getElementById('mode-menu'),
+    composerMoreBtn: document.getElementById('composer-more-btn'),
+    composerMoreMenu: document.getElementById('composer-more-menu'),
+    composerModeStatus: document.getElementById('composer-mode-status'),
     fileInput: document.getElementById('file-input'),
     folderInput: document.getElementById('folder-input'),
     attachBtn: document.getElementById('attach-btn'),
@@ -983,7 +985,14 @@
       && ['business', 'tech', 'playful'].includes(event.newValue)) applyTheme(event.newValue);
   });
   document.addEventListener('keydown', (event) => {
-    if (embedMode && event.key === 'Escape') {
+    if (event.defaultPrevented || event.key !== 'Escape') return;
+    for (const [button, menu] of [[els.composerMoreBtn, els.composerMoreMenu], [els.smReasoningBtn, els.smReasoningMenu]]) {
+      if (menu.classList.contains('hidden')) continue;
+      event.preventDefault();
+      closeComposerMenu(button, menu, true);
+      return;
+    }
+    if (embedMode && !event.repeat) {
       if (els.sidebar.classList.contains('open')) toggleSidebar(false);
       else notifyEmbedParent('wah:close');
     }
@@ -3649,19 +3658,21 @@
 
   function renderModels(host) {
     const models = (host && Array.isArray(host.models)) ? host.models : [];
+    els.modelSelect.textContent = '';
     if (models.length === 0) {
-      els.modelSelect.classList.add('hidden');
-      els.modelSelect.textContent = '';
+      els.modelSelect.disabled = true;
+      const label = host && host.online === false ? '宿主机离线' : '模型列表不可用';
+      els.modelSelect.appendChild(new Option(label, ''));
+      els.modelSelect.classList.toggle('hidden', !host && !getActiveSession());
+      updateModelSelectLabel();
       return;
     }
+    els.modelSelect.disabled = false;
     const hostKey = `web_agent_hub_model:${host.hostId}`;
     let saved = state.selectedModel;
     if (!saved) {
       try { saved = localStorage.getItem(hostKey) || ''; } catch {}
     }
-    els.modelSelect.textContent = '';
-    els.modelSelect.title = `${host.displayName || host.hostId} 可用模型`;
-
     const defOpt = document.createElement('option');
     defOpt.value = '';
     defOpt.textContent = '默认模型';
@@ -3717,6 +3728,15 @@
       els.modelSelect.value = '';
     }
     els.modelSelect.classList.remove('hidden');
+    updateModelSelectLabel();
+  }
+
+  function updateModelSelectLabel() {
+    const option = els.modelSelect.selectedOptions[0];
+    if (!option) return;
+    const label = `当前 Agent 模型：${option.value || option.textContent}`;
+    els.modelSelect.setAttribute('aria-label', label);
+    els.modelSelect.title = label;
   }
 
   function createMachineIconSvg() {
@@ -8336,12 +8356,12 @@
   }
 
   const SM_REASONING_LABELS = Object.freeze({
-    adaptive: '⚡ 动态',
-    xhigh: '🔒 极高',
-    high: '🔒 高',
-    medium: '🔒 中',
-    low: '🔒 低',
-    auto: '默认',
+    adaptive: '动态',
+    xhigh: '极高',
+    high: '高',
+    medium: '中',
+    low: '低',
+    auto: '模型默认',
   });
 
   const SM_EFFORT_TIER_TEXT = Object.freeze({
@@ -8376,38 +8396,27 @@
     return { text, title: titleParts.join(' · ') };
   }
 
-  function closeSuperMasterReasoningMenu() {
-    if (els.smReasoningMenu) els.smReasoningMenu.classList.add('hidden');
-    if (els.smReasoningBtn) els.smReasoningBtn.setAttribute('aria-expanded', 'false');
-  }
-
   function renderSuperMasterReasoningPicker() {
-    if (!els.smReasoningPicker || !els.smReasoningBtn || !els.smReasoningBtnLabel) return;
     const active = getActiveSession();
-    const isSm = Boolean(active && active.isSuperMaster && !(state.gameRoom && state.gameRoom.active));
-    els.smReasoningPicker.classList.toggle('hidden', !isSm);
-    if (!isSm) {
-      closeSuperMasterReasoningMenu();
-      return;
-    }
+    const inChat = Boolean(active && !isRoomSession(active) && !state.gameRoom?.active);
+    els.smReasoningPicker.classList.toggle('hidden', !inChat);
+    if (!inChat) closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
+    const isSm = inChat && Boolean(active.isSuperMaster);
+    els.smReasoningOptions.classList.toggle('hidden', !isSm);
+    els.smReasoningUnavailable.classList.toggle('hidden', isSm);
     const policyEffort = (smPanelState.policy && smPanelState.policy.reasoningEffort) || 'high';
-    const override = smPanelState.turnReasoningOverride || '';
+    const override = isSm ? smPanelState.turnReasoningOverride : '';
     const current = override || policyEffort;
     const baseLabel = SM_REASONING_LABELS[current] || SM_REASONING_LABELS.high;
-    els.smReasoningBtnLabel.textContent = override ? `${baseLabel} · 本轮` : baseLabel;
+    const label = !isSm ? '推理深度：当前会话不可调整'
+      : `推理深度：${baseLabel} · ${override ? '仅本轮' : 'Super Master 策略'}`;
+    els.smReasoningStatus.textContent = label;
+    els.smReasoningBtn.setAttribute('aria-label', label);
     els.smReasoningBtn.classList.toggle('is-override', Boolean(override));
-    els.smReasoningBtn.disabled = Boolean(smPanelState.reasoningSaving);
-    els.smReasoningBtn.title = override
-      ? `仅本轮覆写：${baseLabel}（发后自动恢复持久化策略：${SM_REASONING_LABELS[policyEffort] || policyEffort}）`
-      : `Super Master 推理深度（持久化策略：${baseLabel}）`;
-    if (els.smReasoningOnceToggle) {
-      els.smReasoningOnceToggle.checked = Boolean(override) || els.smReasoningOnceToggle.checked;
-    }
-    if (els.smReasoningMenu) {
-      els.smReasoningMenu.querySelectorAll('.composer-reasoning-option').forEach((opt) => {
-        const val = opt.getAttribute('data-effort');
-        opt.setAttribute('aria-checked', String(val === current));
-      });
+    els.smReasoningBtn.setAttribute('aria-disabled', String(isSm && smPanelState.reasoningSaving));
+    if (override) els.smReasoningOnceToggle.setAttribute('aria-checked', 'true');
+    for (const opt of els.smReasoningOptions.querySelectorAll('[data-effort]')) {
+      opt.setAttribute('aria-checked', String(opt.dataset.effort === current));
     }
   }
 
@@ -8426,7 +8435,7 @@
     };
     smPanelState.reasoningSaving = true;
     smPanelState.turnReasoningOverride = '';
-    if (els.smReasoningOnceToggle) els.smReasoningOnceToggle.checked = false;
+    els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
     smPanelState.policy = { ...base, reasoningEffort: nextEffort };
     if (smPanelState.draftPolicy) smPanelState.draftPolicy.reasoningEffort = nextEffort;
     renderSuperMasterReasoningPicker();
@@ -11131,24 +11140,65 @@
     readonly: { label: '只读聊天', desc: '仅问答不修改文件' },
   };
 
-  function closeExecutionModeMenu() {
-    if (!els.modeMenu || !els.modeBtn) return;
-    els.modeMenu.classList.add('hidden');
-    els.modeBtn.setAttribute('aria-expanded', 'false');
+  function closeComposerMenu(button, menu, restoreFocus = false) {
+    menu.classList.add('hidden');
+    button.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) button.focus();
+  }
+
+  function bindComposerMenu(button, menu) {
+    const items = () => [...menu.querySelectorAll('[role^="menuitem"]')].filter((item) => item.getClientRects().length);
+    const open = (last = false) => {
+      if (button.getAttribute('aria-disabled') === 'true') return;
+      menu.classList.remove('hidden');
+      button.setAttribute('aria-expanded', 'true');
+      const visible = items();
+      visible.at(last ? -1 : 0)?.focus();
+    };
+    button.addEventListener('click', () => {
+      if (menu.classList.contains('hidden')) open();
+      else closeComposerMenu(button, menu, true);
+    });
+    button.addEventListener('keydown', (event) => {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      event.preventDefault();
+      open(event.key === 'ArrowUp');
+    });
+    menu.addEventListener('keydown', (event) => {
+      if (event.key === 'Tab' && event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeComposerMenu(button, menu, true);
+        return;
+      }
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const visible = items();
+      const i = visible.indexOf(document.activeElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? visible.length - 1
+        : (i + (event.key === 'ArrowUp' ? -1 : 1) + visible.length) % visible.length;
+      visible[next]?.focus();
+    });
+    menu.addEventListener('focusout', (event) => {
+      if (event.relatedTarget && !menu.contains(event.relatedTarget) && event.relatedTarget !== button) {
+        closeComposerMenu(button, menu);
+      }
+    });
+    document.addEventListener('click', (event) => {
+      if (!button.contains(event.target) && !menu.contains(event.target)) closeComposerMenu(button, menu);
+    });
   }
 
   function renderExecutionModes() {
     const mode = state.executionMode || state.defaultExecutionMode || 'autopilot';
     const meta = EXECUTION_MODE_META[mode] || EXECUTION_MODE_META.autopilot;
-    if (els.modeBtn) {
-      els.modeBtn.dataset.mode = mode;
-      els.modeBtn.setAttribute('aria-label', `执行模式：${meta.label}`);
-      els.modeBtn.title = `执行模式：${meta.label}（点击切换）`;
-    }
-    if (els.modeMenu) {
-      for (const opt of els.modeMenu.querySelectorAll('.composer-mode-option')) {
-        opt.setAttribute('aria-checked', opt.dataset.mode === mode ? 'true' : 'false');
-      }
+    const label = `执行模式：${meta.label}`;
+    els.composerMoreBtn.dataset.mode = mode;
+    els.composerMoreBtn.setAttribute('aria-label', `更多 · ${label}`);
+    els.composerMoreBtn.title = `更多 · ${label}`;
+    els.composerModeStatus.textContent = label;
+    for (const opt of els.composerMoreMenu.querySelectorAll('[data-mode]')) {
+      opt.setAttribute('aria-checked', String(opt.dataset.mode === mode));
     }
   }
 
@@ -12679,9 +12729,12 @@
     }
   }
 
-  function openMcpSettingsModal() {
+  let mcpSettingsReturnFocus = null;
+
+  function openMcpSettingsModal(returnFocus = document.activeElement) {
     if (!els.mcpSettingsModal) return;
     const hostId = getMcpTargetHostId();
+    mcpSettingsReturnFocus = returnFocus;
     state.mcpSettingsModalOpen = true;
     state.mcpSettingsError = '';
     els.mcpSettingsModal.classList.remove('hidden');
@@ -12691,6 +12744,7 @@
       els.mcpSettingsHostBadge.title = host ? hostTooltip(host) : hostId || '';
       els.mcpSettingsHostBadge.classList.remove('hidden');
     }
+    els.mcpSettingsClose?.focus();
     refreshMcpSettings();
   }
 
@@ -12698,6 +12752,8 @@
     if (!els.mcpSettingsModal) return;
     state.mcpSettingsModalOpen = false;
     els.mcpSettingsModal.classList.add('hidden');
+    mcpSettingsReturnFocus?.focus();
+    mcpSettingsReturnFocus = null;
   }
 
   async function refreshMcpSettings() {
@@ -14752,6 +14808,8 @@
   }
 
   async function selectSession(sessionId) {
+    closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
+    closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
       throw new Error('此会话不属于当前站点仓库。');
     }
@@ -16008,6 +16066,7 @@
 
   els.modelSelect.addEventListener('change', () => {
     state.selectedModel = els.modelSelect.value;
+    updateModelSelectLabel();
     try {
       localStorage.setItem(`web_agent_hub_model:${state.selectedHostId}`, state.selectedModel);
     } catch {}
@@ -16021,7 +16080,10 @@
   });
 
   if (els.folderBtn && els.folderInput) {
-    els.folderBtn.addEventListener('click', () => els.folderInput.click());
+    els.folderBtn.addEventListener('click', () => {
+      closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu, true);
+      els.folderInput.click();
+    });
     els.folderInput.addEventListener('change', async () => {
       const files = Array.from(els.folderInput.files || []);
       els.folderInput.value = '';
@@ -16031,7 +16093,8 @@
 
   if (els.mcpSettingsBtn) {
     els.mcpSettingsBtn.addEventListener('click', () => {
-      openMcpSettingsModal();
+      closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
+      openMcpSettingsModal(els.composerMoreBtn);
     });
   }
   if (els.mcpSettingsClose) {
@@ -16047,6 +16110,7 @@
   }
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && state.mcpSettingsModalOpen) {
+      e.preventDefault();
       closeMcpSettingsModal();
     }
   });
@@ -16474,12 +16538,12 @@
   }
 
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || document.querySelector('.azure-auth-dialog[open]')) return;
+    if (e.defaultPrevented || e.key !== 'Escape' || document.querySelector('.azure-auth-dialog[open]')) return;
     if (!els.adminModal.classList.contains('hidden')) {
       closeAdminModal();
       return;
     }
-    if (state.streamingTurnId) {
+    if (state.streamingTurnId && !e.repeat) {
       els.stopBtn.click();
     }
   });
@@ -17711,7 +17775,8 @@
           await selectSession(newSession.sessionId);
           if (pickedModel) {
             state.selectedModel = pickedModel;
-            if (els.modelSelect) els.modelSelect.value = pickedModel;
+            els.modelSelect.value = pickedModel;
+            updateModelSelectLabel();
           }
           await dispatchTurn({
             prompt,
@@ -17795,7 +17860,7 @@
       });
       if (turnReasoningOverride) {
         smPanelState.turnReasoningOverride = '';
-        if (els.smReasoningOnceToggle) els.smReasoningOnceToggle.checked = false;
+        els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
         renderSuperMasterReasoningPicker();
       }
       if (data.session && data.session.isSuperMaster) {
@@ -18059,30 +18124,15 @@
     }
   }
 
-  if (els.modeBtn && els.modeMenu) {
-    els.modeBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const willOpen = els.modeMenu.classList.contains('hidden');
-      els.modeMenu.classList.toggle('hidden', !willOpen);
-      els.modeBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-    });
-    els.modeMenu.addEventListener('click', (e) => {
-      const opt = e.target.closest('.composer-mode-option');
-      if (!opt || !opt.dataset.mode) return;
-      state.executionMode = opt.dataset.mode;
-      try { localStorage.setItem('hub_exec_mode_v2', state.executionMode); } catch {}
-      renderExecutionModes();
-      closeExecutionModeMenu();
-    });
-    document.addEventListener('click', (e) => {
-      if (els.modePicker && !els.modePicker.contains(e.target)) {
-        closeExecutionModeMenu();
-      }
-    });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') closeExecutionModeMenu();
-    });
-  }
+  bindComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
+  els.composerMoreMenu.addEventListener('click', (e) => {
+    const opt = e.target.closest('[data-mode]');
+    if (!opt) return;
+    state.executionMode = opt.dataset.mode;
+    try { localStorage.setItem('hub_exec_mode_v2', state.executionMode); } catch {}
+    renderExecutionModes();
+    closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu, true);
+  });
 
   els.approvalAllowBtn.addEventListener('click', () => sendApprovalDecision('allowed-once'));
   els.approvalRejectBtn.addEventListener('click', () => sendApprovalDecision('rejected'));
@@ -21039,52 +21089,27 @@
     }
   }
 
-  if (els.smReasoningBtn && els.smReasoningMenu) {
-    els.smReasoningBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const willOpen = els.smReasoningMenu.classList.contains('hidden');
-      if (willOpen) {
-        renderSuperMasterReasoningPicker();
-        els.smReasoningMenu.classList.remove('hidden');
-        els.smReasoningBtn.setAttribute('aria-expanded', 'true');
-      } else {
-        closeSuperMasterReasoningMenu();
-      }
-    });
-    els.smReasoningMenu.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const opt = e.target.closest('.composer-reasoning-option');
-      if (!opt) return;
-      const nextEffort = String(opt.getAttribute('data-effort') || '').trim().toLowerCase();
-      if (!Object.hasOwn(SM_REASONING_LABELS, nextEffort)) return;
-      const onceOnly = Boolean(els.smReasoningOnceToggle && els.smReasoningOnceToggle.checked);
-      closeSuperMasterReasoningMenu();
-      if (onceOnly) {
-        smPanelState.turnReasoningOverride = nextEffort;
-        renderSuperMasterReasoningPicker();
-      } else {
-        persistSuperMasterReasoningEffort(nextEffort).catch(() => {});
-      }
-    });
-    if (els.smReasoningOnceToggle) {
-      els.smReasoningOnceToggle.addEventListener('change', () => {
-        if (!els.smReasoningOnceToggle.checked && smPanelState.turnReasoningOverride) {
-          smPanelState.turnReasoningOverride = '';
-          renderSuperMasterReasoningPicker();
-        }
-      });
+  bindComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
+  els.smReasoningMenu.addEventListener('click', (e) => {
+    const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
+    if (!Object.hasOwn(SM_REASONING_LABELS, nextEffort)) return;
+    const onceOnly = els.smReasoningOnceToggle.getAttribute('aria-checked') === 'true';
+    closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu, true);
+    if (onceOnly) {
+      smPanelState.turnReasoningOverride = nextEffort;
+      renderSuperMasterReasoningPicker();
+    } else {
+      persistSuperMasterReasoningEffort(nextEffort).catch(() => {});
     }
-    document.addEventListener('click', () => {
-      if (!els.smReasoningMenu.classList.contains('hidden')) {
-        closeSuperMasterReasoningMenu();
-      }
-    });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !els.smReasoningMenu.classList.contains('hidden')) {
-        closeSuperMasterReasoningMenu();
-      }
-    });
-  }
+  });
+  els.smReasoningOnceToggle.addEventListener('click', () => {
+    const checked = els.smReasoningOnceToggle.getAttribute('aria-checked') !== 'true';
+    els.smReasoningOnceToggle.setAttribute('aria-checked', String(checked));
+    if (!checked) {
+      smPanelState.turnReasoningOverride = '';
+      renderSuperMasterReasoningPicker();
+    }
+  });
 
   startFrontendVersionChecks();
   bootstrap().catch((err) => showBootError(err && err.message));

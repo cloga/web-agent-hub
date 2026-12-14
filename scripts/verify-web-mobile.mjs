@@ -155,8 +155,8 @@ if (mobileIdx < 0) {
   if (!/\.composer-toolbar[\s\S]{0,160}flex-wrap:\s*wrap/.test(mobileCss)) {
     errors.push('web/styles.css (@media max-width: 768px): .composer-toolbar must allow flex-wrap: wrap so streaming + Steer + Queue + Stop never overlap on 360px phones.');
   }
-  if (!/\.composer-tools-left\s*\{[\s\S]{0,120}flex:\s*1\s+0\s+auto/.test(mobileCss)) {
-    errors.push('web/styles.css (@media max-width: 768px): .composer-tools-left must use flex: 1 0 auto so flex-wrap wraps cleanly instead of overlapping mode & model selects during streaming.');
+  if (!/\.composer-model-select\s*\{[^}]*max-width:\s*[^;}]+;/.test(mobileCss)) {
+    errors.push('web/styles.css (@media max-width: 768px): .composer-model-select must limit long model names so the action controls can wrap safely.');
   }
 }
 

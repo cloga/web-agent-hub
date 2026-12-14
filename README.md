@@ -129,6 +129,14 @@ pauses for the edited session until save, cancel, or removal; manual steer is al
 disabled while editing. Queued messages remain in memory, not across page reloads.
 These controls apply equally to DSH and Copilot sessions without adapter updates.
 
+The chat toolbar keeps one-tap file attachment and moves folder upload, MCP
+Settings, and execution mode into **More**. Its badge identifies the selected
+execution mode. The reasoning icon names the current choice on focus and in
+its menu. Single chat still follows its runtime settings; Super Master keeps
+its existing reasoning policy and one-turn override until target-capability
+and queue integration are available. Menu buttons support Enter/Space, arrow
+navigation, and Escape to return focus without interrupting an active turn.
+
 ### Session chat preference storage
 
 The session author can save requested preferences on an editable Hub-created
