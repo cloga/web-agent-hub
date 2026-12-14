@@ -66,6 +66,8 @@ function createRoomBatchReconciler({
   returnVerifierRework,
   wakeTriage,
   reconcileFollowup,
+  flushFollowupBatches,
+  detectMissedFollowups,
   roomTimelineListLimit = 500,
 }) {
   function pickRandomLeadHost(participants, hostMap, { excludeHostId = '', participantConfigs = {} } = {}) {
@@ -696,6 +698,7 @@ function createRoomBatchReconciler({
     let hostMap = null;
     let nodeMap = null;
     let workOrdersReconciled = 0;
+    const activeFollowupOrders = [];
     if (typeof store.listWorkOrders === 'function') {
       for (const room of rooms) {
         const wos = await store.listWorkOrders(room.sessionId, 200, { includeAll: true });
@@ -720,9 +723,13 @@ function createRoomBatchReconciler({
             }
           }
           const runFollowupReconcile = async (targetOrder) => {
-            if (typeof reconcileFollowup === 'function' && targetOrder?.followupHook
+            if (targetOrder?.followupHook
               && !['disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
-              await reconcileFollowup(store, targetOrder, nowMs);
+              if (targetOrder.followupHook.wakeOnTerminal && typeof flushFollowupBatches === 'function') {
+                activeFollowupOrders.push(targetOrder);
+              } else if (typeof reconcileFollowup === 'function') {
+                await reconcileFollowup(store, targetOrder, nowMs);
+              }
             }
           };
           if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
@@ -770,6 +777,14 @@ function createRoomBatchReconciler({
             }
           }
           await runFollowupReconcile(next);
+        }
+      }
+      if (activeFollowupOrders.length > 0) {
+        if (typeof flushFollowupBatches === 'function') {
+          await flushFollowupBatches(store, activeFollowupOrders, nowMs);
+        }
+        if (typeof detectMissedFollowups === 'function') {
+          await detectMissedFollowups(store, activeFollowupOrders, nowMs);
         }
       }
     }

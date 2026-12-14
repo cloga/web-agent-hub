@@ -82,6 +82,7 @@ const {
   reconcileFollowupTurnCompleted,
   summarizeFollowupHook,
 } = require('../lib/workOrderFollowup');
+const { isUrgentFollowupTrigger } = require('../lib/workOrderFollowupBatch');
 const {
   MAX_ALL_FANOUT,
   advanceParticipantReadCursor,
@@ -424,6 +425,8 @@ const {
   wakeTriage,
   wakeFollowup,
   reconcileFollowup,
+  flushFollowupBatches,
+  detectMissedFollowups,
   closeAndHandBackTriage,
   routeTriage,
 } = createSuperMasterVerificationHandlers({
@@ -464,6 +467,8 @@ const {
   returnVerifierRework,
   wakeTriage,
   reconcileFollowup,
+  flushFollowupBatches,
+  detectMissedFollowups,
   roomTimelineListLimit: ROOM_TIMELINE_LIST_LIMIT,
 });
 
@@ -3514,22 +3519,30 @@ async function authenticateWorkOrderActor(request, store, session, {
         error: 'Follow-up wake delegation is limited to its bound work order and cannot grant explicit approval.',
       };
       if (body.explicitApproval || !['read', 'followup', 'dispatch', 'verify'].includes(verifierAction)) return deny;
-      const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
-      const boundHook = bound?.followupHook;
-      if (!bound || bound.stoppedAt || bound.status === 'stopped' || bound.supersededBy
-        || !boundHook || boundHook.followupId !== meta.followupId) return deny;
-      if (!await canAccessWorkOrderTargets(store, effectiveMember, bound, nodeMap)) return deny;
-      if (verifierAction !== 'read' && TERMINAL_FOLLOWUP_STATUSES.has(boundHook.status)) return deny;
+      const allowedItems = Array.isArray(meta.batchItems) && meta.batchItems.length > 0
+        ? meta.batchItems
+        : [{ roomId: meta.roomId, workOrderId: meta.workOrderId, followupId: meta.followupId }];
+      let matchedRef = allowedItems[0];
       if (verifierAction === 'dispatch') {
         const fo = body.followupOf;
         if (!fo || typeof fo !== 'object' || Array.isArray(fo)) return deny;
         const foRoom = sanitizeId(fo.roomId || session.sessionId);
         const foWo = sanitizeId(fo.workOrderId);
         const foId = sanitizeId(fo.followupId || '');
-        if (foRoom !== meta.roomId || foWo !== meta.workOrderId || (foId && foId !== meta.followupId)) return deny;
+        matchedRef = allowedItems.find((item) => item.roomId === foRoom && item.workOrderId === foWo
+          && (!foId || item.followupId === foId));
+        if (!matchedRef) return deny;
       } else if (verifierAction !== 'read') {
-        if (session.sessionId !== meta.roomId || sanitizeId(request.params?.workOrderId) !== meta.workOrderId) return deny;
+        const reqWo = sanitizeId(request.params?.workOrderId);
+        matchedRef = allowedItems.find((item) => item.roomId === session.sessionId && item.workOrderId === reqWo);
+        if (!matchedRef) return deny;
       }
+      const bound = await store.getWorkOrder(matchedRef.roomId, matchedRef.workOrderId);
+      const boundHook = bound?.followupHook;
+      if (!bound || bound.stoppedAt || bound.status === 'stopped' || bound.supersededBy
+        || !boundHook || boundHook.followupId !== matchedRef.followupId) return deny;
+      if (!await canAccessWorkOrderTargets(store, effectiveMember, bound, nodeMap)) return deny;
+      if (verifierAction !== 'read' && TERMINAL_FOLLOWUP_STATUSES.has(boundHook.status)) return deny;
     }
   } else if (requireSourceMessage) {
     const sourceMessageId = String((body && body.sourceMessageId) || '').trim().slice(0, 80);
@@ -4199,9 +4212,17 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     return { status: 400, jsonBody: { code: 'CONTINUATION_CRITERIA_REQUIRED', error: 'A continuation must retain all original acceptance criteria.' } };
   }
   let followupSpec = null;
-  if (body.followup !== undefined && body.followup !== null) {
+  const wakeOnTerminal = body.wakeOnTerminal === true;
+  const rawFollowupInput = (body.followup !== undefined && body.followup !== null)
+    ? { ...body.followup, ...(wakeOnTerminal ? { wakeOnTerminal: true } : {}) }
+    : (wakeOnTerminal ? {
+      precondition: { kind: 'verified' },
+      nextGoal: String(body.nextGoal || '核对工单终态/验收/阻塞回执并决定后续动作').trim().slice(0, 500),
+      wakeOnTerminal: true,
+    } : null);
+  if (rawFollowupInput) {
     try {
-      followupSpec = normalizeFollowupSpec(body.followup, { boundRepo: effectiveProjectRepo?.repo || '' });
+      followupSpec = normalizeFollowupSpec(rawFollowupInput, { boundRepo: effectiveProjectRepo?.repo || '' });
     } catch (err) {
       return { status: err.status || 400, jsonBody: { error: err.message, code: err.code || 'INVALID_FOLLOWUP_SPEC' } };
     }
@@ -4758,6 +4779,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     workOrder.followupHook = buildInitialFollowupHook(workOrder, followupSpec, {
       ownerMemberId: member.memberId,
       ownerSuperMasterSessionId: dispatchedBySuperMasterSessionId || (session.isSuperMaster ? session.sessionId : ''),
+      wakeOnTerminal,
       source: {
         originKind: actor.actorType === 'host' ? 'tool' : 'api',
         sourceMessageId,
@@ -4891,7 +4913,14 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     await postWorkOrderSummaryToRoom(store, sessionId, workOrder).catch(() => {});
     if (isSuperMasterWorkOrder && !automaticActor) await triggerSuperMasterWorkOrderVerification(store, sessionId, workOrder);
     if (workOrder.followupHook?.status === FOLLOWUP_STATUSES.WAKE_PENDING) {
-      workOrder = await wakeFollowup(store, workOrder);
+      if (workOrder.followupHook.wakeOnTerminal) {
+        if (isUrgentFollowupTrigger(workOrder, workOrder.followupHook)) {
+          await flushFollowupBatches(store, [workOrder]);
+          workOrder = await store.getWorkOrder(sessionId, workOrder.workOrderId) || workOrder;
+        }
+      } else {
+        workOrder = await wakeFollowup(store, workOrder);
+      }
     }
   }
   if (followupSource && followupSourceRef) {
@@ -6260,6 +6289,7 @@ async function handleUpsertWorkOrderFollowup(request) {
   let reg;
   try {
     reg = await registerWorkOrderFollowup(store, sessionId, workOrderId, {
+      wakeOnTerminal: body.wakeOnTerminal === true,
       precondition: body.precondition,
       nextGoal: body.nextGoal,
       dedupeKey: body.dedupeKey,
@@ -6280,7 +6310,14 @@ async function handleUpsertWorkOrderFollowup(request) {
   if (!reg.ok) return { status: reg.status || 400, jsonBody: { error: reg.error, code: reg.code, followup: reg.followup || null } };
   let finalOrder = reg.workOrder;
   if (reg.shouldWakeNow) {
-    finalOrder = await wakeFollowup(store, reg.workOrder);
+    if (reg.workOrder?.followupHook?.wakeOnTerminal) {
+      if (isUrgentFollowupTrigger(reg.workOrder, reg.workOrder.followupHook)) {
+        await flushFollowupBatches(store, [reg.workOrder]);
+        finalOrder = await store.getWorkOrder(sessionId, workOrderId) || reg.workOrder;
+      }
+    } else {
+      finalOrder = await wakeFollowup(store, reg.workOrder);
+    }
   }
   return {
     status: reg.created ? 201 : 200,
@@ -6569,6 +6606,8 @@ module.exports = {
   handleGetWorkOrderFollowup,
   handleUpsertWorkOrderFollowup,
   handleCancelWorkOrderFollowup,
+  flushFollowupBatches,
+  detectMissedFollowups,
   handleRetryWorkOrder,
   handleReadPeerReferences,
   reconcileWorkOrderLiveness,

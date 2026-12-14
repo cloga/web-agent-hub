@@ -4539,15 +4539,18 @@ test('manage_task_followup & dispatch_task(followup/followupOf): forwards struct
     targetHostId: 'host_w',
     prompt: 'Do A',
     followup: { precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal: 'Do B' },
+    wakeOnTerminal: true,
   });
-  await followupTool.execute({ workOrderId: 'wo_1', action: 'register', precondition: { kind: 'verified' }, nextGoal: 'Do B' });
+  await followupTool.execute({ workOrderId: 'wo_1', action: 'register', precondition: { kind: 'verified' }, nextGoal: 'Do B', wakeOnTerminal: true });
   await followupTool.execute({ workOrderId: 'wo_1', action: 'get' });
   await followupTool.execute({ workOrderId: 'wo_1', action: 'dispose', disposition: 'completed', note: 'done' });
   await followupTool.execute({ workOrderId: 'wo_1', action: 'cancel', reason: 'stop' });
 
   assert.equal(calls.length, 5);
   assert.deepEqual(calls[0].body.followup, { precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal: 'Do B' });
+  assert.equal(calls[0].body.wakeOnTerminal, true);
   assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].body.wakeOnTerminal, true);
   assert.match(calls[1].url, /\/api\/sessions\/sm_1\/work-orders\/wo_1\/followup$/);
   assert.equal(calls[2].method, 'GET');
   assert.equal(calls[3].body.action, 'dispose');
