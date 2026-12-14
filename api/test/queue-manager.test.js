@@ -92,10 +92,12 @@ test('real snapshot helper preserves active draft and background-session collaps
   const state = {
     activeSessionId: 'a', queuedTurns: [turn('one'), turn('other', 'b')],
     editingQueueItemId: 'one', queueEditDraft: '未提交的输入', queueCollapsed: false,
+    messageModelRecovery: { sessionId: 'a', pause: { queueVersion: 3, interruptedTurnId: 't_current' } },
   };
   const errors = [];
-  const context = actualFunctions(['applyQueueSnapshot'], {
+  const context = actualFunctions(['applyQueueSnapshot', 'currentMessagePause'], {
     state, queueEdit: { sessionId: 'a', itemId: 'one', lost: false },
+    queuePauseVersions: new Map(),
     serverQueue: { lockToken: 'this-window' },
     renderQueueBanner() {}, queueEditError: (message) => errors.push(message),
   });
@@ -109,6 +111,9 @@ test('real snapshot helper preserves active draft and background-session collaps
   assert.equal(context.queueEdit.lost, true);
   assert.match(errors[0], /锁已失效/);
   assert.deepEqual(state.queuedTurns.map((item) => item.id), ['new-other', 'one']);
+  assert.equal(context.currentMessagePause('a').interruptedTurnId, 't_current');
+  context.applyQueueSnapshot(snapshot('a', 4, [], { queuePaused: null }));
+  assert.equal(context.currentMessagePause('a'), null);
 });
 
 test('real enqueue helper retains composer on failure and never clears another session draft', async () => {
@@ -340,9 +345,10 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   };
   const els = { chatTitle: { textContent: '' } };
   let renderCount = 0;
-  const context = actualFunctions(['loadMessages'], {
+  const context = actualFunctions(['loadMessages', 'currentMessagePause'], {
     state,
     els,
+    queuePauseVersions: new Map(),
     async refreshQueue() {},
     computeMessagesRenderSignature: (msgs) => JSON.stringify(msgs.map((m) => m.messageId)),
     api: () => new Promise((resolve) => { resolvers.push(resolve); }),
@@ -390,12 +396,14 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   const rendersAfterNew = renderCount;
   resolvers[0]({
     messages: [{ messageId: 'm-old', role: 'assistant', content: 'stale' }],
+    messageModelRecovery: { queueVersion: 1, canChangeModel: true, failureMessageId: 'm-old', interruptedTurnId: 't_old' },
     session: { sessionId: 's1', title: 'Stale Title' },
   });
   await p1;
   assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
   assert.equal(els.chatTitle.textContent, 'Newer Title');
   assert.equal(renderCount, rendersAfterNew);
+  assert.equal(context.currentMessagePause('s1'), null);
 });
 
 test('real dispatchTurn protects destination session on success and rollback after mid-flight session switch', async () => {
