@@ -36,12 +36,14 @@ const guardrailPaths = new Set([
 const webProbeScripts = new Set([
   'scripts/verify-web-mobile.mjs',
   'scripts/verify-live-turn-timers.mjs',
+  'scripts/verify-experience-ui.mjs',
   'scripts/verify-post-deploy-ux.mjs',
   'scripts/measure-sidebar-layout.mjs',
   'scripts/verify-queue-ui.mjs',
   'scripts/verify-azure-ui.mjs',
   'scripts/verify-embed-mode.mjs',
   'scripts/verify-decision-inbox-ui.mjs',
+  'scripts/verify-super-master-ui.mjs',
 ]);
 const webAndGuardrailPaths = new Set([
   '.github/workflows/ci.yml',

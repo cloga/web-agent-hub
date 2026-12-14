@@ -368,7 +368,7 @@ test('end-to-end API flow: login, host heartbeat, session isolation, turn, and a
       makeReq({
         headers: { authorization: 'Bearer secret-home-token', 'x-hub-host-id': 'home-pc' },
         params: { sessionId },
-        body: { turnId: turnRes.jsonBody.turnId, role: 'assistant', content: '这道题可以用方程来解...' },
+        body: { turnId: turnRes.jsonBody.turnId, role: 'assistant', content: '这道题可以用方程来解...', toolCallCount: 1 },
       }),
     );
     assert.equal(replyRes.status, 201);
@@ -379,6 +379,7 @@ test('end-to-end API flow: login, host heartbeat, session isolation, turn, and a
     assert.equal(listRes.status, 200);
     assert.equal(listRes.jsonBody.messages.length, 2);
     assert.equal(listRes.jsonBody.messages[1].role, 'assistant');
+    assert.equal(listRes.jsonBody.messages[1].toolCallCount, 1);
   } finally {
     process.env = prevEnv;
     resetStoreForTest(null);

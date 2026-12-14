@@ -1,9 +1,162 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+
+test('answer receipt telemetry separates the POST outcome from model execution on both adapters', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cases = [
+    [200, { ok: true }, 'http_acknowledged'],
+    [200, {}, 'confirmation_unknown'],
+    [409, { code: 'ASK_TIMEOUT' }, 'deadline_rejected'],
+    [409, { code: 'ASK_ATTEMPT_CONFLICT' }, 'conflict'],
+    [409, null, 'confirmation_unknown'],
+    [409, 'body_timeout', 'request_timeout'],
+    [502, null, 'http_failure'],
+    [0, null, 'confirmation_unknown'],
+    [-1, null, 'request_timeout'],
+  ];
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    for (const [status, data, expected] of cases) {
+      const requests = [];
+      const logs = [];
+      let executions = 0;
+      const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+        adapterType, hostId: 'source', hubUrl: 'https://example.test', httpTimeoutMs: 100,
+        workspacesMap: {}, workspacesBaseRoot: os.tmpdir(),
+        _seenBoundedAsks: new Map(),
+        _authHeaders: () => ({}),
+        _githubContextForTurn: async () => null,
+        logger: { info: (...args) => logs.push(args), warn: (...args) => logs.push(args) },
+        runner: { runTurn: async () => {
+          executions++;
+          const telemetry = { ttftMs: 15, durationMs: 20, deniedTools: ['private/tool'], customMs: 1 };
+          if (status === 502) throw Object.assign(new Error('private runner error'), { telemetry });
+          return { text: 'Synthetic private answer', telemetry };
+        } },
+        fetchImpl: async (_url, options) => {
+          const body = JSON.parse(options.body);
+          requests.push(body);
+          if (body.kind === 'answer.receipt') return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          if (status === 0) throw new Error('private network error');
+          if (status === -1) return new Promise((_, reject) => {
+            options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+          });
+          return { ok: status === 200, status, json: async () => {
+            if (data === 'body_timeout') return new Promise((_, reject) => {
+              options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+            });
+            if (!data) throw new Error('private invalid response');
+            return data;
+          } };
+        },
+      });
+      const env = { hostId: 'source', payload: {
+        runId: 'synthetic', question: 'Status?', boundedAsk: true, answerReceiptTelemetry: true,
+        deadlineAt: new Date(Date.now() + 60000).toISOString(),
+      } };
+      const pending = bridge._handleSuperMasterAsk(env);
+      if (status === -1 || data === 'body_timeout') {
+        await new Promise(setImmediate);
+        t.mock.timers.tick(100);
+      }
+      await pending;
+      await bridge._handleSuperMasterAsk(env);
+      assert.equal(executions, 1);
+      assert.equal(requests.length, 2);
+      assert.equal(requests[0].status, status === 502 ? 'error' : 'ok');
+      assert.equal(requests[0].telemetry, undefined);
+      const [, { kind, observation }] = requests;
+      assert.equal(kind, 'answer.receipt');
+      assert.equal(observation.result, expected);
+      assert.equal(observation.runnerDurationMs, 20);
+      assert.equal(observation.runnerTtftMs, 15);
+      assert.ok(Number.isInteger(observation.postMs));
+      assert.doesNotMatch(JSON.stringify([requests[1], logs]), /private|customMs|deniedTools|synthetic/i);
+    }
+  }
+});
+
+test('negotiated source runs require a durable claim and report only attested outcomes across delivery loss', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-attempt-ws-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pathHash = createHash('sha256').update(dir).digest('hex');
+  const runtimeId = randomUUID();
+  const claimId = randomUUID();
+  let claims = new Set();
+  const messages = [];
+  let executed = 0;
+  let outcome = 'failed';
+  let loseProof = true;
+  const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+    hostId: 'target', askRuntimeId: runtimeId, logger: { warn() {} },
+    getWorkspaceTree: () => [{ workspaceId: 'ws', path: dir, git: { repo: 'sample/example' } }],
+    _githubContextForTurn: async () => null,
+    _hubApiRequest: async (_method, _url, body) => {
+      messages.push(body);
+      if (body.kind === 'attempt.claim') {
+        if (claims.has(body.attempt.id)) return { ok: false, httpStatus: 409 };
+        claims.add(body.attempt.id);
+        return { ok: true, data: { ok: true, claimId } };
+      }
+      if (body.kind === 'attempt.terminal' && loseProof) {
+        loseProof = false;
+        return { ok: false, httpStatus: 0 };
+      }
+      return { ok: true };
+    },
+    runner: {
+      askAttemptEvidence: true,
+      runTurn: async ({ askLifecycle }) => {
+        executed++;
+        askLifecycle.submitted();
+        askLifecycle.started();
+        askLifecycle.started();
+        if (outcome) askLifecycle.terminal(outcome);
+        throw new Error('Untrusted diagnostic text');
+      },
+    },
+  });
+  const env = {
+    hostId: 'target', payload: {
+      runId: 'run', question: 'Synthetic question', projectRepo: 'sample/example', boundedAsk: true,
+      workspaceId: 'ws', workspacePath: dir, requiredMcp: '', timeoutMs: 2000,
+      attempt: { hostId: 'target', runtimeId, pathHash, id: randomUUID(), workspaceId: 'ws',
+        repo: 'sample/example', toolScope: 'adapter-readonly-v1', requiredMcp: '' },
+    },
+  };
+  await Promise.all([bridge._handleSuperMasterAsk(env), bridge._handleSuperMasterAsk(env)]);
+  assert.equal(executed, 1);
+  const starts = messages.filter((m) => m.kind === 'attempt.started');
+  assert.equal(starts.length, 1);
+  assert.deepEqual(Object.keys(starts[0]).sort(), ['attempt', 'kind']);
+  assert.equal(starts[0].attempt.claimId, claimId);
+  const proofs = messages.filter((m) => m.kind === 'attempt.terminal');
+  assert.equal(proofs.length, 2, 'retry evidence transport, not execution');
+  assert.deepEqual(proofs[0], proofs[1]);
+  assert.equal(proofs[0].attempt.claimId, claimId);
+  const { attempt: _attempt, ...dispatched } = env.payload;
+  assert.equal(proofs[0].attempt.dispatchHash, createHash('sha256').update(JSON.stringify(dispatched)).digest('hex'));
+  assert.equal(proofs[0].outcome, 'failed');
+  assert.doesNotMatch(JSON.stringify(proofs[0]), /Synthetic question|Untrusted diagnostic/);
+  assert.equal(messages.find((m) => m.status === 'error')?.attempt.claimId, claimId);
+
+  messages.length = 0;
+  outcome = '';
+  const next = { ...env, payload: { ...env.payload, attempt: { ...env.payload.attempt, id: randomUUID() } } };
+  await bridge._handleSuperMasterAsk(next);
+  assert.equal(executed, 2);
+  assert.equal(messages.filter((m) => m.kind === 'attempt.terminal').length, 0,
+    'a thrown error after submission does not attest that execution stopped');
+  messages.length = 0;
+  bridge.askRuntimeId = randomUUID();
+  await bridge._handleSuperMasterAsk(next);
+  assert.equal(messages.length, 0, 'a replacement runtime never claims the old runtime’s envelope');
+  assert.equal(executed, 2);
+});
 
 test('ask_agents tool schema exposes projectRepo/workspaceId and forwards them in askAgents', async () => {
   const requests = [];

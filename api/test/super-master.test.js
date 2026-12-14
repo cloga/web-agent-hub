@@ -18,6 +18,7 @@ const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const {
   validateSuperMasterAskPayload,
   summarizeMcpHealth,
+  buildCollabRunSummary,
   buildSuperMasterSystemPrompt,
   auditSuperMasterReplyForNonL3Prompt,
   normalizeSuperMasterAskResult,
@@ -36,11 +37,13 @@ const {
   handleSuperMasterPolicyGet,
   handleSuperMasterPolicyPut,
   handleSuperMasterAsk,
+  handleSuperMasterAskTelemetry,
   handleSuperMasterRunReply,
   handleSuperMasterRunGet,
 } = require('../src/functions/superMaster');
 const {
   handleCreateSession,
+  handleListSessions,
   handleUpdateSession,
   handleSubmitTurn,
   handleAppendMessage,
@@ -121,6 +124,30 @@ test('superMaster pure helpers: validates readonly, cross-domain, and sensitive 
   const sysPrompt = buildSuperMasterSystemPrompt({ displayName: 'Master' });
   assert.match(sysPrompt, /Super Master/);
   assert.match(sysPrompt, /严禁/);
+});
+
+test('MCP source diagnostics do not promote missing inventory, legacy flags or reply prose to actionable states', () => {
+  const claimed = normalizeSuperMasterAskResult({
+    status: 'failed', preflightFailure: 'readonly_unsupported', mcpStatus: 'auth_required',
+    error: 'sign-in required; server disabled',
+  }, { hostId: 'legacy' });
+  const run = buildCollabRunSummary({
+    requiredMcp: 'synthetic-service',
+    results: [
+      claimed,
+      { hostId: 'unknown', status: 'mcp_unavailable', mcpStatus: 'not_configured' },
+      { hostId: 'legacy-disabled', status: 'mcp_unavailable', mcpStatus: 'disabled', error: 'server disabled' },
+      { hostId: 'connecting', status: 'mcp_unavailable', mcpStatus: 'connecting' },
+      { hostId: 'unsupported', status: 'failed', preflightFailure: 'readonly_unsupported' },
+    ],
+  });
+  assert.deepEqual(run.results.map((r) => r.failureReason), [
+    'unknown', 'mcp_inventory_unknown', 'mcp_disabled_unverified', 'mcp_connecting', 'readonly_unsupported',
+  ]);
+  for (const receipts of [run.results, run.unavailableSources]) {
+    assert.match(receipts.find((r) => r.hostId === 'legacy-disabled').error, /尚无法确认已禁用/);
+    assert.match(receipts.find((r) => r.hostId === 'legacy').error, /未记录可核验/);
+  }
 });
 
 test('ask timeout clamps to the gateway-safe budget and malformed receipts never become successful answers', () => {
@@ -654,12 +681,18 @@ test('supervisor telemetry survives heartbeat and directory allowlists without l
 });
 
 test('directory and ask preflight share SDK and scoped-tool capability evidence', async (t) => {
-  const { store, cookie, ask } = await createAskFixture(t, ['no-sdk', 'unscoped-dsh', 'recent-failure']);
+  const { store, cookie, ask } = await createAskFixture(t, ['no-sdk', 'missing-sdk', 'sdk-capability', 'unscoped-dsh', 'recent-failure']);
   const missing = await handleHostHeartbeat(makeReq({
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'no-sdk' },
     body: { controlPlane: { sdkAvailable: false, readonlyCapable: false, scopedTools: false } },
   }));
   assert.equal(missing.jsonBody.host.controlPlane.sdkAvailable, false);
+  const statusOnly = await handleHostHeartbeat(makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'missing-sdk' },
+    body: { controlPlane: { sdkStatus: 'not-installed' } },
+  }));
+  assert.deepEqual(statusOnly.jsonBody.host.controlPlane, { sdkStatus: 'not-installed' });
+  await store.upsertHost({ hostId: 'sdk-capability', capabilities: { sdkAvailable: false } });
   await store.saveAgentNode({ ...await store.getAgentNode('unscoped-dsh'), adapterType: 'dsh' });
   const failed = await store.createSession({
     sessionId: 'previous-verifier', hostId: 'recent-failure', memberId: 'owner',
@@ -675,11 +708,13 @@ test('directory and ask preflight share SDK and scoped-tool capability evidence'
     if (agent.hostId !== 'unscoped-dsh') assert.equal(agent.sdkAvailable, false);
   }
   t.mock.method(globalThis, 'fetch', async () => assert.fail('Incompatible targets must not dispatch'));
-  const result = await ask({ async: true });
+  const result = await ask({ async: true, requiredMcp: 'synthetic-service' });
   assert.equal(result.jsonBody.pending, false);
   for (const receipt of result.jsonBody.run.results) {
     assert.equal(receipt.status, 'failed');
-    assert.match(receipt.error, /只读|SDK|scoped/);
+    const explicit = ['no-sdk', 'missing-sdk', 'sdk-capability'].includes(receipt.hostId);
+    assert.equal(receipt.failureReason, explicit ? 'readonly_unsupported' : 'unknown', receipt.hostId);
+    assert.match(receipt.error, explicit ? /只读|SDK|scoped/ : /未记录可核验/);
   }
 });
 
@@ -1385,6 +1420,218 @@ async function createAskFixture(t, targets) {
   return { store, cookie, session, ask, reply };
 }
 
+test('source attempts bind the exact target and accept only claimed, host-confirmed terminal evidence', async (t) => {
+  const { store, cookie, session, ask, reply } = await createAskFixture(t, ['sm', 'worker', 'legacy']);
+  const runtimeId = 'c41b5dd6-70b1-42ba-8e88-9abc5b334591';
+  const otherRuntime = '7bfd6671-d0d4-4804-af93-15e770fa8b05';
+  const path = '/fixtures/synthetic-workspace';
+  for (const hostId of ['worker', 'legacy']) {
+    const heartbeat = await handleHostHeartbeat(makeReq({
+      headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
+      body: { adapterType: 'copilot-cli',
+        startedAt: new Date().toISOString(),
+        ...(hostId === 'worker' ? { askRuntimeId: runtimeId } : {}),
+        workspaceTree: [{ workspaceId: 'ws', path, git: { repo: 'sample/example' } }] },
+    }));
+    assert.equal(heartbeat.status, 200);
+  }
+  const deliveries = new Map();
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const event = JSON.parse(init.body);
+    if (['super_master.ask', 'super_master.ask_bound'].includes(event.type)) deliveries.set(event.hostId, event);
+    return { ok: true, status: 202 };
+  });
+  const res = await ask({ targets: ['legacy', 'worker'], async: true, overallTimeoutMs: 75000, projectRepo: 'sample/example',
+    workspaceId: 'ws', question: 'Synthetic question does not belong in the snapshot',
+    askRuntimeId: otherRuntime, sourceAttempts: [{ hostId: 'sm' }] });
+  assert.equal(res.status, 200);
+  const { runId } = res.jsonBody;
+  const initial = await store.getSuperMasterRun(runId);
+  const [{ hostId, workspaceId, repo, requiredMcp, ...attempt }] = initial.sourceAttempts;
+  assert.equal(initial.sourceAttempts.length, 1);
+  assert.deepEqual({ hostId, workspaceId, repo, requiredMcp }, {
+    hostId: 'worker', workspaceId: 'ws', repo: 'sample/example', requiredMcp: '',
+  });
+  assert.equal(attempt.runtimeId, runtimeId);
+  assert.equal(deliveries.get('worker').type, 'super_master.ask_bound');
+  assert.equal(deliveries.get('worker').payload.attempt.id, attempt.id);
+  assert.equal(deliveries.get('legacy').type, 'super_master.ask');
+  assert.equal(deliveries.get('legacy').payload.attempt, undefined);
+  assert.equal(initial.superMasterSessionId, session.sessionId);
+  assert.notEqual(session.hostId, hostId);
+  assert.doesNotMatch(JSON.stringify(initial.sourceAttempts), /Synthetic question|synthetic-workspace/i);
+  assert.doesNotMatch(JSON.stringify(res.jsonBody), /sourceAttempts|pathHash|askRuntimeId|c41b5dd6/);
+
+  const { attempt: _binding, ...dispatchPayload } = deliveries.get('worker').payload;
+  const digest = (payload) => require('node:crypto').createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  const binding = { id: attempt.id, runtimeId, dispatchHash: digest(dispatchPayload) };
+  assert.equal(binding.dispatchHash, attempt.dispatchHash);
+  const claim = { kind: 'attempt.claim', attempt: binding, resolvedPathHash: 'a'.repeat(64) };
+  const terminal = { kind: 'attempt.terminal', attempt: binding, outcome: 'cancelled' };
+  assert.equal((await reply(runId, 'worker', terminal)).status, 409);
+  assert.equal((await reply(runId, 'legacy', claim)).status, 409);
+  assert.equal((await reply(runId, 'sm', claim)).status, 403);
+  assert.equal((await reply(runId, 'worker', { ...claim, attempt: { ...binding, runtimeId: otherRuntime } })).status, 409);
+  const changed = digest({ ...dispatchPayload, prompt: 'Other question', allowWrite: true });
+  assert.equal((await reply(runId, 'worker', { ...claim, attempt: { ...binding, dispatchHash: changed } })).status, 409);
+  assert.equal((await reply(runId, 'worker', { status: 'failed', error: 'login required' })).status, 409);
+
+  await store.upsertHost({ hostId: 'worker', askRuntimeId: otherRuntime });
+  assert.equal((await reply(runId, 'worker', claim)).status, 409, 'an earlier runtime cannot claim on another runtime’s heartbeat');
+  await store.upsertHost({ hostId: 'worker', askRuntimeId: runtimeId });
+  const host = store.hosts.get('worker');
+  const workspaceTree = host.workspaceTree;
+  await store.upsertHost({ hostId: 'worker', workspaceTree: [] });
+  assert.equal((await reply(runId, 'worker', claim)).status, 409, 'a removed workspace does not fall back');
+  await store.upsertHost({ hostId: 'worker', workspaceTree });
+  const claims = await Promise.all([reply(runId, 'worker', claim), reply(runId, 'worker', claim)]);
+  assert.deepEqual(claims.map((r) => r.status).sort(), [200, 409]);
+  const { claimId } = claims.find((r) => r.status === 200).jsonBody;
+  const bound = { ...binding, claimId };
+  const successful = await reply(runId, 'legacy', { status: 'ok', answer: 'First source retained' });
+  assert.equal(successful.status, 200);
+  const noProof = await store.mutateSuperMasterRun(runId, (run) => ({
+    ...run, deadlineAt: new Date(Date.now() - 1).toISOString(),
+    results: run.results.map((r) => r.hostId === 'worker' ? { ...r, status: 'timeout' } : r),
+  }));
+  assert.equal(noProof.sourceAttempts[0].terminal, undefined);
+  assert.equal((await reply(runId, 'worker', { status: 'ok', attempt: bound, answer: 'Late answer' })).status, 409);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: { ...bound, claimId: otherRuntime } })).status, 409);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: bound })).status, 200);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: bound })).status, 200);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: bound, outcome: 'failed' })).status, 409);
+  assert.equal((await reply(runId, 'worker', { kind: 'attempt.recovered', attempt: bound })).status, 400);
+  const final = await store.getSuperMasterRun(runId);
+  assert.equal(final.sourceAttempts[0].terminal.outcome, 'cancelled');
+  assert.equal(final.results.find((r) => r.hostId === 'worker').status, 'timeout');
+  assert.equal(final.results.find((r) => r.hostId === 'legacy').answer, 'First source retained');
+});
+
+const SOURCE_RUNTIME = '9ca78777-389d-4c8f-9f96-24bd914dd64f';
+const REPLACEMENT_RUNTIME = '9cb1a38f-bff5-4809-a27f-66a579223ba4';
+const sourceWorkspace = { workspaceId: 'ws', path: '/fixtures/workspace', git: { repo: 'sample/example' } };
+const sourceHeartbeat = (startedAt, askRuntimeId, workspaceTree = [sourceWorkspace]) => handleHostHeartbeat(makeReq({
+  headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
+  body: { adapterType: 'copilot-cli', startedAt, askRuntimeId, workspaceTree },
+}));
+
+async function sourceAttemptForTest(ask, store) {
+  const res = await ask({ targets: ['worker'], async: true, projectRepo: 'sample/example', workspaceId: 'ws' });
+  assert.equal(res.status, 200);
+  const { runId } = res.jsonBody;
+  const [{ id, runtimeId, dispatchHash }] = (await store.getSuperMasterRun(runId)).sourceAttempts;
+  const claim = { kind: 'attempt.claim', attempt: { id, runtimeId, dispatchHash }, resolvedPathHash: 'a'.repeat(64) };
+  return { runId, claim };
+}
+
+test('bound source claims reject changed member role or workspace identity before submission', async (t) => {
+  const { store, ask, reply } = await createAskFixture(t, ['sm', 'worker']);
+  const setMember = (role, workspaceKey) => {
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role, workspaceKey, allowedHosts: ['*'] }]);
+  };
+  setMember('owner', 'owner');
+  await sourceHeartbeat(new Date().toISOString(), SOURCE_RUNTIME);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  const { runId, claim } = await sourceAttemptForTest(ask, store);
+  setMember('family', 'owner');
+  assert.equal((await reply(runId, 'worker', claim)).status, 409);
+  setMember('owner', 'other');
+  assert.equal((await reply(runId, 'worker', claim)).status, 409);
+  assert.equal((await store.getSuperMasterRun(runId)).sourceAttempts[0].claimId, undefined);
+  setMember('owner', 'owner');
+  assert.equal((await reply(runId, 'worker', claim)).status, 200);
+});
+
+test('delayed heartbeats cannot replace the bound runtime after handoff or rollback', async (t) => {
+  const { store, ask } = await createAskFixture(t, ['sm', 'worker']);
+  const start = Date.now() - 3000;
+  const at = (delta) => new Date(start + delta).toISOString();
+  assert.equal((await sourceHeartbeat(at(0), SOURCE_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(1000), REPLACEMENT_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(0), SOURCE_RUNTIME, [])).status, 409);
+  assert.equal((await sourceHeartbeat(at(0), undefined, [])).status, 409);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  const { claim } = await sourceAttemptForTest(ask, store);
+  assert.equal(claim.attempt.runtimeId, REPLACEMENT_RUNTIME);
+  assert.equal((await sourceHeartbeat(at(2000), undefined)).status, 200);
+  assert.equal((await sourceHeartbeat(at(0), undefined, [])).status, 409);
+  assert.equal((await sourceHeartbeat(at(1000), REPLACEMENT_RUNTIME)).status, 409);
+  assert.ok(!(await store.listHosts()).find((h) => h.hostId === 'worker').askRuntimeId);
+});
+
+test('a clock-skewed replacement can take over an expired source runtime without reviving the predecessor', async (t) => {
+  const { store } = await createAskFixture(t, ['sm', 'worker']);
+  const start = Date.now() - 3000;
+  const at = (delta) => new Date(start + delta).toISOString();
+  assert.equal((await sourceHeartbeat(at(1000), SOURCE_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(0), REPLACEMENT_RUNTIME)).status, 409);
+  store.hosts.get('worker').lastSeenAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  assert.equal((await sourceHeartbeat(at(0), REPLACEMENT_RUNTIME)).status, 200);
+  assert.equal((await sourceHeartbeat(at(1000), SOURCE_RUNTIME, [])).status, 409);
+  assert.equal((await sourceHeartbeat(at(0), REPLACEMENT_RUNTIME)).status, 200);
+});
+
+test('Azure heartbeat retry rechecks the runtime fence after losing the storage ETag', async () => {
+  const first = { hostId: 'worker', startedAt: new Date(Date.now() - 1000).toISOString(), askRuntimeId: SOURCE_RUNTIME };
+  const replacement = { ...first, startedAt: new Date().toISOString(), askRuntimeId: REPLACEMENT_RUNTIME };
+  let latest = first;
+  let writes = 0;
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    hostsTable: {
+      async getEntity() { return { payloadJson: JSON.stringify(latest), etag: latest.askRuntimeId }; },
+      async createEntity() { assert.fail('Heartbeat must not create an existing host'); },
+      async updateEntity(_entity, _mode, { etag }) {
+        assert.equal(++writes, 1, 'a retried stale heartbeat cannot replace the new runtime');
+        assert.equal(etag, first.askRuntimeId);
+        latest = replacement;
+        throw { statusCode: 412 };
+      },
+    },
+  });
+  assert.equal(await store.upsertHost(first), null);
+  assert.equal(writes, 1);
+});
+
+test('terminal evidence and a successful source reply stay consistent in either arrival order', async (t) => {
+  const { store, ask, reply } = await createAskFixture(t, ['sm', 'worker']);
+  await sourceHeartbeat(new Date().toISOString(), SOURCE_RUNTIME);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  for (const proofOrder of ['before', 'during', 'after']) {
+    const { runId, claim } = await sourceAttemptForTest(ask, store);
+    const grant = await reply(runId, 'worker', claim);
+    assert.equal(grant.status, 200);
+    const attempt = { ...claim.attempt, claimId: grant.jsonBody.claimId };
+    const proof = () => reply(runId, 'worker', { kind: 'attempt.terminal', attempt, outcome: 'not_started' });
+    const success = () => reply(runId, 'worker', { status: 'ok', attempt, answer: 'Synthetic answer' });
+    if (proofOrder === 'during') {
+      let staged = false;
+      const mutate = store.mutateSuperMasterRun.bind(store);
+      const mock = t.mock.method(store, 'mutateSuperMasterRun', async (...args) => {
+        const updated = await mutate(...args);
+        if (!staged && updated.results[0].pendingReply?.receipt?.status === 'ok') {
+          staged = true;
+          assert.equal((await proof()).status, 200);
+        }
+        return updated;
+      });
+      assert.equal((await success()).status, 409);
+      assert.equal(staged, true);
+      mock.mock.restore();
+    } else {
+      assert.equal((await (proofOrder === 'before' ? proof : success)()).status, 200);
+      assert.equal((await (proofOrder === 'before' ? success : proof)()).status, 409);
+    }
+    if (proofOrder !== 'after') {
+      assert.equal((await reply(runId, 'worker', { status: 'failed', attempt, error: 'Not submitted' })).status, 200);
+    } else {
+      assert.equal((await reply(runId, 'worker', { kind: 'attempt.terminal', attempt, outcome: 'completed' })).status, 200);
+    }
+    const saved = await store.getSuperMasterRun(runId);
+    assert.equal(saved.results[0].status, proofOrder === 'after' ? 'ok' : 'failed');
+  }
+});
+
 test('async ask budgets are opt-in, bounded and accept both timeout aliases', () => {
   const base = { targets: ['worker'], question: 'Status?' };
   for (const [extra, expected] of [
@@ -1403,6 +1650,408 @@ test('async ask budgets are opt-in, bounded and accept both timeout aliases', ()
     assert.equal(result.timeoutMs, 25000);
     assert.equal(result.async, undefined);
   }
+});
+
+test('bounded ask distinguishes unsupported versions from missing runtime or version evidence', async (t) => {
+  const { store, ask } = await createAskFixture(t, ['sm', 'old', 'missing-runtime', 'missing-version']);
+  const startedAt = new Date().toISOString();
+  for (const [hostId, version, askRuntimeId] of [
+    ['old', '0.2.81', SOURCE_RUNTIME],
+    ['missing-runtime', '0.9.0', undefined],
+    ['missing-version', undefined, SOURCE_RUNTIME],
+  ]) {
+    await store.upsertHost({ hostId, version, askRuntimeId, startedAt, workspaceTree: [sourceWorkspace] });
+  }
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    assert.doesNotMatch(JSON.parse(init.body).type, /^super_master\.ask/);
+    return { ok: true, status: 202 };
+  });
+  const result = await ask({
+    targets: ['old', 'missing-runtime', 'missing-version'],
+    async: true, waitMode: 'background', projectRepo: 'sample/example',
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(Object.fromEntries(result.jsonBody.run.results.map((source) => [
+    source.hostId, [source.status, source.preflightFailure],
+  ])), {
+    old: ['failed', 'bounded_version_unsupported'],
+    'missing-runtime': ['failed', undefined],
+    'missing-version': ['failed', undefined],
+  });
+  assert.equal(buildCollabRunSummary({ askWaitMode: 'background', results: [
+    { hostId: 'legacy', status: 'failed', preflightFailure: 'bounded_unsupported' },
+  ] }).results[0].preflightFailure, undefined, 'legacy rows do not establish why preflight failed');
+});
+
+test('bounded ask returns the fast source at 25 seconds and keeps the original attempt fenced', async (t) => {
+  const { store, cookie, session, reply } = await createAskFixture(t, ['sm', 'fast', 'slow']);
+  const crypto = require('node:crypto');
+  const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+  const dispatched = [];
+  for (const [hostId, adapterType] of [['fast', 'dsh'], ['slow', 'copilot-cli']]) {
+    await store.upsertHost({ hostId, adapterType, askRuntimeId: crypto.randomUUID(),
+      version: '0.9.0',
+      startedAt: new Date().toISOString(), workspaceTree: [sourceWorkspace] });
+  }
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const event = JSON.parse(options.body);
+    if (event.type === 'super_master.ask_bound') dispatched.push(event);
+    return { ok: true, status: 202 };
+  });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const original = (await store.listMessages(session.sessionId, 10))[0].messageId;
+  const next = (await store.appendMessage(session.sessionId, { role: 'user', content: 'Next', memberId: 'owner' })).messageId;
+  let losePost = false;
+  const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+    _hubApiRequest: async (method, path, body) => {
+      const url = new URL(path, 'https://hub.example.test');
+      const req = makeReq({ url: url.href, body, headers: { cookie },
+        params: { runId: url.pathname.split('/').at(-1) } });
+      const { status, jsonBody } = await (method === 'POST' ? handleSuperMasterAsk(req, console, true) : handleSuperMasterRunGet(req));
+      if (method === 'POST' && losePost) return { ok: false, httpStatus: 0 };
+      return { ok: status < 400, httpStatus: status, code: jsonBody.code, data: jsonBody };
+    },
+  });
+  const scope = { superMasterSessionId: session.sessionId, sourceMessageId: original,
+    targets: ['fast', 'slow'], question: 'Synthetic status', projectRepo: 'sample/example', timeoutMs: 65000 };
+  const started = Date.now();
+  const waiting = bridge.buildSuperMasterToolSpecs({ sessionId: session.sessionId, sourceMessageId: original })
+    .find((tool) => tool.name === 'ask_agents').execute(scope);
+  await new Promise(setImmediate);
+  assert.equal(dispatched.length, 2);
+  const { runId } = dispatched[0].payload;
+  losePost = true;
+  const lostReplay = await bridge.askAgents({ ...scope, targets: ['slow', 'fast'], projectRepo: 'https://github.com/sample/example.git' });
+  assert.equal(lostReplay.receiptRunId, runId);
+  losePost = false;
+  const claim = async (event) => {
+    const { attempt, ...payload } = event.payload;
+    const binding = { id: attempt.id, runtimeId: attempt.runtimeId,
+      dispatchHash: crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex') };
+    const out = await reply(runId, event.hostId, { kind: 'attempt.claim', attempt: binding, resolvedPathHash: 'a'.repeat(64) });
+    assert.equal(out.status, 200);
+    return { ...binding, claimId: out.jsonBody.claimId };
+  };
+  const fast = await claim(dispatched.find((e) => e.hostId === 'fast'));
+  const slow = await claim(dispatched.find((e) => e.hostId === 'slow'));
+  assert.equal((await reply(runId, 'fast', {
+    kind: 'answer.receipt', observation: { result: 'request_timeout' },
+  })).status, 409, 'a bound source cannot report without the original witness');
+  assert.equal((await reply(runId, 'slow', { kind: 'attempt.started', attempt: slow })).status, 200);
+  for (let i = 0; i < 25; i++) {
+    t.mock.timers.tick(1000);
+    if (i === 20) {
+      const mutate = store.mutateSuperMasterRun.bind(store);
+      let observedWhileStaging = false;
+      const hook = t.mock.method(store, 'mutateSuperMasterRun', async (...args) => {
+        const record = await mutate(...args);
+        if (!observedWhileStaging && record.results[0].pendingReply?.receipt) {
+          observedWhileStaging = true;
+          assert.equal((await reply(runId, 'fast', { kind: 'answer.receipt', attempt: fast,
+            observation: { result: 'request_timeout', postMs: 2 } })).status, 200);
+        }
+        return record;
+      });
+      assert.equal((await reply(runId, 'fast', { attempt: fast, answer: 'Fast evidence' })).status, 200);
+      assert.equal(observedWhileStaging, true);
+      hook.mock.restore();
+      assert.equal((await store.getSuperMasterRun(runId)).results[0].answerDelivery.result, 'request_timeout');
+    }
+    await new Promise(setImmediate);
+  }
+  const partial = await waiting;
+  assert.equal(Date.now() - started, 25000);
+  assert.equal(partial.run.results.find((r) => r.hostId === 'fast').answer, 'Fast evidence');
+  assert.equal(partial.run.results.find((r) => r.hostId === 'slow').executionState, 'still_running');
+  assert.equal(partial.waitOutcome, 'handoff_confirmed');
+  const sameMessage = bridge.askAgents({ ...scope, waitMode: 'background' });
+  assert.equal((await sameMessage).runId, runId);
+  await store.upsertHost({ hostId: 'fast', workspaceTree: [] });
+  const revoked = await bridge.askAgents({ ...scope, receiptRunId: runId });
+  assert.equal(revoked.httpStatus, 403);
+  assert.equal(revoked.run, undefined);
+  const revokedReplay = await bridge.askAgents({ ...scope, waitMode: 'background' });
+  assert.equal(revokedReplay.httpStatus, 403);
+  assert.equal(revokedReplay.run, undefined);
+  await store.upsertHost({ hostId: 'fast', workspaceTree: [sourceWorkspace] });
+  const duplicate = await bridge.askAgents({ ...scope, targets: ['slow'], sourceMessageId: next, waitMode: 'background' });
+  assert.equal(duplicate.code, 'ASK_SCOPE_UNRESOLVED');
+  assert.deepEqual(duplicate.relatedRunIds, [runId]);
+  assert.equal(dispatched.length, 2);
+  const nextTool = bridge.buildSuperMasterToolSpecs({ sessionId: session.sessionId, sourceMessageId: next })
+    .find((tool) => tool.name === 'ask_agents');
+  assert.equal((await nextTool.execute({ receiptRunId: runId })).run.results[1].executionState, 'still_running');
+  const wrongSession = await bridge.askAgents({ ...scope, superMasterSessionId: 'other', receiptRunId: runId });
+  assert.equal(wrongSession.code, 'ASK_RUN_SCOPE_MISMATCH');
+  t.mock.timers.tick(40000);
+  assert.equal((await reply(runId, 'slow', { attempt: slow, answer: 'Late sensitive answer' })).status, 409);
+  assert.equal((await reply(runId, 'slow', { kind: 'attempt.terminal', attempt: slow, outcome: 'completed' })).status, 200);
+  const settled = await bridge.askAgents({ ...scope, sourceMessageId: next, receiptRunId: runId });
+  const source = settled.run.results.find((r) => r.hostId === 'slow');
+  assert.equal(source.status, 'timeout');
+  assert.equal(source.executionState, 'confirmed_stopped');
+  assert.equal(source.stages.reply, 'late');
+  assert.equal(source.stages.firstReplyMs, 65000);
+  assert.deepEqual(settled.run.statusCounts, { ok: 1, pending: 0, timeout: 1, offline: 0, mcp_unavailable: 0, forbidden: 0, failed: 0 });
+  assert.doesNotMatch(JSON.stringify(settled), /Late sensitive answer|dispatchHash|claimId|overall query deadline exceeded/);
+  t.mock.timers.tick(1000);
+  assert.equal((await reply(runId, 'slow', { attempt: slow, answer: 'Replay' })).status, 409);
+  assert.equal((await nextTool.execute({ receiptRunId: runId })).run.results[1].stages.firstReplyMs, 65000);
+});
+
+test('bounded ask storage atomically fences overlapping Azure reservations and releases only resolved sources', async () => {
+  const store = Object.create(AzureStorageStore.prototype);
+  store._ensureInit = async () => {};
+  const entities = new Map();
+  let version = 0;
+  const fail = (statusCode) => Object.assign(new Error('Synthetic conflict'), { statusCode });
+  store.sessionsTable = {
+    async getEntity(partitionKey, rowKey) {
+      assert.equal(partitionKey, 'smr');
+      if (!entities.has(rowKey)) throw fail(404);
+      return structuredClone(entities.get(rowKey));
+    },
+    async submitTransaction(actions) {
+      for (const [kind, entity, , condition] of actions) {
+        assert.equal(entity.partitionKey, 'smr');
+        const current = entities.get(entity.rowKey);
+        if (kind === 'create' && current) throw fail(409);
+        if (kind === 'update' && condition?.etag !== current?.etag) throw fail(412);
+      }
+      for (const [, entity] of actions) entities.set(entity.rowKey, { ...entity, etag: String(++version) });
+    },
+  };
+  const ask = (runId, sourceMessageId) => ({
+    runId, superMasterSessionId: 'sm', sourceMessageId, askWaitMode: 'fast',
+    deadlineAt: new Date(Date.now() - 1).toISOString(),
+    results: [{ hostId: 'source', status: 'pending' }],
+  });
+  const scopes = [{ hostId: 'source', key: 'scope_fixture' }];
+  const original = ask('smr_a', 'message_a');
+  const later = ask('smr_b', 'message_b');
+  const [first, collision] = await Promise.all([
+    store.reserveSuperMasterAsk(original, scopes), store.reserveSuperMasterAsk(later, scopes),
+  ]);
+  assert.equal(first.created.runId, 'smr_a');
+  assert.deepEqual(collision.blocked, ['smr_a']);
+  assert.equal((await store.reserveSuperMasterAsk(original, scopes)).existing.sourceMessageId, 'message_a');
+  const row = entities.get('smr_a');
+  row.payloadJson = JSON.stringify({ ...original,
+    results: [{ hostId: 'source', status: 'timeout' }],
+    sourceAttempts: [{ hostId: 'source', terminal: { outcome: 'cancelled' } }],
+  });
+  assert.equal((await store.reserveSuperMasterAsk(later, scopes)).created.runId, 'smr_b');
+  assert.equal((await store.reserveSuperMasterAsk(original, scopes)).existing.runId, 'smr_a');
+});
+
+test('bounded ask telemetry is read-only and counts all authorized selected targets, including missing observations', async (t) => {
+  const { store, ask, cookie, reply } = await createAskFixture(t, ['fast', 'silent', 'other']);
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', role: 'owner' }, { memberId: 'other', role: 'family', allowedHosts: ['*'] },
+  ]);
+  for (const hostId of ['fast', 'silent']) await store.upsertHost({ hostId, version: '0.9.0' });
+  const dispatches = [];
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    dispatches.push(JSON.parse(opts.body));
+    return { ok: true, status: 202 };
+  });
+  t.mock.timers.enable({ apis: ['Date'] });
+  const { jsonBody: { runId } } = await ask({ targets: ['fast', 'silent'], async: true, waitMode: 'fast', timeoutMs: 65000 });
+  assert.equal(dispatches[0].payload.answerReceiptTelemetry, true);
+  const post = (hostId, observation) => reply(runId, hostId, { kind: 'answer.receipt', observation });
+  assert.equal((await post('other', { result: 'http_acknowledged' })).status, 403);
+  assert.equal((await post('fast', { result: 'private diagnostic' })).status, 400);
+  assert.equal((await reply(runId, 'fast', { answer: 'Private answer', deadlineBound: true })).status, 200);
+  const observation = { result: 'request_timeout', postMs: 8, runnerDurationMs: 10, runnerTtftMs: -1,
+    detail: 'Private diagnostic', arbitraryMs: 5 };
+  assert.equal((await post('fast', observation)).status, 200);
+  assert.equal((await post('fast', { result: 'http_acknowledged' })).status, 409);
+  const prior = await store.getSuperMasterRun(runId);
+  assert.doesNotMatch(JSON.stringify(prior), /Private diagnostic|arbitraryMs|runnerTtftMs/);
+  const later = `smr_${'b'.repeat(60)}`;
+  await store.saveSuperMasterRun({ ...prior, runId: later, answerReceiptTelemetry: undefined,
+    results: [{ hostId: 'silent', status: 'pending' }] });
+  assert.equal((await reply(later, 'silent', { kind: 'answer.receipt', observation })).status, 409);
+  const foreign = `smr_${'c'.repeat(60)}`;
+  await store.saveSuperMasterRun({ ...prior, runId: foreign, memberId: 'other' });
+  const origin = await store.getSession(prior.superMasterSessionId);
+  const azure = Object.create(AzureStorageStore.prototype);
+  const provisioning = t.mock.fn(async () => {});
+  azure.sessionsTable = {
+    createTable: provisioning,
+    async getEntity(partitionKey, key) {
+      if (partitionKey === 'session' && key === origin.sessionId) return { payloadJson: JSON.stringify(origin) };
+      const record = partitionKey === 'smr' ? store.superMasterRuns.get(key) : null;
+      if (record) return { payloadJson: JSON.stringify(record), timestamp: record.updatedAt };
+      throw Object.assign(new Error('Missing'), { statusCode: 404 });
+    },
+  };
+  azure.authTable = { createTable: provisioning, async getEntity(_partitionKey, key) {
+    return { payloadJson: JSON.stringify(store.agentNodes.get(key)) };
+  } };
+  azure.hostsTable = { createTable: provisioning };
+  azure.messagesTable = { createTable: provisioning };
+  azure.blobContainer = { createIfNotExists: provisioning };
+  for (const method of ['getSuperMasterRun', 'getSession', 'getAgentNode']) {
+    t.mock.method(store, method, azure[method].bind(azure));
+  }
+  const read = (ids, memberCookie = cookie) => handleSuperMasterAskTelemetry(makeReq({
+    headers: { cookie: memberCookie },
+    url: `http://localhost/api/super-master/ask-telemetry?${new URLSearchParams(ids.map((id) => ['runId', id]))}`,
+  }));
+  for (const method of ['listSuperMasterRuns', 'listHosts', 'listAgentNodes', 'mutateSuperMasterRun', 'appendMessage']) {
+    t.mock.method(store, method, async () => assert.fail(`Unexpected ${method}`));
+  }
+  const before = dispatches.length;
+  const stats = await read([runId, later, runId]);
+  assert.equal(stats.status, 200);
+  assert.deepEqual(stats.jsonBody.population, { kind: 'selected_bounded_runs', runs: 2, sources: 3, receiptEnabledSources: 2 });
+  assert.equal(stats.jsonBody.status.ok, 1);
+  assert.equal(stats.jsonBody.status.pending, 2);
+  assert.equal(stats.jsonBody.serverReply.stored, 1);
+  assert.equal(stats.jsonBody.clientReceipt.request_timeout, 1,
+    'client uncertainty does not erase a server-confirmed store');
+  assert.equal(stats.jsonBody.clientReceipt.unknown, 2);
+  assert.deepEqual(stats.jsonBody.timing.runnerDurationMs, { observed: 1, meanMs: 10, maxMs: 10 });
+  assert.equal(stats.jsonBody.timing.runnerTtftMs.observed, 0);
+  assert.doesNotMatch(JSON.stringify(stats.jsonBody), /Private|fast|silent|other|sess_sm|smr_/);
+  assert.equal((await read([runId], makeAuthCookie('other'))).status, 404);
+  assert.equal((await read([runId, foreign])).status, 404);
+  assert.equal((await read(Array.from({ length: 9 }, () => runId))).status, 400);
+  origin.isSuperMaster = false;
+  assert.equal((await read([runId])).status, 404);
+  assert.equal(provisioning.mock.callCount(), 0);
+  assert.equal(dispatches.length, before);
+});
+
+test('bounded ask stable polling performs no Azure writes and recovers final notification without rewriting the run', async (t) => {
+  const hosts = ['fast', 'second', 'slow'];
+  const { store, ask, cookie, reply, session } = await createAskFixture(t, hosts);
+  for (const hostId of hosts) await store.upsertHost({ hostId, version: '0.9.0' });
+  let cardPushes = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    if (JSON.parse(opts.body).type === 'super_master.run') cardPushes++;
+    return { ok: true, status: 202 };
+  });
+  t.mock.timers.enable({ apis: ['Date'] });
+  const { jsonBody: { runId } } = await ask({ async: true, waitMode: 'fast', timeoutMs: 65000 });
+  const azure = Object.create(AzureStorageStore.prototype);
+  azure._ensureInit = async () => {};
+  let row = { payloadJson: JSON.stringify(await store.getSuperMasterRun(runId)), etag: '0' };
+  let writes = 0;
+  let conflicts = 0;
+  let lateObservationCommit = false;
+  azure.sessionsTable = {
+    async getEntity(partitionKey, key) {
+      assert.deepEqual([partitionKey, key], ['smr', runId]);
+      return { ...row };
+    },
+    async updateEntity(entity, mode, { etag }) {
+      assert.equal(mode, 'Replace');
+      if (row.etag !== etag) {
+        conflicts++;
+        throw Object.assign(new Error('Synthetic conflict'), { statusCode: 412 });
+      }
+      if (lateObservationCommit) t.mock.timers.tick(2);
+      row = { ...entity, etag: String(++writes), timestamp: new Date().toISOString() };
+    },
+  };
+  t.mock.method(store, 'getSuperMasterRun', azure.getSuperMasterRun.bind(azure));
+  t.mock.method(store, 'mutateSuperMasterRun', azure.mutateSuperMasterRun.bind(azure));
+  const poll = () => handleSuperMasterRunGet(makeReq({ headers: { cookie }, params: { runId } }));
+  for (let i = 0; i < 12; i++) {
+    t.mock.timers.tick(1000);
+    assert.equal((await poll()).jsonBody.pending, true);
+  }
+  assert.equal(writes, 0);
+  const [ack, second, p1, p2] = await Promise.all([
+    reply(runId, 'fast', { answer: 'Accepted' }), reply(runId, 'second', { answer: 'Also accepted' }), poll(), poll(),
+  ]);
+  assert.deepEqual([ack.status, second.status], [200, 200]);
+  assert.equal(p1.jsonBody.pending && p2.jsonBody.pending, true);
+  assert.ok(conflicts > 0);
+  assert.equal(writes, 6, 'only reservation, staging and promotion per reply');
+  t.mock.timers.tick(53000);
+  const fail = t.mock.method(store, 'appendMessage', async () => { throw new Error('Synthetic interruption'); });
+  assert.equal((await poll()).jsonBody.pending, false);
+  assert.equal(writes, 7, 'only the deadline transition writes');
+  fail.mock.restore();
+  const final = await poll();
+  assert.deepEqual(final.jsonBody.run.results.map(({ status }) => status), ['ok', 'ok', 'timeout']);
+  assert.equal(final.jsonBody.run.results[0].answer, 'Accepted');
+  assert.equal(final.jsonBody.run.results[1].answer, 'Also accepted');
+  assert.ok(await store.getMessage(session.sessionId, `smrun_${runId}`));
+  assert.equal(cardPushes, 2, 'missing durable terminal card triggers another notification');
+  const append = t.mock.method(store, 'appendMessage', async () => assert.fail('Unexpected terminal card write'));
+  assert.equal((await poll()).jsonBody.warnings, undefined);
+  assert.equal(append.mock.callCount(), 0);
+  assert.equal(writes, 7);
+  assert.equal(cardPushes, 2);
+  const latest = await store.getSuperMasterRun(runId);
+  t.mock.timers.setTime(Date.parse(latest.deadlineAt) + 119999);
+  lateObservationCommit = true;
+  assert.equal((await reply(runId, 'slow', { kind: 'answer.receipt', observation: { result: 'request_timeout' } })).status, 409);
+  assert.equal((await store.getSuperMasterRun(runId)).results[2].answerDelivery, undefined);
+
+  let pointReads = 0;
+  azure.messagesTable = {
+    async getEntity(partitionKey, rowKey) {
+      pointReads++;
+      assert.equal(partitionKey, session.sessionId);
+      assert.equal(rowKey, `${latest.createdAt.replace(/\D/g, '')}_smrun_${runId}`.slice(0, 82));
+      throw Object.assign(new Error('Synthetic message-store outage'), { statusCode: 503 });
+    },
+  };
+  t.mock.method(store, 'getMessage', azure.getMessage.bind(azure));
+  const readback = await poll();
+  assert.equal(pointReads, 1);
+  assert.equal(readback.status, 200);
+  assert.deepEqual(readback.jsonBody.warnings, ['card_delivery_unconfirmed']);
+});
+
+test('bounded ask uses a rollback-safe event for upgraded unbound targets only', async (t) => {
+  const { store, ask, reply } = await createAskFixture(t, ['modern', 'legacy']);
+  await store.upsertHost({ hostId: 'modern', version: '0.9.0' });
+  const events = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    events.push(JSON.parse(options.body));
+    return { ok: true, status: 202 };
+  });
+  const { jsonBody: { runId, run } } = await ask({ async: true, waitMode: 'fast', overallTimeoutMs: 65000 });
+  assert.match(runId, /^smr_[0-9a-f]{60}$/);
+  assert.equal(run.results.find((r) => r.hostId === 'legacy').executionState, 'unknown');
+  assert.equal(run.results.find((r) => r.hostId === 'legacy').status, 'failed');
+  assert.deepEqual(events.map((event) => event.type), ['super_master.ask_bounded']);
+  assert.equal((await reply(runId, 'modern', { status: 'forbidden', error: 'Synthetic private diagnostic',
+    answer: 'Synthetic answer that must not be retained', deadlineBound: true })).status, 200);
+  const stored = await store.getSuperMasterRun(runId);
+  assert.doesNotMatch(JSON.stringify(stored), /Synthetic private diagnostic|Synthetic answer that must not be retained/);
+});
+
+test('bounded ask rejects readback and new dispatch after the member loses the originating host', async (t) => {
+  const { store, reply } = await createAskFixture(t, ['origin', 'source']);
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'reader', role: 'family', allowedHosts: ['origin', 'source'] }]);
+  for (const id of ['origin', 'source']) await store.saveAgentNode({ agentId: id, adapterType: 'copilot-cli', allowedMembers: ['reader'] });
+  await store.upsertHost({ hostId: 'source', version: '0.9.0' });
+  const { sessionId } = await store.createSession({ sessionId: 'scoped', memberId: 'reader', hostId: 'origin', isSuperMaster: true });
+  const { messageId } = await store.appendMessage(sessionId, { role: 'user', content: 'Synthetic', memberId: 'reader' });
+  const headers = { cookie: makeAuthCookie('reader') };
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  const request = (question) => makeReq({ headers, body: { superMasterSessionId: sessionId, sourceMessageId: messageId,
+    targets: ['source'], question, async: true, waitMode: 'fast' } });
+  const original = await handleSuperMasterAsk(request('Status'));
+  assert.equal(original.status, 200);
+  assert.equal(original.jsonBody.run.results[0].status, 'pending', JSON.stringify(original.jsonBody.run.results[0]));
+  const { runId } = original.jsonBody;
+  assert.equal((await reply(runId, 'source', { status: 'ok', answer: 'Private fixture answer' })).status, 200);
+  await store.saveAgentNode({ agentId: 'origin', allowedMembers: [] });
+  const results = await Promise.all([
+    handleSuperMasterAsk(request('Status')),
+    handleSuperMasterAsk(request('New question')),
+    handleSuperMasterRunGet(makeReq({ headers, params: { runId } })),
+  ]);
+  assert.deepEqual(results.map((r) => r.status), [403, 403, 403]);
+  assert.doesNotMatch(JSON.stringify(results), /Private fixture answer/);
 });
 
 test('async ask dispatches both adapter types without waiting, polls terminal results and upserts one card', async (t) => {
@@ -1502,11 +2151,10 @@ async function assertPendingDuringReplyWrite(t, delayedWrite) {
 
 test('deadline-aware replies stay pending during unacknowledged reservation', (t) => assertPendingDuringReplyWrite(t, 1));
 test('deadline-aware replies stay pending during unacknowledged payload write', (t) => assertPendingDuringReplyWrite(t, 2));
-test('system prompt describes the async ask polling budget and timeout semantics', () => {
+test('system prompt separates wait and execution budgets and directs the model to the original receipt', () => {
   const prompt = buildSuperMasterSystemPrompt();
-  assert.match(prompt, /ask_agents.*poll.*overallTimeoutMs.*75 seconds by default.*120 seconds maximum/);
-  assert.match(prompt, /a timeout is not proof that the target stopped/);
-  assert.doesNotMatch(prompt, /ask_agents waits at most 25 seconds/);
+  assert.match(prompt, /ask_agents.*25 秒.*waitMode=background.*75 秒.*120 秒/);
+  assert.match(prompt, /receiptRunId.*不重新派发.*等待超时不证明执行停止/);
 });
 
 test('a late timeout promotion cannot claim a polling timeout with the same status', async (t) => {
@@ -2247,8 +2895,13 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     assert.equal(byHost.get('host-online').status, 'ok');
     assert.match(byHost.get('host-online').answer, /生产发布评审/);
     assert.equal(byHost.get('host-unauth').status, 'mcp_unavailable');
+    assert.equal(byHost.get('host-unauth').failureReason, 'mcp_auth_unverified');
+    assert.match(byHost.get('host-unauth').error, /尚无法确认需要登录/);
     assert.equal(byHost.get('host-offline').status, 'offline');
+    assert.equal(byHost.get('host-offline').failureReason, 'offline');
     assert.equal(byHost.get('host-owner-only').status, 'forbidden');
+    assert.equal(byHost.get('host-owner-only').failureReason, 'forbidden');
+    assert.equal(byHost.get('host-online').failureReason, undefined);
 
     // Verify persisted collaboration card message on the Super Master session
     const msgsRes = await handleListMessages(
@@ -2257,7 +2910,11 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     );
     const cardMsg = msgsRes.jsonBody.messages.find((m) => m.superMasterRun && m.superMasterRun.runId === runId);
     assert.ok(cardMsg, 'Collaboration card message should be persisted on Super Master session');
+    assert.doesNotMatch(cardMsg.content, /未登录/);
     assert.equal(cardMsg.superMasterRun.unavailableCount, 3);
+    assert.equal(cardMsg.superMasterRun.results.find((r) => r.hostId === 'host-unauth').failureReason, 'mcp_auth_unverified');
+    assert.match(cardMsg.superMasterRun.unavailableSources.find((r) => r.hostId === 'host-unauth').error,
+      /尚无法确认需要登录/);
 
     // Verify GET /api/super-master/runs/{runId}
     const getRunRes = await handleSuperMasterRunGet(
@@ -3001,6 +3658,129 @@ test('Workspace Git/Push health reporting in global directory & Work Order block
     process.env = prevEnv;
     resetStoreForTest(null);
   }
+});
+
+async function chatPreferenceFixture(t) {
+  const prevEnv = { ...process.env };
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => { process.env = prevEnv; resetStoreForTest(null); });
+  process.env.HUB_SESSION_SECRET = 'chat-preferences-test-secret';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', role: 'owner' },
+    { memberId: 'other', role: 'family', allowedHosts: ['desktop', 'worker'] },
+  ]);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(new URL(url).hostname, 'pubsub.example.test');
+    sent.push(JSON.parse(options.body));
+    return { ok: true, status: 202 };
+  });
+  const workspaceTree = [{ workspaceId: 'ws', sessions: [{ sessionId: 'copilot-watch' }] }];
+  for (const [hostId, adapterType] of [['desktop', 'dsh'], ['worker', 'copilot-cli']]) {
+    await store.upsertHost({ hostId, adapterType, workspaceTree, models: ['Legacy/Manual'],
+      controlPlane: { sdkAvailable: true, readonlyCapable: true } });
+  }
+  const create = (sessionId, config = {}) => store.createSession({
+    sessionId, memberId: 'owner', hostId: 'desktop', title: sessionId, ...config,
+  });
+  await create('single');
+  await create('other-chat');
+  await create('sm', { hostId: 'worker', isSuperMaster: true, preferredModel: 'Legacy/Manual' });
+  const req = (sessionId, body, memberId = 'owner') => makeReq({
+    headers: { cookie: makeAuthCookie(memberId) }, params: { sessionId }, body,
+  });
+  const update = (sessionId, chatPreferences, memberId) => handleUpdateSession(req(sessionId, { chatPreferences }, memberId));
+  return { store, create, req, update, sent };
+}
+
+test('chat preferences round-trip per session without changing legacy DSH or Copilot turn envelopes', async (t) => {
+  const { store, req, update, sent } = await chatPreferenceFixture(t);
+  const policy = await store.saveSuperMasterPolicy('owner', { reasoningEffort: 'xhigh', localEditPolicy: 'orchestrate_only' });
+  const pinned = { mode: 'pinned', id: 'OtherProvider/SameModel' };
+  const adaptive = { mode: 'adaptive' };
+  const savedSingle = await update('single', { model: { expectedRevision: 0, value: pinned } });
+  const savedSuperMaster = await update('sm', { reasoning: { expectedRevision: 0, value: adaptive } });
+  assert.equal(savedSingle.status, 200);
+  assert.equal(savedSuperMaster.status, 200);
+
+  const list = await handleListSessions(req());
+  const sessions = Object.fromEntries(list.jsonBody.sessions.map((session) => [session.sessionId, session]));
+  assert.deepEqual(sessions.single.chatPreferences, { model: { revision: 1, value: pinned } });
+  assert.equal(sessions['other-chat'].chatPreferences, undefined);
+  assert.deepEqual(sessions.sm.chatPreferences, { reasoning: { revision: 1, value: adaptive } });
+  assert.equal(sessions.sm.preferredModel, 'Legacy/Manual');
+  assert.deepEqual(await store.getSuperMasterPolicy('owner'), policy);
+  assert.equal(sent.length, 0, 'saving preferences must not dispatch a turn');
+
+  assert.equal((await handleSubmitTurn(req('single', { prompt: 'Check the legacy single chat path' }))).status, 202);
+  assert.equal((await handleSubmitTurn(req('sm', { prompt: 'Check the legacy Super Master path' }))).status, 202);
+  const turns = sent.filter((event) => event.type === 'turn.start');
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns.map((event) => [event.hostId, event.payload.model, event.payload.reasoningEffort]), [
+    ['desktop', undefined, undefined], ['worker', 'Legacy/Manual', 'xhigh'],
+  ]);
+  assert.equal(turns[1].payload.executionMode, 'readonly');
+  assert.ok(turns.every((event) => !Object.hasOwn(event.payload, 'chatPreferences')));
+});
+
+test('chat preferences merge disjoint concurrent edits and reject stale edits atomically', async (t) => {
+  const { store, req, update } = await chatPreferenceFixture(t);
+  const model = { expectedRevision: 0, value: { mode: 'automatic' } };
+  const reasoning = { expectedRevision: 0, value: { mode: 'pinned', effort: 'xhigh' } };
+  const results = await Promise.all([
+    update('single', { model }),
+    update('single', { reasoning }),
+    handleUpdateSession(req('single', { blockedPeerSessionIds: ['blocked'] })),
+  ]);
+  assert.deepEqual(results.map((result) => result.status), [200, 200, 200]);
+  const stale = await update('single', {
+    model: { expectedRevision: 0, value: null },
+    reasoning: { expectedRevision: 1, value: { mode: 'model-default' } },
+  });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.jsonBody.code, 'CHAT_PREFERENCES_CONFLICT');
+  const { chatPreferences, blockedPeerSessionIds } = await store.getSession('single');
+  assert.deepEqual(chatPreferences, {
+    model: { revision: 1, value: model.value },
+    reasoning: { revision: 1, value: reasoning.value },
+  });
+  assert.deepEqual(blockedPeerSessionIds, ['blocked']);
+
+  const clear = await update('single', { model: { expectedRevision: 1, value: null } });
+  assert.deepEqual(clear.jsonBody.session.chatPreferences.model, { revision: 2, value: null });
+  assert.equal((await update('single', { model })).status, 409, 'clearing must not reset the revision');
+});
+
+test('chat preferences reject mixed, invalid and non-interactive writes', async (t) => {
+  const { store, create, req, update } = await chatPreferenceFixture(t);
+  const preferences = { model: { expectedRevision: 0, value: { mode: 'automatic' } } };
+  for (const config of [
+    { sessionId: 'room', kind: 'room' },
+    { sessionId: 'watch', hostId: 'worker', dshSessionId: 'copilot-watch' },
+    { sessionId: 'verifier', isSuperMaster: true, sessionRole: 'super_master_verifier' },
+    { sessionId: 'work', workOrderId: 'bound-order' },
+  ]) {
+    await create(config.sessionId, config);
+    assert.equal((await update(config.sessionId, preferences)).status, 403, config.sessionId);
+  }
+  await store.upsertHost({ hostId: 'worker', workspaceTree: [] });
+  assert.equal((await update('watch', preferences)).status, 403, 'a persisted import stays outside the editable scope after discovery drops it');
+  await store.updateSession('other-chat', { archivedAt: '2026-01-01T00:00:00Z' });
+  assert.equal((await update('other-chat', preferences)).status, 403);
+  assert.equal((await update('single', preferences, 'other')).status, 403);
+  assert.equal((await handleUpdateSession(req('sm', { chatPreferences: preferences, preferredModel: 'Other' }))).status, 400);
+  for (const bad of [
+    {},
+    { model: { value: { mode: 'automatic' } } },
+    { model: { expectedRevision: 0, value: { mode: 'pinned', id: ' Provider/Model ' } } },
+    { reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'auto' } } },
+    { reasoning: { expectedRevision: 0, value: { mode: 'model-default', effort: 'low' } } },
+  ]) assert.equal((await update('single', bad)).status, 400);
+  assert.equal((await update('single!', preferences)).status, 400, 'never write to a normalized alias');
+  assert.equal((await store.getSession('single')).chatPreferences, undefined);
+  assert.equal((await store.getSession('sm')).preferredModel, 'Legacy/Manual');
 });
 
 test('Super Master preferredModel cross-host fallback & capabilityPacks policy validation and prompt injection', async () => {

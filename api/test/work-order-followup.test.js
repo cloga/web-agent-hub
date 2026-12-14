@@ -580,6 +580,7 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
       followupOf: { roomId: sm.sessionId, workOrderId: woAId, followupId: fuId },
     }));
     assert.equal(resB1.status, 201);
+    assert.deepEqual(resB1.jsonBody.followupDisposition, { followupId: fuId, status: FOLLOWUP_STATUSES.DISPOSED });
     const woBId = resB1.jsonBody.workOrder.workOrderId;
 
     const resB2 = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
@@ -593,6 +594,7 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.equal(resB2.status, 200);
     assert.equal(resB2.jsonBody.deduplicated, true);
     assert.equal(resB2.jsonBody.workOrder.workOrderId, woBId);
+    assert.deepEqual(resB2.jsonBody.followupDisposition, resB1.jsonBody.followupDisposition);
 
     const afterGetA = await handleGetWorkOrderFollowup(makeReq({ sessionId: sm.sessionId, workOrderId: woAId }));
     assert.equal(afterGetA.jsonBody.followup.status, FOLLOWUP_STATUSES.DISPOSED);

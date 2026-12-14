@@ -7,7 +7,7 @@ import { createAskClientPool } from '../src/ask-client-pool.mjs';
 import { resolveAskMcpScope, verifyBuiltinGitHubMcp } from '../src/ask-mcp-scope.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
 
-function fixture(t, { phase = '', mcpForSession, ...options } = {}) {
+function fixture(t, { phase = '', mcpForSession, onSdkAbort, ...options } = {}) {
   const clients = [];
   const entered = Promise.withResolvers();
   const stall = (name) => {
@@ -33,11 +33,20 @@ function fixture(t, { phase = '', mcpForSession, ...options } = {}) {
       this.sessions.push(options);
       await stall('create');
       const sessionId = `sdk-${this.sessions.length}`;
+      let listener;
       return {
         sessionId,
-        abort: async () => { this.aborted = true; },
+        on(handler) { listener = handler; return () => { listener = undefined; }; },
+        abort: async () => { this.aborted = true; onSdkAbort?.(listener); },
         disconnect: async () => { this.disconnected.push(sessionId); },
-        sendAndWait: async () => { this.sends = (this.sends || 0) + 1; await stall('send'); },
+        sendAndWait: async () => {
+          this.sends = (this.sends || 0) + 1;
+          if (onSdkAbort) {
+            listener?.({ type: 'assistant.turn_start', agentId: 'subagent' });
+            listener?.({ type: 'assistant.turn_start' });
+          }
+          await stall('send');
+        },
         rpc: { mcp: mcpForSession ? mcpForSession(options) : {
           listTools: async () => ({ tools: [{ name: 'get_file_contents' }] }),
           listConfigured: async () => ({
@@ -250,6 +259,33 @@ for (const phase of ['start', 'create', 'send']) {
     if (phase === 'send') assert.equal(clients[0].aborted, true);
   });
 }
+
+  test('Copilot attests cancellation only on root aborted-idle, not on the abort acknowledgement', async (t) => {
+    for (const confirmed of [false, true]) {
+      const observations = [];
+      const { ask, entered } = fixture(t, {
+        phase: 'send',
+        onSdkAbort: (emit) => {
+          emit({ type: 'session.idle', agentId: 'subagent', data: { aborted: true } });
+          if (confirmed) emit({ type: 'session.idle', data: { aborted: true } });
+        },
+      });
+      const signal = new AbortController();
+      const pending = ask({ signal: signal.signal, onTool() {}, askLifecycle: {
+        submitted() { observations.push('sent'); },
+        started() { observations.push('started'); },
+        terminal(outcome) { observations.push(outcome); },
+      } });
+      await entered;
+      // Keep the process alive for the unref'd evidence deadline.
+      const watchdog = setTimeout(() => {}, 3000);
+      try {
+        signal.abort(new Error('deadline'));
+        await assert.rejects(pending, /deadline/);
+      } finally { clearTimeout(watchdog); }
+      assert.deepEqual(observations, confirmed ? ['sent', 'started', 'cancelled'] : ['sent', 'started']);
+    }
+  });
 
 test('pool caps concurrent processes, aborts queued leases, and expires idle clients', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

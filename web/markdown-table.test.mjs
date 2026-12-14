@@ -22,6 +22,7 @@ function element(tagName) {
 }
 
 const scope = {
+  URL,
   document: {
     createElement: element,
     createElementNS: (_namespace, tag) => element(tag),
@@ -168,4 +169,26 @@ test('code masking does not make an invalid URL clickable', () => {
   assert.equal(cell.textContent, '[label](https://example.com/x | y) and ok');
   assert.equal(find(cell, 'code')?.textContent, 'x | y');
   assert.deepEqual(cell.children.filter((child) => child.tagName === 'a').map((link) => link.textContent), ['ok']);
+});
+
+test('read-only evidence Markdown keeps explicit web links but cannot load images or request host files', () => {
+  const root = element('root');
+  scope.render(root, [
+    '# 交付检查',
+    '| 证据 | 说明 |',
+    '| --- | --- |',
+    '| **完成** | [构建记录](https://example.invalid/build) |',
+    '| 图片 | ![示意图片](https://example.invalid/tracker.png) |',
+    '| 本地路径 | [本地报告](./report.md) |',
+    '| 不安全链接 | [危险](<javascript:alert%281%29>) |',
+    '',
+    '<img src=x onerror=alert(1)>',
+  ].join('\n'), [], { readOnly: true, lightweightCode: true });
+  assert.equal(find(root, 'h1').textContent, '交付检查');
+  assert.equal(find(root, 'strong').textContent, '完成');
+  assert.equal(find(root, 'a').href, 'https://example.invalid/build');
+  assert.equal(find(root, 'img'), undefined);
+  assert.equal(find(root, 'button'), undefined);
+  assert.match(root.textContent, /示意图片.*本地报告.*危险.*<img/);
+  assert.doesNotMatch(root.textContent, /example\.invalid|javascript:/);
 });

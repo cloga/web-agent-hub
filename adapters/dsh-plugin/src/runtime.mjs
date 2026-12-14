@@ -6,7 +6,7 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.77';
+export const RUNTIME_VERSION = '0.2.84';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -463,15 +463,16 @@ export function createCordisRunner(ctx) {
     }
   }
 
-  function registerHubToolsOnRegistry(toolsSvc, dshSessionId, hubTools) {
+  function registerHubToolsOnRegistry(toolsSvc, dshSessionId, hubTools, turnBound) {
     if (!toolsSvc || typeof toolsSvc.register !== 'function' || !Array.isArray(hubTools)) {
       return;
     }
     const registered = registeredHubTools.get(dshSessionId) || new Map();
     registeredHubTools.set(dshSessionId, registered);
     const wanted = new Set(hubTools.filter(Boolean).map((spec) => spec.name));
-    for (const [name, dispose] of registered) {
-      if (wanted.has(name)) continue;
+    // Keep an old model step's captured definition bound to its own interactive turn.
+    for (const [name, { dispose, turnBound: wasTurnBound }] of registered) {
+      if (wanted.has(name) && !turnBound && !wasTurnBound) continue;
       if (typeof dispose === 'function') dispose();
       registered.delete(name);
     }
@@ -498,21 +499,21 @@ export function createCordisRunner(ctx) {
               && (active.executionMode === 'no_tools' || !isToolAllowedUnderLocalEditPolicy(toolName, 'readonly'))) {
               throw new Error('Read-only policy denied this tool. Continue using read-only tools.');
             }
-            const liveSpec = (active && Array.isArray(active.hubTools)
+            const liveSpec = (!turnBound && active && Array.isArray(active.hubTools)
               ? active.hubTools.find((t) => t && t.name === toolName)
               : null) || spec;
             const res = await liveSpec.execute(args || {});
             return typeof res === 'string' ? res : JSON.stringify(res);
           },
         });
-        registered.set(toolName, dispose);
+        registered.set(toolName, { dispose, turnBound });
       } catch (err) {
         throw new Error(`Failed to register DSH Hub tool ${toolName}: ${err && err.message ? err.message : err}`, { cause: err });
       }
     }
   }
 
-  async function openAgent(dshSessionId, workspaceDir, requestedModel, hubTools = [], ephemeral = false) {
+  async function openAgent(dshSessionId, workspaceDir, requestedModel, hubTools = [], ephemeral = false, interactiveSignal) {
     const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
     const defaultModelSvc = getService('agentDefaultModel');
     const defaultSelection = defaultModelSvc && typeof defaultModelSvc.currentSelection === 'function'
@@ -525,9 +526,13 @@ export function createCordisRunner(ctx) {
     }
 
     const live = !ephemeral && typeof ctx.agents.get === 'function' ? ctx.agents.get(dshSessionId) : undefined;
+    const turnBound = Boolean(interactiveSignal);
     if (live) {
+      if (turnBound && typeof live.whenIdle === 'function') {
+        await withAbortSignal(() => live.whenIdle(), interactiveSignal);
+      }
       const liveTools = (live.ctx && live.ctx.tools) || live.tools || null;
-      registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools);
+      registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound);
       if (requestedModel && effectiveSelection && live.model && typeof live.model.select === 'function') {
         try {
           live.model.select(effectiveSelection);
@@ -556,7 +561,7 @@ export function createCordisRunner(ctx) {
             }
             if (hasHubTools && agentCtx) {
               const agentTools = (typeof agentCtx.get === 'function' ? agentCtx.get('tools') : undefined) || agentCtx.tools;
-              registerHubToolsOnRegistry(agentTools, dshSessionId, hubTools);
+              registerHubToolsOnRegistry(agentTools, dshSessionId, hubTools, turnBound);
             }
           },
         }
@@ -609,7 +614,7 @@ export function createCordisRunner(ctx) {
       handles.clear();
       activeByDshSession.clear();
       for (const tools of registeredHubTools.values()) {
-        for (const dispose of tools.values()) if (typeof dispose === 'function') dispose();
+        for (const { dispose } of tools.values()) if (typeof dispose === 'function') dispose();
       }
       registeredHubTools.clear();
       await Promise.allSettled(
@@ -670,14 +675,15 @@ export function createCordisRunner(ctx) {
       throw new Error('DSH Desktop Cordis runtime does not expose native MCP toggle RPCs yet.');
     },
 
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus }) {
+    askAttemptEvidence: true,
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, askLifecycle, interactiveWrap }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
       if (isSuperMasterAsk) {
         executionMode = 'readonly';
         signal = signal ? AbortSignal.any([signal, asksLifetime.signal]) : asksLifetime.signal;
-      }
+      } else askLifecycle = null;
       signal?.throwIfAborted();
       const restricted = isRestrictedToolMode({ executionMode, localEditPolicy });
       const allowedTool = (name) => executionMode !== 'no_tools'
@@ -694,7 +700,8 @@ export function createCordisRunner(ctx) {
         return cleanup;
       };
       const open = async () => {
-        const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk);
+        const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk,
+          interactiveWrap ? signal : undefined);
         if (!isSuperMasterAsk) return opened;
         askHandle = opened;
         if (typeof askHandle.dispose !== 'function') throw new Error('DSH ask requires a disposable AgentHandle.');
@@ -727,9 +734,23 @@ export function createCordisRunner(ctx) {
 
       async function runAgentTurn(agent) {
         const effectiveSessionId = resolveAgentSessionId(agent, dshSessionId);
+        let askEndKind = '';
+        let askIdle;
+        const recordAskIdle = () => {
+          if (askEndKind) askLifecycle.terminal(askEndKind === 'aborted' ? 'cancelled'
+            : ['blocked', 'error'].includes(askEndKind) ? 'failed' : 'completed');
+        };
         const toolDisposers = [];
+        const scopedTools = (restricted || interactiveWrap)
+          ? (agent.ctx && (typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : agent.ctx.tools)) || agent.tools
+          : null;
+        const ownHubNames = new Set((registeredHubTools.get(dshSessionId) || new Map()).keys());
+        let ownNativeTurn;
+        let nativeEnded = false;
+        const isOwnTool = (exec) => exec.agent === agent && ownNativeTurn !== undefined && !nativeEnded;
+        const denyWrap = (exec) => isOwnTool(exec)
+          ? interactiveWrap?.denyTool(exec.name, ownHubNames.has(exec.name), exec.arguments) : undefined;
         if (restricted) {
-          const scopedTools = (agent.ctx && (typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : agent.ctx.tools)) || agent.tools;
           if (!scopedTools || typeof scopedTools.restrict !== 'function'
             || typeof scopedTools.schemas !== 'function' || typeof scopedTools.guard !== 'function'
             || typeof scopedTools.presentAs !== 'function') {
@@ -737,12 +758,11 @@ export function createCordisRunner(ctx) {
           }
           try {
             toolDisposers.push(scopedTools.presentAs('native'));
-            const ownHubNames = new Set((registeredHubTools.get(dshSessionId) || new Map()).keys());
             const allow = scopedTools.schemas(agent).map((spec) => spec.name)
               .filter((name) => allowedTool(name) && !ownHubNames.has(name));
             toolDisposers.push(scopedTools.restrict({ allow }));
             toolDisposers.push(scopedTools.guard((exec) => allowedTool(exec.name)
-              ? undefined : 'Read-only policy denied this call. Continue with view/grep/glob/web_fetch.'));
+              ? denyWrap(exec) : 'Read-only policy denied this call. Continue with view/grep/glob/web_fetch.'));
             if (scopedTools.schemas(agent).some((spec) => !allowedTool(spec.name))) {
               throw new Error('DSH exposes scope-local unsafe tools that cannot be hidden. Start a fresh restricted session without those tools.');
             }
@@ -750,14 +770,63 @@ export function createCordisRunner(ctx) {
             for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
             throw err;
           }
+        } else if (interactiveWrap && typeof scopedTools?.guard === 'function') {
+          toolDisposers.push(scopedTools.guard(denyWrap));
         }
 
         let turnError = null;
         let partialText = '';
         let lastReasoningHintAt = 0;
+        let submittedPromptId;
+        let openNativeTurn;
+        let claimedNativeTurn;
+        let ownAttemptId;
+        if (interactiveWrap) {
+          const observeFailure = (exec, result) => {
+            if (isOwnTool(exec) && result.isError && !ownHubNames.has(exec.name)) {
+              interactiveWrap.observeNativeFailure(exec.name, exec.arguments, result.error?.info?.code);
+            }
+          };
+          toolDisposers.push(ctx.on('tools/result', observeFailure));
+          toolDisposers.push(ctx.on('tools/post-execute', async (exec, result, next) => {
+            const decision = await next();
+            if (!isOwnTool(exec)) return decision;
+            if (decision.kind === 'accept') observeFailure(exec, result);
+            const notice = interactiveWrap.takeNotice();
+            return notice ? {
+              ...decision,
+              additionalContexts: [
+                ...(decision.additionalContexts || []),
+                { ...createUserPromptMessage(notice), source: { kind: 'tool', callId: exec.callId } },
+              ],
+            } : decision;
+          }));
+        }
+        const nativeSettlement = interactiveWrap ? Promise.withResolvers() : null;
+        const removePendingPrompt = () => {
+          if (!submittedPromptId || ownNativeTurn !== undefined) return false;
+          try {
+            return agent.inbox.remove(submittedPromptId);
+          } catch (error) {
+            turnError = new Error('DSH could not remove the unadmitted interactive prompt.', { cause: error });
+            return false;
+          }
+        };
+        const unsubClaim = interactiveWrap ? ctx.on('agent/inbox/claimed', ({ agent: evAgent, message, turn } = {}) => {
+          if (evAgent !== agent || !submittedPromptId || message?.id !== submittedPromptId
+            || !Number.isInteger(turn) || nativeEnded) return;
+          claimedNativeTurn = turn;
+          if (signal.aborted) onAbort();
+        }) : null;
 
         const unsubStream = ctx.on('agent/assistant-stream', ({ agent: evAgent, frame } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
+          if (interactiveWrap) {
+            if (evAgent !== agent || ownNativeTurn === undefined || nativeEnded) return;
+            if (frame?.type === 'start' && frame.turn === ownNativeTurn) ownAttemptId = frame.attemptId;
+            if (!ownAttemptId || frame?.attemptId !== ownAttemptId) return;
+            if (frame.type === 'end') ownAttemptId = undefined;
+          }
           if (frame && frame.type === 'chunk' && frame.chunk) {
             if (frame.chunk.type === 'text-delta' && frame.chunk.text) {
               partialText += frame.chunk.text;
@@ -771,10 +840,38 @@ export function createCordisRunner(ctx) {
 
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
           if (!session || session.id !== effectiveSessionId || !event) return;
+          if (event.type === 'turn/start') askLifecycle?.started?.();
+          if (interactiveWrap) {
+            if (session !== agent.session || !submittedPromptId || nativeEnded) return;
+            if (event.type === 'turn/start') openNativeTurn = event.data?.turn;
+            if (event.type === 'turn/end' && event.data?.turn === openNativeTurn) openNativeTurn = undefined;
+            if (event.type === 'user/message' && event.data?.id === submittedPromptId
+              && ownNativeTurn === undefined && Number.isInteger(openNativeTurn)) {
+              ownNativeTurn = openNativeTurn;
+              if (signal.aborted) onAbort();
+              else interactiveWrap.start();
+            }
+            if (event.type === 'turn/end' && claimedNativeTurn !== undefined && event.data?.turn === claimedNativeTurn
+              && ownNativeTurn === undefined) {
+              nativeEnded = true;
+              // Remove returned claims after publication unwinds, before the driver can wake again.
+              queueMicrotask(() => {
+                removePendingPrompt();
+                nativeSettlement.resolve();
+              });
+            }
+            if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
+          }
           if (event.type === 'tool/call' && event.data && event.data.name) {
-            onTool(`正在调用 ${event.data.name}…`);
+            onTool(`正在调用 ${event.data.name}…`, {
+              id: event.data.callId, phase: 'start', name: event.data.name, at: event.time,
+            });
           } else if (event.type === 'tool/result') {
-            onTool('工具执行完成，正在分析结果…');
+            const message = event.data?.message;
+            const failed = message?.isError === true || Boolean(event.data?.error);
+            onTool(failed ? '工具执行失败，正在调整方案…' : '工具执行完成，正在分析结果…', {
+              id: message?.callId, phase: 'finish', at: event.time, success: failed ? false : message ? true : undefined,
+            });
             if (typeof onMcpStatus === 'function' && event.data) {
               const errText = String(event.data.error || (event.data.result && event.data.result.error) || '');
               if (errText && /\b(401|unauthorized|needs[-_ ]?auth|oauth|token\s+expired|sign[- ]?in\s+required)\b/i.test(errText)) {
@@ -791,35 +888,54 @@ export function createCordisRunner(ctx) {
                 }
               }
             }
-          } else if (event.type === 'turn/end' && event.data && event.data.reason
-            && ['aborted', 'blocked', 'error'].includes(event.data.reason.kind)) {
+          } else if (event.type === 'turn/end' && event.data?.reason) {
             const reason = event.data.reason;
-            turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
+            nativeEnded = true;
+            interactiveWrap?.stop();
+            if (askLifecycle) askEndKind = reason.kind;
+            if (['aborted', 'blocked', 'error'].includes(reason.kind)) {
+              turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
+            }
+            nativeSettlement?.resolve();
           }
         });
 
-        const unsubError = ctx.on('agent/error', ({ agent: evAgent, error } = {}) => {
+        const unsubError = ctx.on('agent/error', ({ agent: evAgent, turn, error } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
+          if (interactiveWrap && (evAgent !== agent || nativeEnded || ownNativeTurn === undefined || turn !== ownNativeTurn)) return;
           turnError = error instanceof Error ? error : new Error(String(error || 'DSH agent error'));
         });
 
+        let nativeCancelRequested = false;
         const onAbort = () => {
-          if (typeof agent.cancel === 'function') {
-            Promise.resolve().then(() => agent.cancel({ kind: 'user' })).catch(() => {
-              console.warn('[dsh-web-agent-hub] Failed to cancel DSH agent turn.');
-            });
-          }
+          Promise.resolve().then(() => {
+            if (!interactiveWrap) return agent.cancel?.({ kind: 'user' });
+            if (nativeEnded) return;
+            const target = ownNativeTurn ?? claimedNativeTurn;
+            if (target === undefined) {
+              if (!submittedPromptId || removePendingPrompt()) nativeSettlement.resolve();
+              return;
+            }
+            if (openNativeTurn === target && !nativeCancelRequested) {
+              nativeCancelRequested = true;
+              return agent.cancel({ kind: 'user' }, { keepInbox: true });
+            }
+          }).catch(() => {
+            console.warn('[dsh-web-agent-hub] Failed to cancel DSH agent turn.');
+          });
         };
+        const activeTurn = { sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools };
         try {
           if (signal.aborted) {
             onAbort();
             throw new Error('DSH turn cancelled before sending.');
           }
           signal.addEventListener('abort', onAbort, { once: true });
-          activeByDshSession.set(effectiveSessionId, { sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools });
+          activeByDshSession.set(effectiveSessionId, activeTurn);
           const cleanSysPrompt = [
             typeof systemPrompt === 'string' ? systemPrompt.trim() : '',
             toolPolicyPrompt({ executionMode, localEditPolicy }),
+            interactiveWrap?.instructions,
           ].filter(Boolean).join('\n\n');
           const withSystemPrompt = cleanSysPrompt
             ? `${cleanSysPrompt}\n\n[人类当前提问]\n${prompt}`
@@ -857,18 +973,42 @@ export function createCordisRunner(ctx) {
           }
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
+          if (interactiveWrap) {
+            if (typeof agent.inbox?.remove !== 'function' || typeof agent.whenIdle !== 'function'
+              || typeof agent.cancel !== 'function') {
+              throw new Error('DSH interactive turns require targeted inbox removal, cancellation, and native settlement. Update DSH before retrying.');
+            }
+            signal.throwIfAborted();
+            submittedPromptId = message.id;
+          }
           if (typeof agent.followup === 'function') {
+            askLifecycle?.submitted();
             agent.followup(message);
           } else if (typeof agent.send === 'function') {
+            askLifecycle?.submitted();
             agent.send(message, 'next-turn', true);
           } else {
             throw new Error('DSH Agent does not expose followup() or send().');
           }
 
           if (typeof agent.whenIdle === 'function') {
-            await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
+            if (askLifecycle) {
+              askIdle = Promise.resolve(agent.whenIdle());
+              await withAbortSignal(() => askIdle, signal);
+              recordAskIdle();
+            } else if (nativeSettlement) {
+              // Agent idle can include unrelated work; wait for this prompt's safe terminal boundary instead.
+              await Promise.race([nativeSettlement.promise, Promise.resolve().then(() => agent.whenIdle())]);
+            } else {
+              await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
+            }
           }
+          interactiveWrap?.stop();
+          if (interactiveWrap && !nativeEnded && !signal.aborted) removePendingPrompt();
+          if (interactiveWrap && turnError) throw turnError;
           if (signal.aborted) throw new Error('DSH turn cancelled.');
+          if (interactiveWrap && ownNativeTurn === undefined) throw new Error('DSH did not confirm admission of the interactive prompt.');
+          if (interactiveWrap && !nativeEnded) throw new Error('DSH did not confirm settlement of the interactive prompt.');
           if (turnError) throw turnError;
           let effectiveModel = String(model || '');
           try {
@@ -879,16 +1019,22 @@ export function createCordisRunner(ctx) {
           } catch {}
           return { externalSessionId: effectiveSessionId, ...(effectiveModel ? { effectiveModel } : {}) };
         } catch (error) {
+          if (askIdle && signal.aborted) {
+            await withAbortSignal(() => askIdle, AbortSignal.timeout(1200))
+              .then(recordAskIdle, () => { /* An unresolved or rejected idle wait is not termination. */ });
+          }
           const err = error instanceof Error ? error : new Error(String(error));
           err.partialText = partialText;
           err.externalSessionId = effectiveSessionId;
           throw err;
         } finally {
-          activeByDshSession.delete(effectiveSessionId);
+          interactiveWrap?.stop();
+          if (activeByDshSession.get(effectiveSessionId) === activeTurn) activeByDshSession.delete(effectiveSessionId);
           signal.removeEventListener('abort', onAbort);
           if (typeof unsubStream === 'function') unsubStream();
           if (typeof unsubSessionEvent === 'function') unsubSessionEvent();
           if (typeof unsubError === 'function') unsubError();
+          if (typeof unsubClaim === 'function') unsubClaim();
           const releaseTools = () => {
             for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
           };

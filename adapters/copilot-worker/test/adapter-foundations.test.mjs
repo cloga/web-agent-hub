@@ -54,26 +54,38 @@ test('restricted tool policy admits code search and GitHub Actions queries only'
   }
 });
 
-test('get_task_status defaults to compact lists and preserves full detail and actor context', async () => {
+test('get_task_status reports progress without changing the query', async (t) => {
   const bridge = new WebAgentHubBridge({ hubUrl: 'https://example.test', hostId: 'test', hostToken: 'test', runner: {} });
-  const tool = bridge.buildSuperMasterToolSpecs({ sessionId: 's_master', sourceMessageId: 'm_source' })
-    .find(({ name }) => name === 'get_task_status');
-  bridge._hubApiRequest = async (method, path) => ({ ok: true, data: { method, path } });
+  const notices = [];
+  const tool = bridge.buildSuperMasterToolSpecs({
+    sessionId: ' s_master ', sourceMessageId: 'm_source', onTool: (label) => notices.push(label),
+  }).find(({ name }) => name === 'get_task_status');
+  const request = t.mock.method(bridge, '_hubApiRequest', async (method, path) => ({ ok: true, data: { method, path } }));
+  const direct = '正在查询直派工单状态…';
   const cases = [
-    [{}, 's_master/work-orders', { compact: '1', limit: '15' }],
-    [{ roomId: 's_room', status: 'active', limit: 3 }, 's_room/work-orders', { compact: '1', status: 'active', limit: '3' }],
-    [{ compact: false, status: 'terminal' }, 's_master/work-orders', { status: 'terminal', limit: '15' }],
-    [{ workOrderId: 'wo_one' }, 's_master/work-orders/wo_one', {}],
-    [{ workOrderId: 'wo_one', compact: true, status: 'all', limit: 2 }, 's_master/work-orders/wo_one', { compact: '1' }],
+    ['omitted target', {}, 's_master/work-orders', { compact: '1', limit: '15' }, direct],
+    ['explicit current target', { roomId: 's_master' }, 's_master/work-orders', { compact: '1', limit: '15' }, direct],
+    ['whitespace around current target', { roomId: ' s_master ', workOrderId: 'wo_one' }, 's_master/work-orders/wo_one', {}, direct],
+    ['unclassified target', { roomId: 's_room', status: 'active', limit: 3 }, 's_room/work-orders',
+      { compact: '1', status: 'active', limit: '3' }, '正在查询工单状态…'],
+    ['full list', { compact: false, status: 'terminal' }, 's_master/work-orders', { status: 'terminal', limit: '15' }, direct],
+    ['compact detail', { workOrderId: 'wo_one', compact: true, status: 'all', limit: 2 },
+      's_master/work-orders/wo_one', { compact: '1' }, direct],
   ];
   assert.deepEqual(tool.parameters.properties.status?.enum, ['active', 'terminal', 'all']);
-  for (const [args, path, query] of cases) {
-    const result = await tool.execute(args);
-    const url = new URL(result.path, 'https://example.test');
-    assert.equal(result.method, 'GET');
-    assert.equal(url.pathname, `/api/sessions/${path}`);
-    assert.deepEqual(Object.fromEntries(url.searchParams), {
-      ...query, sourceMessageId: 'm_source', superMasterSessionId: 's_master',
+  for (const [name, args, path, query, notice] of cases) {
+    await t.test(name, async () => {
+      request.mock.resetCalls();
+      notices.length = 0;
+      const result = await tool.execute(args);
+      const url = new URL(result.path, 'https://example.test');
+      assert.equal(result.method, 'GET');
+      assert.equal(url.pathname, `/api/sessions/${path}`);
+      assert.deepEqual(Object.fromEntries(url.searchParams), {
+        ...query, sourceMessageId: 'm_source', superMasterSessionId: 's_master',
+      });
+      assert.equal(request.mock.callCount(), 1);
+      assert.deepEqual([...notices], [notice]);
     });
   }
   const legacyTool = bridge.buildMasterToolSpecs({ sessionId: 's_room', sourceMessageId: 'm_source' })

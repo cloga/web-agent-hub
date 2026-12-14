@@ -129,6 +129,73 @@ pauses for the edited session until save, cancel, or removal; manual steer is al
 disabled while editing. Queued messages remain in memory, not across page reloads.
 These controls apply equally to DSH and Copilot sessions without adapter updates.
 
+The chat toolbar keeps one-tap file attachment and moves folder upload, MCP
+Settings, and execution mode into **More**. Its badge identifies the selected
+execution mode. The reasoning icon names the current choice on focus and in
+its menu. Single chat still follows its runtime settings; Super Master keeps
+its existing reasoning policy and one-turn override until target-capability
+and queue integration are available. Menu buttons support Enter/Space, arrow
+navigation, and Escape to return focus without interrupting an active turn.
+
+### Live turn progress
+
+Single chat, Super Master, and Group Chat show a live turn beneath its latest
+owned reply. A tool's completion belongs in the execution trace, not the turn
+status. Running-tool counts appear only when all calls in the trace are
+accounted for. Group Chat still shows each participant separately; Super Master
+collaboration receipts remain separate from chat execution. Static turn durations
+appear only on messages with a confirmed turn outcome, not on intermediate
+replies, even after history is replayed.
+
+On reconnect, unkeyed native history can follow a direct turn only within a
+visible, timestamped prompt window. Unattributed progress stays visible but
+is marked as unlinked rather than assigned to the latest prompt. If the room
+reports idle without a per-turn outcome, its unconfirmed streams stop timing
+until realtime activity resumes or a terminal result arrives.
+The live timer is not an accessibility announcement.
+These rules address the gaps identified on 2026-12-14 using [AI SDK request status](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot#status)
+and [WCAG 2.2 status messages](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html).
+
+**2026-12-14 — Shared timeline interactions.** The [shared embed engine](docs/research/2026-12-12-shared-embed-engine.md)
+and [session queue](docs/research/2026-12-session-queue.md) contracts still apply:
+rendered messages are not execution context ([AI SDK UIMessage](https://ai-sdk.dev/docs/reference/ai-sdk-core/ui-message)),
+and equivalent chat entry points share interaction semantics ([VS Code chat](https://code.visualstudio.com/docs/chat/chat-overview)).
+All three modes use the same timeline ownership for whole-turn copy and the same
+copy control for visible live output. Only a stable message can be quoted.
+Without an owning prompt, a reply still has its individual actions but is not
+included in a nearby turn's copy or timing estimate. An explicit steer may
+move the display anchor without redefining when execution began. Room routing,
+participants and mentions, Super Master receipts, and direct host controls stay
+mode-specific. The browser fixture replays the same DSH and Copilot events in
+all three modes; no execution inputs or transport are changed.
+
+### Session chat preference storage
+
+The session author can save requested preferences on an editable Hub-created
+direct session (single chat or ordinary Super Master, not an imported session)
+through `PATCH /api/sessions/{sessionId}`:
+
+```json
+{
+  "chatPreferences": {
+    "model": { "expectedRevision": 0, "value": { "mode": "pinned", "id": "provider/model" } },
+    "reasoning": { "expectedRevision": 0, "value": { "mode": "model-default" } }
+  }
+}
+```
+
+Send only the fields being edited, separately from other session settings. The
+session list and successful PATCH return each saved field as `{revision, value}`;
+an absent field starts at revision `0`. A stale revision yields `409` without
+applying any field in the patch. A `null` value clears the override, not its
+revision. Model intent can be `automatic` or `pinned`; reasoning intent can be
+`adaptive`, `model-default`, or `pinned` with an `effort`.
+
+This is a storage contract, not a capability catalog or a dispatch override.
+It leaves the current composer, legacy preferences, queued/running turns and
+background policy unchanged. Activating these preferences and adding one-turn
+overrides depend on target validation and queue integration (see #91).
+
 ## Agent Games
 
 The game lobby supports **Undercover** (existing rules and APIs unchanged),
@@ -273,10 +340,15 @@ The dispatched event includes `timeoutMs` and `deadlineAt`.
 
 Poll `GET /api/super-master/runs/{runId}` with the same member's credentials,
 an owner cookie, or the originating Super Master host token. Polls finalize
-completed or expired runs and upsert one collaboration card per run. Late
+completed or expired runs and upsert one stored chat message per run. Late
 authenticated target replies replace timeouts, recompute status, refresh the
-stored card and broadcast the new summary; the browser replaces only that card,
-preserving its expanded state. Poll/reply mutations use optimistic concurrency.
+stored message and broadcast the new summary. The browser groups consecutive
+batches from the same session and turn into one collapsed disclosure. Legacy
+receipts without a turn can group only while adjacent and without conflicting
+turns. Summary counts are per check (a source can be checked in multiple
+batches), and the expanded card lists distinct identified sources and each
+batch's original receipts and links. Late updates preserve the open card.
+Poll/reply mutations use optimistic concurrency.
 This cloud-only change does not upgrade either host adapter: legacy callers keep
 the synchronous path; host-side async polling and runtime deadline enforcement
 are a separate rollout.
@@ -325,6 +397,9 @@ The AI directory is a navigation index with an unchanged hard budget below
 characters and optional summaries capped at 60. `delegatedWorkOrders` and
 `pendingVerifications` contain only `workOrderId` references and optional
 `verificationStatus`; resolve them through `activeWorkOrders` or `get_task_status`.
+The `get_task_status` progress trace labels an omitted target or the current
+Super Master session as direct dispatch. For unclassified targets it uses a
+generic label without the target ID; the query itself is unchanged.
 Under pressure, all work-order summaries and static policy text are stripped
 before eligible terminal history and discovery previews are trimmed.
 `directoryMetadataTruncated` explicitly flags the last-resort discovery omission.

@@ -31,48 +31,55 @@ export async function verifyExperienceUi(evaluate, viewport) {
     state.messages = [];
     state.sessionStreams.clear();
     state.completedExecutionTraces.clear();
+    state.retiredTraceTurns.clear();
+    const observedAt = Date.parse('2026-12-12T02:15:09Z');
+    const row = (ordinal, label, at = observedAt) => ({ ordinal, revision: ordinal, label, at });
+    const progress = (step) => ({ label: step.label, traceRevision: step.revision, totalCount: step.ordinal, step });
     for (const adapterType of ['dsh', 'copilot-cli']) {
+      const traceTurn = 'trace-test-' + adapterType;
+      const pollTurn = 'poll-first-' + adapterType;
       state.hosts[0].adapterType = adapterType;
       state.sessionStreams.clear();
       upsertSessionStream(state.activeSessionId, () => ({
         turnId: 'sending', tool: 'Waiting for host', tools: [],
       }));
       handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: 'sending',
-        payload: { label: 'First actual tool', totalCount: 1 } });
+        payload: progress(row(1, 'First actual tool')) });
       check(state.streamingToolTotalCount === 1 && state.streamingTools.length === 1, 'waiting status is not a step');
       for (let i = 0; i < 95; i++) handleHubEvent({
-        type: 'turn.tool', sessionId: state.activeSessionId, turnId: 'trace-test',
-        ts: '2026-12-12T02:15:09Z',
-        payload: { label: 'Tool ' + i + ' ' + 'long-path/'.repeat(20) },
+        type: 'turn.tool', sessionId: state.activeSessionId, turnId: traceTurn,
+        payload: progress(row(i + 1, 'Tool ' + i + ' ' + 'long-path/'.repeat(20))),
       });
       check(state.streamingTools.length === 80 && state.streamingToolTotalCount === 95, '80 retained / 95 cumulative');
-      const observedAt = state.streamingTools[0].at;
-      check(observedAt === Date.parse('2026-12-12T02:15:09Z'), 'envelope timestamp recorded');
+      check(state.streamingTools[0].at === observedAt, 'evidenced timestamp recorded');
       state.sessionStreams.delete(state.activeSessionId);
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {
-        active: true, turnId: 'trace-test', tools: state.streamingTools.slice(-8).map((step) => step.label), totalCount: 123,
+        active: true, turnId: traceTurn, traceRevision: 95, tools: state.streamingTools.slice(-8), totalCount: 95,
       } });
       check(state.streamingTools.length === 80, 'reload and short reconnect retain persisted history');
       check(state.streamingTools[0].at === observedAt && state.streamingTools.at(-1).at === observedAt,
-        'legacy server snapshot preserves observed timestamps');
+        'identified snapshot preserves observed timestamps');
       renderMessages();
       const trace = document.querySelector('details.activity-trace');
       check(trace && trace.querySelectorAll('li').length === 80, 'all retained steps rendered');
-      check(trace.title.includes('123') && trace.querySelector('summary').textContent.includes('123'), 'server count in summary and title');
+      check(trace.title.includes('95') && trace.querySelector('summary').textContent.includes('95'), 'server count in summary and title');
       trace.open = true;
-      handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: 'trace-test', payload: { label: 'Final step' } });
+      handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: traceTurn,
+        payload: progress(row(96, 'Final step')) });
       updateLiveSingleStreamRowInPlace();
-      check(trace.title.includes('124') && trace.querySelector('summary').textContent.includes('124'), 'in-place cumulative count');
+      check(trace.title.includes('96') && trace.querySelector('summary').textContent.includes('96'), 'in-place cumulative count');
       const list = trace.querySelector('ol');
-      check(list.firstElementChild.value === 124 && list.lastElementChild.value === 45, 'reverse absolute window numbering');
+      check(list.firstElementChild.value === 96 && list.lastElementChild.value === 17, 'reverse absolute window numbering');
       check(list.firstElementChild.querySelector('.trace-step-text').textContent === 'Final step', 'latest text first');
-      list.scrollTop = list.scrollHeight;
+      list.scrollTo({ top: list.scrollHeight, behavior: 'instant' });
+      const scrolled = list.scrollTop;
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {
-        active: true, turnId: 'trace-test', tools: state.streamingTools.slice(), totalCount: 999,
+        active: true, turnId: traceTurn, traceRevision: 999, totalCount: 999,
+        tools: Array.from({ length: 80 }, (_, i) => row(i + 920, 'long-path/'.repeat(20))),
       } });
       updateLiveSingleStreamRowInPlace();
-      check(list.firstElementChild.value === 999 && list.lastElementChild.value === 920, 'count-only snapshot renumbers');
-      check(list.scrollTop === 0, 'changed trace returns to newest step');
+      check(list.firstElementChild.value === 999 && list.lastElementChild.value === 920, 'snapshot keeps absolute ordinals');
+      check(scrolled > 0 && list.scrollTop === scrolled, 'changed trace preserves the reader scroll position');
       for (const theme of ['tech', 'business', 'playful']) {
         document.documentElement.setAttribute('data-theme', theme);
         const host = { ...state.hosts[0], updateAvailable: true, recommendedVersion: '0.2.53',
@@ -150,9 +157,11 @@ export async function verifyExperienceUi(evaluate, viewport) {
         const messages = state.messages.slice();
         return { ok: true, json: async () => ({ messages }) };
       };
-      state.messages = [{ role: 'user', turnId: 'trace-test', content: 'Trace regression' },
-        { role: 'assistant', turnId: 'trace-test', content: 'Completed answer' }];
-      handleHubEvent({ type: 'turn.done', sessionId: state.activeSessionId, turnId: 'trace-test', payload: {} });
+      state.messages = [{ role: 'user', turnId: traceTurn, content: 'Trace regression' },
+        { role: 'assistant', turnId: traceTurn, content: 'Completed answer', toolCallCount: 999 }];
+      handleHubEvent({ type: 'turn.done', sessionId: state.activeSessionId, turnId: traceTurn, payload: {
+        traceRevision: 999, totalCount: 999, traceIncomplete: false,
+      } });
       await loadMessages(state.activeSessionId, { isPoll: true });
       const completed = document.querySelector('[data-completed-trace-turn-id] details');
       check(completed && !completed.querySelector('.is-live'), 'completion retains observed trace without running timer');
@@ -162,13 +171,17 @@ export async function verifyExperienceUi(evaluate, viewport) {
       check(completedList.firstElementChild.value === 999 && completedList.lastElementChild.value === 920,
         'completed rerender preserves descending absolute numbers');
       check(completedList.closest('details').open, 'completed expansion survives rerender');
+      handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: traceTurn,
+        payload: progress(row(999, 'Replayed tool')) });
+      check(!state.sessionStreams.has(state.activeSessionId), 'late progress cannot reopen the completed turn');
       state.messages = [];
       state.completedExecutionTraces.clear();
-      upsertSessionStream(state.activeSessionId, () => ({ turnId: 'one-step', tools: ['First'], totalCount: 1 }));
+      upsertSessionStream(state.activeSessionId, () => ({ turnId: 'one-step', text: '', tools: ['First'], totalCount: 1 }));
       renderMessages();
       check(!document.querySelector('.activity-trace'), 'one-step status has no redundant trace');
-      handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: 'one-step',
-        payload: { label: 'Second', totalCount: 2 } });
+      handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {
+        active: true, turnId: 'one-step', traceRevision: 2, totalCount: 2, tools: [row(1, 'First', null), row(2, 'Second')],
+      } });
       updateLiveSingleStreamRowInPlace();
       const newList = document.querySelector('.activity-trace-list');
       newList.closest('details').open = true;
@@ -179,7 +192,8 @@ export async function verifyExperienceUi(evaluate, viewport) {
         'mixed history reserves a placeholder without inventing timestamps');
       for (const total of [12, 100, 999]) {
         upsertSessionStream(state.activeSessionId, (stream) => ({ ...stream,
-          tools: Array.from({ length: Math.min(total, 80) }, (_, i) => 'LongPath/'.repeat(40) + i), totalCount: total }));
+          traceRevision: undefined, tools: Array.from({ length: Math.min(total, 80) }, (_, i) => 'LongPath/'.repeat(40) + i),
+          totalCount: total }));
         updateLiveSingleStreamRowInPlace();
         for (const theme of ['tech', 'business', 'playful']) {
           document.documentElement.setAttribute('data-theme', theme);
@@ -192,22 +206,22 @@ export async function verifyExperienceUi(evaluate, viewport) {
           check(!newList.querySelector('.trace-step-time'), 'legacy-only traces have no time column');
         }
       }
-      state.messages = [{ role: 'user', turnId: 'poll-first', content: 'Polling completion regression' },
-        { role: 'assistant', turnId: 'poll-first', content: 'Polled final answer' }];
-      upsertSessionStream(state.activeSessionId, () => ({ turnId: 'poll-first', totalCount: 12,
+      state.messages = [{ role: 'user', turnId: pollTurn, content: 'Polling completion regression' },
+        { role: 'assistant', turnId: pollTurn, content: 'Polled final answer' }];
+      upsertSessionStream(state.activeSessionId, () => ({ turnId: pollTurn, totalCount: 12,
         tools: Array.from({ length: 12 }, (_, i) => 'Step ' + (i + 1)) }));
       renderMessages();
       await loadMessages(state.activeSessionId, { isPoll: true });
       check(!state.streamingTurnId, 'polling recognizes completion before done event');
-      let polledList = document.querySelector('[data-completed-trace-turn-id="poll-first"] ol');
+      let polledList = document.querySelector('[data-completed-trace-turn-id="' + pollTurn + '"] ol');
       check(polledList && polledList.firstElementChild.value === 12 && polledList.lastElementChild.value === 1,
         'poll-first completion retains descending trace');
-      handleHubEvent({ type: 'turn.done', sessionId: state.activeSessionId, turnId: 'poll-first', payload: {} });
+      handleHubEvent({ type: 'turn.done', sessionId: state.activeSessionId, turnId: pollTurn, payload: {} });
       await loadMessages(state.activeSessionId, { isPoll: true });
-      polledList = document.querySelector('[data-completed-trace-turn-id="poll-first"] ol');
+      polledList = document.querySelector('[data-completed-trace-turn-id="' + pollTurn + '"] ol');
       check(polledList && polledList.firstElementChild.querySelector('.trace-step-text').textContent === 'Step 12',
         'late done event does not remove completed trace');
-      check(document.querySelector('[data-turn-id="poll-first"].assistant').nextElementSibling
+      check(document.querySelector('[data-turn-id="' + pollTurn + '"].assistant').nextElementSibling
         === polledList.closest('.msg-row'), 'completed trace follows its owning final answer');
       state.messages = [];
       state.completedExecutionTraces.clear();
@@ -223,18 +237,15 @@ export async function verifyExperienceUi(evaluate, viewport) {
       check(state.sessionStreams.get(state.activeSessionId) === previous, 'identical snapshot preserves identity');
     }
     for (let i = 0; i < 90; i++) handleHubEvent({
-      type: 'turn.tool', sessionId: 'background-trace', turnId: 'background-turn', payload: { label: 'Step ' + i },
+      type: 'turn.tool', sessionId: 'background-trace', turnId: 'background-turn', payload: progress(row(i + 1, 'Step ' + i)),
     });
     const background = state.sessionStreams.get('background-trace');
     check(background.tools.length === 80 && background.totalCount === 90, 'background trace parity');
-    for (const [payload, expected] of [
-      [{ label: 'Payload at', at: '2026-12-12T02:15:10Z', ts: 1 }, Date.parse('2026-12-12T02:15:10Z')],
-      [{ label: 'Payload ts', at: 'invalid', ts: 2000 }, 2000],
-      [{ label: 'Envelope fallback', at: 'invalid', ts: 'invalid' }, 3000],
-    ]) {
+    for (const [step, expected] of [[row(91, 'Evidenced time', 2000), 2000], [row(92, 'No clock', null), null]]) {
+      const payload = progress(step);
       handleHubEvent({ type: 'turn.tool', sessionId: 'background-trace', turnId: 'background-turn', ts: 3000, payload });
       check(state.sessionStreams.get('background-trace').tools.at(-1).at === expected,
-        'background payload and envelope timestamp priority');
+        'background does not infer tool timing from transport');
     }
     handleHubEvent({ type: 'turn.state', sessionId: 'background-trace', payload: {
       active: true, turnId: 'new-background-turn', tools: ['New background tool'], totalCount: 1,

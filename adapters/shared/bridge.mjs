@@ -28,8 +28,13 @@ import {
   uploadDeliverables,
 } from './attachments.mjs';
 
-const EXECUTION_TRACE_LIMIT = 80;
+import { ToolTrace } from './tool-trace.mjs';
+import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
+
 const TOOL_SUMMARY_LIMIT = 160;
+const PRESTART_PRESSURE_TTL_MS = 30_000;
+const MAX_PRESTART_PRESSURE = 256;
+const TRUSTED_PRESSURE_START = Symbol('trusted-pressure-start');
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -55,6 +60,11 @@ export function buildPeerMessagePrompt({ fromSessionId = '', fromSessionTitle = 
   ].join('\n');
 }
 
+function isInteractiveSuperMaster(payload) {
+  return payload?.turnProfile === 'super_master_interactive' && payload.isSuperMaster && payload.sourceMessageId
+    && (!payload.sessionRole || payload.sessionRole === 'super_master') && !payload.isPeerMessage;
+}
+
 export function resolveTurnQueueKey(sessionId, participantId) {
   const pid = participantId ? String(participantId).trim().slice(0, 80) : '';
   return pid ? `${sessionId}#p:${pid}` : sessionId;
@@ -69,7 +79,8 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.77',
+    version = '0.2.84',
+    interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -126,6 +137,8 @@ export class WebAgentHubBridge {
     this.version = String(version || '0.2.3');
     this.machine = String(machine || os.hostname() || '').trim().slice(0, 64);
     this.startedAt = startedAt ? String(startedAt).trim().slice(0, 40) : new Date().toISOString();
+    this.askRuntimeId = crypto.randomUUID();
+    this._seenBoundedAsks = new Map();
     this.workspacesMap = workspacesMap;
     this.workspacesBaseRoot = workspacesBaseRoot;
     this.managedReposRoot = managedReposRoot ? path.resolve(managedReposRoot) : defaultManagedReposRoot();
@@ -150,6 +163,11 @@ export class WebAgentHubBridge {
     this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
     this.heartbeatTimeoutMs = Math.max(50, Number(heartbeatTimeoutMs) || 10000);
     this.httpTimeoutMs = Math.max(50, Number(httpTimeoutMs) || 15000);
+    this.interactiveQueueGraceMs = interactiveQueueGraceMs === undefined ? undefined : Number(interactiveQueueGraceMs);
+    if (this.interactiveQueueGraceMs !== undefined && (!Number.isSafeInteger(this.interactiveQueueGraceMs)
+      || this.interactiveQueueGraceMs < 1 || this.interactiveQueueGraceMs >= 150_000)) {
+      throw new RangeError('WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS must be an integer from 1 to 149999.');
+    }
     this.ackTimeoutMs = Math.max(50, Number(ackTimeoutMs) || 8000);
     this.staleTurnIdleMs = staleTurnIdleMs === 0 ? 0 : Math.max(100, Number(staleTurnIdleMs) || 45 * 60 * 1000);
     this.staleTurnCheckIntervalMs = Math.max(100, Number(staleTurnCheckIntervalMs) || 60 * 1000);
@@ -198,6 +216,7 @@ export class WebAgentHubBridge {
     this._heartbeatInFlight = false;
     this._pullPendingInFlight = false;
     this._seenTurnIds = new Map(); // turnId -> seenAtMs (idempotent deduplication across WS + Outbox pull)
+    this._prestartQueuePressure = new Map();
     this._lastWorkspaceTree = null;
     this._mcpServerCache = new Map(); // serverId -> { serverId, displayName, status, authenticated, checkedAt, error }
     this._lastHeartbeatOkAt = 0;
@@ -479,6 +498,7 @@ export class WebAgentHubBridge {
         version: this.version,
         machine: this.machine,
         startedAt: this.startedAt,
+        ...(this.runner?.askAttemptEvidence === true ? { askRuntimeId: this.askRuntimeId } : {}),
         models: Array.isArray(modelsResult)
           ? modelsResult
           : (Array.isArray(modelsResult?.models) ? modelsResult.models : []),
@@ -1173,6 +1193,7 @@ export class WebAgentHubBridge {
 
   stop() {
     this.stopped = true;
+    this._prestartQueuePressure.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
     if (this.heartbeatTimer) {
@@ -1308,7 +1329,7 @@ export class WebAgentHubBridge {
         }
         recovered += 1;
         this.logger.info(`[web-agent-hub] recovering unacked turn ${env.turnId} (session=${env.sessionId || ''})`);
-        this.handleEnvelope(env).catch((err) => {
+        this.handleEnvelope(env, { fromHub: true }).catch((err) => {
           this.logger.error('[web-agent-hub] recovered envelope error:', err);
         });
       }
@@ -1482,8 +1503,7 @@ export class WebAgentHubBridge {
           this._probeExternalDrainingSessions({ force: true });
           return;
         }
-        if (frame.type !== 'message' || !frame.data) return;
-        this.handleEnvelope(frame.data).catch((err) => {
+        this._handlePubSubMessage(frame).catch((err) => {
           this.logger.error('[web-agent-hub] envelope error:', err);
         });
       });
@@ -1738,10 +1758,9 @@ export class WebAgentHubBridge {
         text: String(running.text || '').slice(-16000),
         ...(running.textEpoch !== undefined ? { textEpoch: running.textEpoch, textEnd: running.text.length } : {}),
         tool: String(running.tool || ''),
-        tools: Array.isArray(running.tools) ? running.tools.slice(-EXECUTION_TRACE_LIMIT) : [],
-        totalToolCount: running.totalToolCount || 0,
-        totalCount: running.totalToolCount || 0,
+        ...running.trace.snapshot(),
         startedAt: running.startedAt || Date.now(),
+        traceStartedAt: running.startedAt,
         ...(running.participantId ? { participantId: running.participantId } : {}),
       });
     }
@@ -1801,8 +1820,53 @@ export class WebAgentHubBridge {
     return { profileId, configDir, ...(expectedLogin ? { login: expectedLogin } : {}) };
   }
 
-  async handleEnvelope(env) {
+  async _handlePubSubMessage(frame) {
+    if (frame.type !== 'message' || !frame.data) return;
+    // Azure marks management sends to a user as server messages; clients can only publish to groups.
+    await this.handleEnvelope(frame.data, { fromHub: frame.from === 'server' });
+  }
+
+  async handleEnvelope(env, { fromHub = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    if (env.type === 'turn.start' && env.payload?.queuePressure != null
+      && (!fromHub || env.hostId !== this.hostId)) return;
+
+    if (env.type === 'turn.queue_pressure') {
+      if (!fromHub || env.hostId !== this.hostId || typeof env.turnId !== 'string' || !env.turnId
+        || typeof env.sessionId !== 'string' || !env.sessionId) return;
+      const active = this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId);
+      if (active) {
+        if (active.acceptsQueuePressure && active.sessionId === env.sessionId) {
+          active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
+        }
+        return;
+      }
+      for (const queue of this.sessionQueues.values()) {
+        const index = queue.findIndex((turn) => turn.turnId === env.turnId && turn.sessionId === env.sessionId);
+        if (index < 0) continue;
+        const turn = queue[index];
+        if (turn[TRUSTED_PRESSURE_START]) {
+          const queuePressure = newerQueuePressure(turn.payload.queuePressure?.queueVersion ?? -1, env.payload);
+          if (queuePressure) queue[index] = { ...turn, payload: { ...turn.payload, queuePressure } };
+        }
+        return;
+      }
+      if (!this.draining && !this._seenTurnIds.has(env.turnId)) {
+        // A live update can beat turn.start, including an in-flight outbox response.
+        const key = JSON.stringify([env.sessionId, env.turnId]);
+        const now = Date.now();
+        const previous = this._prestartQueuePressure.get(key);
+        const snapshot = newerQueuePressure(previous?.expiresAt > now ? previous.snapshot.queueVersion : -1, env.payload);
+        if (snapshot) {
+          this._prestartQueuePressure.delete(key);
+          if (this._prestartQueuePressure.size >= MAX_PRESTART_PRESSURE) {
+            this._prestartQueuePressure.delete(this._prestartQueuePressure.keys().next().value);
+          }
+          this._prestartQueuePressure.set(key, { snapshot, expiresAt: now + PRESTART_PRESSURE_TTL_MS });
+        }
+      }
+      return;
+    }
 
     if (['github.auth_start', 'github.auth_cancel', 'github.auth_action'].includes(env.type)) {
       const request = env.payload;
@@ -1926,7 +1990,7 @@ export class WebAgentHubBridge {
         const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
         const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
         const running = this.activeSessionTurns.get(queueKey);
-        if (running && deliveryMode === 'steer') {
+        if (running && deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
           const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, env.sessionId, env.turnId);
           if (this.activeSessionTurns.get(queueKey) !== running) return;
           const steerPrompt = annotateGitHubPrompt(annotateAzurePrompt(String((env.payload && env.payload.prompt) || '').trim(), env.payload?.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
@@ -2033,7 +2097,9 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (env.type === 'super_master.ask') {
+    if (['super_master.ask', 'super_master.ask_bound', 'super_master.ask_bounded'].includes(env.type)) {
+      if ((env.type === 'super_master.ask_bound') !== Boolean(env.payload?.attempt)) return;
+      if (env.type === 'super_master.ask_bounded' && env.payload?.boundedAsk !== true) return;
       await this._handleSuperMasterAsk(env);
       return;
     }
@@ -2045,6 +2111,9 @@ export class WebAgentHubBridge {
 
     if (env.type === 'turn.start') {
       const sid = env.sessionId;
+      if (fromHub && env.hostId === this.hostId && isInteractiveSuperMaster(env.payload)) {
+        env = { ...env, [TRUSTED_PRESSURE_START]: true };
+      }
       const queueKey = resolveTurnQueueKey(sid, env.payload?.participantId);
       const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
       let running = sid ? this.activeSessionTurns.get(queueKey) : null;
@@ -2064,6 +2133,13 @@ export class WebAgentHubBridge {
         }
         this._markTurnSeen(env.turnId);
         this._ackPendingTurn(env.turnId);
+        const key = JSON.stringify([sid, env.turnId]);
+        const pendingPressure = this._prestartQueuePressure.get(key);
+        this._prestartQueuePressure.delete(key);
+        if (env[TRUSTED_PRESSURE_START] && pendingPressure?.expiresAt > Date.now()) {
+          const queuePressure = newerQueuePressure(env.payload.queuePressure?.queueVersion ?? -1, pendingPressure.snapshot);
+          if (queuePressure) env = { ...env, payload: { ...env.payload, queuePressure } };
+        }
       }
       const rawPrompt = String((env.payload && env.payload.prompt) || '').trim();
       const peerCmdMatch = !env.payload?.isPeerMessage
@@ -2097,7 +2173,8 @@ export class WebAgentHubBridge {
       }
 
       if (running) {
-        if (deliveryMode === 'steer') {
+        // Neither runner guarantees same-turn delivery for these prompts.
+        if (deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
           const originalRunning = running;
           const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, sid, env.turnId);
           running = this.activeSessionTurns.get(queueKey);
@@ -2214,6 +2291,7 @@ export class WebAgentHubBridge {
     const controller = Number.isFinite(effectiveTimeout) && effectiveTimeout > 0 ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), effectiveTimeout) : null;
     if (timer && typeof timer.unref === 'function') timer.unref();
+    let responseStatus = 0;
     try {
       const requestSignal = controller && signal ? AbortSignal.any([controller.signal, signal]) : (controller?.signal || signal);
       requestSignal?.throwIfAborted();
@@ -2226,7 +2304,7 @@ export class WebAgentHubBridge {
         opts.body = JSON.stringify(body);
       }
       const res = await this.fetchImpl(`${this.hubUrl}${apiPath}`, opts);
-      const httpStatus = res && typeof res.status === 'number' ? res.status : 0;
+      const httpStatus = responseStatus = res && typeof res.status === 'number' ? res.status : 0;
       let data = {};
       if (res && typeof res.json === 'function') {
         try { data = await res.json(); } catch (err) {
@@ -2245,11 +2323,39 @@ export class WebAgentHubBridge {
         ok: false,
         httpStatus: 0,
         data: {},
+        responseStatus,
+        timedOut: controller?.signal.aborted === true,
         error: err && err.message ? err.message : String(err),
       };
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  async _postSuperMasterAnswer(replyPath, body, { signal, isExpired, telemetry } = {}) {
+    const started = performance.now();
+    let res;
+    try {
+      res = await this._hubApiRequest('POST', replyPath, body, { signal });
+    } catch {
+      // A lost confirmation is not proof the Hub did not store the answer.
+    }
+    const status = res?.httpStatus || res?.responseStatus;
+    let result;
+    if (status === 409 && res.code === 'ASK_TIMEOUT') result = 'deadline_rejected';
+    else if (status === 409 && ['ASK_ATTEMPT_CONFLICT', 'ASK_REPLY_CONFLICT'].includes(res.code)) result = 'conflict';
+    else if (status >= 300 && status !== 409) result = 'http_failure';
+    else if (status >= 200 && status < 300 && res?.ok && res.data?.ok === true) result = 'http_acknowledged';
+    else result = res?.timedOut || isExpired?.() ? 'request_timeout' : 'confirmation_unknown';
+    const observation = { result, postMs: Math.min(240000, Math.round(performance.now() - started)) };
+    for (const [target, source] of [['runnerDurationMs', 'durationMs'], ['runnerTtftMs', 'ttftMs']]) {
+      const value = telemetry?.[source];
+      if (Number.isFinite(value) && value >= 0 && value <= 240000) observation[target] = Math.round(value);
+    }
+    const message = '[web-agent-hub] Super Master answer receipt';
+    if (result === 'http_acknowledged') this.logger.info?.(message, observation);
+    else this.logger.warn(message, observation);
+    return observation;
   }
 
   async listRoomAgents({ sessionId, sourceMessageId = '' } = {}) {
@@ -2573,22 +2679,36 @@ export class WebAgentHubBridge {
     sourceDomain = '',
     targetDomain = '',
     timeoutMs = 75000,
+    waitMode = 'fast',
+    receiptRunId = '',
   } = {}) {
+    const sessionId = String(superMasterSessionId || '').trim();
+    if (receiptRunId) {
+      const query = new URLSearchParams({ superMasterSessionId: sessionId });
+      const res = await this._hubApiRequest('GET',
+        `/api/super-master/runs/${encodeURIComponent(receiptRunId)}?${query}`, null, { timeoutMs: 5000 });
+      if (res.ok && res.data?.receiptScopeVerified !== true) {
+        return { ok: false, code: 'ASK_RECEIPT_SCOPE_UNCONFIRMED', error: '服务端未确认原批次属于当前会话。' };
+      }
+      return { ...res.data, ok: res.ok && res.data?.ok !== false, httpStatus: res.httpStatus,
+        ...(res.error ? { error: res.error } : {}), ...(res.code ? { code: res.code } : {}) };
+    }
     const overallTimeoutMs = Number.isFinite(Number(timeoutMs))
       ? Math.min(120000, Math.max(5000, Number(timeoutMs)))
       : 75000;
-    const deadline = Date.now() + overallTimeoutMs + 5000;
+    const deadline = Date.now() + Math.min(overallTimeoutMs, waitMode === 'background' ? 5000 : 25000);
     const body = {
-      superMasterSessionId: String(superMasterSessionId || '').trim(),
+      superMasterSessionId: sessionId,
       sourceMessageId: String(sourceMessageId || '').trim(),
       question: String(question || '').trim(),
       targets: Array.isArray(targets) ? targets : [],
       executionMode: 'readonly',
       allowWrite: false,
       async: true,
+      waitMode,
       overallTimeoutMs,
       ...(requiredMcp ? { requiredMcp: String(requiredMcp).trim() } : {}),
-      ...(projectRepo ? { projectRepo: String(projectRepo).trim() } : {}),
+      ...(projectRepo ? { projectRepo: askProjectRepoInput(projectRepo) } : {}),
       ...(workspaceId ? { workspaceId: String(workspaceId).trim() } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(purpose ? { purpose: String(purpose).trim() } : {}),
@@ -2596,40 +2716,72 @@ export class WebAgentHubBridge {
       ...(targetDomain ? { targetDomain: String(targetDomain).trim() } : {}),
       timeoutMs: Math.min(25000, overallTimeoutMs),
     };
-    let res = await this._hubApiRequest('POST', '/api/super-master/ask', body, {
+    let res = await this._hubApiRequest('POST', '/api/super-master/ask-bounded', body, {
       timeoutMs: Math.min(15000, Math.max(1, deadline - Date.now())),
     });
+    if (!res.ok && (res.httpStatus === 0 || res.httpStatus >= 500)) {
+      // Same normalized receipt key as the bounded API, including on an exact replay.
+      const id = (value) => String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
+      const scope = canonicalAskScope(body);
+      const key = crypto.createHash('sha256').update(JSON.stringify([
+        id(sessionId), body.sourceMessageId.slice(0, 80), body.question,
+        scope.targets, scope.requiredMcp, scope.repo, scope.workspaceId,
+      ])).digest('hex').slice(0, 60);
+      return { ok: false, httpStatus: res.httpStatus, code: 'ASK_AGENTS_POST_UNCONFIRMED',
+        error: '询问提交未确认；请回查批次，不要重新派发。', receiptRunId: `smr_${key}` };
+    }
     const runId = res.data?.runId || res.data?.run?.runId;
     const isPending = () => res.ok && res.data?.ok !== false && (res.data?.pending === true
       || ['pending', 'running'].includes(res.data?.run?.status || res.data?.status));
+    const hasHandoff = () => Number.isFinite(res.data?.run?.elapsedMs)
+      && Date.now() < Date.parse(res.data.run.deadlineAt || '')
+      && res.data.run.results?.some((r) => r.status === 'pending' && r.executionState === 'still_running');
+    const finishPending = () => {
+      const confirmed = hasHandoff();
+      const hasAnswers = res.data?.run?.results?.some((r) => r.status === 'ok');
+      return { ...res.data, runId, pending: true, httpStatus: res.httpStatus, ok: Boolean(confirmed || hasAnswers),
+        waitOutcome: confirmed ? 'handoff_confirmed' : 'foreground_timeout',
+        ...(!confirmed && !hasAnswers ? { code: 'ASK_AGENTS_WAIT_UNCONFIRMED' } : {}) };
+    };
     while (isPending()) {
       if (!runId) {
         res = { ...res, ok: false, code: 'ASK_AGENTS_INVALID_RUN', error: 'Pending ask response is missing runId.' };
         break;
       }
+      if (waitMode === 'background' && hasHandoff()) return finishPending();
       const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        res = {
-          ...res, ok: false, code: 'ASK_AGENTS_TIMEOUT',
-          data: { ...res.data, pending: false },
-          error: `Agent query exceeded the ${overallTimeoutMs + 5000}ms local deadline.`,
-        };
-        break;
+      if (remaining <= 0) return finishPending();
+      const scoped = Number.isFinite(res.data?.run?.elapsedMs);
+      const cadence = scoped ? 2000 : 1000;
+      const delay = Math.min(cadence, remaining);
+      if (scoped && waitMode === 'background' && remaining <= cadence) {
+        if (remaining <= 1) return finishPending();
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, delay));
       }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(1000, remaining)));
       if (Date.now() >= deadline) continue;
+      const scopeQuery = scoped ? `?${new URLSearchParams({ superMasterSessionId: sessionId })}` : '';
       const poll = await this._hubApiRequest(
-        'GET', `/api/super-master/runs/${encodeURIComponent(runId)}`, null,
+        'GET', `/api/super-master/runs/${encodeURIComponent(runId)}${scopeQuery}`, null,
         { timeoutMs: Math.min(15000, Math.max(1, deadline - Date.now())) },
       );
+      if (poll.httpStatus === 401 || poll.httpStatus === 403 || (scoped && poll.httpStatus >= 400 && poll.httpStatus < 500)) {
+        return { ok: false, httpStatus: poll.httpStatus, code: poll.code || 'ASK_RECEIPT_ACCESS_DENIED',
+          error: '无法继续访问本批次回执。' };
+      }
+      if (scoped && poll.ok && poll.data?.receiptScopeVerified !== true) {
+        return { ok: false, code: 'ASK_RECEIPT_SCOPE_UNCONFIRMED', error: '服务端未确认原批次属于当前会话。' };
+      }
+      if (poll.httpStatus === 0 && Date.now() >= deadline) return finishPending();
       res = {
         ...poll,
         data: poll.ok ? { ...poll.data, runId } : { ...res.data, ...poll.data },
       };
+      if (waitMode === 'background' && scoped && delay === remaining && isPending()) return finishPending();
     }
     return {
       ...(res.data && typeof res.data === 'object' ? res.data : {}),
-      ok: res.ok && res.data?.ok !== false,
+      ok: res.ok && res.data?.ok !== false && !(Number.isFinite(res.data?.run?.elapsedMs) && res.data.run.okCount === 0),
       httpStatus: res.httpStatus,
       ...(res.error ? { error: res.error } : {}),
       ...(res.code ? { code: res.code } : {}),
@@ -2661,7 +2813,7 @@ export class WebAgentHubBridge {
       },
       {
         name: 'ask_agents',
-        description: '并行向 1~N 个在线且通过 ACL 校验的 Agent 发起只读询问（不改代码、发邮件或新建定时任务），自动收回带来源与时间戳的原始回执，并显式标出离线/未登录/超时来源。支持通过 projectRepo / workspaceId 路由到目标项目工作区，并支持内置只读 github-mcp-server 查询私有仓库。',
+        description: '发起有界只读询问，或用同会话 receiptRunId 回查已有批次（不重新派发）。前台等待最多 25 秒；后台接续必须有来源提交执行的证据。支持 projectRepo / workspaceId 与只读 MCP。',
         parameters: {
           type: 'object',
           properties: {
@@ -2676,13 +2828,18 @@ export class WebAgentHubBridge {
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID（当同一节点存在多个匹配仓库的工作区时用于消歧）' },
             reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: '可选：目标查询推理深度，默认 low' },
             purpose: { type: 'string', description: '可选：本次查询目的简述' },
-            timeoutMs: { type: 'number', minimum: 5000, maximum: 120000, default: 75000, description: '可选：等待回执超时毫秒数，默认 75000，最高 120000' },
+            timeoutMs: { type: 'number', minimum: 5000, maximum: 120000, default: 75000, description: '可选：执行截止毫秒数，不延长前台等待' },
+            waitMode: { type: 'string', enum: ['fast', 'background'], description: '多步骤只读查证用 background，并指定目标工作区；否则用 fast' },
+            receiptRunId: { type: 'string', description: '仅回查原批次；使用时不传新问题或目标' },
           },
-          required: ['targets', 'question'],
           additionalProperties: false,
         },
         execute: async (args = {}) => {
           const list = Array.isArray(args.targets) ? args.targets : [];
+          if (args.receiptRunId) {
+            if (list.length || args.question) return { ok: false, code: 'ASK_RECEIPT_ONLY', error: '回查时不能发起新询问。' };
+            return this.askAgents({ superMasterSessionId: smSid, receiptRunId: args.receiptRunId });
+          }
           notify(`正在并行只读询问 ${list.length} 个 Agent（${list.join(', ')}）…`);
           const res = await this.askAgents({
             superMasterSessionId: smSid,
@@ -2695,6 +2852,7 @@ export class WebAgentHubBridge {
             reasoningEffort: args.reasoningEffort || '',
             purpose: args.purpose || '',
             timeoutMs: args.timeoutMs,
+            waitMode: args.waitMode,
           });
           trackDelegated((res && res.run && res.run.reasoningEffort) || args.reasoningEffort || 'low');
           return res;
@@ -2846,7 +3004,8 @@ export class WebAgentHubBridge {
         },
         execute: async (args = {}) => {
           const targetSid = String(args.roomId || smSid || '').trim();
-          notify(args.roomId ? `正在查询群 ${args.roomId} 的工单状态…` : '正在查询直派工单状态…');
+          const isDirect = args.roomId === undefined || (smSid !== '' && String(args.roomId ?? '').trim() === smSid);
+          notify(isDirect ? '正在查询直派工单状态…' : '正在查询工单状态…');
           const workOrderId = String(args.workOrderId || '').trim();
           return this.getWorkOrderStatus({
             sessionId: targetSid,
@@ -3114,6 +3273,34 @@ export class WebAgentHubBridge {
     const requestedProjectRepo = typeof payload.projectRepo === 'string'
       ? payload.projectRepo.trim()
       : (payload.projectRepo && typeof payload.projectRepo.repo === 'string' ? payload.projectRepo.repo.trim() : '');
+    const requiredMcp = typeof payload.requiredMcp === 'string' ? payload.requiredMcp.trim().toLowerCase() : '';
+    const attempt = payload.attempt;
+    const digest = (value) => crypto.createHash('sha256').update(value).digest('hex');
+    if (attempt && (this.runner?.askAttemptEvidence !== true || env.hostId !== this.hostId
+      || attempt.hostId !== this.hostId || attempt.runtimeId !== this.askRuntimeId
+      || attempt.workspaceId !== requestedWorkspaceId || attempt.repo !== requestedProjectRepo.toLowerCase()
+      || attempt.requiredMcp !== requiredMcp || attempt.toolScope !== 'adapter-readonly-v1'
+      || !requestedWorkspaceId || !requestedWorkspacePath || attempt.pathHash !== digest(requestedWorkspacePath))) return;
+    if (!attempt && payload.boundedAsk === true) {
+      const expires = Date.parse(payload.deadlineAt);
+      const now = Date.now();
+      if (env.hostId !== this.hostId || !(expires > now && expires - now <= 120000)) return;
+      for (const [seen, until] of this._seenBoundedAsks) if (until <= now) this._seenBoundedAsks.delete(seen);
+      if (this._seenBoundedAsks.has(runId)) return;
+      if (this._seenBoundedAsks.size >= 256) {
+        this.logger.warn('[web-agent-hub] Bounded ask replay guard is full; request not started.');
+        return;
+      }
+      this._seenBoundedAsks.set(runId, expires);
+    }
+    const replyPath = `/api/super-master/runs/${encodeURIComponent(runId)}/reply`;
+    const reportAnswerReceipt = async (observation, witness) => {
+      if (!observation || payload.boundedAsk !== true || payload.answerReceiptTelemetry !== true) return;
+      const report = await this._hubApiRequest('POST', replyPath, {
+        kind: 'answer.receipt', observation, ...(witness ? { attempt: witness } : {}),
+      }, { timeoutMs: 2000 });
+      if (!report.ok) this.logger.warn('[web-agent-hub] Super Master answer receipt telemetry not confirmed.');
+    };
     const hasWorkspaceRequest = Boolean(requestedWorkspaceId || requestedWorkspacePath || requestedProjectRepo);
     let workspaceDir = '';
     let resolvedWorkspaceId = '';
@@ -3159,7 +3346,8 @@ export class WebAgentHubBridge {
         let candidatePath = '';
         if (requestedWorkspaceId) {
           if (registeredTree.length > 0) {
-            const ws = registeredTree.find((item) => String(item.workspaceId || '').trim() === requestedWorkspaceId);
+            const workspaces = registeredTree.filter((item) => String(item.workspaceId || '').trim() === requestedWorkspaceId);
+            const ws = workspaces[0];
             if (!ws) {
               throw new Error(`未在本机已注册工作区中找到指定工作区「${requestedWorkspaceId}」，已拦截静默回退。`);
             }
@@ -3169,9 +3357,12 @@ export class WebAgentHubBridge {
             if (requestedWorkspacePath && !samePath(ws.path, requestedWorkspacePath)) {
               throw new Error('请求的工作区路径与本机已注册工作区不一致，已拦截静默回退。');
             }
+            if (attempt && (workspaces.length !== 1 || String(ws.git?.repo || '').toLowerCase() !== attempt.repo)) {
+              throw new Error('Registered source scope could not be verified.');
+            }
             candidatePath = ws.path;
             resolvedWorkspaceId = String(ws.workspaceId || '').trim();
-          } else if (requestedWorkspacePath) {
+          } else if (requestedWorkspacePath && !attempt) {
             candidatePath = requestedWorkspacePath;
             resolvedWorkspaceId = requestedWorkspaceId;
           } else {
@@ -3208,13 +3399,18 @@ export class WebAgentHubBridge {
           allowedWorkspacePaths: allowedPaths,
         });
       } catch (err) {
-        await this._hubApiRequest('POST', `/api/super-master/runs/${encodeURIComponent(runId)}/reply`, {
+        if (attempt) {
+          this.logger.warn('[web-agent-hub] Super Master source scope could not be verified.');
+          return;
+        }
+        const observation = await this._postSuperMasterAnswer(replyPath, {
           status: 'failed',
           deadlineBound: true,
           answer: '',
           error: err && err.message ? String(err.message).slice(0, 240) : '工作区路径校验失败',
           checkedAt,
-        }).catch(() => this.logger.warn('[web-agent-hub] Super Master ask reply failed.'));
+        });
+        await reportAnswerReceipt(observation);
         return;
       }
     } else {
@@ -3232,7 +3428,6 @@ export class WebAgentHubBridge {
 
     const askTurnId = `smask_${runId}_${crypto.randomBytes(3).toString('hex')}`;
     const askSessionId = `${askTurnId}_${this.hostId}`;
-    const requiredMcp = typeof payload.requiredMcp === 'string' ? payload.requiredMcp.trim().toLowerCase() : '';
     const requestedEffort = String(payload.reasoningEffort || '').trim().toLowerCase();
     const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(requestedEffort) ? requestedEffort : 'low';
     const now = Date.now();
@@ -3250,8 +3445,27 @@ export class WebAgentHubBridge {
       return abortController.signal.aborted;
     };
     let answerText = '';
+    let witness;
+    let submitted = false;
+    let startReported = false;
+    let outcome = '';
+    let replyBody;
+    let telemetry;
     try {
       if (isExpired()) return;
+      if (attempt) {
+        const { attempt: _attempt, ...dispatched } = payload;
+        const binding = { id: attempt.id, runtimeId: this.askRuntimeId, dispatchHash: digest(JSON.stringify(dispatched)) };
+        const claim = await this._hubApiRequest('POST', replyPath, {
+          kind: 'attempt.claim', attempt: binding, resolvedPathHash: digest(workspaceDir),
+        }, { signal: abortController.signal });
+        if (!claim.ok || typeof claim.data?.claimId !== 'string' || !claim.data.claimId) {
+          if (claim.httpStatus !== 409) this.logger.warn('[web-agent-hub] Super Master source claim not confirmed.');
+          return;
+        }
+        witness = { ...binding, claimId: claim.data.claimId };
+        if (isExpired()) return;
+      }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, resolvedWorkspaceId, askTurnId);
       if (isExpired()) return;
       const result = await this.runner.runTurn({
@@ -3270,6 +3484,20 @@ export class WebAgentHubBridge {
         member,
         workspaceDir,
         signal: abortController.signal,
+        ...(witness ? {
+          askLifecycle: {
+            submitted: () => { submitted = true; },
+            started: () => {
+              if (!submitted || startReported || payload.boundedAsk !== true || isExpired()) return;
+              startReported = true;
+              this._hubApiRequest('POST', replyPath, { kind: 'attempt.started', attempt: witness }, { timeoutMs: 2000 })
+                .then((report) => {
+                  if (!report.ok && report.httpStatus !== 409) this.logger.warn('[web-agent-hub] Super Master source start not confirmed by Hub.');
+                }, () => this.logger.warn('[web-agent-hub] Super Master source start not confirmed by Hub.'));
+            },
+            terminal: (value) => { if (submitted && !outcome) outcome = value; },
+          },
+        } : {}),
         hubTools: [],
         onDelta: (chunk) => {
           answerText += String(chunk || '');
@@ -3283,24 +3511,44 @@ export class WebAgentHubBridge {
       });
       if (isExpired()) return;
       const finalAnswer = String((result && result.text) || answerText || '').trim();
-      await this._hubApiRequest('POST', `/api/super-master/runs/${encodeURIComponent(runId)}/reply`, {
+      telemetry = result?.telemetry;
+      replyBody = {
         status: 'ok',
+        ...(witness ? { attempt: witness } : {}),
         deadlineBound: true,
         answer: finalAnswer,
         checkedAt: new Date().toISOString(),
         sources: [this.displayName || this.hostId],
-      }, { signal: abortController.signal });
+      };
     } catch (err) {
       if (isExpired()) return;
-      await this._hubApiRequest('POST', `/api/super-master/runs/${encodeURIComponent(runId)}/reply`, {
+      telemetry = err?.telemetry;
+      replyBody = {
         status: 'error',
+        ...(witness ? { attempt: witness } : {}),
         deadlineBound: true,
         answer: answerText.trim(),
         error: err && err.message ? String(err.message).slice(0, 240) : '只读查询执行失败',
         checkedAt: checkedAt,
-      }, { signal: abortController.signal }).catch(() => this.logger.warn('[web-agent-hub] Super Master ask reply failed.'));
+      };
     } finally {
-      clearTimeout(timer);
+      let observation;
+      try {
+        if (replyBody) observation = await this._postSuperMasterAnswer(replyPath, replyBody, {
+          signal: abortController.signal, isExpired, telemetry,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (witness && (!submitted || outcome)) {
+        const proof = { kind: 'attempt.terminal', attempt: witness, outcome: submitted ? outcome : 'not_started' };
+        let report = await this._hubApiRequest('POST', replyPath, proof, { timeoutMs: 2000 });
+        if (!report.ok && (report.httpStatus === 0 || report.httpStatus >= 500)) {
+          report = await this._hubApiRequest('POST', replyPath, proof, { timeoutMs: 2000 });
+        }
+        if (!report.ok) this.logger.warn('[web-agent-hub] Super Master source termination not confirmed by Hub.');
+      }
+      await reportAnswerReceipt(observation, witness);
     }
   }
 
@@ -4062,11 +4310,12 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
-    failurePhase = '', zeroSideEffect,
+    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
-    const warning = `⚠️ ${safeMsg}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`;
+    const warning = [`⚠️ ${safeMsg}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`, handoffStatus]
+      .filter(Boolean).join('\n\n');
     const suffix = `\n\n---\n${warning}`;
     let tail = progress.slice(-Math.max(0, 1800 - suffix.length));
     // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
@@ -4084,6 +4333,7 @@ export class WebAgentHubBridge {
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
+      ...(turnTelemetry ? { turnTelemetry } : {}),
       ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}),
       ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 80), modelConfirmed: false } : {}),
     }, { maxAttempts: 2, baseDelayMs: 300 }).catch((err) => {
@@ -4091,7 +4341,7 @@ export class WebAgentHubBridge {
     });
   }
 
-  _publishToolProgress(sessionId, turnId, label, metadata = {}) {
+  _publishToolProgress(sessionId, turnId, label, metadata = {}, lifecycle) {
     const text = summarizeToolLabel(label);
     if (!text) return;
     let running = metadata && metadata.participantId
@@ -4106,19 +4356,16 @@ export class WebAgentHubBridge {
         }
       }
     }
-    let counts = {};
+    let trace = { traceRevision: 0 };
     if (running && running.turnId === turnId) {
-      if (!Array.isArray(running.tools)) running.tools = [];
-      running.totalToolCount = (running.totalToolCount ?? running.tools.length) + 1;
       running.tool = text;
-      running.tools.push(text);
-      if (running.tools.length > EXECUTION_TRACE_LIMIT) running.tools.shift();
       running.lastActivityAt = Date.now();
       const activeTurn = this.activeTurns.get(turnId);
       if (activeTurn) activeTurn.lastActivityAt = running.lastActivityAt;
-      counts = { totalToolCount: running.totalToolCount, totalCount: running.totalToolCount };
+      const step = running.trace.record(lifecycle);
+      trace = { ...running.trace.summary(), traceStartedAt: running.startedAt, ...(step ? { step } : {}) };
     }
-    this.publishToSession(sessionId, 'turn.tool', turnId, { ...metadata, label: text, ...counts });
+    this.publishToSession(sessionId, 'turn.tool', turnId, { ...metadata, label: text, ...trace });
   }
 
   async _runTurn(env) {
@@ -4126,6 +4373,15 @@ export class WebAgentHubBridge {
     const queueKey = resolveTurnQueueKey(env.sessionId, participantId);
     const abortController = new AbortController();
     const startedAt = Date.now();
+    const interactiveWrap = isInteractiveSuperMaster(env.payload) ? createInteractiveWrap({
+      turnId: env.turnId,
+      signal: abortController.signal,
+      queueGraceMs: this.interactiveQueueGraceMs,
+      onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
+        participantId ? { participantId } : {}),
+    }) : undefined;
+    const acceptsQueuePressure = env[TRUSTED_PRESSURE_START] === true;
+    if (acceptsQueuePressure) interactiveWrap?.updateQueuePressure(env.turnId, env.payload.queuePressure);
     const activeState = {
       sessionId: env.sessionId,
       participantId,
@@ -4136,10 +4392,11 @@ export class WebAgentHubBridge {
       cancel: () => abortController.abort(),
       text: '',
       tool: '',
-      tools: [],
-      totalToolCount: 0,
+      trace: new ToolTrace(),
       startedAt,
       lastActivityAt: startedAt,
+      interactiveWrap,
+      acceptsQueuePressure,
     };
     // Reserve the participant before workspace discovery or any other asynchronous setup.
     this.activeSessionTurns.set(queueKey, activeState);
@@ -4149,6 +4406,7 @@ export class WebAgentHubBridge {
     try {
       return await this._executeTurn(env, activeState, abortController);
     } finally {
+      interactiveWrap?.stop();
       this._preparingTurns.delete(env.turnId);
       if (this.activeSessionTurns.get(queueKey) === activeState) {
         this.activeSessionTurns.delete(queueKey);
@@ -4165,6 +4423,14 @@ export class WebAgentHubBridge {
 
   async _executeTurn(env, activeState, abortController) {
     const { sessionId, turnId, payload = {} } = env;
+    const { interactiveWrap } = activeState;
+    const queuedAt = activeState.acceptsQueuePressure ? Date.parse(payload.queuedAt) : NaN;
+    const interactiveTelemetry = (durationMs) => interactiveWrap ? {
+      turnProfile: 'super_master_interactive',
+      durationMs,
+      ...(Number.isFinite(queuedAt) ? { queueWaitMs: Math.max(0, activeState.startedAt - queuedAt) } : {}),
+      ...interactiveWrap.telemetry,
+    } : undefined;
     const participantId = payload.participantId ? String(payload.participantId).trim().slice(0, 80) : '';
     const runnerSessionId = resolveTurnQueueKey(sessionId, participantId);
     const member = payload.member || { memberId: 'family', role: 'family', workspaceKey: 'family' };
@@ -4201,7 +4467,9 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       });
       if (payload.reportFailureToHub) {
-        await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId);
+        await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
+          turnTelemetry: interactiveTelemetry(Date.now() - activeState.startedAt),
+        });
       }
       return;
     }
@@ -4230,6 +4498,8 @@ export class WebAgentHubBridge {
       sessionId,
       participantId,
       member,
+      interactiveWrap,
+      acceptsQueuePressure: activeState.acceptsQueuePressure,
       cancel: cancelTurn,
       startedAt,
       lastActivityAt: startedAt,
@@ -4248,12 +4518,11 @@ export class WebAgentHubBridge {
       activeTurnEntry.lastActivityAt = now;
       activeState.lastActivityAt = now;
     };
-    const emitTool = (label) => {
+    const emitTool = (label, lifecycle) => {
       this._publishToolProgress(sessionId, turnId, label, {
         ...(participantId ? { participantId } : {}),
-      });
+      }, lifecycle);
     };
-
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
       if (rawAttachments.length > 0) {
@@ -4388,7 +4657,8 @@ export class WebAgentHubBridge {
         member,
         workspaceDir,
         signal: abortController.signal,
-        hubTools,
+        hubTools: interactiveWrap ? hubTools.map(interactiveWrap.wrapTool) : hubTools,
+        ...(interactiveWrap ? { interactiveWrap } : {}),
         sendPeerMessage: ({ targetSessionId, text: peerText, replyToMessageId = '' }) => {
           const cleanTarget = String(targetSessionId || '').trim();
           const effectiveReplyTo = replyToMessageId
@@ -4433,9 +4703,7 @@ export class WebAgentHubBridge {
             ...(participantId ? { participantId } : {}),
           });
         },
-        onTool: (label) => {
-          emitTool(label);
-        },
+        onTool: emitTool,
         onMcpStatus: (statusPayload) => {
           touchActivity();
           this.emitMcpStatus(sessionId, turnId, statusPayload);
@@ -4458,12 +4726,17 @@ export class WebAgentHubBridge {
         },
       });
 
+      interactiveWrap?.stop();
+      const runnerCompletedAt = Date.now();
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
       if (abortController.signal.aborted) throw new Error('Turn cancelled before completion.');
       touchActivity();
-      const finalText = (result && result.text) || fullText || '(已完成)';
+      const finalText = [
+        result?.text || fullText || (interactiveWrap?.requested ? '未取得可确认的调查结论。' : '(已完成)'),
+        interactiveWrap?.handoffStatus,
+      ].filter(Boolean).join('\n\n');
       const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
       const newlyGenerated = collectNewDeliverables(workspaceDir, beforeDeliverables);
       const referencedFiles = extractReferencedDeliverables(finalText, workspaceDir);
@@ -4511,15 +4784,17 @@ export class WebAgentHubBridge {
       const fallbackTtftMs = firstDeltaAt === null
         ? null
         : Math.max(0, Math.round(firstDeltaAt - (activeState.startedAt || startedAt)));
+      const toolTrace = activeState.trace.summary();
       const turnTelemetry = {
         ttftMs: rawTel && Number.isFinite(rawTel.ttftMs) ? Math.max(0, Math.round(rawTel.ttftMs)) : fallbackTtftMs,
         durationMs: rawTel && Number.isFinite(rawTel.durationMs) ? Math.max(0, Math.round(rawTel.durationMs)) : durationMs,
-        toolCalls: rawTel && Number.isFinite(rawTel.toolCalls) ? Math.max(0, Math.round(rawTel.toolCalls)) : 0,
+        ...(toolTrace.traceIncomplete ? {} : { toolCalls: toolTrace.totalCount }),
         toolFailures: rawTel && Number.isFinite(rawTel.toolFailures) ? Math.max(0, Math.round(rawTel.toolFailures)) : 0,
         requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
         effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
+        ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
       };
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
         ? timelineHydration.confirmedReadMessageIds
@@ -4531,6 +4806,7 @@ export class WebAgentHubBridge {
         attachments: outputAttachments,
         durationMs,
         ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),
+        ...(toolTrace.traceIncomplete ? {} : { toolCallCount: toolTrace.totalCount }),
         turnTelemetry,
         ...(confirmedReadMessageIds.length > 0 ? { readMessageIds: confirmedReadMessageIds } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
@@ -4546,6 +4822,7 @@ export class WebAgentHubBridge {
         length: finalText.length,
         attachments: outputAttachments,
         durationMs,
+        ...toolTrace,
         turnTelemetry,
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
@@ -4555,6 +4832,7 @@ export class WebAgentHubBridge {
         modelConfirmed,
       });
     } catch (err) {
+      interactiveWrap?.stop();
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
       const msg = err && err.message ? err.message : '执行失败';
@@ -4562,6 +4840,7 @@ export class WebAgentHubBridge {
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();
       const timedOut = Boolean(err && err.timedOut);
       const durationMs = Math.max(0, Date.now() - startedAt);
+      const turnTelemetry = interactiveTelemetry(durationMs);
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)
         : 0;
@@ -4575,6 +4854,7 @@ export class WebAgentHubBridge {
         durationMs,
         failurePhase,
         zeroSideEffect,
+        ...(turnTelemetry ? { turnTelemetry } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(participantId ? { participantId } : {}),
       });
@@ -4586,6 +4866,8 @@ export class WebAgentHubBridge {
           durationMs,
           failurePhase,
           zeroSideEffect,
+          handoffStatus: interactiveWrap?.handoffStatus,
+          turnTelemetry,
         });
       }
     } finally {

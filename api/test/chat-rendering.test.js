@@ -108,7 +108,7 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             renderMessages();
             const messages = document.getElementById('messages');
             const details = [...messages.querySelectorAll('details')];
-            check(details.length === (mode === 'room' ? 3 : 4), 'All disclosure types must be exercised');
+            check(details.length === 4, 'All disclosure types must be exercised in each chat mode');
             check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
             for (const el of details) el.open = true;
             // Force replacement before the asynchronous native toggle has fired.
@@ -182,9 +182,10 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               check(bubble.textContent.trim() === 'Fixed.', 'Reset must discard earlier preview and stale snapshots');
               check(liveRow.isConnected && messages.querySelector('.activity-trace').open, 'Reset must preserve the trace');
             } else {
+              const turnId = liveRow.dataset.liveRoomStreamTurnId;
               state.activeSessionId = 'another-session';
-              handleHubEvent({ type: 'turn.delta', sessionId, turnId: 'live', payload: { delta: '', textEpoch: 1, textEnd: 0 } });
-              check(state.roomStreams.get('live').text === '', 'Room reset must update the room stream while unselected');
+              handleHubEvent({ type: 'turn.delta', sessionId, turnId, payload: { delta: '', textEpoch: 1, textEnd: 0 } });
+              check(state.roomStreams.get(turnId).text === '', 'Room reset must update the same room stream while unselected');
               state.activeSessionId = sessionId;
             }
             before = window.chatRenderCount;
@@ -220,16 +221,69 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             check(!messages.querySelector('.user-ctx-fold').open, 'Explicit close must also survive replacement');
             check(messages.querySelector('.sm-reply-details').open, 'Closing context must not close another card');
             if (mode !== 'room') {
-              state.streamingTools = ['Only step'];
+              upsertSessionStream(sessionId, (stream) => ({ ...stream, tools: ['Only step'], totalCount: 1 }));
               updateLiveSingleStreamRowInPlace();
-              check(!messages.querySelector('.activity-trace'), 'Trace must disappear below two steps');
-              state.streamingTools = ['Only step', 'Next step'];
+              check(messages.querySelectorAll('.activity-trace li').length === 1, 'One step must stay in the trace, not take over the status');
+              upsertSessionStream(sessionId, (stream) => ({ ...stream, tools: ['Only step', 'Next step'], totalCount: 2 }));
               updateLiveSingleStreamRowInPlace();
-              check(messages.querySelector('.activity-trace').open, 'Reinserted trace must restore user intent');
-              handleHubEvent({ type: 'turn.state', sessionId, payload: { active: true, turnId: 'next-turn' } });
+              check(messages.querySelector('.activity-trace').open, 'Changing the trace length must not close it');
+              const started = { ordinal: 1, revision: 1, label: 'read', at: 1000, status: 'running' };
+              const settled = { ...started, revision: 2, status: 'failed', durationMs: 120 };
+              for (const step of [started, settled, started, settled]) {
+                handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'live', payload: {
+                  label: 'Tool progress', traceRevision: step.revision, totalCount: 1, traceStartedAt: 1000, step,
+                } });
+              }
               await delay(120);
-              check(!messages.querySelector('.activity-trace')?.open, 'New turn must not inherit previous trace intent');
+              check(messages.querySelectorAll('.activity-trace-list li').length === 1, 'Replay must show one real call');
+              check(messages.querySelector('.trace-step-text').textContent === 'read · 失败 · 120ms',
+                'The same row must retain its outcome and evidenced duration');
+              handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'queued-turn', payload: { queued: true } });
+              check(state.sessionStreams.get(sessionId).turnId === 'live', 'Queued notice must not replace the live trace');
+              state.messages.push({ messageId: 'live-prompt', turnId: 'live', role: 'user', content: 'Live prompt' });
+              handleHubEvent({ type: 'turn.done', sessionId, turnId: 'live', payload: {
+                traceRevision: 3, totalCount: 2, traceIncomplete: false,
+              } });
+              check(messages.querySelector('[data-completed-trace-turn-id="live"] .activity-trace-label')
+                ?.textContent.includes('累计 2 次'), 'Completion must recover the count after a dropped tool update');
+              handleHubEvent({ type: 'turn.state', sessionId, payload: {
+                active: true, turnId: 'next-turn', traceRevision: 0, totalCount: 0, traceStartedAt: 2000,
+              } });
+              handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'live', payload: {
+                label: 'Late tool progress', traceRevision: 2, totalCount: 1, traceStartedAt: 1000, step: settled,
+              } });
+              await delay(120);
+              check(state.sessionStreams.get(sessionId).turnId === 'next-turn', 'Old trace replay must not replace a new turn');
+              check(!messages.querySelector('[data-live-single-stream] .activity-trace')?.open,
+                'New turn must not inherit previous trace intent');
+              handleHubEvent({ type: 'turn.done', sessionId, turnId: 'next-turn', payload: {} });
+              handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'next-turn', payload: {
+                label: 'Late finished turn', traceRevision: 1, totalCount: 1, step: started,
+              } });
+              check(!state.sessionStreams.has(sessionId), 'Late replay must not reopen a completed turn');
+            } else {
+              const step = { ordinal: 1, revision: 1, label: 'read', at: 1000, status: 'running' };
+              const payload = { active: true, traceRevision: 1, totalCount: 1, text: 'Room answer', tool: 'Running', tools: [step] };
+              const turnId = liveRow.dataset.liveRoomStreamTurnId;
+              for (let i = 0; i < 2; i++) handleHubEvent({ type: 'turn.state', sessionId, turnId, payload });
+              await delay(120);
+              check(liveRow.querySelectorAll('.activity-trace-list li').length === 1, 'Room reconnect must merge one row per call');
+              const failed = { ...step, revision: 2, status: 'failed', durationMs: 120 };
+              handleHubEvent({ type: 'turn.tool', sessionId, turnId, payload: {
+                traceRevision: 2, totalCount: 1, step: failed,
+              } });
+              await delay(120);
+              check(liveRow.querySelector('.trace-step-text')?.textContent === 'read · 失败 · 120ms',
+                'Room updates must settle the same row');
+              handleHubEvent({ type: 'turn.done', sessionId, turnId: 'unobserved-room-turn', hostId: 'host-0', payload: {} });
+              check(state.roomStreams.get(turnId)?.tools.length === 1, 'Another turn on the same host must not clear this trace');
             }
+            state.completedExecutionTraces.clear();
+            state.messages.push({ messageId: 'persisted-trace', turnId: 'persisted-trace', role: 'assistant',
+              content: 'Persisted answer', toolCallCount: 3 });
+            renderMessages();
+            check(messages.querySelector('[data-completed-trace-turn-id="persisted-trace"] .activity-trace-label')
+              ?.textContent.includes('累计 3 次'), 'History must recover the persisted count without cached rows');
             state.loadingSession = true;
             before = window.chatRenderCount;
             handleHubEvent({ type: 'session.history', sessionId, payload: { messages: structuredClone(state.messages) } });

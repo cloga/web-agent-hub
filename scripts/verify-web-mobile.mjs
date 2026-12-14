@@ -9,14 +9,14 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { measureSidebarLayout } from './measure-sidebar-layout.mjs';
-import { verifyLiveTurnTimers } from './verify-live-turn-timers.mjs';
+import { verifyLiveTurnProgress, verifyLiveTurnTimers } from './verify-live-turn-timers.mjs';
 import { verifyQueueUi } from './verify-queue-ui.mjs';
 import { verifyAzureUi } from './verify-azure-ui.mjs';
 import { verifyCacheBusting } from './verify-repo-guardrails.mjs';
 import { verifyEmbedMode } from './verify-embed-mode.mjs';
 import { verifyDecisionInboxUi } from './verify-decision-inbox-ui.mjs';
 import { verifyExperienceUi } from './verify-experience-ui.mjs';
-import { verifySuperMasterUi } from './verify-super-master-ui.mjs';
+import { verifyMcpSourceFailureUi, verifySuperMasterCollaboration, verifySuperMasterUi } from './verify-super-master-ui.mjs';
 import { verifyDispatchOwnershipUi } from './verify-dispatch-ownership-ui.mjs';
 
 const root = process.cwd();
@@ -38,6 +38,8 @@ const azureJs = fs.readFileSync(azureJsPath, 'utf8');
 const embedJs = fs.readFileSync(embedJsPath, 'utf8');
 const inboxJsPath = path.join(root, 'web', 'decision-inbox.js');
 const inboxJs = fs.readFileSync(inboxJsPath, 'utf8');
+const sourceFailureJsPath = path.join(root, 'web', 'super-master-source-failure.js');
+const sourceFailureJs = fs.readFileSync(sourceFailureJsPath, 'utf8');
 
 const errors = [];
 
@@ -93,7 +95,7 @@ const errors = [];
 }
 
 // 1. JS syntax check
-for (const file of [appJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, inboxJsPath]) {
+for (const file of [appJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, inboxJsPath, sourceFailureJsPath]) {
   try {
     execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
   } catch (err) {
@@ -109,6 +111,7 @@ for (const [name, src] of [
   ['web/azure-auth.js', azureJs],
   ['web/embed.js', embedJs],
   ['web/decision-inbox.js', inboxJs],
+  ['web/super-master-source-failure.js', sourceFailureJs],
 ]) {
   if (/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src)) {
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
@@ -152,8 +155,8 @@ if (mobileIdx < 0) {
   if (!/\.composer-toolbar[\s\S]{0,160}flex-wrap:\s*wrap/.test(mobileCss)) {
     errors.push('web/styles.css (@media max-width: 768px): .composer-toolbar must allow flex-wrap: wrap so streaming + Steer + Queue + Stop never overlap on 360px phones.');
   }
-  if (!/\.composer-tools-left\s*\{[\s\S]{0,120}flex:\s*1\s+0\s+auto/.test(mobileCss)) {
-    errors.push('web/styles.css (@media max-width: 768px): .composer-tools-left must use flex: 1 0 auto so flex-wrap wraps cleanly instead of overlapping mode & model selects during streaming.');
+  if (!/\.composer-model-select\s*\{[^}]*max-width:\s*[^;}]+;/.test(mobileCss)) {
+    errors.push('web/styles.css (@media max-width: 768px): .composer-model-select must limit long model names so the action controls can wrap safely.');
   }
 }
 
@@ -377,7 +380,13 @@ if (!staticOnly) {
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,
-    verifyHandoverPage: verifySuperMasterUi,
+    verifyHandoverPage: async (evaluate, viewport, controls) => {
+      if (viewport === 360 || viewport > 1000) await verifyLiveTurnProgress(evaluate, viewport);
+      await evaluate(sourceFailureJs);
+      await verifyMcpSourceFailureUi(evaluate, viewport);
+      await verifySuperMasterUi(evaluate, viewport);
+      await verifySuperMasterCollaboration(evaluate, viewport, controls);
+    },
     verifyDispatchOwnershipPage: verifyDispatchOwnershipUi,
     verifyQueuePage: verifyQueueUi, verifyPage: async (evaluate) => {
     await evaluate(`(() => {

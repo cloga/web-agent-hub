@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import os from 'node:os';
 import { createCopilotRunner } from '../src/runner.mjs';
+import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
 
 const options = {
   copilotBin: 'copilot',
@@ -217,6 +218,190 @@ test('SDK soft reminder can be disabled and cleans up on early completion', asyn
   await run.tick(1000);
   assert.equal(run.sends.length, 0);
   assert.equal(run.aborts, 0);
+});
+
+test('cancelling an SDK interactive turn just before its soft deadline clears the request', async (t) => {
+  const controller = new AbortController();
+  const requests = [];
+  const interactiveWrap = createInteractiveWrap({
+    turnId: 'interactive', signal: controller.signal, onRequest: (label) => requests.push(label),
+  });
+  const run = await sdkTurn(t, { turnTimeoutMs: 200000, maxTurnTimeoutMs: 300000, idleTimeoutMs: 0 }, {
+    turnId: 'interactive', signal: controller.signal, interactiveWrap,
+  });
+  await run.tick(149999);
+  assert.equal(requests.length, 0);
+  assert.equal(run.sends.length, 0, 'interactive turns do not inherit the coding reminder');
+  controller.abort();
+  assert.ok((await run.result).error);
+  await run.tick(1);
+  assert.equal(requests.length, 0);
+  assert.equal(run.sends.length, 0);
+});
+
+test('interactive pressure honors revisions and releases a single notice after an atomic operation', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = [];
+  const wrap = createInteractiveWrap({
+    turnId: 'live', signal: new AbortController().signal, onRequest: (label) => requests.push(label),
+  });
+  const work = Promise.withResolvers();
+  const verify = wrap.wrapTool({ name: 'verify_task', execute: () => work.promise });
+  wrap.start();
+  const pending = verify.execute();
+  wrap.updateQueuePressure('live', { queuedTurns: 1, queueVersion: 1 });
+  wrap.updateQueuePressure('live', { queuedTurns: 0, queueVersion: 2 });
+  wrap.updateQueuePressure('live', { queuedTurns: 1, queueVersion: 1 });
+  t.mock.timers.tick(75_000);
+  wrap.updateQueuePressure('stale', { queuedTurns: 2, queueVersion: 99 });
+  assert.equal(wrap.denyTool('view'), undefined);
+  assert.equal(requests.length, 0);
+  wrap.updateQueuePressure('live', { queuedTurns: 2, queueVersion: 3 });
+  assert.equal(wrap.takeNotice(), undefined);
+  assert.equal(requests.length, 0);
+  work.resolve({ ok: true });
+  assert.match(await pending, /2 queued messages/);
+  assert.equal(requests.length, 1);
+  wrap.updateQueuePressure('live', { queuedTurns: 3, queueVersion: 4 });
+  assert.equal(wrap.takeNotice(), undefined);
+  assert.equal(wrap.telemetry.queuePressure, 2);
+  t.mock.timers.tick(75_000);
+  assert.match(wrap.takeNotice(), /150 seconds/);
+  assert.equal(requests.length, 2);
+  wrap.stop();
+});
+
+test('confirmed unavailable read targets trip the circuit, not transient failures or different targets', async () => {
+  const wrap = createInteractiveWrap({
+    turnId: 'probe', signal: new AbortController().signal, onRequest() {},
+  });
+  const calls = [];
+  const ask = wrap.wrapTool({ name: 'ask_agents', execute(args) {
+    calls.push(args);
+    const outcome = args.requiredMcp
+      ? { status: 'mcp_unavailable', failureReason: 'mcp_inventory_unknown' }
+      : { status: 'failed', preflightFailure: args.workspaceId ? 'workspace_unavailable' : 'readonly_unsupported' };
+    return { ok: false, run: { results: [outcome] } };
+  } });
+  wrap.start();
+  const input = { targets: ['a'], projectRepo: 'org/repo' };
+  await ask.execute({ ...input, requiredMcp: 'unknown' });
+  await ask.execute({ ...input, requiredMcp: 'unknown' });
+  await ask.execute({ ...input, workspaceId: 'not-yet-reported' });
+  await ask.execute({ ...input, workspaceId: 'not-yet-reported' });
+  assert.match(await ask.execute(input), /unavailable.*verified/is);
+  await assert.rejects(ask.execute({ ...input, question: 'Same path, new wording' }), /unavailable/i);
+  assert.equal(wrap.telemetry.probeCircuitBroken, true);
+  await ask.execute({ ...input, projectRepo: 'org/other' });
+  assert.equal(calls.length, 6);
+  wrap.stop();
+});
+
+test('ask probe circuit uses the API-normalized repository and only the first eight valid distinct targets', async (t) => {
+  const wrap = createInteractiveWrap({
+    turnId: 'probe-scope', signal: new AbortController().signal, onRequest() {},
+  });
+  t.after(() => wrap.stop());
+  wrap.start();
+  const targets = ['a'.repeat(64), 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  const mcp = 'm'.repeat(64);
+  const unavailable = { status: 'failed', preflightFailure: 'readonly_unsupported' };
+  const ask = wrap.wrapTool({ name: 'ask_agents', execute({ targets: list }) {
+    return list[0] === 'reachable'
+      ? { ok: true, run: { results: [{ status: 'ok' }] } }
+      : { ok: false, run: { results: [unavailable] } };
+  } });
+  const input = { targets, projectRepo: 'org/repo', requiredMcp: mcp, workspaceId: 'ws' };
+  assert.match(await ask.execute(input), /confirmed unavailable/);
+  const equivalent = {
+    ...input, targets: ['', '!!!', '?b?', `${targets[0]}extra`, ...targets, 'reachable'],
+    requiredMcp: ` ${mcp.toUpperCase()}ignored `,
+  };
+  await assert.rejects(ask.execute({ ...equivalent, projectRepo: { repo: ' https://www.github.com/ORG/Repo.git ' } }),
+    /confirmed unavailable/);
+  await assert.rejects(ask.execute({ ...equivalent, projectRepo: '/org/repo/' }), /confirmed unavailable/);
+  assert.equal((await ask.execute({ ...input, targets: ['reachable', ...targets] })).ok, true);
+});
+
+test('disappearing pressure after grace but before the first tool boundary sends no nudge', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = [];
+  const wrap = createInteractiveWrap({
+    turnId: 'live', signal: new AbortController().signal, queueGraceMs: 60_000,
+    onRequest: (label) => requests.push(label),
+  });
+  wrap.start();
+  wrap.updateQueuePressure('live', { queuedTurns: 1, queueVersion: 1 });
+  t.mock.timers.tick(60_000);
+  wrap.updateQueuePressure('live', { queuedTurns: 0, queueVersion: 2 });
+  assert.equal(wrap.denyTool('view'), undefined);
+  assert.equal(wrap.takeNotice(), undefined);
+  assert.equal(wrap.telemetry.queuePressure, 0);
+  assert.deepEqual(requests, []);
+  wrap.stop();
+});
+
+for (const persisted of [true, false]) {
+  test(`soft wrap reports ${persisted ? 'a persisted' : 'an unconfirmed'} reuse receipt without retrying`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const wrap = createInteractiveWrap({ turnId: 'reuse', signal: new AbortController().signal, onRequest() {} });
+    const seen = [];
+    const register = wrap.wrapTool({
+      name: 'manage_task_followup',
+      async execute(args) {
+        seen.push(args);
+        return { ok: true, receipt: { registered: true, persisted, followupId: 'fu_reuse', status: 'registered' } };
+      },
+    });
+    wrap.start();
+    t.mock.timers.tick(150000);
+    await assert.rejects(register.execute({ action: 'get', workOrderId: 'existing' }), /150 seconds/);
+    const args = { action: 'register', workOrderId: 'existing', nextGoal: 'Report the evidence' };
+    await register.execute(args);
+    assert.match(wrap.handoffStatus, persisted ? /回执：fu_reuse/ : /未确认持久交接回执/);
+    await assert.rejects(register.execute(args), /150 seconds/);
+    assert.deepEqual(seen, [args]);
+    wrap.stop();
+  });
+}
+
+test('soft wrap distinguishes cancelled, blocked and consumed receipts from another active handoff', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({ turnId: 'cancel-receipt', signal: new AbortController().signal, onRequest() {} });
+  const followup = wrap.wrapTool({
+    name: 'manage_task_followup',
+    async execute({ action, workOrderId }) {
+      const followupId = `fu_${workOrderId}`;
+      if (action === 'cancel') return { ok: true, followup: { followupId, status: 'cancelled' } };
+      if (action === 'dispose') return { ok: true, followup: { followupId, status: 'blocked' } };
+      return { ok: true, receipt: { registered: true, persisted: true, followupId, status: 'registered' } };
+    },
+  });
+  wrap.start();
+  for (const workOrderId of ['active', 'withdrawn', 'blocked', 'consumed']) {
+    await followup.execute({ action: 'register', workOrderId, nextGoal: 'Report the evidence' });
+  }
+  await followup.execute({ action: 'cancel', workOrderId: 'withdrawn' });
+  await followup.execute({ action: 'dispose', workOrderId: 'blocked', disposition: 'blocked' });
+  const dispatch = wrap.wrapTool({
+    name: 'dispatch_task',
+    async execute() {
+      return {
+        ok: true, workOrder: { workOrderId: 'successor' },
+        followupDisposition: { followupId: 'fu_consumed', status: 'disposed' },
+      };
+    },
+  });
+  await dispatch.execute({ followupOf: { workOrderId: 'consumed', followupId: 'fu_consumed' } });
+  t.mock.timers.tick(150000);
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_active）/);
+  assert.match(wrap.handoffStatus, /已取消（回执：fu_withdrawn）/);
+  assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_withdrawn）/);
+  assert.match(wrap.handoffStatus, /已阻塞（回执：fu_blocked）/);
+  assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_blocked）/);
+  assert.match(wrap.handoffStatus, /已处置（回执：fu_consumed）/);
+  assert.doesNotMatch(wrap.handoffStatus, /已登记（回执：fu_consumed）/);
+  wrap.stop();
 });
 
 test('SDK reads environment budgets and clamps the maximum to the base lease', async (t) => {

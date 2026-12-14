@@ -7,10 +7,11 @@ const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, sessionGroup, sanitizeId } = require('../lib/protocol');
-const { sendToGroup } = require('../lib/webPubSub');
+const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const {
   createQueueService,
   queueSnapshot,
+  queuePressureSnapshot,
   isInteractiveHumanSession,
   QueueError,
   ORPHAN_GRACE_MS,
@@ -20,6 +21,7 @@ const {
   STALE_ACTIVE_TURN_TTL_MS,
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
 
 const GLOBAL_BLOB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const STALE_OUTBOX_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -37,6 +39,25 @@ function getRecoveryHousekeeping(store) {
     recoveryHousekeepingState.set(store, state);
   }
   return state;
+}
+
+async function publishQueuePressure(session, turnId, hostId) {
+  if (!session || !isInteractiveSuperMasterSession(session) || session.hostId !== hostId) return;
+  const active = session.queueActiveTurns?.[turnId];
+  if (!active?.interactivePressure || active.hostId !== hostId || active.cancelRequestedAt) return;
+  try {
+    const result = await sendToUser({
+      userId: `host:${hostId}`,
+      signal: AbortSignal.timeout(2000),
+      message: buildEnvelope(EVENT_TYPES.TURN_QUEUE_PRESSURE, queuePressureSnapshot(session),
+        { sessionId: session.sessionId, turnId, hostId }),
+    });
+    if (!result.sent && result.reason !== 'pubsub_not_configured') {
+      console.warn('[session.queue] Pressure signal not delivered.', result.reason || result.status);
+    }
+  } catch {
+    console.warn('[session.queue] Pressure signal failed; turn retains its soft deadline.');
+  }
 }
 
 async function broadcastQueue(snapshot) {
@@ -149,10 +170,27 @@ function serviceFor(store, overrides = {}) {
     store,
     resolveMember: (...args) => resolveQueueMember(store, ...args),
     publish: broadcastQueue,
+    publishPressure: (session) => Promise.all(Object.entries(session.queueActiveTurns || {})
+      .filter(([, turn]) => turn.interactivePressure)
+      .map(([turnId, turn]) => publishQueuePressure(session, turnId, turn.hostId))),
     submit: (...args) => require('./sessions').submitTurnForMember(...args),
-    dispatch: (store, hostId, envelope, options) => require('./sessions').dispatchTurnStartReliably(store, hostId, {
-      ...envelope, payload: { ...envelope.payload, queueManaged: true },
-    }, { ttlMs: 7 * 86400000, registerActive: false, ...options }),
+    dispatch: async (store, hostId, envelope, options) => {
+      const delivery = await require('./sessions').dispatchTurnStartReliably(store, hostId, {
+        ...envelope, payload: { ...envelope.payload, queueManaged: true },
+      }, { ttlMs: 7 * 86400000, registerActive: false, ...options });
+      if (delivery.sent && envelope.payload.queuePressure) {
+        // Cover a queue mutation whose signal overtook turn.start during dispatch.
+        try {
+          const current = await store.getSession(envelope.sessionId);
+          if (current?.queueVersion > envelope.payload.queuePressure.queueVersion) {
+            await publishQueuePressure(current, envelope.turnId, hostId);
+          }
+        } catch {
+          console.warn('[session.queue] Pressure snapshot unavailable after dispatch.');
+        }
+      }
+      return delivery;
+    },
     ...overrides,
   });
 }
@@ -240,7 +278,11 @@ async function filterQueuePendingTurns(store, records) {
         continue;
       }
     }
-    allowed.push(record);
+    allowed.push(record.envelope?.payload?.turnProfile === 'super_master_interactive' && session
+      ? { ...record, envelope: { ...record.envelope, payload: {
+        ...record.envelope.payload, queuePressure: queuePressureSnapshot(session),
+      } } }
+      : record);
   }
   return allowed;
 }
@@ -643,6 +685,17 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
       };
     }
     if (method === 'STEER') {
+      if (isInteractiveSuperMasterSession(session)) {
+        if (session.memberId !== member.memberId) throw new QueueError(403, 'Only the Super Master owner may send this session.');
+        if (!session.queuedTurns?.some((item) => item.id === itemId)) throw new QueueError(404, 'Queued message not found.');
+        await service.drain(sessionId);
+        const snapshot = queueSnapshot(await store.getSession(sessionId));
+        return {
+          status: 202,
+          headers: { 'Cache-Control': 'no-store' },
+          jsonBody: { ...snapshot, queued: snapshot.queuedTurns.some((item) => item.id === itemId) },
+        };
+      }
       const response = await service.drain(sessionId, { steerItemId: itemId, member });
       if (!response) throw new QueueError(409, 'Queue is being edited or dispatched in another window.');
       return {

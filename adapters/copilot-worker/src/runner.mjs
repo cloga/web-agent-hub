@@ -18,6 +18,7 @@ import { withAbortSignal } from '../../shared/abortable.mjs';
 import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
+import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -553,7 +554,7 @@ function getToolCallId(data) {
  * and emits deltas/tools while isolating subagent events (`agentId`).
  */
 export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }) {
-  if (!ev || typeof ev !== 'object') return;
+  if (!ev || typeof ev !== 'object' || ev.checkpoint === true) return;
   const etype = String(ev.type || '');
   const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
   const agentId = String(ev.agentId || ev.agent_id || '').trim();
@@ -630,34 +631,39 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
     const toolName = sanitizeRelayText(rawName, 80);
     const detail = extractToolDetail(rawName || 'tool', data.arguments);
     const label = detail ? `正在调用 ${toolName || 'tool'}：${detail}` : `正在调用 ${toolName || 'tool'}…`;
-    const id = getToolCallId(data);
+    const id = getToolCallId(data === ev ? { toolCallId: data.toolCallId, callId: data.callId } : data);
     if (id) {
       const active = state.activeTools ??= new Map();
       if (!active.has(id) && active.size >= MAX_ACTIVE_TOOLS) active.delete(active.keys().next().value);
       active.set(id, { toolName, detail, label });
     }
-    onTool(label);
+    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
+    onTool(label, { id: traceId, phase: 'start', name: toolName, at: ev.timestamp });
     if (rawName === 'task_complete' && data.arguments && data.arguments.summary) {
       state.taskCompleteSummary = String(data.arguments.summary).trim();
     }
   } else if (etype === 'tool.execution_complete') {
-    const id = getToolCallId(data);
+    const id = getToolCallId(data === ev ? { toolCallId: data.toolCallId, callId: data.callId } : data);
     const active = state.activeTools;
     const toolName = sanitizeRelayText(String(data.toolName || data.name || ''), 80) || active?.get(id)?.toolName || '';
     active?.delete(id);
     const failed = data.success === false;
+    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
+    const lifecycle = { id: traceId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success };
     if (!failed && toolName === 'report_intent') {
       const pending = active?.values().next().value;
-      onTool(pending?.label || '正在思考并规划下一步…');
-    } else if (failed || toolName) {
-      const completion = failed ? (toolName ? `${toolName} 执行失败` : '工具执行失败') : `${toolName} 完成`;
+      onTool(pending?.label || '正在思考并规划下一步…', lifecycle);
+    } else if (failed || toolName || id) {
+      const completion = failed ? (toolName ? `${toolName} 执行失败` : '工具执行失败') : `${toolName || '工具'} 完成`;
       if (active?.size) {
         const names = [...new Set(Array.from(active.values(), (tool) => tool.toolName || 'tool'))];
         const shown = names.slice(0, 3).join('、') + (names.length > 3 ? '…' : '');
-        onTool(`${completion}（其余 ${active.size} 项仍在运行：${shown}）…`);
+        onTool(`${completion}（其余 ${active.size} 项仍在运行：${shown}）…`, lifecycle);
       } else {
-        onTool(`${completion}，${failed ? '正在调整方案' : '正在分析结果'}…`);
+        onTool(`${completion}，${failed ? '正在调整方案' : '正在分析结果'}…`, lifecycle);
       }
+    } else {
+      onTool('工具执行结束，正在分析结果…', lifecycle);
     }
   } else if (etype === 'session.task_complete') {
     const summary = String(data.summary || '').trim();
@@ -903,6 +909,7 @@ export function createCopilotRunner({
     onDelta,
     onTool,
     onApproval,
+    interactiveWrap,
   }) {
     const args = ['--acp', ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir })];
     const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
@@ -936,6 +943,7 @@ export function createCopilotRunner({
     let acceptingPromptOutput = false;
     let sawToolSinceLastText = false;
     let lastAcpThoughtHintAt = 0;
+    const acpToolNames = new Map();
 
     if (typeof onTool === 'function') onTool('正在启动 Copilot CLI…');
 
@@ -990,7 +998,8 @@ export function createCopilotRunner({
         const toolName = String(toolCall.title || toolCall.kind || toolCall.toolCallId || 'tool');
         const summary = extractToolDetail(toolName, toolCall.rawInput || toolCall.content, toolName);
         awaitingApprovalCount += 1;
-        Promise.resolve().then(() => onApproval ? onApproval({ toolName, summary }) : 'rejected')
+        Promise.resolve().then(() => interactiveWrap?.denyTool(toolName)
+          ? 'rejected' : onApproval ? onApproval({ toolName, summary }) : 'rejected')
           .then((outcome) => {
             writeJson({
               jsonrpc: '2.0',
@@ -1034,9 +1043,18 @@ export function createCopilotRunner({
           const title = sanitizeRelayText(u.title || u.kind || '工具', 120);
           const status = String(u.status || '').toLowerCase();
           if (title) {
-            if (status === 'completed') onTool(`${title} 完成，正在分析结果…`);
-            else if (status === 'failed') onTool(`${title} 执行失败，正在调整…`);
-            else onTool(`正在调用 ${title}…`);
+            const id = getToolCallId({ toolCallId: u.toolCallId });
+            const candidate = u.kind === 'think' ? 'report_intent' : u.name || u.kind;
+            const name = typeof candidate === 'string' && /^[\w.:-]{1,80}$/.test(candidate)
+              ? candidate : acpToolNames.get(id);
+            if (id && name && (acpToolNames.has(id) || acpToolNames.size < TOOL_TRACE_ID_LIMIT)) acpToolNames.set(id, name);
+            const terminal = status === 'completed' || status === 'failed';
+            const lifecycle = terminal || status === 'in_progress'
+              ? { id, phase: terminal ? 'finish' : 'start', name,
+                ...(terminal ? { success: status === 'completed' } : {}) } : undefined;
+            if (status === 'completed') onTool(`${title} 完成，正在分析结果…`, lifecycle);
+            else if (status === 'failed') onTool(`${title} 执行失败，正在调整…`, lifecycle);
+            else onTool(`正在调用 ${title}…`, lifecycle);
           }
         }
       }
@@ -1140,7 +1158,10 @@ export function createCopilotRunner({
       }
 
       // Build ACP prompt content blocks (text + inline images if supported)
-      const acpSys = typeof systemPrompt === 'string' ? systemPrompt.trim() : '';
+      const acpSys = [
+        typeof systemPrompt === 'string' ? systemPrompt.trim() : '',
+        interactiveWrap?.instructions,
+      ].filter(Boolean).join('\n\n');
       const acpPromptText = acpSys ? `${acpSys}\n\n[人类当前提问]\n${String(prompt || '')}` : String(prompt || '');
       const promptBlocks = [{ type: 'text', text: acpPromptText }];
       for (const att of attachments || []) {
@@ -1155,10 +1176,12 @@ export function createCopilotRunner({
 
       if (typeof onTool === 'function') onTool('正在思考…');
       acceptingPromptOutput = true;
+      interactiveWrap?.start({ supportsQueuePressure: false });
       const promptRes = await callRpc('session/prompt', {
         sessionId: acpSessionId,
         prompt: promptBlocks,
       });
+      interactiveWrap?.stop();
       recordModel(promptRes);
       if (['cancelled', 'canceled', 'aborted', 'error'].includes(promptRes && promptRes.stopReason)) {
         throw new Error(`Copilot ACP turn stopped: ${promptRes.stopReason}`);
@@ -1179,6 +1202,7 @@ export function createCopilotRunner({
     } catch (err) {
       throw retainTurnContext(err, fullText, acpSessionId);
     } finally {
+      interactiveWrap?.stop();
       stopLease();
       if (signal) signal.removeEventListener('abort', onAbort);
       rl.close();
@@ -1199,10 +1223,11 @@ export function createCopilotRunner({
     onDelta,
     onReset,
     onTool,
+    interactiveWrap,
   }) {
     const resumeId = externalSessionId || sessionMap.get(sessionId) || '';
     let cliSessionId = resumeId;
-    const cliSys = typeof systemPrompt === 'string' ? systemPrompt.trim() : '';
+    const cliSys = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '', interactiveWrap?.instructions].filter(Boolean).join('\n\n');
     const cliPromptText = cliSys ? `${cliSys}\n\n[人类当前提问]\n${String(prompt || '')}` : String(prompt || '');
     const args = [
       '-p',
@@ -1271,6 +1296,7 @@ export function createCopilotRunner({
       const finish = (err, res) => {
         if (settled) return;
         settled = true;
+        interactiveWrap?.stop();
         stopLease();
         if (signal) signal.removeEventListener('abort', onAbort);
         rl.close();
@@ -1287,6 +1313,7 @@ export function createCopilotRunner({
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
+      interactiveWrap?.start({ supportsQueuePressure: false });
       stopLease = startTurnLease({
         ...leaseBudgets, logger, label: 'Copilot CLI',
         getLastActivity: () => lastActivity,
@@ -1575,6 +1602,7 @@ export function createCopilotRunner({
       const systemPromptText = [
         typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
         toolPolicyPrompt({ executionMode: execMode, localEditPolicy }),
+        ctx.interactiveWrap?.instructions,
       ].filter(Boolean).join('\n\n');
       const denyTool = (message) => ({
         kind: 'denied-by-permission-request-hook',
@@ -1602,6 +1630,12 @@ export function createCopilotRunner({
       };
       // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
       const nativeCompactionRatio = 0.81;
+      const interactiveWrap = ctx.interactiveWrap;
+      const handoffTools = new Set(interactiveWrap ? sdkTools.map(({ name }) => name) : []);
+      const wrapAtToolBoundary = () => {
+        const additionalContext = interactiveWrap.takeNotice();
+        return additionalContext ? { additionalContext } : undefined;
+      };
       const sessionOpts = {
         ...(nativeContextEligible ? {
           infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
@@ -1620,11 +1654,14 @@ export function createCopilotRunner({
         } : disabledMcpServers.length > 0 ? { disabledMcpServers } : {}),
         ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-        ...((readonly || isNoTools) ? {
+        ...((readonly || isNoTools || interactiveWrap) ? {
           hooks: {
-            onPreToolUse: ({ toolName } = {}) => {
+            onPreToolUse: ({ toolName, toolArgs } = {}) => {
               const rawToolName = String(toolName || '').trim();
               const lowerToolName = rawToolName.toLowerCase();
+              const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
+              if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
+              if (!readonly && !isNoTools) return;
               if (isNoTools) {
                 logAndRecordDenial({
                   phase: 'pre_tool_use',
@@ -1666,6 +1703,11 @@ export function createCopilotRunner({
               // Force classification on resumed sessions in case an earlier approval was remembered.
               return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
             },
+            ...(interactiveWrap ? {
+              onPostToolUse: wrapAtToolBoundary,
+              // The SDK failure hook's text may come from tool output, not the transport.
+              onPostToolUseFailure: wrapAtToolBoundary,
+            } : {}),
           },
         } : {}),
         ...(sdkTools.length > 0 ? { tools: sdkTools } : {}),
@@ -1876,6 +1918,10 @@ export function createCopilotRunner({
       };
       const pendingCompactions = new Set();
       const mcpMeta = { servers: new Map() };
+      const askLifecycle = isAsk ? ctx.askLifecycle : null;
+      let askTurnStarted = false;
+      let confirmAskAbort;
+      const askAborted = askLifecycle ? new Promise((resolve) => { confirmAskAbort = resolve; }) : null;
       const trackedCtx = {
         ...ctx,
         onDelta: (chunk) => {
@@ -1889,6 +1935,14 @@ export function createCopilotRunner({
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
           if (!ev?.agentId && !ev?.checkpoint) {
+            if (askLifecycle && enteredSendAndWait && evType === 'assistant.turn_start' && !askTurnStarted) {
+              askTurnStarted = true;
+              askLifecycle.started?.();
+            }
+            if (askTurnStarted && evType === 'session.idle' && evData.aborted === true) {
+              askLifecycle.terminal('cancelled');
+              confirmAskAbort();
+            }
             if (evType === 'session.compaction_start') pendingCompactions.add(evData.compactionAttemptId || '');
             if (evType === 'session.compaction_complete') {
               pendingCompactions.delete(evData.compactionAttemptId || '');
@@ -1933,7 +1987,8 @@ export function createCopilotRunner({
         getLastActivity: () => lastActivity,
         isAwaitingApproval: () => awaitingApprovalCount > 0,
         onTimeout: triggerAbort,
-        onSoftWrapUp: (prompt) => session.send({ prompt, mode: 'immediate' }),
+        // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
+        onSoftWrapUp: interactiveWrap ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
       });
 
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
@@ -1955,6 +2010,8 @@ export function createCopilotRunner({
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         enteredSendAndWait = true;
+        askLifecycle?.submitted();
+        interactiveWrap?.start();
         const sendPromise = Promise.resolve(
           session.sendAndWait(
             {
@@ -1967,6 +2024,8 @@ export function createCopilotRunner({
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         await Promise.race([sendPromise, guardPromise]);
+        interactiveWrap?.stop();
+        askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
         if (state.errors.length > 0) throw new Error(state.errors[0]);
         finalizeCopilotText(state, ctx);
@@ -2017,7 +2076,14 @@ export function createCopilotRunner({
         triggerAbort(err);
         throw err;
       } finally {
+        if (enteredSendAndWait) interactiveWrap?.stop();
         stopLease();
+        if (askAborted && askTurnStarted && aborted) {
+          // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
+          await withAbortSignal(() => askAborted, AbortSignal.timeout(1200)).catch((error) => {
+            if (error.name !== 'TimeoutError') throw error;
+          });
+        }
         for (const key of activeSessionKeys) {
           if (activeSdkSessions.get(key) === session) activeSdkSessions.delete(key);
         }
@@ -2083,6 +2149,7 @@ export function createCopilotRunner({
   }
 
   return {
+    askAttemptEvidence: true,
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
     },

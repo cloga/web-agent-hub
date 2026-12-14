@@ -113,7 +113,8 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
     if (inboxJs) await evaluate(inboxJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
-      renderMessages, handleHubEvent, upsertSessionStream, loadMessages, loadEarlierMessages, boundMessageWindow,
+      renderMessages, buildSuperMasterRunCard, findSuperMasterBatchFocus, handleHubEvent, upsertSessionStream,
+      loadMessages, loadEarlierMessages, boundMessageWindow,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
       renderHostUpdateBanner,
       renderQueueBanner, renderStreamingControls,
@@ -122,7 +123,8 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       rolloverSuperMasterSession, openSuperMasterPolicyModal, dispatchTurn, saveDraft, restoreDraft,
       setSuperMasterTestHooks(hooks) {
         const original = { api, selectSession, showTurnRailPreview };
-        api = hooks.api; selectSession = hooks.selectSession; showTurnRailPreview = hooks.showTurnRailPreview;
+        api = (path, options) => hooks.api(path, options, original.api);
+        selectSession = hooks.selectSession; showTurnRailPreview = hooks.showTurnRailPreview;
         return () => { api = original.api; selectSession = original.selectSession; showTurnRailPreview = original.showTurnRailPreview; };
       },
       setQueueTestDispatch(callback) {
@@ -340,14 +342,49 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
         const screenshot = await send('Page.captureScreenshot', { format: 'png' });
         fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
       });
-      if (verifyInboxPage) await verifyInboxPage(evaluate, viewport, async (name) => {
-        if (!artifactDir) return;
-        fs.mkdirSync(artifactDir, { recursive: true });
-        const screenshot = await send('Page.captureScreenshot', { format: 'png' });
-        fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
+      if (verifyInboxPage) await verifyInboxPage(evaluate, viewport, {
+        async capture(name) {
+          if (!artifactDir) return;
+          fs.mkdirSync(artifactDir, { recursive: true });
+          const screenshot = await send('Page.captureScreenshot', { format: 'png' });
+          fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
+        },
+        async activate(selector, keyName = '') {
+          const { x, y } = await evaluate(`(() => {
+            const node = document.querySelector(${JSON.stringify(selector)});
+            node.scrollIntoView({ block: 'center' });
+            if (${Boolean(keyName)}) node.focus({ preventScroll: true });
+            const rect = node.getBoundingClientRect();
+            return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+          })()`);
+          if (keyName) {
+            const key = keyName === 'Space' ? { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' }
+              : { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' };
+            await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown' });
+            await send('Input.dispatchKeyEvent', { key: key.key, code: key.code, windowsVirtualKeyCode: key.windowsVirtualKeyCode, type: 'keyUp' });
+          } else if (touch) {
+            await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+            await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          } else {
+            await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+            await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+          }
+          await evaluate('new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+        },
       });
       if (verifyExperiencePage) await verifyExperiencePage(evaluate, viewport);
-      if (verifyHandoverPage) await verifyHandoverPage(evaluate, viewport);
+      if (verifyHandoverPage) await verifyHandoverPage(evaluate, viewport, {
+        async capture(name) {
+          if (!artifactDir) return;
+          const screenshot = await send('Page.captureScreenshot', { format: 'png' });
+          fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
+        },
+        async pressEnter() {
+          const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+          await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r' });
+          await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
+        },
+      });
       if (verifyDispatchOwnershipPage) await verifyDispatchOwnershipPage(evaluate, viewport);
       await evaluate(`document.querySelector('.sidebar').classList.add('open')`);
       results.push(metrics);

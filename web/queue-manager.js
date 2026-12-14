@@ -41,14 +41,17 @@
     return Number.isInteger(status) && status >= 400 && status < 500 && status !== 408 && status !== 429;
   }
 
+  function isQueueSnapshot(snapshot, sessionId) {
+    return Boolean(sessionId && snapshot?.sessionId === sessionId && Array.isArray(snapshot.queuedTurns)
+      && Number.isSafeInteger(snapshot.queueVersion));
+  }
+
   function createServerQueue({ api, onSnapshot, uuid = () => globalThis.crypto.randomUUID() }) {
     const revisions = new Map();
     const pending = new Map();
     const lockToken = uuid();
     function accept(snapshot, sessionId = snapshot?.sessionId) {
-      if (!sessionId || snapshot?.sessionId !== sessionId || !Array.isArray(snapshot.queuedTurns)
-        || !Number.isSafeInteger(snapshot.queueVersion)
-        || snapshot.queueVersion <= (revisions.get(sessionId) ?? -1)) return false;
+      if (!isQueueSnapshot(snapshot, sessionId) || snapshot.queueVersion <= (revisions.get(sessionId) ?? -1)) return false;
       revisions.set(sessionId, snapshot.queueVersion);
       onSnapshot(snapshot);
       return true;
@@ -60,9 +63,11 @@
       accept(result, sessionId);
       return result;
     }
-    async function append(sessionId, body) {
-      const signature = JSON.stringify([sessionId, body]);
-      const clientItemId = pending.get(signature) || uuid();
+    const appendSignature = (sessionId, { clientItemId, ...body }) => JSON.stringify([sessionId, body]);
+    const pendingAppendId = (sessionId, body) => pending.get(appendSignature(sessionId, body));
+    async function append(sessionId, body, send = (payload) => request(sessionId, 'POST', '', payload)) {
+      const signature = appendSignature(sessionId, body);
+      const clientItemId = body.clientItemId || pending.get(signature) || uuid();
       pending.delete(signature);
       pending.set(signature, clientItemId);
       while (pending.size > MAX_PENDING_SIGNATURES) {
@@ -71,7 +76,7 @@
         pending.delete(oldestKey);
       }
       try {
-        const result = await request(sessionId, 'POST', '', { ...body, clientItemId });
+        const result = await send({ ...body, clientItemId });
         pending.delete(signature);
         return result;
       } catch (err) {
@@ -85,7 +90,7 @@
       const payload = { action, ...(turnId ? { turnId } : {}) };
       return request(sessionId, 'POST', '', payload, 'recover');
     }
-    return { accept, request, append, recover, lockToken };
+    return { accept, request, append, pendingAppendId, recover, lockToken };
   }
 
   function formatQueuePausedReason(queuePaused) {
@@ -142,6 +147,7 @@
     moveQueuedTurn,
     editQueuedTurn,
     isQueueEditing,
+    isQueueSnapshot,
     createServerQueue,
     summarizeQueuedTurn,
     formatQueuePausedReason,

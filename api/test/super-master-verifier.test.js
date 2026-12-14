@@ -813,6 +813,93 @@ test('policy trigger routes isolated verification instead of a parent turn, incl
   assert.equal((await f.store.listPendingTurns('sm-host')).length, 0);
 });
 
+function observeVerificationCounts(t, f) {
+  const creates = t.mock.method(f.store, 'createSession').mock;
+  const enqueues = t.mock.method(f.store, 'enqueuePendingTurn').mock;
+  return async (step) => {
+    const order = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+    const created = await Promise.all(creates.calls.map((call) => call.result));
+    const verifierSessions = created.filter((session) => session.sessionRole === verifier.VERIFIER_ROLE);
+    const verifierIds = new Set(verifierSessions.map((session) => session.sessionId));
+    const scopedCounts = (records) => {
+      const verifierCount = records.filter((record) => verifierIds.has(record.sessionId)).length;
+      return { verifier: verifierCount, other: records.length - verifierCount };
+    };
+    const dispatches = f.network.filter((event) => event.envelope.type === 'turn.start').map((event) => event.envelope);
+    const writes = (await Promise.all(enqueues.calls.map((call) => call.result))).filter(Boolean);
+    const rows = (await Promise.all(f.hosts.map(({ hostId }) => f.store.listPendingTurns(hostId)))).flat();
+    const snapshot = {
+      verifierSessions: verifierSessions.length,
+      dispatches: scopedCounts(dispatches), pendingWrites: scopedCounts(writes), pendingRows: scopedCounts(rows),
+      status: order.status, verificationStatus: order.verificationStatus,
+      stage1Passed: order.verificationPrecheck?.passed ?? null,
+      rejectionAttempts: Number(order.verificationAttempts || 0),
+      accepted: order.verificationStatus === 'verified' || Boolean(order.acceptedDelivery),
+    };
+    t.diagnostic(`${step}: ${JSON.stringify(snapshot)}`);
+    return snapshot;
+  };
+}
+
+test('isolated verification synthetic count baseline (#85)', async (t) => {
+  const passingClaim = `Commit ${SHA}; Run #123 PASSED.`;
+  const cases = [
+    ['completed delivery claims failed tests', { resultPreview: `Commit ${SHA}\nFAIL regression` }],
+    ['persisted execution failure at the direct entry', { status: 'failed', error: 'Synthetic execution error' }],
+    ['persisted execution still running', { status: 'running', verificationStatus: 'pending_delivery' }],
+    ['completed delivery claims CI is pending', { resultPreview: `Commit ${SHA}; Run #123 is queued.` }],
+    ['completed delivery claims success', { resultPreview: passingClaim }, 'verify'],
+    ['completed delivery lacks evidence', { resultPreview: 'Looks good.' }, 'insufficient'],
+    ['identical delivery and rejection replay', { resultPreview: passingClaim }, 'replay'],
+  ];
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    for (const [label, patch, action] of cases) {
+      await t.test(`${adapterType}: ${label}`, async (t) => {
+        const f = await fixture(t, adapterType);
+        const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, (latest) => ({
+          patch: {
+            ...patch,
+            ...(patch.status ? { nodes: { worker: { ...latest.nodes.worker, status: patch.status } } } : {}),
+          },
+        }));
+        const observe = observeVerificationCounts(t, f);
+        const start = () => f.start({ workOrder, dispatch: (store, hostId, envelope, options) =>
+          sessions.dispatchTurnStartReliably(store, hostId, envelope, { ...options, requireDurability: true }) });
+        const started = await start();
+        const initial = await observe('after trigger');
+        // Current dispatch and pending counts are observations, not required costs.
+        assert.equal(initial.accepted, false, 'Delivery claims must not auto-approve');
+        assert.equal(initial.rejectionAttempts, 0, 'A trigger alone must not charge the rejection budget');
+
+        if (action === 'insufficient' && started?.verifierSession) {
+          const result = await f.verify(started, { evidence: 'looks good' });
+          assert.equal(result.jsonBody.code, 'STRICT_VERIFICATION_EVIDENCE_INSUFFICIENT');
+          assert.deepEqual(await observe('after insufficient verdict'), initial);
+        } else if (action === 'verify') {
+          assert.ok(started?.verifierSession);
+          const result = await f.verify(started);
+          assert.equal(result.status, 200);
+          assert.equal((await observe('after explicit synthetic verdict')).accepted, true);
+        } else if (action === 'replay') {
+          assert.ok(started?.verifierSession);
+          await start();
+          assert.deepEqual(await observe('after in-flight delivery replay'), initial);
+
+          const rejection = { verdict: 'rejected', evidence: `Regression failed at ${SHA}; fix the acceptance gap.` };
+          const result = await f.verify(started, rejection);
+          assert.equal(result.jsonBody.verdict, 'rejected');
+          const rejected = await observe('after explicit synthetic rejection');
+          assert.equal(rejected.rejectionAttempts, initial.rejectionAttempts + 1);
+          await start();
+          const replay = await f.verify(started, rejection);
+          t.diagnostic(`replayed verdict HTTP status: ${replay.status}`);
+          assert.deepEqual(await observe('after delivery and verdict replay'), rejected);
+        }
+      });
+    }
+  }
+});
+
 test('verifier authorization blocks wrong host, wrong work order, and stale run without ledger mutation', async (t) => {
   for (const scenario of ['host', 'order', 'run']) {
     await t.test(scenario, async (t) => {

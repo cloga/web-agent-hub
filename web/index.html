@@ -7,7 +7,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>Web Agent Hub</title>
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=20261214releaseboundary1" />
+    <link rel="stylesheet" href="/styles.css?v=20261214liveturn1" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -555,49 +555,47 @@
                 placeholder="输入消息，支持拖拽或 Ctrl+V 粘贴文件/截图…（Enter 发送 · Shift+Enter 换行）"
               ></textarea>
               <div class="composer-toolbar">
-                <div class="composer-tools-left">
                   <button id="attach-btn" type="button" class="composer-icon-btn" title="上传图片、文档、代码/日志或 ZIP（支持拖拽或粘贴，最大 100 MB）" aria-label="上传图片或文件">
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
                     </svg>
                   </button>
-                  <button id="folder-btn" type="button" class="composer-icon-btn" title="上传文件夹（自动保留目录结构）" aria-label="上传文件夹">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
-                    </svg>
-                  </button>
-                  <button id="mcp-settings-btn" type="button" class="composer-icon-btn" title="MCP Settings（查看/登录/开关 MCP Server）" aria-label="MCP Settings">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M12 22v-5"/>
-                      <path d="M9 8V2"/>
-                      <path d="M15 8V2"/>
-                      <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>
-                    </svg>
-                  </button>
-                  <div id="mode-picker" class="composer-mode-picker">
+                  <div class="composer-menu-picker">
                     <button
-                      id="mode-btn"
+                      id="composer-more-btn"
                       type="button"
-                      class="composer-icon-btn composer-mode-btn"
+                      class="composer-icon-btn composer-more-btn"
                       data-mode="autopilot"
                       aria-haspopup="menu"
                       aria-expanded="false"
-                      aria-label="执行模式：Autopilot"
-                      title="执行模式：Autopilot（点击切换）"
+                      aria-controls="composer-more-menu"
+                      aria-label="更多 · 执行模式：Autopilot"
+                      title="更多 · 执行模式：Autopilot"
                     >
-                      <svg class="mode-icon mode-icon-autopilot" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/>
+                      </svg>
+                      <svg class="mode-icon mode-icon-autopilot" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
                       </svg>
-                      <svg class="mode-icon mode-icon-hitl" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <svg class="mode-icon mode-icon-hitl" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
                         <path d="M9 12l2 2 4-4"/>
                       </svg>
-                      <svg class="mode-icon mode-icon-readonly" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <svg class="mode-icon mode-icon-readonly" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
                       </svg>
                     </button>
-                    <div id="mode-menu" class="composer-mode-menu hidden" role="menu" aria-label="切换执行模式">
-                      <button type="button" class="composer-mode-option" role="menuitemradio" data-mode="autopilot" aria-checked="true">
+                    <div id="composer-more-menu" class="composer-menu hidden" role="menu" aria-labelledby="composer-more-btn">
+                      <button id="mcp-settings-btn" type="button" class="composer-menu-option" role="menuitem" tabindex="-1" aria-haspopup="dialog">
+                        MCP Settings
+                      </button>
+                      <button id="folder-btn" type="button" class="composer-menu-option" role="menuitem" tabindex="-1">
+                        上传文件夹
+                      </button>
+                      <div role="group" aria-labelledby="composer-mode-status">
+                      <div id="composer-mode-status" class="composer-menu-title">执行模式：Autopilot</div>
+                      <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="autopilot" aria-checked="true">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
                         </svg>
@@ -606,7 +604,7 @@
                           <small>自动执行命令与修改</small>
                         </span>
                       </button>
-                      <button type="button" class="composer-mode-option" role="menuitemradio" data-mode="hitl" aria-checked="false">
+                      <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="hitl" aria-checked="false">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
                           <path d="M9 12l2 2 4-4"/>
@@ -616,7 +614,7 @@
                           <small>高风险操作先审批</small>
                         </span>
                       </button>
-                      <button type="button" class="composer-mode-option" role="menuitemradio" data-mode="readonly" aria-checked="false">
+                      <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="readonly" aria-checked="false">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
                         </svg>
@@ -625,58 +623,64 @@
                           <small>仅问答不修改文件</small>
                         </span>
                       </button>
-                    </div>
-                  </div>
-                </div>
-                <div class="composer-tools-right">
-                  <div id="sm-reasoning-picker" class="composer-reasoning-picker hidden">
-                    <button id="sm-reasoning-btn" type="button" class="composer-ghost-btn composer-reasoning-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="sm-reasoning-menu" aria-label="Super Master 推理深度" title="Super Master 推理深度">
-                      <span id="sm-reasoning-btn-label" class="composer-reasoning-btn-label">🔒 高</span>
-                    </button>
-                    <div id="sm-reasoning-menu" class="composer-reasoning-menu hidden" role="menu" aria-label="选择 Super Master 推理深度">
-                      <label class="composer-reasoning-once-row" title="开启后本次选择仅对下一轮对话生效，发后自动恢复持久化策略">
-                        <input id="sm-reasoning-once-toggle" type="checkbox" />
-                        <span>仅本轮覆写</span>
-                      </label>
-                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="adaptive" aria-checked="false">
-                        <span class="composer-mode-option-text">
-                          <strong>⚡ 动态</strong>
-                          <small>按任务复杂度自动分档（主控 ≥ 中）</small>
-                        </span>
-                      </button>
-                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="xhigh" aria-checked="false">
-                        <span class="composer-mode-option-text">
-                          <strong>🔒 极高</strong>
-                          <small>架构重构、安全门禁与深度规划</small>
-                        </span>
-                      </button>
-                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="high" aria-checked="false">
-                        <span class="composer-mode-option-text">
-                          <strong>🔒 高</strong>
-                          <small>综合分析、派单与验收结论</small>
-                        </span>
-                      </button>
-                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="medium" aria-checked="false">
-                        <span class="composer-mode-option-text">
-                          <strong>🔒 中</strong>
-                          <small>均衡响应与状态核查</small>
-                        </span>
-                      </button>
-                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="low" aria-checked="false">
-                        <span class="composer-mode-option-text">
-                          <strong>🔒 低</strong>
-                          <small>快速轻问答（不降级派生子工单）</small>
-                        </span>
-                      </button>
-                      <button type="button" class="composer-mode-option composer-reasoning-option" role="menuitemradio" data-effort="auto" aria-checked="false">
-                        <span class="composer-mode-option-text">
-                          <strong>默认</strong>
-                          <small>跟随模型默认推理策略</small>
-                        </span>
-                      </button>
+                      </div>
                     </div>
                   </div>
                   <select id="model-select" class="composer-ghost-select composer-model-select hidden" aria-label="当前 Agent 模型"></select>
+                  <div id="sm-reasoning-picker" class="composer-menu-picker hidden">
+                    <button id="sm-reasoning-btn" type="button" class="composer-icon-btn composer-reasoning-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="sm-reasoning-menu" aria-label="推理深度">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 5h18M3 12h18M3 19h18M8 3v4m8 3v4m-6 3v4"/>
+                      </svg>
+                    </button>
+                    <div id="sm-reasoning-menu" class="composer-menu composer-menu-end hidden" role="menu" aria-labelledby="sm-reasoning-status">
+                      <div id="sm-reasoning-status" class="composer-menu-title">推理深度</div>
+                      <button id="sm-reasoning-unavailable" type="button" class="composer-menu-option hidden" role="menuitem" tabindex="-1" aria-disabled="true">当前会话不能调整推理深度；使用运行时既有设置。</button>
+                      <div id="sm-reasoning-options" role="group" aria-label="Super Master 旧策略">
+                      <button id="sm-reasoning-once-toggle" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false">仅本轮覆写</button>
+                      <button type="button" class="composer-menu-option composer-reasoning-option" role="menuitemradio" tabindex="-1" data-effort="adaptive" aria-checked="false">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M3 5h18M3 12h18M3 19h18M8 3v4m8 3v4m-6 3v4"/>
+                        </svg>
+                        <span class="composer-mode-option-text">
+                          <strong>动态</strong>
+                          <small>按任务复杂度自动分档（主控 ≥ 中）</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-menu-option composer-reasoning-option" role="menuitemradio" tabindex="-1" data-effort="xhigh" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>极高</strong>
+                          <small>架构重构、安全门禁与深度规划</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-menu-option composer-reasoning-option" role="menuitemradio" tabindex="-1" data-effort="high" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>高</strong>
+                          <small>综合分析、派单与验收结论</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-menu-option composer-reasoning-option" role="menuitemradio" tabindex="-1" data-effort="medium" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>中</strong>
+                          <small>均衡响应与状态核查</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-menu-option composer-reasoning-option" role="menuitemradio" tabindex="-1" data-effort="low" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>低</strong>
+                          <small>快速轻问答（不降级派生子工单）</small>
+                        </span>
+                      </button>
+                      <button type="button" class="composer-menu-option composer-reasoning-option" role="menuitemradio" tabindex="-1" data-effort="auto" aria-checked="false">
+                        <span class="composer-mode-option-text">
+                          <strong>模型默认</strong>
+                          <small>跟随模型默认推理策略</small>
+                        </span>
+                      </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="composer-turn-actions">
                   <button id="steer-btn" type="button" class="composer-pill-btn hidden" title="立即插队转向当前任务 (Steer)">
                     插队
                   </button>
@@ -690,7 +694,7 @@
                       <rect x="1.5" y="1.5" width="9" height="9" rx="1.8"/>
                     </svg>
                   </button>
-                </div>
+                  </div>
               </div>
             </div>
           </form>
@@ -1196,9 +1200,15 @@
           </div>
         </div>
         <div class="sm-modal-body">
+          <form id="sm-ledger-issue-search" class="ledger-issue-controls">
+            <input id="sm-ledger-issue-query" type="text" aria-label="按 GitHub Issue 反查" placeholder="owner/repo#123"
+              maxlength="170" autocomplete="off" autocapitalize="none" spellcheck="false" required />
+            <button type="submit" class="btn-ghost-sm">反查</button>
+          </form>
           <div id="sm-ledger-filters" class="sm-ledger-filters" role="tablist" aria-label="任务台账筛选"></div>
           <p id="sm-ledger-error" class="error-text hidden" role="alert"></p>
           <div id="sm-ledger-list" class="sm-ledger-list" role="list"></div>
+          <section id="sm-ledger-issue-panel" class="ledger-issue-panel hidden" aria-label="GitHub Issue 台账" tabindex="-1"></section>
         </div>
       </div>
     </div>
@@ -1325,7 +1335,7 @@
     </div>
 
     <script src="/qr.js?v=20261209aq" defer></script>
-    <script src="/queue-manager.js?v=20261214queuerecover1" defer></script>
+    <script src="/queue-manager.js?v=20261214softwrap4" defer></script>
     <script src="/game-audio-controls.js?v=20261212stop1" defer></script>
     <script src="/werewolf-audio.js?v=20261212sandbox3" defer></script>
     <script src="/werewolf-stage.js?v=20261212stop1" defer></script>
@@ -1333,7 +1343,9 @@
     <script src="/sandbox-rpg.js?v=20261212sandbox3" defer></script>
     <script src="/azure-auth.js?v=20261214azurewait1" defer></script>
     <script src="/github-auth.js?v=20261214centralclient3" defer></script>
-    <script src="/decision-inbox.js?v=20261214releaseboundary1" defer></script>
-    <script src="/app.js?v=20261214reasoning1" defer></script>
+    <script src="/decision-inbox.js?v=20261214acceptance1" defer></script>
+    <script src="/ledger-issue.js?v=20261214issueledger1" defer></script>
+    <script src="/super-master-source-failure.js?v=20261214mcpsource1" defer></script>
+    <script src="/app.js?v=20261214chatshared1" defer></script>
   </body>
 </html>

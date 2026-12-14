@@ -9,6 +9,33 @@ const source = fs.readFileSync(new URL('../../web/decision-inbox.js', import.met
 const context = vm.createContext({});
 vm.runInContext(source, context);
 
+function makeInbox() {
+  class Element {
+    children = [];
+    dataset = {};
+    events = {};
+    classList = { add() {} };
+    set textContent(value) { this.text = value; this.children = []; }
+    get textContent() { return this.text || this.children.map((child) => child.textContent).join(''); }
+    append(...children) { this.children.push(...children); }
+    setAttribute() {}
+    querySelectorAll() { return []; }
+    addEventListener(event, callback) { this.events[event] = callback; }
+  }
+  const browser = vm.createContext({ document: { createElement: () => new Element(), activeElement: null } });
+  vm.runInContext(source, browser);
+  const list = new Element();
+  return { list, inbox: new browser.DecisionInbox({ tabs: new Element(), list }) };
+}
+
+function openSection(parent, label) {
+  const details = parent.children.find((child) => child.children[0]?.textContent === label);
+  assert.ok(details, label);
+  details.open = true;
+  details.events.toggle();
+  return details;
+}
+
 test('human brief fallback uses contextual complete sentences, never raw verifier logs', () => {
   const cases = [
     [{ status: 'failed', error: 'Timed out after 2400s wo_machine a'.repeat(12) }, 'timeout_retry', 'chat_retry'],
@@ -40,20 +67,7 @@ test('human brief fallback uses contextual complete sentences, never raw verifie
 });
 
 test('focused inbox follows the backend bucket and never labels archived escalations as needing a decision', () => {
-  class Element {
-    children = [];
-    dataset = {};
-    classList = { add() {} };
-    set textContent(value) { this.text = value; this.children = []; }
-    get textContent() { return this.text || this.children.map((child) => child.textContent).join(''); }
-    append(...children) { this.children.push(...children); }
-    setAttribute() {}
-    addEventListener() {}
-  }
-  const browser = vm.createContext({ document: { createElement: () => new Element(), activeElement: null } });
-  vm.runInContext(source, browser);
-  const tabs = new Element(), list = new Element();
-  const inbox = new browser.DecisionInbox({ tabs, list });
+  const { list, inbox } = makeInbox();
   const base = { roomId: 'sm', workOrderId: 'failure', status: 'failed',
     verificationStatus: 'escalated', verificationAttempts: 1, escalationMeta: { reworkFailed: true } };
   for (const [patch, bucket, label] of [
@@ -70,9 +84,57 @@ test('focused inbox follows the backend bucket and never labels archived escalat
     const card = list.children.find((child) => child.dataset.ledgerWoId === base.workOrderId);
     assert.ok(card);
     assert.match(card.children[0].children[1].textContent, new RegExp(label));
-    if (bucket !== 'needs_decision') assert.doesNotMatch(card.textContent, /为何需你拍板|需要拍板|需你介入/);
-    else assert.match(card.textContent, /自动返工.*无法启动/);
+    const details = openSection(card, '查看验收详情');
+    if (bucket !== 'needs_decision') assert.doesNotMatch(details.textContent, /为何需你拍板|需要拍板|需你介入/);
+    else assert.match(details.textContent, /自动返工.*无法启动/);
   }
+});
+
+test('explicit stop and ordinary follow-up are not execution failure or rework', () => {
+  const { list, inbox } = makeInbox();
+  for (const [status, verificationStatus, bucket, expected, unrelated] of [
+    ['failed', 'stopped', 'completed_digest', /验收已停止/, /执行失败/],
+    ['running', 'pending_delivery', 'in_flight', /等待新的交付/, /返工/],
+  ]) {
+    const order = { roomId: 'sm', workOrderId: verificationStatus, status, verificationStatus, bucket };
+    inbox.render([order], { focusWorkOrderId: order.workOrderId });
+    const details = openSection(list.children[0], '查看验收详情');
+    assert.match(details.textContent, expected);
+    assert.doesNotMatch(details.textContent, unrelated);
+  }
+});
+
+test('a later dispatch failure is not part of an older verifier round', () => {
+  const { list, inbox } = makeInbox();
+  const at = '2026-12-14T03:00:00Z';
+  const review = '本轮说明还没有给出。';
+  const failure = '后来无法启动返工。';
+  inbox.render([{
+    roomId: 'sm', workOrderId: 'rework-dispatch', status: 'failed', bucket: 'in_flight', triageState: 'needs_lead_triage',
+    verificationStatus: 'needs_lead_triage', verifiedAt: at, verificationRunId: 'example-run',
+    verificationEvidence: `${review}\n${failure}`,
+    verificationHistory: [{ verdict: 'rejected', evidence: review, at, verificationRunId: 'example-run' }],
+  }]);
+  const acceptance = openSection(list.children[0], '查看验收详情');
+  const rounds = acceptance.children.find((child) => child.children[0]?.textContent === '验收经过');
+  assert.match(openSection(rounds, '阅读本单留存说明').textContent, new RegExp(failure));
+  assert.doesNotMatch(openSection(rounds, '阅读最近一轮说明').textContent, new RegExp(failure));
+});
+
+test('retained evidence on a new delivery is not presented as the current round', () => {
+  const { list, inbox } = makeInbox();
+  const evidence = '上一版通过。';
+  inbox.render([{
+    roomId: 'sm', workOrderId: 'new-delivery', status: 'running', bucket: 'in_flight',
+    verificationStatus: 'pending_delivery', verificationEvidence: evidence,
+  }]);
+  const acceptance = openSection(list.children[0], '查看验收详情');
+  const rounds = acceptance.children.find((child) => child.children[0]?.textContent === '验收经过');
+  assert.match(rounds.textContent, /未确认.*属于哪一轮/);
+  assert.match(openSection(rounds, '阅读本单留存说明').textContent, new RegExp(evidence));
+  const raw = openSection(acceptance, '查看验收原文');
+  assert.match(raw.textContent, /留存验收说明上一版通过/);
+  assert.doesNotMatch(raw.textContent, /当前验收说明/);
 });
 
 test('every backend decision brief is accepted intact by the browser projection', () => {
@@ -142,20 +204,7 @@ test('release status distinguishes merged, deployed, and hostUpdated without inf
 });
 
 test('release status renders verified evidence per stage and leaves missing stages unconfirmed in ledger cards', () => {
-  class Element {
-    children = [];
-    dataset = {};
-    classList = { add() {} };
-    set textContent(value) { this.text = value; this.children = []; }
-    get textContent() { return this.text || this.children.map((child) => child.textContent).join(''); }
-    append(...children) { this.children.push(...children); }
-    setAttribute() {}
-    addEventListener() {}
-  }
-  const browser = vm.createContext({ document: { createElement: () => new Element(), activeElement: null } });
-  vm.runInContext(source, browser);
-  const tabs = new Element(), list = new Element();
-  const inbox = new browser.DecisionInbox({ tabs, list });
+  const { list, inbox } = makeInbox();
 
   const partialOrder = {
     roomId: 'sm',
@@ -177,14 +226,18 @@ test('release status renders verified evidence per stage and leaves missing stag
   inbox.render([{ ...partialOrder, releaseStatus }], { focusWorkOrderId: partialOrder.workOrderId });
   const card = list.children.find((child) => child.dataset.ledgerWoId === partialOrder.workOrderId);
   assert.ok(card);
-  assert.match(card.textContent, /合并：已合并 \(PR #39 · abc1234\)/);
-  assert.match(card.textContent, /部署：已部署 \(v0\.2\.73 · abc1234\)/);
-  assert.match(card.textContent, /宿主更新：未确认/);
+  const details = openSection(card, '查看验收详情');
+  assert.match(details.textContent, /合并：已合并部署：已部署宿主更新：未确认/);
+  assert.doesNotMatch(details.textContent, /abc1234|0\.2\.73/);
+  const sourceDetails = openSection(details, '查看验收原文');
+  assert.match(sourceDetails.textContent, /"prNumber": 39/);
+  assert.match(sourceDetails.textContent, /"version": "0\.2\.73"/);
+  assert.match(sourceDetails.textContent, /"sha": "abc123456789"/);
 
   const cloudOnly = normalizeReleaseStatus({
     releaseEvidence: { hostUpdated: { status: 'not_applicable' } },
   });
   assert.equal(cloudOnly.hostUpdated.status, 'not_applicable');
-  const cloudStages = browser.DecisionInboxReleaseStages({ status: 'completed', releaseStatus: cloudOnly });
+  const cloudStages = context.DecisionInboxReleaseStages({ status: 'completed', releaseStatus: cloudOnly });
   assert.equal(cloudStages[2].label, '宿主更新：无需更新');
 });

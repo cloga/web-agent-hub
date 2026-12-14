@@ -119,24 +119,15 @@ test('live dispatch fields take precedence, including explicit clears, with top-
     { pendingHumanApproval: 'true' }]) assert.equal(ownership(meta), null, 'do not invent unconfirmed handling state');
 });
 
-test('execution traces retain 80 steps, count repeated tools and prefer server totals', () => {
+test('legacy snapshots keep a bounded window without promoting notification totals', () => {
   const context = vm.createContext({});
   vm.runInContext(helpers, context);
-  let stream = { tools: [] };
-  for (let i = 0; i < 100; i++) stream = context.appendExecutionStep(stream, 'Same tool');
-  assert.equal(stream.tools.length, 80);
-  assert.equal(stream.totalCount, 100);
-  stream = context.restoreExecutionTrace(stream, { tools: stream.tools.slice(-8), totalCount: 140 });
-  assert.equal(stream.tools.length, 80);
-  assert.equal(stream.totalCount, 140);
-  assert.equal(context.appendExecutionStep(stream, 'Next').totalCount, 141);
   const restored = context.restoreExecutionTrace({ tools: [] }, { tools: Array.from({ length: 95 }, (_, i) => String(i)) });
   assert.equal(restored.tools.length, 80);
   assert.equal(restored.tools[0].label, '15');
   assert.equal(restored.tools[0].at, null);
-  assert.equal(restored.totalCount, 95);
-  assert.equal(context.appendExecutionStep({ tools: ['Waiting'] }, 'Actual tool', { totalCount: 1 }).totalCount, 1);
-  assert.equal(context.restoreExecutionTrace(stream, { totalCount: 1 }).totalCount, 1);
+  assert.equal(context.executionTraceTitle(restored), '执行轨迹（调用总数未知）');
+  assert.equal(context.appendExecutionStep(restored, 'Waiting', { totalCount: 101 }).tools.length, 80);
 });
 
 test('authoritative inbox bucket overrides stale dispatch escalation and closure metadata', () => {
@@ -160,33 +151,34 @@ test('authoritative inbox bucket overrides stale dispatch escalation and closure
     { bucket: 'needs_decision' }).kind, 'human');
 });
 
-test('advancing reconnect snapshots merge observed history without recounting overlapping labels', () => {
+test('reconnect merges by call ordinal and cannot roll back an outcome or resurrect an evicted row', () => {
   const context = vm.createContext({});
   vm.runInContext(helpers, context);
-  let stream = { tools: [] };
-  for (let i = 0; i < 100; i++) stream = context.appendExecutionStep(stream, String(i));
-  stream = context.restoreExecutionTrace(stream, { tools: Array.from({ length: 8 }, (_, i) => String(i + 93)) });
+  const row = (ordinal, revision = ordinal, status = 'running') => ({ ordinal, revision, status, label: 'read' });
+  let stream = context.restoreExecutionTrace({ tools: [] }, {
+    traceRevision: 100, totalCount: 100, tools: Array.from({ length: 80 }, (_, i) => row(i + 21)),
+  });
+  const settled = { traceRevision: 102, totalCount: 101, step: row(101, 102, 'failed') };
+  stream = context.appendExecutionStep(stream, 'analysis', settled);
+  stream = context.appendExecutionStep(stream, 'analysis replay', settled);
+  stream = context.restoreExecutionTrace(stream, {
+    traceRevision: 101, totalCount: 101, tools: [row(21), row(100), row(101)],
+  });
   assert.equal(stream.tools.length, 80);
-  assert.equal(stream.tools[0].label, '21');
-  assert.equal(stream.tools.at(-1).label, '100');
+  assert.equal(stream.tools[0].ordinal, 22);
+  assert.equal(stream.tools.at(-1).ordinal, 101);
+  assert.equal(stream.tools.at(-1).status, 'failed');
   assert.equal(stream.totalCount, 101);
-  const duplicate = context.restoreExecutionTrace(stream, { tools: stream.tools.slice(-8) });
-  assert.deepEqual(duplicate, stream);
-  const stale = context.restoreExecutionTrace(stream, { tools: stream.tools.slice(3, 11) });
-  assert.deepEqual(stale, stream);
-  const full = context.restoreExecutionTrace(stream, { tools: Array.from({ length: 105 }, (_, i) => String(i)) });
-  assert.equal(full.tools.length, 80);
-  assert.equal(full.tools.at(-1).label, '104');
-  assert.equal(full.totalCount, 105);
 });
 
 function traceFixture() {
   class Element {
     children = [];
-    scrollTop = 90;
+    scrollTop = 0;
     attributes = {};
     set textContent(value) { this.text = value; this.children = []; }
     get textContent() { return this.text || ''; }
+    scrollTo({ top }) { this.scrollTop = top; }
     append(...children) { this.children.push(...children); }
     appendChild(child) { this.append(child); }
     setAttribute(name, value) { this.attributes[name] = value; }
@@ -209,44 +201,22 @@ test('execution timestamps use local HH:MM:SS, accept epoch/ISO and reject inval
   assert.equal(context.executionStepAt(0), 0);
 });
 
-test('append records at before ts, uses a valid fallback and never timestamps legacy steps', () => {
+test('live status notifications do not create or timestamp trace rows', () => {
   const { context } = traceFixture();
-  const at = Date.parse('2026-12-12T02:15:12Z');
-  const previous = Object.freeze({ tools: Object.freeze(['Legacy']) });
-  for (const [payload, expected] of [
-    [{ at, ts: at + 1000 }, at],
-    [{ at: new Date(at).toISOString() }, at],
-    [{ at: 'invalid', ts: at + 1000 }, at + 1000],
-    [{ at: 0 }, 0],
-  ]) {
-    const stream = context.appendExecutionStep(previous, 'New', payload);
-    assert.equal(stream.tools[0].label, 'Legacy');
-    assert.equal(stream.tools[0].at, null);
-    assert.equal(stream.tools[1].at, expected);
-    assert.equal(stream.tools[1].label, 'New');
-  }
-  const before = Date.now();
-  const stream = context.appendExecutionStep(previous, 'Now', { at: 'bad', ts: 'bad' });
-  assert.ok(stream.tools.at(-1).at >= before && stream.tools.at(-1).at <= Date.now());
-  assert.equal(previous.tools[0], 'Legacy');
+  const stream = context.appendExecutionStep({ tools: [] }, 'New', {
+    at: 1234, traceRevision: 0, totalCount: 0,
+  });
+  assert.equal(stream.tools.length, 0);
+  assert.equal(stream.totalCount, 0);
 });
 
-test('reconnect aligns labels in contained, containing and overlapping snapshots without losing timestamps', () => {
+test('legacy reconnect replaces the snapshot without guessing matching labels or copying timestamps', () => {
   const { context } = traceFixture();
-  const previous = { tools: [{ label: 'A', at: 1000 }, { label: 'B', at: 2000 },
-    { label: 'B', at: 3000 }], totalCount: 3 };
-  for (const [incoming, labels, times, count] of [
-    [['B', 'B'], ['A', 'B', 'B'], [1000, 2000, 3000], 3],
-    [[{ label: 'B', at: 'bad' }, { label: 'B', at: 4000 }], ['A', 'B', 'B'], [1000, 2000, 4000], 3],
-    [['Older', 'A', 'B', 'B', 'C'], ['Older', 'A', 'B', 'B', 'C'], [null, 1000, 2000, 3000, null], 4],
-    [[{ label: 'B', at: 4000 }, 'B', 'C'], ['A', 'B', 'B', 'C'], [1000, 4000, 3000, null], 4],
-  ]) {
-    const restored = context.restoreExecutionTrace(previous, { tools: incoming });
-    assert.deepEqual(Array.from(restored.tools, (step) => step.label), labels);
-    assert.deepEqual(Array.from(restored.tools, (step) => step.at), times);
-    assert.equal(restored.totalCount, count);
-  }
-  assert.equal(previous.tools[1].at, 2000, 'incoming timestamps must not mutate previous history');
+  const previous = { tools: [{ label: 'B', at: 2000 }, { label: 'B', at: 3000 }], totalCount: 3 };
+  const restored = context.restoreExecutionTrace(previous, { tools: ['B', 'B'], totalCount: 30 });
+  assert.deepEqual(Array.from(restored.tools, (step) => step.at), [null, null]);
+  assert.equal(restored.tools.length, 2);
+  assert.equal(context.executionTraceTitle(restored), '执行轨迹（调用总数未知）');
 });
 
 test('mixed timestamp traces render number, time, text in order with aligned missing-time placeholders', () => {
@@ -265,49 +235,6 @@ test('mixed timestamp traces render number, time, text in order with aligned mis
   assert.ok(list.children.every((item) => item.children.length === 2), 'no empty historical time column');
 });
 
-test('repeated labels align retained windows and contained snapshots by timestamps and cumulative positions', () => {
-  const { context } = traceFixture();
-  const stream = { tools: Array.from({ length: 80 }, (_, i) => ({ label: 'Read', at: (i + 21) * 1000 })),
-    totalCount: 100 };
-  for (const payload of [
-    { tools: Array(100).fill('Read') },
-    { tools: Array(100).fill('Read'), totalCount: 100 },
-    { tools: stream.tools.slice(-8) },
-  ]) {
-    const restored = context.restoreExecutionTrace(stream, payload);
-    assert.deepEqual(Array.from(restored.tools, (step) => step.at), stream.tools.map((step) => step.at));
-    assert.equal(restored.totalCount, 100);
-  }
-  const tail = context.restoreExecutionTrace(stream, {
-    tools: Array.from({ length: 8 }, () => ({ label: 'Read', at: 123000 })), totalCount: 100,
-  });
-  assert.deepEqual(Array.from(tail.tools.slice(0, 72), (step) => step.at), stream.tools.slice(0, 72).map((step) => step.at));
-  assert.ok(tail.tools.slice(-8).every((step) => step.at === 123000));
-  const stale = context.restoreExecutionTrace(stream, {
-    tools: Array.from({ length: 8 }, () => ({ label: 'Read', at: 456000 })), totalCount: 50,
-  });
-  assert.ok(stale.tools.slice(22, 30).every((step) => step.at === 456000));
-  assert.equal(stale.tools.at(-1).at, 100000);
-  for (const withCount of [false, true]) {
-    const advancing = context.restoreExecutionTrace(stream, {
-      tools: Array.from({ length: 8 }, (_, i) => ({ label: 'Read', at: (i + 94) * 1000 })),
-      ...(withCount ? { totalCount: 101 } : {}),
-    });
-    assert.deepEqual(Array.from(advancing.tools, (step) => step.at),
-      Array.from({ length: 80 }, (_, i) => (i + 22) * 1000));
-    assert.equal(advancing.totalCount, 101);
-  }
-  for (const advance of [8, 20]) {
-    const disjoint = context.restoreExecutionTrace(stream, {
-      tools: Array.from({ length: 8 }, (_, i) => ({ label: 'Read', at: (i + 101) * 1000 })),
-      totalCount: 100 + advance,
-    });
-    assert.deepEqual(Array.from(disjoint.tools, (step) => step.at),
-      Array.from({ length: 80 }, (_, i) => (i + 29) * 1000));
-    assert.equal(disjoint.totalCount, 100 + advance);
-  }
-});
-
 test('stream snapshots survive reload, retain old strings and isolate member/session/turn with bounded storage', () => {
   const storage = new Map();
   const state = { member: { memberId: 'owner' }, activeSessionId: 'session', sessionStreams: new Map() };
@@ -321,14 +248,17 @@ test('stream snapshots survive reload, retain old strings and isolate member/ses
     app.indexOf('  let liveTurnTimerInterval')), context);
   vm.runInContext(app.slice(app.indexOf('  function upsertSessionStream('),
     app.indexOf('  const SESSION_READ_STORAGE_KEY')), context);
+  const original = { ordinal: 1, revision: 1, label: 'Recorded', at: 1234, status: 'running' };
   context.upsertSessionStream('session', (s) => ({ ...s, turnId: 'turn',
-    ...context.appendExecutionStep(s, 'Recorded', { at: 1234 }) }), 'turn');
+    ...context.appendExecutionStep(s, 'Recorded', { traceRevision: 1, totalCount: 1, step: original }) }), 'turn');
   state.sessionStreams.clear();
   context.upsertSessionStream('session', (s) => ({ ...s, turnId: 'turn',
-    ...context.restoreExecutionTrace(s, { tools: ['Recorded', 'Remote historical'] }) }), 'turn');
-  assert.deepEqual(Array.from(state.streamingTools, (step) => step.at), [1234, null]);
-  assert.equal(state.streamingToolTotalCount, 2);
+    ...context.restoreExecutionTrace(s, { traceRevision: 2, totalCount: 1,
+      tools: [{ ...original, revision: 2, status: 'success', durationMs: 15 }] }) }), 'turn');
+  assert.deepEqual(Array.from(state.streamingTools, (step) => step.at), [1234]);
+  assert.equal(state.streamingToolTotalCount, 1);
   assert.equal(state.streamingTools[0].label, 'Recorded');
+  assert.equal(state.streamingTools[0].durationMs, 15);
   context.upsertSessionStream('legacy', () => ({ turnId: 'old', tools: ['Old'] }));
   const legacy = state.sessionStreams.get('legacy');
   context.upsertSessionStream('legacy', (s) => ({ ...s,
@@ -339,23 +269,8 @@ test('stream snapshots survive reload, retain old strings and isolate member/ses
   state.member.memberId = 'viewer';
   assert.equal(context.restoreExecutionTraceSnapshot('session', 'turn'), null);
   state.member.memberId = 'owner';
-  const repeated = { turnId: 'repeated', tools: Array.from({ length: 80 }, (_, i) => ({
-    label: 'Read', at: (i + 21) * 1000,
-  })), totalCount: 100 };
-  context.upsertSessionStream('repeated', () => repeated);
-  context.upsertSessionStream('repeated', (s) => ({ ...s, ...context.restoreExecutionTrace(s, {
-    tools: Array.from({ length: 8 }, (_, i) => ({ label: 'Read', at: (i + 94) * 1000 })), totalCount: 101,
-  }) }), 'repeated');
-  state.sessionStreams.clear();
-  const reloaded = context.restoreExecutionTraceSnapshot('repeated', 'repeated');
-  assert.deepEqual(Array.from(reloaded.tools, (step) => step.at),
-    Array.from({ length: 80 }, (_, i) => (i + 22) * 1000));
-  context.upsertSessionStream('repeated', (s) => ({ ...s, ...context.restoreExecutionTrace(s, {
-    tools: Array.from({ length: 8 }, (_, i) => ({ label: 'Read', at: (i + 102) * 1000 })), totalCount: 109,
-  }) }), 'repeated');
-  state.sessionStreams.clear();
-  assert.deepEqual(Array.from(context.restoreExecutionTraceSnapshot('repeated', 'repeated').tools, (step) => step.at),
-    Array.from({ length: 80 }, (_, i) => (i + 30) * 1000));
+  context.upsertSessionStream('session', (s) => ({ ...s, turnId: 'next' }), 'next');
+  assert.equal(state.streamingToolTotalCount, 0);
   storage.set(context.executionTraceStorageKey(), JSON.stringify([['legacy', { turnId: 'old', tools: ['Old'] }]]));
   assert.equal(context.restoreExecutionTraceSnapshot('legacy', 'old').tools[0].at, null);
   for (let i = 0; i < 85; i++) context.persistExecutionTraceSnapshot(String(i), {
@@ -395,7 +310,7 @@ test('trace rendering reverses without mutating history and uses explicit absolu
   }
 });
 
-test('trace snapshots renumber unchanged labels when totals change and only reset scroll for changed history', () => {
+test('trace snapshots renumber unchanged labels while preserving the reader scroll position', () => {
   const { context, list } = traceFixture();
   const tools = ['Repeated', 'Repeated'];
   context.renderExecutionTraceList(list, { tools, totalCount: 99 });
@@ -408,16 +323,17 @@ test('trace snapshots renumber unchanged labels when totals change and only rese
   assert.notEqual(list.children[0], first);
   assert.equal(list.children[0].children[0].textContent, '100.');
   assert.equal(list.children[1].children[0].textContent, '99.');
-  assert.equal(list.scrollTop, 0, 'a new top step is immediately visible');
+  assert.equal(list.scrollTop, 50, 'new steps do not pull the reader back to the top');
 });
 
 test('completed trace retention is bounded, session-scoped, opt-in and copies observed history', () => {
-  const state = { activeSessionId: 'active', sessionStreams: new Map(), completedExecutionTraces: new Map() };
+  const state = { activeSessionId: 'active', sessionStreams: new Map(), completedExecutionTraces: new Map(),
+    retiredTraceTurns: new Set() };
   let applied = 0;
   const context = vm.createContext({ state, localStorage: { getItem() { return null; }, setItem() {} },
     applyActiveStreamSnapshot() { applied++; } });
   vm.runInContext(helpers, context);
-  vm.runInContext(app.slice(app.indexOf('  function clearSessionStream('),
+  vm.runInContext(app.slice(app.indexOf('  function retireTraceTurn('),
     app.indexOf('  function handleHubEvent(')), context);
   const stream = { turnId: 'same-turn', tools: ['First', 'Last'], totalCount: 100 };
   for (const sessionId of ['active', 'background']) {
@@ -429,11 +345,17 @@ test('completed trace retention is bounded, session-scoped, opt-in and copies ob
     assert.notEqual(trace.tools, stream.tools);
   }
   assert.equal(state.completedExecutionTraces.size, 2);
+  state.sessionStreams.set('disconnected', { turnId: 'late', traceRevision: 1, totalCount: 1,
+    tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'read' }] });
+  context.clearSessionStream('disconnected', { preserveTrace: true, expectedTurnId: 'late' });
+  const key = JSON.stringify(['disconnected', 'late']);
+  assert.equal(state.completedExecutionTraces.get(key).tools[0].status, 'unknown');
+  assert.ok(state.retiredTraceTurns.has(key));
   assert.equal(applied, 1);
   state.sessionStreams.set('discarded', stream);
   context.clearSessionStream('discarded');
   context.clearSessionStream('missing', { preserveTrace: true });
-  assert.equal(state.completedExecutionTraces.size, 2);
+  assert.equal(state.completedExecutionTraces.size, 3);
   for (let i = 0; i < 85; i++) {
     state.sessionStreams.set('active', { ...stream, turnId: String(i) });
     context.clearSessionStream('active', { preserveTrace: true });
@@ -541,7 +463,7 @@ test('completed execution traces attach to owning turn and skip unanchored orpha
     { role: 'user', turnId: 'turn-1', content: 'First prompt' },
     { role: 'assistant', turnId: 'turn-1', content: 'First reply' },
     { role: 'user', turnId: 'turn-2', content: 'Second prompt' },
-    { _singleStreamAnchorForTurnId: 'turn-2' },
+    { _liveTurnAnchor: { stream: { turnId: 'turn-2' } } },
   ];
   const traces = [
     { sessionId: 's1', turnId: 'turn-1', tools: ['A', 'B'], totalCount: 2 },
@@ -550,5 +472,5 @@ test('completed execution traces attach to owning turn and skip unanchored orpha
   const attached = context.attachCompletedExecutionTraces(messages, traces);
   assert.equal(attached.length, 5, 'orphan completed trace must not append below active live stream');
   assert.equal(attached[2]._completedExecutionTrace.turnId, 'turn-1');
-  assert.equal(attached[4]._singleStreamAnchorForTurnId, 'turn-2');
+  assert.equal(attached[4]._liveTurnAnchor.stream.turnId, 'turn-2');
 });
