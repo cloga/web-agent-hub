@@ -66,6 +66,35 @@ function azureFixture() {
   return { store, rows, blobs, blobTimes, conflicts: () => conflicts };
 }
 
+test('Azure insert-only terminal receipts return the winning payload to concurrent callbacks', async () => {
+  const { store, rows, blobs } = azureFixture();
+  await store.createSession({ sessionId: 'exec', hostId: 'host', memberId: 'owner' });
+  const receipt = { messageId: 'm_receipt', turnId: 'turn', role: 'system', status: 'failed', content: 'a'.repeat(350000) };
+  const outputs = await Promise.all(['First failure', 'Second failure'].map((executionError) =>
+    store.appendMessage('exec', { ...receipt, executionError }, { insertOnly: true })));
+  assert.deepEqual(outputs[0], outputs[1]);
+  assert.deepEqual(await store.getInsertedMessage('exec', receipt.messageId), outputs[0]);
+  assert.equal([...rows.values()].filter((row) => row.messageId === 'm_receipt').length, 1);
+  assert.equal(blobs.size, 1);
+  blobs.clear();
+  await assert.rejects(store.getInsertedMessage('exec', receipt.messageId), /referenced payload Blob exists/);
+});
+
+test('Azure insert-only receipt keeps its blob when a committed create returns a retry conflict', async (t) => {
+  const { store, blobs } = azureFixture();
+  await store.createSession({ sessionId: 'exec', hostId: 'host', memberId: 'owner' });
+  const create = store.messagesTable.createEntity.bind(store.messagesTable);
+  t.mock.method(store.messagesTable, 'createEntity', async (entity) => {
+    await create(entity);
+    if (entity.messageId === 'm_receipt') throw Object.assign(new Error('Retry conflict'), { statusCode: 409 });
+  });
+  const message = { messageId: 'm_receipt', turnId: 'turn', role: 'system', status: 'failed', content: 'a'.repeat(350000) };
+  const saved = await store.appendMessage('exec', message, { insertOnly: true });
+  assert.deepEqual(await store.getInsertedMessage('exec', message.messageId), saved);
+  assert.equal(blobs.size, 1);
+  assert.equal((await store.getSession('exec')).messageCount, 1);
+});
+
 for (const size of [16384, 40000, 350000]) {
   test(`immutable Azure outbox round-trips ${size} characters with bounded Table properties and cleans payloads`, async () => {
     const { store, rows, blobs } = azureFixture();

@@ -11,7 +11,6 @@ const {
 } = require('./leadTriage');
 const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
 const { superMasterRunnerPayload } = require('./superMaster');
-const { queueRoutingBinding } = require('./sessionQueue');
 
 const FOLLOWUP_STATUSES = Object.freeze({
   REGISTERED: 'registered',
@@ -841,7 +840,7 @@ async function wakeWorkOrderFollowup({
       hostId: parent.hostId,
       sessionGroup: sessionGroup(parent.sessionId),
     });
-    envelope.payload.queueBinding = queueRoutingBinding(runner, envelope);
+    envelope.payload.queueBinding = require('./sessionQueue').queueRoutingBinding(runner, envelope);
 
     let saved;
     const delivery = await dispatch(store, parent.hostId, envelope, {

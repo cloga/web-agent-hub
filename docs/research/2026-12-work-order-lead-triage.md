@@ -39,3 +39,26 @@ Keep the internal queue and human decision projection separate.
 The regression tests enforce the allowlist, directory proof, replay/concurrency
 ownership and the absence of an action card for internal triage. An external
 orchestrator, new table, and generic failure-to-alert fallback are out of scope.
+
+## Appends after acceptance
+
+An append binds to its target execution session and has its own turn, receipt and result; it does not
+replace the original node outcome. The prior `acceptedDelivery` retains the
+verifier's evidence, head and precheck while a new delivery is pending. A
+successful append requires fresh acceptance, covering every pending append in
+the delivery. A failed append after acceptance
+remains visible and can be retried with a new append request; it does not
+redispatch the accepted work. Failures before acceptance still follow existing
+triage and recovery rules. A verifier verdict is not a PR or deployment
+receipt: report open, merged and deployed separately only when independently
+confirmed. Previous approval is not carried forward to a new delivery.
+
+Following the [Azure Retry pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/retry),
+the first terminal receipt is insert-only. The existing sweep can apply it
+after a process interruption without starting the turn again, including legacy
+receipts committed before the queue was cleared. An unreadable receipt defers
+only its work order. A serial turn is not pollable until its binding is durable,
+and pending rework still requires access to the frozen target workspace. A serial verdict
+must match the current delivery and issuing session and arrive before its
+deadline; a late or repeated verdict cannot spend the rejection budget. Only
+the still-bound rejection can start one serial rework append.

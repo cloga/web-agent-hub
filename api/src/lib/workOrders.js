@@ -87,9 +87,12 @@ function formatOfflineGraceDuration(ms) {
 }
 
 function deriveWorkOrderStatus(nodes = {}, targetHostIds = [], appends = []) {
-  const list = (Array.isArray(targetHostIds) && targetHostIds.length > 0
-    ? targetHostIds.map((id) => nodes[id]).filter(Boolean)
-    : Object.values(nodes || {}).filter(Boolean));
+  const ids = Array.isArray(targetHostIds) && targetHostIds.length ? targetHostIds : Object.keys(nodes);
+  const list = ids.filter((id) => nodes[id]).map((id) => {
+    const node = nodes[id];
+    const append = latestDeliveryAppend(appends, (a) => a.targetHostId === id && a.execSessionId === node.execSessionId);
+    return append && node.status !== WORK_ORDER_NODE_STATUSES.RUNNING ? { status: append.status } : node;
+  });
   if (list.length === 0) return 'failed';
   const hasActiveAppend = Array.isArray(appends) && appends.some(
     (a) => a && (a.status === WORK_ORDER_APPEND_STATUSES.QUEUED || a.status === WORK_ORDER_APPEND_STATUSES.RUNNING),
@@ -102,6 +105,26 @@ function deriveWorkOrderStatus(nodes = {}, targetHostIds = [], appends = []) {
   if (list.every((n) => n.status === WORK_ORDER_NODE_STATUSES.TIMED_OUT)) return 'timed_out';
   if (list.every((n) => n.status === WORK_ORDER_NODE_STATUSES.OFFLINE)) return 'offline';
   return 'failed';
+}
+
+function deliveryAppends(appends = []) {
+  return Array.isArray(appends)
+    ? appends.filter((a) => a && !a.isolatedFailure && ['completed', 'blocked', 'failed'].includes(a.status))
+    : [];
+}
+
+function latestDeliveryAppend(appends, predicate = () => true) {
+  return deliveryAppends(appends).findLast(predicate);
+}
+
+function pendingAppendEvidence(order) {
+  const [acceptedBatch, acceptedCount] = String(order.acceptedDelivery?.deliveryKey || '').split(':').map(Number);
+  return deliveryAppends(order.appends)
+    .slice(acceptedBatch === Number(order.batchAttempt || 1) ? acceptedCount : 0)
+    .map((append) => ({
+      appendId: append.appendId, status: append.status, requirement: String(append.content || '').slice(0, 1000),
+      evidence: String(append.resultPreview || append.error || '').slice(0, 1600),
+    }));
 }
 
 function summarizeWorkOrder(workOrder) {
@@ -701,6 +724,9 @@ module.exports = {
   resolveWorkOrderOfflineGraceMs,
   formatOfflineGraceDuration,
   deriveWorkOrderStatus,
+  deliveryAppends,
+  latestDeliveryAppend,
+  pendingAppendEvidence,
   summarizeWorkOrder,
   compactWorkOrderForStatus,
   compactStoredWorkOrderForStatus,
