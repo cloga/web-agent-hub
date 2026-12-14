@@ -2,6 +2,7 @@
 
 const { deliveryAppends } = require('./workOrders');
 const { isLeadTriageHandbackMessage } = require('./leadTriage');
+const { canMemberAccessSession } = require('./auth');
 
 const serialDeliveryParts = (order) => [Number(order.batchAttempt || 1), deliveryAppends(order.appends).length];
 
@@ -39,4 +40,19 @@ function isCurrentVerificationReader(order, actor) {
   return source && order.verificationStatus === 'pending_verification' && matchesSerialSource(order, actor, source);
 }
 
-module.exports = { matchesSerialSource, serialDeliveryParts, serialSource, isCurrentVerificationReader };
+async function canUseVerificationRunner(store, actor) {
+  const [session, hosts, nodes] = await Promise.all([
+    store.getSession(actor.superMasterSessionId), store.listHosts(), store.listAgentNodes(),
+  ]);
+  const host = hosts.find((entry) => entry.hostId === actor.hostId);
+  const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  const node = nodeMap.get(actor.hostId);
+  return Boolean(session?.isSuperMaster && !session.archivedAt && !session.rolloverTargetId
+    && session.hostId === actor.hostId && session.memberId === actor.member.memberId
+    && host && node?.enabled !== false && canMemberAccessSession(actor.member, session, node, nodeMap)
+    && (!actor.verifierSession || (session.sessionRole === actor.verifierSession.sessionRole
+      && session.verificationRunId === actor.verifierSession.verificationRunId
+      && require('./superMaster').resolveReadonlyCapability(host, null, { explicitOnly: true }).readonlyCapable !== false)));
+}
+
+module.exports = { matchesSerialSource, serialDeliveryParts, serialSource, isCurrentVerificationReader, canUseVerificationRunner };

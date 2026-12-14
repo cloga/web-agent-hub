@@ -71,8 +71,9 @@ reserves alerts for actionable human problems; [Azure Retry](https://learn.micro
 requires bounded, idempotent recovery. The 2400-character ledger preview is
 not proof. The current verifier may read the redacted tail of a matching
 receipt through non-compact `get_task_status`; list, packet and alert payloads
-do not carry the tail. Missing evidence remains in flight and spends no
-rework. Two unsuccessful triage rounds do not establish human exhaustion
+do not carry the tail. Display compaction does not change receipt identity.
+Missing evidence remains in flight and spends no rework. Restored evidence
+can start one fresh isolated run for that delivery. Two unsuccessful triage rounds do not establish human exhaustion
 while the ledger still supports an authorized same-order append. Reuse one
 readonly handback and verify the resulting delivery in a fresh isolated run.
 If recovery stops between reserving and queuing the append, the existing

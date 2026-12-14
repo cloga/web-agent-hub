@@ -9,7 +9,11 @@ const { redact } = require('./anomalyInbox');
 const isActiveAppend = (append) => ['queued', 'running'].includes(append?.status);
 const PREVIEW_LIMIT = 2400;
 const RECEIPT_LIMIT = 12000;
+const REDACTION_LIMIT = RECEIPT_LIMIT * 12;
 const receiptDigest = (text) => createHash('sha256').update(text).digest('hex');
+const redactReceipt = (text) => redact(text
+  .replace(/-----BEGIN [^\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^\r\n]*PRIVATE KEY-----|$)/g, '[redacted]')
+  .replace(/\b(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]+/gi, '[redacted]'), REDACTION_LIMIT);
 
 function deliveryPreview(message) {
   const text = String(message.content || '').trim();
@@ -139,14 +143,14 @@ async function readVerificationReceipts(store, order, member, nodeMap) {
     if (message.sessionId !== sessionId || message.turnId !== row.turnId || message.role !== 'assistant'
       || message.messageId !== row.receiptMessageId || ['failed', 'cancelled', 'stopped'].includes(message.status)
       || (row.receiptCreatedAt && message.createdAt !== row.receiptCreatedAt)
-      || !text.startsWith(row.resultPreview) || (row.receiptDigest && receiptDigest(text) !== row.receiptDigest)
+      || (row.receiptDigest ? receiptDigest(text) !== row.receiptDigest : !text.startsWith(row.resultPreview))
       || text.length > RECEIPT_LIMIT || (row.resultPreviewTruncated && text.length <= PREVIEW_LIMIT)) {
       return { status: 'incomplete' };
     }
-    const redacted = redact(text, RECEIPT_LIMIT);
-    const redactedPrefix = redact(row.resultPreview, PREVIEW_LIMIT);
+    const redacted = redactReceipt(text);
+    const redactedPrefix = redactReceipt(text.slice(0, PREVIEW_LIMIT));
     // Do not return the preview again or expose the remainder of a redaction that crossed its boundary.
-    if (!redacted.startsWith(redactedPrefix)) return { status: 'incomplete' };
+    if (redacted.length > RECEIPT_LIMIT || !redacted.startsWith(redactedPrefix)) return { status: 'incomplete' };
     excerpts.push({ hostId, ...(row.appendId ? { appendId: row.appendId } : {}), tail: redacted.slice(redactedPrefix.length) });
   }
   const currentNodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));

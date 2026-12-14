@@ -1697,6 +1697,12 @@ test('two bound lead rounds run silently before exhaustion reaches the human inb
           whyNotSelfHealable: 'The only alternate node is missing the repository workspace and cannot be safely dispatched.',
         })}` },
     }));
+    if (attempt === 2) {
+      await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId });
+      await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, (current) => ({ patch: {
+        nodes: { worker: { ...current.nodes.worker, status: 'offline' } },
+      } }));
+    }
     assert.equal((await lastCompletion()).status, 201);
   }
   const exhausted = await load();
@@ -1754,6 +1760,15 @@ test('114: only a bound verifier can retrieve the redacted tail of the current d
   assert.equal((await receipt('original_114', SHA)).status, 201);
   assert.equal((await load()).nodes.worker.resultPreview.length, 2400);
   const first = await verifyDelivery(SHA);
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+    nodes: { worker: { ...order.nodes.worker, resultPreview: `${'x'.repeat(1200)}…` } },
+  } }));
+  assert.equal((await first.get()).jsonBody.deliveryEvidence.status, 'recovered');
+  const runner = (await f.store.listAgentNodes()).find((entry) => entry.agentId === first.active.verifierSession.hostId);
+  await f.store.saveAgentNode({ ...runner, enabled: false });
+  assert.equal((await first.get()).status, 403);
+  assert.equal((await f.verify(first.active, { verdict: 'rejected' })).status, 403);
+  await f.store.saveAgentNode({ ...runner, enabled: true });
   const added = await sessions.handleAppendWorkOrder(request({
     headers: { cookie: cookie() }, params, body: { content: 'Verify the corrected evidence.' },
   }));
@@ -1779,13 +1794,42 @@ test('114: only a bound verifier can retrieve the redacted tail of the current d
   assert.deepEqual((await latest.get()).jsonBody.deliveryEvidence, { status: 'unavailable' });
   revoked.mock.restore();
   await f.store.saveAgentNode({ ...node, enabled: true });
-  t.mock.method(f.store, 'getMessage', (sid, id) => id === receiptId ? null : getMessage(sid, id));
+  const unavailable = t.mock.method(f.store, 'getMessage', (sid, id) => id === receiptId ? null : getMessage(sid, id));
   assert.equal((await latest.get()).jsonBody.deliveryEvidence.status, 'unavailable');
   const before = (await load()).verificationAttempts || 0;
   const rejected = await f.verify(latest.active, { verdict: 'rejected' });
   assert.equal(rejected.jsonBody.code, 'VERIFICATION_EVIDENCE_UNAVAILABLE');
   assert.equal((await load()).verificationAttempts || 0, before);
   assert.equal((await load()).verificationAlertPending, false);
+  unavailable.mock.restore();
+  await Promise.all([sessions.reconcileAllExpiredRoomBatches(f.store), sessions.reconcileAllExpiredRoomBatches(f.store)]);
+  const resumed = await load();
+  assert.equal(resumed.verificationStatus, 'verifying');
+  assert.notEqual(resumed.verifierSessionId, latest.active.verifierSession.sessionId);
+  const attempts = resumed.verificationRunAttempt;
+  await verifier.reconcileVerificationRun({ store: f.store, workOrder: resumed, hosts: [], endedWithoutVerdict: true,
+    send: async () => assert.fail('Unreviewed material must not alert') });
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  assert.equal((await load()).verificationStatus, 'evidence_pending');
+  assert.equal((await load()).verificationRunAttempt, attempts);
+  assert.equal((await load()).verificationAttempts || 0, before);
+});
+
+test('114: redaction expansion cannot silently cut off a recovered tail', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  const { deliveryPreview, readVerificationReceipts } = require('../src/lib/workOrderAppendLifecycle');
+  await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: roomId, workOrderId });
+  const message = await f.store.appendMessage(f.execution.sessionId, {
+    role: 'assistant', turnId: 'long_redacted_114',
+    content: `${'x'.repeat(2400)}\n${'token=x '.repeat(1100)}\nCommit ${SHA}`,
+  });
+  const order = { ...f.workOrder, nodes: {
+    worker: { ...f.workOrder.nodes.worker, turnId: message.turnId, ...deliveryPreview(message) },
+  } };
+  const nodes = new Map((await f.store.listAgentNodes()).map((node) => [node.agentId, node]));
+  assert.deepEqual(await readVerificationReceipts(f.store, order, { memberId: 'owner', role: 'owner' }, nodes),
+    { status: 'incomplete' });
 });
 
 test('114: a complete receipt of exactly 2400 characters does not request tail recovery', async (t) => {
@@ -1867,6 +1911,30 @@ test('114: two unresolved rounds with a bound same-order recovery trigger one si
     body: { superMasterSessionId: handbacks[0].sessionId, sourceMessageId: handbacks[0].payload.sourceMessageId,
       content: 'Supply the missing independently verifiable evidence.' },
   }));
+  const source = await f.store.getMessage(handbacks[0].sessionId, handbacks[0].payload.sourceMessageId);
+  assert.equal(source.superMasterVerificationMeta.recoveryOnly, true);
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { verificationStatus: 'verified' } }));
+  assert.equal((await submit()).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { verificationStatus: 'lead_triage_incomplete' } }));
+  const parentWithHandback = await f.store.getSession(handbacks[0].sessionId);
+  const handbackId = handbacks[0].turnId;
+  await f.store.updateSession(parentWithHandback.sessionId, {
+    queueActiveTurns: {}, superMasterActiveTurns: {}, handoffSweep: null,
+    superMasterCompletedTurns: { [handbackId]: { hostId: handbacks[0].hostId, sourceMessageId: source.messageId } },
+  });
+  await f.store.ackPendingTurn(handbacks[0].hostId, handbackId);
+  const { reconcileMissedHandoffs } = require('../src/lib/missedHandoffs');
+  await reconcileMissedHandoffs({ store: f.store, room: await f.store.getSession(handbacks[0].sessionId), orders: [await load()],
+    nowMs: Date.now() + 31 * 60000, loadNodeAndHostMaps: async () => ({
+      nodeMap: new Map((await f.store.listAgentNodes()).map((entry) => [entry.agentId, entry])),
+      hostMap: new Map((await f.store.listHosts()).map((entry) => [entry.hostId, entry])),
+    }), wakeTriage: async () => assert.fail('A completed handback must not be reissued') });
+  assert.equal((await load()).handoffRecovery, undefined);
+  assert.equal((await submit()).jsonBody.code, 'LEAD_TRIAGE_HANDBACK_SCOPE_DENIED');
+  await f.store.updateSession(parentWithHandback.sessionId, {
+    queueActiveTurns: parentWithHandback.queueActiveTurns, superMasterActiveTurns: parentWithHandback.superMasterActiveTurns,
+    superMasterCompletedTurns: parentWithHandback.superMasterCompletedTurns || {},
+  });
   const handbackHost = (await f.store.listHosts()).find((host) => host.hostId === handbacks[0].hostId);
   await f.store.upsertHost({ ...handbackHost, controlPlane: { readonlyCapable: false } });
   assert.equal(await sessionQueue.resolveQueueMember(f.store, 'owner', f.smSession, handbackHost.hostId, handbacks[0]), null);

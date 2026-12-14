@@ -49,11 +49,11 @@ const {
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
 const { verifiedDelivery, readVerificationReceipts, verificationReceiptSources, evidencePendingPatch } = require('./workOrderAppendLifecycle');
-const { matchesSerialSource, serialDeliveryParts, serialSource } = require('./workOrderSerialVerification');
+const { matchesSerialSource, serialDeliveryParts, serialSource, canUseVerificationRunner } = require('./workOrderSerialVerification');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
-  handbackIncompleteLeadTriage, isPendingTriageRecovery } = require('./leadTriage');
+  handbackIncompleteLeadTriage, resolveLeadTriageParent, isPendingTriageRecovery } = require('./leadTriage');
 const {
   TERMINAL_FOLLOWUP_STATUSES,
   markFollowupWakePending,
@@ -220,7 +220,7 @@ function createSuperMasterVerificationHandlers({
   async function routeTriage(store, order, trigger, reason, guard, investigation = {}) {
     const { workOrder: next, result } = await recordLeadTriage(store, order, {
       failureKey: leadTriageFailureKey(order, trigger), reason, ...investigation,
-    }, guard, async (latest) => Boolean(await findBoundAppendTarget(store, latest)));
+    }, guard, async (latest) => canUseBoundAppend(store, latest, await resolveLeadTriageParent(store, latest)));
     if (next?.triageState === LEAD_TRIAGE || (result?.applied && next?.verificationStatus === LEAD_TRIAGE_INCOMPLETE)) {
       return wakeTriage(store, next);
     }
@@ -296,7 +296,6 @@ function createSuperMasterVerificationHandlers({
     if (!workOrder || workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
     if (workOrder.verificationStatus === 'verified') return null;
     if (isPendingTriageRecovery(workOrder)) return { workOrder: await wakeTriage(store, workOrder) };
-    if (workOrder.verificationStatus === 'evidence_pending') return { workOrder };
     if (hasAutonomyExhaustionSignal(workOrder)) {
       return { workOrder: await routeTriage(store, workOrder, 'autonomy-exhaustion',
         '前置自治恢复预算已用完，需排查或改派。', hasAutonomyExhaustionSignal,
@@ -374,16 +373,23 @@ function createSuperMasterVerificationHandlers({
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行未完成，请核查失败节点和工作区。',
         (latest) => executionFailed(latest) && !latest.pendingHumanApproval && !latest.pendingApproval) };
     }
-    if (policy.parallelVerification || isIsolatedRecoveryDelivery(workOrder)) {
+    const waitingForEvidence = workOrder.verificationStatus === 'evidence_pending';
+    const evidenceDeliveryKey = serialDeliveryParts(workOrder).join(':');
+    if (waitingForEvidence && workOrder.verificationEvidenceResumeKey === evidenceDeliveryKey) return { workOrder };
+    if (policy.parallelVerification || isIsolatedRecoveryDelivery(workOrder) || waitingForEvidence
+      || workOrder.verificationEvidenceResumeKey === evidenceDeliveryKey) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+      if (waitingForEvidence && (!await canAccessLeadTriage(store, member, smSession, workOrder, nodeMap)
+        || (await readVerificationReceipts(store, workOrder, member, nodeMap)).status !== 'recovered')) return { workOrder };
       const hosts = Array.from(hostMap.values()).filter((h) => (
-        canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)
+        nodeMap.get(h.hostId)?.enabled !== false && canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)
       )).map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));
       return startIsolatedVerification({
         store, roomId, workOrder, smSession, policy, hosts, member,
         dispatch: (s, h, envelope, options) => dispatchTurnStartReliably(s, h, envelope, { ...options, requireDurability: true }), send: sendToGroup,
         wakeTriage: (order) => wakeTriage(store, order),
         preparationGuard: opts.preparationGuard,
+        ...(waitingForEvidence ? { evidenceResumeKey: evidenceDeliveryKey } : {}),
       });
     }
     const visited = new Set();
@@ -788,6 +794,10 @@ function createSuperMasterVerificationHandlers({
       if (actor.verifierSession && (latest.verificationRunId !== actor.verifierSession.verificationRunId
         || !['preparing', 'verifying'].includes(latest.verificationStatus))) {
         return { abort: true, result: { strictGate: { allowed: false, status: 409, code: 'STALE_VERIFICATION_RUN', error: 'This verification run is no longer active.' } } };
+      }
+      if ((actor.verifierSession || serialTrigger) && !await canUseVerificationRunner(store, actor)) {
+        return { abort: true, result: { strictGate: { allowed: false, status: 403, code: 'VERIFIER_SCOPE_DENIED',
+          error: 'The verification runner no longer has access.' } } };
       }
       if (actor.actorType === 'host' && rawVerdict !== 'escalated' && verificationReceiptSources(latest).length) {
         const receipt = await readVerificationReceipts(store, latest, actor.member, nodeMap);

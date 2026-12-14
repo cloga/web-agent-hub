@@ -272,8 +272,11 @@ async function authorizeLeadTriageHandback(store, session, order, meta, member, 
     || (meta.delivery && meta.delivery !== handbackDelivery(order))
     || (order.handoffRecovery?.count || 0) !== (meta.recoveryCount || 0)
     || !sameOrder(order, meta)) return false;
+  if (meta.recoveryOnly && (!isPendingTriageRecovery(order)
+    || order.triageParentDelivery !== meta.delivery || order.triageParentSessionId !== session.sessionId)) return false;
   const parent = await resolveLeadTriageParent(store, order);
   return parent?.sessionId === session.sessionId && parent.hostId === session.hostId && member.memberId === parent.memberId
+    && (!meta.recoveryOnly || !parent.superMasterCompletedTurns?.[order.triageParentTurnId])
     && await canAccessLeadTriage(store, member, parent, order, nodeMap);
 }
 
@@ -344,7 +347,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     const trigger = existingTrigger || await store.appendMessage(parent.sessionId, {
       messageId, role: 'system', senderType: 'system', content: '内部自治分诊接管', hidden: true,
       superMasterVerificationMeta: { kind: LEAD_TRIAGE_HANDBACK, roomId, workOrderId, triageAttempts: attempt,
-        recoveryCount, delivery: deliveryKey },
+        recoveryCount, delivery: deliveryKey, ...(isPendingTriageRecovery(current) ? { recoveryOnly: true } : {}) },
     });
     const data = { roomId: redact(roomId, 100), workOrderId: redact(workOrderId, 100), triageAttempts: attempt, reason: redact(current.triageReason || reason, 400),
       failureSummary: redact(current.verificationEvidence || current.error, 600), latestNodeDeliveries: latestNodeDeliveries(current) };

@@ -767,7 +767,7 @@ function createRoomBatchReconciler({
                 delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: next.verifierHostId,
               });
             } else if (!['running', 'queued', 'retrying'].includes(next.status)
-              && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus)) {
+              && ['pending_delivery', 'pending_verification', 'evidence_pending'].includes(next.verificationStatus)) {
               await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
             } else if (next.verificationStatus === 'verifying') {
               await reconcileVerificationRun({

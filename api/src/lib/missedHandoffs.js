@@ -2,7 +2,7 @@
 
 const { inspectVerifierExit, reconcileVerificationRun } = require('./superMasterVerifier');
 const { hasHandbackBoundary, isIncompleteForHandback, resolveLeadTriageParent, canAccessLeadTriage,
-  handbackIds, handbackDelivery, isLeadTriageHandbackMessage } = require('./leadTriage');
+  handbackIds, handbackDelivery, isLeadTriageHandbackMessage, isPendingTriageRecovery } = require('./leadTriage');
 const { loadMembers } = require('./auth');
 
 const INTERVAL = 15 * 60000;
@@ -26,7 +26,8 @@ function missedExit(order, nowMs) {
 }
 
 function dueHandback(order, nowMs) {
-  return eligible(order) && isIncompleteForHandback(order) && order.triageAttempts && !order.handoffRecovery?.pendingAttempt
+  return eligible(order) && isIncompleteForHandback(order) && !isPendingTriageRecovery(order)
+    && order.triageAttempts && !order.handoffRecovery?.pendingAttempt
     && order.triageParentHandbackAttempt === order.triageAttempts && order.triageParentHandbackLeaseUntil === 0
     && order.triageParentDelivery === handbackDelivery(order)
     && !order.handoffRecovery?.exhaustedAt && Date.parse(order.triageParentHandbackAt) + 2 * INTERVAL <= nowMs;

@@ -4,7 +4,7 @@ const {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
   deliveryPreview, readVerificationReceipts, verificationReceiptSources, verificationReceiptKey,
 } = require('../lib/workOrderAppendLifecycle');
-const { matchesSerialSource, serialSource, isCurrentVerificationReader } = require('../lib/workOrderSerialVerification');
+const { matchesSerialSource, serialSource, isCurrentVerificationReader, canUseVerificationRunner } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy } = require('../lib/hostCapacity');
 
 const crypto = require('node:crypto');
@@ -5653,7 +5653,10 @@ async function handleGetWorkOrder(request) {
   const workOrder = compact ? await compactStoredWorkOrderForStatus(store, reconciled) : reconciled;
   let deliveryEvidence;
   if (!compact && isCurrentVerificationReader(reconciled, actor) && verificationReceiptSources(reconciled).length) {
+    const denied = { status: 403, jsonBody: { code: 'VERIFIER_SCOPE_DENIED', error: 'The verification runner no longer has access.' } };
+    if (!await canUseVerificationRunner(store, actor)) return denied;
     deliveryEvidence = await readVerificationReceipts(store, reconciled, actor.member, nodeMap);
+    if (!await canUseVerificationRunner(store, actor)) return denied;
     const current = (order) => order && isCurrentVerificationReader(order, actor)
       && verificationReceiptKey(order) === verificationReceiptKey(reconciled);
     const observed = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
