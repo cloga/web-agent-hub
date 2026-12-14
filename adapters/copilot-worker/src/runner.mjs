@@ -1043,9 +1043,9 @@ export function createCopilotRunner({
           if (title) {
             const id = getToolCallId({ toolCallId: u.toolCallId });
             const candidate = u.kind === 'think' ? 'report_intent' : u.name || u.kind;
-            const name = acpToolNames.get(id)
-              || (typeof candidate === 'string' && /^[\w.:-]{1,80}$/.test(candidate) ? candidate : undefined);
-            if (id && name && acpToolNames.size < TOOL_TRACE_ID_LIMIT) acpToolNames.set(id, name);
+            const name = typeof candidate === 'string' && /^[\w.:-]{1,80}$/.test(candidate)
+              ? candidate : acpToolNames.get(id);
+            if (id && name && (acpToolNames.has(id) || acpToolNames.size < TOOL_TRACE_ID_LIMIT)) acpToolNames.set(id, name);
             const terminal = status === 'completed' || status === 'failed';
             const lifecycle = terminal || status === 'in_progress'
               ? { id, phase: terminal ? 'finish' : 'start', name,

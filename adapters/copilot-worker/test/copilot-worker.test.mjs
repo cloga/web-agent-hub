@@ -525,8 +525,8 @@ test('runner (SDK -> ACP fallback): streams ACP chunks and relays interactive pe
           for (const update of [
             { sessionUpdate: 'tool_call', toolCallId: 'read-1', status: 'pending', kind: 'read' },
             { sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'completed' },
-            { sessionUpdate: 'tool_call', toolCallId: 'think-1', status: 'pending', kind: 'think' },
-            { sessionUpdate: 'tool_call_update', toolCallId: 'think-1', status: 'in_progress' },
+            { sessionUpdate: 'tool_call', toolCallId: 'think-1', status: 'pending', kind: 'other' },
+            { sessionUpdate: 'tool_call_update', toolCallId: 'think-1', status: 'in_progress', kind: 'think' },
             { sessionUpdate: 'tool_call_update', toolCallId: 'think-1', status: 'completed' },
           ]) {
             child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update } })}\n`);
