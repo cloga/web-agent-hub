@@ -130,8 +130,11 @@ async function bindDeliveryPlanStep(store, member, planId, stepId, input) {
     || plan.steps.some((other) => other !== step && sameReference(other.binding?.root, root))) return { status: 409 };
   const next = { ...plan, revision: plan.revision + 1, nextSweepAt: IMMEDIATE, steps: plan.steps.map((candidate) =>
     candidate === step ? { ...step, binding: { ...ref(order), ...identity, root } } : candidate) };
-  return await store.updateDeliveryPlan(member.memberId, plan.revision, next)
-    ? { status: 200, plan: next } : { status: 409 };
+  if (await store.updateDeliveryPlan(member.memberId, plan.revision, next, { root, stepId })) return { status: 200, plan: next };
+  const saved = await store.getDeliveryPlan(member.memberId, planId);
+  const binding = saved?.steps.find((candidate) => candidate.stepId === stepId)?.binding;
+  return binding?.generation === identity.generation && sameReference(binding.root, root)
+    ? { status: 200, plan: saved } : { status: 409 };
 }
 
 function readAcceptance(member, binding, order) {

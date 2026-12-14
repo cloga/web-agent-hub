@@ -43,6 +43,14 @@ function deliveryPlanEntity(memberId, plan) {
     nextSweepAt: plan.nextSweepAt, revision: plan.revision, payloadJson: JSON.stringify(plan) };
 }
 
+function deliveryPlanClaimKey({ roomId, workOrderId, createdAt }) {
+  return `!root:${crypto.createHash('sha256').update(JSON.stringify([roomId, workOrderId, createdAt])).digest('hex')}`;
+}
+
+function ownsDeliveryPlanClaim(claim, planId, stepId) {
+  return claim.planId === planId && claim.stepId === stepId;
+}
+
 const TABLES = Object.freeze({
   HOSTS: 'WebAgentHubHosts',
   SESSIONS: 'WebAgentHubSessions',
@@ -1095,10 +1103,17 @@ class MemoryStore {
     return true;
   }
 
-  async updateDeliveryPlan(memberId, revision, plan) {
+  async updateDeliveryPlan(memberId, revision, plan, claim) {
     const records = this.deliveryPlans?.get(memberId);
     if (records?.get(plan.planId)?.revision !== revision) return false;
-    records.set(plan.planId, structuredClone(plan));
+    const updated = structuredClone(plan);
+    if (claim) {
+      const key = deliveryPlanClaimKey(claim.root);
+      const existing = records.get(key);
+      if (existing && !ownsDeliveryPlanClaim(existing, plan.planId, claim.stepId)) return false;
+      if (!existing) records.set(key, { planId: plan.planId, stepId: claim.stepId });
+    }
+    records.set(plan.planId, updated);
     return true;
   }
 
@@ -2655,17 +2670,34 @@ class AzureStorageStore {
     }
   }
 
-  async updateDeliveryPlan(memberId, revision, plan) {
+  async updateDeliveryPlan(memberId, revision, plan, claim) {
     await this._ensureInit();
     const next = deliveryPlanEntity(memberId, plan);
     try {
       const row = await this.sessionsTable.getEntity(next.partitionKey, next.rowKey);
       if (row.revision !== revision) return false;
       if (!row.etag || row.etag === '*') throw new Error('Missing delivery plan ETag.');
+      if (claim) {
+        const rowKey = deliveryPlanClaimKey(claim.root);
+        let existing;
+        try {
+          existing = await this.sessionsTable.getEntity(next.partitionKey, rowKey);
+        } catch (error) {
+          if (error.statusCode !== 404) throw error;
+        }
+        if (!existing) {
+          await this.sessionsTable.submitTransaction([
+            ['update', next, 'Replace', { etag: row.etag }],
+            ['create', { partitionKey: next.partitionKey, rowKey, planId: plan.planId, stepId: claim.stepId, nextSweepAt: '' }],
+          ]);
+          return true;
+        }
+        if (!ownsDeliveryPlanClaim(existing, plan.planId, claim.stepId)) return false;
+      }
       await this.sessionsTable.updateEntity(next, 'Replace', { etag: row.etag });
       return true;
     } catch (error) {
-      if (error.statusCode === 412 || error.statusCode === 404) return false;
+      if (error.statusCode === 412 || error.statusCode === 404 || (claim && error.statusCode === 409)) return false;
       throw error;
     }
   }

@@ -58,7 +58,8 @@ async function fixture(t) {
     return route.handler({ method, params: { planId, stepId }, headers: { cookie }, json: async () => body });
   };
   const dispatch = () => assert.fail('Delivery plans must not dispatch');
-  const tick = (nowMs, triggerHostId) => runSuperMasterCadence({ store, nowMs, triggerHostId, members: [member], dispatch, repair: dispatch });
+  const tick = (nowMs, triggerHostId, members = [member]) =>
+    runSuperMasterCadence({ store, nowMs, triggerHostId, members, dispatch, repair: dispatch });
   const order = (id, patch = {}, roomId = 'sm_original') => store.createWorkOrder(roomId, {
     workOrderId: id, createdAt: new Date(NOW).toISOString(), status: 'completed',
     batchAttempt: 1, nodes: { worker: { execSessionId: `exec_${id}`, turnId: `turn_${id}` } },
@@ -123,15 +124,39 @@ test('cadence records overdue metadata but ignores completed and unbound legacy 
   assert.deepEqual([order.verificationAttempts, order.boundedPivot.count, order.maxTriageAttempts], [2, 1, 2]);
 });
 
-test('authorized heartbeat drives SLA attention and an unrelated host cannot trigger it', async (t) => {
+test('authorized heartbeat from another host drives SLA attention after the last visible chat is archived', async (t) => {
   const f = await fixture(t);
-  await f.store.saveAgentNode({ agentId: 'hub', allowedMembers: ['owner'] });
-  await f.store.saveAgentNode({ agentId: 'foreign', allowedMembers: ['other'] });
-  await f.call('PUT', definition);
-  await f.tick(NOW, 'foreign');
-  assert.equal((await f.read()).steps[0].attentionSince, undefined);
-  await f.tick(NOW, 'hub');
-  assert.equal((await f.read()).steps[0].attentionSince, nextCheckAt);
+  const reader = { memberId: 'other', role: 'family', allowedHosts: ['*'] };
+  await f.store.saveAgentNode({ agentId: 'backup', allowedMembers: ['other'] });
+  await f.store.saveAgentNode({ agentId: 'foreign', allowedMembers: ['owner'] });
+  await f.call('PUT', definition, reader);
+  await f.store.updateSession('sm_other', { archivedAt: new Date(NOW).toISOString(), hidden: true });
+  const attention = async () => (await f.call('GET', null, reader)).jsonBody.plan.steps[0].attentionSince;
+  await f.tick(NOW, 'foreign', [reader]);
+  assert.equal(await attention(), undefined);
+  await f.tick(NOW, 'backup', [reader]);
+  assert.equal(await attention(), nextCheckAt);
+  assert.deepEqual(await f.store.listMessages('sm_other'), []);
+});
+
+test('concurrent goals cannot bind the same root or its continuation, and the loser stays unbound', async (t) => {
+  const f = await fixture(t);
+  await f.order('wo_root');
+  await f.order('wo_child', { continuationOf: orderRef('wo_root'), pivotRoot: orderRef('wo_root') });
+  await f.order('wo_distinct');
+  const plans = ['first', 'second'];
+  const deliveries = ['wo_root', 'wo_child'];
+  for (const planId of plans) await f.call('PUT', definition, { planId });
+  const bind = (planId, id, revision = 1) => f.call('PUT', { ...orderRef(id), expectedRevision: revision }, { planId, stepId: 'audit' });
+  const outcomes = await Promise.all(plans.map((planId, i) => bind(planId, deliveries[i])));
+  assert.deepEqual(outcomes.map(({ status }) => status).sort(), [200, 409]);
+  const winner = outcomes.findIndex(({ status }) => status === 200), loser = 1 - winner;
+  assert.equal((await bind(plans[winner], deliveries[winner])).status, 200);
+  const replay = await Promise.all([bind(plans[loser], 'wo_distinct'), bind(plans[loser], 'wo_distinct')]);
+  assert.deepEqual(replay.map(({ status, jsonBody }) => [status, jsonBody.plan?.revision]), [[200, 2], [200, 2]],
+    'A losing request leaves the step unbound and concurrent retries publish once');
+  await f.order('wo_successor', { continuationOf: orderRef(deliveries[winner]), pivotRoot: orderRef('wo_root') });
+  assert.equal((await bind(plans[winner], 'wo_successor', 2)).status, 200, 'Continuation keeps the same root reservation');
 });
 
 test('cadence scans a bounded batch and reaches the tail beyond one revisit window', async (t) => {
@@ -272,11 +297,12 @@ test('only persisted isolated acceptance unlocks each step once across fault, st
   assert.ok(claimed.deliveryPlanConsumption, 'The work-order half of the commit is already durable');
   const revision = (await f.read()).revision;
   const retryAt = NOW + 3 * interval + 60_000;
-  await Promise.all(Array.from({ length: 5 }, () => f.tick(retryAt, 'hub')));
+  await f.store.updateSession('sm_original', { archivedAt: new Date(NOW).toISOString(), hidden: true });
+  await Promise.all(Array.from({ length: 5 }, () => f.tick(retryAt, 'worker')));
   const advanced = await f.read();
   assert.equal(advanced.revision, revision + 1);
   assert.deepEqual(advanced.steps.map(({ phase }) => phase), ['accepted', 'ready']);
-  await f.tick(retryAt + 60_000, 'hub');
+  await f.tick(retryAt + 60_000, 'worker');
   const accepted = await f.read();
   assert.equal(accepted.revision, revision + 2);
   assert.deepEqual(accepted.steps.map(({ phase }) => phase), ['accepted', 'accepted']);
@@ -288,7 +314,7 @@ test('only persisted isolated acceptance unlocks each step once across fault, st
   assert.deepEqual((await f.store.listMessages('sm_original')).filter((msg) => msg.role === 'user'), []);
 });
 
-test('Azure plan rows use conditional replacement and survive a new store instance and failed write', async () => {
+test('Azure plan binding is atomic across contenders, storage faults and a new store instance', async () => {
   const entities = new Map();
   let etag = 0, fail = false;
   const error = (statusCode) => Object.assign(new Error('Synthetic table failure'), { statusCode });
@@ -311,6 +337,17 @@ test('Azure plan rows use conditional replacement and survive a new store instan
       if (fail) throw error(500);
       if (entities.get(id)?.etag !== condition.etag) throw error(412);
       entities.set(id, { ...row, etag: String(++etag) });
+    },
+    async submitTransaction(actions) {
+      assert.deepEqual(actions.map(([action]) => action), ['update', 'create']);
+      const [[, row, mode, condition], [, claim]] = actions;
+      assert.equal(row.partitionKey, claim.partitionKey);
+      assert.equal(mode, 'Replace');
+      assert.ok(condition.etag && condition.etag !== '*');
+      if (fail) throw error(500);
+      if (entities.get(key(row.partitionKey, row.rowKey))?.etag !== condition.etag) throw error(412);
+      if (entities.has(key(claim.partitionKey, claim.rowKey))) throw error(409);
+      for (const entity of [row, claim]) entities.set(key(entity.partitionKey, entity.rowKey), { ...entity, etag: String(++etag) });
     },
     listEntities({ queryOptions: { filter } }) {
       const match = /^PartitionKey eq '([^']+)' and RowKey gt '([^']*)' and nextSweepAt gt '' and nextSweepAt le '([^']+)'$/.exec(filter);
@@ -337,4 +374,26 @@ test('Azure plan rows use conditional replacement and survive a new store instan
   const race = await Promise.all([open(), open()].map((store) => store.updateDeliveryPlan('owner', 1, { ...row, revision: 2 })));
   assert.deepEqual(race.sort(), [false, true]);
   assert.equal((await open().getDeliveryPlan('owner', 'p1')).revision, 2);
+
+  const second = { ...row, planId: 'p2' };
+  await open().createDeliveryPlan('owner', second);
+  const claim = { root: { roomId: 'sm_original', workOrderId: 'wo_test', createdAt: nextCheckAt }, stepId: 'audit' };
+  const bindFirst = () => open().updateDeliveryPlan('owner', 2, { ...row, revision: 3 }, claim);
+  const bindSecond = () => open().updateDeliveryPlan('owner', 1, { ...second, revision: 2 }, claim);
+  fail = true;
+  await assert.rejects(bindFirst(), { statusCode: 500 });
+  assert.equal(entities.size, 2);
+  assert.equal((await open().getDeliveryPlan('owner', 'p1')).revision, 2);
+  fail = false;
+  const claims = await Promise.all([bindFirst(), bindSecond()]);
+  assert.deepEqual([...claims].sort(), [false, true]);
+  assert.equal(entities.size, 3);
+  const [winner, loser] = claims[0] ? [row, second] : [second, row];
+  const [won, lost] = await Promise.all([winner, loser].map(({ planId }) => open().getDeliveryPlan('owner', planId)));
+  assert.equal(won.revision, claims[0] ? 3 : 2);
+  assert.equal(lost.revision, claims[0] ? 1 : 2);
+  assert.equal(await open().updateDeliveryPlan('owner', won.revision, { ...won, revision: won.revision + 1 }, claim), true);
+  assert.equal(await open().updateDeliveryPlan('owner', lost.revision, { ...lost, revision: lost.revision + 1 },
+    { ...claim, stepId: 'another_step' }), false);
+  assert.deepEqual((await open().listDueDeliveryPlans('owner', nextCheckAt, 8)).map(({ planId }) => planId), ['p1', 'p2']);
 });
