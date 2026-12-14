@@ -2506,29 +2506,58 @@ test('both adapters refresh PR readiness on an unchanged workspace tree after na
   }
 });
 
-test('both adapters publish unknown push health after a full gh auth timeout', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('both adapters publish unknown push health across native and managed discovery', async (t) => {
+  const { inspectGitWorkspace, mergeManagedWorkspacesIntoTree, registerManagedWorkspace } = await import('../../shared/gitRepo.mjs');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100_000 });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-heartbeat-git-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const nativePath = path.join(root, 'native');
+  const managedRoot = path.join(root, 'managed');
+  fs.mkdirSync(nativePath);
+  fs.mkdirSync(managedRoot);
+  registerManagedWorkspace(managedRoot, { workspaceId: 'managed', path: managedRoot });
   for (const adapterType of ['dsh', 'copilot-cli']) {
-    const collecting = Promise.withResolvers();
     let payload;
+    let ghCalls = 0;
+    let authenticated = false;
+    const inspectOpts = {
+      execFileSyncImpl(binary, args, options) {
+        if (binary === 'gh') {
+          ghCalls++;
+          if (authenticated) return 'Logged in to github.com account example-owner (keyring)';
+          t.mock.timers.tick(options.timeout);
+          throw Object.assign(new Error('probe timed out'), { code: 'ETIMEDOUT' });
+        }
+        if (args.includes('--is-inside-work-tree')) {
+          t.mock.timers.tick(args[1] === nativePath ? 1000 : 5500);
+          return 'true';
+        }
+        if (args.includes('symbolic-ref')) return 'refs/heads/main';
+        if (args.includes('get-url')) return 'https://github.com/example-owner/project.git';
+        return '';
+      },
+    };
     const bridge = new WebAgentHubBridge({
       adapterType, hubUrl: 'https://hub.example', hostId: 'test', hostToken: 'test-token',
       getToolchains: null,
       githubAuthController: { getCached: () => ({ profiles: [] }), dispose() {} },
       azureAuthController: { getCached: () => ({}), dispose() {} },
       logger: { warn() {} },
-      getWorkspaceTree: () => new Promise((resolve) => {
-        setTimeout(() => resolve([{ workspaceId: 'repo', git: { pushHealth: 'unknown', canGitPush: false } }]), 9000);
-        collecting.resolve();
-      }),
+      getWorkspaceTree: async () => {
+        const git = await inspectGitWorkspace(nativePath, inspectOpts);
+        const tree = [{ workspaceId: 'native', path: nativePath, git }];
+        return mergeManagedWorkspacesIntoTree(tree, { managedRoot, inspectOpts });
+      },
       fetchImpl: async (_url, init) => { payload = JSON.parse(init.body); return { ok: true }; },
     });
     t.after(() => bridge.stop());
-    const sent = bridge.sendHeartbeat();
-    await collecting.promise;
-    t.mock.timers.tick(9000);
-    await sent;
-    assert.equal(payload.workspaceTree?.[0]?.git?.pushHealth, 'unknown', adapterType);
+    await bridge.sendHeartbeat();
+    assert.deepEqual(payload.workspaceTree?.map((ws) => ws.git?.pushHealth), ['unknown', 'unknown'], adapterType);
+    assert.equal(ghCalls, 1, adapterType);
+    authenticated = true;
+    await bridge.sendHeartbeat();
+    assert.deepEqual(payload.workspaceTree.map((ws) => ws.git.pushHealth), ['ok', 'ok'], adapterType);
+    assert.equal(ghCalls, 2, adapterType);
   }
 });
 

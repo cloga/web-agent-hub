@@ -223,9 +223,11 @@ unverified; the adapters do not retry with automatic credential refresh enabled.
 
 Since 2026-12-14, eligible GitHub HTTPS push targets share an 8-second probe of
 the active `github.com` account across workspaces in each adapter process. The
-default heartbeat workspace budget allows for that probe in addition to local
-discovery. A timeout or other inconclusive result reports `unknown` and is
-eligible for retry after 5 seconds; confirmed missing CLI or login reports `warning`.
+default heartbeat workspace budget allows for one probe in addition to local
+discovery; it shares that result across native and managed workspace batches.
+A timeout or other inconclusive result reports `unknown` and is eligible for
+retry on a subsequent inspection after 5 seconds; confirmed missing CLI or login
+reports `warning`.
 
 Remote login uses the [GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)
 without starting the GitHub CLI login command. Register an OAuth app, enable Device

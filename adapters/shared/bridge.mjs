@@ -8,7 +8,8 @@ import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, va
 import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import {
-  clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, GITHUB_PUSH_AUTH_TIMEOUT_MS, inspectGitWorkspace, normalizeGitRepoInput,
+  clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, GITHUB_PUSH_AUTH_TIMEOUT_MS,
+  inspectGitWorkspace, normalizeGitRepoInput, withGitHubPushAuthSnapshot,
 } from './gitRepo.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -352,7 +353,7 @@ export class WebAgentHubBridge {
           : [],
         this.getWorkspaceTree
           ? this._withTimeout(
-            Promise.resolve().then(() => this.getWorkspaceTree()).catch(() => []),
+            Promise.resolve().then(() => withGitHubPushAuthSnapshot(() => this.getWorkspaceTree())).catch(() => []),
             this.workspaceTreeCollectTimeoutMs,
             TIMEOUT,
           )

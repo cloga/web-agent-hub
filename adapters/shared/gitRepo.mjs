@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -186,6 +187,11 @@ export function normalizeGitRepoInput(raw) {
 const gitInspectCache = new Map(); // resolvedPath -> { ts, value }
 const gitInspectInflight = new Map(); // resolvedPath -> Promise
 let ghAuthCache = new WeakMap(); // executor -> { expiresAt, promise }
+const ghAuthSnapshots = new AsyncLocalStorage();
+
+export function withGitHubPushAuthSnapshot(collect) {
+  return ghAuthSnapshots.run(new WeakMap(), collect);
+}
 
 export function clearGitInspectCache(dirPath = '') {
   if (!dirPath) {
@@ -281,14 +287,20 @@ async function probeGhAuthUser(execFileSyncImpl) {
 }
 
 function detectGhAuthUser(execFileSyncImpl) {
-  const cached = ghAuthCache.get(execFileSyncImpl);
-  if (cached && Date.now() < cached.expiresAt) return cached.promise;
-  const entry = { expiresAt: Infinity };
-  entry.promise = probeGhAuthUser(execFileSyncImpl).then((user) => {
-    entry.expiresAt = Date.now() + (user === null ? 5000 : 120000);
-    return user;
-  });
-  ghAuthCache.set(execFileSyncImpl, entry);
+  const snapshot = ghAuthSnapshots.getStore();
+  const captured = snapshot?.get(execFileSyncImpl);
+  if (captured) return captured;
+  let entry = ghAuthCache.get(execFileSyncImpl);
+  if (!entry || Date.now() >= entry.expiresAt) {
+    const pending = { expiresAt: Infinity };
+    pending.promise = probeGhAuthUser(execFileSyncImpl).then((user) => {
+      pending.expiresAt = Date.now() + (user === null ? 5000 : 120000);
+      return user;
+    });
+    ghAuthCache.set(execFileSyncImpl, pending);
+    entry = pending;
+  }
+  snapshot?.set(execFileSyncImpl, entry.promise);
   return entry.promise;
 }
 
