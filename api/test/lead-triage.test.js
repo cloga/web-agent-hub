@@ -266,3 +266,158 @@ test('continuation rechecks the intermediate workspace, not just the immediate s
   nodeMap.get('worker').hiddenWorkspaces = { [member.memberId]: ['middle'] };
   assert.equal(await authorize(), false);
 });
+
+test('wakeLeadTriage: after lease A expires and B takes over, resumed A cannot dispatch, overwrite state, or clear B lease', async () => {
+  const store = new MemoryStore();
+  const owner = await store.createSession({
+    sessionId: 'sm_lease', hostId: 'host', memberId: 'owner', isSuperMaster: true, agentType: 'copilot-cli',
+  });
+  const baseOrder = await store.createWorkOrder(owner.sessionId, {
+    workOrderId: 'wo_lease', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
+    title: 'Lease handover test', prompt: 'Original objective',
+  });
+  const { workOrder: triaging } = await recordLeadTriage(store, baseOrder, {
+    failureKey: 'lease-test-1', reason: 'Transient failure.',
+  });
+
+  // Pause Instance A inside buildRunnerContext after it claimed its lease
+  let releaseA;
+  const aClaimed = new Promise((resolve) => {
+    // resolved inside A's buildRunnerContext
+    store._onAClaimed = resolve;
+  });
+  const aResume = new Promise((resolve) => { releaseA = resolve; });
+
+  const dispatchesA = [];
+  const dispatchesB = [];
+
+  const promiseA = wakeLeadTriage({
+    store,
+    order: triaging,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => {
+      store._onAClaimed();
+      await aResume;
+      return {};
+    },
+    dispatch: async (storage, hostId, envelope, { authorizeDispatch }) => {
+      const ok = await authorizeDispatch();
+      dispatchesA.push({ ok, turnId: envelope.turnId });
+      if (ok) await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+    },
+  });
+
+  await aClaimed;
+  const afterAClaim = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  assert.ok(afterAClaim.triageWakeLeaseUntil > Date.now(), 'A claimed lease');
+
+  // Expire A's lease so Instance B can legitimately take over
+  await store.mutateWorkOrder(owner.sessionId, triaging.workOrderId, () => ({
+    patch: { triageWakeLeaseUntil: Date.now() - 1000 },
+  }));
+
+  // Pause B mid-flight so we verify A cannot clear or overwrite B's active lease either
+  let releaseB;
+  const bClaimed = new Promise((resolve) => { store._onBClaimed = resolve; });
+  const bResume = new Promise((resolve) => { releaseB = resolve; });
+
+  const promiseB = wakeLeadTriage({
+    store,
+    order: await store.getWorkOrder(owner.sessionId, triaging.workOrderId),
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => {
+      store._onBClaimed();
+      await bResume;
+      return {};
+    },
+    dispatch: async (storage, hostId, envelope, { authorizeDispatch }) => {
+      const ok = await authorizeDispatch();
+      dispatchesB.push({ ok, turnId: envelope.turnId });
+      if (ok) await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+    },
+  });
+
+  await bClaimed;
+  const afterBClaim = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  const bLeaseUntil = afterBClaim.triageWakeLeaseUntil;
+  assert.ok(bLeaseUntil > Date.now(), 'B holds active lease');
+
+  // Resume stale Instance A while B holds the lease
+  releaseA();
+  await promiseA;
+
+  assert.equal(dispatchesA.filter((d) => d.ok).length, 0, 'stale A must not be authorized to dispatch');
+  assert.equal(dispatchesA.length, 0, 'stale A must not invoke dispatch after losing lease');
+  const afterAResumed = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  assert.equal(afterAResumed.triageWakeLeaseUntil, bLeaseUntil, 'stale A must not clear or overwrite B lease');
+  assert.equal(afterAResumed.triageState, 'needs_lead_triage', 'stale A must not close B triage');
+
+  // Now let B finish: B succeeds and commits delivery
+  releaseB();
+  await promiseB;
+
+  assert.equal(dispatchesB.length, 1);
+  assert.equal(dispatchesB[0].ok, true);
+  const finalOrder = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  assert.equal(finalOrder.triageDeliveredAttempt, 1);
+  assert.equal(finalOrder.triageState, 'needs_lead_triage');
+});
+
+test('wakeLeadTriage: stale instance hitting failure/denial path after B takeover cannot close B triage', async () => {
+  const store = new MemoryStore();
+  const owner = await store.createSession({
+    sessionId: 'sm_lease_close', hostId: 'host', memberId: 'owner', isSuperMaster: true, agentType: 'copilot-cli',
+  });
+  const baseOrder = await store.createWorkOrder(owner.sessionId, {
+    workOrderId: 'wo_lease_close', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
+  });
+  const { workOrder: triaging } = await recordLeadTriage(store, baseOrder, {
+    failureKey: 'lease-close-1', reason: 'Failure.',
+  });
+
+  let releaseA;
+  const aClaimed = new Promise((resolve) => { store._onAClaimed = resolve; });
+  const aResume = new Promise((resolve) => { releaseA = resolve; });
+
+  // Stale A returns null context (which normally triggers closeIncompleteLeadTriage)
+  const promiseA = wakeLeadTriage({
+    store,
+    order: triaging,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => {
+      store._onAClaimed();
+      await aResume;
+      return null;
+    },
+    dispatch: async () => { throw new Error('A must not dispatch'); },
+  });
+
+  await aClaimed;
+  await store.mutateWorkOrder(owner.sessionId, triaging.workOrderId, () => ({
+    patch: { triageWakeLeaseUntil: Date.now() - 1000 },
+  }));
+
+  // B takes over and delivers
+  let bDispatched = 0;
+  await wakeLeadTriage({
+    store,
+    order: await store.getWorkOrder(owner.sessionId, triaging.workOrderId),
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({}),
+    dispatch: async (storage, hostId, envelope, { authorizeDispatch }) => {
+      assert.equal(await authorizeDispatch(), true);
+      bDispatched += 1;
+      await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+    },
+  });
+  assert.equal(bDispatched, 1);
+
+  // Resume stale A which returns null context -> must NOT close B's active triage to lead_triage_incomplete
+  releaseA();
+  await promiseA;
+
+  const after = await store.getWorkOrder(owner.sessionId, triaging.workOrderId);
+  assert.equal(after.triageState, 'needs_lead_triage', 'stale A must not overwrite B active triageState');
+  assert.equal(after.verificationStatus, 'needs_lead_triage', 'stale A must not overwrite B verificationStatus');
+  assert.equal(after.triageDeliveredAttempt, 1);
+});
