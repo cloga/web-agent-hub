@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { before, test as nodeTest } from 'node:test';
+import * as hotspotSize from '../lib/hotspot-size.mjs';
 import {
   PUBLIC_ROOT_COMMIT,
   collectRuntimeModules,
@@ -102,11 +103,11 @@ function writeVersions(root, { worker = '1.2.3', bridge = '4.5.6', recommendedWo
   write(root, HOSTS, `const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({ dsh: '${recommendedDsh}', 'copilot-cli': '${recommendedWorker}' });\n`);
 }
 
-function html({ css = '1', queue = '1', azure = '1', github = '1', inbox = '1', app = '1', qr = '1' } = {}) {
-  return `<link href="/styles.css?v=${css}"><script src="/queue-manager.js?v=${queue}"></script><script src="/azure-auth.js?v=${azure}"></script><script src="/github-auth.js?v=${github}"></script><script src="/decision-inbox.js?v=${inbox}"></script><script src="/app.js?v=${app}"></script><script src="/qr.js?v=${qr}"></script>`;
+function html({ css = '1', queue = '1', azure = '1', github = '1', inbox = '1', markdown = '1', app = '1', qr = '1' } = {}) {
+  return `<link href="/styles.css?v=${css}"><script src="/queue-manager.js?v=${queue}"></script><script src="/azure-auth.js?v=${azure}"></script><script src="/github-auth.js?v=${github}"></script><script src="/decision-inbox.js?v=${inbox}"></script><script src="/markdown-table.js?v=${markdown}"></script><script src="/app.js?v=${app}"></script><script src="/qr.js?v=${qr}"></script>`;
 }
 
-const assets = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
+const assets = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'markdown-table.js', 'app.js', 'qr.js'];
 
 test('release dependency scan follows both entry points, multiline re-exports, side effects, shared modules and cycles without executing code', (t) => {
   const root = fixture(t);
@@ -245,7 +246,7 @@ test('cache gate compares per-asset versions across unstaged, staged and committ
   assert.throws(() => check(), /web\/decision-inbox\.js/);
   write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', inbox: '2', app: '2', qr: '2' }));
   assert.throws(() => check(), /web\/github-auth\.js/);
-  write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', github: '2', inbox: '2', app: '2', qr: '2' }));
+  write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', github: '2', inbox: '2', markdown: '2', app: '2', qr: '2' }));
   assert.equal(check().checkedAssets.length, assets.length);
   git('add', '.');
   assert.equal(check().checkedAssets.length, assets.length);
@@ -554,6 +555,38 @@ test('public root gate does not trust a commit graph whose root object is missin
   assert.throws(() => verifyPublicRootCommit(options), /Public root git rev-list failed/);
 });
 
+test('all six hotspot ceilings follow the base tree and reject growth after it shrinks', (t) => {
+  const { repoRoot } = historyFixture(t);
+  const { HOTSPOT_FILES: files, verifyHotspotSize } = hotspotSize;
+  assert.equal(files.length, 6);
+  for (const file of files) write(repoRoot, file, 'alpha\nbeta\ngamma\n');
+  runGit(repoRoot, 'add', '.');
+  runGit(repoRoot, 'commit', '-m', 'Initial hotspot sizes');
+  const base = runGit(repoRoot, 'rev-parse', 'HEAD');
+  for (const file of files) write(repoRoot, file, 'alpha\r\nbeta\r\ngamma\r\n');
+  assert.equal(verifyHotspotSize({ repoRoot, base }).length, 6);
+
+  for (const file of files) write(repoRoot, file, 'alpha\nbeta\ngamma\ndelta\n');
+  assert.throws(() => verifyHotspotSize({ repoRoot, base }), (error) =>
+    files.every((file) => error.message.includes(`${file}: 3 -> 4 lines`)));
+  for (const file of files) write(repoRoot, file, 'alpha\nbeta\ngamma\n');
+  write(repoRoot, files[0], 'alpha\nbeta\ngamma-expanded\n');
+  assert.throws(() => verifyHotspotSize({ repoRoot, base }), /17 -> 26 bytes/);
+  write(repoRoot, files[0], 'a\nb\nc\nd\n');
+  assert.throws(() => verifyHotspotSize({ repoRoot, base }), /3 -> 4 lines/);
+
+  for (const file of files) write(repoRoot, file, 'alpha\nbeta\n');
+  assert.ok(verifyHotspotSize({ repoRoot, base }).every(({ lines, bytes }) => lines === 2 && bytes === 11));
+  runGit(repoRoot, 'add', '.');
+  runGit(repoRoot, 'commit', '-m', 'Reduced hotspot sizes');
+  const reduced = runGit(repoRoot, 'rev-parse', 'HEAD');
+  for (const file of files) write(repoRoot, file, 'alpha\nbeta\ngamma\n');
+  assert.throws(() => verifyHotspotSize({ repoRoot, base: reduced }), (error) =>
+    files.every((file) => error.message.includes(`${file}: 2 -> 3 lines`)));
+  fs.unlinkSync(path.join(repoRoot, files[0]));
+  assert.throws(() => verifyHotspotSize({ repoRoot, base: reduced }), /web\/app\.js/);
+});
+
 nodeTest('normal repository passes dependency, version, actual release build, cache and public root checks', async () => {
   const output = [];
   const result = await verifyRepoGuardrails({ repoRoot: ROOT, log: (line) => output.push(line) });
@@ -564,7 +597,8 @@ nodeTest('normal repository passes dependency, version, actual release build, ca
   assert.equal(result.release.version, result.versions['copilot-cli']);
   const root = verifyPublicRootCommit();
   assert.deepEqual(result.publicRoot, root);
-  assert.equal(output.length, 7);
+  assert.equal(result.hotspots.length, 6);
+  assert.equal(output.length, 8);
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: public root commit ')
     && line.includes(root.mode === 'verified' ? PUBLIC_ROOT_COMMIT : root.reason)));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: adapter version bumps verified against ')));

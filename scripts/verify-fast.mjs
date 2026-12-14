@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { HOTSPOT_FILES } from './lib/hotspot-size.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const runner = path.join(path.dirname(script), 'verify-ci-local.mjs');
@@ -26,12 +27,14 @@ const browserShards = ['browser-probes', 'browser-auth', 'browser-suites'];
 const browserModes = new Set(['auto', 'probes', 'auth', 'suites', 'all']);
 const webContracts = new Set(['web/app.js', 'web/queue-manager.js', 'web/qr.js', 'web/staticwebapp.config.json']);
 const apiContracts = new Set(['api/src/lib/supermaster.js', 'api/src/lib/gameengine.js', 'api/src/lib/workorderinbox.js']);
+const hotspots = new Set(HOTSPOT_FILES.map((file) => file.toLowerCase()));
 const guardrailPaths = new Set([
   'config/human-approval-paths.json',
   'scripts/agent-risk-tier.mjs',
   'scripts/verify-repo-guardrails.mjs',
   'scripts/verify-fast.mjs',
   'scripts/lib/local-ci-lock.mjs',
+  'scripts/lib/hotspot-size.mjs',
 ]);
 const webProbeScripts = new Set([
   'scripts/verify-web-mobile.mjs',
@@ -117,6 +120,7 @@ export function selectChecks(files, { fallback = false, browser = false } = {}) 
     else core.forEach((check) => selected.add(check));
     if (webContracts.has(name)) selected.add('api-web-contracts');
     if (apiContracts.has(name)) selected.add('web-api-contracts');
+    if (hotspots.has(name)) selected.add('guardrails');
     if (name === 'api/src/functions/hosts.js') selected.add('repo-contract');
   }
   if (selected.has('api')) {

@@ -19,10 +19,13 @@ test('routes changed paths, deduplicating in execution order', () => {
     [['adapters/copilot-worker/src/supervisor.mjs'], ['adapters', 'repo-contract']],
     [['adapters/copilot-worker/src/sanitize.mjs', 'api/index.js'], ['api', 'adapters', 'repo-contract']],
     [['api/src/functions/hosts.js'], ['api', 'repo-contract']],
-    [['.\\WeB\\styles.css'], ['web']],
+    [['.\\WeB\\styles.css'], ['web', 'guardrails']],
     [['web/queue-manager.js'], ['api-web-contracts', 'web']],
-    [['api/src/lib/superMaster.js'], ['api', 'web-api-contracts']],
-    [['web/app.js', 'API\\index.js', 'api/test/example.test.js'], ['api', 'web']],
+    [['api/src/functions/sessions.js'], ['api', 'guardrails']],
+    [['api/src/lib/store.js'], ['api', 'guardrails']],
+    [['api/src/functions/superMaster.js'], ['api', 'guardrails']],
+    [['api/src/lib/superMaster.js'], ['api', 'guardrails', 'web-api-contracts']],
+    [['web/app.js', 'API\\index.js', 'api/test/example.test.js'], ['api', 'web', 'guardrails']],
     [['scripts/ux-probe/browser.mjs'], ['web', 'guardrails']],
     [['scripts/verify-web-mobile.mjs'], ['web', 'guardrails']],
     [['scripts/verify-live-turn-timers.mjs'], ['web', 'guardrails']],
@@ -40,6 +43,7 @@ test('routes changed paths, deduplicating in execution order', () => {
     [['scripts/verify-repo-guardrails.mjs'], ['guardrails']],
     [['scripts/verify-fast.mjs'], ['guardrails']],
     [['scripts/lib/local-ci-lock.mjs'], ['guardrails']],
+    [['scripts/lib/hotspot-size.mjs'], ['guardrails']],
     [['scripts/test/example.test.mjs'], ['guardrails']],
     [['package.json'], core],
     [['package-lock.json'], core],
@@ -60,7 +64,7 @@ test('selectChecks routes targeted browser shards and auto mode accurately', () 
   for (const [files, expected] of [
     [['web/github-auth.js'], ['web', 'browser-auth']],
     [['scripts/test/github-auth-ui.test.mjs'], ['browser-auth', 'guardrails']],
-    [['web/styles.css'], ['web', 'browser-probes']],
+    [['web/styles.css'], ['web', 'browser-probes', 'guardrails']],
     [['web/index.html'], ['web', 'browser-probes']],
     [['scripts/verify-web-mobile.mjs'], ['web', 'browser-probes', 'guardrails']],
     [['scripts/verify-live-turn-timers.mjs'], ['web', 'browser-probes', 'guardrails']],
@@ -77,9 +81,9 @@ test('selectChecks routes targeted browser shards and auto mode accurately', () 
     [['scripts/test/sandbox-rpg-browser.test.mjs'], ['browser-suites', 'guardrails']],
     [['scripts/test/post-deploy-ux-probe.test.mjs'], ['browser-suites', 'guardrails']],
     [['api/test/chat-rendering.test.js'], ['api', 'browser-suites']],
-    [['web/app.js'], ['api-web-contracts', 'web', 'browser-probes']],
+    [['web/app.js'], ['api-web-contracts', 'web', 'browser-probes', 'guardrails']],
     [['web/azure-auth.js'], ['web', 'browser-probes']],
-    [['web/app.js', 'web/github-auth.js', 'web/decision-inbox.js'], ['api-web-contracts', 'web', 'browser-probes', 'browser-auth', 'browser-suites']],
+    [['web/app.js', 'web/github-auth.js', 'web/decision-inbox.js'], ['api-web-contracts', 'web', 'browser-probes', 'browser-auth', 'browser-suites', 'guardrails']],
     [['api/index.js', 'adapters/shared/bridge.mjs', 'scripts/verify-repo-guardrails.mjs', 'AGENTS.md', 'web/README.md'], ['api', 'adapters', 'guardrails']],
   ]) {
     assert.deepEqual(selectChecks(files, { browser: 'auto' }), expected, files.join(', '));
@@ -289,7 +293,7 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   const cwd = mkdtempSync(path.join(tmpdir(), 'wah-fast-cli-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const dir of ['scripts/lib', 'scripts/test', 'api/test', 'web', 'home']) mkdirSync(path.join(cwd, dir), { recursive: true });
-  for (const file of ['verify-fast.mjs', 'verify-ci-local.mjs', 'lib/local-ci-lock.mjs']) {
+  for (const file of ['verify-fast.mjs', 'verify-ci-local.mjs', 'lib/local-ci-lock.mjs', 'lib/hotspot-size.mjs']) {
     copyFileSync(new URL(`../${file}`, import.meta.url), path.join(cwd, 'scripts', file));
   }
   const file = (name, source) => writeFileSync(path.join(cwd, 'scripts', name), source);
@@ -334,6 +338,7 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   const web = cli('--files', 'web/styles.css');
   assert.equal(web.status, 0, web.stderr);
   assert.match(web.stdout, /STATIC_RAN[\s\S]+WEB_SUITE_RAN[\s\S]+Stage timings:/);
+  assert.match(web.stdout, /REPO_CONTRACT_RAN/);
   assert.doesNotMatch(web.stdout, /API_UNIT_RAN|API_BROWSER_RAN|VIEWPORT_RAN|PROBE_RAN|BROWSER_SUITE_RAN/);
   const webContracts = cli('--files', 'web/queue-manager.js');
   assert.equal(webContracts.status, 0, webContracts.stderr);

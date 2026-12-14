@@ -6,6 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { loadHumanApprovalPolicy } from './agent-risk-tier.mjs';
+import { verifyHotspotSize } from './lib/hotspot-size.mjs';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(scriptPath), '..');
@@ -18,7 +19,7 @@ const DSH_PACKAGE_FILE = 'adapters/dsh-plugin/package.json';
 const COPILOT_PACKAGE_FILE = 'adapters/copilot-worker/package.json';
 const BRIDGE_FILE = 'adapters/shared/bridge.mjs';
 const DSH_PATCH_FILE = 'adapters/dsh-plugin/cordis.patch.yml';
-const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
+const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'markdown-table.js', 'app.js', 'qr.js'];
 export const PUBLIC_ROOT_COMMIT = '9e0a70a3f472e38c0f36276d7166b467cacdb1c6';
 const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?(?:\+([\w.-]+))?$/;
@@ -584,7 +585,14 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: temporary release built (${release.sizeBytes} bytes) and cleaned.`);
   const cache = verifyCacheBusting({ repoRoot, baseRef });
   log(`[verify-repo-guardrails] OK: ${CACHE_ASSETS.join('/')} cache-busting; ${cache.mode === 'diff' ? `base ${cache.baseRef}, ${cache.checkedAssets.length} changed assets` : `static only (${cache.reason})`}.`);
-  return { runtimeFiles, versions, versionBumps, release, cache, publicRoot };
+  if (cache.mode !== 'diff' && cache.reason !== 'no Git metadata') {
+    throw new Error(`Cannot verify hotspot size: ${cache.reason}. Use a complete checkout with a comparable base commit.`);
+  }
+  const hotspots = cache.mode === 'diff' ? verifyHotspotSize({ repoRoot, base: cache.baseRef }) : [];
+  log(`[verify-repo-guardrails] ${cache.mode === 'diff'
+    ? `OK: ${hotspots.length} hotspot sizes at or below ${cache.baseRef}.`
+    : 'Hotspot size check skipped (source archive has no Git metadata).'}`);
+  return { runtimeFiles, versions, versionBumps, release, cache, publicRoot, hotspots };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
