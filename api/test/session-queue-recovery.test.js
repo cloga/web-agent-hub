@@ -178,7 +178,7 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
   assert.equal(f.sent.length, 2);
 
   // resume_interrupted on pre_start_retries_exhausted replays original prompt verbatim (NO prefix)
-  await f.service.recover('s1', f.member, { action: 'resume_interrupted', now: t0 + 101000 });
+  await f.service.recover('s1', f.member, { action: 'resume_interrupted', turnId: retry2TurnId, now: t0 + 101000 });
   assert.equal(f.sent.length, 3);
   assert.equal(f.sent[2].envelope.payload.prompt, 'original task');
   assert.equal((await f.store.getSession('s1')).queuePaused, null);
@@ -227,7 +227,8 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
   assert.equal(f.sent.length, 0);
 
   // resume_interrupted prepends anti-duplicate-side-effect prefix and dispatches immediately
-  await f.service.recover('s2', f.member, { action: 'resume_interrupted' });
+  await assert.rejects(() => f.service.recover('s2', f.member, { action: 'resume_interrupted' }), /Specify the interrupted turn/);
+  await f.service.recover('s2', f.member, { action: 'resume_interrupted', turnId: 't_mid' });
   assert.equal(f.sent.length, 1);
   assert.ok(f.sent[0].envelope.payload.prompt.startsWith(RESUME_INTERRUPTED_PREFIX));
   assert.ok(f.sent[0].envelope.payload.prompt.includes('deploy release v2'));

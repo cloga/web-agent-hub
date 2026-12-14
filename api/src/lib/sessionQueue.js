@@ -868,10 +868,9 @@ function createQueueService({
     }
 
     const paused = current.queuePaused || null;
-    const requestedTurnId = sanitizeId(turnId);
-    const targetTurnId = requestedTurnId || sanitizeId(paused?.interruptedTurnId);
+    const targetTurnId = sanitizeId(turnId);
     if (!targetTurnId) {
-      throw new QueueError(400, 'No interrupted turn available to resume.');
+      throw new QueueError(400, 'Specify the interrupted turn to resume.');
     }
     const messages = await store.listMessages(sessionId, 500);
     const failedReceipt = messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === targetTurnId) || null;
