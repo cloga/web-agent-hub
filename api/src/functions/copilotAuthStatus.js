@@ -11,7 +11,7 @@ const { createAzureOperation, getAzureOperation, updateAzureOperation } = requir
 const results = new Set(['not_authenticated', 'reported_authenticated', 'alternate_auth', 'indeterminate', 'unsupported']);
 const scope = {
   partitionKey: 'copilot_auth_probes', memoryKey: 'copilotAuthProbes', commitTimestamp: true,
-  terminal: new Set([...results, 'cancelled', 'dispatch_failed']),
+  terminal: new Set([...results, 'cancelled', 'dispatch_failed', 'revoked']),
 };
 const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
 const error = (status, code) => reply(status, { error: code });
@@ -29,6 +29,9 @@ const project = (record) => ({
   status: lateResult(record) || (expired(record) && record.state.status === 'pending') ? 'expired' : record.state.status,
 });
 const change = (store, record, mutate) => updateAzureOperation(store, record.operationId, mutate, scope);
+const revoke = (store, record) => change(store, record, (current) =>
+  !expired(current) && (open(current) || results.has(current.state.status))
+    ? { ...current, state: { status: 'revoked' } } : null);
 const owner = (request) => {
   const member = authenticateMemberRequest(request);
   if (!member) return error(401, 'Unauthorized');
@@ -90,12 +93,19 @@ async function startProbe(request) {
 }
 
 async function ownerProbe(request, cancel) {
-  const member = owner(request);
-  if (!member.memberId) return member;
+  const member = authenticateMemberRequest(request);
+  if (!member) return error(401, 'Unauthorized');
   const store = getStore();
   const record = await getAzureOperation(store, request.params?.operationId, scope);
-  const host = record && record.memberId === member.memberId && await target(store, member, record.hostId);
+  const owned = record && record.memberId === member.memberId;
+  if (member.role !== 'owner') {
+    if (owned) await revoke(store, record);
+    return error(403, 'Forbidden');
+  }
+  if (!owned) return error(404, 'probe_not_found');
+  const host = await target(store, member, record.hostId);
   if (!host || !sameWorker(host, record) || !capable(host)) {
+    await revoke(store, record);
     return error(404, 'probe_not_found');
   }
   if (!cancel) return reply(200, project(record));
@@ -111,9 +121,16 @@ async function hostProbe(request, complete) {
   if (!body || typeof body.startedAt !== 'string' || Object.keys(body).length !== (complete ? 3 : 2)
     || (complete && !results.has(body.status))) return error(400, 'invalid_request');
   const record = await getAzureOperation(store, body.operationId, scope);
-  const member = record && findMemberById(record.memberId);
-  const host = record && record.hostId === auth.hostId && await target(store, member, auth.hostId);
-  if (!host || body.startedAt !== record.startedAt || !sameWorker(host, record) || !capable(host)) {
+  if (!record || record.hostId !== auth.hostId || body.startedAt !== record.startedAt) {
+    return error(404, 'probe_not_found');
+  }
+  const checkTarget = async () => {
+    const host = await target(store, findMemberById(record.memberId), auth.hostId);
+    if (host && capable(host) && sameWorker(host, record)) return true;
+    await revoke(store, record);
+    return false;
+  };
+  if (!await checkTarget()) {
     return error(404, 'probe_not_found');
   }
   const updated = await change(store, record, (current) => {
@@ -121,11 +138,9 @@ async function hostProbe(request, complete) {
     return complete ? { ...current, state: { status: body.status } } : { ...current, claimed: true };
   });
   if (!updated) return error(409, 'probe_unavailable');
-  if (!complete) return reply(200, project(updated));
-  const [committed, currentHost] = await Promise.all([
-    getAzureOperation(store, record.operationId, scope), target(store, member, auth.hostId),
-  ]);
-  if (!committed || lateResult(committed) || !currentHost || !capable(currentHost) || !sameWorker(currentHost, record)) {
+  if (!await checkTarget()) return error(409, 'probe_unavailable');
+  const committed = await getAzureOperation(store, record.operationId, scope);
+  if (!committed || (complete ? !results.has(committed.state.status) || lateResult(committed) : !open(committed))) {
     return error(409, 'probe_unavailable');
   }
   return reply(200, project(committed));

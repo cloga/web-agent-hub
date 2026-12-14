@@ -1507,6 +1507,7 @@
       ['unsupported', '当前 SDK 未提供无推理认证复查。'],
       ['expired', '复查超时，认证状态未知。'],
       ['cancelled', '已取消复查。'],
+      ['revoked', '目标节点或发起者权限已变化，请重新复查。'],
       ['dispatch_failed', '未能把复查送达目标节点。'],
     ]);
     let active;
