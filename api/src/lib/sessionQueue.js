@@ -159,6 +159,18 @@ function hasActiveTurns(session) {
       && Object.keys(session.activeHopChain.activeTurns || {}).length > 0);
 }
 
+function hasPendingNativeWakeReplay(session) {
+  return (session.queueOutbox || []).some(({ turnId }) => session.queueActiveTurns?.[turnId]?.followupWakeTurnId);
+}
+
+function retireUndeliveredNativeWake(session, turnId) {
+  const turn = session.queueActiveTurns?.[turnId];
+  if (!turn?.followupWakeTurnId || turn.cancelRequestedAt) return {};
+  const active = { ...session.superMasterActiveTurns };
+  delete active[turnId];
+  return { superMasterActiveTurns: active };
+}
+
 function queueRoutingBinding(session, envelope) {
   const target = session.kind === 'room'
     ? session.participantConfigs?.[envelope.payload?.participantId] || {} : session;
@@ -183,6 +195,7 @@ function createQueueService({
   publishPressure,
   resolveMember,
   prepareNativeCheckpoint,
+  prepareNativeWakeReplay,
   outboxRetryBaseMs = OUTBOX_RETRY_BASE_MS,
   outboxRetryMaxMs = OUTBOX_RETRY_MAX_MS,
   outboxMaxAttempts = OUTBOX_MAX_ATTEMPTS,
@@ -445,6 +458,7 @@ function createQueueService({
             // Stop still needs a terminal receipt or idle-host confirmation before advancing.
             if (!active[entry.turnId]?.cancelRequestedAt) delete active[entry.turnId];
             const patch = {
+              ...retireUndeliveredNativeWake(latest, entry.turnId),
               queueActiveTurns: active,
               queueOutbox: latest.queueOutbox.filter((item) => item.turnId !== entry.turnId),
               queueError: error.message,
@@ -476,6 +490,7 @@ function createQueueService({
             const active = { ...(latest.queueActiveTurns || {}) };
             if (!active[entry.turnId]?.cancelRequestedAt) delete active[entry.turnId];
             const patch = {
+              ...retireUndeliveredNativeWake(latest, entry.turnId),
               queueActiveTurns: active,
               queueOutbox: latest.queueOutbox.filter((item) => item.turnId !== entry.turnId),
               queueError: `Outbox delivery abandoned after ${attempts} attempts: ${detail}`.slice(0, 300),
@@ -526,6 +541,7 @@ function createQueueService({
       const latest = await store.getSession(sessionId);
       if (latest?.queueDispatch?.outboxId === record.outboxId
         || latest?.queueDispatch?.inputOutboxId === record.outboxId
+        || Object.values(latest?.queueActiveTurns || {}).some((turn) => turn.nativeWakeOutboxId === record.outboxId)
         || latest?.queueOutbox?.some((ref) => ref.outboxId === record.outboxId)) continue;
       await store.deleteQueueOutbox(sessionId, record.outboxId);
     }
@@ -559,7 +575,7 @@ function createQueueService({
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
       const replay = latest.queuedTurns?.[0]?.nativeReplayMessageId;
-      if (replay && steerItemId) throw new QueueError(409, '正在恢复刚才的消息，请稍后插队。');
+      if (steerItemId && (replay || hasPendingNativeWakeReplay(latest))) throw new QueueError(409, '正在恢复刚才的消息，请稍后插队。');
       if (!replay && liveEditLock(latest, now)) return { abort: true };
       if (!previous && !steerItemId && latest.queuePaused) return { abort: true };
       if (!previous && ((!steerItemId && hasActiveTurns(latest))
@@ -617,7 +633,7 @@ function createQueueService({
     const { session, result } = await store.mutateSession(sessionId, (latest) =>
       latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS
         || (isInteractiveSuperMasterSession(latest)
-          && (latest.queuedTurns || []).some((item) => item.nativeReplayMessageId))
+          && ((latest.queuedTurns || []).some((item) => item.nativeReplayMessageId) || hasPendingNativeWakeReplay(latest)))
         ? { abort: true } : { patch: { queueDispatch: reservation }, result: true });
     if (!result) {
       await store.deleteQueueOutbox(sessionId, inputOutboxId);
@@ -780,11 +796,14 @@ function createQueueService({
         || latest.superMasterLease.expiresAt <= Date.now() || runnerEpoch(latest) !== epoch
         || active?.hostId !== hostId || active.runnerEpoch !== epoch || !active.sourceMessageId
         || queuedActive?.hostId !== hostId || queuedActive.cancelRequestedAt
-        || queuedActive.pageContextFree !== true
         || (queuedActive.nativeContextRetries || 0) >= NATIVE_CONTEXT_RETRY_LIMIT
         || latest.queuePaused) return { abort: true };
       const source = await store.getMessage(sessionId, active.sourceMessageId);
-      if (!isNativeReplaySource(source)) return { abort: true };
+      const visible = isNativeReplaySource(source);
+      if (visible ? queuedActive.pageContextFree !== true : !queuedActive.nativeWakeOutboxId) return { abort: true };
+      const wake = !visible && (await store.getQueueOutbox(sessionId, queuedActive.nativeWakeOutboxId))?.nativeWake;
+      if (!visible && (!wake || wake.turnId !== turnId || wake.hostId !== hostId || wake.sessionId !== sessionId
+        || wake.runnerEpoch !== epoch || wake.sourceMessageId !== source?.messageId || !wake.prompt)) return { abort: true };
       const member = await resolveMember(queuedActive.memberId || latest.memberId, latest);
       if (!member || member.memberId !== latest.memberId) return { abort: true };
       const transition = await prepareNativeCheckpoint(latest, member, turnId);
@@ -796,9 +815,24 @@ function createQueueService({
       delete queueActive[turnId];
       const outbox = latest.queueOutbox || [];
       const completedOutbox = outbox.find((entry) => entry.turnId === turnId && entry.hostId === hostId);
-      const retryItem = buildRecoveredQueueItem(source, {
+      const nowIso = new Date().toISOString();
+      const replayTurnId = wake ? `t_native_wake_${crypto.randomUUID()}` : '';
+      const nextOutbox = outbox.filter((entry) => entry !== completedOutbox);
+      let prepared;
+      if (wake) {
+        const envelope = await prepareNativeWakeReplay({ ...latest, ...transition }, member, source, wake, replayTurnId);
+        if (!envelope) return { abort: true };
+        const outboxId = `ob_${crypto.randomUUID()}`;
+        prepared = { outboxId, createdAt: nowIso, memberId: member.memberId, envelopes: [{ hostId, turnId: replayTurnId, envelope }] };
+        nextOutbox.push({ outboxId, createdAt: nowIso, memberId: member.memberId, hostId, turnId: replayTurnId, attempts: 0 });
+        queueActive[replayTurnId] = {
+          hostId, createdAt: nowIso, memberId: member.memberId, nativeContextRetries: 1, followupWakeTurnId: turnId,
+        };
+        smActive[replayTurnId] = { ...active, runnerEpoch: runnerEpoch(transition), startedAt: nowIso };
+      }
+      const retryItem = visible && buildRecoveredQueueItem(source, {
         id: `q_native_${crypto.randomUUID()}`, sessionId, createdBy: member.memberId,
-        nowIso: new Date().toISOString(),
+        nowIso,
         extra: {
           nativeContextRetries: (queuedActive.nativeContextRetries || 0) + 1,
           nativeReplayMessageId: source.messageId,
@@ -807,23 +841,25 @@ function createQueueService({
           ...(active.reasoning?.isOneTurnOverride ? { reasoningEffort: active.reasoning.selectedMode } : {}),
         },
       });
-      // Retire the rejected turn, rotate the epoch and insert its replay in the
-      // same CAS so a concurrent drain cannot overtake the original prompt.
+      // Retire the rejection and reserve the replay in the same CAS as the epoch rotation.
       try {
+        const patch = queuePatch(latest, {
+          ...transition,
+          superMasterActiveTurns: smActive,
+          queueActiveTurns: queueActive,
+          queueOutbox: nextOutbox,
+          superMasterCompletedTurns: Object.fromEntries([...Object.entries(latest.superMasterCompletedTurns || {}),
+            [turnId, { hostId, epoch: latest.superMasterHostEpoch || 0, runnerEpoch: epoch, nativeContextReplayed: true,
+              ...(replayTurnId ? { nativeWakeReplayTurnId: replayTurnId } : {}) }],
+          ].slice(-50)),
+          ...(retryItem ? { queuedTurns: [retryItem, ...(latest.queuedTurns || [])] } : {}),
+          queuePaused: null,
+          queueError: '',
+        });
+        if (prepared) await store.putQueueOutbox(sessionId, prepared.outboxId, prepared);
         return {
-          patch: queuePatch(latest, {
-            ...transition,
-            superMasterActiveTurns: smActive,
-            queueActiveTurns: queueActive,
-            queueOutbox: outbox.filter((entry) => entry !== completedOutbox),
-            superMasterCompletedTurns: Object.fromEntries([...Object.entries(latest.superMasterCompletedTurns || {}),
-              [turnId, { hostId, epoch: latest.superMasterHostEpoch || 0, runnerEpoch: epoch, nativeContextReplayed: true }],
-            ].slice(-50)),
-            queuedTurns: [retryItem, ...(latest.queuedTurns || [])],
-            queuePaused: null,
-            queueError: '',
-          }),
-          result: { completedOutboxId: completedOutbox?.outboxId },
+          patch,
+          result: { completedOutboxId: queuedActive.nativeWakeOutboxId || completedOutbox?.outboxId },
         };
       } catch (error) {
         if (!(error instanceof QueueError) || error.status !== 413) throw error;
@@ -1089,10 +1125,12 @@ function createQueueService({
         requireSettleConfirm: true,
       }) : null;
       if (!settledChanged && !recoveryPlan) return { abort: true };
-      const completedOutboxIds = settledChanged
-        ? (latest.queueOutbox || []).filter((entry) => entry.hostId === hostId && completed.has(entry.turnId))
-          .map((entry) => entry.outboxId)
-        : [];
+      const completedOutboxIds = settledChanged ? [
+        ...(latest.queueOutbox || []).filter((entry) => entry.hostId === hostId && completed.has(entry.turnId))
+          .map((entry) => entry.outboxId),
+        ...[...completed].map((turnId) => latest.queueActiveTurns?.[turnId])
+          .filter((turn) => turn?.hostId === hostId && turn.nativeWakeOutboxId).map((turn) => turn.nativeWakeOutboxId),
+      ] : [];
       const mergedPatch = recoveryPlan ? { ...basePatch, ...recoveryPlan.patch } : basePatch;
       const patch = recoveryPlan?.useQueuePatch ? queuePatch(latest, mergedPatch) : mergedPatch;
       return {

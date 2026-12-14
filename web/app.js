@@ -14565,8 +14565,8 @@
         || superMaster.superMasterRetiredTurns?.some((turn) => turn.turnId === env.turnId
           && turn.hostId === (env.hostId || superMaster.hostId)))) return;
     const checkpointRecovery = env.type === 'turn.error' && superMaster && !isRoomSession(superMaster)
+      && !superMaster.hidden && !superMaster.workOrderId
       && (!superMaster.sessionRole || superMaster.sessionRole === 'super_master')
-      && env.payload?.turnTelemetry?.turnProfile === 'super_master_interactive'
       && env.payload?.failurePhase === 'native_context' && env.payload.zeroSideEffect === true;
 
     if (env.type === 'room.work_order') {

@@ -23,6 +23,10 @@ const {
 } = require('../src/functions/sessions');
 const { loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery } = require('../src/lib/superMasterSessions');
 const { handleSessionQueue } = require('../src/functions/sessionQueue');
+const {
+  registerWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
+} = require('../src/lib/workOrderFollowup');
+const { flushCoalescedFollowupBatches, detectAndRedeliverMissedFollowups } = require('../src/lib/workOrderFollowupBatch');
 
 const req = (body = {}, headers = {}, params = {}) => ({ headers, params, json: async () => body });
 const msg = (messageId, role, content, turnId = messageId) => ({ messageId, role, content, turnId });
@@ -484,10 +488,117 @@ test('native context recovery does not rotate away another dispatched Super Mast
   assert.equal((await reply(other.jsonBody.turnId, 'a', 'Independent result')).status, 201);
 });
 
-test('native context rejection of a hidden follow-up does not offer a human replay', async (t) => {
+async function enqueueHiddenWake(store, { batch = false } = {}) {
+  const wakeOptions = {
+    store,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({
+      member: { memberId: 'owner', role: 'owner' },
+      policy: { localEditPolicy: 'orchestrate_only' },
+    }),
+    dispatch: async (target, hostId, envelope, options) => {
+      await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+      assert.equal(await options.beforeSend(), true);
+      return { sent: true };
+    },
+  };
+  const orders = [];
+  for (const id of batch ? ['wake_a', 'wake_b'] : ['wake_a']) {
+    await store.createWorkOrder('sm', {
+      workOrderId: id, title: 'Follow up after verification', status: 'completed', verificationStatus: 'verified',
+      ownerKind: 'super_master', dispatchedBySuperMasterSessionId: 'sm',
+      targetHostIds: ['b'],
+      configSnapshot: { projectRepo: { repo: 'example/project' } },
+    });
+    const reg = await registerWorkOrderFollowup(store, 'sm', id, {
+      precondition: { kind: 'verified' }, nextGoal: 'Reconcile the delivery',
+      ownerSuperMasterSessionId: 'sm', ownerMemberId: 'owner', wakeOnTerminal: batch,
+      nowMs: Date.now() - 70_000,
+    });
+    assert.equal(reg.shouldWakeNow, true);
+    orders.push(reg.workOrder);
+  }
+  if (batch) {
+    await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
+    const result = await flushCoalescedFollowupBatches({ ...wakeOptions, orders });
+    assert.equal(result.dispatchedItems, 2);
+  } else {
+    await wakeWorkOrderFollowup({ ...wakeOptions, order: orders[0] });
+  }
+  const currentOrders = await Promise.all(orders.map((order) => store.getWorkOrder('sm', order.workOrderId)));
+  const { wakeTurnId, wakeMessageId } = currentOrders[0].followupHook;
+  assert.ok(currentOrders.every(({ followupHook }) => followupHook.status === 'enqueued' && followupHook.wakeTurnId === wakeTurnId));
+  const pending = await store.getPendingTurn('a', wakeTurnId);
+  assert.equal(pending.envelope.payload.runnerEpoch, 1);
+  // The host ACKs on receipt, before a queued turn ever runs.
+  await store.ackPendingTurn('a', wakeTurnId);
+  return { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending };
+}
+
+for (const batch of [false, true]) {
+  test(`native context silently replays an acknowledged ${batch ? 'batched' : 'single'} wake without changing its followup lease`, async (t) => {
+    const { store, reply, submit, sent } = await fixture(t);
+    const first = await submit('Previous long turn');
+    await reply(first.jsonBody.turnId, 'a', 'Context ready', 'sm', { nativeContext: true, externalSessionId: 'native-session' });
+    const longTurn = await submit('Long turn after binding');
+    const { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending } = await enqueueHiddenWake(store, { batch });
+    await reply(longTurn.jsonBody.turnId, 'a', 'Finished without verified compaction');
+    assert.equal((await store.getSession('sm')).nativeContextNeedsCheckpoint, true);
+    const report = () => reply(wakeTurnId, 'a', 'SDK requires a checkpoint', 'sm', nativeContextLoss);
+    const receipts = await Promise.all([report(), report()]);
+    assert.ok(receipts.every((receipt) => receipt.jsonBody.nativeContextReplayed === true), JSON.stringify(receipts));
+    const replays = sent.filter((event) => event.type === 'turn.start' && event.payload.sourceMessageId === wakeMessageId);
+    assert.equal(replays.length, 1);
+    const [replay] = replays;
+    assert.notEqual(replay.turnId, wakeTurnId);
+    assert.equal(replay.payload.runnerEpoch, 2);
+    assert.equal(replay.payload.nativeContextSessionId, undefined);
+    assert.equal(replay.payload.executionMode, 'readonly');
+    assert.equal(replay.payload.autoApprove, false);
+    assert.match(replay.payload.prompt, /Super Master Handover Context/);
+    assert.ok(replay.payload.prompt.includes(pending.envelope.payload.prompt));
+    assert.equal((await store.listMessages('sm')).some((message) => message.status === 'failed'), false);
+
+    for (const order of currentOrders) {
+      const current = await store.getWorkOrder('sm', order.workOrderId);
+      assert.deepEqual(current.followupHook, order.followupHook, 'checkpoint does not consume another attempt or mark received');
+      const swept = await reconcileWorkOrderFollowup({ ...wakeOptions, order: current });
+      assert.equal(swept.followupHook.status, 'enqueued', 'patrol must not settle the retired turn');
+    }
+
+    if (batch) {
+      const exhausted = await reply(replay.turnId, 'a', 'SDK requires a checkpoint again', 'sm', nativeContextLoss);
+      assert.equal(exhausted.jsonBody.nativeContextReplayed, undefined);
+      assert.match(exhausted.jsonBody.message.content, /后台跟进.*上下文/);
+      assert.equal(exhausted.jsonBody.message.recoveryMeta.canResume, false);
+      assert.equal((await store.getSession('sm')).runnerEpoch, 2);
+      assert.equal(sent.filter((event) => event.type === 'turn.start' && event.payload.sourceMessageId === wakeMessageId).length, 1);
+      for (const { workOrderId } of currentOrders) {
+        const { followupHook } = await store.getWorkOrder('sm', workOrderId);
+        assert.equal(followupHook.status, 'received');
+        assert.equal(followupHook.receivedMessageId, exhausted.jsonBody.message.messageId);
+        assert.equal(followupHook.auditTrail.at(-1).reason, 'wake_turn_failed');
+      }
+      const orders = await Promise.all(currentOrders.map(({ workOrderId }) => store.getWorkOrder('sm', workOrderId)));
+      const beforeCooldown = await detectAndRedeliverMissedFollowups({ ...wakeOptions, orders });
+      assert.equal(beforeCooldown.redelivered, 0);
+    } else {
+      const completed = await reply(replay.turnId, 'a', 'Follow-up result');
+      const [{ workOrderId }] = currentOrders;
+      const { followupHook } = await store.getWorkOrder('sm', workOrderId);
+      assert.equal(followupHook.receivedMessageId, completed.jsonBody.message.messageId);
+      assert.equal(followupHook.auditTrail.some((entry) => entry.reason === 'wake_turn_failed'), false);
+      const disposed = await disposeWorkOrderFollowup(store, 'sm', workOrderId, { disposition: 'no_action', note: 'Already resolved' });
+      assert.equal(disposed.workOrder.followupHook.status, 'disposed');
+    }
+  });
+}
+
+test('native context does not replay a hidden independent verification trigger', async (t) => {
   const { store, reply, sent } = await fixture(t);
-  const turnId = 't_hidden_followup';
-  const source = await store.appendMessage('sm', { turnId, role: 'system', hidden: true, content: 'Internal wake' });
+  const turnId = 't_hidden_verifier';
+  const source = await store.appendMessage('sm', { turnId, role: 'system', hidden: true, content: 'Independent verification',
+    superMasterVerificationMeta: { roomId: 'sm', workOrderId: 'verification', verificationRunId: 'verify_1' } });
   await recordSuperMasterDelivery(store, await store.getSession('sm'), source, turnId, 'queue', { registerQueueActive: true });
   const result = await reply(turnId, 'a', 'Internal checkpoint required', 'sm', nativeContextLoss);
   assert.equal(result.status, 201);
@@ -495,6 +606,26 @@ test('native context rejection of a hidden follow-up does not offer a human repl
   assert.equal(result.jsonBody.message.content, 'Internal checkpoint required');
   assert.equal(Boolean((await store.getSession('sm')).queuePaused), false);
   assert.equal(sent.some((event) => event.type === 'turn.start'), false);
+});
+
+test('native context rechecks the followup binding before dispatching a reserved wake replay', async (t) => {
+  const { store, reply, sent } = await fixture(t);
+  const { wakeTurnId, currentOrders } = await enqueueHiddenWake(store);
+  const [{ workOrderId }] = currentOrders;
+  const ack = store.ackPendingTurn.bind(store);
+  store.ackPendingTurn = async (hostId, turnId) => {
+    if (turnId === wakeTurnId) {
+      await store.mutateWorkOrder('sm', workOrderId, () => ({ patch: { stoppedAt: new Date().toISOString() } }));
+    }
+    return ack(hostId, turnId);
+  };
+  const response = await reply(wakeTurnId, 'a', 'SDK requires a checkpoint', 'sm', nativeContextLoss);
+  assert.equal(response.jsonBody.nativeContextReplayed, true);
+  assert.equal(sent.some((event) => event.type === 'turn.start'), false);
+  const session = await store.getSession('sm');
+  assert.deepEqual(session.superMasterActiveTurns, {});
+  assert.deepEqual(session.queueActiveTurns, {});
+  assert.deepEqual(session.queueOutbox, []);
 });
 
 test('native context proof survives a zero-effect pre-start rejection but fails closed on a different SDK ID', async (t) => {

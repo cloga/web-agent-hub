@@ -1394,7 +1394,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const nativeContextRejection = !persistedMessage && isInteractiveSuperMasterSession(session)
     && body.role === 'system' && body.status === 'failed' && failurePhase === 'native_context'
     && body.zeroSideEffect === true && !steeredTurnIds.length
-    && !(body.toolEvents?.length || body.artifacts?.length || body.toolCallCount > 0);
+    && !(body.attachments?.length || body.toolEvents?.length || body.artifacts?.length || body.toolCallCount > 0);
   const entry = {
     messageId: body.messageId,
     turnId: body.turnId,
@@ -1417,6 +1417,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ...senderMeta,
   };
   let message;
+  let backgroundNativeFailure = false;
   if (session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     const persisted = await withSuperMasterLease(store, sessionId, async (latest) => {
       const cancelled = latest.queueActiveTurns?.[body.turnId];
@@ -1440,7 +1441,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         && completed.hostId === hostAuth.hostId && completed.epoch === (latest.superMasterHostEpoch || 0)
         && (completed.runnerEpoch || 1) === runnerEpoch(latest)) {
         const existing = await store.getMessage(sessionId, completed.messageId);
-        if (existing) return { status: 201, jsonBody: { message: existing }, sourceMessageId: completed.sourceMessageId };
+        if (existing) return { status: 201, jsonBody: { message: existing }, sourceMessageId: completed.sourceMessageId,
+          followupWakeTurnId: completed.followupWakeTurnId };
       }
       if (latest.hostId !== hostAuth.hostId || latest.archivedAt || latest.rolloverTargetId
         || (latest.superMasterHostEpoch || 0) !== (session.superMasterHostEpoch || 0)
@@ -1454,9 +1456,11 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       const { isNativeReplaySource, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
         NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
       const needsPageProof = needsFreshPageContext(latest, entry, latest.queueActiveTurns?.[body.turnId]);
-      const visibleRecoverySource = (nativeContextRejection || needsPageProof) && !completed && sourceMessageId
-        && isNativeReplaySource(await store.getMessage(sessionId, sourceMessageId));
-      const canReplayNativeSource = nativeContextRejection && visibleRecoverySource;
+      const source = (nativeContextRejection || needsPageProof) && !completed && sourceMessageId
+        ? await store.getMessage(sessionId, sourceMessageId) : null;
+      const visibleRecoverySource = isNativeReplaySource(source);
+      const hiddenFollowup = source?.hidden === true && isFollowupWakeMessage(source);
+      const canReplayNativeSource = nativeContextRejection && (visibleRecoverySource || hiddenFollowup);
       if (canReplayNativeSource) {
         const replay = await require('./sessionQueue').recoverNativeContextTurn(store, latest, body.turnId, hostAuth.hostId);
         if (replay) {
@@ -1474,13 +1478,17 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         : null;
       const replaySourceTurnId = latest.queueActiveTurns?.[body.turnId]?.nativeReplayMessageId
         && latest.queueActiveTurns[body.turnId].sourceTurnId;
+      const followupWakeTurnId = latest.queueActiveTurns?.[body.turnId]?.followupWakeTurnId;
       const requireFreshPage = visibleRecoverySource && needsPageProof;
       const entryToSave = {
         ...entry,
         ...(requireFreshPage ? {
           content: FRESH_PAGE_CONTEXT_NOTICE,
           recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
-        } : (canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {})),
+        } : (hiddenFollowup && nativeContextRejection ? {
+          content: '后台跟进未能恢复上下文，本轮未执行。请在重点跟进中查看处置状态。',
+          recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
+        } : (canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {}))),
         ...(reasoningMeta ? { reasoningMeta } : {}),
         ...(replaySourceTurnId && entry.role === 'assistant' ? { replyToTurnId: replaySourceTurnId } : {}),
       };
@@ -1511,14 +1519,14 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         } : {}),
         superMasterCompletedTurns: Object.fromEntries([...Object.entries(latest.superMasterCompletedTurns || {}),
           [body.turnId, { messageId: saved.messageId, sourceMessageId, hostId: hostAuth.hostId, epoch: latest.superMasterHostEpoch || 0,
-            runnerEpoch: runnerEpoch(latest) }]].slice(-50)),
+            runnerEpoch: runnerEpoch(latest), ...(followupWakeTurnId ? { followupWakeTurnId } : {}) }]].slice(-50)),
         ...(saved.role === 'assistant' && saved.status !== 'failed' ? {
           hostWatermarks: advanceHostWatermark(latest, hostAuth.hostId, saved),
           lastSuperMasterHostId: hostAuth.hostId,
         } : {}),
       });
       await store.ackPendingTurn(hostAuth.hostId, body.turnId);
-      return { status: 201, jsonBody: { message: saved }, sourceMessageId };
+      return { status: 201, jsonBody: { message: saved }, sourceMessageId, followupWakeTurnId };
     }, { waitMs: 5000 });
     if (persisted.status !== 201) return persisted;
     if (persisted.jsonBody.nativeContextReplayed) {
@@ -1531,7 +1539,9 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       const ref = source?.superMasterVerificationMeta;
       if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(source)) {
         if (isFollowupWakeMessage(source)) {
-          await reconcileFollowupTurnCompleted(store, ref, sessionId, body.turnId, message);
+          backgroundNativeFailure = source.hidden === true && message.failurePhase === 'native_context'
+            && message.zeroSideEffect === true;
+          await reconcileFollowupTurnCompleted(store, ref, sessionId, persisted.followupWakeTurnId || body.turnId, message);
         } else {
           await reconcileSerialVerification(store, ref, sessionId, body.turnId);
         }
@@ -2184,7 +2194,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
 
   const settleQueue = () => require('./sessionQueue').settleSessionQueue(store, sessionId, [
     body.turnId, ...steeredTurnIds,
-  ], hostAuth.hostId, { receipt: message });
+  ], hostAuth.hostId, { receipt: message, backgroundNativeFailure });
   if (body.turnId && !isWorkOrderExecution) await settleQueue();
 
   // WorkOrder completion hook: when a backing execution session finishes a turn, update the room WorkOrder
