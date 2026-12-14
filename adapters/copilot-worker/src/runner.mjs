@@ -37,7 +37,6 @@ import {
   isRestrictedToolMode,
   READONLY_EXCLUDED_TOOLS,
   toolPolicyPrompt,
-  selectRoleModel,
 } from '../../shared/policy.mjs';
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
@@ -1561,33 +1560,11 @@ export function createCopilotRunner({
       const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
       const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
       const rawReasoningEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-      let reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
+      const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : (isAsk ? 'low' : '');
-      let roleModel = '';
-      const needsModelPreflight = Boolean(ctx.roleModelIntent && (!ctx.model || ctx.autoWakeModelRouting));
-      const readEligibleModel = async () => {
-        if (typeof client.rpc?.models?.list === 'function') {
-          try {
-            const { models } = await withBoundedTimeout(client.rpc.models.list({}), 3000, 'SDK model catalog timed out.');
-            return selectRoleModel({
-              intent: ctx.roleModelIntent, requestedModel: ctx.model, models, reasoningEffort,
-              tools: true, vision: ctx.attachments?.some((item) => String(item?.mimeType || '').startsWith('image/')),
-              minPromptTokens: Buffer.byteLength(`${ctx.systemPrompt || ''}\n${ctx.prompt || ''}`, 'utf8'),
-            });
-          } catch (error) {
-            logger.warn('[copilot-worker] Target model catalog could not be verified.');
-          }
-        }
-        return '';
-      };
-      if (needsModelPreflight) {
-        if (!reasoningEffort) reasoningEffort = ctx.roleModelIntent === 'strong' ? 'xhigh' : 'medium';
-        roleModel = await readEligibleModel();
-        if (!roleModel) throw modelPending();
-      }
-      const safeModel = normalizeModelId(roleModel || ctx.model || defaultModel, {
-        preserveProvider: Boolean(roleModel || (ctx.model && ctx.strictModelObservation)),
+      const safeModel = normalizeModelId(ctx.model || defaultModel, {
+        preserveProvider: Boolean(ctx.model && ctx.strictModelObservation),
       });
       const isNoTools = execMode === 'no_tools';
       const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || ctx.isSuperMasterAsk === true)
@@ -1839,7 +1816,7 @@ export function createCopilotRunner({
             `Copilot SDK 会话初始化超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
           );
         } catch (err) {
-          if (!roleModel && !askSignal?.aborted && opts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
+          if (!askSignal?.aborted && opts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
             telemetry.recordEffortFallback();
             logger.warn(`[copilot-worker] SDK createSession rejected reasoningEffort=${opts.reasoningEffort}, retrying without reasoningEffort:`, err && err.message ? err.message : err);
             const { reasoningEffort: _dropped, ...fallbackOpts } = opts;
@@ -1865,7 +1842,7 @@ export function createCopilotRunner({
           );
         } catch (resumeErr) {
           const resumeMsg = resumeErr && resumeErr.message ? resumeErr.message : String(resumeErr || '');
-          if (isCopilotAuthError(resumeMsg) || roleModel) throw resumeErr;
+          if (isCopilotAuthError(resumeMsg)) throw resumeErr;
           if (sessionOpts.reasoningEffort && isReasoningEffortUnsupportedError(resumeErr)) {
             telemetry.recordEffortFallback();
             logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) rejected reasoningEffort=${sessionOpts.reasoningEffort}, retrying without reasoningEffort:`, resumeMsg);
@@ -2036,8 +2013,6 @@ export function createCopilotRunner({
           });
         }
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
-        if (needsModelPreflight && await readEligibleModel() !== roleModel) throw modelPending();
-        if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         turnStartedAt = Date.now();
         stopLease = startTurnLease({
@@ -2103,12 +2078,11 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
-          ...(roleModel ? { selectedModel: roleModel } : {}),
           ...(nativeContext ? { nativeContext: true } : {}),
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
-        if (!enteredSendAndWait && (error?.failurePhase === 'native_context' || error?.code === 'ROLE_MODEL_UNAVAILABLE')) throw error;
+        if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
         err.telemetry = telemetry.snapshot();
         err.failurePhase = 'mid_turn';
@@ -2229,6 +2203,9 @@ export function createCopilotRunner({
       if (ownerOnly && (!turnCtx.member || turnCtx.member.role !== 'owner')) {
         throw new Error('安全策略拦截：Copilot 节点默认仅允许管理员（owner）使用。');
       }
+      if (turnCtx.autoWakeModelRouting || (turnCtx.roleModelIntent && (!turnCtx.model || turnCtx.model === 'auto'))) {
+        throw modelPending('The Copilot runtime cannot verify account authorization and the assembled turn budget before sending.');
+      }
       if (turnCtx.externalSessionId && !turnCtx.isSuperMasterAsk) {
         const safeSid = String(turnCtx.externalSessionId).replace(/[^a-zA-Z0-9._-]/g, '');
         const sessDir = path.join(sessionStateRoot, safeSid);
@@ -2295,7 +2272,6 @@ export function createCopilotRunner({
           if (effectiveCtx.signal && effectiveCtx.signal.aborted) {
             throw err;
           }
-          if (err?.code === 'ROLE_MODEL_UNAVAILABLE') throw err;
           const msg = err && err.message ? err.message : String(err || '');
           if (needsNativeResume) {
             writeNativeBinding(bindingKey, '!checkpoint');
@@ -2331,8 +2307,7 @@ export function createCopilotRunner({
           logger.warn('[copilot-worker] SDK package unavailable, falling back to ACP:', msg);
         }
       }
-      if ((effectiveCtx.roleModelIntent && (!effectiveCtx.model || effectiveCtx.autoWakeModelRouting))
-        || (effectiveCtx.strictModelObservation && effectiveCtx.model?.includes('/'))) {
+      if (effectiveCtx.strictModelObservation && effectiveCtx.model?.includes('/')) {
         throw modelPending('The Copilot SDK is required to verify this turn’s model selection.');
       }
       if (engine === 'cli') {

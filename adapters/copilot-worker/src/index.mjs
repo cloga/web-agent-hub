@@ -14,7 +14,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.85';
+  return '0.2.86';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
@@ -236,7 +236,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     workspacesMap,
     workspacesBaseRoot,
     managedReposRoot,
-    getModels: () => ({ models: [...DEFAULT_COPILOT_MODELS], modelsSource: 'fallback', targetModelPreflight: engine === 'sdk' && !overrides.runner }),
+    getModels: () => ({ models: [...DEFAULT_COPILOT_MODELS], modelsSource: 'fallback' }),
     onActiveSessions: sendActiveSessionsSnapshot,
     getControlPlaneInfo: () => {
       const skillBudget = typeof runner.getSkillBudgetInfo === 'function' ? runner.getSkillBudgetInfo() : null;
