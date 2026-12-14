@@ -1423,7 +1423,7 @@ test('source attempts bind the exact target and accept only claimed, host-confir
   const { store, cookie, session, ask, reply } = await createAskFixture(t, ['sm', 'worker', 'legacy']);
   const runtimeId = 'c41b5dd6-70b1-42ba-8e88-9abc5b334591';
   const otherRuntime = '7bfd6671-d0d4-4804-af93-15e770fa8b05';
-  const path = 'C:\\synthetic-workspace';
+  const path = '/fixtures/synthetic-workspace';
   for (const hostId of ['worker', 'legacy']) {
     const heartbeat = await handleHostHeartbeat(makeReq({
       headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
