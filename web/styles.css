@@ -4687,6 +4687,11 @@ body.msg-sheet-open {
   white-space: nowrap;
 }
 
+[data-live-stream-status] > .activity-text[role="status"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .activity-trace {
   margin-top: 6px;
   width: 100%;

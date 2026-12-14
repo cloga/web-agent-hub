@@ -2031,6 +2031,10 @@
         entry.replyToTurnId = replyToTurnId;
         changed = true;
       }
+      if (phase === 'lead_summary' && turnId === summaryTurnId && !entry.automaticRoomSummary) {
+        entry.automaticRoomSummary = true;
+        changed = true;
+      }
       let shouldDelete = doneTurnIds.has(turnId);
       const matchesBatch = Boolean(batchId && entry.batchId === batchId);
       if (!shouldDelete && chainEnded && matchesBatch) shouldDelete = true;
@@ -8129,6 +8133,18 @@
     return running ? `进行中 · ${running} 项运行中` : '进行中';
   }
 
+  function unplacedLiveTurnSource({ turnId, automaticRoomSummary }, root, oldestMessageAt) {
+    if (turnId?.startsWith('t_followup_')) return '后台自动跟进';
+    if (automaticRoomSummary || /^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) {
+      return '后台自动处理';
+    }
+    // An opaque root can also be a new prompt whose message hasn't arrived yet.
+    if (oldestMessageAt && /^t_\d{13}_[0-9a-f]{8}$/.test(root) && Number(root.split('_')[1]) < oldestMessageAt) {
+      return '较早消息触发';
+    }
+    return '来源暂不明确';
+  }
+
   function renderLiveTurnContent(row, stream) {
     let status = row.querySelector('[data-live-stream-status]');
     if (!status) {
@@ -8147,7 +8163,8 @@
     const waiting = stream.queued || stream.awaiting || stream.unsynced;
     status.classList.toggle('is-queued', Boolean(waiting));
     const label = status.querySelector('[role="status"]');
-    const text = `${liveTurnStatus(stream)}${row._liveTurn.unplaced ? ' · 未关联消息' : ''}`;
+    const sourceLabel = row._liveTurn.sourceLabel;
+    const text = sourceLabel ? `${liveTurnStatus(stream)} · ${sourceLabel}` : liveTurnStatus(stream);
     if (label.textContent !== text) label.textContent = text;
     const timer = status.querySelector('.turn-elapsed.is-live');
     if (waiting) timer?.remove();
@@ -8223,7 +8240,7 @@
     });
   }
 
-  function orderChatMessages(messages, streams, inRoom) {
+  function orderChatMessages(messages, streams, inRoom, paging) {
     const prompts = new Map(messages.filter((msg) => msg.role === 'user' && msg.turnId).map((msg) => [msg.turnId, msg]));
     const rootOf = (entry) => entry.steeredTurnIds?.findLast((id) => prompts.has(id)) || entry.turnId;
     const replies = new Map();
@@ -8268,6 +8285,9 @@
         covered.add(msg);
       }
     }
+    const oldestMessageAt = paging.hasMore && streams.length ? getMessageTimestampMs(messages.find(
+      (msg) => msg.messageId && !msg._optimistic && !msg._localSent && getMessageTimestampMs(msg),
+    )) : 0;
     for (const stream of streams) {
       const root = inRoom ? stream.replyToTurnId : rootOf(stream);
       const owned = (msg) => msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta
@@ -8278,7 +8298,8 @@
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
-      after.get(anchor).push({ _liveTurnAnchor: { stream, progress, covered: duplicates, unplaced: !anchor } });
+      const sourceLabel = anchor ? '' : unplacedLiveTurnSource(stream, root, oldestMessageAt);
+      after.get(anchor).push({ _liveTurnAnchor: { stream, progress, covered: duplicates, sourceLabel } });
     }
     return {
       entries: [...ordered.flatMap((msg) => [
@@ -10277,7 +10298,7 @@
       return row;
     };
 
-    const { entries, prompts, roots } = orderChatMessages(state.messages, liveStreams, inRoomRender);
+    const { entries, prompts, roots } = orderChatMessages(state.messages, liveStreams, inRoomRender, state.messagePaging);
     const orderedMessages = groupSuperMasterMessages(
       attachCompletedExecutionTraces(entries, completedTraces), state.activeSessionId, state.messages,
     );
@@ -14502,6 +14523,7 @@
           startedAt: Date.now(),
           ...existing,
           replyToTurnId: p.replyToTurnId || existing?.replyToTurnId || '',
+          automaticRoomSummary: (p.fromHostId === 'system' && p.phase === 'lead_summary') || Boolean(existing?.automaticRoomSummary),
         });
         const roomSess = state.sessions.find((s) => s.sessionId === targetSid);
         if (roomSess) {

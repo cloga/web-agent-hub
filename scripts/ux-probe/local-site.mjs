@@ -9,6 +9,7 @@ const root = fileURLToPath(new URL('../../web/', import.meta.url));
 const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
 const seam = `window.uxFixture = {
   state, embedState, showLogin, showApp, renderHosts, renderSessions, renderMessages, renderExecutionModes,
+  handleHubEvent, loadMessages, loadEarlierMessages,
   syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderQueueBanner,
   renderPendingAttachments, renderReplyQuoteBanner
 }; showLogin(false);`;
