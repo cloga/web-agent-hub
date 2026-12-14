@@ -553,6 +553,74 @@ function tableMock() {
     async upsertEntity(row) { rows.set(keyOf(row), { ...row, etag: String(++version) }); },
   };
 }
+test('Copilot results are no longer readable after expiry even after permissions return', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  const started = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  const { operationId } = started.jsonBody;
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 200);
+  assert.equal((await copilotAuth.finishProbe(hostRequest({ operationId, startedAt, status: 'reported_authenticated' }))).status, 200);
+  const now = Date.now, members = process.env.HUB_MEMBERS_JSON;
+  Date.now = () => Date.parse(started.jsonBody.expiresAt);
+  try {
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'family' }]);
+    assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).status, 403);
+    process.env.HUB_MEMBERS_JSON = members;
+    assert.equal((await copilotAuth.getProbe(request({}, 'owner', { operationId }))).jsonBody.status, 'expired');
+  } finally { Date.now = now; process.env.HUB_MEMBERS_JSON = members; }
+});
+
+for (const complete of [false, true]) {
+  test(`Copilot ${complete ? 'result' : 'claim'} rejects eligibility loss during committed-row readback`, async (t) => {
+    const { store } = setup(t);
+    const startedAt = new Date().toISOString();
+    await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+    const table = store.sessionsTable = tableMock();
+    store._ensureInit = async () => {};
+    const get = table.getEntity;
+    const update = table.updateEntity;
+    let replaced = false;
+    table.updateEntity = (row, mode, options) => update({ ...row, timestamp: new Date().toISOString() }, mode, options);
+    table.getEntity = async (partition, key) => {
+      const row = await get(partition, key);
+      if (row.payloadJson && !replaced) {
+        const record = JSON.parse(row.payloadJson);
+        if (record.claimed && record.state.status === (complete ? 'reported_authenticated' : 'pending')) {
+          replaced = true;
+          await store.saveAgentNode({ agentId: 'pc', enabled: false });
+        }
+      }
+      return row;
+    };
+    const started = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+    const { operationId } = started.jsonBody;
+    const claim = await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }));
+    if (complete) assert.equal(claim.status, 200);
+    const res = complete
+      ? await copilotAuth.finishProbe(hostRequest({ operationId, startedAt, status: 'reported_authenticated' }))
+      : claim;
+    assert.equal(replaced, true);
+    assert.equal(res.status, 409);
+  });
+}
+
+test('Copilot claim committed by storage at expiry is not acknowledged', async (t) => {
+  const { store } = setup(t);
+  const startedAt = new Date().toISOString();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', startedAt, copilotAuthProbe: true });
+  const table = store.sessionsTable = tableMock();
+  store._ensureInit = async () => {};
+  const update = table.updateEntity;
+  table.updateEntity = (row, mode, options) => update({
+    ...row, timestamp: JSON.parse(row.payloadJson).expiresAt,
+  }, mode, options);
+  const started = await copilotAuth.startProbe(request({}, 'owner', { hostId: 'pc' }));
+  const { operationId } = started.jsonBody;
+  assert.equal((await copilotAuth.claimProbe(hostRequest({ operationId, startedAt }))).status, 409);
+  assert.equal((await copilotAuth.finishProbe(hostRequest({ operationId, startedAt, status: 'reported_authenticated' }))).status, 409);
+});
+
 test('Copilot result committed by storage after expiry is not published', async (t) => {
   const { store } = setup(t);
   const startedAt = new Date().toISOString();

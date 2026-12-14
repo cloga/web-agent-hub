@@ -22,11 +22,11 @@ const capable = ({ node, heartbeat }) => (node?.adapterType || heartbeat.adapter
   && Number.isFinite(Date.parse(heartbeat.startedAt));
 const sameWorker = (host, record) => host.heartbeat.startedAt === record.startedAt
   && (host.node?.updatedAt ?? null) === record.nodeRevision;
-const lateResult = (record) => results.has(record.state.status)
-  && !(Date.parse(record.committedAt) < Date.parse(record.expiresAt));
+const committedInTime = (record) => Date.parse(record.committedAt) < Date.parse(record.expiresAt);
 const project = (record) => ({
   operationId: record.operationId, expiresAt: record.expiresAt,
-  status: lateResult(record) || (expired(record) && record.state.status === 'pending') ? 'expired' : record.state.status,
+  status: expired(record) || (record.claimed && (open(record) || results.has(record.state.status)) && !committedInTime(record))
+    ? 'expired' : record.state.status,
 });
 const change = (store, record, mutate) => updateAzureOperation(store, record.operationId, mutate, scope);
 const revoke = (store, record) => change(store, record, (current) =>
@@ -126,21 +126,22 @@ async function hostProbe(request, complete) {
   }
   const checkTarget = async () => {
     const host = await target(store, findMemberById(record.memberId), auth.hostId);
-    if (host && capable(host) && sameWorker(host, record)) return true;
+    if (host && capable(host) && sameWorker(host, record) && findMemberById(record.memberId)?.role === 'owner') return true;
     await revoke(store, record);
     return false;
   };
   if (!await checkTarget()) {
     return error(404, 'probe_not_found');
   }
+  if (complete && (!record.claimed || !committedInTime(record))) return error(409, 'probe_unavailable');
   const updated = await change(store, record, (current) => {
     if (!open(current) || current.claimed !== complete) return null;
     return complete ? { ...current, state: { status: body.status } } : { ...current, claimed: true };
   });
   if (!updated) return error(409, 'probe_unavailable');
-  if (!await checkTarget()) return error(409, 'probe_unavailable');
   const committed = await getAzureOperation(store, record.operationId, scope);
-  if (!committed || (complete ? !results.has(committed.state.status) || lateResult(committed) : !open(committed))) {
+  if (!committed || !await checkTarget() || !committed.claimed || !committedInTime(committed)
+    || expired(committed) || (complete ? committed.state.status !== body.status : !open(committed))) {
     return error(409, 'probe_unavailable');
   }
   return reply(200, project(committed));
