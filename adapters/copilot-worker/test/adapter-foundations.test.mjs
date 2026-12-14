@@ -408,28 +408,26 @@ test('workspace gh auth tolerates a 5-second probe and shares the result across 
   }]);
 });
 
+async function loadGitProbeWithSubprocessStub(name, execute) {
+  const originalExecFile = childProcess.execFile;
+  childProcess.execFile = (_binary, args, options, done) => {
+    Promise.resolve().then(() => execute(args[0] === '-C' ? 'git' : 'gh', args, options))
+      .then((stdout) => done(null, { stdout }), done);
+  };
+  syncBuiltinESMExports();
+  // Capture the subprocess stub in a separate module instance with the real workspace cache enabled.
+  return import(`../../shared/gitRepo.mjs?${name}`).finally(() => {
+    childProcess.execFile = originalExecFile;
+    syncBuiltinESMExports();
+  });
+}
+
 test('workspace gh auth reports transient errors as unknown and retries within seconds', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
   const dir = temporary(t);
   const otherDir = temporary(t);
   let execute;
-  const originalExecFile = childProcess.execFile;
-  childProcess.execFile = (_binary, args, options, done) => {
-    let stdout;
-    try {
-      stdout = execute(args[0] === '-C' ? 'git' : 'gh', args, options);
-    } catch (error) {
-      done(error);
-      return;
-    }
-    done(null, { stdout });
-  };
-  syncBuiltinESMExports();
-  // Capture the subprocess stub in a separate module instance with the real workspace cache enabled.
-  const cachedProbe = await import('../../shared/gitRepo.mjs?workspace-cache').finally(() => {
-    childProcess.execFile = originalExecFile;
-    syncBuiltinESMExports();
-  });
+  const cachedProbe = await loadGitProbeWithSubprocessStub('workspace-cache', (...args) => execute(...args));
   for (const failure of [
     { code: 'ETIMEDOUT' },
     { killed: true, signal: 'SIGTERM', stdout: ghLoginStatus },
@@ -457,6 +455,37 @@ test('workspace gh auth reports transient errors as unknown and retries within s
     assert.equal((await cachedProbe.inspectGitWorkspace(dir)).pushHealth, 'ok');
     assert.equal(calls, 2);
   }
+});
+
+test('workspace gh auth snapshot overlaps a direct inspection without starting a second probe', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const nativePath = temporary(t);
+  const managedPath = temporary(t);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let calls = 0;
+  const probe = await loadGitProbeWithSubprocessStub('overlapping-workspace-cache', mockGitHubHttpsWorkspace(async () => {
+    if (++calls === 1) {
+      started.resolve();
+      await release.promise;
+      throw Object.assign(new Error('probe timed out'), { code: 'ETIMEDOUT' });
+    }
+    return ghLoginStatus;
+  }));
+  const direct = probe.inspectGitWorkspace(nativePath);
+  await started.promise;
+  const heartbeat = probe.withGitHubPushAuthSnapshot(async () => {
+    const native = await probe.inspectGitWorkspace(nativePath);
+    t.mock.timers.tick(5000);
+    const managed = await probe.inspectGitWorkspace(managedPath);
+    return [native.pushHealth, managed.pushHealth];
+  });
+  release.resolve();
+  assert.equal((await direct).pushHealth, 'unknown');
+  assert.deepEqual(await heartbeat, ['unknown', 'unknown']);
+  assert.equal(calls, 1);
+  assert.equal((await probe.inspectGitWorkspace(nativePath)).pushHealth, 'ok');
+  assert.equal(calls, 2);
 });
 
 test('workspace gh auth skips non-GitHub and blocked effective push destinations', async (t) => {

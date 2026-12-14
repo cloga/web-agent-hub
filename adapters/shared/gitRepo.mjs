@@ -185,7 +185,7 @@ export function normalizeGitRepoInput(raw) {
 }
 
 const gitInspectCache = new Map(); // resolvedPath -> { ts, value }
-const gitInspectInflight = new Map(); // resolvedPath -> Promise
+const gitInspectInflight = new Map(); // resolvedPath -> Map(auth snapshot or undefined -> Promise)
 let ghAuthCache = new WeakMap(); // executor -> { expiresAt, promise }
 const ghAuthSnapshots = new AsyncLocalStorage();
 
@@ -467,18 +467,18 @@ export async function inspectGitWorkspace(dirPath, {
   }
 
   const useSharedCache = execFileSyncImpl === execFileSync && env === process.env && cacheTtlMs > 0;
+  const snapshot = ghAuthSnapshots.getStore();
   const now = Date.now();
   const cached = gitInspectCache.get(resolved);
   if (useSharedCache && cached && cached.value?.pushTransport !== 'ssh' && !cached.value?.canGitPush
     && (now - cached.ts) < cacheTtlMs) {
     return cached.value;
   }
-  if (useSharedCache && gitInspectInflight.has(resolved)) {
-    return gitInspectInflight.get(resolved);
-  }
+  const pending = gitInspectInflight.get(resolved);
+  if (useSharedCache && pending?.has(snapshot)) return pending.get(snapshot);
 
   const storeCache = (val) => {
-    if (useSharedCache && gitInspectInflight.get(resolved) === inspectTask) {
+    if (useSharedCache && gitInspectInflight.get(resolved)?.get(snapshot) === inspectTask) {
       gitInspectCache.set(resolved, { ts: Date.now(), value: val });
       if (gitInspectCache.size > 200) {
         const firstKey = gitInspectCache.keys().next().value;
@@ -655,12 +655,15 @@ export async function inspectGitWorkspace(dirPath, {
   })();
 
   if (!useSharedCache) return inspectTask;
-  gitInspectInflight.set(resolved, inspectTask);
+  const scopes = pending || new Map();
+  scopes.set(snapshot, inspectTask);
+  gitInspectInflight.set(resolved, scopes);
   try {
     return await inspectTask;
   } finally {
-    if (gitInspectInflight.get(resolved) === inspectTask) {
-      gitInspectInflight.delete(resolved);
+    if (gitInspectInflight.get(resolved)?.get(snapshot) === inspectTask) {
+      scopes.delete(snapshot);
+      if (scopes.size === 0) gitInspectInflight.delete(resolved);
     }
   }
 }
