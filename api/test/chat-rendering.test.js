@@ -237,6 +237,14 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               check(messages.querySelectorAll('.activity-trace-list li').length === 1, 'Replay must show one real call');
               check(messages.querySelector('.trace-step-text').textContent === 'read · 失败 · 120ms',
                 'The same row must retain its outcome and evidenced duration');
+              handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'queued-turn', payload: { queued: true } });
+              check(state.sessionStreams.get(sessionId).turnId === 'live', 'Queued notice must not replace the live trace');
+              state.messages.push({ messageId: 'live-prompt', turnId: 'live', role: 'user', content: 'Live prompt' });
+              handleHubEvent({ type: 'turn.done', sessionId, turnId: 'live', payload: {
+                traceRevision: 3, totalCount: 2, traceIncomplete: false,
+              } });
+              check(messages.querySelector('[data-completed-trace-turn-id="live"] .activity-trace-label')
+                ?.textContent.includes('累计 2 次'), 'Completion must recover the count after a dropped tool update');
               handleHubEvent({ type: 'turn.state', sessionId, payload: {
                 active: true, turnId: 'next-turn', traceRevision: 0, totalCount: 0, traceStartedAt: 2000,
               } });
@@ -245,13 +253,34 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               } });
               await delay(120);
               check(state.sessionStreams.get(sessionId).turnId === 'next-turn', 'Old trace replay must not replace a new turn');
-              check(!messages.querySelector('.activity-trace')?.open, 'New turn must not inherit previous trace intent');
+              check(!messages.querySelector('[data-live-single-stream] .activity-trace')?.open,
+                'New turn must not inherit previous trace intent');
               handleHubEvent({ type: 'turn.done', sessionId, turnId: 'next-turn', payload: {} });
               handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'next-turn', payload: {
                 label: 'Late finished turn', traceRevision: 1, totalCount: 1, step: started,
               } });
               check(!state.sessionStreams.has(sessionId), 'Late replay must not reopen a completed turn');
+            } else {
+              const step = { ordinal: 1, revision: 1, label: 'read', at: 1000, status: 'running' };
+              const payload = { active: true, traceRevision: 1, totalCount: 1, text: 'Room answer', tool: 'Running', tools: [step] };
+              const turnId = liveRow.dataset.liveRoomStreamTurnId;
+              for (let i = 0; i < 2; i++) handleHubEvent({ type: 'turn.state', sessionId, turnId, payload });
+              await delay(120);
+              check(liveRow.querySelectorAll('.activity-trace-list li').length === 1, 'Room reconnect must merge one row per call');
+              const failed = { ...step, revision: 2, status: 'failed', durationMs: 120 };
+              handleHubEvent({ type: 'turn.tool', sessionId, turnId, payload: {
+                traceRevision: 2, totalCount: 1, step: failed,
+              } });
+              await delay(120);
+              check(liveRow.querySelector('.trace-step-text')?.textContent === 'read · 失败 · 120ms',
+                'Room updates must settle the same row');
             }
+            state.completedExecutionTraces.clear();
+            state.messages.push({ messageId: 'persisted-trace', turnId: 'persisted-trace', role: 'assistant',
+              content: 'Persisted answer', toolCallCount: 3 });
+            renderMessages();
+            check(messages.querySelector('[data-completed-trace-turn-id="persisted-trace"] .activity-trace-label')
+              ?.textContent.includes('累计 3 次'), 'History must recover the persisted count without cached rows');
             state.loadingSession = true;
             before = window.chatRenderCount;
             handleHubEvent({ type: 'session.history', sessionId, payload: { messages: structuredClone(state.messages) } });

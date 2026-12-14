@@ -4542,6 +4542,7 @@ export class WebAgentHubBridge {
         length: finalText.length,
         attachments: outputAttachments,
         durationMs,
+        ...toolTrace,
         turnTelemetry,
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),

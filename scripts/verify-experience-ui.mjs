@@ -31,10 +31,13 @@ export async function verifyExperienceUi(evaluate, viewport) {
     state.messages = [];
     state.sessionStreams.clear();
     state.completedExecutionTraces.clear();
+    state.retiredTraceTurns.clear();
     const observedAt = Date.parse('2026-12-12T02:15:09Z');
     const row = (ordinal, label, at = observedAt) => ({ ordinal, revision: ordinal, label, at });
     const progress = (step) => ({ label: step.label, traceRevision: step.revision, totalCount: step.ordinal, step });
     for (const adapterType of ['dsh', 'copilot-cli']) {
+      const traceTurn = 'trace-test-' + adapterType;
+      const pollTurn = 'poll-first-' + adapterType;
       state.hosts[0].adapterType = adapterType;
       state.sessionStreams.clear();
       upsertSessionStream(state.activeSessionId, () => ({
@@ -44,14 +47,14 @@ export async function verifyExperienceUi(evaluate, viewport) {
         payload: progress(row(1, 'First actual tool')) });
       check(state.streamingToolTotalCount === 1 && state.streamingTools.length === 1, 'waiting status is not a step');
       for (let i = 0; i < 95; i++) handleHubEvent({
-        type: 'turn.tool', sessionId: state.activeSessionId, turnId: 'trace-test',
+        type: 'turn.tool', sessionId: state.activeSessionId, turnId: traceTurn,
         payload: progress(row(i + 1, 'Tool ' + i + ' ' + 'long-path/'.repeat(20))),
       });
       check(state.streamingTools.length === 80 && state.streamingToolTotalCount === 95, '80 retained / 95 cumulative');
       check(state.streamingTools[0].at === observedAt, 'evidenced timestamp recorded');
       state.sessionStreams.delete(state.activeSessionId);
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {
-        active: true, turnId: 'trace-test', traceRevision: 95, tools: state.streamingTools.slice(-8), totalCount: 95,
+        active: true, turnId: traceTurn, traceRevision: 95, tools: state.streamingTools.slice(-8), totalCount: 95,
       } });
       check(state.streamingTools.length === 80, 'reload and short reconnect retain persisted history');
       check(state.streamingTools[0].at === observedAt && state.streamingTools.at(-1).at === observedAt,
@@ -61,7 +64,7 @@ export async function verifyExperienceUi(evaluate, viewport) {
       check(trace && trace.querySelectorAll('li').length === 80, 'all retained steps rendered');
       check(trace.title.includes('95') && trace.querySelector('summary').textContent.includes('95'), 'server count in summary and title');
       trace.open = true;
-      handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: 'trace-test',
+      handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: traceTurn,
         payload: progress(row(96, 'Final step')) });
       updateLiveSingleStreamRowInPlace();
       check(trace.title.includes('96') && trace.querySelector('summary').textContent.includes('96'), 'in-place cumulative count');
@@ -70,7 +73,7 @@ export async function verifyExperienceUi(evaluate, viewport) {
       check(list.firstElementChild.querySelector('.trace-step-text').textContent === 'Final step', 'latest text first');
       list.scrollTop = list.scrollHeight;
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {
-        active: true, turnId: 'trace-test', traceRevision: 999, totalCount: 999,
+        active: true, turnId: traceTurn, traceRevision: 999, totalCount: 999,
         tools: Array.from({ length: 80 }, (_, i) => row(i + 920, 'long-path/'.repeat(20))),
       } });
       updateLiveSingleStreamRowInPlace();
@@ -153,9 +156,11 @@ export async function verifyExperienceUi(evaluate, viewport) {
         const messages = state.messages.slice();
         return { ok: true, json: async () => ({ messages }) };
       };
-      state.messages = [{ role: 'user', turnId: 'trace-test', content: 'Trace regression' },
-        { role: 'assistant', turnId: 'trace-test', content: 'Completed answer' }];
-      handleHubEvent({ type: 'turn.done', sessionId: state.activeSessionId, turnId: 'trace-test', payload: {} });
+      state.messages = [{ role: 'user', turnId: traceTurn, content: 'Trace regression' },
+        { role: 'assistant', turnId: traceTurn, content: 'Completed answer', toolCallCount: 999 }];
+      handleHubEvent({ type: 'turn.done', sessionId: state.activeSessionId, turnId: traceTurn, payload: {
+        traceRevision: 999, totalCount: 999, traceIncomplete: false,
+      } });
       await loadMessages(state.activeSessionId, { isPoll: true });
       const completed = document.querySelector('[data-completed-trace-turn-id] details');
       check(completed && !completed.querySelector('.is-live'), 'completion retains observed trace without running timer');
@@ -165,7 +170,7 @@ export async function verifyExperienceUi(evaluate, viewport) {
       check(completedList.firstElementChild.value === 999 && completedList.lastElementChild.value === 920,
         'completed rerender preserves descending absolute numbers');
       check(completedList.closest('details').open, 'completed expansion survives rerender');
-      handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: 'trace-test',
+      handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: traceTurn,
         payload: progress(row(999, 'Replayed tool')) });
       check(!state.sessionStreams.has(state.activeSessionId), 'late progress cannot reopen the completed turn');
       state.messages = [];
@@ -200,22 +205,22 @@ export async function verifyExperienceUi(evaluate, viewport) {
           check(!newList.querySelector('.trace-step-time'), 'legacy-only traces have no time column');
         }
       }
-      state.messages = [{ role: 'user', turnId: 'poll-first', content: 'Polling completion regression' },
-        { role: 'assistant', turnId: 'poll-first', content: 'Polled final answer' }];
-      upsertSessionStream(state.activeSessionId, () => ({ turnId: 'poll-first', totalCount: 12,
+      state.messages = [{ role: 'user', turnId: pollTurn, content: 'Polling completion regression' },
+        { role: 'assistant', turnId: pollTurn, content: 'Polled final answer' }];
+      upsertSessionStream(state.activeSessionId, () => ({ turnId: pollTurn, totalCount: 12,
         tools: Array.from({ length: 12 }, (_, i) => 'Step ' + (i + 1)) }));
       renderMessages();
       await loadMessages(state.activeSessionId, { isPoll: true });
       check(!state.streamingTurnId, 'polling recognizes completion before done event');
-      let polledList = document.querySelector('[data-completed-trace-turn-id="poll-first"] ol');
+      let polledList = document.querySelector('[data-completed-trace-turn-id="' + pollTurn + '"] ol');
       check(polledList && polledList.firstElementChild.value === 12 && polledList.lastElementChild.value === 1,
         'poll-first completion retains descending trace');
-      handleHubEvent({ type: 'turn.done', sessionId: state.activeSessionId, turnId: 'poll-first', payload: {} });
+      handleHubEvent({ type: 'turn.done', sessionId: state.activeSessionId, turnId: pollTurn, payload: {} });
       await loadMessages(state.activeSessionId, { isPoll: true });
-      polledList = document.querySelector('[data-completed-trace-turn-id="poll-first"] ol');
+      polledList = document.querySelector('[data-completed-trace-turn-id="' + pollTurn + '"] ol');
       check(polledList && polledList.firstElementChild.querySelector('.trace-step-text').textContent === 'Step 12',
         'late done event does not remove completed trace');
-      check(document.querySelector('[data-turn-id="poll-first"].assistant').nextElementSibling
+      check(document.querySelector('[data-turn-id="' + pollTurn + '"].assistant').nextElementSibling
         === polledList.closest('.msg-row'), 'completed trace follows its owning final answer');
       state.messages = [];
       state.completedExecutionTraces.clear();

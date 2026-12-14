@@ -133,8 +133,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
     published.push({ sessionId, type, turnId, payload });
   };
 
-  const abortController = new AbortController();
-  await bridge._executeTurn({
+  await bridge._runTurn({
     sessionId: 'sm-1',
     turnId: 't-1',
     payload: {
@@ -145,7 +144,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
       sourceMessageId: 'u-1',
       member: { memberId: 'm1', role: 'owner', workspaceKey: 'owner' },
     },
-  }, { startedAt: Date.now(), text: '', steeredTurnIds: [] }, abortController);
+  });
 
   assert.equal(dispatchedWorkOrderBody.reasoningEffort, 'high');
   assert.equal(persisted.length, 1);
@@ -163,5 +162,6 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
 
   const doneEvt = published.find((e) => e.type === 'turn.done');
   assert.ok(doneEvt?.payload?.turnTelemetry, 'turn.done must include turnTelemetry');
+  assert.equal(doneEvt.payload.totalCount, persisted[0].toolCallCount);
   assert.equal(doneEvt.payload.turnTelemetry.delegatedMaxEffort, 'xhigh');
 });

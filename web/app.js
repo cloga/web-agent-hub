@@ -210,9 +210,18 @@
   }
 
   function attachCompletedExecutionTraces(orderedMessages, completedTraces) {
-    if (!Array.isArray(completedTraces) || !completedTraces.length) return orderedMessages;
+    const traces = new Map(completedTraces.map((trace) => [trace.turnId, trace]));
+    for (const msg of orderedMessages) {
+      if (msg?.role !== 'assistant' || !msg.turnId || !Number.isSafeInteger(msg.toolCallCount) || msg.toolCallCount <= 0) continue;
+      const trace = traces.get(msg.turnId);
+      traces.set(msg.turnId, {
+        ...trace, turnId: msg.turnId, tools: trace?.tools || [], totalCount: msg.toolCallCount,
+        traceRevision: trace?.traceRevision ?? 0, traceIncomplete: false,
+      });
+    }
+    if (!traces.size) return orderedMessages;
     const out = orderedMessages.slice();
-    for (const trace of completedTraces) {
+    for (const trace of traces.values()) {
       if (!trace || !trace.turnId) continue;
       const steered = Array.isArray(trace.steeredTurnIds) ? trace.steeredTurnIds : [];
       const anchor = out.findLastIndex((message) => message
@@ -8066,6 +8075,20 @@
       }
     }
 
+    if (entry.tools?.length) {
+      const trace = row.querySelector('.activity-trace');
+      if (trace) {
+        const title = executionTraceTitle(entry);
+        trace.title = title;
+        trace.querySelector('.activity-trace-label').textContent = title;
+        renderExecutionTraceList(trace.querySelector('.activity-trace-list'), entry);
+      } else {
+        const next = createExecutionTrace(entry);
+        statusWrap.after(next);
+        restoreMessageDetails(row, row.dataset.renderKey);
+      }
+    }
+
     let bubble = row.querySelector('[data-live-stream-bubble="1"]');
     if (entry.text) {
       if (bubble && hasActiveSelectionInMessages(bubble)) {
@@ -10023,6 +10046,7 @@
         statusWrap.appendChild(createLiveTurnTimerEl(rs.startedAt));
       }
       row.appendChild(statusWrap);
+      if (rs.tools?.length) row.appendChild(createExecutionTrace(rs));
       if (rs.text) {
         const actions = document.createElement('div');
         actions.className = 'msg-actions';
@@ -10178,9 +10202,7 @@
       }
     }
 
-    if (!inRoomRender && completedTraces.length) {
-      orderedMessages = attachCompletedExecutionTraces(orderedMessages, completedTraces);
-    }
+    orderedMessages = attachCompletedExecutionTraces(orderedMessages, completedTraces);
 
     // Group orderedMessages into per-turn bundles so every user prompt and the
     // last reply of each turn can offer a 1-click "复制本轮" troubleshooting copy.
@@ -13703,7 +13725,7 @@
         displayName: (meta && meta.displayName) || (info && info.displayName) || pid || 'Agent',
         adapterType: (meta && meta.adapterType) || (info && info.adapterType) || 'dsh',
         sameHostShared: Boolean(meta && meta.sameHostShared),
-        queued: false, text: '', tool: '正在思考…', startedAt: Date.now(),
+        queued: false, text: '', tools: [], tool: '正在思考…', startedAt: Date.now(),
       };
       state.roomStreams.set(key, entry);
     }
@@ -13719,6 +13741,10 @@
       const rs = ensureRoomStream(targetSid, roomSession, turnId, env.hostId, p.participantId);
       rs.queued = false;
       Object.assign(rs, mergeStreamText(rs, p, env.type === 'turn.state'));
+      if (env.type === 'turn.state') {
+        rs.tool = p.tool || rs.tool;
+        Object.assign(rs, restoreExecutionTrace({ ...rs, tools: rs.tools || [] }, p));
+      }
       if (isActive) {
         setSessionSyncing(false);
         if (!existed) renderStreamingControls();
@@ -13774,24 +13800,35 @@
     }
   }
 
-  function clearSessionStream(sessionId, { preserveTrace = false, expectedTurnId = '' } = {}) {
+  function rememberCompletedTrace(sessionId, turnId, stream, terminal) {
+    if (!turnId) return;
+    const key = JSON.stringify([sessionId, turnId]);
+    const previous = state.completedExecutionTraces.get(key);
+    const source = { tools: [], ...(stream || previous) };
+    const trace = terminal ? restoreExecutionTrace(source, terminal) : source;
+    if (trace.tools.length <= (trace.traceRevision === undefined ? 1 : 0) && !trace.totalCount) return;
+    state.completedExecutionTraces.set(key, {
+      sessionId, turnId,
+      tools: trace.tools.map((step) => step?.status === 'running' ? { ...step, status: 'unknown' } : step),
+      totalCount: traceCount(trace),
+      traceRevision: trace.traceRevision,
+      traceIncomplete: trace.traceIncomplete || !(terminal || (previous && !previous.traceIncomplete)),
+      steeredTurnIds: (source.steeredTurnIds || []).slice(),
+    });
+    if (state.completedExecutionTraces.size > EXECUTION_TRACE_LIMIT) {
+      state.completedExecutionTraces.delete(state.completedExecutionTraces.keys().next().value);
+    }
+  }
+
+  function clearSessionStream(sessionId, { preserveTrace = false, expectedTurnId = '', terminal = null } = {}) {
     if (!sessionId) return;
     const stream = state.sessionStreams.get(sessionId);
     retireTraceTurn(sessionId, expectedTurnId || stream?.turnId);
-    if (expectedTurnId && stream && stream.turnId !== expectedTurnId) return;
-    if (preserveTrace && stream && stream.turnId && stream.tools.length > (stream.traceRevision === undefined ? 1 : 0)) {
-      const key = JSON.stringify([sessionId, stream.turnId]);
-      state.completedExecutionTraces.set(key, {
-        sessionId, turnId: stream.turnId,
-        tools: stream.tools.map((step) => step?.status === 'running' ? { ...step, status: 'unknown' } : step),
-        totalCount: traceCount(stream),
-        traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete,
-        steeredTurnIds: (stream.steeredTurnIds || []).slice(),
-      });
-      if (state.completedExecutionTraces.size > EXECUTION_TRACE_LIMIT) {
-        state.completedExecutionTraces.delete(state.completedExecutionTraces.keys().next().value);
-      }
+    const turnId = expectedTurnId || stream?.turnId;
+    if (preserveTrace) {
+      rememberCompletedTrace(sessionId, turnId, stream?.turnId === turnId ? stream : null, terminal);
     }
+    if (expectedTurnId && stream && stream.turnId !== expectedTurnId) return;
     state.sessionStreams.delete(sessionId);
     persistExecutionTraceSnapshot(sessionId, null);
     if (sessionId === state.activeSessionId) {
@@ -13852,6 +13889,27 @@
     const roomSession = state.sessions.find((s) => s.sessionId === targetSid);
     if ((env.type === 'turn.delta' || (env.type === 'turn.state' && env.payload?.active))
       && handleRoomStreamText(env, targetSid, roomSession, isActive)) return;
+    if (env.type === 'turn.tool') {
+      const p = env.payload || {};
+      if (isRoomSession(roomSession)) {
+        const key = env.turnId || `room_${p.participantId || env.hostId || 'agent'}`;
+        const existed = state.roomStreams.has(key);
+        const rs = ensureRoomStream(targetSid, roomSession, env.turnId, env.hostId, p.participantId);
+        if (p.queued && existed && Number.isSafeInteger(rs.traceRevision)) return;
+        rs.queued = Boolean(p.queued);
+        rs.tool = String(p.label || '正在处理…');
+        Object.assign(rs, appendExecutionStep({ ...rs, tools: rs.tools || [] }, rs.tool, p));
+        if (isActive) {
+          setSessionSyncing(false);
+          if (!existed) renderStreamingControls();
+          scheduleLiveStreamRender({ isRoom: true, turnId: key });
+        } else if (!existed) renderSessions();
+        return;
+      }
+      if (p.queued) return;
+    }
+    const terminalTrace = env.type === 'turn.done' && Number.isSafeInteger(env.payload?.traceRevision)
+      ? env.payload : null;
     if (!isActive) {
       // Keep background session streaming, unread, and attention states alive so the sidebar reflects them immediately.
       let sidebarDirty = false;
@@ -13900,7 +13958,12 @@
           sidebarDirty = true;
         }
       } else if (env.type === 'turn.done') {
-        clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId });
+        if (isRoomSession(roomSession)) {
+          retireTraceTurn(targetSid, env.turnId);
+          rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), terminalTrace);
+        } else {
+          clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId, terminal: terminalTrace });
+        }
         removeRoomStream(targetSid, env.turnId, env.hostId);
         if (targetSid) {
           state.sessionAttention.delete(targetSid);
@@ -14215,31 +14278,20 @@
       scheduleLiveStreamRender({ isRoom: false });
     } else if (env.type === 'turn.tool') {
       setSessionSyncing(false);
-      const label = String((env.payload && env.payload.label) || '正在处理…');
-      if (activeIsRoom) {
-        const pid = (env.payload && env.payload.participantId) || env.hostId || '';
-        const key = env.turnId || `room_${pid || 'agent'}`;
-        const existed = state.roomStreams.has(key);
-        const rs = ensureRoomStream(targetSid, roomSession, env.turnId, env.hostId, env.payload && env.payload.participantId);
-        rs.queued = Boolean(env.payload && env.payload.queued);
-        rs.tool = label;
-        if (!existed) renderStreamingControls();
-        scheduleLiveStreamRender({ isRoom: true, turnId: key });
-      } else {
-        const hadStream = Boolean(state.streamingTurnId);
-        const steeredTurnId = String((env.payload && env.payload.steeredTurnId) || '').trim();
-        upsertSessionStream(targetSid, (s) => {
-          const steeredTurnIds = Array.isArray(s.steeredTurnIds) ? s.steeredTurnIds.slice() : [];
-          if (steeredTurnId && !steeredTurnIds.includes(steeredTurnId)) {
-            steeredTurnIds.push(steeredTurnId);
-          }
-          return { ...s, turnId: env.turnId || s.turnId || 'active', tool: label,
-            ...appendExecutionStep(s, label, { ...env.payload,
-              ts: executionStepAt(env.payload?.ts) ?? env.ts }), steeredTurnIds };
-        }, env.turnId);
-        if (!hadStream) renderStreamingControls();
-        scheduleLiveStreamRender({ isRoom: false });
-      }
+      const p = env.payload || {};
+      const label = String(p.label || '正在处理…');
+      const hadStream = Boolean(state.streamingTurnId);
+      const steeredTurnId = String(p.steeredTurnId || '').trim();
+      upsertSessionStream(targetSid, (s) => {
+        const steeredTurnIds = Array.isArray(s.steeredTurnIds) ? s.steeredTurnIds.slice() : [];
+        if (steeredTurnId && !steeredTurnIds.includes(steeredTurnId)) {
+          steeredTurnIds.push(steeredTurnId);
+        }
+        return { ...s, turnId: env.turnId || s.turnId || 'active', tool: label,
+          ...appendExecutionStep(s, label, p), steeredTurnIds };
+      }, env.turnId);
+      if (!hadStream) renderStreamingControls();
+      scheduleLiveStreamRender({ isRoom: false });
     } else if (env.type === 'turn.approval_request') {
       const reqHostId = env.hostId || state.selectedHostId;
       const reqHost = getHostInfo(reqHostId);
@@ -14269,9 +14321,10 @@
       setSessionSyncing(false);
       if (activeIsRoom) {
         retireTraceTurn(targetSid, env.turnId);
+        rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), terminalTrace);
         removeRoomStream(targetSid, env.turnId, env.hostId);
       } else {
-        clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId });
+        clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId, terminal: terminalTrace });
       }
       if (targetSid) state.sessionAttention.delete(targetSid);
       state.pendingApproval = null;
