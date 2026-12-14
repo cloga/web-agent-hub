@@ -14887,10 +14887,12 @@
     }).reverse();
   }
 
-  function mergeVisibleMessages(incoming) {
+  function mergeVisibleMessages(incoming, { latestPage = false } = {}) {
     const paging = state.messagePaging;
     if (!paging.viewingOlder) {
-      incoming = mergePendingSuperMasterRuns(paging, incoming);
+      incoming = latestPage
+        ? mergePendingSuperMasterRuns(paging, incoming, incoming[0], null, !paging.hasMore)
+        : mergePendingSuperMasterRuns(paging, incoming);
       return mergePagedMessages(state.messages, incoming);
     }
     const ids = new Set(state.messages.map((message) => message.messageId).filter(Boolean));
@@ -14914,7 +14916,8 @@
         return false;
       }
       const time = getMessageTimestampMs(message);
-      if (!lastMessage || !message._provisionalCollab || (!reachedStart && (!firstTime || time < firstTime)) || time > lastTime) return true;
+      if ((!firstMessage && !lastMessage && !reachedStart) || !message._provisionalCollab
+          || (!reachedStart && (!firstTime || time < firstTime)) || time > lastTime) return true;
       // A page range can make a receipt visible without proving its adjacency.
       pending.push({ ...message, _provisionalCollab: message.createdAt, _unplacedCollab: true });
       return false;
@@ -14937,7 +14940,10 @@
       const anchor = Array.from(els.messages.children).find((row) => row.dataset.renderKey?.includes(':message:')
         && row.getBoundingClientRect().bottom > top);
       const anchorBatch = anchor?.firstElementChild?.open && Array.from(anchor.querySelectorAll('.sm-collab-body[data-run-id]'))
-        .find((batch) => batch.getBoundingClientRect().bottom > top);
+        .find((batch) => {
+          const bounds = batch.getBoundingClientRect();
+          return bounds.top <= top && bounds.bottom > top;
+        });
       const offset = (anchorBatch || anchor)?.getBoundingClientRect().top;
       const previousTop = els.messages.scrollTop;
       const previousHeight = els.messages.scrollHeight;
@@ -14950,7 +14956,8 @@
       paging.loading = false;
       state.autoScrollPinned = false;
       renderMessages();
-      const restored = anchor && Array.from(els.messages.children).find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
+      const restored = anchor?.isConnected ? anchor : anchor && Array.from(els.messages.children)
+        .find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
       const restoredBatch = anchorBatch && Array.from(els.messages.querySelectorAll('.sm-collab-body[data-run-id]'))
         .find((batch) => batch.dataset.runId === anchorBatch.dataset.runId && batch.parentElement.open);
       const target = restoredBatch || (anchorBatch ? null : restored);
@@ -15036,7 +15043,7 @@
       paging.hasMore = Boolean(data.hasMore);
       paging.nextBeforeCursor = data.nextBeforeCursor;
     }
-    state.messages = mergeVisibleMessages(incoming);
+    state.messages = mergeVisibleMessages(incoming, { latestPage: true });
     boundMessageWindow();
     if (data.session) {
       if (state.member?.role === 'owner' && data.session.githubAuthStatuses?.length) getGithubAuth().restoreSession(data.session);

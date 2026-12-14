@@ -81,21 +81,31 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
         results: [...second.superMasterRun.results, { hostId: 'other-node', status: 'ok', answer: 'Another node' }] });
       const answerFocus = document.activeElement.matches('.sm-source-quote a[href]')
         && document.activeElement.getAttribute('href') === answerLink.getAttribute('href');
+      const tail = Array.from({ length: 20 }, (_, i) => ({
+        role: 'assistant', messageId: 'tail-' + i, seq: 5 + i, content: 'Later message ' + i,
+      }));
+      state.messages.push(...tail);
       state.messagePaging.hasMore = true;
       state.messagePaging.nextBeforeCursor = first.messageId;
+      app.renderMessages();
+      const pane = document.getElementById('messages');
+      summary.focus({ preventScroll: true });
+      pane.scrollTop += summary.getBoundingClientRect().top - pane.getBoundingClientRect().top + 5;
+      const summaryOffset = () => summary.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+      const before = summaryOffset();
       const restore = app.setSuperMasterTestHooks({ api: async () => ({ messages: [
         { messageId: 'other-turn', role: 'user', turnId: 'previous', seq: 1, content: 'Earlier message' },
         { ...second, seq: 2, messageId: 'smrun_earlier', superMasterRun: { ...second.superMasterRun, runId: 'earlier' } },
         first,
       ] }) });
       try {
-        summary.focus();
         const currentSecondBatch = card.querySelector('[data-run-id="second"]');
         await app.loadEarlierMessages();
         const page = { open: card.open, same: card === document.querySelector('.sm-collab-card'),
           focus: document.activeElement === summary, batches: card.querySelectorAll('.sm-collab-body').length,
           sameBatch: currentSecondBatch === card.querySelector('[data-run-id="second"]'),
-          fresh: card.textContent.includes('Late reply'), messages: state.messages.length };
+          anchored: before < 0 && before >= -6 && Math.abs(summaryOffset() - before) <= 1,
+          fresh: card.textContent.includes('Late reply'), messages: state.messages.length - tail.length };
         const lastLink = card.querySelector('[data-run-id="second"] .sm-jump-btn');
         lastLink.focus();
         state.messagePaging.viewingOlder = false;
@@ -116,7 +126,7 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
         restore();
       }
     })()`);
-    assert.deepEqual(updated, { late: true, answerFocus: true, page: { open: true, same: true, focus: true, batches: 3, sameBatch: true, fresh: true, messages: 4 },
+    assert.deepEqual(updated, { late: true, answerFocus: true, page: { open: true, same: true, focus: true, batches: 3, sameBatch: true, anchored: true, fresh: true, messages: 4 },
       split: true, merged: true });
     assert.equal(await evaluate(`(() => {
       const card = document.querySelector('.sm-collab-card');

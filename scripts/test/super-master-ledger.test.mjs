@@ -384,6 +384,33 @@ test('window trimming retains the freshest run for a later page', () => {
   }
 });
 
+test('returning to the latest page restores unpublished runs without claiming adjacency', () => {
+  const { context: c } = fixture();
+  load(c, 'mergePendingSuperMasterRuns', 'mergeVisibleMessages', 'mergePagedMessages', 'mergeSuperMasterRunMessage',
+    'preferSuperMasterRun', 'isSameMessage', 'getMessageTimestampMs');
+  const message = (id, time) => ({ messageId: id, role: 'assistant', createdAt: `2026-01-01T${time}:00Z` });
+  const receipt = (id, time) => ({
+    ...message(`smrun_${id}`, time), role: 'system', _provisionalCollab: `2026-01-01T${time}:00Z`,
+    superMasterRun: { runId: id, status: 'running', turnId: 'turn' },
+  });
+  const earlier = receipt('outside', '00:00');
+  const between = receipt('between', '01:30');
+  const after = receipt('after', '03:00');
+  c.state.messages = [];
+  c.state.messagePaging = { pendingRuns: [earlier, between, after], hasMore: true };
+  const incoming = [message('first', '01:00'), message('last', '02:00')];
+  const latest = c.mergeVisibleMessages(incoming, { latestPage: true });
+  assert.equal(latest.map((item) => item.messageId).join(','), 'first,smrun_between,last,smrun_after');
+  assert.ok(latest[1]._unplacedCollab && latest[3]._unplacedCollab);
+  assert.equal(c.state.messagePaging.pendingRuns.length, 1);
+  assert.equal(c.state.messagePaging.pendingRuns[0], earlier);
+  c.state.messages = latest;
+  const { _provisionalCollab, ...stored } = between;
+  const refreshed = c.mergeVisibleMessages([{ ...stored, seq: 2 }], { latestPage: true });
+  assert.equal(refreshed.filter((item) => item.messageId === stored.messageId).length, 1);
+  assert.equal(refreshed.find((item) => item.messageId === stored.messageId)._unplacedCollab, undefined);
+});
+
 test('a newly published receipt stays after intervening messages despite its earlier start time', () => {
   const { context: c } = fixture();
   load(c, 'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'mergePagedMessages', 'getMessageTimestampMs', 'isSameMessage');
