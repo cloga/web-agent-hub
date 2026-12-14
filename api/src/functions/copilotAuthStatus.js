@@ -17,6 +17,7 @@ const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-s
 const error = (status, code) => reply(status, { error: code });
 const expired = (record) => Date.parse(record.expiresAt) <= Date.now();
 const open = (record) => !expired(record) && record.state.status === 'pending';
+const online = ({ heartbeat }) => Date.now() - Date.parse(heartbeat.lastSeenAt) <= 90000;
 const capable = ({ node, heartbeat }) => (node?.adapterType || heartbeat.adapterType) === 'copilot-cli'
   && heartbeat.adapterType === 'copilot-cli' && heartbeat.copilotAuthProbe === true
   && Number.isFinite(Date.parse(heartbeat.startedAt));
@@ -64,7 +65,7 @@ async function startProbe(request) {
   const store = getStore(), hostId = request.params?.hostId;
   const host = await target(store, member, hostId);
   if (!host) return error(404, 'host_unavailable');
-  if (!(Date.now() - Date.parse(host.heartbeat.lastSeenAt) <= 90000)) return error(409, 'host_offline');
+  if (!online(host)) return error(409, 'host_offline');
   if (!capable(host)) return error(409, 'unsupported');
   const record = {
     hostId, memberId: member.memberId, profileId: 'worker',
@@ -104,6 +105,11 @@ async function ownerProbe(request, cancel) {
   }
   if (!owned) return error(404, 'probe_not_found');
   const host = await target(store, member, record.hostId);
+  const currentMember = authenticateMemberRequest(request);
+  if (currentMember?.memberId !== record.memberId || currentMember?.role !== 'owner') {
+    await revoke(store, record);
+    return error(currentMember ? 403 : 401, currentMember ? 'Forbidden' : 'Unauthorized');
+  }
   if (!host || !sameWorker(host, record) || !capable(host)) {
     await revoke(store, record);
     return error(404, 'probe_not_found');
@@ -126,7 +132,8 @@ async function hostProbe(request, complete) {
   }
   const checkTarget = async () => {
     const host = await target(store, findMemberById(record.memberId), auth.hostId);
-    if (host && capable(host) && sameWorker(host, record) && findMemberById(record.memberId)?.role === 'owner') return true;
+    if (host && online(host) && capable(host) && sameWorker(host, record)
+      && findMemberById(record.memberId)?.role === 'owner') return true;
     await revoke(store, record);
     return false;
   };
