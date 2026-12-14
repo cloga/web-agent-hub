@@ -16,6 +16,7 @@ Windows 11 build 26300, Core Ultra 7 165H, Node 26.13.0 and Chromium 145.0.7632.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `d84a948` | >3s | 30/30 | 2 (at cutoff) | 10 / 20,200 (at cutoff) | 296,484 (at cutoff) |
 | `9a03b4d` | >3s | 6/30 censored, one additional measured at 3.324s | 1 | 5 / 10,100 | 118,009 |
+| `0e1133a` | 1.352s | 0/30 | 1 | 5 / 10,100 | 118,009 |
 
 ## Azure storage acceptance not yet covered
 
@@ -23,6 +24,8 @@ Windows 11 build 26300, Core Ultra 7 165H, Node 26.13.0 and Chromium 145.0.7632.
 2. [Query timeout and pagination](https://learn.microsoft.com/en-us/rest/api/storageservices/query-timeout-and-pagination): an empty service page can carry a continuation token. The installed Azure SDK follows tokens rather than page length. Storage tests must exercise an empty intermediate page, exclusive composite ordering through ties, and writes between pages.
 3. [Entity group transactions](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions): atomic updates to canonical and index rows must stay in the same table and partition. Do not trust an index without an explicit completeness boundary; test missing, stale, and interrupted index writes before using it to serve counts or history.
 
-Do not substitute per-viewer cached totals for current ACLs or allow a hidden successor to archive a visible predecessor. Do not backfill an entire partition on an interactive request. The Azure work-order range, message range, legacy-index recovery, and storage query budgets require separate verification against a local isolated Table service.
+Do not substitute per-viewer cached totals for current ACLs or allow a hidden successor to archive a visible predecessor. Do not backfill an entire partition on an interactive request.
+
+Message-page hydration now uses one primary-key interval (plus Table service continuations) and zero Table entity point reads, as enforced by `api/test/message-pagination.test.js`. This is a request-shape check through a Table double, not a live service measurement. Selecting message metadata by `seq` or cursor ID still needs a legacy scan; the hydration interval can be wide when explicit sequence order diverges from creation order. Work-order paging and legacy `listMessages` still need storage changes. An unchanged authorized ledger snapshot retains previously loaded pages and their cursor while applying fresh server counts.
 
 Per-room ordered summaries alone cannot maintain exact decision counts: an ACL change or newly visible successor in a different room can reclassify existing failures. Persisting such projections would need a bounded migration, a completeness fence, and an explicit invalidation/write budget. Message keys currently sort by creation time, not explicit sequence; cursor and order-key lookups must be migrated together instead of assuming they are interchangeable.

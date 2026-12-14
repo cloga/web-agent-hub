@@ -8505,9 +8505,15 @@
           if (pausedForBulk()) return;
         }
         const generatedAt = data.generatedAt || requestStartedAt;
+        const keepHistory = !more && previous?.bucket === data.bucket && previous.snapshotKey === data.snapshotKey;
         const byId = new Map(more ? smPanelState.activeWorkOrders.map((order) => [order.workOrderId, order]) : []);
         for (const order of data.workOrders.concat(data.activeWorkOrders || [], data.focusedWorkOrder || [])) {
           byId.set(order.workOrderId, mergeWorkOrderSnapshot(findCachedWorkOrderById(order.workOrderId), order));
+        }
+        if (keepHistory) {
+          for (const order of smPanelState.activeWorkOrders) {
+            if (previous.pageIds.has(order.workOrderId) && !byId.has(order.workOrderId)) byId.set(order.workOrderId, order);
+          }
         }
         // A realtime order created during this request may not be present in its snapshot.
         for (const list of state.roomWorkOrders.values()) {
@@ -8519,7 +8525,7 @@
           }
         }
         smPanelState.ledgerCounts = data.counts;
-        smPanelState.ledgerPage = {
+        smPanelState.ledgerPage = keepHistory ? previous : {
           bucket: data.bucket, hasMore: data.hasMore,
           nextOffset: data.offset + data.workOrders.length, snapshotKey: data.snapshotKey,
           pageIds: new Set([...(more ? previous.pageIds : []), ...data.workOrders.map((order) => order.workOrderId)]),

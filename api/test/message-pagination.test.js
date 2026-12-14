@@ -32,12 +32,16 @@ async function stores() {
       async *listEntities({ queryOptions }) {
         queries.push(queryOptions);
         const { filter, select } = queryOptions;
-        const ge = filter.match(/seq ge (\d+)/), lt = filter.match(/seq lt (\d+)/);
+        const ge = filter.match(/seq ge (\d+)/), lt = filter.match(/seq lt (\d+)/), le = filter.match(/seq le (\d+)/);
         const id = filter.match(/messageId eq '([^']+)'/);
+        const lower = filter.match(/RowKey ge '([^']+)'/), upper = filter.match(/RowKey le '([^']+)'/);
         for (const row of rows.values()) {
           if (ge && !(row.seq >= Number(ge[1]))) continue;
           if (lt && !(row.seq < Number(lt[1]))) continue;
+          if (le && !(row.seq <= Number(le[1]))) continue;
           if (id && row.messageId !== id[1]) continue;
+          if (lower && row.rowKey < lower[1]) continue;
+          if (upper && row.rowKey > upper[1]) continue;
           yield select ? Object.fromEntries(select.map((key) => [key, row[key]])) : structuredClone(row);
         }
       },
@@ -72,22 +76,23 @@ test('memory and Azure pages traverse tail windows exactly once with gaps, exclu
     assert.deepEqual((await store.listMessagePage('page', { before: 'm1' })).messages, []);
     assert.equal(await store.listMessagePage('page', { before: 'missing' }), null);
   }
-  assert.ok(fixture.queries.every((query) => query.select && !query.select.includes('payloadJson')));
+  assert.ok(fixture.queries.every((query) => query.select || /RowKey ge .* and RowKey le /.test(query.filter)));
   assert.ok(fixture.queries.some((query) => /seq ge/.test(query.filter)));
 });
 
-test('Azure hydrates only returned payloads and counts legacy sessions once using projected metadata', async () => {
+test('Azure hydrates a sequence page without message point reads and counts legacy sessions once', async () => {
   const { azure, queries, reads, azureSession } = await stores();
   await azureSession.updateSession('page', { messageCount: undefined });
   queries.length = 0; reads.length = 0;
   const tail = await azure.listMessagePage('page', { limit: 60 });
   assert.equal(tail.totalCount, 251);
-  assert.equal(reads.length, 60);
-  assert.equal(queries.filter((q) => !q.filter.includes('seq ')).length, 1);
+  assert.equal(reads.length, 0);
+  assert.equal(queries.filter((q) => q.select && !q.filter.includes('seq ')).length, 1);
+  assert.equal(queries.filter((q) => /RowKey ge .* and RowKey le /.test(q.filter)).length, 1);
   queries.length = 0; reads.length = 0;
   await azure.listMessagePage('page', { limit: 60 });
-  assert.equal(reads.length, 60);
-  assert.ok(queries.every((q) => q.filter.includes('seq ')), 'do not repeat full metadata scans');
+  assert.equal(reads.length, 0);
+  assert.ok(queries.every((q) => q.filter.includes('seq ') || q.filter.includes('RowKey ge')), 'do not repeat full metadata scans');
 });
 
 test('message API validates pagination, preserves legacy shape and enforces the same ACL for history pages', async (t) => {

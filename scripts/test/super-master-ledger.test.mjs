@@ -466,6 +466,25 @@ test('ledger appends pages only on request without fetching directory or policy'
   ]);
 });
 
+test('a refresh with the same snapshot preserves loaded history and reconciles counts', async () => {
+  const { context: c } = fixture();
+  const last = { ...latest, workOrderId: 'last' };
+  const pages = [
+    page([old], { total: 3, hasMore: true }),
+    page([last], { offset: 1, total: 3, hasMore: true }),
+    page([old], { total: 3, hasMore: true, counts: {
+      needsDecision: 3, inFlight: 2, completedDigest: 0, total: 5,
+    } }),
+  ];
+  c.api = async () => pages.shift();
+  await c.loadSuperMasterPanelState();
+  await c.loadSuperMasterPanelState({ bucket: 'needs_decision', more: true });
+  await c.reloadSuperMasterPanelState();
+  assert.deepEqual(Array.from(c.smPanelState.activeWorkOrders, (order) => order.workOrderId), ['wo', 'last']);
+  assert.equal(c.smPanelState.ledgerPage.nextOffset, 2);
+  assert.equal(c.smPanelState.ledgerCounts.inFlight, 2);
+});
+
 test('ledger detects a same-total replacement and restarts at the first page', async () => {
   const { context: c, error } = fixture();
   const offsets = [];

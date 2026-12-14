@@ -9,6 +9,7 @@ const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig } =
 const githubOperations = require('./githubOperations');
 const { normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
+const { fetchMessagePagePayloads } = require('./messagePagePayload');
 
 function omitLegacyHostLimits({ maxRecommendedConcurrency, maxConcurrency, maxConcurrentTurns, loadState, ...host }) {
   return host;
@@ -3109,13 +3110,13 @@ class AzureStorageStore {
       metadata.sort(compareMessages);
     }
     const hasMore = metadata.length > limit;
-    const messages = await Promise.all((after ? metadata.slice(0, limit) : metadata.slice(-limit)).map(async (row) => {
-      const entity = await this.messagesTable.getEntity(sanitizeId(sessionId), row.rowKey);
+    const rows = after ? metadata.slice(0, limit) : metadata.slice(-limit);
+    const messages = await fetchMessagePagePayloads(this.messagesTable, partition, rows, escapeOdata, async (entity) => {
       const payload = unpackMessagePayloadFromTable(entity);
       const raw = payload.mode === 'blob'
         ? (await this.blobContainer.getBlockBlobClient(payload.blobKey).downloadToBuffer()).toString('utf8') : payload.json;
       return JSON.parse(raw);
-    }));
+    });
     return messagePage(messages, session.messageCount, hasMore);
   }
 
