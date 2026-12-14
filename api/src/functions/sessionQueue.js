@@ -621,6 +621,49 @@ async function recoverHostQueues(store, hostId, {
           }, { authenticatedHost: { hostId }, persistedMessage: receipt, store });
           if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
         }
+        const pendingConfirmItems = (session.queuedTurns || []).filter(
+          (item) => item && item.awaitingSettleConfirm && item.retryOfTurnId,
+        );
+        if (pendingConfirmItems.length) {
+          let sessionMessages = activeForHost.length ? messages : null;
+          for (const item of pendingConfirmItems) {
+            const itemCreatedMs = Date.parse(item.createdAt || '');
+            const hostRestartedAfterItem = Number.isFinite(hostStartedMs)
+              && Number.isFinite(itemCreatedMs)
+              && hostStartedMs > itemCreatedMs;
+            const confirmTimedOut = Number.isFinite(itemCreatedMs)
+              && (now - itemCreatedMs) >= ORPHAN_GRACE_MS;
+            if (!hostRestartedAfterItem && !confirmTimedOut) continue;
+            if (!sessionMessages) {
+              sessionMessages = await store.listMessages(session.sessionId, 500);
+            }
+            const failedReceipt = sessionMessages.find(
+              (m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === item.retryOfTurnId,
+            ) || null;
+            if (failedReceipt) {
+              await settleSessionQueue(store, session.sessionId, [item.retryOfTurnId], hostId, {
+                receipt: failedReceipt,
+                now,
+              });
+            } else {
+              const { session: cleared, result: clearedFlag } = await store.mutateSession(session.sessionId, (latest) => {
+                const queue = Array.isArray(latest.queuedTurns) ? latest.queuedTurns : [];
+                if (!queue.some((q) => q && q.retryOfTurnId === item.retryOfTurnId && q.awaitingSettleConfirm)) {
+                  return { abort: true };
+                }
+                const nextQueue = queue.map((q) => {
+                  if (!q || q.retryOfTurnId !== item.retryOfTurnId || !q.awaitingSettleConfirm) return q;
+                  const { awaitingSettleConfirm, ...rest } = q;
+                  return rest;
+                });
+                return { patch: { queuedTurns: nextQueue }, result: true };
+              });
+              if (clearedFlag && cleared) {
+                await broadcastQueue(queueSnapshot(cleared));
+              }
+            }
+          }
+        }
         await drainSessionQueue(store, session.sessionId, { now });
       }
     } catch (error) {

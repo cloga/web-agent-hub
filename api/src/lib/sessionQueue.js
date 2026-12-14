@@ -540,6 +540,7 @@ function createQueueService({
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
         return { abort: true };
       }
+      if (!previous && item.awaitingSettleConfirm) return { abort: true };
       if (!previous && !steerItemId && item.notBeforeAt) {
         const notBeforeMs = Date.parse(item.notBeforeAt);
         if (Number.isFinite(notBeforeMs) && notBeforeMs > now) return { abort: true };
@@ -730,6 +731,8 @@ function createQueueService({
     messages = [],
     now = Date.now(),
     retryItemId = '',
+    basePatch = null,
+    requireSettleConfirm = false,
   }) {
     if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
     if (!isInteractiveHumanSession(latest)) return null;
@@ -763,6 +766,7 @@ function createQueueService({
           sourceTurnId,
           retryOfTurnId: safeTurnId,
           notBeforeAt,
+          ...(requireSettleConfirm ? { awaitingSettleConfirm: true } : {}),
         },
       });
       const recoveryMeta = {
@@ -789,6 +793,7 @@ function createQueueService({
       const prevSessionLen = JSON.stringify(latest).length;
       const nextSessionLen = JSON.stringify({
         ...latest,
+        ...(basePatch || {}),
         ...retryPatch,
         queueVersion: Number(latest.queueVersion || 0) + 1,
       }).length;
@@ -852,6 +857,62 @@ function createQueueService({
     };
   }
 
+  function buildHandledRecoveryMeta(latest, {
+    safeTurnId,
+    receipt,
+    activeTurn = null,
+    messages = [],
+    now = Date.now(),
+  }) {
+    if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
+    if (!isInteractiveHumanSession(latest)) return null;
+    const retryItem = (latest.queuedTurns || []).find((item) => item && item.retryOfTurnId === safeTurnId) || null;
+    if (retryItem) {
+      const sourceTurnId = sanitizeId(retryItem.sourceTurnId || activeTurn?.sourceTurnId) || safeTurnId;
+      const originalUserMsg = findOriginalUserMessage(messages, sourceTurnId, safeTurnId);
+      return {
+        interruptedTurnId: safeTurnId,
+        sourceTurnId,
+        sourceMessageId: originalUserMsg?.messageId || '',
+        reason: 'pre_start_auto_retry',
+        failurePhase: 'pre_start',
+        zeroSideEffect: true,
+        autoRetryCount: Math.max(1, Number(retryItem.autoRetryCount || 1)),
+        canResume: Boolean(originalUserMsg),
+        paused: false,
+        notBeforeAt: retryItem.notBeforeAt || '',
+      };
+    }
+    const paused = latest.queuePaused?.interruptedTurnId === safeTurnId ? latest.queuePaused : null;
+    const sourceTurnId = sanitizeId(paused?.sourceTurnId || activeTurn?.sourceTurnId) || safeTurnId;
+    const originalUserMsg = findOriginalUserMessage(messages, sourceTurnId, safeTurnId);
+    const isPreStartZero = receipt.failurePhase === 'pre_start' && receipt.zeroSideEffect === true;
+    const reason = paused?.reason || (receipt.failurePhase === 'native_context'
+      ? 'native_context'
+      : (isPreStartZero ? 'pre_start_retries_exhausted' : (receipt.failurePhase === 'orphan' ? 'orphan' : 'mid_turn')));
+    const failurePhase = paused?.failurePhase
+      || (['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(receipt.failurePhase)
+        ? receipt.failurePhase
+        : (reason === 'orphan' ? 'orphan' : 'mid_turn'));
+    const zeroSideEffect = paused
+      ? Boolean(paused.zeroSideEffect)
+      : Boolean((isPreStartZero && reason === 'pre_start_retries_exhausted')
+        || (reason === 'native_context' && receipt.zeroSideEffect === true));
+    const autoRetryCount = Math.max(0, Number(paused?.autoRetryCount ?? activeTurn?.autoRetryCount ?? 0));
+    return {
+      interruptedTurnId: safeTurnId,
+      sourceTurnId,
+      sourceMessageId: paused?.sourceMessageId || originalUserMsg?.messageId || '',
+      reason,
+      failurePhase,
+      zeroSideEffect,
+      autoRetryCount,
+      canResume: Boolean(originalUserMsg),
+      paused: Boolean(paused),
+      pausedAt: paused?.pausedAt || receipt.createdAt || new Date(now).toISOString(),
+    };
+  }
+
   async function settle(sessionId, turnIds, hostId, { priorOrphanTurnIds = [], failureRecovery = null } = {}) {
     const recoveryTurnId = failureRecovery
       ? sanitizeId(failureRecovery.turnId || failureRecovery.receipt?.turnId || turnIds[0])
@@ -880,26 +941,29 @@ function createQueueService({
           }
         }
       }
-      const recoveryPlan = wantsRecovery ? buildFailureRecoveryPlan(latest, {
-        safeTurnId: recoveryTurnId,
-        receipt: failureRecovery.receipt,
-        activeTurn: active[recoveryTurnId] || failureRecovery.activeTurn || null,
-        messages,
-        now: failureRecovery.now ?? Date.now(),
-        retryItemId,
-      }) : null;
+      const recoveryActiveTurn = active[recoveryTurnId] || failureRecovery?.activeTurn || null;
       let changed = false;
       for (const turnId of completed) {
         if (active[turnId]?.hostId === hostId) { delete active[turnId]; changed = true; }
       }
       const outbox = (latest.queueOutbox || []).filter((entry) => entry.hostId !== hostId || !completed.has(entry.turnId));
       const settledChanged = changed || outbox.length !== (latest.queueOutbox || []).length;
+      const basePatch = settledChanged ? { queueActiveTurns: active, queueOutbox: outbox } : {};
+      const recoveryPlan = wantsRecovery ? buildFailureRecoveryPlan(latest, {
+        safeTurnId: recoveryTurnId,
+        receipt: failureRecovery.receipt,
+        activeTurn: recoveryActiveTurn,
+        messages,
+        now: failureRecovery.now ?? Date.now(),
+        retryItemId,
+        basePatch,
+        requireSettleConfirm: true,
+      }) : null;
       if (!settledChanged && !recoveryPlan) return { abort: true };
       const completedOutboxIds = settledChanged
         ? (latest.queueOutbox || []).filter((entry) => entry.hostId === hostId && completed.has(entry.turnId))
           .map((entry) => entry.outboxId)
         : [];
-      const basePatch = settledChanged ? { queueActiveTurns: active, queueOutbox: outbox } : {};
       const mergedPatch = recoveryPlan ? { ...basePatch, ...recoveryPlan.patch } : basePatch;
       const patch = recoveryPlan?.useQueuePatch ? queuePatch(latest, mergedPatch) : mergedPatch;
       return {
@@ -915,16 +979,71 @@ function createQueueService({
       ? result.result
       : (result.result?.completedOutboxIds || []);
     await cleanupOutboxes(sessionId, { completedOutboxIds });
+    let finalSession = result.session || null;
     if (result.result?.recovery) {
       const { recovery, shouldBroadcast } = result.result;
       if (failureRecovery.receipt?.messageId && typeof store.appendMessage === 'function') {
         await store.appendMessage(sessionId, { ...failureRecovery.receipt, recoveryMeta: recovery.recoveryMeta }).catch(() => {});
       }
-      if (shouldBroadcast && result.session) {
-        await broadcast(result.session);
+      if (recovery.tier === 'pre_start_auto_retry') {
+        const confirmed = await store.mutateSession(sessionId, (latest) => {
+          const queue = Array.isArray(latest.queuedTurns) ? latest.queuedTurns : [];
+          const hasPending = queue.some((item) => item && item.retryOfTurnId === recoveryTurnId && item.awaitingSettleConfirm);
+          if (!hasPending) return { abort: true };
+          const nextQueue = queue.map((item) => {
+            if (!item || item.retryOfTurnId !== recoveryTurnId || !item.awaitingSettleConfirm) return item;
+            const { awaitingSettleConfirm, ...rest } = item;
+            return rest;
+          });
+          return { patch: { queuedTurns: nextQueue }, result: true };
+        });
+        if (confirmed?.session) finalSession = confirmed.session;
+      }
+      if (shouldBroadcast && finalSession) {
+        await broadcast(finalSession);
+      }
+    } else if (wantsRecovery) {
+      const latestSession = finalSession || await store.getSession(sessionId);
+      const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
+      if (latestSession && isInteractiveHumanSession(latestSession) && handled.includes(recoveryTurnId)) {
+        if (failureRecovery.receipt?.messageId && typeof store.appendMessage === 'function') {
+          const persistedReceipt = messages.find((m) => m && m.messageId === failureRecovery.receipt.messageId)
+            || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === recoveryTurnId)
+            || null;
+          if (!persistedReceipt?.recoveryMeta) {
+            const fallbackMeta = buildHandledRecoveryMeta(latestSession, {
+              safeTurnId: recoveryTurnId,
+              receipt: failureRecovery.receipt,
+              activeTurn: failureRecovery.activeTurn || null,
+              messages,
+              now: failureRecovery.now ?? Date.now(),
+            });
+            if (fallbackMeta) {
+              await store.appendMessage(sessionId, { ...failureRecovery.receipt, recoveryMeta: fallbackMeta }).catch(() => {});
+            }
+          }
+        }
+        if ((latestSession.queuedTurns || []).some((item) => item && item.retryOfTurnId === recoveryTurnId && item.awaitingSettleConfirm)) {
+          const confirmed = await store.mutateSession(sessionId, (latest) => {
+            const queue = Array.isArray(latest.queuedTurns) ? latest.queuedTurns : [];
+            if (!queue.some((item) => item && item.retryOfTurnId === recoveryTurnId && item.awaitingSettleConfirm)) {
+              return { abort: true };
+            }
+            const nextQueue = queue.map((item) => {
+              if (!item || item.retryOfTurnId !== recoveryTurnId || !item.awaitingSettleConfirm) return item;
+              const { awaitingSettleConfirm, ...rest } = item;
+              return rest;
+            });
+            return { patch: { queuedTurns: nextQueue }, result: true };
+          });
+          if (confirmed?.session) {
+            finalSession = confirmed.session;
+            if (confirmed.result) await broadcast(finalSession);
+          }
+        }
       }
     }
-    return result;
+    return finalSession === result.session ? result : { ...result, session: finalSession };
   }
 
   async function applyFailureRecovery(sessionId, {
@@ -954,7 +1073,25 @@ function createQueueService({
         result: { outcome: plan.outcome, shouldBroadcast: plan.shouldBroadcast },
       };
     });
-    if (!applied) return null;
+    if (!applied) {
+      const latestSession = updated || await store.getSession(sessionId);
+      const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
+      if (latestSession && isInteractiveHumanSession(latestSession) && handled.includes(safeTurnId)
+        && receipt.messageId && typeof store.appendMessage === 'function') {
+        const persistedReceipt = messages.find((m) => m && m.messageId === receipt.messageId)
+          || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === safeTurnId)
+          || null;
+        if (!persistedReceipt?.recoveryMeta) {
+          const fallbackMeta = buildHandledRecoveryMeta(latestSession, {
+            safeTurnId, receipt, activeTurn, messages, now,
+          });
+          if (fallbackMeta) {
+            await store.appendMessage(sessionId, { ...receipt, recoveryMeta: fallbackMeta }).catch(() => {});
+          }
+        }
+      }
+      return null;
+    }
     if (receipt.messageId && typeof store.appendMessage === 'function') {
       await store.appendMessage(sessionId, { ...receipt, recoveryMeta: applied.outcome.recoveryMeta }).catch(() => {});
     }
@@ -972,15 +1109,31 @@ function createQueueService({
     if (!current) throw new QueueError(404, 'Session not found.');
 
     if (action === 'skip_and_continue') {
+      const requestedTurnId = sanitizeId(turnId);
+      const expectedPausedTurnId = requestedTurnId || sanitizeId(current.queuePaused?.interruptedTurnId);
+      const expectedPausedAt = !requestedTurnId ? String(current.queuePaused?.pausedAt || '') : '';
       const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
-        if (!latest.queuePaused && !latest.queueError) return { abort: true };
+        if (latest.queuePaused) {
+          const latestPausedTurnId = sanitizeId(latest.queuePaused.interruptedTurnId);
+          const matchesPause = requestedTurnId
+            ? latestPausedTurnId === requestedTurnId
+            : (Boolean(expectedPausedTurnId)
+              && latestPausedTurnId === expectedPausedTurnId
+              && (!expectedPausedAt || String(latest.queuePaused.pausedAt || '') === expectedPausedAt));
+          if (!matchesPause) return { abort: true };
+          return {
+            patch: queuePatch(latest, { queuePaused: null, queueError: '' }),
+            result: true,
+          };
+        }
+        if (requestedTurnId || !latest.queueError) return { abort: true };
         return {
-          patch: queuePatch(latest, { queuePaused: null, queueError: '' }),
+          patch: queuePatch(latest, { queueError: '' }),
           result: true,
         };
       });
       if (changed) await broadcast(updated);
-      await drain(sessionId, { now });
+      if (changed || !updated?.queuePaused) await drain(sessionId, { now });
       return queueSnapshot(await store.getSession(sessionId));
     }
 
@@ -1019,12 +1172,16 @@ function createQueueService({
       },
     });
     const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
+      const latestPausedTurnId = sanitizeId(latest.queuePaused?.interruptedTurnId);
+      if (latest.queuePaused && latestPausedTurnId !== targetTurnId) {
+        return { abort: true };
+      }
       const recovered = Array.isArray(latest.queueRecoveredTurns) ? latest.queueRecoveredTurns : [];
       const queue = [...(latest.queuedTurns || [])];
       const alreadyQueued = queue.some((item) => item.recoverOfTurnId === targetTurnId);
       const alreadyRecovered = recovered.includes(targetTurnId);
+      const pausedForTarget = Boolean(latest.queuePaused && latestPausedTurnId === targetTurnId);
       if (alreadyQueued || alreadyRecovered) {
-        const pausedForTarget = latest.queuePaused?.interruptedTurnId === targetTurnId;
         if (!pausedForTarget && !latest.queueError) return { abort: true };
         return {
           patch: queuePatch(latest, {
@@ -1038,7 +1195,7 @@ function createQueueService({
       return {
         patch: queuePatch(latest, {
           queuedTurns: queue,
-          queuePaused: null,
+          ...(pausedForTarget ? { queuePaused: null } : {}),
           queueError: '',
           queueCollapsed: false,
           queueRecoveredTurns: [...recovered, targetTurnId].slice(-30),
@@ -1047,7 +1204,7 @@ function createQueueService({
       };
     });
     if (changed) await broadcast(updated);
-    await drain(sessionId, { now });
+    if (changed || !updated?.queuePaused) await drain(sessionId, { now });
     return queueSnapshot(await store.getSession(sessionId));
   }
 
