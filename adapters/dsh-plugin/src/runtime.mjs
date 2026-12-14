@@ -676,7 +676,12 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, strictModelObservation = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, askLifecycle, interactiveWrap }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, roleModelIntent, autoWakeModelRouting, strictModelObservation = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, askLifecycle, interactiveWrap }) {
+      if (roleModelIntent && (!model || autoWakeModelRouting)) {
+        throw Object.assign(new Error('The DSH runtime cannot verify the required model capabilities for automatic routing.'), {
+          failurePhase: 'model_pending', zeroSideEffect: true,
+        });
+      }
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }

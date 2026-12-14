@@ -1555,28 +1555,35 @@ export function createCopilotRunner({
       const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
       const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
       const rawReasoningEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-      const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
+      let reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : (isAsk ? 'low' : '');
       let roleModel = '';
-      if (!isAsk && ctx.roleModelIntent && !ctx.model) {
-        if (typeof client.listModels === 'function') {
+      const needsModelPreflight = Boolean(ctx.roleModelIntent && (!ctx.model || ctx.autoWakeModelRouting));
+      const modelUnavailable = () => Object.assign(new Error('No target model can be verified against this turn’s capability and budget requirements.'), {
+        code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'model_pending', zeroSideEffect: true,
+      });
+      const readEligibleModel = async () => {
+        if (typeof client.rpc?.models?.list === 'function') {
           try {
-            const models = await withBoundedTimeout(client.listModels(), 3000, 'SDK model catalog timed out.');
-            roleModel = selectRoleModel({
-              intent: ctx.roleModelIntent, defaultModel: normalizeModelId(defaultModel), models, reasoningEffort,
+            const { models } = await withBoundedTimeout(client.rpc.models.list({}), 3000, 'SDK model catalog timed out.');
+            return selectRoleModel({
+              intent: ctx.roleModelIntent, requestedModel: ctx.model, defaultModel, models, reasoningEffort,
+              tools: true, vision: ctx.attachments?.some((item) => String(item?.mimeType || '').startsWith('image/')),
+              minPromptTokens: Buffer.byteLength(`${ctx.systemPrompt || ''}\n${ctx.prompt || ''}`, 'utf8'),
             });
           } catch (error) {
-            logger.warn('[copilot-worker] Live role model catalog unavailable:', error.message);
+            logger.warn('[copilot-worker] Target model catalog could not be verified.');
           }
         }
-        if (ctx.roleModelIntent === 'strong' && !roleModel) {
-          throw Object.assign(new Error('No live-confirmed strong model satisfies the reasoning and cost limits for this turn.'), {
-            code: 'ROLE_MODEL_UNAVAILABLE', failurePhase: 'pre_start', zeroSideEffect: true,
-          });
-        }
+        return '';
+      };
+      if (needsModelPreflight) {
+        if (!reasoningEffort) reasoningEffort = ctx.roleModelIntent === 'strong' ? 'xhigh' : 'medium';
+        roleModel = await readEligibleModel();
+        if (!roleModel) throw modelUnavailable();
       }
-      const safeModel = normalizeModelId(ctx.model || roleModel || defaultModel);
+      const safeModel = normalizeModelId(roleModel || ctx.model || defaultModel, { preserveProvider: Boolean(roleModel) });
       const isNoTools = execMode === 'no_tools';
       const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || ctx.isSuperMasterAsk === true)
         ? []
@@ -1954,6 +1961,7 @@ export function createCopilotRunner({
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
           if (enteredSendAndWait && evType === 'assistant.usage' && !ev.agentId && !ev.agent_id && !ev.checkpoint
+            && (!evData.interactionType || evData.interactionType === 'conversation-agent')
             && typeof evData.model === 'string') {
             const usedModel = evData.model.trim();
             if (usedModel && usedModel !== 'auto') state.turnModel = usedModel;
@@ -2032,6 +2040,8 @@ export function createCopilotRunner({
           });
         }
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
+        if (needsModelPreflight && await readEligibleModel() !== roleModel) throw modelUnavailable();
+        if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         enteredSendAndWait = true;
         askLifecycle?.submitted();
@@ -2083,12 +2093,12 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
-          ...(roleModel ? { requestedModel: roleModel } : {}),
+          ...(roleModel ? { selectedModel: roleModel } : {}),
           ...(nativeContext ? { nativeContext: true } : {}),
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
-        if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
+        if (!enteredSendAndWait && (error?.failurePhase === 'native_context' || error?.code === 'ROLE_MODEL_UNAVAILABLE')) throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
         err.telemetry = telemetry.snapshot();
         err.failurePhase = 'mid_turn';
@@ -2312,10 +2322,10 @@ export function createCopilotRunner({
         }
       }
       if (engine === 'cli') {
-        if (effectiveCtx.roleModelIntent === 'strong' && !effectiveCtx.model) throw new Error('An SDK model catalog is required for strong automatic routing.');
+        if (effectiveCtx.roleModelIntent && (!effectiveCtx.model || effectiveCtx.autoWakeModelRouting)) throw new Error('An SDK model catalog is required for automatic routing.');
         return attachModel(await runViaCli(effectiveCtx), false);
       }
-      if (effectiveCtx.roleModelIntent === 'strong' && !effectiveCtx.model) throw new Error('An SDK model catalog is required for strong automatic routing.');
+      if (effectiveCtx.roleModelIntent && (!effectiveCtx.model || effectiveCtx.autoWakeModelRouting)) throw new Error('An SDK model catalog is required for automatic routing.');
       if (isCopilotRuntimeBin(copilotBin)) {
         throw new Error(
           formatCopilotError(

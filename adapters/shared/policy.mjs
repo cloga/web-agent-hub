@@ -280,19 +280,30 @@ export function evaluateApprovalPolicy({ approvalPolicy, role, toolName, summary
   return { action: 'relay', reason: 'explicit_relay_all' };
 }
 
-export function selectRoleModel({ intent, requestedModel, defaultModel, reasoningEffort, models } = {}) {
-  if (requestedModel || !['routine', 'strong'].includes(intent) || !Array.isArray(models)) return '';
-  const target = intent === 'strong' ? 'gpt-6.3-astra' : 'gemini-4-neon';
-  const baseline = models.find((entry) => entry?.id === defaultModel);
-  const candidate = models.find((entry) => entry?.id === target || entry?.id === `github-copilot/${target}`);
-  if (!candidate || (candidate.policy && candidate.policy.state !== 'enabled')) return '';
-  if (reasoningEffort && !candidate.supportedReasoningEfforts?.includes(reasoningEffort)) return '';
-  if (candidate.id === defaultModel) return candidate.id;
-  const cost = candidate.billing?.multiplier;
-  const baselineCost = baseline?.billing?.multiplier;
-  if (!Number.isFinite(cost) || cost < 0 || candidate.billing?.tokenPrices) return '';
-  if (cost === 0 || (Number.isFinite(baselineCost) && cost <= baselineCost && !baseline.billing?.tokenPrices)) {
-    return candidate.id;
+export function selectRoleModel({
+  intent, requestedModel, defaultModel, reasoningEffort, tools, vision, minPromptTokens = 1, models,
+} = {}) {
+  if (!['routine', 'strong'].includes(intent) || !Array.isArray(models)) return '';
+  const effort = reasoningEffort || (intent === 'strong' ? 'xhigh' : 'medium');
+  if (intent === 'strong' && !['xhigh', 'max'].includes(effort)) return '';
+  const byId = new Map();
+  for (const entry of models) {
+    if (typeof entry?.id !== 'string' || !entry.id || entry.id === 'auto' || entry.id !== entry.id.trim()) continue;
+    byId.set(entry.id, byId.has(entry.id) ? null : entry);
   }
-  return '';
+  const eligible = [...byId.values()].filter((entry) => {
+    if (!entry || entry.policy?.state !== 'enabled' || (requestedModel && entry.id !== requestedModel)) return false;
+    const { supports, limits } = entry.capabilities || {};
+    return (!tools || supports?.toolCalls === true)
+      && (!vision || supports?.vision === true)
+      && Number.isFinite(limits?.max_prompt_tokens) && limits.max_prompt_tokens >= minPromptTokens
+      && Array.isArray(entry.supportedReasoningEfforts) && entry.supportedReasoningEfforts.includes(effort)
+      && (entry.id === requestedModel || entry.id === defaultModel
+        || (entry.billing?.multiplier === 0 && !entry.billing?.tokenPrices));
+  });
+  const free = eligible.filter((entry) => entry.billing?.multiplier === 0 && !entry.billing?.tokenPrices);
+  const best = free.length ? free : eligible;
+  if (best.length === 1) return best[0].id;
+  // Equal evidence cannot justify a preference based on ID or catalog order.
+  return best.find((entry) => entry.id === defaultModel)?.id || '';
 }

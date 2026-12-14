@@ -1280,7 +1280,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   const durationMs = body.durationMs != null && Number.isFinite(rawDurationMs) && rawDurationMs >= 0 && rawDurationMs <= 86400000
     ? Math.round(rawDurationMs)
     : null;
-  const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(body.failurePhase) ? body.failurePhase : '';
+  const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context', 'model_pending'].includes(body.failurePhase) ? body.failurePhase : '';
   const entry = {
     messageId: body.messageId,
     turnId: body.turnId,
@@ -1298,6 +1298,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),
     ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 80) } : {}),
+    ...(body.selectedModel ? { selectedModel: String(body.selectedModel).slice(0, 129) } : {}),
     ...(typeof body.modelConfirmed === 'boolean' ? { modelConfirmed: body.modelConfirmed } : {}),
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
