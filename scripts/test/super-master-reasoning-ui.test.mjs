@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
 
@@ -230,13 +231,17 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         assert.ok((await model.boundingBox()).x < (await reasoning.boundingBox()).x, 'model precedes reasoning');
         await assertComposerBounds(page, width, { oneRow: true });
 
-        // 6. Verify assistant message effective effort badge is rendered
-        await page.locator('.msg-reasoning-meta').filter({ hasText: '⚡ 高' }).waitFor({ timeout: 5000 });
+        const badge = page.locator('.msg-reasoning-meta').filter({ hasText: /^高$/ });
+        await badge.waitFor({ timeout: 5000 });
+        const slider = await reasoning.locator('svg[aria-hidden="true"] path').getAttribute('d');
+        assert.equal(await badge.locator('svg[aria-hidden="true"] path').getAttribute('d'), slider);
 
         // 7. Persistent switch to adaptive calls PUT /api/super-master/policy and menu stays inside viewport
         await reasoning.focus();
         await page.keyboard.press('Space');
         await reasoningMenu.waitFor();
+        const adaptive = reasoningMenu.getByRole('menuitemradio', { name: /^动态/ });
+        assert.equal(await adaptive.locator('svg[aria-hidden="true"] path').getAttribute('d'), slider);
         assert.equal(await page.locator(':focus').getAttribute('id'), 'sm-reasoning-once-toggle');
         const menuOverflow = await page.evaluate(() => {
           const menu = document.getElementById('sm-reasoning-menu').getBoundingClientRect();
@@ -248,12 +253,14 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         await page.keyboard.press('Enter');
         await page.getByRole('button', { name: /推理深度：动态/ }).waitFor();
         assert.equal(policyPuts.at(-1)?.reasoningEffort, 'adaptive');
+        assert.equal(await reasoning.locator('svg path').getAttribute('d'), slider);
 
         // The layout change must not change the existing request or reset timing.
         await reasoning.click();
         await page.locator('#sm-reasoning-once-toggle').click();
         await page.locator('.composer-reasoning-option[data-effort="low"]').click();
         await page.getByRole('button', { name: /推理深度：低 · 仅本轮/ }).waitFor();
+        assert.equal(await reasoning.locator('svg path').getAttribute('d'), slider);
 
         await prompt.fill('Synthetic quick check');
         await page.locator('#send-btn').click();
@@ -261,6 +268,47 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         assert.equal(turnPosts.at(-1)?.reasoningEffort, 'low');
         assert.equal(turnPosts.at(-1)?.model, modelId);
         assert.equal(turnPosts.at(-1)?.executionMode, 'hitl');
+
+        await more.click();
+        const autopilot = moreMenu.getByRole('menuitemradio', { name: /^Autopilot/ });
+        const lightning = await autopilot.locator('svg[aria-hidden="true"] polygon').getAttribute('points');
+        assert.ok(lightning);
+        await autopilot.click();
+        const modeIcon = more.locator('.mode-icon-autopilot');
+        await modeIcon.waitFor({ state: 'visible' });
+        assert.equal(await modeIcon.locator('polygon').getAttribute('points'), lightning);
+
+        const originalTheme = await page.locator('html').getAttribute('data-theme');
+        for (const theme of ['business', 'tech']) {
+          for (const collapsed of [false, true]) {
+            await page.evaluate(({ theme, collapsed }) => {
+              const { state, renderQueueBanner } = window.uxFixture;
+              document.documentElement.dataset.theme = theme;
+              state.queuedTurns = ['First synthetic draft', 'Second synthetic draft'].map((prompt, i) =>
+                ({ id: `draft-${i}`, sessionId: state.activeSessionId, prompt, attachments: [] }));
+              state.queueCollapsed = collapsed;
+              renderQueueBanner();
+            }, { theme, collapsed });
+            const steer = page.getByRole('button', { name: '立即插队第 1 条', exact: true });
+            await steer.waitFor({ state: 'visible' });
+            const arrow = await steer.locator('svg[aria-hidden="true"] path').getAttribute('d');
+            assert.ok(arrow && arrow !== slider);
+            assert.equal((await steer.textContent()).trim(), collapsed ? '插队' : '立即插队');
+            await assertComposerBounds(page, width);
+            if (process.env.COMPOSER_SCREENSHOT_DIR) {
+              await page.screenshot({ path: path.join(process.env.COMPOSER_SCREENSHOT_DIR,
+                `${theme}-${width}-${collapsed ? 'collapsed' : 'expanded'}.png`) });
+            }
+          }
+        }
+        await page.evaluate((theme) => {
+          if (theme === null) document.documentElement.removeAttribute('data-theme');
+          else document.documentElement.dataset.theme = theme;
+          const { state, renderQueueBanner } = window.uxFixture;
+          state.queuedTurns = [];
+          state.queueCollapsed = false;
+          renderQueueBanner();
+        }, originalTheme);
 
         await page.setViewportSize({ width, height: 420 });
         await page.evaluate(() => {

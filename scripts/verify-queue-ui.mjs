@@ -6,10 +6,16 @@ export async function verifyQueueUi(evaluate, viewport) {
     const check = (condition, message) => { if (!condition) throw new Error('Queue: ' + message); };
     const q = (selector) => document.querySelector(selector);
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
-    const click = async (label) => {
+    const click = async (label, { icon = false } = {}) => {
       const target = q('#queue-banner button[aria-label="' + label + '"]');
       check(target && !target.disabled, 'enabled control ' + label);
-      target.click();
+      if (icon) {
+        const path = target.querySelector('svg[aria-hidden="true"] path');
+        check(path, 'decorative steer icon for ' + label);
+        path.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      } else {
+        target.click();
+      }
       await settle();
     };
     const keys = ['queuedTurns', 'activeSessionId', 'editingQueueItemId', 'queueEditDraft',
@@ -146,9 +152,11 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(q('.queue-list').hidden && banner.getBoundingClientRect().height <= 52
         && q('.queue-header').getBoundingClientRect().height === header.height, 'collapsed single-row height');
       const shortcut = q('.queue-header [aria-label="立即插队第 1 条"]');
-      check(shortcut?.textContent === '⚡ 插队' && !shortcut.disabled
+      check(shortcut?.textContent === '插队' && !shortcut.disabled
         && !q('.queue-header [aria-label="清空当前会话队列"]'), 'collapsed shortcut replaces clear');
       checkSteerType(shortcut);
+      const arrow = shortcut.querySelector('svg[aria-hidden="true"] path')?.getAttribute('d');
+      check(arrow, 'collapsed shortcut uses a decorative SVG arrow');
       check(q('[aria-controls="queue-list"]').getAttribute('aria-expanded') === 'false', 'collapsed aria state');
       check(q('.queue-preview').clientWidth >= 35, 'next message has visible preview space');
       check(q('.queue-preview').textContent.includes('#1') && q('.queue-preview').textContent.includes('Alex')
@@ -157,9 +165,13 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(collapse?.method === 'PATCH' && collapse.url === queuePath
         && collapse.body?.queueCollapsed === true && Object.keys(collapse.body).length === 1, 'collapse saved on server');
       renderQueueBanner();
-      check(q('.queue-list').hidden, 'collapse survives rerender');
+      check(q('.queue-list').hidden && q('.queue-header .queue-mini-btn-accent svg path')?.getAttribute('d') === arrow,
+        'collapse and shortcut icon survive rerender');
       await click('展开队列');
       check(!q('.queue-list').hidden && q('.queue-header').getBoundingClientRect().height === header.height, 'expand restores list only');
+      const actions = document.querySelectorAll('.queue-item-actions .queue-mini-btn-accent');
+      check(actions.length === server.length && [...actions].every((action) => action.textContent === '立即插队'
+        && action.querySelector('svg[aria-hidden="true"] path')?.getAttribute('d') === arrow), 'each queue item uses the same steer icon');
     }
     function checkSteerType(button) {
       const size = parseFloat(getComputedStyle(button).fontSize);
@@ -298,11 +310,12 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(q('.queue-edit-input') === consumedInput && consumedInput.value.includes('Draft after'),
         'consumed item snapshot retains attached live draft editor');
       await click('取消编辑');
-      reset('dsh');
-      await click('立即插队第 1 条');
-      check(!server.some((item) => item.id === 'q1') && requests.some((entry) => entry.url.endsWith('/q1/steer')), 'steer uses server endpoint');
-
       for (const adapter of ['dsh', 'copilot-cli']) {
+        reset(adapter);
+        const beforeItemSteer = requests.length;
+        await click('立即插队第 2 条', { icon: true });
+        check(requests.slice(beforeItemSteer).some(({ method, url }) => method === 'POST' && url === queuePath + '/q2/steer')
+          && server[0].id === 'q1' && !server.some((item) => item.id === 'q2'), 'expanded icon steers only the selected item');
         reset(adapter);
         await click('收起队列');
         const shortcut = () => q('.queue-header [aria-label="立即插队第 1 条"]');
@@ -320,7 +333,7 @@ export async function verifyQueueUi(evaluate, viewport) {
           renderQueueBanner();
         }
         const beforeSteer = requests.length;
-        await click('立即插队第 1 条');
+        await click('立即插队第 1 条', { icon: true });
         check(requests.slice(beforeSteer).some(({ method, url }) => method === 'POST' && url === queuePath + '/q1/steer')
           && server[0].id === 'q2' && q('.queue-list').hidden, 'collapsed shortcut steers head without expanding');
         q('#prompt-input').value = 'New prompt expands queue';
