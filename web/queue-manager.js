@@ -60,9 +60,11 @@
       accept(result, sessionId);
       return result;
     }
+    const appendSignature = (sessionId, { clientItemId, ...body }) => JSON.stringify([sessionId, body]);
+    const pendingAppendId = (sessionId, body) => pending.get(appendSignature(sessionId, body));
     async function append(sessionId, body, send = (payload) => request(sessionId, 'POST', '', payload)) {
-      const signature = JSON.stringify([sessionId, body]);
-      const clientItemId = pending.get(signature) || uuid();
+      const signature = appendSignature(sessionId, body);
+      const clientItemId = body.clientItemId || pending.get(signature) || uuid();
       pending.delete(signature);
       pending.set(signature, clientItemId);
       while (pending.size > MAX_PENDING_SIGNATURES) {
@@ -85,7 +87,7 @@
       const payload = { action, ...(turnId ? { turnId } : {}) };
       return request(sessionId, 'POST', '', payload, 'recover');
     }
-    return { accept, request, append, recover, lockToken };
+    return { accept, request, append, pendingAppendId, recover, lockToken };
   }
 
   function formatQueuePausedReason(queuePaused) {

@@ -17,7 +17,7 @@ const {
   advanceHostWatermark, buildCompactCheckpoint, contextPressure,
 } = require('../src/lib/superMaster');
 const {
-  handleCreateSession, handleSubmitTurn, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
+  handleCreateSession, handleSubmitTurn, submitTurnForMember, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
   handleListMessages, handleStopSession,
   triggerSuperMasterWorkOrderVerification,
 } = require('../src/functions/sessions');
@@ -51,12 +51,15 @@ async function fixture(t) {
   });
   const headers = { cookie: buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0] };
   const submit = (prompt = 'Next instruction', sessionId = 'sm') => handleSubmitTurn(req({ prompt }, headers, { sessionId }));
+  // Seed the in-flight native-steer shape from before interactive steers used the durable queue.
+  const legacySteer = async (prompt) => submitTurnForMember(store, await store.getSession('sm'),
+    { memberId: 'owner', role: 'owner' }, { prompt, deliveryMode: 'steer' }, { queueIngress: true });
   const switchHost = (hostId) => handleCreateSession(req({ isSuperMaster: true, hostId }, headers));
   const reply = (turnId, hostId = 'a', content = 'Reply', sessionId = 'sm', extra = {}) => handleAppendMessage(req({
     turnId, content, ...extra,
   }, { authorization: 'Bearer host-token', 'x-hub-host-id': hostId }, { sessionId }));
   const rollover = (sessionId = 'sm') => handleSuperMasterRollover(req({ sessionId }, headers));
-  return { store, sent, session, headers, submit, switchHost, reply, rollover };
+  return { store, sent, session, headers, submit, legacySteer, switchHost, reply, rollover };
 }
 
 test('handover deterministically fills cold and returning-host blind spots without repeated same-host context', () => {
@@ -188,9 +191,9 @@ test('completion retries on a migrated host return the committed message without
 });
 
 test('fresh idle heartbeat reconciles absorbed steering failures without discarding instructions', async (t) => {
-  const { submit, headers, reply, store, rollover } = await fixture(t);
+  const { submit, legacySteer, reply, store, rollover } = await fixture(t);
   const original = await submit('Original instruction');
-  const steer = await handleSubmitTurn(req({ prompt: 'Steering instruction', deliveryMode: 'steer' }, headers, { sessionId: 'sm' }));
+  const steer = await legacySteer('Steering instruction');
   await reply(original.jsonBody.turnId, 'a', 'Runtime failed', 'sm', { role: 'system', status: 'failed' });
   assert.ok((await store.getSession('sm')).superMasterActiveTurns[steer.jsonBody.turnId]);
   assert.equal((await rollover()).status, 409);
@@ -209,10 +212,10 @@ test('fresh idle heartbeat reconciles absorbed steering failures without discard
 });
 
 test('fallback-steer completion remains accepted after its original turn fails on a migrated host', async (t) => {
-  const { submit, headers, reply, store, switchHost } = await fixture(t);
+  const { submit, legacySteer, reply, store, switchHost } = await fixture(t);
   await switchHost('b');
   const original = await submit('Original');
-  const steer = await handleSubmitTurn(req({ prompt: 'Fallback steer', deliveryMode: 'steer' }, headers, { sessionId: 'sm' }));
+  const steer = await legacySteer('Fallback steer');
   await reply(original.jsonBody.turnId, 'b', 'Cancelled for fallback', 'sm', { role: 'system', status: 'failed' });
   assert.ok((await store.getSession('sm')).superMasterActiveTurns[steer.jsonBody.turnId]);
   assert.equal((await reply(steer.jsonBody.turnId, 'b', 'Fallback completed')).status, 201);
