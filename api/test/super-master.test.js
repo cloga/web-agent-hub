@@ -1843,6 +1843,27 @@ test('bounded ask telemetry is read-only and counts all authorized selected targ
   assert.equal((await reply(later, 'silent', { kind: 'answer.receipt', observation })).status, 409);
   const foreign = `smr_${'c'.repeat(60)}`;
   await store.saveSuperMasterRun({ ...prior, runId: foreign, memberId: 'other' });
+  const origin = await store.getSession(prior.superMasterSessionId);
+  const azure = Object.create(AzureStorageStore.prototype);
+  const provisioning = t.mock.fn(async () => {});
+  azure.sessionsTable = {
+    createTable: provisioning,
+    async getEntity(partitionKey, key) {
+      if (partitionKey === 'session' && key === origin.sessionId) return { payloadJson: JSON.stringify(origin) };
+      const record = partitionKey === 'smr' ? store.superMasterRuns.get(key) : null;
+      if (record) return { payloadJson: JSON.stringify(record), timestamp: record.updatedAt };
+      throw Object.assign(new Error('Missing'), { statusCode: 404 });
+    },
+  };
+  azure.authTable = { createTable: provisioning, async getEntity(_partitionKey, key) {
+    return { payloadJson: JSON.stringify(store.agentNodes.get(key)) };
+  } };
+  azure.hostsTable = { createTable: provisioning };
+  azure.messagesTable = { createTable: provisioning };
+  azure.blobContainer = { createIfNotExists: provisioning };
+  for (const method of ['getSuperMasterRun', 'getSession', 'getAgentNode']) {
+    t.mock.method(store, method, azure[method].bind(azure));
+  }
   const read = (ids, memberCookie = cookie) => handleSuperMasterAskTelemetry(makeReq({
     headers: { cookie: memberCookie },
     url: `http://localhost/api/super-master/ask-telemetry?${new URLSearchParams(ids.map((id) => ['runId', id]))}`,
@@ -1866,9 +1887,9 @@ test('bounded ask telemetry is read-only and counts all authorized selected targ
   assert.equal((await read([runId], makeAuthCookie('other'))).status, 404);
   assert.equal((await read([runId, foreign])).status, 404);
   assert.equal((await read(Array.from({ length: 9 }, () => runId))).status, 400);
-  // Simulate loss of access to the originating Super Master session.
-  t.mock.method(store, 'getSession', async () => null);
+  origin.isSuperMaster = false;
   assert.equal((await read([runId])).status, 404);
+  assert.equal(provisioning.mock.callCount(), 0);
   assert.equal(dispatches.length, before);
 });
 
@@ -1888,6 +1909,7 @@ test('bounded ask stable polling performs no Azure writes and recovers final not
   let row = { payloadJson: JSON.stringify(await store.getSuperMasterRun(runId)), etag: '0' };
   let writes = 0;
   let conflicts = 0;
+  let lateObservationCommit = false;
   azure.sessionsTable = {
     async getEntity(partitionKey, key) {
       assert.deepEqual([partitionKey, key], ['smr', runId]);
@@ -1899,6 +1921,7 @@ test('bounded ask stable polling performs no Azure writes and recovers final not
         conflicts++;
         throw Object.assign(new Error('Synthetic conflict'), { statusCode: 412 });
       }
+      if (lateObservationCommit) t.mock.timers.tick(2);
       row = { ...entity, etag: String(++writes), timestamp: new Date().toISOString() };
     },
   };
@@ -1933,6 +1956,26 @@ test('bounded ask stable polling performs no Azure writes and recovers final not
   assert.equal(append.mock.callCount(), 0);
   assert.equal(writes, 7);
   assert.equal(cardPushes, 2);
+  const latest = await store.getSuperMasterRun(runId);
+  t.mock.timers.setTime(Date.parse(latest.deadlineAt) + 119999);
+  lateObservationCommit = true;
+  assert.equal((await reply(runId, 'slow', { kind: 'answer.receipt', observation: { result: 'request_timeout' } })).status, 409);
+  assert.equal((await store.getSuperMasterRun(runId)).results[2].answerDelivery, undefined);
+
+  let pointReads = 0;
+  azure.messagesTable = {
+    async getEntity(partitionKey, rowKey) {
+      pointReads++;
+      assert.equal(partitionKey, session.sessionId);
+      assert.equal(rowKey, `${latest.createdAt.replace(/\D/g, '')}_smrun_${runId}`.slice(0, 82));
+      throw Object.assign(new Error('Synthetic message-store outage'), { statusCode: 503 });
+    },
+  };
+  t.mock.method(store, 'getMessage', azure.getMessage.bind(azure));
+  const readback = await poll();
+  assert.equal(pointReads, 1);
+  assert.equal(readback.status, 200);
+  assert.deepEqual(readback.jsonBody.warnings, ['card_delivery_unconfirmed']);
 });
 
 test('bounded ask uses a rollback-safe event for upgraded unbound targets only', async (t) => {

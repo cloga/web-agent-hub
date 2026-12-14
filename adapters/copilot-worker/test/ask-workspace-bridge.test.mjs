@@ -13,6 +13,8 @@ test('answer receipt telemetry separates the POST outcome from model execution o
     [200, {}, 'confirmation_unknown'],
     [409, { code: 'ASK_TIMEOUT' }, 'deadline_rejected'],
     [409, { code: 'ASK_ATTEMPT_CONFLICT' }, 'conflict'],
+    [409, null, 'confirmation_unknown'],
+    [409, 'body_timeout', 'request_timeout'],
     [502, null, 'http_failure'],
     [0, null, 'confirmation_unknown'],
     [-1, null, 'request_timeout'],
@@ -44,6 +46,9 @@ test('answer receipt telemetry separates the POST outcome from model execution o
             options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
           });
           return { ok: status === 200, status, json: async () => {
+            if (data === 'body_timeout') return new Promise((_, reject) => {
+              options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+            });
             if (!data) throw new Error('private invalid response');
             return data;
           } };
@@ -54,7 +59,7 @@ test('answer receipt telemetry separates the POST outcome from model execution o
         deadlineAt: new Date(Date.now() + 60000).toISOString(),
       } };
       const pending = bridge._handleSuperMasterAsk(env);
-      if (status === -1) {
+      if (status === -1 || data === 'body_timeout') {
         await new Promise(setImmediate);
         t.mock.timers.tick(100);
       }

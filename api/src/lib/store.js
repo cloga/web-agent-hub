@@ -10,7 +10,7 @@ const githubOperations = require('./githubOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
-const { askElapsed } = require('./superMasterSourceAttempt');
+const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
 
 function omitLegacyHostLimits({ maxRecommendedConcurrency, maxConcurrency, maxConcurrentTurns, loadState, ...host }) {
   return host;
@@ -403,13 +403,19 @@ function nextAskRuntimeFence(host, existing, now) {
   return incoming > highWater ? incoming : highWater;
 }
 
+function messageRowKey(createdAt, messageId) {
+  return `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
+}
+
 function materializeAskReplies(run, committedAt) {
   // Use the store's commit time, never an app timestamp taken before a remote write.
-  if (!run?.results?.some((r) => r.pendingReply?.promote)) return run;
+  const promotesReply = run?.results?.some((r) => r.pendingReply?.promote);
+  if (!promotesReply && !run?.results?.some((r) => r.pendingAnswerDelivery)) return run;
   const committed = Date.parse(committedAt);
   const deadline = Date.parse(run.deadlineAt);
   const accepted = Number.isFinite(committed) && committed < deadline;
-  const results = run.results.map((r) => {
+  const results = run.results.map(({ pendingAnswerDelivery, ...r }) => {
+    if (pendingAnswerDelivery && committed < deadline + TERMINAL_WINDOW_MS) r.answerDelivery = pendingAnswerDelivery;
     if (!r.pendingReply?.promote) return r;
     const { pendingReply, ...target } = r;
     if (!run.askWaitMode) return accepted ? pendingReply.receipt : target;
@@ -418,7 +424,7 @@ function materializeAskReplies(run, committedAt) {
     return accepted ? { ...pendingReply.receipt, stages,
       ...(target.answerDelivery ? { answerDelivery: target.answerDelivery } : {}) } : { ...target, stages };
   });
-  if (!run.async || results.some((r) => r.status === 'pending')) return { ...run, results };
+  if (!promotesReply || !run.async || results.some((r) => r.status === 'pending')) return { ...run, results };
   return {
     ...run, results,
     status: results.every((r) => r.status === 'ok') ? 'completed' : 'partial',
@@ -1991,7 +1997,6 @@ class AzureStorageStore {
   }
 
   async getHost(hostId) {
-    await this._ensureInit();
     try {
       const entity = await this.hostsTable.getEntity('host', sanitizeId(hostId));
       return readPersistedHost(JSON.parse(entity.payloadJson));
@@ -2382,8 +2387,8 @@ class AzureStorageStore {
     return session;
   }
 
-  async getSession(sessionId) {
-    await this._ensureInit();
+  async getSession(sessionId, { readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     try {
       const entity = await this.sessionsTable.getEntity('session', sanitizeId(sessionId));
       return JSON.parse(unpackMessagePayloadFromTable(entity).json);
@@ -2661,14 +2666,15 @@ class AzureStorageStore {
     throw new Error('Concurrent ask scope reservation exceeded retries.');
   }
 
-  async getSuperMasterRun(runId) {
-    await this._ensureInit();
+  async getSuperMasterRun(runId, { readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     const id = sanitizeId(runId);
     if (!id) return null;
     try {
       const entity = await this.sessionsTable.getEntity('smr', id);
       return materializeAskReplies(JSON.parse(entity.payloadJson), entity.timestamp);
-    } catch {
+    } catch (error) {
+      if (readOnly && error.statusCode !== 404) throw error;
       return null;
     }
   }
@@ -2692,7 +2698,7 @@ class AzureStorageStore {
       const replacement = serializeSuperMasterRunEntity(record);
       try {
         await this.sessionsTable.updateEntity(replacement, 'Replace', { etag: entity.etag });
-        if (record.results.some((r) => r.pendingReply?.promote)) {
+        if (record.results.some((r) => r.pendingReply?.promote || r.pendingAnswerDelivery)) {
           const committed = await this.sessionsTable.getEntity('smr', id);
           return materializeAskReplies(JSON.parse(committed.payloadJson), committed.timestamp);
         }
@@ -3107,8 +3113,7 @@ class AzureStorageStore {
         : {}),
       createdAt,
     };
-    const rowKey = insertOnly ? `once_${messageId}`
-      : `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
+    const rowKey = insertOnly ? `once_${messageId}` : messageRowKey(createdAt, messageId);
     const serialized = JSON.stringify(entry);
     const packed = packMessagePayloadForTable(serialized);
     const entity = {
@@ -3163,11 +3168,20 @@ class AzureStorageStore {
     return entry;
   }
 
-  async getMessage(sessionId, messageId) {
-    await this._ensureInit();
+  async getMessage(sessionId, messageId, { createdAt } = {}) {
     const safeSid = sanitizeId(sessionId);
     const safeMid = sanitizeId(messageId);
     if (!safeSid || !safeMid) return null;
+    if (createdAt) {
+      try {
+        const entity = await this.messagesTable.getEntity(safeSid, messageRowKey(createdAt, safeMid));
+        return await this._decodeInsertedMessage(entity);
+      } catch (error) {
+        if (error.statusCode === 404) return null;
+        throw error;
+      }
+    }
+    await this._ensureInit();
     const filter = `PartitionKey eq '${escapeOdata(safeSid)}' and messageId eq '${escapeOdata(safeMid)}'`;
     for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter } })) {
       try {
@@ -3909,13 +3923,13 @@ class AzureStorageStore {
     return record;
   }
 
-  async getAgentNode(agentId, { strict = false } = {}) {
-    await this._ensureInit();
+  async getAgentNode(agentId, { readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     try {
       const entity = await this.authTable.getEntity('agent', sanitizeId(agentId));
       return JSON.parse(entity.payloadJson);
     } catch (error) {
-      if (strict && error.statusCode !== 404) throw error;
+      if (readOnly && error.statusCode !== 404) throw error;
       return null;
     }
   }

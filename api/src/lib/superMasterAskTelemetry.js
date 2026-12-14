@@ -15,17 +15,18 @@ async function recordAnswerReceipt(store, run, hostId, body) {
   }
   const observation = { result: raw.result };
   for (const key of CLIENT_TIMINGS) if (validMs(raw[key])) observation[key] = raw[key];
-  let saved = false;
+  let submitting = false;
   const updated = await store.mutateSuperMasterRun(run.runId, (current) => {
     const target = current.results.find((r) => r.hostId === hostId);
     const cutoff = Date.parse(current.deadlineAt) + TERMINAL_WINDOW_MS;
-    saved = Boolean(current.askWaitMode && current.answerReceiptTelemetry === true
+    submitting = Boolean(current.askWaitMode && current.answerReceiptTelemetry === true
       && Date.now() < cutoff && acceptsSourceReply(current, hostId, body.attempt)
       && target && !target.answerDelivery && target.stages?.dispatch !== 'not_sent');
-    if (!saved) return null;
-    return { ...current, results: current.results.map((r) => r === target ? { ...r, answerDelivery: observation } : r) };
+    if (!submitting) return null;
+    return { ...current, results: current.results.map((r) => r === target ? { ...r, pendingAnswerDelivery: observation } : r) };
   });
-  return saved && updated ? { status: 200, jsonBody: { ok: true } }
+  return submitting && updated?.results.some((r) => r.hostId === hostId && r.answerDelivery)
+    ? { status: 200, jsonBody: { ok: true } }
     : { status: 409, jsonBody: { code: 'ANSWER_RECEIPT_CONFLICT', error: 'The source is no longer accepting this observation.' } };
 }
 

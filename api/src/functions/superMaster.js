@@ -1334,14 +1334,14 @@ async function canReadBoundedRun(store, run, member, onlyHostId) {
   const sources = run.results.filter((r) => !(r.status === 'forbidden' && r.stages?.dispatch === 'not_sent')
     && (!onlyHostId || onlyHostId === r.hostId));
   const routes = (run.sourceRoutes || []).filter((r) => !onlyHostId || onlyHostId === r.hostId);
-  const session = await store.getSession(run.superMasterSessionId);
+  const session = await store.getSession(run.superMasterSessionId, { readOnly: true });
   if (!session?.isSuperMaster || session.memberId !== member.memberId) return false;
   const nodeIds = new Set([session.hostId, ...sources.map((r) => r.hostId)]);
   if (session.kind === 'room' && Array.isArray(session.participants)) {
     for (const pid of session.participants) nodeIds.add(String(session.participantConfigs?.[pid]?.hostId || pid));
   }
   const nodeMap = new Map(await Promise.all([...nodeIds].filter(Boolean)
-    .map(async (id) => [id, await store.getAgentNode(id, { strict: true })])));
+    .map(async (id) => [id, await store.getAgentNode(id, { readOnly: true })])));
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap)) return false;
   const hosts = new Map(await Promise.all(routes.map(async ({ hostId }) => [hostId, await store.getHost(hostId)])));
   return sources.every((source) => {
@@ -1356,16 +1356,27 @@ async function canReadBoundedRun(store, run, member, onlyHostId) {
   });
 }
 
-async function publishSuperMasterRun(store, run, { createCard = true, context = console } = {}) {
+async function publishSuperMasterRun(store, run, { createCard = true, onlyIfCardMissing = false, context = console } = {}) {
+  const deadline = Date.now() + 2000;
+  const messageId = collaborationCardId(run.runId);
+  const findCard = () => store.getMessage(run.superMasterSessionId, messageId,
+    run.askWaitMode ? { createdAt: run.createdAt } : undefined);
+  if (onlyIfCardMissing) {
+    try {
+      if (await withAskDeadline(findCard, deadline)) return [];
+    } catch {
+      const warnings = ['card_delivery_unconfirmed'];
+      (context.warn || context.log).call(context, 'Super Master notification warnings', warnings);
+      return warnings;
+    }
+  }
   if (run.askWaitMode && !await canReadBoundedRun(store, run, findMemberById(run.memberId))) return ['receipt_scope_changed'];
   const summary = buildCollabRunSummary(run);
-  const deadline = Date.now() + 2000;
   const notifications = await Promise.allSettled([
     withAskDeadline(async () => {
-      const messageId = collaborationCardId(run.runId);
-      const existing = await store.getMessage(run.superMasterSessionId, messageId)
+      const existing = !onlyIfCardMissing && (await findCard()
         || (!run.async && (await store.listMessages(run.superMasterSessionId, 200))
-          .find((m) => m.superMasterRun?.runId === run.runId));
+          .find((m) => m.superMasterRun?.runId === run.runId)));
       if (!createCard && !existing) return;
       await store.appendMessage(run.superMasterSessionId, {
         ...existing,
@@ -2033,9 +2044,8 @@ async function handleSuperMasterRunGet(request) {
     return next === current ? null : next;
   });
   const pending = latest.results.some((r) => r.status === 'pending');
-  const warnings = !pending && latest.superMasterSessionId && (!run.askWaitMode
-    || !await store.getMessage(latest.superMasterSessionId, collaborationCardId(latest.runId)))
-    ? await publishSuperMasterRun(store, latest)
+  const warnings = !pending && latest.superMasterSessionId
+    ? await publishSuperMasterRun(store, latest, { onlyIfCardMissing: Boolean(run.askWaitMode) })
     : [];
   if (warnings.includes('receipt_scope_changed')) {
     return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
@@ -2056,7 +2066,7 @@ async function handleSuperMasterAskTelemetry(request) {
     return { status: 400, jsonBody: { error: 'Specify one to eight bounded ask run IDs.' } };
   }
   const store = getStore();
-  const runs = await Promise.all([...new Set(ids)].map((id) => store.getSuperMasterRun(id)));
+  const runs = await Promise.all([...new Set(ids)].map((id) => store.getSuperMasterRun(id, { readOnly: true })));
   const allowed = await Promise.all(runs.map((run) => run?.askWaitMode && canReadBoundedRun(store, run, member)));
   if (allowed.some((access) => !access)) return { status: 404, jsonBody: { error: 'Run not found' } };
   return {

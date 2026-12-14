@@ -2269,10 +2269,12 @@ export class WebAgentHubBridge {
       // A lost confirmation is not proof the Hub did not store the answer.
     }
     const status = res?.httpStatus || res?.responseStatus;
-    const result = status === 409 ? (res.code === 'ASK_TIMEOUT' ? 'deadline_rejected' : 'conflict')
-      : status >= 300 ? 'http_failure'
-        : status >= 200 && status < 300 && res?.ok && res.data?.ok === true ? 'http_acknowledged'
-          : res?.timedOut || isExpired?.() ? 'request_timeout' : 'confirmation_unknown';
+    let result;
+    if (status === 409 && res.code === 'ASK_TIMEOUT') result = 'deadline_rejected';
+    else if (status === 409 && ['ASK_ATTEMPT_CONFLICT', 'ASK_REPLY_CONFLICT'].includes(res.code)) result = 'conflict';
+    else if (status >= 300 && status !== 409) result = 'http_failure';
+    else if (status >= 200 && status < 300 && res?.ok && res.data?.ok === true) result = 'http_acknowledged';
+    else result = res?.timedOut || isExpired?.() ? 'request_timeout' : 'confirmation_unknown';
     const observation = { result, postMs: Math.min(240000, Math.round(performance.now() - started)) };
     for (const [target, source] of [['runnerDurationMs', 'durationMs'], ['runnerTtftMs', 'ttftMs']]) {
       const value = telemetry?.[source];
