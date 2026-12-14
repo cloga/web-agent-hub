@@ -26,9 +26,14 @@ export const DEFAULT_COPILOT_MODELS = Object.freeze([
   'grok-4.6',
 ]);
 
-export function normalizeModelId(raw) {
+export function normalizeModelId(raw, { preserveProvider = false } = {}) {
   const text = String(raw || '').trim();
   if (!text) return '';
+  if (preserveProvider) {
+    const parts = text.split('/');
+    if (parts.length <= 2 && parts.every((id) => MODEL_ID_RE.test(id))) return text;
+    throw new Error('Invalid model identifier in target catalog.');
+  }
   const cleaned = text.includes('/') ? text.split('/').pop().trim() : text;
   if (!MODEL_ID_RE.test(cleaned)) {
     throw new Error(`Invalid Copilot model identifier: ${text.slice(0, 64)}`);

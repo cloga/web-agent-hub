@@ -457,6 +457,7 @@ async function handleHostHeartbeat(request) {
     ...capacity,
     models: Array.isArray(body.models) ? body.models.slice(0, 50) : [],
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),
+    targetModelPreflight: body.targetModelPreflight === true,
     workspaces: Array.isArray(body.workspaces) ? body.workspaces.slice(0, 20) : [],
     ...(hasWorkspaceTree ? { workspaceTree: sanitizeWorkspaceTree(body.workspaceTree) } : {}),
     ...(hasMcpServers ? { mcpServers: sanitizeMcpServers(body.mcpServers, nowIso) } : {}),

@@ -13,8 +13,6 @@ const {
 const {
   FOLLOWUP_BATCH_WINDOW_MS,
   FOLLOWUP_REDELIVERY_COOLDOWN_MS,
-  AUTO_WAKE_LOW_RISK_MODEL,
-  AUTO_WAKE_HIGH_RISK_MODEL,
   isUrgentFollowupTrigger,
   resolveAutoWakeModelRouting,
   flushCoalescedFollowupBatches,
@@ -30,7 +28,7 @@ async function seedMultiOrderFixture(count = 6) {
     memberId: 'owner',
     isSuperMaster: true,
     agentType: 'dsh',
-    preferredModel: 'claude-sonnet-4.5',
+    preferredModel: 'auto',
     title: 'Super Master',
   });
   await store.upsertHost({
@@ -39,8 +37,9 @@ async function seedMultiOrderFixture(count = 6) {
     adapterType: 'dsh',
     online: true,
     lastSeenAt: new Date().toISOString(),
-    models: ['gemini-4-neon', 'gpt-6.3-astra', 'claude-sonnet-4.5'],
-    modelsSource: 'live',
+    models: [],
+    modelsSource: 'fallback',
+    targetModelPreflight: true,
   });
   const orders = [];
   for (let i = 1; i <= count; i += 1) {
@@ -169,23 +168,24 @@ test('PR2-AC2 synthetic clock: 6 concurrent same-domain work orders coalesce int
   assert.equal(atWindow.dispatchedBatches, 2);
   assert.equal(sent.length, 2);
 
-  // Verify the 6-item batch envelope uses low-risk gemini-4-neon without mutating session.preferredModel
   const mainBatch = sent.find((item) => item.envelope.payload.prompt.includes('wo_batch_6'));
   assert.ok(mainBatch, 'All 6 same-repo orders must be in one single wake turn');
-  assert.equal(mainBatch.envelope.payload.model, AUTO_WAKE_LOW_RISK_MODEL);
+  assert.equal(mainBatch.envelope.payload.model, undefined);
+  assert.equal(mainBatch.envelope.payload.roleModelIntent, 'routine');
   assert.equal(checkpoints, 1);
   assert.equal(rotatedBetweenPreviewAndLease, true);
   assert.deepEqual(sent.map(({ envelope }) => envelope.payload.runnerEpoch).sort(), [2, 3]);
   assert.ok(sent.every(({ envelope }) => !envelope.payload.nativeContextNeedsCheckpoint));
   const refreshedSm = await store.getSession(sm.sessionId);
   assert.equal(refreshedSm.runnerEpoch, 3);
-  assert.equal(refreshedSm.preferredModel, 'claude-sonnet-4.5', 'Main Super Master model must NEVER be polluted');
+  assert.equal(refreshedSm.preferredModel, 'auto');
 
   // Every individual item is trackable as ENQUEUED
   for (let i = 1; i <= 6; i += 1) {
     const wo = await store.getWorkOrder(sm.sessionId, `wo_batch_${i}`);
     assert.equal(wo.followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
-    assert.equal(wo.followupHook.modelRouting.requestedModel, AUTO_WAKE_LOW_RISK_MODEL);
+    assert.equal(wo.followupHook.modelRouting.requestedModel, '');
+    assert.equal(wo.followupHook.modelRouting.intent, 'routine');
   }
 });
 
@@ -221,7 +221,6 @@ test('PR2-AC2 urgent bypass: real L3 human boundary and ledger waves bypass the 
   const latest = await store.getWorkOrder(sm.sessionId, l3Order.workOrderId);
   assert.equal(isUrgentFollowupTrigger(latest, latest.followupHook), true);
 
-  // Immediately at t0 + 100ms (well before 60s), urgent L3 flushes immediately with high-risk model gpt-6.3-astra
   const res = await flushCoalescedFollowupBatches({
     store,
     orders: [latest],
@@ -237,72 +236,21 @@ test('PR2-AC2 urgent bypass: real L3 human boundary and ledger waves bypass the 
   });
   assert.equal(res.dispatchedBatches, 1);
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].envelope.payload.model, AUTO_WAKE_HIGH_RISK_MODEL);
+  assert.equal(sent[0].envelope.payload.model, undefined);
+  assert.equal(sent[0].envelope.payload.roleModelIntent, 'strong');
 });
 
-test('PR2-AC3 auto-wake model routing: rejects static fallback catalog, never silently downgrades high-risk, honors explicit lock', () => {
-  // 1. Static fallback catalog is NEVER trusted as live entitlement
-  const fallbackHost = {
-    hostId: 'h_fallback',
-    models: ['gemini-4-neon', 'gpt-6.3-astra'],
-    modelsSource: 'fallback',
-  };
-  const rFallback = resolveAutoWakeModelRouting({
-    riskClass: 'high',
-    hostRecord: fallbackHost,
-    session: {},
-    policy: {},
+test('PR2-AC3 wake routes requirements to capable hosts without trusting display catalogs or rewriting locks', () => {
+  const display = { models: ['wrong-provider/locked'], modelsSource: 'live' };
+  assert.equal(resolveAutoWakeModelRouting({ riskClass: 'high', hostRecord: display }).code, 'TARGET_PREFLIGHT_UNSUPPORTED');
+  const result = resolveAutoWakeModelRouting({
+    riskClass: 'high', hostRecord: { ...display, targetModelPreflight: true },
+    session: { preferredModel: 'expected-provider/locked', modelLocked: true },
   });
-  assert.equal(rFallback.allowed, false);
-  assert.equal(rFallback.code, 'MODEL_ENTITLEMENT_UNCONFIRMED');
-  assert.equal(rFallback.confirmedModel, '');
-
-  // 2. High-risk with live host lacking gpt-6.3-astra MUST NOT silently downgrade to gemini-4-neon
-  const noAstraHost = {
-    hostId: 'h_no_astra',
-    models: ['gemini-4-neon'],
-    modelsSource: 'live',
-  };
-  const rNoDowngrade = resolveAutoWakeModelRouting({
-    riskClass: 'high',
-    hostRecord: noAstraHost,
-    session: {},
-    policy: {},
-  });
-  assert.equal(rNoDowngrade.allowed, false);
-  assert.equal(rNoDowngrade.code, 'HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE');
-  assert.equal(rNoDowngrade.requestedModel, AUTO_WAKE_HIGH_RISK_MODEL);
-
-  // 3. Explicit model lock is honored when live-entitled
-  const liveHost = {
-    hostId: 'h_live',
-    models: ['gemini-4-neon', 'gpt-6.3-astra', 'claude-opus-4.5'],
-    modelsSource: 'live',
-  };
-  const rLocked = resolveAutoWakeModelRouting({
-    riskClass: 'low',
-    hostRecord: liveHost,
-    session: { preferredModel: 'claude-opus-4.5', modelLocked: true },
-    policy: {},
-  });
-  assert.equal(rLocked.allowed, true);
-  assert.equal(rLocked.requestedModel, 'claude-opus-4.5');
-  assert.equal(rLocked.confirmedModel, 'claude-opus-4.5');
-  assert.equal(rLocked.source, 'explicit_lock');
-
-  // 3b. DSH provider/model live catalog matches bare target IDs and sets confirmedModel to provider/model
-  const dshLiveHost = {
-    hostId: 'h_dsh_live',
-    models: ['google/gemini-4-neon', 'openai/gpt-6.3-astra'],
-    modelsSource: 'live',
-  };
-  const rDshHigh = resolveAutoWakeModelRouting({ riskClass: 'high', hostRecord: dshLiveHost, session: {}, policy: {} });
-  assert.equal(rDshHigh.allowed, true);
-  assert.equal(rDshHigh.requestedModel, AUTO_WAKE_HIGH_RISK_MODEL);
-  assert.equal(rDshHigh.confirmedModel, 'openai/gpt-6.3-astra');
-  const rDshLow = resolveAutoWakeModelRouting({ riskClass: 'low', hostRecord: dshLiveHost, session: {}, policy: {} });
-  assert.equal(rDshLow.allowed, true);
-  assert.equal(rDshLow.confirmedModel, 'google/gemini-4-neon');
+  assert.equal(result.allowed, true);
+  assert.equal(result.requestedModel, 'expected-provider/locked');
+  assert.equal(result.intent, 'strong');
+  assert.equal(result.confirmedModel, undefined);
 
   // 4. Quiet / milestone / red-dot policy
   const internalQ = computeFollowupQuietNotificationPolicy({ isRealL3: false, isFullCompletion: false, quietMode: false });

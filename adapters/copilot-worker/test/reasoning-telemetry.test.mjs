@@ -5,18 +5,63 @@ import { createCopilotRunner } from '../src/runner.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { selectRoleModel } from '../../shared/policy.mjs';
 
-test('role model routing requires live cost and reasoning evidence and never picks an expensive alternative', () => {
-  const neon = { id: 'gemini-4-neon', billing: { multiplier: 0 }, supportedReasoningEfforts: ['medium', 'high'] };
-  const astra = { id: 'gpt-6.3-astra', billing: { multiplier: 3 }, supportedReasoningEfforts: ['xhigh'] };
-  const args = { intent: 'routine', reasoningEffort: 'high', models: [astra, neon] };
-  assert.equal(selectRoleModel(args), neon.id);
-  assert.equal(selectRoleModel({ ...args, models: [astra] }), '');
-  assert.equal(selectRoleModel({ ...args, models: [{ ...neon, billing: undefined }] }), '');
-  assert.equal(selectRoleModel({ ...args, models: [{ ...neon, policy: { state: 'disabled' } }] }), '');
-  assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh' }), '');
-  assert.equal(selectRoleModel({ ...args, intent: 'strong', reasoningEffort: 'xhigh' }), '');
-  assert.equal(selectRoleModel({ ...args, intent: 'strong', requestedModel: 'auto', defaultModel: astra.id }), '');
-  assert.equal(selectRoleModel({ ...args, intent: 'strong', reasoningEffort: 'xhigh', defaultModel: astra.id }), astra.id);
+const eligibleModel = (id) => ({
+  id, policy: { state: 'enabled' }, billing: { multiplier: 0 },
+  capabilities: { supports: { toolCalls: true, vision: true }, limits: { max_prompt_tokens: 8192 } },
+  supportedReasoningEfforts: ['high', 'xhigh'],
+});
+
+test('role model routing is invariant to unrelated target catalogs, opaque renames and reordering past display caps', () => {
+  for (const [prefix, winner] of [['fiction-a', 'quartz'], ['fiction-b', 'spindle']]) {
+    const qualified = eligibleModel(`${prefix}/${winner}`);
+    const models = [
+      ...Array.from({ length: 60 }, (_, i) => ({ id: `${prefix}/decoy-${i}` })),
+      { ...qualified, id: `other-${prefix}/${winner}`, policy: { state: 'disabled' } },
+      qualified,
+    ];
+    const args = { intent: 'strong', tools: true, vision: true, minPromptTokens: 4096 };
+    assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh', models }), qualified.id);
+    assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh', models: [...models].reverse() }), qualified.id);
+    assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh', models: models.slice(0, 50) }), '');
+    assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh', models: [qualified], requestedModel: `other-${prefix}/${winner}` }), '');
+    assert.equal(selectRoleModel({ ...args, reasoningEffort: 'max', models: [qualified] }), '');
+    assert.equal(selectRoleModel({ ...args, reasoningEffort: 'high', models: [qualified] }), '');
+    assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh', models: [{ ...qualified, billing: { multiplier: 1 } }] }), '');
+    assert.equal(selectRoleModel({ ...args, reasoningEffort: 'xhigh', models: [qualified, eligibleModel(`${prefix}/new`)] }), '');
+  }
+});
+
+test('SDK role model routing revalidates the target account catalog before sending a wake', async () => {
+  for (const secondRead of ['revoked', 'account-changed', 'expired', 'incomplete']) {
+    let queries = 0;
+    let sends = 0;
+    const pinned = 'fiction-a/quartz';
+    const runner = createCopilotRunner({
+      logger: { log() {}, warn() {}, error() {} },
+      sdkLoader: async () => ({
+        CopilotClient: class {
+          async start() {}
+          rpc = { models: { list: async () => {
+            if (++queries === 1) return { models: [eligibleModel(pinned)] };
+            if (secondRead === 'expired') throw new Error('target catalog unavailable');
+            if (secondRead === 'incomplete') return {};
+            if (secondRead === 'account-changed') return { models: [eligibleModel('fiction-b/spindle')] };
+            return { models: [{ ...eligibleModel(pinned), policy: { state: 'disabled' } }] };
+          } } };
+          async createSession() {
+            return { sessionId: 'target-runtime-1', on: () => () => {}, async sendAndWait() { sends += 1; } };
+          }
+        },
+      }),
+    });
+    await assert.rejects(runner.runTurn({
+      sessionId: `revoked-${secondRead}`, turnId: 'wake-1', prompt: 'Reconcile',
+      roleModelIntent: 'strong', autoWakeModelRouting: true, model: pinned,
+      strictModelObservation: true, member: { role: 'owner' }, executionMode: 'readonly',
+    }), { code: 'ROLE_MODEL_UNAVAILABLE', zeroSideEffect: true });
+    assert.equal(queries, 2);
+    assert.equal(sends, 0);
+  }
 });
 
 test('SDK role model routing passes the catalog choice but only reports primary current-turn usage', async () => {
@@ -28,10 +73,10 @@ test('SDK role model routing passes the catalog choice but only reports primary 
     sdkLoader: async () => ({
       CopilotClient: class {
         async start() {}
-        async listModels() {
+        rpc = { models: { list: async () => {
           catalogReads += 1;
-          return [{ id: 'gemini-4-neon', billing: { multiplier: 0 }, supportedReasoningEfforts: ['high'] }];
-        }
+          return { models: [eligibleModel('fiction-a/quartz')] };
+        } } };
         async createSession(opts) {
           choices.push(opts.model);
           let notify;
@@ -60,11 +105,12 @@ test('SDK role model routing passes the catalog choice but only reports primary 
   const auto = await runner.runTurn({ ...ctx, sessionId: 'routing-auto', turnId: 'routing-1', prompt: 'with usage' });
   const manual = await runner.runTurn({ ...ctx, sessionId: 'routing-manual', turnId: 'routing-2', prompt: 'no usage', model: 'explicit-model' });
   await assert.rejects(runner.runTurn({
-    ...ctx, roleModelIntent: 'strong', sessionId: 'routing-strong', turnId: 'routing-3', prompt: 'no eligible model',
+    ...ctx, roleModelIntent: 'strong', reasoningEffort: 'max', sessionId: 'routing-strong', turnId: 'routing-3', prompt: 'no eligible model',
   }), { code: 'ROLE_MODEL_UNAVAILABLE' });
-  assert.deepEqual(choices, ['gemini-4-neon', 'explicit-model']);
-  assert.equal(catalogReads, 2);
-  assert.equal(auto.requestedModel, 'gemini-4-neon');
+  assert.deepEqual(choices, ['fiction-a/quartz', 'explicit-model']);
+  assert.equal(catalogReads, 3);
+  assert.equal(auto.selectedModel, 'fiction-a/quartz');
+  assert.equal(auto.requestedModel, undefined);
   assert.equal(auto.effectiveModel, 'actual-model');
   assert.equal(manual.effectiveModel, undefined);
   assert.equal(manual.modelConfirmed, false);
