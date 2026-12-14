@@ -10161,6 +10161,8 @@ body.msg-sheet-open {
 .sm-source-name {
   font-weight: 600;
   color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .sm-source-time {
@@ -10202,6 +10204,18 @@ body.msg-sheet-open {
 .sm-source-empty.is-err {
   color: var(--danger);
   font-style: normal;
+}
+
+.sm-source-diagnosis {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.sm-source-diagnosis .sm-jump-btn {
+  min-height: 36px;
 }
 
 .sm-jump-actions {

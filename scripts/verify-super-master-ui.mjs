@@ -1,5 +1,52 @@
 import assert from 'node:assert/strict';
 
+export async function verifyMcpSourceFailureUi(evaluate, viewport) {
+  await evaluate(`(() => {
+    const app = layoutFixture;
+    const { activeSessionId, selectedHostId } = app.state;
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const failed = { hostId: 'other-host', displayName: 'Failed host', status: 'mcp_unavailable',
+      failureReason: 'mcp_inventory_unknown', error: 'sign-in required', checkedAt: '2026-01-01T00:00:00Z' };
+    const run = { runId: 'mixed', requiredMcp: 'synthetic-service', okCount: 1, unavailableCount: 1,
+      unavailableSources: [failed], results: [
+        { hostId: 'host-0', status: 'ok', answer: 'First answer retained' }, failed,
+      ] };
+    const mountCard = () => {
+      const row = app.buildSuperMasterRunCard(run);
+      document.getElementById('messages').appendChild(row);
+      row.querySelector('details').open = true;
+      return row;
+    };
+    let row = mountCard();
+    try {
+      check(row.querySelector('.sm-source-quote').textContent.includes('First answer retained'), 'success receipt preserved');
+      check(row.textContent.includes('Failed host') && row.textContent.includes('synthetic-service')
+        && !row.textContent.includes('sign-in required'), 'structured failure, not free text, identifies the failed source');
+      const hint = row.querySelector('.sm-source-diagnosis button');
+      check(row.querySelectorAll('button').length === 1 && hint.offsetHeight >= 36, 'only a touch-sized local action');
+      check(row.scrollWidth <= row.clientWidth + 1, 'MCP source card fits viewport');
+      hint.click(); hint.click();
+      check(hint.getAttribute('aria-expanded') === 'true', 'repeat clicks only toggle local guidance');
+      hint.click();
+      check(hint.getAttribute('aria-expanded') === 'false' && row.querySelector('.sm-pill.is-warn'), 'ignore leaves receipt failed');
+      row.remove(); row = mountCard();
+      check(row.querySelector('.sm-source-diagnosis button').getAttribute('aria-expanded') === 'false',
+        'identical receipt preserves local dismissal across renders');
+      failed.checkedAt = '2026-01-01T00:00:01Z';
+      failed.status = 'timeout';
+      failed.failureReason = 'timeout';
+      row.remove(); row = mountCard();
+      check(row.querySelector('.sm-source-diagnosis button').getAttribute('aria-expanded') === 'true',
+        'new receipt does not inherit dismissal');
+      check(app.state.activeSessionId === activeSessionId && app.state.selectedHostId === selectedHostId,
+        'local hint never selects or manages the current host');
+    } finally {
+      row.remove();
+    }
+  })()`);
+  console.log(`[verify-super-master-ui] ${viewport}px: mixed MCP receipts, scoped local dismissal and containment verified.`);
+}
+
 export async function verifySuperMasterUi(evaluate, viewport) {
   const result = await evaluate(`(async () => {
     const app = layoutFixture;

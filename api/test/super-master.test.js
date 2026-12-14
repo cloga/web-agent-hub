@@ -18,6 +18,7 @@ const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const {
   validateSuperMasterAskPayload,
   summarizeMcpHealth,
+  buildCollabRunSummary,
   buildSuperMasterSystemPrompt,
   auditSuperMasterReplyForNonL3Prompt,
   normalizeSuperMasterAskResult,
@@ -121,6 +122,26 @@ test('superMaster pure helpers: validates readonly, cross-domain, and sensitive 
   const sysPrompt = buildSuperMasterSystemPrompt({ displayName: 'Master' });
   assert.match(sysPrompt, /Super Master/);
   assert.match(sysPrompt, /严禁/);
+});
+
+test('MCP source diagnostics do not promote missing inventory, legacy flags or reply prose to actionable states', () => {
+  const claimed = normalizeSuperMasterAskResult({
+    status: 'failed', preflightFailure: 'readonly_unsupported', mcpStatus: 'auth_required',
+    error: 'sign-in required; server disabled',
+  }, { hostId: 'legacy' });
+  const run = buildCollabRunSummary({
+    requiredMcp: 'synthetic-service',
+    results: [
+      claimed,
+      { hostId: 'unknown', status: 'mcp_unavailable', mcpStatus: 'not_configured' },
+      { hostId: 'legacy-disabled', status: 'mcp_unavailable', mcpStatus: 'disabled' },
+      { hostId: 'connecting', status: 'mcp_unavailable', mcpStatus: 'connecting' },
+      { hostId: 'unsupported', status: 'failed', preflightFailure: 'readonly_unsupported' },
+    ],
+  });
+  assert.deepEqual(run.results.map((r) => r.failureReason), [
+    'unknown', 'mcp_inventory_unknown', 'mcp_disabled_unverified', 'mcp_connecting', 'readonly_unsupported',
+  ]);
 });
 
 test('ask timeout clamps to the gateway-safe budget and malformed receipts never become successful answers', () => {
@@ -2247,8 +2268,12 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     assert.equal(byHost.get('host-online').status, 'ok');
     assert.match(byHost.get('host-online').answer, /生产发布评审/);
     assert.equal(byHost.get('host-unauth').status, 'mcp_unavailable');
+    assert.equal(byHost.get('host-unauth').failureReason, 'mcp_auth_unverified');
     assert.equal(byHost.get('host-offline').status, 'offline');
+    assert.equal(byHost.get('host-offline').failureReason, 'offline');
     assert.equal(byHost.get('host-owner-only').status, 'forbidden');
+    assert.equal(byHost.get('host-owner-only').failureReason, 'forbidden');
+    assert.equal(byHost.get('host-online').failureReason, undefined);
 
     // Verify persisted collaboration card message on the Super Master session
     const msgsRes = await handleListMessages(
@@ -2258,6 +2283,7 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     const cardMsg = msgsRes.jsonBody.messages.find((m) => m.superMasterRun && m.superMasterRun.runId === runId);
     assert.ok(cardMsg, 'Collaboration card message should be persisted on Super Master session');
     assert.equal(cardMsg.superMasterRun.unavailableCount, 3);
+    assert.equal(cardMsg.superMasterRun.results.find((r) => r.hostId === 'host-unauth').failureReason, 'mcp_auth_unverified');
 
     // Verify GET /api/super-master/runs/{runId}
     const getRunRes = await handleSuperMasterRunGet(
