@@ -7702,12 +7702,12 @@
     return btn;
   }
 
-  function createLiveStreamCopyBtn(getText) {
+  function createMessageCopyButton(getText, title) {
     const copyBtn = createMsgIconActionBtn({
       icon: 'copy',
       label: '复制',
-      title: '复制当前已输出内容',
-      ariaLabel: '复制当前已输出内容',
+      title,
+      ariaLabel: title,
       extraClass: 'msg-action-copy',
     });
     copyBtn.addEventListener('click', async () => {
@@ -8200,11 +8200,11 @@
       renderMarkdownToElement(bubble, stream.text, [], { isStreaming: true });
       bubble._streamText = stream.text;
     }
-    if (!actions && row.dataset.liveRoomStreamTurnId) {
+    if (!actions) {
       actions = document.createElement('div');
       actions.className = 'msg-actions';
       actions.dataset.liveStreamActions = '1';
-      actions.appendChild(createLiveStreamCopyBtn(() => state.roomStreams.get(row.dataset.liveRoomStreamTurnId)?.text || ''));
+      actions.appendChild(createMessageCopyButton(() => bubble._streamText, '复制当前已输出内容'));
       row.appendChild(actions);
     }
   }
@@ -8280,9 +8280,13 @@
       if (!after.has(anchor)) after.set(anchor, []);
       after.get(anchor).push({ _liveTurnAnchor: { stream, progress, covered: duplicates, unplaced: !anchor } });
     }
-    return [...ordered.flatMap((msg) => [
-      ...(covered.has(msg) ? [] : [msg]), ...(after.get(msg) || []),
-    ]), ...(after.get(null) || [])];
+    return {
+      entries: [...ordered.flatMap((msg) => [
+        ...(covered.has(msg) ? [] : [msg]), ...(after.get(msg) || []),
+      ]), ...(after.get(null) || [])],
+      prompts,
+      roots,
+    };
   }
 
   function updateLiveStreamRowInPlace(row, stream) {
@@ -10273,33 +10277,24 @@
       return row;
     };
 
-    let orderedMessages = orderChatMessages(state.messages, liveStreams, inRoomRender);
-    orderedMessages = attachCompletedExecutionTraces(orderedMessages, completedTraces);
-    orderedMessages = groupSuperMasterMessages(orderedMessages, state.activeSessionId, state.messages);
+    const { entries, prompts, roots } = orderChatMessages(state.messages, liveStreams, inRoomRender);
+    const orderedMessages = groupSuperMasterMessages(
+      attachCompletedExecutionTraces(entries, completedTraces), state.activeSessionId, state.messages,
+    );
 
-    // Group orderedMessages into per-turn bundles so every user prompt and the
-    // last reply of each turn can offer a 1-click "复制本轮" troubleshooting copy.
+    // Copy the same owned replies the timeline places under each prompt.
     const msgToTurnBundle = new WeakMap();
-    const lastReplyOfTurn = new WeakSet();
-    let currentTurnBundle = null;
     for (const entry of orderedMessages) {
-      if (!entry || entry._liveTurnAnchor) continue;
-      if (entry.role === 'user') {
-        if (currentTurnBundle && currentTurnBundle.replies.length > 0) {
-          lastReplyOfTurn.add(currentTurnBundle.replies[currentTurnBundle.replies.length - 1]);
-        }
-        currentTurnBundle = { userMsg: entry, replies: [] };
-        msgToTurnBundle.set(entry, currentTurnBundle);
-      } else if (entry.content) {
-        if (!currentTurnBundle) {
-          currentTurnBundle = { userMsg: null, replies: [] };
-        }
-        currentTurnBundle.replies.push(entry);
-        msgToTurnBundle.set(entry, currentTurnBundle);
+      if (!entry?.content || entry.dispatchMeta || entry.superMasterRun) continue;
+      const userMsg = prompts.get(roots.get(entry));
+      if (!userMsg) continue;
+      let bundle = msgToTurnBundle.get(userMsg);
+      if (!bundle) {
+        bundle = { userMsg, replies: [] };
+        msgToTurnBundle.set(userMsg, bundle);
       }
-    }
-    if (currentTurnBundle && currentTurnBundle.replies.length > 0) {
-      lastReplyOfTurn.add(currentTurnBundle.replies[currentTurnBundle.replies.length - 1]);
+      bundle.replies.push(entry);
+      msgToTurnBundle.set(entry, bundle);
     }
 
     const userTurnEntries = [];
@@ -10693,17 +10688,7 @@
 
         let copyBtn = null;
         if (m.content) {
-          copyBtn = createMsgIconActionBtn({
-            icon: 'copy',
-            label: '复制',
-            title: '复制此条消息',
-            ariaLabel: '复制此条消息',
-            extraClass: 'msg-action-copy',
-          });
-          copyBtn.addEventListener('click', async () => {
-            const ok = await copyRawText(m.content || '');
-            if (ok) flashMsgActionBtnCopied(copyBtn, '复制', '已复制');
-          });
+          copyBtn = createMessageCopyButton(() => m.content, '复制此条消息');
           actions.appendChild(copyBtn);
         }
 
@@ -10726,7 +10711,7 @@
           m.content
           && turnBundle
           && turnBundle.replies.length > 0
-          && (isUser || lastReplyOfTurn.has(m)),
+          && (isUser || turnBundle.replies.at(-1) === m),
         );
         const canDispatch = Boolean(
           m.content
@@ -10858,7 +10843,7 @@
               actions.appendChild(badgeEl);
             }
           }
-          const durationMs = resolveMessageDurationMs(m, turnBundle);
+          const durationMs = resolveMessageDurationMs(m, prompts.get(inRoomRender ? m.replyToTurnId : m.turnId));
           if (durationMs !== null) {
             const durText = formatTurnDuration(durationMs, { live: false });
             const durEl = document.createElement('span');
@@ -13674,14 +13659,14 @@
     }
   }
 
-  function resolveMessageDurationMs(msg, turnBundle) {
+  function resolveMessageDurationMs(msg, prompt) {
     if (!isTurnTerminalMessage(msg)) return null;
     const direct = msg.durationMs;
     if (Number.isFinite(direct) && direct >= 0 && direct <= 86400000) {
       return direct;
     }
-    if (turnBundle && turnBundle.userMsg) {
-      const startMs = getMessageTimestampMs(turnBundle.userMsg);
+    if (prompt) {
+      const startMs = getMessageTimestampMs(prompt);
       const endMs = getMessageTimestampMs(msg);
       if (startMs > 0 && endMs >= startMs) {
         const diff = endMs - startMs;

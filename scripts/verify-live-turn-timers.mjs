@@ -9,7 +9,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
     const restore = Object.fromEntries(['member', 'activeSessionId', 'autoScrollPinned', 'loadingSession',
       'pendingApproval', 'pendingQuestion', 'syncingSessionState', 'streamingTurnId', 'streamingText',
       'streamingTool', 'streamingTools', 'streamingToolTotalCount', 'messagePaging', 'sessions',
-      'messages', 'sessionStreams', 'roomStreams', 'roomActiveTab', 'pendingReplyPollUntil',
+      'messages', 'sessionStreams', 'roomStreams', 'roomActiveTab', 'pendingReplyPollUntil', 'pendingReplyTo',
     ].map((key) => [key, state[key]]));
     for (const adapter of ['copilot-cli', 'dsh']) {
       for (const mode of ['single', 'super-master', 'room']) {
@@ -20,6 +20,9 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
         const root = room ? sessionId + '-prompt' : turnId;
         const now = Date.now();
         const at = (offset) => new Date(now + offset).toISOString();
+        const prompt = { messageId: 'root', role: 'user', turnId: root, createdAt: at(-5000), content: 'Synthetic prompt' };
+        const orphan = { messageId: 'unlinked-final', role: 'assistant', turnId: sessionId + '-not-visible',
+          replyToTurnId: sessionId + '-missing-prompt', content: 'Unlinked historical reply.', createdAt: at(-1500) };
         const check = (condition, message) => { if (!condition) failures.push(adapter + '/' + mode + ': ' + message); };
         const event = (type, payload, id = turnId, offset = 0) => handleHubEvent({
           type, sessionId, turnId: id, hostId: 'host-0', ts: at(offset),
@@ -30,6 +33,8 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           ? '[data-live-room-stream-turn-id="' + id + '"]' : '[data-live-single-stream]');
         const bubbles = (text) => [...document.querySelectorAll('.msg-bubble')].filter((item) => item.textContent === text);
         const bubble = (text) => bubbles(text).at(-1);
+        const messageRow = (id) => document.querySelector('[data-message-id="' + id + '"]');
+        const copyTurn = (id) => messageRow(id)?.querySelector('[aria-label="复制本轮对话"]');
         const duration = (el) => el?.closest('.msg-row')?.querySelector('.turn-duration-meta')?.textContent;
         const status = (id) => row(id)?.querySelector('[role="status"]')?.textContent || '';
         const roomBadgeIs = (status) => Boolean(document.querySelector('.room-list .tree-session-row .session-status-badge.state-' + status));
@@ -39,7 +44,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
         };
         Object.assign(state, {
           member: null, activeSessionId: sessionId, autoScrollPinned: false, loadingSession: false,
-          pendingApproval: null, pendingQuestion: null, syncingSessionState: false,
+          pendingApproval: null, pendingQuestion: null, pendingReplyTo: null, syncingSessionState: false,
           sessionStreams: new Map(), roomStreams: new Map(), roomActiveTab: 'discussion', pendingReplyPollUntil: 0,
           streamingTurnId: null, streamingText: '', streamingTool: '', streamingTools: [],
           messagePaging: { viewingOlder: false, hasMore: false },
@@ -49,10 +54,14 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
               'host-0': { hostId: 'host-0', displayName: 'agent-a' },
               'agent-b': { hostId: 'host-0', displayName: 'agent-b' },
             } }],
-          messages: [{ messageId: 'root', role: 'user', turnId: root, createdAt: at(-5000), content: 'Synthetic prompt' }],
+          messages: [],
         });
         const fetch = window.fetch;
+        const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+        let copied = '';
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied = text; } } });
         let roomSnapshot;
+        let loadedHistory = [prompt, orphan];
         const ackTurn = sessionId + '-acked';
         const ackRoot = room ? sessionId + '-ack-prompt' : ackTurn;
         window.fetch = async (url, options) => {
@@ -69,9 +78,13 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             }) };
           }
           if (url !== '/api/sessions/' + sessionId + '/messages?limit=60') throw new Error('Unexpected request: ' + url);
-          return { ok: true, json: async () => ({ messages: [], ...(roomSnapshot ? { session: roomSnapshot } : {}) }) };
+          return { ok: true, json: async () => ({ messages: structuredClone(loadedHistory), ...(roomSnapshot ? { session: roomSnapshot } : {}) }) };
         };
         try {
+          await loadMessages(sessionId);
+          check(bubble(orphan.content) && !duration(bubble(orphan.content)) && !copyTurn(orphan.messageId) && !copyTurn(prompt.messageId),
+            'initial history does not give a different turn the visible prompt, duration, or copy bundle');
+          loadedHistory = [];
           if (room) {
             for (const [id, participant, displayName] of [[turnId, 'host-0', 'agent-a'], [otherTurn, 'agent-b', 'agent-b']]) {
               event('room.handoff', { nextTurnId: id, replyToTurnId: root, toHostId: 'host-0',
@@ -90,17 +103,37 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           const second = { ...first, messageId: 'progress-2', content: 'Checking the second sample.',
             createdAt: at(-2000), durationMs: 3700 };
           const oldTurn = sessionId + '-old';
-          const oldPrompt = { messageId: 'old-prompt', role: 'user', turnId: oldTurn, content: 'Previous prompt', createdAt: at(-11000) };
+          const oldPrompt = { messageId: 'old-prompt', role: 'user', turnId: oldTurn,
+            content: 'Previous prompt' + '\\n\\nEarlier context.'.repeat(35), createdAt: at(-11000) };
+          const oldSteer = { messageId: 'old-steer', role: 'user', turnId: oldTurn + '-steer',
+            content: 'Previous steering note', createdAt: at(-8000) };
           const old = { messageId: 'old-reply', role: 'assistant', turnId: oldTurn,
-            content: first.content, createdAt: at(-6000), ...(room ? { replyToTurnId: oldTurn } : {}) };
+            content: first.content, createdAt: at(-6000),
+            ...(room ? { replyToTurnId: oldTurn } : { steeredTurnIds: [oldSteer.turnId] }) };
           const finishedPeer = { messageId: 'peer-final', role: 'assistant', turnId: sessionId + '-peer-finished',
             replyToTurnId: root, senderId: 'agent-b', content: 'Finished an independent reply.', createdAt: at(-3500), durationMs: 1600 };
           state.messages.unshift(oldPrompt, old);
+          if (!room) state.messages.push(oldSteer);
           if (room) state.messages.push(finishedPeer);
           history([old, first]);
           event('turn.state', { active: true, startedAt: now - 4000, traceStartedAt: now - 4000, text: '', textEpoch: 0, textEnd: 0 });
-          event('turn.delta', { delta: second.content, textEpoch: 0, textEnd: second.content.length });
+          const firstChunk = second.content.slice(0, 9);
+          event('turn.delta', { delta: firstChunk, textEpoch: 0, textEnd: firstChunk.length });
           await settle();
+          const liveCopy = row()?.querySelector('.msg-action-copy');
+          const list = document.getElementById('messages');
+          liveCopy?.focus({ preventScroll: true });
+          list.scrollTop = 90;
+          const readerOffset = list.scrollTop;
+          event('turn.delta', { delta: second.content.slice(firstChunk.length), textEpoch: 0, textEnd: second.content.length });
+          await settle();
+          copied = '';
+          liveCopy?.click();
+          check(copied === second.content && liveCopy === row()?.querySelector('.msg-action-copy')
+            && !row()?.querySelector('.msg-action-reply'),
+            'the same live copy control reads the latest displayed text without offering a transient quote');
+          check(readerOffset > 0 && list.scrollTop === readerOffset && document.activeElement === liveCopy,
+            'incremental text retains the live action focus and the reader scroll offset');
           history([old, first, second]);
           check(bubbles(second.content).length === 1, 'replayed streaming text is shown once');
           event('turn.delta', { delta: '', textEpoch: 1, textEnd: 0 });
@@ -120,7 +153,20 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             const actions = el?.closest('.msg-row')?.querySelector('.msg-actions');
             return actions?.querySelector('.msg-action-copy') && actions.querySelector('.msg-action-reply');
           }), 'progress replies retain copy and quote actions');
-          check(duration(bubbles(first.content)[0]) === '5s', 'a completed historical turn retains its elapsed time');
+          messageRow(second.messageId)?.querySelector('.msg-action-reply')?.click();
+          check(state.pendingReplyTo?.messageId === second.messageId, 'history quote targets its stable message without sending');
+          document.querySelector('.reply-quote-close')?.click();
+          copied = '';
+          if (innerWidth <= 768) {
+            messageRow(prompt.messageId)?.querySelector('.msg-action-more')?.click();
+            const bundleAction = [...document.querySelectorAll('.msg-action-sheet-item')]
+              .find((button) => button.querySelector('.msg-action-sheet-item-title')?.textContent === '复制本轮对话');
+            bundleAction?.click();
+          } else copyTurn(prompt.messageId)?.click();
+          check(copied.includes(prompt.content) && copied.includes(first.content) && copied.includes(second.content)
+            && !copied.includes(orphan.content) && (!room || copied.includes(finishedPeer.content)),
+            'copy turn includes only owned displayed replies and keeps room participants');
+          check(duration(bubbles(first.content)[0]) === '5s', 'historical fallback measures from the owning prompt, not a steer');
           if (room) check(duration(bubble(finishedPeer.content)) === '1s', 'an independently finished participant retains its measured duration');
           check(status().includes('进行中') && status().includes('1 项运行中') && !status().includes('complete'),
             'one of two same-name calls is still running; observed: ' + status());
@@ -208,6 +254,16 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             check(!row(otherTurn) && document.getElementById('messages').textContent.includes('Synthetic failure'),
               'scoped failure removes the second timer and displays the actual failure');
           }
+          loadedHistory = state.messages.filter((message) => !message._nativeHistory);
+          state.messages = [];
+          renderMessages();
+          await loadMessages(sessionId);
+          history([first, second]);
+          check(!row() && bubbles(terminal.content).length === 1 && duration(bubble(terminal.content)) === '8s'
+            && bubbles(second.content).length === 1 && !duration(bubble(second.content))
+            && bubble(orphan.content) && !duration(bubble(orphan.content)),
+            'reloading persisted history and replaying progress preserves scoped outcomes and durations');
+          loadedHistory = [];
           if (mode === 'single' && adapter === 'dsh') {
             const mirrorId = 'app_hub-' + 'a'.repeat(32);
             for (let i = 0; i < 2; i++) {
@@ -229,6 +285,8 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
         } finally {
           await settle();
           window.fetch = fetch;
+          if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+          else delete navigator.clipboard;
         }
       }
     }
