@@ -55,7 +55,8 @@ export function modelPending(message) {
 }
 
 export function qualifyModel(model, provider) {
-  if (typeof model !== 'string' || typeof provider !== 'string' || !MODEL_ID_RE.test(provider)) return '';
+  if (typeof model !== 'string' || typeof provider !== 'string'
+    || !provider || provider.length > 64 || /[/\s\x00-\x1f\x7f]/u.test(provider)) return '';
   const bare = model.startsWith(`${provider}/`) ? model.slice(provider.length + 1) : model;
   return MODEL_ID_RE.test(bare) && !['auto', 'fusion'].includes(bare) ? `${provider}/${bare}` : '';
 }

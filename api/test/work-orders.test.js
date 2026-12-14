@@ -1451,6 +1451,8 @@ test('Phase 1 Master orchestration API: list_agents, delegated dispatch/append/s
     assert.equal(wo.status, 'running');
     assert.equal(wo.configSnapshot.executionMode, 'hitl');
     const execSessionId = wo.nodes['slave-ok'].execSessionId;
+    const roomTurn = await store.getPendingTurn('slave-ok', wo.nodes['slave-ok'].turnId);
+    assert.equal(roomTurn.envelope.payload.roleModelIntent, undefined);
 
     // 5. Append while running -> queued (does not interrupt), and duplicate triggers idempotency
     const humanAppendMsg = await store.appendMessage(roomId, {

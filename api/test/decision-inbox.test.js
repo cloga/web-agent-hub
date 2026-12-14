@@ -807,6 +807,7 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.ok(turns.length >= 1);
     assert.equal(new Set(turns.map(({ message }) => message.turnId)).size, 1);
     assert.equal(turns[0].message.payload.executionMode, 'autopilot');
+    assert.equal(turns[0].message.payload.roleModelIntent, undefined);
     assert.equal((await f.decide(body)).jsonBody.deduplicated, true);
     assert.equal((await f.store.getWorkOrder('sm', 'order')).appends.length, 1);
   });

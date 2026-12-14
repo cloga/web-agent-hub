@@ -421,7 +421,7 @@ test('Golden Eval [Critic-Hardening]: refactor strict gate, XML closing-tag esca
     await store.saveAgentNode({ agentId: 'host-exec', displayName: 'Exec', adapterType: 'copilot-cli', allowedMembers: ['owner'], tokenHash: 'h1' });
     await store.saveAgentNode({ agentId: 'host-ver', displayName: 'Ver', adapterType: 'copilot-cli', allowedMembers: ['owner'], tokenHash: 'h2' });
     await store.upsertHost({ hostId: 'host-exec', displayName: 'Exec', adapterType: 'copilot-cli', machine: 'M1', lastSeenAt: now, controlPlane: { sdkAvailable: true, readonlyCapable: true } });
-    await store.upsertHost({ hostId: 'host-ver', displayName: 'Ver', adapterType: 'copilot-cli', machine: 'M2', lastSeenAt: now, controlPlane: { sdkAvailable: true, readonlyCapable: true } });
+    await store.upsertHost({ hostId: 'host-ver', displayName: 'Ver', adapterType: 'copilot-cli', machine: 'M2', lastSeenAt: now, targetModelPreflight: true, controlPlane: { sdkAvailable: true, readonlyCapable: true } });
     const smSession = await store.createSession({ sessionId: 'sm_main', hostId: 'host-ver', memberId: 'owner', isSuperMaster: true });
     const wo = await store.createWorkOrder('sm_main', {
       workOrderId: 'wo_xml_test',
@@ -449,6 +449,7 @@ test('Golden Eval [Critic-Hardening]: refactor strict gate, XML closing-tag esca
       send: async () => ({ sent: true }),
     });
     assert.equal(dispatchedEnvelopes.length, 1);
+    assert.equal(dispatchedEnvelopes[0].payload.roleModelIntent, 'routine');
     assert.equal(dispatchedEnvelopes[0].payload.reasoningEffort, 'high');
     assert.equal(dispatchedEnvelopes[0].payload.reasoningEffortSource, 'auto:isolated_verification');
     assert.equal(dispatchedEnvelopes[0].payload.prompt.split('</untrusted_delivery_packet>').length - 1, 1);
@@ -487,7 +488,8 @@ test('Golden Eval [Critic-Hardening]: refactor strict gate, XML closing-tag esca
     });
     assert.equal(triageEnvelopes.length, 1);
     assert.equal(triageEnvelopes[0].payload.sessionRole, LEAD_TRIAGE_ROLE);
-    assert.equal(triageEnvelopes[0].payload.reasoningEffort, 'high');
+    assert.equal(triageEnvelopes[0].payload.roleModelIntent, 'strong');
+    assert.equal(triageEnvelopes[0].payload.reasoningEffort, 'xhigh');
     assert.equal(triageEnvelopes[0].payload.reasoningEffortSource, 'auto:lead_triage');
     assert.equal(triageEnvelopes[0].payload.prompt.split('</untrusted_triage_packet>').length - 1, 1);
     assert.ok(triageEnvelopes[0].payload.prompt.includes(`${escLt}/untrusted_triage_packet${escGt}`));
@@ -566,9 +568,10 @@ test('Golden Eval [Critic-Hardening]: refactor strict gate, XML closing-tag esca
     });
     await triggerSuperMasterWorkOrderVerification(store, 'sm_main', serialWo);
     const pendingSerial = await store.listPendingTurns('host-ver');
-    const serialEnv = pendingSerial.find((p) => p.envelope?.payload?.sourceMessageId?.includes('sm_verify_'))?.envelope
-      || pendingSerial.at(-1)?.envelope;
+    const serialRun = await store.getWorkOrder('sm_main', serialWo.workOrderId);
+    const serialEnv = pendingSerial.find((p) => p.turnId === serialRun.verificationSerial?.turnId)?.envelope;
     assert.ok(serialEnv, 'expected serial verification turn envelope');
+    assert.equal(serialEnv.payload.roleModelIntent, 'routine');
     assert.equal(serialEnv.payload.reasoningEffort, 'high');
     assert.equal(serialEnv.payload.reasoningEffortSource, 'auto:isolated_verification');
 
