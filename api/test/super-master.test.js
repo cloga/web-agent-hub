@@ -1419,6 +1419,92 @@ async function createAskFixture(t, targets) {
   return { store, cookie, session, ask, reply };
 }
 
+test('source attempts bind the exact target and accept only claimed, host-confirmed terminal evidence', async (t) => {
+  const { store, cookie, session, ask, reply } = await createAskFixture(t, ['sm', 'worker', 'legacy']);
+  const runtimeId = 'c41b5dd6-70b1-42ba-8e88-9abc5b334591';
+  const otherRuntime = '7bfd6671-d0d4-4804-af93-15e770fa8b05';
+  const path = 'C:\\synthetic-workspace';
+  for (const hostId of ['worker', 'legacy']) {
+    const heartbeat = await handleHostHeartbeat(makeReq({
+      headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
+      body: { adapterType: 'copilot-cli',
+        ...(hostId === 'worker' ? { askRuntimeId: runtimeId } : {}),
+        workspaceTree: [{ workspaceId: 'ws', path, git: { repo: 'sample/example' } }] },
+    }));
+    assert.equal(heartbeat.status, 200);
+  }
+  const deliveries = new Map();
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const event = JSON.parse(init.body);
+    if (['super_master.ask', 'super_master.ask_bound'].includes(event.type)) deliveries.set(event.hostId, event);
+    return { ok: true, status: 202 };
+  });
+  const res = await ask({ targets: ['legacy', 'worker'], async: true, projectRepo: 'sample/example',
+    workspaceId: 'ws', question: 'Synthetic question does not belong in the snapshot',
+    askRuntimeId: otherRuntime, sourceAttempts: [{ hostId: 'sm' }] });
+  assert.equal(res.status, 200);
+  const { runId } = res.jsonBody;
+  const initial = await store.getSuperMasterRun(runId);
+  const [{ hostId, workspaceId, repo, requiredMcp, ...attempt }] = initial.sourceAttempts;
+  assert.equal(initial.sourceAttempts.length, 1);
+  assert.deepEqual({ hostId, workspaceId, repo, requiredMcp }, {
+    hostId: 'worker', workspaceId: 'ws', repo: 'sample/example', requiredMcp: '',
+  });
+  assert.equal(attempt.runtimeId, runtimeId);
+  assert.equal(deliveries.get('worker').type, 'super_master.ask_bound');
+  assert.equal(deliveries.get('worker').payload.attempt.id, attempt.id);
+  assert.equal(deliveries.get('legacy').type, 'super_master.ask');
+  assert.equal(deliveries.get('legacy').payload.attempt, undefined);
+  assert.equal(initial.superMasterSessionId, session.sessionId);
+  assert.notEqual(session.hostId, hostId);
+  assert.doesNotMatch(JSON.stringify(initial.sourceAttempts), /Synthetic question|synthetic-workspace/i);
+  assert.doesNotMatch(JSON.stringify(res.jsonBody), /sourceAttempts|pathHash|askRuntimeId|c41b5dd6/);
+
+  const { attempt: _binding, ...dispatchPayload } = deliveries.get('worker').payload;
+  const digest = (payload) => require('node:crypto').createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  const binding = { id: attempt.id, runtimeId, dispatchHash: digest(dispatchPayload) };
+  assert.equal(binding.dispatchHash, attempt.dispatchHash);
+  const claim = { kind: 'attempt.claim', attempt: binding, resolvedPathHash: 'a'.repeat(64) };
+  const terminal = { kind: 'attempt.terminal', attempt: binding, outcome: 'cancelled' };
+  assert.equal((await reply(runId, 'worker', terminal)).status, 409);
+  assert.equal((await reply(runId, 'legacy', claim)).status, 409);
+  assert.equal((await reply(runId, 'sm', claim)).status, 403);
+  assert.equal((await reply(runId, 'worker', { ...claim, attempt: { ...binding, runtimeId: otherRuntime } })).status, 409);
+  const changed = digest({ ...dispatchPayload, prompt: 'Other question', allowWrite: true });
+  assert.equal((await reply(runId, 'worker', { ...claim, attempt: { ...binding, dispatchHash: changed } })).status, 409);
+  assert.equal((await reply(runId, 'worker', { status: 'failed', error: 'login required' })).status, 409);
+
+  await store.upsertHost({ hostId: 'worker', askRuntimeId: otherRuntime });
+  assert.equal((await reply(runId, 'worker', claim)).status, 409, 'an earlier runtime cannot claim on another runtime’s heartbeat');
+  await store.upsertHost({ hostId: 'worker', askRuntimeId: runtimeId });
+  const host = store.hosts.get('worker');
+  const workspaceTree = host.workspaceTree;
+  await store.upsertHost({ hostId: 'worker', workspaceTree: [] });
+  assert.equal((await reply(runId, 'worker', claim)).status, 409, 'a removed workspace does not fall back');
+  await store.upsertHost({ hostId: 'worker', workspaceTree });
+  const claims = await Promise.all([reply(runId, 'worker', claim), reply(runId, 'worker', claim)]);
+  assert.deepEqual(claims.map((r) => r.status).sort(), [200, 409]);
+  const { claimId } = claims.find((r) => r.status === 200).jsonBody;
+  const bound = { ...binding, claimId };
+  const successful = await reply(runId, 'legacy', { status: 'ok', answer: 'First source retained' });
+  assert.equal(successful.status, 200);
+  const noProof = await store.mutateSuperMasterRun(runId, (run) => ({
+    ...run, deadlineAt: new Date(Date.now() - 1).toISOString(),
+    results: run.results.map((r) => r.hostId === 'worker' ? { ...r, status: 'timeout' } : r),
+  }));
+  assert.equal(noProof.sourceAttempts[0].terminal, undefined);
+  assert.equal((await reply(runId, 'worker', { status: 'ok', attempt: bound, answer: 'Late answer' })).status, 409);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: { ...bound, claimId: otherRuntime } })).status, 409);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: bound })).status, 200);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: bound })).status, 200);
+  assert.equal((await reply(runId, 'worker', { ...terminal, attempt: bound, outcome: 'failed' })).status, 409);
+  assert.equal((await reply(runId, 'worker', { kind: 'attempt.recovered', attempt: bound })).status, 400);
+  const final = await store.getSuperMasterRun(runId);
+  assert.equal(final.sourceAttempts[0].terminal.outcome, 'cancelled');
+  assert.equal(final.results.find((r) => r.hostId === 'worker').status, 'timeout');
+  assert.equal(final.results.find((r) => r.hostId === 'legacy').answer, 'First source retained');
+});
+
 test('async ask budgets are opt-in, bounded and accept both timeout aliases', () => {
   const base = { targets: ['worker'], question: 'Status?' };
   for (const [extra, expected] of [

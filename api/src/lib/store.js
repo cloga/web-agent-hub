@@ -1829,6 +1829,7 @@ class AzureStorageStore {
       const capacity = hasCapacityInput ? normalizeHostCapacity(host) : normalizeHostCapacity(parsed);
       const updateStatus = Object.hasOwn(host, 'updateStatus') ? host.updateStatus : parsed.updateStatus;
       const startedAtSource = Object.hasOwn(host, 'startedAt') ? host.startedAt : parsed.startedAt;
+      const askRuntimeId = Object.hasOwn(host, 'askRuntimeId') ? host.askRuntimeId : parsed.askRuntimeId;
       const record = fitHostRecordToBudget({
         hostId: safeHostId,
         displayName: String(host.displayName || parsed.displayName || host.hostId).slice(0, 60),
@@ -1847,6 +1848,7 @@ class AzureStorageStore {
         version: String(Object.hasOwn(host, 'version') ? (host.version || '') : (parsed.version || '')),
         machine: String(Object.hasOwn(host, 'machine') ? (host.machine || '') : (parsed.machine || '')).trim().slice(0, 64),
         startedAt: startedAtSource ? String(startedAtSource).slice(0, 40) : null,
+        ...(askRuntimeId ? { askRuntimeId } : {}),
         ...(updateStatus ? { updateStatus } : {}),
         lastSeenAt: now,
         updatedAt: now,
