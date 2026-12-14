@@ -29,7 +29,7 @@ import {
 } from './attachments.mjs';
 
 import { ToolTrace } from './tool-trace.mjs';
-import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
+import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
@@ -2697,7 +2697,7 @@ export class WebAgentHubBridge {
       waitMode,
       overallTimeoutMs,
       ...(requiredMcp ? { requiredMcp: String(requiredMcp).trim() } : {}),
-      ...(projectRepo ? { projectRepo: String(projectRepo).trim() } : {}),
+      ...(projectRepo ? { projectRepo: askProjectRepoInput(projectRepo) } : {}),
       ...(workspaceId ? { workspaceId: String(workspaceId).trim() } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(purpose ? { purpose: String(purpose).trim() } : {}),
@@ -2711,12 +2711,10 @@ export class WebAgentHubBridge {
     if (!res.ok && (res.httpStatus === 0 || res.httpStatus >= 500)) {
       // Same normalized receipt key as the bounded API, including on an exact replay.
       const id = (value) => String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
-      const repo = String(body.projectRepo || '').replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
-        .replace(/^git@github\.com:/i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+      const scope = canonicalAskScope(body);
       const key = crypto.createHash('sha256').update(JSON.stringify([
         id(sessionId), body.sourceMessageId.slice(0, 80), body.question,
-        [...new Set(body.targets.map(id).filter(Boolean))].slice(0, 8).sort(),
-        String(body.requiredMcp || '').toLowerCase().slice(0, 64), repo, body.workspaceId || '',
+        scope.targets, scope.requiredMcp, scope.repo, scope.workspaceId,
       ])).digest('hex').slice(0, 60);
       return { ok: false, httpStatus: res.httpStatus, code: 'ASK_AGENTS_POST_UNCONFIRMED',
         error: '询问提交未确认；请回查批次，不要重新派发。', receiptRunId: `smr_${key}` };

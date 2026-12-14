@@ -214,6 +214,7 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
         let response;
         if (segments.at(-1) === 'ask-bounded') {
           transportCalls.probe++;
+          assert.equal(body.projectRepo, 'sample/research');
           response = await handleSuperMasterAsk(req, console, true);
         } else if (segments.at(-1) === 'work-orders') {
           transportCalls.dispatch++;
@@ -239,10 +240,13 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
           interactiveWrap.start();
           if (label !== 'A') return { text: `${label} complete` };
           const tool = (name) => hubTools.find((spec) => spec.name === name).execute;
-          const probe = { targets: ['incompatible'], question: 'Can the source logs be read?' };
+          const probe = { targets: ['incompatible'], projectRepo: { repo: 'sample/research' }, question: 'Can the source logs be read?' };
           const unavailable = await tool('ask_agents')(probe);
           assert.match(unavailable, /readonly_unsupported/);
-          await assert.rejects(tool('ask_agents')({ ...probe, question: 'Retry the same target' }), /confirmed unavailable/);
+          await assert.rejects(tool('ask_agents')({
+            ...probe, targets: ['', '!incompatible!', 'incompatible'],
+            projectRepo: 'https://github.com/Sample/Research.git', question: 'Retry the same target',
+          }), /confirmed unavailable/);
           probeFinished.resolve();
           await closeForeground.promise;
           if (mode === 'dispatch') {

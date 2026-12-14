@@ -525,6 +525,11 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await until(() => starts.length === 2);
     starts[1].admit?.();
     const nativeProbe = { owner: 'demo', repo: 'sample' };
+    if (adapterType === 'dsh') {
+      assert.equal(await starts[1].boundary('github-list_issues', nativeProbe, 'HOST_UNSUPPORTED'), undefined,
+        'a remote-only refusal without a resolved host does not confirm local unavailability');
+      assert.equal(starts[1].deny('github-list_issues', nativeProbe), undefined);
+    }
     const nativeFailure = await starts[1].boundary('github-list_issues', nativeProbe, 'UNKNOWN_TOOL');
     if (adapterType === 'dsh') {
       assert.match(nativeFailure, /confirmed unavailable/);

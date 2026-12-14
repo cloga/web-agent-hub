@@ -16,10 +16,32 @@ const LIVE_FOLLOWUP_STATES = new Set(['registered', 'wake_pending', 'enqueued', 
 const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed', '已处置'], ['blocked', '已阻塞']]);
 const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
 const HUB_READ_TOOLS = new Set(['get_global_directory', 'get_task_status', 'read_session_reference', 'ask_agents', 'manage_task_followup']);
-const UNAVAILABLE_CODES = new Set(['UNKNOWN_TOOL', 'HOST_UNSUPPORTED', 'TOOL_CONTEXT_UNAVAILABLE', -32601]);
+// DSH's HOST_UNSUPPORTED can reject a remote route without identifying it; local execution may still work.
+const UNAVAILABLE_CODES = new Set(['UNKNOWN_TOOL', 'TOOL_CONTEXT_UNAVAILABLE', -32601]);
 const UNAVAILABLE_PREFLIGHT = new Set(['readonly_unsupported', 'bounded_version_unsupported']);
 const PROBE_VIEW_OPTIONS = new Set(['page', 'perPage', 'per_page', 'pageSize', 'page_size', 'limit', 'offset', 'cursor']);
 const GITHUB_LIST_CURSORS = new Set(['after', 'before', 'first', 'last']);
+
+export function askProjectRepoInput(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.repo === 'string' ? raw.repo : raw;
+  return String(source || '').trim();
+}
+
+// Keep in sync with validateSuperMasterAskPayload: cap the effective targets before sorting.
+export function canonicalAskScope({ targets, projectRepo, workspaceId, requiredMcp }) {
+  const ids = (Array.isArray(targets) ? targets : []).map((value) =>
+    String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64));
+  const repoInput = askProjectRepoInput(projectRepo);
+  const repo = repoInput.replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+  return {
+    targets: [...new Set(ids.filter(Boolean))].slice(0, 8).sort(),
+    repo,
+    validRepo: !repoInput || (repo.length <= 128 && !repo.includes('..') && /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?$/.test(repo)),
+    workspaceId: String(workspaceId || '').trim(),
+    requiredMcp: String(requiredMcp || '').trim().toLowerCase().slice(0, 64),
+  };
+}
 
 function probeKey(name, args, hub) {
   const github = !hub && /^(?:github[-_.]|mcp__github)/.test(name);
@@ -29,13 +51,20 @@ function probeKey(name, args, hub) {
   if (!args || typeof args !== 'object') return;
   if (name === 'manage_task_followup' && args.action !== 'get') return;
   const normalize = (value) => typeof value === 'string' ? value.trim() : '';
-  const target = hub && name === 'ask_agents'
-    ? [Array.isArray(args.targets) ? [...new Set(args.targets.map(normalize))].sort() : [],
-      normalize(args.projectRepo).toLowerCase(), normalize(args.workspaceId),
-      normalize(args.requiredMcp).toLowerCase(), normalize(args.receiptRunId), args.waitMode === 'background']
-    : Object.fromEntries(Object.entries(args)
+  let target;
+  if (hub && name === 'ask_agents') {
+    if (args.receiptRunId) {
+      target = ['receipt', String(args.receiptRunId)];
+    } else {
+      const { targets, repo, validRepo, workspaceId, requiredMcp } = canonicalAskScope(args);
+      if (!validRepo || !targets.length) return;
+      target = [targets, repo.toLowerCase(), workspaceId, requiredMcp, args.waitMode === 'background'];
+    }
+  } else {
+    target = Object.fromEntries(Object.entries(args)
       .filter(([key]) => !PROBE_VIEW_OPTIONS.has(key) && !(githubList && GITHUB_LIST_CURSORS.has(key)))
       .map(([key, value]) => [key, github && (key === 'owner' || key === 'repo') ? normalize(value).toLowerCase() : value]));
+  }
   const serialized = JSON.stringify(target, (_key, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]])) : value);

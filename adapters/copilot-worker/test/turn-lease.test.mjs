@@ -297,6 +297,32 @@ test('confirmed unavailable read targets trip the circuit, not transient failure
   wrap.stop();
 });
 
+test('ask probe circuit uses the API-normalized repository and only the first eight valid distinct targets', async (t) => {
+  const wrap = createInteractiveWrap({
+    turnId: 'probe-scope', signal: new AbortController().signal, onRequest() {},
+  });
+  t.after(() => wrap.stop());
+  wrap.start();
+  const targets = ['a'.repeat(64), 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  const mcp = 'm'.repeat(64);
+  const unavailable = { status: 'failed', preflightFailure: 'readonly_unsupported' };
+  const ask = wrap.wrapTool({ name: 'ask_agents', execute({ targets: list }) {
+    return list[0] === 'reachable'
+      ? { ok: true, run: { results: [{ status: 'ok' }] } }
+      : { ok: false, run: { results: [unavailable] } };
+  } });
+  const input = { targets, projectRepo: 'org/repo', requiredMcp: mcp, workspaceId: 'ws' };
+  assert.match(await ask.execute(input), /confirmed unavailable/);
+  const equivalent = {
+    ...input, targets: ['', '!!!', '?b?', `${targets[0]}extra`, ...targets, 'reachable'],
+    requiredMcp: ` ${mcp.toUpperCase()}ignored `,
+  };
+  await assert.rejects(ask.execute({ ...equivalent, projectRepo: { repo: ' https://www.github.com/ORG/Repo.git ' } }),
+    /confirmed unavailable/);
+  await assert.rejects(ask.execute({ ...equivalent, projectRepo: '/org/repo/' }), /confirmed unavailable/);
+  assert.equal((await ask.execute({ ...input, targets: ['reachable', ...targets] })).ok, true);
+});
+
 test('disappearing pressure after grace but before the first tool boundary sends no nudge', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const requests = [];
