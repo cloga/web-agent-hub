@@ -9777,7 +9777,7 @@
     const statusPill = document.createElement('span');
     statusPill.className = `sm-pill ${unavailableCount > 0 ? 'is-warn' : 'is-ok'}`;
     statusPill.textContent = unavailableCount > 0
-      ? `${unavailableCount} 项未查到/离线`
+      ? `${unavailableCount} 项${run.requiredMcp ? '未返回' : '未查到/离线'}`
       : '全部来源已回执';
     summary.appendChild(statusPill);
 
@@ -9789,10 +9789,14 @@
     if (Array.isArray(run.unavailableSources) && run.unavailableSources.length > 0) {
       const warnBox = document.createElement('div');
       warnBox.className = 'sm-warn-box';
-      const missingDesc = run.unavailableSources
-        .map((u) => `${u.displayName || u.hostId}（${formatSuperMasterSourceStatus(u.status).label}${u.error ? `：${u.error}` : ''}）`)
-        .join('；');
-      warnBox.textContent = `未查全提醒：${missingDesc}`;
+      if (run.requiredMcp) {
+        warnBox.textContent = '核查未完成，原因见各来源回执。';
+      } else {
+        const missingDesc = run.unavailableSources
+          .map((u) => `${u.displayName || u.hostId}（${formatSuperMasterSourceStatus(u.status).label}${u.error ? `：${u.error}` : ''}）`)
+          .join('；');
+        warnBox.textContent = `未查全提醒：${missingDesc}`;
+      }
       body.appendChild(warnBox);
     }
 
@@ -9832,6 +9836,8 @@
           quoteEl.className = 'sm-source-quote md-body';
           renderMarkdownToElement(quoteEl, answerText, []);
           itemEl.appendChild(quoteEl);
+        } else if (run.requiredMcp && item.status !== 'ok' && item.status !== 'pending') {
+          itemEl.appendChild(window.superMasterSourceFailure.render(run, item));
         } else {
           const emptyEl = document.createElement('div');
           emptyEl.className = `sm-source-empty${item.status === 'ok' ? '' : ' is-err'}`;

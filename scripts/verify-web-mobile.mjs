@@ -16,7 +16,7 @@ import { verifyCacheBusting } from './verify-repo-guardrails.mjs';
 import { verifyEmbedMode } from './verify-embed-mode.mjs';
 import { verifyDecisionInboxUi } from './verify-decision-inbox-ui.mjs';
 import { verifyExperienceUi } from './verify-experience-ui.mjs';
-import { verifySuperMasterUi } from './verify-super-master-ui.mjs';
+import { verifyMcpSourceFailureUi, verifySuperMasterUi } from './verify-super-master-ui.mjs';
 import { verifyDispatchOwnershipUi } from './verify-dispatch-ownership-ui.mjs';
 
 const root = process.cwd();
@@ -38,6 +38,8 @@ const azureJs = fs.readFileSync(azureJsPath, 'utf8');
 const embedJs = fs.readFileSync(embedJsPath, 'utf8');
 const inboxJsPath = path.join(root, 'web', 'decision-inbox.js');
 const inboxJs = fs.readFileSync(inboxJsPath, 'utf8');
+const sourceFailureJsPath = path.join(root, 'web', 'super-master-source-failure.js');
+const sourceFailureJs = fs.readFileSync(sourceFailureJsPath, 'utf8');
 
 const errors = [];
 
@@ -93,7 +95,7 @@ const errors = [];
 }
 
 // 1. JS syntax check
-for (const file of [appJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, inboxJsPath]) {
+for (const file of [appJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, inboxJsPath, sourceFailureJsPath]) {
   try {
     execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
   } catch (err) {
@@ -109,6 +111,7 @@ for (const [name, src] of [
   ['web/azure-auth.js', azureJs],
   ['web/embed.js', embedJs],
   ['web/decision-inbox.js', inboxJs],
+  ['web/super-master-source-failure.js', sourceFailureJs],
 ]) {
   if (/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src)) {
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
@@ -377,7 +380,11 @@ if (!staticOnly) {
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,
-    verifyHandoverPage: verifySuperMasterUi,
+    verifyHandoverPage: async (evaluate, viewport) => {
+      await evaluate(sourceFailureJs);
+      await verifyMcpSourceFailureUi(evaluate, viewport);
+      await verifySuperMasterUi(evaluate, viewport);
+    },
     verifyDispatchOwnershipPage: verifyDispatchOwnershipUi,
     verifyQueuePage: verifyQueueUi, verifyPage: async (evaluate) => {
     await evaluate(`(() => {

@@ -2,6 +2,7 @@
 
 const { sanitizeId } = require('./protocol');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
+const { sourceFailureReason } = require('./superMasterSourceFailure');
 
 const SUPER_MASTER_COMPACT_MESSAGES = 40;
 const SUPER_MASTER_COMPACT_BYTES = 80 * 1024;
@@ -1502,6 +1503,8 @@ function buildCollabRunSummary(run) {
       hostId: r.hostId,
       displayName: r.displayName || r.hostId,
       status: r.status,
+      ...(run.requiredMcp && r.status !== 'ok' && r.status !== 'pending'
+        ? { failureReason: sourceFailureReason(r) } : {}),
       answer: String(r.answer || '').slice(0, 1200),
       sources: Array.isArray(r.sources) ? r.sources.slice(0, 10) : [],
       error: String(r.error || '').slice(0, 200),
