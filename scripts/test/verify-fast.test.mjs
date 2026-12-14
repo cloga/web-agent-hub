@@ -24,6 +24,7 @@ test('only known documentation paths and regular non-executable additions or edi
   for (const file of [
     'web/app.js', '.github/workflows/ci.yml', 'package-lock.json', '.copilot/settings.txt', 'scripts/test/README.md',
     'scripts/ux-probe/README.md', '.github/copilot-instructions.md', '.copilot/skills/example/SKILL.md',
+    'AGENTS.md', 'docs/nested/Agents.MD', 'CLAUDE.md',
     ...['run.sh', 'runtime.mjs', 'page.html', 'theme.css', 'config.json', 'config.yaml', 'tool.toml', 'unknown']
       .map((name) => `docs/${name}`),
   ]) {

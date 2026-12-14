@@ -13,6 +13,7 @@ export function isDocsDiff(raw) {
     // Markdown can configure automation or live in a path that verify-fast routes to checks.
     if (!regularDocChange.test(fields[i]) || /[\\\p{Cc}\uFFFD]/u.test(file)
       || /^(?:\.github|\.copilot|scripts\/(?:test|ux-probe))\//.test(file)
+      || /(?:^|\/)(?:agents|claude)\.md$/.test(file)
       || !(file.endsWith('.md') || /^docs\/.+\.(?:markdown|rst|adoc)$/.test(file))) return false;
   }
   return true;
