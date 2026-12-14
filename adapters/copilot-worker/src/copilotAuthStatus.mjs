@@ -29,7 +29,7 @@ export async function probeCopilotAuth(createClient, signal = AbortSignal.timeou
   }
 }
 
-export function createCopilotProbeReceiver({ hubUrl, hostId, hostToken, fetchImpl, check, logger }) {
+export function createCopilotProbeReceiver({ hubUrl, hostId, hostToken, fetchImpl, check, logger, getStartedAt }) {
   const lifecycle = new AbortController();
   const url = `${hubUrl.replace(/\/+$/, '')}/api/hosts/copilot-auth`;
   const post = (route, body) => fetchImpl(`${url}/${route}`, {
@@ -42,10 +42,12 @@ export function createCopilotProbeReceiver({ hubUrl, hostId, hostToken, fetchImp
     stop: () => lifecycle.abort(),
     async receive(envelope) {
       const { operationId } = envelope.payload || {};
+      const startedAt = getStartedAt();
       if (lifecycle.signal.aborted || envelope.hostId !== hostId
+        || !startedAt || envelope.payload?.startedAt !== startedAt
         || typeof operationId !== 'string' || !/^[a-f0-9-]{36}$/.test(operationId)) return;
       try {
-        const claim = await post('claim', { operationId });
+        const claim = await post('claim', { operationId, startedAt });
         if ([401, 403, 404, 409].includes(claim.status)) return;
         if (!claim.ok) throw new Error('Probe claim failed');
         const command = await claim.json();
@@ -54,7 +56,7 @@ export function createCopilotProbeReceiver({ hubUrl, hostId, hostToken, fetchImp
         const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(Math.min(10000, remaining))]);
         const status = await check(signal);
         if (lifecycle.signal.aborted || Date.parse(command.expiresAt) <= Date.now()) return;
-        const result = await post('result', { operationId, status });
+        const result = await post('result', { operationId, startedAt, status });
         if (!result.ok && ![401, 403, 404, 409].includes(result.status)) throw new Error('Probe result failed');
       } catch {
         if (!lifecycle.signal.aborted) logger.warn('[copilot-worker] Authentication status check could not be delivered.');

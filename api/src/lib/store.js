@@ -1847,6 +1847,7 @@ class AzureStorageStore {
         version: String(Object.hasOwn(host, 'version') ? (host.version || '') : (parsed.version || '')),
         machine: String(Object.hasOwn(host, 'machine') ? (host.machine || '') : (parsed.machine || '')).trim().slice(0, 64),
         startedAt: startedAtSource ? String(startedAtSource).slice(0, 40) : null,
+        copilotAuthProbe: Object.hasOwn(host, 'copilotAuthProbe') ? host.copilotAuthProbe === true : parsed.copilotAuthProbe === true,
         ...(updateStatus ? { updateStatus } : {}),
         lastSeenAt: now,
         updatedAt: now,
