@@ -93,16 +93,18 @@ function classifySuperMasterTurnEffort(input = {}) {
   if (HIGH_ANALYSIS_RE.test(text)) {
     return { classifiedTier: 'high', classifierReason: 'analysis_or_review' };
   }
-  if (historyCount >= 12 || recentMessages.length >= 12) {
+  const isLongPrompt = text.length >= 120;
+  const isQuickAck = !isLongPrompt && QUICK_ACK_RE.test(text);
+  if (!isQuickAck && (historyCount >= 12 || recentMessages.length >= 12)) {
     return { classifiedTier: 'high', classifierReason: 'long_history_context' };
   }
   const questionBreaks = (text.match(/[?？]/g) || []).length;
   const listItems = (text.match(/(?:^|\n)\s*(?:\d+[.)、]|[-*•])\s+/g) || []).length;
-  if (text.length >= 120 || questionBreaks >= 2 || listItems >= 2) {
+  if (isLongPrompt || questionBreaks >= 2 || listItems >= 2) {
     return { classifiedTier: 'high', classifierReason: 'multi_part_or_long_prompt' };
   }
 
-  if (QUICK_ACK_RE.test(text)) {
+  if (isQuickAck) {
     return { classifiedTier: 'medium', classifierReason: 'quick_ack' };
   }
   return { classifiedTier: 'medium', classifierReason: 'status_lookup' };
