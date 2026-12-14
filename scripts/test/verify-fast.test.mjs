@@ -522,6 +522,22 @@ test('API graph normalizes Git paths and resolved module paths together on Windo
   assert.throws(() => selectApiGraphTests(entries, changed, 'linux'), /outside the audited API graph/);
 });
 
+test('API graph keeps opaque tests and their consumers in every slice and rejects changed pins', () => {
+  const opaque = 'api/test/work-order-quotes.test.js';
+  const changed = 'api/test/changed.test.js';
+  const entries = new Map([
+    [opaque, { bytes: readFileSync(new URL(`../../${opaque}`, import.meta.url)) }],
+    [changed, { bytes: Buffer.from('') }],
+    ['api/test/indirect.test.js', { bytes: Buffer.from("require('./work-order-quotes.test');") }],
+    ['api/test/skip.test.js', { bytes: Buffer.from('') }],
+  ]);
+  assert.deepEqual(selectApiGraphTests(entries, [changed]).apiFiles, [
+    changed, 'api/test/indirect.test.js', opaque,
+  ]);
+  entries.set(opaque, { bytes: Buffer.from('const x = 1;') });
+  assert.throws(() => selectApiGraphTests(entries, [changed]), /opaque API test changed/);
+});
+
 test('API slice follows transitive dependencies and includes changed or new tests', (t) => {
   const { write, git, commit, cli } = apiFixture(t);
   const engine = 'api/src/lib/engine.js';

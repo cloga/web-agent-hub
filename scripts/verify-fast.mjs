@@ -188,7 +188,7 @@ export function detectChanges({ cwd = root, base, files: explicitFiles, env = pr
     : `cannot resolve Git baseline (${base ?? 'origin/main, main or HEAD~1'})`);
   if (explicitFiles) return { files: explicitFiles, mergeBase };
 
-  const diff = ['diff', '--name-status', '--no-renames', '-z'];
+  const diff = ['diff', '--name-status', '--no-renames', '--no-ext-diff', '--no-textconv', '-z'];
   const sources = [
     ['committed changes (merge base may be missing)', [...diff, mergeBase, head.stdout.trim(), '--']],
     ['staged changes', [...diff, '--cached', '--']],
@@ -238,8 +238,9 @@ function selectApiFiles(change, env) {
   if (Object.entries(env).some(([name, value]) => /^NODE_OPTIONS$/i.test(name) && value)) {
     return fallback('NODE_OPTIONS can alter module loading');
   }
+  const removed = [...structural].find(([, status]) => status === 'D');
+  if (removed) return fallback(`deleted or renamed input: ${removed[0]}`);
   for (const [file, status] of structural) {
-    if (status === 'D') return fallback(`deleted or renamed input: ${file}`);
     if (status !== 'A' || !apiTestFile.test(file)) return fallback(`unsupported structural change: ${file}`);
   }
   const unknown = relevant.find((file) => !isApiGraphChange(apiPathKey(file)));

@@ -189,18 +189,20 @@ export function selectApiGraphTests(entries, changed, platform = process.platfor
       throw new Error(`${file}: ${error.message}`);
     }
   }
-  const selected = new Set();
-  for (const file of relevant) {
-    const visited = new Set([file]);
-    let hit = false;
+  const affectedTests = (seeds) => {
+    const affected = new Set();
+    const visited = new Set(seeds);
     for (const node of visited) {
-      if (tests.has(node)) {
-        hit = true;
-        selected.add(node);
-      }
+      if (tests.has(node)) affected.add(node);
       for (const consumer of reverse.get(node) ?? []) visited.add(consumer);
     }
-    if (!hit) throw new Error(`no affected API tests for ${file}`);
+    return affected;
+  };
+  const selected = affectedTests(mandatory);
+  for (const file of relevant) {
+    const affected = affectedTests([file]);
+    if (!affected.size) throw new Error(`no affected API tests for ${file}`);
+    for (const test of affected) selected.add(test);
   }
-  return { apiFiles: [...new Set([...selected, ...mandatory])].sort(), relevant };
+  return { apiFiles: [...selected].sort(), relevant };
 }
