@@ -518,7 +518,7 @@ function resolveSuperMasterEffectiveModel(preferredModel, hostRecord = null) {
     preferredModel: pref,
     effectiveModel: '',
     fallback: true,
-    reason: `当前承载宿主不支持首选模型「${pref}」，已自动降级为宿主默认模型（原偏好已保留，切回支持节点后自动恢复）。`,
+    reason: `当前宿主的模型预览未列出「${pref}」；将保留原请求，不会替换为默认模型。`,
   };
 }
 

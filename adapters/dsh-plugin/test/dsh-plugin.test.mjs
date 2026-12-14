@@ -1949,6 +1949,30 @@ test('DSH leaves automatic model routing pending before touching an agent', asyn
   }), { failurePhase: 'model_pending', zeroSideEffect: true });
 });
 
+test('DSH does not send a frozen qualified model until the existing agent accepts selection', async () => {
+  const ctx = createFakeCordisContext();
+  const calls = [];
+  const sessionId = 'qualified-dsh';
+  const agent = {
+    session: { id: toDshSessionId(sessionId) },
+    status: 'idle',
+    followup: () => calls.push('send'),
+    async whenIdle() {},
+    model: {
+      async select(selection) {
+        calls.push(selection);
+        throw new Error('model revoked');
+      },
+    },
+  };
+  ctx.agents = { get: () => agent };
+  await assert.rejects(createCordisRunner(ctx).runTurn({
+    sessionId, turnId: 'qualified-turn', prompt: 'Check',
+    model: 'fiction-b/quartz', strictModelObservation: true, signal: new AbortController().signal,
+  }), /model revoked/);
+  assert.deepEqual(calls, [{ provider: 'fiction-b', model: 'quartz' }]);
+});
+
 test('collectAvailableModels lists default model first and discovers provider models from ctx.llm', async () => {
   const ctx = {
     agentDefaultModel: {

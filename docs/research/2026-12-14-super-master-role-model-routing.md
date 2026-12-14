@@ -10,6 +10,8 @@ A display list, selected ID, or usage estimate is not execution or billing evide
 
 DSH exposes discovery and session model selection, not verified per-turn effort or usage through the existing adapter. DSH does not start turns requiring automatic preflight and reports an unconfirmed execution model for scoped manual turns. ACP and CLI likewise do not claim an executed model based on historical session logs.
 
+Explicit Super Master choices and frozen work-order model IDs pass through without substitution by host preview or namespace stripping. SDK forwards the exact scoped ID; unverified CLI/ACP qualified routing parks instead of sending a shortened ID. DSH must finish selecting on a live agent before sending. These guards do not establish that a manual/frozen request meets the role's budget or capability floor.
+
 ## Verification and outstanding scope
 
 - Red: the following focused tests failed before the routing seams existed. Green: they cover overrides, frozen intent, entitlement/cost/reasoning checks, and synthetic SDK model usage without paid model calls.

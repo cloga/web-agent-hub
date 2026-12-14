@@ -725,7 +725,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     localEditPolicy: 'orchestrate_only', member,
     reasoningEffort: verifierReasoningEffort,
     ...(reasoningEffortSource ? { reasoningEffortSource } : {}),
-    ...(model.effectiveModel && !(roleModelIntent && model.effectiveModel === 'auto') ? { model: model.effectiveModel } : {}),
+    ...(model.preferredModel && !(roleModelIntent && model.preferredModel === 'auto') ? { model: model.preferredModel } : {}),
     ...(roleModelIntent ? { roleModelIntent } : {}),
   }, {
     sessionId: verifierId, turnId: sanitizeId(`t_${marked.verificationRunId}`),

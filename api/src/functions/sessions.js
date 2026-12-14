@@ -2820,7 +2820,7 @@ async function submitDirectTurn({
   let superMasterReasoningEffort = '';
   let superMasterReasoningEffortSource = '';
   let superMasterReasoningRouting = null;
-  let effectiveSuperMasterModel = '';
+  let preferredSuperMasterModel = '';
   let superMasterModelFallbackNotice = '';
   if (isSuperMasterTurn) {
     const rawTurnReasoningOverride = body.reasoningEffort !== undefined && body.reasoningEffort !== null
@@ -2873,14 +2873,14 @@ async function submitDirectTurn({
         : (superMasterReasoningRouting.isOneTurnOverride ? 'turn_override' : 'policy');
     }
     const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
-    effectiveSuperMasterModel = modelRes.effectiveModel;
+    preferredSuperMasterModel = modelRes.preferredModel;
     if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;
   }
   const superMasterRestrictedEdit = isSuperMasterTurn
     && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
   const effectiveExecutionMode = superMasterRestrictedEdit ? 'readonly' : executionMode;
   const explicitTurnModel = body.model ? String(body.model).trim().slice(0, 80) : '';
-  const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
+  const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (preferredSuperMasterModel || undefined) : undefined);
   const roleModelIntent = isOrdinarySuperMaster(session) ? resolveRoleModelIntent({
     role: 'conversation', requestedModel: explicitTurnModel, preferredModel: session.preferredModel,
     frozen: session.modelLocked === true, classifiedTier: superMasterReasoningRouting?.classifiedTier,
@@ -2951,7 +2951,7 @@ async function submitDirectTurn({
         const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId));
         envelope = { ...envelope, hostId: session.hostId, payload: {
           ...envelope.payload, ...superMasterRunnerPayload(session),
-          model: explicitTurnModel || (roleModelIntent && modelRes.effectiveModel === 'auto' ? undefined : modelRes.effectiveModel || undefined),
+          model: explicitTurnModel || (roleModelIntent && modelRes.preferredModel === 'auto' ? undefined : modelRes.preferredModel || undefined),
           prompt: buildPromptWithPageContext([context, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
         } };
         dispatch = await dispatchTurnStartReliably(store, session.hostId, envelope, {
@@ -2970,7 +2970,7 @@ async function submitDirectTurn({
       realtimeDispatched: Boolean(dispatch && dispatch.sent),
       ...(isSuperMasterTurn ? { session: await store.getSession(sessionId) } : {}),
       ...(systemMessages.length ? { systemMessages } : {}),
-      ...(isSuperMasterTurn && resolvedTurnModel ? { effectiveModel: resolvedTurnModel } : {}),
+      ...(isSuperMasterTurn && envelope.payload.model ? { requestedModel: envelope.payload.model } : {}),
       ...(superMasterModelFallbackNotice ? { modelFallbackNotice: superMasterModelFallbackNotice } : {}),
     },
   };
@@ -4533,7 +4533,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         const mode = order.configSnapshot.executionMode;
         const contEffort = order.reasoningEffort || order.configSnapshot?.reasoningEffort || '';
         const result = await dispatchTurnStartReliably(store, hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
-          prompt: execPrompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
+          prompt: execPrompt, attachments: [], ...(snapshot.model ? { model: snapshot.model, strictModelObservation: true } : {}),
           ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
@@ -4996,7 +4996,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       {
         prompt: execPrompt,
         attachments: [],
-        ...(item.nodeSnap.model ? { model: item.nodeSnap.model } : {}),
+        ...(item.nodeSnap.model ? { model: item.nodeSnap.model, strictModelObservation: true } : {}),
         ...(item.nodeSnap.workspacePath ? { workspacePath: item.nodeSnap.workspacePath } : {}),
         ...(item.nodeSnap.workspacePath || (effectiveProjectRepo && effectiveProjectRepo.repo) ? { requireWorkspacePath: true } : {}),
         executionMode,
@@ -5114,7 +5114,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
       senderName: member.displayName || member.memberId,
     });
     const delivered = await dispatchTurnStartReliably(store, node.hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
-      prompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
+      prompt, attachments: [], ...(snapshot.model ? { model: snapshot.model, strictModelObservation: true } : {}),
       ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
       executionMode: order.configSnapshot.executionMode, deliveryMode: 'queue',
@@ -5510,7 +5510,7 @@ async function handleRetryWorkOrder(request) {
       {
         prompt: execPrompt,
         attachments: [],
-        ...(item.nodeSnap.model ? { model: item.nodeSnap.model } : {}),
+        ...(item.nodeSnap.model ? { model: item.nodeSnap.model, strictModelObservation: true } : {}),
         ...(item.nodeSnap.workspacePath ? { workspacePath: item.nodeSnap.workspacePath } : {}),
         ...(item.nodeSnap.workspacePath || (frozenProjectRepo && frozenProjectRepo.repo) ? { requireWorkspacePath: true } : {}),
         executionMode,
@@ -6117,7 +6117,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     {
       prompt: execPrompt,
       attachments: [],
-      ...(nodeSnap.model ? { model: nodeSnap.model } : {}),
+      ...(nodeSnap.model ? { model: nodeSnap.model, strictModelObservation: true } : {}),
       ...(nodeSnap.workspacePath ? { workspacePath: nodeSnap.workspacePath } : {}),
       ...(nodeSnap.workspacePath || (snap.projectRepo && snap.projectRepo.repo) ? { requireWorkspacePath: true } : {}),
       executionMode: frozenExecMode,
