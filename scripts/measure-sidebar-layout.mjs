@@ -131,7 +131,10 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       setSuperMasterTestHooks(hooks) {
         const original = { api, selectSession, showTurnRailPreview };
         api = (path, options) => hooks.api(path, options, original.api);
-        selectSession = hooks.selectSession; showTurnRailPreview = hooks.showTurnRailPreview;
+        selectSession = hooks.selectSession
+          ? (id, opts) => hooks.selectSession(id, opts, original.selectSession)
+          : original.selectSession;
+        showTurnRailPreview = hooks.showTurnRailPreview || original.showTurnRailPreview;
         return () => { api = original.api; selectSession = original.selectSession; showTurnRailPreview = original.showTurnRailPreview; };
       },
       setQueueTestDispatch(callback) {
