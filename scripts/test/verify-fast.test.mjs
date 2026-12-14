@@ -265,7 +265,7 @@ test('--files overrides only discovery when an explicit --base sets the cache ba
   const { children, options } = harness({ git });
   assert.equal(runFast(['--files', 'web/styles.css', '--base', 'HEAD~2'], options), 0);
   assert.equal(children[0][2].env.REPO_GUARDRAILS_BASE, ancestor);
-  assert.match(children[0][1].at(-1), /=web$/);
+  assert.equal(children[0][1].at(-1), '--fast-stages=web,guardrails');
 });
 
 test('failed child status is returned to the caller, with no success message', () => {
