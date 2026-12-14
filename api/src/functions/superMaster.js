@@ -23,7 +23,7 @@ const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
 } = require('../lib/superMasterMemory');
-const { registerCommitment, updateCommitment, listCommitments } = require('../lib/superMasterCommitments');
+const { registerCommitment, updateCommitment, listCommitments, listCommitmentHistory } = require('../lib/superMasterCommitments');
 const { canAccessWorkOrderTargets } = require('../lib/workOrderContinuation');
 const { sendToGroup } = require('../lib/webPubSub');
 const { azureDirectorySummary } = require('../lib/azureAuth');
@@ -1838,7 +1838,7 @@ async function handleSuperMasterCommitments(request) {
   try {
     const store = getStore();
     const id = request.params?.commitmentId;
-    if (!member && method === 'PATCH') {
+    if (!member && (method === 'PATCH' || id)) {
       return respond(401, { ok: false, code: 'UNAUTHORIZED', error: 'Member authentication required.' });
     }
     const actor = member ? { member } : await resolveSuperMasterCaller(request, store, { body });
@@ -1874,6 +1874,10 @@ async function handleSuperMasterCommitments(request) {
     }
     if (method === 'GET') {
       const { searchParams } = new URL(request.url || 'http://localhost/');
+      if (id) {
+        const history = await listCommitmentHistory(store, principal.memberId, id, access, searchParams.get('after') || '');
+        return respond(200, { ok: true, ...history });
+      }
       const result = await listCommitments(store, principal.memberId, access, {
         after: searchParams.get('after') || '', history: Boolean(member && searchParams.get('history') === '1'),
       });
@@ -1898,7 +1902,7 @@ app.http('superMasterCommitments', {
   methods: ['GET', 'POST'], authLevel: 'anonymous', route: 'super-master/commitments', handler: handleSuperMasterCommitments,
 });
 app.http('superMasterCommitmentItem', {
-  methods: ['PATCH'], authLevel: 'anonymous', route: 'super-master/commitments/{commitmentId}', handler: handleSuperMasterCommitments,
+  methods: ['GET', 'PATCH'], authLevel: 'anonymous', route: 'super-master/commitments/{commitmentId}', handler: handleSuperMasterCommitments,
 });
 
 async function accessibleAnomalies(store, member, nodeMap) {
