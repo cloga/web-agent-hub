@@ -9413,9 +9413,11 @@
       if (source.hostId) hostIds.add(source.hostId);
     }
     return sources.map((source) => {
-      const legacyDeadline = (!source.status || source.status === 'failed')
-        && /^Super Master (?:overall query deadline exceeded|synchronous wait deadline exceeded|ask deadline expired)\.?$/i
-          .test(String(source.error || '').trim());
+      const legacyDeadline = (!source.status || source.status === 'failed') && [
+        'Super Master overall query deadline exceeded.',
+        'Super Master synchronous wait deadline exceeded.',
+        'Super Master ask deadline expired.',
+      ].includes(String(source.error || '').trim());
       return source.status === 'timeout' || legacyDeadline || (source.status === 'failed' && source.failureReason === 'timeout')
         ? { ...source, status: 'timeout', failureReason: 'timeout' } : source;
     });
