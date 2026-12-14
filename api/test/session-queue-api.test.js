@@ -110,11 +110,15 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(new Set(starts().map((event) => event.turnId)).size, 5);
     assert.equal((await store.getWorkOrder('s', orderId)).status, 'running');
 
+    assert.equal((await send({ prompt: 'Standalone steer', deliveryMode: 'steer' })).status, 202);
+    assert.equal(starts().at(-1).payload.turnProfile, 'super_master_interactive');
+    assert.equal((await finish(starts().at(-1))).status, 201);
+
     for (const role of ['super_master_verifier', 'super_master_lead_triage']) {
       await store.updateSession('s', { sessionRole: role });
       assert.equal((await send({ prompt: 'Internal', turnProfile: 'super_master_interactive' })).status, 403);
     }
-    assert.equal(starts().length, 5);
+    assert.equal(starts().length, 6);
   });
 }
 

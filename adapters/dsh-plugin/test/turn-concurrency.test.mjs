@@ -284,6 +284,10 @@ function interactiveRunner(adapterType, started) {
   }
   const registry = new Map();
   const guards = new Set();
+  const listeners = new Map();
+  const emit = (event, ...args) => {
+    for (const listener of listeners.get(event) || []) listener(...args);
+  };
   const tools = {
     register(tool) { registry.set(tool.name, tool); return () => registry.delete(tool.name); },
     get: (name) => registry.get(name),
@@ -293,20 +297,42 @@ function interactiveRunner(adapterType, started) {
     guard(guard) { guards.add(guard); return () => guards.delete(guard); },
   };
   let idle;
+  let turnNumber = 0;
   const agent = {
     ctx: { tools }, session: { id: 'native' },
-    followup({ content }) {
+    followup(message) {
+      const { content } = message;
+      const turn = ++turnNumber;
+      const sessionEvent = (type, data) => emit('session/event', agent.session, { type, data });
+      const stream = (frame) => emit('agent/assistant-stream', { agent, frame });
       idle = new Promise((resolve) => started({
         prompt: content[0].text, instructions: content[0].text,
         tool: (name) => registry.get(name).execute,
         deny: (name) => [...guards].map((guard) => guard({ name })).find(Boolean),
-        finish: resolve,
+        admit() {
+          sessionEvent('turn/start', { turn });
+          sessionEvent('user/message', message);
+          stream({ type: 'start', turn, attemptId: `here-${turn}` });
+          stream({ type: 'chunk', attemptId: `other-${turn}`, chunk: { type: 'text-delta', text: 'STALE' } });
+          stream({ type: 'chunk', attemptId: `here-${turn}`, chunk: { type: 'text-delta', text: `Answer ${turn}` } });
+        },
+        finish() {
+          sessionEvent('turn/end', { turn, reason: { kind: 'completed' } });
+          resolve();
+        },
       }));
     },
     whenIdle: () => idle,
     cancel: () => assert.fail('Budget must not cancel the DSH agent'),
   };
-  return createCordisRunner({ on: () => () => {}, agents: { get: () => agent } });
+  return createCordisRunner({
+    on(name, listener) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(listener);
+      return () => listeners.get(name).delete(listener);
+    },
+    agents: { get: () => agent },
+  });
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
@@ -351,6 +377,12 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const start = h.start('A', '', payload);
     await until(() => starts.length === 1);
     const a = starts[0];
+    const wrapRequests = () => h.events.filter((e) => e.type === 'turn.tool' && /150 秒.*收尾/.test(e.payload.label));
+    if (a.admit) {
+      t.mock.timers.tick(150000);
+      assert.equal(wrapRequests().length, 0, 'a DSH follow-up may wait for a native turn before admission');
+      a.admit();
+    }
     assert.match(a.instructions, /150 seconds/);
     const dispatch = a.tool('dispatch_task');
     const args = {
@@ -359,7 +391,6 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     };
     const handoff = dispatch(args);
     await until(() => dispatches === 1 && !!receipt);
-    const wrapRequests = () => h.events.filter((e) => e.type === 'turn.tool' && /150 秒.*收尾/.test(e.payload.label));
     t.mock.timers.tick(149999);
     assert.equal(wrapRequests().length, 0);
     assert.equal(a.deny('view'), undefined);
@@ -379,11 +410,15 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await start;
     await until(() => starts.length === 2);
     assert.match(saves[0].content, /fu_A/);
+    assert.doesNotMatch(saves[0].content, /STALE/);
+    assert.match(starts[1].instructions, /150 seconds/);
+    starts[1].admit?.();
     assert.equal(starts[1].deny('view'), undefined);
     assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A']);
     await assert.rejects(async () => dispatch(args), /no longer active|150 seconds/);
     starts[1].finish();
     await until(() => starts.length === 3);
+    starts[2].admit?.();
     starts[2].finish();
     await until(() => !h.bridge.hasActiveWork());
     completeBackground();
@@ -393,3 +428,41 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     ]);
   });
 }
+
+test('a runtime failure after soft wrap preserves the unconfirmed handoff status', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let context;
+  let finish;
+  const saves = [];
+  const h = harness(t, 'dsh', {
+    runner: {
+      async runTurn(ctx) {
+        context = ctx;
+        ctx.interactiveWrap.start();
+        await new Promise((resolve) => { finish = resolve; });
+        throw new Error('Synthetic runtime failure');
+      },
+    },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/followup')) return { ok: false, status: 503, json: async () => ({ error: 'Unavailable' }) };
+      if (url.endsWith('/messages')) saves.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  const active = h.start('failure', '', {
+    isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive', reportFailureToHub: true,
+  });
+  await until(() => !!finish);
+  try {
+    t.mock.timers.tick(150000);
+    await context.hubTools.find((tool) => tool.name === 'manage_task_followup').execute({
+      action: 'register', workOrderId: 'existing', nextGoal: 'Report the evidence',
+    });
+  } finally {
+    finish();
+    await active;
+  }
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].status, 'failed');
+  assert.match(saves[0].content, /未确认持久交接回执/);
+});
