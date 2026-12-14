@@ -67,7 +67,8 @@ const {
 } = require('./workOrderFollowupBatch');
 
 const isIsolatedRecoveryDelivery = (order) => Boolean(order.verificationIsolatedAppendId
-  && latestDeliveryAppend(order.appends)?.appendId === order.verificationIsolatedAppendId);
+  && Number(order.batchAttempt || 1) === order.verificationIsolatedAppendBatch
+  && order.appends?.some((append) => append.appendId === order.verificationIsolatedAppendId));
 
 async function loadSuperMasterPolicy(store, member) {
   const raw = typeof store.getSuperMasterPolicy === 'function'
@@ -97,6 +98,7 @@ function createSuperMasterVerificationHandlers({
   dispatchAutomaticWorkOrder,
   dispatchTurnStartReliably,
   appendWorkOrder,
+  canDeliverWorkOrderAppend,
 }) {
   async function listRepositoryEvidence(store, member, repo, originalHostIds = []) {
     const repoKey = typeof repo === 'string' ? repo : repo?.repo;
@@ -136,18 +138,20 @@ function createSuperMasterVerificationHandlers({
     const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
     const member = parent && loadMembers().find((candidate) => candidate.memberId === parent.memberId);
     const host = hostMap.get(hostId);
-    if (!member || nodeMap.get(hostId)?.enabled === false || !host
-      || !mergeAgentWithHeartbeat(nodeMap.get(hostId), host, Date.now(), member).online
-      || (order.configSnapshot?.executionMode === 'readonly'
-        && resolveReadonlyCapability(host, null, { explicitOnly: true }).readonlyCapable === false)) return false;
-    return canMemberAccessSession(member, session, nodeMap.get(hostId), nodeMap)
+    const parentHost = parent && hostMap.get(parent.hostId);
+    const now = Date.now();
+    if (!member || !host || !mergeAgentWithHeartbeat(nodeMap.get(hostId), host, now, member).online
+      || !parentHost || !mergeAgentWithHeartbeat(nodeMap.get(parent.hostId), parentHost, now, member).online
+      || resolveReadonlyCapability(parentHost, null, { explicitOnly: true }).readonlyCapable === false
+      || !await canAccessLeadTriage(store, member, parent, order, nodeMap)) return false;
+    return await canDeliverWorkOrderAppend(store, order, { targetHostId: hostId, execSessionId: session.sessionId }, member)
       && (await checkSuperMasterPolicyGate(store, { delegatedBySuperMaster: true, member }, 'append_task')).allowed;
   }
 
   const handbackOptions = (store) => ({
     dispatch: dispatchTurnStartReliably,
-    authorizeRunner: async (session, bound) => await authorizeTriageRunner(store, session, bound)
-      && (!isPendingTriageRecovery(bound) || await canUseBoundAppend(store, bound, session)),
+    authorizeRunner: (session, bound) => isPendingTriageRecovery(bound)
+      ? canUseBoundAppend(store, bound, session) : authorizeTriageRunner(store, session, bound),
     buildRunnerContext: async (session, { prepareCheckpoint = false } = {}) => {
       const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
       if (!member) return null;
@@ -799,7 +803,10 @@ function createSuperMasterVerificationHandlers({
         return { abort: true, result: { strictGate: { allowed: false, status: 403, code: 'VERIFIER_SCOPE_DENIED',
           error: 'The verification runner no longer has access.' } } };
       }
-      if (actor.actorType === 'host' && rawVerdict !== 'escalated' && verificationReceiptSources(latest).length) {
+      const humanGate = () => evaluateHumanBoundaryGate({ ...escalationMeta, ...directoryEvidence, order: latest,
+        triageHistory: latest.triageHistory, maxTriageAttempts: latest.maxTriageAttempts });
+      if (actor.actorType === 'host' && verificationReceiptSources(latest).length
+        && !(rawVerdict === 'escalated' && strictGate.allowed && humanGate().allowed)) {
         const receipt = await readVerificationReceipts(store, latest, actor.member, nodeMap);
         if (receipt.status !== 'recovered') {
           const result = { strictGate: { allowed: false, status: 409, code: 'VERIFICATION_EVIDENCE_UNAVAILABLE',
@@ -863,8 +870,7 @@ function createSuperMasterVerificationHandlers({
       }
       let routing = {};
       if (effectiveVerdict === 'escalated') {
-        const gate = evaluateHumanBoundaryGate({ ...escalationMeta, ...directoryEvidence, order: latest,
-          triageHistory: latest.triageHistory, maxTriageAttempts: latest.maxTriageAttempts });
+        const gate = humanGate();
         const reason = escalatedByCircuitBreaker ? '连续验收驳回，需先完成自治分诊。' : gate.reason;
         if (gate.allowed && !reason) {
           if (latest.verificationStatus === 'escalated' && latest.escalationTier === gate.escalationTier
@@ -903,6 +909,8 @@ function createSuperMasterVerificationHandlers({
           ...(effectiveVerdict === 'verified' ? { acceptedDelivery: verifiedDelivery({
             ...latest, verificationStatus: 'verified', verificationEvidence: evidence, verifiedAt: nowIso,
           }) } : {}),
+          ...(effectiveVerdict === 'verified' && actor.verifierSession && isIsolatedRecoveryDelivery(latest)
+            ? { verificationIsolatedAppendId: '', verificationIsolatedAppendBatch: null } : {}),
           ...(rootPivot ? { boundedPivot: rootPivot } : {}),
           ...(actor.verifierSession && effectiveVerdict === 'rejected' ? {
             verificationReworkPending: true, verificationReworkRunId: latest.verificationRunId,

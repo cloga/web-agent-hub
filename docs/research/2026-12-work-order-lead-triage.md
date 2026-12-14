@@ -72,11 +72,15 @@ requires bounded, idempotent recovery. The 2400-character ledger preview is
 not proof. The current verifier may read the redacted tail of a matching
 receipt through non-compact `get_task_status`; list, packet and alert payloads
 do not carry the tail. Display compaction does not change receipt identity.
-Missing evidence remains in flight and spends no rework. Restored evidence
-can start one fresh isolated run for that delivery. Two unsuccessful triage rounds do not establish human exhaustion
-while the ledger still supports an authorized same-order append. Reuse one
-readonly handback and verify the resulting delivery in a fresh isolated run.
+Missing or unsafe-to-redact evidence remains in flight without spending a
+triage or rework attempt. It does not suppress an established human boundary.
+Restored evidence can start one fresh isolated run for that delivery. Two
+unsuccessful triage rounds do not establish human exhaustion while the ledger
+still supports a live, authorized same-order append in the frozen workspace.
+Reuse one readonly handback, fenced by its live turn, and independently verify
+the resulting delivery even if a follow-up append was already queued.
 If recovery stops between reserving and queuing the append, the existing
-sweep resumes the same turn after rechecking authorization.
+sweep resumes the same turn after rechecking authorization or settles it
+under the normal offline grace policy.
 The synthetic `114:` regressions exercise binding, privacy and replay; no new
 retry service or automatic authorization is added.

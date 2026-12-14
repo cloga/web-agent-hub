@@ -11,9 +11,19 @@ const PREVIEW_LIMIT = 2400;
 const RECEIPT_LIMIT = 12000;
 const REDACTION_LIMIT = RECEIPT_LIMIT * 12;
 const receiptDigest = (text) => createHash('sha256').update(text).digest('hex');
-const redactReceipt = (text) => redact(text
-  .replace(/-----BEGIN [^\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^\r\n]*PRIVATE KEY-----|$)/g, '[redacted]')
-  .replace(/\b(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]+/gi, '[redacted]'), REDACTION_LIMIT);
+function redactReceipt(text) {
+  let malformed = false;
+  const masked = text
+    .replace(/-----BEGIN [^\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^\r\n]*PRIVATE KEY-----|$)/g, '[redacted]')
+    .replace(/\b(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]+/gi, '[redacted]')
+    .replace(/(\b(?:proxy-authorization|authorization|set-cookie|cookie)\b["']?[ \t]*[:=])[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/gi, '$1 [redacted]')
+    .replace(/(\b(?:token|password|secret|api[_-]?key|sig|accountkey)\b["']?[ \t]*[:=][ \t]*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|(["'])[^\r\n]*)/gi,
+      (_, label, unterminated) => {
+        if (unterminated) malformed = true;
+        return `${label}[redacted]`;
+      });
+  return malformed ? null : redact(masked, REDACTION_LIMIT);
+}
 
 function deliveryPreview(message) {
   const text = String(message.content || '').trim();
@@ -150,8 +160,11 @@ async function readVerificationReceipts(store, order, member, nodeMap) {
     const redacted = redactReceipt(text);
     const redactedPrefix = redactReceipt(text.slice(0, PREVIEW_LIMIT));
     // Do not return the preview again or expose the remainder of a redaction that crossed its boundary.
-    if (redacted.length > RECEIPT_LIMIT || !redacted.startsWith(redactedPrefix)) return { status: 'incomplete' };
-    excerpts.push({ hostId, ...(row.appendId ? { appendId: row.appendId } : {}), tail: redacted.slice(redactedPrefix.length) });
+    if (redacted === null || redactedPrefix === null
+      || redacted.length > RECEIPT_LIMIT || !redacted.startsWith(redactedPrefix)) return { status: 'incomplete' };
+    const tail = redacted.slice(redactedPrefix.length);
+    if (!tail.trim()) return { status: 'incomplete' };
+    excerpts.push({ hostId, ...(row.appendId ? { appendId: row.appendId } : {}), tail });
   }
   const currentNodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
   for (const { hostId, sessionId } of sources) {

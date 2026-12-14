@@ -446,6 +446,7 @@ const {
   dispatchAutomaticWorkOrder: (...args) => dispatchAutomaticWorkOrder(...args),
   dispatchTurnStartReliably,
   appendWorkOrder: (...args) => appendWorkOrder(...args),
+  canDeliverWorkOrderAppend,
 });
 
 const {
@@ -3586,9 +3587,9 @@ async function authenticateWorkOrderActor(request, store, session, {
         return deny;
       }
       const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
-      if (!await authorizeLeadTriageHandback(store, superMasterSession, bound, meta, effectiveMember, nodeMap)) return deny;
-      if (isPendingTriageRecovery(bound) && (!['read', 'append'].includes(verifierAction)
-        || bound.triageParentDelivery !== meta.delivery || bound.triageParentSessionId !== superMasterSession.sessionId)) return deny;
+      if ((meta.recoveryOnly || isPendingTriageRecovery(bound)) && (!['read', 'append'].includes(verifierAction)
+        || bound?.triageParentDelivery !== meta.delivery || bound?.triageParentSessionId !== superMasterSession.sessionId)) return deny;
+      if (!await authorizeLeadTriageHandback(store, superMasterSession, bound, sourceMessage, effectiveMember, nodeMap)) return deny;
     }
     if (isFollowupWakeMessage(sourceMessage)) {
       const meta = sourceMessage.superMasterVerificationMeta;
@@ -3721,7 +3722,8 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
     const { hostId, sessionId } = appendTarget(workOrder, append);
     if (!hostId || !sessionId || !append.turnId) continue;
     const receipt = await findStoredAppendReceipt(store, workOrder, append);
-    if (!receipt && append.triageRecovery && append.dispatchStatus === 'pending') {
+    const offline = append.execSessionId && isHostOfflineBeyondGrace(hostMap.get(hostId), append.startedAt || append.createdAt, nowMs, graceMs);
+    if (!receipt && !offline && append.triageRecovery && append.dispatchStatus === 'pending') {
       const member = loadMembers().find((candidate) => candidate.memberId === append.requestedBy?.memberId);
       const owner = member && isHostOnline(hostMap.get(hostId), nowMs) && await store.getSession(roomId);
       if (owner && !hasHandbackBoundary(workOrder)
@@ -3732,7 +3734,6 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
       }
       continue;
     }
-    const offline = append.execSessionId && isHostOfflineBeyondGrace(hostMap.get(hostId), append.startedAt || append.createdAt, nowMs, graceMs);
     if (!receipt && !offline) continue;
     const result = await handleAppendMessage({ params: { sessionId }, json: async () => receipt || {
       turnId: append.turnId, role: 'system', status: 'failed',
@@ -5754,16 +5755,22 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     appendId: existing.verificationReworkAppendId, turnId: existing.verificationReworkTurnId,
   } : null);
   const serialTrigger = serialSource(actor);
-  const handback = isLeadTriageHandbackMessage(actor.sourceMessage) && isPendingTriageRecovery(existing)
+  const handback = isLeadTriageHandbackMessage(actor.sourceMessage) && actor.sourceMessage.superMasterVerificationMeta.recoveryOnly
     ? actor.sourceMessage.superMasterVerificationMeta : null;
   const scopedRecovery = actor.leadTriageSession || handback;
   if (scopedRecovery && (!hostMap.has(actor.hostId)
     || resolveReadonlyCapability(hostMap.get(actor.hostId), null, { explicitOnly: true }).readonlyCapable === false)) {
     return { status: 403, jsonBody: { code: 'READONLY_HOST_UNAVAILABLE', error: 'This recovery requires a readonly-capable runner.' } };
   }
-  const currentRecovery = (order) => actor.leadTriageSession
-    ? isCurrentLeadTriage(order, actor.leadTriageSession.sessionId)
-    : isPendingTriageRecovery(order) && handback.delivery === handbackDelivery(order);
+  const currentRecovery = async (order) => {
+    if (actor.leadTriageSession) return isCurrentLeadTriage(order, actor.leadTriageSession.sessionId);
+    if (!isPendingTriageRecovery(order) || handback.delivery !== handbackDelivery(order)) return false;
+    const runner = await store.getSession(actor.superMasterSessionId);
+    const { hostMap: hosts, nodeMap: nodes } = await loadNodeAndHostMaps(store);
+    const host = hosts.get(actor.hostId);
+    return runner?.hostId === actor.hostId && host && resolveReadonlyCapability(host, null, { explicitOnly: true }).readonlyCapable !== false
+      && await authorizeLeadTriageHandback(store, runner, order, actor.sourceMessage, member, nodes);
+  };
   const canStartSerialRework = (order) => order.verificationStatus === 'rejected'
     && order.verificationSerialRework?.sourceMessageId === serialTrigger.messageId
     && order.verificationSerialRework.turnId === order.verificationSerial?.turnId
@@ -5957,7 +5964,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     if (raceDup) {
       return { abort: true, result: { deduplicated: true, append: raceDup } };
     }
-    if (scopedRecovery && !currentRecovery(latest)) return { abort: true, result: { staleRecovery: true } };
+    if (scopedRecovery && !await currentRecovery(latest)) return { abort: true, result: { staleRecovery: true } };
     if (serialTrigger && !canStartSerialRework(latest)) return { abort: true, result: { staleSerialRework: true } };
     const nextNodes = latest.nodes || {};
     const latestNode = nextNodes[targetHostId];
@@ -5988,7 +5995,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
         ...resetHumanDecisionState(),
         ...(serialTrigger ? { verificationSerialRework: null } : {}),
         ...(!reworkIntent && latest.verificationReworkPending ? { verificationReworkPending: false } : {}),
-        ...(recovery ? { verificationIsolatedAppendId: added.appendId } : {}),
+        ...(recovery ? { verificationIsolatedAppendId: added.appendId, verificationIsolatedAppendBatch: Number(latest.batchAttempt || 1) } : {}),
         verificationStatus: latest.dispatchedBySuperMasterSessionId || reworkActor?.humanDecision || acceptedDelivery ? 'pending_delivery' : '',
         verificationPrecheck: null,
       },

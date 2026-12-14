@@ -266,7 +266,8 @@ function leadTriageOrderContext(order) {
   };
 }
 
-async function authorizeLeadTriageHandback(store, session, order, meta, member, nodeMap) {
+async function authorizeLeadTriageHandback(store, session, order, source, member, nodeMap) {
+  const meta = source.superMasterVerificationMeta;
   if (!order || hasHandbackBoundary(order) || order.supersededByWorkOrderId
     || handbackAttempt(order) !== meta.triageAttempts
     || (meta.delivery && meta.delivery !== handbackDelivery(order))
@@ -275,8 +276,16 @@ async function authorizeLeadTriageHandback(store, session, order, meta, member, 
   if (meta.recoveryOnly && (!isPendingTriageRecovery(order)
     || order.triageParentDelivery !== meta.delivery || order.triageParentSessionId !== session.sessionId)) return false;
   const parent = await resolveLeadTriageParent(store, order);
+  if (meta.recoveryOnly) {
+    const { turnId, messageId } = handbackIds(order);
+    const active = parent?.superMasterActiveTurns?.[turnId];
+    const queue = parent?.queueActiveTurns?.[turnId];
+    if (source.messageId !== messageId || turnId !== order.triageParentTurnId
+      || order.triageParentHostId !== session.hostId || active?.sourceMessageId !== messageId
+      || active.hostId !== session.hostId || queue?.hostId !== session.hostId || queue.cancelRequestedAt
+      || parent.superMasterCompletedTurns?.[turnId] || parent.superMasterRetiredTurns?.some((turn) => turn.turnId === turnId)) return false;
+  }
   return parent?.sessionId === session.sessionId && parent.hostId === session.hostId && member.memberId === parent.memberId
-    && (!meta.recoveryOnly || !parent.superMasterCompletedTurns?.[order.triageParentTurnId])
     && await canAccessLeadTriage(store, member, parent, order, nodeMap);
 }
 

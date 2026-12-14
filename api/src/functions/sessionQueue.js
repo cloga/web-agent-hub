@@ -118,7 +118,7 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
     const meta = source.superMasterVerificationMeta;
     const order = await store.getWorkOrder(meta.roomId, meta.workOrderId);
     if (!isIncompleteForHandback(order)
-      || !await authorizeLeadTriageHandback(store, session, order, meta, member, nodeMap)) return null;
+      || !await authorizeLeadTriageHandback(store, session, order, source, member, nodeMap)) return null;
   }
   if (triageOrder && !await canAccessLeadTriage(store, member, session, triageOrder, nodeMap)) return null;
   if (workOrder?.continuationOf) {
