@@ -293,6 +293,7 @@ test('Append #3 receipt & unresolved boundaries: chat text never creates registe
     agentType: 'dsh',
     title: 'SM Boundary',
   });
+  await store.upsertHost({ hostId: sm.hostId, adapterType: 'dsh', targetModelPreflight: true });
 
   // 1. Free-text chat message alone NEVER yields a registered receipt
   const chatOnlyOrder = await store.createWorkOrder(sm.sessionId, {
