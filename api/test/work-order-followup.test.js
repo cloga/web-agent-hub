@@ -50,6 +50,7 @@ async function seedFixture() {
     agentType: 'copilot',
     title: 'Super Master',
   });
+  await store.upsertHost({ hostId: sm.hostId, adapterType: 'copilot-cli', targetModelPreflight: true });
   const order = await store.createWorkOrder(sm.sessionId, {
     workOrderId: 'wo_a_1',
     roomId: sm.sessionId,
@@ -239,6 +240,63 @@ test('AC2: synthetic A->B with no new user message & browser closed wakes Super 
   });
 });
 
+test('model preflight rejection parks only the bound wake and refunds it exactly once across recovery', async () => {
+  const { store, sm, order } = await seedFixture();
+  await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({
+    patch: { status: 'completed', verificationStatus: 'verified', verificationRunId: 'vr_model', verificationAttempts: 1 },
+  }));
+  await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+    precondition: { kind: 'verified' }, nextGoal: 'Run after model capability verification',
+    ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId,
+  });
+  const eventKey = 'verified:vr_model:1:0';
+  const marked = await markFollowupWakePending(store, sm.sessionId, order.workOrderId, { eventKey });
+  const sends = [];
+  const dispatch = makeFakeDispatch(store, sends);
+  const authorizeRunner = async () => true;
+  const buildRunnerContext = makeRunnerContext(sm);
+  const choice = 'specimen-provider/opaque-id';
+  await store.updateSession(sm.sessionId, { preferredModel: choice, modelLocked: true });
+  await store.upsertHost({ hostId: sm.hostId, targetModelPreflight: false });
+  const unsupported = await wakeWorkOrderFollowup({ store, order: marked.workOrder, dispatch, authorizeRunner, buildRunnerContext });
+  assert.equal(sends.length, 0);
+  assert.equal(unsupported.followupHook.wakeAttempts, 0);
+  assert.equal(unsupported.followupHook.modelRouting.code, 'TARGET_PREFLIGHT_UNSUPPORTED');
+  await store.upsertHost({ hostId: sm.hostId, targetModelPreflight: true });
+  const woken = await wakeWorkOrderFollowup({ store, order: marked.workOrder, dispatch, authorizeRunner, buildRunnerContext });
+  const hook = woken.followupHook;
+  assert.equal(sends[0].envelope.payload.model, choice);
+  assert.equal(sends[0].envelope.payload.roleModelIntent, 'strong');
+  assert.equal(sends[0].envelope.payload.autoWakeModelRouting.requestedModel, choice);
+  const meta = { roomId: sm.sessionId, workOrderId: order.workOrderId, followupId: hook.followupId };
+  const receipt = { messageId: 'm_model_denied', role: 'assistant', status: 'failed', failurePhase: 'model_pending', zeroSideEffect: true };
+
+  await reconcileFollowupTurnCompleted(store, meta, sm.sessionId, 'other-turn', receipt);
+  await reconcileFollowupTurnCompleted(store, meta, 'other-session', hook.wakeTurnId, receipt);
+  assert.equal((await store.getWorkOrder(sm.sessionId, order.workOrderId)).followupHook.wakeAttempts, 1);
+
+  await store.appendMessage(sm.sessionId, { ...receipt, turnId: hook.wakeTurnId, content: 'No verified model' });
+  await store.updateSession(sm.sessionId, {
+    superMasterCompletedTurns: { [hook.wakeTurnId]: { messageId: receipt.messageId, hostId: sm.hostId } },
+  });
+  await store.ackPendingTurn(sm.hostId, hook.wakeTurnId);
+  const parked = await reconcileWorkOrderFollowup({
+    store, order: woken, nowMs: Date.now() + FOLLOWUP_MISSED_CHECK_MS * 2, dispatch, authorizeRunner, buildRunnerContext,
+  });
+  assert.equal(parked.followupHook.status, 'model_pending');
+  assert.equal(parked.followupHook.wakeAttempts, 0);
+  assert.equal(parked.followupHook.wakeTurnId, hook.wakeTurnId);
+  await Promise.all([1, 2].map(() => reconcileFollowupTurnCompleted(store, meta, sm.sessionId, hook.wakeTurnId, receipt)));
+  const staleRecovery = await markFollowupWakePending(store, sm.sessionId, order.workOrderId, {
+    eventKey: `${eventKey}:retry`, trigger: 'missed_enqueue_recovery',
+  });
+  assert.equal(staleRecovery.triggered, false);
+  const repeated = await markFollowupWakePending(store, sm.sessionId, order.workOrderId, { eventKey });
+  assert.equal(repeated.triggered, false);
+  assert.equal(repeated.followup.wakeAttempts, 0);
+  assert.equal(sends.length, 1);
+});
+
 test('AC2 strict pr_merged gate: completed, Draft, green CI, verified-only, and cross-repo PR are never treated as merged', async () => {
   const precond = normalizeFollowupSpec({
     precondition: { kind: 'pr_merged', prNumber: 42, repo: 'cloga/web-agent-hub' },
@@ -314,6 +372,7 @@ test('AC3: crash recovery, rollover successor following, received-undisposed bou
     agentType: 'dsh',
     title: 'Super Master (Successor)',
   });
+  await store.upsertHost({ hostId: sm2.hostId, adapterType: 'dsh', targetModelPreflight: true });
   await store.updateSession(sm.sessionId, {
     archivedAt: new Date().toISOString(),
     nextSessionId: sm2.sessionId,
@@ -483,6 +542,7 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
       hostId: 'host_sm',
       displayName: 'SM Host',
       adapterType: 'dsh',
+      targetModelPreflight: true,
       online: true,
       lastSeenAt: nowIso,
       capabilities: { github: true, scopedTools: true },

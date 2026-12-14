@@ -281,7 +281,7 @@ export function evaluateApprovalPolicy({ approvalPolicy, role, toolName, summary
 }
 
 export function selectRoleModel({
-  intent, requestedModel, defaultModel, reasoningEffort, tools, vision, minPromptTokens = 1, models,
+  intent, requestedModel, reasoningEffort, tools, vision, minPromptTokens = 1, models,
 } = {}) {
   if (!['routine', 'strong'].includes(intent) || !Array.isArray(models)) return '';
   const effort = reasoningEffort || (intent === 'strong' ? 'xhigh' : 'medium');
@@ -298,12 +298,8 @@ export function selectRoleModel({
       && (!vision || supports?.vision === true)
       && Number.isFinite(limits?.max_prompt_tokens) && limits.max_prompt_tokens >= minPromptTokens
       && Array.isArray(entry.supportedReasoningEfforts) && entry.supportedReasoningEfforts.includes(effort)
-      && (entry.id === requestedModel || entry.id === defaultModel
-        || (entry.billing?.multiplier === 0 && !entry.billing?.tokenPrices));
+      && entry.billing?.multiplier === 0 && !entry.billing?.tokenPrices;
   });
-  const free = eligible.filter((entry) => entry.billing?.multiplier === 0 && !entry.billing?.tokenPrices);
-  const best = free.length ? free : eligible;
-  if (best.length === 1) return best[0].id;
   // Equal evidence cannot justify a preference based on ID or catalog order.
-  return best.find((entry) => entry.id === defaultModel)?.id || '';
+  return eligible.length === 1 ? eligible[0].id : '';
 }

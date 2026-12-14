@@ -1354,8 +1354,9 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         && body.nativeContext === true && typeof body.externalSessionId === 'string'
         && /^[\w.-]{1,128}$/.test(body.externalSessionId) ? body.externalSessionId : '';
       const previousNativeContextId = latest.nativeContextSessionId || '';
+      const modelPreflightRefused = failurePhase === 'model_pending' && body.zeroSideEffect === true;
       const contextLost = latest.nativeContextNeedsCheckpoint === true || failurePhase === 'native_context'
-        || Boolean(previousNativeContextId && previousNativeContextId !== observedNativeContextId);
+        || Boolean(!modelPreflightRefused && previousNativeContextId && previousNativeContextId !== observedNativeContextId);
       await store.updateSession(sessionId, {
         superMasterActiveTurns: active,
         ...(isOrdinarySuperMaster(latest) && sourceMessageId && (observedNativeContextId || contextLost) ? {
