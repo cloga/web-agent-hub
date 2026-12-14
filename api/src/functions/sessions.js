@@ -4509,6 +4509,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   }
   let followupSource = null;
   let followupSourceRef = null;
+  let existingFollowupSuccessorResponse = null;
   let derivedIdempotencyKey = body.idempotencyKey;
   if (body.followupOf && typeof body.followupOf === 'object' && !Array.isArray(body.followupOf)) {
     const fRoomId = sanitizeId(body.followupOf.roomId || sessionId);
@@ -4535,18 +4536,23 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     if (predHook.successorWorkOrder?.roomId && predHook.successorWorkOrder?.workOrderId) {
       const existingSucc = await store.getWorkOrder(predHook.successorWorkOrder.roomId, predHook.successorWorkOrder.workOrderId);
       if (existingSucc) {
-        return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
-          workOrder: existingSucc, deduplicated: true,
-          followupDisposition: { followupId: predHook.followupId, status: predHook.status },
-        } };
+        existingFollowupSuccessorResponse = {
+          status: 200,
+          headers: { 'Cache-Control': 'no-store' },
+          jsonBody: {
+            workOrder: existingSucc,
+            deduplicated: true,
+            followupDisposition: { followupId: predHook.followupId, status: predHook.status },
+          },
+        };
+      } else {
+        return { status: 409, jsonBody: { code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up already linked to a successor work order.' } };
       }
-      return { status: 409, jsonBody: { code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up already linked to a successor work order.' } };
-    }
-    if (TERMINAL_FOLLOWUP_STATUSES.has(predHook.status)) {
+    } else if (TERMINAL_FOLLOWUP_STATUSES.has(predHook.status)) {
       const code = predHook.status === FOLLOWUP_STATUSES.CANCELLED ? 'FOLLOWUP_CANCELLED' : 'FOLLOWUP_ALREADY_TERMINAL';
       return { status: 409, jsonBody: { code, error: `Follow-up hook is already ${predHook.status}; cannot dispatch successor.` } };
     }
-    if (predHook.projectRepo && normalizeRepo(effectiveProjectRepo?.repo) !== normalizeRepo(predHook.projectRepo)) {
+    if (!existingFollowupSuccessorResponse && predHook.projectRepo && normalizeRepo(effectiveProjectRepo?.repo) !== normalizeRepo(predHook.projectRepo)) {
       return {
         status: 403,
         jsonBody: {
@@ -4555,7 +4561,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         },
       };
     }
-    if (predHook.precondition?.kind === 'pr_merged') {
+    if (!existingFollowupSuccessorResponse && predHook.precondition?.kind === 'pr_merged') {
       const ev = body.followupOf.prMergedEvidence || predHook.prMergedEvidence || predOrder.prMergedEvidence;
       if (!hasTrustedPrMergedEvidence(ev, predHook.precondition)) {
         return {
@@ -4567,14 +4573,16 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         };
       }
     }
-    followupSource = predOrder;
-    followupSourceRef = {
-      roomId: fRoomId,
-      workOrderId: fWoId,
-      followupId: predHook.followupId,
-      prMergedEvidence: body.followupOf.prMergedEvidence || null,
-    };
-    if (!derivedIdempotencyKey) derivedIdempotencyKey = `followup_${predHook.followupId}`;
+    if (!existingFollowupSuccessorResponse) {
+      followupSource = predOrder;
+      followupSourceRef = {
+        roomId: fRoomId,
+        workOrderId: fWoId,
+        followupId: predHook.followupId,
+        prMergedEvidence: body.followupOf.prMergedEvidence || null,
+      };
+      if (!derivedIdempotencyKey) derivedIdempotencyKey = `followup_${predHook.followupId}`;
+    }
   }
   const dispatchSource = gate.dispatchSource;
   const detectedHighRiskActions = gate.detectedHighRiskActions || [];
@@ -4590,22 +4598,6 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     executionMode,
     taskType,
   });
-
-  // Idempotency gate: re-sending the same work order must NOT spawn duplicate sessions/turns
-  if (!continuationOf && dispatchKeyInfo.key && typeof store.listWorkOrders === 'function') {
-    const existingList = await store.listWorkOrders(sessionId, 50, { includeAll: Boolean(automaticActor) });
-    const duplicate = findDuplicateWorkOrder(existingList, dispatchKeyInfo);
-    if (duplicate) {
-      return {
-        status: 200,
-        headers: { 'Cache-Control': 'no-store' },
-        jsonBody: {
-          workOrder: duplicate,
-          deduplicated: true,
-        },
-      };
-    }
-  }
 
   const participants = Array.isArray(session.participants) ? session.participants : [];
   const allTargetPool = Array.from(new Set([...participants, ...targetHostIds]));
@@ -4658,9 +4650,12 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   };
   let continuationReserved = false;
   let followupReserved = false;
+  let dispatchReserved = false;
+  let workOrderPersisted = false;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const deadlineAt = '';
+  const DISPATCH_RESERVATION_TTL_MS = 120_000;
 
   const snapshotNodes = {};
   const nodes = {};
@@ -4754,6 +4749,9 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     return { workOrder: saved.workOrder };
   }
 
+  // Phase 1: Complete all read-only auth, ACL, workspace, and strict delegation checks
+  // BEFORE any deduplication early-return or atomic reservation.
+  const resolvedTargets = [];
   for (const hid of targetHostIds) {
     const pInfo = participantInfos.find((p) => p.hostId === hid) || { hostId: hid, displayName: hid, adapterType: 'dsh' };
     const hostRecord = hostMap.get(hid) || null;
@@ -4841,6 +4839,92 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     if (continuationOf) {
       if (!await canAccessContinuation(store, member, continuationOf, continuationRoot,
         { ...nodeSnap, kind: 'direct' }, nodeMap)) return continuationForbidden;
+    }
+    resolvedTargets.push({ hid, online, perm, wsCheck, nodeSnap });
+  }
+
+  // Phase 2: Durable receipt deduplication & atomic canonical-identity reservation
+  // (strictly after auth, ACL, approval, and strict delegation validation).
+  if (existingFollowupSuccessorResponse) {
+    return existingFollowupSuccessorResponse;
+  }
+  if (!continuationOf && dispatchKeyInfo.key) {
+    if (typeof store.listWorkOrders === 'function') {
+      const existingList = await store.listWorkOrders(sessionId, 50, { includeAll: Boolean(automaticActor) });
+      const duplicate = findDuplicateWorkOrder(existingList, dispatchKeyInfo, nowMs);
+      if (duplicate) {
+        return {
+          status: 200,
+          headers: { 'Cache-Control': 'no-store' },
+          jsonBody: {
+            workOrder: duplicate,
+            deduplicated: true,
+          },
+        };
+      }
+    }
+    if (typeof store.reserveWorkOrderDispatch === 'function') {
+      const resv = await store.reserveWorkOrderDispatch(
+        sessionId,
+        dispatchKeyInfo.key,
+        {
+          roomId: sessionId,
+          dispatchKey: dispatchKeyInfo.key,
+          workOrderId,
+          explicit: Boolean(dispatchKeyInfo.explicit),
+          createdAt: nowIso,
+          createdMs: nowMs,
+        },
+        {
+          allowReplace: async (existing) => {
+            const existingOrder = existing?.workOrderId && typeof store.getWorkOrder === 'function'
+              ? await store.getWorkOrder(sessionId, existing.workOrderId)
+              : null;
+            if (existingOrder) {
+              return !findDuplicateWorkOrder([existingOrder], dispatchKeyInfo, nowMs);
+            }
+            const reservedAt = Number(existing?.createdMs || 0);
+            return !Number.isFinite(reservedAt) || (nowMs - reservedAt) > DISPATCH_RESERVATION_TTL_MS;
+          },
+        },
+      );
+      if (!resv.reserved) {
+        const existingOrder = resv.reservation?.workOrderId && typeof store.getWorkOrder === 'function'
+          ? await store.getWorkOrder(sessionId, resv.reservation.workOrderId)
+          : null;
+        if (existingOrder && findDuplicateWorkOrder([existingOrder], dispatchKeyInfo, nowMs)) {
+          return {
+            status: 200,
+            headers: { 'Cache-Control': 'no-store' },
+            jsonBody: {
+              workOrder: existingOrder,
+              deduplicated: true,
+            },
+          };
+        }
+        return {
+          status: 409,
+          headers: { 'Cache-Control': 'no-store' },
+          jsonBody: {
+            code: 'WORK_ORDER_DISPATCH_IN_PROGRESS',
+            error: 'An equivalent work-order dispatch is already in progress. Check get_task_status for its persisted receipt before retrying.',
+            ...(resv.reservation?.workOrderId ? { workOrderId: resv.reservation.workOrderId } : {}),
+          },
+        };
+      }
+      dispatchReserved = true;
+    }
+  }
+
+  let workOrder;
+  let summary;
+  let noticeMessage = null;
+  let workOrderReasoningEffort = '';
+  let allImmediatelyTerminal = false;
+  let isSuperMasterWorkOrder = false;
+  try {
+  for (const { hid, online, perm, wsCheck, nodeSnap } of resolvedTargets) {
+    if (continuationOf) {
       const conflict = await reserveChild();
       if (conflict) return conflict;
       continuationReserved = true;
@@ -4972,7 +5056,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     plannedDispatches.push({ hostId: hid, nodeSnap, execSessionId: execSession.sessionId, turnId });
   }
 
-  const workOrderReasoningEffort = resolveDerivedRoleReasoningEffort('dispatch_task', {
+  workOrderReasoningEffort = resolveDerivedRoleReasoningEffort('dispatch_task', {
     requestedEffort: rawWorkOrderEffort,
     taskType,
     title,
@@ -4996,12 +5080,12 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   };
 
   const initialStatus = deriveWorkOrderStatus(nodes, targetHostIds);
-  const allImmediatelyTerminal = targetHostIds.every((hid) => nodes[hid] && TERMINAL_NODE_STATUSES.has(nodes[hid].status));
+  allImmediatelyTerminal = targetHostIds.every((hid) => nodes[hid] && TERMINAL_NODE_STATUSES.has(nodes[hid].status));
   const ownerKind = session.isSuperMaster ? 'super_master' : 'room';
   const dispatchedBySuperMasterSessionId = actor.delegatedBySuperMaster && actor.superMasterSessionId
     ? actor.superMasterSessionId
     : (session.isSuperMaster ? session.sessionId : '');
-  const isSuperMasterWorkOrder = Boolean(dispatchedBySuperMasterSessionId || session.isSuperMaster);
+  isSuperMasterWorkOrder = Boolean(dispatchedBySuperMasterSessionId || session.isSuperMaster);
   const smPolicyForStrategy = isSuperMasterWorkOrder ? await loadSuperMasterPolicy(store, member) : null;
   const targetHostRecords = targetHostIds.map((hid) => (
     mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, nowMs, member)
@@ -5016,7 +5100,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     })
     : '';
 
-  let workOrder = {
+  workOrder = {
     workOrderId,
     roomId: sessionId,
     pivotRoot: continuationRoot
@@ -5109,10 +5193,10 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       return continuationConflict;
     }
     workOrder = saved;
+    workOrderPersisted = true;
   }
   const hostNames = targetHostIds.map((hid) => (nodes[hid] && nodes[hid].displayName) || hid);
-  const summary = summarizeWorkOrder(workOrder);
-  let noticeMessage = null;
+  summary = summarizeWorkOrder(workOrder);
   if (!isSuperMasterWorkOrder) {
     noticeMessage = await store.appendMessage(sessionId, {
       role: 'system',
@@ -5140,7 +5224,20 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       workOrder = updated;
     }
   }
-  if (!continuationReserved) workOrder = await store.createWorkOrder(sessionId, workOrder);
+  if (!continuationReserved) {
+    if (dispatchReserved) {
+      const saved = await store.createWorkOrder(sessionId, workOrder, { ifAbsent: true });
+      workOrder = saved || await store.getWorkOrder(sessionId, workOrderId) || workOrder;
+    } else {
+      workOrder = await store.createWorkOrder(sessionId, workOrder);
+    }
+    workOrderPersisted = true;
+  }
+  } finally {
+    if (dispatchReserved && !workOrderPersisted && typeof store.releaseWorkOrderDispatch === 'function') {
+      await store.releaseWorkOrderDispatch(sessionId, dispatchKeyInfo.key, workOrderId).catch(() => {});
+    }
+  }
 
   if (noticeMessage) {
     await sendToGroup({

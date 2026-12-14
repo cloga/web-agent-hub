@@ -467,7 +467,10 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     starts[1].admit?.();
     assert.equal(starts[1].deny('view'), undefined);
     assert.deepEqual(wrapRequests().map((e) => e.turnId), ['A']);
-    await assert.rejects(async () => dispatch(args), /no longer active/);
+    const staleDispatch = JSON.parse(await dispatch(args));
+    assert.equal(staleDispatch.ok, false);
+    assert.equal(staleDispatch.code, 'TURN_INACTIVE');
+    assert.match(staleDispatch.error, /no longer active/);
     starts[1].finish();
     await until(() => starts.length === 3);
     starts[2].admit?.();
@@ -770,3 +773,66 @@ for (const pending of [false, true]) {
     assert.match(saves[0].content, /未确认持久交接回执/);
   });
 }
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: Hub tool wrapper returns structured { ok: false, code, error } instead of throwing`, async (t) => {
+    const starts = [];
+    const runner = interactiveRunner(adapterType, (turn) => starts.push(turn));
+    t.after(() => starts.forEach((turn) => turn.finish()));
+    const h = harness(t, adapterType, {
+      runner,
+      fetchImpl: async (url) => {
+        if (url.endsWith('/work-orders')) {
+          return { ok: true, status: 201, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    const start = h.start('structured-err', '', {
+      isSuperMaster: true, sessionRole: 'super_master', turnProfile: 'super_master_interactive',
+      sourceMessageId: 'human', member: { role: 'owner', workspaceKey: 'family' }, reportFailureToHub: true,
+    });
+    await until(() => starts.length === 1);
+    const turn = starts[0];
+    turn.admit?.();
+    const dispatch = turn.tool('dispatch_task');
+    const raw = await dispatch({ targetHostId: 'worker', prompt: 'Check receipt' });
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, 'WORK_ORDER_RECEIPT_UNCONFIRMED');
+    assert.match(parsed.error, /Work-order receipt was not confirmed/);
+    turn.finish();
+    await start;
+  });
+}
+
+test('dsh: readonly policy denial on a Hub tool returns structured JSON instead of throwing', async (t) => {
+  const starts = [];
+  const runner = interactiveRunner('dsh', (turn) => starts.push(turn));
+  t.after(() => starts.forEach((turn) => turn.finish()));
+  const customTool = { name: 'write', execute: async () => ({ ok: true }) };
+  const turn1 = runner.runTurn({
+    sessionId: 'room-ro', hubSessionId: 'room-ro', externalSessionId: 'native', turnId: 't1', executionMode: 'autopilot',
+    prompt: 'register', hubTools: [customTool], signal: new AbortController().signal,
+    onDelta() {}, onTool() {},
+  });
+  await until(() => starts.length === 1);
+  starts[0].admit?.();
+  const registeredTool = starts[0].tool('write');
+  starts[0].finish();
+  await turn1;
+
+  const turn2 = runner.runTurn({
+    sessionId: 'room-ro', hubSessionId: 'room-ro', externalSessionId: 'native', turnId: 't2', executionMode: 'autopilot', localEditPolicy: 'readonly',
+    prompt: 'blocked', hubTools: [], signal: new AbortController().signal,
+    onDelta() {}, onTool() {},
+  });
+  await until(() => starts.length === 2);
+  starts[1].admit?.();
+  const denied = JSON.parse(await registeredTool({}));
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, 'READONLY_POLICY_DENIED');
+  assert.match(denied.error, /Read-only policy denied/);
+  starts[1].finish();
+  await turn2;
+});

@@ -594,6 +594,79 @@ test('soft wrap distinguishes cancelled, blocked and consumed receipts from anot
   wrap.stop();
 });
 
+test('stale follow-up read cannot overwrite a newer reactivated receipt, while a fresh read can', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({
+    turnId: 'stale-read', sessionId: 'room', signal: new AbortController().signal, onRequest() {},
+  });
+  t.after(wrap.stop);
+  const staleReadGate = Promise.withResolvers();
+  let getCalls = 0;
+  const followup = wrap.wrapTool({
+    name: 'manage_task_followup',
+    async execute({ action, nextGoal }) {
+      if (action === 'get') {
+        getCalls++;
+        if (getCalls === 1) await staleReadGate.promise;
+        return { ok: true, followup: { followupId: 'fu_same', workOrderId: 'wo_1', status: 'cancelled' } };
+      }
+      if (action === 'cancel') return { ok: true, followup: { followupId: 'fu_same', workOrderId: 'wo_1', status: 'cancelled' } };
+      return { ok: true, receipt: { persisted: true, registered: true, status: 'registered', followupId: 'fu_same', workOrderId: 'wo_1', nextGoal } };
+    },
+  });
+  wrap.start();
+  await followup.execute({ action: 'register', workOrderId: 'wo_1', nextGoal: 'initial' });
+  await followup.execute({ action: 'cancel', workOrderId: 'wo_1' });
+  assert.match(wrap.handoffStatus, /已取消（回执：fu_same）/);
+  const staleRead = followup.execute({ action: 'get', workOrderId: 'wo_1!' });
+  await followup.execute({ action: 'register', workOrderId: 'wo_1', nextGoal: 'reactivated', replace: true });
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_same）/);
+  staleReadGate.resolve();
+  await staleRead;
+  assert.match(wrap.handoffStatus, /已登记（回执：fu_same）/, 'stale read must not overwrite newer registration');
+  assert.equal(wrap.telemetry.handoff, 'registered');
+  await followup.execute({ action: 'get', workOrderId: 'wo_1' });
+  assert.match(wrap.handoffStatus, /已取消（回执：fu_same）/);
+  assert.equal(wrap.telemetry.handoff, 'closed');
+});
+
+test('append_task and verify_task compare canonical workOrderId on receipts', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wrap = createInteractiveWrap({
+    turnId: 'canonical-wo-id', sessionId: 'room', signal: new AbortController().signal, onRequest() {},
+  });
+  t.after(wrap.stop);
+  const append = wrap.wrapTool({
+    name: 'append_task',
+    execute: ({ workOrderId }) => ({
+      ok: true,
+      workOrder: { workOrderId: workOrderId.includes('999') ? 'wo_other' : 'wo_123' },
+      append: { appendId: 'app_1' },
+    }),
+  });
+  const verify = wrap.wrapTool({
+    name: 'verify_task',
+    execute: ({ workOrderId }) => ({
+      ok: true,
+      workOrder: { workOrderId: workOrderId.includes('999') ? 'wo_other' : 'wo_123' },
+      verdict: 'verified',
+    }),
+  });
+  wrap.start();
+  const appendRes = await append.execute({ workOrderId: ' wo_123! ', content: 'Add check' });
+  assert.equal(appendRes.ok, true);
+  const verifyRes = await verify.execute({ workOrderId: ' wo_123! ', verdict: 'verified' });
+  assert.equal(verifyRes.ok, true);
+  await assert.rejects(
+    append.execute({ workOrderId: 'wo_999', content: 'Mismatch' }),
+    (err) => err?.code === 'WORK_ORDER_RECEIPT_UNCONFIRMED' && /not confirmed/.test(err.message),
+  );
+  await assert.rejects(
+    verify.execute({ workOrderId: 'wo_999', verdict: 'verified' }),
+    (err) => err?.code === 'WORK_ORDER_RECEIPT_UNCONFIRMED' && /not confirmed/.test(err.message),
+  );
+});
+
 test('SDK reads environment budgets and clamps the maximum to the base lease', async (t) => {
   const previousSoft = process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS;
   const previousMax = process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;

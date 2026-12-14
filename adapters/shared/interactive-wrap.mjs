@@ -15,6 +15,17 @@ const hasGoal = (spec) => typeof spec?.nextGoal === 'string' && spec.nextGoal.tr
 const receiptId = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:-]{1,128}$/.test(value) ? value : '';
 const canonicalHubId = (value) => String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
 const followupTarget = (roomId, workOrderId) => JSON.stringify(['followup', canonicalHubId(roomId), canonicalHubId(workOrderId)]);
+const codedError = (code, message) => Object.assign(new Error(message), { code });
+
+export function formatHubToolError(err, fallbackCode = 'TOOL_EXECUTION_ERROR') {
+  const code = typeof err?.code === 'string' && err.code.trim()
+    ? err.code.trim().slice(0, 64)
+    : fallbackCode;
+  const message = typeof err?.message === 'string' && err.message.trim()
+    ? err.message.trim()
+    : String(err || 'Tool execution failed');
+  return JSON.stringify({ ok: false, code, error: message });
+}
 const LIVE_FOLLOWUP_STATES = new Set(['registered', 'wake_pending', 'enqueued', 'received']);
 const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed', '已处置'], ['blocked', '已阻塞']]);
 const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
@@ -111,6 +122,9 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
   let finalStatus;
   const receipts = new Map();
   const closedReceipts = new Map();
+  let receiptSeq = 0;
+  const receiptRevision = new Map();
+  const targetRevision = new Map();
   const unavailable = new Set();
   const mutations = new Map();
   let probeCircuitBroken = false;
@@ -161,7 +175,7 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
   const inactive = () => !timer || stopped || signal.aborted;
   const serialize = (key, execute) => {
     const result = Promise.resolve(mutations.get(key)).then(() => {
-      if (inactive()) throw new Error(INACTIVE_TURN);
+      if (inactive()) throw codedError('TURN_INACTIVE', INACTIVE_TURN);
       return execute();
     });
     const settled = result.then(() => {}, () => {});
@@ -229,15 +243,18 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
       const wrapped = {
         ...spec,
         async execute(args = {}) {
-          if (inactive()) throw new Error(INACTIVE_TURN);
+          if (inactive()) throw codedError('TURN_INACTIVE', INACTIVE_TURN);
+          const startSeq = ++receiptSeq;
           const dispatch = name === 'dispatch_task';
           const action = name === 'manage_task_followup' ? String(args.action || '').trim().toLowerCase() : '';
           const registration = action === 'register';
           const handoff = (dispatch && hasGoal(args.followup)) || (registration && hasGoal(args));
           const handoffWrite = handoff || ((dispatch || registration) && args.wakeOnTerminal === true);
-          const workOrderId = typeof args.workOrderId === 'string' ? receiptId(args.workOrderId.trim()) : '';
+          const isFollowupMutation = (dispatch && (handoffWrite || Boolean(args.followupOf)))
+            || (name === 'manage_task_followup' && action !== 'get');
+          const expectedWorkOrderId = canonicalHubId(args.workOrderId);
           const probe = probeKey(name, args, true);
-          if (unavailable.has(probe)) throw new Error(PROBE_INSTRUCTION);
+          if (unavailable.has(probe)) throw codedError('PROBE_UNAVAILABLE', PROBE_INSTRUCTION);
           inFlight++;
           if (handoffWrite) pendingHandoffs++;
           let result;
@@ -251,13 +268,30 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
               const hook = order?.followupHook || result?.followup;
               const closed = CLOSED_FOLLOWUP_LABELS.get(hook?.status);
               const closedId = receiptId(hook?.followupId);
-              if (result?.ok === true && closed && closedId) closedReceipts.set(closedId, closed);
+              const hookTarget = followupTarget(
+                order?.roomId || hook?.roomId || args.roomId || sessionId,
+                order?.workOrderId || hook?.workOrderId || args.workOrderId,
+              );
+              if (result?.ok === true && closed && closedId) {
+                if (isFollowupMutation) {
+                  const commitSeq = ++receiptSeq;
+                  closedReceipts.set(closedId, closed);
+                  receiptRevision.set(closedId, commitSeq);
+                  targetRevision.set(hookTarget, commitSeq);
+                } else if (startSeq > (receiptRevision.get(closedId) ?? 0)
+                  && startSeq > (targetRevision.get(hookTarget) ?? 0)) {
+                  closedReceipts.set(closedId, closed);
+                }
+              }
               if (dispatch && result?.ok === true && args.followupOf) {
                 const disposition = result.followupDisposition;
                 const predecessorId = receiptId(disposition?.followupId ?? order?.followupOf?.followupId ?? args.followupOf.followupId);
                 const label = CLOSED_FOLLOWUP_LABELS.get(disposition?.status);
                 if (predecessorId && (label || !closedReceipts.has(predecessorId))) {
+                  const commitSeq = ++receiptSeq;
                   closedReceipts.set(predecessorId, label || '状态未确认');
+                  receiptRevision.set(predecessorId, commitSeq);
+                  targetRevision.set(followupTarget(args.followupOf.roomId || sessionId, args.followupOf.workOrderId), commitSeq);
                 }
               }
               if (handoffWrite) {
@@ -268,17 +302,21 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
                   : receipt?.persisted === true && receipt.registered === true
                     && LIVE_FOLLOWUP_STATES.has(receipt.status) && receiptId(receipt.followupId));
                 if (id) {
+                  const commitSeq = ++receiptSeq;
                   const room = order?.roomId || receipt?.roomId || args.roomId || sessionId;
                   const target = followupTarget(room, order?.workOrderId || receipt?.workOrderId || args.workOrderId);
                   if (registration && args.replace) {
                     for (const [previous, previousTarget] of receipts) {
                       if (previousTarget === target && previous !== id && !closedReceipts.has(previous)) {
                         closedReceipts.set(previous, '已替换');
+                        receiptRevision.set(previous, commitSeq);
                       }
                     }
                   }
-                  if (registration) closedReceipts.delete(id);
+                  closedReceipts.delete(id);
                   receipts.set(id, target);
+                  receiptRevision.set(id, commitSeq);
+                  targetRevision.set(target, commitSeq);
                 } else {
                   unconfirmedHandoff = true;
                 }
@@ -287,9 +325,9 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
           }
           if (!stopped && (dispatch || isWorkOrderEdit(name)) && result?.ok !== false) {
             const orderId = receiptId(result?.workOrder?.workOrderId);
-            const confirmed = result?.ok === true && orderId && (dispatch || (orderId === workOrderId
+            const confirmed = result?.ok === true && orderId && (dispatch || (expectedWorkOrderId && canonicalHubId(orderId) === expectedWorkOrderId
               && (name === 'append_task' ? receiptId(result.append?.appendId) : Boolean(result.verdict))));
-            if (!confirmed) throw new Error('Work-order receipt was not confirmed. Do not retry this action.');
+            if (!confirmed) throw codedError('WORK_ORDER_RECEIPT_UNCONFIRMED', 'Work-order receipt was not confirmed. Do not retry this action.');
           }
           const notice = takeNotice();
           if (!notice) return result;

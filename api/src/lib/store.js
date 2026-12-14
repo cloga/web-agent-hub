@@ -694,6 +694,7 @@ class MemoryStore {
     this.workOrders = new Map();
     this._workOrderVersions = new Map();
     this.workOrderIssueLinks = new Map();
+    this.workOrderDispatches = new Map();
     this.bulkResolveRequests = new Map();
     this.superMasterRuns = new Map();
     this.superMasterAskScopes = new Map();
@@ -1108,6 +1109,41 @@ class MemoryStore {
     const id = JSON.stringify([memberId, key]);
     if (!this.bulkResolveRequests.has(id)) this.bulkResolveRequests.set(id, structuredClone(request));
     return structuredClone(this.bulkResolveRequests.get(id));
+  }
+
+  async reserveWorkOrderDispatch(roomId, dispatchKey, candidate, { allowReplace } = {}) {
+    const rid = sanitizeId(roomId);
+    const id = JSON.stringify([rid, String(dispatchKey || '')]);
+    const existing = this.workOrderDispatches.get(id);
+    if (!existing) {
+      const record = structuredClone(candidate);
+      this.workOrderDispatches.set(id, record);
+      return { reserved: true, reservation: structuredClone(record) };
+    }
+    if (typeof allowReplace === 'function' && await allowReplace(structuredClone(existing))) {
+      if (this.workOrderDispatches.get(id) === existing) {
+        const record = structuredClone(candidate);
+        this.workOrderDispatches.set(id, record);
+        return { reserved: true, reservation: structuredClone(record) };
+      }
+      const current = this.workOrderDispatches.get(id);
+      if (!current) {
+        const record = structuredClone(candidate);
+        this.workOrderDispatches.set(id, record);
+        return { reserved: true, reservation: structuredClone(record) };
+      }
+      return { reserved: false, reservation: structuredClone(current) };
+    }
+    return { reserved: false, reservation: structuredClone(existing) };
+  }
+
+  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId) {
+    const rid = sanitizeId(roomId);
+    const id = JSON.stringify([rid, String(dispatchKey || '')]);
+    const existing = this.workOrderDispatches.get(id);
+    if (!existing || existing.workOrderId !== workOrderId) return false;
+    this.workOrderDispatches.delete(id);
+    return true;
   }
 
   async saveSuperMasterRun(run) {
@@ -2788,6 +2824,72 @@ class AzureStorageStore {
     } catch (error) {
       if (error.statusCode !== 409) throw error;
       return this.getBulkResolveRequest(memberId, key);
+    }
+  }
+
+  async reserveWorkOrderDispatch(roomId, dispatchKey, candidate, { allowReplace } = {}) {
+    await this._ensureInit();
+    const rid = sanitizeId(roomId);
+    const rowKey = crypto.createHash('sha256').update(JSON.stringify([rid, String(dispatchKey || '')])).digest('hex');
+    const payloadJson = JSON.stringify(candidate);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.sessionsTable.createEntity({ partitionKey: 'wo_dispatch', rowKey, payloadJson });
+        return { reserved: true, reservation: structuredClone(candidate) };
+      } catch (error) {
+        if (error.statusCode !== 409) throw error;
+      }
+      let entity;
+      try {
+        entity = await this.sessionsTable.getEntity('wo_dispatch', rowKey);
+      } catch (error) {
+        if (error.statusCode === 404) continue;
+        throw error;
+      }
+      const existing = JSON.parse(entity.payloadJson);
+      if (typeof allowReplace === 'function' && await allowReplace(structuredClone(existing))) {
+        try {
+          await this.sessionsTable.updateEntity(
+            { partitionKey: 'wo_dispatch', rowKey, payloadJson },
+            'Replace',
+            { etag: entity.etag },
+          );
+          return { reserved: true, reservation: structuredClone(candidate) };
+        } catch (error) {
+          if (error.statusCode === 412 || error.statusCode === 404) continue;
+          throw error;
+        }
+      }
+      return { reserved: false, reservation: existing };
+    }
+    try {
+      const entity = await this.sessionsTable.getEntity('wo_dispatch', rowKey);
+      return { reserved: false, reservation: JSON.parse(entity.payloadJson) };
+    } catch (error) {
+      if (error.statusCode === 404) return { reserved: false, reservation: null };
+      throw error;
+    }
+  }
+
+  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId) {
+    await this._ensureInit();
+    const rid = sanitizeId(roomId);
+    const rowKey = crypto.createHash('sha256').update(JSON.stringify([rid, String(dispatchKey || '')])).digest('hex');
+    let entity;
+    try {
+      entity = await this.sessionsTable.getEntity('wo_dispatch', rowKey);
+    } catch (error) {
+      if (error.statusCode === 404) return false;
+      throw error;
+    }
+    const existing = JSON.parse(entity.payloadJson);
+    if (!existing || existing.workOrderId !== workOrderId) return false;
+    try {
+      await this.sessionsTable.deleteEntity('wo_dispatch', rowKey, { etag: entity.etag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === 404 || error.statusCode === 412) return false;
+      throw error;
     }
   }
 

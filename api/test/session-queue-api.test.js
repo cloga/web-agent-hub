@@ -340,6 +340,105 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
   });
 }
 
+test('createWorkOrder runs strict delegation policy before dedup, atomically blocks in-flight timeout replays, and releases failed reservations', async (t) => {
+  const { store, events } = await fixture(t, 'dsh');
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'home-pc': 'host-dev-token', researcher: 'fixture-worker-token' });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-atomic-dedup-'));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  await store.saveSuperMasterPolicy('owner', {
+    strictDelegation: true,
+    requireAcceptanceCriteria: true,
+    parallelVerification: false,
+  });
+  await store.upsertHost({
+    hostId: 'researcher', adapterType: 'dsh', lastSeen: new Date().toISOString(),
+    workspaceTree: [{ workspaceId: 'fixture', path: root, git: { repo: 'sample/research' } }],
+  });
+  assert.equal((await handleSubmitTurn(request({ body: { prompt: 'Authorize strict dispatch' } }))).status, 202);
+  const humanStart = events.filter((event) => event.type === 'turn.start' && event.hostId === 'home-pc').at(-1);
+  const sourceMessageId = humanStart.payload.sourceMessageId;
+
+  // 1. In-flight HTTP timeout replay: pause Request 1 inside createSession (after atomic reservation, before createWorkOrder).
+  const origCreateSession = store.createSession.bind(store);
+  const inFlightEntered = Promise.withResolvers();
+  const releaseInFlight = Promise.withResolvers();
+  let interceptOnce = true;
+  store.createSession = async (...args) => {
+    if (interceptOnce) {
+      interceptOnce = false;
+      inFlightEntered.resolve();
+      await releaseInFlight.promise;
+    }
+    return origCreateSession(...args);
+  };
+  const baseBody = {
+    targetHostId: 'researcher',
+    projectRepo: 'sample/research',
+    taskType: 'implementation',
+    executionMode: 'autopilot',
+    prompt: 'Implement atomic dedup check',
+    acceptanceCriteria: ['Verify single work order created'],
+    superMasterSessionId: 's',
+    sourceMessageId,
+  };
+  const req1Promise = handleCreateWorkOrder(request({ host: 'home-pc', body: baseBody }));
+  await Promise.race([
+    inFlightEntered.promise,
+    req1Promise.then((res) => assert.fail(`req1 exited before createSession: ${JSON.stringify(res)}`)),
+  ]);
+  const req2 = await handleCreateWorkOrder(request({
+    host: 'home-pc',
+    body: { ...baseBody, title: '派单任务', prompt: `${baseBody.prompt} `, targetHostId: 'researcher!' },
+  }));
+  assert.equal(req2.status, 409);
+  assert.equal(req2.jsonBody.code, 'WORK_ORDER_DISPATCH_IN_PROGRESS');
+
+  releaseInFlight.resolve();
+  const req1 = await req1Promise;
+  assert.equal(req1.status, 201);
+  const req3 = await handleCreateWorkOrder(request({
+    host: 'home-pc',
+    body: { ...baseBody, title: '派单任务', prompt: `${baseBody.prompt} `, targetHostId: 'researcher!' },
+  }));
+  assert.equal(req3.status, 200);
+  assert.equal(req3.jsonBody.deduplicated, true);
+  assert.equal(req3.jsonBody.workOrder.workOrderId, req1.jsonBody.workOrder.workOrderId);
+  assert.equal((await store.listWorkOrders('s', 50)).length, 1);
+
+  // 2. Strict delegation policy MUST run BEFORE deduplication early-return.
+  const keyedBody = {
+    ...baseBody,
+    idempotencyKey: 'strict-policy-key-1',
+    prompt: 'Keyed strict dispatch',
+  };
+  const keyed1 = await handleCreateWorkOrder(request({ host: 'home-pc', body: keyedBody }));
+  assert.equal(keyed1.status, 201);
+  const keyedViolation = await handleCreateWorkOrder(request({
+    host: 'home-pc',
+    body: { ...keyedBody, acceptanceCriteria: [] },
+  }));
+  assert.notEqual(keyedViolation.status, 200, 'strict delegation gate must not be bypassed by deduplication');
+  assert.ok(keyedViolation.status >= 400 && keyedViolation.status < 500);
+
+  // 3. Pre-persist failure releases atomic reservation so a retry succeeds.
+  let failOnce = true;
+  store.createSession = async (...args) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('transient session storage error');
+    }
+    return origCreateSession(...args);
+  };
+  const retryBody = { ...baseBody, idempotencyKey: 'release-on-failure-1', prompt: 'Retry after pre-persist failure' };
+  await assert.rejects(
+    handleCreateWorkOrder(request({ host: 'home-pc', body: retryBody })),
+    /transient session storage error/,
+  );
+  const recovered = await handleCreateWorkOrder(request({ host: 'home-pc', body: retryBody }));
+  assert.equal(recovered.status, 201);
+});
+
 test('imported ungrouped DSH sessions continue without a workspace-tree entry and still honor ACL', async (t) => {
   const { store, events } = await fixture(t);
   await store.updateSession('s', { workspaceId: '__ungrouped__', workspacePath: '', dshSessionId: 'existing-dsh-session' });
@@ -1518,4 +1617,3 @@ test('handleStopSession directly removes foreign-host orphaned queueActiveTurns 
   assert.equal(after.queueOutbox.length, 1);
   assert.equal(after.queueOutbox[0].outboxId, 'ob_current');
 });
-
