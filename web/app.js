@@ -992,7 +992,7 @@
       closeComposerMenu(button, menu, true);
       return;
     }
-    if (embedMode) {
+    if (embedMode && !event.repeat) {
       if (els.sidebar.classList.contains('open')) toggleSidebar(false);
       else notifyEmbedParent('wah:close');
     }
@@ -16543,7 +16543,7 @@
       closeAdminModal();
       return;
     }
-    if (state.streamingTurnId) {
+    if (state.streamingTurnId && !e.repeat) {
       els.stopBtn.click();
     }
   });

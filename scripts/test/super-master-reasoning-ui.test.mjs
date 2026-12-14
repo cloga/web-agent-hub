@@ -285,7 +285,9 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         const menuBox = await reasoningMenu.boundingBox();
         assert.ok(menuBox.y >= 0 && menuBox.y + menuBox.height <= 420, `short viewport menu: ${JSON.stringify(menuBox)}`);
         await page.locator('#sm-reasoning-status').click();
-        await page.keyboard.press('Escape');
+        await page.keyboard.down('Escape');
+        await page.keyboard.down('Escape');
+        await page.keyboard.up('Escape');
         assert.equal(await reasoning.getAttribute('aria-expanded'), 'false', 'Escape closes an open menu even after its heading is clicked');
         assert.equal(await page.evaluate(() => document.activeElement?.id), 'sm-reasoning-btn');
         await page.locator('#stop-btn').waitFor({ state: 'visible' });
@@ -338,7 +340,9 @@ test('compact composer: Escape closes an open menu before dismissing embedded ch
     const more = frame.locator('#composer-more-btn');
     await more.click();
     await frame.locator('#composer-mode-status').click();
-    await page.keyboard.press('Escape');
+    await page.keyboard.down('Escape');
+    await page.keyboard.down('Escape');
+    await page.keyboard.up('Escape');
     assert.equal(await more.getAttribute('aria-expanded'), 'false');
     assert.equal(await embed.evaluate(() => document.activeElement?.id), 'composer-more-btn');
     await embed.evaluate(() => parent.postMessage({ type: 'probe:checkpoint' }, location.origin));
