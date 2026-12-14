@@ -676,7 +676,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, askLifecycle, interactiveWrap }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, strictModelObservation = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, askLifecycle, interactiveWrap }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -1010,6 +1010,7 @@ export function createCordisRunner(ctx) {
           if (interactiveWrap && ownNativeTurn === undefined) throw new Error('DSH did not confirm admission of the interactive prompt.');
           if (interactiveWrap && !nativeEnded) throw new Error('DSH did not confirm settlement of the interactive prompt.');
           if (turnError) throw turnError;
+          if (strictModelObservation) return { externalSessionId: effectiveSessionId, modelConfirmed: false };
           let effectiveModel = String(model || '');
           try {
             const curSel = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null;

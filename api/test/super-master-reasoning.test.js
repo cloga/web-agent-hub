@@ -20,6 +20,7 @@ const {
   classifySuperMasterTurnEffort,
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
+  resolveRoleModelIntent,
   sanitizeTurnTelemetry,
   buildMessageReasoningMeta,
   summarizeReasoningTelemetry,
@@ -38,6 +39,17 @@ const { wakeLeadTriage, LEAD_TRIAGE } = require('../src/lib/leadTriage');
 const { runSuperMasterCadence } = require('../src/lib/superMasterCadence');
 
 const TEST_SECRET = 'test-reasoning-secret-0123456789abcdef';
+
+test('role model routing respects model overrides, frozen work, and existing reasoning floors', () => {
+  assert.equal(resolveRoleModelIntent({ role: 'conversation', classifiedTier: 'medium' }), 'routine');
+  assert.equal(resolveRoleModelIntent({ role: 'dispatch_task', reasoningEffort: 'high' }), 'routine');
+  assert.equal(resolveRoleModelIntent({ role: 'conversation', classifiedTier: 'xhigh' }), 'strong');
+  assert.equal(resolveRoleModelIntent({ role: 'verifier', reasoningEffort: 'xhigh' }), 'strong');
+  assert.equal(resolveRoleModelIntent({ role: 'verifier', reasoningEffort: 'high' }), '');
+  assert.equal(resolveRoleModelIntent({ role: 'conversation', preferredModel: 'gpt-6.2-sol' }), '');
+  assert.equal(resolveRoleModelIntent({ role: 'conversation', requestedModel: 'auto' }), '');
+  assert.equal(resolveRoleModelIntent({ role: 'dispatch_task', frozen: true }), '');
+});
 
 function makeMemberHeader(member = { memberId: 'owner-1', displayName: 'Owner', role: 'owner', workspaceKey: 'ws-1' }) {
   process.env.HUB_SESSION_SECRET = TEST_SECRET;
