@@ -1,12 +1,174 @@
 'use strict';
 
+const { createHash, randomUUID } = require('node:crypto');
 const { inspectVerifierExit, reconcileVerificationRun } = require('./superMasterVerifier');
 const { hasHandbackBoundary, isIncompleteForHandback, resolveLeadTriageParent, canAccessLeadTriage,
   handbackIds, handbackDelivery, isLeadTriageHandbackMessage } = require('./leadTriage');
-const { loadMembers } = require('./auth');
+const { canMemberAccessSession, loadMembers } = require('./auth');
+const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { appendTarget, findStoredAppendReceipt, settleAppend } = require('./workOrderAppendLifecycle');
 
 const INTERVAL = 15 * 60000;
 const PAGE_SIZE = 32;
+const SILENCE = 2 * INTERVAL;
+const nonterminal = (status) => ['running', 'queued', 'retrying'].includes(status);
+const stamp = (value) => Date.parse(value || '') || 0;
+
+function executionOpen(order, nowMs) {
+  return order && !hasHandbackBoundary(order) && !order.humanApprovedAt && !order.pausedAt
+    && !order.supersededByWorkOrderId && !order.continuationReservation
+    && !(order.continuationDispatchLease?.until > nowMs)
+    && !['stopped', 'superseded'].includes(order.verificationStatus)
+    && !order.verificationAutoRestartPending && !order.verificationReworkPending
+    && (nonterminal(order.status) || order.appends?.some(a => nonterminal(a?.status)));
+}
+
+function executionRoutes(order) {
+  const nodes = order.nodes || {};
+  const appends = (order.appends || []).filter(a => nonterminal(a?.status)).map(a => {
+    const { hostId, sessionId } = appendTarget(order, a);
+    return { hostId, sessionId, turnId: a.turnId, status: a.status, since: a.startedAt || a.createdAt, append: a };
+  });
+  const legacyTurns = new Set(appends.filter(r => !r.append.execSessionId).map(r => r.turnId));
+  const routes = Object.entries(nodes).filter(([, n]) => nonterminal(n?.status) && !legacyTurns.has(n.turnId))
+    .map(([hostId, n]) => ({ hostId, sessionId: n.execSessionId, turnId: n.turnId, status: n.status, since: n.startedAt }));
+  if (!routes.length && !appends.length && nonterminal(order.status)) {
+    return (order.targetHostIds || [order.targetHostId]).map(hostId => ({ hostId, status: order.status }));
+  }
+  return routes.concat(appends);
+}
+
+function executionGeneration(order) {
+  return createHash('sha256').update(JSON.stringify([
+    order.roomId, order.workOrderId, order.createdBy?.memberId, order.batchAttempt,
+    Object.keys(order.nodes || {}).sort().map(id => {
+      const n = order.nodes[id];
+      return [id, n?.execSessionId, n?.turnId, n?.attempt];
+    }),
+    order.targetHostIds, order.targetHostId,
+    order.appends?.length, order.appends?.at(-1)?.appendId, order.appends?.at(-1)?.turnId,
+  ])).digest('hex').slice(0, 32);
+}
+
+const routeKey = ({ hostId, sessionId, turnId, append }) => JSON.stringify([hostId, sessionId, turnId, append?.appendId]);
+const paused = (session, nowMs) => session.archivedAt || session.queuePaused || session.rolloverTargetId
+  || session.superMasterLease?.expiresAt > nowMs;
+
+async function observeExecution(store, order, route, roomMemberId, nowMs) {
+  const { hostId, sessionId, turnId, append } = route;
+  if (!hostId) return null;
+  const [room, execution, host] = await Promise.all([
+    store.getSession(order.roomId), sessionId ? store.getSession(sessionId) : null, store.getHost(hostId),
+  ]);
+  const lastSeen = stamp(host?.lastSeenAt);
+  if (!room || room.memberId !== roomMemberId || paused(room, nowMs)
+    || !lastSeen || nowMs - lastSeen >= HOST_ONLINE_TTL_MS) return null;
+  const memberId = Object.hasOwn(order, 'createdBy') ? order.createdBy?.memberId : room.memberId;
+  const member = loadMembers().find(m => m.memberId === memberId);
+  if (!member) return null;
+  const frozen = order.configSnapshot?.nodes?.[hostId];
+  const target = { hostId, workspaceId: frozen?.workspaceId || execution?.workspaceId };
+  const ids = new Set([hostId, room.hostId, ...(room.participants || []).map(id => room.participantConfigs?.[id]?.hostId || id)]);
+  ids.delete(undefined);
+  ids.delete('');
+  const nodeMap = new Map(await Promise.all([...ids].map(async id => [id, await store.getAgentNode(id, { readOnly: true })])));
+  if (nodeMap.get(hostId)?.enabled === false || !canMemberAccessSession(member, room, nodeMap.get(room.hostId), nodeMap)
+    || !canMemberAccessSession(member, target, nodeMap.get(hostId))) return null;
+  if (execution && (paused(execution, nowMs) || !canMemberAccessSession(member, execution, nodeMap.get(hostId)))) return null;
+  const since = stamp(route.since || order.createdAt);
+  if (!since || nowMs - since < SILENCE) return null;
+  if (!execution || execution.kind === 'room' || execution.sessionId !== sessionId || execution.hostId !== hostId
+    || execution.memberId !== member.memberId || execution.workOrderRoomId !== order.roomId || execution.workOrderId !== order.workOrderId
+    || (frozen?.workspaceId && execution.workspaceId !== frozen.workspaceId)
+    || (frozen?.workspacePath && execution.workspacePath !== frozen.workspacePath) || !turnId) {
+    return { member, state: 'unconfirmed' };
+  }
+  const active = execution.queueActiveTurns?.[turnId];
+  if (active?.cancelRequestedAt) return null;
+  const pending = await store.getPendingTurn(hostId, turnId);
+  if ((active && active.hostId !== hostId) || (pending && (pending.hostId !== hostId
+    || pending.sessionId !== sessionId || pending.turnId !== turnId
+    || pending.envelope?.sessionId !== sessionId || pending.envelope?.turnId !== turnId
+    || pending.envelope?.hostId !== hostId))) return { member, state: 'unconfirmed' };
+
+  const node = order.nodes?.[hostId];
+  if (append?.execSessionId && append.targetHostId === hostId && node?.execSessionId === sessionId) {
+    const receipt = await findStoredAppendReceipt(store, order, append);
+    if (receipt) {
+      const receivedAt = stamp(receipt.createdAt);
+      const terminal = receipt.failurePhase !== 'orphan' && !receipt.timedOut
+        && Number.isFinite(receipt.durationMs) && ((receipt.role === 'assistant' && ['', 'completed', 'blocked'].includes(receipt.status || ''))
+          || (['assistant', 'system'].includes(receipt.role) && receipt.status === 'failed'));
+      if (!terminal || receipt.sessionId !== sessionId || receipt.turnId !== turnId
+        || receipt.peerMessageId || (receipt.senderHostId && receipt.senderHostId !== hostId)
+        || (receipt.senderId && receipt.senderId !== hostId)
+        || receivedAt < since || receivedAt > nowMs || stamp(append.createdAt) < stamp(node.startedAt)) {
+        return { member, state: 'unconfirmed' };
+      }
+      return { member, state: 'terminal', receipt: !pending && !active && !execution.queueDispatch
+        && !execution.queueOutbox?.some(entry => entry.turnId === turnId) && !nonterminal(node.status)
+        && !order.appends.some(a => a && a !== append && nonterminal(a.status)) ? receipt : null };
+    }
+  }
+
+  const idleHost = host.busy === false && host.activeTurnsCount === 0 && !(host.queuedTurnsCount > 0);
+  // The host's per-turn list isn't durable. Capacity can only make an ACK ambiguous, not prove execution.
+  const mayBeRunning = (turn) => turn?.hostId === hostId && !turn.cancelRequestedAt && stamp(turn.deliveredAt)
+    && !idleHost && stamp(turn.idleObservedAt) < stamp(turn.deliveredAt);
+  if (route.status === 'queued' && executionRoutes(order).some(r => r.sessionId === sessionId
+    && r.turnId !== turnId && r.status === 'running' && mayBeRunning(execution.queueActiveTurns?.[r.turnId]))) return null;
+  if (mayBeRunning(active) || nowMs - Math.max(stamp(active?.deliveredAt), stamp(active?.createdAt), stamp(pending?.createdAt)) < SILENCE) return null;
+  return { member, state: active?.deliveredAt ? 'claimed' : pending ? 'awaiting_claim' : active ? 'registered' : 'unconfirmed' };
+}
+
+async function reconcileExecution({ store, order, room, nowMs, nextCheckAt }) {
+  const key = executionGeneration(order);
+  const diagnosticClaimed = (check) => check?.key === key && (check.recorded || check.leaseUntil > nowMs);
+  for (const route of executionRoutes(order)) {
+    const since = stamp(route.since || order.createdAt);
+    if (!since || nowMs - since < SILENCE) continue;
+    const observation = await observeExecution(store, order, route, room.memberId, nowMs);
+    if (!observation || (!observation.receipt && diagnosticClaimed(order.executionHandoffCheck))) continue;
+    const refresh = async (latest) => {
+      if (!executionOpen(latest, nowMs) || latest.roomId !== room.sessionId || executionGeneration(latest) !== key) return null;
+      const current = executionRoutes(latest).find(r => routeKey(r) === routeKey(route));
+      if (!current) return null;
+      const evidence = await observeExecution(store, latest, current, room.memberId, nowMs);
+      return evidence && { ...evidence, current };
+    };
+    const token = randomUUID();
+    const { result } = await store.mutateWorkOrder(order.roomId, order.workOrderId, async latest => {
+      const evidence = await refresh(latest);
+      if (!evidence || evidence.member.memberId !== observation.member.memberId) return { abort: true };
+      if (evidence.receipt) {
+        if (evidence.receipt.messageId !== observation.receipt?.messageId) return { abort: true };
+        // Use the normal ledger transition, only when no successor can be promoted.
+        return settleAppend(latest, evidence.current.append, evidence.receipt, route.hostId, route.sessionId);
+      }
+      const prior = latest.executionHandoffCheck;
+      if (observation.receipt || diagnosticClaimed(prior) || (prior?.key === key && prior.hostId !== route.hostId)) return { abort: true };
+      const check = {
+        key, token, hostId: route.hostId, observedAt: prior?.key === key ? prior.observedAt : nowMs, leaseUntil: nowMs + INTERVAL,
+      };
+      return { patch: { executionHandoffCheck: check }, result: { check } };
+    });
+    if (result?.completedAppend) return;
+    if (!result?.check) continue;
+    const latest = await store.getWorkOrder(order.roomId, order.workOrderId);
+    const evidence = await refresh(latest);
+    if (!evidence || evidence.receipt || evidence.member.memberId !== observation.member.memberId
+      || latest.executionHandoffCheck?.token !== token) continue;
+    await store.recordAnomaly({
+      category: 'work_order_failure', severity: 'warning', source: `handoff_sweep:${key}`,
+      message: 'Work order execution needs verification; no work was replayed.',
+      memberId: evidence.member.memberId, hostId: route.hostId, sessionId: order.roomId, workOrderId: order.workOrderId,
+      sample: { state: evidence.state, nextCheckAt },
+    }, result.check.observedAt);
+    await store.mutateWorkOrder(order.roomId, order.workOrderId, latest => latest.executionHandoffCheck?.token === token
+      ? { patch: { executionHandoffCheck: { key, recorded: true } } } : { abort: true });
+    return;
+  }
+}
 
 function eligible(order) {
   return order && !hasHandbackBoundary(order) && !order.humanApprovedAt
@@ -100,10 +262,14 @@ async function reconcileMissedHandoffs({ store, room, orders, nowMs, ...deps }) 
       result: { start, end } };
   }, { preserveUpdatedAt: true });
   if (!result) return;
+  const nextCheckAt = new Date(nowMs + Math.ceil(orders.length / PAGE_SIZE) * INTERVAL).toISOString();
   for (const order of orders.slice(result.start, result.end)) {
-    if (!missedExit(order, nowMs) && !dueHandback(order, nowMs)) continue;
     try {
-      await recover({ store, order, nowMs, ...deps });
+      if (order?.roomId === room.sessionId && executionOpen(order, nowMs)) {
+        await reconcileExecution({ store, order, room, nowMs, nextCheckAt });
+      } else if (missedExit(order, nowMs) || dueHandback(order, nowMs)) {
+        await recover({ store, order, nowMs, ...deps });
+      }
     } catch (error) {
       console.warn('[handoff] Recovery deferred', error.name);
     }
