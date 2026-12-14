@@ -2,17 +2,20 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const Module = require('node:module');
 const origLoad = Module._load;
+const timers = new Map();
 Module._load = function patchedLoad(request, parent, isMain) {
   if (request === '@azure/functions') {
-    return { app: { http() {}, timer() {} } };
+    return { app: { http() {}, timer(name, options) { timers.set(name, options.handler); } } };
   }
   return origLoad.apply(this, arguments);
 };
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const {
+  handleAppendMessage,
   handleCreateWorkOrder,
   handleGetWorkOrderFollowup,
   handleUpsertWorkOrderFollowup,
@@ -39,6 +42,222 @@ const {
   summarizeFollowupHook,
 } = require('../src/lib/workOrderFollowup');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
+const { FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
+
+async function sweepFixture(t, adapterType) {
+  const env = { ...process.env };
+  process.env.HUB_SESSION_SECRET = 'isolated-followup-sweep-fixture';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => { process.env = env; resetStoreForTest(null); });
+  t.mock.timers.enable({ apis: ['Date'], now: 1_797_300_000_000 });
+  const starts = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(new URL(url).hostname, 'pubsub.example.test');
+    const envelope = JSON.parse(options.body);
+    if (envelope.type === 'turn.start') starts.push(envelope);
+    return { ok: true, status: 202, async text() { return ''; } };
+  });
+  const token = 'fixture-followup-host-token';
+  const hostId = 'owner-host';
+  await store.saveAgentNode({
+    agentId: hostId, allowedMembers: ['owner'], adapterType,
+    tokenHash: `sha256:${createHash('sha256').update(token).digest('hex')}`,
+  });
+  await store.upsertHost({ hostId, adapterType, models: ['fixture-model'], modelsSource: 'live' });
+  const sm = await store.createSession({
+    sessionId: 'sm_sweep', isSuperMaster: true, memberId: 'owner', hostId,
+    preferredModel: 'fixture-model',
+  });
+  await store.updateSession(sm.sessionId, { modelLocked: true, superMasterCadence: {
+    tasks: { daily_proactive: { enabled: false }, weekly_dreaming: { enabled: false } },
+  } });
+  const makeOrder = async (id, wakeOnTerminal) => {
+    await store.createWorkOrder(sm.sessionId, {
+      workOrderId: id, roomId: sm.sessionId, ownerKind: 'super_master', status: 'completed',
+      verificationStatus: 'verified', verificationRunId: `verification_${id}`,
+      verificationAttempts: 2, createdBy: { memberId: 'owner' }, targetHostIds: [hostId],
+    });
+    return (await registerWorkOrderFollowup(store, sm.sessionId, id, {
+      precondition: { kind: 'verified' }, nextGoal: 'Check an independent follow-up',
+      ownerMemberId: 'owner', ownerSuperMasterSessionId: sm.sessionId, wakeOnTerminal,
+    })).workOrder;
+  };
+  const logs = [];
+  const sweep = () => timers.get('roomBatchTimeoutSweep')({}, { log: (_message, stats) => logs.push(stats) });
+  const read = (id) => store.getWorkOrder(sm.sessionId, id);
+  const complete = async (turnId, overrides = {}, sessionId = sm.sessionId) => {
+    const body = { turnId, role: 'assistant', status: 'completed', content: 'Checked; no disposition.', ...overrides };
+    const result = await handleAppendMessage({
+      params: { sessionId }, headers: { authorization: `Bearer ${token}`, 'x-hub-host-id': hostId },
+      async json() { return body; },
+    });
+    assert.equal(result.status, 201);
+    return result.jsonBody.message;
+  };
+  return { store, sm, hostId, starts, logs, makeOrder, sweep, read, complete };
+}
+
+test('registered followup sweep does not replace a still pending batch after its cooldown', async (t) => {
+  const f = await sweepFixture(t, 'dsh');
+  await f.makeOrder('batch', true);
+  t.mock.timers.tick(60_000);
+  await f.sweep();
+  const first = (await f.read('batch')).followupHook;
+  assert.equal(first.status, 'enqueued');
+  assert.equal(f.starts.length, 1);
+  t.mock.timers.tick(FOLLOWUP_REDELIVERY_COOLDOWN_MS + 60_000);
+  await f.store.enqueuePendingTurn(f.hostId, first.wakeTurnId, f.starts[0]);
+  await f.sweep();
+  const after = (await f.read('batch')).followupHook;
+  assert.equal(after.wakeTurnId, first.wakeTurnId);
+  assert.equal(after.wakeAttempts, 1);
+  assert.equal(after.recoveryWaitReason, 'turn_active_or_pending');
+  assert.ok(await f.store.getPendingTurn(f.hostId, first.wakeTurnId));
+  assert.equal(f.starts.length, 1);
+});
+
+test('registered followup sweep does not relaunch a model rejected by the bound turn', async (t) => {
+  const f = await sweepFixture(t, 'copilot-cli');
+  await f.makeOrder('single', false);
+  await f.sweep();
+  const first = (await f.read('single')).followupHook;
+  assert.equal(first.status, 'enqueued');
+  await f.complete(first.wakeTurnId, {
+    role: 'system', status: 'failed', content: 'Model fixture-model is unavailable.',
+    failurePhase: 'pre_start', zeroSideEffect: true, requestedModel: 'fixture-model', modelConfirmed: false,
+  });
+  assert.equal((await f.read('single')).followupHook.status, 'received');
+  t.mock.timers.tick(FOLLOWUP_MISSED_CHECK_MS + 60_000);
+  await f.sweep();
+  const result = await f.read('single');
+  assert.equal(result.followupHook.status, 'received');
+  assert.equal(result.followupHook.recoveryWaitReason, 'model_unavailable');
+  assert.equal(result.followupHook.wakeAttempts, 1);
+  assert.equal(result.verificationStatus, 'verified');
+  assert.equal(f.starts[0].payload.model, 'fixture-model');
+  assert.equal(f.starts.length, 1);
+});
+
+test('registered followup sweep reaches old receipts past one page under concurrent sweeps and insertions', async (t) => {
+  const f = await sweepFixture(t, 'dsh');
+  const old = await f.makeOrder('z_old', false);
+  await f.sweep();
+  const first = (await f.read(old.workOrderId)).followupHook;
+  const receipt = await f.complete(first.wakeTurnId);
+  t.mock.timers.tick(FOLLOWUP_MISSED_CHECK_MS + 60_000);
+
+  const addUnknown = (id) => f.store.createWorkOrder(f.sm.sessionId, {
+    workOrderId: id, status: 'completed', verificationStatus: 'verified',
+    followupHook: { followupId: id, status: 'received', receivedAt: new Date().toISOString(), wakeAttempts: 1 },
+  });
+  for (let i = 0; i < 32; i += 1) await addUnknown(`b_${i.toString().padStart(2, '0')}`);
+  for (let i = 0; i < 200; i += 1) {
+    await f.store.createWorkOrder(f.sm.sessionId, { workOrderId: `plain_${i}`, status: 'completed', verificationStatus: 'verified' });
+  }
+  await Promise.all([f.sweep(), f.sweep()]);
+  assert.equal((await f.read(old.workOrderId)).followupHook.wakeAttempts, 1);
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.logs.reduce((total, entry) => total + entry.scanned, 0), 32);
+  assert.equal(f.logs.at(-1).outstanding, 33);
+  assert.equal(f.logs.at(-1).oldestUndisposedAgeMs, FOLLOWUP_MISSED_CHECK_MS + 60_000);
+  assert.ok(f.logs.at(-1).lastSuccessfulSweep);
+  const unknown = await f.read('b_00');
+  assert.equal(unknown.followupHook.recoveryWaitReason, 'turn_outcome_unknown');
+
+  t.mock.timers.tick(60_000);
+  for (let i = 0; i < 32; i += 1) await addUnknown(`a_${i.toString().padStart(2, '0')}`);
+  await Promise.all([f.sweep(), f.sweep()]);
+  const resumed = (await f.read(old.workOrderId)).followupHook;
+  assert.equal(resumed.wakeAttempts, 2);
+  assert.notEqual(resumed.wakeTurnId, first.wakeTurnId);
+  assert.equal(f.starts.length, 2);
+  await f.complete(first.wakeTurnId, receipt);
+  assert.equal((await f.read(old.workOrderId)).followupHook.status, 'enqueued');
+  assert.equal((await f.read('b_00')).updatedAt, unknown.updatedAt);
+  assert.equal((await f.store.listWorkOrders(f.sm.sessionId, 200, { includeAll: true })).length, 265);
+});
+
+test('registered followup sweep recovers a lost hook callback and links only its persisted successor', async (t) => {
+  const f = await sweepFixture(t, 'copilot-cli');
+  const order = await f.makeOrder('source', false);
+  await f.sweep();
+  const first = (await f.read(order.workOrderId)).followupHook;
+  const fault = t.mock.method(f.store, 'mutateWorkOrder', async () => { throw new Error('Lost hook receipt write'); });
+  await assert.rejects(f.complete(first.wakeTurnId), /Lost hook receipt write/);
+  fault.mock.restore();
+  assert.equal((await f.read(order.workOrderId)).followupHook.status, 'enqueued');
+  await f.sweep();
+  const received = (await f.read(order.workOrderId)).followupHook;
+  assert.equal(received.status, 'received');
+  assert.equal(received.wakeOutcome, 'completed');
+  assert.equal((await disposeWorkOrderFollowup(f.store, order.roomId, order.workOrderId, {
+    disposition: 'completed', evidence: 'A round ended; nothing else is known.',
+  })).code, 'FOLLOWUP_SUCCESSOR_REQUIRED');
+
+  const reserved = { roomId: f.sm.sessionId, workOrderId: 'successor' };
+  await f.store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => ({
+    patch: { followupHook: { ...latest.followupHook, successorReservation: reserved } },
+  }));
+  t.mock.timers.tick(FOLLOWUP_MISSED_CHECK_MS + 60_000);
+  await f.sweep();
+  assert.equal((await f.read(order.workOrderId)).followupHook.recoveryWaitReason, 'successor_needs_reconciliation');
+  await f.store.createWorkOrder(f.sm.sessionId, {
+    workOrderId: reserved.workOrderId, status: 'running', verificationStatus: 'pending_delivery',
+    targetHostIds: [f.hostId],
+    followupOf: { roomId: order.roomId, workOrderId: order.workOrderId, followupId: first.followupId },
+  });
+  await Promise.all([f.sweep(), f.sweep()]);
+  const result = await f.read(order.workOrderId);
+  assert.equal(result.followupHook.disposition.status, 'dispatched_successor');
+  assert.equal(result.followupHook.successorWorkOrder.workOrderId, reserved.workOrderId);
+  assert.equal(result.followupHook.wakeAttempts, 1);
+  assert.equal(result.verificationAttempts, 2);
+  assert.equal((await f.read(reserved.workOrderId)).verificationStatus, 'pending_delivery');
+  assert.equal(f.starts.length, 1);
+});
+
+test('registered followup sweep fences a crashed enqueue across owner generation and revoked access', async (t) => {
+  const f = await sweepFixture(t, 'dsh');
+  await f.makeOrder('crashed', false);
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  const fault = t.mock.method(f.store, 'enqueuePendingTurn', async (...args) => {
+    await enqueue(...args);
+    throw new Error('Crash after durable enqueue');
+  });
+  await assert.rejects(f.sweep(), /Crash after durable enqueue/);
+  fault.mock.restore();
+  const crashed = (await f.read('crashed')).followupHook;
+  assert.equal(crashed.wakeAttempts, 1);
+  assert.ok(await f.store.getPendingTurn(f.hostId, crashed.wakeTurnId));
+
+  const next = await f.store.createSession({ sessionId: 'sm_next', isSuperMaster: true, memberId: 'owner', hostId: f.hostId });
+  await f.store.updateSession(next.sessionId, { superMasterCadence: (await f.store.getSession(f.sm.sessionId)).superMasterCadence });
+  await f.store.updateSession(f.sm.sessionId, {
+    archivedAt: new Date().toISOString(), nextSessionId: next.sessionId, superMasterActiveTurns: {}, queueActiveTurns: {},
+  });
+  t.mock.timers.tick(FOLLOWUP_MISSED_CHECK_MS + 60_000);
+  await f.sweep();
+  assert.equal((await f.read('crashed')).followupHook.recoveryWaitReason, 'turn_outcome_unknown');
+  assert.equal((await f.read('crashed')).followupHook.wakeSessionId, f.sm.sessionId);
+
+  // A different pre-start failure with proven zero side effects still needs current ACL.
+  const order = await f.makeOrder('revoked', false);
+  await f.sweep();
+  const bound = (await f.read(order.workOrderId)).followupHook;
+  assert.equal(bound.wakeSessionId, next.sessionId);
+  await f.complete(bound.wakeTurnId, {
+    role: 'system', status: 'failed', content: 'Runner initialization timed out.', failurePhase: 'pre_start', zeroSideEffect: true,
+  }, next.sessionId);
+  await f.store.saveAgentNode({ ...(await f.store.getAgentNode(f.hostId)), enabled: false });
+  t.mock.timers.tick(FOLLOWUP_MISSED_CHECK_MS + 60_000);
+  await f.sweep();
+  assert.equal((await f.read('revoked')).followupHook.recoveryWaitReason, 'owner_or_access_unavailable');
+  assert.equal((await f.read('revoked')).followupHook.wakeAttempts, 1);
+  assert.equal(f.starts.length, 1);
+});
 
 async function seedFixture() {
   const store = new MemoryStore();
@@ -225,6 +444,9 @@ test('AC2: synthetic A->B with no new user message & browser closed wakes Super 
   assert.equal(received.followupHook.receivedMessageId, 'm_sm_reply_1');
 
   // Super Master dispatches successor B and links it -> status becomes DISPOSED
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_b_1', status: 'queued', configSnapshot: order.configSnapshot,
+  });
   const disposed = await disposeWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
     disposition: 'dispatched_successor',
     successorWorkOrder: { roomId: sm.sessionId, workOrderId: 'wo_b_1' },
@@ -286,6 +508,7 @@ test('AC2 strict pr_merged gate: completed, Draft, green CI, verified-only, and 
   await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({
     patch: { status: 'completed', verificationStatus: 'verified', verifiedAt: new Date().toISOString() },
   }));
+  await store.createWorkOrder(sm.sessionId, { workOrderId: 'wo_b_premature', configSnapshot: order.configSnapshot });
   const rejected = await disposeWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
     disposition: 'dispatched_successor',
     successorWorkOrder: { roomId: sm.sessionId, workOrderId: 'wo_b_premature' },
@@ -353,6 +576,8 @@ test('AC3: crash recovery, rollover successor following, received-undisposed bou
   assert.equal(rDup.followupHook.wakeAttempts, 1);
 
   // Super Master receives turn but forgets to dispose -> received (undisposed)
+  await store.ackPendingTurn(sm2.hostId, r1.followupHook.wakeTurnId);
+  await store.updateSession(sm2.sessionId, { superMasterActiveTurns: {} });
   const received = await reconcileFollowupTurnCompleted(
     store,
     { roomId: sm.sessionId, workOrderId: order.workOrderId, followupId: r1.followupHook.followupId },
@@ -375,6 +600,8 @@ test('AC3: crash recovery, rollover successor following, received-undisposed bou
     });
     assert.equal(current.followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
     assert.equal(current.followupHook.wakeAttempts, attempt);
+    await store.ackPendingTurn(sm2.hostId, current.followupHook.wakeTurnId);
+    await store.updateSession(sm2.sessionId, { superMasterActiveTurns: {} });
     current = await reconcileFollowupTurnCompleted(
       store,
       { roomId: sm.sessionId, workOrderId: order.workOrderId, followupId: current.followupHook.followupId },

@@ -20,5 +20,25 @@ is a trigger, not proof of delivery. Apply the [triage](2026-12-work-order-lead-
 
 Run `node --test --test-name-pattern=quarter-hour api/test/super-master-verifier.test.js`.
 The tests exercise the real queue with a controlled clock and simulated PubSub, not live hosts.
-DeliveryPlan (#31), priority follow-up receipts and cross-source deduplication require their production
-interfaces. They are not part of this first slice. #38 owns atomic queue settlement and triage lease fixes.
+## Priority follow-up recovery (#49, verified_at: 2026-12-14)
+
+[Kubernetes controllers](https://kubernetes.io/docs/concepts/architecture/controller/) reconcile
+observed state; [AWS's outbox guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html)
+separates durable intent from idempotent delivery. [GitHub](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries)
+does not guarantee automatic redelivery. None of these mechanisms prove that an expired turn stopped.
+
+- Reuse `roomBatchTimeoutSweep` and its existing complete snapshot. Inspect at most 32 outstanding
+  wake receipts per room per tick; advance by immutable ID, not recency or offset. The timer logs
+  scanned count, oldest outstanding age, errors and successful scan time, without order or member details.
+- Persist the bound attempt before exposing it to host polling. Check the original session/turn
+  even after rollover; never acknowledge pending work in recovery. An unmatched, missing or unsafe
+  terminal receipt stays unresolved with a reason; a known model rejection stays parked for explicit
+  route correction (#81), not a retry of the same model.
+- A bound completed or zero-side-effect pre-start receipt can rearm once after the existing single
+  15-minute / batch 30-minute cooldown, within the same three-attempt budget. A reserved successor
+  is linked without a model only if its persisted provenance and current ACL match; no link is
+  evidence of acceptance, merge, or deployment. No new timer, queue, model fallback or PR ledger.
+
+Run `node --test --test-name-pattern='registered followup sweep' api/test/work-order-followup.test.js`.
+Recheck on queue settlement or model-evidence changes. DeliveryPlan integration and cross-source
+deduplication remain outside this slice; #38 owns atomic queue settlement and triage lease fixes.

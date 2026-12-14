@@ -355,6 +355,8 @@ test('PR2-AC4 reusable 15m patrol entry: enforces 30m cooldown and shared max 3 
 
   // Mark received without disposition
   const enq = await store.getWorkOrder(sm.sessionId, order.workOrderId);
+  await store.ackPendingTurn(sm.hostId, enq.followupHook.wakeTurnId);
+  await store.updateSession(sm.sessionId, { superMasterActiveTurns: {} });
   await reconcileFollowupTurnCompleted(
     store,
     { roomId: sm.sessionId, workOrderId: order.workOrderId, followupId: enq.followupHook.followupId },
@@ -389,6 +391,8 @@ test('PR2-AC4 reusable 15m patrol entry: enforces 30m cooldown and shared max 3 
     assert.equal(pRun.redelivered, 1);
     const cur = await store.getWorkOrder(sm.sessionId, order.workOrderId);
     assert.equal(cur.followupHook.wakeAttempts, expectedAttempt);
+    await store.ackPendingTurn(sm.hostId, cur.followupHook.wakeTurnId);
+    await store.updateSession(sm.sessionId, { superMasterActiveTurns: {} });
     await reconcileFollowupTurnCompleted(
       store,
       { roomId: sm.sessionId, workOrderId: order.workOrderId, followupId: cur.followupHook.followupId },

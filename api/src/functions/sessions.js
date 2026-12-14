@@ -6367,7 +6367,6 @@ async function handleUpsertWorkOrderFollowup(request) {
       note: body.note || '',
       evidence: body.evidence || '',
       prMergedEvidence: body.prMergedEvidence || null,
-      verifySuccessorExists: Boolean(body.successorWorkOrder),
     });
     if (!disposed.ok) return { status: disposed.status || 400, jsonBody: { error: disposed.error, code: disposed.code, followup: disposed.followup || null } };
     return {
@@ -6653,8 +6652,9 @@ app.http('sessionPeerReferencesRead', {
 if (typeof app.timer === 'function') {
   app.timer('roomBatchTimeoutSweep', {
     schedule: '0 */1 * * * *',
-    handler: async () => {
-      await reconcileAllExpiredRoomBatches(getStore(), Date.now());
+    handler: async (_timer, context) => {
+      const { followupSweep } = await reconcileAllExpiredRoomBatches(getStore(), Date.now());
+      if (followupSweep?.outstanding) context.log('[followup] Scheduled sweep', followupSweep);
       await runSuperMasterAutomationTick();
     },
   });

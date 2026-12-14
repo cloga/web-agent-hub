@@ -143,6 +143,8 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
 
     // Super Master receives initial wake, sees PR is Draft, replies "收到，等 PR 合并后我将继续" (NO B created) -> stays RECEIVED (NOT disposed!)
     const initialWakeTurnId = verA.jsonBody.workOrder.followupHook.wakeTurnId;
+    await store.ackPendingTurn(sm.hostId, initialWakeTurnId);
+    await store.updateSession(sm.sessionId, { superMasterActiveTurns: {} });
     const afterChatOnly = await reconcileFollowupTurnCompleted(
       store,
       { roomId: sm.sessionId, workOrderId: woAId, followupId: fuId },
@@ -377,6 +379,8 @@ test('Append #3 receipt & unresolved boundaries: chat text never creates registe
       resolvePrMergedEvidence: async () => ({ repo: 'cloga/synthetic-repo', prNumber: 889, merged: false, state: 'open' }),
     });
     if (cur.followupHook.status === FOLLOWUP_STATUSES.ENQUEUED) {
+      await store.ackPendingTurn(sm.hostId, cur.followupHook.wakeTurnId);
+      await store.updateSession(sm.sessionId, { superMasterActiveTurns: {} });
       cur = await reconcileFollowupTurnCompleted(
         store,
         { roomId: sm.sessionId, workOrderId: unresolvedOrder.workOrderId, followupId: cur.followupHook.followupId },
@@ -403,7 +407,6 @@ test('Append #3 receipt & unresolved boundaries: chat text never creates registe
   const fakeLink = await disposeWorkOrderFollowup(store, sm.sessionId, unresolvedOrder.workOrderId, {
     disposition: 'dispatched_successor',
     successorWorkOrder: { roomId: sm.sessionId, workOrderId: 'wo_fake_does_not_exist' },
-    verifySuccessorExists: true,
   });
   assert.equal(fakeLink.ok, false);
   assert.equal(fakeLink.code, 'SUCCESSOR_NOT_FOUND');

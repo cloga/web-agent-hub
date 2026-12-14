@@ -31,6 +31,26 @@ const {
 } = require('./groupChat');
 
 const MAX_LEAD_SUMMARY_FAILOVERS = 2;
+const FOLLOWUP_SWEEP_PAGE_SIZE = 32;
+
+function hasUndisposedWake(order) {
+  return !order?.stoppedAt && order?.verificationStatus !== 'stopped'
+    && ['enqueued', 'received'].includes(order?.followupHook?.status);
+}
+
+async function pageUndisposedWakes(store, room, orders, nowMs) {
+  if (orders.length <= FOLLOWUP_SWEEP_PAGE_SIZE) return orders;
+  if (room.followupSweep?.nextAt > nowMs) return [];
+  const sorted = orders.sort((a, b) => a.workOrderId.localeCompare(b.workOrderId));
+  const { result } = await store.mutateSession(room.sessionId, (latest) => {
+    if (latest.followupSweep?.nextAt > nowMs) return { abort: true };
+    const next = sorted.findIndex((order) => order.workOrderId.localeCompare(latest.followupSweep?.afterId || '') > 0);
+    const start = Math.max(0, next);
+    const page = sorted.slice(start, start + FOLLOWUP_SWEEP_PAGE_SIZE);
+    return { patch: { followupSweep: { afterId: page.at(-1).workOrderId, nextAt: nowMs + 60_000 } }, result: page };
+  }, { preserveUpdatedAt: true });
+  return result || [];
+}
 
 function resolveLeadSummaryTimeoutMs(batchTimeoutMs = resolveBatchTimeoutMs()) {
   if (process.env.HUB_ROOM_BATCH_TIMEOUT_MS) {
@@ -699,9 +719,20 @@ function createRoomBatchReconciler({
     let nodeMap = null;
     let workOrdersReconciled = 0;
     const activeFollowupOrders = [];
+    const followupRecoveryPage = [];
+    const followupSweep = { outstanding: 0, scanned: 0, errors: 0, oldestUndisposedAgeMs: null };
     if (typeof store.listWorkOrders === 'function') {
       for (const room of rooms) {
         const wos = await store.listWorkOrders(room.sessionId, 200, { includeAll: true });
+        const outstanding = wos.filter(hasUndisposedWake);
+        followupSweep.outstanding += outstanding.length;
+        for (const { followupHook: hook } of outstanding) {
+          const since = Date.parse(hook.firstReceivedAt || hook.receivedAt || hook.enqueuedAt || '');
+          if (Number.isFinite(since)) {
+            followupSweep.oldestUndisposedAgeMs = Math.max(followupSweep.oldestUndisposedAgeMs || 0, nowMs - since);
+          }
+        }
+        followupRecoveryPage.push(...await pageUndisposedWakes(store, room, outstanding, nowMs));
         try {
           await reconcileMissedHandoffs({ store, room, orders: wos, nowMs, loadNodeAndHostMaps, wakeTriage,
             resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup });
@@ -724,7 +755,7 @@ function createRoomBatchReconciler({
           }
           const runFollowupReconcile = async (targetOrder) => {
             if (targetOrder?.followupHook
-              && !['disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
+              && !['enqueued', 'received', 'disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
               if (targetOrder.followupHook.wakeOnTerminal && typeof flushFollowupBatches === 'function') {
                 activeFollowupOrders.push(targetOrder);
               } else if (typeof reconcileFollowup === 'function') {
@@ -787,13 +818,34 @@ function createRoomBatchReconciler({
           await detectMissedFollowups(store, activeFollowupOrders, nowMs);
         }
       }
+      const batchPage = [];
+      for (const order of followupRecoveryPage) {
+        if (order.followupHook.wakeOnTerminal && typeof detectMissedFollowups === 'function') {
+          batchPage.push(order);
+        } else if (typeof reconcileFollowup === 'function') {
+          try {
+            await reconcileFollowup(store, order, nowMs);
+            followupSweep.scanned += 1;
+          } catch (error) {
+            followupSweep.errors += 1;
+            console.warn('[followup] Item deferred', error.name);
+          }
+        }
+      }
+      if (batchPage.length) {
+        const { scanned, errors } = await detectMissedFollowups(store, batchPage, nowMs);
+        followupSweep.scanned += scanned;
+        followupSweep.errors += errors || 0;
+      }
     }
+    if (followupSweep.errors === 0) followupSweep.lastSuccessfulSweep = new Date(nowMs).toISOString();
     if (expired.length === 0) {
       return {
         swept: allSessions.length,
         triggered: 0,
         workOrdersTimedOut: workOrdersReconciled,
         workOrdersReconciled,
+        followupSweep,
       };
     }
     if (!hostMap || !nodeMap) {
@@ -809,6 +861,7 @@ function createRoomBatchReconciler({
       triggered,
       workOrdersTimedOut: workOrdersReconciled,
       workOrdersReconciled,
+      followupSweep,
     };
   }
 
