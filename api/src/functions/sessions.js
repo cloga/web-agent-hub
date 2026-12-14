@@ -4319,7 +4319,10 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     if (predHook.successorWorkOrder?.roomId && predHook.successorWorkOrder?.workOrderId) {
       const existingSucc = await store.getWorkOrder(predHook.successorWorkOrder.roomId, predHook.successorWorkOrder.workOrderId);
       if (existingSucc) {
-        return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { workOrder: existingSucc, deduplicated: true } };
+        return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
+          workOrder: existingSucc, deduplicated: true,
+          followupDisposition: { followupId: predHook.followupId, status: predHook.status },
+        } };
       }
       return { status: 409, jsonBody: { code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up already linked to a successor work order.' } };
     }
@@ -4987,19 +4990,25 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       }
     }
   }
+  let followupDisposition;
   if (followupSource && followupSourceRef) {
-    await disposeWorkOrderFollowup(store, followupSourceRef.roomId, followupSourceRef.workOrderId, {
+    const disposed = await disposeWorkOrderFollowup(store, followupSourceRef.roomId, followupSourceRef.workOrderId, {
       disposition: 'dispatched_successor',
+      expectedFollowupId: followupSourceRef.followupId,
       successorWorkOrder: { roomId: sessionId, workOrderId: workOrder.workOrderId },
       prMergedEvidence: followupSourceRef.prMergedEvidence,
       note: `Linked successor work order ${workOrder.workOrderId}.`,
     });
+    followupDisposition = {
+      followupId: followupSourceRef.followupId,
+      status: disposed.ok ? disposed.followup.status : 'unconfirmed',
+    };
   }
 
   return {
     status: 201,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { workOrder, ...(noticeMessage ? { noticeMessage } : {}) },
+    jsonBody: { workOrder, ...(noticeMessage ? { noticeMessage } : {}), ...(followupDisposition ? { followupDisposition } : {}) },
   };
 }
 

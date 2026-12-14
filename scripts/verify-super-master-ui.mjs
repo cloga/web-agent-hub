@@ -231,6 +231,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     const pageRequests = [];
     let historyBarrier = null;
     let tail = 240;
+    let persistedSteerKey;
     const restore = app.setSuperMasterTestHooks({
       api: async (path, options) => {
         if (path === '/api/super-master/policy') return {};
@@ -253,7 +254,14 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         }
         if (path.endsWith('/turns')) {
           if (mode === 'queued-steer') {
-            check(JSON.parse(options.body).deliveryMode === 'steer', 'steer uses the ordinary turn endpoint');
+            const body = JSON.parse(options.body);
+            check(body.deliveryMode === 'steer', 'steer uses the ordinary turn endpoint');
+            check(body.clientItemId, 'steer carries an idempotency key');
+            if (!persistedSteerKey) {
+              persistedSteerKey = body.clientItemId;
+              throw new Error('Connection lost after the queue write');
+            }
+            check(body.clientItemId === persistedSteerKey, 'retry uses the original committed queue identity');
             const snapshot = { sessionId: steerSession.sessionId, queueVersion: 1, queuedTurns: [
               { id: 'existing', prompt: 'Earlier queued instruction' },
               { id: 'steered', prompt: 'Queue behind the earlier instruction' },
@@ -422,6 +430,15 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       mode = 'queued-steer';
       state.sessionStreams.set(steerSession.sessionId, { turnId: 'running', text: 'Current answer', tool: 'Investigating', tools: [] });
       state.streamingTurnId = 'running';
+      const savedAlert = window.alert;
+      try {
+        window.alert = () => {};
+        await app.dispatchTurn({ prompt: 'Queue behind the earlier instruction', deliveryMode: 'steer' });
+        check(input.value === 'Queue behind the earlier instruction', 'lost queue response restores the draft');
+      } finally {
+        window.alert = savedAlert;
+      }
+      input.value = '';
       await app.dispatchTurn({ prompt: 'Queue behind the earlier instruction', deliveryMode: 'steer' });
       check(state.queuedTurns.map((item) => item.id).join(',') === 'existing,steered', 'queued steer remains FIFO');
       check(state.messages.length === 0 && state.sessionStreams.get(steerSession.sessionId)?.tool === 'Investigating',

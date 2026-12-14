@@ -60,7 +60,7 @@
       accept(result, sessionId);
       return result;
     }
-    async function append(sessionId, body) {
+    async function append(sessionId, body, send = (payload) => request(sessionId, 'POST', '', payload)) {
       const signature = JSON.stringify([sessionId, body]);
       const clientItemId = pending.get(signature) || uuid();
       pending.delete(signature);
@@ -71,7 +71,7 @@
         pending.delete(oldestKey);
       }
       try {
-        const result = await request(sessionId, 'POST', '', { ...body, clientItemId });
+        const result = await send({ ...body, clientItemId });
         pending.delete(signature);
         return result;
       } catch (err) {

@@ -17875,19 +17875,23 @@
       const turnReasoningOverride = (activeForTurn && activeForTurn.isSuperMaster && smPanelState.turnReasoningOverride)
         ? smPanelState.turnReasoningOverride
         : '';
-      const data = await api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
+      const body = {
+        prompt,
+        ...(pageContext ? { pageContext } : {}),
+        attachments,
+        ...(replyToMessageId ? { replyToMessageId } : {}),
+        model: state.selectedModel || undefined,
+        executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
+        deliveryMode,
+        ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
+      };
+      const send = (payload) => api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
         method: 'POST',
-        body: JSON.stringify({
-          prompt,
-          ...(pageContext ? { pageContext } : {}),
-          attachments,
-          ...(replyToMessageId ? { replyToMessageId } : {}),
-          model: state.selectedModel || undefined,
-          executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
-          deliveryMode,
-          ...(turnReasoningOverride ? { reasoningEffort: turnReasoningOverride } : {}),
-        }),
+        body: JSON.stringify(payload),
       });
+      const data = await (deliveryMode === 'steer' && activeForTurn?.isSuperMaster
+        ? serverQueue.append(targetSessionId, body, send)
+        : send(body));
       if (turnReasoningOverride) {
         smPanelState.turnReasoningOverride = '';
         els.smReasoningOnceToggle.setAttribute('aria-checked', 'false');
