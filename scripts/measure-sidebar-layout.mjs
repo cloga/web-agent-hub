@@ -347,7 +347,18 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
         fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
       });
       if (verifyExperiencePage) await verifyExperiencePage(evaluate, viewport);
-      if (verifyHandoverPage) await verifyHandoverPage(evaluate, viewport);
+      if (verifyHandoverPage) await verifyHandoverPage(evaluate, viewport, {
+        async capture(name) {
+          if (!artifactDir) return;
+          const screenshot = await send('Page.captureScreenshot', { format: 'png' });
+          fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
+        },
+        async pressEnter() {
+          const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+          await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r' });
+          await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
+        },
+      });
       if (verifyDispatchOwnershipPage) await verifyDispatchOwnershipPage(evaluate, viewport);
       await evaluate(`document.querySelector('.sidebar').classList.add('open')`);
       results.push(metrics);
