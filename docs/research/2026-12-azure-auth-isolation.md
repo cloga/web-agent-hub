@@ -48,8 +48,9 @@ The operations deadline is not the Microsoft device-code lifetime. The web
 dialog gates the complete sign-in section on a matching, unexpired login
 with a valid code and allowlisted URL. It never automatically sends another
 login. Closing the dialog leaves the operation available from the same
-page; cancellation immediately removes sign-in controls and the server
-remains authoritative for the result.
+page; cancellation immediately removes sign-in controls. A broker receipt
+does not prove host delivery, so an unconfirmed request can be retried after
+a short cooldown. The server remains authoritative for the result.
 
 ## Rejected / deferred
 

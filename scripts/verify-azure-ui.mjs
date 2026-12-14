@@ -63,6 +63,8 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       check(![panel.copy, panel.link].includes(document.activeElement), reason + ': hidden controls must not take focus');
     };
     const posts = () => calls.filter(({ body }) => body).length;
+    hosts[0].displayName = hosts[1].displayName = 'Synthetic shared display name';
+    await panel.load();
     for (const host of hosts.slice(0, 2)) {
       panel.openLogin(host.hostId, 'team');
       panel.profile.value = '../escape';
@@ -83,8 +85,8 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       phase = 'host_claimed';
       await panel.poll();
       check(panel.status.textContent.includes('已领取') && panel.status.textContent.includes('等待设备代码'), 'claimed status shown');
-      check([host.displayName, 'team-2', '登录', '操作期限', '已等待'].every((value) => panel.target.textContent.includes(value)),
-        'target, action and operation timing shown');
+      check([host.displayName + ' (' + host.hostId + ')', 'team-2', '登录', '操作期限', '已等待']
+        .every((value) => panel.target.textContent.includes(value)), 'duplicate display names are disambiguated and action timing shown');
       status = 'code_ready';
       phase = undefined;
       for (const update of [{ userCode: '------' }, { verificationUri: 'https://microsoft.com/devicelogin?code=ABCD12345' },
@@ -148,6 +150,18 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       await panel.cancel();
       check(!panel.active.terminal && panel.cancelButton.disabled && panel.status.textContent.includes('等待宿主确认'), 'acceptance is not cancellation');
       hidden('server cancellation pending');
+      const accepted = posts();
+      await panel.cancel();
+      check(posts() === accepted, 'accepted cancellation cannot be immediately repeated');
+      const now = Date.now;
+      Date.now = () => now() + 6000;
+      try {
+        await panel.poll();
+        check(!panel.cancelButton.disabled && panel.status.textContent.includes('可重试取消'), 'persistent server cancellation permits a bounded retry');
+        await panel.cancel();
+        check(posts() === accepted + 1 && panel.cancelButton.disabled, 'retry redispatches once and resets cooldown');
+        hidden('retry still withholds code');
+      } finally { Date.now = now; }
       phase = undefined;
       status = 'cancelled';
       await panel.poll();

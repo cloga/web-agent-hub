@@ -6,6 +6,7 @@
   const STATUS = { pending: '等待操作状态…', code_ready: '请打开 Microsoft 登录页并输入设备代码',
     succeeded: '操作成功', failed: '操作失败', cancelled: '已取消', timed_out: '操作超时' };
   const ACTION = { login: '登录', refresh: '刷新探测', logout: '登出', 'set-subscription': '切换订阅' };
+  const CANCEL_RETRY_MS = 5000;
   const localTime = (value) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '等待探测';
   function node(tag, text = '', className = '') {
     const el = document.createElement(tag);
@@ -284,7 +285,8 @@
     }
     describe({ hostId, profileId, action, expiresAt, startedAt }) {
       const host = this.hosts.find((item) => item.hostId === hostId);
-      this.target.textContent = [`宿主：${host?.displayName || hostId}`, `档位：${profileId}`, `操作：${ACTION[action]}`,
+      const label = host?.displayName && host.displayName !== hostId ? `${host.displayName} (${hostId})` : hostId;
+      this.target.textContent = [`宿主：${label}`, `档位：${profileId}`, `操作：${ACTION[action]}`,
         ...(expiresAt ? [`操作期限：${localTime(expiresAt)}（非设备码有效期）`] : []),
         ...(startedAt ? [`已等待 ${Math.floor(Math.max(0, Date.now() - startedAt) / 1000)} 秒`] : [])].join(' · ');
     }
@@ -421,8 +423,9 @@
           this.pause(active, '已到本次操作期限，未取得服务端最终状态');
           return;
         }
-        if (state.phase === 'cancelling' && !active.cancellation) active.cancellation = 'accepted';
-        this.cancelButton.disabled = ['sending', 'accepted'].includes(active.cancellation);
+        if (state.phase === 'cancelling' && !active.cancellation) this.acceptCancellation(active);
+        this.cancelButton.disabled = false;
+        this.cancelButton.textContent = '取消当前操作';
         if (active.cancellation) {
           this.clearCode();
           this.showCancellation(active);
@@ -461,15 +464,24 @@
         }
       }
     }
+    acceptCancellation(active) {
+      active.cancellation = 'accepted';
+      active.cancelRetryAt = Date.now() + CANCEL_RETRY_MS;
+    }
+    canCancel(active) {
+      return Date.now() < active.deadline && active.cancellation !== 'sending'
+        && (active.cancellation !== 'accepted' || Date.now() >= active.cancelRetryAt);
+    }
     showCancellation(active) {
+      this.cancelButton.disabled = !this.canCancel(active);
+      this.cancelButton.textContent = '重试取消';
       this.status.textContent = active.cancellation === 'sending' ? '正在发送取消请求…'
         : active.cancellation === 'failed' ? '未确认取消请求已送达，可重试取消；最终结果以服务端为准。'
-          : '已请求取消，等待宿主确认…';
+          : `已请求取消，等待宿主确认…${this.cancelButton.disabled ? '' : ' 未确认时可重试取消。'}`;
     }
     async cancel() {
       const active = this.active;
-      if (!active?.operationId || active.terminal || !this.isOwner() || Date.now() >= active.deadline
-        || ['sending', 'accepted'].includes(active.cancellation)) return;
+      if (!active?.operationId || active.terminal || !this.isOwner() || !this.canCancel(active)) return;
       active.cancellation = 'sending';
       this.clearCode();
       this.cancelButton.disabled = true;
@@ -479,15 +491,13 @@
           method: 'POST', body: '{}', timeoutMs: 12000,
         });
         if (!this.isCurrent(active) || active.terminal) return;
-        active.cancellation = receipt?.operationId === active.operationId && receipt.cancelRequested === true ? 'accepted' : 'failed';
+        if (receipt?.operationId === active.operationId && receipt.cancelRequested === true) this.acceptCancellation(active);
+        else active.cancellation = 'failed';
       } catch {
         if (!this.isCurrent(active) || active.terminal) return;
         active.cancellation = 'failed';
       }
-      if (Date.now() < active.deadline) {
-        this.cancelButton.disabled = active.cancellation === 'accepted';
-        this.showCancellation(active);
-      }
+      if (Date.now() < active.deadline) this.showCancellation(active);
       await this.poll();
     }
     destroy() {
