@@ -18,7 +18,7 @@ test('only known documentation paths and regular non-executable additions or edi
   const zero = '0'.repeat(40);
   const oid = 'a'.repeat(40);
   const add = (file) => `:000000 100644 ${zero} ${oid} A\0${file}\0`;
-  const docs = ['README.MD', 'docs/with space.md', 'docs/format.adoc', 'web/README.md'];
+  const docs = ['SECURITY.MD', 'docs/with space.md', 'docs/format.adoc', 'web/README.md'];
   assert.deepEqual(selectChecks(docs, { browser: 'auto' }), [], 'cloud docs must also be local docs');
   assert.equal(isDocsDiff(docs.map(add).join('')), true);
   for (const file of [
@@ -71,7 +71,7 @@ test('cloud docs fast path requires a complete, docs-only PR diff', (t) => {
     git('switch', '--quiet', '--detach', git('commit-tree', `${head}^{tree}`, '-p', prBase, '-p', head, '-m', 'test merge'));
     return (overrides) => classifyCheckout(head, prBase, overrides);
   };
-  write('README.MD');
+  write('SECURITY.MD');
   write('docs/old.md', 'updated documentation');
   git('add', '.');
   const docHead = commit('add and edit docs');

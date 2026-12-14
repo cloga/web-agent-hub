@@ -66,14 +66,14 @@ test('only PR classification can short-circuit browser work, without skipping an
   }
 });
 
-test('instruction and template paths cannot short-circuit browser work', () => {
+test('instructions, templates, and operational docs cannot short-circuit browser work', () => {
   const paths = [
     'GEMINI.md', 'docs/nested/GeMiNi.Md', 'COPILOT.md', 'docs/Copilot-Instructions.md',
     'SETUP_BY_AGENT.md', 'foo.instructions.md', 'docs/Feature.PROMPT.MD',
     'docs/review.agent.md', 'tools/Plan.ChatMode.Md',
     'pull_request_template.md', 'docs/pull_request_template.md', 'docs/PULL_REQUEST_TEMPLATE/review.md',
     'tools/pull_request_template/review.md', 'ISSUE_TEMPLATE.md', 'docs/ISSUE_TEMPLATE/bug.md',
-    'docs/nested/Issue_Template/bug.rst',
+    'docs/nested/Issue_Template/bug.rst', 'README.md', 'docs/agent-onboarding.md', 'docs/Deployment.MD',
   ];
   const add = (file) => `:000000 100644 ${'0'.repeat(40)} ${'a'.repeat(40)} A\0${file}\0`;
   assert.deepEqual(paths.filter((file) => isDocsDiff(add(file))), [], 'automation-only changes');

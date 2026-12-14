@@ -5,6 +5,8 @@ const sha = /^[0-9a-f]{40}$/;
 const regularDocChange = /^:(?:000000|100644) 100644 (?:[0-9a-f]{40} ){2}[AM]$/;
 const instructionDoc = /(?:^|\/)(?:agents|claude|gemini|skill|copilot|copilot-instructions|setup_by_agent)\.md$|\.(?:instructions|prompt|agent|chatmode)\.md$/;
 const githubTemplate = /(?:^|\/)(?:pull_request|issue)_template(?:\/|\.md$)/;
+// Deployment-boundary test inputs and the runbook linked by agent setup.
+const operationalDocs = new Set(['readme.md', 'docs/deployment.md', 'docs/agent-onboarding.md']);
 
 export function isDocsDiff(raw) {
   if (typeof raw !== 'string') return false;
@@ -15,7 +17,7 @@ export function isDocsDiff(raw) {
     // Hidden paths, test inputs, instructions, and templates are not exempt documentation.
     if (!regularDocChange.test(fields[i]) || /[\\\p{Cc}\uFFFD]/u.test(file)
       || /(?:^|\/)\./.test(file) || /^scripts\/(?:test|ux-probe)\//.test(file)
-      || instructionDoc.test(file) || githubTemplate.test(file)
+      || instructionDoc.test(file) || githubTemplate.test(file) || operationalDocs.has(file)
       || !(file.endsWith('.md') || /^docs\/.+\.(?:markdown|rst|adoc)$/.test(file))) return false;
   }
   return true;
