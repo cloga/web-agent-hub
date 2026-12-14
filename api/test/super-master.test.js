@@ -696,11 +696,12 @@ test('directory and ask preflight share SDK and scoped-tool capability evidence'
     if (agent.hostId !== 'unscoped-dsh') assert.equal(agent.sdkAvailable, false);
   }
   t.mock.method(globalThis, 'fetch', async () => assert.fail('Incompatible targets must not dispatch'));
-  const result = await ask({ async: true });
+  const result = await ask({ async: true, requiredMcp: 'synthetic-service' });
   assert.equal(result.jsonBody.pending, false);
   for (const receipt of result.jsonBody.run.results) {
     assert.equal(receipt.status, 'failed');
     assert.match(receipt.error, /只读|SDK|scoped/);
+    assert.equal(receipt.failureReason, receipt.hostId === 'no-sdk' ? 'readonly_unsupported' : 'unknown', receipt.hostId);
   }
 });
 
