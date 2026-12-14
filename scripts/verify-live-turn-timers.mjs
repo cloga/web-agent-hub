@@ -30,6 +30,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           ? '[data-live-room-stream-turn-id="' + id + '"]' : '[data-live-single-stream]');
         const bubbles = (text) => [...document.querySelectorAll('.msg-bubble')].filter((item) => item.textContent === text);
         const bubble = (text) => bubbles(text).at(-1);
+        const duration = (el) => el?.closest('.msg-row')?.querySelector('.turn-duration-meta')?.textContent;
         const status = (id) => row(id)?.querySelector('[role="status"]')?.textContent || '';
         const roomBadgeIs = (status) => Boolean(document.querySelector('.room-list .tree-session-row .session-status-badge.state-' + status));
         const before = (a, b) => Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
@@ -86,8 +87,16 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           check(status() === '排队中' && !row()?.querySelector('.turn-elapsed'), 'queued turn does not start a timer');
           const first = { messageId: 'progress-1', role: 'assistant', content: 'Checked the first sample.', createdAt: at(-3000),
             ...(room ? { turnId, replyToTurnId: root, senderId: 'host-0' } : {}) };
-          const second = { ...first, messageId: 'progress-2', content: 'Checking the second sample.', createdAt: at(-2000) };
-          const old = { messageId: 'old-reply', role: 'assistant', content: first.content, createdAt: at(-6000) };
+          const second = { ...first, messageId: 'progress-2', content: 'Checking the second sample.',
+            createdAt: at(-2000), durationMs: 3700 };
+          const oldTurn = sessionId + '-old';
+          const oldPrompt = { messageId: 'old-prompt', role: 'user', turnId: oldTurn, content: 'Previous prompt', createdAt: at(-11000) };
+          const old = { messageId: 'old-reply', role: 'assistant', turnId: oldTurn,
+            content: first.content, createdAt: at(-6000), ...(room ? { replyToTurnId: oldTurn } : {}) };
+          const finishedPeer = { messageId: 'peer-final', role: 'assistant', turnId: sessionId + '-peer-finished',
+            replyToTurnId: root, senderId: 'agent-b', content: 'Finished an independent reply.', createdAt: at(-3500), durationMs: 1600 };
+          state.messages.unshift(oldPrompt, old);
+          if (room) state.messages.push(finishedPeer);
           history([old, first]);
           event('turn.state', { active: true, startedAt: now - 4000, traceStartedAt: now - 4000, text: '', textEpoch: 0, textEnd: 0 });
           event('turn.delta', { delta: second.content, textEpoch: 0, textEnd: second.content.length });
@@ -105,6 +114,14 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           check(before(bubble(first.content), live) && before(bubble(second.content), live),
             'both progress replies must precede their live row (present: ' + !!live + ')');
           check(bubbles(first.content).length === 2, 'identical text in old history is not collapsed into this turn');
+          const progressBubbles = () => [bubble(first.content), bubble(second.content)];
+          check(progressBubbles().every((el) => el && !duration(el)), 'live progress replies have no static turn duration');
+          check(progressBubbles().every((el) => {
+            const actions = el?.closest('.msg-row')?.querySelector('.msg-actions');
+            return actions?.querySelector('.msg-action-copy') && actions.querySelector('.msg-action-reply');
+          }), 'progress replies retain copy and quote actions');
+          check(duration(bubbles(first.content)[0]) === '5s', 'a completed historical turn retains its elapsed time');
+          if (room) check(duration(bubble(finishedPeer.content)) === '1s', 'an independently finished participant retains its measured duration');
           check(status().includes('进行中') && status().includes('1 项运行中') && !status().includes('complete'),
             'one of two same-name calls is still running; observed: ' + status());
           const trace = live?.querySelector('details.activity-trace');
@@ -168,7 +185,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             && (room ? before(bubble(second.content), row()) : before(bubble('Later question'), row())),
           'reconstructed stream recovers the clock, trace, and last known anchor');
           const terminal = { role: 'assistant', messageId: 'final', turnId, content: 'Synthetic final answer',
-            createdAt: at(10), toolCallCount: 2,
+            createdAt: at(10), toolCallCount: 2, durationMs: 8100,
             ...(room ? { replyToTurnId: root, senderId: 'host-0' } : { steeredTurnIds: ['later-question'] }) };
           event('session.message', { message: terminal });
           if (room) {
@@ -181,6 +198,10 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           check(!row() && bubbles(terminal.content).length === 1
             && document.querySelectorAll('[data-completed-trace-turn-id="' + turnId + '"]').length === 1,
           'terminal answer and trace appear once, and late events do not resurrect the live row');
+          history([first, second]);
+          check(duration(bubble(terminal.content)) === '8s'
+            && progressBubbles().every((el) => el && !duration(el)),
+          'only the terminal reply displays elapsed time after history replay');
           if (room) {
             check(status(otherTurn) === '等待审批', 'completing one participant does not complete another');
             event('turn.error', { message: 'Synthetic failure' }, otherTurn);

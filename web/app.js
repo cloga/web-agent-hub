@@ -13675,8 +13675,8 @@
   }
 
   function resolveMessageDurationMs(msg, turnBundle) {
-    if (!msg) return null;
-    const direct = Number(msg.durationMs);
+    if (!isTurnTerminalMessage(msg)) return null;
+    const direct = msg.durationMs;
     if (Number.isFinite(direct) && direct >= 0 && direct <= 86400000) {
       return direct;
     }
