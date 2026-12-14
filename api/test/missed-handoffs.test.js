@@ -175,8 +175,13 @@ test('a late receipt is reported only for its current room and execution generat
   await f.store.appendMessage(f.route.sessionId, { ...terminal, messageId, turnId });
   await reconcile(readyAt + QUARTER + 1);
   assert.equal((await f.read()).appends[0].status, 'running');
+  assert.equal((await f.read()).executionHandoffCheck.state, 'unconfirmed');
 
   await f.store.updateSession(f.route.sessionId, { workOrderRoomId: f.room.sessionId });
+  await reconcile(readyAt + 2 * QUARTER + 1);
+  assert.equal((await f.read()).executionHandoffCheck.state, 'terminal_receipt');
+  assert.deepEqual((await f.diagnostics()).map(d => d.occurrences), [1]);
+
   const queued = { ...append, appendId: 'append_next', turnId: 't_next', status: 'queued' };
   await f.patch({ batchAttempt: 2 });
   const getReceipt = f.store.getInsertedMessage.bind(f.store);
@@ -185,7 +190,7 @@ test('a late receipt is reported only for its current room and execution generat
     await f.patch({ batchAttempt: 3, appends: [queued] });
     return receipt;
   });
-  await reconcile(readyAt + 2 * QUARTER + 1);
+  await reconcile(readyAt + 3 * QUARTER + 1);
   assert.equal((await f.diagnostics()).length, 1);
   assert.equal((await f.read()).appends[0].status, 'queued');
   assert.equal((await f.read()).appends[0].receiptMessageId, undefined);
@@ -193,8 +198,8 @@ test('a late receipt is reported only for its current room and execution generat
 
   const nextReceiptId = `m_wa_${createHash('sha256').update(queued.turnId).digest('hex').slice(0, 40)}`;
   await f.store.appendMessage(f.route.sessionId, { ...terminal, messageId: nextReceiptId, turnId: queued.turnId });
-  await reconcile(readyAt + 3 * QUARTER + 1);
   await reconcile(readyAt + 4 * QUARTER + 1);
+  await reconcile(readyAt + 5 * QUARTER + 1);
   const states = (await f.diagnostics()).map(d => JSON.parse(d.sample).state).sort();
   assert.deepEqual(states, ['terminal_receipt', 'unconfirmed']);
   assert.equal((await f.read()).appends[0].status, 'queued');
@@ -230,9 +235,13 @@ test('an unpublished diagnostic survives a failed write and a later independent 
   assert.equal((await f.diagnostics()).length, 0);
   attempt.mock.restore();
   const retry = t.mock.method(f.store, 'recordAnomaly', record);
-  await f.pulse(START + 6 * QUARTER);
+  const retryAt = START + 8 * 86400_000;
+  await f.pulse(retryAt);
   await sweep(f.store);
-  assert.equal((await f.diagnostics()).length, 1);
+  const [diagnostic] = await f.diagnostics();
+  assert.ok(diagnostic, 'use the publication time, not an expired observation time');
+  assert.equal(diagnostic.firstSeenAt, iso(retryAt));
+  assert.equal(JSON.parse(diagnostic.sample).observedAt, iso(START + 2 * QUARTER));
   assert.equal(retry.mock.callCount(), 1);
   assert.equal((await f.read()).status, 'running');
 });
