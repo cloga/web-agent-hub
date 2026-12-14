@@ -116,7 +116,8 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   if (root[field]?.state === 'blocked') {
     return { handled: false, reason: root[field].reason };
   }
-  const candidates = hosts.filter((host) => host.online === true && !['failed', 'unhealthy'].includes(host.health)
+  const candidates = hosts.filter((host) => host.online === true && host.targetModelPreflight === true
+    && !['failed', 'unhealthy'].includes(host.health)
     && host.sdkAvailable !== false && host.controlPlane?.sdkAvailable !== false
     && host.capabilities?.sdkAvailable !== false && host.pushHealth !== 'blocked'
     && host.matchedWorkspacePushHealth !== 'blocked');
@@ -126,7 +127,7 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     || compareHostCapacity(a, b)
     || a.hostId.localeCompare(b.hostId)
   ))[0];
-  if (!chosen) return { handled: false, reason: 'No healthy authorized project host is online.' };
+  if (!chosen && !root[field]?.targetHostId) return { handled: false, reason: 'No healthy authorized project host supports model preflight.' };
   const leaseId = crypto.randomUUID();
   const claim = await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => {
     if (sameReference(latest, source) && (active(latest) || latest.supersededBy
@@ -134,9 +135,11 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     const previous = latest[field];
     if (previous?.count && (!sameReference(previous.source, source)
       || previous.state !== 'preparing' || previous.leaseUntil > nowMs)) return { abort: true };
+    const targetHostId = previous?.targetHostId || chosen?.hostId;
+    if (!candidates.some((host) => host.hostId === targetHostId)) return { abort: true };
     return { patch: { [field]: {
       count: 1, source, state: 'preparing', dispatchKey, leaseId, leaseUntil: nowMs + 180000,
-      targetHostId: previous?.targetHostId || chosen.hostId,
+      targetHostId,
       ...(leadTriageSessionId ? { triageSessionId: leadTriageSessionId } : {}),
     } }, result: { claimed: true } };
   });
@@ -199,8 +202,13 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     return { handled: true, pending: Boolean(leadTriageSessionId), workOrder: await store.getWorkOrder(source.roomId, source.workOrderId) };
   }
   if (response.jsonBody?.code === 'TARGET_MODEL_PREFLIGHT_UNSUPPORTED') {
+    const definiteNoSend = response.jsonBody.definiteNoSend === true && !response.jsonBody.pollable
+      && !(await store.getWorkOrder(source.roomId, source.workOrderId))?.continuationReservation;
     await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => latest[field]?.leaseId === leaseId
-      ? { patch: { [field]: { ...latest[field], count: 0, leaseUntil: 0 } } } : { abort: true });
+      ? { patch: { [field]: { ...latest[field], leaseUntil: 0,
+        ...(definiteNoSend && !(sameReference(latest, source) && latest.continuationReservation)
+          ? { count: 0, leaseId: '', targetHostId: '' } : {}) } } }
+      : { abort: true });
     return { handled: true, pending: true, workOrder: await store.getWorkOrder(source.roomId, source.workOrderId) };
   }
   if (response.status >= 400 || !child || (leadTriageSessionId && !active(child))) {

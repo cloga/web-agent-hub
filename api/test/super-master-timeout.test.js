@@ -24,8 +24,8 @@ async function fixture() {
     pivotRoot: { roomId: 'sm', workOrderId: 'original' }, boundedPivot: { count: 1 },
   });
   const hosts = [
-    { hostId: 'old', online: true, activeTurnsCount: 3 },
-    { hostId: 'healthy', online: true, activeTurnsCount: 0 },
+    { hostId: 'old', online: true, activeTurnsCount: 3, targetModelPreflight: true },
+    { hostId: 'healthy', online: true, activeTurnsCount: 0, targetModelPreflight: true },
     { hostId: 'broken', online: true, health: 'failed', activeTurnsCount: 0 },
   ];
   const calls = [];
@@ -97,8 +97,8 @@ test('timeout continuation uses active counts, not drain status or legacy limits
     const result = await f.run({ hosts: [
       { hostId: 'offline', online: false, activeTurnsCount: 0 },
       { hostId: 'broken', online: true, health: 'failed', activeTurnsCount: 0 },
-      { ...larger, online: true },
-      { ...smaller, online: true },
+      { ...larger, online: true, targetModelPreflight: true },
+      { ...smaller, online: true, targetModelPreflight: true },
     ] });
     assert.equal(result.handled, true);
     assert.equal(f.calls[0].targetHostId, smaller.hostId);
@@ -109,6 +109,22 @@ test('concurrent sweeps consume one durable root budget and dispatch once', asyn
   const f = await fixture();
   await Promise.all([f.run(), f.run(), f.run()]);
   assert.equal(f.calls.length, 1);
+});
+
+test('timeout continuation skips unsupported hosts and reselects only after proven pre-enqueue refusal', async () => {
+  const f = await fixture();
+  const first = await f.run({
+    hosts: [{ hostId: 'unsupported', online: true, canCreatePr: true }, ...f.hosts],
+    dispatch: async ({ body }) => {
+      assert.equal(body.targetHostId, 'healthy');
+      return { status: 409, jsonBody: { code: 'TARGET_MODEL_PREFLIGHT_UNSUPPORTED', definiteNoSend: true } };
+    },
+  });
+  assert.equal(first.pending, true);
+  assert.equal(first.workOrder.timeoutContinuation.count, 0);
+  assert.ok(!first.workOrder.timeoutContinuation.targetHostId);
+  await f.run({ hosts: f.hosts.filter((host) => host.hostId !== 'healthy') });
+  assert.equal(f.calls[0].targetHostId, 'old');
 });
 
 test('descendant timeout cannot reset the root continuation or bounded pivot budget', async () => {
@@ -195,6 +211,9 @@ test('crashed dispatch resumes with the same idempotency key after the lease exp
   const pending = await f.run({ nowMs: nowMs + 1000 });
   assert.equal(pending.handled, true);
   assert.equal(f.calls.length, 0);
+  await f.run({ nowMs: nowMs + 180001, hosts: [f.hosts[0]] });
+  assert.equal(f.calls.length, 0, 'A vanished ambiguous target cannot be rerouted');
+  assert.equal((await f.store.getWorkOrder('sm', 'original')).timeoutContinuation.targetHostId, 'healthy');
   await f.run({ nowMs: nowMs + 180001 });
   assert.equal(f.calls.length, 1);
   assert.equal(f.calls[0].dispatchKey, firstKey);
@@ -275,9 +294,9 @@ test('continuation prioritizes canCreatePr=true over idle canCreatePr=false on b
   }));
   const timeoutResult = await f.run({
     hosts: [
-      { hostId: 'idle-wrong-acct', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false, matchedWorkspaceCanGitPush: true },
-      { hostId: 'busy-pr-ready', online: true, activeTurnsCount: 4, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: true },
-      { hostId: 'idle-unknown', online: true, activeTurnsCount: 0 },
+      { hostId: 'idle-wrong-acct', online: true, targetModelPreflight: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false, matchedWorkspaceCanGitPush: true },
+      { hostId: 'busy-pr-ready', online: true, targetModelPreflight: true, activeTurnsCount: 4, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: true },
+      { hostId: 'idle-unknown', online: true, targetModelPreflight: true, activeTurnsCount: 0 },
     ],
   });
   assert.equal(timeoutResult.handled, true);
@@ -290,8 +309,8 @@ test('continuation prioritizes canCreatePr=true over idle canCreatePr=false on b
   const pushTie = await fixture();
   await pushTie.run({
     hosts: [
-      { hostId: 'pr-no-push', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: false },
-      { hostId: 'pr-and-push', online: true, activeTurnsCount: 3, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: true },
+      { hostId: 'pr-no-push', online: true, targetModelPreflight: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: false },
+      { hostId: 'pr-and-push', online: true, targetModelPreflight: true, activeTurnsCount: 3, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: true },
     ],
   });
   assert.equal(pushTie.calls[0].targetHostId, 'pr-and-push');
@@ -300,8 +319,8 @@ test('continuation prioritizes canCreatePr=true over idle canCreatePr=false on b
   const allFalse = await fixture();
   const degraded = await allFalse.run({
     hosts: [
-      { hostId: 'busy-false', online: true, activeTurnsCount: 2, matchedWorkspaceCanCreatePr: false },
-      { hostId: 'idle-false', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false },
+      { hostId: 'busy-false', online: true, targetModelPreflight: true, activeTurnsCount: 2, matchedWorkspaceCanCreatePr: false },
+      { hostId: 'idle-false', online: true, targetModelPreflight: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false },
     ],
   });
   assert.equal(degraded.handled, true);
@@ -323,8 +342,8 @@ test('continuation prioritizes canCreatePr=true over idle canCreatePr=false on b
   const triageResult = await triage.run({
     leadTriageSessionId: 'triage-child',
     hosts: [
-      { hostId: 'non-pr-node', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false },
-      { hostId: 'pr-ready-node', online: true, activeTurnsCount: 4, matchedWorkspaceCanCreatePr: true },
+      { hostId: 'non-pr-node', online: true, targetModelPreflight: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false },
+      { hostId: 'pr-ready-node', online: true, targetModelPreflight: true, activeTurnsCount: 4, matchedWorkspaceCanCreatePr: true },
     ],
   });
   assert.equal(triageResult.handled, true);
@@ -375,8 +394,8 @@ test('superMasterVerificationHandlers passes matched workspace canCreatePr metad
       }));
     }
     const hostMap = new Map([
-      ['idle-no-pr', { hostId: 'idle-no-pr', online: true, activeTurnsCount: 0 }],
-      ['busy-pr', { hostId: 'busy-pr', online: true, activeTurnsCount: 4 }],
+      ['idle-no-pr', { hostId: 'idle-no-pr', online: true, targetModelPreflight: true, activeTurnsCount: 0 }],
+      ['busy-pr', { hostId: 'busy-pr', online: true, targetModelPreflight: true, activeTurnsCount: 4 }],
     ]);
     const nodeMap = new Map([
       ['old', { agentId: 'old', allowedMembers: [ownerMember.memberId] }],

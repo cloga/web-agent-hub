@@ -2064,6 +2064,35 @@ test('serial verification rejects an expired or replaced trigger but accepts the
   });
 });
 
+test('a bound triage model refusal refunds exactly once without reusing the turn', async (t) => {
+  const f = await fixture(t);
+  const started = await f.start();
+  const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  const { roomId, workOrderId } = active;
+  const read = () => f.store.getWorkOrder(roomId, workOrderId);
+  const refuse = (turnId) => sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+    params: { sessionId: child.sessionId },
+    body: { messageId: 'triage_model_refused', turnId, role: 'system', status: 'failed',
+      failurePhase: 'model_pending', zeroSideEffect: true, content: 'No eligible model.' },
+  }));
+  assert.equal(active.triageAttempts, 1);
+  assert.equal((await refuse('different_turn')).status, 409);
+  assert.equal((await read()).triageAttempts, 1);
+  await Promise.all([refuse(`t_${child.sessionId}`), refuse(`t_${child.sessionId}`)]);
+  assert.equal((await read()).verificationStatus, 'model_pending');
+  assert.equal((await read()).triageAttempts, 0);
+  const { recordLeadTriage } = require('../src/lib/leadTriage');
+  const next = await recordLeadTriage(f.store, await read(), { failureKey: 'next-delivery', reason: 'New evidence.' });
+  await sessions.triggerSuperMasterWorkOrderVerification(f.store, roomId, next.workOrder);
+  const reserved = await read();
+  assert.equal(reserved.triageAttempts, 1);
+  assert.ok(reserved.triageWakeSessionId && reserved.triageWakeSessionId !== child.sessionId);
+  await refuse(`t_${child.sessionId}`);
+  assert.equal((await read()).triageAttempts, 1);
+});
+
 test('a bound lead callback can reassign through the dispatch gate or hand back silently', async (t) => {
   for (const [adapter, marker, manual, retryDispatch] of [
     ['dsh', '[LEAD_TRIAGE_REASSIGN]', false], ['copilot-cli', '[LEAD_TRIAGE_REASSIGN]', true],

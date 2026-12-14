@@ -1467,6 +1467,20 @@ function buildSuperMasterAskPrompt({ question = '', purpose = '', requiredMcp = 
   ].join('\n');
 }
 
+function askModelEvidence(result) {
+  const modelId = (value) => typeof value === 'string' && /^[a-z0-9][a-z0-9_.:/-]{0,128}$/i.test(value) ? value : '';
+  const requestedModel = modelId(result.requestedModel);
+  const selectedModel = modelId(result.selectedModel);
+  const effectiveModel = result.modelConfirmed === true ? modelId(result.effectiveModel) : '';
+  const modelPreflight = sanitizeModelPreflight(result.modelPreflight);
+  return {
+    ...(requestedModel ? { requestedModel } : {}),
+    ...(selectedModel ? { selectedModel } : {}),
+    ...(effectiveModel ? { effectiveModel, modelConfirmed: true } : {}),
+    ...(modelPreflight ? { modelPreflight } : {}),
+  };
+}
+
 function normalizeSuperMasterAskResult(result, target) {
   const valid = result && typeof result === 'object' && !Array.isArray(result);
   const answer = valid && typeof result.answer === 'string' ? result.answer.trim().slice(0, 4000) : '';
@@ -1475,17 +1489,13 @@ function normalizeSuperMasterAskResult(result, target) {
   const status = allowed.includes(rawStatus) ? rawStatus : 'failed';
   const error = valid && typeof result.error === 'string' ? result.error.trim().slice(0, 240) : '';
   const emptyAnswer = status === 'ok' && !answer;
-  const modelPreflight = sanitizeModelPreflight(valid ? result.modelPreflight : null);
   return {
     hostId: target.hostId,
     displayName: target.displayName || target.hostId,
     status: emptyAnswer ? 'failed' : status,
     ...(valid && status === 'failed' && result.failurePhase === 'model_pending'
       ? { failurePhase: 'model_pending', ...(result.zeroSideEffect === true ? { zeroSideEffect: true } : {}) } : {}),
-    ...(valid && typeof result.selectedModel === 'string' && result.selectedModel ? { selectedModel: result.selectedModel.slice(0, 129) } : {}),
-    ...(valid && typeof result.effectiveModel === 'string' && result.effectiveModel ? { effectiveModel: result.effectiveModel.slice(0, 129) } : {}),
-    ...(valid && result.modelConfirmed === true && typeof result.effectiveModel === 'string' && result.effectiveModel ? { modelConfirmed: true } : {}),
-    ...(modelPreflight ? { modelPreflight } : {}),
+    ...(valid ? askModelEvidence(result) : {}),
     answer,
     sources: valid && Array.isArray(result.sources)
       ? result.sources.filter((s) => typeof s === 'string').map((s) => s.trim().slice(0, 120)).filter(Boolean).slice(0, 10)
@@ -1572,6 +1582,7 @@ function buildCollabRunSummary(run) {
       displayName: r.displayName || r.hostId,
       status: r.status,
       ...observed(r),
+      ...askModelEvidence(r),
       ...(r.status === 'failed' && ['readonly_unsupported', 'bounded_version_unsupported', 'model_pending'].includes(r.preflightFailure)
         ? { preflightFailure: r.preflightFailure } : {}),
       ...(r.failurePhase === 'model_pending' ? { failurePhase: r.failurePhase, ...(r.zeroSideEffect === true ? { zeroSideEffect: true } : {}) } : {}),

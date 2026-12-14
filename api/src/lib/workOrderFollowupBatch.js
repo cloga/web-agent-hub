@@ -340,7 +340,7 @@ async function dispatchBatchBucket({
         await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
       },
     });
-    if (delivery?.definiteNoSend && !delivery.pollable) {
+    if (delivery?.definiteNoSend === true && !delivery.pollable) {
       await releaseUnsentBatch(boundAt);
       return { saved: false };
     }

@@ -102,6 +102,8 @@ function planLeadTriage(order, {
   }
   return {
     triageState: LEAD_TRIAGE, triageReason: reason, triageAttempts: attempts + 1, maxTriageAttempts,
+    triageRound: Math.max(attempts, order.triageRound || 0, order.triageDeliveredRound || order.triageDeliveredAttempt || 0) + 1,
+    triageModelReservation: null,
     lastTriagedAt: now, triageWakeLeaseUntil: 0, triageWakeSessionId: '', triageRecoverySessionId: '', triageHistory: [...completedHistory, {
       roomId: order.roomId, workOrderId: order.workOrderId,
       failureKey, reason, evidence: String(evidence).slice(0, 600), hostIds, checkedControlPlanes, at: now,
@@ -123,6 +125,23 @@ async function recordLeadTriage(store, order, failure, guard = () => true) {
   });
 }
 
+async function parkLeadTriageModelRefusal(store, order, { sessionId, turnId, hostId }, ownsLease = () => true) {
+  return store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
+    const reservation = latest.triageModelReservation;
+    if (!ownsLease(latest) || latest.triageState !== LEAD_TRIAGE || latest.verificationStatus !== LEAD_TRIAGE
+      || hasHandbackBoundary(latest) || latest.humanApprovedAt || latest.triageWakeSessionId !== sessionId
+      || latest.triageRecoverySessionId === sessionId
+      || reservation?.sessionId !== sessionId || reservation.turnId !== turnId || reservation.hostId !== hostId
+      || reservation.round !== (latest.triageRound || latest.triageAttempts)
+      || reservation.debitedAttempt !== latest.triageAttempts || reservation.debitedAttempt <= 0) return { abort: true };
+    return { patch: {
+      triageState: '', verificationStatus: 'model_pending', triageAttempts: reservation.debitedAttempt - 1,
+      triageModelReservation: null, triageWakeLeaseUntil: 0, triageWakeLeaseToken: '',
+      verificationEvidence: 'The triage runner could not admit the required model.',
+    }, result: true };
+  });
+}
+
 function incompleteLeadTriagePatch(reason) {
   return { triageState: '', triageReason: reason, escalationTier: '', escalationMeta: null,
     verificationStatus: LEAD_TRIAGE_INCOMPLETE, verificationAlertPending: false,
@@ -132,7 +151,8 @@ function incompleteLeadTriagePatch(reason) {
 async function closeIncompleteLeadTriage(store, order, reason, guard = null) {
   const result = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
     latest.triageState === LEAD_TRIAGE && latest.verificationStatus === LEAD_TRIAGE
-      && latest.triageAttempts === order.triageAttempts && !latest.stoppedAt && !latest.humanResolvedAt
+      && latest.triageAttempts === order.triageAttempts && latest.triageRound === order.triageRound
+      && !latest.stoppedAt && !latest.humanResolvedAt
       && !latest.supersededBy && !latest.pendingHumanApproval && !latest.pendingApproval
       && latest.escalationTier !== 'needs_human_decision'
       && (!guard || guard(latest))
@@ -427,21 +447,24 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   const accessDenied = '当前 Super Master 无权访问分诊节点或绑定工单。';
   if (!await authorizeRunner(session, order)) return close(accessDenied);
   const attempt = order.triageAttempts;
-  const sessionId = `sm_triage_${createHash('sha256').update(`${order.roomId}:${order.workOrderId}:${attempt}`).digest('hex').slice(0, 32)}`;
+  const round = order.triageRound || attempt;
+  const sessionId = `sm_triage_${createHash('sha256').update(`${order.roomId}:${order.workOrderId}:${round}`).digest('hex').slice(0, 32)}`;
   const turnId = `t_${sessionId}`;
+  const deliveredRound = (current) => Number(current.triageDeliveredRound ?? current.triageDeliveredAttempt ?? 0);
   const now = Date.now();
   const leaseUntil = now + 120000;
   const leaseToken = randomUUID();
   const claimed = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
     if (latest.triageState !== LEAD_TRIAGE || latest.verificationStatus !== LEAD_TRIAGE
-      || latest.triageAttempts !== attempt
+      || latest.triageAttempts !== attempt || (latest.triageRound || latest.triageAttempts) !== round
       || latest.stoppedAt || latest.humanResolvedAt || latest.supersededBy || latest.pendingHumanApproval
-      || latest.triageDeliveredAttempt >= attempt || Number(latest.triageWakeLeaseUntil) > now) return { abort: true };
+      || deliveredRound(latest) >= round || Number(latest.triageWakeLeaseUntil) > now) return { abort: true };
     const leaseSeq = Number(latest.triageWakeLeaseSeq || 0) + 1;
     return {
       patch: {
         triageWakeLeaseUntil: leaseUntil, triageWakeLeaseSeq: leaseSeq,
         triageWakeLeaseToken: leaseToken, triageWakeSessionId: sessionId,
+        triageModelReservation: { sessionId, turnId, hostId: session.hostId, round, debitedAttempt: attempt },
       },
       result: { claimed: true, leaseSeq },
     };
@@ -455,11 +478,12 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     && latest.triageState === LEAD_TRIAGE
     && latest.verificationStatus === LEAD_TRIAGE
     && latest.triageAttempts === attempt
+    && (latest.triageRound || latest.triageAttempts) === round
     && latest.triageWakeSessionId === sessionId
     && latest.triageWakeLeaseUntil === leaseUntil
     && Number(latest.triageWakeLeaseSeq || 0) === leaseSeq
     && latest.triageWakeLeaseToken === leaseToken
-    && !(Number(latest.triageDeliveredAttempt) >= attempt)
+    && deliveredRound(latest) < round
     && !latest.stoppedAt && !latest.humanResolvedAt && !latest.supersededBy
     && !latest.pendingHumanApproval && !latest.pendingApproval
     && latest.escalationTier !== 'needs_human_decision',
@@ -474,7 +498,8 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   };
   const markDelivered = () => store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
     ownsLease(latest) && leaseStillValid()
-      ? { patch: { triageDeliveredAttempt: attempt, triageWakeLeaseUntil: 0, triageWakeLeaseToken: '' }, result: true }
+      ? { patch: { triageDeliveredAttempt: attempt, triageDeliveredRound: round,
+        triageWakeLeaseUntil: 0, triageWakeLeaseToken: '' }, result: true }
       : { abort: true }
   ));
   const releaseLease = () => store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
@@ -572,7 +597,12 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
         requireDurability: true, authorizeDispatch,
         dispatchLeaseUntil: leaseUntil, dispatchLeaseSeq: leaseSeq, dispatchLeaseToken: leaseToken,
       });
-    if (!delivery?.definiteNoSend && delivery?.reason !== 'already_delivered' && delivery?.reason !== 'unauthorized') {
+    if (delivery?.definiteNoSend === true && !delivery.pollable && delivery.failurePhase === 'model_pending') {
+      const parked = await parkLeadTriageModelRefusal(store, order, { sessionId, turnId, hostId: child.hostId }, ownsLease);
+      if (parked.result) await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
+      return parked.workOrder;
+    }
+    if (delivery?.pollable || (!delivery?.definiteNoSend && delivery?.reason !== 'already_delivered' && delivery?.reason !== 'unauthorized')) {
       const marked = await markDelivered();
       delivered = Boolean(marked?.result);
     }
@@ -587,7 +617,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
 module.exports = {
   LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS,
   hasAutonomyExhaustionSignal, parseUnresolvedTriage, parseLeadTriageDecision, leadContinuationAuthorized,
-  planLeadTriage, leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, closeIncompleteLeadTriage, canAccessLeadTriage,
+  planLeadTriage, leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, closeIncompleteLeadTriage, canAccessLeadTriage, parkLeadTriageModelRefusal,
   LEAD_TRIAGE_HANDBACK, resolveLeadTriageParent, needsLeadTriageHandback, hasLeadTriageHandbackIntent, handbackIncompleteLeadTriage,
   isLeadTriageHandbackMessage, isIncompleteForHandback, authorizeLeadTriageHandback, hasHandbackBoundary, handbackIds, handbackDelivery,
 };

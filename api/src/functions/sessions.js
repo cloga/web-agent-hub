@@ -148,16 +148,17 @@ const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHan
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
   LEAD_TRIAGE_INCOMPLETE, leadContinuationAuthorized, isLeadTriageHandbackMessage,
-  authorizeLeadTriageHandback } = require('../lib/leadTriage');
+  authorizeLeadTriageHandback, parkLeadTriageModelRefusal } = require('../lib/leadTriage');
 const { canAccessContinuation, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
 
 const HOST_ONLINE_TTL_MS = 90 * 1000;
 const ROOM_TIMELINE_LIST_LIMIT = 500;
 const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 
-function targetModelPending(hostId) {
+function targetModelPending(hostId, definiteNoSend = false) {
   return { status: 409, jsonBody: { code: 'TARGET_MODEL_PREFLIGHT_UNSUPPORTED',
-    error: 'The target host cannot verify automatic role model requirements before execution.', hostId } };
+    error: 'The target host cannot verify automatic role model requirements before execution.', hostId,
+    ...(definiteNoSend ? { definiteNoSend: true } : {}) } };
 }
 
 async function dispatchTurnStartReliably(store, targetHostId, envelope, {
@@ -169,15 +170,29 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   if (requireDurability && (!safeHostId || !turnId || typeof store?.enqueuePendingTurn !== 'function')) {
     throw new Error('Verification dispatch requires a valid durable pending-turn queue.');
   }
-  if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
+  const beforeEnqueueRefusal = async (reason) => {
+    if (!safeHostId || !turnId || !envelope.sessionId || typeof store?.getPendingTurn !== 'function'
+      || typeof store.getSession !== 'function') return { sent: false, reason };
+    if (await store.getPendingTurn(safeHostId, turnId)) return { sent: false, reason, pollable: true };
+    const latest = await store.getSession(envelope.sessionId);
+    // Queue preparation can create an active marker before transport; it isn't a delivery receipt.
+    const preparing = latest?.queueOutbox?.some((item) => item.turnId === turnId && item.hostId === safeHostId);
+    if (!latest || latest.superMasterCompletedTurns?.[turnId] || latest.queueActiveTurns?.[turnId]?.deliveredAt
+      || (latest.superMasterActiveTurns?.[turnId] && !preparing)) {
+      return { sent: false, reason };
+    }
+    return { sent: false, reason, definiteNoSend: true,
+      ...(reason === 'model_pending' ? { failurePhase: reason, zeroSideEffect: true } : {}) };
+  };
+  if (authorizeDispatch && await authorizeDispatch() === false) return beforeEnqueueRefusal('already_delivered');
   if (requiresRoleModelPreflight(envelope.payload)) {
     const host = await store.getHost(safeHostId);
     if (host?.targetModelPreflight !== true) {
-      if (turnId && await store.getPendingTurn(safeHostId, turnId)) return { sent: false, pollable: true };
-      return { sent: false, definiteNoSend: true, reason: 'model_pending', failurePhase: 'model_pending', zeroSideEffect: true };
+      return beforeEnqueueRefusal('model_pending');
     }
   }
   envelope = await prepareHostEnvelope(store, safeHostId, envelope);
+  const leaseExpired = () => Number(dispatchLeaseUntil) > 0 && Date.now() >= Number(dispatchLeaseUntil);
   const fenced = Number(dispatchLeaseUntil) > 0 || Number(dispatchLeaseSeq) > 0;
   let pollable = false;
   if (store && typeof store.enqueuePendingTurn === 'function' && safeHostId && turnId) {
@@ -185,7 +200,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
       const savedBinding = envelope.payload?.queueBinding;
       const { result: registered } = await store.mutateSession(envelope.sessionId, async (latest) => {
         if (fenced && (latest.archivedAt || latest.superMasterCompletedTurns?.[turnId]
-          || (Number(dispatchLeaseUntil) > 0 && Date.now() >= Number(dispatchLeaseUntil))
+          || leaseExpired()
           || (authorizeDispatch && await authorizeDispatch() === false))) return { abort: true };
         envelope = { ...envelope, payload: {
           ...envelope.payload, queueManaged: true,
@@ -205,9 +220,11 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
           },
         } }, result: true };
       });
-      if (fenced && !registered) return { sent: false, reason: 'already_delivered' };
+      if (fenced && !registered) return beforeEnqueueRefusal('already_delivered');
     }
-    if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
+    if (leaseExpired() || (authorizeDispatch && await authorizeDispatch() === false)) {
+      return beforeEnqueueRefusal('already_delivered');
+    }
     const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, {
       ttlMs, dispatchLeaseUntil, dispatchLeaseSeq, dispatchLeaseToken,
     });
@@ -1443,13 +1460,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     if (order?.triageWakeSessionId === sessionId && order.triageState === LEAD_TRIAGE && !session.archivedAt) {
       if (message.role === 'system' && message.status === 'failed'
         && message.failurePhase === 'model_pending' && message.zeroSideEffect === true) {
-        await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) =>
-          latest.triageWakeSessionId === sessionId && latest.triageState === LEAD_TRIAGE
-            && latest.verificationStatus === LEAD_TRIAGE && !latest.stoppedAt && !latest.supersededBy
-            ? { patch: { triageState: '', verificationStatus: 'model_pending',
-              triageWakeLeaseUntil: 0, triageWakeLeaseToken: '',
-              verificationEvidence: 'The triage runner could not admit the required model.' } } : { abort: true });
-        await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
+        const parked = await parkLeadTriageModelRefusal(store, order, { sessionId, turnId: body.turnId, hostId: hostAuth.hostId });
+        if (parked.result) await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
         return { status: 201, jsonBody: { message } };
       }
       const assistantCompleted = message.role === 'assistant' && !['failed', 'cancelled', 'stopped'].includes(message.status);
@@ -4720,7 +4732,9 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         { ...nodeSnap, kind: 'direct' }, nodeMap)) return continuationForbidden;
     }
     if ((actor.delegatedBySuperMaster || continuationOf) && perm.allowed && online && wsCheck.ready
-      && hostRecord?.targetModelPreflight !== true) return targetModelPending(hid);
+      && hostRecord?.targetModelPreflight !== true) {
+      return targetModelPending(hid, Boolean(automaticActor && continuationOf && !continuationSource.continuationReservation));
+    }
     if (continuationOf) {
       const conflict = await reserveChild();
       if (conflict) return conflict;

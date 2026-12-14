@@ -616,7 +616,7 @@ test('Golden Eval [Critic-Hardening]: refactor strict gate, XML closing-tag esca
       workOrder: timedOutWo,
       ownerSession: smSession,
       member: { memberId: 'owner', displayName: 'Owner', role: 'owner' },
-      hosts: [{ hostId: 'host-ver', online: true, controlPlane: { sdkAvailable: true, canCreatePr: true } }],
+      hosts: [{ hostId: 'host-ver', online: true, targetModelPreflight: true, controlPlane: { sdkAvailable: true, canCreatePr: true } }],
       dispatch: async ({ body }) => {
         dispatchedContinuations.push(body);
         return {

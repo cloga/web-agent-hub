@@ -3,6 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { MemoryStore } = require('../src/lib/store');
+const { dispatchTurnStartReliably } = require('../src/functions/sessions');
 const {
   FOLLOWUP_STATUSES,
   registerWorkOrderFollowup,
@@ -401,17 +402,9 @@ test('an interrupted batch bind leaves no pollable turn and the next flush sends
     hook.wakeTurnId === sent[0].envelope.turnId && hook.wakeAttempts === 1));
 });
 
-test('patrol does not replace a sent batch without a receipt, and reconciles a late model refusal once', async () => {
-  const { store, sm, orders } = await seedMultiOrderFixture(2);
-  const now = Date.now();
-  const sent = [];
-  for (const order of orders) {
-    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
-      precondition: { kind: 'verified' }, nextGoal: 'Run after model capability verification',
-      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: now,
-    });
-
-    test('batch refunds a definite pre-enqueue refusal, but not a failed push with a pollable row', async () => {
+test('batch refunds authorization or lease refusal before enqueue, but not an earlier pollable or completed turn', async (t) => {
+  for (const state of ['never_enqueued', 'expired_lease', 'pollable', 'completed', 'revoked_after_enqueue']) {
+    await t.test(state, async () => {
       const { store, sm, orders } = await seedMultiOrderFixture(2);
       const nowMs = Date.now();
       for (const order of orders) {
@@ -421,21 +414,39 @@ test('patrol does not replace a sent batch without a receipt, and reconciles a l
         });
       }
       const current = () => Promise.all(orders.map((order) => store.getWorkOrder(sm.sessionId, order.workOrderId)));
-      const run = async (dispatch) => flushCoalescedFollowupBatches({
-        store, orders: await current(), nowMs: nowMs + FOLLOWUP_BATCH_WINDOW_MS, dispatch,
+      const result = await flushCoalescedFollowupBatches({
+        store, orders: await current(), nowMs: nowMs + FOLLOWUP_BATCH_WINDOW_MS,
         authorizeRunner: async () => true,
         buildRunnerContext: async () => ({ member: { memberId: 'owner', role: 'owner' }, policy: {} }),
+        dispatch: async (s, hostId, envelope, options) => {
+          if (state === 'pollable') await s.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+          if (state === 'completed') await s.updateSession(sm.sessionId, {
+            superMasterCompletedTurns: { [envelope.turnId]: { hostId } },
+          });
+          let authorizationChecks = 0;
+          return dispatchTurnStartReliably(s, hostId, envelope, { ...options,
+            ...(state === 'expired_lease' ? { dispatchLeaseUntil: 1 } : {
+              authorizeDispatch: async () => state === 'revoked_after_enqueue' && ++authorizationChecks <= 2,
+            }) });
+        },
       });
-      const refused = await run(async () => ({ sent: false, definiteNoSend: true, reason: 'model_pending' }));
-      assert.equal(refused.dispatchedItems, 0);
-      assert.ok((await current()).every(({ followupHook: hook }) => hook.wakeAttempts === 0 && !hook.wakeTurnId));
-      const pollable = await run(async (s, hostId, envelope) => {
-        await s.enqueuePendingTurn(hostId, envelope.turnId, envelope);
-        return { sent: false, pollable: true };
-      });
-      assert.equal(pollable.dispatchedItems, 2);
-      assert.ok((await current()).every(({ followupHook: hook }) => hook.wakeAttempts === 1 && hook.wakeTurnId));
-      assert.equal((await store.listPendingTurns(sm.hostId)).length, 1);
+      const refundable = state === 'never_enqueued' || state === 'expired_lease';
+      assert.equal(result.dispatchedItems, refundable ? 0 : 2);
+      assert.ok((await current()).every(({ followupHook: hook }) =>
+        hook.wakeAttempts === (refundable ? 0 : 1) && Boolean(hook.wakeTurnId) !== refundable));
+      assert.equal((await store.listPendingTurns(sm.hostId)).length, ['pollable', 'revoked_after_enqueue'].includes(state) ? 1 : 0);
+    });
+  }
+});
+
+test('patrol does not replace a sent batch without a receipt, and reconciles a late model refusal once', async () => {
+  const { store, sm, orders } = await seedMultiOrderFixture(2);
+  const now = Date.now();
+  const sent = [];
+  for (const order of orders) {
+    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      precondition: { kind: 'verified' }, nextGoal: 'Run after model capability verification',
+      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: now,
     });
   }
   const opts = {

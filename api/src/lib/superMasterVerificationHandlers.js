@@ -226,6 +226,7 @@ function createSuperMasterVerificationHandlers({
       return workspace.ready && workspace.matchedGit?.pushHealth !== 'blocked'
         ? [{
           ...mergeAgentWithHeartbeat(node, host, Date.now(), member),
+          targetModelPreflight: host?.targetModelPreflight === true,
           matchedWorkspaceCanCreatePr: workspace.matchedGit?.canCreatePr ?? null,
           matchedWorkspaceCanGitPush: workspace.matchedGit?.canGitPush ?? null,
           matchedWorkspacePushHealth: workspace.matchedGit?.pushHealth ?? null,

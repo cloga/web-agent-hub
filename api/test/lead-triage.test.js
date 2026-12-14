@@ -66,6 +66,26 @@ test('inbox counts internal triage but not old unattributed alerts as human deci
   });
 });
 
+test('direct model refusal before triage enqueue releases its reserved attempt', async () => {
+  const { dispatchTurnStartReliably } = require('../src/functions/sessions');
+  const store = new MemoryStore();
+  const parent = await store.createSession({
+    sessionId: 'sm', hostId: 'legacy', memberId: 'owner', isSuperMaster: true, agentType: 'copilot-cli',
+  });
+  const order = await store.createWorkOrder(parent.sessionId, {
+    workOrderId: 'wo', status: 'failed', dispatchedBySuperMasterSessionId: parent.sessionId,
+  });
+  const planned = await recordLeadTriage(store, order, { failureKey: 'no-model', reason: 'Execution failed.' });
+  const parked = await wakeLeadTriage({
+    store, order: planned.workOrder, dispatch: dispatchTurnStartReliably,
+    buildRunnerContext: async () => ({}), authorizeRunner: async () => true,
+  });
+  assert.equal(parked.verificationStatus, 'model_pending');
+  assert.equal(parked.triageAttempts, 0);
+  assert.ok((await store.getSession(parked.triageWakeSessionId)).archivedAt);
+  assert.deepEqual(await store.listPendingTurns(parent.hostId), []);
+});
+
 test('concurrent callbacks enqueue one hidden Super Master turn, without a parent alert', async () => {
   const store = new MemoryStore();
   const owner = await store.createSession({

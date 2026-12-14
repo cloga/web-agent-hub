@@ -73,6 +73,20 @@ function makeAuthCookie(memberId) {
   return buildSessionCookie(token, { secure: false }).split(';')[0];
 }
 
+test('ask model evidence omits unconfirmed effective models and non-model identities', () => {
+  const target = { hostId: 'target' };
+  const receipt = normalizeSuperMasterAskResult({
+    status: 'ok', answer: 'Read-only result', requestedModel: 'auto', selectedModel: 'provider/model',
+    effectiveModel: 'unconfirmed-model',
+  }, target);
+  assert.equal(receipt.selectedModel, 'provider/model');
+  assert.equal(receipt.effectiveModel, undefined);
+  const publicReceipt = buildCollabRunSummary({ results: [{ ...receipt, requestedModel: 'account@example.invalid' }] }).results[0];
+  assert.equal(publicReceipt.requestedModel, undefined);
+  assert.equal(publicReceipt.effectiveModel, undefined);
+  assert.equal(publicReceipt.selectedModel, 'provider/model');
+});
+
 test('superMaster pure helpers: validates readonly, cross-domain, and sensitive content guardrails', () => {
   const ok = validateSuperMasterAskPayload({
     sessionId: 'sess_sm',
@@ -2879,6 +2893,12 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
           hostId: 'host-online',
           status: 'ok',
           answer: '今天 14:00 有生产发布评审，有一封来自老板的紧急邮件待回复。',
+          requestedModel: 'auto',
+          selectedModel: 'provider:gpt-5.4',
+          effectiveModel: 'provider:gpt-5.4-observed',
+          modelConfirmed: true,
+          modelPreflight: { kind: 'soft', estimatedPromptTokens: 111, promptTokenLimit: 1000,
+            referenceMultiplier: 1, maxAiCredits: 1, reasoningEffort: 'medium', accountEmail: 'not-for-a-receipt@example.invalid' },
         },
       }),
       { log() {} },
@@ -2895,6 +2915,15 @@ test('Scenario 1: POST /api/super-master/ask aggregates online reply, offline, M
     const byHost = new Map(run.results.map((r) => [r.hostId, r]));
     assert.equal(byHost.get('host-online').status, 'ok');
     assert.match(byHost.get('host-online').answer, /生产发布评审/);
+    for (const receipt of [byHost.get('host-online'), (await store.getSuperMasterRun(runId)).results.find((r) => r.hostId === 'host-online')]) {
+      assert.equal(receipt.requestedModel, 'auto');
+      assert.equal(receipt.selectedModel, 'provider:gpt-5.4');
+      assert.equal(receipt.effectiveModel, 'provider:gpt-5.4-observed');
+      assert.equal(receipt.modelConfirmed, true);
+      assert.deepEqual(receipt.modelPreflight, { kind: 'soft', estimatedPromptTokens: 111, promptTokenLimit: 1000,
+        referenceMultiplier: 1, maxAiCredits: 1, reasoningEffort: 'medium' });
+      assert.doesNotMatch(JSON.stringify(receipt), /example\.invalid/);
+    }
     assert.equal(byHost.get('host-unauth').status, 'mcp_unavailable');
     assert.equal(byHost.get('host-unauth').failureReason, 'mcp_auth_unverified');
     assert.match(byHost.get('host-unauth').error, /尚无法确认需要登录/);
@@ -3539,6 +3568,7 @@ test('Workspace Git/Push health reporting in global directory & Work Order block
       displayName: 'Super Master Host',
       adapterType: 'copilot-cli',
       version: '0.2.39',
+      targetModelPreflight: true,
       workspaceTree: [
         {
           workspaceId: 'ws-ok',
