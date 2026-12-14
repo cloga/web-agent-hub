@@ -20,6 +20,7 @@ const { sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/gith
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
 const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
+const { recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
 const HEARTBEAT_BG_TIMEOUT_MS = 8 * 1000;
@@ -478,6 +479,7 @@ async function handleHostHeartbeat(request) {
   if (!record) {
     return { status: 409, jsonBody: { code: 'HOST_RUNTIME_SUPERSEDED', error: 'A newer host runtime is already active.' } };
   }
+  await recordHostGhPushContradiction(store, record);
   const hbState = getHeartbeatRuntimeState(store);
   const nowMs = Date.now();
   const lastCadenceAt = hbState.lastCadenceSuccessAt.get(hostAuth.hostId) ?? -Infinity;
