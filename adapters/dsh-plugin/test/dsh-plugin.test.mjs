@@ -4216,10 +4216,10 @@ test('WebAgentHubBridge: Super Master localEditPolicy=orchestrate_only hard-bloc
   }
 });
 
-test('WebAgentHubBridge: degrades seamlessly to HTTP fallback polling on Web PubSub quota disconnect and auto-recovers on WS ack', async () => {
+test('WebAgentHubBridge: degrades seamlessly to HTTP fallback polling on Web PubSub quota disconnect and auto-recovers on WS ack', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
   let wsAttempt = 0;
   let pendingPullCount = 0;
-  const instances = [];
 
   class FakeQuotaWebSocket {
     constructor(url) {
@@ -4227,7 +4227,6 @@ test('WebAgentHubBridge: degrades seamlessly to HTTP fallback polling on Web Pub
       this.readyState = 0;
       this.listeners = new Map();
       this.attempt = ++wsAttempt;
-      instances.push(this);
       setTimeout(() => {
         this.readyState = 1;
         this._emit('open', {});
@@ -4301,15 +4300,25 @@ test('WebAgentHubBridge: degrades seamlessly to HTTP fallback polling on Web Pub
 
   try {
     await bridge._connect();
-    // Wait for first WS attempt to be kicked with quota limit + at least one HTTP fallback poll
-    await new Promise((r) => setTimeout(r, 260));
+    t.mock.timers.tick(10);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(10);
     assert.equal(bridge.wsQuotaDegraded, true, 'should enter quota-degraded mode on Message count reaches limit');
     assert.ok(bridge.fallbackPollTimer, 'should activate HTTP fallback poll timer while degraded');
-    assert.ok(pendingPullCount >= 2, `expected HTTP fallback polls to run while degraded (got ${pendingPullCount})`);
+    t.mock.timers.tick(199);
+    assert.equal(pendingPullCount, 1, 'only the initial pull should run before the fallback interval');
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
+    assert.equal(pendingPullCount, 2, 'the fallback interval should poll while degraded');
 
-    // Wait for backed-off reconnect probe to succeed and receive joinGroup ack
-    await new Promise((r) => setTimeout(r, 300));
+    t.mock.timers.tick(149);
+    assert.equal(wsAttempt, 1, 'do not reconnect before the quota backoff expires');
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
     assert.equal(wsAttempt, 2, 'should probe WS once after quota backoff delay');
+    t.mock.timers.tick(10);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(10);
     assert.equal(bridge.wsQuotaDegraded, false, 'should automatically exit quota-degraded mode after healthy ack');
     assert.equal(bridge.fallbackPollTimer, null, 'should stop HTTP fallback polling after WS recovery');
   } finally {
