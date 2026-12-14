@@ -22,7 +22,10 @@ function text(value, name, limit, required = true) {
   if (value == null && !required) return '';
   if (typeof value !== 'string' || value.length > limit || (required && !value.trim())) invalid(`Invalid ${name}.`);
   if (SECRET.test(value)) invalid(`${name} must not contain credentials.`);
-  return redact(value.trim(), limit);
+  return redact(value.trim(), limit, (url) => {
+    evidenceReference(url);
+    return url;
+  });
 }
 
 function date(value) {
@@ -43,8 +46,10 @@ function evidenceReference(value) {
   let url;
   try { url = new URL(value.trim()); } catch { invalid('Evidence must be an HTTPS reference.'); }
   const credentials = /(?:token|secret|password|signature|authorization|cookie|api[_-]?key|^sig$|^code$|^x-(?:amz|goog)-)/i;
-  const opaque = (part) => SECRET.test(part) || /(?:bearer\s|(?:token|secret|password|sig)[:=])/i.test(part);
-  if (url.protocol !== 'https:' || url.username || url.password || opaque(url.pathname) || opaque(url.hash)
+  const opaque = (part) => SECRET.test(part) || /(?:bearer\s|(?:token|secret|password|sig)[:=]|[\w.+-]+@[\w.-]+\.[a-z]{2,})/i.test(part);
+  let pathAndFragment;
+  try { pathAndFragment = decodeURIComponent(`${url.pathname}${url.hash}`); } catch { invalid('Invalid encoding in evidence reference.'); }
+  if (url.protocol !== 'https:' || url.username || url.password || opaque(pathAndFragment)
     || [...url.searchParams].some(([name, entry]) => credentials.test(name) || opaque(entry))) {
     invalid('Evidence must be an HTTPS reference without credentials.');
   }
@@ -83,7 +88,10 @@ async function registerCommitment(store, memberId, body, access, { proposed = fa
   };
   const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
   const id = `cm_${hash([memberId, source.sessionId, source.messageId, itemKey]).slice(0, 32)}`;
-  const registrationHash = hash(item);
+  const registrationHash = hash(Object.entries(item).map(([field, value]) => {
+    if (field === 'acceptance') return body.acceptance.map((entry) => entry.trim());
+    return typeof body[field] === 'string' && !['itemKey', 'checkDate'].includes(field) ? body[field].trim() : value;
+  }));
   Object.assign(item, { id, registrationHash, eventSeq: 0, status: proposed ? 'proposed' : 'open', createdAt: now, updatedAt: now });
   const saved = await store.mutateCommitment(memberId, id, async (current) => {
     if (!await access.source(source)) missing();
