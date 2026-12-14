@@ -11,7 +11,7 @@ const {
   toPublicMember,
 } = require('../lib/auth');
 const { ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol');
-const { getStore } = require('../lib/store');
+const { getStore, sanitizeHostCapabilities } = require('../lib/store');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
 const { normalizeControlPlaneTelemetry } = require('../lib/superMaster');
@@ -452,6 +452,7 @@ async function handleHostHeartbeat(request) {
   const capacity = normalizeHostCapacity({ ...body, draining: body.draining === true });
   const nowIso = new Date().toISOString();
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
+  const capabilities = sanitizeHostCapabilities(body.capabilities);
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
@@ -471,13 +472,7 @@ async function handleHostHeartbeat(request) {
     startedAt,
     askRuntimeId: startedAt && isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
-    ...(body.capabilities && typeof body.capabilities === 'object' && !Array.isArray(body.capabilities) ? {
-      capabilities: {
-        ...(typeof body.capabilities.unifiedPremerge === 'boolean' ? { unifiedPremerge: body.capabilities.unifiedPremerge } : {}),
-        ...(Number.isSafeInteger(body.capabilities.unifiedPremergeContractVersion) && body.capabilities.unifiedPremergeContractVersion >= 1
-          ? { unifiedPremergeContractVersion: body.capabilities.unifiedPremergeContractVersion } : {}),
-      },
-    } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
   });
   if (!record) {

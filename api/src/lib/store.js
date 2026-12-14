@@ -51,6 +51,16 @@ function readPersistedHost(host) {
   return record;
 }
 
+function sanitizeHostCapabilities(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const { unifiedPremerge, unifiedPremergeContractVersion } = raw;
+  return {
+    ...(typeof unifiedPremerge === 'boolean' ? { unifiedPremerge } : {}),
+    ...(Number.isSafeInteger(unifiedPremergeContractVersion) && unifiedPremergeContractVersion >= 1
+      ? { unifiedPremergeContractVersion } : {}),
+  };
+}
+
 function superMasterMemoryPartition(memberId) {
   if (typeof memberId !== 'string' || !memberId) throw new Error('Invalid memberId');
   return `sm_memory:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
@@ -1994,6 +2004,9 @@ class AzureStorageStore {
       const controlPlane = Object.hasOwn(host, 'controlPlane')
         ? host.controlPlane
         : parsed.controlPlane;
+      const capabilities = Object.hasOwn(host, 'capabilities')
+        ? sanitizeHostCapabilities(host.capabilities)
+        : parsed.capabilities;
       const hasCapacityInput = ['busy', 'activeTurnsCount', 'queuedTurnsCount', 'draining', 'drainingSessionIds',
         'activeSessionIds', 'activeTurnIds']
         .some((field) => Object.hasOwn(host, field) && host[field] !== undefined);
@@ -2016,6 +2029,7 @@ class AzureStorageStore {
         ...(azureAuth ? { azureAuth } : {}),
         ...(githubAuth ? { githubAuth } : {}),
         ...(controlPlane !== undefined ? { controlPlane } : {}),
+        ...(capabilities !== undefined ? { capabilities } : {}),
         version: String(Object.hasOwn(host, 'version') ? (host.version || '') : (parsed.version || '')),
         machine: String(Object.hasOwn(host, 'machine') ? (host.machine || '') : (parsed.machine || '')).trim().slice(0, 64),
         startedAt: startedAtSource ? String(startedAtSource).slice(0, 40) : null,
@@ -2044,6 +2058,7 @@ class AzureStorageStore {
         || !Object.hasOwn(host, 'azureAuth')
         || !Object.hasOwn(host, 'githubAuth')
         || !Object.hasOwn(host, 'controlPlane')
+        || !Object.hasOwn(host, 'capabilities')
         || Object.hasOwn(host, 'askRuntimeId');
       if (needsMerge) {
         try {
@@ -4372,6 +4387,7 @@ module.exports = {
   packMessagePayloadForTable,
   unpackMessagePayloadFromTable,
   fitHostRecordToBudget,
+  sanitizeHostCapabilities,
   ALLOWED_MIME_TYPES,
   EXTENSION_TO_MIME,
   sanitizeRelativePath,

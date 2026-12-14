@@ -9,13 +9,15 @@ Module._load = function loadWithAzureStub(request) {
   if (request === '@azure/functions') return { app: { http() {} } };
   return originalLoad.apply(this, arguments);
 };
-let storeModule, workOrders, verifier, sessions, superMaster;
+let storeModule, workOrders, verifier, sessions, superMaster, hosts;
 try {
   storeModule = require('../src/lib/store');
   workOrders = require('../src/lib/workOrders');
   verifier = require('../src/lib/superMasterVerifier');
   sessions = require('../src/functions/sessions');
   superMaster = require('../src/functions/superMaster');
+  hosts = require('../src/functions/hosts');
+  require('../src/functions/sessionQueue');
 } finally {
   Module._load = originalLoad;
 }
@@ -148,6 +150,112 @@ test('strategy negotiation: enables hub_unified_premerge only for capable Super 
   });
   assert.doesNotMatch(legacyPrompt, /hub_unified_premerge/);
 });
+
+function makeAzureHostStore(supportsCas) {
+  const rows = new Map();
+  let revision = 0;
+  const save = (entity) => rows.set(entity.rowKey, { ...entity, etag: String(++revision) });
+  const hostsTable = {
+    async getEntity(partitionKey, rowKey) {
+      const row = rows.get(rowKey);
+      if (row?.partitionKey !== partitionKey) throw Object.assign(new Error('Not found'), { statusCode: 404 });
+      return { ...row };
+    },
+    async *listEntities() {
+      for (const row of rows.values()) yield { ...row };
+    },
+    async upsertEntity(entity) {
+      assert.equal(supportsCas, false, 'CAS writes must use createEntity or updateEntity');
+      save(entity);
+    },
+    ...(supportsCas ? {
+      async createEntity(entity) {
+        assert.equal(rows.has(entity.rowKey), false);
+        save(entity);
+      },
+      async updateEntity(entity, mode, { etag }) {
+        assert.equal(etag, rows.get(entity.rowKey).etag);
+        save(entity);
+      },
+    } : {}),
+  };
+  return Object.assign(Object.create(storeModule.AzureStorageStore.prototype), {
+    hostsTable,
+    _initialized: true,
+    getAgentNode: async () => null,
+    listAgentNodes: async () => [],
+    listPendingTurns: async () => [],
+    listSessionsForMember: async () => [],
+    cleanupQueueOutboxBlobs: async () => {},
+  });
+}
+
+for (const [supportsCas, adapterType] of [[true, 'copilot-cli'], [false, 'dsh']]) {
+  test(`Azure ${supportsCas ? 'CAS' : 'non-CAS'} heartbeat round trip negotiates unified premerge (${adapterType})`, async (t) => {
+    const store = makeAzureHostStore(supportsCas);
+    const previousTokens = process.env.HUB_HOST_TOKENS_JSON;
+    process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ worker: 'test-worker-token', legacy: 'test-legacy-token' });
+    storeModule.resetStoreForTest(store);
+    t.after(() => {
+      storeModule.resetStoreForTest();
+      if (previousTokens === undefined) delete process.env.HUB_HOST_TOKENS_JSON;
+      else process.env.HUB_HOST_TOKENS_JSON = previousTokens;
+    });
+    const heartbeat = async (hostId, body = {}) => {
+      const response = await hosts.handleHostHeartbeat({
+        headers: new Map([['x-hub-host-id', hostId], ['authorization', `Bearer test-${hostId}-token`]]),
+        json: async () => ({ adapterType, ...body }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.jsonBody.automation, undefined);
+    };
+    const negotiate = (...records) => workOrders.negotiateVerificationStrategy({
+      isSuperMasterWorkOrder: true,
+      taskType: 'implementation',
+      executionMode: 'autopilot',
+      targetHosts: records.map((record) => hosts.mergeAgentWithHeartbeat(null, record, Date.now())),
+    });
+    const capabilities = { unifiedPremerge: true, unifiedPremergeContractVersion: 1 };
+    const workspaceTree = Array.from({ length: 20 }, (_, i) => ({
+      workspaceId: `ws-${i}`,
+      sessions: Array.from({ length: 20 }, (_, j) => ({
+        sessionId: `s-${j}`,
+        title: 'x'.repeat(80),
+      })),
+    }));
+    assert.ok(JSON.stringify(workspaceTree).length > storeModule.MAX_HOST_PAYLOAD_CHARS);
+    await heartbeat('worker', { workspaceTree, capabilities: { ...capabilities, unknown: 'discard' } });
+    const [listed] = await store.listHosts();
+    assert.equal(negotiate(listed), 'hub_unified_premerge');
+    const saved = await store.getHost('worker');
+    assert.deepEqual(saved, listed);
+    assert.deepEqual(saved.capabilities, capabilities);
+    assert.ok(JSON.stringify(saved).length <= storeModule.MAX_HOST_PAYLOAD_CHARS);
+    assert.ok(saved.workspaceTree[0].sessions.length < workspaceTree[0].sessions.length);
+
+    await heartbeat('worker');
+    assert.deepEqual((await store.getHost('worker')).capabilities, capabilities);
+    await heartbeat('legacy');
+    const legacy = await store.getHost('legacy');
+    assert.equal(Object.hasOwn(legacy, 'capabilities'), false);
+    assert.equal(negotiate(legacy), 'legacy_dual');
+    assert.equal(negotiate(saved, legacy), 'legacy_dual');
+
+    const fullUpdate = {
+      hostId: 'worker', workspaceTree: [], mcpServers: [], scheduledTasks: [],
+      azureAuth: null, githubAuth: null, controlPlane: null,
+    };
+    await store.upsertHost(fullUpdate);
+    assert.deepEqual((await store.getHost('worker')).capabilities, capabilities);
+    await store.upsertHost({
+      ...fullUpdate,
+      capabilities: { unifiedPremerge: false, unifiedPremergeContractVersion: 1.5, unknown: 'discard' },
+    });
+    const disabled = await store.getHost('worker');
+    assert.deepEqual(disabled.capabilities, { unifiedPremerge: false });
+    assert.equal(negotiate(disabled), 'legacy_dual');
+  });
+}
 
 test('Stage-1 precheck for hub_unified_premerge enforces exact-SHA PR CI fail-closed and preserves in_flight', () => {
   const passing = verifier.runStage1DeterministicPrecheck(makeUnifiedOrder(), {
