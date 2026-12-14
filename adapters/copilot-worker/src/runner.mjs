@@ -1909,7 +1909,10 @@ export function createCopilotRunner({
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
           if (!ev?.agentId && !ev?.checkpoint) {
-            if (askLifecycle && enteredSendAndWait && evType === 'assistant.turn_start') askTurnStarted = true;
+            if (askLifecycle && enteredSendAndWait && evType === 'assistant.turn_start' && !askTurnStarted) {
+              askTurnStarted = true;
+              askLifecycle.started?.();
+            }
             if (askTurnStarted && evType === 'session.idle' && evData.aborted === true) {
               askLifecycle.terminal('cancelled');
               confirmAskAbort();

@@ -50,7 +50,8 @@ const {
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
-const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue } = require('../lib/superMasterSourceAttempt');
+const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed,
+  TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
 const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
 const { scanSuperMasterProactive } = require('../lib/superMasterProactive');
 const {
@@ -1121,27 +1122,35 @@ async function waitForSuperMasterTarget(store, runId, target, signal) {
 }
 
 function settleSuperMasterRun(run) {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   const deadline = Date.parse(run.deadlineAt || '') || Date.parse(run.createdAt) + (run.overallTimeoutMs || 25000);
-  const expired = Date.now() >= deadline;
+  const expired = nowMs >= deadline;
   const results = run.results.map((r) => {
     if (r.status !== 'pending' || !expired) return r;
     const { pendingReply: _pendingReply, ...target } = r;
-    return { ...target, status: 'timeout', error: 'Super Master overall query deadline exceeded.', checkedAt: now };
+    return { ...target, status: 'timeout', error: 'Super Master overall query deadline exceeded.', checkedAt: now,
+      ...(run.askWaitMode && r.pendingReply && r.stages?.reply === 'received'
+        ? { stages: { ...r.stages, reply: 'storage_deadline' } } : {}) };
   });
   const pending = results.some((r) => r.status === 'pending');
+  const status = pending ? 'running' : results.every((r) => r.status === 'ok') ? 'completed' : 'partial';
+  if (status === run.status && (pending || run.completedAt) && results.every((r, i) => r === run.results[i])) return run;
   return {
     ...run,
     results,
-    status: pending ? 'running' : results.every((r) => r.status === 'ok') ? 'completed' : 'partial',
+    status,
     completedAt: pending ? '' : run.completedAt || now,
   };
 }
 
 function collaborationCardText(summary) {
-  return summary.unavailableCount > 0
-    ? `Super Master 已向 ${summary.checkedCount} 个来源发起只读核查（${summary.okCount} 个返回，${summary.unavailableCount} 个未返回结果）。`
-    : `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`;
+  if (summary.status === 'completed') return `Super Master 已完成 ${summary.checkedCount} 个来源的只读核查。`;
+  const counts = [['ok', '已返回'], ['pending', '待回执'], ['timeout', '等待超时'], ['offline', '离线'],
+    ['mcp_unavailable', 'MCP 不可用'], ['forbidden', '无权访问'], ['failed', '失败']]
+    .filter(([status]) => summary.statusCounts[status] > 0)
+    .map(([status, label]) => `${label} ${summary.statusCounts[status]} 个`);
+  return `Super Master 只读核查：${counts.join('，')}。`;
 }
 
 async function publishSuperMasterRun(store, run, { createCard = true, context = console } = {}) {
@@ -1172,6 +1181,8 @@ async function publishSuperMasterRun(store, run, { createCard = true, context = 
     }), deadline),
   ]);
   const warnings = notifications.flatMap((outcome, i) => {
+    if (run.askWaitMode) return outcome.status === 'rejected' || (i === 1 && !outcome.value?.sent)
+      ? [i === 0 ? 'card_delivery_unconfirmed' : 'live_update_unconfirmed'] : [];
     if (outcome.status === 'rejected') return [`${i === 0 ? 'card' : 'live_update'}: ${outcome.reason.message || outcome.reason}`];
     if (i === 1 && !outcome.value?.sent) return [`live_update: ${outcome.value?.reason || outcome.value?.error || 'delivery failed'}`];
     return [];
@@ -1203,12 +1214,20 @@ async function handleSuperMasterAsk(request, context = console) {
 
   const member = auth.member;
   const smSession = auth.superMasterSession;
+  const waitMode = smSession.sessionRole !== VERIFIER_ROLE ? validated.waitMode : undefined;
+  if (waitMode && smSession.memberId !== member.memberId) {
+    return { status: 403, jsonBody: { code: 'ASK_RUN_SCOPE_MISMATCH', error: 'Forbidden' } };
+  }
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
   const readonlyFailures = await loadReadonlyCapabilityFailures(store, member.memberId);
 
-  const runId = `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const scopeIdentity = [member.memberId, smSession.sessionId, validated.question, validated.requiredMcp];
+  const runId = waitMode
+    ? `smr_${hashSourceValue(JSON.stringify([...scopeIdentity, auth.sourceMessageId,
+      [...validated.targets].sort(), validated.projectRepo, validated.workspaceId])).slice(0, 60)}`
+    : `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const results = [];
   const toDispatch = [];
   let forbiddenCount = 0;
@@ -1316,6 +1335,11 @@ async function handleSuperMasterAsk(request, context = console) {
     const attempt = smSession.sessionRole !== VERIFIER_ROLE
       ? createSourceAttempt(target, matchedWorkspace, hbMap.get(targetHostId)?.askRuntimeId, validated.requiredMcp)
       : null;
+    if (waitMode === 'background' && !attempt) {
+      results.at(-1).status = 'failed';
+      results.at(-1).preflightFailure = 'background_unsupported';
+      continue;
+    }
     toDispatch.push(attempt ? { ...target, attempt } : target);
   }
 
@@ -1349,6 +1373,7 @@ async function handleSuperMasterAsk(request, context = console) {
       requiredMcp: validated.requiredMcp,
       timeoutMs: validated.timeoutMs,
       deadlineAt,
+      ...(waitMode ? { boundedAsk: true } : {}),
       reasoningEffort: resolvedAskEffort,
       ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
       ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
@@ -1374,7 +1399,7 @@ async function handleSuperMasterAsk(request, context = console) {
   }));
   const sourceAttempts = toDispatch.flatMap((target) => target.attempt ? [target.attempt] : []);
 
-  const runRecord = await store.saveSuperMasterRun({
+  const record = {
     runId,
     superMasterSessionId: smSession.sessionId,
     sourceMessageId: auth.sourceMessageId,
@@ -1389,39 +1414,73 @@ async function handleSuperMasterAsk(request, context = console) {
     allowWrite: false,
     targets: validated.targets,
     status: toDispatch.length > 0 ? 'running' : 'partial',
-    results,
+    results: waitMode ? results.map((r) => r.status === 'pending' ? r : { ...r, stages: { dispatch: 'not_sent' } }) : results,
     ...(sourceAttempts.length ? { sourceAttempts } : {}),
     createdAt: nowIso,
     completedAt: toDispatch.length > 0 ? '' : nowIso,
     deadlineAt,
+    ...(waitMode ? { askWaitMode: waitMode, askStartedAt: startedAt } : {}),
     ...(validated.async ? {
       async: true,
       overallTimeoutMs: validated.overallTimeoutMs,
     } : {}),
-  });
+  };
+  let runRecord;
+  if (waitMode) {
+    const scopes = toDispatch.map((target) => ({
+      hostId: target.hostId,
+      key: `scope_${hashSourceValue(JSON.stringify([...scopeIdentity, target.hostId, target.workspaceId || '']))}`,
+    }));
+    const reserved = await store.reserveSuperMasterAsk(record, scopes);
+    if (reserved.blocked) {
+      return { status: 409, jsonBody: { code: 'ASK_SCOPE_UNRESOLVED',
+        relatedRunIds: reserved.blocked, error: '已有相同来源的只读核查尚未确认结束，请回查原批次。' } };
+    }
+    if (reserved.existing) {
+      if (forbiddenCount > 0) return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: '无权回查原批次。' } };
+      const existing = settleSuperMasterRun(reserved.existing);
+      return { status: 200, headers: { 'Cache-Control': 'no-store' },
+        jsonBody: { ok: true, runId, pending: existing.status === 'running', run: buildCollabRunSummary(existing) } };
+    }
+    runRecord = reserved.created;
+  } else {
+    runRecord = await store.saveSuperMasterRun(record);
+  }
 
   if (validated.async) {
     const dispatchDeadline = Math.min(deadline, Date.now() + 3000);
     const dispatched = await Promise.all(toDispatch.map(async (target) => {
+      const stage = (dispatch) => ({ dispatch, dispatchMs: askElapsed(runRecord) });
+      const notSent = () => ({ hostId: target.hostId, status: 'failed', stages: stage('not_sent') });
+      if (waitMode && Date.now() >= dispatchDeadline) return notSent();
       try {
         const delivery = await withAskDeadline((signal) => sendToGroup({
           group: hostGroup(target.hostId),
           fetchImpl: (url, options) => fetch(url, { ...options, signal }),
           message: dispatches.get(target.hostId),
         }), dispatchDeadline);
+        if (waitMode && delivery?.reason === 'pubsub_not_configured') return notSent();
         if (!delivery?.sent) throw new Error(`Target delivery failed: ${delivery?.error || delivery?.reason || delivery?.status || 'empty transport response'}`);
-        return null;
+        return waitMode ? { hostId: target.hostId, stages: stage('sent') } : null;
       } catch (error) {
+        if (waitMode) return { hostId: target.hostId, stages: stage('unconfirmed') };
         return normalizeSuperMasterAskResult({
           status: 'failed', error: `Target delivery failed: ${error.message || error}`, checkedAt: new Date().toISOString(),
         }, target);
       }
     }));
     const failures = new Map(dispatched.filter(Boolean).map((r) => [r.hostId, r]));
-    const latest = await store.mutateSuperMasterRun(runId, (run) => settleSuperMasterRun({
-      ...run,
-      results: run.results.map((r) => r.status === 'pending' ? failures.get(r.hostId) || r : r),
-    }));
+    const latest = toDispatch.length === 0 ? settleSuperMasterRun(runRecord)
+      : await store.mutateSuperMasterRun(runId, (run) => settleSuperMasterRun({
+        ...run,
+        results: run.results.map((r) => {
+          const outcome = failures.get(r.hostId);
+          if (!outcome) return r;
+          if (waitMode) return { ...r, ...(r.status === 'pending' && outcome.status ? { status: outcome.status } : {}),
+            stages: { ...r.stages, ...outcome.stages } };
+          return r.status === 'pending' ? outcome : r;
+        }),
+      }));
     const pending = latest.status === 'running';
     const warnings = pending ? [] : await publishSuperMasterRun(store, latest, { context });
     return {
@@ -1581,7 +1640,7 @@ async function handleSuperMasterRunReply(request) {
   if (idx < 0) {
     return { status: 403, jsonBody: { error: '该宿主机不在本次 Super Master 询问目标列表中。' } };
   }
-  if (body.kind === 'attempt.claim' || body.kind === 'attempt.terminal') {
+  if (['attempt.claim', 'attempt.started', 'attempt.terminal'].includes(body.kind)) {
     return recordSourceAttemptEvent(store, runId, hostId, body,
       (latest, attempt) => authorizeSourceClaim(store, latest, attempt));
   }
@@ -1591,6 +1650,13 @@ async function handleSuperMasterRunReply(request) {
   if (!acceptsSourceReply(run, hostId, body.attempt)) {
     return { status: 409, jsonBody: { code: 'ASK_ATTEMPT_CONFLICT', error: 'Reply is not bound to the claimed source attempt.' } };
   }
+  if (run.askWaitMode) {
+    const member = findMemberById(run.memberId);
+    const [session, node] = await Promise.all([store.getSession(run.superMasterSessionId), store.getAgentNode(hostId)]);
+    if (!session?.isSuperMaster || session.memberId !== member?.memberId || !canMemberAccessAgentNode(member, hostId, node)) {
+      return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    }
+  }
 
   const receiptId = crypto.randomUUID();
   const receipt = { ...normalizeSuperMasterAskResult({
@@ -1599,7 +1665,7 @@ async function handleSuperMasterRunReply(request) {
     checkedAt: body.checkedAt || new Date().toISOString(),
   }, existingResults[idx]), receiptId };
   const acceptsReceipt = (latest) => acceptsSourceReply(latest, hostId, body.attempt, receipt.status);
-  const deadlineBound = Boolean(body.attempt) || body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
+  const deadlineBound = Boolean(run.askWaitMode || body.attempt) || body.deadlineBound === true || (receipt.status !== 'ok' && Boolean(run.deadlineAt));
   const replyExpired = (latest) => {
     const deadline = Date.parse(latest?.deadlineAt || '');
     return !Number.isFinite(deadline) || deadline <= Date.now();
@@ -1615,9 +1681,18 @@ async function handleSuperMasterRunReply(request) {
   const ownsReservation = (r) => isPendingTarget(r) && r.pendingReply?.id === receiptId;
   if (deadlineBound) {
     const reserved = await store.mutateSuperMasterRun(runId, (latest) => {
-      if (replyExpired(latest) || !acceptsReceipt(latest) || !latest.results.some((r) => isPendingTarget(r) && !r.pendingReply)) return null;
+      if (replyExpired(latest)) {
+        if (!latest.askWaitMode || !body.attempt || !acceptsSourceReply(latest, hostId, body.attempt)
+          || Date.now() >= Date.parse(latest.deadlineAt) + TERMINAL_WINDOW_MS
+          || !latest.results.some((r) => isTarget(r) && !r.receiptId && r.stages?.firstReplyMs === undefined)) return null;
+        return { ...latest, results: latest.results.map((r) => !isTarget(r) ? r
+          : { ...r, stages: { ...r.stages, firstReplyMs: askElapsed(latest), reply: 'late' } }) };
+      }
+      if (!acceptsReceipt(latest) || !latest.results.some((r) => isPendingTarget(r) && !r.pendingReply)) return null;
       return { ...latest, results: latest.results.map((r) => isPendingTarget(r)
-        ? { ...r, pendingReply: { id: receiptId } } : r) };
+        ? { ...r, pendingReply: { id: receiptId },
+          ...(latest.askWaitMode ? { stages: { ...r.stages, firstReplyMs: r.stages?.firstReplyMs ?? askElapsed(latest),
+            reply: 'received' } } : {}) } : r) };
     });
     if (replyExpired(reserved) || !reserved.results.some(ownsReservation)) return conflict(reserved);
     // The target stays pending until the answer payload is acknowledged by storage.
@@ -1662,6 +1737,7 @@ async function handleSuperMasterRunReply(request) {
 
   notifyRunWaiters(runId);
   const warnings = (run.async || run.completedAt) && run.superMasterSessionId
+    && (!run.askWaitMode || updated.status !== 'running')
     ? await publishSuperMasterRun(store, updated, { createCard: updated.status !== 'running' })
     : [];
 
@@ -1683,6 +1759,11 @@ async function handleSuperMasterRunGet(request) {
 
   const run = await store.getSuperMasterRun(runId);
   if (!run) return { status: 404, jsonBody: { error: 'Run not found' } };
+  const url = new URL(request.url || 'http://localhost/', 'http://localhost');
+  const scope = url.searchParams.get('superMasterSessionId');
+  if (scope !== null && scope !== run.superMasterSessionId) {
+    return { status: 403, jsonBody: { code: 'ASK_RUN_SCOPE_MISMATCH', error: 'Forbidden' } };
+  }
   if (!member) {
     const caller = await resolveSuperMasterCaller(request, store, {
       body: { superMasterSessionId: run.superMasterSessionId, sourceMessageId: run.sourceMessageId },
@@ -1691,18 +1772,33 @@ async function handleSuperMasterRunGet(request) {
     if (!caller.ok) return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
     member = caller.member;
   }
-  if (run.memberId !== member.memberId && member.role !== 'owner') {
+  if (run.memberId !== member.memberId && (scope !== null || run.askWaitMode || member.role !== 'owner')) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
-  const latest = await store.mutateSuperMasterRun(runId, (current) => settleSuperMasterRun(current));
+  if (scope !== null || run.askWaitMode) {
+    const [session, ...checked] = await Promise.all([
+      store.getSession(run.superMasterSessionId),
+      ...run.results.filter((r) => r.status !== 'forbidden')
+        .map(async (r) => canMemberAccessAgentNode(member, r.hostId, await store.getAgentNode(r.hostId))),
+    ]);
+    if (!session?.isSuperMaster || (run.askWaitMode && session.memberId !== member.memberId) || checked.includes(false)) {
+      return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    }
+  }
+  const settled = settleSuperMasterRun(run);
+  const latest = settled === run ? run : await store.mutateSuperMasterRun(runId, (current) => {
+    const next = settleSuperMasterRun(current);
+    return next === current ? null : next;
+  });
   const pending = latest.results.some((r) => r.status === 'pending');
-  const warnings = !pending && latest.superMasterSessionId
+  const warnings = !pending && latest.superMasterSessionId && (!run.askWaitMode || settled !== run)
     ? await publishSuperMasterRun(store, latest)
     : [];
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { ok: true, pending, run: buildCollabRunSummary(latest), ...(warnings.length ? { warnings } : {}) },
+    jsonBody: { ok: true, pending, ...(scope === null ? {} : { receiptScopeVerified: true }),
+      run: buildCollabRunSummary(latest), ...(warnings.length ? { warnings } : {}) },
   };
 }
 

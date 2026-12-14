@@ -70,7 +70,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.80',
+    version = '0.2.81',
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -128,6 +128,7 @@ export class WebAgentHubBridge {
     this.machine = String(machine || os.hostname() || '').trim().slice(0, 64);
     this.startedAt = startedAt ? String(startedAt).trim().slice(0, 40) : new Date().toISOString();
     this.askRuntimeId = crypto.randomUUID();
+    this._seenBoundedAsks = new Map();
     this.workspacesMap = workspacesMap;
     this.workspacesBaseRoot = workspacesBaseRoot;
     this.managedReposRoot = managedReposRoot ? path.resolve(managedReposRoot) : defaultManagedReposRoot();
@@ -2576,19 +2577,33 @@ export class WebAgentHubBridge {
     sourceDomain = '',
     targetDomain = '',
     timeoutMs = 75000,
+    waitMode = 'fast',
+    receiptRunId = '',
   } = {}) {
+    const sessionId = String(superMasterSessionId || '').trim();
+    if (receiptRunId) {
+      const query = new URLSearchParams({ superMasterSessionId: sessionId });
+      const res = await this._hubApiRequest('GET',
+        `/api/super-master/runs/${encodeURIComponent(receiptRunId)}?${query}`, null, { timeoutMs: 5000 });
+      if (res.ok && res.data?.receiptScopeVerified !== true) {
+        return { ok: false, code: 'ASK_RECEIPT_SCOPE_UNCONFIRMED', error: '服务端未确认原批次属于当前会话。' };
+      }
+      return { ...res.data, ok: res.ok && res.data?.ok !== false, httpStatus: res.httpStatus,
+        ...(res.error ? { error: res.error } : {}), ...(res.code ? { code: res.code } : {}) };
+    }
     const overallTimeoutMs = Number.isFinite(Number(timeoutMs))
       ? Math.min(120000, Math.max(5000, Number(timeoutMs)))
       : 75000;
-    const deadline = Date.now() + overallTimeoutMs + 5000;
+    const deadline = Date.now() + Math.min(overallTimeoutMs, waitMode === 'background' ? 5000 : 25000);
     const body = {
-      superMasterSessionId: String(superMasterSessionId || '').trim(),
+      superMasterSessionId: sessionId,
       sourceMessageId: String(sourceMessageId || '').trim(),
       question: String(question || '').trim(),
       targets: Array.isArray(targets) ? targets : [],
       executionMode: 'readonly',
       allowWrite: false,
       async: true,
+      waitMode,
       overallTimeoutMs,
       ...(requiredMcp ? { requiredMcp: String(requiredMcp).trim() } : {}),
       ...(projectRepo ? { projectRepo: String(projectRepo).trim() } : {}),
@@ -2605,26 +2620,32 @@ export class WebAgentHubBridge {
     const runId = res.data?.runId || res.data?.run?.runId;
     const isPending = () => res.ok && res.data?.ok !== false && (res.data?.pending === true
       || ['pending', 'running'].includes(res.data?.run?.status || res.data?.status));
+    const hasHandoff = () => Number.isFinite(res.data?.run?.elapsedMs)
+      && Date.now() < Date.parse(res.data.run.deadlineAt || '')
+      && res.data.run.results?.some((r) => r.status === 'pending' && r.executionState === 'still_running');
+    const finishPending = () => {
+      const confirmed = hasHandoff();
+      const hasAnswers = res.data?.run?.results?.some((r) => r.status === 'ok');
+      return { ...res.data, runId, pending: true, httpStatus: res.httpStatus, ok: Boolean(confirmed || hasAnswers),
+        waitOutcome: confirmed ? 'handoff_confirmed' : 'foreground_timeout',
+        ...(!confirmed && !hasAnswers ? { code: 'ASK_AGENTS_WAIT_UNCONFIRMED' } : {}) };
+    };
     while (isPending()) {
       if (!runId) {
         res = { ...res, ok: false, code: 'ASK_AGENTS_INVALID_RUN', error: 'Pending ask response is missing runId.' };
         break;
       }
+      if (waitMode === 'background' && hasHandoff()) return finishPending();
       const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        res = {
-          ...res, ok: false, code: 'ASK_AGENTS_TIMEOUT',
-          data: { ...res.data, pending: false },
-          error: `Agent query exceeded the ${overallTimeoutMs + 5000}ms local deadline.`,
-        };
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(1000, remaining)));
+      if (remaining <= 0) return finishPending();
+      const cadence = res.data?.run?.elapsedMs === undefined ? 1000 : 2000;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(cadence, remaining)));
       if (Date.now() >= deadline) continue;
       const poll = await this._hubApiRequest(
         'GET', `/api/super-master/runs/${encodeURIComponent(runId)}`, null,
         { timeoutMs: Math.min(15000, Math.max(1, deadline - Date.now())) },
       );
+      if (poll.httpStatus === 0 && Date.now() >= deadline) return finishPending();
       res = {
         ...poll,
         data: poll.ok ? { ...poll.data, runId } : { ...res.data, ...poll.data },
@@ -2632,7 +2653,7 @@ export class WebAgentHubBridge {
     }
     return {
       ...(res.data && typeof res.data === 'object' ? res.data : {}),
-      ok: res.ok && res.data?.ok !== false,
+      ok: res.ok && res.data?.ok !== false && !(Number.isFinite(res.data?.run?.elapsedMs) && res.data.run.okCount === 0),
       httpStatus: res.httpStatus,
       ...(res.error ? { error: res.error } : {}),
       ...(res.code ? { code: res.code } : {}),
@@ -2664,7 +2685,7 @@ export class WebAgentHubBridge {
       },
       {
         name: 'ask_agents',
-        description: '并行向 1~N 个在线且通过 ACL 校验的 Agent 发起只读询问（不改代码、发邮件或新建定时任务），自动收回带来源与时间戳的原始回执，并显式标出离线/未登录/超时来源。支持通过 projectRepo / workspaceId 路由到目标项目工作区，并支持内置只读 github-mcp-server 查询私有仓库。',
+        description: '发起有界只读询问，或用同会话 receiptRunId 回查已有批次（不重新派发）。前台等待最多 25 秒；后台接续必须有来源提交执行的证据。支持 projectRepo / workspaceId 与只读 MCP。',
         parameters: {
           type: 'object',
           properties: {
@@ -2679,13 +2700,18 @@ export class WebAgentHubBridge {
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID（当同一节点存在多个匹配仓库的工作区时用于消歧）' },
             reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: '可选：目标查询推理深度，默认 low' },
             purpose: { type: 'string', description: '可选：本次查询目的简述' },
-            timeoutMs: { type: 'number', minimum: 5000, maximum: 120000, default: 75000, description: '可选：等待回执超时毫秒数，默认 75000，最高 120000' },
+            timeoutMs: { type: 'number', minimum: 5000, maximum: 120000, default: 75000, description: '可选：执行截止毫秒数，不延长前台等待' },
+            waitMode: { type: 'string', enum: ['fast', 'background'], description: '多步骤只读查证用 background，并指定目标工作区；否则用 fast' },
+            receiptRunId: { type: 'string', description: '仅回查原批次；使用时不传新问题或目标' },
           },
-          required: ['targets', 'question'],
           additionalProperties: false,
         },
         execute: async (args = {}) => {
           const list = Array.isArray(args.targets) ? args.targets : [];
+          if (args.receiptRunId) {
+            if (list.length || args.question) return { ok: false, code: 'ASK_RECEIPT_ONLY', error: '回查时不能发起新询问。' };
+            return this.askAgents({ superMasterSessionId: smSid, receiptRunId: args.receiptRunId });
+          }
           notify(`正在并行只读询问 ${list.length} 个 Agent（${list.join(', ')}）…`);
           const res = await this.askAgents({
             superMasterSessionId: smSid,
@@ -2698,6 +2724,7 @@ export class WebAgentHubBridge {
             reasoningEffort: args.reasoningEffort || '',
             purpose: args.purpose || '',
             timeoutMs: args.timeoutMs,
+            waitMode: args.waitMode,
           });
           trackDelegated((res && res.run && res.run.reasoningEffort) || args.reasoningEffort || 'low');
           return res;
@@ -3126,6 +3153,18 @@ export class WebAgentHubBridge {
       || attempt.workspaceId !== requestedWorkspaceId || attempt.repo !== requestedProjectRepo.toLowerCase()
       || attempt.requiredMcp !== requiredMcp || attempt.toolScope !== 'adapter-readonly-v1'
       || !requestedWorkspaceId || !requestedWorkspacePath || attempt.pathHash !== digest(requestedWorkspacePath))) return;
+    if (!attempt && payload.boundedAsk === true) {
+      const expires = Date.parse(payload.deadlineAt);
+      const now = Date.now();
+      if (env.hostId !== this.hostId || !(expires > now && expires - now <= 120000)) return;
+      for (const [seen, until] of this._seenBoundedAsks) if (until <= now) this._seenBoundedAsks.delete(seen);
+      if (this._seenBoundedAsks.has(runId)) return;
+      if (this._seenBoundedAsks.size >= 256) {
+        this.logger.warn('[web-agent-hub] Bounded ask replay guard is full; request not started.');
+        return;
+      }
+      this._seenBoundedAsks.set(runId, expires);
+    }
     const replyPath = `/api/super-master/runs/${encodeURIComponent(runId)}/reply`;
     const hasWorkspaceRequest = Boolean(requestedWorkspaceId || requestedWorkspacePath || requestedProjectRepo);
     let workspaceDir = '';
@@ -3272,6 +3311,7 @@ export class WebAgentHubBridge {
     let answerText = '';
     let witness;
     let submitted = false;
+    let startReported = false;
     let outcome = '';
     try {
       if (isExpired()) return;
@@ -3309,6 +3349,14 @@ export class WebAgentHubBridge {
         ...(witness ? {
           askLifecycle: {
             submitted: () => { submitted = true; },
+            started: () => {
+              if (!submitted || startReported || payload.boundedAsk !== true || isExpired()) return;
+              startReported = true;
+              this._hubApiRequest('POST', replyPath, { kind: 'attempt.started', attempt: witness }, { timeoutMs: 2000 })
+                .then((report) => {
+                  if (!report.ok && report.httpStatus !== 409) this.logger.warn('[web-agent-hub] Super Master source start not confirmed by Hub.');
+                }, () => this.logger.warn('[web-agent-hub] Super Master source start not confirmed by Hub.'));
+            },
             terminal: (value) => { if (submitted && !outcome) outcome = value; },
           },
         } : {}),

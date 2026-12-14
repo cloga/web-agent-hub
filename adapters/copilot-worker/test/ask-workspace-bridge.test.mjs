@@ -39,6 +39,8 @@ test('negotiated source runs require a durable claim and report only attested ou
       runTurn: async ({ askLifecycle }) => {
         executed++;
         askLifecycle.submitted();
+        askLifecycle.started();
+        askLifecycle.started();
         if (outcome) askLifecycle.terminal(outcome);
         throw new Error('Untrusted diagnostic text');
       },
@@ -46,7 +48,7 @@ test('negotiated source runs require a durable claim and report only attested ou
   });
   const env = {
     hostId: 'target', payload: {
-      runId: 'run', question: 'Synthetic question', projectRepo: 'sample/example',
+      runId: 'run', question: 'Synthetic question', projectRepo: 'sample/example', boundedAsk: true,
       workspaceId: 'ws', workspacePath: dir, requiredMcp: '', timeoutMs: 2000,
       attempt: { hostId: 'target', runtimeId, pathHash, id: randomUUID(), workspaceId: 'ws',
         repo: 'sample/example', toolScope: 'adapter-readonly-v1', requiredMcp: '' },
@@ -54,6 +56,10 @@ test('negotiated source runs require a durable claim and report only attested ou
   };
   await Promise.all([bridge._handleSuperMasterAsk(env), bridge._handleSuperMasterAsk(env)]);
   assert.equal(executed, 1);
+  const starts = messages.filter((m) => m.kind === 'attempt.started');
+  assert.equal(starts.length, 1);
+  assert.deepEqual(Object.keys(starts[0]).sort(), ['attempt', 'kind']);
+  assert.equal(starts[0].attempt.claimId, claimId);
   const proofs = messages.filter((m) => m.kind === 'attempt.terminal');
   assert.equal(proofs.length, 2, 'retry evidence transport, not execution');
   assert.deepEqual(proofs[0], proofs[1]);

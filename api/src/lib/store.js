@@ -9,6 +9,7 @@ const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig } =
 const githubOperations = require('./githubOperations');
 const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
+const { askElapsed } = require('./superMasterSourceAttempt');
 
 function omitLegacyHostLimits({ maxRecommendedConcurrency, maxConcurrency, maxConcurrentTurns, loadState, ...host }) {
   return host;
@@ -410,7 +411,10 @@ function materializeAskReplies(run, committedAt) {
   const results = run.results.map((r) => {
     if (!r.pendingReply?.promote) return r;
     const { pendingReply, ...target } = r;
-    return accepted ? pendingReply.receipt : target;
+    if (!run.askWaitMode) return accepted ? pendingReply.receipt : target;
+    const stages = { ...target.stages, reply: accepted ? 'stored' : 'storage_deadline' };
+    if (accepted) stages.storedMs = askElapsed(run, committed);
+    return accepted ? { ...pendingReply.receipt, stages } : { ...target, stages };
   });
   if (!run.async || results.some((r) => r.status === 'pending')) return { ...run, results };
   return {
@@ -418,6 +422,15 @@ function materializeAskReplies(run, committedAt) {
     status: results.every((r) => r.status === 'ok') ? 'completed' : 'partial',
     completedAt: run.completedAt || committedAt,
   };
+}
+
+function sourceScopeCanAdvance(run, hostId, next) {
+  if (!run || run.sourceMessageId === next.sourceMessageId) return false;
+  const source = run.results.find((r) => r.hostId === hostId);
+  return Boolean(source && (source.stages?.dispatch === 'not_sent'
+    || source.status === 'ok'
+    || ((source.status !== 'pending' || Date.now() >= Date.parse(run.deadlineAt))
+      && run.sourceAttempts?.some((a) => a.hostId === hostId && a.terminal))));
 }
 
 function serializeSuperMasterRunEntity(record) {
@@ -683,6 +696,7 @@ class MemoryStore {
     this._workOrderVersions = new Map();
     this.bulkResolveRequests = new Map();
     this.superMasterRuns = new Map();
+    this.superMasterAskScopes = new Map();
     this.superMasterPolicies = new Map();
     this.superMasterMemory = new Map();
     this.azureConfigs = new Map();
@@ -1057,6 +1071,22 @@ class MemoryStore {
     const id = sanitizeId(runId);
     const rec = this.superMasterRuns.get(id);
     return rec ? materializeAskReplies(JSON.parse(JSON.stringify(rec)), rec.updatedAt) : null;
+  }
+
+  async reserveSuperMasterAsk(run, scopes) {
+    const existing = this.superMasterRuns.get(run.runId);
+    if (existing) return { existing: structuredClone(materializeAskReplies(existing, existing.updatedAt)) };
+    const blocked = [];
+    for (const { key, hostId } of scopes) {
+      const pointer = this.superMasterAskScopes.get(key);
+      if (!pointer) continue;
+      const previous = this.superMasterRuns.get(pointer);
+      const current = previous && materializeAskReplies(previous, previous.updatedAt);
+      if (!sourceScopeCanAdvance(current, hostId, run)) blocked.push(pointer);
+    }
+    if (blocked.length) return { blocked: [...new Set(blocked)] };
+    for (const { key } of scopes) this.superMasterAskScopes.set(key, run.runId);
+    return { created: await this.saveSuperMasterRun(run) };
   }
 
   async mutateSuperMasterRun(runId, mutator, { maxRetries = SUPER_MASTER_RUN_CAS_ATTEMPTS } = {}) {
@@ -2541,6 +2571,50 @@ class AzureStorageStore {
     return record;
   }
 
+  async reserveSuperMasterAsk(run, scopes) {
+    await this._ensureInit();
+    const partitionKey = 'smr';
+    const get = async (id) => {
+      try {
+        return await this.sessionsTable.getEntity(partitionKey, id);
+      } catch (error) {
+        if (error.statusCode === 404) return null;
+        throw error;
+      }
+    };
+    const readRun = (entity) => entity && materializeAskReplies(JSON.parse(entity.payloadJson), entity.timestamp);
+    for (let i = 0; i < SUPER_MASTER_RUN_CAS_ATTEMPTS; i++) {
+      const existing = readRun(await get(run.runId));
+      if (existing) return { existing };
+      const pointers = await Promise.all(scopes.map(({ key }) => get(key)));
+      const previous = new Map(await Promise.all([...new Set(pointers.filter(Boolean).map((p) => p.runId))]
+        .map(async (id) => [id, readRun(await get(id))])));
+      const blocked = scopes.flatMap(({ hostId }, index) => {
+        const pointer = pointers[index];
+        return pointer && !sourceScopeCanAdvance(previous.get(pointer.runId), hostId, run) ? [pointer.runId] : [];
+      });
+      if (blocked.length) {
+        const concurrentReplay = readRun(await get(run.runId));
+        return concurrentReplay ? { existing: concurrentReplay } : { blocked: [...new Set(blocked)] };
+      }
+      const record = { ...run, updatedAt: new Date().toISOString() };
+      const actions = scopes.map(({ key }, index) => {
+        const pointer = pointers[index];
+        if (pointer && (!pointer.etag || pointer.etag === '*')) throw new Error('Ask scope requires a storage ETag.');
+        const entity = { partitionKey, rowKey: key, runId: run.runId };
+        return pointer ? ['update', entity, 'Replace', { etag: pointer.etag }] : ['create', entity];
+      });
+      actions.push(['create', serializeSuperMasterRunEntity(record)]);
+      try {
+        await this.sessionsTable.submitTransaction(actions);
+        return { created: record };
+      } catch (error) {
+        if (error.statusCode !== 409 && error.statusCode !== 412) throw error;
+      }
+    }
+    throw new Error('Concurrent ask scope reservation exceeded retries.');
+  }
+
   async getSuperMasterRun(runId) {
     await this._ensureInit();
     const id = sanitizeId(runId);
@@ -2592,6 +2666,7 @@ class AzureStorageStore {
     for await (const entity of this.sessionsTable.listEntities({
       queryOptions: { filter: "PartitionKey eq 'smr'" },
     })) {
+      if (entity.rowKey?.startsWith('scope_')) continue;
       try {
         const parsed = materializeAskReplies(JSON.parse(entity.payloadJson), entity.timestamp);
         if (sid && parsed.superMasterSessionId !== sid) continue;
@@ -3897,7 +3972,7 @@ for (const Store of [MemoryStore, AzureStorageStore]) {
               sample: update.lastError || update.error || update.reason,
             });
           }
-        } else if (result) {
+        } else if (result && !result.askWaitMode) {
           const failed = (result.results || []).filter((r) => ['error', 'failed', 'timeout', 'timed_out'].includes(r.status));
           const oldFailures = new Set((before?.results || []).map((r) => `${r.hostId}:${r.status}`));
           this._observedAskFailures ||= new Map();
@@ -3911,7 +3986,7 @@ for (const Store of [MemoryStore, AzureStorageStore]) {
             await anomalyInbox.recordAnomaly(this, {
               category: 'ask_agents_error', source: 'ask_agents', memberId: result.memberId,
               hostId: failure.hostId, sessionId: result.superMasterSessionId,
-              message: `ask_agents ${failure.status}`, sample: failure.error,
+              message: `ask_agents ${failure.status}`,
             });
           }
         }
