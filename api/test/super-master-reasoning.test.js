@@ -211,6 +211,16 @@ test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist field
   assert.equal(serialized.includes('SECRET_'), false);
 });
 
+test('reasoning summaries do not treat an unknown tool count as zero', () => {
+  const message = {
+    role: 'assistant', content: 'Done.', ts: new Date().toISOString(),
+    reasoningMeta: { effectiveEffort: 'high', durationMs: 25000 },
+  };
+  assert.equal(summarizeReasoningTelemetry([message]).overProvisionedCount, 0);
+  message.reasoningMeta.toolCalls = 0;
+  assert.equal(summarizeReasoningTelemetry([message]).overProvisionedCount, 1);
+});
+
 test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned signals and shadow disagreement', () => {
   const t0 = Date.parse('2026-12-14T00:00:00Z');
   const messages = [

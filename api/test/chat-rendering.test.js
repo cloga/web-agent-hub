@@ -226,8 +226,25 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               state.streamingTools = ['Only step', 'Next step'];
               updateLiveSingleStreamRowInPlace();
               check(messages.querySelector('.activity-trace').open, 'Reinserted trace must restore user intent');
-              handleHubEvent({ type: 'turn.state', sessionId, payload: { active: true, turnId: 'next-turn' } });
+              const started = { ordinal: 1, revision: 1, label: 'read', at: 1000, status: 'running' };
+              const settled = { ...started, revision: 2, status: 'failed', durationMs: 120 };
+              for (const step of [started, settled, started, settled]) {
+                handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'live', payload: {
+                  label: 'Tool progress', traceRevision: step.revision, totalCount: 1, traceStartedAt: 1000, step,
+                } });
+              }
               await delay(120);
+              check(messages.querySelectorAll('.activity-trace-list li').length === 1, 'Replay must show one real call');
+              check(messages.querySelector('.trace-step-text').textContent === 'read · 失败 · 120ms',
+                'The same row must retain its outcome and evidenced duration');
+              handleHubEvent({ type: 'turn.state', sessionId, payload: {
+                active: true, turnId: 'next-turn', traceRevision: 0, totalCount: 0, traceStartedAt: 2000,
+              } });
+              handleHubEvent({ type: 'turn.tool', sessionId, turnId: 'live', payload: {
+                label: 'Late tool progress', traceRevision: 2, totalCount: 1, traceStartedAt: 1000, step: settled,
+              } });
+              await delay(120);
+              check(state.sessionStreams.get(sessionId).turnId === 'next-turn', 'Old trace replay must not replace a new turn');
               check(!messages.querySelector('.activity-trace')?.open, 'New turn must not inherit previous trace intent');
             }
             state.loadingSession = true;

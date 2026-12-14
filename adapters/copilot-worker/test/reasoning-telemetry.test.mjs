@@ -91,11 +91,13 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   };
 
   const runner = {
-    async runTurn({ hubTools = [], onDelta }) {
+    async runTurn({ hubTools = [], onDelta, onTool }) {
       const askTool = hubTools.find((t) => t.name === 'ask_agents');
       const dispatchTool = hubTools.find((t) => t.name === 'dispatch_task');
       assert.ok(dispatchTool.parameters.properties.reasoningEffort, 'dispatch_task schema should expose reasoningEffort');
+      onTool('Calling ask_agents', { id: 'ask-1', phase: 'start', name: 'ask_agents' });
       await askTool.execute({ targets: ['h2'], question: '分析日志' });
+      onTool('Calling dispatch_task', { id: 'dispatch-1', phase: 'start', name: 'dispatch_task' });
       await dispatchTool.execute({
         targetHostId: 'h2',
         prompt: '修复 ACL 漏洞',
@@ -108,7 +110,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
         telemetry: {
           ttftMs: 420,
           durationMs: 1500,
-          toolCalls: 2,
+          toolCalls: 99,
           toolFailures: 0,
           requestedEffort: 'high',
           effectiveEffort: 'high',

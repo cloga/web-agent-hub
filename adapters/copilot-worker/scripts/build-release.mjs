@@ -38,6 +38,7 @@ const INCLUDE_FILES = [
   'adapters/shared/skillMetadata.mjs',
   'adapters/shared/policy.mjs',
   'adapters/shared/sleepInhibitor.mjs',
+  'adapters/shared/tool-trace.mjs',
   'adapters/shared/toolchains.mjs',
   'adapters/shared/winEnv.mjs',
 ];

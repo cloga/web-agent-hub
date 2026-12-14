@@ -772,9 +772,15 @@ export function createCordisRunner(ctx) {
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
           if (!session || session.id !== effectiveSessionId || !event) return;
           if (event.type === 'tool/call' && event.data && event.data.name) {
-            onTool(`正在调用 ${event.data.name}…`);
+            onTool(`正在调用 ${event.data.name}…`, {
+              id: event.data.callId, phase: 'start', name: event.data.name, at: event.time,
+            });
           } else if (event.type === 'tool/result') {
-            onTool('工具执行完成，正在分析结果…');
+            const message = event.data?.message;
+            const failed = message?.isError === true || Boolean(event.data?.error);
+            onTool(failed ? '工具执行失败，正在调整方案…' : '工具执行完成，正在分析结果…', {
+              id: message?.callId, phase: 'finish', at: event.time, success: failed ? false : message ? true : undefined,
+            });
             if (typeof onMcpStatus === 'function' && event.data) {
               const errText = String(event.data.error || (event.data.result && event.data.result.error) || '');
               if (errText && /\b(401|unauthorized|needs[-_ ]?auth|oauth|token\s+expired|sign[- ]?in\s+required)\b/i.test(errText)) {
