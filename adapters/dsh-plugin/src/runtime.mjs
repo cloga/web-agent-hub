@@ -757,6 +757,7 @@ export function createCordisRunner(ctx) {
         let lastReasoningHintAt = 0;
         let toolCalls = 0;
         let sentPrompt = false;
+        const nativeResponseIds = new Set();
 
         const unsubStream = ctx.on('agent/assistant-stream', ({ agent: evAgent, frame } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
@@ -773,6 +774,10 @@ export function createCordisRunner(ctx) {
 
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
           if (!session || session.id !== effectiveSessionId || !event) return;
+          if (sentPrompt && event.type === 'assistant/message' && event.data && nativeResponseIds.size < 32) {
+            const msg = event.data.message || event.data;
+            if (typeof msg.id === 'string' && extractTextBlocks(msg.content)) nativeResponseIds.add(msg.id);
+          }
           if (event.type === 'tool/call' && event.data && event.data.name) {
             if (sentPrompt && toolCalls <= 10000) toolCalls += 1;
             onTool(`正在调用 ${event.data.name}…`);
@@ -888,6 +893,7 @@ export function createCordisRunner(ctx) {
             ...(!isRoom ? {
               modelConfirmed: false,
               ...(toolCalls <= 10000 ? { telemetry: { toolCalls } } : {}),
+              nativeResponseIds: [...nativeResponseIds],
             } : {}),
           };
         } catch (error) {

@@ -1198,6 +1198,11 @@ test('runner (ACP): reports effectiveModel from ACP session response or events.j
         } else if (msg.method === 'session/new') {
           child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId, ...newResult } })}\n`);
         } else if (msg.method === 'session/prompt') {
+          for (const sessionUpdate of ['tool_call', 'tool_call', 'tool_call_update']) {
+            child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update',
+              params: { sessionId, update: { sessionUpdate, toolCallId: 'read-1', title: 'Read' } },
+            })}\n`);
+          }
           child.stdout.write(`${JSON.stringify({
             jsonrpc: '2.0',
             method: 'session/update',
@@ -1228,6 +1233,7 @@ test('runner (ACP): reports effectiveModel from ACP session response or events.j
   });
   assert.equal(res1.effectiveModel, 'gpt-5.5');
   assert.equal(res1.modelConfirmed, true);
+  assert.equal(res1.telemetry.toolCalls, 1);
 
   for (const stopReason of ['cancelled', 'aborted', 'error']) {
     const abortedRunner = createCopilotRunner({
@@ -1485,7 +1491,9 @@ test('CLI JSONL streams a fresh answer after a tool-only round', async () => {
       queueMicrotask(() => {
         for (const event of [
           { type: 'assistant.message_delta', data: { deltaContent: 'Checking.' } },
-          { type: 'tool.execution_start', data: { toolName: 'read' } },
+          { type: 'tool.execution_start', data: { toolName: 'read', toolCallId: 'read-1' } },
+          { type: 'tool.execution_start', data: { toolName: 'read', toolCallId: 'read-1' } },
+          { type: 'tool.execution_complete', data: { toolName: 'read', toolCallId: 'read-1' } },
           { type: 'assistant.message_delta', data: { deltaContent: 'Fixed.' } },
         ]) child.stdout.write(`${JSON.stringify(event)}\n`);
         child.stdout.end();
@@ -1503,6 +1511,7 @@ test('CLI JSONL streams a fresh answer after a tool-only round', async () => {
     onTool() {},
   });
   assert.equal(result.text, 'Fixed.');
+  assert.equal(result.telemetry.toolCalls, 1);
   assert.equal(preview, result.text);
 });
 

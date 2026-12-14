@@ -543,6 +543,17 @@ export function extractAcpModel(payload) {
 
 const MAX_ACTIVE_TOOLS = 128;
 
+function countToolStart(state, id) {
+  const seen = state.toolStarts ??= new Set();
+  if (seen.size <= 10000 && id) seen.add(id);
+  if (!id) state.incompleteToolCount = true;
+}
+
+function measuredToolCount(state) {
+  const count = state.toolStarts?.size ?? 0;
+  return !state.incompleteToolCount && count <= 10000 ? { toolCalls: count } : {};
+}
+
 function recordResponseSegment(state, key, model = '', nativeId = '') {
   const segments = state.responseSegments ??= new Map();
   segments.set(key, { model, nativeId });
@@ -652,6 +663,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool }
       onTool('正在深度思考…');
     }
   } else if (etype === 'tool.execution_start') {
+    countToolStart(state, getToolCallId(data) || ev.id);
     state.sawToolRound = true;
     archiveTransition();
     const rawName = String(data.toolName || data.name || '');
@@ -938,6 +950,7 @@ export function createCopilotRunner({
     // ACP `session/load` replays all prior turns via `session/update` (`agent_message_chunk`).
     // Ignore replayed chunks until `session/prompt` actually starts!
     let acceptingPromptOutput = false;
+    const toolTelemetry = {};
     let sawToolSinceLastText = false;
     let lastAcpThoughtHintAt = 0;
 
@@ -1034,6 +1047,7 @@ export function createCopilotRunner({
             onTool('正在深度思考…');
           }
         } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+          if (kind === 'tool_call') countToolStart(toolTelemetry, getToolCallId(u));
           sawToolSinceLastText = true;
           const title = sanitizeRelayText(u.title || u.kind || '工具', 120);
           const status = String(u.status || '').toLowerCase();
@@ -1177,6 +1191,7 @@ export function createCopilotRunner({
 
       return {
         text: fullText,
+        telemetry: measuredToolCount(toolTelemetry),
         ...(acpSessionId ? { externalSessionId: acpSessionId } : {}),
         ...(effectiveModel ? { effectiveModel } : {}),
       };
@@ -1316,6 +1331,7 @@ export function createCopilotRunner({
           : (eventsModel || state.observedModel || '');
         finish(null, {
           text: state.fullText,
+          telemetry: measuredToolCount(state),
           ...(cliSessionId ? { externalSessionId: cliSessionId } : {}),
           ...(effectiveModel ? { effectiveModel } : {}),
           ...(state.responseModel ? { responseModel: state.responseModel } : {}),

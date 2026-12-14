@@ -633,6 +633,9 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
           ctx.emit('session/event', { id: 'other-session' }, { type: 'tool/call', data: { name: 'ignored_tool' } });
           ctx.emit('session/event', agent.session, { type: 'tool/call', data: { name: 'read_file' } });
           ctx.emit('session/event', agent.session, { type: 'tool/result', data: { name: 'read_file' } });
+          ctx.emit('session/event', agent.session, { type: 'assistant/message', data: { message: {
+            id: 'native-fragment', content: [{ type: 'text', text: '你好世界' }],
+          } } });
           ctx.emit('agent/assistant-stream', {
             agent: { session: { id: 'other-session' } },
             frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'WRONG' } },
@@ -677,6 +680,7 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
 
   assert.equal(createdCalls.length, 1);
   assert.deepEqual(result.telemetry, { toolCalls: 1 });
+  assert.deepEqual(result.nativeResponseIds, ['native-fragment']);
   assert.equal(result.modelConfirmed, false);
   assert.equal(createdCalls[0].sessionId, toDshSessionId('s_hub_42'));
   assert.deepEqual(createdCalls[0].meta, { cwd: '/tmp/ws-owner' });

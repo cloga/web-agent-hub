@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const Module = require('node:module');
 const originalLoad = Module._load;
 Module._load = function (name) {
@@ -117,6 +118,25 @@ test('Azure repairs newly accounted append receipts without recounting legacy re
   assert.equal(first.content, 'saved append');
   assert.deepEqual(first, second);
   assert.equal((await azureSession.getSession('page')).messageCount, 253);
+});
+
+test('Azure heartbeat replay repairs accounting for the stored canonical reply', async () => {
+  const { azure, azureSession, failNextReceipt } = await stores();
+  const turnId = 't_recover_accounting';
+  const messageId = `reply_${createHash('sha256').update(turnId).digest('hex').slice(0, 32)}`;
+  failNextReceipt();
+  await assert.rejects(azure.appendMessage('page', {
+    messageId, turnId, role: 'assistant', content: 'original',
+  }, { insertOnly: true }), /Injected receipt failure/);
+  const receipt = await azure.getInsertedMessage('page', messageId);
+  const replay = () => handleAppendMessage({ params: { sessionId: 'page' }, json: async () => receipt }, {
+    authenticatedHost: { hostId: 'a' }, persistedMessage: receipt, store: azure,
+  });
+  assert.equal((await replay()).status, 201);
+  assert.equal((await replay()).status, 201);
+  const session = await azureSession.getSession('page');
+  assert.equal(session.lastMessagePreview, 'original');
+  assert.equal(session.messageCount, 252);
 });
 
 test('memory and Azure pages traverse tail windows exactly once with gaps, exclusive cursors and correct totals', async () => {

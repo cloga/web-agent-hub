@@ -1230,6 +1230,12 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ? `reply_${crypto.createHash('sha256').update(directTurnId).digest('hex').slice(0, 32)}`
     : '';
   const messageId = (directReply && !persistedMessage && finalReplyId) || sanitizeId(body.messageId);
+  if (!isRoom && persistedMessage && (persistedMessage.replyAccounting === true
+    || (finalReplyId && persistedMessage.messageId === finalReplyId && directReply))) {
+    persistedMessage = await store.appendMessage(sessionId, persistedMessage, {
+      insertOnly: true, recoverAccounting: persistedMessage.replyAccounting === true,
+    });
+  }
   if (!directReply && body.status === 'failed' && finalReplyId && !persistedMessage) {
     const savedReply = await store.getMessage(sessionId, finalReplyId);
     if (savedReply?.role === 'assistant' && savedReply.status !== 'failed') {
