@@ -1024,7 +1024,7 @@ test('exhausted missing-check budget does not block mergeability read after CI r
     if (pathname === `/repos/${repo}/pulls`) return Response.json([makePr(repo, 1, { mergeable: null })]);
     if (pathname === `/repos/${repo}/pulls/1`) {
       details += 1;
-      return Response.json(makePr(repo, 1));
+      return Response.json(makePr(repo, 1, { mergeable: ciRecovered ? true : null }));
     }
     return Response.json(ciRecovered
       ? { total_count: 1, check_runs: [{ head_sha: sha(1), status: 'completed', conclusion: 'success' }] }
@@ -1038,10 +1038,10 @@ test('exhausted missing-check budget does not block mergeability read after CI r
   const exhausted = await tick(30);
   assert.equal(exhausted.snapshot.blockedWork[0].probe.kind, 'evidence');
   assert.equal(exhausted.snapshot.blockedWork[0].probe.status, 'exhausted_unconfirmed');
-  assert.equal(details, 1);
+  assert.equal(details, 0, 'a PR with no checks cannot spend the Ready probe budget');
   ciRecovered = true;
   const recovered = await tick(45);
-  assert.equal(details, 2);
+  assert.equal(details, 1);
   assert.equal(recovered.snapshot.pullRequests[0].timingPaused, false);
   assert.equal(recovered.snapshot.blockedWork.length, 0);
   const ready = await tick(75);

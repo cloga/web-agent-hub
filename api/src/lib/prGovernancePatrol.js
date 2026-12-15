@@ -1162,8 +1162,7 @@ async function observePr(table, headPart, pr, linkedOrders, prev, nowMs, options
   let observation = classifyPrObservationState(pr.checkReadback);
   let reservation;
   const ci = pr.checkReadback?.ciStatus;
-  const needsMergeability = (ci === 'passed'
-    || (linkedOrders.length > 0 && ci === 'none' && prev?.blockedWork?.category !== 'missing_evidence'))
+  const needsMergeability = ci === 'passed'
     && pr.mergeableState !== 'dirty' && (pr.mergeable === null || pr.mergeableState === 'unknown');
   if (observation.observationState === 'complete' && needsMergeability) {
     reservation = await reservePrProbe(table, headPart, pr, nowMs, 'mergeability');
