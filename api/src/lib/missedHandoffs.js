@@ -5,6 +5,7 @@ const { hasHandbackBoundary, isIncompleteForHandback, resolveLeadTriageParent, c
   handbackIds, handbackDelivery, handbackAttempt, isLeadTriageHandbackMessage } = require('./leadTriage');
 const { loadMembers } = require('./auth');
 const { shouldDeferBackgroundWake } = require('./superMaster');
+const { roomSweepSignal } = require('./roomSweepDeadline');
 
 const INTERVAL = 15 * 60000;
 const PAGE_SIZE = 32;
@@ -140,13 +141,21 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
   if (claim.result) await wakeTriage(store, claim.workOrder);
 }
 
-async function reconcileMissedHandoff({ store, room, order, nowMs, ...deps }) {
-  if (room.archivedAt || (!missedExit(order, nowMs) && !dueHandback(order, nowMs))) return;
+function isMissedHandoffDue(order, nowMs) {
+  return Boolean(missedExit(order, nowMs) || dueHandback(order, nowMs));
+}
+
+async function reconcileMissedHandoff({ store, room, order, nowMs, onReadError, ...deps }) {
+  if (room.archivedAt || !isMissedHandoffDue(order, nowMs)) return;
   try {
     await recover({ store, order, nowMs, ...deps });
   } catch (error) {
+    if (roomSweepSignal()?.aborted) throw error;
     console.warn('[handoff] Recovery deferred', error.name);
+    if (typeof onReadError === 'function') {
+      await onReadError(error);
+    }
   }
 }
 
-module.exports = { beginHandoffPage, finishHandoffPage, reconcileMissedHandoff };
+module.exports = { beginHandoffPage, finishHandoffPage, isMissedHandoffDue, reconcileMissedHandoff };
