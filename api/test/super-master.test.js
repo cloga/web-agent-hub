@@ -19,6 +19,7 @@ const {
   validateSuperMasterAskPayload,
   summarizeMcpHealth,
   buildCollabRunSummary,
+  buildSuperMasterAskPrompt,
   buildSuperMasterSystemPrompt,
   auditSuperMasterReplyForNonL3Prompt,
   normalizeSuperMasterAskResult,
@@ -128,6 +129,14 @@ test('superMaster pure helpers: validates readonly, cross-domain, and sensitive 
   const sysPrompt = buildSuperMasterSystemPrompt({ displayName: 'Master' });
   assert.match(sysPrompt, /Super Master/);
   assert.match(sysPrompt, /严禁/);
+});
+
+test('readonly ask prompt distinguishes a Shell policy restriction from a missing CLI', () => {
+  const prompt = buildSuperMasterAskPrompt({ question: 'Check Azure CLI readiness.' });
+  const contract = prompt.match(/<readonly_contract>\n([\s\S]*?)\n<\/readonly_contract>/)?.[1] || '';
+  assert.match(contract, /只读 ask_agents 通道出于安全策略禁用命令行执行/);
+  assert.match(contract, /不代表本机未安装该工具/);
+  assert.match(contract, /通过 dispatch_task 在具备该工具链的节点查证/);
 });
 
 test('MCP source diagnostics do not promote missing inventory, legacy flags or reply prose to actionable states', () => {

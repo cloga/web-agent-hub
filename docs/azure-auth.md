@@ -4,6 +4,15 @@ Azure credentials remain on each host. Heartbeats carry only bounded account met
 only Owners can read it through hosts, the global agent directory, or
 `GET /api/azure/config`. Responses from Azure configuration routes are `no-store`.
 
+For each accessible host, `get_global_directory` keeps `controlPlane.toolchains.az`
+even when detailed Azure metadata is dropped to fit the response budget. It reports
+`auth:<count>` for authenticated profiles, `installed` when the CLI is available
+without an authenticated profile, and `null` when unavailable or not reported.
+This heartbeat signal contains no profile IDs, account names, tenant or subscription
+IDs, or tokens. Read-only `ask_agents` cannot run Shell commands; that restriction
+does not mean the CLI is missing. Use `dispatch_task` on a capable host to verify
+anything that requires command execution.
+
 Owners can replace repository bindings with `PUT /api/azure/bindings`:
 
 ```json
