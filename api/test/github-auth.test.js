@@ -303,6 +303,73 @@ test('one-click personal bindings fail closed on other repos, changed identities
   assert.deepEqual(await prepare(own), { repo: 'octocat/repo', profileId: 'work' }, 'manual cross-account routing remains explicit');
 });
 
+test('delegated verifier personal bindings retain their identity guard with or without a checkout', async (t) => {
+  const { store } = setup(t);
+  const hostId = 'pc', roomId = 'room', workOrderId = 'order', sessionId = 'verifier', verificationRunId = 'review';
+  const repo = 'octocat/repo', headSha = 'a'.repeat(40);
+  const order = {
+    workOrderId, verifierSessionId: sessionId, verifierHostId: hostId, verificationRunId,
+    verificationStatus: 'verifying', verificationStrategy: 'legacy_dual',
+    configSnapshot: { projectRepo: { repo } },
+    verificationPrecheck: {
+      headSha, reviewBase: null, detectedAnchors: { pullRequests: ['PR #12'] },
+      reviewBaseDelegated: { repo, headSha, prNumber: 12, reason: 'cloud_github_repo_inaccessible' },
+    },
+  };
+  await store.createWorkOrder(roomId, order);
+  await store.createSession({
+    sessionId, hostId, memberId: 'owner', isSuperMaster: true, sessionRole: 'super_master_verifier',
+    targetWorkOrderId: workOrderId, targetWorkOrderRoomId: roomId, verificationRunId,
+  });
+  const bindings = { 'octocat/*': { profileId: 'work', personal: true }, 'unrelated/repo': { profileId: 'unrelated' } };
+  const heartbeat = (profiles, withCheckout = false) => store.upsertHost({
+    hostId, githubAuth: { cliAvailable: true, profiles },
+    workspaceTree: [
+      { workspaceId: 'unrelated', git: { repo: 'unrelated/repo', remoteHost: 'github.com' } },
+      ...(withCheckout ? [{ workspaceId: 'matching', git: { repo, remoteHost: 'github.com' } }] : []),
+    ],
+  });
+  const turn = (targetRepo, withCheckout = false) => ({
+    type: EVENT_TYPES.TURN_START, hostId, sessionId,
+    payload: { projectRepo: { repo: targetRepo }, ...(withCheckout ? { workspaceId: 'matching' } : {}) },
+  });
+  const prepare = (targetRepo, withCheckout) => prepareHostEnvelope(store, hostId, turn(targetRepo, withCheckout));
+  const reauthorize = async (e) => (await authorizeStoredHostEnvelope(store, e)).payload;
+  const expected = { repo, profileId: 'work', personal: true };
+  await heartbeat([profile()]);
+  const unbound = await prepare(repo);
+  await store.saveGithubConfig('owner', { bindings });
+  const queued = [];
+  for (const withCheckout of [false, true]) {
+    await heartbeat([profile()], withCheckout);
+    const prepared = await prepare(repo, withCheckout);
+    assert.deepEqual(prepared.payload.githubContext, expected, `matching checkout: ${withCheckout}`);
+    assert.deepEqual(prepared.payload.githubBindings, { [repo]: 'work' });
+    assert.deepEqual((await reauthorize(prepared)).githubContext, expected);
+    assert.equal((await prepare('unrelated/repo', withCheckout)).payload.githubContext, undefined);
+    queued.push(prepared);
+  }
+  assert.equal((await reauthorize(unbound)).githubContext, undefined, 'queued unbound turns cannot acquire a profile');
+  for (const profiles of [
+    [{ ...profile(), login: 'another' }], [{ ...profile(), status: 'auth_required' }],
+    [{ ...profile(), host: 'enterprise.example' }], [profile(), profile('duplicate')],
+  ]) {
+    await heartbeat(profiles, true);
+    assert.equal((await prepare(repo, true)).payload.githubContext, undefined);
+    for (const prepared of queued) {
+      const payload = await reauthorize(prepared);
+      assert.equal(payload.githubContext, undefined);
+      assert.equal(payload.githubBindings, undefined);
+    }
+  }
+  await heartbeat([profile()], true);
+  await store.patchGithubConfig('owner', { bindings: { ...bindings, [repo]: { profileId: 'work' } } });
+  assert.deepEqual((await prepare(repo, true)).payload.githubContext, { repo, profileId: 'work' }, 'manual exact rule wins');
+  assert.equal((await reauthorize(queued[1])).githubContext, undefined, 'queued turns cannot lose their identity guard');
+  await store.createWorkOrder(roomId, { ...order, verificationRunId: 'replacement' });
+  assert.equal((await prepare(repo, true)).payload.githubContext, undefined, 'old verification runs cannot inherit a workspace binding');
+});
+
 test('heartbeat inventory is bounded, allowlisted, persisted and owner-only without displacing live state', async (t) => {
   const { store } = setup(t);
   const raw = { cliAvailable: true, checkedAt: new Date().toISOString(), token: 'SECRET',

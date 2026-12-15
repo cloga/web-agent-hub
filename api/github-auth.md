@@ -87,6 +87,8 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   not unrelated owner bindings. A personal wildcard requires GitHub.com repo provenance and a
   unique matching authenticated identity on the dispatch host; an identically named profile logged
   into a different account does not qualify. Its snapshot adds `githubContext.personal:true`.
+  Delegated verifier turns use the active work order's pinned GitHub.com repo rather than an
+  unrelated checkout, and apply the same dispatch-host identity check with or without a checkout.
   Direct and durable dispatch share a snapshot; resumed tasks lose context rather than silently
   switching accounts if the binding or its identity guard has changed.
 
