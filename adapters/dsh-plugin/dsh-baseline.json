@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "deepseek-ai/deepseek-harness",
-  "releaseTag": "dsh-v0.3.0-rc.1",
-  "version": "0.3.0-rc.1",
-  "publishedAt": "2026-12-12T12:06:13Z",
-  "verifiedAt": "2026-12-13",
-  "cordisRange": "~4.2.0-alpha.3",
+  "releaseTag": "dsh-v0.3.0-rc.2",
+  "version": "0.3.0-rc.2",
+  "publishedAt": "2026-12-14T08:36:36Z",
+  "verifiedAt": "2026-12-15",
+  "cordisRange": "~4.2.0",
   "contract": {
     "bundle": {
       "patch": "./cordis.patch.yml",
@@ -29,7 +29,7 @@
     },
     "events": {
       "agent/assistant-stream": "({ agent, frame }) => frame.type === 'chunk' && frame.chunk.type === 'text-delta' ? frame.chunk.text",
-      "session/event": "(session, event) => tool/call data.callId + data.name; tool/result data.message.callId + data.message.isError; envelope time is epoch milliseconds",
+      "session/event": "(session, event) => tool/call data.callId + data.name; tool/result data.message.toolCallId (or data.message.source.callId) + data.message.isError; envelope time is epoch milliseconds",
       "agent/error": "({ agent, turn, step, error })",
       "agent/disposed": "({ agent })",
       "approval/request": "waterfall (req, next) with { prepend: true } => Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>",

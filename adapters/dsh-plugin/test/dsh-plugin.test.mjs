@@ -11,6 +11,7 @@ import {
 } from '../../shared/policy.mjs';
 import { DeltaBatcher } from '../../shared/deltaBatcher.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { ToolTrace } from '../../shared/tool-trace.mjs';
 import {
   apply,
   collectAvailableModels,
@@ -749,7 +750,20 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
             type: 'tool/call', time: 100, data: { name: 'read_file', callId: 'dsh-call', arguments: 'private' },
           });
           ctx.emit('session/event', agent.session, {
-            type: 'tool/result', time: 200, data: { message: { callId: 'dsh-call', isError: true, content: 'private' } },
+            type: 'tool/result',
+            time: 200,
+            data: {
+              turn: 1,
+              step: 1,
+              message: {
+                id: 'msg-tool-1',
+                role: 'tool',
+                toolCallId: 'dsh-call',
+                source: { kind: 'tool', callId: 'dsh-call' },
+                isError: true,
+                content: [{ type: 'text', text: 'private' }],
+              },
+            },
           });
           ctx.emit('agent/assistant-stream', {
             agent: { session: { id: 'other-session' } },
@@ -841,6 +855,102 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
 
   await runner.dispose();
   assert.equal(disposedCount, 1);
+});
+
+test('DSH 0.3.0-rc.2 contract: tool/result settles ToolTrace via ToolResultMessage.toolCallId and source.callId', async () => {
+  const ctx = createFakeCordisContext();
+  ctx.agents = {
+    get() { return undefined; },
+    async create(opts) {
+      const agent = {
+        id: opts.sessionId,
+        session: { id: opts.sessionId },
+        status: 'idle',
+        followup() {
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/call', time: 1000, data: { turn: 1, step: 1, callId: 'call-primary', name: 'read_file', arguments: '{}' },
+          });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/result',
+            time: 1085,
+            data: {
+              turn: 1,
+              step: 1,
+              message: {
+                id: 'm1',
+                role: 'tool',
+                toolCallId: 'call-primary',
+                source: { kind: 'tool', callId: 'call-source-secondary' },
+                content: [{ type: 'text', text: 'ok' }],
+                isError: false,
+              },
+            },
+          });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/call', time: 1100, data: { turn: 1, step: 1, callId: 'call-source-only', name: 'grep', arguments: '{}' },
+          });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/result',
+            time: 1140,
+            data: {
+              turn: 1,
+              step: 1,
+              message: {
+                id: 'm2',
+                role: 'tool',
+                toolCallId: '   ',
+                source: { kind: 'tool', callId: 'call-source-only' },
+                content: [{ type: 'text', text: 'boom' }],
+                isError: true,
+              },
+            },
+          });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/call', time: 1200, data: { turn: 1, step: 1, callId: 'call-legacy', name: 'glob', arguments: '{}' },
+          });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/result',
+            time: 1230,
+            data: {
+              message: { callId: 'call-legacy', isError: false },
+            },
+          });
+        },
+        cancel() {},
+        async whenIdle() {},
+      };
+      return { agent, async dispose() {} };
+    },
+  };
+
+  const runner = createCordisRunner(ctx);
+  const trace = new ToolTrace();
+  const ac = new AbortController();
+  await runner.runTurn({
+    sessionId: 's_tool_result_contract',
+    turnId: 't_tool_result_contract',
+    prompt: 'check tool result ids',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: '/tmp/ws-owner',
+    signal: ac.signal,
+    onDelta() {},
+    onTool(_label, lifecycle) {
+      if (lifecycle) trace.record(lifecycle);
+    },
+  });
+
+  const snap = trace.snapshot();
+  assert.equal(snap.traceIncomplete, false, 'real DSH ToolResultMessage finish events must not mark ToolTrace incomplete');
+  assert.equal(snap.totalCount, 3);
+  assert.deepEqual(
+    snap.tools.map(({ label, status, durationMs }) => ({ label, status, durationMs })),
+    [
+      { label: 'read_file', status: 'success', durationMs: 85 },
+      { label: 'grep', status: 'failed', durationMs: 40 },
+      { label: 'glob', status: 'success', durationMs: 30 },
+    ],
+  );
+  await runner.dispose();
 });
 
 test('policy: readonly requests are deny-first, permit URL and read-only MCP, and preserve Hub orchestration', () => {
