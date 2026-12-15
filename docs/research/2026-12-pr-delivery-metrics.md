@@ -1,0 +1,11 @@
+# PR delivery metrics
+
+- verified_at: 2026-12-16
+- recheck_trigger: Ledger merge evidence, patrol snapshot coverage, or the ledger modal lifecycle changes.
+- related_assets: `api/src/lib/prDeliveryMetrics.js`, `api/test/pr-delivery-metrics.test.js`, `scripts/test/pr-metrics-browser.test.mjs`
+
+- [`GET /api/super-master/pr-metrics`](../../api/src/functions/prDeliveryMetrics.js) accepts `windowHours=1..168` (default 24) and an optional GitHub `repo=owner/repo`. It uses the same member cookie / main-session host authentication as PR governance. Read access is limited to visible registered repositories and accessible work-order ledgers; no cacheable response or raw work order is returned.
+- Percentiles use [linear interpolation](https://docs.scipy.org/doc/numpy-1.17.0/reference/generated/numpy.quantile.html) over the sorted samples, rounded to milliseconds. The merge-confirmation timestamp assigns a PR to either `[now−window, now]` or `[now−2×window, now−window)`. Deduplication prefers release confirmation, then the merged state, then a verified receipt. Real zeroes are included; unavailable phase endpoints are not. A verification start can bound coding when no earlier ready anchor exists, but does not establish zero queue time. For legacy orders without review metrics, retry attempts plus one give the number of rounds.
+- `deltaPct` is relative to the prior window and is `null` for a nonzero change from a zero baseline. A 5% change moves the latency trend; first-pass trend uses a five-percentage-point change (`deltaRate` uses a 0–1 scale). If either side has no sample the trend is `insufficient_data`.
+- The 2-hour backlog uses the last complete patrol open-list cache (including drafts). An incomplete, unavailable or inconsistent snapshot returns a reason and `null`, not an apparent zero. Old Blob-only orders missing a table summary are omitted, not hydrated. No additional resource, live GitHub polling, LLM or statistics dependency is used.
+- [MutationObserver](https://developer.mozilla.org/en-US/docs/Web/API/MutationObserver/observe) gates fetching on ledger visibility; pending requests are cancelled on window or identity changes. [Playwright interception](https://playwright.dev/docs/network) exercises both themes, all three viewport widths, lazy loading, range changes, and removal of stale data on failure.

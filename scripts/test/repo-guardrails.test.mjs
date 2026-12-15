@@ -104,13 +104,14 @@ function writeVersions(root, { worker = '1.2.3', bridge = '4.5.6', recommendedWo
   write(root, HOSTS, `const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({ dsh: '${recommendedDsh}', 'copilot-cli': '${recommendedWorker}' });\n`);
 }
 
-const assets = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
+const assets = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'pr-metrics.css', 'pr-metrics.js', 'app.js', 'qr.js'];
 
 function cacheFixture(t) {
   const root = fixture(t);
   const checkedAssets = [...assets, 'new-helper.js'];
-  const html = '<link rel="stylesheet" href="/styles.css">\n'
-    + checkedAssets.slice(1).map((asset) => `<script defer src="/${asset}"></script>`).join('\n');
+  const html = checkedAssets.map((asset) => asset.endsWith('.css')
+    ? `<link rel="stylesheet" href="/${asset}">`
+    : `<script defer src="/${asset}"></script>`).join('\n');
   write(root, 'web/index.html', html);
   for (const asset of checkedAssets) write(root, `web/${asset}`, asset);
   return { root, checkedAssets, html };
