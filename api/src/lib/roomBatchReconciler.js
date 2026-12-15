@@ -2,7 +2,30 @@
 
 const crypto = require('node:crypto');
 const { redact } = require('./anomalyInbox');
-const { beginHandoffPage, finishHandoffPage, reconcileMissedHandoff } = require('./missedHandoffs');
+const {
+  DUE_SWEEP_PAGE_SIZE,
+  DEFAULT_RESERVED_DUE_CAPACITY,
+  DEFAULT_MAX_DUE_PER_TICK,
+  DEFAULT_REGULAR_ACTIVE_BUDGET,
+  INCONCLUSIVE_STATUSES,
+  WORK_ORDER_SWEEP_STATES,
+  classifyDueWorkOrder,
+  classifyWorkOrderSweepState,
+  collectDuePriorityCandidates,
+  currentInconclusiveState,
+  currentSlaRecovery,
+  enterInconclusiveState,
+  hasActiveSerialVerification,
+  isHandoffReadInconclusive,
+  isInconclusiveDue,
+  listWorkOrdersPageIsolated,
+  persistDueSweepState,
+  reconcileInconclusiveWorkOrder,
+  reconcileSlaOverdueWorkOrder,
+  reserveHandoffReadRetry,
+  workOrderGeneration,
+} = require('./dueWorkOrderSweep');
+const { beginHandoffPage, finishHandoffPage, isMissedHandoffDue, reconcileMissedHandoff } = require('./missedHandoffs');
 const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
 const { roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
 const { batchScopeKeyOf, isUrgentFollowupTrigger } = require('./workOrderFollowupBatch');
@@ -106,6 +129,7 @@ function createRoomBatchReconciler({
   reconcileFollowup,
   flushFollowupBatches,
   detectMissedFollowups,
+  dueSweep = null,
   roomTimelineListLimit = 500,
 }) {
   function pickRandomLeadHost(participants, hostMap, { excludeHostId = '', participantConfigs = {} } = {}) {
@@ -792,12 +816,19 @@ function createRoomBatchReconciler({
   }
 
   async function reconcileAllExpiredRoomBatches(store = getStore(), nowMs = Date.now(), {
-    deadlineAtMs = Infinity, cursor = null,
+    deadlineAtMs = Infinity, cursor = null, dueSweep: dueSweepOverride = null,
   } = {}) {
-    return withRoomSweepDeadline(deadlineAtMs, (abortSignal) => reconcileRooms(store, nowMs, cursor, deadlineAtMs, abortSignal));
+    return withRoomSweepDeadline(deadlineAtMs, (abortSignal) => reconcileRooms(
+      store, nowMs, cursor, deadlineAtMs, abortSignal, dueSweepOverride,
+    ));
   }
 
-  async function reconcileRooms(store, nowMs, cursor, deadlineAtMs, abortSignal) {
+  async function reconcileRooms(store, nowMs, cursor, deadlineAtMs, abortSignal, dueSweepOverride = null) {
+    const dueCfg = { ...(dueSweep || {}), ...(dueSweepOverride || {}) };
+    const reservedDueCapacity = Math.max(1, Number(dueCfg.reservedDueCapacity ?? DEFAULT_RESERVED_DUE_CAPACITY));
+    const maxDuePerTick = Math.max(reservedDueCapacity, Number(dueCfg.maxDuePerTick ?? DEFAULT_MAX_DUE_PER_TICK));
+    const regularActiveBudget = Math.max(1, Number(dueCfg.regularActiveBudget ?? DEFAULT_REGULAR_ACTIVE_BUDGET));
+    const discoveryPageSize = Math.max(1, Number(dueCfg.discoveryPageSize ?? DUE_SWEEP_PAGE_SIZE));
     const checkpoint = { roomId: '', stage: 'rooms', afterOrderId: '', followups: [], ...cursor };
     const slowRooms = new Map((checkpoint.slowRooms || []).map((entry) => [entry.roomId, entry]));
     const stopped = () => abortSignal?.aborted || Date.now() >= deadlineAtMs;
@@ -829,8 +860,83 @@ function createRoomBatchReconciler({
     let triggered = 0;
     let workOrdersReconciled = 0;
     let workOrdersSkipped = 0;
+    let dueDiscovered = 0;
+    let dueProcessed = 0;
+    let inconclusiveUpdated = 0;
+    let slaRecoveriesCreated = 0;
+    let compensationsExecuted = 0;
+    const stateCounts = {
+      [WORK_ORDER_SWEEP_STATES.RUNNING]: 0,
+      [WORK_ORDER_SWEEP_STATES.QUEUED]: 0,
+      [WORK_ORDER_SWEEP_STATES.RETRYING]: 0,
+      [WORK_ORDER_SWEEP_STATES.BLOCKED]: 0,
+    };
     const workOrderErrors = [];
     const failureMap = getWorkOrderFailureMap(store);
+    const isPausedByInconclusive = (order) => {
+      const inc = currentInconclusiveState(order);
+      return Boolean(inc && [INCONCLUSIVE_STATUSES.INCONCLUSIVE, INCONCLUSIVE_STATUSES.EXHAUSTED_UNCONFIRMED]
+        .includes(inc.status));
+    };
+    const WAITING_COMPENSATION_DETAILS = new Set([
+      'dependencies_waiting',
+      'verification_waiting',
+      'triage_waiting',
+      'rework_waiting',
+    ]);
+    const isHandledBySlaRecovery = (order) => {
+      const rec = currentSlaRecovery(order);
+      if (!rec) return false;
+      if (['probing', 'compensating', 'blocked_by_gate', 'bounded_handoff'].includes(rec.status)) return true;
+      if (rec.status === 'compensated') {
+        return !WAITING_COMPENSATION_DETAILS.has(rec.compensationDetail);
+      }
+      return false;
+    };
+    const defaultSafeCompensationExecutor = async ({ room, order }) => {
+      await loadMaps();
+      const beforeGenKey = workOrderGeneration(order).key;
+      const didTransition = async () => {
+        if (typeof store.getWorkOrder !== 'function') return true;
+        const refreshed = await store.getWorkOrder(room.sessionId, order.workOrderId);
+        return Boolean(refreshed && workOrderGeneration(refreshed).key !== beforeGenKey);
+      };
+      if (order.status === 'queued_blocked' && typeof promoteQueuedBlockedWorkOrder === 'function') {
+        const promoted = await promoteQueuedBlockedWorkOrder(store, room.sessionId, order.workOrderId, { nowMs, hostMap, nodeMap });
+        const refreshed = typeof store.getWorkOrder === 'function'
+          ? await store.getWorkOrder(room.sessionId, order.workOrderId)
+          : null;
+        const dispatched = promoted?.state === 'dispatched' || Boolean(refreshed && refreshed.status !== 'queued_blocked');
+        return { detail: dispatched ? 'promoted_queued_blocked' : 'dependencies_waiting' };
+      }
+      if (order.verificationReworkPending && typeof returnVerifierRework === 'function') {
+        const member = loadMembers().find((m) => m.memberId === room.memberId);
+        if (!member) throw new Error('Verification rework owner is unavailable.');
+        const reworkHostId = order.verifierHostId || room.hostId || '';
+        await returnVerifierRework(store, order, {
+          ok: true, actorType: 'host', member, hostId: reworkHostId,
+          delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: reworkHostId,
+        });
+        return { detail: (await didTransition()) ? 'dispatched_verifier_rework' : 'rework_waiting' };
+      }
+      if ((order.triageState === LEAD_TRIAGE || order.verificationStatus === LEAD_TRIAGE
+        || order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) && typeof wakeTriage === 'function') {
+        await wakeTriage(store, order, { nowMs });
+        return { detail: (await didTransition()) ? 'woke_lead_triage' : 'triage_waiting' };
+      }
+      if (order.dispatchedBySuperMasterSessionId
+        && ['pending_delivery', 'pending_verification'].includes(order.verificationStatus)
+        && typeof triggerSuperMasterWorkOrderVerification === 'function') {
+        await triggerSuperMasterWorkOrderVerification(store, room.sessionId, order);
+        return { detail: (await didTransition()) ? 'triggered_verification' : 'verification_waiting' };
+      }
+      if (order.followupHook && !['disposed', 'cancelled', 'blocked'].includes(order.followupHook.status)
+        && typeof reconcileFollowup === 'function') {
+        await reconcileFollowup(store, order, nowMs);
+        return { detail: 'reconciled_followup' };
+      }
+      return { detail: 'recorded_safe_compensation_ready' };
+    };
     async function reconcileOrder(room, wo) {
       if (wo.stoppedAt || wo.verificationStatus === 'stopped') return;
       const failureKey = `${room.sessionId}:${wo.workOrderId || ''}`;
@@ -1062,47 +1168,417 @@ function createRoomBatchReconciler({
     }
 
     async function scanOrders(room) {
-      while (room && typeof store.listWorkOrders === 'function') {
-        checkDeadline();
-        let orders;
+      if (!room || typeof store.listWorkOrders !== 'function') {
+        slowRooms.delete(checkpoint.roomId);
+        checkpoint.handoff = null;
+        checkpoint.afterOrderId = '';
+        checkpoint.stage = 'rooms';
+        return;
+      }
+
+      const recordIsolatedError = (err) => {
+        const record = {
+          roomId: err.roomId || redact(room.sessionId, 100),
+          workOrderId: err.workOrderId || '',
+          error: err.error || 'work order read failed',
+          failures: 1,
+          exhausted: false,
+        };
+        workOrderErrors.push(record);
+        console.warn('[room.reconciler] Isolated work order read error in sweep.', record);
+      };
+
+      const runIsolatedMergeReceipt = async (order) => {
         try {
-          orders = await store.listWorkOrders(room.sessionId, ROOM_SWEEP_PAGE_SIZE, {
-            sweepAfterId: checkpoint.afterOrderId, abortSignal,
-          });
+          await reconcileMergeReceipt({ store, order, nowMs, send: sendToGroup });
         } catch (error) {
           if (stopped()) throw error;
-          const safeError = redact(error?.message || String(error || 'listWorkOrders failed'), 240);
-          console.warn('[room.reconciler] Failed to list room work orders; isolated from sweep.', redact(room.sessionId, 100), safeError);
-          workOrderErrors.push({ roomId: redact(room.sessionId, 100), workOrderId: '', error: safeError, failures: 1, exhausted: false });
-          break;
+          recordIsolatedError({
+            roomId: redact(room.sessionId, 100),
+            workOrderId: redact(order.workOrderId, 100),
+            error: redact(error?.message || String(error || 'merge receipt reconciliation failed'), 240),
+          });
         }
-        for (const order of orders) {
-          checkDeadline();
-          const handoff = checkpoint.handoff;
-          if (handoff && order.workOrderId > handoff.afterOrderId) {
-            if (handoff.remaining > 0) {
-              await reconcileMissedHandoff({ store, room, order, nowMs, loadNodeAndHostMaps, wakeTriage,
-                resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup });
+      };
+
+      // Phase 1: Priority due-first pass with reserved capacity (prevents page-1 backlog or read faults from starving tail-page P0s).
+      const initialRegularCursor = checkpoint.afterOrderId || room.dueSweep?.regularAfterOrderId || '';
+      const handoffSnapshot = checkpoint.handoff
+        ? { afterOrderId: checkpoint.handoff.afterOrderId || '', remaining: Math.max(0, Number(checkpoint.handoff.remaining || 0)) }
+        : null;
+      const discovery = await collectDuePriorityCandidates({
+        store,
+        room,
+        nowMs,
+        hostMap,
+        getHostMap: async () => {
+          await loadMaps();
+          return hostMap;
+        },
+        isHostOnline,
+        pageSize: discoveryPageSize,
+        maxDiscoveryPages: dueCfg.maxDiscoveryPages,
+        regularAfterOrderId: initialRegularCursor,
+        regularBufferLimit: Math.max(regularActiveBudget * 4, discoveryPageSize * 2),
+        handoffAfterOrderId: handoffSnapshot ? handoffSnapshot.afterOrderId : null,
+        handoffLimit: handoffSnapshot ? handoffSnapshot.remaining : 0,
+        abortSignal,
+        checkDeadline,
+        onError: recordIsolatedError,
+      });
+      for (const key of Object.keys(stateCounts)) {
+        stateCounts[key] += discovery.stateCounts[key] || 0;
+      }
+      dueDiscovered += discovery.dueCandidates.length;
+
+      // Skip ALL discovered due candidates (including deferred overflow past maxDuePerTick) in Phase 2
+      // so overflow P0s never bypass Inconclusive / SLA safety gates via Phase 2 reconcileOrder.
+      const allDueIds = new Set(discovery.dueCandidates.map((entry) => entry.order.workOrderId));
+      const processedDueIds = new Set();
+      const dueSlice = discovery.dueCandidates.slice(0, maxDuePerTick);
+      const safeCompensationExecutor = dueCfg.executeSafeCompensation || defaultSafeCompensationExecutor;
+
+      for (const { order: candidate, meta } of dueSlice) {
+        checkDeadline();
+        processedDueIds.add(candidate.workOrderId);
+        dueProcessed += 1;
+        try {
+          await loadMaps();
+          let current = candidate;
+          let effectiveMeta = meta;
+          const initialUpdatedAt = candidate.updatedAt;
+          const initialGenKey = workOrderGeneration(candidate).key;
+          let handoffReadFailed = false;
+          const retryHandoffRead = isHandoffReadInconclusive(current) && isInconclusiveDue(current, nowMs);
+          if ((!currentInconclusiveState(current) || retryHandoffRead) && isMissedHandoffDue(current, nowMs)) {
+            let reservedRetry = null;
+            let allowHandoffTry = true;
+            if (retryHandoffRead) {
+              const reservation = await reserveHandoffReadRetry({
+                store,
+                room,
+                order: current,
+                nowMs,
+                windowMs: dueCfg.inconclusiveWindowMs,
+                maxAttempts: dueCfg.maxInconclusiveAttempts,
+                backoffBaseMs: dueCfg.inconclusiveBackoffBaseMs,
+                authorizeOwner: dueCfg.authorizeOwner,
+              });
+              current = reservation.workOrder || current;
+              reservedRetry = reservation.reservedState;
+              allowHandoffTry = reservation.proceed;
+              if (reservation.exhausted) {
+                inconclusiveUpdated += 1;
+                workOrdersReconciled += 1;
+                continue;
+              }
+            }
+            if (allowHandoffTry) {
+              await reconcileMissedHandoff({
+                store,
+                room,
+                order: current,
+                nowMs,
+                loadNodeAndHostMaps,
+                wakeTriage,
+                resumePreparation: triggerSuperMasterWorkOrderVerification,
+                send: sendToGroup,
+                onReadError: async (readErr) => {
+                  if (stopped()) throw readErr;
+                  handoffReadFailed = true;
+                  if (reservedRetry) {
+                    const exhausted = reservedRetry.attempts >= reservedRetry.maxAttempts
+                      || nowMs >= Date.parse(reservedRetry.deadlineAt);
+                    if (exhausted) {
+                      const at = new Date(nowMs).toISOString();
+                      await store.mutateWorkOrder(current.roomId, current.workOrderId, (latest) => {
+                        if (!latest.inconclusiveState
+                          || latest.inconclusiveState.generationKey !== reservedRetry.generationKey
+                          || latest.inconclusiveState.status !== INCONCLUSIVE_STATUSES.INCONCLUSIVE
+                          || latest.inconclusiveState.attempts !== reservedRetry.attempts) {
+                          return { abort: true };
+                        }
+                        return {
+                          patch: {
+                            inconclusiveState: {
+                              ...latest.inconclusiveState,
+                              status: INCONCLUSIVE_STATUSES.EXHAUSTED_UNCONFIRMED,
+                              exhaustedAt: at,
+                              nextCheckAt: '',
+                              disposition: 'unconfirmed_bounded_handoff',
+                              nextAction: 'inspect_unconfirmed_evidence',
+                            },
+                          },
+                        };
+                      });
+                    }
+                    return;
+                  }
+                  const entered = await enterInconclusiveState({
+                    store,
+                    room,
+                    order: current,
+                    reason: 'source_unreadable',
+                    evidenceGaps: ['handoff_exit_or_receipt'],
+                    nowMs,
+                    windowMs: dueCfg.inconclusiveWindowMs,
+                    maxAttempts: dueCfg.maxInconclusiveAttempts,
+                    authorizeOwner: dueCfg.authorizeOwner,
+                  });
+                  // Reserve attempt #1 with backoff so transient read errors retry cleanly on the next tick.
+                  await reserveHandoffReadRetry({
+                    store,
+                    room,
+                    order: entered.workOrder,
+                    nowMs,
+                    windowMs: dueCfg.inconclusiveWindowMs,
+                    maxAttempts: dueCfg.maxInconclusiveAttempts,
+                    backoffBaseMs: dueCfg.inconclusiveBackoffBaseMs,
+                    authorizeOwner: dueCfg.authorizeOwner,
+                  });
+                },
+              });
               checkDeadline();
-              handoff.afterOrderId = order.workOrderId;
-              handoff.remaining -= 1;
-            } else {
-              await finishHandoffPage(store, room, nowMs, handoff.afterOrderId);
-              checkpoint.handoff = null;
+              current = (await store.getWorkOrder(room.sessionId, current.workOrderId)) || current;
+              if (!handoffReadFailed && reservedRetry && !room.archivedAt) {
+                const at = new Date(nowMs).toISOString();
+                const cleared = await store.mutateWorkOrder(current.roomId, current.workOrderId, (latest) => {
+                  const inc = latest.inconclusiveState;
+                  if (!inc || inc.status !== INCONCLUSIVE_STATUSES.INCONCLUSIVE
+                    || inc.generationKey !== reservedRetry.generationKey
+                    || inc.attempts !== reservedRetry.attempts
+                    || !Array.isArray(inc.evidenceGaps)
+                    || !inc.evidenceGaps.includes('handoff_exit_or_receipt')) {
+                    return { abort: true };
+                  }
+                  const genChanged = workOrderGeneration(latest).key !== reservedRetry.generationKey;
+                  return {
+                    patch: {
+                      inconclusiveState: (genChanged && !isMissedHandoffDue(latest, nowMs)) ? {
+                        ...inc,
+                        status: INCONCLUSIVE_STATUSES.RESOLVED_COMPLETED,
+                        evidenceGaps: [],
+                        nextCheckAt: '',
+                        lastCheckedAt: at,
+                        disposition: 'converged_handoff_recovered',
+                        nextAction: 'none',
+                      } : null,
+                    },
+                  };
+                });
+                current = cleared.workOrder || current;
+              }
+              if (current.updatedAt !== initialUpdatedAt) workOrdersReconciled += 1;
+              if (handoffReadFailed) {
+                inconclusiveUpdated += 1;
+                continue;
+              }
+              if (workOrderGeneration(current).key !== initialGenKey) {
+                continue;
+              }
+              // Always recompute classification after handoff handling (writes in the same ms share updatedAt).
+              effectiveMeta = classifyDueWorkOrder(current, nowMs, hostMap, isHostOnline, room);
+            }
+          }
+          // Let deterministic verifier deadline timeout run when verifier host is online before SLA backstop probes.
+          if (!isPausedByInconclusive(current)
+            && current.verificationStatus === 'verifying'
+            && current.dispatchedBySuperMasterSessionId
+            && Date.parse(current.verificationDeadlineAt) <= nowMs
+            && isHostOnline(hostMap.get(current.verifierHostId), nowMs)) {
+            await reconcileVerificationRun({
+              store,
+              workOrder: current,
+              hosts: Array.from(hostMap.values()).map((h) => ({ ...h, online: isHostOnline(h, nowMs) })),
+              send: sendToGroup,
+              nowMs,
+              wakeTriage: (order) => wakeTriage(store, order),
+            });
+            checkDeadline();
+            current = (await store.getWorkOrder(room.sessionId, current.workOrderId)) || current;
+            if (workOrderGeneration(current).key !== initialGenKey) {
+              workOrdersReconciled += 1;
+              continue;
+            }
+            effectiveMeta = classifyDueWorkOrder(current, nowMs, hostMap, isHostOnline, room);
+          }
+          // Let deterministic serial verification timeout run before SLA backstop probes.
+          if (!isPausedByInconclusive(current)
+            && hasActiveSerialVerification(current)
+            && current.dispatchedBySuperMasterSessionId
+            && Date.parse(current.verificationSerial.deadlineAt) <= nowMs
+            && typeof triggerSuperMasterWorkOrderVerification === 'function') {
+            await triggerSuperMasterWorkOrderVerification(store, room.sessionId, current);
+            checkDeadline();
+            current = (await store.getWorkOrder(room.sessionId, current.workOrderId)) || current;
+            if (workOrderGeneration(current).key !== initialGenKey) {
+              workOrdersReconciled += 1;
+              continue;
+            }
+            effectiveMeta = classifyDueWorkOrder(current, nowMs, hostMap, isHostOnline, room);
+          }
+          // Avoid trapping active deferred dueHandback orders in SLA probing while parent Super Master is busy.
+          const deferredHandbackDue = current.verificationStatus === LEAD_TRIAGE_INCOMPLETE
+            && !currentSlaRecovery(current)
+            && (isMissedHandoffDue(current, nowMs) || isLeadTriageHandbackRetryDue(current, nowMs));
+          let handledBySla = false;
+          if (!deferredHandbackDue && (effectiveMeta.slaBreached || Boolean(currentSlaRecovery(current)))) {
+            const slaRes = await reconcileSlaOverdueWorkOrder({
+              store,
+              room,
+              order: current,
+              hostMap,
+              isHostOnline,
+              evidenceReaders: dueCfg.evidenceReaders,
+              executeSafeCompensation: safeCompensationExecutor,
+              authorizeOwner: dueCfg.authorizeOwner,
+              nowMs,
+              recoveryWindowMs: dueCfg.slaRecoveryWindowMs,
+              defaultBudget: dueCfg.defaultSlaRecoveryBudget,
+              inconclusiveWindowMs: dueCfg.inconclusiveWindowMs,
+              maxInconclusiveAttempts: dueCfg.maxInconclusiveAttempts,
+              backoffBaseMs: dueCfg.inconclusiveBackoffBaseMs,
+            });
+            current = slaRes.workOrder || current;
+            handledBySla = slaRes.mode !== 'none' && slaRes.mode !== 'resolved_completed';
+            if (slaRes.created) slaRecoveriesCreated += 1;
+            if (slaRes.compensated) compensationsExecuted += 1;
+            if (current.updatedAt !== initialUpdatedAt) workOrdersReconciled += 1;
+          } else if (effectiveMeta.hasActiveInconclusive || effectiveMeta.hostDisconnected
+            || (effectiveMeta.missingCallback && !isMissedHandoffDue(current, nowMs))) {
+            const incRes = await reconcileInconclusiveWorkOrder({
+              store,
+              room,
+              order: current,
+              hostMap,
+              isHostOnline,
+              evidenceReaders: dueCfg.evidenceReaders,
+              authorizeOwner: dueCfg.authorizeOwner,
+              nowMs,
+              windowMs: dueCfg.inconclusiveWindowMs,
+              maxAttempts: dueCfg.maxInconclusiveAttempts,
+              backoffBaseMs: dueCfg.inconclusiveBackoffBaseMs,
+            });
+            current = incRes.workOrder || current;
+            if (incRes.changed) {
+              inconclusiveUpdated += 1;
+              workOrdersReconciled += 1;
             }
           }
           checkDeadline();
-          await reconcileOrder(room, order);
+          if (isPausedByInconclusive(current) || handledBySla || isHandledBySlaRecovery(current)) {
+            if (current.mergeState) {
+              await runIsolatedMergeReceipt(current);
+            }
+            continue;
+          }
+          await reconcileOrder(room, current);
           abortSignal?.throwIfAborted();
+          if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+        } catch (error) {
+          if (stopped()) throw error;
+          recordIsolatedError({
+            roomId: redact(room.sessionId, 100),
+            workOrderId: redact(candidate.workOrderId, 100),
+            error: redact(error?.message || String(error || 'due work order reconciliation failed'), 240),
+          });
+        }
+      }
+
+      // Independent 15-minute handoff page decoupled from regularAfterOrderId so middle pages are never skipped.
+      if (checkpoint.handoff) {
+        const handoff = checkpoint.handoff;
+        for (const order of discovery.bufferedHandoff || []) {
+          checkDeadline();
+          if (handoff.remaining <= 0) break;
+          if (!allDueIds.has(order.workOrderId) && !isPausedByInconclusive(order) && !isHandledBySlaRecovery(order)) {
+            await reconcileMissedHandoff({
+              store, room, order, nowMs, loadNodeAndHostMaps, wakeTriage,
+              resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup,
+            });
+            checkDeadline();
+          }
+          handoff.afterOrderId = order.workOrderId;
+          handoff.remaining -= 1;
+        }
+        if (discovery.handoffOverflowSeen) {
+          checkDeadline();
+          await finishHandoffPage(store, room, nowMs, handoff.afterOrderId);
+          checkpoint.handoff = null;
+        } else if (discovery.handoffReachedEnd && handoff.afterOrderId) {
+          checkDeadline();
+          await finishHandoffPage(store, room, nowMs, '');
+          checkpoint.handoff = null;
+        }
+      }
+
+      // Phase 2: Resumable regular reconciliation pass using remaining capacity.
+      let regularCursor = initialRegularCursor;
+      let regularActiveReconciled = 0;
+      let reachedEndOfRoom = false;
+      const processRegularBatch = async (orders) => {
+        for (const order of orders) {
+          checkDeadline();
+          regularCursor = order.workOrderId;
           checkpoint.afterOrderId = order.workOrderId;
+          if (!allDueIds.has(order.workOrderId)) {
+            if (isPausedByInconclusive(order) || isHandledBySlaRecovery(order)) {
+              if (order.mergeState) {
+                await runIsolatedMergeReceipt(order);
+              }
+            } else {
+              const sweepState = classifyWorkOrderSweepState(order);
+              await reconcileOrder(room, order);
+              abortSignal?.throwIfAborted();
+              if (sweepState !== WORK_ORDER_SWEEP_STATES.TERMINAL) {
+                regularActiveReconciled += 1;
+                if (regularActiveReconciled >= regularActiveBudget) {
+                  return true;
+                }
+              }
+            }
+          }
           checkDeadline();
           if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
         }
-        if (orders.length < ROOM_SWEEP_PAGE_SIZE) break;
+        return false;
+      };
+
+      const budgetHitInBuffer = await processRegularBatch(discovery.bufferedRegular || []);
+      if (!budgetHitInBuffer) {
+        if (discovery.bufferedRegularComplete) {
+          reachedEndOfRoom = Boolean(discovery.scanReachedEnd);
+        } else {
+          if (discovery.bufferedRegularLastId > regularCursor) {
+            regularCursor = discovery.bufferedRegularLastId;
+          }
+          while (true) {
+            checkDeadline();
+            const pageStartCursor = regularCursor;
+            const page = await listWorkOrdersPageIsolated(store, room.sessionId, ROOM_SWEEP_PAGE_SIZE, {
+              sweepAfterId: pageStartCursor,
+              abortSignal,
+              onError: recordIsolatedError,
+            });
+            const budgetReached = await processRegularBatch(page.orders);
+            if (budgetReached) break;
+            if (!page.hasMore || page.lastId <= pageStartCursor) {
+              reachedEndOfRoom = !page.failed;
+              break;
+            }
+            regularCursor = page.lastId;
+          }
+        }
       }
-      if (room && checkpoint.handoff?.afterOrderId) {
+
+      const nextRegularCursor = reachedEndOfRoom ? '' : regularCursor;
+      if (room.dueSweep || discovery.nextTrackedIds.length > 0 || nextRegularCursor) {
         checkDeadline();
-        await finishHandoffPage(store, room, nowMs, '');
+        await persistDueSweepState(store, room, {
+          trackedDueIds: discovery.nextTrackedIds,
+          regularAfterOrderId: nextRegularCursor,
+          stateCounts: discovery.stateCounts,
+        }, nowMs);
       }
       slowRooms.delete(checkpoint.roomId);
       checkpoint.handoff = null;
@@ -1224,6 +1700,12 @@ function createRoomBatchReconciler({
       workOrdersReconciled,
       workOrderErrors,
       workOrdersSkipped,
+      dueDiscovered,
+      dueProcessed,
+      inconclusiveUpdated,
+      slaRecoveriesCreated,
+      compensationsExecuted,
+      stateCounts,
     };
   }
 
