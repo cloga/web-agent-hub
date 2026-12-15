@@ -28,7 +28,7 @@ const {
   STALE_ACTIVE_TURN_TTL_MS,
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
-const { buildSuperMasterSystemPrompt, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
+const { buildSuperMasterSystemPrompt, isOrdinarySuperMaster, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
   isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, superMasterRunnerPayload } = require('../lib/superMaster');
 const { prepareSuperMasterHandover, runnerTransitionPatch } = require('../lib/superMasterSessions');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
@@ -501,13 +501,14 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   let backgroundWake = isInternalHandbackTurn(parentTurnId);
   if (parentTurnId && hostId) {
     const current = await store.getSession(sessionId);
+    if (current && isOrdinarySuperMaster(current) && (current.archivedAt || current.rolloverTargetId)) return;
     if (current?.queueActiveTurns?.[parentTurnId]) {
       activeTurnSnapshot = { ...current.queueActiveTurns[parentTurnId] };
     }
     // An ACK removes the pending row before execution. A later Super Master
     // receipt is not evidence that an independent sibling stopped.
     const interactive = current && isInteractiveSuperMasterSession(current);
-    backgroundWake ||= interactive && isBackgroundWake(parentTurnId);
+    backgroundWake ||= Boolean(current && isOrdinarySuperMaster(current) && isBackgroundWake(parentTurnId));
     if (!interactive && current && current.kind !== 'room' && !current.workOrderId
       && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
@@ -656,6 +657,7 @@ async function recoverHostQueues(store, hostId, {
   const sessions = await store.listSessionsForMember('', true);
   let sweptStaleSessions = true;
   for (const session of sessions) {
+    if (isOrdinarySuperMaster(session) && (session.archivedAt || session.rolloverTargetId)) continue;
     const assigned = session.hostId === hostId || (session.kind === 'room'
       && (session.participants || []).some((pid) => (session.participantConfigs?.[pid]?.hostId || pid) === hostId));
     if (!assigned) continue;
@@ -1013,6 +1015,14 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
     if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) {
       return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
     }
+    if (method !== 'GET' && isOrdinarySuperMaster(session)) {
+      if (session.memberId !== member.memberId) {
+        throw new QueueError(403, 'Only the Super Master owner may modify this session queue.');
+      }
+      if (session.archivedAt || session.rolloverTargetId) {
+        throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+      }
+    }
     const itemId = sanitizeId(request.params?.itemId);
     if (method === 'GET') {
       return {
@@ -1099,4 +1109,5 @@ app.http('sessionQueueRecover', {
 module.exports = {
   handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, settleSessionQueue, recoverHostQueues,
   filterQueuePendingTurns, resolveQueueMember, recoverNativeContextTurn, continueNativeContextReplay,
+  broadcastSessionQueue: (session) => (session ? broadcastQueue(queueSnapshot(session)) : Promise.resolve()),
 };

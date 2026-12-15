@@ -225,7 +225,7 @@ async function dispatchBatchBucket({
 }) {
   if (!bucketOrders.length) return { dispatched: false, count: 0 };
   const first = bucketOrders[0];
-  const parent = await resolveFollowupOwnerSession(store, first);
+  const parent = await resolveFollowupOwnerSession(store, first, { includeRollingOver: true });
   if (shouldDeferBackgroundWake(parent)) return { dispatched: false, count: 0 };
   if (!parent) {
     for (const order of bucketOrders) {
@@ -683,7 +683,7 @@ async function detectAndRedeliverMissedFollowups({
     if (hook.status === FOLLOWUP_STATUSES.ENQUEUED) {
       rearmed = await withFollowupWakeDelivery(store, order, nowMs, recover);
     } else {
-      const owner = await resolveFollowupOwnerSession(store, order);
+      const owner = await resolveFollowupOwnerSession(store, order, { includeRollingOver: true });
       if (shouldDeferBackgroundWake(owner, { ignoreTurnIds: [hook.wakeTurnId] })) continue;
       rearmed = await recover(order, { session: owner, turnId: hook.wakeTurnId });
     }

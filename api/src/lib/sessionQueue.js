@@ -6,7 +6,7 @@ const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const {
-  isInteractiveSuperMasterSession, isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, runnerEpoch,
+  isOrdinarySuperMaster, isInteractiveSuperMasterSession, isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, runnerEpoch,
   shouldDeferNativeBackgroundCheckpoint,
 } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
@@ -258,6 +258,14 @@ function createQueueService({
   async function mutate(sessionId, member, method, itemId, body = {}) {
     const newId = `q_${crypto.randomBytes(12).toString('hex')}`;
     const { session, result } = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest)) {
+        if (latest.memberId !== member.memberId) {
+          throw new QueueError(403, 'Only the Super Master owner may modify this session queue.');
+        }
+        if (latest.archivedAt || latest.rolloverTargetId) {
+          throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+        }
+      }
       const queue = [...(latest.queuedTurns || [])];
       const lock = liveEditLock(latest);
       const ownsLock = lock && lock.memberId === member.memberId && lock.lockToken === body.lockToken;
@@ -645,6 +653,7 @@ function createQueueService({
     await flushOutbox(sessionId);
     const owner = crypto.randomUUID();
     const { session, result: claim } = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
       const previous = latest.queueDispatch;
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
@@ -970,6 +979,7 @@ function createQueueService({
     requireSettleConfirm = false,
   }) {
     if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
+    if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return null;
     if (!isInteractiveHumanSession(latest)) return null;
     const handled = Array.isArray(latest.queueRecoveryHandled) ? latest.queueRecoveryHandled : [];
     if (handled.includes(safeTurnId)) return null;
@@ -1177,6 +1187,7 @@ function createQueueService({
     const retryItemId = wantsRecovery ? `q_retry_${crypto.randomBytes(10).toString('hex')}` : '';
 
     const result = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
       const active = { ...(latest.queueActiveTurns || {}) };
       const parentTurnId = turnIds[0];
       const parentIsActiveForHost = active[parentTurnId]?.hostId === hostId;
@@ -1259,7 +1270,8 @@ function createQueueService({
     } else if (wantsRecovery) {
       const latestSession = finalSession || await store.getSession(sessionId);
       const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
-      if (latestSession && isInteractiveHumanSession(latestSession) && handled.includes(recoveryTurnId)) {
+      if (latestSession && !(isOrdinarySuperMaster(latestSession) && (latestSession.archivedAt || latestSession.rolloverTargetId))
+        && isInteractiveHumanSession(latestSession) && handled.includes(recoveryTurnId)) {
         if (failureRecovery.receipt?.messageId && typeof store.appendMessage === 'function') {
           const persistedReceipt = messages.find((m) => m && m.messageId === failureRecovery.receipt.messageId)
             || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === recoveryTurnId)
@@ -1310,9 +1322,11 @@ function createQueueService({
     if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
     const current = await store.getSession(sessionId);
     if (!isInteractiveHumanSession(current)) return null;
+    if (isOrdinarySuperMaster(current) && (current.archivedAt || current.rolloverTargetId)) return null;
     const messages = await store.listMessages(sessionId, 500);
     const retryItemId = `q_retry_${crypto.randomBytes(10).toString('hex')}`;
     const { session: updated, result: applied } = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
       const plan = await buildFailureRecoveryPlan(latest, {
         safeTurnId,
         receipt,
@@ -1330,7 +1344,8 @@ function createQueueService({
     if (!applied) {
       const latestSession = updated || await store.getSession(sessionId);
       const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
-      if (latestSession && isInteractiveHumanSession(latestSession) && handled.includes(safeTurnId)
+      if (latestSession && !(isOrdinarySuperMaster(latestSession) && (latestSession.archivedAt || latestSession.rolloverTargetId))
+        && isInteractiveHumanSession(latestSession) && handled.includes(safeTurnId)
         && receipt.messageId && typeof store.appendMessage === 'function') {
         const persistedReceipt = messages.find((m) => m && m.messageId === receipt.messageId)
           || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === safeTurnId)
@@ -1361,6 +1376,14 @@ function createQueueService({
     }
     const current = await store.getSession(sessionId);
     if (!current) throw new QueueError(404, 'Session not found.');
+    if (isOrdinarySuperMaster(current)) {
+      if (current.memberId !== member.memberId) {
+        throw new QueueError(403, 'Only the Super Master owner may recover this session.');
+      }
+      if (current.archivedAt || current.rolloverTargetId) {
+        throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+      }
+    }
     if (action === 'resume_interrupted' && current.workOrderId && current.workOrderRoomId) {
       throw new QueueError(409, 'Use work-order retry or append to resume this execution.');
     }
@@ -1407,6 +1430,14 @@ function createQueueService({
     if (action === 'skip_and_continue') {
       const expectedPausedAt = !requestedTurnId ? String(current.queuePaused?.pausedAt || '') : '';
       const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
+        if (isOrdinarySuperMaster(latest)) {
+          if (latest.memberId !== member.memberId) {
+            throw new QueueError(403, 'Only the Super Master owner may recover this session.');
+          }
+          if (latest.archivedAt || latest.rolloverTargetId) {
+            throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+          }
+        }
         if (findRecoveryResolution(latest, targetTurnId, failedReceipt)) return { abort: true };
         if (latest.queuePaused) {
           const latestPausedTurnId = sanitizeId(latest.queuePaused.interruptedTurnId);
@@ -1458,6 +1489,14 @@ function createQueueService({
       },
     });
     const { session: updated, result: changed } = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest)) {
+        if (latest.memberId !== member.memberId) {
+          throw new QueueError(403, 'Only the Super Master owner may recover this session.');
+        }
+        if (latest.archivedAt || latest.rolloverTargetId) {
+          throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+        }
+      }
       if (findRecoveryResolution(latest, targetTurnId, failedReceipt)) return { abort: true };
       const latestPausedTurnId = sanitizeId(latest.queuePaused?.interruptedTurnId);
       if (latest.queuePaused && latestPausedTurnId !== targetTurnId) {
@@ -1521,6 +1560,7 @@ module.exports = {
   queueRoutingBinding,
   isInteractiveHumanSession,
   QueueError,
+  MAX_QUEUE_ITEMS,
   MAX_QUEUE_CHARS,
   MAX_SESSION_CHARS,
   ORPHAN_GRACE_MS,
