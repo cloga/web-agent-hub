@@ -4,11 +4,16 @@ const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession, loadMembers } = require('./auth');
 const { normalizeRepo } = require('./githubAuth');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
-const { hasLiveWork, isInternalWorkOrder } = require('./workOrderInbox');
+const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
+const { currentInconclusiveState, INCONCLUSIVE_STATUSES, workOrderGeneration } = require('./dueWorkOrderSweep');
+const { hasHumanBoundary, HUMAN_TIER } = require('./humanBoundaryGate');
+const {
+  TICK_MS, reserveProbe, classifyWork, projectTriage, stampBlockedWork, triageResponsibility, triageBinding,
+} = require('./prGovernanceTriage');
 
-const PATROL_INTERVAL_MS = 15 * 60 * 1000;
+const PATROL_INTERVAL_MS = TICK_MS;
 const PATROL_LEASE_MS = 4 * 60 * 1000;
 const READY_GATE_UNHANDLED_MS = 30 * 60 * 1000;
 const DEFAULT_PER_PAGE = 100;
@@ -44,6 +49,7 @@ const GOVERNANCE_POLICY = Object.freeze({
   autoWriteBackGitHub: false,
   autoCloseByAge: false,
   autoRedispatch: false,
+  triageAdvisoryOnly: true,
   maxPrCountCap: null,
   patrolIntervalMinutes: 15,
   unmanagedMilestoneHours: Object.freeze([2, 24, 48]),
@@ -70,6 +76,14 @@ function prRowKey(prNumber) {
 
 function prPartitionKey(scopeHash, repo) {
   return `pr_gov_pr_${scopeHash}_${repoHashOf(repo, 24)}`;
+}
+
+function headPartitionKey(scopeHash, repo) {
+  return `pr_gov_head_${scopeHash}_${repoHashOf(repo, 24)}`;
+}
+
+function headRowKey(pr) {
+  return `${prRowKey(pr.prNumber)}_${pr.headSha}`;
 }
 
 function repoPartitionKey(scopeHash) {
@@ -322,7 +336,7 @@ function extractPrRefsFromOrder(order, ownerSession) {
     || (typeof ownerSession?.projectRepo === 'string' ? ownerSession.projectRepo : ownerSession?.projectRepo?.repo)
     || '',
   );
-  const addRef = (rawRepo, rawNumber, rawUrl = '') => {
+  const addRef = (rawRepo, rawNumber, rawUrl = '', headSha, mergeStatus) => {
     let urlRepo = '';
     let urlNumber = 0;
     if (typeof rawUrl === 'string' && rawUrl.trim()) {
@@ -337,30 +351,37 @@ function extractPrRefsFromOrder(order, ownerSession) {
     if (orderRepo && repo !== orderRepo) return;
     if (urlRepo && urlRepo !== repo) return;
     if (urlNumber && urlNumber !== prNumber) return;
-    refs.set(`${repo}#${prNumber}`, { repo, prNumber });
+    const key = `${repo}#${prNumber}`;
+    const ref = refs.get(key) || { repo, prNumber, headShas: new Set(), mergeStatusByHead: new Map() };
+    if (isFullSha(headSha)) {
+      ref.headShas.add(headSha.toLowerCase());
+      if (mergeStatus) ref.mergeStatusByHead.set(headSha.toLowerCase(), mergeStatus);
+    }
+    refs.set(key, ref);
   };
 
   if (order.deliveryEvidence && typeof order.deliveryEvidence === 'object') {
-    addRef(order.deliveryEvidence.repo, order.deliveryEvidence.prNumber, order.deliveryEvidence.prUrl);
+    addRef(order.deliveryEvidence.repo, order.deliveryEvidence.prNumber, order.deliveryEvidence.prUrl, order.deliveryEvidence.headSha);
   }
   if (order.mergeState && typeof order.mergeState === 'object') {
-    addRef(order.mergeState.repo, order.mergeState.prNumber, order.mergeState.prUrl);
+    addRef(order.mergeState.repo, order.mergeState.prNumber, order.mergeState.prUrl, order.mergeState.headSha, order.mergeState.status);
   }
   if (order.verificationPrecheck?.prReady && typeof order.verificationPrecheck.prReady === 'object') {
     const prReady = order.verificationPrecheck.prReady;
-    addRef(prReady.repo, prReady.prNumber, prReady.prUrl);
+    addRef(prReady.repo, prReady.prNumber, prReady.prUrl, prReady.headSha);
   }
   if (order.acceptedDelivery && typeof order.acceptedDelivery === 'object') {
-    addRef(order.acceptedDelivery.repo, order.acceptedDelivery.prNumber, order.acceptedDelivery.prUrl);
+    addRef(order.acceptedDelivery.repo, order.acceptedDelivery.prNumber, order.acceptedDelivery.prUrl, order.acceptedDelivery.headSha);
     if (order.acceptedDelivery.precheck?.prReady && typeof order.acceptedDelivery.precheck.prReady === 'object') {
       const acceptedReady = order.acceptedDelivery.precheck.prReady;
-      addRef(acceptedReady.repo, acceptedReady.prNumber, acceptedReady.prUrl);
+      addRef(acceptedReady.repo, acceptedReady.prNumber, acceptedReady.prUrl, acceptedReady.headSha);
     }
   }
   if (Array.isArray(order.appends)) {
     for (const append of order.appends) {
       if (!append || append.isolatedFailure || !append.deliveryEvidence || typeof append.deliveryEvidence !== 'object') continue;
-      addRef(append.deliveryEvidence.repo, append.deliveryEvidence.prNumber, append.deliveryEvidence.prUrl);
+      const evidence = append.deliveryEvidence;
+      addRef(evidence.repo, evidence.prNumber, evidence.prUrl, evidence.headSha);
     }
   }
   if (order.releaseStatus?.merged && typeof order.releaseStatus.merged === 'object') {
@@ -370,7 +391,7 @@ function extractPrRefsFromOrder(order, ownerSession) {
     addRef(order.releaseEvidence.repo || orderRepo, order.releaseEvidence.prNumber, order.releaseEvidence.prUrl);
   }
   if (order.prNumber || order.prUrl) {
-    addRef(orderRepo, order.prNumber, order.prUrl);
+    addRef(orderRepo, order.prNumber, order.prUrl, order.headSha);
   }
   if (order.configSnapshot?.deliveryContract?.state === 'pr_merged') {
     addRef(orderRepo, order.configSnapshot.deliveryContract.prNumber);
@@ -385,6 +406,30 @@ function isOrderActivelyManagingPr(order) {
   if (hasLiveWork(order)) return true;
   if (order.triageState === LEAD_TRIAGE && order.verificationStatus !== 'verified') return true;
   return false;
+}
+
+function currentOrderHead(order) {
+  const append = Array.isArray(order.appends) ? order.appends.filter((a) => a && !a.isolatedFailure
+    && ['completed', 'blocked', 'failed'].includes(a.status) && a.deliveryEvidence).at(-1) : null;
+  return order.headSha || append?.deliveryEvidence?.headSha || order.deliveryEvidence?.headSha
+    || order.mergeState?.headSha || order.verificationPrecheck?.prReady?.headSha
+    || order.acceptedDelivery?.precheck?.prReady?.headSha || '';
+}
+
+function orderBinding(order, ref) {
+  const rawHead = currentOrderHead(order);
+  const head = isFullSha(rawHead) ? rawHead.toLowerCase() : '';
+  const closed = order.stoppedAt || order.supersededBy || order.humanResolvedAt
+    || ['stopped', 'superseded', 'archived', 'cancelled'].includes(order.status);
+  if (closed || !ref?.headShas?.has(head)) return null;
+  return {
+    headSha: head,
+    version: sha256Hex(JSON.stringify([
+      ref.repo, ref.prNumber, head, workOrderGeneration(order).key,
+      order.status, order.verificationStatus, order.pendingHumanApproval, order.escalationTier,
+      ref.mergeStatusByHead?.get(head), order.mergeState?.reconciliation, currentInconclusiveState(order),
+    ])),
+  };
 }
 
 async function mapWithBoundedConcurrency(items, concurrency, mapper) {
@@ -406,6 +451,7 @@ async function mapWithBoundedConcurrency(items, concurrency, mapper) {
 async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, targetRepos) {
   const targetRepoSet = new Set(targetRepos);
   const index = new Map(); // `${repo}#${prNumber}` -> array of work order records
+  const unreadableRepos = new Set();
   const ownerSessions = accessibleSessions.filter((s) => s.kind === 'room' || s.isSuperMaster);
   const listsByOwner = await Promise.all(ownerSessions.map(async (ownerSession) => ({
     ownerSession,
@@ -432,7 +478,10 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
     issueLinkCandidates,
     8,
     async ({ ownerSession, order, orderRepo }) => {
-      const link = await store.getWorkOrderIssueLink(orderRepo, ownerSession.sessionId, order.workOrderId).catch(() => null);
+      const link = await store.getWorkOrderIssueLink(orderRepo, ownerSession.sessionId, order.workOrderId).catch(() => {
+        unreadableRepos.add(orderRepo);
+        return null;
+      });
       return { key: `${ownerSession.sessionId}/${order.workOrderId}`, link };
     },
   );
@@ -446,20 +495,26 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
       && Array.isArray(link.prNumbers)) {
       for (const prNumber of link.prNumbers) {
         if (Number.isSafeInteger(prNumber) && prNumber >= 1) {
-          refMap.set(`${orderRepo}#${prNumber}`, { repo: orderRepo, prNumber });
+          const key = `${orderRepo}#${prNumber}`;
+          if (!refMap.has(key)) refMap.set(key, { repo: orderRepo, prNumber });
         }
       }
     }
 
-    for (const { repo, prNumber } of refMap.values()) {
+    for (const { repo, prNumber, headShas, mergeStatusByHead } of refMap.values()) {
       if (!targetRepoSet.has(repo)) continue;
       const key = `${repo}#${prNumber}`;
       const bucket = index.get(key) || [];
-      const latestAppendDelivery = Array.isArray(order.appends)
-        ? order.appends.filter((a) => a && !a.isolatedFailure
-          && ['completed', 'blocked', 'failed'].includes(a.status)
-          && a.deliveryEvidence && typeof a.deliveryEvidence === 'object').at(-1)?.deliveryEvidence
-        : null;
+      const headSha = currentOrderHead(order);
+      const binding = orderBinding(order, { repo, prNumber, headShas, mergeStatusByHead });
+      const attributedHeadSha = binding?.headSha;
+      const exactMergeStatus = attributedHeadSha && mergeStatusByHead?.get(attributedHeadSha);
+      const inc = attributedHeadSha && currentInconclusiveState(order);
+      const probe = inc && [INCONCLUSIVE_STATUSES.INCONCLUSIVE, INCONCLUSIVE_STATUSES.EXHAUSTED_UNCONFIRMED].includes(inc.status)
+        ? {
+          source: 'work_order_sweep', status: inc.status, attempts: inc.attempts, maxAttempts: inc.maxAttempts,
+          deadlineAt: inc.deadlineAt, nextCheckAt: inc.nextCheckAt || null,
+        } : null;
       bucket.push({
         roomId: ownerSession.sessionId,
         workOrderId: order.workOrderId,
@@ -467,20 +522,27 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
         verificationStatus: order.verificationStatus || '',
         verificationStrategy: order.verificationStrategy || '',
         mergeStatus: order.mergeState?.status || '',
-        headSha: order.headSha
-          || latestAppendDelivery?.headSha
-          || order.deliveryEvidence?.headSha
-          || order.mergeState?.headSha
-          || order.verificationPrecheck?.prReady?.headSha
-          || order.acceptedDelivery?.precheck?.prReady?.headSha
-          || '',
+        headSha,
+        attributedHeadSha,
+        binding,
+        blocked: ['blocked', 'failed'].includes(order.status) || exactMergeStatus === 'blocked',
+        humanBoundary: exactMergeStatus === 'awaiting_l3_approval'
+          || (attributedHeadSha && (order.pendingHumanApproval === true || order.escalationTier === HUMAN_TIER)
+            && hasHumanBoundary(order)),
+        probe: probe || (exactMergeStatus === 'inconclusive' && hasPendingMergeReceipt(order) ? {
+          source: 'merge_reconciliation',
+          status: order.mergeState.reconciliation?.exhaustedAt ? 'exhausted_unconfirmed' : 'inconclusive',
+          attempts: order.mergeState.reconciliation?.attempts || 0,
+          nextCheckAt: order.mergeState.reconciliation?.nextCheckAt || null,
+          deadlineAt: order.mergeState.reconciliation?.deadlineAt || null,
+        } : null),
         isLive: isOrderActivelyManagingPr(order),
         updatedAt: order.updatedAt || order.createdAt || '',
       });
       index.set(key, bucket);
     }
   }
-  return index;
+  return { index, unreadableRepos };
 }
 
 function parseNextLinkUrl(linkHeader, expectedOrigin, expectedPathname, expectedSuffix, boundRepoId = null) {
@@ -869,6 +931,7 @@ async function fetchRepoOpenPullRequests(rawRepo, {
         isDraft: item.draft,
         headRef: item.head.ref.slice(0, 160),
         baseRef: item.base.ref.slice(0, 160),
+        baseSha: isFullSha(item.base.sha) ? item.base.sha.toLowerCase() : null,
         headSha: item.head.sha.toLowerCase(),
         prCreatedAt: item.created_at ? new Date(item.created_at).toISOString() : new Date(item.updated_at).toISOString(),
         prUpdatedAt: new Date(item.updated_at).toISOString(),
@@ -929,8 +992,11 @@ async function fetchRepoOpenPullRequests(rawRepo, {
 }
 
 function classifyPrObservationState(checkReadback) {
-  if (!checkReadback) return { observationState: 'complete', pauseReason: null };
+  if (!checkReadback) return { observationState: 'unreadable', pauseReason: 'missing_checks' };
   if (checkReadback.readbackState === READBACK_STATES.COMPLETE) {
+    if (checkReadback.ciStatus === 'unknown') {
+      return { observationState: 'incomplete_checks', pauseReason: 'unknown_check_conclusions' };
+    }
     return { observationState: 'complete', pauseReason: null };
   }
   if (checkReadback.readbackState === READBACK_STATES.PERMISSION_DENIED) {
@@ -946,7 +1012,7 @@ function isReadyGateSatisfied(pr, checkReadback, linkedOrders) {
   if (pr.isDraft) return false;
   if (!checkReadback || checkReadback.readbackState !== READBACK_STATES.COMPLETE) return false;
   if (checkReadback.ciStatus !== 'passed') return false;
-  if (pr.mergeable === false || pr.mergeableState === 'dirty') return false;
+  if (pr.mergeable !== true || ['dirty', 'blocked', 'unknown'].includes(pr.mergeableState)) return false;
   const blockedUnified = linkedOrders.some((order) => (
     order.verificationStrategy === 'hub_unified_premerge'
     && (!order.headSha || order.headSha.toLowerCase() === pr.headSha)
@@ -968,17 +1034,18 @@ function computePausedPrRecord(prev, repoReadbackState, pauseReason, nowIso) {
   };
 }
 
-function evaluatePrRecord(prev, pr, linkedOrders, nowMs) {
+function evaluatePrRecord(prev, pr, linkedOrders, observation, nowMs) {
   const nowIso = new Date(nowMs).toISOString();
   const ledgerState = linkedOrders.length > 0 ? 'linked' : 'unlinked';
   const activelyManaged = linkedOrders.some((order) => order.isLive);
-  const { observationState, pauseReason } = classifyPrObservationState(pr.checkReadback);
+  const { observationState, pauseReason } = observation;
   const compactLinked = linkedOrders.map((o) => ({
     roomId: o.roomId,
     workOrderId: o.workOrderId,
     status: o.status,
     ...(o.verificationStatus ? { verificationStatus: o.verificationStatus } : {}),
     ...(o.mergeStatus ? { mergeStatus: o.mergeStatus } : {}),
+    ...(o.binding?.headSha === pr.headSha ? { binding: o.binding.version } : {}),
     isLive: o.isLive,
     updatedAt: o.updatedAt,
   }));
@@ -1035,10 +1102,140 @@ function evaluatePrRecord(prev, pr, linkedOrders, nowMs) {
       newAlerts: [],
     };
   }
+  return evaluateCompletePrRecord(prev, pr, linkedOrders, nowMs, base, priorReadyAlertsBySha);
+}
 
+async function fetchPrMergeability(pr, options) {
+  const expectedPathname = `/repos/${pr.repo}/pulls/${pr.prNumber}`;
+  const page = await fetchGithubJsonPage(`${GITHUB_API_ORIGIN}${expectedPathname}`, {
+    ...options,
+    expectedPathname,
+    signal: AbortSignal.timeout(options.requestTimeoutMs),
+  });
+  if (!page.ok) return { observationState: page.readbackState, pauseReason: page.reason };
+  const item = page.value;
+  if (page.hasNext || item?.number !== pr.prNumber || !matchesUrl(item.html_url, pr.url)
+    || item.state !== 'open' || normalizeRepo(item.base?.repo?.full_name) !== pr.repo
+    || item.base?.ref !== pr.baseRef || (pr.baseSha && String(item.base?.sha || '').toLowerCase() !== pr.baseSha)
+    || String(item.head?.sha || '').toLowerCase() !== pr.headSha || item.draft !== pr.isDraft) {
+    return { observationState: 'unreadable', pauseReason: 'pr_detail_mismatch' };
+  }
+  const mergeableState = typeof item.mergeable_state === 'string' ? item.mergeable_state.toLowerCase() : null;
+  if ((typeof item.mergeable !== 'boolean' || mergeableState === 'unknown') && mergeableState !== 'dirty') {
+    return { observationState: 'unreadable', pauseReason: 'mergeability_unknown' };
+  }
+  pr.mergeable = item.mergeable;
+  pr.mergeableState = mergeableState;
+  return { observationState: 'complete', pauseReason: null };
+}
+
+async function reservePrProbe(table, headPart, pr, nowMs, kind) {
+  return casMutateJsonEntity(table, headPart, headRowKey(pr), (prior) => {
+    const previous = prior?.probes?.[kind];
+    const probe = reserveProbe(previous, nowMs);
+    if (!probe) return { abort: true };
+    return {
+      value: { ...prior, probes: { ...prior?.probes, [kind]: { ...probe, kind } } },
+      result: probe.attempts > (previous?.attempts || 0),
+    };
+  });
+}
+
+async function clearPrProbe(table, headPart, pr, kind) {
+  await casMutateJsonEntity(table, headPart, headRowKey(pr), (prior) => {
+    if (!prior?.probes?.[kind]) return { abort: true };
+    const probes = { ...prior.probes };
+    delete probes[kind];
+    return { value: { ...prior, probes } };
+  });
+}
+
+function attachPrProbe(block, probe) {
+  return {
+    ...block,
+    probe,
+    nextAction: probe?.status === 'exhausted_unconfirmed' ? 'inspect_unconfirmed_evidence' : block.nextAction,
+  };
+}
+
+async function observePr(table, headPart, pr, linkedOrders, prev, nowMs, options) {
+  let observation = classifyPrObservationState(pr.checkReadback);
+  let reservation;
+  const ci = pr.checkReadback?.ciStatus;
+  const needsMergeability = ci === 'passed'
+    && pr.mergeableState !== 'dirty' && (pr.mergeable === null || pr.mergeableState === 'unknown');
+  if (observation.observationState === 'complete' && needsMergeability) {
+    reservation = await reservePrProbe(table, headPart, pr, nowMs, 'mergeability');
+    observation = reservation.result
+      ? await fetchPrMergeability(pr, options)
+      : { observationState: 'unreadable', pauseReason: 'mergeability_unknown' };
+    if (!await options.ownsLease()) return null;
+  }
+  const waitingForMergeability = reservation && observation.observationState !== 'complete';
+  const priorKind = prev?.headSha === pr.headSha ? prev.blockedWork?.probe?.kind : null;
+  if (!waitingForMergeability && (reservation || (priorKind === 'mergeability'
+    && (pr.mergeableState === 'dirty' || (typeof pr.mergeable === 'boolean' && pr.mergeableState !== 'unknown'))))) {
+    await clearPrProbe(table, headPart, pr, 'mergeability');
+  }
+  let block = classifyWork(pr, linkedOrders, observation.pauseReason);
+  if (block?.category === 'work_order_evidence') {
+    observation = { observationState: 'unreadable', pauseReason: 'work_order_evidence' };
+  }
+  if (block?.nextAction === 'read_pr_evidence') {
+    const kind = waitingForMergeability ? 'mergeability' : 'evidence';
+    const saved = waitingForMergeability ? reservation : await reservePrProbe(table, headPart, pr, nowMs, kind);
+    block = attachPrProbe(block, saved.value?.probes?.[kind]);
+  }
+  if (priorKind === 'evidence' && (block?.state !== 'inconclusive' || (waitingForMergeability && ci === 'passed'))) {
+    await clearPrProbe(table, headPart, pr, 'evidence');
+  }
+  return { observation, block };
+}
+
+function triageMilestones(record, prev) {
+  if (record.timingPaused) return prev?.headSha === record.headSha ? (prev.triageMilestones || []) : [];
+  if (record.governanceStatus === 'managed') return [];
+  const eligible = prev?.headSha === record.headSha
+    ? UNMANAGED_MILESTONES.filter(({ key, thresholdMs }) => (
+      record.unmanagedEvidenceMs >= thresholdMs && (prev.unmanagedLastTickAt || prev.triageMilestones?.includes(key))
+    )).map(({ key }) => key)
+    : [];
+  if (record.gateSatisfied && record.readyGateEvidenceMs >= READY_GATE_UNHANDLED_MS) eligible.unshift('ready_gate_30m');
+  return eligible;
+}
+
+async function persistTriage(table, headPart, pr, nowMs) {
+  if (pr.timingPaused || !pr.triageMilestones.length) return 0;
+  const { result } = await casMutateJsonEntity(table, headPart, headRowKey(pr), (prior) => {
+    const items = { ...prior?.items };
+    let count = 0;
+    for (const milestone of pr.triageMilestones) {
+      if (items[milestone]) continue;
+      count += 1;
+      items[milestone] = {
+        action: {
+          id: `pr_triage:${pr.repo}#${pr.prNumber}:${pr.headSha}:${milestone}`,
+          repo: pr.repo,
+          prNumber: pr.prNumber,
+          headSha: pr.headSha,
+          milestone,
+          createdAt: new Date(nowMs).toISOString(),
+        },
+        wakeOwner: pr.ledgerState === 'linked' ? triageResponsibility(pr) : null,
+        wakeBinding: triageBinding(pr),
+        wakeUntil: pr.ledgerState === 'linked' ? new Date(nowMs + PATROL_INTERVAL_MS).toISOString() : null,
+      };
+    }
+    return count ? { value: { ...prior, items }, result: count } : { abort: true };
+  });
+  return result || 0;
+}
+
+function evaluateCompletePrRecord(prev, pr, linkedOrders, nowMs, base, priorReadyAlertsBySha) {
+  const { lastObservedAt: nowIso, ledgerState } = base;
   const newAlerts = [];
 
-  if (activelyManaged) {
+  if (base.governanceStatus === 'managed') {
     const hasPriorUnmanagedHistory = Boolean(
       prev && (
         prev.governanceStatus !== 'managed'
@@ -1373,7 +1570,7 @@ async function readPrGovernanceSnapshot({
   repoFilter = '',
 } = {}) {
   if (!member?.memberId) throw new Error('Authenticated member is required.');
-  const { repos: authorizedRepos } = await discoverAuthorizedVisibleRepos(store, member, { nowMs });
+  const { repos: authorizedRepos, accessibleSessions, nodeMap } = await discoverAuthorizedVisibleRepos(store, member, { nowMs });
   const normalizedFilter = repoFilter ? normalizeRepo(repoFilter) : '';
   if (repoFilter && !normalizedFilter) {
     throw Object.assign(new Error('Expected a valid GitHub owner/repo.'), { status: 400, code: 'INVALID_REPO' });
@@ -1418,6 +1615,49 @@ async function readPrGovernanceSnapshot({
 
   pullRequests.sort((a, b) => a.repo.localeCompare(b.repo) || a.prNumber - b.prNumber);
 
+  const sessionById = new Map(accessibleSessions.map((session) => [session.sessionId, session]));
+  const accessByOrder = new Map();
+  function readAccessibleStoredOrder(link) {
+    if (!sessionById.has(link.roomId)) return null;
+    const key = `${link.roomId}/${link.workOrderId}`;
+    if (!accessByOrder.has(key)) {
+      accessByOrder.set(key, store.getWorkOrder(link.roomId, link.workOrderId).then((order) => (
+        order && canAccessWorkOrder(member, order, nodeMap) ? order : null
+      )));
+    }
+    return accessByOrder.get(key);
+  }
+  const triageActions = (await mapWithBoundedConcurrency(pullRequests, 8, async (pr) => {
+    const links = pr.linkedWorkOrders || [];
+    pr.linkedWorkOrders = [];
+    let stale = false;
+    for (const link of links) {
+      const order = await readAccessibleStoredOrder(link);
+      if (!order) continue;
+      if (link.binding) {
+        const { refs } = extractPrRefsFromOrder(order, sessionById.get(link.roomId));
+        const ref = refs.find(({ repo, prNumber }) => repo === pr.repo && prNumber === pr.prNumber);
+        const current = orderBinding(order, ref);
+        stale ||= current?.headSha !== pr.headSha || current.version !== link.binding;
+      }
+      pr.linkedWorkOrders.push(link);
+    }
+    let actions = [];
+    if (stale || pr.linkedWorkOrders.length !== links.length) {
+      pr.blockedWork = null;
+    } else if (pr.triageMilestones?.length) {
+      const { value } = await readJsonEntity(table, headPartitionKey(scopeHash, pr.repo), headRowKey(pr));
+      const items = Object.fromEntries(pr.triageMilestones.filter((key) => value?.items?.[key])
+        .map((key) => [key, value.items[key]]));
+      actions = projectTriage(pr, items, nowMs);
+    }
+    for (const link of pr.linkedWorkOrders) delete link.binding;
+    return actions;
+  })).flat();
+  const blockedWork = pullRequests.filter((pr) => pr.blockedWork).map((pr) => ({
+    repo: pr.repo, prNumber: pr.prNumber, headSha: pr.headSha, ...pr.blockedWork,
+  }));
+  const wakeSignals = triageActions.flatMap((action) => action.wakeSignal ? [action.wakeSignal] : []);
   const pendingReview = pullRequests.filter((p) => p.ledgerState === 'unlinked');
   const readyUnhandled = pullRequests
     .filter((p) => Boolean(p.emittedReadyAlert))
@@ -1457,6 +1697,9 @@ async function readPrGovernanceSnapshot({
     pausedCount: paused.length,
     readyUnhandledCount: readyUnhandled.length,
     milestoneAlertCounts,
+    triageCount: triageActions.length,
+    blockedWorkCount: blockedWork.filter((entry) => entry.state !== 'in_progress').length,
+    wakeSignalCount: wakeSignals.length,
   };
 
   return {
@@ -1472,6 +1715,9 @@ async function readPrGovernanceSnapshot({
     readyUnhandled,
     milestoneAlerts,
     paused,
+    triageActions,
+    blockedWork,
+    wakeSignals,
   };
 }
 
@@ -1524,6 +1770,7 @@ async function runPrGovernancePatrol({
       runId: null,
       memberId: member.memberId,
       newAlerts: [],
+      newTriageActionCount: 0,
       snapshot,
     };
   }
@@ -1533,14 +1780,15 @@ async function runPrGovernancePatrol({
     : (repo) => defaultResolveRepoToken(repo, env);
   const completedInRun = new Set(claim.completedReposInRun || []);
   const reposToProcess = targetRepos.filter((repo) => !completedInRun.has(repo));
-  const ledgerIndex = reposToProcess.length > 0
+  const { index: ledgerIndex, unreadableRepos } = reposToProcess.length > 0
     ? await buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, reposToProcess)
-    : new Map();
+    : { index: new Map(), unreadableRepos: new Set() };
 
   const startWallMs = wallClock();
   const leaseNowMs = () => nowMs + Math.max(0, wallClock() - startWallMs);
   const nowIso = new Date(nowMs).toISOString();
   const newAlerts = [];
+  let newTriageActionCount = 0;
   let leaseLost = false;
 
   for (const repo of reposToProcess) {
@@ -1550,7 +1798,14 @@ async function runPrGovernancePatrol({
     }
 
     const token = String(tokenResolver(repo) || '');
-    const result = await fetchRepoOpenPullRequests(repo, {
+    const result = unreadableRepos.has(repo) ? {
+      readbackState: READBACK_STATES.UNREADABLE,
+      reason: 'ledger_unreadable',
+      httpStatus: null,
+      pagesFetched: 0,
+      truncated: false,
+      error: 'Could not verify work-order PR associations.',
+    } : await fetchRepoOpenPullRequests(repo, {
       fetchImpl,
       token,
       perPage,
@@ -1569,24 +1824,48 @@ async function runPrGovernancePatrol({
     }
 
     const prPart = prPartitionKey(scopeHash, repo);
+    const headPart = headPartitionKey(scopeHash, repo);
+    const ownsLease = () => hasActivePatrolLease(table, scopeHash, claim.leaseToken, leaseNowMs());
     const existingRows = await listJsonEntities(table, prPart);
     const existingByNumber = new Map(existingRows.map(({ entity, value }) => [value.prNumber, { entity, value }]));
     let incompleteCheckPrCount = 0;
 
     if (result.readbackState === READBACK_STATES.COMPLETE) {
-      const seenNumbers = new Set();
-      for (const pr of result.prs) {
-        seenNumbers.add(pr.prNumber);
+      const seenNumbers = new Set(result.prs.map(({ prNumber }) => prNumber));
+      const evaluatedPrs = await mapWithBoundedConcurrency(result.prs, 6, async (pr) => {
+        const prev = existingByNumber.get(pr.prNumber)?.value;
+        if (Date.parse(prev?.lastObservedAt) > nowMs) return null;
+        if (!await ownsLease()) {
+          leaseLost = true;
+          return null;
+        }
         const linkedOrders = ledgerIndex.get(`${repo}#${pr.prNumber}`) || [];
+        const observed = await observePr(table, headPart, pr, linkedOrders, prev, nowMs, {
+          fetchImpl, token, requestTimeoutMs, ownsLease,
+        });
+        if (!observed || !await ownsLease()) {
+          leaseLost = true;
+          return null;
+        }
         const saved = await casMutateJsonEntity(table, prPart, prRowKey(pr.prNumber), (latestPrev) => {
-          const evaluated = evaluatePrRecord(latestPrev, pr, linkedOrders, nowMs);
+          if (Date.parse(latestPrev?.lastObservedAt) > nowMs) return { abort: true };
+          const evaluated = evaluatePrRecord(latestPrev, pr, linkedOrders, observed.observation, nowMs);
+          evaluated.record.blockedWork = stampBlockedWork(
+            observed.block, latestPrev?.headSha === pr.headSha ? latestPrev.blockedWork : null, nowMs,
+          );
+          evaluated.record.triageMilestones = triageMilestones(evaluated.record, latestPrev);
           return { value: evaluated.record, result: evaluated.newAlerts };
         });
-        if (saved.value?.timingPaused) incompleteCheckPrCount += 1;
-        if (Array.isArray(saved.result) && saved.result.length) {
-          newAlerts.push(...saved.result);
-        }
+        if (!saved.written) return null;
+        const actions = await persistTriage(table, headPart, saved.value, nowMs);
+        return { paused: saved.value.timingPaused, alerts: saved.result, actions };
+      });
+      for (const entry of evaluatedPrs.filter(Boolean)) {
+        if (entry.paused) incompleteCheckPrCount += 1;
+        newAlerts.push(...entry.alerts);
+        newTriageActionCount += entry.actions;
       }
+      if (leaseLost) break;
 
       // Remove PRs that are confirmed closed/merged on a COMPLETE open-PR listing.
       for (const [prNumber, { entity }] of existingByNumber.entries()) {
@@ -1596,12 +1875,25 @@ async function runPrGovernancePatrol({
       }
     } else {
       // Unreadable or permission_denied: preserve every tracked PR and PAUSE timing!
-      for (const [prNumber] of existingByNumber.entries()) {
+      for (const [prNumber, { value: prev }] of existingByNumber.entries()) {
+        if (Date.parse(prev.lastObservedAt) > nowMs) continue;
+        if (!await hasActivePatrolLease(table, scopeHash, claim.leaseToken, leaseNowMs())) {
+          leaseLost = true;
+          break;
+        }
+        const probe = await reservePrProbe(table, headPart, prev, nowMs, 'evidence');
         await casMutateJsonEntity(table, prPart, prRowKey(prNumber), (latestPrev) => {
-          if (!latestPrev) return { abort: true };
-          return { value: computePausedPrRecord(latestPrev, result.readbackState, result.reason, nowIso) };
+          if (!latestPrev || latestPrev.headSha !== prev.headSha || Date.parse(latestPrev.lastObservedAt) > nowMs) {
+            return { abort: true };
+          }
+          const value = computePausedPrRecord(latestPrev, result.readbackState, result.reason, nowIso);
+          value.blockedWork = stampBlockedWork(
+            attachPrProbe(classifyWork(value, [], result.reason), probe.value?.probes?.evidence), latestPrev.blockedWork, nowMs,
+          );
+          return { value };
         });
       }
+      if (leaseLost) break;
     }
 
     await casMutateJsonEntity(table, repoPartitionKey(scopeHash), repoHashOf(repo), (prevRepo) => ({
@@ -1645,6 +1937,7 @@ async function runPrGovernancePatrol({
       runId: claim.runId,
       memberId: member.memberId,
       newAlerts,
+      newTriageActionCount,
       snapshot: preFinishSnapshot,
     };
   }
@@ -1655,7 +1948,7 @@ async function runPrGovernancePatrol({
     nowMs,
     currentLeaseNowMs: leaseNowMs(),
     repoFilter: normalizedFilter,
-    summary: { ...preFinishSnapshot.summary, newAlertCount: newAlerts.length },
+    summary: { ...preFinishSnapshot.summary, newAlertCount: newAlerts.length, newTriageActionCount },
     pageCheckpoint: activePageCheckpoint,
   });
 
@@ -1667,6 +1960,7 @@ async function runPrGovernancePatrol({
       runId: claim.runId,
       memberId: member.memberId,
       newAlerts,
+      newTriageActionCount,
       snapshot: preFinishSnapshot,
     };
   }
@@ -1687,6 +1981,7 @@ async function runPrGovernancePatrol({
     completedAt: finishedCursor?.lastRunCompletedAt || nowIso,
     nextDueAt: finishedCursor?.nextDueAt || null,
     newAlerts,
+    newTriageActionCount,
     snapshot,
   };
 }
@@ -1730,6 +2025,7 @@ async function runPrGovernancePatrolTick({
         reason: result.reason,
         runId: result.runId,
         newAlertCount: result.newAlerts.length,
+        newTriageActionCount: result.newTriageActionCount,
         summary: result.snapshot.summary,
       });
     } catch (error) {
