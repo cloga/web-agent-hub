@@ -16353,6 +16353,8 @@
       const content = normalizeUserTextForMatch(current.content);
       let best = -1;
       let bestDistance = Infinity;
+      let exact = false;
+      let prefixMatches = 0;
       for (let j = 0; j < existing.length; j++) {
         const previous = existing[j];
         if (!available.has(j) || previous.role !== 'user'
@@ -16363,9 +16365,16 @@
         const b = current.attachments || [];
         if (a.length && b.length && (a.length !== b.length
           || a.some((file, index) => attachmentKey(file) !== attachmentKey(b[index])))) continue;
-        if ((!content && !a.length && !b.length) || content !== normalizeUserTextForMatch(previous.content)) continue;
+        if (!content && !a.length && !b.length) continue;
         const hub = previous._nativeHistory ? current : previous;
         const native = previous._nativeHistory ? previous : current;
+        const previousContent = normalizeUserTextForMatch(previous.content);
+        const sameText = content === previousContent;
+        const nativeContent = previous._nativeHistory ? previousContent : content;
+        const hubContent = previous._nativeHistory ? content : previousContent;
+        if (!sameText && (exact || !native.contentTruncated || !nativeContent || !hubContent.startsWith(nativeContent))) continue;
+        if (!sameText && previous._nativeHistory && userIndexes.some((index) => index !== i
+          && !incoming[index]._nativeHistory && normalizeUserTextForMatch(incoming[index].content).startsWith(nativeContent))) continue;
         // Text and proximity can pair an unbound row once, never replace its
         // known native identity with an unrelated same-text event from the next WS frame.
         if (native._nativeHistory && confirmedNativeMessageIds.has(hub)) continue;
@@ -16375,12 +16384,14 @@
           .find((message) => message.role === 'assistant' && message.turnId === hub.turnId)) : 0;
         if (hubAt && nativeAt && (nativeAt < hubAt - 5000 || (replyAt && nativeAt > replyAt + 5000))) continue;
         const distance = hubAt && nativeAt ? Math.abs(hubAt - nativeAt) : Number.MAX_SAFE_INTEGER;
-        if (distance < bestDistance) {
+        if (!sameText) prefixMatches++;
+        if ((sameText && !exact) || distance < bestDistance) {
           best = j;
           bestDistance = distance;
+          exact = sameText;
         }
       }
-      match(i, best);
+      if (exact || prefixMatches === 1) match(i, best);
     }
     return matches;
   }

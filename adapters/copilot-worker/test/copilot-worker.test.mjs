@@ -1833,6 +1833,13 @@ test('Copilot history hides work-tool progress and only falls back at a turn bou
   assert.deepEqual(ids(...steps, nextUser, final, idle), ['u1', 'u2', 'final']);
   assert.deepEqual(ids(...steps, event('abort', 'abort'), nextUser, final, idle), ['u1', 'step2', 'u2', 'final']);
   assert.equal(history(user, event('assistant.message', 'long', { content: 'x'.repeat(3001) }))[1].contentTruncated, true);
+  assert.equal(history(event('user.message', 'long-prompt', { content: 'x'.repeat(3001) }))[0].contentTruncated, true);
+  const preTool = event('assistant.message', 'intro', { content: 'Checking connectivity' });
+  const workRequest = progress('empty-work-request', '', [{ name: 'get_ping' }]);
+  const workStart = event('tool.execution_start', 'work-start', { toolName: 'get_ping' });
+  assert.deepEqual(ids(user, preTool, workRequest, workStart), ['u1']);
+  assert.deepEqual(ids(user, preTool, workRequest, workStart, summary, idle), ['u1', 'summary']);
+  assert.deepEqual(ids(user, preTool, workStart, idle), ['u1', 'intro']);
   assert.deepEqual(ids(...steps, event('session.task_complete', 'continue', { outcome: 'continue', summary: 'Still working' })),
     ['u1']);
   const ask = event('tool.execution_start', 'ask', { toolName: 'ask_user', arguments: { question: 'Which file?' } });

@@ -333,6 +333,7 @@ export function readCopilotSessionHistory(sessionId, {
     let hasReply = false;
     let turnEnded = false;
     let transition = null;
+    let plainReplies = [];
     const cleanAssistant = (text) => sanitizeRelayText(text || '', maxMessageChars + 1);
     const normalizeForDedup = (s) => s.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
     const pushAssistant = (sanitized, id, ts, { isTaskCompleteSummary = false } = {}) => {
@@ -358,12 +359,23 @@ export function readCopilotSessionHistory(sessionId, {
           }
         }
       }
-      out.push({ messageId: String(id || `a_${out.length}`), role: 'assistant', content, createdAt: ts,
-        ...(contentTruncated ? { contentTruncated } : {}) });
+      const row = { messageId: String(id || `a_${out.length}`), role: 'assistant', content, createdAt: ts,
+        ...(contentTruncated ? { contentTruncated } : {}) };
+      out.push(row);
+      return row;
+    };
+    const archivePlainReplies = () => {
+      if (!plainReplies.length) return;
+      // A work request can arrive in a separate, empty assistant message.
+      for (const { row } of plainReplies) out.splice(out.indexOf(row), 1);
+      transition = plainReplies.at(-1).entry;
+      plainReplies = [];
+      hasReply = out.slice(turnStart).some((row) => row.role === 'assistant');
     };
     const finishTurn = () => {
       if (transition && !hasReply) pushAssistant(...transition);
       transition = null;
+      plainReplies = [];
       hasReply = false;
     };
     for (const line of raw.split(/\r?\n/)) {
@@ -398,12 +410,14 @@ export function readCopilotSessionHistory(sessionId, {
           ? data.transformedContent.slice(authored.length) : '';
         const separateScope = /^(?:\r\n?|\n){2}\[Host /.test(extension) && !stripHostTaskContexts(extension);
         const display = separateScope ? authored : stripHostTaskContexts(authored);
-        const content = stripSystemInjections(sanitizeRelayText(display, maxMessageChars));
+        const sanitized = sanitizeRelayText(display, maxMessageChars + 1);
+        const content = stripSystemInjections(sanitized.slice(0, maxMessageChars));
         if (content) {
           out.push({
             messageId: String(ev.id || data.messageId || `u_${out.length}`),
             role: 'user',
             content,
+            ...(sanitized.length > maxMessageChars ? { contentTruncated: true } : {}),
             hostTaskContextChecked: true,
             createdAt: ts,
           });
@@ -412,18 +426,22 @@ export function readCopilotSessionHistory(sessionId, {
         const content = cleanAssistant(data.content || data.text);
         const id = ev.id || data.messageId;
         if (hasCopilotWorkToolRequests(data.toolRequests)) {
+          archivePlainReplies();
           if (content.slice(0, maxMessageChars).trim()) transition = [content, id, ts];
         } else {
-          pushAssistant(content, id, ts);
+          const row = pushAssistant(content, id, ts);
+          if (row) plainReplies.push({ row, entry: [content, row.messageId, ts] });
         }
       } else if (etype === 'session.task_complete') {
         // Autopilot mode delivers final replies via `session.task_complete.summary`
         const outcome = String(data.outcome || '').trim().toLowerCase();
         turnEnded = outcome !== 'continue' && (data.success !== false || outcome === 'blocked');
         if (turnEnded) {
+          plainReplies = [];
           pushAssistant(cleanAssistant(data.summary), ev.id || `tc_${out.length}`, ts, { isTaskCompleteSummary: true });
         }
       } else if (etype === 'tool.execution_start') {
+        if (hasCopilotWorkToolRequests([data])) archivePlainReplies();
         const tName = String(data.toolName || '');
         const tArgs = data.arguments && typeof data.arguments === 'object' ? data.arguments : {};
         if (tName === 'ask_user' && (tArgs.message || tArgs.question)) {

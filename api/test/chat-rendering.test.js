@@ -265,18 +265,27 @@ test('direct-chat keeps identical assistant text from unrelated turns', () => {
 test('direct-chat uses a matched prompt to merge a delayed, truncated native reply', () => {
   for (const nativeFirst of [false, true]) {
     const { ctx, reconcile, merge } = directHistoryFunctions();
-    const hubUser = { role: 'user', messageId: 'hub-prompt', turnId: 'the-turn', content: 'Review',
+    const hubUser = { role: 'user', messageId: 'hub-prompt', turnId: 'the-turn', content: 'Review'.repeat(501),
       createdAt: '2026-12-15T00:00:00Z' };
     const hub = { role: 'assistant', messageId: 'hub-final', turnId: nativeFirst ? 'earlier-turn' : hubUser.turnId,
       ...(nativeFirst ? { steeredTurnIds: [hubUser.turnId] } : {}), content: 'x'.repeat(3008),
       createdAt: '2026-12-15T00:00:40Z' };
-    const user = { ...hubUser, messageId: 'native-prompt', turnId: '' };
+    const user = { ...hubUser, messageId: 'native-prompt', turnId: '',
+      content: hubUser.content.slice(0, 3000), contentTruncated: true };
     const reply = { role: 'assistant', messageId: 'native-final', content: hub.content.slice(0, 3000), contentTruncated: true,
       createdAt: '2026-12-15T00:00:10Z' };
     const opts = { directHistory: true };
     ctx.state = { messages: nativeFirst ? [] : [hubUser, hub] };
     ctx.state.messages = merge(ctx.state.messages, reconcile([user, reply], true), opts);
     assert.deepEqual(Array.from(merge(ctx.state.messages, [hubUser, hub], opts)), [hubUser, hub]);
+
+    const hubPage = [{ ...hubUser }, { ...hub }, { ...hubUser, messageId: 'other-prompt', turnId: 'other',
+      content: `${hubUser.content} again` }];
+    ctx.state.messages = nativeFirst ? [] : hubPage;
+    const history = reconcile([user, reply], true);
+    const ambiguous = nativeFirst ? merge(history, hubPage, opts) : merge(hubPage, history, opts);
+    assert.equal(ambiguous.some((row) => row.messageId === user.messageId), true, 'a shared prefix does not prove prompt identity');
+    assert.equal(ambiguous.some((row) => row.messageId === reply.messageId), true);
   }
 });
 
