@@ -485,7 +485,7 @@ export async function inspectGitWorkspace(dirPath, {
   const useSharedCache = execFileSyncImpl === execFileSync && env === process.env && cacheTtlMs > 0;
   const now = Date.now();
   const cached = gitInspectCache.get(resolved);
-  if (useSharedCache && cached && cached.value?.pushTransport !== 'ssh' && !cached.value?.canGitPush
+  if (useSharedCache && cached && cached.value?.pushTransport !== 'ssh' && (!cached.value || cached.value.canGitPush)
     && (now - cached.ts) < cacheTtlMs) {
     return cached.value;
   }

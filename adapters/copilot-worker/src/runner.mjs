@@ -139,13 +139,14 @@ function isScopedMcpServerMatch(serverName, mcpScopeName = '') {
   return Boolean(normalized) && normalized === scope;
 }
 
-function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {}) {
+function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpScopeName = '' } = {}) {
   const reqToolName = String((req && req.toolName) || '').trim();
   if (!reqToolName) return false;
   if (req && (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true)) {
     return false;
   }
   const lowerToolName = reqToolName.toLowerCase();
+  if (lowerToolName === 'ask_user') return hasUserInputHandler === true && !req.serverName;
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
   if (isAsk) {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) return false;
@@ -1736,6 +1737,7 @@ export function createCopilotRunner({
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const interactiveWrap = ctx.interactiveWrap;
+    const hasUserInputHandler = !isAsk && !isNoTools && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
@@ -1765,6 +1767,7 @@ export function createCopilotRunner({
       nativeCompactionRatio: nativeContextEligible ? nativeCompactionRatio : null,
       superMasterMain,
       hasHooks: Boolean(readonly || isNoTools || interactiveWrap || superMasterMain),
+      hasUserInputHandler,
       hasInteractiveWrap: !superMasterMain && Boolean(interactiveWrap),
       sessionDisabledMcps,
       builtinGitHubRead,
@@ -1888,6 +1891,7 @@ export function createCopilotRunner({
       }
       let lastActivity = Date.now();
       let awaitingApprovalCount = 0;
+      let awaitingQuestionCount = 0;
       let nativeAutopilotActive = false;
       let aborted = false;
       const updateAutopilotCap = async (maxContinues) => {
@@ -1925,20 +1929,31 @@ export function createCopilotRunner({
       };
       const turnBindings = {
         toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, spec.execute])),
+        onUserInputRequest: hasUserInputHandler ? async (request) => {
+          awaitingQuestionCount += 1;
+          lastActivity = Date.now();
+          try {
+            return await ctx.onQuestion(request);
+          } finally {
+            awaitingQuestionCount -= 1;
+            lastActivity = Date.now();
+          }
+        } : null,
         onPreToolUse: ({ toolName, toolArgs } = {}) => {
           const rawToolName = String(toolName || '').trim();
           const lowerToolName = rawToolName.toLowerCase();
           const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
           if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
           if (!readonly && !isNoTools) return;
-          if (isNoTools) {
+          if (isNoTools || (lowerToolName === 'ask_user' && !hasUserInputHandler)) {
             logAndRecordDenial({
               phase: 'pre_tool_use',
               kind: 'pre_tool_use',
               toolName: rawToolName || 'tool',
-              reasonCode: 'no_tools_isolation',
+              reasonCode: isNoTools ? 'no_tools_isolation' : 'user_input_unavailable',
             });
-            return { permissionDecision: 'deny', permissionDecisionReason: 'No-tools game isolation.' };
+            return { permissionDecision: 'deny', permissionDecisionReason: isNoTools
+              ? 'No-tools game isolation.' : 'No interactive user input handler is registered.' };
           }
           if (isAsk && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) {
             logAndRecordDenial({
@@ -1994,6 +2009,7 @@ export function createCopilotRunner({
             if (reqKind === 'hook') {
               const hookAllowed = isReadonlyHookPermissionAllowed(req, {
                 isAsk,
+                hasUserInputHandler,
                 mcpScopeName: mcpScope?.name || '',
               });
               if (hookAllowed) return { kind: 'approve-once' };
@@ -2226,6 +2242,13 @@ export function createCopilotRunner({
           workingDirectory: ctx.workspaceDir,
           ...(!scoped && isCopilotRuntimeBin(copilotBin) && configDir ? { configDirectory: configDir } : {}),
           ...(resolvedSkillDirs.length > 0 ? { skillDirectories: resolvedSkillDirs } : {}),
+          ...(hasUserInputHandler ? {
+            onUserInputRequest: async (request) => {
+              const handler = turnRef.current?.onUserInputRequest;
+              if (!handler) throw new Error('Copilot turn is no longer active.');
+              return handler(request);
+            },
+          } : {}),
           onPermissionRequest: turnRef
             ? async (req) => {
               if (!turnRef.current) return denyTool('Copilot turn is no longer active.');
@@ -2651,7 +2674,7 @@ export function createCopilotRunner({
       const stopLease = startTurnLease({
         ...leaseBudgets, logger, label: 'Copilot SDK', softWrapUpMs,
         getLastActivity: () => lastActivity,
-        isAwaitingApproval: () => awaitingApprovalCount > 0,
+        isAwaitingApproval: () => awaitingApprovalCount > 0 || awaitingQuestionCount > 0,
         onTimeout: triggerAbort,
         // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
         onSoftWrapUp: interactiveWrap || nativeAutopilotActive

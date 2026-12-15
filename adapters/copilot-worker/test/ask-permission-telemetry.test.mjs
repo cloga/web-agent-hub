@@ -327,6 +327,61 @@ test('non-ask readonly preserves native MCP on fresh sessions and forces ask onl
   assert.equal(fallbackPreWorkiq, undefined);
 });
 
+test('readonly Copilot questions pass the SDK gate on fresh, warm, and resumed sessions only with a handler', async (t) => {
+  const results = [];
+  const request = { question: 'Choose a format', choices: ['PDF'], allowFreeform: false };
+  const { runner, clients } = createMockSdkHarness(t, {
+    onSendAndWait: async ({ options, payload, emit }) => {
+      const hook = { kind: 'hook', toolName: 'ask_user' };
+      const gate = await simulateSdkToolGate(options, { toolName: 'ask_user', nativeRequest: hook });
+      const answer = gate.allowed ? await options.onUserInputRequest(request) : undefined;
+      const blocked = await Promise.all([
+        { ...hook, serverName: 'unrelated-mcp' },
+        { ...hook, readOnly: false },
+        { ...hook, managedApprovalRequired: true },
+        { ...hook, requestSandboxBypass: true },
+        { ...hook, kind: 'custom-tool' },
+        { ...hook, kind: 'write' },
+        { ...hook, toolName: 'mcp__other__ask_user' },
+        { ...hook, toolName: 'edit_file' },
+      ].map((req) => options.onPermissionRequest(req)));
+      results.push({ prompt: payload.prompt, gate, answer, blocked, hasHandler: Boolean(options.onUserInputRequest) });
+      emit({ type: 'assistant.message', data: { messageId: 'message', content: 'OK' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+  const base = {
+    sessionId: 'readonly-chat', executionMode: 'readonly',
+    member: { memberId: 'owner', role: 'owner' }, onDelta() {},
+    onApproval: () => assert.fail('Question requests are not user approval requests.'),
+  };
+  for (const prompt of ['fresh', 'warm', 'resumed', 'unattended', 'isolated']) {
+    const result = await runner.runTurn({
+      ...base, prompt,
+      ...(prompt === 'resumed' ? { externalSessionId: 'existing-readonly-chat' } : {}),
+      ...(prompt === 'isolated' ? { executionMode: 'no_tools' } : {}),
+      ...(prompt === 'unattended' ? {} : {
+        onQuestion: async (req) => {
+          assert.deepEqual(req, request);
+          return { answer: prompt, wasFreeform: false };
+        },
+      }),
+    });
+    if (prompt === 'warm') assert.equal(result.telemetry.sessionReused, true);
+  }
+  assert.ok(clients.some((client) => client.resumedSessions.length > 0));
+  assert.deepEqual(results.map(({ prompt, gate }) => [prompt, gate.allowed]), [
+    ['fresh', true], ['warm', true], ['resumed', true], ['unattended', false], ['isolated', false],
+  ]);
+  for (const { prompt, gate, answer, blocked, hasHandler } of results) {
+    const interactive = ['fresh', 'warm', 'resumed'].includes(prompt);
+    assert.equal(hasHandler, interactive, prompt);
+    if (['warm', 'resumed'].includes(prompt)) assert.equal(gate.permReq.kind, 'hook');
+    assert.deepEqual(answer, interactive ? { answer: prompt, wasFreeform: false } : undefined);
+    for (const result of blocked) assert.match(result.kind, /^denied/);
+  }
+});
+
 test('onPermissionRequest kind=hook defense-in-depth approves only strictly safe readonly tools and enforces MCP scope', async (t) => {
   // Without github-mcp-server scope
   const noMcpHarness = createMockSdkHarness(t);
@@ -345,6 +400,7 @@ test('onPermissionRequest kind=hook defense-in-depth approves only strictly safe
 
   const deniedCases = [
     { kind: 'hook', toolName: '' },
+    { kind: 'hook', toolName: 'ask_user' },
     { kind: 'hook', toolName: 'view', readOnly: false },
     { kind: 'hook', toolName: 'view', managedApprovalRequired: true },
     { kind: 'hook', toolName: 'view', requestSandboxBypass: true },

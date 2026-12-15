@@ -768,6 +768,20 @@ test('SSH authentication cache separates workspaces with identical relative iden
   assert.equal(handshakes, 2);
 });
 
+test('healthy non-SSH workspaces reuse the shared TTL cache for repo metadata', async (t) => {
+  const dir = temporary(t);
+  const git = resolveGitExecutable();
+  const run = (...args) => execFileSync(git, ['-C', dir, ...args], { stdio: 'ignore' });
+  run('init', '-b', 'main');
+  run('remote', 'add', 'origin', 'https://gitlab.com/example/project.git');
+  const first = await inspectGitWorkspace(dir, { timeoutMs: 0 });
+  assert.equal(first.canGitPush, true);
+  assert.equal(first.remoteHost, 'gitlab.com');
+  run('remote', 'set-url', 'origin', 'https://gitlab.com/example/other.git');
+  assert.deepEqual(await inspectGitWorkspace(dir, { timeoutMs: 0 }), first);
+  assert.notEqual((await inspectGitWorkspace(dir, { timeoutMs: 0, cacheTtlMs: 0 })).repo, first.repo);
+});
+
 test('a previously verified SSH workspace rechecks its effective push target before reporting readiness', { timeout: 120000 }, async (t) => {
   const dir = temporary(t);
   const git = resolveGitExecutable();
