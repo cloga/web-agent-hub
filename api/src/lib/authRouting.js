@@ -16,6 +16,16 @@ async function githubContextForSession(store, session, hostId, payload, visited 
   const host = hosts.find((item) => item.hostId === hostId);
   if ((!node && !host) || (node && (node.enabled === false || node.disabled === true))
     || !canMemberAccessAgentNode(member, hostId, node)) return null;
+  if (session.sessionRole === 'super_master_verifier' && payload.projectRepo?.repo) {
+    const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
+    if (!order || order.verificationRunId !== session.verificationRunId || order.verifierSessionId !== session.sessionId
+      || order.verifierHostId !== hostId || !['preparing', 'verifying'].includes(order.verificationStatus)) return null;
+    // An isolated verifier without a matching checkout must not inherit the host's first workspace profile.
+    const delegated = require('./superMasterVerifier').delegatedReviewBase(order);
+    if (!delegated || delegated.repo !== payload.projectRepo.repo) return null;
+    const binding = resolveGithubBindingForRepo(await store.getGithubConfig(member.memberId), delegated.repo);
+    return binding ? { profileId: binding.profileId, repo: delegated.repo } : null;
+  }
   const workspaceId = payload.workspaceId || session.workspaceId;
   const workspacePath = payload.workspacePath || session.workspacePath;
   const tree = Array.isArray(host?.workspaceTree) ? host.workspaceTree : [];
