@@ -14,7 +14,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.106';
+  return '0.2.107';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
@@ -125,6 +125,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     ...(env.COPILOT_WORKER_CLIENT_IDLE_MS !== undefined ? { turnClientIdleMs: Number(env.COPILOT_WORKER_CLIENT_IDLE_MS) } : {}),
     ...(env.COPILOT_WORKER_SESSION_IDLE_MS !== undefined ? { turnSessionIdleMs: Number(env.COPILOT_WORKER_SESSION_IDLE_MS) } : {}),
     ...(env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS !== undefined ? { skillBudgetCacheTtlMs: Number(env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS) } : {}),
+    ...(env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES !== undefined ? { autopilotMaxContinues: env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES } : {}),
     logger,
   });
 

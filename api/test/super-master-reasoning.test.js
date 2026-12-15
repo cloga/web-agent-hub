@@ -289,6 +289,9 @@ test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist field
     requestedEffort: 'high',
     effectiveEffort: 'auto',
     effortFallback: true,
+    requestedAgentMode: 'autopilot',
+    effectiveAgentMode: 'interactive',
+    agentModeFallback: true,
     delegatedMaxEffort: 'xhigh',
     prompt: 'SECRET_PROMPT_SHOULD_NOT_APPEAR',
     rawOutput: 'SECRET_OUTPUT',
@@ -300,9 +303,13 @@ test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist field
   assert.equal(sanitized.persistMs, 18);
   assert.equal(sanitized.effectiveEffort, 'auto');
   assert.equal(sanitized.effortFallback, true);
+  assert.equal(sanitized.requestedAgentMode, 'autopilot');
+  assert.equal(sanitized.effectiveAgentMode, 'interactive');
+  assert.equal(sanitized.agentModeFallback, true);
   assert.equal(sanitized.delegatedMaxEffort, 'xhigh');
   assert.equal('prompt' in sanitized, false);
   assert.equal('rawOutput' in sanitized, false);
+  assert.equal(sanitizeTurnTelemetry({ requestedAgentMode: 'invalid', effectiveAgentMode: 'bogus' }), null);
 
   const meta = buildMessageReasoningMeta({
     routing: {
@@ -318,6 +325,42 @@ test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist field
   const serialized = JSON.stringify(meta);
   assert.ok(Buffer.byteLength(serialized) < 400);
   assert.equal(serialized.includes('SECRET_'), false);
+
+  // Worst-case interactive + agentModeFallback must stay strictly < 400 bytes
+  const worstCase = buildMessageReasoningMeta({
+    routing: {
+      policyMode: 'adaptive',
+      selectedMode: 'adaptive',
+      isOneTurnOverride: true,
+      classifiedTier: 'xhigh',
+      classifierReason: 'architecture_or_refactor',
+      requestedEffort: 'xhigh',
+    },
+    turnTelemetry: {
+      ttftMs: 999999,
+      durationMs: 999999,
+      prepareMs: 99999,
+      clientStartMs: 99999,
+      sessionOpenMs: 99999,
+      persistMs: 99999,
+      toolCalls: 9999,
+      toolFailures: 9999,
+      requestedEffort: 'xhigh',
+      effectiveEffort: 'auto',
+      effortFallback: true,
+      requestedAgentMode: 'autopilot',
+      effectiveAgentMode: 'interactive',
+      agentModeFallback: true,
+      delegatedMaxEffort: 'xhigh',
+      turnProfile: 'super_master_interactive',
+      queueWaitMs: 999999,
+      softWrap: true,
+      queuePressure: 20,
+      handoff: 'unconfirmed',
+      probeCircuitBroken: true,
+    },
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(worstCase)) < 400, `worst-case meta exceeded 400 bytes: ${Buffer.byteLength(JSON.stringify(worstCase))}`);
 });
 
 test('reasoning summaries do not treat an unknown tool count as zero', () => {

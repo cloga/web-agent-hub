@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { createCopilotRunner } from '../src/runner.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 
@@ -61,7 +63,9 @@ test('runner (SDK): telemetry records ttftMs, toolCalls/Failures, and effortFall
   assert.equal(res.telemetry.effortFallback, true);
 });
 
-test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort, and attaches privacy-free turnTelemetry to messages and turn.done', async () => {
+test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort, and attaches privacy-free turnTelemetry to messages and turn.done', async (t) => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-reasoning-tel-'));
+  t.after(() => fs.rmSync(wsDir, { recursive: true, force: true }));
   const persisted = [];
   const published = [];
   let dispatchedWorkOrderBody = null;
@@ -115,6 +119,8 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
           requestedEffort: 'high',
           effectiveEffort: 'high',
           effortFallback: false,
+          requestedAgentMode: 'autopilot',
+          effectiveAgentMode: 'autopilot',
         },
       };
     },
@@ -124,7 +130,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
     hubUrl: 'https://hub.example.test',
     hostId: 'h1',
     hostToken: 'tok-test',
-    workspacesMap: { owner: os.tmpdir() },
+    workspacesMap: { owner: wsDir },
     runner,
     fetchImpl: fakeFetch,
     logger: { log() {}, warn() {}, error() {} },
@@ -157,6 +163,8 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   assert.equal(msgTel.requestedEffort, 'high');
   assert.equal(msgTel.effectiveEffort, 'high');
   assert.equal(msgTel.effortFallback, false);
+  assert.equal(msgTel.requestedAgentMode, 'autopilot');
+  assert.equal(msgTel.effectiveAgentMode, 'autopilot');
   assert.equal(msgTel.delegatedMaxEffort, 'xhigh');
   assert.equal(JSON.stringify(msgTel).includes('SECRET_'), false);
 

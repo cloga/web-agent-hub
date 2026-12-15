@@ -96,7 +96,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.102',
+    version = '0.2.103',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -5254,6 +5254,9 @@ export class WebAgentHubBridge {
         requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
         effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
+        ...(rawTel && rawTel.requestedAgentMode ? { requestedAgentMode: rawTel.requestedAgentMode } : {}),
+        ...(rawTel && rawTel.effectiveAgentMode ? { effectiveAgentMode: rawTel.effectiveAgentMode } : {}),
+        ...(rawTel && rawTel.agentModeFallback === true ? { agentModeFallback: true } : {}),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
         ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
       };

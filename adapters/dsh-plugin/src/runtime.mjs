@@ -8,7 +8,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { stripHostTaskContexts } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.102';
+export const RUNTIME_VERSION = '0.2.103';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -733,6 +733,8 @@ export function createCordisRunner(ctx) {
       ? await persistence.stat(dshSessionId)
       : null;
 
+    // Upstream Cordis ctx.agents does not expose a Copilot-style session agentMode ("autopilot" vs "interactive") toggle;
+    // Hub executionMode on DSH continues to govern permission approvals and tool-policy hooks directly.
     const openOp = () => (persisted && typeof ctx.agents.resume === 'function'
       ? ctx.agents.resume({ ...commonOptions, resumeSessionId: dshSessionId })
       : ctx.agents.create(createOptions));
