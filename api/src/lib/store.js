@@ -142,6 +142,8 @@ function messageExecutionMeta(message) {
     ...(recoveryMeta ? { recoveryMeta } : {}),
     ...(executionMode ? { executionMode } : {}),
     ...(message.workOrderWait === true ? { workOrderWait: true } : {}),
+    ...(message.deliveryEvidenceResolved === true
+      ? { deliveryEvidenceResolved: true, deliveryEvidence: message.deliveryEvidence ?? null } : {}),
   };
 }
 

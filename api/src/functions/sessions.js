@@ -1525,7 +1525,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
       ...(body.deliveryBinding ? { deliveryBinding: body.deliveryBinding } : {}),
       ...(body.eventId ? { eventId: body.eventId } : {}),
-    }, persistedMessage);
+    }, persistedMessage, body);
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);

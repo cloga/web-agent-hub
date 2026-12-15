@@ -19,7 +19,8 @@ const {
   MAX_HOST_PAYLOAD_CHARS,
 } = require('../src/lib/store');
 const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
-const { handleAppendMessage } = require('../src/functions/sessions');
+const { handleAppendMessage, reconcileWorkOrderLiveness } = require('../src/functions/sessions');
+const { findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 
 function createMockTableClient({ supportsCas = true } = {}) {
@@ -214,6 +215,52 @@ test('long original and append callbacks persist exact-SHA evidence for Stage-1 
     const appendPrecheck = runStage1DeterministicPrecheck(afterAppend);
     assert.equal(appendPrecheck.passed, true, appendPrecheck.blockers.join('\n'));
     assert.equal(appendPrecheck.headSha, followup.headSha);
+  }
+});
+
+test('append receipt crash replay preserves direct Stage-1 delivery evidence on both stores', async (t) => {
+  const success = { ...prReady(), tests: { passed: true } };
+  const failure = { ...success, tests: { passed: false } };
+  const fence = (value) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
+  for (const [name, create] of [['MemoryStore', () => new MemoryStore()], ['AzureStorageStore', createAzureStore]]) {
+    for (const [label, fields, expected, passed] of [
+      ['explicit conflict', { content: fence(success), deliveryEvidence: failure, deliveryEvidenceResolved: true }, null, false],
+      ['result conflict', { content: fence(success), result: fence(failure) }, null, false],
+      ['explicit failure', { content: fence(prReady()), deliveryEvidence: failure }, failure, false],
+      ['explicit success', { content: 'Rework complete.', deliveryEvidence: success }, success, true],
+      ['result success with large message', {
+        status: undefined, deliveryState: 'has_result', content: 'Rework complete.\n'.repeat(22_000), result: fence(success),
+      }, success, true],
+    ]) {
+      await t.test(`${name}: ${label}`, async (t) => {
+        const verify = (order) => {
+          assert.equal(order.appends[0].status, 'completed');
+          const precheck = runStage1DeterministicPrecheck(order);
+          assert.equal(precheck.passed, passed, precheck.blockers.join('\n'));
+          assert.deepEqual(order.appends[0].deliveryEvidence, expected);
+        };
+        const direct = await startEvidenceOrder(create(), { append: true });
+        await direct('original', { content: 'Initial delivery.' });
+        verify(await direct('followup', fields));
+
+        const store = create();
+        const complete = await startEvidenceOrder(store, { append: true });
+        await complete('original', { content: 'Initial delivery.' });
+        const crash = new Error('Interrupted after receipt write, before work-order settlement');
+        t.mock.method(store, 'mutateWorkOrder', async () => { throw crash; }, { times: 1 });
+        await assert.rejects(complete('followup', fields), crash);
+
+        const unsettled = await store.getWorkOrder('room', 'evidence');
+        assert.equal(unsettled.appends[0].status, 'running');
+        const receipt = await findStoredAppendReceipt(store, unsettled, unsettled.appends[0]);
+        assert.ok(receipt);
+        const replayed = await reconcileWorkOrderLiveness(store, 'room', unsettled, Date.now(), { hostMap: new Map() });
+        verify(replayed);
+        assert.equal(replayed.appends[0].receiptMessageId, receipt.messageId);
+        assert.equal(receipt.deliveryEvidenceResolved, true);
+        assert.deepEqual(receipt.deliveryEvidence, expected);
+      });
+    }
   }
 });
 
