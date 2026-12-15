@@ -132,6 +132,14 @@ must carry a stable `clientItemId` for retries (the last 100 keys are retained).
 Editing uses `editLock: acquire|refresh|release` and a per-window `lockToken`;
 leases expire after 45 seconds. Save combines `prompt` with lock release.
 
+Super Master lease contention (2026-12-15): an interactive send waits up to 3s
+for the session lease before returning `409 SUPER_MASTER_TRANSITION_BUSY`.
+Host message persistence reports the same code as `503` with `Retry-After: 2`.
+Both adapters retry terminal assistant replies up to five total attempts, using
+the greater of exponential backoff and the `503`/`429` retry hint (capped at 10s).
+A retired turn's `409 SUPER_MASTER_STALE_TURN` is not retried. Shutdown flushes
+and `in_flight` notices keep short budgets and do not retry ahead of the hint.
+
 WebPubSub publishes revisioned `session.queue.updated` snapshots; page load,
 polling and reconnect reconcile the same persisted state. Resume and skip record
 the winning action with the queue mutation and mark the failed message resolved.
