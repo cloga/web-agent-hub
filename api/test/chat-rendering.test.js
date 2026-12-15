@@ -732,6 +732,18 @@ test('live turns keep their anchors and label only evidenced sources at the bott
   assert.equal(label('room-turn', { inRoom: true }), '来源暂不明确', 'a room turn without a root is not a known prompt');
 });
 
+test('a delta cannot make a newer steer look stale and a late snapshot cannot reorder it', () => {
+  const start = source.indexOf('  function observeLiveTurn(');
+  const end = source.indexOf('  function handleRoomStreamText(', start);
+  const observe = vm.runInNewContext(`${source.slice(start, end)}\nobserveLiveTurn`, { executionStepAt: (ts) => ts });
+  let stream = { steeredTurnIds: ['first'], steeredAt: 10, eventAt: 10 };
+  const apply = (event) => { stream = { ...stream, ...observe(stream, event) }; };
+  apply({ type: 'turn.delta', ts: 30 });
+  apply({ type: 'turn.tool', ts: 20, payload: { steeredTurnId: 'second' } });
+  apply({ type: 'turn.state', ts: 15, payload: { steeredTurnIds: ['first'] } });
+  assert.deepEqual(Array.from(stream.steeredTurnIds), ['first', 'second']);
+});
+
 test('real browser: late persisted steer prompt anchors the same direct live row without another bubble', async () => {
   const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
   const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');

@@ -15300,7 +15300,7 @@
     const steered = (env.type === 'turn.state' && Array.isArray(p.steeredTurnIds) ? p.steeredTurnIds
       : env.type === 'turn.tool' ? [p.steeredTurnId] : []).filter((id) => typeof id === 'string' && id);
     const previous = stream.steeredTurnIds || [];
-    const steerOrder = !steered.length ? null : eventAt !== null && eventAt < (stream.eventAt || 0)
+    const steerOrder = !steered.length ? null : eventAt !== null && eventAt < (stream.steeredAt || 0)
       ? [...steered.filter((id) => !previous.includes(id)), ...previous]
       : [...previous.filter((id) => !steered.includes(id)), ...steered];
     return {
@@ -15309,7 +15309,8 @@
       ...(stream.unsynced ? { unsynced: false } : {}),
       ...(eventAt !== null ? { eventAt: Math.max(stream.eventAt || 0, eventAt) } : {}),
       ...(progressAt > 0 ? { lastProgressAt: Math.max(stream.lastProgressAt || 0, progressAt) } : {}),
-      ...(steerOrder ? { steeredTurnIds: [...new Set(steerOrder)].slice(-10) } : {}),
+      ...(steerOrder ? { steeredTurnIds: [...new Set(steerOrder)].slice(-10),
+        steeredAt: Math.max(stream.steeredAt || 0, eventAt || 0) } : {}),
       ...(Number.isSafeInteger(startedAt) && startedAt > 0 && !stream.traceStartedAt
         ? { traceStartedAt: startedAt, startedAt } : {}),
     };
