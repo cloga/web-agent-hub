@@ -60,6 +60,22 @@ import {
 
 export const DEFAULT_TURN_TIMEOUT_MS = 3600 * 1000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 600 * 1000;
+export const DEFAULT_AUTOPILOT_MAX_CONTINUES = 5;
+const MAX_AUTOPILOT_CONTINUES = 50;
+const NATIVE_AGENT_MODES = new Set(['interactive', 'plan', 'autopilot']);
+
+function normalizeNativeAgentMode(raw) {
+  const candidate = raw && typeof raw === 'object' ? raw.mode : raw;
+  const value = String(candidate || '').trim().toLowerCase();
+  return NATIVE_AGENT_MODES.has(value) ? value : '';
+}
+
+function resolveAutopilotMaxContinues(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_AUTOPILOT_MAX_CONTINUES;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return DEFAULT_AUTOPILOT_MAX_CONTINUES;
+  return Math.max(0, Math.min(MAX_AUTOPILOT_CONTINUES, Math.floor(value)));
+}
 
 function configuredTurnTimeoutMs() {
   const raw = process.env.COPILOT_TURN_TIMEOUT_MS;
@@ -148,7 +164,7 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {})
 
 const TELEMETRY_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4 });
 
-function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = '' } = {}) {
+function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = '', requestedAgentMode = '' } = {}) {
   const deniedTools = [];
   const deniedToolSet = new Set();
   const deniedKinds = [];
@@ -158,6 +174,9 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
     : 'auto';
   let effectiveEffort = normalizedReq;
   let effortFallback = false;
+  let reqAgentMode = normalizeNativeAgentMode(requestedAgentMode);
+  let effAgentMode = '';
+  let agentModeFallback = false;
   let firstDeltaAt = null;
   let delegatedMaxEffort = '';
   let clientStartMs = null;
@@ -182,6 +201,21 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
       if (Number.isFinite(timing.sessionOpenMs)) sessionOpenMs = Math.max(0, Math.round(timing.sessionOpenMs));
       if (typeof timing.clientReused === 'boolean') clientReused = timing.clientReused;
       if (typeof timing.sessionReused === 'boolean') sessionReused = timing.sessionReused;
+    },
+    setAgentMode({ requested = '', effective = '', fallback = null } = {}) {
+      const normReq = normalizeNativeAgentMode(requested);
+      const normEff = normalizeNativeAgentMode(effective);
+      if (normReq) reqAgentMode = normReq;
+      if (normEff) effAgentMode = normEff;
+      if (typeof fallback === 'boolean') agentModeFallback = fallback;
+    },
+    observeAgentMode(mode) {
+      const norm = normalizeNativeAgentMode(mode);
+      if (!norm) return;
+      effAgentMode = norm;
+      if (reqAgentMode === 'autopilot' && norm !== 'autopilot') {
+        agentModeFallback = true;
+      }
     },
     setRequestedEffort(effort) {
       const norm = TELEMETRY_EFFORT_RANK[String(effort || '').trim().toLowerCase()]
@@ -238,6 +272,9 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
         requestedEffort: normalizedReq,
         effectiveEffort,
         effortFallback,
+        ...(reqAgentMode ? { requestedAgentMode: reqAgentMode } : {}),
+        ...(effAgentMode ? { effectiveAgentMode: effAgentMode } : {}),
+        ...(agentModeFallback ? { agentModeFallback: true } : {}),
         ...(clientStartMs !== null ? { clientStartMs } : {}),
         ...(sessionOpenMs !== null ? { sessionOpenMs } : {}),
         ...(typeof clientReused === 'boolean' ? { clientReused } : {}),
@@ -635,6 +672,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const msgId = String(data.messageId || '');
     if (chunk) {
       if (msgId) state.streamedMsgIds.add(msgId);
+      if (chunk.trim()) state.textAfterLastWorkTool = true;
       state.fullText += chunk;
       onDelta(chunk);
     }
@@ -645,14 +683,28 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const alreadyAtTail = Boolean(normText && state.fullText.trimEnd().endsWith(normText));
     if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0) {
       state.sawToolRound = true;
+      const hasWorkToolReq = data.toolRequests.some((req) => {
+        const reqName = String(req?.name || req?.toolName || '').trim().toLowerCase();
+        return reqName !== 'task_complete' && reqName !== 'report_intent';
+      });
       if (msgId && !state.fullText && state.streamedMsgIds.has(msgId)) return;
-      if (normText) state.fullText = text;
+      if (normText) {
+        state.fullText = text;
+        state.textAfterLastWorkTool = !hasWorkToolReq;
+      } else if (hasWorkToolReq) {
+        state.textAfterLastWorkTool = false;
+      }
+      if (hasWorkToolReq) {
+        state.taskCompleteToolCalled = false;
+        state.taskCompleteSummary = '';
+      }
       if (msgId) state.streamedMsgIds.add(msgId);
       archiveTransition();
       return;
     }
     if (text && (!msgId || !state.streamedMsgIds.has(msgId)) && !alreadyAtTail) {
       if (msgId) state.streamedMsgIds.add(msgId);
+      if (normText) state.textAfterLastWorkTool = true;
       const prefix = state.fullText && !state.fullText.endsWith('\n\n') ? '\n\n' : '';
       state.fullText += prefix + text;
       onDelta(prefix + text);
@@ -673,6 +725,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     state.sawToolRound = true;
     archiveTransition();
     const rawName = String(data.toolName || data.name || '');
+    const lowerName = rawName.trim().toLowerCase();
     const toolName = sanitizeRelayText(rawName, 80);
     const detail = extractToolDetail(rawName || 'tool', data.arguments);
     const label = detail ? `正在调用 ${toolName || 'tool'}：${detail}` : `正在调用 ${toolName || 'tool'}…`;
@@ -684,8 +737,15 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     }
     const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
     onTool(label, { id: traceId, phase: 'start', name: toolName, at: ev.timestamp });
-    if (rawName === 'task_complete' && data.arguments && data.arguments.summary) {
-      state.taskCompleteSummary = String(data.arguments.summary).trim();
+    if (lowerName === 'task_complete') {
+      state.taskCompleteToolCalled = true;
+      if (data.arguments && data.arguments.summary) {
+        state.taskCompleteSummary = String(data.arguments.summary).trim();
+      }
+    } else if (lowerName !== 'report_intent') {
+      state.textAfterLastWorkTool = false;
+      state.taskCompleteToolCalled = false;
+      state.taskCompleteSummary = '';
     }
   } else if (etype === 'tool.execution_complete') {
     const id = getToolCallId(data === ev ? { toolCallId: data.toolCallId, callId: data.callId } : data);
@@ -693,6 +753,10 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const toolName = sanitizeRelayText(String(data.toolName || data.name || ''), 80) || active?.get(id)?.toolName || '';
     active?.delete(id);
     const failed = data.success === false;
+    if (failed && toolName.trim().toLowerCase() === 'task_complete') {
+      state.taskCompleteToolCalled = false;
+      state.taskCompleteSummary = '';
+    }
     const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
     const lifecycle = { id: traceId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success };
     if (!failed && toolName === 'report_intent') {
@@ -711,6 +775,12 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       onTool('工具执行结束，正在分析结果…', lifecycle);
     }
   } else if (etype === 'session.task_complete') {
+    const outcome = String(data.outcome || '').trim().toLowerCase();
+    if (outcome === 'continue' || (data.success === false && outcome !== 'blocked')) {
+      state.taskCompleteToolCalled = false;
+      state.taskCompleteSummary = '';
+      return;
+    }
     const summary = String(data.summary || '').trim();
     if (summary) state.taskCompleteSummary = summary;
   } else if (etype === 'session.error') {
@@ -721,22 +791,39 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     if (etype === 'abort' || data.aborted === true) {
       state.errors.push(sanitizeRelayText(data.reason || 'Copilot turn aborted', 400));
     }
-  } else if (etype === 'session.autopilot_stopped' && ['aborted', 'error', 'background_timeout'].includes(data.reason)) {
-    state.errors.push(`Copilot turn ${data.reason}`);
+  } else if (etype === 'session.autopilot_stopped') {
+    if (data.reason === 'task_complete') {
+      state.taskCompleteToolCalled = true;
+    } else if (['aborted', 'error', 'background_timeout'].includes(data.reason)) {
+      state.errors.push(`Copilot turn ${data.reason}`);
+    }
   }
 }
 
 function finalizeCopilotText(state, { onDelta, onReset }) {
   state.activeTools?.clear();
-  if (!state.fullText.trim() && state.lastTransitionText) {
+  const hasVisibleText = Boolean(state.fullText.trim());
+  const summary = String(state.taskCompleteSummary || '').trim();
+  if (!hasVisibleText && state.taskCompleteToolCalled && summary) {
+    if (state.fullText) onReset?.();
+    const trailingVisible = state.textAfterLastWorkTool ? String(state.lastTransitionText || '').trim() : '';
+    if (trailingVisible && !summary.includes(trailingVisible) && !trailingVisible.includes(summary)) {
+      state.fullText = `${trailingVisible}\n\n${summary}`;
+    } else {
+      state.fullText = trailingVisible && trailingVisible.includes(summary) ? trailingVisible : summary;
+    }
+    onDelta(state.fullText);
+    return;
+  }
+  if (!hasVisibleText && state.lastTransitionText) {
     if (state.fullText) onReset?.();
     state.fullText = state.lastTransitionText;
     onDelta(state.fullText);
-  } else if (state.taskCompleteSummary && (!state.sawToolRound || !state.fullText.trim())
-    && !state.fullText.includes(state.taskCompleteSummary)) {
-    const prefix = state.fullText.trim() ? '\n\n' : '';
-    state.fullText += prefix + state.taskCompleteSummary;
-    onDelta(prefix + state.taskCompleteSummary);
+  } else if (summary && (!state.sawToolRound || !hasVisibleText)
+    && !state.fullText.includes(summary)) {
+    const prefix = hasVisibleText ? '\n\n' : '';
+    state.fullText += prefix + summary;
+    onDelta(prefix + summary);
   }
 }
 
@@ -843,10 +930,15 @@ export function createCopilotRunner({
   turnClientIdleMs = Number(process.env.COPILOT_WORKER_CLIENT_IDLE_MS ?? 300_000),
   turnSessionIdleMs = Number(process.env.COPILOT_WORKER_SESSION_IDLE_MS ?? 90_000),
   skillBudgetCacheTtlMs = Number(process.env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS ?? 60_000),
+  autopilotMaxContinues = process.env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES,
   spawnImpl = spawn,
   sdkLoader = null,
   logger = console,
 } = {}) {
+  const autopilotMaxContinuesExplicit = autopilotMaxContinues !== undefined
+    && autopilotMaxContinues !== null
+    && String(autopilotMaxContinues).trim() !== '';
+  const safeAutopilotMaxContinues = resolveAutopilotMaxContinues(autopilotMaxContinues);
   const safeSkillBudgetCacheTtlMs = Number.isFinite(Number(skillBudgetCacheTtlMs))
     ? Math.max(0, Math.floor(Number(skillBudgetCacheTtlMs)))
     : 60_000;
@@ -1281,6 +1373,9 @@ export function createCopilotRunner({
     prompt,
     systemPrompt = '',
     model,
+    executionMode,
+    autoApprove = false,
+    localEditPolicy = '',
     workspaceDir,
     azureConfigDir,
     githubConfigDir,
@@ -1293,6 +1388,10 @@ export function createCopilotRunner({
   }) {
     const resumeId = externalSessionId || sessionMap.get(sessionId) || '';
     let cliSessionId = resumeId;
+    const cliExecMode = executionMode || (autoApprove ? 'autopilot' : 'hitl');
+    const cliRestricted = isSuperMasterRestrictedLocalEditPolicy(String(localEditPolicy || '').trim().toLowerCase())
+      || cliExecMode === 'readonly' || cliExecMode === 'no_tools';
+    const cliAutopilot = !externalSessionId && cliExecMode === 'autopilot' && !cliRestricted && !interactiveWrap;
     const cliSys = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '', interactiveWrap?.instructions].filter(Boolean).join('\n\n');
     const cliPromptText = cliSys ? `${cliSys}\n\n[人类当前提问]\n${String(prompt || '')}` : String(prompt || '');
     const args = [
@@ -1307,6 +1406,9 @@ export function createCopilotRunner({
       '--no-ask-user',
       ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir }),
     ];
+    if (cliAutopilot) {
+      args.push('--autopilot', '--max-autopilot-continues', String(safeAutopilotMaxContinues), '--allow-all-tools');
+    }
     if (resumeId) {
       args.push('--resume', resumeId);
     }
@@ -1327,6 +1429,11 @@ export function createCopilotRunner({
       taskCompleteSummary: '',
       errors: [],
     };
+    const cliRequestedMode = externalSessionId ? '' : (cliAutopilot ? 'autopilot' : 'interactive');
+    const cliTelemetry = createTurnTelemetryTracker(Date.now(), { requestedAgentMode: cliRequestedMode });
+    if (cliRequestedMode) {
+      cliTelemetry.setAgentMode({ requested: cliRequestedMode, effective: cliRequestedMode, fallback: false });
+    }
     let stderrText = '';
     let lastActivity = Date.now();
 
@@ -1343,10 +1450,20 @@ export function createCopilotRunner({
             persistSessionId(sessionId, cliSessionId);
           }
         }
-        processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle });
+        if (ev && typeof ev === 'object' && !ev.agentId && !ev.checkpoint && ev.type === 'assistant.turn_start') {
+          const observedMode = normalizeNativeAgentMode(ev.data?.agentMode);
+          if (observedMode) cliTelemetry.observeAgentMode(observedMode);
+        }
+        processCopilotJsonlEvent(ev, state, {
+          onDelta: (chunk) => { cliTelemetry.recordDelta(chunk); onDelta(chunk); },
+          onReset,
+          onTool,
+          onDeliveryLifecycle,
+        });
       } catch {
         // Non-JSON line fallback
         state.fullText += `${trimmed}\n`;
+        cliTelemetry.recordDelta(`${trimmed}\n`);
         onDelta(`${trimmed}\n`);
       }
     });
@@ -1407,6 +1524,7 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(cliSessionId ? { externalSessionId: cliSessionId } : {}),
           ...(effectiveModel ? { effectiveModel } : {}),
+          telemetry: cliTelemetry.snapshot(),
         });
       });
     });
@@ -1625,10 +1743,19 @@ export function createCopilotRunner({
       ctx.workspaceDir || '', ctx.member?.memberId || '', ctx.member?.workspaceKey || '', ctx.member?.role || '',
       ctx.githubConfigDir || '', ctx.azureConfigDir || '', envHash,
     ]) : '';
+    const supportsAutopilotExecutionConfig = Boolean(
+      mod?.RuntimeConnection?.forSpawnedStdio || mod?.default?.RuntimeConnection?.forSpawnedStdio,
+    );
+    const nativeModeManaged = !isAsk && !scoped && !ctx.externalSessionId;
+    const desiredNativeMode = nativeModeManaged
+      ? ((execMode === 'autopilot' && !readonly && !isNoTools && !interactiveWrap) ? 'autopilot' : 'interactive')
+      : '';
     const warmSessionEligible = !isAsk && !scoped && !ctx.externalSessionId;
     const sessionKey = warmSessionEligible ? createHash('sha256').update(JSON.stringify({
       poolKey: turnPoolKey,
       execMode,
+      desiredNativeMode,
+      autopilotMaxContinues: desiredNativeMode === 'autopilot' ? safeAutopilotMaxContinues : null,
       localEditPolicy,
       readonly,
       readonlySuperMaster,
@@ -1666,7 +1793,10 @@ export function createCopilotRunner({
     const initialEffort = ['low', 'medium', 'high', 'xhigh'].includes(initialRawEffort)
       ? initialRawEffort
       : (isAsk ? 'low' : 'auto');
-    const telemetry = createTurnTelemetryTracker(Date.now(), { requestedEffort: initialEffort });
+    const telemetry = createTurnTelemetryTracker(Date.now(), {
+      requestedEffort: initialEffort,
+      requestedAgentMode: desiredNativeMode,
+    });
     let askSession;
     let session;
     let turnRef = null;
@@ -2033,6 +2163,14 @@ export function createCopilotRunner({
           ...(nativeContextEligible ? {
             infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
           } : {}),
+          ...(desiredNativeMode === 'autopilot' && (supportsAutopilotExecutionConfig || autopilotMaxContinuesExplicit) ? {
+            execution: {
+              autopilot: {
+                continuationEnabled: safeAutopilotMaxContinues > 0,
+                maxContinues: safeAutopilotMaxContinues,
+              },
+            },
+          } : {}),
           ...(safeModel ? { model: safeModel } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(scoped ? {
@@ -2078,69 +2216,76 @@ export function createCopilotRunner({
             }
             : turnBindings.onPermissionRequest,
         };
-        const createSdkSessionWithReasoningFallback = async (opts) => {
-          try {
-            return await withBoundedTimeout(
-              withAbortSignal(() => client.createSession(opts), askSignal),
-              lifecycleTimeoutMs,
-              `Copilot SDK 会话初始化超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
-            );
-          } catch (err) {
-            if (!askSignal?.aborted && opts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
-              usedEffortFallback = true;
-              telemetry.recordEffortFallback();
-              logger.warn(`[copilot-worker] SDK createSession rejected reasoningEffort=${opts.reasoningEffort}, retrying without reasoningEffort:`, err && err.message ? err.message : err);
-              const { reasoningEffort: _dropped, ...fallbackOpts } = opts;
+        const isAutopilotExecutionUnsupportedError = (err) => {
+          const msg = String((err && err.message) || err || '');
+          if (!msg || isCopilotAuthError(msg)) return false;
+          return /(?:execution|autopilot|maxContinues|continuationEnabled)/i.test(msg)
+            && /(?:unsupported|invalid\s+param|unknown\s+option|not\s+supported|unrecognized)/i.test(msg);
+        };
+        const openSessionWithOptionFallbacks = async (openFn, initialOpts, timeoutLabel, { label, abortSignal } = {}) => {
+          let currentOpts = initialOpts;
+          while (true) {
+            try {
               return await withBoundedTimeout(
-                withAbortSignal(() => client.createSession(fallbackOpts), askSignal),
+                withAbortSignal(() => openFn(currentOpts), abortSignal),
                 lifecycleTimeoutMs,
-                `Copilot SDK 会话初始化超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
+                timeoutLabel,
               );
+            } catch (err) {
+              const errMsg = err && err.message ? err.message : String(err || '');
+              if (abortSignal?.aborted || isCopilotAuthError(errMsg)
+                || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(errMsg))) {
+                throw err;
+              }
+              if (currentOpts.execution && isAutopilotExecutionUnsupportedError(err)) {
+                logger.warn(`[copilot-worker] SDK ${label} rejected execution.autopilot, retrying without execution:`, errMsg);
+                const { execution: _droppedExec, ...nextOpts } = currentOpts;
+                currentOpts = nextOpts;
+                continue;
+              }
+              if (currentOpts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
+                usedEffortFallback = true;
+                telemetry.recordEffortFallback();
+                logger.warn(`[copilot-worker] SDK ${label} rejected reasoningEffort=${currentOpts.reasoningEffort}, retrying without reasoningEffort:`, errMsg);
+                const { reasoningEffort: _droppedEffort, ...nextOpts } = currentOpts;
+                currentOpts = nextOpts;
+                continue;
+              }
+              throw err;
             }
-            throw err;
           }
         };
+        const createSdkSessionWithReasoningFallback = (opts) => openSessionWithOptionFallbacks(
+          (candidate) => client.createSession(candidate),
+          opts,
+          `Copilot SDK 会话初始化超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
+          { label: 'createSession', abortSignal: askSignal },
+        );
         if (typeof ctx.onTool === 'function') {
           ctx.onTool(existingSid ? '正在加载会话上下文…' : '正在创建 Copilot 会话…');
         }
         const sessionOpenStart = Date.now();
         if (existingSid && typeof client.resumeSession === 'function') {
           try {
-            session = await withBoundedTimeout(
-              client.resumeSession(existingSid, sessionOpts),
-              lifecycleTimeoutMs,
+            session = await openSessionWithOptionFallbacks(
+              (candidate) => client.resumeSession(existingSid, candidate),
+              sessionOpts,
               `Copilot SDK 恢复会话超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
+              { label: `resumeSession(${existingSid})`, abortSignal: ctx.signal },
             );
           } catch (resumeErr) {
             const resumeMsg = resumeErr && resumeErr.message ? resumeErr.message : String(resumeErr || '');
-            if (isCopilotAuthError(resumeMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(resumeMsg))) throw resumeErr;
-            if (sessionOpts.reasoningEffort && isReasoningEffortUnsupportedError(resumeErr)) {
-              usedEffortFallback = true;
-              telemetry.recordEffortFallback();
-              logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) rejected reasoningEffort=${sessionOpts.reasoningEffort}, retrying without reasoningEffort:`, resumeMsg);
-              const { reasoningEffort: _dropped, ...fallbackOpts } = sessionOpts;
-              try {
-                session = await withBoundedTimeout(
-                  client.resumeSession(existingSid, fallbackOpts),
-                  lifecycleTimeoutMs,
-                  `Copilot SDK 恢复会话超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
-                );
-              } catch (retryResumeErr) {
-                const retryMsg = retryResumeErr && retryResumeErr.message ? retryResumeErr.message : String(retryResumeErr || '');
-                if (isCopilotAuthError(retryMsg) || nativeContextSessionId
-                  || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(retryMsg))) throw retryResumeErr;
-                logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) fallback failed, creating new session:`, retryMsg);
-                if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
-                isResumedSession = false;
-                session = await createSdkSessionWithReasoningFallback(fallbackOpts);
-              }
-            } else {
-              if (nativeContextSessionId) throw resumeErr;
-              logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) failed, creating new session:`, resumeMsg);
-              if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
-              isResumedSession = false;
-              session = await createSdkSessionWithReasoningFallback(sessionOpts);
+            if (ctx.signal?.aborted || isCopilotAuthError(resumeMsg) || nativeContextSessionId
+              || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(resumeMsg))) {
+              throw resumeErr;
             }
+            logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) failed, creating new session:`, resumeMsg);
+            if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
+            isResumedSession = false;
+            const fallbackCreateOpts = usedEffortFallback
+              ? (({ reasoningEffort: _dropped, ...rest }) => rest)(sessionOpts)
+              : sessionOpts;
+            session = await createSdkSessionWithReasoningFallback(fallbackCreateOpts);
           }
         } else {
           if (nativeContextSessionId) throw new Error('SDK cannot resume the verified native context.');
@@ -2153,6 +2298,127 @@ export function createCopilotRunner({
       if (nativeContextSessionId && session.sessionId !== nativeContextSessionId) {
         throw new Error('SDK resumed a different session than the verified native context.');
       }
+
+      const modeSignal = ctx.signal;
+      const syncNativeSessionMode = async (targetSession) => {
+        const modeRpc = targetSession?.rpc?.mode;
+        const hasGet = typeof modeRpc?.get === 'function';
+        const hasSet = typeof modeRpc?.set === 'function';
+        if (!desiredNativeMode) {
+          if (hasGet) {
+            try {
+              const current = normalizeNativeAgentMode(await withBoundedTimeout(
+                withAbortSignal(() => modeRpc.get(), modeSignal),
+                lifecycleTimeoutMs,
+                'Copilot SDK 读取会话模式超时',
+              ));
+              if (current) telemetry.setAgentMode({ effective: current });
+            } catch (err) {
+              const msg = String(err?.message || err || '');
+              if (modeSignal?.aborted || isCopilotAuthError(msg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(msg))) {
+                throw err;
+              }
+            }
+          }
+          return;
+        }
+        let currentMode = '';
+        if (hasGet) {
+          try {
+            currentMode = normalizeNativeAgentMode(await withBoundedTimeout(
+              withAbortSignal(() => modeRpc.get(), modeSignal),
+              lifecycleTimeoutMs,
+              'Copilot SDK 读取会话模式超时',
+            ));
+          } catch (err) {
+            const msg = String(err?.message || err || '');
+            if (modeSignal?.aborted || isCopilotAuthError(msg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(msg))) {
+              throw err;
+            }
+            if (desiredNativeMode === 'autopilot') {
+              telemetry.setAgentMode({ requested: desiredNativeMode, effective: 'interactive', fallback: true });
+              logger.warn('[copilot-worker] SDK rpc.mode.get failed while enabling autopilot; falling back to interactive:', msg);
+              return;
+            }
+            logger.warn('[copilot-worker] SDK rpc.mode.get failed while verifying interactive mode:', msg);
+          }
+        }
+        if (currentMode === desiredNativeMode) {
+          telemetry.setAgentMode({ requested: desiredNativeMode, effective: currentMode, fallback: false });
+          return;
+        }
+        if (!hasSet) {
+          if (desiredNativeMode === 'autopilot') {
+            telemetry.setAgentMode({ requested: desiredNativeMode, effective: currentMode || 'interactive', fallback: true });
+            return;
+          }
+          if (hasGet && currentMode !== 'interactive') {
+            throw new Error(
+              `Copilot SDK session mode is ${currentMode || 'unverified'} and does not expose rpc.mode.set to enforce interactive.`,
+            );
+          }
+          telemetry.setAgentMode({ requested: desiredNativeMode, effective: currentMode || 'interactive', fallback: false });
+          return;
+        }
+        let setRes;
+        let verifiedMode = '';
+        try {
+          const setReq = currentMode
+            ? { mode: desiredNativeMode, expectedMode: currentMode }
+            : { mode: desiredNativeMode };
+          setRes = await withBoundedTimeout(
+            withAbortSignal(() => modeRpc.set(setReq), modeSignal),
+            lifecycleTimeoutMs,
+            'Copilot SDK 切换会话模式超时',
+          );
+          // SDK v4 mode.set can report status:"unchanged" alongside modeApplied:true; verify via mode.get() when available.
+          if (hasGet) {
+            verifiedMode = normalizeNativeAgentMode(await withBoundedTimeout(
+              withAbortSignal(() => modeRpc.get(), modeSignal),
+              lifecycleTimeoutMs,
+              'Copilot SDK 核验会话模式超时',
+            ));
+          }
+        } catch (err) {
+          const msg = String(err?.message || err || '');
+          if (modeSignal?.aborted || isCopilotAuthError(msg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(msg))) {
+            throw err;
+          }
+          if (desiredNativeMode === 'autopilot') {
+            const effective = currentMode || 'interactive';
+            telemetry.setAgentMode({ requested: desiredNativeMode, effective, fallback: true });
+            logger.warn(`[copilot-worker] SDK rpc.mode.set(autopilot) failed; falling back to ${effective}:`, msg);
+            return;
+          }
+          throw new Error(`Failed to enforce interactive mode on Copilot SDK session: ${msg}`);
+        }
+        const setResStatus = String(setRes?.status || '').trim().toLowerCase();
+        const setResMode = normalizeNativeAgentMode(setRes);
+        const confirmed = Boolean(
+          !setRes?.confirmation
+          && setRes?.modeApplied !== false
+          && setResStatus !== 'cancelled'
+          && setResStatus !== 'confirmation_required'
+          && (!setResMode || setResMode === desiredNativeMode)
+          && (!hasGet || verifiedMode === desiredNativeMode),
+        );
+        if (confirmed) {
+          telemetry.setAgentMode({ requested: desiredNativeMode, effective: verifiedMode || setResMode || desiredNativeMode, fallback: false });
+          return;
+        }
+        if (desiredNativeMode === 'autopilot') {
+          const effective = verifiedMode || setResMode || currentMode || 'interactive';
+          telemetry.setAgentMode({ requested: desiredNativeMode, effective, fallback: true });
+          logger.warn(
+            `[copilot-worker] SDK rpc.mode.set(autopilot) was not applied (status=${setRes?.status || 'unknown'}, verified=${verifiedMode || setResMode || 'unknown'}); continuing in ${effective}.`,
+          );
+          return;
+        }
+        throw new Error(
+          `Copilot SDK refused to switch session mode to interactive (status=${setRes?.status || 'unknown'}, verified=${verifiedMode || setResMode || currentMode || 'unknown'}).`,
+        );
+      };
+      await syncNativeSessionMode(session);
 
       if (scoped) {
         askSession = session;
@@ -2289,6 +2555,10 @@ export function createCopilotRunner({
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
           if (!ev?.agentId && !ev?.checkpoint) {
+            if (evType === 'assistant.turn_start') {
+              const observedMode = normalizeNativeAgentMode(evData.agentMode);
+              if (observedMode) telemetry.observeAgentMode(observedMode);
+            }
             if (askLifecycle && enteredSendAndWait && evType === 'assistant.turn_start' && !askTurnStarted) {
               askTurnStarted = true;
               askLifecycle.started?.();

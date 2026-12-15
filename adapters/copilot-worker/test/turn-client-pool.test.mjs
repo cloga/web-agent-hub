@@ -718,3 +718,97 @@ test('non-warm externalSessionId turn detaches prior warm session without overla
   assert.equal(teardownPermResult?.kind, 'denied-by-permission-request-hook', 'permission callback must fail closed during async disconnect');
   assert.equal(lateApprovalCalls, 0, 'onApproval must never fire during async teardown');
 });
+
+test('turnPool reuses warm native autopilot session without redundant mode.set and downgrades cleanly when switching to hitl', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-warm-ap-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ws = path.join(root, 'ws');
+  fs.mkdirSync(ws);
+
+  let mode = 'interactive';
+  let setCount = 0;
+  let resumeCount = 0;
+
+  class WarmModeClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async ping() { return { ok: true }; }
+    _make(sessionId) {
+      let emit = null;
+      return {
+        sessionId,
+        rpc: {
+          mode: {
+            async get() { return mode; },
+            async set(req) {
+              setCount += 1;
+              mode = req.mode;
+              return { status: 'unchanged', modelChanged: false, modeApplied: true };
+            },
+          },
+        },
+        on(fn) { emit = fn; return () => { if (emit === fn) emit = null; }; },
+        async disconnect() {},
+        async sendAndWait() {
+          emit?.({ type: 'assistant.turn_start', data: { agentMode: mode } });
+          emit?.({ type: 'assistant.message', data: { messageId: `m-${Math.random()}`, content: mode } });
+        },
+      };
+    }
+    async createSession() { return this._make('sdk-warm-ap-1'); }
+    async resumeSession(id) { resumeCount += 1; return this._make(id); }
+  }
+
+  const runner = createCopilotRunner({
+    copilotBin: 'copilot',
+    engine: 'sdk',
+    disableBuiltinMcps: true,
+    sessionMapPath: path.join(root, 'map.json'),
+    sdkLoader: async () => ({ CopilotClient: WarmModeClient, RuntimeConnection: { forSpawnedStdio() {} } }),
+    idleTimeoutMs: 0,
+  });
+  t.after(() => runner.stop());
+
+  const r1 = await runner.runTurn({
+    sessionId: 'hub-warm-ap',
+    executionMode: 'autopilot',
+    workspaceDir: ws,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'first',
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(r1.telemetry.effectiveAgentMode, 'autopilot');
+  assert.equal(r1.telemetry.sessionReused, false);
+  assert.equal(setCount, 1);
+
+  const r2 = await runner.runTurn({
+    sessionId: 'hub-warm-ap',
+    executionMode: 'autopilot',
+    workspaceDir: ws,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'second',
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(r2.telemetry.sessionReused, true);
+  assert.equal(r2.telemetry.effectiveAgentMode, 'autopilot');
+  assert.equal(setCount, 1, 'warm autopilot reuse must not redundantly call rpc.mode.set');
+  assert.equal(resumeCount, 0);
+
+  const r3 = await runner.runTurn({
+    sessionId: 'hub-warm-ap',
+    executionMode: 'hitl',
+    workspaceDir: ws,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'third',
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(r3.telemetry.sessionReused, false);
+  assert.equal(r3.telemetry.effectiveAgentMode, 'interactive');
+  assert.equal(resumeCount, 1);
+  assert.equal(setCount, 2);
+});
+

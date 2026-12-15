@@ -3524,3 +3524,478 @@ test('copilot-worker watcher suppresses intermediate events.jsonl mirroring whil
   }
 });
 
+test('runner (SDK): aligns native autopilot session mode, verifies mode.get() readback, forwards SDK v4 execution.autopilot with fallback, and enforces downgrade fail-closed', async (t) => {
+  const modeCalls = [];
+  const createdOpts = [];
+  let sessionMode = 'interactive';
+  let rejectExecutionOnce = true;
+  let sendCount = 0;
+
+  class ModeSdkClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async ping() { return { ok: true }; }
+    _makeSession(id) {
+      let emit = null;
+      return {
+        sessionId: id,
+        rpc: {
+          mode: {
+            async get() {
+              modeCalls.push({ op: 'get', mode: sessionMode });
+              return sessionMode;
+            },
+            async set(req) {
+              modeCalls.push({ op: 'set', req });
+              sessionMode = req.mode;
+              // Mirror real SDK v4 quirk: status:"unchanged" alongside modeApplied:true
+              return { status: 'unchanged', modelChanged: false, modeApplied: true };
+            },
+          },
+        },
+        on(fn) { emit = fn; return () => { if (emit === fn) emit = null; }; },
+        async disconnect() {},
+        async sendAndWait() {
+          sendCount += 1;
+          emit?.({ type: 'assistant.turn_start', data: { agentMode: sessionMode } });
+          emit?.({ type: 'assistant.message', data: { messageId: `m-${sendCount}`, content: `mode=${sessionMode}` } });
+          emit?.({ type: 'session.idle', data: {} });
+        },
+      };
+    }
+    async createSession(opts) {
+      createdOpts.push(opts);
+      if (rejectExecutionOnce && opts.execution) {
+        rejectExecutionOnce = false;
+        throw new Error('Unknown option: execution.autopilot is unsupported');
+      }
+      return this._makeSession('sdk-ap-1');
+    }
+    async resumeSession(id, opts) {
+      createdOpts.push(opts);
+      return this._makeSession(id);
+    }
+  }
+
+  const sdkV4 = {
+    CopilotClient: ModeSdkClient,
+    RuntimeConnection: { forSpawnedStdio() {} },
+  };
+  const runner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'copilot',
+    sessionMapPath: '',
+    autopilotMaxContinues: 7,
+    sdkLoader: async () => sdkV4,
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => runner.stop());
+
+  // 1. Unrestricted Hub autopilot enables native autopilot (and retries cleanly if execution option is rejected)
+  const r1 = await runner.runTurn({
+    sessionId: 'hub-ap-1',
+    prompt: 'ship feature',
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(r1.text, 'mode=autopilot');
+  assert.deepEqual(createdOpts[0].execution, { autopilot: { continuationEnabled: true, maxContinues: 7 } });
+  assert.equal(createdOpts[1].execution, undefined);
+  assert.equal(r1.telemetry.requestedAgentMode, 'autopilot');
+  assert.equal(r1.telemetry.effectiveAgentMode, 'autopilot');
+  assert.equal(r1.telemetry.agentModeFallback, undefined);
+  assert.ok(modeCalls.some((c) => c.op === 'set' && c.req.mode === 'autopilot' && c.req.expectedMode === 'interactive'));
+
+  // 2. Switching to hitl downgrades autopilot -> interactive
+  const r2 = await runner.runTurn({
+    sessionId: 'hub-ap-1',
+    prompt: 'review gently',
+    executionMode: 'hitl',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(r2.text, 'mode=interactive');
+  assert.equal(r2.telemetry.requestedAgentMode, 'interactive');
+  assert.equal(r2.telemetry.effectiveAgentMode, 'interactive');
+  assert.ok(modeCalls.some((c) => c.op === 'set' && c.req.mode === 'interactive' && c.req.expectedMode === 'autopilot'));
+
+  // 3. Restricted localEditPolicy or interactiveWrap never requests native autopilot
+  sessionMode = 'interactive';
+  modeCalls.length = 0;
+  const r3 = await runner.runTurn({
+    sessionId: 'hub-ap-restricted',
+    prompt: 'orchestrate only',
+    executionMode: 'autopilot',
+    localEditPolicy: 'orchestrate_only',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(r3.telemetry.requestedAgentMode, 'interactive');
+  assert.equal(r3.telemetry.effectiveAgentMode, 'interactive');
+  assert.equal(modeCalls.some((c) => c.op === 'set'), false);
+
+  // 4. External Desktop session (externalSessionId) NEVER calls rpc.mode.set
+  sessionMode = 'autopilot';
+  modeCalls.length = 0;
+  const rExt = await runner.runTurn({
+    sessionId: 'hub-ext-desktop',
+    externalSessionId: 'desktop-native-1',
+    prompt: 'continue desktop chat',
+    executionMode: 'hitl',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(modeCalls.some((c) => c.op === 'set'), false, 'external Desktop session must never mutate mode');
+  assert.equal(rExt.telemetry.requestedAgentMode, undefined);
+  assert.equal(rExt.telemetry.effectiveAgentMode, 'autopilot');
+
+  // 5. Fail-closed when downgrade from autopilot -> interactive is refused
+  let refusedSendCount = 0;
+  class RefusingDowngradeClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async createSession() {
+      return {
+        sessionId: 'sdk-stuck-ap',
+        rpc: {
+          mode: {
+            async get() { return 'autopilot'; },
+            async set() { return { status: 'confirmation_required', confirmation: { prompt: 'confirm?' }, modeApplied: false }; },
+          },
+        },
+        on() { return () => {}; },
+        async disconnect() {},
+        async sendAndWait() { refusedSendCount += 1; },
+      };
+    }
+  }
+  const failClosedRunner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'copilot',
+    sessionMapPath: '',
+    sdkLoader: async () => ({ CopilotClient: RefusingDowngradeClient }),
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => failClosedRunner.stop());
+  await assert.rejects(
+    () => failClosedRunner.runTurn({
+      sessionId: 'hub-stuck-ap',
+      prompt: 'must not run autonomously',
+      executionMode: 'hitl',
+      workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+      onTool() {},
+    }),
+    /refused to switch session mode to interactive/i,
+  );
+  assert.equal(refusedSendCount, 0, 'sendAndWait must not run when downgrade fails');
+
+  // 5b. SDK v0.2 { mode } object responses, cancelled status without modeApplied, empty readbacks, and get-only unverified mode all fail closed on interactive
+  for (const [label, modeRpc] of [
+    ['v0.2 { mode } refused downgrade', { get: async () => ({ mode: 'autopilot' }), set: async () => ({ mode: 'autopilot' }) }],
+    ['status:cancelled + null readback', (() => { let n = 0; return { get: async () => (n++ === 0 ? 'autopilot' : null), set: async () => ({ status: 'cancelled', modelChanged: false }) }; })()],
+    ['get-only unreadable mode', { get: async () => null }],
+    ['plan -> interactive confirmation_required', { get: async () => 'plan', set: async () => ({ status: 'confirmation_required', confirmation: { prompt: 'compact?' }, modeApplied: false }) }],
+    ['plan -> autopilot expectedMode race', (() => { let n = 0; return { get: async () => (n++ === 0 ? 'plan' : 'autopilot'), set: async () => ({ status: 'unchanged', modeApplied: false }) }; })()],
+    ['plan -> interactive RPC failure', { get: async () => 'plan', set: async () => { throw new Error('mode RPC unavailable'); } }],
+  ]) {
+    let leakedSend = 0;
+    class StrictFailClosedClient {
+      async start() {}
+      async stop() {}
+      async forceStop() {}
+      async createSession() {
+        return {
+          sessionId: `sdk-fc-${label}`,
+          rpc: { mode: modeRpc },
+          on() { return () => {}; },
+          async disconnect() {},
+          async sendAndWait() { leakedSend += 1; },
+        };
+      }
+    }
+    const strictRunner = createCopilotRunner({
+      engine: 'sdk',
+      copilotBin: 'copilot',
+      sessionMapPath: '',
+      sdkLoader: async () => ({ CopilotClient: StrictFailClosedClient }),
+      logger: { warn() {}, info() {}, error() {} },
+    });
+    t.after(() => strictRunner.stop());
+    await assert.rejects(
+      () => strictRunner.runTurn({
+        sessionId: `hub-fc-${label}`,
+        prompt: 'must stay interactive',
+        executionMode: 'hitl',
+        workspaceDir: os.tmpdir(),
+        member: { memberId: 'owner', role: 'owner' },
+        onDelta() {},
+        onTool() {},
+      }),
+      /interactive/i,
+      label,
+    );
+    assert.equal(leakedSend, 0, `${label}: sendAndWait must not run`);
+  }
+
+  // 5c. SDK v0.2 { mode } object responses work cleanly for autopilot activation & passive external readback
+  let objMode = 'interactive';
+  let objSetCount = 0;
+  class ObjModeClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async createSession() {
+      let emit = null;
+      return {
+        sessionId: 'sdk-v02-mode',
+        rpc: {
+          mode: {
+            async get() { return { mode: objMode }; },
+            async set(req) { objSetCount += 1; objMode = req.mode; return { mode: objMode }; },
+          },
+        },
+        on(fn) { emit = fn; return () => {}; },
+        async disconnect() {},
+        async sendAndWait() { emit?.({ type: 'assistant.message', data: { content: objMode } }); },
+      };
+    }
+    async resumeSession(id) { return this.createSession(id); }
+  }
+  const objRunner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'copilot',
+    sessionMapPath: '',
+    sdkLoader: async () => ({ CopilotClient: ObjModeClient }),
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => objRunner.stop());
+  const rObj = await objRunner.runTurn({
+    sessionId: 'hub-obj-ap',
+    prompt: 'go',
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(rObj.text, 'autopilot');
+  assert.equal(rObj.telemetry.effectiveAgentMode, 'autopilot');
+  assert.equal(objSetCount, 1);
+
+  // 6. Legacy SDK without rpc.mode degrades autopilot gracefully with agentModeFallback: true
+  class LegacyNoModeClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async createSession() {
+      let emit = null;
+      return {
+        sessionId: 'sdk-legacy-1',
+        rpc: {},
+        on(fn) { emit = fn; return () => {}; },
+        async disconnect() {},
+        async sendAndWait() {
+          emit?.({ type: 'assistant.message', data: { messageId: 'm-leg', content: 'legacy ok' } });
+        },
+      };
+    }
+  }
+  const legacyRunner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'copilot',
+    sessionMapPath: '',
+    sdkLoader: async () => ({ CopilotClient: LegacyNoModeClient }),
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => legacyRunner.stop());
+  const rLegacy = await legacyRunner.runTurn({
+    sessionId: 'hub-legacy-ap',
+    prompt: 'run on old sdk',
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(rLegacy.text, 'legacy ok');
+  assert.equal(rLegacy.telemetry.requestedAgentMode, 'autopilot');
+  assert.equal(rLegacy.telemetry.effectiveAgentMode, 'interactive');
+  assert.equal(rLegacy.telemetry.agentModeFallback, true);
+});
+
+test('runner (SDK): native autopilot task_complete summary replaces stale pre-tool progress text and preserves post-tool visible output', async (t) => {
+  const scenarios = [
+    {
+      name: 'pre-tool progress followed by task_complete',
+      emitEvents(emit) {
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'assistant.message', data: { messageId: 'm1', content: '正在检查连通性。', toolRequests: [] } });
+        emit({ type: 'assistant.message', data: { messageId: 'm2', content: '', toolRequests: [{ name: 'get_ping' }] } });
+        emit({ type: 'tool.execution_start', data: { callId: 'c1', toolName: 'get_ping' } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c1', toolName: 'get_ping', success: true } });
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'assistant.message', data: { messageId: 'm3', content: '', toolRequests: [{ name: 'task_complete' }] } });
+        emit({ type: 'tool.execution_start', data: { callId: 'c2', toolName: 'task_complete', arguments: { summary: 'pong' } } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c2', toolName: 'task_complete', success: true } });
+        emit({ type: 'session.task_complete', data: { summary: 'pong' } });
+        emit({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+      },
+      expected: 'pong',
+    },
+    {
+      name: 'post-tool visible answer plus distinct task_complete summary',
+      emitEvents(emit) {
+        emit({ type: 'tool.execution_start', data: { callId: 'c1', toolName: 'get_ping' } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c1', toolName: 'get_ping', success: true } });
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'assistant.message_delta', data: { messageId: 'm2', deltaContent: 'Ping succeeded: pong' } });
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'tool.execution_start', data: { callId: 'c2', toolName: 'task_complete', arguments: { summary: 'Done.' } } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c2', toolName: 'task_complete', success: true } });
+        emit({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+      },
+      expected: 'Ping succeeded: pong\n\nDone.',
+    },
+    {
+      name: 'failed task_complete does not leak stale summary into later fallback',
+      emitEvents(emit) {
+        emit({ type: 'tool.execution_start', data: { callId: 'c1', toolName: 'task_complete', arguments: { summary: 'premature' } } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c1', toolName: 'task_complete', success: false } });
+        emit({ type: 'session.task_complete', data: { success: false, summary: 'premature' } });
+        emit({ type: 'assistant.message_delta', data: { messageId: 'm2', deltaContent: 'Recovered final answer.' } });
+      },
+      expected: 'Recovered final answer.',
+    },
+    {
+      name: 'reviewer-rejected session.task_complete (outcome:continue) clears premature summary even before max_continues',
+      emitEvents(emit) {
+        emit({ type: 'tool.execution_start', data: { callId: 'c1', toolName: 'task_complete', arguments: { summary: 'PREMATURE_DONE' } } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c1', toolName: 'task_complete', success: true } });
+        emit({ type: 'session.task_complete', data: { success: false, outcome: 'continue', summary: 'PREMATURE_DONE' } });
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'assistant.message_delta', data: { messageId: 'm2', deltaContent: 'Actually blocked on failing test.' } });
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'session.autopilot_stopped', data: { reason: 'max_continues' } });
+      },
+      expected: 'Actually blocked on failing test.',
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    class TraceClient {
+      async start() {}
+      async stop() {}
+      async forceStop() {}
+      async createSession() {
+        let emit = null;
+        return {
+          sessionId: `sdk-tc-${scenario.name}`,
+          on(fn) { emit = fn; return () => {}; },
+          async disconnect() {},
+          async sendAndWait() { scenario.emitEvents(emit); },
+        };
+      }
+    }
+    const runner = createCopilotRunner({
+      engine: 'sdk',
+      copilotBin: 'copilot',
+      sessionMapPath: '',
+      sdkLoader: async () => ({ CopilotClient: TraceClient }),
+      logger: { warn() {}, info() {}, error() {} },
+    });
+    t.after(() => runner.stop());
+    let preview = '';
+    const res = await runner.runTurn({
+      sessionId: `hub-tc-${scenario.name}`,
+      prompt: 'ping',
+      executionMode: 'autopilot',
+      workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta: (chunk) => { preview += chunk; },
+      onReset: () => { preview = ''; },
+      onTool() {},
+    });
+    assert.equal(res.text, scenario.expected, scenario.name);
+    assert.equal(preview, scenario.expected, `${scenario.name} preview`);
+  }
+});
+
+test('runner (CLI): passes --autopilot flags only for unrestricted Hub-owned autopilot turns', async () => {
+  const captured = [];
+  const runner = createCopilotRunner({
+    engine: 'cli',
+    copilotBin: 'cli-for-test',
+    sessionMapPath: '',
+    autopilotMaxContinues: 9,
+    spawnImpl(_bin, args) {
+      captured.push(args);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.write(`${JSON.stringify({ type: 'assistant.turn_start', data: { agentMode: args.includes('--autopilot') ? 'autopilot' : 'interactive' } })}\n`);
+        child.stdout.write(`${JSON.stringify({ type: 'assistant.message', data: { content: 'ok' } })}\n`);
+        child.stdout.end();
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  });
+
+  const rAp = await runner.runTurn({
+    sessionId: 'cli-ap-1',
+    prompt: 'ship it',
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.ok(captured[0].includes('--autopilot'));
+  const idx = captured[0].indexOf('--max-autopilot-continues');
+  assert.equal(captured[0][idx + 1], '9');
+  assert.ok(captured[0].includes('--allow-all-tools'));
+  assert.equal(rAp.telemetry.requestedAgentMode, 'autopilot');
+  assert.equal(rAp.telemetry.effectiveAgentMode, 'autopilot');
+
+  const rHitl = await runner.runTurn({
+    sessionId: 'cli-hitl-1',
+    prompt: 'check',
+    executionMode: 'hitl',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(captured[1].includes('--autopilot'), false);
+  assert.equal(captured[1].includes('--allow-all-tools'), false);
+  assert.equal(rHitl.telemetry.requestedAgentMode, 'interactive');
+
+  await runner.runTurn({
+    sessionId: 'cli-ext-1',
+    externalSessionId: 'desktop-cli-1',
+    prompt: 'check external',
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(captured[2].includes('--autopilot'), false);
+  assert.equal(captured[2].includes('--allow-all-tools'), false);
+});
+
+

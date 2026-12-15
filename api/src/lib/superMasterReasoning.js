@@ -34,6 +34,7 @@ const ASK_MEDIUM_RE = /(?:代码|源码|分析|日志|根因|报错|排查|异�
 const CORRECTION_RE = /(?:不对|错了|重新|重来|不是这个|漏了|没修好|不对劲|再试|没解决|搞错了|返工|wrong|redo|retry|fix\s+again|missed|incorrect|not\s+what\s+i|try\s+again)/i;
 
 const INTERACTIVE_PROFILE = 'super_master_interactive';
+const NATIVE_AGENT_MODES = new Set(['interactive', 'plan', 'autopilot']);
 const HANDOFF_OUTCOMES = new Set(['none', 'registered', 'unconfirmed', 'partial', 'closed']);
 const CLASSIFIER_REASONS = new Set([
   'failure_or_critic_triage', 'security_or_acl_gate', 'deploy_or_migration', 'architecture_or_refactor',
@@ -300,6 +301,11 @@ function sanitizeTurnTelemetry(raw) {
   const effEffort = normalizeSuperMasterEffort(raw.effectiveEffort);
   if (effEffort) out.effectiveEffort = effEffort;
   if (typeof raw.effortFallback === 'boolean') out.effortFallback = raw.effortFallback;
+  const reqAgentMode = String(raw.requestedAgentMode || '').trim().toLowerCase();
+  if (NATIVE_AGENT_MODES.has(reqAgentMode)) out.requestedAgentMode = reqAgentMode;
+  const effAgentMode = String(raw.effectiveAgentMode || '').trim().toLowerCase();
+  if (NATIVE_AGENT_MODES.has(effAgentMode)) out.effectiveAgentMode = effAgentMode;
+  if (typeof raw.agentModeFallback === 'boolean') out.agentModeFallback = raw.agentModeFallback;
   const delEffort = normalizeConcreteEffort(raw.delegatedMaxEffort);
   if (delEffort) out.delegatedMaxEffort = delEffort;
 
@@ -341,6 +347,9 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
     if (safeTelemetry.requestedEffort && !meta.requestedEffort) meta.requestedEffort = safeTelemetry.requestedEffort;
     if (safeTelemetry.effectiveEffort) meta.effectiveEffort = safeTelemetry.effectiveEffort;
     if (safeTelemetry.effortFallback === true) meta.effortFallback = true;
+    if (safeTelemetry.requestedAgentMode) meta.requestedAgentMode = safeTelemetry.requestedAgentMode;
+    if (safeTelemetry.effectiveAgentMode) meta.effectiveAgentMode = safeTelemetry.effectiveAgentMode;
+    if (safeTelemetry.agentModeFallback === true) meta.agentModeFallback = true;
     if (safeTelemetry.ttftMs !== undefined) meta.ttftMs = safeTelemetry.ttftMs;
     if (safeTelemetry.durationMs !== undefined) meta.durationMs = safeTelemetry.durationMs;
     for (const key of ['prepareMs', 'clientStartMs', 'sessionOpenMs', 'persistMs']) {
@@ -363,7 +372,7 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
   }
 
   // Enforce strict < 400 byte budget
-  for (const key of ['persistMs', 'prepareMs', 'sessionOpenMs', 'clientStartMs', 'classifierReason', 'delegatedMaxEffort', 'ttftMs']) {
+  for (const key of ['persistMs', 'prepareMs', 'sessionOpenMs', 'clientStartMs', 'requestedAgentMode', 'agentModeFallback', 'classifierReason', 'delegatedMaxEffort', 'ttftMs', 'effectiveAgentMode']) {
     if (Buffer.byteLength(JSON.stringify(meta)) < 400) break;
     delete meta[key];
   }
