@@ -546,16 +546,21 @@ test('complete restart heartbeat starts orphan confirmation early, but an active
   assert.equal(receipt.interruption?.recoverable, false);
 }));
 
-test('a session listed by a replacement heartbeat is not orphaned after 12 hours of drain', withTestMembers(async () => {
+test('active or unobservable draining sessions are not orphaned after 12 hours', withTestMembers(async () => {
   const store = new MemoryStore();
   resetStoreForTest(store);
   const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store);
-  await recoverHostQueues(store, hostId, {
-    activeSessionIds: [sessionId], activeTurnIds: [], idle: false,
-    hostStartedAt: new Date(now + 31 * 60_000).toISOString(), now: now + 12 * 3600_000,
-  });
-  assert.ok((await store.getSession(sessionId)).queueActiveTurns[turnId]);
-  assert.equal(await store.getMessage(sessionId, `m_orphan_${turnId}`), null);
+  for (const activity of [
+    { activeSessionIds: [sessionId], idle: false },
+    { activeSessionIds: [], idle: true, incompleteActivity: true },
+  ]) {
+    await recoverHostQueues(store, hostId, {
+      ...activity, activeTurnIds: [],
+      hostStartedAt: new Date(now + 31 * 60_000).toISOString(), now: now + 12 * 3600_000,
+    });
+    assert.ok((await store.getSession(sessionId)).queueActiveTurns[turnId]);
+    assert.equal(await store.getMessage(sessionId, `m_orphan_${turnId}`), null);
+  }
 }));
 
 test('Atomic settle: concurrent drain racing settleSessionQueue dispatches zero follow-up turns', withTestMembers(async () => {

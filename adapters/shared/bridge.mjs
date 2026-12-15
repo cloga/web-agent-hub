@@ -1355,7 +1355,8 @@ export class WebAgentHubBridge {
     const entries = Array.from(this.activeSessionTurns.values());
     const tasks = entries.map(async (state) => {
       const { sessionId, participantId } = state;
-      if (!sessionId || !state.turnId || state.closing) return;
+      if (!sessionId || !state.turnId) return;
+      if (state.closing) return this.activeTurns.get(state.turnId)?.settledPromise;
       state.closing = true;
       state.interrupted = true;
       const wasCancelled = state.signal?.aborted === true;

@@ -942,7 +942,7 @@ async function recoverHostQueues(store, hostId, {
           const idleConfirmed = sessionIdle && (
             restartObservedIdle || !Number.isFinite(turnTs) || (now - turnTs) >= orphanIdleGraceMs
           );
-          const hostRestartedPastDrain = !(turn.followupWakeTurnId && turn.idleObservedAt)
+          const hostRestartedPastDrain = !incompleteActivity && !(turn.followupWakeTurnId && turn.idleObservedAt)
             && Number.isFinite(hostStartedMs)
             && Number.isFinite(turnTs)
             && (hostStartedMs - turnTs) >= DRAIN_RECOVERY_GRACE_MS

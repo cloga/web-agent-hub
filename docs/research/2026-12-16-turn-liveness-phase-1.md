@@ -1,8 +1,8 @@
 # Turn liveness and worker drain, Phase 1
 
-verified_at: 2026-12-16  
-recheck_trigger: SDK tool hooks/completion timers, ACP tool states, drain IPC, or queue receipt changes.  
-related_assets: `turnLease.mjs`, `runner.mjs`, `supervisor.mjs`, shared `bridge.mjs`, `sessionQueue.js`.
+- verified_at: 2026-12-16
+- recheck_trigger: SDK tool hooks/completion timers, ACP tool states, drain IPC, or queue receipt changes.
+- related_assets: `turnLease.mjs`, `runner.mjs`, `supervisor.mjs`, shared `bridge.mjs`, `sessionQueue.js`.
 
 **Benchmarks.** [Temporal Activity Timeouts](https://docs.temporal.io/develop/typescript/activities/timeouts) separates heartbeat expiry from total-time budgets and carries checkpoint evidence across retries. [Kubernetes pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/) removes readiness before completing open work, then separates graceful termination from forced reclamation. GitHub's [SDK pre-tool hook](https://docs.github.com/en/copilot/how-tos/copilot-sdk/hooks/pre-tool-use) can deny a tool before invocation; the installed SDK 1.0.34 chunks long completion timers. This note supersedes the interactive cap in [runner activity lease](2026-12-runner-activity-lease.md).
 

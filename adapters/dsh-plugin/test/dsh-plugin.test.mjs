@@ -3140,6 +3140,23 @@ test('WebAgentHubBridge shutdown flush does not wait on a long Retry-After or re
   await flushed;
 });
 
+test('shutdown waits for a closing turn to persist its terminal result without writing a restart receipt', async () => {
+  const bridge = new WebAgentHubBridge({ hubUrl: 'https://hub.example', hostId: 'h1', hostToken: 'tok' });
+  const persisted = [];
+  bridge._persistMessageWithRetry = async (_session, body) => persisted.push(body);
+  const { promise: settledPromise, resolve } = Promise.withResolvers();
+  bridge.activeSessionTurns.set('s_live', { sessionId: 's_live', turnId: 't_live', closing: true });
+  bridge.activeTurns.set('t_live', { settledPromise });
+
+  let flushed = false;
+  const flush = bridge.flushActiveTurnsOnShutdown().then(() => { flushed = true; });
+  await new Promise(setImmediate);
+  assert.equal(flushed, false);
+  resolve();
+  await flush;
+  assert.deepEqual(persisted, []);
+});
+
 test('WebAgentHubBridge isolates per-participant sessions on the same host without serializing independent roles', async () => {
   const runnerCalls = [];
   const published = [];
