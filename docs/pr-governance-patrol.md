@@ -1,4 +1,4 @@
-# PR Governance Patrol (P0 First Slice)
+# PR Governance Patrol
 
 Implements the P0 first slice of Issue #124 (part of roadmap #133; Refs #98, #31, #49): a zero-model, 15-minute backend patrol that reverse-scans all open Pull Requests (including Draft PRs and ledger-unlinked PRs) across every member-authorized visible GitHub repository.
 
@@ -29,6 +29,12 @@ Timers advance **only** across consecutive `complete` observations (`[t_complete
 - **Unmanaged follow-up milestones**: `2h`, `24h`, and `48h` of evidenced unmanaged duration for open PRs without an active managing work order (`unlinked` or linked only to non-live work orders). Deduplicated per `(repo, prNumber, unmanagedStreakId, milestone)` in persisted per-PR storage rows so restarts never emit duplicate alerts.
 - **Ready + gate-satisfied unhandled reminder (`ready_gate_30m`)**: Tracked separately in `readyUnhandled` for non-draft open PRs whose complete check-runs all passed (`total > 0 && passed === total`), are not marked dirty/blocked, and remain unhandled for `>= 30 minutes` of evidenced duration. Strictly bound to `headSha` (a new commit resets the 30-minute timer for the new SHA).
 
+## Wave 2: Triage and Blocked-as-Work (#124, #130, #129)
+
+- `triageActions` projects the four milestones as pending-review items. Their IDs bind repository, PR number, full head SHA, and milestone, independently of P0's alert dedupe. An unmanaged milestone must be confirmed again on the current head; it still uses P0's evidenced PR-level duration. Only linked PRs can expose a `wakeSignal`. Consumers deduplicate by `id` and ignore signals after `expiresAt` (one patrol interval); reads do not renew them. Unlinked PRs get `review_unlinked_pr` only, with no owner claim or wake signal.
+- `blockedWork` distinguishes `in_progress` (for example CI pending), `needs_rework` (confirmed CI failure or conflict), `inconclusive` (missing or unreadable evidence), and `human_decision` (an explicit current-head ledger boundary). Each item publishes responsibility, a next action and review timing. Exact work-order evidence identifies the responsible order; absent or ambiguous attribution routes to governance review. Repository visibility and stored work-order links are rechecked on projection. Recommendations cannot create turns, consume rework or pivot budgets, declare a Critic verdict, or bypass CI/approval.
+- PR-specific evidence probes allow at most three reservations, no more often than every 15 minutes, within a fixed 45-minute window for an unresolved gap. The open-list and check-run reconciliation continues on its normal schedule. When the list does not include mergeability, a reserved GitHub PR detail `GET` verifies the same repo, open PR, base and head before using the result. Unresolved probes become `exhausted_unconfirmed` with no next probe; a conclusive observation may end the episode. A complete inventory with zero check runs is evidence that checks are missing, not green CI. It prevents Ready timing but does not stop the unmanaged timer. For linked work orders, the patrol projects existing generation-bound sweep/merge-reconciliation state; it never restarts those probes or allocates new work-order budget.
+
 ## Storage, Cursor & Restart Safety
 
 Reuses existing `WebAgentHubSessions` (`store.sessionsTable` on `AzureStorageStore`, with an identical CAS `WeakMap` table emulator on `MemoryStore`) with zero new cloud resources or dependencies:
@@ -36,6 +42,7 @@ Reuses existing `WebAgentHubSessions` (`store.sessionsTable` on `AzureStorageSto
 - `pr_gov_cursor` / `<scopeHash>`: patrol lease (`4m` TTL, extended per completed repository and verified before every repository write), 15-minute schedule (`nextDueAt`), `inProgressRunId`, `completedReposInRun` mid-run checkpoint, `repoCursor`, and diagnostic `pageCheckpoint` (subsequent runs always fetch from page 1 so closed PRs are only pruned after an atomic complete listing; cursor fields are filtered against currently authorized repositories on read).
 - `pr_gov_repo_<scopeHash>` / `<repoHash>`: per-repo readback state and pagination metadata.
 - `pr_gov_pr_<scopeHash>_<repoHash24>` / `pr_<10-digit-number>`: per-PR evidenced timing state and deduplicated alert watermarks (partition-isolated per member and per repo).
+- `pr_gov_head_<scopeHash>_<repoHash24>` / `pr_<10-digit-number>_<headSha>`: CAS-reserved probe state and up to four triage watermarks for a PR head. Closed PRs leave the open projection, but the per-head watermarks prevent replay if the same PR and head return.
 
 ## Endpoints & Schedule
 

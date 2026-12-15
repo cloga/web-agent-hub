@@ -174,6 +174,7 @@ async function handlePrGovernanceRun(request, {
       skipped: result.skipped,
       skipReason: result.reason,
       newAlerts: result.newAlerts,
+      newTriageActionCount: result.newTriageActionCount,
     });
   } catch (error) {
     if (error?.status === 400 || error?.status === 403) {

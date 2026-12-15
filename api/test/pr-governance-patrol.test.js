@@ -15,6 +15,7 @@ Module._load = function (request) {
 
 const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { workOrderGeneration } = require('../src/lib/dueWorkOrderSweep');
 const {
   PATROL_INTERVAL_MS,
   UNMANAGED_MILESTONES,
@@ -180,12 +181,14 @@ function makePr(repo, number, {
   createdAt = '2026-12-14T12:00:00.000Z',
   updatedAt = '2026-12-14T18:00:00.000Z',
   state = 'open',
+  mergeable = true,
 } = {}) {
   return {
     number,
     title,
     state,
     draft,
+    mergeable,
     user: { login: author },
     html_url: `https://github.com/${repo}/pull/${number}`,
     head: { sha: headSha, ref: `feat-${number}` },
@@ -557,6 +560,9 @@ for (const factory of createStoreFactoryList()) {
     assert.equal(res.newAlerts.length, 1);
     assert.equal(res.newAlerts[0].alertType, 'ready_gate_30m');
     assert.equal(res.newAlerts[0].prNumber, 10);
+    assert.equal(res.newTriageActionCount, 1);
+    assert.deepEqual(res.snapshot.triageActions.map(({ milestone, recommendation, wakeSignal }) =>
+      [milestone, recommendation, wakeSignal]), [['ready_gate_30m', 'review_unlinked_pr', null]]);
     assert.equal(res.snapshot.readyUnhandled.length, 1);
     assert.equal(res.snapshot.readyUnhandled[0].prNumber, 10);
 
@@ -573,6 +579,7 @@ for (const factory of createStoreFactoryList()) {
     res = await tick(2 * HOUR_MS);
     assert.equal(res.newAlerts.length, 4);
     assert.ok(res.newAlerts.every((a) => a.alertType === 'unmanaged_milestone' && a.milestone === '2h'));
+    assert.equal(res.newTriageActionCount, 4);
 
     // t = 2h15m: deduplicated — zero new alerts.
     res = await tick(2 * HOUR_MS + 15 * MIN_MS);
@@ -596,16 +603,19 @@ for (const factory of createStoreFactoryList()) {
     res = await tick(24 * HOUR_MS);
     assert.equal(res.newAlerts.length, 3);
     assert.ok(res.newAlerts.every((a) => a.milestone === '24h'));
+    assert.equal(res.snapshot.triageActions.filter((a) => a.milestone === '24h').length, 3);
 
     // t = 48h: emits 48h milestone for remaining 3 open PRs.
     res = await tick(48 * HOUR_MS);
     assert.equal(res.newAlerts.length, 3);
     assert.ok(res.newAlerts.every((a) => a.milestone === '48h'));
+    assert.equal(res.snapshot.triageActions.filter((a) => a.milestone === '48h').length, 3);
 
     // t = 720h (30 days): never closes PRs by age, never duplicates milestones.
     res = await tick(720 * HOUR_MS);
     assert.equal(res.newAlerts.length, 0);
     assert.equal(res.snapshot.pullRequests.length, 3);
+    assert.equal(res.newTriageActionCount, 0);
   });
 
   test(`[${factory.name}] unknown states (unreadable, permission_denied, incomplete checks) pause timing and never count as continuous unmanaged`, async () => {
@@ -806,6 +816,186 @@ for (const factory of createStoreFactoryList()) {
     assert.equal(famSnap.pullRequests.some((p) => p.repo === 'acme/beta'), false);
   });
 }
+
+for (const factory of createStoreFactoryList()) {
+  test(`[${factory.name}] triage wake keeps one key and expiry across restart, head return and PR reopening`, async () => {
+    const instance = factory.create();
+    let { store } = instance;
+    await seedStandardHosts(store);
+    const repo = 'acme/alpha';
+    const roomId = 'sm-triage';
+    await store.createSession({ sessionId: roomId, memberId: 'owner', hostId: 'shared', isSuperMaster: true });
+    await store.createWorkOrder(roomId, {
+      workOrderId: 'wo-linked', roomId, status: 'completed',
+      deliveryEvidence: { repo, prNumber: 1, headSha: sha(1) },
+    });
+    let open = true;
+    let headSha = sha(1);
+    const fetchImpl = async (input, options) => {
+      assert.equal(options.method, 'GET');
+      assert.equal(options.redirect, 'manual');
+      const { pathname } = new URL(input);
+      if (pathname === `/repos/${repo}/pulls`) {
+        return Response.json(open ? [makePr(repo, 1, { headSha })] : []);
+      }
+      assert.equal(pathname, `/repos/${repo}/commits/${headSha}/check-runs`);
+      return Response.json({ total_count: 1, check_runs: [{ head_sha: headSha, status: 'completed', conclusion: 'success' }] });
+    };
+    const tick = (minutes) => runPrGovernancePatrol({
+      store, member: OWNER, repoFilter: repo, nowMs: BASE_TIME + minutes * MIN_MS, fetchImpl, respectSchedule: false,
+    });
+    await tick(0);
+    const first = await tick(30);
+    const [item] = first.snapshot.triageActions;
+    assert.equal(item.id, `pr_triage:${repo}#1:${headSha}:ready_gate_30m`);
+    assert.equal(item.wakeSignal.expiresAt, new Date(BASE_TIME + 45 * MIN_MS).toISOString());
+    store = instance.restart(store);
+    const snapshot = await readPrGovernanceSnapshot({ store, member: OWNER, repoFilter: repo, nowMs: BASE_TIME + 31 * MIN_MS });
+    assert.deepEqual(snapshot.wakeSignals, [item.wakeSignal]);
+    assert.equal((await tick(45)).snapshot.wakeSignals.length, 0);
+    headSha = sha(1, 'b');
+    await tick(50);
+    const changed = await tick(80);
+    assert.equal(changed.newTriageActionCount, 1);
+    assert.notEqual(changed.snapshot.triageActions[0].id, item.id);
+    open = false;
+    assert.equal((await tick(90)).snapshot.triageActions.length, 0);
+    open = true;
+    headSha = sha(1);
+    await tick(100);
+    const reopened = await tick(130);
+    assert.equal(reopened.newTriageActionCount, 0);
+    assert.equal(reopened.snapshot.triageActions[0].id, item.id);
+    assert.equal(reopened.snapshot.wakeSignals.length, 0);
+  });
+
+  test(`[${factory.name}] same-head read-only probing pauses timing and stops at attempt or time limits`, async () => {
+    const instance = factory.create();
+    let { store } = instance;
+    await seedStandardHosts(store);
+    const repo = 'acme/alpha';
+    let headSha = sha(1);
+    let details = 0;
+    const fetchImpl = async (input, options) => {
+      assert.equal(options.method, 'GET');
+      const { pathname } = new URL(input);
+      if (pathname === `/repos/${repo}/pulls`) return Response.json([makePr(repo, 1, { headSha, mergeable: null })]);
+      if (pathname === `/repos/${repo}/pulls/1`) {
+        details += 1;
+        // Even a clean result for a different head is unknown, not a basis for a Ready action.
+        return Response.json(makePr(repo, 1, { headSha: sha(2) }));
+      }
+      return Response.json({ total_count: 1, check_runs: [{ head_sha: headSha, status: 'completed', conclusion: 'success' }] });
+    };
+    const tick = (minutes) => runPrGovernancePatrol({
+      store, member: OWNER, repoFilter: repo, nowMs: BASE_TIME + minutes * MIN_MS, fetchImpl, respectSchedule: false,
+    });
+    const first = await tick(0);
+    assert.equal(first.snapshot.blockedWork[0].category, 'pr_detail_mismatch');
+    assert.equal(first.snapshot.blockedWork[0].probe.attempts, 1);
+    store = instance.restart(store);
+    await tick(5);
+    assert.equal(details, 1);
+    await tick(15);
+    const exhausted = await tick(30);
+    assert.equal(details, 3);
+    assert.deepEqual(
+      { ...exhausted.snapshot.blockedWork[0].probe },
+      {
+        source: 'pr_patrol', status: 'exhausted_unconfirmed', attempts: 3, maxAttempts: 3,
+        deadlineAt: new Date(BASE_TIME + 45 * MIN_MS).toISOString(), nextCheckAt: null,
+        lastCheckedAt: new Date(BASE_TIME + 30 * MIN_MS).toISOString(),
+      },
+    );
+    const later = await tick(180);
+    assert.equal(details, 3, 'no details after the budget is exhausted');
+    assert.equal(later.snapshot.blockedWork[0].nextAction, 'inspect_unconfirmed_evidence');
+    assert.equal(later.snapshot.pullRequests[0].unmanagedEvidenceMs, 0);
+    assert.equal(later.snapshot.triageActions.length, 0);
+    headSha = sha(2);
+    const recovered = await tick(195);
+    assert.equal(details, 4);
+    assert.equal(recovered.snapshot.pullRequests[0].readyGateEvidenceMs, 0);
+    assert.equal(recovered.snapshot.blockedWork.length, 0);
+    headSha = sha(3);
+    await tick(210);
+    assert.equal(details, 5);
+    const timedOut = await tick(255);
+    assert.equal(details, 5);
+    assert.equal(timedOut.snapshot.blockedWork[0].probe.attempts, 1);
+    assert.equal(timedOut.snapshot.blockedWork[0].probe.status, 'exhausted_unconfirmed');
+  });
+}
+
+test('Blocked-as-Work uses exact evidence, reuses the work-order probe, and projects current ACL', async () => {
+  const store = new MemoryStore();
+  await seedStandardHosts(store);
+  const repo = 'acme/alpha';
+  const roomId = 'sm-family';
+  await store.saveAgentNode({ agentId: 'target', allowedMembers: ['family'] });
+  const member = { ...FAMILY, allowedHosts: ['shared', 'target'] };
+  await store.createSession({ sessionId: roomId, memberId: member.memberId, hostId: 'shared', isSuperMaster: true });
+  const order = (n, extras) => ({
+    roomId, workOrderId: `wo-${n}`, targetHostId: 'target', status: 'blocked',
+    deliveryEvidence: { repo, prNumber: n, headSha: sha(n) }, ...extras,
+  });
+  const incOrder = order(4, {});
+  const probe = {
+    status: 'inconclusive', attempts: 2, maxAttempts: 3,
+    nextCheckAt: new Date(BASE_TIME + MIN_MS).toISOString(),
+    deadlineAt: new Date(BASE_TIME + 3 * MIN_MS).toISOString(),
+  };
+  await Promise.all([
+    order(1, {}), order(2, {}), order(3, {}),
+    { ...incOrder, inconclusiveState: { ...probe, generationKey: workOrderGeneration(incOrder).key } },
+    order(5, { pendingHumanApproval: true }),
+    order(6, { pendingHumanApproval: true, headSha: sha(60) }),
+    order(7, { status: 'running' }),
+  ].map((o) => store.createWorkOrder(roomId, o)));
+  const fetchImpl = async (input, options) => {
+    assert.equal(options.method, 'GET');
+    const { pathname } = new URL(input);
+    if (pathname === `/repos/${repo}/pulls`) {
+      return Response.json(Array.from({ length: 7 }, (_, index) =>
+        makePr(repo, index + 1, { mergeable: index === 1 ? null : true })));
+    }
+    if (pathname === `/repos/${repo}/pulls/2`) {
+      return Response.json({ ...makePr(repo, 2, { mergeable: false }), mergeable_state: 'dirty' });
+    }
+    const headSha = pathname.split('/')[5];
+    if (headSha === sha(3)) return Response.json({ total_count: 0, check_runs: [] });
+    return Response.json({
+      total_count: 1,
+      check_runs: [{
+        head_sha: headSha, status: headSha === sha(7) ? 'in_progress' : 'completed',
+        conclusion: headSha === sha(1) ? 'failure' : (headSha === sha(7) ? null : 'success'),
+      }],
+    });
+  };
+  const tick = (minutes) => runPrGovernancePatrol({
+    store, member, repoFilter: repo, nowMs: BASE_TIME + minutes * MIN_MS, fetchImpl, respectSchedule: false,
+  });
+  const result = await tick(0);
+  const byPr = new Map(result.snapshot.blockedWork.map((entry) => [entry.prNumber, entry]));
+  assert.deepEqual([...byPr.values()].map(({ state, category }) => [state, category]), [
+    ['needs_rework', 'ci_failed'], ['needs_rework', 'merge_conflict'], ['inconclusive', 'missing_evidence'],
+    ['inconclusive', 'work_order_evidence'], ['human_decision', 'explicit_human_boundary'], ['in_progress', 'ci_pending'],
+  ]);
+  assert.deepEqual(byPr.get(4).probe, { ...probe, source: 'work_order_sweep' });
+  assert.equal(byPr.get(5).responsibility.role, 'owner_approval');
+  assert.equal(byPr.get(1).responsibility.workOrderId, 'wo-1');
+  assert.equal((await store.getWorkOrder(roomId, 'wo-4')).inconclusiveState.attempts, 2);
+  const due = await tick(120);
+  assert.equal(due.snapshot.blockedWork[0].reviewDueAt, byPr.get(1).reviewDueAt);
+  assert.ok(due.snapshot.wakeSignals.length > 0);
+  await store.saveAgentNode({ agentId: 'target', allowedMembers: ['owner'] });
+  const revoked = await readPrGovernanceSnapshot({ store, member, repoFilter: repo, nowMs: BASE_TIME + 121 * MIN_MS });
+  assert.equal(revoked.pullRequests.length, 7);
+  assert.equal(revoked.triageActions.length, 0);
+  assert.equal(revoked.blockedWork.length, 0);
+  assert.equal(revoked.wakeSignals.length, 0);
+  assert.ok(revoked.pullRequests.every((pr) => pr.linkedWorkOrders.length === 0));
+});
 
 test('mid-run interruption resumes remaining repos on cold restart without duplicating completed repo alerts', async () => {
   const backing = createAzureBacking();
