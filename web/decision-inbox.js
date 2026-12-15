@@ -315,7 +315,7 @@
 
   class DecisionInbox {
     constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue,
-      onBulkUpdate = (orders) => orders.forEach(onUpdate), onBulkSettled = () => {},
+      onBulkUpdate = (orders) => orders.forEach((order) => onUpdate(order)), onBulkSettled = () => {},
       confirm = (message) => root.confirm(message), getMemberId = () => '', renderMarkdown, copyText }) {
       Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkUpdate,
         onBulkSettled, confirm, getMemberId, renderMarkdown, copyText });
