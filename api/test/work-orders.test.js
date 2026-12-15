@@ -669,14 +669,15 @@ test('workOrders status views filter before limiting and keep ledger text out of
   assert.deepEqual(active.workOrders.map((wo) => wo.workOrderId).sort(), ['wo_append', 'wo_pending', 'wo_rework_pending', 'wo_running']);
   const pending = active.workOrders.find((wo) => wo.workOrderId === 'wo_pending');
   assert.equal(pending.executionMode, 'autopilot');
-  assert.equal(pending.summary.acceptanceCriteriaCount, 1);
+  assert.equal(pending.summary, undefined);
+  assert.equal(pending.acceptanceCriteriaCount, 1);
   assert.equal(pending.appendCount, 1);
   assert.equal(pending.latestAppendStatus, 'completed');
   assert.deepEqual(pending.continuationOf, { roomId, workOrderId: 'wo_previous' });
   assert.deepEqual(pending.pivotRoot, { roomId, workOrderId: 'wo_root' });
-  assert.equal(pending.latestResultPreview, large.slice(0, 240));
-  assert.equal(pending.latestError, large.slice(0, 240));
-  assert.equal(pending.nodes.worker.error, `Older error: ${large}`.slice(0, 240));
+  assert.equal(pending.latestResultPreview, large.trim().slice(0, 120));
+  assert.equal(pending.latestError, large.trim().slice(0, 80));
+  assert.equal(pending.nodes.worker.error, undefined);
   assert.equal('resultPreview' in pending.nodes.worker, false);
   assert.ok(JSON.stringify(pending).length < 2000);
 
@@ -690,7 +691,7 @@ test('workOrders status views filter before limiting and keep ledger text out of
   assert.equal(preview.jsonBody.workOrder.latestError, 'Append failed');
   const recoveredPreview = await handleGetWorkOrder(request('compact=1', 'wo_preview_history'));
   assert.equal(recoveredPreview.jsonBody.workOrder.latestResultPreview, 'Latest actual delivery');
-  assert.equal((await list('compact=1')).workOrders.length, 15);
+  assert.equal((await list('compact=1')).workOrders.length, 12);
   const fullList = await list();
   assert.equal(fullList.workOrders.length, 52);
   assert.ok(fullList.workOrders.some((wo) => wo.workOrderId === 'legacy_s_legacy' && wo.recoveredFromSession));
@@ -711,7 +712,10 @@ test('workOrders status views filter before limiting and keep ledger text out of
   const compact = await handleGetWorkOrder(request('compact=1', 'wo_pending'));
   assert.equal(full.jsonBody.workOrder.prompt, large);
   assert.deepEqual(full.jsonBody.summary.acceptanceCriteria, [large]);
-  assert.deepEqual(compact.jsonBody, { workOrder: pending, summary: pending.summary });
+  assert.deepEqual(compact.jsonBody.summary, compact.jsonBody.workOrder.summary);
+  assert.equal(compact.jsonBody.summary.acceptanceCriteriaCount, 1);
+  assert.equal(compact.jsonBody.workOrder.latestResultPreview, large.slice(0, 240));
+  assert.equal(compact.jsonBody.workOrder.nodes.worker.error, `Older error: ${large}`.slice(0, 240));
 });
 
 test('workOrders pure helpers: derives aggregate status and builds frozen snapshot prompt', () => {

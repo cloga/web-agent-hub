@@ -134,7 +134,7 @@ function request(path = '', memberId = 'owner', method = 'GET', body = {}) {
   return { url: `http://localhost/api/super-master/${path}`, method, headers: { cookie }, async json() { return body; } };
 }
 
-test('authenticated queries enforce bounds, isolate members, preserve 25KB directory budget, and enable presets idempotently', async () => {
+test('authenticated queries enforce bounds, isolate members, preserve the directory budget, and enable presets idempotently', async () => {
   process.env.HUB_ALLOW_DEV_DEFAULTS = '1';
   process.env.HUB_SESSION_SECRET = 'anomaly-test-secret-at-least-16';
   const store = new MemoryStore();
@@ -162,8 +162,8 @@ test('authenticated queries enforce bounds, isolate members, preserve 25KB direc
       await store.createWorkOrder(`sm_${i}`, { status: 'running', title: 'Large pointer title '.repeat(30) });
     }
     const large = await handleSuperMasterDirectory(request('directory'));
-    assert.equal(large.status, 200);
-    assert.ok(Buffer.byteLength(JSON.stringify(large.jsonBody)) < 25000);
+    assert.equal(large.status, 200, `100 distinct sessions need ${large.jsonBody.requiredBytes} bytes`);
+    assert.ok(Buffer.byteLength(JSON.stringify(large.jsonBody)) < 16000);
     assert.equal(large.jsonBody.anomalies24h, undefined);
     assert.equal((await handleSuperMasterReflection(request('reflection'))).status, 200);
     const body = { presetId: 'daily-platform-patrol', timeZone: 'Asia/Shanghai' };

@@ -131,6 +131,7 @@ const {
   deriveWorkOrderStatus,
   summarizeWorkOrder,
   compactStoredWorkOrderForStatus,
+  compactWorkOrderStatusList,
   isActiveWorkOrderForStatus,
   executionModeLabel,
   buildWorkOrderPrompt,
@@ -4249,7 +4250,7 @@ async function handleListWorkOrders(request) {
   if (rawLimit != null && !/^(?:[1-9]|[1-4][0-9]|50)$/.test(rawLimit)) {
     return { status: 400, jsonBody: { error: 'limit must be an integer from 1 to 50', code: 'INVALID_LIMIT' } };
   }
-  const limit = rawLimit == null ? (compact ? 15 : 50) : Number(rawLimit);
+  const limit = rawLimit == null ? (compact ? 12 : 50) : Number(rawLimit);
   const legacyView = rawLimit == null && !query.has('compact') && !query.has('status');
   const rawList = typeof store.listWorkOrders === 'function' ? await store.listWorkOrders(sessionId, 50, { includeAll: true }) : [];
   const nowMs = Date.now();
@@ -4367,8 +4368,8 @@ async function handleListWorkOrders(request) {
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: {
-      workOrders: compact ? await Promise.all(page.map((wo) => compactStoredWorkOrderForStatus(store, wo))) : page,
+    jsonBody: compact ? await compactWorkOrderStatusList(store, page, totalCount) : {
+      workOrders: page,
       totalCount,
       truncated: totalCount > page.length,
       compact,

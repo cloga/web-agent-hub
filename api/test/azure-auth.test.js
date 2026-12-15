@@ -426,14 +426,14 @@ test('Azure directory preserves the minimum active ledger and fails explicitly o
   assert.equal(response.status, 200);
   assert.equal(response.jsonBody.activeWorkOrders.length, 120);
   assert.equal(response.jsonBody.directoryMetadataTruncated, true);
-  assert.ok(Buffer.byteLength(JSON.stringify(response.jsonBody)) < 25000);
+  assert.ok(Buffer.byteLength(JSON.stringify(response.jsonBody)) < 16000);
   for (let index = 120; index < 300; index++) {
     await store.createWorkOrder(room.sessionId, { workOrderId: `live-${index}`, status: 'running', title: 'Active'.repeat(20) });
   }
   const irreducible = await handleSuperMasterDirectory(request());
   assert.equal(irreducible.status, 413);
   assert.equal(irreducible.jsonBody.code, 'DIRECTORY_BUDGET_EXCEEDED');
-  assert.ok(Buffer.byteLength(JSON.stringify(irreducible.jsonBody)) < 25000);
+  assert.ok(Buffer.byteLength(JSON.stringify(irreducible.jsonBody)) < 16000);
   assert.equal((await store.listWorkOrders(room.sessionId, 200, { includeAll: true })).length, 300);
 });
 
