@@ -75,7 +75,8 @@ function shouldDeferBackgroundWake(session, { ignoreTurnId = '', ignoreTurnIds =
     : null;
   const isIgnored = (id) => Boolean(ignored && id && ignored.has(id));
   const otherKeys = (map) => Object.keys(map || {}).some((id) => !isIgnored(id));
-  return hasUserRecovery(session)
+  return Boolean(session.rolloverTargetId)
+    || hasUserRecovery(session)
     || (Array.isArray(session.queuedTurns) && session.queuedTurns.length > 0)
     || (Array.isArray(session.queueOutbox) && session.queueOutbox.some((entry) => !isIgnored(entry?.turnId)))
     || Boolean(session.queueDispatch && !isIgnored(session.queueDispatch.turnId))

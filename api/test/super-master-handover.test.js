@@ -2467,3 +2467,59 @@ test('compactSuperMaster failedChildren cleanup uses CAS and never resurrects co
   assert.equal(compacted.session.runnerEpoch, 2);
   assert.deepEqual((await store.getSession('sm')).queueActiveTurns, {});
 });
+
+test('in-flight force reset rolloverTargetId defers concurrent single and batched follow-up wakes instead of blocking them', async (t) => {
+  const { store } = await fixture(t);
+  const nowMs = Date.now();
+  const makeWakeOrder = (workOrderId, followupId) => store.createWorkOrder('sm', {
+    workOrderId,
+    title: `Order ${workOrderId}`,
+    status: 'completed',
+    verificationStatus: 'verified',
+    dispatchedBySuperMasterSessionId: 'sm',
+    followupHook: {
+      followupId,
+      status: 'wake_pending',
+      ownerMemberId: 'owner',
+      ownerSuperMasterSessionId: 'sm',
+      precondition: { kind: 'verified' },
+      nextGoal: 'Follow up after reset',
+      wakeQueuedAtMs: nowMs - 120_000,
+      wakeEventKey: `evt_${workOrderId}`,
+      wakeTrigger: 'verified',
+      wakeAttempts: 0,
+      maxWakeAttempts: 3,
+      wakeOnTerminal: true,
+    },
+  });
+  const singleOrder = await makeWakeOrder('wo_single_reset_win', 'fu_single_win');
+  const batchOrder = await makeWakeOrder('wo_batch_reset_win', 'fu_batch_win');
+
+  const createSession = store.createSession.bind(store);
+  let sweptDuringWindow = false;
+  store.createSession = async (...args) => {
+    if (!sweptDuringWindow) {
+      sweptDuringWindow = true;
+      const inFlight = await store.getSession('sm');
+      assert.ok(inFlight.rolloverTargetId && !inFlight.archivedAt);
+      const wakeOpts = {
+        store,
+        nowMs,
+        dispatch: async () => assert.fail('must defer during in-flight rollover'),
+        authorizeRunner: async () => true,
+        buildRunnerContext: async () => ({ policy: {}, member: { memberId: 'owner' } }),
+      };
+      await wakeWorkOrderFollowup({ ...wakeOpts, order: singleOrder });
+      const batchRes = await flushCoalescedFollowupBatches({ ...wakeOpts, orders: [batchOrder] });
+      assert.equal(batchRes.dispatchedBatches, 0);
+    }
+    return createSession(...args);
+  };
+
+  const rolled = await store.rolloverSuperMasterSession('sm', 'Handover summary', { force: true, carryQueue: true });
+  assert.equal(sweptDuringWindow, true);
+  assert.equal((await store.getWorkOrder('sm', singleOrder.workOrderId)).followupHook.status, 'wake_pending');
+  assert.equal((await store.getWorkOrder('sm', batchOrder.workOrderId)).followupHook.status, 'wake_pending');
+  assert.equal((await resolveFollowupOwnerSession(store, await store.getWorkOrder('sm', singleOrder.workOrderId)))?.sessionId, rolled.session.sessionId);
+  assert.equal((await resolveFollowupOwnerSession(store, await store.getWorkOrder('sm', batchOrder.workOrderId)))?.sessionId, rolled.session.sessionId);
+});
