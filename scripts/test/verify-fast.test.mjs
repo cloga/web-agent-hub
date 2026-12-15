@@ -432,10 +432,17 @@ test('real CLI keeps browser tests out of the web-only path and stops on a faile
   assert.match(emptyBrowser.stderr, /--browser/);
 });
 
-function apiFixture(t) {
+function apiFixture(t, { isolateWindowsRuntime = false } = {}) {
   const location = mkdtempSync(path.join(tmpdir(), 'wah-api-fast-'));
   const cwd = path.join(location, 'repo');
   t.after(() => rmSync(location, { recursive: true, force: true }));
+  let node = process.execPath;
+  if (isolateWindowsRuntime && process.platform === 'win32') {
+    // The receipt fingerprints Node's file metadata as well as the checkout.
+    node = path.join(location, 'node.exe');
+    copyFileSync(process.execPath, node);
+    utimesSync(node, new Date(), statSync(node).mtime);
+  }
   const write = (name, data) => {
     const file = path.join(cwd, name);
     mkdirSync(path.dirname(file), { recursive: true });
@@ -456,12 +463,12 @@ function apiFixture(t) {
       '-c', 'commit.gpgsign=false', 'commit', '-qm', 'API fast fixture');
   };
   const cli = (args = [], options = {}, checkout = cwd, script = 'verify-fast.mjs') => {
-    const result = spawnSync(process.execPath, [path.join(checkout, 'scripts', script), ...args],
+    const result = spawnSync(node, [path.join(checkout, 'scripts', script), ...args],
       { cwd: checkout, env: { ...env, ...options }, encoding: 'utf8' });
     return { status: result.status, output: result.stdout + result.stderr };
   };
   const concurrentCli = (args, script) => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [path.join(cwd, 'scripts', script), ...args], { cwd, env });
+    const child = spawn(node, [path.join(cwd, 'scripts', script), ...args], { cwd, env });
     let output = '';
     child.stdout.on('data', (data) => { output += data; });
     child.stderr.on('data', (data) => { output += data; });
@@ -705,7 +712,7 @@ test('API slice fails closed for opaque loaders even in an otherwise unrelated s
 });
 
 test('API receipt skips a real clean repeat and rejects invalid or ineligible evidence', async (t) => {
-  const { cwd, location, env, write, git, commit, cli: fast, concurrentCli } = apiFixture(t);
+  const { cwd, location, env, write, git, commit, cli: fast, concurrentCli } = apiFixture(t, { isolateWindowsRuntime: true });
   const quotes = 'api/test/work-order-quotes.test.js';
   const quoteFixture = 'api/test/fixtures/work-order-quotes.json';
   const input = 'api/src/lib/quote-fixture.js';

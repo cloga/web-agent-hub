@@ -200,8 +200,9 @@ function requirePrivateWindowsAcl(paths, env) {
   if (!windows || !path.isAbsolute(windows)) throw new Error('Windows system directory is unavailable');
   const result = spawnSync(path.join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', command], {
-      env: { ...env, WAH_API_ACL_PATHS: JSON.stringify(paths) }, windowsHide: true, timeout: 5000,
+      env: { ...env, WAH_API_ACL_PATHS: JSON.stringify(paths) }, windowsHide: true, timeout: 15000,
     });
+  if (result.error) throw result.error;
   if (result.status !== 0) throw new Error('Windows receipt storage ACL is not verified');
 }
 
