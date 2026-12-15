@@ -22,10 +22,13 @@ function makeInbox() {
     querySelectorAll() { return []; }
     addEventListener(event, callback) { this.events[event] = callback; }
   }
-  const browser = vm.createContext({ document: { createElement: () => new Element(), activeElement: null } });
+  const browser = vm.createContext({
+    document: { createElement: () => new Element(), activeElement: null },
+    crypto: { randomUUID: () => 'test-uuid-157' },
+  });
   vm.runInContext(source, browser);
   const list = new Element();
-  return { list, inbox: new browser.DecisionInbox({ tabs: new Element(), list }) };
+  return { list, inbox: new browser.DecisionInbox({ tabs: new Element(), list }), browser };
 }
 
 function openSection(parent, label) {
@@ -240,4 +243,102 @@ test('release status renders verified evidence per stage and leaves missing stag
   assert.equal(cloudOnly.hostUpdated.status, 'not_applicable');
   const cloudStages = context.DecisionInboxReleaseStages({ status: 'completed', releaseStatus: cloudOnly });
   assert.equal(cloudStages[2].label, '宿主更新：无需更新');
+});
+test('in-flight elapsed labels separate since-created age from active execution time', () => {
+  const { inbox } = makeInbox();
+  const nowMs = Date.parse('2026-12-15T06:00:00Z');
+  const threeHoursAgo = new Date(nowMs - 180 * 60_000).toISOString();
+  const fiveMinsAgo = new Date(nowMs - 5 * 60_000).toISOString();
+
+  // Long-waiting pending_delivery card must NOT show active run time
+  const pendingDelivery = inbox.elapsed({
+    bucket: 'in_flight', status: 'completed', verificationStatus: 'pending_delivery',
+    createdAt: threeHoursAgo, startedAt: threeHoursAgo, updatedAt: fiveMinsAgo,
+  }, nowMs);
+  assert.match(pendingDelivery, /建单至今 180 分钟/);
+  assert.doesNotMatch(pendingDelivery, /本轮执行耗时/);
+
+  // Queued card must NOT show active run time
+  const queued = inbox.elapsed({
+    bucket: 'in_flight', status: 'queued',
+    createdAt: threeHoursAgo, startedAt: threeHoursAgo, updatedAt: fiveMinsAgo,
+  }, nowMs);
+  assert.match(queued, /建单至今 180 分钟/);
+  assert.doesNotMatch(queued, /本轮执行耗时/);
+
+  // Old card that just started executing 5 minutes ago shows BOTH clearly separated
+  const running = inbox.elapsed({
+    bucket: 'in_flight', status: 'running',
+    createdAt: threeHoursAgo, currentRunStartedAt: fiveMinsAgo, updatedAt: fiveMinsAgo,
+  }, nowMs);
+  assert.match(running, /建单至今 180 分钟/);
+  assert.match(running, /本轮执行耗时 5 分钟/);
+});
+
+test('bulk cleanup shows candidate count, batch limit, and exclusion reasons before and after confirm', async () => {
+  const confirmPrompts = [];
+  const { list, browser } = makeInbox();
+  const inbox = new browser.DecisionInbox({
+    tabs: new (list.constructor)(),
+    list,
+    confirm: (msg) => { confirmPrompts.push(msg); return true; },
+    api: async () => ({
+      workOrders: [],
+      resolvedCount: 100,
+      alreadyResolvedCount: 2,
+      remainingCount: 25,
+      batchLimit: 100,
+      excludedSummary: {
+        total: 4, needsDecision: 2, inFlight: 1, escalatedProtected: 1, alreadyArchived: 0, otherCompleted: 1,
+      },
+    }),
+    refresh: async () => {},
+  });
+  const orders = [
+    ...Array.from({ length: 125 }, (_, i) => ({
+      roomId: 'sm', workOrderId: `stale_${i}`, status: 'failed',
+      bucket: 'completed_digest', autoArchivedReason: 'stale', staleEligible: true,
+    })),
+    { roomId: 'sm', workOrderId: 'dec_1', status: 'failed', bucket: 'needs_decision', staleEligible: false },
+    { roomId: 'sm', workOrderId: 'dec_2', status: 'completed', bucket: 'needs_decision', verificationStatus: 'escalated', verificationAttempts: 2, staleEligible: false },
+    { roomId: 'sm', workOrderId: 'run_1', status: 'running', bucket: 'in_flight', staleEligible: false },
+    { roomId: 'sm', workOrderId: 'ok_1', status: 'completed', bucket: 'completed_digest', verificationStatus: 'verified', staleEligible: false },
+  ];
+  inbox.render(orders);
+  const cleanupBar = list.children.find((child) => child.className === 'inbox-cleanup');
+  assert.ok(cleanupBar, 'cleanup bar rendered');
+  assert.match(cleanupBar.textContent, /可清理 125 条/);
+  assert.match(cleanupBar.textContent, /单批上限 100 条/);
+  assert.match(cleanupBar.textContent, /待人工拍板 2/);
+  assert.match(cleanupBar.textContent, /活跃任务 1/);
+
+  await inbox.bulkResolve();
+  assert.equal(confirmPrompts.length, 1);
+  assert.match(confirmPrompts[0], /可清理候选：125 条/);
+  assert.match(confirmPrompts[0], /单批上限 100 条/);
+  assert.match(confirmPrompts[0], /本批预计处理 100 条/);
+  assert.match(confirmPrompts[0], /未纳入 4 条/);
+
+  assert.match(inbox.bulkMessage, /已关闭 100 条历史项/);
+  assert.match(inbox.bulkMessage, /另有 2 条此前已归档/);
+  assert.match(inbox.bulkMessage, /剩余可清理 25 条/);
+  assert.match(inbox.bulkMessage, /未纳入 4 条/);
+  assert.match(inbox.bulkMessage, /待人工拍板 2/);
+});
+
+test('needs_lead_triage card renders concise status summary even when verificationEvidence is empty', () => {
+  const { list, inbox } = makeInbox();
+  inbox.render([{
+    roomId: 'sm', workOrderId: 'triage_empty', title: '自治排障卡片空态测试',
+    status: 'failed', bucket: 'in_flight', triageState: 'needs_lead_triage',
+    verificationEvidence: '', triageReason: '',
+    createdAt: '2026-12-15T05:00:00Z', updatedAt: '2026-12-15T05:10:00Z',
+  }], { focusWorkOrderId: 'triage_empty' });
+  const card = list.children.find((child) => child.dataset.ledgerWoId === 'triage_empty');
+  assert.ok(card);
+  const summary = card.children.find((child) => String(child.className || '').includes('inbox-triage-summary'));
+  assert.ok(summary, 'empty needs_lead_triage card should render concise fallback summary');
+  assert.match(summary.textContent, /系统正在后台自动排查异常原因/);
+  const emptyNav = card.children.find((child) => child.className === 'sm-ledger-item-actions' && child.children.length === 0);
+  assert.equal(emptyNav, undefined, 'empty navigation container should not be appended');
 });

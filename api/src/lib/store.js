@@ -627,6 +627,214 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
   return next;
 }
 
+const MAX_WORK_ORDER_LIST_SUMMARY_CHARS = 12000;
+const WORK_ORDER_BLOB_READ_CONCURRENCY = 16;
+
+function truncateSummaryText(value, maxChars) {
+  if (typeof value !== 'string') return '';
+  return value.length <= maxChars ? value : value.slice(0, maxChars);
+}
+
+function buildWorkOrderListSummary(record) {
+  if (!record || typeof record !== 'object') return record;
+  const nodes = record.nodes && typeof record.nodes === 'object' ? record.nodes : {};
+  const compactNodes = {};
+  for (const [k, node] of Object.entries(nodes)) {
+    if (!node || typeof node !== 'object') continue;
+    compactNodes[k] = {
+      ...(node.hostId ? { hostId: node.hostId } : {}),
+      ...(node.displayName ? { displayName: truncateSummaryText(node.displayName, 80) } : {}),
+      ...(node.workspaceTitle ? { workspaceTitle: truncateSummaryText(node.workspaceTitle, 120) } : {}),
+      ...(node.workspaceId ? { workspaceId: node.workspaceId } : {}),
+      ...(node.execSessionId ? { execSessionId: node.execSessionId } : {}),
+      ...(node.status ? { status: node.status } : {}),
+      ...(node.timedOut === true ? { timedOut: true } : {}),
+      ...(Number.isFinite(Number(node.attempt)) ? { attempt: Number(node.attempt) } : {}),
+      ...(node.startedAt ? { startedAt: node.startedAt } : {}),
+      ...(node.completedAt ? { completedAt: node.completedAt } : {}),
+      ...(node.finishedAt ? { finishedAt: node.finishedAt } : {}),
+      ...(node.error ? { error: truncateSummaryText(node.error, 300) } : {}),
+      ...(node.resultPreview ? { resultPreview: truncateSummaryText(node.resultPreview, 300) } : {}),
+      ...(node.latestAppendPreview ? { latestAppendPreview: truncateSummaryText(node.latestAppendPreview, 300) } : {}),
+    };
+  }
+  const targets = Array.isArray(record.targets) ? record.targets.map((target) => ({
+    ...(target?.hostId ? { hostId: target.hostId } : {}),
+    ...(target?.sessionId ? { sessionId: target.sessionId } : {}),
+    ...(target?.summary ? { summary: truncateSummaryText(target.summary, 300) } : {}),
+  })) : [];
+  const appends = Array.isArray(record.appends) ? record.appends.map((append) => ({
+    ...(append?.appendId ? { appendId: append.appendId } : {}),
+    ...(append?.status ? { status: append.status } : {}),
+    ...(append?.timedOut === true ? { timedOut: true } : {}),
+    ...(append?.createdAt ? { createdAt: append.createdAt } : {}),
+    ...(append?.startedAt ? { startedAt: append.startedAt } : {}),
+    ...(append?.completedAt ? { completedAt: append.completedAt } : {}),
+    ...(append?.finishedAt ? { finishedAt: append.finishedAt } : {}),
+    ...(append?.error ? { error: truncateSummaryText(append.error, 300) } : {}),
+  })) : [];
+  const cfg = record.configSnapshot && typeof record.configSnapshot === 'object' ? record.configSnapshot : null;
+  const compactCfgNodes = cfg && cfg.nodes && typeof cfg.nodes === 'object'
+    ? Object.fromEntries(Object.entries(cfg.nodes).map(([k, n]) => [k, {
+      ...(n?.hostId ? { hostId: n.hostId } : {}),
+      ...(n?.workspaceId ? { workspaceId: n.workspaceId } : {}),
+    }]))
+    : undefined;
+  const compactCfg = cfg ? {
+    ...(cfg.projectRepo ? { projectRepo: cfg.projectRepo } : {}),
+    ...(cfg.executionMode ? { executionMode: cfg.executionMode } : {}),
+    ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
+    ...(cfg.taskType ? { taskType: cfg.taskType } : {}),
+    ...(compactCfgNodes ? { nodes: compactCfgNodes } : {}),
+  } : undefined;
+  const verificationHistory = Array.isArray(record.verificationHistory)
+    ? record.verificationHistory.slice(-5).map((entry) => ({
+      ...(entry?.verdict ? { verdict: entry.verdict } : {}),
+      ...(entry?.status ? { status: entry.status } : {}),
+      ...(entry?.at ? { at: entry.at } : {}),
+      ...(entry?.createdAt ? { createdAt: entry.createdAt } : {}),
+      ...(entry?.attempt !== undefined ? { attempt: entry.attempt } : {}),
+      ...(entry?.verificationRunId ? { verificationRunId: entry.verificationRunId } : {}),
+      ...(entry?.reason ? { reason: truncateSummaryText(entry.reason, 200) } : {}),
+      ...(entry?.evidence ? { evidence: truncateSummaryText(entry.evidence, 200) } : {}),
+    }))
+    : [];
+  const humanDecisions = Array.isArray(record.humanDecisions)
+    ? record.humanDecisions.slice(-10).map((d) => ({
+      ...(d?.id ? { id: d.id } : {}),
+      ...(d?.action ? { action: d.action } : {}),
+      ...(d?.status ? { status: d.status } : {}),
+      ...(d?.source ? { source: d.source } : {}),
+      ...(d?.memberId ? { memberId: d.memberId } : {}),
+      ...(d?.fingerprint ? { fingerprint: d.fingerprint } : {}),
+      ...(d?.note ? { note: truncateSummaryText(d.note, 200) } : {}),
+      ...(d?.deliveryStatus ? { deliveryStatus: d.deliveryStatus } : {}),
+      ...(d?.verificationRunId ? { verificationRunId: d.verificationRunId } : {}),
+      ...(d?.headSha ? { headSha: d.headSha } : {}),
+      ...(d?.reviewedFailureAt ? { reviewedFailureAt: d.reviewedFailureAt } : {}),
+      ...(d?.reviewedUpdatedAt ? { reviewedUpdatedAt: d.reviewedUpdatedAt } : {}),
+      ...(d?.reviewedDecisionVersion !== undefined ? { reviewedDecisionVersion: d.reviewedDecisionVersion } : {}),
+    }))
+    : [];
+  const acceptanceCriteria = Array.isArray(record.acceptanceCriteria)
+    ? record.acceptanceCriteria.slice(0, 12).map((item) => (
+      typeof item === 'string' ? truncateSummaryText(item, 200) : item
+    ))
+    : [];
+  return {
+    workOrderId: record.workOrderId,
+    roomId: record.roomId,
+    ...(record.ownerKind ? { ownerKind: record.ownerKind } : {}),
+    ...(record.title ? { title: truncateSummaryText(record.title, 240) } : {}),
+    ...(record.status ? { status: record.status } : {}),
+    ...(record.timedOut === true ? { timedOut: true } : {}),
+    ...(record.executionMode ? { executionMode: record.executionMode } : {}),
+    ...(record.taskType ? { taskType: record.taskType } : {}),
+    ...(record.sessionRole ? { sessionRole: record.sessionRole } : {}),
+    ...(record.internal === true ? { internal: true } : {}),
+    ...(record.recoveredFromSession === true ? { recoveredFromSession: true } : {}),
+    ...(record.createdAt ? { createdAt: record.createdAt } : {}),
+    ...(record.updatedAt ? { updatedAt: record.updatedAt } : {}),
+    ...(record.startedAt ? { startedAt: record.startedAt } : {}),
+    ...(record.completedAt ? { completedAt: record.completedAt } : {}),
+    ...(record.finishedAt ? { finishedAt: record.finishedAt } : {}),
+    ...(record.lastProgressAt ? { lastProgressAt: record.lastProgressAt } : {}),
+    ...(record.stoppedAt ? { stoppedAt: record.stoppedAt } : {}),
+    ...(record.archivedAt ? { archivedAt: record.archivedAt } : {}),
+    ...(record.cancelledAt ? { cancelledAt: record.cancelledAt } : {}),
+    ...(record.revokedAt ? { revokedAt: record.revokedAt } : {}),
+    ...(record.supersededAt ? { supersededAt: record.supersededAt } : {}),
+    ...(record.supersededBy ? { supersededBy: record.supersededBy } : {}),
+    ...(record.supersededByWorkOrderId ? { supersededByWorkOrderId: record.supersededByWorkOrderId } : {}),
+    ...(record.dispatchedBySuperMasterSessionId ? { dispatchedBySuperMasterSessionId: record.dispatchedBySuperMasterSessionId } : {}),
+    ...(record.dispatchKey ? { dispatchKey: record.dispatchKey } : {}),
+    ...(record.continuationOf ? { continuationOf: record.continuationOf } : {}),
+    ...(record.continuationReservation ? { continuationReservation: record.continuationReservation } : {}),
+    ...(record.pivotRoot ? { pivotRoot: record.pivotRoot } : {}),
+    ...(record.timeoutMs !== undefined ? { timeoutMs: record.timeoutMs } : {}),
+    ...(record.timeoutContinuation ? { timeoutContinuation: record.timeoutContinuation } : {}),
+    ...(record.attemptCount !== undefined ? { attemptCount: record.attemptCount } : {}),
+    ...(record.batchAttempt !== undefined ? { batchAttempt: record.batchAttempt } : {}),
+    ...(record.targetHostId ? { targetHostId: record.targetHostId } : {}),
+    ...(Array.isArray(record.targetHostIds) && record.targetHostIds.length ? { targetHostIds: record.targetHostIds } : {}),
+    ...(record.targetDisplayName ? { targetDisplayName: truncateSummaryText(record.targetDisplayName, 80) } : {}),
+    ...(record.verifierHostId ? { verifierHostId: record.verifierHostId } : {}),
+    ...(record.verifierSessionId ? { verifierSessionId: record.verifierSessionId } : {}),
+    ...(record.projectRepo ? { projectRepo: record.projectRepo } : {}),
+    ...(targets.length ? { targets } : {}),
+    ...(Object.keys(compactNodes).length ? { nodes: compactNodes } : {}),
+    ...(appends.length ? { appends } : {}),
+    ...(compactCfg ? { configSnapshot: compactCfg } : {}),
+    ...(record.resultPreview ? { resultPreview: truncateSummaryText(record.resultPreview, 2000) } : {}),
+    ...(record.summary ? { summary: truncateSummaryText(record.summary, 2000) } : {}),
+    ...(record.error ? { error: truncateSummaryText(record.error, 400) } : {}),
+    ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
+    ...(record.verificationAttempts !== undefined ? { verificationAttempts: record.verificationAttempts } : {}),
+    ...(record.verifiedAt ? { verifiedAt: record.verifiedAt } : {}),
+    ...(record.verificationRunId ? { verificationRunId: record.verificationRunId } : {}),
+    ...(record.verificationDeliveryKey ? { verificationDeliveryKey: record.verificationDeliveryKey } : {}),
+    ...(record.verificationReworkPending === true ? { verificationReworkPending: true } : {}),
+    ...(record.verificationAlertPending === true ? { verificationAlertPending: true } : {}),
+    ...(record.verificationAutoRestartPending === true ? { verificationAutoRestartPending: true } : {}),
+    ...(record.verificationStartedAt ? { verificationStartedAt: record.verificationStartedAt } : {}),
+    ...(record.verificationDispatchedAt ? { verificationDispatchedAt: record.verificationDispatchedAt } : {}),
+    ...(record.verificationLastProgressAt ? { verificationLastProgressAt: record.verificationLastProgressAt } : {}),
+    ...(record.verificationEvidence ? { verificationEvidence: truncateSummaryText(record.verificationEvidence, 2000) } : {}),
+    ...(verificationHistory.length ? { verificationHistory } : {}),
+    ...(record.triageState ? { triageState: record.triageState } : {}),
+    ...(record.triageReason ? { triageReason: truncateSummaryText(record.triageReason, 240) } : {}),
+    ...(record.lastTriagedAt ? { lastTriagedAt: record.lastTriagedAt } : {}),
+    ...(record.triageWakeCount !== undefined ? { triageWakeCount: record.triageWakeCount } : {}),
+    ...(record.triageAttempts !== undefined ? { triageAttempts: record.triageAttempts } : {}),
+    ...(record.triageParentHandbackAttempt !== undefined ? { triageParentHandbackAttempt: record.triageParentHandbackAttempt } : {}),
+    ...(record.triageParentDelivery ? { triageParentDelivery: record.triageParentDelivery } : {}),
+    ...(record.handoffRecovery ? { handoffRecovery: record.handoffRecovery } : {}),
+    ...(Object.hasOwn(record, 'triageParentHandbackLeaseUntil') ? { triageParentHandbackLeaseUntil: record.triageParentHandbackLeaseUntil } : {}),
+    ...(Object.hasOwn(record, 'escalationTier') ? { escalationTier: record.escalationTier } : {}),
+    ...(record.escalationMeta ? { escalationMeta: record.escalationMeta } : {}),
+    ...(record.pendingHumanApproval === true ? { pendingHumanApproval: true } : {}),
+    ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
+    ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
+    ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
+    ...(record.humanResolvedAt ? { humanResolvedAt: record.humanResolvedAt } : {}),
+    ...(record.resolutionNote ? { resolutionNote: truncateSummaryText(record.resolutionNote, 200) } : {}),
+    ...(record.humanApprovedAt ? { humanApprovedAt: record.humanApprovedAt } : {}),
+    ...(record.approvalNote ? { approvalNote: truncateSummaryText(record.approvalNote, 200) } : {}),
+    ...(record.approvedHeadSha ? { approvedHeadSha: record.approvedHeadSha } : {}),
+    ...(record.headSha ? { headSha: record.headSha } : {}),
+    ...(record.humanDecisionVersion !== undefined ? { humanDecisionVersion: record.humanDecisionVersion } : {}),
+    ...(humanDecisions.length ? { humanDecisions } : {}),
+    ...(record.failureReferenceAt ? { failureReferenceAt: record.failureReferenceAt } : {}),
+    ...(record.autoArchivedReason ? { autoArchivedReason: record.autoArchivedReason } : {}),
+    ...(record.automationMeta ? { automationMeta: record.automationMeta } : {}),
+    ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
+    ...(record.releaseStatus ? { releaseStatus: record.releaseStatus } : {}),
+    ...(record.releaseEvidence ? { releaseEvidence: record.releaseEvidence } : {}),
+    ...(record.deliveryEvidence ? { deliveryEvidence: record.deliveryEvidence } : {}),
+  };
+}
+
+function serializeWorkOrderListSummary(record) {
+  const raw = JSON.stringify(buildWorkOrderListSummary(record));
+  return raw.length <= MAX_WORK_ORDER_LIST_SUMMARY_CHARS ? raw : '';
+}
+
+async function mapWithConcurrency(items, concurrency, mapper) {
+  if (!items.length) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array(items.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) break;
+      results[idx] = await mapper(items[idx], idx);
+    }
+  }));
+  return results;
+}
+
 function sanitizeHiddenWorkspaces(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
@@ -808,6 +1016,15 @@ class MemoryStore {
     this.pendingTurns = new Map();
     this.queueOutboxes = new Map();
     this.games = new Map();
+    this._ledgerRevision = 0;
+  }
+
+  getLedgerRevision() {
+    return this._ledgerRevision;
+  }
+
+  _bumpLedgerRevision() {
+    this._ledgerRevision += 1;
   }
 
   async upsertHost(host) {
@@ -1139,6 +1356,7 @@ class MemoryStore {
 
   async updateSession(sessionId, patch) {
     const { session } = await this.mutateSession(sessionId, () => ({ patch }));
+    if (session) this._bumpLedgerRevision();
     return session;
   }
 
@@ -1152,6 +1370,7 @@ class MemoryStore {
     this.messages.delete(id);
     this.workOrders.delete(id);
     for (const { outboxId } of await this.listQueueOutboxes(id)) await this.deleteQueueOutbox(id, outboxId);
+    if (existed) this._bumpLedgerRevision();
     return existed;
   }
 
@@ -1182,6 +1401,7 @@ class MemoryStore {
     if (ifAbsent && roomMap.has(wid)) return null;
     if (executor && !this._commitExecutor(rid, wid, executor)) return null;
     roomMap.set(wid, JSON.parse(JSON.stringify(record)));
+    this._bumpLedgerRevision();
     return JSON.parse(JSON.stringify(record));
   }
 
@@ -1193,7 +1413,7 @@ class MemoryStore {
     return rec ? JSON.parse(JSON.stringify(rec)) : null;
   }
 
-  async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal } = {}) {
+  async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal, projection = 'full' } = {}) {
     abortSignal?.throwIfAborted();
     const rid = sanitizeId(roomId);
     const roomMap = this.workOrders.get(rid);
@@ -1476,6 +1696,7 @@ class MemoryStore {
       }
       roomMap.set(wid, JSON.parse(JSON.stringify(updated)));
       this._workOrderVersions.set(key, ver + 1);
+      this._bumpLedgerRevision();
       return { workOrder: JSON.parse(JSON.stringify(updated)), result: outcome.result !== undefined ? outcome.result : null };
     }
     throw new Error('Concurrent work order update conflict exceeded retries.');
@@ -1924,6 +2145,7 @@ class MemoryStore {
       mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects),
     };
     this.agentNodes.set(id, record);
+    this._bumpLedgerRevision();
     return { ...record };
   }
 
@@ -1941,7 +2163,9 @@ class MemoryStore {
   async deleteAgentNode(agentId) {
     const id = sanitizeId(agentId);
     this.hosts.delete(id);
-    return this.agentNodes.delete(id);
+    const deleted = this.agentNodes.delete(id);
+    if (deleted) this._bumpLedgerRevision();
+    return deleted;
   }
 
   async createShare({ tokenHash, sessionId, title, sharedBy, messages = [], ttlSec = 7 * 86400 }) {
@@ -2111,6 +2335,15 @@ class AzureStorageStore {
       : null;
     this.blobPublicBaseUrl = normalizeBlobPublicBaseUrl(blobPublicBaseUrl);
     this._initialized = false;
+    this._ledgerRevision = 0;
+  }
+
+  getLedgerRevision() {
+    return this._ledgerRevision;
+  }
+
+  _bumpLedgerRevision() {
+    this._ledgerRevision += 1;
   }
 
   async _ensureInit() {
@@ -2899,6 +3132,7 @@ class AzureStorageStore {
 
   async updateSession(sessionId, patch) {
     const { session } = await this.mutateSession(sessionId, () => ({ patch }));
+    if (session) this._bumpLedgerRevision();
     return session;
   }
 
@@ -2936,6 +3170,7 @@ class AzureStorageStore {
       await Promise.all(woDeletions);
     }
     for (const { outboxId } of await this.listQueueOutboxes(id)) await this.deleteQueueOutbox(id, outboxId);
+    this._bumpLedgerRevision();
     return true;
   }
 
@@ -2954,15 +3189,26 @@ class AzureStorageStore {
       abortSignal: roomSweepSignal(),
       blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
     });
-    return { ...packed.fields, payloadBlobKey: blobKey };
+    const listSummaryJson = serializeWorkOrderListSummary(record);
+    return {
+      ...packed.fields,
+      payloadBlobKey: blobKey,
+      ...(listSummaryJson ? { listSummaryJson } : {}),
+    };
   }
 
-  async _readWorkOrderPayload(entity) {
+  async _readWorkOrderPayload(entity, { projection = 'full' } = {}) {
+    if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
+      try {
+        return JSON.parse(entity.listSummaryJson);
+      } catch {}
+    }
     const unpacked = unpackMessagePayloadFromTable(entity);
     const raw = unpacked.mode === 'blob'
       ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
       : unpacked.json;
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    return (projection === 'summary' && unpacked.mode === 'blob') ? buildWorkOrderListSummary(parsed) : parsed;
   }
 
   async _commitExecutor(roomId, lease, orderAction) {
@@ -3007,9 +3253,13 @@ class AzureStorageStore {
     if (executor || ifAbsent) {
       try {
         if (executor) {
-          if (await this._commitExecutor(rid, executor, ['create', entity])) return record;
+          if (await this._commitExecutor(rid, executor, ['create', entity])) {
+            this._bumpLedgerRevision();
+            return record;
+          }
         } else {
           await this.sessionsTable.createEntity(entity);
+          this._bumpLedgerRevision();
           return record;
         }
       } catch (error) {
@@ -3019,6 +3269,7 @@ class AzureStorageStore {
       return null;
     }
     await this.sessionsTable.upsertEntity(entity, 'Replace');
+    this._bumpLedgerRevision();
     return record;
   }
 
@@ -3035,10 +3286,9 @@ class AzureStorageStore {
     }
   }
 
-  async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal } = {}) {
+  async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal, projection = 'full' } = {}) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
-    const out = [];
     const filter = `PartitionKey eq 'wo_${escapeOdata(rid)}' and RowKey ge '-'`;
     const paged = sweepAfterId !== undefined;
     if (paged) {
@@ -3047,15 +3297,21 @@ class AzureStorageStore {
         page.push(entity);
         if (page.length === limit) break;
       }
-      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity)));
+      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection })));
       return loaded.map((result) => {
         if (result.status === 'rejected') throw result.reason;
         return result.value;
       });
     }
+    const entities = [];
     for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter }, abortSignal })) {
-      out.push(await this._readWorkOrderPayload(entity));
+      entities.push(entity);
     }
+    const out = await mapWithConcurrency(
+      entities,
+      WORK_ORDER_BLOB_READ_CONCURRENCY,
+      (entity) => this._readWorkOrderPayload(entity, { projection }),
+    );
     return out
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
@@ -3587,6 +3843,7 @@ class AzureStorageStore {
             return { workOrder: existing, result: { staleExecutor: true } };
           }
         } else await this.sessionsTable.updateEntity(next, 'Replace', { etag: entity.etag });
+        this._bumpLedgerRevision();
         return { workOrder: updated, result: outcome.result !== undefined ? outcome.result : null };
       } catch (err) {
         if (err && (err.statusCode === 412 || /PreconditionFailed|UpdateConditionNotSatisfied/i.test(String(err.message || '')))) {
@@ -4482,6 +4739,7 @@ class AzureStorageStore {
       rowKey: id,
       payloadJson: JSON.stringify(record),
     }, 'Replace');
+    this._bumpLedgerRevision();
     return record;
   }
 
@@ -4517,6 +4775,7 @@ class AzureStorageStore {
     await this.deleteHost(id);
     try {
       await this.authTable.deleteEntity('agent', id);
+      this._bumpLedgerRevision();
       return true;
     } catch {
       return false;

@@ -1042,7 +1042,10 @@
   });
 
   async function api(path, options = {}) {
-    const { timeoutMs = 0, headers, ...fetchOptions } = options;
+    const { timeoutMs = 0, timeoutMessage = '', headers, ...fetchOptions } = options;
+    const resolvedTimeoutMessage = typeof timeoutMessage === 'string' && timeoutMessage.trim()
+      ? timeoutMessage.trim()
+      : '连接服务超时，可能正在发布或冷启动中';
     let controller = null;
     let timer = null;
     if (timeoutMs > 0 && typeof AbortController !== 'undefined' && !fetchOptions.signal) {
@@ -1067,7 +1070,7 @@
       return data;
     } catch (err) {
       if (err && err.name === 'AbortError' && timeoutMs > 0) {
-        const timeoutErr = new Error('连接服务超时，可能正在发布或冷启动中');
+        const timeoutErr = new Error(resolvedTimeoutMessage);
         timeoutErr.code = 'TIMEOUT';
         throw timeoutErr;
       }
@@ -9084,8 +9087,19 @@
           while (hasMore) {
             if (pausedForBulk()) return;
             const timeoutMs = deadline - Date.now();
-            if (timeoutMs <= 0) throw new Error('读取台账超时。');
-            const data = await api(`/api/super-master/work-orders?limit=${pageLimit}&offset=${offset}&status=all`, { timeoutMs });
+            const ledgerTimeoutMessage = offset > 0
+              ? '大台账分页加载超时（20s），服务已响应但台账读取未完成。'
+              : '台账加载超时（20s），可能是记录较多或网络较慢（服务未必在冷启动或发布）。';
+            if (timeoutMs <= 0) {
+              const timeoutErr = new Error(ledgerTimeoutMessage);
+              timeoutErr.code = 'TIMEOUT';
+              throw timeoutErr;
+            }
+            const snapshotParam = offset > 0 && snapshotKey ? `&snapshotKey=${encodeURIComponent(snapshotKey)}` : '';
+            const data = await api(`/api/super-master/work-orders?limit=${pageLimit}&offset=${offset}&status=all${snapshotParam}`, {
+              timeoutMs,
+              timeoutMessage: ledgerTimeoutMessage,
+            });
             if (pausedForBulk()) return;
             if (!data || !Array.isArray(data.workOrders) || data.offset !== offset
               || !Number.isSafeInteger(data.total) || data.total < 0

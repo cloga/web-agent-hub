@@ -68,18 +68,46 @@ function repository(order) {
   return typeof repo === 'string' ? repo.trim().toLowerCase() : String(repo?.repo || '').trim().toLowerCase();
 }
 
+const TITLE_CJK_RE = /[\u3400-\u9fff]/u;
+const TITLE_WORD_RE = /[a-z]{3,}/gi;
+const TITLE_NON_ALNUM_RE = /[^\p{L}\p{N}]/gu;
+
+function buildTitleMeta(value) {
+  const text = String(value || '');
+  const substantive = TITLE_CJK_RE.test(text) || (text.match(TITLE_WORD_RE) || []).length >= 4;
+  if (!substantive) return { substantive: false, norm: '', grams: null };
+  const norm = text.toLowerCase().replace(TITLE_NON_ALNUM_RE, '');
+  if (norm.length < 12 || new Set(norm).size < 6) return { substantive: false, norm: '', grams: null };
+  return { substantive: true, norm, grams: null };
+}
+
+function titleTrigrams(meta) {
+  if (!meta.grams) {
+    const text = meta.norm;
+    const set = new Set();
+    for (let i = 0; i <= text.length - 3; i += 1) set.add(text.slice(i, i + 3));
+    meta.grams = set;
+  }
+  return meta.grams;
+}
+
+function similarTitleMeta(mx, my) {
+  if (!mx.substantive || !my.substantive) return false;
+  if (mx.norm === my.norm) return true;
+  const gx = titleTrigrams(mx);
+  const gy = titleTrigrams(my);
+  const maxSize = Math.max(gx.size, gy.size);
+  if (Math.min(gx.size, gy.size) / maxSize < 0.9) return false;
+  const [small, large] = gx.size <= gy.size ? [gx, gy] : [gy, gx];
+  let intersection = 0;
+  for (const gram of small) {
+    if (large.has(gram)) intersection += 1;
+  }
+  return intersection / maxSize >= 0.9;
+}
+
 function similarTitle(a, b) {
-  const substantive = (value) => /[\u3400-\u9fff]/u.test(String(value || ''))
-    || (String(value || '').match(/[a-z]{3,}/gi) || []).length >= 4;
-  if (!substantive(a) || !substantive(b)) return false;
-  const normalize = (value) => String(value || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-  const x = normalize(a), y = normalize(b);
-  if (Math.min(x.length, y.length) < 12 || Math.min(new Set(x).size, new Set(y).size) < 6) return false;
-  if (x === y) return true;
-  const grams = (text) => new Set(Array.from({ length: text.length - 2 }, (_, i) => text.slice(i, i + 3)));
-  const gx = grams(x), gy = grams(y);
-  const intersection = [...gx].filter((gram) => gy.has(gram)).length;
-  return intersection / Math.max(gx.size, gy.size) >= 0.9;
+  return similarTitleMeta(buildTitleMeta(a), buildTitleMeta(b));
 }
 
 function isFailedHistory(order) {
@@ -89,21 +117,112 @@ function isFailedHistory(order) {
 // Callers must supply only records visible to the same member; hidden continuations are not evidence.
 function projectWorkOrderInbox(orders, now = Date.now()) {
   const visible = orders.filter((order) => !isInternalWorkOrder(order));
-  return visible.map((order) => {
+  const entries = visible.map((order) => {
+    const createdMs = Date.parse(order.createdAt);
+    const repo = repository(order);
+    const dispatchKey = typeof order.dispatchKey === 'string' ? order.dispatchKey.trim() : '';
+    const eligibleSuccessor = ['running', 'completed', 'done', 'verified'].includes(order.status)
+      || order.verificationStatus === 'verified';
+    return {
+      order,
+      createdMs,
+      repo,
+      dispatchKey,
+      eligibleSuccessor,
+      titleMeta: null,
+    };
+  });
+  const getTitleMeta = (entry) => {
+    if (!entry.titleMeta) entry.titleMeta = buildTitleMeta(entry.order.title);
+    return entry.titleMeta;
+  };
+
+  // Build O(1) lookup indices ordered by createdMs descending for fast successor resolution.
+  const byCreatedDesc = [...entries].sort((a, b) => (
+    (Number.isFinite(b.createdMs) ? b.createdMs : -Infinity)
+    - (Number.isFinite(a.createdMs) ? a.createdMs : -Infinity)
+  ));
+  const byLineage = new Map();
+  const byRepoDispatchKey = new Map();
+  const byRepoNormTitle = new Map();
+  const byRepoEligibleTitle = new Map();
+
+  for (const entry of byCreatedDesc) {
+    if (!Number.isFinite(entry.createdMs)) continue;
+    const lineage = entry.order.continuationOf;
+    if (lineage?.roomId && lineage?.workOrderId) {
+      const key = `${lineage.roomId}/${lineage.workOrderId}`;
+      let list = byLineage.get(key);
+      if (!list) { list = []; byLineage.set(key, list); }
+      list.push(entry);
+    }
+    if (!entry.eligibleSuccessor || !entry.repo) continue;
+    if (entry.dispatchKey) {
+      const key = `${entry.repo}\0${entry.dispatchKey}`;
+      let list = byRepoDispatchKey.get(key);
+      if (!list) { list = []; byRepoDispatchKey.set(key, list); }
+      list.push(entry);
+    }
+    const tm = getTitleMeta(entry);
+    if (tm.substantive) {
+      const exactKey = `${entry.repo}\0${tm.norm}`;
+      let exactList = byRepoNormTitle.get(exactKey);
+      if (!exactList) { exactList = []; byRepoNormTitle.set(exactKey, exactList); }
+      exactList.push(entry);
+
+      let repoList = byRepoEligibleTitle.get(entry.repo);
+      if (!repoList) { repoList = []; byRepoEligibleTitle.set(entry.repo, repoList); }
+      repoList.push(entry);
+    }
+  }
+
+  const firstNewer = (list, rawEntry) => {
+    if (!list) return null;
+    for (const candidate of list) {
+      if (candidate.createdMs <= rawEntry.createdMs) break;
+      if (candidate.order !== rawEntry.order) return candidate;
+    }
+    return null;
+  };
+
+  const findSuccessor = (rawEntry) => {
+    if (!Number.isFinite(rawEntry.createdMs)) return null;
+    const raw = rawEntry.order;
+    let best = firstNewer(byLineage.get(`${raw.roomId}/${raw.workOrderId}`), rawEntry);
+    if (rawEntry.repo) {
+      if (rawEntry.dispatchKey) {
+        const hit = firstNewer(byRepoDispatchKey.get(`${rawEntry.repo}\0${rawEntry.dispatchKey}`), rawEntry);
+        if (hit && (!best || hit.createdMs > best.createdMs)) best = hit;
+      }
+      const tm = getTitleMeta(rawEntry);
+      if (tm.substantive) {
+        const exactHit = firstNewer(byRepoNormTitle.get(`${rawEntry.repo}\0${tm.norm}`), rawEntry);
+        if (exactHit && (!best || exactHit.createdMs > best.createdMs)) best = exactHit;
+        const repoList = byRepoEligibleTitle.get(rawEntry.repo);
+        if (repoList) {
+          for (const candidate of repoList) {
+            if (candidate.createdMs <= rawEntry.createdMs) break;
+            if (best && candidate.createdMs <= best.createdMs) break;
+            if (candidate.order === raw) continue;
+            if (similarTitleMeta(tm, getTitleMeta(candidate))) {
+              best = candidate;
+              break;
+            }
+          }
+        }
+      }
+    }
+    return best ? best.order : null;
+  };
+
+  return entries.map((entry) => {
+    const order = entry.order;
     // Projection hints from an older broadcast must never outlive a new execution.
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionBrief, inboxLabel, ...raw } = order;
     const result = { ...raw };
     const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
     if (stopped && isFailedHistory(raw)) {
-      const successor = visible.filter((candidate) => {
-        if (candidate === order || !(Date.parse(candidate.createdAt) > Date.parse(raw.createdAt))) return false;
-        const lineage = candidate.continuationOf;
-        if (lineage?.roomId === raw.roomId && lineage?.workOrderId === raw.workOrderId) return true;
-        if (!repository(raw) || repository(raw) !== repository(candidate)) return false;
-        if (!['running', 'completed', 'done', 'verified'].includes(candidate.status) && candidate.verificationStatus !== 'verified') return false;
-        return (typeof raw.dispatchKey === 'string' && raw.dispatchKey.trim() && raw.dispatchKey === candidate.dispatchKey)
-          || similarTitle(raw.title, candidate.title);
-      }).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+      const successor = findSuccessor(entry);
       if (successor) {
         result.autoArchivedReason = 'superseded';
         result.supersededByWorkOrderId = successor.workOrderId;
@@ -120,11 +239,63 @@ function projectWorkOrderInbox(orders, now = Date.now()) {
   });
 }
 
-function countWorkOrderBuckets(orders, now = Date.now()) {
-  const projected = projectWorkOrderInbox(orders, now);
+function countProjectedWorkOrderBuckets(projected) {
   const counts = { needsDecision: 0, inFlight: 0, completedDigest: 0, total: projected.length };
-  for (const order of projected) counts[COUNT_KEYS[order.bucket]]++;
+  for (const order of projected) {
+    const key = COUNT_KEYS[order.bucket];
+    if (key) counts[key] += 1;
+  }
   return counts;
+}
+
+function countWorkOrderBuckets(orders, now = Date.now()) {
+  return countProjectedWorkOrderBuckets(projectWorkOrderInbox(orders, now));
+}
+
+function summarizeStaleCleanupCandidates(projectedOrders, { batchLimit = 100 } = {}) {
+  const list = Array.isArray(projectedOrders) ? projectedOrders : [];
+  let eligibleCount = 0;
+  let needsDecision = 0;
+  let inFlight = 0;
+  let escalatedProtected = 0;
+  let alreadyArchived = 0;
+  let otherCompleted = 0;
+  for (const order of list) {
+    if (!order || isInternalWorkOrder(order)) continue;
+    if (order.staleEligible === true && !order.humanResolvedAt) {
+      eligibleCount += 1;
+      continue;
+    }
+    if (order.humanResolvedAt) {
+      alreadyArchived += 1;
+    } else if (order.bucket === 'needs_decision') {
+      needsDecision += 1;
+      if (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2) {
+        escalatedProtected += 1;
+      }
+    } else if (order.bucket === 'in_flight') {
+      inFlight += 1;
+    } else {
+      if (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2) {
+        escalatedProtected += 1;
+      }
+      otherCompleted += 1;
+    }
+  }
+  const totalExcluded = needsDecision + inFlight + alreadyArchived + otherCompleted;
+  return {
+    batchLimit,
+    eligibleCount,
+    batchCount: Math.min(eligibleCount, batchLimit),
+    excludedSummary: {
+      total: totalExcluded,
+      needsDecision,
+      inFlight,
+      escalatedProtected,
+      alreadyArchived,
+      otherCompleted,
+    },
+  };
 }
 
 function buildDecisionBrief(order) {
@@ -271,7 +442,8 @@ function normalizeReleaseStatus(order = {}) {
 }
 
 module.exports = {
-  BUCKETS, classifyWorkOrder, countWorkOrderBuckets, workOrderInboxState, validateHumanDecision,
+  BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets,
+  summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, projectWorkOrderInbox, buildDecisionBrief,
   hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
   failureReferenceTime, normalizeReleaseStatus,

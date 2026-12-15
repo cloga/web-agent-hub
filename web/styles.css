@@ -9497,6 +9497,7 @@ body.msg-sheet-open {
 .inbox-card h4, .inbox-card p { margin: 0; }
 .inbox-card .sm-ledger-pill { max-width: 100%; white-space: normal; }
 .inbox-triage-badge { color: var(--text-muted); }
+.inbox-triage-summary { margin: 2px 0 0; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
 .inbox-release-status { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; min-width: 0; }
 .inbox-release-pill { font-size: 11px; line-height: 1.4; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text-muted); max-width: 100%; overflow-wrap: anywhere; }
 .inbox-release-pill.is-confirmed { color: var(--text); border-color: var(--accent); }
@@ -9548,7 +9549,7 @@ body.msg-sheet-open {
   .inbox-tab-label { white-space: nowrap; font-size: 12px; }
   .inbox-brief { grid-template-columns: minmax(0, 1fr); gap: 3px; }
   .inbox-brief dd { margin-bottom: 7px; }
-  .inbox-card .sm-ledger-item-actions { flex-wrap: wrap; min-width: 0; }
+  .inbox-card .sm-ledger-item-actions { flex-wrap: wrap; justify-content: flex-start; margin-top: 2px; min-width: 0; }
   .inbox-card button { min-height: 40px; }
 }
 
