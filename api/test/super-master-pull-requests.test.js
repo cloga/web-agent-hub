@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const test = require('node:test');
 const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
@@ -135,13 +136,13 @@ test('PR snapshot checks the source session, host and workspace ACL before conta
   resetStoreForTest(store);
   t.after(() => resetStoreForTest(null));
   const workspace = (workspaceId, repo, remoteHost = 'github.com') => ({
-    workspaceId, path: `C:\\${workspaceId}`, git: { repo, remoteHost },
+    workspaceId, path: path.resolve('workspaces', workspaceId), git: { repo, remoteHost },
   });
   await store.saveAgentNode({ agentId: 'shared', allowedMembers: ['family'], hiddenWorkspaces: { family: ['hidden'] } });
   await store.upsertHost({ hostId: 'shared', workspaceTree: [
     workspace('visible', repo, 'ssh.github.com'), workspace('hidden', 'example/hidden'),
     workspace('non-github', 'example/mirror', 'gitlab.com'),
-    { workspaceId: 'example/title-only', title: 'example/title-only', path: 'C:\\title-only' },
+    { workspaceId: 'example/title-only', title: 'example/title-only', path: path.resolve('workspaces', 'title-only') },
   ] });
   await store.saveAgentNode({ agentId: 'restricted', allowedMembers: ['owner'] });
   await store.upsertHost({ hostId: 'restricted', workspaceTree: [workspace('restricted', 'example/restricted')] });
