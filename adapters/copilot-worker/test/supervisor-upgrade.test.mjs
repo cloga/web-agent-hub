@@ -50,6 +50,75 @@ function fakeChild(status = { activeTurns: 0, queuedTurns: 0 }) {
   return child;
 }
 
+test('drain preserves live work for hours and reaps only after consecutive misses', async (t) => {
+  const f = fixture(t, { drainPollIntervalMs: 60_000, drainStallTimeoutMs: 600_000, drainMaxMissedProbes: 3 });
+  const old = fakeChild({ activeTurns: 1, queuedTurns: 0 });
+  const progress = { activeTurns: 1, queuedTurns: 0, maxIdleMs: 12 * 3600_000, inFlightToolCount: 1 };
+  let status = progress;
+  f.supervisor.queryWorkerStatus = async () => status;
+  let stopped = 0;
+  f.supervisor._stopChildGracefully = async () => { stopped++; };
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  f.supervisor._drainChild(old);
+  const poll = async () => { t.mock.timers.tick(60_000); await tick(); };
+  for (let i = 0; i < 12 * 60; i++) await poll();
+  assert.equal(stopped, 0);
+  status = null;
+  await poll();
+  await poll();
+  status = progress;
+  await poll();
+  status = null;
+  await poll();
+  await poll();
+  assert.equal(stopped, 0);
+  await poll();
+  assert.equal(stopped, 1);
+});
+
+test('drain distinguishes all-stalled children from one stalled session with a live sibling', async (t) => {
+  const f = fixture(t, { drainPollIntervalMs: 60_000, drainStallTimeoutMs: 600_000 });
+  const old = fakeChild({ activeTurns: 2, queuedTurns: 0 });
+  const turns = [{ idleMs: 900_000 }, { idleMs: 300_000 }];
+  f.supervisor.queryWorkerStatus = async () => ({ activeTurns: 2, queuedTurns: 0,
+    maxIdleMs: 900_000, hasLiveProgress: false, turns });
+  let stopped = 0;
+  f.supervisor._stopChildGracefully = async () => { stopped++; };
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  f.supervisor._drainChild(old);
+  t.mock.timers.tick(60_000);
+  await tick();
+  assert.equal(stopped, 0);
+  turns[1].idleMs = 600_000;
+  t.mock.timers.tick(60_000);
+  await tick();
+  assert.equal(stopped, 1);
+});
+
+test('operator drain cap overrides liveness, but an idle worker gets its exit grace', async (t) => {
+  const f = fixture(t, { drainPollIntervalMs: 10, drainExitGraceMs: 5, drainHardCapMs: 20 });
+  const old = fakeChild({ activeTurns: 1, queuedTurns: 0 });
+  const idle = fakeChild({ activeTurns: 1, queuedTurns: 0 });
+  idle.status = { activeTurns: 0, queuedTurns: 0 };
+  f.supervisor.queryWorkerStatus = async (child) => child === old
+    ? { activeTurns: 1, queuedTurns: 0, awaitingApprovalCount: 1 } : child.status;
+  const stopped = [];
+  f.supervisor._stopChildGracefully = async (child) => { stopped.push(child); };
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  f.supervisor._drainChild(old);
+  // Keep the idle fixture alive even after it accepts the drain request.
+  idle.send = () => {};
+  f.supervisor._drainChild(idle);
+  const advance = async (ms) => { t.mock.timers.tick(ms); await tick(); };
+  await advance(10);
+  await advance(4);
+  assert.deepEqual(stopped, []);
+  await advance(1);
+  assert.deepEqual(stopped, [idle]);
+  await advance(5);
+  assert.deepEqual(stopped, [idle, old]);
+});
+
 function fixture(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-supervisor-upgrade-'));
   const selfPath = path.join(root, supervisorEntry);

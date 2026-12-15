@@ -63,6 +63,40 @@ function makeFixture(overrides = {}) {
   return { store, member, events, sent, submitted, service };
 }
 
+test('restart settlement replays a proven tool-free direct turn once, never an executed or unknown turn', async () => {
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  for (const [hadToolExecution, count, cancelled, expected] of [
+    [false, 0, false, 1], [true, 0, false, 0], [null, 0, false, 0],
+    [false, 1, false, 0], [false, 0, true, 0],
+  ]) {
+    const f = makeFixture();
+    await f.store.createSession({ sessionId: 's1', memberId: 'owner', hostId: 'h1' });
+    await f.store.appendMessage('s1', {
+      turnId: 't_orig', role: 'user', content: 'original task',
+    });
+    await f.store.updateSession('s1', {
+      queueActiveTurns: {
+        t_orig: { hostId: 'h1', memberId: 'owner', autoRetryCount: count, restartReplayEligible: true,
+          ...(cancelled ? { cancelRequestedAt: new Date(now).toISOString() } : {}) },
+      },
+    });
+    const interruption = { reason: 'worker_restart', interruptedTurnId: 't_orig',
+      recoverable: true, hadToolExecution, originalPromptPreview: 'must not be copied' };
+    const receipt = await f.store.appendMessage('s1', {
+      messageId: 'm_interrupted', turnId: 't_orig', role: 'assistant', status: 'interrupted',
+      content: 'preserved partial response', interruption,
+    });
+    const recovery = { failureRecovery: { receipt, now } };
+    await f.service.settle('s1', ['t_orig'], 'h1', recovery);
+    await f.service.settle('s1', ['t_orig'], 'h1', recovery);
+    const session = await f.store.getSession('s1');
+    assert.equal(session.queuedTurns?.length || 0, expected);
+    if (expected) assert.equal(session.queuedTurns[0].prompt, 'original task');
+    assert.equal(receipt.interruption?.hadToolExecution, hadToolExecution);
+    assert.equal(receipt.interruption.originalPromptPreview, '[redacted]');
+  }
+});
+
 test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, respects notBeforeAt, is idempotent, then pauses', async () => {
   const f = makeFixture();
   await f.store.createSession({ sessionId: 's1', memberId: 'owner', hostId: 'h1' });
@@ -507,6 +541,21 @@ test('complete restart heartbeat starts orphan confirmation early, but an active
   const session = await store.getSession(sessionId);
   assert.equal(session.queueActiveTurns[turnId], undefined);
   assert.equal(session.queuePaused.interruptedTurnId, turnId);
+  const receipt = await store.getMessage(sessionId, `m_orphan_${turnId}`);
+  assert.equal(receipt.interruption?.hadToolExecution, null);
+  assert.equal(receipt.interruption?.recoverable, false);
+}));
+
+test('a session listed by a replacement heartbeat is not orphaned after 12 hours of drain', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store);
+  await recoverHostQueues(store, hostId, {
+    activeSessionIds: [sessionId], activeTurnIds: [], idle: false,
+    hostStartedAt: new Date(now + 31 * 60_000).toISOString(), now: now + 12 * 3600_000,
+  });
+  assert.ok((await store.getSession(sessionId)).queueActiveTurns[turnId]);
+  assert.equal(await store.getMessage(sessionId, `m_orphan_${turnId}`), null);
 }));
 
 test('Atomic settle: concurrent drain racing settleSessionQueue dispatches zero follow-up turns', withTestMembers(async () => {

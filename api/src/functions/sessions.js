@@ -1454,6 +1454,7 @@ async function handleAppendMessage(request, {
     ...(durationMs !== null ? { durationMs } : {}),
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
     ...(failurePhase ? { failurePhase } : {}),
+    ...(body.status === 'interrupted' || orphanRecovery ? { interruption: body.interruption } : {}),
     ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
     ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),
     ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 80) } : {}),
@@ -1669,7 +1670,9 @@ async function handleAppendMessage(request, {
       })
       : null;
     const directEntry = directReasoningMeta ? { ...entry, reasoningMeta: directReasoningMeta } : entry;
-    message = persistedMessage || await store.appendMessage(sessionId, directEntry);
+    message = persistedMessage || await store.appendMessage(sessionId, directEntry, {
+      insertOnly: directEntry.status === 'interrupted' && Boolean(directEntry.messageId),
+    });
   }
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
@@ -3287,6 +3290,9 @@ async function submitDirectTurn({
       model: resolvedTurnModel,
       executionMode: effectiveExecutionMode,
       deliveryMode,
+      ...(!isSuperMasterTurn && !session.workOrderId && !session.hidden && !session.sessionRole
+        && deliveryMode === 'normal' && !pageContext && !attachments.length && !replyToMessageId
+        ? { restartReplayEligible: true } : {}),
       reportFailureToHub: true,
       autoApprove: effectiveExecutionMode === 'autopilot',
       dshSessionId: session.dshSessionId || undefined,

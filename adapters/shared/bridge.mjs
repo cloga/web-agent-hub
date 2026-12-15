@@ -52,6 +52,8 @@ function messageRetryAfterMs(headers) {
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
+const LIVE_PROGRESS_GRACE_MS = 180_000;
+const EXTERNAL_SESSION_ID_PATTERN = /^(?:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}|hub-[\da-f]{32})$/i;
 const TRUSTED_SUPER_MASTER_START = Symbol('trusted-super-master-start');
 const NON_FILE_CHAT_TOOLS = new Set(['ask_user', 'ask_user_question', 'report_intent', 'task_complete', 'think', 'update_todo']);
 
@@ -107,7 +109,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.111',
+    version = '0.2.112',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -763,11 +765,19 @@ export class WebAgentHubBridge {
     const turns = [];
     let maxActiveMs = 0;
     let maxIdleMs = 0;
+    let inFlightToolCount = 0;
+    let awaitingApprovalCount = 0;
+    const approvals = this._pendingHumanWaitsByTurn();
     for (const [turnId, entry] of new Map([...this._preparingTurns, ...this.activeTurns])) {
-      const startedAt = Number(entry && entry.startedAt) || now;
-      const lastActivityAt = Number(entry && entry.lastActivityAt) || startedAt;
+      const state = entry.activityState || entry;
+      const startedAt = entry.startedAt ?? now;
+      const lastActivityAt = entry.lastActivityAt ?? startedAt;
       const elapsedMs = Math.max(0, now - startedAt);
       const idleMs = Math.max(0, now - lastActivityAt);
+      const tools = Math.max(state.toolCalls?.size || 0, state.runnerToolCount || 0);
+      const waiting = approvals.get(turnId) || 0;
+      inFlightToolCount += tools;
+      awaitingApprovalCount += waiting;
       if (elapsedMs > maxActiveMs) maxActiveMs = elapsedMs;
       if (idleMs > maxIdleMs) maxIdleMs = idleMs;
       turns.push({
@@ -779,6 +789,11 @@ export class WebAgentHubBridge {
         lastActivityAt,
         elapsedMs,
         idleMs,
+        inFlightToolCount: tools,
+        awaitingApprovalCount: waiting,
+        hasLiveProgress: idleMs < LIVE_PROGRESS_GRACE_MS || tools > 0 || waiting > 0,
+        hadToolExecution: state.hadToolExecution === true ? true
+          : (!state.runnerEntered || state.hasToolAdmissionGate ? false : null),
       });
     }
     return {
@@ -790,8 +805,26 @@ export class WebAgentHubBridge {
       ].filter(Boolean))],
       maxActiveMs,
       maxIdleMs,
+      inFlightToolCount,
+      awaitingApprovalCount,
+      hasLiveProgress: turns.some((turn) => turn.hasLiveProgress),
       turns,
     };
+  }
+
+  _pendingHumanWaitsByTurn() {
+    const waits = new Map();
+    for (const pending of [...this.pendingApprovals.values(), ...this.pendingQuestions.values()]) {
+      if (pending.turnId) waits.set(pending.turnId, (waits.get(pending.turnId) || 0) + 1);
+    }
+    return waits;
+  }
+
+  _touchTurnActivity(turnId) {
+    const entry = this.activeTurns.get(turnId);
+    if (!entry) return;
+    entry.lastActivityAt = Date.now();
+    if (entry.activityState) entry.activityState.lastActivityAt = entry.lastActivityAt;
   }
 
   _notifyActiveSessions() {
@@ -1168,7 +1201,7 @@ export class WebAgentHubBridge {
       || this._reapingSessionLocks.has(queueKey)
       || (sid && (this.externalDrainingSessions.has(sid) || this._isExternallyLocked(sid)))
     ) return;
-    if (q && q.length > 0 && !this.stopped) {
+    if (q && q.length > 0 && !this.stopped && !this.shuttingDown) {
       const nextEnv = q.shift();
       if (q.length === 0) this.sessionQueues.delete(queueKey);
       this._runTurn(nextEnv).catch((err) => {
@@ -1230,16 +1263,16 @@ export class WebAgentHubBridge {
   }
 
   reapStaleTurns(now = Date.now()) {
-    if (!this.staleTurnIdleMs || this.staleTurnIdleMs <= 0 || this.activeTurns.size === 0) {
+    if (this.shuttingDown || !this.staleTurnIdleMs || this.staleTurnIdleMs <= 0 || this.activeTurns.size === 0) {
       return [];
     }
     const reaped = [];
-    const questionedTurns = new Set(Array.from(this.pendingQuestions.values(), ({ turnId }) => turnId));
+    const approvals = this._pendingHumanWaitsByTurn();
     for (const [turnId, entry] of Array.from(this.activeTurns.entries())) {
-      if (questionedTurns.has(turnId)) continue;
-      const lastActivityAt = Number(entry && entry.lastActivityAt) || Number(entry && entry.startedAt) || now;
+      const lastActivityAt = entry.lastActivityAt ?? entry.startedAt ?? now;
       const idleMs = Math.max(0, now - lastActivityAt);
-      if (idleMs < this.staleTurnIdleMs) continue;
+      if (idleMs < this.staleTurnIdleMs || approvals.has(turnId)
+        || entry.activityState?.toolCalls?.size || entry.activityState?.runnerToolCount) continue;
       entry.reaped = true;
       reaped.push(turnId);
       this.activeTurns.delete(turnId);
@@ -1316,13 +1349,30 @@ export class WebAgentHubBridge {
     return reaped;
   }
   async flushActiveTurnsOnShutdown(reason = '宿主机进程重启，本轮执行被中断', { timeoutMs = 3000 } = {}) {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
     if (this.activeSessionTurns.size === 0) return;
     const entries = Array.from(this.activeSessionTurns.values());
     const tasks = entries.map(async (state) => {
       const { sessionId, participantId } = state;
-      if (!sessionId || !state || !state.turnId) return;
+      if (!sessionId || !state.turnId || state.closing) return;
       state.closing = true;
+      state.interrupted = true;
+      const wasCancelled = state.signal?.aborted === true;
+      state.cancel?.();
       const steeredTurnIds = [...(state.steeredTurnIds || [])].slice(0, 10);
+      const hadToolExecution = state.hadToolExecution === true ? true
+        : (!state.runnerEntered || state.hasToolAdmissionGate ? false : null);
+      const interruption = {
+        reason: 'worker_restart',
+        interruptedTurnId: state.turnId,
+        hadToolExecution,
+        recoverable: state.restartReplayEligible === true && !wasCancelled
+          && hadToolExecution === false && !steeredTurnIds.length,
+        externalSessionId: typeof state.externalSessionId === 'string' && EXTERNAL_SESSION_ID_PATTERN.test(state.externalSessionId)
+          ? state.externalSessionId : '',
+        originalPromptPreview: '[redacted]',
+      };
       const partial = String(state.text || '').trim();
       const content = partial
         ? `${partial}\n\n---\n⚠️ ${reason}（已保存中断前的部分输出，可继续追问恢复执行）`
@@ -1330,14 +1380,21 @@ export class WebAgentHubBridge {
       try {
         this.publishToSession(sessionId, 'turn.error', state.turnId, {
           message: reason,
+          interruption,
           ...(participantId ? { participantId } : {}),
         });
-      } catch {}
+      } catch (error) {
+        this.logger.warn('[web-agent-hub] failed to publish interrupted turn:', error.message);
+      }
       await this._persistMessageWithRetry(sessionId, {
+        ...(state.restartReplayEligible ? {
+          messageId: `m_restart_${crypto.createHash('sha256').update(state.turnId).digest('hex').slice(0, 40)}`,
+        } : {}),
         turnId: state.turnId,
         role: 'assistant',
         status: 'interrupted',
         content,
+        interruption,
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
       }, {
@@ -1784,6 +1841,7 @@ export class WebAgentHubBridge {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onAbort);
         this.pendingApprovals.delete(approvalId);
+        this._touchTurnActivity(turnId);
         resolve(outcome);
         this._checkDrainComplete();
       };
@@ -1792,6 +1850,7 @@ export class WebAgentHubBridge {
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
       this.pendingApprovals.set(approvalId, {
+        turnId,
         resolve: finish,
         timer,
       });
@@ -1821,12 +1880,7 @@ export class WebAgentHubBridge {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onAbort);
         this.pendingQuestions.delete(questionId);
-        if (active?.sessionId === sessionId) {
-          const now = Date.now();
-          active.lastActivityAt = now;
-          const running = this.activeSessionTurns.get(resolveTurnQueueKey(sessionId, participantId));
-          if (running?.turnId === turnId) running.lastActivityAt = now;
-        }
+        if (active?.sessionId === sessionId) this._touchTurnActivity(turnId);
         this._checkDrainComplete();
       };
       const finishResolve = (val) => {
@@ -2051,8 +2105,9 @@ export class WebAgentHubBridge {
       return;
     }
     if (env.type === 'turn.start') {
+      if (this.shuttingDown) return;
       if (!fromHub || env.hostId !== this.hostId) {
-        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId) return;
+        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId || env.payload?.restartReplayEligible) return;
       } else if (isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload)) {
         env = { ...env, [TRUSTED_SUPER_MASTER_START]: true };
       }
@@ -4797,6 +4852,11 @@ export class WebAgentHubBridge {
     let trace = { traceRevision: 0 };
     if (running && running.turnId === turnId) {
       running.tool = text;
+      if (['start', 'finish'].includes(lifecycle?.phase)) {
+        running.hadToolExecution = true;
+        if (lifecycle.phase === 'start') running.toolCalls?.add(lifecycle.id || '');
+        else running.toolCalls?.delete(lifecycle.id || '');
+      }
       if (recordActivity) {
         running.lastActivityAt = Date.now();
         const activeTurn = this.activeTurns.get(turnId);
@@ -4840,9 +4900,15 @@ export class WebAgentHubBridge {
       workspaceDir: '',
       steeredTurnIds: new Set(),
       cancel: () => abortController.abort(),
+      signal: abortController.signal,
       text: '',
       tool: '',
       trace: new ToolTrace(),
+      toolCalls: new Set(),
+      restartReplayEligible: env.payload?.restartReplayEligible === true
+        && !participantId && !env.payload.isRoom && !env.payload.isPeerMessage
+        && !env.payload.isSuperMaster && !env.payload.workOrderId && env.payload.deliveryMode !== 'steer',
+      externalSessionId: env.payload?.dshSessionId || '',
       startedAt,
       lastActivityAt: startedAt,
       interactiveWrap,
@@ -5031,6 +5097,7 @@ export class WebAgentHubBridge {
       lastActivityAt: startedAt,
       reaped: false,
       settledPromise,
+      activityState: activeState,
       requestedModel: String(payload.model || '').slice(0, 80),
       getPartialText: () => String(fullText || activeState.text || ''),
       getExternalSessionId: () => String(dshSessionId || ''),
@@ -5193,6 +5260,8 @@ export class WebAgentHubBridge {
       });
       const runnerStartedAt = Date.now();
       const prepareMs = Math.max(0, runnerStartedAt - (activeState.startedAt || startedAt));
+      abortController.signal.throwIfAborted();
+      activeState.runnerEntered = true;
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
@@ -5201,6 +5270,18 @@ export class WebAgentHubBridge {
         externalSessionId: dshSessionId,
         deliveryBinding,
         onDeliveryLifecycle: (ev) => deliveryLifecycleTracker.observe(ev),
+        restartReplayEligible: activeState.restartReplayEligible,
+        automatedTurn: Boolean(deliveryBinding.workOrderId || payload.isRoom || payload.isPeerMessage
+          || (payload.isSuperMaster && !isInteractiveSuperMaster(payload))),
+        onRuntimeTurnStart: ({ externalSessionId, hasToolAdmissionGate }) => {
+          if (externalSessionId) activeState.externalSessionId = externalSessionId;
+          activeState.hasToolAdmissionGate = hasToolAdmissionGate === true;
+        },
+        onToolInvocation: () => { activeState.hadToolExecution = true; },
+        onActivity: ({ lastActivityAt, inFlightToolCount }) => {
+          activeTurnEntry.lastActivityAt = activeState.lastActivityAt = lastActivityAt;
+          activeState.runnerToolCount = inFlightToolCount;
+        },
         prompt: annotateGitHubPrompt(annotateAzurePrompt(turnPromptWithPacks, payload.azureContext, {
           ...this.azurePromptOptions, environmentScoped: copilotDirectChat && Boolean(azureConfigDir),
         }), githubContext, {
@@ -5306,7 +5387,7 @@ export class WebAgentHubBridge {
       const deliveryEvidence = prReadyTool?.finish();
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
-      if (activeTurnEntry.reaped) return;
+      if (activeTurnEntry.reaped || activeState.interrupted) return;
       if (abortController.signal.aborted) throw new Error('Turn cancelled before completion.');
       touchActivity();
       const runnerText = result?.text || fullText;
@@ -5447,7 +5528,7 @@ export class WebAgentHubBridge {
       activeState.closing = true;
       interactiveWrap?.stop();
       batcher.dispose();
-      if (activeTurnEntry.reaped) return;
+      if (activeTurnEntry.reaped || activeState.interrupted) return;
       const msg = err && err.message ? err.message : '执行失败';
       const partialText = String((err && err.partialText) || fullText || (activeState && activeState.text) || '').trim();
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();

@@ -26,6 +26,7 @@ async function sdkTurn(t, overrides = {}, ctx = {}) {
   let complete;
   let permission;
   let question;
+  let preToolUse;
   const sends = [];
   const logs = [];
   let maxWait;
@@ -52,6 +53,7 @@ async function sdkTurn(t, overrides = {}, ctx = {}) {
         async createSession(opts) {
           permission = opts.onPermissionRequest;
           question = opts.onUserInputRequest;
+          preToolUse = opts.hooks?.onPreToolUse;
           return session;
         }
       },
@@ -66,6 +68,7 @@ async function sdkTurn(t, overrides = {}, ctx = {}) {
     complete: () => complete(),
     permission: (req) => permission(req),
     question,
+    preToolUse: (req) => preToolUse(req),
     get maxWait() { return maxWait; },
     get aborts() { return aborts; },
     get unsubscribed() { return unsubscribed; },
@@ -137,17 +140,17 @@ test('SDK default does not send a soft wrap-up after 30 minutes of active work',
   });
   for (let i = 0; i < 6; i++) {
     await run.tick(5 * 60_000);
-    run.activity();
+    run.activity(`phase ${i} `);
   }
   await run.tick(1);
   run.activity('still working');
   run.complete();
-  assert.equal((await run.result).value?.text, 'still working');
+  assert.match((await run.result).value?.text, /still working$/);
   assert.equal(run.aborts, 0);
   assert.deepEqual(run.sends, []);
 });
 
-test('SDK default hard cap stops active turns at 3600s and reports its configured duration', async (t) => {
+test('SDK default direct-chat lease survives hours of streaming and a silent in-flight tool', async (t) => {
   const previous = process.env.COPILOT_TURN_TIMEOUT_MS;
   const previousMax = process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
   delete process.env.COPILOT_TURN_TIMEOUT_MS;
@@ -159,19 +162,49 @@ test('SDK default hard cap stops active turns at 3600s and reports its configure
     else process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS = previousMax;
   });
   const run = await sdkTurn(t, {
-    turnTimeoutMs: undefined, maxTurnTimeoutMs: undefined, idleTimeoutMs: 0, softWrapUpMs: 0,
+    turnTimeoutMs: undefined, maxTurnTimeoutMs: undefined, idleTimeoutMs: undefined, softWrapUpMs: 0,
   });
-  assert.equal(run.maxWait, 3600000);
-  await run.tick(2400000);
+  assert.equal(run.maxWait, Infinity);
+  for (let i = 0; i < 50; i++) {
+    await run.tick(2 * 60_000);
+    run.activity(`phase ${i} `);
+  }
   assert.equal(run.aborts, 0);
-  await run.tick(1199999);
+  run.session.emit({ type: 'tool.execution_start', data: { toolCallId: 'build', toolName: 'shell' } });
+  for (let i = 0; i < 145; i++) await run.tick(5 * 60_000);
   assert.equal(run.aborts, 0);
-  run.activity('active at the hard deadline');
-  await run.tick(1);
-  const { error } = await run.result;
-  assert.equal(error.code, 'TURN_MAX_TIMEOUT');
-  assert.match(error.message, /3600s/);
-  assert.equal(error.partialText, 'active at the hard deadline');
+  run.session.emit({ type: 'tool.execution_complete', data: { toolCallId: 'build', success: true } });
+  run.activity('build finished');
+  run.complete();
+  assert.match((await run.result).value.text, /build finished/);
+});
+
+test('unbounded SDK turn aborts on stall once its tool finishes', async (t) => {
+  const run = await sdkTurn(t, { maxTurnTimeoutMs: 0, softWrapUpMs: 0 });
+  run.session.emit({ type: 'tool.execution_start', data: { toolCallId: 'build', toolName: 'shell' } });
+  await run.tick(120);
+  assert.equal(run.aborts, 0);
+  run.session.emit({ type: 'tool.execution_complete', data: { toolCallId: 'build', success: true } });
+  await run.tick(60);
+  assert.equal((await run.result).error.code, 'TURN_IDLE_TIMEOUT');
+  assert.equal(run.aborts, 1);
+});
+
+test('SDK restart proof installs a tool admission gate and denies calls after abort', async (t) => {
+  const controller = new AbortController();
+  const evidence = [];
+  const run = await sdkTurn(t, { softWrapUpMs: 0 }, {
+    signal: controller.signal, restartReplayEligible: true,
+    onRuntimeTurnStart: (state) => evidence.push(state.hasToolAdmissionGate),
+    onToolInvocation: () => evidence.push('tainted'),
+  });
+  assert.deepEqual(evidence, [true]);
+  assert.equal(await run.preToolUse({ toolName: 'shell' }), undefined);
+  assert.deepEqual(evidence, [true, 'tainted']);
+  controller.abort();
+  assert.equal((await run.preToolUse({ toolName: 'shell' })).permissionDecision, 'deny');
+  assert.deepEqual(evidence, [true, 'tainted']);
+  assert.match((await run.result).error.message, /取消/);
 });
 
 for (const timeoutMs of [60000, 7200000]) {

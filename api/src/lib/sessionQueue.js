@@ -64,6 +64,15 @@ function isQueueReceipt(message) {
   return message.workOrderWait !== true && (message.role === 'assistant' || message.role === 'system');
 }
 
+function isRestartReplayReceipt(receipt) {
+  const evidence = receipt?.interruption;
+  return receipt?.role === 'assistant' && receipt.status === 'interrupted'
+    && evidence?.reason === 'worker_restart' && evidence.interruptedTurnId === receipt.turnId
+    && evidence.recoverable === true && evidence.hadToolExecution === false
+    && !(receipt.steeredTurnIds?.length || receipt.toolCallCount > 0 || receipt.toolEvents?.length
+      || receipt.attachments?.length || receipt.artifacts?.length);
+}
+
 // The transcript can commit before the completion index. Only examine the
 // suffix after this wake's own trigger, which is not itself a receipt.
 async function findWakeReceipt(store, sessionId, turnId, sourceMessageId) {
@@ -890,6 +899,7 @@ function createQueueService({
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive'
             ? { interactivePressure: true, pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
           ...(entry.envelope.payload?.superMasterNativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
+          ...(entry.envelope.payload?.restartReplayEligible === true ? { restartReplayEligible: true } : {}),
           ...(claim.reservation.memberId ? { memberId: String(claim.reservation.memberId).slice(0, 80) } : {}),
           ...(Number.isInteger(Number(claim.reservation.autoRetryCount)) && Number(claim.reservation.autoRetryCount) > 0
             ? { autoRetryCount: Number(claim.reservation.autoRetryCount) } : {}),
@@ -1100,7 +1110,8 @@ function createQueueService({
     basePatch = null,
     requireSettleConfirm = false,
   }) {
-    if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
+    const restartReplay = isRestartReplayReceipt(receipt);
+    if (!safeTurnId || (!restartReplay && (receipt?.role !== 'system' || receipt.status !== 'failed'))) return null;
     if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return null;
     if (!isInteractiveHumanSession(latest)) return null;
     const handled = Array.isArray(latest.queueRecoveryHandled) ? latest.queueRecoveryHandled : [];
@@ -1118,12 +1129,20 @@ function createQueueService({
     const isPreStartZero = receipt.failurePhase === 'pre_start' && receipt.zeroSideEffect === true;
     const requireNewPage = needsFreshPageContext(latest, receipt, effectiveActiveTurn);
     const prevAutoRetryCount = Math.max(0, Number(effectiveActiveTurn?.autoRetryCount || 0));
+    if (restartReplay && (latest.kind === 'room' || latest.isSuperMaster || latest.sessionRole
+      || latest.archivedAt || latest.rolloverTargetId || latest.queuePaused
+      || effectiveActiveTurn?.restartReplayEligible !== true || effectiveActiveTurn.cancelRequestedAt
+      || effectiveActiveTurn.parentTurnIds?.length || prevAutoRetryCount > 0
+      || !originalUserMsg || originalUserMsg.turnId !== safeTurnId || !originalUserMsg.content
+      || originalUserMsg.attachments?.length || originalUserMsg.replyToMessageId
+      || (latest.queuedTurns || []).length >= MAX_QUEUE_ITEMS)) return null;
     // A second failure still gets its own recoverable receipt, not ownership
     // of another turn's explicit pause or permission to clear that pause.
     const siblingPaused = isInteractiveSuperMasterSession(latest) && latest.queuePaused
       && latest.queuePaused.interruptedTurnId !== safeTurnId;
 
-    if (!siblingPaused && isPreStartZero && !requireNewPage && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
+    if (!siblingPaused && (isPreStartZero || restartReplay) && !requireNewPage
+      && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
       const queue = [...(latest.queuedTurns || [])];
       if (queue.some((item) => item.retryOfTurnId === safeTurnId)) return null;
       const nextRetry = prevAutoRetryCount + 1;
@@ -1152,8 +1171,8 @@ function createQueueService({
         interruptedTurnId: safeTurnId,
         sourceTurnId,
         sourceMessageId: originalUserMsg.messageId || '',
-        reason: 'pre_start_auto_retry',
-        failurePhase: 'pre_start',
+        reason: restartReplay ? 'worker_restart_auto_retry' : 'pre_start_auto_retry',
+        ...(restartReplay ? {} : { failurePhase: 'pre_start' }),
         zeroSideEffect: true,
         autoRetryCount: nextRetry,
         canResume: true,
@@ -1188,6 +1207,7 @@ function createQueueService({
       }
     }
 
+    if (restartReplay) return null;
     const reason = receipt.failurePhase === 'native_context' ? 'native_context' : isPreStartZero
       ? 'pre_start_retries_exhausted'
       : (receipt.failurePhase === 'orphan' ? 'orphan' : 'mid_turn');
@@ -1354,10 +1374,11 @@ function createQueueService({
     const recoveryTurnId = failureRecovery
       ? sanitizeId(failureRecovery.turnId || failureRecovery.receipt?.turnId || turnIds[0])
       : '';
+    const restartReplay = isRestartReplayReceipt(failureRecovery?.receipt);
     const wantsRecovery = Boolean(
       failureRecovery && recoveryTurnId
-      && failureRecovery.receipt?.role === 'system'
-      && failureRecovery.receipt?.status === 'failed',
+      && (restartReplay || (failureRecovery.receipt?.role === 'system'
+      && failureRecovery.receipt?.status === 'failed')),
     );
     const messages = wantsRecovery ? await store.listMessages(sessionId, 500) : [];
     const retryItemId = wantsRecovery ? `q_retry_${crypto.randomBytes(10).toString('hex')}` : '';
@@ -1403,16 +1424,18 @@ function createQueueService({
         ...(settledChanged ? { queueActiveTurns: active, queueOutbox: outbox } : {}),
         ...(superMasterChanged ? { superMasterActiveTurns: superMasterActive } : {}),
       };
-      const recoveryPlan = wantsRecovery ? await buildFailureRecoveryPlan(latest, {
-        safeTurnId: recoveryTurnId,
-        receipt: failureRecovery.receipt,
-        activeTurn: recoveryActiveTurn,
-        messages,
-        now: failureRecovery.now ?? Date.now(),
-        retryItemId,
-        basePatch,
-        requireSettleConfirm: true,
-      }) : null;
+      const recoveryPlan = wantsRecovery && (!restartReplay
+        || (parentIsActiveForHost && latest.hostId === hostId && recoveryTurnId === parentTurnId))
+        ? await buildFailureRecoveryPlan(latest, {
+          safeTurnId: recoveryTurnId,
+          receipt: failureRecovery.receipt,
+          activeTurn: recoveryActiveTurn,
+          messages,
+          now: failureRecovery.now ?? Date.now(),
+          retryItemId,
+          basePatch,
+          requireSettleConfirm: true,
+        }) : null;
       if (!settledChanged && !recoveryPlan) return { abort: true };
       const completedOutboxIds = settledChanged ? [
         ...(latest.queueOutbox || []).filter((entry) => entry.hostId === hostId && completed.has(entry.turnId))
@@ -1467,7 +1490,7 @@ function createQueueService({
           const persistedReceipt = messages.find((m) => m && m.messageId === failureRecovery.receipt.messageId)
             || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === recoveryTurnId)
             || null;
-          if (!persistedReceipt?.recoveryMeta) {
+          if (!restartReplay && !persistedReceipt?.recoveryMeta) {
             const fallbackMeta = buildHandledRecoveryMeta(latestSession, {
               safeTurnId: recoveryTurnId,
               receipt: failureRecovery.receipt,
@@ -1760,6 +1783,7 @@ module.exports = {
   queueRoutingBinding,
   isInteractiveHumanSession,
   isQueueReceipt,
+  isRestartReplayReceipt,
   findWakeReceipt,
   QueueError,
   MAX_QUEUE_ITEMS,

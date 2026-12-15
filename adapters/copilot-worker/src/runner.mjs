@@ -25,8 +25,8 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  DEFAULT_SOFT_WRAP_UP_MS, DEFAULT_MAX_TURN_TIMEOUT_MS, DEFAULT_LEASE_EXTEND_MS,
-  DEFAULT_ACTIVE_GRACE_MS, validateTurnBudgets, retainTurnContext, startTurnLease,
+  DEFAULT_SOFT_WRAP_UP_MS, DEFAULT_AUTOMATED_MAX_TURN_TIMEOUT_MS, DEFAULT_LEASE_EXTEND_MS,
+  DEFAULT_ACTIVE_GRACE_MS, validateTurnBudgets, retainTurnContext, startTurnLease, trackTurnActivity,
 } from './turnLease.mjs';
 import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
@@ -948,9 +948,11 @@ export function createCopilotRunner({
   turnTimeoutMs = configuredTurnTimeoutMs(),
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   softWrapUpMs = Number(process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS ?? DEFAULT_SOFT_WRAP_UP_MS),
-  maxTurnTimeoutMs = Number(process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS ?? DEFAULT_MAX_TURN_TIMEOUT_MS),
+  maxTurnTimeoutMs = process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS == null
+    ? undefined : Number(process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS),
   leaseExtendMs = DEFAULT_LEASE_EXTEND_MS,
   activeGraceMs = DEFAULT_ACTIVE_GRACE_MS,
+  toolStallTimeoutMs = Number(process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS ?? 0),
   startupRetryDelayMs = 1500,
   startupMaxRetries = 1,
   startupTimeoutMs = 0,
@@ -992,9 +994,15 @@ export function createCopilotRunner({
   const safeStartupTimeoutMs = Number.isFinite(Number(startupTimeoutMs)) && Number(startupTimeoutMs) > 0
     ? Math.floor(Number(startupTimeoutMs))
     : 0;
-  validateTurnBudgets({ turnTimeoutMs, idleTimeoutMs, softWrapUpMs, maxTurnTimeoutMs, leaseExtendMs, activeGraceMs });
-  maxTurnTimeoutMs = Math.max(turnTimeoutMs, maxTurnTimeoutMs);
-  const leaseBudgets = { turnTimeoutMs, maxTurnTimeoutMs, leaseExtendMs, activeGraceMs, idleTimeoutMs };
+  validateTurnBudgets({ turnTimeoutMs, idleTimeoutMs, softWrapUpMs, maxTurnTimeoutMs: maxTurnTimeoutMs ?? 0,
+    leaseExtendMs, activeGraceMs, toolStallTimeoutMs });
+  const leaseBudgetsFor = (ctx) => {
+    const automated = ctx.isSuperMasterAsk || ctx.automatedTurn || ctx.deliveryBinding?.workOrderId;
+    const cap = ctx.maxTurnTimeoutMs ?? maxTurnTimeoutMs ?? (automated ? DEFAULT_AUTOMATED_MAX_TURN_TIMEOUT_MS : 0);
+    validateTurnBudgets({ maxTurnTimeoutMs: cap });
+    return { turnTimeoutMs, maxTurnTimeoutMs: cap === 0 ? 0 : Math.max(turnTimeoutMs, cap),
+      leaseExtendMs, activeGraceMs, idleTimeoutMs, toolStallTimeoutMs };
+  };
   const sessionMap = new Map(); // hubSessionId -> copilotSessionId
   if (sessionMapPath) {
     try {
@@ -1096,6 +1104,9 @@ export function createCopilotRunner({
     onTool,
     onApproval,
     interactiveWrap,
+    leaseBudgets,
+    onActivity,
+    onRuntimeTurnStart,
   }) {
     const args = ['--acp', ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir })];
     const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
@@ -1122,7 +1133,7 @@ export function createCopilotRunner({
         observedModel = m;
       }
     };
-    let lastActivity = Date.now();
+    const activity = trackTurnActivity(onActivity);
     let awaitingApprovalCount = 0;
     // ACP `session/load` replays all prior turns via `session/update` (`agent_message_chunk`).
     // Ignore replayed chunks until `session/prompt` actually starts!
@@ -1157,7 +1168,6 @@ export function createCopilotRunner({
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      lastActivity = Date.now();
       let msg;
       try {
         msg = JSON.parse(trimmed);
@@ -1167,6 +1177,7 @@ export function createCopilotRunner({
 
       // Response to our request
       if (msg.id !== undefined && !msg.method && pending.has(msg.id)) {
+        activity.touch();
         const entry = pending.get(msg.id);
         pending.delete(msg.id);
         if (msg.error) {
@@ -1179,6 +1190,7 @@ export function createCopilotRunner({
 
       // Server -> client request: interactive tool permission
       if (msg.id !== undefined && msg.method === 'session/request_permission') {
+        activity.touch();
         const params = msg.params || {};
         const toolCall = params.toolCall || {};
         const toolName = String(toolCall.title || toolCall.kind || toolCall.toolCallId || 'tool');
@@ -1202,7 +1214,7 @@ export function createCopilotRunner({
           })
           .finally(() => {
             awaitingApprovalCount -= 1;
-            lastActivity = Date.now();
+            activity.touch();
           });
         return;
       }
@@ -1213,6 +1225,7 @@ export function createCopilotRunner({
         recordModel(u);
         if (!acceptingPromptOutput) return;
         const kind = String(u.sessionUpdate || '');
+        if (['agent_message_chunk', 'agent_thought_chunk', 'plan'].includes(kind)) activity.touch();
         if (kind === 'agent_message_chunk' && u.content && u.content.type === 'text' && u.content.text) {
           const prefix = sawToolSinceLastText && fullText && !fullText.endsWith('\n\n') ? '\n\n' : '';
           sawToolSinceLastText = false;
@@ -1228,13 +1241,14 @@ export function createCopilotRunner({
           sawToolSinceLastText = true;
           const title = sanitizeRelayText(u.title || u.kind || '工具', 120);
           const status = String(u.status || '').toLowerCase();
+          const terminal = ['completed', 'failed', 'cancelled'].includes(status);
+          const id = getToolCallId({ toolCallId: u.toolCallId });
+          activity.tool(id, terminal ? 'finish' : status === 'in_progress' ? 'start' : 'progress');
           if (title) {
-            const id = getToolCallId({ toolCallId: u.toolCallId });
             const candidate = u.kind === 'think' ? 'report_intent' : u.name || u.kind;
             const name = typeof candidate === 'string' && /^[\w.:-]{1,80}$/.test(candidate)
               ? candidate : acpToolNames.get(id);
             if (id && name && (acpToolNames.has(id) || acpToolNames.size < TOOL_TRACE_ID_LIMIT)) acpToolNames.set(id, name);
-            const terminal = status === 'completed' || status === 'failed';
             const lifecycle = terminal || status === 'in_progress'
               ? { id, phase: terminal ? 'finish' : 'start', name,
                 ...(terminal ? { success: status === 'completed' } : {}) } : undefined;
@@ -1247,6 +1261,7 @@ export function createCopilotRunner({
     });
 
     child.stderr.on('data', (chunk) => {
+      if (chunk.length > 0) activity.touch();
       stderrText = stripVTControlCharacters(stderrText + chunk.toString('utf8'));
       if (stderrText.length > 4000) stderrText = stderrText.slice(-4000);
     });
@@ -1283,8 +1298,7 @@ export function createCopilotRunner({
     }
 
     const stopLease = startTurnLease({
-      ...leaseBudgets, logger, label: 'Copilot ACP',
-      getLastActivity: () => lastActivity,
+      ...leaseBudgets, ...activity, logger, label: 'Copilot ACP',
       isAwaitingApproval: () => awaitingApprovalCount > 0,
       onTimeout: (err) => {
         terminatedReason = err.message;
@@ -1361,6 +1375,8 @@ export function createCopilotRunner({
       }
 
       if (typeof onTool === 'function') onTool('正在思考…');
+      signal?.throwIfAborted();
+      onRuntimeTurnStart?.({ externalSessionId: acpSessionId });
       acceptingPromptOutput = true;
       interactiveWrap?.start({ supportsQueuePressure: false });
       const promptRes = await callRpc('session/prompt', {
@@ -1414,6 +1430,9 @@ export function createCopilotRunner({
     onTool,
     onDeliveryLifecycle,
     interactiveWrap,
+    leaseBudgets,
+    onActivity,
+    onRuntimeTurnStart,
   }) {
     const resumeId = externalSessionId || sessionMap.get(sessionId) || '';
     let cliSessionId = resumeId;
@@ -1464,17 +1483,20 @@ export function createCopilotRunner({
       cliTelemetry.setAgentMode({ requested: cliRequestedMode, effective: cliRequestedMode, fallback: false });
     }
     let stderrText = '';
-    let lastActivity = Date.now();
+    const activity = trackTurnActivity(onActivity);
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      lastActivity = Date.now();
+      activity.touch();
       try {
         const ev = JSON.parse(trimmed);
+        if (ev?.type === 'tool.execution_start') activity.tool(getToolCallId(ev.data || {}), 'start');
+        if (ev?.type === 'tool.execution_complete') activity.tool(getToolCallId(ev.data || {}), 'finish');
         if (ev && ev.sessionId) {
           cliSessionId = String(ev.sessionId);
+          onRuntimeTurnStart?.({ externalSessionId: cliSessionId });
           if (!sessionMap.has(sessionId)) {
             persistSessionId(sessionId, cliSessionId);
           }
@@ -1498,6 +1520,7 @@ export function createCopilotRunner({
     });
 
     child.stderr.on('data', (chunk) => {
+      if (chunk.length > 0) activity.touch();
       stderrText = stripVTControlCharacters(stderrText + chunk.toString('utf8'));
       if (stderrText.length > 4000) stderrText = stderrText.slice(-4000);
     });
@@ -1527,8 +1550,7 @@ export function createCopilotRunner({
 
       interactiveWrap?.start({ supportsQueuePressure: false });
       stopLease = startTurnLease({
-        ...leaseBudgets, logger, label: 'Copilot CLI',
-        getLastActivity: () => lastActivity,
+        ...leaseBudgets, ...activity, logger, label: 'Copilot CLI',
         onTimeout: (err) => {
           finish(err);
           try { child.kill(); } catch {}
@@ -1795,7 +1817,7 @@ export function createCopilotRunner({
       nativeContextEligible,
       nativeCompactionRatio: nativeContextEligible ? nativeCompactionRatio : null,
       superMasterMain,
-      hasHooks: Boolean(readonly || isNoTools || interactiveWrap || superMasterMain),
+      hasHooks: Boolean(readonly || isNoTools || interactiveWrap || superMasterMain || ctx.restartReplayEligible),
       hasUserInputHandler,
       hasInteractiveWrap: !superMasterMain && Boolean(interactiveWrap),
       sessionDisabledMcps,
@@ -1918,7 +1940,7 @@ export function createCopilotRunner({
           'Copilot SDK client ping timed out',
         );
       }
-      let lastActivity = Date.now();
+      const activity = trackTurnActivity(ctx.onActivity);
       let awaitingApprovalCount = 0;
       let awaitingQuestionCount = 0;
       let nativeAutopilotActive = false;
@@ -1957,18 +1979,28 @@ export function createCopilotRunner({
         return additionalContext ? { additionalContext } : undefined;
       };
       const turnBindings = {
-        toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, spec.execute])),
+        toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, (args) => {
+          ctx.signal?.throwIfAborted();
+          ctx.onToolInvocation?.();
+          return spec.execute(args);
+        }])),
         onUserInputRequest: hasUserInputHandler ? async (request) => {
           awaitingQuestionCount += 1;
-          lastActivity = Date.now();
+          ctx.onToolInvocation?.();
+          activity.touch();
           try {
             return await ctx.onQuestion(request);
           } finally {
             awaitingQuestionCount -= 1;
-            lastActivity = Date.now();
+            activity.touch();
           }
         } : null,
         onPreToolUse: ({ toolName, toolArgs } = {}) => {
+          if (ctx.signal?.aborted) {
+            return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
+          }
+          ctx.onToolInvocation?.();
+          activity.touch();
           const rawToolName = String(toolName || '').trim();
           const lowerToolName = rawToolName.toLowerCase();
           const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
@@ -2021,7 +2053,7 @@ export function createCopilotRunner({
         onUserPromptSubmitted: interactiveWrap?.instructions
           ? () => ({ additionalContext: interactiveWrap.instructions }) : null,
         onPermissionRequest: async (req) => {
-          lastActivity = Date.now();
+          activity.touch();
           const reqToolName = String((req && req.toolName) || '').trim();
           const reqKind = String((req && req.kind) || '').trim().toLowerCase();
           const toolName = reqToolName || reqKind || 'tool';
@@ -2095,7 +2127,7 @@ export function createCopilotRunner({
             return { kind: 'denied-interactively-by-user', feedback: 'Tool request declined. Continue using another approach.', forceReject: false };
           } finally {
             awaitingApprovalCount = Math.max(0, awaitingApprovalCount - 1);
-            lastActivity = Date.now();
+            activity.touch();
           }
         },
       };
@@ -2205,7 +2237,7 @@ export function createCopilotRunner({
           skipPermission: true,
           defer: 'never',
           handler: async (args) => {
-            const execute = turnRef ? turnRef.current?.toolHandlers?.get(spec.name) : spec.execute;
+            const execute = (turnRef ? turnRef.current : turnBindings)?.toolHandlers.get(spec.name);
             if (typeof execute !== 'function') {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound Copilot turn is no longer active.' });
             }
@@ -2244,7 +2276,7 @@ export function createCopilotRunner({
           ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
           ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
           ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-          ...((readonly || isNoTools || interactiveWrap || superMasterMain) ? {
+          ...((readonly || isNoTools || interactiveWrap || superMasterMain || ctx.restartReplayEligible) ? {
             hooks: {
               onPreToolUse: turnRef
                 ? (args) => {
@@ -2646,9 +2678,11 @@ export function createCopilotRunner({
       };
       const unsub = typeof session.on === 'function'
         ? session.on((ev) => {
-          lastActivity = Date.now();
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
+          if (!ev?.checkpoint && (evType === 'tool.execution_progress'
+            || (/^assistant\.(?:message|reasoning)(?:_delta)?$/.test(evType)
+              && (evData.deltaContent || evData.content)))) activity.touch();
           if (!ev?.agentId && !ev?.checkpoint) {
             if (evType === 'assistant.turn_start') {
               const observedMode = normalizeNativeAgentMode(evData.agentMode);
@@ -2668,10 +2702,14 @@ export function createCopilotRunner({
               if (evData.success !== true) nativeCompactionFailed = true;
             }
           }
-          if (evType === 'tool.execution_start') {
+          if (evType === 'tool.execution_start' && !ev?.checkpoint) {
+            ctx.onToolInvocation?.();
+            activity.tool(getToolCallId(evData), 'start');
             telemetry.recordToolStart(evData.toolName || evData.name || '');
-          } else if (evType === 'tool.execution_complete') {
+          } else if (evType === 'tool.execution_complete' && !ev?.checkpoint) {
+            ctx.onToolInvocation?.();
             const callId = getToolCallId(evData);
+            activity.tool(callId, 'finish');
             const completedName = String(evData.toolName || evData.name || '').trim()
               || state.activeTools?.get(callId)?.toolName
               || '';
@@ -2700,9 +2738,9 @@ export function createCopilotRunner({
       };
       const onAbort = () => triggerAbort(isAsk ? ctx.signal.reason : new Error('已取消执行'));
       const turnStartedAt = Date.now();
+      const { leaseBudgets } = ctx;
       const stopLease = startTurnLease({
-        ...leaseBudgets, logger, label: 'Copilot SDK', softWrapUpMs,
-        getLastActivity: () => lastActivity,
+        ...leaseBudgets, ...activity, logger, label: 'Copilot SDK', softWrapUpMs,
         isAwaitingApproval: () => awaitingApprovalCount > 0 || awaitingQuestionCount > 0,
         onTimeout: triggerAbort,
         // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
@@ -2728,6 +2766,10 @@ export function createCopilotRunner({
         }
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
+        ctx.onRuntimeTurnStart?.({
+          externalSessionId: effectiveSdkSid,
+          hasToolAdmissionGate: ctx.restartReplayEligible === true && softWrapUpMs === 0,
+        });
         enteredSendAndWait = true;
         askLifecycle?.submitted();
         interactiveWrap?.start({ advisories: !nativeAutopilotActive });
@@ -2738,7 +2780,8 @@ export function createCopilotRunner({
               prompt: String(ctx.prompt || ''),
               ...(sdkAttachments.length > 0 ? { attachments: sdkAttachments } : {}),
             },
-            maxTurnTimeoutMs,
+            // The supported SDK chunks long timers; Infinity leaves the activity lease in charge.
+            leaseBudgets.maxTurnTimeoutMs || Infinity,
           ),
         );
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
@@ -2777,7 +2820,8 @@ export function createCopilotRunner({
         err.failurePhase = 'mid_turn';
         err.zeroSideEffect = false;
         // The SDK's own maximum-wait timer may win the race at the same deadline.
-        if (!ctx.signal?.aborted && Date.now() - turnStartedAt >= maxTurnTimeoutMs) {
+        if (!ctx.signal?.aborted && leaseBudgets.maxTurnTimeoutMs > 0
+          && Date.now() - turnStartedAt >= leaseBudgets.maxTurnTimeoutMs) {
           err.timedOut = true;
           err.code = 'TURN_MAX_TIMEOUT';
         }
@@ -2955,6 +2999,7 @@ export function createCopilotRunner({
       if (ownerOnly && (!turnCtx.member || turnCtx.member.role !== 'owner')) {
         throw new Error('安全策略拦截：Copilot 节点默认仅允许管理员（owner）使用。');
       }
+      const leaseBudgets = leaseBudgetsFor(turnCtx);
       if (turnCtx.externalSessionId && !turnCtx.isSuperMasterAsk) {
         const safeSid = String(turnCtx.externalSessionId).replace(/[^a-zA-Z0-9._-]/g, '');
         if (safeSid && turnPool.hasWarmSession(safeSid)) {
@@ -2970,6 +3015,7 @@ export function createCopilotRunner({
       const epochNum = Number(turnCtx.sessionEpoch || 0);
       const effectiveCtx = {
         ...turnCtx,
+        leaseBudgets,
         ...(turnCtx.isSuperMasterAsk ? { executionMode: 'readonly', autoApprove: false } : {}),
         turnQueueKey: turnCtx.sessionId,
         ...(epochNum > 0 && !turnCtx.externalSessionId

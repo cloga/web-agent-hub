@@ -178,7 +178,7 @@ function sanitizeRecoveryMeta(raw) {
   const interruptedTurnId = sanitizeId(raw.interruptedTurnId);
   const sourceTurnId = sanitizeId(raw.sourceTurnId);
   const sourceMessageId = sanitizeId(raw.sourceMessageId);
-  const reason = ['mid_turn', 'orphan', 'pre_start_retries_exhausted', 'pre_start_auto_retry', 'native_context'].includes(raw.reason)
+  const reason = ['mid_turn', 'orphan', 'pre_start_retries_exhausted', 'pre_start_auto_retry', 'native_context', 'worker_restart_auto_retry'].includes(raw.reason)
     ? raw.reason : '';
   const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(raw.failurePhase) ? raw.failurePhase : '';
   if (!interruptedTurnId && !reason) return null;
@@ -206,6 +206,21 @@ function messageExecutionMeta(message) {
   const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(message.failurePhase)
     ? message.failurePhase : '';
   const recoveryMeta = sanitizeRecoveryMeta(message.recoveryMeta);
+  const raw = message.interruption;
+  const interrupted = message.status === 'interrupted';
+  const interruption = (interrupted || (message.status === 'failed' && failurePhase === 'orphan'))
+    && raw?.reason === 'worker_restart'
+    && typeof message.turnId === 'string' && sanitizeId(message.turnId) === message.turnId && raw.interruptedTurnId === message.turnId
+    ? {
+      reason: 'worker_restart',
+      interruptedTurnId: message.turnId,
+      hadToolExecution: interrupted && typeof raw.hadToolExecution === 'boolean' ? raw.hadToolExecution : null,
+      recoverable: interrupted && raw.recoverable === true && raw.hadToolExecution === false,
+      externalSessionId: typeof raw.externalSessionId === 'string'
+        && /^(?:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}|hub-[\da-f]{32})$/i.test(raw.externalSessionId)
+        ? raw.externalSessionId : '',
+      originalPromptPreview: '[redacted]',
+    } : null;
   const executionMode = typeof message.executionMode === 'string' && message.executionMode.trim()
     ? message.executionMode.trim().slice(0, 24) : '';
   const steeredTurnIds = Array.isArray(message.steeredTurnIds)
@@ -218,6 +233,7 @@ function messageExecutionMeta(message) {
     ...(failurePhase ? { failurePhase } : {}),
     ...(typeof message.zeroSideEffect === 'boolean' ? { zeroSideEffect: message.zeroSideEffect } : {}),
     ...(recoveryMeta ? { recoveryMeta } : {}),
+    ...(interruption ? { interruption } : {}),
     ...(executionMode ? { executionMode } : {}),
     ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(message.workOrderWait === true ? { workOrderWait: true } : {}),

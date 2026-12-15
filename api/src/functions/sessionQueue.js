@@ -20,6 +20,7 @@ const {
   queuePressureSnapshot,
   isInteractiveHumanSession,
   isQueueReceipt,
+  isRestartReplayReceipt,
   findWakeReceipt,
   isNativeReplaySource,
   nativeWakeRegistration,
@@ -600,6 +601,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   const nativeContextStop = receipt?.role === 'system' && receipt.status === 'failed'
     && receipt.failurePhase === 'native_context' && receipt.zeroSideEffect === true;
   const backgroundNativeFailure = nativeContextStop && sourceMessage && !isNativeReplaySource(sourceMessage);
+  const restartReplay = isRestartReplayReceipt(receipt);
   const priorOrphanTurns = new Map();
   let activeTurnSnapshot = null;
   let backgroundWake = isInternalHandbackTurn(parentTurnId);
@@ -613,7 +615,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     // receipt is not evidence that an independent sibling stopped.
     const interactive = current && isInteractiveSuperMasterSession(current);
     backgroundWake ||= Boolean(current && isOrdinarySuperMaster(current) && isBackgroundWake(parentTurnId));
-    if (!interactive && current && current.kind !== 'room' && !current.workOrderId
+    if (!receipt?.interruption && !interactive && current && current.kind !== 'room' && !current.workOrderId
       && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
       const outboxSet = new Set(
@@ -628,7 +630,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     }
   }
   const shouldRecoverFailure = Boolean(
-    receipt && receipt.role === 'system' && receipt.status === 'failed'
+    (restartReplay || (receipt && receipt.role === 'system' && receipt.status === 'failed'))
     && parentTurnId && !backgroundWake && !backgroundNativeFailure,
   );
   const settled = await service.settle(sessionId, turnIds, hostId, {
@@ -945,7 +947,8 @@ async function recoverHostQueues(store, hostId, {
             && Number.isFinite(turnTs)
             && (hostStartedMs - turnTs) >= DRAIN_RECOVERY_GRACE_MS
             && !sessionListedActive;
-          const stalePastHardLimit = !turn.followupWakeTurnId && Number.isFinite(turnTs)
+          // A replacement heartbeat can know the old worker's session without its turn IDs.
+          const stalePastHardLimit = sessionIdle && !incompleteActivity && !turn.followupWakeTurnId && Number.isFinite(turnTs)
             && (now - turnTs) >= STALE_ACTIVE_TURN_TTL_MS;
           if (workOrderExecution && (idleConfirmed || hostRestartedPastDrain || stalePastHardLimit
             || (activeTurnSet && !incompleteActivity))) {
@@ -1005,6 +1008,10 @@ async function recoverHostQueues(store, hostId, {
             status: 'failed',
             failurePhase: 'orphan',
             zeroSideEffect: false,
+            ...(restartObservedIdle && sessionIdle ? {
+              interruption: { reason: 'worker_restart', interruptedTurnId: turnId,
+                hadToolExecution: null, recoverable: false },
+            } : {}),
             content: pauseInteractiveQueue
               ? '上一回合因宿主机重启或中断未返回结果，后续队列已暂停等待恢复或跳过。'
               : '上一回合因宿主机重启或中断未返回结果，已自动清理。',
@@ -1042,7 +1049,8 @@ async function recoverHostQueues(store, hostId, {
               sessionMessages = await store.listMessages(session.sessionId, 500);
             }
             const failedReceipt = sessionMessages.find(
-              (m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === item.retryOfTurnId,
+              (m) => m?.turnId === item.retryOfTurnId
+                && ((m.role === 'system' && m.status === 'failed') || isRestartReplayReceipt(m)),
             ) || null;
             if (failedReceipt) {
               await settleSessionQueue(store, session.sessionId, [item.retryOfTurnId], hostId, {
