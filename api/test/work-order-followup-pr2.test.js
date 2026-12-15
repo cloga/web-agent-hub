@@ -74,10 +74,52 @@ function makeDispatchRecorder(store, sent = []) {
       const ok = await opts.beforeSend();
       if (ok === false) return { delivered: false, reason: 'before_send_aborted' };
     }
+    if (opts.authorizeTransport && !await opts.authorizeTransport()) return { delivered: false, reason: 'already_delivered' };
     sent.push({ hostId, envelope, pending });
     return { delivered: true, pending };
   };
 }
+
+test('a concurrent merge reservation fences the whole prepared batch, including a non-first item', async (t) => {
+  for (const phase of ['context', 'transport']) await t.test(phase, async () => {
+    const { store, sm, orders } = await seedMultiOrderFixture(2);
+    const nowMs = Date.now();
+    const precondition = { kind: 'pr_merged', repo: 'cloga/web-agent-hub', prNumber: 145 };
+    for (const order of orders) await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      wakeOnTerminal: true, ownerMemberId: 'owner', ownerSuperMasterSessionId: sm.sessionId,
+      nextGoal: 'Check deployment', precondition: order === orders[0] ? { kind: 'verified' } : precondition,
+      nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+    });
+    const reserve = () => store.mutateWorkOrder(sm.sessionId, orders[1].workOrderId, () => ({ patch: {
+      verificationStrategy: 'hub_unified_premerge',
+      mergeState: { ...precondition, status: 'merging' },
+    } }));
+    const sent = [];
+    const dispatch = makeDispatchRecorder(store, sent);
+    const flush = async () => flushCoalescedFollowupBatches({
+      store, orders: await Promise.all(orders.map(o => store.getWorkOrder(sm.sessionId, o.workOrderId))), nowMs,
+      authorizeRunner: async () => true,
+      buildRunnerContext: async (_runner, { prepareCheckpoint }) => {
+        if (prepareCheckpoint && phase === 'context') await reserve();
+        return { member: { memberId: 'owner', role: 'owner' }, policy: {} };
+      },
+      dispatch: (s, host, envelope, opts) => dispatch(s, host, envelope, {
+        ...opts,
+        beforeSend: async () => {
+          const ok = await opts.beforeSend();
+          if (phase === 'transport') await reserve();
+          return ok;
+        },
+      }),
+    });
+    await flush();
+    assert.equal(sent.length, 0);
+    await flush();
+    assert.equal(sent.length, 1, 'the unaffected item remains eligible');
+    assert.doesNotMatch(sent[0].envelope.payload.prompt, /wo_batch_2/);
+    assert.equal((await store.getWorkOrder(sm.sessionId, orders[1].workOrderId)).followupHook.wakeAttempts, 0);
+  });
+});
 
 test('PR2-AC2 synthetic clock: 6 concurrent same-domain work orders coalesce into ONE wake after fixed 60s window (starvation-free), while cross-repo stays isolated', async () => {
   const { store, sm, orders } = await seedMultiOrderFixture(6);

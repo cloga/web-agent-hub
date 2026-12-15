@@ -21,6 +21,8 @@ Use `get_task_status` with the original work-order ID to inspect `mergeState.rec
 
 Only a non-draft merged PR matching the repository, PR number, reviewed head and dispatch window, with a full merge commit SHA, can settle the read-back. The Hub rechecks access, delivery generation, CI, review and applicable head-bound approval. As in [Symphony's reconciliation loop](https://github.com/openai/symphony/blob/main/SPEC.md#85-active-run-reconciliation) and [Argo's inconclusive analysis](https://argo-rollouts.readthedocs.io/en/latest/features/analysis/#inconclusive-runs), a failed read is not evidence of execution failure. Confirmation records `merged` and retains the declared probe track; deployment, host rollout and live acceptance still require separate evidence.
 
+Following [AWS's idempotent request guidance](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/), retries of one review share a request ID; a new review of the same head is a different intent. Older IDs require the matching isolated review recorded before dispatch. Both callback and read-back paths recheck the current owner. A follow-up packet prepared before a merge reservation must be rechecked before delivery, not sent from a stale snapshot.
+
 ## Declare the track at PR delivery
 
 Add `"live_e2e": { "track": "protocol_live" }` to the `pr_ready` JSON object, alongside `prNumber` and `headSha`. Choose the observation that can actually establish the feature works:

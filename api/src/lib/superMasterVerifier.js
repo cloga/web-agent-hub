@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { canMemberAccessAgentNode, findMemberById } = require('./auth');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
 const { sanitizeId, buildEnvelope, EVENT_TYPES, sessionGroup, hostGroup } = require('./protocol');
@@ -10,8 +11,9 @@ const {
   escapeXmlText,
 } = require('./superMaster');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
-const { LEAD_TRIAGE, MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, planLeadTriage, leadTriageFailureKey } = require('./leadTriage');
-const { buildDecisionBrief } = require('./workOrderInbox');
+const { LEAD_TRIAGE, MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, planLeadTriage, leadTriageFailureKey,
+  canAccessLeadTriage, resolveLeadTriageParent } = require('./leadTriage');
+const { buildDecisionBrief, hasPendingMergeReceipt } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const {
   VERIFICATION_STRATEGIES,
@@ -101,6 +103,8 @@ function verifiedPremergePr(workOrder) {
   if (!precheck?.passed || precheck.inFlight
     || precheck.deliveryKey !== `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`
     || !samePrBinding(candidate, precheck.prReady) || !samePrBinding(candidate, precheck.githubVerification)
+    || candidate.riskTier !== precheck.prReady.riskTier
+    || candidate.requiresHumanApproval !== Boolean(precheck.prReady.requiresHumanApproval)
     || candidate.live_e2e === null || candidate.live_e2e?.track !== precheck.prReady.live_e2e?.track
     || (candidate.live_e2e?.track === 'exempt' && precheck.githubVerification.docsTestsOnly !== true)
     || !hasPassingGitHubChecks(precheck.githubVerification)) return null;
@@ -1067,31 +1071,46 @@ function mergeRequestId(order, pr) {
 }
 
 function hasCurrentMergeBinding(order) {
+  if (!hasPendingMergeReceipt(order)) return false;
   const merge = order.mergeState;
   const pr = verifiedPremergePr(order);
   if (!samePrBinding(merge, pr) || merge.prUrl !== pr.prUrl || merge.riskTier !== pr.riskTier
     || !merge.hostId || merge.reviewerVerified !== true || merge.reviewedHeadSha !== pr.headSha
     || normalizeFullSha(order.headSha) !== pr.headSha || !order.verificationRunId
     || (order.verificationDeliveryKey && order.verificationDeliveryKey !== order.verificationPrecheck.deliveryKey)
-    || (order.verificationStatus !== 'verified' && !(order.verificationStatus === 'escalated'
-      && order.escalationMeta?.blockerCategory === 'l3_human_approval' && merge.approvedHeadSha))
-    || order.status !== 'completed' || order.stoppedAt || order.supersededBy || order.supersededByWorkOrderId
-    || order.archivedAt || order.cancelledAt || order.revokedAt || order.humanResolvedAt || order.continuationReservation
-    || order.pendingHumanApproval || order.pendingApproval || order.verificationReworkPending
+    || order.supersededByWorkOrderId || order.archivedAt || order.cancelledAt || order.revokedAt
+    || order.continuationReservation || order.verificationReworkPending
     || order.appends?.some((append) => ['running', 'queued', 'retrying'].includes(append.status))) return false;
-  const needsApproval = pr.requiresHumanApproval || pr.riskTier === 'L3' || merge.approvedHeadSha;
+  const needsApproval = pr.requiresHumanApproval || pr.riskTier === 'L3' || merge.approvedHeadSha || order.verificationStatus === 'escalated';
   if (needsApproval && (merge.approvedHeadSha !== pr.headSha || order.approvedHeadSha !== pr.headSha
     || !(Date.parse(order.humanApprovedAt) <= Date.parse(merge.dispatchedAt)))) return false;
   const review = order.verificationHistory?.at(-1);
   if (review?.isolatedVerifier !== true || review.verdict !== 'verified' || review.stage1ShortCircuit === true
-    || review.reviewedSha !== pr.headSha || (review.verificationRunId && review.verificationRunId !== order.verificationRunId)) return false;
+    || review.reviewedSha !== pr.headSha || review.verificationRunId !== order.verificationRunId
+    || !(Date.parse(review.at) <= Date.parse(merge.dispatchedAt))) return false;
   if (merge.verificationRunId || merge.deliveryKey) {
     return merge.verificationRunId === order.verificationRunId && merge.deliveryKey === order.verificationPrecheck.deliveryKey
       && merge.requestId === mergeRequestId(order, pr);
   }
-  // Older dispatches did not freeze the run on mergeState. Require its contemporaneous isolated verdict.
-  return merge.requestId === sanitizeId(`merge_${order.workOrderId}_${pr.headSha.slice(0, 12)}`)
-    && review.verificationRunId === order.verificationRunId && Date.parse(review.at) <= Date.parse(merge.dispatchedAt);
+  // Older dispatches used a shorter identity. Require the same contemporaneous verdict above.
+  return merge.requestId === sanitizeId(`merge_${order.workOrderId}_${pr.headSha.slice(0, 12)}`);
+}
+
+async function authorizedMergeOwner(store, order) {
+  if (!hasCurrentMergeBinding(order)) return null;
+  const [parent, room, nodes] = await Promise.all([
+    resolveLeadTriageParent(store, order), store.getSession(order.roomId), store.listAgentNodes(),
+  ]);
+  const member = parent && findMemberById(parent.memberId);
+  if (!member || !room || (room.kind === 'room' && room.archivedAt)
+    || (order.createdBy?.memberId && member.memberId !== order.createdBy.memberId)) return null;
+  const repo = typeof room.projectRepo === 'string' ? room.projectRepo : room.projectRepo?.repo;
+  if ((room.kind === 'room' || room.projectRepo) && normalizeRepo(repo) !== order.mergeState.repo) return null;
+  const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  const hostId = order.mergeState.hostId;
+  if (nodeMap.get(hostId)?.enabled === false || !canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId))
+    || !await canAccessLeadTriage(store, member, parent, order, nodeMap)) return null;
+  return parent;
 }
 
 function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
@@ -1300,57 +1319,52 @@ async function notifyMergeResult(order, send) {
   }
 }
 
+function matchesMergeReceipt(order, body, nowIso) {
+  const merge = order.mergeState;
+  const binding = {
+    roomId: order.roomId, workOrderId: order.workOrderId, hostId: merge.hostId, prNumber: merge.prNumber,
+    verificationRunId: order.verificationRunId, deliveryKey: order.verificationPrecheck.deliveryKey,
+  };
+  if (Object.entries(binding).some(([key, value]) => Object.hasOwn(body, key) && body[key] !== value)
+    || (Object.hasOwn(body, 'repo') && normalizeRepo(body.repo) !== merge.repo)
+    || (Object.hasOwn(body, 'prUrl') && String(body.prUrl).toLowerCase() !== merge.prUrl.toLowerCase())) return false;
+  if (body.merged === true && (body.ok !== true || body.code || body.error || body.isDraft || body.draft
+    || (Object.hasOwn(body, 'headSha') && normalizeFullSha(body.headSha) !== merge.headSha))) return false;
+  const verifiedAt = Object.hasOwn(body, 'verifiedAt') ? body.verifiedAt : nowIso;
+  const mergedAt = Object.hasOwn(body, 'mergedAt') ? body.mergedAt : verifiedAt;
+  return typeof verifiedAt === 'string' && typeof mergedAt === 'string'
+    && Date.parse(merge.dispatchedAt) <= Date.parse(mergedAt) && Date.parse(mergedAt) <= Date.parse(verifiedAt)
+    && Date.parse(verifiedAt) <= Date.parse(nowIso);
+}
+
 async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, body = {}, send, nowIso = new Date().toISOString() }) {
   const requestId = sanitizeId(body.requestId || '');
   const expectedHeadSha = normalizeFullSha(body.expectedHeadSha || body.headSha || '');
   const mergeCommitSha = normalizeFullSha(body.mergeCommitSha || '');
-  if (!requestId || !expectedHeadSha) {
+  if (!requestId || requestId !== body.requestId || !expectedHeadSha) {
     return { ok: false, status: 400, code: 'INVALID_MERGE_RESULT', error: 'Missing requestId or full 40-character headSha.' };
   }
-  const updated = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
+  const updated = await store.mutateWorkOrder(roomId, workOrderId, async (latest) => {
     const ms = latest.mergeState;
-    if (!ms || ms.requestId !== requestId) {
+    if (!ms || ms.requestId !== requestId || ms.headSha !== expectedHeadSha) {
       return { abort: true, result: { ok: false, status: 409, code: 'STALE_MERGE_REQUEST', error: 'Merge requestId does not match the active merge state.' } };
     }
-    if (hostId && ms.hostId && ms.hostId !== hostId) {
+    if (!hostId || ms.hostId !== hostId) {
       return { abort: true, result: { ok: false, status: 403, code: 'MERGE_HOST_MISMATCH', error: 'Merge result came from an unexpected host.' } };
     }
-    if (ms.status === 'merged' && normalizeFullSha(ms.headSha) === expectedHeadSha) {
+    if (ms.status === 'merged') {
       return { abort: true, result: { ok: true, deduplicated: true } };
     }
-    if (ms.status === 'merged' || ms.status === 'stale_head'
-      || (ms.verificationRunId && ms.verificationRunId !== latest.verificationRunId)) {
-      return { abort: true, result: { ok: false, status: 409, code: 'STALE_MERGE_REQUEST', error: 'Merge request is no longer current.' } };
+    if (!await authorizedMergeOwner(store, latest)) {
+      return { abort: true, result: { ok: false, status: 409, code: 'STALE_MERGE_REQUEST', error: 'Merge delivery binding or access changed.' } };
     }
-    const currentHeadSha = normalizeFullSha(latest.headSha || ms.headSha || '');
-    if (currentHeadSha !== expectedHeadSha || normalizeFullSha(ms.headSha) !== expectedHeadSha) {
+    if (!matchesMergeReceipt(latest, body, nowIso)) {
+      return { abort: true, result: { ok: false, status: 409, code: 'MERGE_RECEIPT_MISMATCH', error: 'Merge receipt contradicts the dispatch.' } };
+    }
+    if (body.ok === true && body.merged === true && mergeCommitSha && !/^0+$/.test(mergeCommitSha)) {
+      const verifiedAt = body.verifiedAt || nowIso;
       return {
-        patch: {
-          verificationStatus: 'pending_verification',
-          acceptedDelivery: null,
-          humanApprovedAt: '',
-          approvedHeadSha: '',
-          mergeState: {
-            ...ms,
-            status: 'stale_head',
-            reviewerVerified: false,
-            reviewedHeadSha: '',
-            leaseUntil: '',
-            failedAt: nowIso,
-            code: 'STALE_HEAD',
-            error: 'PR head SHA changed before merge confirmation; prior verdict and L3 approval invalidated.',
-          },
-        },
-        result: { ok: false, status: 409, code: 'STALE_HEAD', error: 'PR head SHA changed.' },
-      };
-    }
-    if ((ms.deliveryKey || ms.reconciliation) && !hasCurrentMergeBinding(latest)) {
-      return { abort: true, result: { ok: false, status: 409, code: 'STALE_MERGE_REQUEST', error: 'Merge delivery binding changed.' } };
-    }
-    if (body.ok === true && body.merged === true && mergeCommitSha && normalizeFullSha(body.headSha || expectedHeadSha) === expectedHeadSha) {
-      const verifiedAt = body.verifiedAt && Number.isFinite(Date.parse(body.verifiedAt)) ? body.verifiedAt : nowIso;
-      return {
-        patch: confirmedMergePatch(latest, { mergeCommitSha, mergedAt: verifiedAt, verifiedAt, source: 'host_callback' }),
+        patch: confirmedMergePatch(latest, { mergeCommitSha, mergedAt: body.mergedAt || verifiedAt, verifiedAt, source: 'host_callback' }),
         result: { ok: true, merged: true },
       };
     }
@@ -1384,7 +1398,7 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
     return { ok: false, status: 404, code: 'NOT_FOUND', error: 'Work order not found.' };
   }
   if (updated.result?.status >= 400) {
-    return { ...updated.result, workOrder: updated.workOrder };
+    return updated.result;
   }
   if (!updated.result?.deduplicated) await notifyMergeResult(updated.workOrder, send);
   return { ok: true, status: 200, ...(updated.result || {}), workOrder: updated.workOrder };
@@ -1397,6 +1411,6 @@ module.exports = {
   resolveIncrementalReviewBaseline, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,
   selectMergeHost, planHostPrMerge, dispatchHostPrMerge, recordHostPrMergeResult,
-  hasCurrentMergeBinding, confirmedMergePatch, notifyMergeResult,
+  authorizedMergeOwner, confirmedMergePatch, notifyMergeResult,
   resetHumanDecisionState, archiveVerifierSession, inspectVerifierExit,
 };

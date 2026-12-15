@@ -809,6 +809,39 @@ async function recordFollowupWakeDelivery(store, session, trigger, turnId, paylo
   await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', { registerQueueActive: true, nativeWakeOutboxId });
 }
 
+// Only the pre-transport veto may unwind a wake. The runner lease also fences pending-turn polling.
+async function withdrawUnsentWake(store, runner, turnId, messageId, claims) {
+  const { sessionId, hostId } = runner;
+  const pending = await store.getPendingTurn(hostId, turnId);
+  if (!pending || pending.sessionId !== sessionId || pending.envelope?.payload?.sourceMessageId !== messageId) return false;
+  const { result } = await store.mutateSession(sessionId, (latest) => {
+    const lease = latest.superMasterLease;
+    const active = latest.superMasterActiveTurns?.[turnId];
+    if (!lease || lease.token !== runner.superMasterLease?.token || lease.expiresAt <= Date.now()
+      || active?.sourceMessageId !== messageId || active.deliveredAt || latest.queueActiveTurns?.[turnId]?.deliveredAt
+      || latest.superMasterCompletedTurns?.[turnId]) return { abort: true };
+    const { [turnId]: queued, ...queueActiveTurns } = latest.queueActiveTurns || {};
+    const { [turnId]: removed, ...superMasterActiveTurns } = latest.superMasterActiveTurns;
+    return { patch: { queueActiveTurns, superMasterActiveTurns }, result: { outboxId: queued?.nativeWakeOutboxId } };
+  });
+  if (!result) return false;
+  const removed = await store.ackPendingTurn(hostId, turnId, { expectedDigest: require('./store').pendingTurnDigest(pending) });
+  if (!removed) {
+    console.warn('[followup] Pending wake changed during withdrawal; retaining the existing attempt.', turnId);
+    return false;
+  }
+  if (result.outboxId) await store.deleteQueueOutbox(sessionId, result.outboxId);
+  for (const claim of claims) {
+    await store.mutateWorkOrder(claim.roomId, claim.workOrderId, (order) => {
+      const hook = order.followupHook;
+      if (hook?.status !== FOLLOWUP_STATUSES.ENQUEUED || hook.wakeTurnId !== turnId || hook.wakeMessageId !== messageId
+        || hook.followupId !== claim.followupHook.followupId || hook.successorReservation) return { abort: true };
+      return { patch: { followupHook: { ...claim.followupHook, wakeLeaseUntil: 0 } } };
+    });
+  }
+  return true;
+}
+
 async function authorizeFollowupReplay(store, session, member, nodeMap, source, wakeTurnId) {
   return source?.hidden === true && authorizeFollowupWake(store, session, member, nodeMap, source, wakeTurnId);
 }
@@ -821,7 +854,7 @@ async function authorizeFollowupWake(store, session, member, nodeMap, source, wa
     if (!followupId || hook?.followupId !== followupId || hook.status !== FOLLOWUP_STATUSES.ENQUEUED
       || hook.wakeTurnId !== wakeTurnId || hook.wakeMessageId !== source.messageId
       || hook.wakeSessionId !== session.sessionId || hook.wakeHostId !== session.hostId
-      || isOrderStoppedOrSuperseded(order) || shouldDeferFollowup(order, Date.now())) return false;
+      || !isCurrentFollowupClaim(order, hook, Date.now())) return false;
     const owner = await resolveFollowupOwnerSession(store, order);
     if (owner?.sessionId !== session.sessionId || owner.hostId !== session.hostId
       || !await canAccessLeadTriage(store, member, session, order, nodeMap)) return false;
@@ -833,6 +866,36 @@ function matchesFollowupWake(current, expected) {
   return current && current.followupId === expected.followupId && current.status === expected.status
     && current.wakeTurnId === expected.wakeTurnId && current.wakeMessageId === expected.wakeMessageId
     && current.wakeSessionId === expected.wakeSessionId && current.wakeHostId === expected.wakeHostId;
+}
+
+function claimFollowupWake(order, expected, nowMs, leaseUntil) {
+  const hook = order.followupHook;
+  if (!matchesFollowupWake(hook, expected) || hook.status !== FOLLOWUP_STATUSES.WAKE_PENDING
+    || hook.wakeEventKey !== expected.wakeEventKey || isOrderStoppedOrSuperseded(order) || shouldDeferFollowup(order, nowMs)
+    || Number(hook.wakeLeaseUntil || 0) > nowMs || Number(hook.fallbackBackoffUntil || 0) > nowMs
+    || Number(hook.wakeAttempts || 0) >= Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS)) return { abort: true };
+  const next = { ...hook, wakeLeaseUntil: leaseUntil };
+  // A wake may have been queued before the merge command was reserved. Never reuse its polling packet.
+  if (hook.precondition?.kind === 'pr_merged' && !hook.preconditionSatisfied) {
+    const observed = evaluateAuthoritativeTrigger(order, hook, nowMs);
+    const receipt = observed?.prMergedEvidence;
+    if (receipt) {
+      next.preconditionSatisfied = true;
+      next.prMergedEvidence = receipt;
+      next.wakeTrigger = observed.trigger;
+      next.wakeEventKey = `pr_merged:${receipt.repo}#${receipt.prNumber}:${receipt.mergeCommitSha}`;
+      next.wakeReason = '';
+    }
+  }
+  return { patch: { followupHook: next }, result: true };
+}
+
+function isCurrentFollowupClaim(order, expected, nowMs) {
+  const hook = order?.followupHook;
+  if (!matchesFollowupWake(hook, expected) || hook.wakeLeaseUntil !== expected.wakeLeaseUntil
+    || hook.wakeEventKey !== expected.wakeEventKey || isOrderStoppedOrSuperseded(order) || shouldDeferFollowup(order, nowMs)) return false;
+  return hook.precondition?.kind !== 'pr_merged' || hook.preconditionSatisfied
+    || !evaluateAuthoritativeTrigger(order, hook, nowMs)?.prMergedEvidence;
 }
 
 async function withFollowupWakeDelivery(store, order, nowMs, action) {
@@ -883,7 +946,7 @@ async function wakeWorkOrderFollowup({
   const workOrderId = order?.workOrderId;
   if (!roomId || !workOrderId) return order;
   const latest = await store.getWorkOrder(roomId, workOrderId);
-  const hook = latest?.followupHook;
+  let hook = latest?.followupHook;
   if (!hook || hook.status !== FOLLOWUP_STATUSES.WAKE_PENDING) return latest;
   if (isOrderStoppedOrSuperseded(latest)) {
     return (await cancelWorkOrderFollowup(store, roomId, workOrderId, { reason: 'work_order_stopped_or_superseded' })).workOrder;
@@ -913,21 +976,10 @@ async function wakeWorkOrderFollowup({
   const leaseStartedAt = Date.now();
   const leaseUntil = nowMs + FOLLOWUP_LEASE_MS;
   const nextAttempt = Number(hook.wakeAttempts || 0) + 1;
-  const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
-    const curHook = current.followupHook;
-    if (!curHook || curHook.status !== FOLLOWUP_STATUSES.WAKE_PENDING
-      || isOrderStoppedOrSuperseded(current) || shouldDeferFollowup(current, nowMs)
-      || Number(curHook.wakeLeaseUntil || 0) > nowMs
-      || Number(curHook.fallbackBackoffUntil || 0) > nowMs
-      || Number(curHook.wakeAttempts || 0) >= maxAttempts) {
-      return { abort: true };
-    }
-    return {
-      patch: { followupHook: { ...curHook, wakeLeaseUntil: leaseUntil } },
-      result: true,
-    };
-  });
+  const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) =>
+    claimFollowupWake(current, hook, nowMs, leaseUntil));
   if (!claimed.result) return claimed.workOrder;
+  hook = claimed.workOrder.followupHook;
 
   const hash = createHash('sha256')
     .update(`${roomId}:${workOrderId}:${hook.followupId}:${hook.wakeEventKey}:${nextAttempt}`)
@@ -941,7 +993,7 @@ async function wakeWorkOrderFollowup({
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
     const effectiveNowMs = nowMs + Math.max(0, Date.now() - leaseStartedAt);
-    if (!ownsLease(current) || isOrderStoppedOrSuperseded(current) || shouldDeferFollowup(current, effectiveNowMs)
+    if (!isCurrentFollowupClaim(current, hook, effectiveNowMs)
       || (Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     const resolved = await resolveFollowupOwnerSession(store, current);
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId && !hasUserRecovery(resolved)
@@ -949,7 +1001,7 @@ async function wakeWorkOrderFollowup({
   };
 
   const recordEnqueued = (nowIso) => store.mutateWorkOrder(roomId, workOrderId, (current) => {
-    if (!ownsLease(current)) return { abort: true };
+    if (!isCurrentFollowupClaim(current, hook, nowMs)) return { abort: true };
     const cur = current.followupHook;
     const next = {
       ...cur,
@@ -1080,6 +1132,12 @@ async function wakeWorkOrderFollowup({
         saved = await activate(trigger, envelope.payload, wakePrompt);
         return Boolean(saved?.result);
       },
+      ...(hook.precondition?.kind === 'pr_merged' ? { authorizeTransport: async () => {
+        const latest = await store.getWorkOrder(roomId, workOrderId);
+        if (isCurrentFollowupClaim(latest, saved.workOrder.followupHook, nowMs)) return true;
+        if (await withdrawUnsentWake(store, runner, turnId, messageId, [claimed.workOrder])) saved = null;
+        return false;
+      } } : {}),
     });
     if (!saved && delivery?.reason !== 'already_delivered' && await store.getPendingTurn(parent.hostId, turnId)) {
       saved = await activate(trigger, envelope.payload, wakePrompt);
@@ -1276,6 +1334,7 @@ module.exports = {
   TERMINAL_FOLLOWUP_STATUSES,
   FOLLOWUP_MESSAGE_KIND,
   recordFollowupWakeDelivery,
+  withdrawUnsentWake,
   authorizeFollowupReplay,
   authorizeFollowupWake,
   withFollowupWakeDelivery,
@@ -1290,6 +1349,8 @@ module.exports = {
   isOrderStoppedOrSuperseded,
   shouldDeferToLeadTriage,
   shouldDeferFollowup,
+  claimFollowupWake,
+  isCurrentFollowupClaim,
   evaluateAuthoritativeTrigger,
   buildInitialFollowupHook,
   registerWorkOrderFollowup,

@@ -1,12 +1,9 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('node:util');
-const { canMemberAccessAgentNode, findMemberById } = require('./auth');
-const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
-const { canAccessLeadTriage, resolveLeadTriageParent } = require('./leadTriage');
 const { roomSweepSignal } = require('./roomSweepDeadline');
-const { hasCurrentMergeBinding, confirmedMergePatch, notifyMergeResult } = require('./superMasterVerifier');
+const { authorizedMergeOwner, confirmedMergePatch, notifyMergeResult } = require('./superMasterVerifier');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 
 const MAX_READS = 3;
@@ -21,35 +18,19 @@ function due(order, nowMs) {
   return !merge.reconciliation || Date.parse(merge.reconciliation.nextCheckAt) <= nowMs;
 }
 
-async function authorizedOwner(store, order) {
-  const [parent, room, nodes] = await Promise.all([
-    resolveLeadTriageParent(store, order), store.getSession(order.roomId), store.listAgentNodes(),
-  ]);
-  const member = parent && findMemberById(parent.memberId);
-  if (!member || !room || (room.kind === 'room' && room.archivedAt)
-    || (order.createdBy?.memberId && member.memberId !== order.createdBy.memberId)) return null;
-  const repo = typeof room.projectRepo === 'string' ? room.projectRepo : room.projectRepo?.repo;
-  if ((room.kind === 'room' || room.projectRepo) && normalizeRepo(repo) !== order.mergeState.repo) return null;
-  const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
-  const hostId = order.mergeState.hostId;
-  if (nodeMap.get(hostId)?.enabled === false || !canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId))
-    || !await canAccessLeadTriage(store, member, parent, order, nodeMap)) return null;
-  return parent;
-}
-
 function exhausted(check, at) {
   return { ...check, exhaustedAt: at, nextCheckAt: '', nextAction: 'inspect_merge_evidence' };
 }
 
 async function reconcileMergeReceipt({ store, order, nowMs, send }) {
-  if (!due(order, nowMs) || !hasCurrentMergeBinding(order)) return order;
+  if (!due(order, nowMs)) return order;
   const { roomId, workOrderId } = order;
   const at = new Date(nowMs).toISOString();
   // Reserve the read before leaving storage. A cold worker inherits the same deadline and attempt count.
   const claim = await store.mutateWorkOrder(roomId, workOrderId, async (latest) => {
     const merge = latest.mergeState;
-    if (!isDeepStrictEqual(merge, order.mergeState) || !due(latest, nowMs) || !hasCurrentMergeBinding(latest)) return { abort: true };
-    const parent = await authorizedOwner(store, latest);
+    if (!isDeepStrictEqual(merge, order.mergeState) || !due(latest, nowMs)) return { abort: true };
+    const parent = await authorizedMergeOwner(store, latest);
     if (!parent) return { abort: true };
     const prior = merge.reconciliation;
     if (prior && (prior.attempts >= MAX_READS || nowMs >= Date.parse(prior.deadlineAt))) {
@@ -77,9 +58,8 @@ async function reconcileMergeReceipt({ store, order, nowMs, send }) {
   roomSweepSignal()?.throwIfAborted();
   const saved = await store.mutateWorkOrder(roomId, workOrderId, async (latest) => {
     // A host callback, a replacement claim or a changed delivery always beats this observation.
-    if (!isDeepStrictEqual(latest.mergeState, merge) || !hasPendingMergeReceipt(latest)
-      || !hasCurrentMergeBinding(latest)) return { abort: true };
-    const parent = await authorizedOwner(store, latest);
+    if (!isDeepStrictEqual(latest.mergeState, merge)) return { abort: true };
+    const parent = await authorizedMergeOwner(store, latest);
     if (!parent || parent.sessionId !== check.ownerSessionId || parent.memberId !== claim.result.memberId) return { abort: true };
     if (receipt.mergeCommitSha) {
       return {
