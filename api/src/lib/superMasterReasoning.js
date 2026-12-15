@@ -46,6 +46,22 @@ function normalizeConcreteEffort(raw) {
   return CONCRETE_REASONING_EFFORTS.includes(val) ? val : '';
 }
 
+const PRESERVE_GATES_ZH = /^(?:保持|保留|维持|沿用|遵守|通过|不(?:得|要)?(?:降低|放宽|弱化|绕过|跳过))\s*(?:现有|既有|原有|所有|全部)?\s*(?:安全|质量|审批|交付|合并|验收|本地|CI)?\s*(?:门禁|护栏)(?:\s*不变|\s*不降级)?$/i;
+const PRESERVE_GATES_EN = /^(?:keep|retain|preserve|maintain|respect|do not (?:weaken|bypass|skip))\s+(?:(?:all|the|existing|current|security|quality|CI|approval|merge)\s+){0,5}(?:gates?|guardrails?)(?:\s+(?:unchanged|intact))?$/i;
+const NO_ROLLOUT = /^(?:(?:no|do not)\s+(?:deployment|deploy|release)|(?:无需|禁止|不得)(?:生产部署|发布|上线))$/i;
+
+// Match complete reminders, never substrings in requirements such as "allow merging without passing gates".
+function taskScope(text) {
+  return text
+    .replace(/^[ \t]*(?:[-*][ \t]+)?`?node[ \t]+scripts[\\/]verify-repo-guardrails\.mjs`?[ \t]*$/gim, ' ')
+    .replace(/^[ \t#*-]*(?:交付|验收|合并)门禁[ \t]*[:：]/gim, ' ')
+    .replace(/(\b(?:ci|checks?|api-unit)\b[ `,，:：]+)adapters-guardrails\b/gi, '$1')
+    .replace(/[^.。!?！？,，;；:：\r\n]+/g, (part) => {
+      const clause = part.trim().replace(/^[-*]\s+/, '').replace(/\s+/g, ' ');
+      return PRESERVE_GATES_ZH.test(clause) || PRESERVE_GATES_EN.test(clause) || NO_ROLLOUT.test(clause) ? ' ' : part;
+    });
+}
+
 function normalizeSuperMasterEffort(raw) {
   const val = String(raw || '').trim().toLowerCase();
   return SUPER_MASTER_REASONING_EFFORTS.includes(val) ? val : '';
@@ -68,7 +84,7 @@ function minReasoningEffort(a, b) {
 }
 
 function classifySuperMasterTurnEffort(input = {}) {
-  const text = String(input.prompt || '').trim();
+  const text = taskScope(String(input.prompt || '')).trim();
   const attachments = Array.isArray(input.attachments) ? input.attachments : [];
   const historyCount = Math.max(0, Number(input.historyCount) || 0);
   const recentMessages = Array.isArray(input.recentMessages) ? input.recentMessages : [];
@@ -163,6 +179,7 @@ function resolveSuperMasterTurnReasoning({
 function hasHighRiskWorkOrderSignals(text, context = {}) {
   if (Number(context.boundedPivotCount || 0) > 0) return true;
   if (context.isContinuation === true || context.isRework === true) return true;
+  if (context.taskType === 'refactor' || context.riskTier === 'L3') return true;
   if (XHIGH_SECURITY_RE.test(text) || XHIGH_DEPLOY_RE.test(text) || XHIGH_ARCH_RE.test(text)) return true;
   return false;
 }
@@ -206,13 +223,15 @@ function isL1DocsOrTestsOnly(combinedText, context = {}) {
 function resolveDerivedRoleReasoningEffort(role, context = {}) {
   const normalizedRole = String(role || '').trim().toLowerCase();
   const requested = normalizeConcreteEffort(context.requestedEffort);
-  const combinedText = [
+  const taskText = [
     context.title || '',
     context.prompt || '',
     context.question || '',
     context.purpose || '',
     ...(Array.isArray(context.acceptanceCriteria) ? context.acceptanceCriteria : []),
   ].filter(Boolean).join('\n');
+  const combinedText = normalizedRole === 'dispatch_task' || normalizedRole === 'verifier'
+    ? taskScope(taskText) : taskText;
 
   if (normalizedRole === 'dispatch_task') {
     const taskType = String(context.taskType || 'implementation').trim().toLowerCase();

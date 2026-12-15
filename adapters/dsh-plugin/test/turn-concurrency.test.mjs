@@ -266,14 +266,18 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
       sdkLoader: async () => ({ CopilotClient: class {
         async start() {}
         async stop() {}
-        async createSession({ hooks, tools, systemMessage }) {
+        async resumeSession(sessionId, options) {
+          assert.equal(sessionId, 'native');
+          return this.createSession({ ...options, resumed: true });
+        }
+        async createSession({ hooks, tools, systemMessage, resumed = false }) {
           return {
             sessionId: 'native',
             on(listener) { this.emit = listener; return () => {}; },
             send: () => assert.fail('Budget must not send a second prompt'),
             abort: () => assert.fail('Budget must not abort the current prompt'),
             sendAndWait: ({ prompt }) => new Promise((resolve) => started({
-              prompt, instructions: systemMessage.content,
+              prompt, resumed, instructions: systemMessage?.content,
               tool: (name) => tools.find((tool) => tool.name === name).handler,
               deny: (name, args) => hooks.onPreToolUse({ toolName: name, toolArgs: args })?.permissionDecisionReason,
               boundary: (name = 'view', args = {}, code) => code
@@ -330,6 +334,7 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
       pending.add(message.id);
       idle = new Promise((resolve) => started({
         prompt: content[0].text, instructions: content[0].text,
+        hasTool: (name) => registry.has(name),
         tool: (name) => registry.get(name).execute,
         deny: (name, args) => [...guards].map((guard) => guard({ name, agent, arguments: args })).find(Boolean),
         async boundary(name = 'view', args = {}, code) {
@@ -377,6 +382,54 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: a structured PR candidate is scoped to this executor turn, including on resume`, async (t) => {
+    const turns = [];
+    t.after(() => turns.forEach((turn) => turn.finish()));
+    const h = harness(t, adapterType, {
+      runner: interactiveRunner(adapterType, (turn) => turns.push(turn)),
+      runTurnPreflightImpl: async () => ({ ok: true, githubTaskContext: null }),
+    });
+    const payload = {
+      workOrderId: 'wo', workOrderRoomId: 'sm', verificationStrategy: 'hub_unified_premerge',
+      projectRepo: { repo: 'sample/repo' }, taskType: 'implementation', executionMode: 'autopilot',
+      ...(adapterType === 'dsh' ? { dshSessionId: 'native' } : {}),
+      member: { role: 'owner', workspaceKey: 'family' }, reportFailureToHub: true,
+    };
+    const args = { prNumber: 12, headSha: 'c'.repeat(40), riskTier: 'L3', passedChecks: ['api-unit'] };
+    const first = h.start('primary', '', payload);
+    await until(() => turns.length === 1);
+    const submit = turns[0].tool('submit_pr_ready');
+    if (adapterType === 'dsh') assert.equal(JSON.parse(await submit(args)).code, 'TURN_INACTIVE');
+    turns[0].admit?.();
+    assert.equal(JSON.parse(await submit({ ...args, repo: 'wrong/repo' })).ok, false);
+    assert.equal(JSON.parse(await submit({ ...args, headSha: 'abc' })).ok, false);
+    assert.equal(JSON.parse(await submit(args)).staged, true);
+    assert.equal(JSON.parse(await submit(args)).staged, true);
+    assert.equal(h.requests.filter(({ url }) => url.endsWith('/messages')).length, 0);
+    if (adapterType === 'dsh') {
+      turns[0].finish(false);
+      assert.equal(JSON.parse(await submit({ ...args, prNumber: 88 })).code, 'TURN_INACTIVE');
+    }
+    turns[0].finish();
+    await first;
+    if (adapterType === 'dsh') assert.equal(turns[0].hasTool('submit_pr_ready'), false);
+    const next = h.start('followup', '', { ...payload, workOrderAppendId: 'append' });
+    await until(() => turns.length === 2);
+    turns[1].admit?.();
+    if (adapterType === 'copilot-cli') assert.equal(turns[1].resumed, true);
+    assert.equal(JSON.parse(await submit(args)).code, 'TURN_INACTIVE');
+    const updated = { ...args, headSha: 'd'.repeat(40) };
+    assert.equal(JSON.parse(await turns[1].tool('submit_pr_ready')(updated)).staged, true);
+    turns[1].finish();
+    await next;
+    const receipts = h.requests.filter(({ url }) => url.endsWith('/messages')).map(({ body }) => body);
+    assert.equal(receipts.length, 2);
+    assert.equal(receipts[0].deliveryEvidence.prUrl, 'https://github.com/sample/repo/pull/12');
+    assert.equal(receipts[0].deliveryEvidence.requiresHumanApproval, true);
+    assert.equal(receipts[1].deliveryEvidence.headSha, updated.headSha);
+    assert.equal(receipts[1].deliveryBinding.workOrderAppendId, 'append');
+  });
+
   test(`${adapterType}: interactive deadline preserves the in-flight write and drains B/C before background completion`, async (t) => {
     const now = Date.now();
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });

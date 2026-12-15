@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { EVENT_TYPES } = require('./protocol');
-const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply } = require('./workOrders');
+const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply, isUnifiedPremergeOrder } = require('./workOrders');
 const { classifyTrustedDeliveryState, isTrustedInFlightWaitPayload } = require('./criticAcceptance');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt } = require('./workOrderDeliveryEvidence');
 
@@ -33,6 +33,7 @@ function workOrderTurnFields(order, append) {
   return {
     workOrderId: order.workOrderId,
     workOrderRoomId: order.roomId,
+    ...(isUnifiedPremergeOrder(order) ? { verificationStrategy: order.verificationStrategy } : {}),
     ...(append?.appendId ? { workOrderAppendId: append.appendId } : {}),
     ...(projectRepo?.repo ? { projectRepo } : {}),
   };
@@ -50,7 +51,7 @@ async function bindWorkOrderTurn(store, session, hostId, envelope) {
   const node = append ? null : findBoundMainNode(order, hostId, session.sessionId, envelope.turnId);
   if (append ? !isActiveAppend(append) : (order.status !== 'running' || node?.status !== 'running' || node.stoppedAt)) return null;
   const fields = workOrderTurnFields(order, append);
-  for (const key of ['workOrderId', 'workOrderRoomId', 'workOrderAppendId']) {
+  for (const key of ['workOrderId', 'workOrderRoomId', 'workOrderAppendId', 'verificationStrategy']) {
     if (payload[key] && payload[key] !== fields[key]) return null;
   }
   if (payload.projectRepo?.repo && fields.projectRepo?.repo

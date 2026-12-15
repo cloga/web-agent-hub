@@ -15,10 +15,12 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const { signSessionToken } = require('../src/lib/auth');
 const { handleSessionQueue, recoverHostQueues, drainSessionQueue } = require('../src/functions/sessionQueue');
 const { handleSubmitTurn, submitTurnForMember, dispatchTurnStartReliably, handlePostMessage, handleAppendMessage, handleListMessages, handleStopSession } = require('../src/functions/sessions');
-const { handleCreateWorkOrder, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
+const { handleCreateWorkOrder, handleAppendWorkOrder, promoteQueuedBlockedWorkOrder, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
   reconcileAllExpiredRoomBatches } = require('../src/functions/sessions');
 const { handleSuperMasterAsk } = require('../src/functions/superMaster');
 const { createQueueService } = require('../src/lib/sessionQueue');
+const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
+const { computeDispatchKey } = require('../src/lib/workOrders');
 const { handleAckPendingTurn, handleListPendingTurns, handleHostHeartbeat } = require('../src/functions/hosts');
 Module._load = originalLoad;
 
@@ -437,6 +439,289 @@ test('createWorkOrder runs strict delegation policy before dedup, atomically blo
   );
   const recovered = await handleCreateWorkOrder(request({ host: 'home-pc', body: retryBody }));
   assert.equal(recovered.status, 201);
+});
+
+async function singleRepoFixture(t) {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  for (const hostId of ['worker', 'legacy']) {
+    await store.upsertHost({
+      hostId, adapterType: 'copilot-cli',
+      capabilities: hostId === 'worker' ? { unifiedPremerge: true, unifiedPremergeContractVersion: 1 } : {},
+      workspaceTree: ['first', 'other'].map((name) => ({
+        workspaceId: name, path: path.join(os.tmpdir(), name), git: { repo: `sample/${name}` },
+      })),
+    });
+  }
+  const trigger = await store.appendMessage('s', { role: 'user', content: 'Implement a feature.' });
+  const base = {
+    targetHostId: 'worker', projectRepo: 'sample/first', executionMode: 'autopilot',
+    superMasterSessionId: 's', sourceMessageId: trigger.messageId,
+    prompt: 'Change the queue icon.', acceptanceCriteria: ['Keep the existing guardrails.'],
+  };
+  const dispatch = (extra, url) => handleCreateWorkOrder({ ...request({ host: 'home-pc', body: { ...base, ...extra } }), url });
+  return { store, events, trigger, dispatch, base };
+}
+
+test('a direct single-repo feature keeps one executor and leaves Critic and merge to the Hub', async (t) => {
+  const { store, events, trigger, dispatch } = await singleRepoFixture(t);
+  const [a, b] = await Promise.all([dispatch(), dispatch({ prompt: 'Implement the same feature.', idempotencyKey: 'second' })]);
+  const [first, conflict] = [a, b].sort((x, y) => x.status - y.status);
+  assert.equal(first.status, 201, JSON.stringify(first.jsonBody.error));
+  assert.equal(conflict.status, 409);
+  const { workOrder } = first.jsonBody;
+  const { workOrderId } = workOrder;
+  const executor = workOrder.nodes.worker.execSessionId;
+  assert.equal(workOrder.verificationStrategy, 'hub_unified_premerge');
+  assert.equal(workOrder.reasoningEffort, 'high');
+  assert.equal((await dispatch({ acceptanceCriteria: [] })).jsonBody.code, 'STRICT_DELEGATION_DOD_REQUIRED');
+  for (const extra of [
+    { taskType: 'review', executionMode: 'readonly', prompt: 'Run an extra Critic.' },
+    { prompt: 'Open a second order for merging.', idempotencyKey: 'third' },
+  ]) {
+    const attempt = await dispatch(extra);
+    assert.equal(attempt.jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+    assert.equal(attempt.jsonBody.workOrderId, workOrderId);
+  }
+  const append = await handleAppendWorkOrder({
+    ...request({ host: 'home-pc', body: {
+      sourceMessageId: trigger.messageId, superMasterSessionId: 's', content: 'Add a focused regression test.',
+    } }),
+    params: { sessionId: 's', workOrderId },
+  });
+  assert.equal(append.status, 200);
+  assert.equal(append.jsonBody.append.execSessionId, executor);
+  const starts = events.filter((event) => event.type === 'turn.start');
+  assert.ok(starts.length > 0 && starts.every((event) => event.sessionId === executor
+    && event.payload.verificationStrategy === 'hub_unified_premerge'));
+  assert.equal((await store.listWorkOrders('s', 50)).length, 1);
+  assert.equal((await dispatch({ projectRepo: 'sample/other' })).status, 201);
+  assert.equal((await dispatch({ independentTask: true, prompt: 'Independent parallel change.' })).status, 201);
+  const next = await store.appendMessage('s', { role: 'user', content: 'A different feature.' });
+  const issue = await dispatch({
+    sourceMessageId: next.messageId, prompt: 'Track a feature.', acceptanceCriteria: ['deliveryContract: issue_created Feature'],
+  });
+  assert.equal(issue.status, 201);
+  const issueTurn = events.find((event) => event.type === 'turn.start'
+    && event.sessionId === issue.jsonBody.workOrder.nodes.worker.execSessionId);
+  assert.equal(issueTurn.payload.verificationStrategy, undefined);
+  assert.doesNotMatch(issueTurn.payload.prompt, /submit_pr_ready/);
+  assert.equal((await dispatch({ sourceMessageId: next.messageId })).status, 201);
+});
+
+test('native dependencies keep their own executor and negotiate delivery when a worker is selected', async (t) => {
+  const { store, dispatch, events } = await singleRepoFixture(t);
+  const parent = (await dispatch()).jsonBody.workOrder;
+  const dependsOn = [parent.workOrderId];
+  const queued = (await dispatch({ dependsOn, prompt: 'Child requiring verification.' })).jsonBody.workOrder;
+  assert.equal(queued.status, 'queued_blocked');
+  await store.mutateWorkOrder('s', parent.workOrderId, () => ({
+    patch: { status: 'completed', verificationStatus: 'verified' },
+  }));
+  const promoted = await promoteQueuedBlockedWorkOrder(store, 's', queued.workOrderId);
+  assert.equal(promoted.state, 'dispatched');
+  const payload = events.find((event) => event.type === 'turn.start' && event.payload.workOrderId === queued.workOrderId).payload;
+  assert.equal(payload.verificationStrategy, 'hub_unified_premerge');
+  assert.equal(payload.reasoningEffort, 'high');
+  assert.equal((await dispatch({ dependsOn, prompt: 'Another ready dependency.' })).status, 201);
+});
+
+test('identical child instructions keep distinct repositories and prerequisites before and after dequeue', async (t) => {
+  const { store, dispatch } = await singleRepoFixture(t);
+  const child = (name, dependsOn) => dispatch({ projectRepo: `sample/${name}`, dependsOn, prompt: 'Apply the change.' });
+  for (const [workOrderId, name] of [['one', 'first'], ['two', 'other'], ['three', 'first']]) {
+    await store.createWorkOrder('s', {
+      workOrderId, configSnapshot: { projectRepo: { repo: `sample/${name}` } },
+      status: 'completed', verificationStatus: 'verified',
+    });
+  }
+  const first = await child('first', ['one']);
+  const other = await child('other', ['two']);
+  assert.equal(first.status, 201);
+  assert.equal(other.status, 201);
+  assert.notEqual(first.jsonBody.workOrder.nodes.worker.execSessionId, other.jsonBody.workOrder.nodes.worker.execSessionId);
+  assert.equal((await child('first', ['three'])).status, 201);
+  const joint = await child('first', ['three', 'one']);
+  assert.equal(joint.status, 201);
+  assert.equal((await child('first', ['one', 'three'])).jsonBody.workOrder.workOrderId, joint.jsonBody.workOrder.workOrderId);
+  for (const workOrderId of ['waiting-a', 'waiting-b']) {
+    await store.createWorkOrder('s', {
+      workOrderId, configSnapshot: { projectRepo: { repo: 'sample/first' } }, status: 'running',
+    });
+  }
+  const pending = await child('first', ['waiting-a']);
+  const separate = await child('first', ['waiting-b']);
+  assert.equal(pending.status, 201);
+  assert.equal(separate.status, 201);
+  assert.notEqual(pending.jsonBody.workOrder.workOrderId, separate.jsonBody.workOrder.workOrderId);
+  await store.mutateWorkOrder('s', 'waiting-a', () => ({ patch: { status: 'completed', verificationStatus: 'verified' } }));
+  const promoted = await promoteQueuedBlockedWorkOrder(store, 's', pending.jsonBody.workOrder.workOrderId);
+  assert.equal(promoted.state, 'dispatched');
+  const replay = await child('first', ['waiting-a']);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.jsonBody.workOrder.workOrderId, promoted.workOrder.workOrderId);
+});
+
+test('concurrent review and legacy dispatch respect the pending unified executor reservation', async (t) => {
+  const { store, dispatch } = await singleRepoFixture(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const create = store.createSession.bind(store);
+  t.mock.method(store, 'createSession', async (args) => {
+    entered.resolve();
+    await release.promise;
+    return create(args);
+  }, { times: 1 });
+  const initial = dispatch();
+  try {
+    await Promise.race([entered.promise, initial.then(() => assert.fail('Expected executor reservation'))]);
+    for (const extra of [{ taskType: 'review' }, { targetHostId: 'legacy' }]) {
+      const raced = await dispatch({ ...extra, projectRepo: 'git@github.com:sample/first.git' });
+      assert.equal(raced.jsonBody.code, 'WORK_ORDER_DISPATCH_IN_PROGRESS');
+    }
+  } finally {
+    release.resolve();
+    await initial;
+  }
+  assert.equal((await store.listWorkOrders('s')).length, 1);
+});
+
+for (const boundary of ['createSession', 'createWorkOrder']) {
+  test(`an expired executor cannot publish after a replacement during ${boundary}`, async (t) => {
+    const { store, dispatch, events } = await singleRepoFixture(t);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const create = store[boundary].bind(store);
+    t.mock.method(store, boundary, async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return create(...args);
+    }, { times: 1 });
+    const original = dispatch();
+    await Promise.race([entered.promise, original.then(() => assert.fail('Expected a paused creator'))]);
+    try {
+      t.mock.timers.tick(120001);
+      for (const hostId of ['home-pc', 'worker', 'legacy']) await store.upsertHost(await store.getHost(hostId));
+      const replacement = await dispatch({ targetHostId: 'legacy', prompt: 'Finish the same task.' });
+      assert.equal(replacement.status, 201);
+    } finally {
+      release.resolve();
+    }
+    assert.equal((await original).jsonBody.code, 'STALE_EXECUTOR_RESERVATION');
+    assert.deepEqual(events.filter((event) => event.type === 'turn.start').map((event) => event.hostId), ['legacy']);
+    assert.equal((await store.listWorkOrders('s')).length, 1);
+    assert.equal((await store.listSessionsForMember('owner')).filter((session) => session.workOrderId).length, 1);
+  });
+}
+
+test('a canonical query-string source is distinct, but its append belongs to the original executor', async (t) => {
+  const { store, dispatch } = await singleRepoFixture(t);
+  const direct = (id, extra) => dispatch({ ...extra, sourceMessageId: undefined }, `https://hub.example/?sourceMessageId=${id}`);
+  const { workOrderId } = (await dispatch()).jsonBody.workOrder;
+  const next = await store.appendMessage('s', { role: 'user', content: 'Add a test.' });
+  const append = await handleAppendWorkOrder({
+    ...request({ host: 'home-pc', body: { content: 'Add a focused test.' } }),
+    url: `https://hub.example/?sourceMessageId=${next.messageId}`, params: { sessionId: 's', workOrderId },
+  });
+  assert.equal(append.jsonBody.append.sourceMessageId, next.messageId);
+  const independent = await dispatch({ independentTask: true, prompt: 'Independent parallel task.' });
+  const sibling = await handleAppendWorkOrder({
+    ...request({ host: 'home-pc', body: { content: 'Test the separate change.', sourceMessageId: next.messageId } }),
+    params: { sessionId: 's', workOrderId: independent.jsonBody.workOrder.workOrderId },
+  });
+  assert.equal(sibling.status, 200);
+  for (const extra of [{ taskType: 'review' }, { targetHostId: 'legacy' }]) {
+    const response = await direct(next.messageId, extra);
+    assert.equal(response.jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+    assert.equal(response.jsonBody.workOrderId, workOrderId);
+  }
+  for (const content of ['Feature B', 'Feature C']) {
+    const { messageId } = await store.appendMessage('s', { role: 'user', content });
+    const result = await direct(messageId);
+    assert.equal(result.status, 201);
+    assert.equal(result.jsonBody.workOrder.sourceMessageId, messageId);
+  }
+});
+
+test('pre-upgrade query-only operation receipts are reusable only on the bound source turn', async (t) => {
+  const { store, dispatch, base } = await singleRepoFixture(t);
+  const sourceTurnId = 'original-turn';
+  const source = await store.appendMessage('s', { role: 'user', turnId: sourceTurnId, content: 'File the issue.' });
+  const contract = { state: 'issue_created', title: 'Track a feature' };
+  const task = {
+    title: 'Issue', taskType: 'implementation', prompt: 'Create the requested issue.',
+    sourceMessageId: '', sourceTurnId, acceptanceCriteria: [`deliveryContract: issue_created ${contract.title}`],
+  };
+  const { key } = computeDispatchKey({ ...base, ...task, roomId: 's', projectRepo: '', targetHostIds: ['worker'] });
+  await store.createWorkOrder('s', {
+    workOrderId: 'legacy-query', status: 'running', dispatchKey: key, sourceMessageId: '', sourceTurnId,
+    targetHostIds: ['worker'], configSnapshot: { projectRepo: { repo: base.projectRepo }, deliveryContract: contract },
+  });
+  const replay = await dispatch(task, `https://hub.example/?sourceMessageId=${source.messageId}`);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.jsonBody.workOrder.workOrderId, 'legacy-query');
+  const other = await store.appendMessage('s', { role: 'user', turnId: 'other-turn', content: 'A new issue.' });
+  assert.equal((await dispatch({ ...task, sourceTurnId: 'other-turn' },
+    `https://hub.example/?sourceMessageId=${other.messageId}`)).status, 201);
+});
+
+test('rolling dispatch keys reuse matching old receipts but separate repositories and operation contracts', async (t) => {
+  const { store, dispatch, base } = await singleRepoFixture(t);
+  for (const contract of [null, { state: 'issue_created', title: 'Old title' }]) {
+    const title = contract ? 'Issue' : 'Feature';
+    const task = { title, taskType: 'implementation', targetHostId: 'legacy' };
+    const { key } = computeDispatchKey({ ...base, ...task, roomId: 's', projectRepo: '', targetHostIds: ['legacy'] });
+    await store.createWorkOrder('s', {
+      workOrderId: title, status: 'running', dispatchKey: key, sourceMessageId: base.sourceMessageId,
+      targetHostIds: ['legacy'], verificationStrategy: 'legacy_dual',
+      configSnapshot: { projectRepo: { repo: base.projectRepo }, deliveryContract: contract },
+    });
+    const replay = await dispatch({ ...task, ...(contract ? { acceptanceCriteria: ['deliveryContract: issue_created Old title'] } : {}) });
+    assert.equal(replay.status, 200);
+    assert.equal(replay.jsonBody.workOrder.workOrderId, title);
+    assert.equal((await dispatch({ ...task, projectRepo: 'sample/other' })).status, 201);
+    if (contract) for (const suffix of ['A', 'B']) {
+      assert.equal((await dispatch({ ...task, independentTask: true,
+        acceptanceCriteria: [`deliveryContract: issue_created New title ${suffix}`] })).status, 201);
+    }
+  }
+});
+
+test('a separate merge order cannot duplicate the exact independently checked head of a unified delivery', async (t) => {
+  const { store } = await fixture(t, 'copilot-cli');
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  const repo = 'sample/project';
+  await store.upsertHost({
+    hostId: 'worker', adapterType: 'copilot-cli', workspaceTree: [{ workspaceId: 'ws', path: os.tmpdir(), git: { repo } }],
+  });
+  const headSha = 'a'.repeat(40);
+  const pr = { repo, prNumber: 42, headSha, prUrl: `https://github.com/${repo}/pull/42`, riskTier: 'L2' };
+  await store.createWorkOrder('s', {
+    workOrderId: 'feature', targetHostIds: ['worker'], verificationStrategy: 'hub_unified_premerge',
+    configSnapshot: { projectRepo: { repo } }, status: 'completed', verificationStatus: 'verifying',
+    createdAt: '2026-12-10T00:00:00Z', followupHook: { followupId: 'hook', status: 'registered', projectRepo: repo },
+    deliveryEvidence: { ...pr, state: 'pr_ready' }, verificationPrecheck: {
+      passed: true, deliveryKey: '1:0', prReady: pr,
+      githubVerification: { ...pr, status: 'passed', runId: 1, checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({
+        name, status: 'completed', conclusion: 'success', headSha,
+      })) },
+    },
+  });
+  const { messageId } = await store.appendMessage('s', { role: 'user', content: 'Check the delivery.' });
+  const dispatch = (number, followupOf) => handleCreateWorkOrder(request({ host: 'home-pc', body: {
+    superMasterSessionId: 's', sourceMessageId: messageId, targetHostId: 'worker', projectRepo: repo,
+    taskType: 'implementation', executionMode: 'autopilot', prompt: `Merge PR #${number}.`, followupOf,
+    acceptanceCriteria: [`deliveryContract: pr_merged #${number} ${headSha}`],
+  } }));
+  const duplicate = await dispatch(42);
+  assert.equal(duplicate.jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+  assert.equal(duplicate.jsonBody.workOrderId, 'feature');
+  const linked = { roomId: 's', workOrderId: 'feature', followupId: 'hook' };
+  assert.equal((await dispatch(42, linked)).jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+  for (let i = 0; i < 55; ++i) await store.createWorkOrder('s', { workOrderId: `other-${i}` });
+  assert.equal((await dispatch(42)).jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+  assert.equal((await dispatch(43)).status, 201);
 });
 
 test('imported ungrouped DSH sessions continue without a workspace-tree entry and still honor ACL', async (t) => {

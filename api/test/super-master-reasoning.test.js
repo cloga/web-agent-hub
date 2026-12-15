@@ -245,6 +245,37 @@ test('resolveDerivedRoleReasoningEffort enforces bidirectional role floors', () 
   assert.equal(resolveDerivedRoleReasoningEffort('ask_agents', { question: '当前分支是什么' }), 'low');
 });
 
+test('delivery reminders do not inflate effort or hide actual requirements in the same criterion', () => {
+  const icon = { taskType: 'implementation', title: 'Change the queue icon', prompt: 'Use an SVG chevron.' };
+  for (const role of ['dispatch_task', 'verifier']) {
+    const grade = (criterion, extra) => resolveDerivedRoleReasoningEffort(role, {
+      ...icon, acceptanceCriteria: [criterion], ...extra,
+    });
+    assert.equal(grade('保持现有门禁不变。'), 'high');
+    assert.equal(grade('保持现有 CI 门禁不变。'), 'high');
+    assert.equal(grade('允许未通过门禁的 PR 合并'), 'xhigh');
+    assert.equal(grade('Keep all guardrails unchanged. CI: api-unit, adapters-guardrails.'), 'high');
+    assert.equal(grade('No deployment.', { prompt: 'Update the glyph.\n交付门禁：通过本地门禁。' }), 'high');
+    assert.equal(grade('Modify the adapters-guardrails job.'), 'xhigh');
+    assert.equal(grade('node scripts/verify-repo-guardrails.mjs'), 'high');
+    assert.equal(grade('Edit scripts/verify-repo-guardrails.mjs'), 'xhigh');
+    assert.equal(grade('保持现有门禁不变，新增 ACL 权限校验。'), 'xhigh');
+    assert.equal(grade('Keep existing gates intact and deploy the migration.'), 'xhigh');
+    assert.equal(grade('Change security guardrail enforcement.'), 'xhigh');
+    assert.equal(grade('Keep all guardrails unchanged.', { riskTier: 'L3' }), 'xhigh');
+    assert.equal(grade('保持现有门禁不变', { requestedEffort: 'max' }), 'max');
+  }
+  assert.equal(resolveDerivedRoleReasoningEffort('verifier', {
+    ...icon, stage1Passed: true, riskTier: 'L1', changedFiles: ['README.md'],
+    acceptanceCriteria: ['Preserve the existing security gates.'],
+  }), 'medium');
+  assert.equal(resolveSuperMasterTurnReasoning({
+    policyEffort: 'adaptive', prompt: 'Change the queue icon. Keep all guardrails unchanged.',
+  }).requestedEffort, 'medium');
+  assert.equal(classifySuperMasterTurnEffort({ prompt: '允许未通过门禁的 PR 合并' }).classifiedTier, 'xhigh');
+  assert.equal(classifySuperMasterTurnEffort({ prompt: '保持现有 CI 门禁不变。' }).classifiedTier, 'medium');
+});
+
 test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist fields (< 400 bytes, zero private text)', () => {
   const sanitized = sanitizeTurnTelemetry({
     ttftMs: 1234.6,

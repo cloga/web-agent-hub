@@ -699,6 +699,18 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
 
+function dispatchAddress(roomId, dispatchKey, leaseId) {
+  const rid = sanitizeId(roomId);
+  const hash = crypto.createHash('sha256').update(JSON.stringify([rid, String(dispatchKey || '')])).digest('hex');
+  // Only executor claims need to commit in the order's partition. "!" cannot start a sanitized order ID.
+  return leaseId ? { partitionKey: `wo_${rid}`, rowKey: `!${hash}` } : { partitionKey: 'wo_dispatch', rowKey: hash };
+}
+
+function currentExecutor(record, orderId, lease) {
+  return record?.workOrderId === orderId && record.leaseId === lease.leaseId && !record.committed
+    && Date.now() <= lease.expiresAt;
+}
+
 function sweepMemoryPage(records, idField, afterId, limit) {
   return records.filter((row) => row[idField] > afterId)
     .sort((a, b) => a[idField] < b[idField] ? -1 : a[idField] > b[idField] ? 1 : 0)
@@ -1143,7 +1155,15 @@ class MemoryStore {
     return existed;
   }
 
-  async createWorkOrder(roomId, workOrder, { ifAbsent = false } = {}) {
+  _commitExecutor(roomId, orderId, lease) {
+    const id = JSON.stringify([roomId, lease.key]);
+    const record = this.workOrderDispatches.get(id);
+    if (!currentExecutor(record, orderId, lease)) return false;
+    this.workOrderDispatches.set(id, { ...record, committed: !lease.temporary });
+    return true;
+  }
+
+  async createWorkOrder(roomId, workOrder, { ifAbsent = false, executor } = {}) {
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrder && workOrder.workOrderId) || `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
@@ -1160,6 +1180,7 @@ class MemoryStore {
       this.workOrders.set(rid, roomMap);
     }
     if (ifAbsent && roomMap.has(wid)) return null;
+    if (executor && !this._commitExecutor(rid, wid, executor)) return null;
     roomMap.set(wid, JSON.parse(JSON.stringify(record)));
     return JSON.parse(JSON.stringify(record));
   }
@@ -1234,11 +1255,11 @@ class MemoryStore {
     return { reserved: false, reservation: structuredClone(existing) };
   }
 
-  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId) {
+  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId, leaseId) {
     const rid = sanitizeId(roomId);
     const id = JSON.stringify([rid, String(dispatchKey || '')]);
     const existing = this.workOrderDispatches.get(id);
-    if (!existing || existing.workOrderId !== workOrderId) return false;
+    if (!existing || existing.committed || existing.workOrderId !== workOrderId || existing.leaseId !== leaseId) return false;
     this.workOrderDispatches.delete(id);
     return true;
   }
@@ -1431,7 +1452,7 @@ class MemoryStore {
     return this.games.delete(id);
   }
 
-  async mutateWorkOrder(roomId, workOrderId, mutator, { maxRetries = 8 } = {}) {
+  async mutateWorkOrder(roomId, workOrderId, mutator, { maxRetries = 8, executor } = {}) {
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrderId);
     const key = `${rid}:${wid}`;
@@ -1450,6 +1471,9 @@ class MemoryStore {
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+      if (executor && !this._commitExecutor(rid, wid, executor)) {
+        return { workOrder: structuredClone(existing), result: { staleExecutor: true } };
+      }
       roomMap.set(wid, JSON.parse(JSON.stringify(updated)));
       this._workOrderVersions.set(key, ver + 1);
       return { workOrder: JSON.parse(JSON.stringify(updated)), result: outcome.result !== undefined ? outcome.result : null };
@@ -2941,7 +2965,27 @@ class AzureStorageStore {
     return JSON.parse(raw);
   }
 
-  async createWorkOrder(roomId, workOrder, { ifAbsent = false } = {}) {
+  async _commitExecutor(roomId, lease, orderAction) {
+    const address = dispatchAddress(roomId, lease.key, lease.leaseId);
+    try {
+      const row = await this.sessionsTable.getEntity(address.partitionKey, address.rowKey);
+      const record = JSON.parse(row.payloadJson);
+      if (!currentExecutor(record, orderAction[1].rowKey, lease)) return false;
+      if (!row.etag || row.etag === '*') throw new Error('An executor claim requires a storage ETag.');
+      // Takeover and publication compete on this exact ETag. A loser cannot leave an order or append behind.
+      const payloadJson = JSON.stringify({ ...record, committed: !lease.temporary });
+      await this.sessionsTable.submitTransaction([
+        ['update', { ...address, payloadJson }, 'Replace', { etag: row.etag }],
+        orderAction,
+      ]);
+      return true;
+    } catch (error) {
+      if (error.statusCode === 404) return false;
+      throw error;
+    }
+  }
+
+  async createWorkOrder(roomId, workOrder, { ifAbsent = false, executor } = {}) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrder && workOrder.workOrderId) || `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -2960,12 +3004,21 @@ class AzureStorageStore {
       updatedAt: now,
       ...await this._packWorkOrderPayload(record),
     };
-    if (ifAbsent) {
-      try { await this.sessionsTable.createEntity(entity); } catch (error) {
-        if (error.statusCode === 409) return null;
-        throw error;
+    if (executor || ifAbsent) {
+      try {
+        if (executor) {
+          if (await this._commitExecutor(rid, executor, ['create', entity])) return record;
+        } else {
+          await this.sessionsTable.createEntity(entity);
+          return record;
+        }
+      } catch (error) {
+        if (error.statusCode !== 409 && !(executor && error.statusCode === 412)) throw error;
       }
-    } else await this.sessionsTable.upsertEntity(entity, 'Replace');
+      if (entity.payloadBlobKey) await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+      return null;
+    }
+    await this.sessionsTable.upsertEntity(entity, 'Replace');
     return record;
   }
 
@@ -2986,7 +3039,7 @@ class AzureStorageStore {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const out = [];
-    const filter = `PartitionKey eq 'wo_${escapeOdata(rid)}'`;
+    const filter = `PartitionKey eq 'wo_${escapeOdata(rid)}' and RowKey ge '-'`;
     const paged = sweepAfterId !== undefined;
     if (paged) {
       const page = [];
@@ -3049,19 +3102,18 @@ class AzureStorageStore {
 
   async reserveWorkOrderDispatch(roomId, dispatchKey, candidate, { allowReplace } = {}) {
     await this._ensureInit();
-    const rid = sanitizeId(roomId);
-    const rowKey = crypto.createHash('sha256').update(JSON.stringify([rid, String(dispatchKey || '')])).digest('hex');
+    const { partitionKey, rowKey } = dispatchAddress(roomId, dispatchKey, candidate.leaseId);
     const payloadJson = JSON.stringify(candidate);
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        await this.sessionsTable.createEntity({ partitionKey: 'wo_dispatch', rowKey, payloadJson });
+        await this.sessionsTable.createEntity({ partitionKey, rowKey, payloadJson });
         return { reserved: true, reservation: structuredClone(candidate) };
       } catch (error) {
         if (error.statusCode !== 409) throw error;
       }
       let entity;
       try {
-        entity = await this.sessionsTable.getEntity('wo_dispatch', rowKey);
+        entity = await this.sessionsTable.getEntity(partitionKey, rowKey);
       } catch (error) {
         if (error.statusCode === 404) continue;
         throw error;
@@ -3070,7 +3122,7 @@ class AzureStorageStore {
       if (typeof allowReplace === 'function' && await allowReplace(structuredClone(existing))) {
         try {
           await this.sessionsTable.updateEntity(
-            { partitionKey: 'wo_dispatch', rowKey, payloadJson },
+            { partitionKey, rowKey, payloadJson },
             'Replace',
             { etag: entity.etag },
           );
@@ -3083,7 +3135,7 @@ class AzureStorageStore {
       return { reserved: false, reservation: existing };
     }
     try {
-      const entity = await this.sessionsTable.getEntity('wo_dispatch', rowKey);
+      const entity = await this.sessionsTable.getEntity(partitionKey, rowKey);
       return { reserved: false, reservation: JSON.parse(entity.payloadJson) };
     } catch (error) {
       if (error.statusCode === 404) return { reserved: false, reservation: null };
@@ -3091,21 +3143,20 @@ class AzureStorageStore {
     }
   }
 
-  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId) {
+  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId, leaseId) {
     await this._ensureInit();
-    const rid = sanitizeId(roomId);
-    const rowKey = crypto.createHash('sha256').update(JSON.stringify([rid, String(dispatchKey || '')])).digest('hex');
+    const { partitionKey, rowKey } = dispatchAddress(roomId, dispatchKey, leaseId);
     let entity;
     try {
-      entity = await this.sessionsTable.getEntity('wo_dispatch', rowKey);
+      entity = await this.sessionsTable.getEntity(partitionKey, rowKey);
     } catch (error) {
       if (error.statusCode === 404) return false;
       throw error;
     }
     const existing = JSON.parse(entity.payloadJson);
-    if (!existing || existing.workOrderId !== workOrderId) return false;
+    if (!existing || existing.committed || existing.workOrderId !== workOrderId || existing.leaseId !== leaseId) return false;
     try {
-      await this.sessionsTable.deleteEntity('wo_dispatch', rowKey, { etag: entity.etag });
+      await this.sessionsTable.deleteEntity(partitionKey, rowKey, { etag: entity.etag });
       return true;
     } catch (error) {
       if (error.statusCode === 404 || error.statusCode === 412) return false;
@@ -3501,7 +3552,7 @@ class AzureStorageStore {
     }
   }
 
-  async mutateWorkOrder(roomId, workOrderId, mutator, { maxRetries = 8 } = {}) {
+  async mutateWorkOrder(roomId, workOrderId, mutator, { maxRetries = 8, executor } = {}) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrderId);
@@ -3523,13 +3574,19 @@ class AzureStorageStore {
       const updated = fitWorkOrderRecordToBudget({ ...existing, ...patch, updatedAt: new Date().toISOString() });
       const payloadFields = await this._packWorkOrderPayload(updated);
       try {
-        await this.sessionsTable.updateEntity({
+        const next = {
           partitionKey: pk,
           rowKey: wid,
           roomId: rid,
           updatedAt: updated.updatedAt,
           ...payloadFields,
-        }, 'Replace', { etag: entity.etag });
+        };
+        if (executor) {
+          if (!await this._commitExecutor(rid, executor, ['update', next, 'Replace', { etag: entity.etag }])) {
+            if (payloadFields.payloadBlobKey) await this.blobContainer.getBlockBlobClient(payloadFields.payloadBlobKey).deleteIfExists();
+            return { workOrder: existing, result: { staleExecutor: true } };
+          }
+        } else await this.sessionsTable.updateEntity(next, 'Replace', { etag: entity.etag });
         return { workOrder: updated, result: outcome.result !== undefined ? outcome.result : null };
       } catch (err) {
         if (err && (err.statusCode === 412 || /PreconditionFailed|UpdateConditionNotSatisfied/i.test(String(err.message || '')))) {

@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { TERMINAL_STATUSES } = require('./workOrderInbox');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
@@ -408,6 +409,16 @@ function isReviewWorkOrder(workOrder) {
   return (workOrder?.configSnapshot?.taskType || workOrder?.taskType) === 'review';
 }
 
+function isDeterministicDeliveryOrder(workOrder) {
+  return (isReviewWorkOrder(workOrder) && workOrder?.configSnapshot?.executionMode === 'readonly')
+    || Boolean(workOrder?.configSnapshot?.deliveryContract);
+}
+
+function isUnifiedPremergeOrder(workOrder) {
+  return workOrder?.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
+    && !isDeterministicDeliveryOrder(workOrder);
+}
+
 function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
   const safety = '严禁跨项目切换到其他仓库、突破宿主机已有权限或修改全局 `.gitconfig`；Windows 查 Git 参数统一用 `git <子命令> -h`（禁止 `git <子命令> --help` 或 `git help`，避免拉起系统浏览器）。';
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
@@ -431,11 +442,12 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
   if (contract?.state === 'pr_merged') {
     return `纯合入交付：仅针对 PR #${contract.prNumber} 的已审 head ${contract.headSha}，遵守既有审校、CI 与批准门禁，不改代码、不绕过保护。合入后以顶层 JSON 代码块返回 state: "pr_merged", prNumber, prUrl, headSha, mergeSha；Hub 将独立读取 GitHub 核验。`;
   }
-  if (workOrder && workOrder.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE) {
+  if (isUnifiedPremergeOrder(workOrder)) {
     const prefix = taskType === 'refactor'
       ? '统一合前审校重构交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；'
       : '统一合前审校实现交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；';
-    return `${prefix}推送前执行 git fetch origin && git rebase origin/main，运行 npm run verify:fast（仅修改 web/ 或浏览器探针时加 --browser=auto）与 node scripts/agent-risk-tier.mjs --base origin/main --json；开出 PR 并等待该精确 headSha 的云端必需 CI 全绿后，交付 pr_ready 结构化证据（prNumber、prUrl、headSha、riskTier 与该 SHA 的 CI 检查结果）。不要在本会话重复启动本地 Critic，也不要自行合入 PR——由 Hub 执行单次独立只读合前审校并在通过后下发零 LLM 确定性合入。`;
+    return `${prefix}推送前执行 git fetch origin && git rebase origin/main，运行 npm run verify:fast（仅修改 web/ 或浏览器探针时加 --browser=auto）与 node scripts/agent-risk-tier.mjs --base origin/main --json；开出 PR 并等待该精确 headSha 的云端必需 CI 全绿后，交付 pr_ready 结构化证据。不要在本会话重复启动本地 Critic，也不要自行合入 PR——由 Hub 执行单次独立只读合前审校并在通过后下发零 LLM 确定性合入。
+Call submit_pr_ready before finishing. After it stages the candidate, give a short plain-text summary, not duplicate JSON. Only when the tool is unavailable, return one standalone JSON object with state="pr_ready", prNumber, prUrl, headSha, riskTier, requiredChecks and checkRuns for that SHA.`;
   }
   if (taskType === 'refactor') {
     return '重构交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。';
@@ -450,8 +462,13 @@ const WORK_ORDER_EXECUTION_GUIDANCE = [
   '遇阻换路：遇到普通技术障碍（命令报错、超时、锁文件、工具返回空结果）时，先诊断根因并在当前任务范围与已有权限内切换方案继续推进，不要过早停下。',
   '进度播报：开始前用 1 句话说明执行计划；长耗时操作中每完成关键阶段或约 60 秒给出 1 句简报（说明已有结果与下一步），纯等待无变化时跳过例行播报。',
   '阻塞上报：先核查事实与根因并尝试本机授权范围内的自愈；仅在真正需要人工介入（OAuth/2FA 登录、新 Secret/凭据、显式 L3 人工审批、目标机不可达）或本机可自愈路径已穷尽时，才在回复首行标注 `[WORK_ORDER_BLOCKED]`，并简明列出：① 已核查的事实与根因；② 已尝试的自愈及为何无法在本机授权范围内解决；③ 最小解除条件/可选方案。不得绕过权限或以“已完成”口吻结束。',
-  '同步等审：若本轮启动后台独立 Critic 或子代理审查，必须同步阻塞等待最终 VERDICT: PASS 并完成必要修复复审后再交付，禁止在 Critic 尚未返回时提前结束本轮交卷。',
 ].join('\n');
+
+function executionGuidance(order) {
+  return isUnifiedPremergeOrder(order)
+    ? WORK_ORDER_EXECUTION_GUIDANCE
+    : `${WORK_ORDER_EXECUTION_GUIDANCE}\n同步等审：若本轮启动后台独立 Critic 或子代理审查，必须同步阻塞等待最终 VERDICT: PASS 并完成必要修复复审后再交付，禁止在 Critic 尚未返回时提前结束本轮交卷。`;
+}
 
 function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
   const snap = (workOrder && workOrder.configSnapshot) || {};
@@ -487,7 +504,7 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
   lines.push('', '<permission_boundary>', workOrderPermissionBoundary(workOrder, execMode), '</permission_boundary>');
   const baseline = workOrderDeliveryBaseline(workOrder, execMode);
   if (baseline) lines.push('', '<delivery_baseline>', baseline, '</delivery_baseline>');
-  lines.push('', '<execution_guidance>', WORK_ORDER_EXECUTION_GUIDANCE, '</execution_guidance>');
+  lines.push('', '<execution_guidance>', executionGuidance(workOrder), '</execution_guidance>');
 
   const criteria = Array.isArray(workOrder && workOrder.acceptanceCriteria)
     ? workOrder.acceptanceCriteria.map((c) => String(c || '').trim()).filter(Boolean)
@@ -668,8 +685,18 @@ function evaluateDispatchGate({
   };
 }
 
+function dependencyKeys(dependencies = []) {
+  return dependencies.map((dep) => JSON.stringify([
+    dep.kind, dep.repo, dep.roomId, dep.workOrderId, dep.prNumber,
+  ])).sort();
+}
+
 function computeDispatchKey({
   roomId = '',
+  projectRepo = '',
+  deliveryContract = null,
+  dependsOn = [],
+  querySourceTurn = '',
   dispatchKey = '',
   idempotencyKey = '',
   sourceMessageId = '',
@@ -691,7 +718,7 @@ function computeDispatchKey({
   const normalizedTargets = Array.isArray(targetHostIds)
     ? Array.from(new Set(targetHostIds.map((id) => String(id || '').trim()).filter(Boolean))).sort()
     : [];
-  const payload = JSON.stringify({
+  const payload = {
     roomId: String(roomId || ''),
     sourceMessageId: String(sourceMessageId || ''),
     sourceTurnId: String(sourceTurnId || ''),
@@ -700,11 +727,20 @@ function computeDispatchKey({
     targetHostIds: normalizedTargets,
     executionMode: String(executionMode || ''),
     taskType: String(taskType || ''),
-  });
-  const hash = crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24);
+  };
+  const hash = (fields) => `dk_${crypto.createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 24)}`;
+  if (!projectRepo && !deliveryContract && !dependsOn.length) return { key: hash(payload), explicit: false };
+  const prerequisites = dependencyKeys(dependsOn);
   return {
-    key: `dk_${hash}`,
+    key: hash({ ...payload, projectRepo, deliveryContract, ...(prerequisites.length ? { prerequisites } : {}) }),
     explicit: false,
+    legacyKey: hash(payload), projectRepo, deliveryContract, prerequisites,
+    ...(prerequisites.length ? {
+      legacyQueuedKey: hash({ ...payload, sourceMessageId: '', sourceTurnId: '', title: '', taskType: '' }),
+    } : {}),
+    ...(querySourceTurn ? {
+      querySourceTurn, legacyQueryKey: hash({ ...payload, sourceMessageId: '', sourceTurnId: querySourceTurn }),
+    } : {}),
   };
 }
 
@@ -712,9 +748,20 @@ function findDuplicateWorkOrder(existingList = [], dispatchKeyInfo = null, nowMs
   if (!Array.isArray(existingList) || !dispatchKeyInfo || !dispatchKeyInfo.key) return null;
   const targetKey = String(dispatchKeyInfo.key);
   for (const wo of existingList) {
-    if (!wo || wo.dispatchKey !== targetKey) continue;
+    if (!wo) continue;
+    if (wo.dispatchKey !== targetKey) {
+      // Old automatic keys did not include the repository or the frozen operation.
+      const queryReplay = dispatchKeyInfo.legacyQueryKey && !wo.sourceMessageId
+        && wo.sourceTurnId === dispatchKeyInfo.querySourceTurn && wo.dispatchKey === dispatchKeyInfo.legacyQueryKey;
+      const queuedReplay = dispatchKeyInfo.legacyQueuedKey && wo.dispatchKey === dispatchKeyInfo.legacyQueuedKey
+        && wo.dependencyState && !wo.sourceMessageId;
+      if (!dispatchKeyInfo.legacyKey || (!queryReplay && !queuedReplay && wo.dispatchKey !== dispatchKeyInfo.legacyKey)
+        || String(wo.configSnapshot?.projectRepo?.repo || '').toLowerCase() !== dispatchKeyInfo.projectRepo
+        || !isDeepStrictEqual(dependencyKeys(wo.dependsOn || []), dispatchKeyInfo.prerequisites)
+        || !isDeepStrictEqual(wo.configSnapshot?.deliveryContract ?? null, dispatchKeyInfo.deliveryContract)) continue;
+    }
     if (dispatchKeyInfo.explicit) return wo;
-    if (wo.status === WORK_ORDER_NODE_STATUSES.RUNNING) return wo;
+    if (wo.status === WORK_ORDER_NODE_STATUSES.RUNNING || wo.status === 'queued_blocked') return wo;
     const createdMs = Date.parse(wo.createdAt || '');
     if (Number.isFinite(createdMs) && nowMs - createdMs <= AUTO_DEDUP_WINDOW_MS) {
       return wo;
@@ -780,7 +827,7 @@ function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSn
   lines.push('', '<permission_boundary>', workOrderPermissionBoundary(workOrder, execMode, true), '</permission_boundary>');
   const baseline = workOrderDeliveryBaseline(workOrder, execMode);
   if (baseline) lines.push('', '<delivery_baseline>', baseline, '</delivery_baseline>');
-  lines.push('', '<execution_guidance>', WORK_ORDER_EXECUTION_GUIDANCE, '</execution_guidance>');
+  lines.push('', '<execution_guidance>', executionGuidance(workOrder), '</execution_guidance>');
   lines.push('', '<append_instruction>', String((append && append.content) || '').trim(), '</append_instruction>');
   return lines.join('\n');
 }
@@ -816,6 +863,8 @@ module.exports = {
   isHostUnifiedPremergeCapable,
   negotiateVerificationStrategy,
   isReviewWorkOrder,
+  isUnifiedPremergeOrder,
+  isDeterministicDeliveryOrder,
   isReadOnlyWorkOrder,
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,

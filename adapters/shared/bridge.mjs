@@ -31,7 +31,7 @@ import {
 
 import { ToolTrace } from './tool-trace.mjs';
 import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
-import { UNIFIED_PREMERGE_CONTRACT_VERSION, executeHostPrMerge } from './premerge.mjs';
+import { UNIFIED_PREMERGE_CONTRACT_VERSION, VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 
 function mainWorkOrderReceiptFields(binding, turnId) {
@@ -88,7 +88,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.95',
+    version = '0.2.96',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -2445,6 +2445,7 @@ export class WebAgentHubBridge {
     reasoningEffort = '',
     idempotencyKey = '',
     submitDispatch,
+    independentTask = false,
     followup = null,
     followupOf = null,
     dependsOn = null,
@@ -2479,6 +2480,7 @@ export class WebAgentHubBridge {
       ...(modelOverride ? { modelOverrides: { [String(targetHostId || '').trim()]: String(modelOverride).trim() } } : {}),
       ...(reasoningEffort ? { reasoningEffort: String(reasoningEffort).trim().toLowerCase() } : {}),
       ...(idempotencyKey ? { idempotencyKey: String(idempotencyKey).trim() } : {}),
+      ...(independentTask === true ? { independentTask: true } : {}),
       ...(followup && typeof followup === 'object' ? { followup } : {}),
       ...(followupOf && typeof followupOf === 'object' ? { followupOf } : {}),
       ...(Array.isArray(dependsOn) && dependsOn.length > 0 ? { dependsOn } : {}),
@@ -2984,7 +2986,7 @@ export class WebAgentHubBridge {
             projectRepo: { type: 'string', description: '可选：目标项目仓库（如 "org/repo"），用于严格校验目标节点本地工作区匹配' },
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID' },
             title: { type: 'string', description: '简洁工单标题' },
-            prompt: { type: 'string', description: '完整的执行任务说明与验收标准' },
+            prompt: { type: 'string', description: 'One end-to-end objective. Omit routine delivery boilerplate. Use append_task for changes to the same feature.' },
             executionMode: {
               type: 'string',
               enum: ['autopilot', 'hitl', 'readonly'],
@@ -3004,8 +3006,9 @@ export class WebAgentHubBridge {
             acceptanceCriteria: {
               type: 'array',
               items: { type: 'string' },
-              description: '强烈建议：可核验的 DoD 验收标准清单（最多 10 条，例如测试通过、PR/commit、构建/部署状态）',
+              description: 'Verifiable feature-specific acceptance criteria (up to 10). Include actual risk requirements, not stock CI or release rules.',
             },
+            independentTask: { type: 'boolean', description: 'Only for genuinely independent work in the same request and repository. Not for a second review or merge of a unified delivery.' },
             idempotencyKey: { type: 'string', description: '可选：幂等去重键' },
             followup: {
               type: 'object',
@@ -3088,6 +3091,7 @@ export class WebAgentHubBridge {
             reasoningEffort: args.reasoningEffort || '',
             idempotencyKey: args.idempotencyKey || '',
             submitDispatch,
+            independentTask: args.independentTask === true,
             followup: args.followup || null,
             followupOf: args.followupOf || null,
             dependsOn: Array.isArray(args.dependsOn) ? args.dependsOn : null,
@@ -4921,6 +4925,11 @@ export class WebAgentHubBridge {
           delegatedMaxEffort = norm;
         }
       };
+      const prReadyTool = !isSuperMasterTurn && !payload.isRoom && !payload.isPeerMessage
+        && payload.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
+        && ['autopilot', 'hitl'].includes(executionMode)
+        && ['implementation', 'refactor'].includes(payload.taskType || 'implementation')
+        ? createPrReadyTool(deliveryBinding) : null;
       const hubTools = isSuperMasterTurn
         ? [
           ...this.buildSuperMasterToolSpecs({
@@ -4943,7 +4952,7 @@ export class WebAgentHubBridge {
             sourceMessageId: String(payload.sourceMessageId || '').trim(),
             onTool: emitTool,
           })
-          : []);
+          : (prReadyTool ? [prReadyTool] : []));
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
@@ -5066,6 +5075,7 @@ export class WebAgentHubBridge {
 
       interactiveWrap?.stop();
       const runnerCompletedAt = Date.now();
+      const deliveryEvidence = prReadyTool?.finish();
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
@@ -5150,6 +5160,8 @@ export class WebAgentHubBridge {
         ...(!waiting
           ? { status: deliveryFields.deliveryState === 'has_result' ? 'completed' : 'failed' } : {}),
         content: finalText,
+        ...(deliveryEvidence && deliveryFields.deliveryState === 'has_result' && !/\[WORK_ORDER_BLOCKED\]/i.test(finalText)
+          ? { deliveryEvidence } : {}),
         attachments: outputAttachments,
         durationMs,
         ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),

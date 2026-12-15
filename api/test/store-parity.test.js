@@ -24,7 +24,7 @@ const {
 const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const sessionQueue = require('../src/functions/sessionQueue');
 const { handleAppendMessage, reconcileWorkOrderLiveness } = require('../src/functions/sessions');
-const { findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
+const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
@@ -56,6 +56,7 @@ function createMockTableClient({ supportsCas = true } = {}) {
       const filter = String(queryOptions?.filter || '');
       const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
       const memberMatch = /memberId eq '([^']+)'/.exec(filter);
+      const lower = /RowKey ge '([^']*)'/.exec(filter);
       const after = /RowKey gt '([^']*)'/.exec(filter);
       const scan = async function* () {
         const candidates = [...rows.values()];
@@ -64,6 +65,7 @@ function createMockTableClient({ supportsCas = true } = {}) {
           abortSignal?.throwIfAborted();
           if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
           if (memberMatch && row.memberId !== memberMatch[1]) continue;
+          if (lower && row.rowKey < lower[1]) continue;
           if (after && row.rowKey <= after[1]) continue;
           yield structuredClone(row);
         }
@@ -84,6 +86,23 @@ function createMockTableClient({ supportsCas = true } = {}) {
   };
 
   if (supportsCas) {
+    table.submitTransaction = async (actions) => {
+      for (const [kind, entry, mode, condition] of actions) {
+        assert.equal(entry.partitionKey, actions[0][1].partitionKey);
+        const current = rows.get(keyOf(entry.partitionKey, entry.rowKey));
+        if (kind === 'create') {
+          if (current) throw makeError(409);
+        } else {
+          assert.equal(kind, 'update');
+          assert.equal(mode, 'Replace');
+          if (!current) throw makeError(404);
+          if (current.etag !== condition.etag) throw makeError(412);
+        }
+      }
+      for (const [, entry] of actions) {
+        rows.set(keyOf(entry.partitionKey, entry.rowKey), { ...structuredClone(entry), etag: String(++version) });
+      }
+    };
     table.createEntity = async (entity) => {
       const key = keyOf(entity.partitionKey, entity.rowKey);
       if (rows.has(key)) throw makeError(409);
@@ -144,6 +163,85 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('a stale executor cannot publish a work order or release a newer claim for the same order', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const workOrderId = 'task';
+    const reserve = (leaseId) => store.reserveWorkOrderDispatch('room', 'feature', { workOrderId, leaseId }, {
+      allowReplace: (prior) => !prior.committed && prior.leaseId === 'old',
+    });
+    assert.ok((await reserve('old')).reserved);
+    assert.ok((await reserve('current')).reserved);
+    assert.equal(await store.releaseWorkOrderDispatch('room', 'feature', workOrderId, 'old'), false);
+    const record = { workOrderId, appends: [{ content: 'x'.repeat(340_000) }] };
+    const save = (id) => store.createWorkOrder('room', record, {
+      ifAbsent: true, executor: { key: 'feature', leaseId: id, expiresAt: Date.now() + 60000 },
+    });
+    assert.equal(await save('old'), null);
+    assert.equal(await store.getWorkOrder('room', workOrderId), null);
+    if (store.blobContainer) assert.deepEqual(await Array.fromAsync(store.blobContainer.listBlobsFlat()), []);
+    assert.equal((await save('current')).workOrderId, workOrderId);
+    assert.equal(await store.releaseWorkOrderDispatch('room', 'feature', workOrderId, 'current'), false);
+    assert.equal((await reserve('next')).reserved, false);
+    for (const opts of [{ includeAll: true }, { sweepAfterId: '' }]) {
+      assert.deepEqual((await store.listWorkOrders('room', 1, opts)).map((o) => o.workOrderId), ['task']);
+    }
+  }
+});
+
+for (const append of [false, true]) for (const takeoverWins of [false, true]) {
+  test(`Azure ${append ? 'append' : 'creation'}: ${takeoverWins ? 'takeover' : 'publication'} wins one atomic claim`, async (t) => {
+    const store = createAzureStore();
+    const table = store.sessionsTable;
+    const workOrderId = 'initial';
+    const executor = { key: 'slot', leaseId: 'first', expiresAt: Date.now() + 120000 };
+    if (append) await store.createWorkOrder('room', { workOrderId, appends: [] });
+    await store.reserveWorkOrderDispatch('room', 'slot', { workOrderId, leaseId: 'first' });
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const original = table.submitTransaction;
+    t.mock.method(table, 'submitTransaction', async (actions) => {
+      entered.resolve();
+      await resume.promise;
+      return original(actions);
+    }, { times: 1 });
+    const save = append
+      ? store.mutateWorkOrder('room', workOrderId, () => ({
+        patch: { appends: [{ appendId: 'repair', status: 'queued' }] }, result: { saved: true },
+      }), { executor })
+      : store.createWorkOrder('room', { workOrderId }, { ifAbsent: true, executor });
+    await Promise.race([entered.promise, save.then(() => assert.fail('Expected atomic publication.'))]);
+    const replacing = Promise.withResolvers();
+    const replace = Promise.withResolvers();
+    const update = table.updateEntity;
+    t.mock.method(table, 'updateEntity', async (...args) => {
+      replacing.resolve();
+      await replace.promise;
+      return update(...args);
+    }, { times: 1 });
+    const takeover = store.reserveWorkOrderDispatch('room', 'slot', { workOrderId: 'replacement', leaseId: 'second' },
+      { allowReplace: (prior) => !prior.committed });
+    await Promise.race([replacing.promise, takeover.then(() => assert.fail('Expected conditional takeover.'))]);
+    if (takeoverWins) {
+      replace.resolve();
+      await takeover;
+      resume.resolve();
+    } else {
+      resume.resolve();
+      await save;
+      replace.resolve();
+    }
+    assert.equal((await takeover).reserved, takeoverWins);
+    const result = await save;
+    if (append) {
+      assert.equal(Boolean(result.result.staleExecutor), takeoverWins);
+      assert.equal((await store.getWorkOrder('room', workOrderId)).appends.length, takeoverWins ? 0 : 1);
+    } else {
+      assert.equal(Boolean(result), !takeoverWins);
+      assert.equal(Boolean(await store.getWorkOrder('room', workOrderId)), !takeoverWins);
+    }
+  });
+}
 
 test('room sweep lease deduplicates Azure workers and recovers after a lost invocation', async () => {
   const a = createAzureStore();
@@ -309,8 +407,9 @@ test('both adapters supply primary and append candidates during a rolling bridge
   const root = mkdtempSync(join(tmpdir(), 'wah-evidence-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const [adapterType, storeFactory] of [['copilot-cli', () => new MemoryStore()], ['dsh', createAzureStore]]) {
-    for (const legacy of [true, false]) {
-      await t.test(`${adapterType}: ${legacy ? 'legacy' : 'bound'} envelope`, async (t) => {
+    for (const mode of ['legacy', 'bound', 'structured']) {
+      await t.test(`${adapterType}: ${mode} envelope`, async (t) => {
+        const legacy = mode === 'legacy';
         const store = storeFactory();
         const complete = await startEvidenceOrder(store);
         for (const [turnId, headSha] of [['original', 'a'.repeat(40)], ['followup', 'b'.repeat(40)]]) {
@@ -325,9 +424,17 @@ test('both adapters supply primary and append candidates during a rolling bridge
             const receipts = [];
             const bridge = new WebAgentHubBridge({
               hubUrl: 'https://hub.example', hostId: 'worker', hostToken: 'fixture', adapterType, workspacesBaseRoot: root,
-              runner: { runTurn: async () => ({
-                text: isAppend ? JSON.stringify(evidence, null, 2) : `\`\`\`json\n${JSON.stringify(evidence)}\n\`\`\``,
-              }) },
+              runTurnPreflightImpl: async () => ({ ok: true, githubTaskContext: null }),
+              runner: { runTurn: async ({ hubTools }) => {
+                const tool = hubTools.find((item) => item.name === 'submit_pr_ready');
+                if (mode === 'structured') {
+                  const result = await tool.execute({ prNumber: 145, headSha, riskTier: 'L2', passedChecks: ['API'] });
+                  assert.equal(result.staged, true);
+                  return { text: 'All changes are ready for independent review.' };
+                }
+                assert.equal(tool, undefined);
+                return { text: isAppend ? JSON.stringify(evidence, null, 2) : `\`\`\`json\n${JSON.stringify(evidence)}\n\`\`\`` };
+              } },
               fetchImpl: async (url, init) => {
                 if (String(url).endsWith('/messages')) receipts.push(JSON.parse(init.body));
                 return { ok: true, status: 201, json: async () => ({}) };
@@ -335,7 +442,7 @@ test('both adapters supply primary and append candidates during a rolling bridge
               logger: { info() {}, warn() {}, error() {} },
             });
             bridge.publishToSession = () => {};
-            await bridge._runTurn({
+            const envelope = {
               v: '1.0', type: 'turn.start', sessionId: 'execution', turnId, hostId: 'worker',
               payload: {
                 prompt: 'Deliver the PR.', reportFailureToHub: true,
@@ -345,12 +452,15 @@ test('both adapters supply primary and append candidates during a rolling bridge
                 }),
                 member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
               },
-            });
+            };
+            const bound = await bindWorkOrderTurn(store, await store.getSession('execution'), 'worker', envelope);
+            await bridge._runTurn(mode === 'structured' ? bound.envelope : envelope);
             assert.equal(receipts.length, 1);
             const [receipt] = receipts;
             assert.equal(receipt.role, 'assistant');
             assert.equal(receipt.status, 'completed');
             assert.equal(receipt.deliveryState, 'has_result');
+            assert.deepEqual(receipt.deliveryEvidence, mode === 'structured' ? evidence : undefined);
             assert.deepEqual(receipt.deliveryBinding, {
               sessionId: 'execution', turnId,
               ...(legacy ? {} : {
@@ -458,6 +568,7 @@ test('work-order append queue drain and legacy outbox/pending replay preserve th
       const prepared = await store.getQueueOutbox('execution', ref.outboxId);
       const expected = {
         workOrderId: 'evidence', workOrderRoomId: 'room', workOrderAppendId: 'followup',
+        verificationStrategy: 'hub_unified_premerge',
         projectRepo: { repo: 'cloga/web-agent-hub' },
       };
       const assertBinding = (envelope) => {
