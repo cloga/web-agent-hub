@@ -9,6 +9,10 @@ import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 
 function makeSdkFixture(t, {
   onSend,
+  onSetModel,
+  onSetReasoningEffort,
+  supportsSetModel = true,
+  supportsSetReasoningEffort = true,
   failPingOnClient,
   failResumeDisconnectOnClient,
   runnerOptions = {},
@@ -28,6 +32,8 @@ function makeSdkFixture(t, {
       this.creates = [];
       this.resumes = [];
       this.disconnected = [];
+      this.modelSwitches = [];
+      this.effortSwitches = [];
       clients.push(this);
     }
     async start() {
@@ -60,6 +66,27 @@ function makeSdkFixture(t, {
         async disconnect() {
           client.disconnected.push(sessionId);
         },
+        ...(supportsSetModel ? {
+          async setModel(model, opts) {
+            client.modelSwitches.push({ sessionId, model, options: opts });
+            if (typeof onSetModel === 'function') {
+              await onSetModel({ client, sessionId, model, options: opts });
+            }
+          },
+        } : {}),
+        ...(supportsSetReasoningEffort ? {
+          rpc: {
+            model: {
+              async setReasoningEffort(params) {
+                client.effortSwitches.push({ sessionId, ...params });
+                if (typeof onSetReasoningEffort === 'function') {
+                  await onSetReasoningEffort({ client, sessionId, ...params });
+                }
+                return { reasoningEffort: params?.reasoningEffort || '' };
+              },
+            },
+          },
+        } : {}),
         async sendAndWait(payload) {
           if (typeof onSend === 'function') {
             await onSend({ client, sessionId, options, payload, emit });
@@ -167,7 +194,7 @@ test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub
   assert.deepEqual(approvalLog, ['approve-once', 'denied-interactively-by-user']);
 });
 
-test('warm session invalidates and resumes cleanly when model, reasoningEffort, executionMode, or tool schema changes', async (t) => {
+test('warm session switches model and reasoningEffort in-place via setModel/setReasoningEffort without resumeSession, and invalidates on structural changes', async (t) => {
   const { root, clients, runner } = makeSdkFixture(t);
   const base = {
     sessionId: 'hub-chat-opts',
@@ -183,16 +210,88 @@ test('warm session invalidates and resumes cleanly when model, reasoningEffort, 
   await runner.runTurn(base);
   const rModel = await runner.runTurn({ ...base, model: 'gemini-4-neon' });
   assert.equal(clients.length, 1);
-  assert.equal(clients[0].disconnected.length, 1, 'old warm session must disconnect on model change');
-  assert.equal(clients[0].resumes.length, 1);
+  assert.equal(clients[0].disconnected.length, 0, 'in-place model switch must keep warm session alive');
+  assert.equal(clients[0].resumes.length, 0, 'in-place model switch must skip resumeSession');
+  assert.deepEqual(clients[0].modelSwitches, [
+    { sessionId: 'sdk-1-1', model: 'gemini-4-neon', options: { reasoningEffort: 'high' } },
+  ]);
   assert.equal(rModel.telemetry.clientReused, true);
-  assert.equal(rModel.telemetry.sessionReused, false);
+  assert.equal(rModel.telemetry.sessionReused, true);
 
-  const rMode = await runner.runTurn({ ...base, model: 'gemini-4-neon', executionMode: 'readonly' });
+  // Repeating the same model/effort requires zero switch RPCs.
+  const rSame = await runner.runTurn({ ...base, model: 'gemini-4-neon' });
+  assert.equal(clients[0].modelSwitches.length, 1);
+  assert.equal(clients[0].effortSwitches.length, 0);
+  assert.equal(rSame.telemetry.sessionReused, true);
+
+  // Changing only reasoningEffort uses rpc.model.setReasoningEffort in-place.
+  const rEffort = await runner.runTurn({ ...base, model: 'gemini-4-neon', reasoningEffort: 'low' });
+  assert.equal(clients[0].resumes.length, 0);
+  assert.deepEqual(clients[0].effortSwitches, [{ sessionId: 'sdk-1-1', reasoningEffort: 'low' }]);
+  assert.equal(rEffort.telemetry.sessionReused, true);
+
+  // Clearing pinned reasoningEffort back to default (empty) falls back cleanly to resumeSession.
+  const rClearEffort = await runner.runTurn({ ...base, model: 'gemini-4-neon', reasoningEffort: '' });
+  assert.equal(clients[0].disconnected.length, 1);
+  assert.equal(clients[0].resumes.length, 1);
+  assert.equal(rClearEffort.telemetry.sessionReused, false);
+
+  // Structural sessionKey change (executionMode) still disconnects and resumes.
+  const rMode = await runner.runTurn({ ...base, model: 'gemini-4-neon', reasoningEffort: '', executionMode: 'readonly' });
   assert.equal(clients.length, 1);
   assert.equal(clients[0].disconnected.length, 2);
   assert.equal(clients[0].resumes.length, 2);
   assert.equal(rMode.telemetry.sessionReused, false);
+});
+
+test('warm session in-place setModel retries without unsupported reasoningEffort and falls back to resumeSession when switch fails or SDK lacks setModel', async (t) => {
+  // 1. Unsupported reasoningEffort retries setModel(model) cleanly without disconnecting.
+  const f1 = makeSdkFixture(t, {
+    onSetModel: ({ options }) => {
+      if (options?.reasoningEffort) throw new Error('reasoningEffort is not supported for this model');
+    },
+  });
+  const base1 = {
+    sessionId: 'hub-chat-fallback-1',
+    executionMode: 'autopilot',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    workspaceDir: f1.root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'hi',
+    onDelta() {},
+  };
+  await f1.runner.runTurn(base1);
+  const r1 = await f1.runner.runTurn({ ...base1, model: 'gpt-6-luna' });
+  assert.equal(r1.telemetry.sessionReused, true);
+  assert.equal(r1.telemetry.effortFallback, true);
+  assert.equal(f1.clients[0].resumes.length, 0);
+  assert.deepEqual(f1.clients[0].modelSwitches, [
+    { sessionId: 'sdk-1-1', model: 'gpt-6-luna', options: { reasoningEffort: 'high' } },
+    { sessionId: 'sdk-1-1', model: 'gpt-6-luna', options: undefined },
+  ]);
+
+  // 2. Non-effort failure (e.g. ModelSwitchConfirmationRequiredError) disconnects and falls back to resumeSession.
+  const f2 = makeSdkFixture(t, {
+    onSetModel: () => { throw new Error('ModelSwitchConfirmationRequiredError: compaction required'); },
+  });
+  const base2 = { ...base1, sessionId: 'hub-chat-fallback-2', workspaceDir: f2.root };
+  await f2.runner.runTurn(base2);
+  const r2 = await f2.runner.runTurn({ ...base2, model: 'gpt-6-luna' });
+  assert.equal(r2.telemetry.clientReused, true);
+  assert.equal(r2.telemetry.sessionReused, false);
+  assert.equal(f2.clients[0].disconnected.length, 1);
+  assert.equal(f2.clients[0].resumes.length, 1);
+
+  // 3. Older SDK without setModel disconnects and falls back to resumeSession.
+  const f3 = makeSdkFixture(t, { supportsSetModel: false, supportsSetReasoningEffort: false });
+  const base3 = { ...base1, sessionId: 'hub-chat-fallback-3', workspaceDir: f3.root };
+  await f3.runner.runTurn(base3);
+  const r3 = await f3.runner.runTurn({ ...base3, model: 'gpt-6-luna' });
+  assert.equal(r3.telemetry.clientReused, true);
+  assert.equal(r3.telemetry.sessionReused, false);
+  assert.equal(f3.clients[0].disconnected.length, 1);
+  assert.equal(f3.clients[0].resumes.length, 1);
 });
 
 test('turnPool strictly isolates member, workspaceDir, githubConfigDir, azureConfigDir and never holds warm sessions on Desktop externalSessionId', async (t) => {
