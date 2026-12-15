@@ -2045,13 +2045,57 @@ test('Critic Round-6 regressions: CI-in-flight pending_verif & host_restart grac
   assert.equal(verifyStarted, 1, 'pending_verif must start verification once CI passes');
   assert.equal((await storeCi.getWorkOrder(ciRoom.sessionId, 'wo_r6_ci')).verificationStatus, 'verifying');
 
-  // 2) Serial verification honors verificationSerial.deadlineAt (+5m) instead of breaching at +15m
+  // 2) Serial verification: stale 1:0 verificationSerial does NOT deadlock 1:1 rework delivery;
+  // active matching serial verification honors deadlineAt (+5m), ignores prior pending_verif attentionSince, and reconciles past deadlineAt+5m.
   const serialOrder = {
-    roomId: 'sm_ser', workOrderId: 'wo_ser', priority: 'P0', status: 'completed',
+    roomId: 'sm_ser', workOrderId: 'wo_ser', priority: 'P0', status: 'completed', batchAttempt: 1,
     verificationStatus: 'pending_verification', completedAt: new Date(baseMs).toISOString(),
     verificationSerial: { sessionId: 'sm_ser', turnId: 't_ser', deliveryKey: '1:0', deadlineAt: new Date(baseMs + 30 * 60_000).toISOString() },
   };
   assert.equal(resolveSlaDeadlineMs(serialOrder), baseMs + 35 * 60_000);
+
+  // Prior pending_verif attentionSince (T+15m) must NOT prematurely breach a 1-min-old verifying_serial (started T+16m, deadline T+46m)
+  const serialFromPending = {
+    roomId: 'sm_ser', workOrderId: 'wo_ser_from_p', priority: 'P0', status: 'completed', batchAttempt: 1,
+    verificationStatus: 'pending_verification', completedAt: new Date(baseMs).toISOString(),
+    attentionSince: new Date(baseMs + 15 * 60_000).toISOString(),
+    slaRecovery: { actionId: 'a_pv', status: 'compensated', generationKey: 'sm_ser|wo_ser_from_p|b1|a0:|v0:|t0|ppending_verif:' },
+    verificationSerial: { sessionId: 'sm_ser', turnId: 't_ser_2', deliveryKey: '1:0', deadlineAt: new Date(baseMs + 46 * 60_000).toISOString() },
+  };
+  assert.equal(resolveSlaDeadlineMs(serialFromPending), baseMs + 51 * 60_000);
+
+  // Stale 1:0 verificationSerial on a completed 1:1 rework delivery must classify as pending_verif and trigger verification!
+  const storeSer = new MemoryStore();
+  await storeSer.saveAgentNode({ agentId: host.hostId, enabled: true, adapterType: 'copilot-cli', allowedMembers: [OWNER.memberId] });
+  await storeSer.upsertHost(host);
+  const serRoom = await storeSer.createSession({ sessionId: 'sm_r6_ser', hostId: host.hostId, memberId: OWNER.memberId, isSuperMaster: true });
+  await storeSer.createWorkOrder(serRoom.sessionId, {
+    workOrderId: 'wo_ser_rework', roomId: serRoom.sessionId, priority: 'P0', status: 'completed', batchAttempt: 1,
+    verificationStatus: 'pending_delivery',
+    appends: [{ appendId: 'app_1', status: 'completed', startedAt: new Date(baseMs + 35 * 60_000).toISOString(), completedAt: new Date(baseMs + 39 * 60_000).toISOString() }],
+    verificationSerial: { sessionId: serRoom.sessionId, turnId: 't_old', deliveryKey: '1:0', deadlineAt: new Date(baseMs + 30 * 60_000).toISOString() },
+    targetHostIds: [host.hostId], dispatchedBySuperMasterSessionId: serRoom.sessionId,
+  });
+  await storeSer.createWorkOrder(serRoom.sessionId, {
+    workOrderId: 'wo_ser_late_timeout', roomId: serRoom.sessionId, priority: 'P0', status: 'completed', batchAttempt: 1,
+    verificationStatus: 'pending_verification',
+    appends: [{ appendId: 'app_1', status: 'completed', completedAt: new Date(baseMs).toISOString() }],
+    verificationSerial: { sessionId: serRoom.sessionId, turnId: 't_ser_active', deliveryKey: '1:1', deadlineAt: new Date(baseMs + 30 * 60_000).toISOString() },
+    targetHostIds: [host.hostId], dispatchedBySuperMasterSessionId: serRoom.sessionId,
+  });
+  const serVerifiedIds = [];
+  const serReconciler = makeReconciler(storeSer, {
+    hosts: [host],
+    onVerify: async (s, rid, wo) => {
+      serVerifiedIds.push(wo.workOrderId);
+      await s.mutateWorkOrder(rid, wo.workOrderId, () => ({
+        patch: { triageState: 'needs_lead_triage', verificationStatus: 'needs_lead_triage', triageAttempts: 1 },
+      }));
+    },
+  });
+  await serReconciler.reconcileAllExpiredRoomBatches(storeSer, baseMs + 40 * 60_000);
+  assert.ok(serVerifiedIds.includes('wo_ser_rework'), 'stale 1:0 verificationSerial must not deadlock 1:1 rework verification');
+  assert.ok(serVerifiedIds.includes('wo_ser_late_timeout'), 'active verifying_serial past deadlineAt+5m must still trigger deterministic serial timeout reconciliation');
 
   // 3) triage_pending -> triage advances generationKey; host_restart waiting_reconnect uses triage_waiting and resumes after 45s grace
   assert.notEqual(

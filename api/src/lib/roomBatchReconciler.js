@@ -15,6 +15,7 @@ const {
   currentInconclusiveState,
   currentSlaRecovery,
   enterInconclusiveState,
+  hasActiveSerialVerification,
   isHandoffReadInconclusive,
   isInconclusiveDue,
   listWorkOrdersPageIsolated,
@@ -1393,6 +1394,21 @@ function createRoomBatchReconciler({
               nowMs,
               wakeTriage: (order) => wakeTriage(store, order),
             });
+            checkDeadline();
+            current = (await store.getWorkOrder(room.sessionId, current.workOrderId)) || current;
+            if (workOrderGeneration(current).key !== initialGenKey) {
+              workOrdersReconciled += 1;
+              continue;
+            }
+            effectiveMeta = classifyDueWorkOrder(current, nowMs, hostMap, isHostOnline, room);
+          }
+          // Let deterministic serial verification timeout run before SLA backstop probes.
+          if (!isPausedByInconclusive(current)
+            && hasActiveSerialVerification(current)
+            && current.dispatchedBySuperMasterSessionId
+            && Date.parse(current.verificationSerial.deadlineAt) <= nowMs
+            && typeof triggerSuperMasterWorkOrderVerification === 'function') {
+            await triggerSuperMasterWorkOrderVerification(store, room.sessionId, current);
             checkDeadline();
             current = (await store.getWorkOrder(room.sessionId, current.workOrderId)) || current;
             if (workOrderGeneration(current).key !== initialGenKey) {

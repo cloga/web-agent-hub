@@ -12,6 +12,7 @@ const { roomSweepSignal } = require('./roomSweepDeadline');
 const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
 const { findStoredAppendReceipt, getMainReceipt, isActiveAppend } = require('./workOrderAppendLifecycle');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
+const { serialDeliveryParts } = require('./workOrderSerialVerification');
 const { deriveWorkOrderStatus, detectBlockedWorkOrderReply } = require('./workOrders');
 
 const DUE_SWEEP_PAGE_SIZE = 32;
@@ -187,10 +188,19 @@ function classifyWorkOrderSweepState(order) {
     : WORK_ORDER_SWEEP_STATES.TERMINAL;
 }
 
+function hasActiveSerialVerification(order) {
+  if (!order || order.verificationStatus !== 'pending_verification') return false;
+  const serial = order.verificationSerial;
+  if (!serial || typeof serial !== 'object') return false;
+  if (!serial.turnId || !Number.isFinite(parseTimeMs(serial.deadlineAt))) return false;
+  return String(serial.deliveryKey || '') === serialDeliveryParts(order).join(':');
+}
+
 function activeExecutionStage(order) {
   if (!order || typeof order !== 'object') return 'main';
   if (hasPendingMergeReceipt(order)) return 'merging';
   if (['preparing', 'verifying'].includes(order.verificationStatus)) return 'verifying';
+  if (hasActiveSerialVerification(order)) return 'verifying_serial';
   if (order.triageState === LEAD_TRIAGE || order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) return 'triage';
   const appends = Array.isArray(order.appends) ? order.appends.filter(Boolean) : [];
   if (appends.some((append) => ['queued', 'running', 'retrying'].includes(append.status))) return 'append';
@@ -207,6 +217,10 @@ function collectCurrentGenerationTurnIds(order) {
   if (stage === 'verifying') {
     if (order.verifierTurnId) ids.add(String(order.verifierTurnId));
     else if (order.verificationRunId) ids.add(`t_${order.verificationRunId}`);
+    return [...ids];
+  }
+  if (stage === 'verifying_serial') {
+    if (order.verificationSerial?.turnId) ids.add(String(order.verificationSerial.turnId));
     return [...ids];
   }
   if (stage === 'triage') {
@@ -234,12 +248,6 @@ function collectCurrentGenerationTurnIds(order) {
   }
   if (order.turnId) ids.add(String(order.turnId));
   return [...ids];
-}
-
-function hasActiveSerialVerification(order) {
-  const serial = order?.verificationSerial;
-  if (!serial || typeof serial !== 'object') return false;
-  return Boolean(serial.turnId && Number.isFinite(parseTimeMs(serial.deadlineAt)));
 }
 
 function isUndispatchedLeadTriage(order) {
@@ -518,7 +526,27 @@ function resolveCurrentStageAnchorMs(order) {
       parseTimeMs(order.updatedAt),
     ].find(Number.isFinite);
   }
-  if (phase === 'pending_verif' || phase === 'verifying_serial') {
+  if (phase === 'verifying_serial') {
+    const serialDeadline = parseTimeMs(order.verificationSerial?.deadlineAt);
+    const serialStart = [
+      parseTimeMs(order.verificationSerial?.startedAt),
+      parseTimeMs(order.verificationSerial?.notifiedAt),
+      Number.isFinite(serialDeadline) ? serialDeadline - 30 * 60_000 : NaN,
+    ].find(Number.isFinite);
+    const completionTimes = [
+      serialStart,
+      parseTimeMs(order.completedAt),
+      parseTimeMs(order.finishedAt),
+      ...Object.values(order.nodes || {}).flatMap((node) => [parseTimeMs(node?.completedAt), parseTimeMs(node?.finishedAt)]),
+      ...(Array.isArray(order.appends) ? order.appends : []).flatMap((append) => [
+        parseTimeMs(append?.completedAt),
+        parseTimeMs(append?.finishedAt),
+      ]),
+    ].filter(Number.isFinite);
+    if (completionTimes.length) return Math.max(...completionTimes);
+    return [parseTimeMs(order.createdAt), parseTimeMs(order.updatedAt)].find(Number.isFinite);
+  }
+  if (phase === 'pending_verif') {
     const completionTimes = [
       parseTimeMs(order.completedAt),
       parseTimeMs(order.finishedAt),
@@ -649,6 +677,8 @@ function detectHostDisconnectUncertain(order, hostMap, isHostOnline, nowMs, room
     hostId = String(order.triageParentHostId || (room?.isSuperMaster ? room.hostId : '') || '');
   } else if (stage === 'verifying' && order.verifierHostId) {
     hostId = String(order.verifierHostId);
+  } else if (stage === 'verifying_serial') {
+    hostId = String(order.verificationSerial?.hostId || (room?.isSuperMaster ? room.hostId : '') || '');
   } else if (stage === 'append') {
     const activeAppend = (order.appends || []).find((a) => isActiveAppend(a));
     if (activeAppend?.targetHostId) hostId = String(activeAppend.targetHostId);
@@ -1084,7 +1114,7 @@ function buildCompletionSettlementPatch(latest, receipt, at) {
   const basePatch = receiptSha ? { headSha: receiptSha } : {};
 
   // Never corrupt verifying/merging/triage contracts by overwriting stage-owned fields.
-  if (stage === 'verifying' || stage === 'merging' || stage === 'triage') {
+  if (stage === 'verifying' || stage === 'verifying_serial' || stage === 'merging' || stage === 'triage') {
     return basePatch;
   }
 
@@ -1395,11 +1425,13 @@ async function defaultReadDispatchEvidence({ store, room, order, generation, now
   const activeAppend = stage === 'append' ? (order.appends || []).find((append) => isActiveAppend(append)) : null;
   const hostId = stage === 'verifying'
     ? String(order.verifierHostId || primaryTargetHostId(order))
-    : (stage === 'triage'
-      ? String(order.triageParentHostId || (room?.isSuperMaster ? room.hostId : '') || '')
-      : (stage === 'append' && activeAppend?.targetHostId
-        ? String(activeAppend.targetHostId)
-        : primaryTargetHostId(order)));
+    : (stage === 'verifying_serial'
+      ? String(order.verificationSerial?.hostId || (room?.isSuperMaster ? room.hostId : '') || '')
+      : (stage === 'triage'
+        ? String(order.triageParentHostId || (room?.isSuperMaster ? room.hostId : '') || '')
+        : (stage === 'append' && activeAppend?.targetHostId
+          ? String(activeAppend.targetHostId)
+          : primaryTargetHostId(order))));
   const turnId = generation.activeTurnIds[0] || '';
 
   if (hostId && turnId && typeof store.getPendingTurn === 'function') {
@@ -1414,7 +1446,7 @@ async function defaultReadDispatchEvidence({ store, room, order, generation, now
   }
 
   // Never treat a pre-verification/pre-merge worker receipt as proof of a later verification/merge/triage stage.
-  if (stage === 'merging' || stage === 'verifying' || stage === 'triage') {
+  if (stage === 'merging' || stage === 'verifying' || stage === 'verifying_serial' || stage === 'triage') {
     return { status: 'missing', signal: 'unknown', detail: `awaiting_${stage}_evidence` };
   }
 
@@ -1475,6 +1507,9 @@ async function defaultReadHostEvidence({ store, room, order, generation, hostMap
   if (stage === 'verifying') {
     hostId = String(order.verifierHostId || hostId);
     execSessionId = String(order.verifierSessionId || '');
+  } else if (stage === 'verifying_serial') {
+    hostId = String(order.verificationSerial?.hostId || (room?.isSuperMaster ? room.hostId : '') || '');
+    execSessionId = String(order.verificationSerial?.sessionId || '');
   } else if (stage === 'append') {
     const activeAppend = (order.appends || []).find((a) => isActiveAppend(a));
     if (activeAppend?.targetHostId) hostId = String(activeAppend.targetHostId);
@@ -2779,6 +2814,7 @@ module.exports = {
   isP0WorkOrder,
   classifyWorkOrderSweepState,
   activeExecutionStage,
+  hasActiveSerialVerification,
   workOrderGeneration,
   currentInconclusiveState,
   currentSlaRecovery,
