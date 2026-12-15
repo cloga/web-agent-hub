@@ -5,6 +5,7 @@ const { loadMembers } = require('./auth');
 const { redact, recordAnomaly } = require('./anomalyInbox');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
 const { normalizeRepo } = require('./githubAuth');
+const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
 const { isReadOnlyWorkOrder, PREMERGE_REPO_UNCONFIGURED, VERIFICATION_STRATEGIES } = require('./workOrders');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
@@ -63,6 +64,7 @@ const MAX_STATE_BYTES = 24_000;
 const MAX_RESOLVED_ALERTS = 16;
 const MAX_CAS_RETRIES = 6;
 const MAX_EVIDENCE_ITEMS = 8;
+const MAX_VERIFIED_PR_READS = 8;
 
 const P0_DETECTION_SLA_MS = 5 * 60_000;
 const P0_FIRST_ACTION_SLA_MS = 15 * 60_000;
@@ -581,7 +583,7 @@ function mergeOrdersByPr(orders) {
   return byPr;
 }
 
-function stalledVerifiedMerge(order, mergeOrders, nowMs) {
+function verifiedMergeCandidate(order, mergeOrders, nowMs) {
   const ageMs = nowMs - parseMs(order.verifiedAt);
   if (order.verificationStatus !== 'verified' || !(ageMs > VERIFIED_PR_MERGE_GRACE_MS)
     || isReadOnlyWorkOrder(order) || order.configSnapshot?.deliveryContract
@@ -594,11 +596,37 @@ function stalledVerifiedMerge(order, mergeOrders, nowMs) {
   if (receipt?.repo === pr.repo && receipt.prNumber === pr.prNumber && receipt.headSha === pr.headSha) return null;
   const owners = mergeOrders.get(`${pr.repo}#${pr.prNumber}`);
   if (owners && (!pr.headSha || owners.has(pr.headSha))) return null;
-  return { roomId: order.roomId, workOrderId: order.workOrderId, repo: pr.repo, prNumber: pr.prNumber, lagMs: ageMs };
+  return { roomId: order.roomId, workOrderId: order.workOrderId, ...pr, lagMs: ageMs };
+}
+
+async function checkVerifiedMergeCandidates(candidates, { nowMs, signal, env, concurrency }) {
+  const byPr = new Map();
+  for (const candidate of candidates) {
+    const key = `${candidate.repo}#${candidate.prNumber}`;
+    if (!byPr.has(key)) byPr.set(key, []);
+    byPr.get(key).push(candidate);
+  }
+  const groups = [...byPr.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, group]) => group);
+  const batch = Math.floor(nowMs / METAMONITOR_INTERVAL_MS) % Math.max(1, Math.ceil(groups.length / MAX_VERIFIED_PR_READS));
+  const start = batch * MAX_VERIFIED_PR_READS;
+  const results = await mapWithConcurrency(groups.slice(start, start + MAX_VERIFIED_PR_READS), concurrency, async (group) => {
+    const [{ repo, prNumber }] = group;
+    const observed = await createGitHubIssueReader(repo, { signal, env }).readPullRequestState(prNumber);
+    const stalled = observed?.state === 'open'
+      ? group.filter(({ headSha }) => !headSha || headSha === observed.headSha) : [];
+    return { stalled, unavailable: !observed };
+  });
+  return {
+    stalledVerifiedMerges: results.flatMap(({ stalled }) => stalled),
+    verifiedMergeChecks: {
+      unavailable: results.filter(({ unavailable }) => unavailable).length,
+      deferred: groups.length - results.length,
+    },
+  };
 }
 
 async function evaluateSchedulerFollowupPlane({
-  orders, ordersByRoom, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds,
+  orders, ordersByRoom, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds, readSignal, env,
 }) {
   const expectedIntervalMs = thresholds.roomSweepIntervalMs;
   const stallMs = thresholds.schedulerStallMs;
@@ -611,6 +639,7 @@ async function evaluateSchedulerFollowupPlane({
     stalledFollowups: [],
     stalledMergeReconciliations: [],
     stalledVerifiedMerges: [],
+    verifiedMergeChecks: { unavailable: 0, deferred: 0 },
     stalledHandbacks: [],
     failedItems: [],
     readError: null,
@@ -643,7 +672,7 @@ async function evaluateSchedulerFollowupPlane({
   const stalledQueuedBlocked = [];
   const stalledFollowups = [];
   const stalledMergeReconciliations = [];
-  const stalledVerifiedMerges = [];
+  const verifiedMergeCandidates = [];
   const stalledHandbacks = [];
   const failedItems = [];
 
@@ -661,8 +690,8 @@ async function evaluateSchedulerFollowupPlane({
   for (const order of orders) {
     if (!order || isInternalWorkOrder(order) || isSupersededOrClosedOrder(order)) continue;
     const roomOrders = ordersByRoom.get(order.roomId) || [order];
-    const stalledMerge = stalledVerifiedMerge(order, mergeOrders, nowMs);
-    if (stalledMerge) stalledVerifiedMerges.push(stalledMerge);
+    const mergeCandidate = verifiedMergeCandidate(order, mergeOrders, nowMs);
+    if (mergeCandidate) verifiedMergeCandidates.push(mergeCandidate);
 
     // Track last observed healthy progression across scheduler & follow-up signals.
     if (order.followupHook?.disposedAt) noteSuccess(order.followupHook.disposedAt);
@@ -868,6 +897,9 @@ async function evaluateSchedulerFollowupPlane({
     }
   }
 
+  const { stalledVerifiedMerges, verifiedMergeChecks } = await checkVerifiedMergeCandidates(verifiedMergeCandidates, {
+    nowMs, signal: readSignal, env, concurrency: thresholds.roomReadConcurrency,
+  });
   const hbOverride = evaluateExplicitHeartbeat('schedulerFollowup', planeHeartbeat, nowMs, expectedIntervalMs, stallMs);
   const lastSuccessAt = isoOrNull(latestSuccessMs);
   const summary = {
@@ -877,6 +909,7 @@ async function evaluateSchedulerFollowupPlane({
     stalledFollowups: stalledFollowups.slice(0, MAX_EVIDENCE_ITEMS),
     stalledMergeReconciliations: stalledMergeReconciliations.slice(0, MAX_EVIDENCE_ITEMS),
     stalledVerifiedMerges: stalledVerifiedMerges.slice(0, MAX_EVIDENCE_ITEMS),
+    verifiedMergeChecks,
     stalledHandbacks: stalledHandbacks.slice(0, MAX_EVIDENCE_ITEMS),
     failedItems: failedItems.slice(0, MAX_EVIDENCE_ITEMS),
   };
@@ -898,7 +931,7 @@ async function evaluateSchedulerFollowupPlane({
       ...summary,
       state: PLANE_STATES.MISSED_TRIGGER,
       reason: stalledVerifiedMerges.length
-        ? `schedulerFollowup has ${totalStalled} overdue item(s), including ${stalledVerifiedMerges.length} verified PR(s) unconfirmed and without a merge owner after 15 minutes.`
+        ? `schedulerFollowup has ${totalStalled} overdue item(s), including ${stalledVerifiedMerges.length} verified PR(s) still open without a merge owner after 15 minutes.`
         : totalStalled > 0
           ? `schedulerFollowup has ${totalStalled} overdue item(s) not advanced within SLA.`
           : hbOverride.reason,
@@ -911,6 +944,14 @@ async function evaluateSchedulerFollowupPlane({
         ...stalledVerifiedMerges.map((i) => i.lagMs),
         ...stalledHandbacks.map((i) => i.lagMs || 0),
       ),
+    };
+  }
+  if (verifiedMergeChecks.unavailable > 0) {
+    return {
+      ...summary,
+      state: PLANE_STATES.UNREADABLE,
+      reason: `GitHub PR state could not be confirmed for ${verifiedMergeChecks.unavailable} verified merge candidate(s).`,
+      nextAction: 'inspect_verified_pr_read_access',
     };
   }
 
@@ -1550,7 +1591,8 @@ async function evaluateFactoryHealth({
       store, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.roomBatchSweep, thresholds,
     }),
     evaluateSchedulerFollowupPlane({
-      orders, ordersByRoom, readError: ordersReadError, nowMs, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.schedulerFollowup, thresholds,
+      orders, ordersByRoom, readError: ordersReadError, nowMs, pausedPlanes: pausedSet,
+      planeHeartbeat: mergedHeartbeats.schedulerFollowup, thresholds, readSignal, env,
     }),
   ]);
   const verification = evaluateVerificationPlane({

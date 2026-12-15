@@ -158,7 +158,7 @@ test('metamonitor alerts once for recent capable Super Master orders missing pre
   assert.equal((await store.listAnomalies()).length, 1);
 });
 
-test('metamonitor detects verified PRs without a merge owner strictly after 15 minutes', async () => {
+test('metamonitor detects verified open PRs without a merge owner strictly after 15 minutes', async (t) => {
   const { store, sm } = await seedHealthyFactory();
   const nowMs = BASE_MS + 30_000;
   const bound = { projectRepo: { repo: 'org/repo' } };
@@ -191,6 +191,9 @@ test('metamonitor detects verified PRs without a merge owner strictly after 15 m
         mergeCommitSha: 'c'.repeat(40), mergedAt: order.verifiedAt,
       },
     } }],
+    ['historical-merged-pr', { prNumber: 27, headSha: sha }],
+    ['unavailable-pr', { prNumber: 28, headSha: sha }],
+    ['head-replaced', { prNumber: 29, headSha: sha }],
   ]) await seedWorkOrder(store, sm.sessionId, { ...order, workOrderId, ...overrides });
   await store.createSession({ sessionId: 'merge_room', kind: 'room', memberId: 'owner' });
   for (const [workOrderId, prNumber, headSha, projectRepo] of [
@@ -215,6 +218,19 @@ test('metamonitor detects verified PRs without a merge owner strictly after 15 m
       state: 'pr_merged', status: 'passed', repo: 'org/repo', prNumber: 23, headSha: sha,
     } },
   });
+  const reads = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.method, 'GET');
+    const prNumber = Number(/^https:\/\/api\.github\.com\/repos\/org\/repo\/pulls\/([1-9]\d*)$/.exec(url)?.[1]);
+    assert.ok(prNumber);
+    reads.push(prNumber);
+    if (prNumber === 28) return new Response(null, { status: 503 });
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/org/repo/pull/${prNumber}`,
+      state: prNumber === 27 ? 'closed' : 'open', merged: prNumber === 27,
+      head: { sha: prNumber === 29 ? 'f'.repeat(40) : sha }, base: { repo: { full_name: 'org/repo' } },
+    });
+  });
   const report = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs, env: ENV });
   assert.deepEqual(report.planes.schedulerFollowup.stalledVerifiedMerges
     .map(({ workOrderId, repo, prNumber }) => [workOrderId, repo, prNumber]).sort(),
@@ -222,9 +238,44 @@ test('metamonitor detects verified PRs without a merge owner strictly after 15 m
     ['blocked-merge-order', 'org/repo', 25], ['legacy-github-binding', 'org/repo', 24],
     ['obsolete-github-receipt', 'org/repo', 26], ['old-head-merge-order', 'org/repo', 22], ['stranded', 'org/repo', 12],
   ]);
+  assert.deepEqual(reads.sort((a, b) => a - b), [12, 22, 24, 25, 26, 27, 28, 29]);
+  assert.equal(report.planes.schedulerFollowup.verifiedMergeChecks.unavailable, 1);
   assert.equal(report.alerts.find((item) => item.plane === 'schedulerFollowup').nextAction, 'inspect_verified_pr_merge_ownership');
   assert.equal(report.modelCalls, 0);
   assert.equal(report.sideEffectsDispatched, 0);
+});
+
+test('verified merge lookups rotate a bounded PR budget without reading the same PR twice per tick', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const repo = 'org/repo';
+  const headSha = 'a'.repeat(40);
+  for (const [index, prNumber] of [1, 2, 3, 4, 5, 6, 7, 8, 9, 9].entries()) {
+    await seedWorkOrder(store, sm.sessionId, {
+      workOrderId: `work-${index}`, prNumber, headSha, status: 'completed', verificationStatus: 'verified',
+      verifiedAt: new Date(nowMs - 16 * MINUTE_MS).toISOString(),
+      configSnapshot: { projectRepo: { repo } },
+    });
+  }
+  const reads = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const prNumber = Number(new URL(url).pathname.split('/').at(-1));
+    reads.push(prNumber);
+    if (prNumber === 9) return new Response(null, { status: 503 });
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`, state: 'closed',
+      head: { sha: headSha }, base: { repo: { full_name: repo } },
+    });
+  });
+  for (const offset of [0, MINUTE_MS]) {
+    const before = reads.length;
+    const report = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: nowMs + offset, env: ENV });
+    assert.ok(reads.length - before <= 8);
+    const scheduler = report.planes.schedulerFollowup;
+    assert.deepEqual(scheduler.stalledVerifiedMerges, []);
+    assert.equal(scheduler.state, reads.slice(before).includes(9) ? PLANE_STATES.UNREADABLE : PLANE_STATES.HEALTHY);
+  }
+  assert.deepEqual(reads.sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
 });
 
 test('independent heartbeat stop on each control plane is detected <=5m with unique owner, deadline, bounded nextAction, and alert deduplication', async () => {

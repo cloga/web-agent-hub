@@ -40,12 +40,12 @@ function parseIssueRef(input) {
   return repo && Number.isSafeInteger(number) && number > 0 ? { repo, number, key: `${repo}#${number}` } : null;
 }
 
-function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) } = {}) {
+function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), env = process.env } = {}) {
   const repo = normalizeRepo(rawRepo);
   if (!repo) throw new TypeError('Expected a GitHub owner/repo.');
   const prefix = `${API}/${repo}`;
   const web = `${WEB}/${repo}`;
-  const repoReadToken = () => premergeReadTokenForRepo(repo);
+  const repoReadToken = () => premergeReadTokenForRepo(repo, env);
   async function read(path, accessToken = '', requestSignal = signal) {
     try {
       const response = await fetch(`${prefix}${path}`, {
@@ -104,6 +104,13 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     if (!value || value.number !== number || !matchesUrl(value.html_url, url)
       || normalizeRepo(value.base?.repo?.full_name) !== repo) return { missing: true };
     return { value, url };
+  }
+
+  async function readPullRequestState(prNumber) {
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1) return null;
+    const { value: pr } = await getPullRequest(prNumber, repoReadToken());
+    if (!['open', 'closed'].includes(pr?.state) || !commitSha(pr.head?.sha)) return null;
+    return { state: pr.state, headSha: pr.head.sha.toLowerCase() };
   }
 
   function pullRequestBase(pr) {
@@ -426,7 +433,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, readPullRequestBase, readMergeBase, checkCommitAncestry, readMergeReceipt,
+  return { getIssue, getPullRequest, readPullRequestState, readPullRequestBase, readMergeBase, checkCommitAncestry, readMergeReceipt,
     listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
 }
 
