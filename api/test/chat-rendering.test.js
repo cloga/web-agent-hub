@@ -9,6 +9,46 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '..', '..');
 const source = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
 
+const attachCompletedTraces = vm.runInNewContext(`${source.slice(
+  source.indexOf('  function attachCompletedExecutionTraces('),
+  source.indexOf('  function startFrontendVersionChecks('),
+)}\nattachCompletedExecutionTraces`);
+
+test('completed traces stay with their assistants when later user turn IDs are missing', () => {
+  const first = { messageId: 'assistant-one', role: 'assistant', content: 'First answer', turnId: 'one', toolCallCount: 2 };
+  const second = { messageId: 'assistant-two', role: 'assistant', content: 'Second answer', turnId: 'two', toolCallCount: 3 };
+  const noId = { messageId: 'no-id', role: 'user', content: 'Historical prompt without an ID' };
+  const emptyId = { messageId: 'empty-id', role: 'user', content: 'Historical prompt with an empty ID', turnId: '' };
+  const optimistic = { messageId: 'opt', role: 'user', content: 'New prompt', _optimistic: true };
+  const messages = [first, second, noId, emptyId, optimistic];
+
+  for (const [scenario, traces] of [
+    ['synthesized traces', []],
+    ['empty reply ID', [{ turnId: second.turnId, replyToTurnId: '' }]],
+    ['missing steered IDs', [{ turnId: second.turnId, steeredTurnIds: [undefined, ''] }]],
+  ]) {
+    const entries = attachCompletedTraces(messages, traces);
+    assert.deepEqual(Array.from(entries, (entry) => entry._completedExecutionTrace?.turnId ?? entry.messageId),
+      ['assistant-one', 'one', 'assistant-two', 'two', 'no-id', 'empty-id', 'opt'], scenario);
+    assert.equal(entries[1]._traceAnchorMessage, first, scenario);
+    assert.equal(entries[3]._traceAnchorMessage, second, scenario);
+  }
+});
+
+test('completed traces honor non-empty reply and steered turn IDs on non-optimistic anchors', () => {
+  const reply = { messageId: 'reply', role: 'user', content: 'Original prompt', turnId: 'reply-id' };
+  const steer = { messageId: 'steer', role: 'user', content: 'Steered prompt', turnId: 'steer-id' };
+  const optimistic = { ...steer, messageId: 'opt', _optimistic: true };
+  const entries = attachCompletedTraces([reply, steer, optimistic], [
+    { turnId: 'reply-trace', replyToTurnId: reply.turnId },
+    { turnId: 'steer-trace', steeredTurnIds: [steer.turnId] },
+  ]);
+  assert.deepEqual(Array.from(entries, (entry) => entry._completedExecutionTrace?.turnId ?? entry.messageId),
+    ['reply', 'reply-trace', 'steer', 'steer-trace', 'opt']);
+  assert.equal(entries[1]._traceAnchorMessage, reply);
+  assert.equal(entries[3]._traceAnchorMessage, steer);
+});
+
 // 2026-12-12: native disclosure state and DOM identity are independent of message data.
 // Contracts: https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/details
 // https://developer.mozilla.org/en-US/docs/Web/API/Node/insertBefore
