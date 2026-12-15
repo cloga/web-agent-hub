@@ -2540,9 +2540,10 @@ body.is-resizing-sidebar {
 }
 
 .workspace-header {
-  display: flex;
+  display: grid;
+  /* Reserve the same trailing action slot even when a workspace header has no + action (e.g. Web chats). */
+  grid-template-columns: minmax(0, 1fr) 22px;
   align-items: center;
-  justify-content: space-between;
   gap: 4px;
   padding: 4px 5px;
   min-height: 30px;
@@ -2610,6 +2611,7 @@ body.is-resizing-sidebar {
   padding-left: 5px;
   border-left: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
   min-width: 0;
+  container-type: inline-size;
 }
 
 .workspace-more-btn {
@@ -2896,6 +2898,34 @@ body.is-resizing-sidebar {
 
 .has-favorite-star .tree-session-actions {
   right: 27px;
+}
+
+@media (hover: hover) and (pointer: fine) and (min-width: 769px) {
+  @container (min-width: 210px) {
+    .has-favorite-star .tree-session-row {
+      grid-template-columns: 12px minmax(0, 1fr) 48px;
+      grid-template-rows: auto;
+      padding: 5px 27px 5px 3px;
+    }
+
+    .has-favorite-star .tree-session-meta {
+      grid-column: 3;
+      justify-self: stretch;
+      margin-right: 0;
+    }
+
+    .has-favorite-star .favorite-star {
+      top: 50%;
+      bottom: auto;
+      transform: translateY(-50%);
+    }
+
+    .has-favorite-star .tree-session-actions {
+      top: 0;
+      bottom: 0;
+      height: auto;
+    }
+  }
 }
 
 .favorite-notice,
@@ -7726,6 +7756,10 @@ body.msg-sheet-open {
   .workspace-header,
   .tree-session-row {
     min-height: 42px;
+  }
+
+  .workspace-header {
+    grid-template-columns: minmax(0, 1fr) 32px;
   }
 
   .workspace-more-btn {

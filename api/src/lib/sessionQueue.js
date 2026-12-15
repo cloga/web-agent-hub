@@ -990,8 +990,8 @@ function createQueueService({
     if (handled.includes(safeTurnId)) return null;
 
     const effectiveActiveTurn = latest.queueActiveTurns?.[safeTurnId] || activeTurn || null;
-    // The completion record preserves the wake binding for duplicate receipts after queue settlement.
-    if (effectiveActiveTurn?.followupWakeTurnId || latest.superMasterCompletedTurns?.[safeTurnId]?.followupWakeTurnId) return null;
+    // Background wakes use durable patrol recovery and must never pause or hijack the user FIFO queue.
+    if (isBackgroundWake(safeTurnId) || effectiveActiveTurn?.followupWakeTurnId || latest.superMasterCompletedTurns?.[safeTurnId]?.followupWakeTurnId) return null;
 
     const sourceTurnId = sanitizeId(effectiveActiveTurn?.sourceTurnId) || safeTurnId;
     const sourceMessageId = effectiveActiveTurn?.nativeReplayMessageId;
@@ -1131,7 +1131,7 @@ function createQueueService({
     now = Date.now(),
   }) {
     if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
-    if (!isInteractiveHumanSession(latest)) return null;
+    if (!isInteractiveHumanSession(latest) || isBackgroundWake(safeTurnId)) return null;
     const retryItem = (latest.queuedTurns || []).find((item) => item && item.retryOfTurnId === safeTurnId) || null;
     if (retryItem) {
       const sourceTurnId = sanitizeId(retryItem.sourceTurnId || activeTurn?.sourceTurnId) || safeTurnId;

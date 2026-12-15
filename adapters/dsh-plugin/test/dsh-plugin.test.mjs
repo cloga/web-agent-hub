@@ -4955,3 +4955,387 @@ test('manage_task_followup & dispatch_task(followup/followupOf): forwards struct
   assert.equal(calls[3].body.action, 'dispose');
   assert.equal(calls[4].method, 'DELETE');
 });
+
+test('issue-275: reasoningEffort wires through DSH create, resume, and live reuse turns', async () => {
+  const { normalizeReasoningEffort, createCordisRunner } = await import('../src/runtime.mjs');
+  assert.equal(normalizeReasoningEffort('XHIGH'), 'xhigh');
+  assert.equal(normalizeReasoningEffort('high'), 'high');
+  assert.equal(normalizeReasoningEffort('invalid_effort'), '');
+
+  const createdOpts = [];
+  const resumedOpts = [];
+  const selectedModels = [];
+  const liveAgents = new Map();
+  let persisted = false;
+  const listeners = new Map();
+
+  const makeAgent = (sessionId, initialSelection) => {
+    let current = initialSelection;
+    return {
+      sessionId,
+      session: { id: sessionId, append: async () => {} },
+      model: {
+        current: () => current,
+        select: (sel) => {
+          current = sel;
+          selectedModels.push({ sessionId, selection: sel });
+        },
+      },
+      send() {
+        queueMicrotask(() => {
+          for (const fn of listeners.get('session/event') || []) {
+            fn({ id: sessionId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'ok' }] } } });
+            fn({ id: sessionId }, { type: 'turn/end', data: { reason: 'completed' } });
+          }
+        });
+      },
+    };
+  };
+
+  const ctx = {
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, []);
+      listeners.get(event).push(fn);
+      return () => {
+        const list = listeners.get(event) || [];
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      };
+    },
+    agentDefaultModel: {
+      currentSelection: () => ({ provider: 'github-copilot', model: 'gpt-5.3-codex' }),
+    },
+    sessionPersistence: {
+      stat: async () => (persisted ? { exists: true } : null),
+    },
+    agents: {
+      get: (id) => liveAgents.get(id),
+      create: async (opts) => {
+        createdOpts.push(opts);
+        const agent = makeAgent(opts.sessionId, opts.agentOptions);
+        liveAgents.set(opts.sessionId, agent);
+        return { agent, dispose: async () => {} };
+      },
+      resume: async (opts) => {
+        resumedOpts.push(opts);
+        const agent = makeAgent(opts.resumeSessionId, { provider: 'github-copilot', model: 'old-model' });
+        liveAgents.set(opts.resumeSessionId, agent);
+        return { agent, dispose: async () => {} };
+      },
+    },
+  };
+
+  const runner = createCordisRunner(ctx);
+
+  // 1. Fresh create turn with model + xhigh
+  const resCreate = await runner.runTurn({
+    sessionId: 's_effort_1',
+    turnId: 't_1',
+    model: 'github-copilot/gpt-5.3-codex',
+    reasoningEffort: 'xhigh',
+    executionMode: 'autopilot',
+    prompt: 'create turn',
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(createdOpts[0].agentOptions, {
+    provider: 'github-copilot',
+    model: 'gpt-5.3-codex',
+    reasoningEffort: 'xhigh',
+  });
+  assert.equal(resCreate.telemetry.requestedReasoningEffort, 'xhigh');
+  assert.equal(resCreate.telemetry.effectiveReasoningEffort, 'xhigh');
+
+  // 2. Live reuse turn with reasoningEffort-only change (no explicit model)
+  const resReuse = await runner.runTurn({
+    sessionId: 's_effort_1',
+    turnId: 't_2',
+    reasoningEffort: 'medium',
+    executionMode: 'autopilot',
+    prompt: 'reuse turn',
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(selectedModels.at(-1).selection, {
+    provider: 'github-copilot',
+    model: 'gpt-5.3-codex',
+    reasoningEffort: 'medium',
+  });
+  assert.equal(resReuse.telemetry.effectiveReasoningEffort, 'medium');
+
+  // 3. Resumed persisted session explicitly re-applies model + high reasoningEffort
+  liveAgents.clear();
+  persisted = true;
+  const resResume = await runner.runTurn({
+    sessionId: 's_effort_1',
+    turnId: 't_3',
+    model: 'github-copilot/gpt-5.3-codex',
+    reasoningEffort: 'high',
+    executionMode: 'hitl',
+    prompt: 'resume turn',
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(resumedOpts[0].agentOptions, {
+    provider: 'github-copilot',
+    model: 'gpt-5.3-codex',
+    reasoningEffort: 'high',
+  });
+  assert.deepEqual(selectedModels.at(-1).selection, {
+    provider: 'github-copilot',
+    model: 'gpt-5.3-codex',
+    reasoningEffort: 'high',
+  });
+  assert.equal(resResume.telemetry.effectiveReasoningEffort, 'high');
+  await runner.dispose();
+});
+
+test('issue-275: DSH permission policy aligns sandbox/mode and approval/policy per executionMode without widening autopilot or mutating external sessions', async () => {
+  const { resolveDshPermissionPolicy, createCordisRunner, toDshSessionId } = await import('../src/runtime.mjs');
+  assert.deepEqual(resolveDshPermissionPolicy({ executionMode: 'readonly' }), { sandboxMode: 'read-only', approvalPolicy: 'ask' });
+  assert.deepEqual(resolveDshPermissionPolicy({ executionMode: 'autopilot', localEditPolicy: 'orchestrate_only' }), { sandboxMode: 'read-only', approvalPolicy: 'ask' });
+  assert.deepEqual(resolveDshPermissionPolicy({ executionMode: 'autopilot' }), { sandboxMode: 'workspace-write', approvalPolicy: 'ask' });
+  assert.deepEqual(resolveDshPermissionPolicy({ executionMode: 'hitl' }), { sandboxMode: 'workspace-write', approvalPolicy: 'ask' });
+  assert.equal(resolveDshPermissionPolicy({ executionMode: 'autopilot', isExternalSession: true }), null);
+
+  const appendedEvents = [];
+  const presetCalls = [];
+  const liveAgents = new Map();
+  const listeners = new Map();
+
+  const ctx = {
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, []);
+      listeners.get(event).push(fn);
+      return () => {};
+    },
+    permissionPresets: {
+      names: ['workspace-write', 'danger-full-access'],
+      specOf: (name) => (name === 'workspace-write'
+        ? { sandbox: 'workspace-write', approval: 'ask' }
+        : { sandbox: 'danger-full-access', approval: 'never' }),
+      set: async (session, name) => { presetCalls.push({ sessionId: session.id, preset: name }); },
+    },
+    agents: {
+      get: (id) => liveAgents.get(id),
+      create: async (opts) => {
+        const agent = {
+          id: opts.sessionId,
+          sessionId: opts.sessionId,
+          ctx: { tools: { restrict: () => () => {}, guard: () => () => {}, presentAs: () => () => {}, schemas: () => [] } },
+          tools: { restrict: () => () => {}, guard: () => () => {}, presentAs: () => () => {}, schemas: () => [] },
+          session: {
+            id: opts.sessionId,
+            append: async (ev) => { appendedEvents.push({ sessionId: opts.sessionId, ...ev }); },
+          },
+          followup() {
+            queueMicrotask(() => {
+              for (const fn of listeners.get('session/event') || []) {
+                fn({ id: opts.sessionId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'ok' }] } } });
+                fn({ id: opts.sessionId }, { type: 'turn/end', data: { reason: 'completed' } });
+              }
+            });
+          },
+        };
+        liveAgents.set(opts.sessionId, agent);
+        return { agent, dispose: async () => {} };
+      },
+    },
+  };
+
+  const runner = createCordisRunner(ctx);
+
+  // 1. Readonly turn writes read-only + ask via session events (no preset matches read-only)
+  const r1 = await runner.runTurn({ sessionId: 's_perm', turnId: 't_1', executionMode: 'readonly', prompt: 'read', signal: new AbortController().signal });
+  assert.equal(r1.telemetry.effectiveSandboxMode, 'read-only');
+  assert.equal(r1.telemetry.effectiveApprovalPolicy, 'ask');
+  assert.deepEqual(appendedEvents.map((e) => [e.type, e.data]), [
+    ['sandbox/mode', { mode: 'read-only' }],
+    ['approval/policy', { policy: 'ask' }],
+  ]);
+
+  // 2. Autopilot turn switches to workspace-write preset (never danger-full-access)
+  const r2 = await runner.runTurn({ sessionId: 's_perm', turnId: 't_2', executionMode: 'autopilot', prompt: 'write', signal: new AbortController().signal });
+  assert.equal(r2.telemetry.effectiveSandboxMode, 'workspace-write');
+  assert.equal(r2.telemetry.effectiveApprovalPolicy, 'ask');
+  assert.deepEqual(presetCalls, [{ sessionId: toDshSessionId('s_perm'), preset: 'workspace-write' }]);
+
+  // 3. Repeat autopilot turn with bridge-synthesized hub-<32hex> externalSessionId still aligns & deduplicates
+  const synthesizedHubId = toDshSessionId('s_perm');
+  const r3 = await runner.runTurn({
+    sessionId: 's_perm',
+    externalSessionId: synthesizedHubId,
+    turnId: 't_3',
+    executionMode: 'autopilot',
+    prompt: 'write again via bridge externalSessionId',
+    signal: new AbortController().signal,
+  });
+  assert.equal(r3.telemetry.effectiveSandboxMode, 'workspace-write');
+  assert.equal(presetCalls.length, 1);
+
+  // 3b. Bridge-synthesized hub-<32hex> externalSessionId on a fresh Hub-owned session aligns read-only
+  const bridgeOwnedId = toDshSessionId('s_bridge_owned');
+  const rBridge = await runner.runTurn({
+    sessionId: 's_bridge_owned',
+    externalSessionId: bridgeOwnedId,
+    turnId: 't_3b',
+    executionMode: 'readonly',
+    prompt: 'bridge owned readonly',
+    signal: new AbortController().signal,
+  });
+  assert.equal(rBridge.telemetry.effectiveSandboxMode, 'read-only');
+  assert.equal(rBridge.telemetry.effectiveApprovalPolicy, 'ask');
+
+  // 4. Imported external Desktop session (non-hub-* ID) is never mutated
+  const extBefore = appendedEvents.length + presetCalls.length;
+  await runner.runTurn({ sessionId: 's_ext', externalSessionId: 'desktop_native_1', turnId: 't_4', executionMode: 'autopilot', prompt: 'ext', signal: new AbortController().signal });
+  assert.equal(appendedEvents.length + presetCalls.length, extBefore);
+  await runner.dispose();
+});
+
+test('issue-275: unattended autopilot rejects routine user-questions while preserving approval/L3, hitl, and native Desktop turns', async (t) => {
+  const { startRuntime, toDshSessionId } = await import('../src/runtime.mjs');
+  const handlers = new Map();
+  let sendCallback = null;
+  const ctx = {
+    on(event, fn, opts = {}) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      if (opts.prepend) handlers.get(event).unshift(fn);
+      else handlers.get(event).push(fn);
+      return () => {};
+    },
+    agents: {
+      get: () => undefined,
+      create: async (opts) => {
+        let idleResolve;
+        const idlePromise = new Promise((resolve) => { idleResolve = resolve; });
+        return {
+          agent: {
+            id: opts.sessionId,
+            sessionId: opts.sessionId,
+            session: { id: opts.sessionId, append: async () => {} },
+            followup() {
+              if (sendCallback) sendCallback(opts.sessionId, idleResolve);
+              else idleResolve();
+            },
+            whenIdle: () => idlePromise,
+          },
+          dispose: async () => {},
+        };
+      },
+    },
+    sessions: {},
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  let nativeNextCalled = 0;
+  ctx.on('user-questions/request', async () => {
+    nativeNextCalled += 1;
+    return { answers: { q_native: 'desktop' } };
+  });
+
+  const dispatchWaterfall = async (event, req) => {
+    const list = handlers.get(event) || [];
+    const runAt = (i) => {
+      if (i >= list.length) return undefined;
+      return list[i](req, () => runAt(i + 1));
+    };
+    return runAt(0);
+  };
+
+  class FakeWS {
+    constructor() { this.readyState = 1; }
+    addEventListener() {}
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  const rt = startRuntime(ctx, {
+    hubUrl: 'https://hub.example',
+    hostToken: 'tok',
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/api/pubsub/negotiate')) {
+        return { ok: true, status: 200, json: async () => ({ mode: 'webpubsub', url: 'wss://mock.example/hub' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    WebSocketImpl: FakeWS,
+  });
+  t.after(() => rt.stop());
+  const webQuestionCalls = [];
+  const publishedTools = [];
+  rt.bridge.requestWebQuestions = async (opts) => {
+    webQuestionCalls.push(opts);
+    return { answers: { q1: 'approved' } };
+  };
+  rt.bridge.publishToSession = (_sid, type, _tid, payload) => {
+    if (type === 'turn.tool') publishedTools.push(payload);
+  };
+
+  // 1. Native Desktop session (not Hub-owned) delegates to next()
+  const nativeAns = await dispatchWaterfall('user-questions/request', {
+    agent: { id: 'native_desktop_only', session: { id: 'native_desktop_only' } },
+    questions: [{ id: 'q_native', question: 'Desktop question?' }],
+  });
+  assert.equal(nativeNextCalled, 1);
+  assert.deepEqual(nativeAns, { answers: { q_native: 'desktop' } });
+
+  // 2. Autopilot turn: routine question rejected immediately; approval question forwarded to web
+  const autoDshId = toDshSessionId('s_auto_q');
+  let callbackErr = null;
+  sendCallback = (sid, done) => {
+    queueMicrotask(async () => {
+      try {
+        await assert.rejects(
+          () => dispatchWaterfall('user-questions/request', {
+            agent: { id: sid, session: { id: sid } },
+            questions: [{ id: 'q_routine', question: 'Which color?' }],
+          }),
+          /Unattended autopilot turn cannot wait for interactive user questions/,
+        );
+        const approvalAns = await dispatchWaterfall('user-questions/request', {
+          agent: { id: sid, session: { id: sid } },
+          questions: [{ id: 'q_l3', question: 'Approve production deploy?', intent: { kind: 'approval' } }],
+        });
+        assert.deepEqual(approvalAns, { answers: { q1: 'approved' } });
+      } catch (err) {
+        callbackErr = err;
+      } finally {
+        for (const fn of handlers.get('session/event') || []) {
+          fn({ id: sid }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'done' }] } } });
+          fn({ id: sid }, { type: 'turn/end', data: { reason: 'completed' } });
+        }
+        done();
+      }
+    });
+  };
+  await rt.runner.runTurn({ sessionId: 's_auto_q', turnId: 't_auto', executionMode: 'autopilot', prompt: 'run', signal: new AbortController().signal });
+  if (callbackErr) throw callbackErr;
+  assert.equal(webQuestionCalls.length, 1, 'only the approval question should reach requestWebQuestions');
+  assert.equal(webQuestionCalls[0].questions[0].id, 'q_l3');
+  assert.ok(publishedTools.some((t) => /跳过常规交互提问/.test(t.label)));
+
+  // 3. HITL turn: routine question still goes to requestWebQuestions
+  callbackErr = null;
+  sendCallback = (sid, done) => {
+    queueMicrotask(async () => {
+      try {
+        const hitlAns = await dispatchWaterfall('user-questions/request', {
+          agent: { id: sid, session: { id: sid } },
+          questions: [{ id: 'q_hitl', question: 'Pick option?' }],
+        });
+        assert.deepEqual(hitlAns, { answers: { q1: 'approved' } });
+      } catch (err) {
+        callbackErr = err;
+      } finally {
+        for (const fn of handlers.get('session/event') || []) {
+          fn({ id: sid }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'done' }] } } });
+          fn({ id: sid }, { type: 'turn/end', data: { reason: 'completed' } });
+        }
+        done();
+      }
+    });
+  };
+  await rt.runner.runTurn({ sessionId: 's_hitl_q', turnId: 't_hitl', executionMode: 'hitl', prompt: 'ask', signal: new AbortController().signal });
+  if (callbackErr) throw callbackErr;
+  assert.equal(webQuestionCalls.length, 2);
+  assert.equal(webQuestionCalls[1].questions[0].id, 'q_hitl');
+  assert.ok(autoDshId);
+  await rt.stop();
+});
+

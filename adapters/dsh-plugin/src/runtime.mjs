@@ -8,7 +8,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { stripHostTaskContexts } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.101';
+export const RUNTIME_VERSION = '0.2.103';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -413,26 +413,71 @@ export async function collectAvailableModels(ctx, { maxModels = 50 } = {}) {
   return out;
 }
 
-function parseModelSelection(requestedModel, fallbackSelection) {
+const VALID_REASONING_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+export function normalizeReasoningEffort(raw) {
+  const value = String(raw || '').trim().toLowerCase();
+  return VALID_REASONING_EFFORTS.has(value) ? value : '';
+}
+
+export function resolveDshPermissionPolicy({
+  executionMode = 'hitl',
+  localEditPolicy = '',
+  isSuperMasterAsk = false,
+  isExternalSession = false,
+} = {}) {
+  if (isExternalSession) return null;
+  const restricted = Boolean(isSuperMasterAsk) || isRestrictedToolMode({ executionMode, localEditPolicy });
+  if (restricted) {
+    return { sandboxMode: 'read-only', approvalPolicy: 'ask' };
+  }
+  // Autopilot never auto-grants wider sandbox permissions; Hub's approval waterfall enforces executionMode.
+  return { sandboxMode: 'workspace-write', approvalPolicy: 'ask' };
+}
+
+export function isApprovalOrBoundaryQuestion(question) {
+  const kind = String(question?.intent?.kind || '').trim().toLowerCase();
+  return kind === 'approval' || kind === 'human_boundary' || question?.intent?.l3 === true;
+}
+
+const UNATTENDED_AUTOPILOT_QUESTION_REJECTION =
+  'Unattended autopilot turn cannot wait for interactive user questions. Pick the safest reversible default, document any assumptions briefly, and continue; only stop with [WORK_ORDER_BLOCKED] if a real L3 approval, credential, or irreversible human boundary blocks progress.';
+
+function parseModelSelection(requestedModel, fallbackSelection, requestedReasoningEffort = '') {
   const raw = String(requestedModel || '').trim();
-  if (!raw) return fallbackSelection || undefined;
+  const effort = normalizeReasoningEffort(requestedReasoningEffort);
+  const attachEffort = (selection) => {
+    if (!selection) return undefined;
+    return effort ? { ...selection, reasoningEffort: effort } : selection;
+  };
+  if (!raw) {
+    if (effort && fallbackSelection && fallbackSelection.provider && fallbackSelection.model) {
+      return {
+        provider: fallbackSelection.provider,
+        model: fallbackSelection.model,
+        reasoningEffort: effort,
+      };
+    }
+    return fallbackSelection || undefined;
+  }
   const slash = raw.indexOf('/');
   if (slash > 0) {
-    return {
+    return attachEffort({
       provider: raw.slice(0, slash),
       model: raw.slice(slash + 1),
-    };
+    });
   }
-  return {
+  return attachEffort({
     ...(fallbackSelection && fallbackSelection.provider ? { provider: fallbackSelection.provider } : {}),
     model: raw,
-  };
+  });
 }
 
 export function createCordisRunner(ctx) {
   const handles = new Map(); // dshSessionId -> AgentHandle
   const activeByDshSession = new Map(); // dshSessionId -> { sessionId, turnId, member }
   const registeredHubTools = new Map();
+  const appliedPermissions = new Map();
   const asksLifetime = new AbortController();
   const activeAsks = new Set();
 
@@ -444,6 +489,7 @@ export function createCordisRunner(ctx) {
       handles.delete(id);
     }
     registeredHubTools.delete(id);
+    appliedPermissions.delete(id);
   });
 
   async function attachSessionToWorkspace(dshSessionId, workspaceDir) {
@@ -527,17 +573,110 @@ export function createCordisRunner(ctx) {
     }
   }
 
-  async function openAgent(dshSessionId, workspaceDir, requestedModel, hubTools = [], ephemeral = false, interactiveSignal) {
+  async function applyDshPermissionPolicy(agent, dshSessionId, policy) {
+    if (!policy) return { applied: false, sandboxMode: '', approvalPolicy: '', fallback: false };
+    const effectiveId = resolveAgentSessionId(agent, dshSessionId);
+    const prev = appliedPermissions.get(effectiveId);
+    if (prev && prev.sandboxMode === policy.sandboxMode && prev.approvalPolicy === policy.approvalPolicy) {
+      return { applied: true, sandboxMode: policy.sandboxMode, approvalPolicy: policy.approvalPolicy, fallback: false };
+    }
+    const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
+    const session = (agent && (agent.session || (agent.ctx && agent.ctx.session)))
+      || (ctx.sessions && typeof ctx.sessions.get === 'function' ? ctx.sessions.get(effectiveId) : null);
+    if (!session) {
+      return { applied: false, sandboxMode: '', approvalPolicy: '', fallback: true };
+    }
+    try {
+      const presetsSvc = getService('permissionPresets');
+      let appliedViaPreset = false;
+      if (presetsSvc && typeof presetsSvc.set === 'function') {
+        let matchedPreset = '';
+        if (typeof presetsSvc.specOf === 'function' && Array.isArray(presetsSvc.names)) {
+          for (const presetName of presetsSvc.names) {
+            try {
+              const spec = presetsSvc.specOf(presetName);
+              if (spec && spec.sandbox === policy.sandboxMode && spec.approval === policy.approvalPolicy) {
+                matchedPreset = presetName;
+                break;
+              }
+            } catch {}
+          }
+        } else if (policy.sandboxMode === 'workspace-write' && policy.approvalPolicy === 'ask') {
+          const catalog = typeof presetsSvc.catalog === 'function' ? presetsSvc.catalog() : null;
+          const options = Array.isArray(catalog) ? catalog : (Array.isArray(catalog?.options) ? catalog.options : []);
+          if (options.some((opt) => (typeof opt === 'string' ? opt : opt?.value) === 'workspace-write')) {
+            matchedPreset = 'workspace-write';
+          }
+        }
+        if (matchedPreset) {
+          await presetsSvc.set(session, matchedPreset);
+          appliedViaPreset = true;
+        }
+      }
+      if (!appliedViaPreset) {
+        const sandboxSvc = getService('sandboxPolicy') || getService('sandbox');
+        const approvalSvc = getService('approval');
+        let wroteSandbox = false;
+        let wroteApproval = false;
+        if (sandboxSvc && typeof sandboxSvc.setSandboxMode === 'function') {
+          await sandboxSvc.setSandboxMode(session, policy.sandboxMode);
+          wroteSandbox = true;
+        } else if (typeof session.append === 'function') {
+          await session.append({ type: 'sandbox/mode', data: { mode: policy.sandboxMode } });
+          wroteSandbox = true;
+        }
+        if (approvalSvc && typeof approvalSvc.setApprovalPolicy === 'function') {
+          await approvalSvc.setApprovalPolicy(session, policy.approvalPolicy);
+          wroteApproval = true;
+        } else if (typeof session.append === 'function') {
+          await session.append({ type: 'approval/policy', data: { policy: policy.approvalPolicy } });
+          wroteApproval = true;
+        }
+        if (!wroteSandbox || !wroteApproval) {
+          return { applied: false, sandboxMode: '', approvalPolicy: '', fallback: true };
+        }
+      }
+      appliedPermissions.set(effectiveId, { sandboxMode: policy.sandboxMode, approvalPolicy: policy.approvalPolicy });
+      return { applied: true, sandboxMode: policy.sandboxMode, approvalPolicy: policy.approvalPolicy, fallback: false };
+    } catch (err) {
+      ctx.logger?.warn?.('[web-agent-hub] Failed to align DSH permission policy:', err && err.message ? err.message : err);
+      return { applied: false, sandboxMode: '', approvalPolicy: '', fallback: true };
+    }
+  }
+
+  async function openAgent(dshSessionId, workspaceDir, requestedModel, hubTools = [], ephemeral = false, interactiveSignal, options = {}) {
     const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
     const defaultModelSvc = getService('agentDefaultModel');
     const defaultSelection = defaultModelSvc && typeof defaultModelSvc.currentSelection === 'function'
       ? defaultModelSvc.currentSelection()
       : undefined;
-    const effectiveSelection = parseModelSelection(requestedModel, defaultSelection);
+    const requestedReasoningEffort = normalizeReasoningEffort(options.reasoningEffort);
+    const permissionPolicy = options.permissionPolicy || null;
+    const effectiveSelection = parseModelSelection(requestedModel, defaultSelection, requestedReasoningEffort);
 
     if (requestedModel && (!effectiveSelection || !effectiveSelection.provider || !effectiveSelection.model)) {
       throw new Error(`无法解析指定模型 "${requestedModel}"，请选择节点上报的完整 provider/model。`);
     }
+
+    const applyModelSelection = (agent) => {
+      if (!requestedModel && !requestedReasoningEffort) return '';
+      if (!agent || !agent.model || typeof agent.model.select !== 'function') return '';
+      const currentSelection = !requestedModel
+        ? (typeof agent.model.current === 'function' ? agent.model.current() : (agent.model.selection || defaultSelection))
+        : defaultSelection;
+      const targetSelection = parseModelSelection(requestedModel, currentSelection, requestedReasoningEffort);
+      if (!targetSelection || !targetSelection.provider || !targetSelection.model) return '';
+      try {
+        agent.model.select(targetSelection);
+        return targetSelection.reasoningEffort || '';
+      } catch (err) {
+        if (requestedModel) {
+          throw new Error(`切换模型 ${requestedModel} 失败：${err && err.message ? err.message : err}`);
+        }
+        ctx.logger?.warn?.('[web-agent-hub] Failed to apply reasoningEffort on DSH agent:', err && err.message ? err.message : err);
+        return '';
+      }
+    };
 
     const live = !ephemeral && typeof ctx.agents.get === 'function' ? ctx.agents.get(dshSessionId) : undefined;
     const turnBound = Boolean(interactiveSignal);
@@ -547,12 +686,10 @@ export function createCordisRunner(ctx) {
       }
       const liveTools = (live.ctx && live.ctx.tools) || live.tools || null;
       registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound);
-      if (requestedModel && effectiveSelection && live.model && typeof live.model.select === 'function') {
-        try {
-          live.model.select(effectiveSelection);
-        } catch (err) {
-          throw new Error(`切换模型 ${requestedModel} 失败：${err && err.message ? err.message : err}`);
-        }
+      const effectiveReasoningEffort = applyModelSelection(live);
+      const permissionResult = await applyDshPermissionPolicy(live, dshSessionId, permissionPolicy);
+      if (options.onSettingsApplied) {
+        options.onSettingsApplied({ effectiveReasoningEffort, permissionResult });
       }
       return live;
     }
@@ -596,6 +733,8 @@ export function createCordisRunner(ctx) {
       ? await persistence.stat(dshSessionId)
       : null;
 
+    // Upstream Cordis ctx.agents does not expose a Copilot-style session agentMode ("autopilot" vs "interactive") toggle;
+    // Hub executionMode on DSH continues to govern permission approvals and tool-policy hooks directly.
     const openOp = () => (persisted && typeof ctx.agents.resume === 'function'
       ? ctx.agents.resume({ ...commonOptions, resumeSessionId: dshSessionId })
       : ctx.agents.create(createOptions));
@@ -606,6 +745,15 @@ export function createCordisRunner(ctx) {
 
     if (!handle || !handle.agent) {
       throw new Error('DSH ctx.agents.create/resume did not return a valid AgentHandle.');
+    }
+    let effectiveReasoningEffort = effectiveSelection?.reasoningEffort || '';
+    if (persisted && (requestedModel || requestedReasoningEffort)) {
+      const applied = applyModelSelection(handle.agent);
+      if (applied) effectiveReasoningEffort = applied;
+    }
+    const permissionResult = await applyDshPermissionPolicy(handle.agent, dshSessionId, permissionPolicy);
+    if (options.onSettingsApplied) {
+      options.onSettingsApplied({ effectiveReasoningEffort, permissionResult });
     }
     if (ephemeral) return handle;
     handles.set(dshSessionId, handle);
@@ -627,6 +775,7 @@ export function createCordisRunner(ctx) {
       const pending = Array.from(handles.values());
       handles.clear();
       activeByDshSession.clear();
+      appliedPermissions.clear();
       for (const tools of registeredHubTools.values()) {
         for (const { dispose } of tools.values()) if (typeof dispose === 'function') dispose();
       }
@@ -690,7 +839,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort: _ignoredReasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -699,6 +848,25 @@ export function createCordisRunner(ctx) {
         signal = signal ? AbortSignal.any([signal, asksLifetime.signal]) : asksLifetime.signal;
       } else askLifecycle = null;
       signal?.throwIfAborted();
+      const normalizedReasoningEffort = normalizeReasoningEffort(reasoningEffort);
+      const epochKey = Number(sessionEpoch) > 0 ? `${sessionId}#e${Math.floor(Number(sessionEpoch))}` : sessionId;
+      const hubDshSessionId = toDshSessionId(epochKey);
+      const normalizedExternalId = !isSuperMasterAsk && externalSessionId ? String(externalSessionId).trim() : '';
+      const dshSessionId = normalizedExternalId || hubDshSessionId;
+      // WebAgentHubBridge passes synthesized hub-<32hex> IDs via externalSessionId for Hub-owned turns;
+      // only non-Hub Desktop IDs are imported external sessions whose native permissions stay untouched.
+      const isExternalSession = Boolean(
+        normalizedExternalId
+        && normalizedExternalId !== hubDshSessionId
+        && !/^hub-[0-9a-f]{32}$/i.test(normalizedExternalId),
+      );
+      const permissionPolicy = resolveDshPermissionPolicy({
+        executionMode,
+        localEditPolicy,
+        isSuperMasterAsk,
+        isExternalSession,
+      });
+      let appliedSettings = { effectiveReasoningEffort: '', permissionResult: null };
       const restricted = isRestrictedToolMode({ executionMode, localEditPolicy });
       const allowedTool = (name) => executionMode !== 'no_tools'
         && (isSuperMasterAsk ? isBuiltinReadTool(name) : isToolAllowedUnderLocalEditPolicy(name, 'readonly'));
@@ -706,8 +874,6 @@ export function createCordisRunner(ctx) {
         : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
       const boundTools = effectiveHubTools.filter((tool) => tool?.turnBound);
       const trackPrompt = Boolean(interactiveWrap || boundTools.length);
-      const epochKey = Number(sessionEpoch) > 0 ? `${sessionId}#e${Math.floor(Number(sessionEpoch))}` : sessionId;
-      const dshSessionId = externalSessionId && !isSuperMasterAsk ? String(externalSessionId) : toDshSessionId(epochKey);
       let askHandle;
       let cleanup;
       const disposeAsk = () => {
@@ -717,7 +883,11 @@ export function createCordisRunner(ctx) {
       };
       const open = async () => {
         const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk,
-          trackPrompt ? signal : undefined);
+          trackPrompt ? signal : undefined, {
+            reasoningEffort: normalizedReasoningEffort,
+            permissionPolicy,
+            onSettingsApplied: (settings) => { appliedSettings = settings; },
+          });
         if (!isSuperMasterAsk) return opened;
         askHandle = opened;
         if (typeof askHandle.dispose !== 'function') throw new Error('DSH ask requires a disposable AgentHandle.');
@@ -754,6 +924,7 @@ export function createCordisRunner(ctx) {
         const sessionOpenMs = Math.max(0, Date.now() - openStartedAt);
         try {
           const res = await runAgentTurn(agent);
+          const perm = appliedSettings.permissionResult;
           return {
             ...res,
             telemetry: {
@@ -762,6 +933,11 @@ export function createCordisRunner(ctx) {
               sessionOpenMs,
               clientReused: true,
               sessionReused: hadLiveAgent,
+              ...(normalizedReasoningEffort ? { requestedReasoningEffort: normalizedReasoningEffort } : {}),
+              ...(appliedSettings.effectiveReasoningEffort ? { effectiveReasoningEffort: appliedSettings.effectiveReasoningEffort } : {}),
+              ...(perm?.sandboxMode ? { effectiveSandboxMode: perm.sandboxMode } : {}),
+              ...(perm?.approvalPolicy ? { effectiveApprovalPolicy: perm.approvalPolicy } : {}),
+              ...(perm?.fallback ? { permissionPolicyFallback: true } : {}),
             },
           };
         } finally {
@@ -1280,7 +1456,16 @@ export function startRuntime(ctx, opts = {}) {
     if (!active) {
       return typeof next === 'function' ? next() : Promise.reject(new Error('No user-questions answerer available.'));
     }
-    const questions = Array.isArray(req && req.questions) ? req.questions.map((q) => {
+    const rawQuestions = Array.isArray(req && req.questions) ? req.questions : [];
+    const unattendedAutopilot = active.executionMode === 'autopilot'
+      && !isRestrictedToolMode({ executionMode: active.executionMode, localEditPolicy: active.localEditPolicy });
+    if (unattendedAutopilot && !rawQuestions.some(isApprovalOrBoundaryQuestion)) {
+      bridge.publishToSession(active.sessionId, 'turn.tool', active.turnId || '', {
+        label: '无人值守模式已跳过常规交互提问，继续自主推进…',
+      });
+      throw new Error(UNATTENDED_AUTOPILOT_QUESTION_REJECTION);
+    }
+    const questions = rawQuestions.map((q) => {
       const display = q && q.intent && q.intent.display;
       const pickLocale = (obj, fallback) => {
         if (!obj || typeof obj !== 'object') return fallback;
@@ -1300,7 +1485,7 @@ export function startRuntime(ctx, opts = {}) {
           }))
           : [],
       };
-    }) : [];
+    });
     return bridge.requestWebQuestions({
       sessionId: active.sessionId,
       participantId: active.participantId,

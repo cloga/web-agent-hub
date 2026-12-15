@@ -390,7 +390,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     && (latest.handoffRecovery?.count || 0) === recoveryCount && handbackDelivery(latest) === deliveryKey;
   const latest = await store.getWorkOrder(roomId, workOrderId);
   if (!pending(latest)) return latest;
-  const { superMasterRunnerPayload, shouldDeferBackgroundWake } = require('./superMaster');
+  const {
+    superMasterRunnerPayload, runnerEpoch, shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint,
+  } = require('./superMaster');
   const parent = await resolveLeadTriageParent(store, latest);
   if (!parent || shouldDeferBackgroundWake(parent) || !await authorizeRunner(parent, latest)) return latest;
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
@@ -430,7 +432,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   };
   const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
   const { queueRoutingBinding } = require('./sessionQueue');
-  const { saved: delivered } = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
+  const leaseResult = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!await authorizeDispatch()) return {};
     if (runner.superMasterCompletedTurns?.[turnId]) return { saved: await recordDelivery() };
     const activate = async (trigger) => {
@@ -447,9 +449,24 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
       return saved;
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
-    if (existingTrigger && await store.getPendingTurn(parent.hostId, turnId)) return { saved: await activate(existingTrigger) };
+    const existingPending = existingTrigger ? await store.getPendingTurn(parent.hostId, turnId) : null;
+    if (existingPending
+      && existingPending.sessionId === parent.sessionId
+      && existingPending.envelope?.payload?.sourceMessageId === existingTrigger.messageId
+      && existingPending.envelope?.payload?.runnerEpoch === runnerEpoch(runner)
+      && !runner.nativeContextNeedsCheckpoint) {
+      return { saved: await activate(existingTrigger) };
+    }
+    if (existingPending && existingPending.sessionId === parent.sessionId
+      && existingPending.envelope?.payload?.sourceMessageId === existingTrigger.messageId) {
+      await store.ackPendingTurn(parent.hostId, turnId, { expectedDigest: require('./store').pendingTurnDigest(existingPending) }).catch(() => {});
+    }
     const context = await buildRunnerContext(runner, { prepareCheckpoint: true });
-    if (!context || !await authorizeDispatch()) return {};
+    if (!context) {
+      if (shouldDeferNativeBackgroundCheckpoint(runner)) deferredByBusyRunner = true;
+      return {};
+    }
+    if (!await authorizeDispatch()) return {};
     const { runnerSession, policy, recoveryCandidates, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;
     const current = await store.getWorkOrder(roomId, workOrderId);
@@ -486,11 +503,23 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
         saved = await activate(trigger);
         return Boolean(saved?.result);
       } });
+    if (!saved && delivery?.reason === 'already_delivered') {
+      const orphan = await store.getPendingTurn(parent.hostId, turnId);
+      const latestSession = orphan ? await store.getSession(parent.sessionId) : null;
+      if (orphan && orphan.sessionId === parent.sessionId && orphan.envelope?.payload?.sourceMessageId === trigger.messageId
+        && !latestSession?.superMasterActiveTurns?.[turnId]) {
+        await store.ackPendingTurn(parent.hostId, turnId, { expectedDigest: require('./store').pendingTurnDigest(orphan) }).catch(() => {});
+      }
+    }
     if (!saved && delivery?.reason !== 'already_delivered' && await store.getPendingTurn(parent.hostId, turnId)) {
       saved = await activate(trigger);
     }
     return { saved };
   });
+  if (leaseResult?.status === 409 && leaseResult?.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
+    deferredByBusyRunner = true;
+  }
+  const delivered = leaseResult?.saved;
   if (delivered?.result) return delivered.workOrder;
   const failedAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
   const saved = await store.mutateWorkOrder(roomId, workOrderId, (current) => {

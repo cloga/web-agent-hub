@@ -828,6 +828,39 @@ test('native context: a room sweep retries an interrupted single wake before bat
   }
 });
 
+for (const reason of ['foreground deferral', 'checkpoint after interruption']) {
+  test(`native context: ${reason} preserves the next polling delivery for the same wake`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { store } = await fixture(t);
+    delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    await prepareHiddenWake(store);
+    const enqueue = store.enqueuePendingTurn.bind(store);
+    let interrupted;
+    t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+      interrupted = await enqueue(...args);
+      if (reason === 'checkpoint after interruption') throw new Error('Interrupted after enqueue');
+      await store.updateSession('sm', { queuedTurns: [{ id: 'user' }] });
+      return interrupted;
+    }, { times: 1 });
+    if (reason === 'checkpoint after interruption') {
+      await assert.rejects(reconcileAllExpiredRoomBatches(store), /Interrupted after enqueue/);
+      t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
+    } else {
+      await reconcileAllExpiredRoomBatches(store);
+      assert.equal(await store.getPendingTurn('a', interrupted.turnId), null);
+      await store.updateSession('sm', { queuedTurns: [] });
+    }
+    assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeAttempts, 0);
+    await reconcileAllExpiredRoomBatches(store);
+    const deliveries = await filterQueuePendingTurns(store, await store.listPendingTurns('a'));
+    assert.deepEqual(deliveries.map((d) => [d.turnId, d.envelope.payload.runnerEpoch]),
+      [[interrupted.turnId, reason === 'checkpoint after interruption' ? 2 : 1]]);
+    assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeAttempts, 1);
+  });
+}
+
 test('native context: interrupted follow-up enqueue permits one silent replay and manual recovery before the FIFO', async (t) => {
   const env = await fixture(t);
   const { store, submit, reply, sent, headers } = env;
@@ -2429,6 +2462,265 @@ test('issue-262: failed native_context receipts for hidden follow-ups and hidden
   const persistedTriage = await store.getMessage('sm', triageRes.jsonBody.message.messageId);
   assert.equal(persistedFollowup?.hidden, true);
   assert.equal(persistedTriage?.hidden, true);
+});
+
+test('issue-280: hidden triage handback native_context failure never pauses user FIFO and drains waiting user turns', async (t) => {
+  const { store, reply, sent, headers } = await fixture(t);
+  const { handbackIncompleteLeadTriage, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
+  const order = await store.createWorkOrder('sm', {
+    workOrderId: 'wo_hb_fifo_280',
+    roomId: 'sm',
+    ownerKind: 'super_master',
+    dispatchedBySuperMasterSessionId: 'sm',
+    status: 'completed',
+    verificationStatus: LEAD_TRIAGE_INCOMPLETE,
+    triageAttempts: 1,
+    triageParentHandbackLeaseUntil: 0,
+    triageReason: 'Sub-triage hit boundary',
+    targetHostIds: ['b'],
+    nodes: { b: { hostId: 'b', status: 'completed', resultPreview: 'Partial output' } },
+  });
+  const handed = await handbackIncompleteLeadTriage({
+    store,
+    order,
+    reason: 'Sub-triage hit boundary',
+    dispatch: async (target, hostId, envelope, opts = {}) => {
+      if (opts.authorizeDispatch && !(await opts.authorizeDispatch())) return { sent: false, reason: 'already_delivered' };
+      await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+      if (opts.beforeSend && (await opts.beforeSend()) === false) return { sent: false, reason: 'already_delivered' };
+      return { sent: true };
+    },
+    authorizeRunner: async () => true,
+    buildRunnerContext: async (runner) => ({
+      runnerSession: runner,
+      member: { memberId: 'owner', role: 'owner' },
+      policy: { localEditPolicy: 'orchestrate_only' },
+      superMasterSystemPrompt: '[SM]',
+      handoverContext: '',
+    }),
+  });
+  const handbackTurnId = handed.triageParentTurnId;
+  assert.match(handbackTurnId, /^t_triage_handback_/);
+  await store.ackPendingTurn('a', handbackTurnId);
+
+  const queued = await queueTwoUserMessages(store, headers);
+  const failed = await reply(
+    handbackTurnId,
+    'a',
+    'Copilot SDK session abc needs a context checkpoint before continuing.',
+    'sm',
+    nativeContextLoss,
+  );
+  assert.equal(failed.status, 201);
+  assert.equal(failed.jsonBody.message.hidden, true);
+  assert.match(failed.jsonBody.message.content, /后台分诊接管未能恢复上下文/);
+  assert.equal(Boolean((await store.getSession('sm')).queuePaused), false, 'background wake failure must never pause user FIFO');
+  const listed = await handleListMessages(req({}, headers, { sessionId: 'sm' }));
+  assert.equal(listed.jsonBody.messages.some((m) => m.messageId === failed.jsonBody.message.messageId), false);
+  await assertUserQueueContinues({ store, reply, sent }, queued);
+});
+
+test('issue-280: hidden follow-up completion cleans nativeWakeOutboxId, and patrol retirement fences context, retiredTurns, exhausted slots, and RECEIVED deferral', async (t) => {
+  const { store, reply, submit } = await fixture(t);
+  const { wakeTurnId, currentOrders } = await enqueueHiddenWake(store);
+  const outboxId = (await store.getSession('sm')).queueActiveTurns[wakeTurnId].nativeWakeOutboxId;
+  assert.equal((await store.getQueueOutbox('sm', outboxId)).nativeWake.turnId, wakeTurnId);
+
+  // Part A: normal completion via handleAppendMessage cleans nativeWakeOutboxId immediately via settleSessionQueue.
+  assert.equal((await reply(wakeTurnId, 'a', 'Follow-up completed')).status, 201);
+  assert.equal(await store.getQueueOutbox('sm', outboxId), null);
+  assert.equal((await store.getWorkOrder('sm', currentOrders[0].workOrderId)).followupHook.status, 'received');
+
+  // Part B: RECEIVED re-arming defers when a foreground user turn is active.
+  const fg = await submit('Active foreground turn');
+  assert.equal(fg.status, 202);
+  const deferredReceived = await reconcileWorkOrderFollowup({
+    store,
+    order: await store.getWorkOrder('sm', currentOrders[0].workOrderId),
+    nowMs: Date.now() + FOLLOWUP_MISSED_CHECK_MS + 1000,
+    dispatch: async () => assert.fail('RECEIVED follow-up must defer while foreground is active'),
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => assert.fail('must not build runner context while deferred'),
+  });
+  assert.equal(deferredReceived.followupHook.status, 'received');
+  assert.equal((await reply(fg.jsonBody.turnId, 'a', 'Foreground done')).status, 201);
+
+  // Part C: patrol recovery of an ACKed lost wake invalidates nativeContextSessionId, records superMasterRetiredTurns, deletes outbox, and rotates epoch.
+  await store.updateSession('sm', { nativeContextSessionId: 'sdk-sess-1', nativeContextNeedsCheckpoint: false });
+  const crashedOrder = await store.createWorkOrder('sm', {
+    workOrderId: 'wo_crashed_acked_280',
+    roomId: 'sm',
+    ownerKind: 'super_master',
+    dispatchedBySuperMasterSessionId: 'sm',
+    status: 'completed',
+    verificationStatus: 'verified',
+    targetHostIds: ['b'],
+    configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+    nodes: { b: { hostId: 'b', status: 'completed', resultPreview: 'Done' } },
+  });
+  const now0 = Date.now();
+  await registerWorkOrderFollowup(store, 'sm', crashedOrder.workOrderId, {
+    precondition: { kind: 'verified' },
+    nextGoal: 'Recover lost ACKed wake cleanly',
+    ownerMemberId: 'owner',
+    ownerSuperMasterSessionId: 'sm',
+    nowMs: now0,
+  });
+  const sent = [];
+  const opts = {
+    store,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async (runner, { prepareCheckpoint = false } = {}) => {
+      let nextRunner = runner;
+      if (prepareCheckpoint && runner.nativeContextNeedsCheckpoint) {
+        nextRunner = await store.updateSession(runner.sessionId, {
+          runnerEpoch: (runner.runnerEpoch || 1) + 1,
+          nativeContextNeedsCheckpoint: false,
+          nativeContextSessionId: '',
+        });
+      }
+      return {
+        runnerSession: nextRunner,
+        member: { memberId: 'owner', role: 'owner' },
+        policy: { localEditPolicy: 'orchestrate_only' },
+        superMasterSystemPrompt: '[SM]',
+        handoverContext: '',
+      };
+    },
+    dispatch: async (target, hostId, envelope, dOpts = {}) => {
+      if (dOpts.authorizeDispatch && !(await dOpts.authorizeDispatch())) return { sent: false, reason: 'already_delivered' };
+      await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+      if (dOpts.beforeSend && (await dOpts.beforeSend()) === false) return { sent: false, reason: 'already_delivered' };
+      sent.push(envelope);
+      return { sent: true };
+    },
+  };
+  const first = await wakeWorkOrderFollowup({
+    ...opts, order: await store.getWorkOrder('sm', crashedOrder.workOrderId), nowMs: now0,
+  });
+  const lostTurnId = first.followupHook.wakeTurnId;
+  const lostOutboxId = (await store.getSession('sm')).queueActiveTurns[lostTurnId].nativeWakeOutboxId;
+  assert.equal((await store.getQueueOutbox('sm', lostOutboxId)).nativeWake.turnId, lostTurnId);
+  await store.ackPendingTurn('a', lostTurnId);
+
+  const recovered = await reconcileWorkOrderFollowup({
+    ...opts, order: first, nowMs: now0 + FOLLOWUP_MISSED_CHECK_MS + 1000,
+  });
+  assert.equal(recovered.followupHook.status, 'enqueued');
+  assert.equal(recovered.followupHook.wakeAttempts, 2);
+  assert.equal(await store.getQueueOutbox('sm', lostOutboxId), null);
+  const smAfter = await store.getSession('sm');
+  assert.ok(smAfter.superMasterRetiredTurns?.some((entry) => entry.turnId === lostTurnId && entry.hostId === 'a'));
+  assert.equal(smAfter.nativeContextSessionId || '', '');
+  assert.equal(sent.at(-1).payload.runnerEpoch, 2);
+
+  // Part D: exhausting maxWakeAttempts also retires the lost active turn slot so the session is never wedged.
+  const finalTurnId = recovered.followupHook.wakeTurnId;
+  await store.ackPendingTurn('a', finalTurnId);
+  await store.mutateWorkOrder('sm', crashedOrder.workOrderId, (cur) => ({
+    patch: { followupHook: { ...cur.followupHook, wakeAttempts: cur.followupHook.maxWakeAttempts || 3 } },
+  }));
+  const exhausted = await reconcileWorkOrderFollowup({
+    ...opts,
+    order: await store.getWorkOrder('sm', crashedOrder.workOrderId),
+    nowMs: now0 + 2 * (FOLLOWUP_MISSED_CHECK_MS + 1000),
+  });
+  assert.equal(exhausted.followupHook.status, 'blocked');
+  const smExhausted = await store.getSession('sm');
+  assert.equal(smExhausted.superMasterActiveTurns?.[finalTurnId], undefined);
+  assert.equal(smExhausted.queueActiveTurns?.[finalTurnId], undefined);
+});
+
+test('issue-280: post-enqueue foreground race cleans orphan pendingTurn, stale-epoch handback pending is discarded, and lease contention never burns retry/backoff', async (t) => {
+  const { store, headers } = await fixture(t);
+  const { handbackIncompleteLeadTriage, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
+  const { dispatchTurnStartReliably } = require('../src/functions/sessions');
+  const { withRoomSweepDeadline } = require('../src/lib/roomSweepDeadline');
+  const nowMs = Date.now();
+
+  const order = await store.createWorkOrder('sm', {
+    workOrderId: 'wo_race_orphan_280',
+    roomId: 'sm',
+    ownerKind: 'super_master',
+    dispatchedBySuperMasterSessionId: 'sm',
+    status: 'completed',
+    verificationStatus: LEAD_TRIAGE_INCOMPLETE,
+    triageAttempts: 1,
+    triageParentHandbackLeaseUntil: 0,
+    triageReason: 'Needs handback',
+    targetHostIds: ['b'],
+    nodes: { b: { hostId: 'b', status: 'completed', resultPreview: 'Partial' } },
+  });
+
+  const origEnqueue = store.enqueuePendingTurn.bind(store);
+  let injected = false;
+  t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+    const row = await origEnqueue(...args);
+    if (!injected && String(args[1]).startsWith('t_triage_handback_')) {
+      injected = true;
+      await handleSessionQueue(req({ prompt: 'User arrives mid-enqueue', clientItemId: 'race-fg-280' }, headers, { sessionId: 'sm' }), { operation: 'POST' });
+    }
+    return row;
+  });
+
+  const ctx = async (runner) => ({
+    runnerSession: runner,
+    member: { memberId: 'owner', role: 'owner' },
+    policy: { localEditPolicy: 'orchestrate_only' },
+    superMasterSystemPrompt: '[SM]',
+    handoverContext: '',
+  });
+  await handbackIncompleteLeadTriage({
+    store,
+    order,
+    reason: 'Needs handback',
+    nowMs,
+    dispatch: dispatchTurnStartReliably,
+    authorizeRunner: async () => true,
+    buildRunnerContext: ctx,
+  });
+  assert.equal(injected, true);
+  assert.deepEqual(await store.listPendingTurns('a'), [], 'post-enqueue deferral must delete orphan pendingTurn');
+  assert.equal(Number((await store.getWorkOrder('sm', order.workOrderId)).handoffRecovery?.retryCount || 0), 0);
+
+  // Foreground superMasterLease contention during a sweep must NOT burn retryCount or fallbackBackoffUntil.
+  await store.updateSession('sm', {
+    queuedTurns: [],
+    superMasterLease: { token: 'foreground-owner', expiresAt: Date.now() + 60_000 },
+  });
+  const fuOrder = await store.createWorkOrder('sm', {
+    workOrderId: 'wo_lease_contention_280',
+    roomId: 'sm',
+    ownerKind: 'super_master',
+    dispatchedBySuperMasterSessionId: 'sm',
+    status: 'completed',
+    verificationStatus: 'verified',
+    targetHostIds: ['b'],
+    configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+    nodes: { b: { hostId: 'b', status: 'completed', resultPreview: 'Done' } },
+  });
+  await registerWorkOrderFollowup(store, 'sm', fuOrder.workOrderId, {
+    precondition: { kind: 'verified' },
+    nextGoal: 'Do not burn backoff on foreground lease contention',
+    ownerMemberId: 'owner',
+    ownerSuperMasterSessionId: 'sm',
+    nowMs,
+  });
+  await withRoomSweepDeadline(Date.now() + 2000, async () => {
+    await handbackIncompleteLeadTriage({
+      store, order: await store.getWorkOrder('sm', order.workOrderId), reason: 'Needs handback', nowMs,
+      dispatch: dispatchTurnStartReliably, authorizeRunner: async () => true, buildRunnerContext: ctx,
+    });
+    await wakeWorkOrderFollowup({
+      store, order: await store.getWorkOrder('sm', fuOrder.workOrderId), nowMs,
+      dispatch: dispatchTurnStartReliably, authorizeRunner: async () => true, buildRunnerContext: ctx,
+    });
+  });
+  assert.equal(Number((await store.getWorkOrder('sm', order.workOrderId)).handoffRecovery?.retryCount || 0), 0);
+  assert.equal(Number((await store.getWorkOrder('sm', order.workOrderId)).triageParentHandbackLeaseUntil || 0), 0);
+  const contendedFu = (await store.getWorkOrder('sm', fuOrder.workOrderId)).followupHook;
+  assert.equal(contendedFu.wakeLeaseUntil, 0);
+  assert.ok(!(Number(contendedFu.fallbackBackoffUntil || 0) > nowMs));
 });
 
 

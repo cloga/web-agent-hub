@@ -361,8 +361,10 @@ function createSuperMasterVerificationHandlers({
     store, order, nowMs, ...handbackOptions(store),
   });
 
-  const flushFollowupBatches = async (store, orders, nowMs = Date.now(), options) => flushCoalescedFollowupBatches({
-    store, orders, nowMs, ...handbackOptions(store, options),
+  const flushFollowupBatches = async (store, orders, nowMs = Date.now(), options = {}) => flushCoalescedFollowupBatches({
+    store, orders, nowMs,
+    ...(options?.immediateBacklog ? { immediateBacklog: true } : {}),
+    ...handbackOptions(store, options),
   });
 
   async function dispatchMarkedFollowup(store, order, nowMs = Date.now()) {
@@ -381,8 +383,10 @@ function createSuperMasterVerificationHandlers({
     return marked.triggered ? dispatchMarkedFollowup(store, marked.workOrder, nowMs) : (marked.workOrder || order);
   }
 
-  const detectMissedFollowups = async (store, orders, nowMs = Date.now(), options) => detectAndRedeliverMissedFollowups({
-    store, orders, nowMs, ...handbackOptions(store, options),
+  const detectMissedFollowups = async (store, orders, nowMs = Date.now(), options = {}) => detectAndRedeliverMissedFollowups({
+    store, orders, nowMs,
+    ...(options?.immediateBacklog ? { immediateBacklog: true } : {}),
+    ...handbackOptions(store, options),
   });
 
   async function routeTriage(store, order, trigger, reason, guard, investigation = {}) {
