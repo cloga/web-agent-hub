@@ -309,12 +309,12 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
 
         await more.click();
         const autopilot = moreMenu.getByRole('menuitemradio', { name: /^Autopilot/ });
-        const lightning = await autopilot.locator('svg[aria-hidden="true"] polygon').getAttribute('points');
-        assert.ok(lightning);
+        assert.ok(await autopilot.locator('svg[aria-hidden="true"] polygon').getAttribute('points'));
         await autopilot.click();
-        const modeIcon = more.locator('.mode-icon-autopilot');
-        await modeIcon.waitFor({ state: 'visible' });
-        assert.equal(await modeIcon.locator('polygon').getAttribute('points'), lightning);
+        assert.equal(await more.getAttribute('data-mode'), 'autopilot');
+        assert.match(await more.getAttribute('aria-label'), /Autopilot/);
+        assert.equal(await more.locator('.mode-icon').count(), 0, 'more button shows only three dots without lightning badge');
+        assert.equal(await more.locator('svg').count(), 1, 'more button renders a single three-dot icon');
 
         const originalTheme = await page.locator('html').getAttribute('data-theme');
         for (const theme of ['business', 'tech']) {
@@ -449,3 +449,90 @@ test('compact composer: Escape closes an open menu before dismissing embedded ch
     await site.close();
   }
 });
+
+test('composer toolbar alignment, compact mobile spacing, and no mode-icon badge (#151 #140 #143 #145)', async () => {
+  const site = await serveLocalSite();
+  let browser;
+  try {
+    browser = await launchBrowser();
+    for (const width of [360, 390, 1280]) {
+      const page = await browser.newPage({ viewport: { width, height: 844 }, serviceWorkers: 'block' });
+      try {
+        await page.goto(site.url, { waitUntil: 'domcontentloaded' });
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(() => {
+          const { state, syncComposerActionButtons } = window.uxFixture;
+          state.streamingTurnId = 'turn-empty-running';
+          const input = document.getElementById('prompt-input');
+          input.value = '';
+          const model = document.getElementById('model-select');
+          model.classList.remove('hidden');
+          model.innerHTML = '';
+          model.add(new Option('gemini-4-neon', 'gemini-4-neon'));
+          document.getElementById('sm-reasoning-picker').classList.remove('hidden');
+          syncComposerActionButtons();
+        });
+        await assertComposerBounds(page, width, { oneRow: true });
+
+        const emptyRunning = await page.evaluate(() => {
+          const bar = document.querySelector('.composer-toolbar').getBoundingClientRect();
+          const attach = document.getElementById('attach-btn').getBoundingClientRect();
+          const more = document.getElementById('composer-more-btn').getBoundingClientRect();
+          const model = document.getElementById('model-select').getBoundingClientRect();
+          const reasoning = document.getElementById('sm-reasoning-btn').getBoundingClientRect();
+          const actions = document.querySelector('.composer-turn-actions').getBoundingClientRect();
+          const stop = document.getElementById('stop-btn').getBoundingClientRect();
+          return {
+            attachToMoreGap: more.left - attach.right,
+            modelWidth: model.width,
+            modelToReasoningGap: reasoning.left - model.right,
+            reasoningToActionsGap: actions.left - reasoning.right,
+            actionsRightGap: bar.right - actions.right,
+            stopVisible: stop.width > 0 && stop.height > 0,
+            modelVisible: model.width > 0 && model.height > 0,
+            moreSvgCount: document.querySelectorAll('#composer-more-btn svg').length,
+            moreBadgeCount: document.querySelectorAll('#composer-more-btn .mode-icon').length,
+          };
+        });
+        assert.equal(emptyRunning.stopVisible, true, `${width}px stop visible`);
+        assert.equal(emptyRunning.modelVisible, true, `${width}px model visible`);
+        assert.equal(emptyRunning.moreSvgCount, 1, `${width}px #140 single three-dot icon`);
+        assert.equal(emptyRunning.moreBadgeCount, 0, `${width}px #140 no lightning badge`);
+        assert.ok(emptyRunning.reasoningToActionsGap <= 10, `${width}px #151 no floating gap: ${JSON.stringify(emptyRunning)}`);
+        assert.ok(emptyRunning.actionsRightGap <= 2, `${width}px #151 right-aligned actions: ${JSON.stringify(emptyRunning)}`);
+        if (width <= 390) {
+          assert.ok(emptyRunning.attachToMoreGap <= 4, `${width}px #143 compact leading icons: ${JSON.stringify(emptyRunning)}`);
+          assert.ok(emptyRunning.modelWidth >= 130, `${width}px #143 wider model select: ${JSON.stringify(emptyRunning)}`);
+        }
+
+        // Hidden model select must keep turn actions right-aligned (#151)
+        await page.evaluate(() => {
+          document.getElementById('model-select').classList.add('hidden');
+          document.getElementById('sm-reasoning-picker').classList.add('hidden');
+        });
+        const hiddenModelGap = await page.evaluate(() => {
+          const bar = document.querySelector('.composer-toolbar').getBoundingClientRect();
+          const actions = document.querySelector('.composer-turn-actions').getBoundingClientRect();
+          return bar.right - actions.right;
+        });
+        assert.ok(hiddenModelGap <= 2, `${width}px #151 actions right-aligned when model hidden: ${hiddenModelGap}`);
+
+        // Typed input + running (Steer + Send + Stop) stays bounded without overlap (#145)
+        await page.evaluate(() => {
+          const { syncComposerActionButtons } = window.uxFixture;
+          document.getElementById('model-select').classList.remove('hidden');
+          document.getElementById('sm-reasoning-picker').classList.remove('hidden');
+          document.getElementById('prompt-input').value = '继续检查部署状态';
+          syncComposerActionButtons();
+        });
+        await assertComposerBounds(page, width, { oneRow: width >= 1280 });
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    if (browser) await browser.close();
+    await site.close();
+  }
+});
+
