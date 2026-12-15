@@ -51,7 +51,7 @@ function messageRetryAfterMs(headers) {
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
-const TRUSTED_PRESSURE_START = Symbol('trusted-pressure-start');
+const TRUSTED_SUPER_MASTER_START = Symbol('trusted-super-master-start');
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -1963,8 +1963,13 @@ export class WebAgentHubBridge {
       if (!response.ok) this.logger.warn('[web-agent-hub] Protocol probe receipt not accepted:', response.status);
       return;
     }
-    if (env.type === 'turn.start' && env.payload?.queuePressure != null
-      && (!fromHub || env.hostId !== this.hostId)) return;
+    if (env.type === 'turn.start') {
+      if (!fromHub || env.hostId !== this.hostId) {
+        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId) return;
+      } else if (isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload)) {
+        env = { ...env, [TRUSTED_SUPER_MASTER_START]: true };
+      }
+    }
 
     if (env.type === 'turn.queue_pressure') {
       if (!fromHub || env.hostId !== this.hostId || typeof env.turnId !== 'string' || !env.turnId
@@ -1981,7 +1986,7 @@ export class WebAgentHubBridge {
         const index = queue.findIndex((turn) => turn.turnId === env.turnId && turn.sessionId === env.sessionId);
         if (index < 0) continue;
         const turn = queue[index];
-        if (turn[TRUSTED_PRESSURE_START]) {
+        if (turn[TRUSTED_SUPER_MASTER_START]) {
           const queuePressure = newerQueuePressure(turn.payload.queuePressure?.queueVersion ?? -1, env.payload);
           if (queuePressure) queue[index] = { ...turn, payload: { ...turn.payload, queuePressure } };
         }
@@ -2167,7 +2172,7 @@ export class WebAgentHubBridge {
       return;
     }
 
-    const nativeSuperMasterSteer = (running) => Boolean(running && fromHub && env.hostId === this.hostId
+    const nativeSuperMasterSteer = (running) => Boolean(running && env[TRUSTED_SUPER_MASTER_START]
       && this.adapterType === 'copilot-cli' && isInteractiveSuperMaster(env.payload)
       && env.payload.superMasterSteerParentTurnId === running.turnId);
 
@@ -2270,10 +2275,6 @@ export class WebAgentHubBridge {
 
     if (env.type === 'turn.start') {
       const sid = env.sessionId;
-      if (fromHub && env.hostId === this.hostId
-        && (isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload))) {
-        env = { ...env, [TRUSTED_PRESSURE_START]: true };
-      }
       const queueKey = resolveTurnQueueKey(sid, env.payload?.participantId);
       const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
       let running = sid ? this.activeSessionTurns.get(queueKey) : null;
@@ -2296,7 +2297,7 @@ export class WebAgentHubBridge {
         const key = JSON.stringify([sid, env.turnId]);
         const pendingPressure = this._prestartQueuePressure.get(key);
         this._prestartQueuePressure.delete(key);
-        if (env[TRUSTED_PRESSURE_START] && pendingPressure?.expiresAt > Date.now()) {
+        if (env[TRUSTED_SUPER_MASTER_START] && pendingPressure?.expiresAt > Date.now()) {
           const queuePressure = newerQueuePressure(env.payload.queuePressure?.queueVersion ?? -1, pendingPressure.snapshot);
           if (queuePressure) env = { ...env, payload: { ...env.payload, queuePressure } };
         }
@@ -4753,11 +4754,11 @@ export class WebAgentHubBridge {
       onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
         participantId ? { participantId } : {}, undefined, { recordActivity: false }),
     }) : undefined;
-    const acceptsQueuePressure = Boolean(interactiveWrap && env[TRUSTED_PRESSURE_START]);
+    const acceptsQueuePressure = Boolean(interactiveWrap && env[TRUSTED_SUPER_MASTER_START]);
     const foregroundAutopilot = interactiveWrap && (env.payload.executionMode === 'autopilot'
       || (env.payload.executionMode === 'readonly' && env.payload.superMasterNativeAutopilot === true
         && isSuperMasterRestrictedLocalEditPolicy(env.payload.localEditPolicy)));
-    const nativeAutopilot = this.adapterType === 'copilot-cli' && env[TRUSTED_PRESSURE_START] === true
+    const nativeAutopilot = this.adapterType === 'copilot-cli' && env[TRUSTED_SUPER_MASTER_START] === true
       && (isBackgroundSuperMaster(env.payload) || foregroundAutopilot);
     const updateQueuePressure = (snapshot) => {
       interactiveWrap?.updateQueuePressure(env.turnId, snapshot);
