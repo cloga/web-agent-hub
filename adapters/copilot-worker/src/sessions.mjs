@@ -412,8 +412,8 @@ export function readCopilotSessionHistory(sessionId, {
           ? data.transformedContent.slice(authored.length) : '';
         const separateScope = /^(?:\r\n?|\n){2}\[Host /.test(extension) && !stripHostTaskContexts(extension);
         const display = separateScope ? authored : stripHostTaskContexts(authored);
-        const sanitized = sanitizeRelayText(display, maxMessageChars + 1);
-        const content = stripSystemInjections(sanitized.slice(0, maxMessageChars));
+        const sanitized = sanitizeRelayText(stripSystemInjections(display), maxMessageChars + 1);
+        const content = sanitized.slice(0, maxMessageChars).trimEnd();
         if (content) {
           out.push({
             messageId: String(ev.id || data.messageId || `u_${out.length}`),

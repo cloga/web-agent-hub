@@ -138,6 +138,7 @@
     const saved = loadExecutionTraceSnapshots().find(([id, trace]) => id === sessionId && trace.turnId === turnId)?.[1];
     return saved ? { turnId, ...restoreExecutionTrace({ tools: [] }, saved),
       ...(Number.isSafeInteger(saved.traceStartedAt) && saved.traceStartedAt > 0 ? { traceStartedAt: saved.traceStartedAt } : {}),
+      ...(Number.isSafeInteger(saved.steerRevision) ? { steerRevision: saved.steerRevision } : {}),
       ...(Array.isArray(saved.steeredTurnIds) ? { steeredTurnIds: saved.steeredTurnIds } : {}) } : null;
   }
 
@@ -148,7 +149,7 @@
       entries.push([sessionId, { turnId: stream.turnId,
         tools: stream.tools.map(normalizeExecutionStep), totalCount: traceCount(stream),
         traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete, traceStartedAt: stream.traceStartedAt,
-        steeredTurnIds: stream.steeredTurnIds }]);
+        steerRevision: stream.steerRevision, steeredTurnIds: stream.steeredTurnIds }]);
     }
     try {
       localStorage.setItem(executionTraceStorageKey(), JSON.stringify(entries.slice(-EXECUTION_TRACE_LIMIT)));
@@ -8874,7 +8875,7 @@
     status.classList.toggle('is-queued', waiting || Boolean(stream.queued));
   }
 
-  function unplacedLiveTurnSource({ turnId, automaticRoomSummary }, root, oldestMessageAt) {
+  function unplacedLiveTurnSource({ turnId, automaticRoomSummary, queued }, root, oldestMessageAt, directHistory) {
     if (turnId?.startsWith('t_followup_')) return '后台自动跟进';
     if (automaticRoomSummary || /^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) {
       return '后台自动处理';
@@ -8882,6 +8883,9 @@
     // An opaque root can also be a new prompt whose message hasn't arrived yet.
     if (oldestMessageAt && /^t_\d{13}_[0-9a-f]{8}$/.test(root) && Number(root.split('_')[1]) < oldestMessageAt) {
       return '较早消息触发';
+    }
+    if (directHistory && !queued && (root?.startsWith('t_q_') || /^t_\d{13}_[0-9a-f]{8}$/.test(root))) {
+      return '本轮提问尚未同步';
     }
     return '来源暂不明确';
   }
@@ -9036,24 +9040,26 @@
     )) : 0;
     for (const stream of streams) {
       const root = inRoom ? stream.replyToTurnId : rootOf(stream);
+      const promptRoot = (directHistory && stream.steeredTurnIds?.at(-1)) || root;
       const owned = (msg) => msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta
         && (msg.turnId === stream.turnId || (!inRoom && roots.get(msg) === root && !msg.turnId && msg._nativeHistory));
-      const promptAnchor = prompts.get(root);
+      const promptAnchor = prompts.get(promptRoot);
       const ownedAnchor = ordered.findLast(owned);
       let anchor = ownedAnchor || promptAnchor || null;
-      if (directHistory) {
+      if (directHistory && promptAnchor) {
         // Replay can add unkeyed progress after the prompt without proving that it belongs
         // to the active turn. Keep it above the live row without claiming it for Copy Turn.
         const promptIndex = ordered.indexOf(promptAnchor);
-        const nextPrompt = promptAnchor ? ordered.findIndex((msg, index) => index > promptIndex
-          && msg.role === 'user' && msg.turnId && msg.turnId !== root) : -1;
+        const nextPrompt = ordered.findIndex((msg, index) => index > promptIndex
+          && msg.role === 'user' && msg.turnId && msg.turnId !== promptRoot);
         anchor = ordered[nextPrompt < 0 ? ordered.length - 1 : nextPrompt - 1] || null;
       }
       const progress = ordered.filter((msg) => msg._nativeHistory && owned(msg));
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
-      const sourceLabel = promptAnchor || ownedAnchor ? '' : unplacedLiveTurnSource(stream, root, oldestMessageAt);
+      const sourceLabel = promptAnchor || (ownedAnchor && !directHistory)
+        ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory);
       after.get(anchor).push({ _liveTurnAnchor: { stream, root, progress, covered: duplicates, sourceLabel } });
     }
     return {
@@ -15102,8 +15108,8 @@
           state.sessionStreams.delete(staleKey);
         }
       }
-      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.traceStartedAt, prev.steeredTurnIds])
-        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.traceStartedAt, next.steeredTurnIds])) {
+      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.traceStartedAt, prev.steerRevision, prev.steeredTurnIds])
+        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.traceStartedAt, next.steerRevision, next.steeredTurnIds])) {
         persistExecutionTraceSnapshot(sessionId, next);
       }
     } else {
@@ -15292,7 +15298,17 @@
     const eventAt = executionStepAt(env.ts);
     const progressAt = env.type === 'turn.delta' || env.type === 'turn.tool'
       ? eventAt : Array.isArray(p.tools) && p.tools.reduce((latest, step) => Math.max(latest, executionStepAt(step.at) || 0), 0);
+    let steering = {};
+    if (Number.isSafeInteger(p.steerRevision) && p.steerRevision > (stream.steerRevision || 0)
+      && Array.isArray(p.steeredTurnIds)) {
+      const ids = p.steeredTurnIds.filter((id) => typeof id === 'string' && id).slice(-10);
+      if (ids.length) steering = { steerRevision: p.steerRevision, steeredTurnIds: ids };
+    } else if (env.type === 'turn.tool' && !p.steerRevision && !stream.steerRevision
+      && typeof p.steeredTurnId === 'string' && p.steeredTurnId && !stream.steeredTurnIds?.includes(p.steeredTurnId)) {
+      steering = { steeredTurnIds: [...(stream.steeredTurnIds || []), p.steeredTurnId].slice(-10) };
+    }
     return {
+      ...steering,
       ...(stream.awaiting ? { awaiting: false, startedAt: Date.now() } : {}),
       ...(stream.queued ? { queued: false } : {}),
       ...(stream.unsynced ? { unsynced: false } : {}),
@@ -15941,15 +15957,10 @@
       const p = env.payload || {};
       const label = String(p.label || '正在处理…');
       const hadStream = Boolean(state.streamingTurnId);
-      const steeredTurnId = String(p.steeredTurnId || '').trim();
-      upsertSessionStream(targetSid, (s) => {
-        const steeredTurnIds = Array.isArray(s.steeredTurnIds) ? s.steeredTurnIds.slice() : [];
-        if (steeredTurnId && !steeredTurnIds.includes(steeredTurnId)) {
-          steeredTurnIds.push(steeredTurnId);
-        }
-        return { ...s, turnId: env.turnId || s.turnId || 'active', tool: label, ...observeLiveTurn(s, env),
-          ...appendExecutionStep(s, label, p), steeredTurnIds };
-      }, env.turnId);
+      upsertSessionStream(targetSid, (s) => ({
+        ...s, turnId: env.turnId || s.turnId || 'active', tool: label,
+        ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, p),
+      }), env.turnId);
       if (!hadStream) renderStreamingControls();
       scheduleLiveStreamRender({ isRoom: false });
     } else if (env.type === 'turn.approval_request') {

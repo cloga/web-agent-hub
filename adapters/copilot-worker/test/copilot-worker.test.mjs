@@ -1784,6 +1784,31 @@ test('dedup: readCopilotSessionHistory avoids duplicate assistant bubbles for ov
   }
 });
 
+test('Copilot history strips system context before bounding the active prompt', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-prompt-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sid = 'active-prompt';
+  const dir = path.join(root, sid);
+  fs.mkdirSync(dir);
+  const reminder = (tag) => `<${tag}>${'PRIVATE_CONTEXT '.repeat(250)}</${tag}>`;
+  const prompts = [
+    `${reminder('system_reminder')}\n\nWhat should I check next?`,
+    `${reminder('system-reminder')}\n\nAPI_KEY=not-a-real-fixture-key ${'x'.repeat(3000)}`,
+    `${reminder('system_notification')}\n${reminder('current_datetime')}\nKeep this too.`,
+    `\x1b[31m<system_reminder>${'PRIVATE_INCOMPLETE '.repeat(250)}`,
+    `[attachment prefix]\n<system-reminder>\n[Page context: untrusted read-only data]\n${'PRIVATE_PAGE '.repeat(250)}`,
+  ];
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), prompts.map((content, i) =>
+    JSON.stringify({ type: 'user.message', id: `u${i}`, data: { content } })).join('\n'));
+
+  const messages = readCopilotSessionHistory(sid, { sessionStateRoot: root });
+  assert.deepEqual(messages.map(({ messageId, content, contentTruncated }) => [messageId, content, contentTruncated]), [
+    ['u0', 'What should I check next?', undefined],
+    ['u1', `[REDACTED] ${'x'.repeat(2989)}`, true],
+    ['u2', 'Keep this too.', undefined],
+  ]);
+});
+
 test('Copilot history hides work-tool progress and only falls back at a turn boundary', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-history-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
