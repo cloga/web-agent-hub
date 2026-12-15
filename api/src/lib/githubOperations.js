@@ -3,14 +3,15 @@
 const crypto = require('node:crypto');
 const { uuid, TERMINAL } = require('./githubAuth');
 const partitionKey = 'github_operations';
+const statusRowPrefix = '~github-status-';
 const hash = (parts) => crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
 const slotKey = (r) => `profile_${hash([r.hostId, r.profileId])}`;
 const live = (r) => r && Date.parse(r.expiresAt) > Date.now()
   && (!TERMINAL.has(r.state.status) || r.successProjectionPending);
 const conflict = (e) => [409, 412].includes(e.statusCode);
 
-async function entity(store, key) {
-  try { return await store.sessionsTable.getEntity(partitionKey, key); }
+async function entity(store, key, partition = partitionKey) {
+  try { return await store.sessionsTable.getEntity(partition, key); }
   catch (error) { if (error.statusCode === 404) return null; throw error; }
 }
 async function createGithubOperation(store, record) {
@@ -81,13 +82,14 @@ async function updateGithubOperation(store, id, mutate) {
   throw new Error('GitHub operation update contention.');
 }
 
-async function claimGithubStatus(store, { hostId, sessionId, profileId, repo, status, login }) {
-  const rowKey = `status_${hash([hostId, sessionId, profileId, repo || ''])}`;
+async function claimGithubStatus(store, { hostId, sessionId, profileId, repo, status, login }, { force = false } = {}) {
+  // The lease and session snapshot must share a partition for an ETag-guarded batch.
+  const rowKey = `${statusRowPrefix}${hash([hostId, sessionId, profileId, repo || ''])}`;
   const fingerprint = hash([status, login || '']);
   const leaseId = crypto.randomUUID();
   const now = Date.now();
-  const next = { partitionKey, rowKey, leaseId, fingerprint, expiresAt: now + 10000 };
-  const duplicate = (previous) => previous?.fingerprint === fingerprint && previous.expiresAt > now;
+  const next = { partitionKey: 'session', rowKey, leaseId, fingerprint, expiresAt: now + 10000 };
+  const duplicate = (previous) => !force && previous?.fingerprint === fingerprint && previous.expiresAt > now;
   if (!store.sessionsTable) {
     if (duplicate(store.githubStatus.get(rowKey))) return null;
     // Drop expired leases rather than retaining unbounded in-process dedup history.
@@ -97,7 +99,7 @@ async function claimGithubStatus(store, { hostId, sessionId, profileId, repo, st
   }
   await store._ensureInit();
   for (let attempt = 0; attempt < 8; attempt++) {
-    const previous = await entity(store, rowKey);
+    const previous = await entity(store, rowKey, 'session');
     if (duplicate(previous)) return null;
     try {
       if (previous) await store.sessionsTable.updateEntity(next, 'Replace', { etag: previous.etag });
@@ -106,6 +108,22 @@ async function claimGithubStatus(store, { hostId, sessionId, profileId, repo, st
     } catch (error) { if (!conflict(error)) throw error; }
   }
   throw new Error('GitHub status claim contention.');
+}
+function ownsStatusLease(current, lease) {
+  return current?.leaseId === lease.leaseId && current.expiresAt > Date.now();
+}
+async function readStatusLease(store, lease) {
+  return entity(store, lease.rowKey, 'session');
+}
+async function withGithubStatusLease(store, lease, callback) {
+  const current = store.sessionsTable ? await readStatusLease(store, lease) : store.githubStatus.get(lease.rowKey);
+  return ownsStatusLease(current, lease) ? callback() : null;
+}
+async function guardGithubStatusBatch(store, lease) {
+  const current = await readStatusLease(store, lease);
+  if (!ownsStatusLease(current, lease)) return null;
+  const { partitionKey, rowKey, leaseId, fingerprint, expiresAt, etag } = current;
+  return ['update', { partitionKey, rowKey, leaseId, fingerprint, expiresAt }, 'Replace', { etag }];
 }
 async function finishGithubStatus(store, lease, sent) {
   if (!store.sessionsTable) {
@@ -116,11 +134,11 @@ async function finishGithubStatus(store, lease, sent) {
     return true;
   }
   await store._ensureInit();
-  const current = await entity(store, lease.rowKey);
+  const current = await readStatusLease(store, lease);
   if (!current || current.leaseId !== lease.leaseId) return false;
   try {
     await store.sessionsTable.updateEntity({
-      partitionKey, rowKey: lease.rowKey, leaseId: lease.leaseId, fingerprint: current.fingerprint,
+      partitionKey: 'session', rowKey: lease.rowKey, leaseId: lease.leaseId, fingerprint: current.fingerprint,
       expiresAt: sent ? Date.now() + 60000 : 0,
     }, 'Replace', { etag: current.etag });
     return true;
@@ -165,4 +183,5 @@ async function updateGithubProfile(store, hostId, rawProfile) {
 }
 
 module.exports = { createGithubOperation, getGithubOperation, getActiveGithubOperation, updateGithubOperation,
-  claimGithubStatus, finishGithubStatus, updateGithubProfile };
+  claimGithubStatus, withGithubStatusLease, finishGithubStatus, ownsStatusLease, guardGithubStatusBatch,
+  statusRowPrefix, updateGithubProfile };

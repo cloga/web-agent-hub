@@ -382,7 +382,7 @@ test('optional sessions must belong to caller and host; disabled/offline hosts f
   assert.equal((await start(store, { profileId: 'other' })).status, 404);
 });
 
-test('bound login success replaces stale required snapshot with safe authenticated login and increasing timestamp', async (t) => {
+test('bound login success replaces stale required snapshot and permits immediate reversal', async (t) => {
   const { store, messages } = setup(t);
   await store.upsertHost({ hostId: 'pc' });
   store.sessions.set('mine', { sessionId: 'mine', memberId: 'owner', hostId: 'pc' });
@@ -402,6 +402,15 @@ test('bound login success replaces stale required snapshot with safe authenticat
   assert.ok(Date.parse(snapshots[0].ts) > Date.parse(before.ts));
   assert.equal(messages.at(-1).body.type, EVENT_TYPES.GITHUB_AUTH_STATUS);
   assert.doesNotMatch(JSON.stringify(snapshots), /SECRET|userCode|verificationUri|token/);
+  const report = () => handlers.handleGithubStatus(hostRequest({
+    sessionId: 'mine', profileId: 'work', repo: 'acme/repo', status: 'auth_required',
+  }));
+  assert.deepEqual((await report()).jsonBody, { ok: true, deduped: false });
+  const reversal = messages.at(-1).body;
+  assert.equal(reversal.payload.status, 'auth_required');
+  assert.ok(Date.parse(reversal.ts) > Date.parse(snapshots[0].ts));
+  assert.deepEqual((await store.getSession('mine')).githubAuthStatuses, [reversal]);
+  assert.deepEqual((await report()).jsonBody, { ok: true, deduped: true });
 });
 
 test('cancel is immediately terminal even if transport fails and rejects late success/replay', async (t) => {
@@ -537,6 +546,7 @@ function tableMock() {
       return structuredClone(row);
     },
     async submitTransaction(actions) {
+      assert.equal(new Set(actions.map(([, row]) => row.partitionKey)).size, 1);
       for (const [type, row, , options] of actions) {
         const old = rows.get(keyOf(row));
         if (type === 'create' && old) throw { statusCode: 409 };
@@ -556,6 +566,63 @@ function tableMock() {
     async upsertEntity(row) { rows.set(keyOf(row), { ...row, etag: String(++version) }); },
   };
 }
+test('superseded reports cannot commit a snapshot, broadcast, or release the replacement lease', { timeout: 5000 }, async (t) => {
+  const { store: memory, messages } = setup(t);
+  await memory.upsertHost({ hostId: 'pc' });
+  const table = tableMock();
+  const azure = () => Object.assign(Object.create(AzureStorageStore.prototype), {
+    sessionsTable: table, _ensureInit: async () => {},
+    getAgentNode: async () => null, listHosts: () => memory.listHosts(),
+  });
+  for (const [label, store, replacement] of [['memory', memory, memory], ['Azure', azure(), azure()]]) {
+    for (const phase of ['before commit', 'before broadcast']) {
+      const sessionId = `${label}-${phase.replace(' ', '-')}`;
+      await store.createSession({ sessionId, hostId: 'pc', memberId: 'owner' });
+      const mutate = store.mutateSession;
+      const oldReady = Promise.withResolvers(), resumeOld = Promise.withResolvers();
+      let pause = true;
+      store.mutateSession = async function (id, mutator, options) {
+        const result = await mutate.call(this, id, async (current) => {
+          const outcome = await mutator(current);
+          if (phase === 'before commit' && pause && outcome.patch?.githubAuthStatuses?.at(-1)?.payload.status === 'auth_required') {
+            pause = false;
+            oldReady.resolve();
+            await resumeOld.promise;
+          }
+          return outcome;
+        }, options);
+        if (phase === 'before broadcast' && pause && result.session?.githubAuthStatuses?.at(-1)?.payload.status === 'auth_required') {
+          pause = false;
+          oldReady.resolve();
+          await resumeOld.promise;
+        }
+        return result;
+      };
+      const report = (status) => handlers.handleGithubStatus(hostRequest({
+        sessionId, profileId: 'work', repo: 'acme/repo', status, login: 'octocat',
+      }));
+      resetStoreForTest(store);
+      const old = report('auth_required');
+      try {
+        await oldReady.promise;
+        resetStoreForTest(replacement);
+        const count = messages.length;
+        assert.deepEqual((await report('authenticated')).jsonBody, { ok: true, deduped: false });
+        resumeOld.resolve();
+        await old;
+        const sent = messages.slice(count).map(({ body }) => body);
+        assert.deepEqual(sent.map((entry) => entry.payload.status), ['authenticated'], `${label} ${phase}`);
+        assert.deepEqual((await store.getSession(sessionId)).githubAuthStatuses, sent);
+        assert.deepEqual((await report('authenticated')).jsonBody, { ok: true, deduped: true });
+      } finally {
+        resumeOld.resolve();
+        await old;
+        store.mutateSession = mutate;
+      }
+    }
+  }
+});
+
 test('Azure config patches preserve both fields when two tabs write concurrently', async () => {
   const sessionsTable = tableMock();
   const [first, second] = [0, 1].map(() =>
@@ -619,6 +686,31 @@ test('Azure storage operations and status dedup use ETags across instances, not 
   await assert.rejects(stores[0].getGithubOperation(id), (e) => e.statusCode === 503);
   await assert.rejects(stores[0].claimGithubStatus(required), (e) => e.statusCode === 503);
   await assert.rejects(stores[0].getGithubConfig('owner'), (e) => e.statusCode === 503);
+});
+
+test('Azure rejects a snapshot if the lease changes after its ETag was read', async (t) => {
+  const { store: memory, messages } = setup(t);
+  await memory.upsertHost({ hostId: 'pc' });
+  const sessionsTable = tableMock();
+  const [store, peer] = [0, 1].map(() => Object.assign(Object.create(AzureStorageStore.prototype), {
+    sessionsTable, _ensureInit: async () => {},
+    getAgentNode: async () => null, listHosts: () => memory.listHosts(),
+  }));
+  resetStoreForTest(store);
+  await store.createSession({ sessionId: 'mine', hostId: 'pc', memberId: 'owner' });
+  const required = { hostId: 'pc', sessionId: 'mine', profileId: 'work', repo: 'acme/repo', status: 'auth_required' };
+  const authenticated = { ...required, status: 'authenticated', login: 'octocat' };
+  let replacement;
+  const commit = sessionsTable.submitTransaction;
+  sessionsTable.submitTransaction = async (actions) => {
+    if (!replacement) replacement = await peer.claimGithubStatus(authenticated);
+    return commit(actions);
+  };
+  assert.deepEqual((await handlers.handleGithubStatus(hostRequest(required))).jsonBody, { ok: true, deduped: true });
+  assert.ok(replacement);
+  assert.equal((await store.getSession('mine')).githubAuthStatuses, undefined);
+  assert.deepEqual(messages, []);
+  assert.equal(await peer.claimGithubStatus(authenticated), null);
 });
 
 test('Azure heartbeat round-trips sanitized GitHub metadata and preserves it when omitted', async (t) => {

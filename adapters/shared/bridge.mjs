@@ -294,7 +294,15 @@ export class WebAgentHubBridge {
           const res = await Promise.resolve().then(() => this.fetchImpl(url, {
             method: 'POST', headers: this._authHeaders(), body: JSON.stringify(status), signal: AbortSignal.timeout(8000),
           })).catch(() => null);
-          if (res?.ok) return;
+          if (res?.ok) {
+            if (status.status === 'succeeded' && status.profile?.profileId) {
+              const suffix = `\0${status.profile.profileId}`;
+              for (const key of this._githubStatusNotifications.keys()) {
+                if (key.endsWith(suffix)) this._githubStatusNotifications.delete(key);
+              }
+            }
+            return;
+          }
           httpStatus = res?.status;
           if (res && res.status !== 408 && res.status !== 429 && !(res.status >= 500 && res.status <= 599)) {
             break;

@@ -45,8 +45,7 @@ async function sessionForOwner(store, member, sessionId, hostId) {
   const session = await store.getSession(sessionId);
   return session && session.memberId === member.memberId && session.hostId === hostId && session.kind !== 'room' ? session : null;
 }
-async function persistStatusEnvelope(store, member, payload) {
-  let envelope;
+async function persistStatusEnvelope(store, member, payload, lease) {
   const persisted = await store.mutateSession(payload.sessionId, (current) => {
     if (current.hostId !== payload.hostId || current.memberId !== member.memberId || current.kind === 'room') {
       return { abort: true, result: false };
@@ -56,13 +55,26 @@ async function persistStatusEnvelope(store, member, payload) {
       && entry.payload?.profileId === payload.profileId && entry.payload?.repo === payload.repo;
     const lastTimestamp = Date.parse(previous.find(matches)?.ts);
     const now = Math.max(Date.now(), Number.isFinite(lastTimestamp) ? lastTimestamp + 1 : 0);
-    envelope = buildEnvelope(EVENT_TYPES.GITHUB_AUTH_STATUS, payload, {
+    const envelope = buildEnvelope(EVENT_TYPES.GITHUB_AUTH_STATUS, payload, {
       hostId: payload.hostId, sessionId: payload.sessionId, ts: new Date(now).toISOString(),
     });
     const statuses = previous.filter((entry) => !matches(entry)).slice(-15);
-    return { patch: { githubAuthStatuses: [...statuses, envelope] }, result: true };
+    return { patch: { githubAuthStatuses: [...statuses, envelope] }, result: envelope };
+  }, { githubStatusLease: lease });
+  if (!persisted.session || persisted.result === false) return { missing: true };
+  return { envelope: persisted.result };
+}
+async function broadcastStatusEnvelope(store, lease, envelope) {
+  const delivery = await store.withGithubStatusLease(lease, async () => {
+    try {
+      const result = await sendToGroup({ group: sessionGroup(envelope.sessionId), message: envelope });
+      return result.sent === true ? 'sent' : 'failed';
+    } catch {
+      // The persisted snapshot remains available; failed delivery can be retried.
+      return 'failed';
+    }
   });
-  return persisted.result ? envelope : null;
+  return delivery ?? 'superseded';
 }
 async function dispatch(record, type, payload, signal) {
   const result = await sendToGroup({
@@ -280,25 +292,28 @@ async function projectGithubSuccess(store, record, member) {
   } : (record.action === 'logout' ? {
     profileId: record.profileId, status: 'auth_required', login: '', host: 'github.com', checkedAt,
   } : null);
-  let envelope;
-  if (metadata) {
-    await store.updateGithubProfile(record.hostId, metadata);
-    if (record.sessionId) {
-      envelope = await persistStatusEnvelope(store, member, {
-        sessionId: record.sessionId, hostId: record.hostId, profileId: record.profileId,
-        ...(record.repo ? { repo: record.repo } : {}), status: metadata.status,
-        ...(metadata.status === 'authenticated' && safeLogin(metadata.login) ? { login: safeLogin(metadata.login) } : {}),
-      });
+  let lease, envelope, sent = false;
+  try {
+    if (metadata) {
+      await store.updateGithubProfile(record.hostId, metadata);
+      if (record.sessionId) {
+        const login = metadata.status === 'authenticated' ? safeLogin(metadata.login) : '';
+        const payload = {
+          sessionId: record.sessionId, hostId: record.hostId, profileId: record.profileId,
+          ...(record.repo ? { repo: record.repo } : {}), status: metadata.status, ...(login ? { login } : {}),
+        };
+        lease = await store.claimGithubStatus(payload, { force: true });
+        ({ envelope } = await persistStatusEnvelope(store, member, payload, lease));
+      }
     }
+    await store.updateGithubOperation(record.operationId, (current) => ({ ...current, successProjectionPending: false }));
+    if (!envelope) return true;
+    const delivery = await broadcastStatusEnvelope(store, lease, envelope);
+    sent = delivery === 'sent';
+    return delivery !== 'failed';
+  } finally {
+    if (lease) await store.finishGithubStatus(lease, sent);
   }
-  await store.updateGithubOperation(record.operationId, (current) => ({ ...current, successProjectionPending: false }));
-  if (envelope) {
-    let delivered = false;
-    try { delivered = (await sendToGroup({ group: sessionGroup(record.sessionId), message: envelope })).sent === true; }
-    catch { /* The persisted session snapshot remains available to HTTP fallback clients. */ }
-    return delivered;
-  }
-  return true;
 }
 async function handleUpdateGithubOperation(request) {
   const host = await authenticatedHost(request);
@@ -364,12 +379,11 @@ async function handleGithubStatus(request) {
   if (!lease) return response(200, { ok: true, deduped: true });
   let sent = false;
   try {
-    const envelope = await persistStatusEnvelope(store, member, payload);
-    if (!envelope) return response(404, { error: 'session_not_found' });
-    try {
-      const result = await sendToGroup({ group: sessionGroup(body.sessionId), message: envelope });
-      sent = result.sent === true;
-    } catch { /* HTTP fallback retains the safe envelope; release the lease for transport retries. */ }
+    const { envelope, missing } = await persistStatusEnvelope(store, member, payload, lease);
+    if (missing) return response(404, { error: 'session_not_found' });
+    const delivery = envelope ? await broadcastStatusEnvelope(store, lease, envelope) : 'superseded';
+    if (delivery === 'superseded') return response(200, { ok: true, deduped: true });
+    sent = delivery === 'sent';
   } finally { await store.finishGithubStatus(lease, sent); }
   return sent ? response(200, { ok: true, deduped: false }) : response(503, { error: 'status_dispatch_failed' });
 }

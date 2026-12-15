@@ -1342,7 +1342,7 @@ class MemoryStore {
     return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease } = {}) {
     if (!this._sessionVersions) this._sessionVersions = new Map();
     const id = sanitizeId(sessionId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -1356,6 +1356,9 @@ class MemoryStore {
       }
       if ((this._sessionVersions.get(id) || 0) !== ver) {
         continue;
+      }
+      if (githubStatusLease && !githubOperations.ownsStatusLease(this.githubStatus.get(githubStatusLease.rowKey), githubStatusLease)) {
+        return { session: existing, result: null };
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: preserveUpdatedAt ? existing.updatedAt : new Date().toISOString() };
@@ -1603,6 +1606,7 @@ class MemoryStore {
   getActiveGithubOperation(hostId, profileId) { return githubOperations.getActiveGithubOperation(this, hostId, profileId); }
   updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
   claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }
+  withGithubStatusLease(...args) { return githubOperations.withGithubStatusLease(this, ...args); }
   finishGithubStatus(...args) { return githubOperations.finishGithubStatus(this, ...args); }
   updateGithubProfile(...args) { return githubOperations.updateGithubProfile(this, ...args); }
 
@@ -3112,9 +3116,10 @@ class AzureStorageStore {
 
   async listSessionsForMember(memberId, includeAll = false, { sweepAfterId, limit, abortSignal } = {}) {
     await this._ensureInit();
+    const sessionsOnly = `PartitionKey eq 'session' and RowKey lt '${githubOperations.statusRowPrefix}'`;
     const filter = includeAll
-      ? "PartitionKey eq 'session'"
-      : `PartitionKey eq 'session' and memberId eq '${escapeOdata(memberId)}'`;
+      ? sessionsOnly
+      : `${sessionsOnly} and memberId eq '${escapeOdata(memberId)}'`;
     const out = [];
     const paged = sweepAfterId !== undefined;
     const rows = paged ? sweepTableRows(this.sessionsTable, filter, sweepAfterId, limit, abortSignal)
@@ -3130,7 +3135,7 @@ class AzureStorageStore {
     return paged ? out : out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease } = {}) {
     await this._ensureInit();
     const id = sanitizeId(sessionId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -3148,15 +3153,22 @@ class AzureStorageStore {
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: preserveUpdatedAt ? existing.updatedAt : new Date().toISOString() };
+      const sessionWrite = {
+        partitionKey: 'session',
+        rowKey: updated.sessionId,
+        memberId: updated.memberId,
+        hostId: updated.hostId,
+        updatedAt: updated.updatedAt,
+        ...packSessionPayloadForTable(updated),
+      };
       try {
-        await this.sessionsTable.updateEntity({
-          partitionKey: 'session',
-          rowKey: updated.sessionId,
-          memberId: updated.memberId,
-          hostId: updated.hostId,
-          updatedAt: updated.updatedAt,
-          ...packSessionPayloadForTable(updated),
-        }, 'Replace', { etag: entity.etag });
+        if (githubStatusLease) {
+          const guard = await githubOperations.guardGithubStatusBatch(this, githubStatusLease);
+          if (!guard) return { session: existing, result: null };
+          await this.sessionsTable.submitTransaction([guard, ['update', sessionWrite, 'Replace', { etag: entity.etag }]]);
+        } else {
+          await this.sessionsTable.updateEntity(sessionWrite, 'Replace', { etag: entity.etag });
+        }
         return { session: updated, result: outcome.result !== undefined ? outcome.result : null };
       } catch (err) {
         if (err && (err.statusCode === 412 || /PreconditionFailed|UpdateConditionNotSatisfied/i.test(String(err.message || '')))) {
@@ -3658,6 +3670,7 @@ class AzureStorageStore {
   getActiveGithubOperation(hostId, profileId) { return githubOperations.getActiveGithubOperation(this, hostId, profileId); }
   updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
   claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }
+  withGithubStatusLease(...args) { return githubOperations.withGithubStatusLease(this, ...args); }
   finishGithubStatus(...args) { return githubOperations.finishGithubStatus(this, ...args); }
   updateGithubProfile(...args) { return githubOperations.updateGithubProfile(this, ...args); }
 

@@ -328,6 +328,13 @@
       await this.cancel(entry);
       if (generation === this.generation && entry.active === active) void this.poll(entry);
     }
+    leaveSession(sessionId) {
+      for (const entry of this.entries.values()) {
+        if (entry.sessionId !== sessionId || !entry.active?.busyUnlock) continue;
+        this.endOperation(entry, 'auth_required');
+        entry.error = entry.notice = '';
+      }
+    }
     resumeBusy(entry, { openDialog = false } = {}) {
       const activeOp = entry?.busy?.activeOperation;
       if (!activeOp || entry.active || entry.submitting || !this.isOwner()) return;

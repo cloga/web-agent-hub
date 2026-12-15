@@ -606,6 +606,39 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.equal(warnings.length, 0, 'Part 2 status endpoint 404 is a silent downgrade');
   });
 
+  test(`${adapterType} bridge reports auth_required again after successful bound login`, async (t) => {
+    const homeDir = fixture(t), profileId = 'example-owner', repo = `${profileId}/web-agent-hub`;
+    resolveGitHubProfile(profileId, { homeDir, create: true });
+    const reports = [];
+    let login = '';
+    const bridge = new WebAgentHubBridge({
+      adapterType, hubUrl: 'https://hub.example', hostId: 'host1', hostToken: 'fixture',
+      getToolchains: () => null,
+      githubAuthOptions: { homeDir, env: appEnv, execute: async () => summary(login),
+        deviceFetch: fixtureDeviceFetch(), deviceWait: async () => {} },
+      azureAuthController: { getCached: () => ({}), dispose() {} },
+      fetchImpl: async (url, init) => {
+        if (url.endsWith('/status') || url.endsWith('/update')) reports.push(JSON.parse(init.body).status);
+        return { ok: true };
+      },
+    });
+    t.after(() => bridge.stop());
+    const notify = async () => {
+      await bridge.githubAuth.probe({ profileIds: [profileId], force: true });
+      await bridge._githubContextForTurn({ projectRepo: repo }, homeDir, 'session', 'turn');
+      await new Promise(setImmediate);
+    };
+    await notify();
+    assert.deepEqual(reports, ['auth_required']);
+    login = profileId;
+    await bridge.handleEnvelope({ type: 'github.auth_start',
+      payload: { operationId, hostId: bridge.hostId, sessionId: 'session', repo, profileId } });
+    assert.equal(reports.at(-1), 'succeeded');
+    login = '';
+    await notify();
+    assert.deepEqual(reports, ['auth_required', 'pending', 'awaiting_device_login', 'succeeded', 'auth_required']);
+  });
+
   test('non-GitHub workspace canonical names leave ordinary conversation unchanged', async (t) => {
     const homeDir = fixture(t);
     const bridge = new WebAgentHubBridge({
