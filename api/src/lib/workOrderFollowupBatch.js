@@ -17,6 +17,7 @@ const {
   claimFollowupWake,
   isCurrentFollowupClaim,
   evaluateAuthoritativeTrigger,
+  prMergeEventKey,
   markFollowupWakePending,
   disposeWorkOrderFollowup,
   cancelWorkOrderFollowup,
@@ -305,6 +306,7 @@ async function dispatchBatchBucket({
     roomId: o.roomId,
     workOrderId: o.workOrderId,
     followupId: o.followupHook.followupId,
+    ...(o.followupHook.precondition?.kind === 'pr_merged' ? { wakeEventKey: o.followupHook.wakeEventKey } : {}),
     originRoundKey: originRoundKeyOf(o),
   }));
   const quietPolicy = computeFollowupQuietNotificationPolicy({
@@ -470,7 +472,8 @@ async function dispatchBatchBucket({
   if (!saved) {
     for (const order of claimedOrders) {
       await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => (
-        cur.followupHook?.wakeLeaseUntil === leaseUntil
+        cur.followupHook?.wakeLeaseUntil === leaseUntil && cur.followupHook.followupId === order.followupHook.followupId
+          && cur.followupHook.wakeEventKey === order.followupHook.wakeEventKey
           ? { patch: { followupHook: { ...cur.followupHook, wakeLeaseUntil: 0 } } }
           : { abort: true }
       ));
@@ -582,8 +585,7 @@ async function detectAndRedeliverMissedFollowups({
       const probeEvidence = await resolvePrMergedEvidence(order, hook.precondition);
       const { hasTrustedPrMergedEvidence } = require('./workOrderFollowup');
       if (hasTrustedPrMergedEvidence(probeEvidence, hook.precondition)) {
-        const mergeAnchor = String(probeEvidence.mergeCommitSha || probeEvidence.mergedAt || '').trim();
-        const mergeEventKey = `pr_merged:${hook.precondition.repo}#${hook.precondition.prNumber}:${mergeAnchor}`;
+        const mergeEventKey = prMergeEventKey(hook.precondition, probeEvidence);
         if (hook.wakeEventKey !== mergeEventKey) {
           const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId, {
             eventKey: mergeEventKey,

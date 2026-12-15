@@ -1164,6 +1164,7 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
     return { eligible: false, reason: 'already_merged', duplicate: true };
   }
   if (existingMerge?.status === 'inconclusive'
+    || (existingMerge?.status === 'dispatch_failed' && !existingMerge.code)
     || (existingMerge?.status === 'failed' && existingMerge.code === 'MERGE_UNCONFIRMED')) {
     return { eligible: false, reason: 'merge_unconfirmed', duplicate: true };
   }
@@ -1259,7 +1260,10 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
   } catch (err) {
     sent = { sent: false, error: err?.message || 'Host merge dispatch failed.' };
   }
-  if (sent && sent.sent === false) {
+  if (sent?.sent !== true) {
+    // A timeout or 5xx can follow successful delivery. Keep the same intent open for a callback or read-back.
+    const rejected = sent?.reason === 'pubsub_not_configured'
+      || (sent?.status >= 400 && sent.status < 500 && sent.status !== 408);
     const failed = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
       const state = latest.mergeState;
       // The request ID stays stable across retries; only the current lease can be cleared.
@@ -1270,14 +1274,17 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
         patch: {
           mergeState: {
             ...state,
-            status: 'dispatch_failed',
-            leaseUntil: '',
-            error: String(sent.error || sent.reason || 'Host merge command was not delivered.').slice(0, 400),
+            status: rejected ? 'dispatch_failed' : 'inconclusive',
+            code: rejected ? 'MERGE_DISPATCH_REJECTED' : 'MERGE_DISPATCH_UNCONFIRMED',
+            leaseUntil: rejected ? '' : leaseUntil,
+            error: String(sent?.error || sent?.reason || 'Host merge delivery was not confirmed.').slice(0, 400),
           },
         },
+        result: { unconfirmed: !rejected },
       };
     });
-    return { dispatched: false, reason: 'dispatch_failed', workOrder: failed.workOrder || claim.workOrder };
+    return { dispatched: false, reason: failed.result?.unconfirmed ? 'merge_unconfirmed' : 'dispatch_failed',
+      workOrder: failed.workOrder || claim.workOrder };
   }
   return {
     dispatched: true,

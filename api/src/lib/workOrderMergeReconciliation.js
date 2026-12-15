@@ -14,7 +14,7 @@ function due(order, nowMs) {
   if (!hasPendingMergeReceipt(order)) return false;
   const merge = order.mergeState;
   if (!(Date.parse(merge.dispatchedAt) <= nowMs) || merge.reconciliation?.exhaustedAt) return false;
-  if (merge.status === 'merging') return Date.parse(merge.leaseUntil) <= nowMs;
+  if (merge.status === 'merging' || merge.code === 'MERGE_DISPATCH_UNCONFIRMED') return Date.parse(merge.leaseUntil) <= nowMs;
   return !merge.reconciliation || Date.parse(merge.reconciliation.nextCheckAt) <= nowMs;
 }
 

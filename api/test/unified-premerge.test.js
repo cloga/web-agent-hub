@@ -7,7 +7,7 @@ const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('../src/li
 const { boundOperationCandidate, dispatchDeliveryContract, extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { classifyWorkOrder, normalizeReleaseStatus } = require('../src/lib/workOrderInbox');
 const { evaluateWorkOrderDependencies } = require('../src/lib/workOrderDependencies');
-const { registerWorkOrderFollowup, markFollowupWakePending } = require('../src/lib/workOrderFollowup');
+const { registerWorkOrderFollowup, markFollowupWakePending, wakeWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { sendToUser } = require('../src/lib/webPubSub');
 const { WireSocket, negotiateResponse } = require('./helpers/pubsub-wire');
 
@@ -577,7 +577,7 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
   assert.equal(l3ExactSha.payload.approvedHeadSha, SHA_A);
 });
 
-async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2' } = {}) {
+async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2', transport = 202 } = {}) {
   configureMergeOwner(t);
   process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
   const store = new storeModule.MemoryStore();
@@ -607,10 +607,11 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
     sendToUser: (args) => sendToUser({ ...args, fetchImpl: async (url, options) => {
       wire = { url, options };
       commands.push(JSON.parse(options.body));
-      return new Response(null, { status: 202 });
+      if (transport === 'timeout') throw new TypeError('Transport acknowledgement lost');
+      return new Response(null, { status: transport });
     } }),
   });
-  assert.equal(sent.dispatched, true);
+  assert.equal(sent.dispatched, transport === 202);
   const due = Date.parse(sent.workOrder.mergeState.leaseUntil);
   const pull = {
     number: 145, html_url: order.deliveryEvidence.prUrl, base: { repo: { full_name: order.deliveryEvidence.repo } },
@@ -625,7 +626,7 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
     sweep: (now = due) => sessions.reconcileAllExpiredRoomBatches(store, now),
     callback: (body) => verifier.recordHostPrMergeResult({
       store, roomId, workOrderId, hostId: host.hostId, nowIso: at,
-      body: { requestId: sent.requestId, expectedHeadSha: SHA_A, ...body },
+      body: { requestId: commands[0].payload.requestId, expectedHeadSha: SHA_A, ...body },
     }),
   };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -692,6 +693,20 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.deepEqual((await f.read()).mergeState, saved.mergeState);
   });
 }
+
+test('lost merge command acknowledgements allow late proof but never cause another write', async (t) => {
+  for (const transport of ['timeout', 503, 403]) await t.test(String(transport), async (t) => {
+    const f = await dispatchedMerge(t, { transport });
+    if (transport === 'timeout') {
+      const late = await f.callback({ ok: true, merged: true, mergeCommitSha: MERGE_SHA });
+      assert.equal(late.status, 200);
+    }
+    await f.sweep(f.start + 180_000);
+    assert.equal((await f.read()).mergeState.status, transport === 403 ? 'dispatch_failed' : 'merged');
+    assert.equal(f.reads.length, transport === 503 ? 1 : 0);
+    assert.equal(f.commands.length, 1);
+  });
+});
 
 test('unconfirmed merge reads are bounded across restart and retain an owned unresolved action', async (t) => {
   const f = await dispatchedMerge(t);
@@ -892,6 +907,36 @@ test('a registered same-PR follow-up waits for the receipt, not a model merge ch
   await f.sweep(f.due + 61_000);
   assert.deepEqual(f.commands.map((e) => e.type), ['work_order.merge_pr', 'turn.start']);
   assert.equal((await f.read()).followupHook.wakeAttempts, 1);
+});
+
+test('a newly confirmed verdict cannot deliver the previously prepared direct polling packet', async (t) => {
+  const f = await dispatchedMerge(t);
+  const { mergeState } = await f.read();
+  await f.store.mutateWorkOrder(f.roomId, f.workOrderId, () => ({
+    patch: { mergeState: { ...mergeState, status: 'merge_eligible' } },
+  }));
+  const { workOrder } = await registerWorkOrderFollowup(f.store, f.roomId, f.workOrderId, {
+    precondition: { kind: 'pr_merged', repo: mergeState.repo, prNumber: mergeState.prNumber },
+    nextGoal: 'Inspect the deployment', ownerMemberId: 'owner', ownerSuperMasterSessionId: f.roomId,
+  });
+  let authorized;
+  await wakeWorkOrderFollowup({
+    store: f.store, order: workOrder, authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ policy: {} }),
+    dispatch: async (store, host, envelope, opts) => {
+      assert.match(envelope.payload.prompt, /verified_pr_check/);
+      await store.mutateWorkOrder(f.roomId, f.workOrderId, () => ({ patch: { mergeState } }));
+      assert.equal((await f.callback({ ok: true, merged: true, mergeCommitSha: MERGE_SHA })).status, 200);
+      await markFollowupWakePending(store, f.roomId, f.workOrderId);
+      authorized = await opts.authorizeDispatch();
+      return { sent: false, reason: 'already_delivered' };
+    },
+  });
+  assert.equal(authorized, false);
+  assert.notEqual((await f.read()).followupHook.wakeEventKey, workOrder.followupHook.wakeEventKey);
+  await f.sweep();
+  assert.equal(f.commands.length, 2);
+  assert.doesNotMatch(f.commands[1].payload.prompt, /verified_pr_check/);
 });
 
 for (const wakeOnTerminal of [false, true]) {

@@ -15,7 +15,7 @@ No production trigger or dashboard is installed by Part 1. A local fixture passi
 
 ## Missing merge callbacks
 
-For [unified pre-merge orders](https://github.com/cloga/web-agent-hub/issues/251), the existing minute sweep checks an expired merge lease or `MERGE_UNCONFIRMED` result without waiting for the original DSH or Copilot host to reconnect. Managed SWA still needs an authenticated heartbeat from a host. The sweep only [reads the PR](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request); it never sends another merge command. A registered `pr_merged` follow-up for that PR waits for confirmation instead of using a model to poll.
+For [unified pre-merge orders](https://github.com/cloga/web-agent-hub/issues/251), the existing minute sweep checks an expired merge lease or `MERGE_UNCONFIRMED` result without waiting for the original DSH or Copilot host to reconnect. A timeout or server error while sending the command also leaves its intent open through the lease; an explicit rejection does not. Managed SWA still needs an authenticated heartbeat from a host. The sweep only [reads the PR](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request); it never sends another merge command. A registered `pr_merged` follow-up for that PR waits for confirmation instead of using a model to poll.
 
 Use `get_task_status` with the original work-order ID to inspect `mergeState.reconciliation`. The Hub reserves at most three reads, one and then two minutes apart, within 15 minutes of the first claim. Restarts do not reset the budget. Unknown evidence leaves the order in flight with an owner, reason and next check. At exhaustion the next action is `inspect_merge_evidence`, not another write. A matching late host receipt can still settle the order.
 
