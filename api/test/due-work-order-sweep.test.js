@@ -7,7 +7,10 @@ const { createRoomBatchReconciler } = require('../src/lib/roomBatchReconciler');
 const {
   INCONCLUSIVE_STATUSES,
   WORK_ORDER_SWEEP_STATES,
+  classifyDueWorkOrder,
   classifyWorkOrderSweepState,
+  currentInconclusiveState,
+  currentSlaRecovery,
   enterInconclusiveState,
   recordIncomingWorkOrderReceipt,
   reconcileInconclusiveWorkOrder,
@@ -15,6 +18,7 @@ const {
   validateReceiptGeneration,
   workOrderGeneration,
 } = require('../src/lib/dueWorkOrderSweep');
+const { reserveAppendRecovery, settleAppend } = require('../src/lib/workOrderAppendLifecycle');
 
 const SHA_1 = '1111111111111111111111111111111111111111';
 const SHA_2 = '2222222222222222222222222222222222222222';
@@ -92,6 +96,125 @@ function makeReconciler(store, {
     dueSweep,
   });
 }
+
+test('append generation tracks hot resume without changing on dispatch acknowledgement', () => {
+  const order = {
+    roomId: 'room', workOrderId: 'order', status: 'running',
+    appends: [
+      { appendId: 'first', turnId: 't_first', status: 'running' },
+      { appendId: 'second', turnId: 't_second', status: 'queued' },
+    ],
+  };
+  const original = workOrderGeneration(order);
+  const now = Date.now();
+  const resumed = { ...order, ...reserveAppendRecovery(order, order.appends[0], 1, 'host_restart', now) };
+  const recovery = workOrderGeneration(resumed);
+  assert.notEqual(recovery.key, original.key);
+  assert.equal(recovery.latestAppendId, original.latestAppendId, 'the last enqueue has not changed');
+  assert.equal(recovery.appendCount, original.appendCount);
+  assert.equal(validateReceiptGeneration(resumed, { generationKey: original.key }, now).reason, 'wrong_generation_key');
+  assert.equal(workOrderGeneration({
+    ...resumed, appends: [{ ...resumed.appends[0], dispatchStatus: 'queued' }, resumed.appends[1]],
+  }).key, recovery.key);
+});
+
+test('settling the final append cannot reactivate legacy recovery records', () => {
+  const base = { roomId: 'room', workOrderId: 'order', status: 'running' };
+  const original = {
+    ...base, appends: [{ appendId: 'first', turnId: 't_first', status: 'running' }],
+  };
+  const settled = { ...original, status: 'failed', appends: [{ ...original.appends[0], status: 'failed' }] };
+  assert.equal(workOrderGeneration(base).key, 'room|order|b1|a0:|v0:|t0');
+  assert.notEqual(workOrderGeneration(settled).key, workOrderGeneration(original).key);
+  const legacyKey = 'room|order|b1|a1:first|v0:|t0';
+  assert.equal(currentInconclusiveState({ ...settled, inconclusiveState: { generationKey: legacyKey } }), null);
+  assert.equal(currentSlaRecovery({ ...settled, slaRecovery: { generationKey: legacyKey } }), null);
+});
+
+test('room sweep counts append recovery and promotion without using the old SLA or inconclusive state', async (t) => {
+  withOwnerMembers(t);
+  const now = Date.UTC(2026, 11, 15, 10, 0, 0);
+  const old = new Date(now - 120_000).toISOString();
+  const later = new Date(now + 120_000).toISOString();
+  const done = new Date(now).toISOString();
+  const host = { hostId: 'append_host', adapterType: 'copilot-cli', online: true };
+  const sessionId = 'append_exec';
+  const transitions = {
+    'hot resume': (order) => reserveAppendRecovery(order, order.appends[0], 1, 'host_restart', now),
+    'receipt promotes the next append': (order) => settleAppend(order, order.appends[0], {
+      turnId: order.appends[0].turnId, role: 'assistant', status: 'completed', content: 'Done.', createdAt: done,
+    }, host.hostId, sessionId).patch,
+  };
+  for (const [name, transition] of Object.entries(transitions)) {
+    for (const pass of ['due', 'paused regular', 'regular']) {
+      await t.test(`${pass}: ${name}`, async (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now });
+        const store = new MemoryStore();
+        await store.upsertHost(host);
+        await store.saveAgentNode({ agentId: host.hostId, allowedMembers: [OWNER.memberId] });
+        const room = await store.createSession({
+          sessionId: 'append_room', hostId: host.hostId, memberId: OWNER.memberId, isSuperMaster: true,
+        });
+        const order = await store.createWorkOrder(room.sessionId, {
+          workOrderId: 'append_order', roomId: room.sessionId, priority: 'P0', status: 'running',
+          slaDueAt: pass === 'due' ? old : later,
+          targetHostIds: [host.hostId],
+          nodes: { [host.hostId]: { status: 'completed', execSessionId: sessionId, turnId: 't_main' } },
+          appends: ['first', 'second'].map((appendId, index) => ({
+            appendId, turnId: `t_${appendId}`, execSessionId: sessionId, targetHostId: host.hostId,
+            status: index === 0 ? 'running' : 'queued', createdAt: old, startedAt: index === 0 ? old : '',
+          })),
+        });
+        const generationKey = workOrderGeneration(order).key;
+        if (pass !== 'regular') {
+          await store.mutateWorkOrder(room.sessionId, order.workOrderId, () => ({
+            patch: {
+              inconclusiveState: {
+                generationKey, status: INCONCLUSIVE_STATUSES.INCONCLUSIVE,
+                nextCheckAt: pass === 'due' ? old : later, deadlineAt: later,
+              },
+              slaRecovery: {
+                generationKey, actionId: 'old_recovery', status: 'probing', deadlineAt: later,
+              },
+            },
+          }));
+        }
+        const before = await store.getWorkOrder(room.sessionId, order.workOrderId);
+        assert.equal(classifyDueWorkOrder(before, now).isPriorityDue, pass === 'due');
+        const liveness = [];
+        const probe = t.mock.fn(async () => ({ status: 'ok', signal: 'in_flight' }));
+        const reconciler = makeReconciler(store, {
+          hosts: [host],
+          onLiveness: async (s, rid, wo, _now, options) => {
+            liveness.push(Boolean(options.appendOnly));
+            const { workOrder } = await s.mutateWorkOrder(rid, wo.workOrderId, (latest) => ({ patch: transition(latest) }));
+            return workOrder;
+          },
+          dueSweep: { evidenceReaders: { readDispatchEvidence: probe } },
+        });
+
+        const result = await reconciler.reconcileAllExpiredRoomBatches(store, now);
+        const after = await store.getWorkOrder(room.sessionId, order.workOrderId);
+        assert.deepEqual(result.workOrderErrors, []);
+        assert.equal(result.dueProcessed, pass === 'due' ? 1 : 0);
+        assert.deepEqual(liveness, [pass !== 'regular'], 'do not fall through to a second liveness pass');
+        assert.equal(probe.mock.callCount(), 0, 'do not probe the SLA in the same tick after append progress');
+        assert.equal(result.workOrdersReconciled, 1, 'count append progress even when updatedAt shares the same millisecond');
+        assert.equal(result.slaRecoveriesCreated, 0);
+        assert.equal(result.inconclusiveUpdated, 0);
+        assert.notEqual(workOrderGeneration(after).key, generationKey);
+        assert.equal(currentInconclusiveState(after), null);
+        assert.equal(currentSlaRecovery(after), null);
+        if (name === 'hot resume') {
+          assert.equal(after.appends[0].orphanRecoveryAttempts, 1);
+          assert.notEqual(after.appends[0].turnId, before.appends[0].turnId);
+        } else {
+          assert.deepEqual(after.appends.map(({ status }) => status), ['completed', 'running']);
+        }
+      });
+    }
+  }
+});
 
 test('Issue #129: due P0 on tail page (>2 pages of 32) is discovered <=5m and disposed <=15m despite continuous front inserts, distinguishing all 4 states with 0 LLM calls', async () => {
   const store = new MemoryStore();

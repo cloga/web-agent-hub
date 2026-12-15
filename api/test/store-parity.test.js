@@ -620,6 +620,7 @@ test('ledger projections keep a missing merge receipt in flight even when the or
 });
 
 async function startEvidenceOrder(store, { append = false } = {}) {
+  await store.createSession({ sessionId: 'room', memberId: 'owner', kind: 'room', participants: ['worker'] });
   await store.createSession({
     sessionId: 'execution', memberId: 'owner', hostId: 'worker',
     workOrderId: 'evidence', workOrderRoomId: 'room',
@@ -1281,6 +1282,7 @@ for (const { name, create } of STORE_FACTORIES) {
       busy: false,
       activeTurnsCount: 0,
       queuedTurnsCount: 1,
+      activeTurnIds: ['t_queued'],
       version: RECOMMENDED_ADAPTER_VERSIONS['copilot-cli'],
       machine: 'win-box',
       startedAt: '2026-12-14T10:00:00.000Z',
@@ -1337,6 +1339,7 @@ for (const { name, create } of STORE_FACTORIES) {
     for (const record of [written, fetched, listed[0]]) {
       assert.equal(record.hostId, 'parity-host-1');
       assert.equal(record.adapterType, 'copilot-cli');
+      assert.deepEqual(record.activeTurnIds, ['t_queued']);
       assert.equal(record.version, RECOMMENDED_ADAPTER_VERSIONS['copilot-cli']);
       assert.deepEqual(record.capabilities, {
         unifiedPremerge: true,

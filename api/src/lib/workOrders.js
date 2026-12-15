@@ -872,6 +872,9 @@ function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSn
   const baseline = workOrderDeliveryBaseline(workOrder, execMode);
   if (baseline) lines.push('', '<delivery_baseline>', baseline, '</delivery_baseline>');
   lines.push('', '<execution_guidance>', executionGuidance(workOrder), '</execution_guidance>');
+  if (append?.orphanRecoveryAttempts) {
+    lines.push('上一回合未返回完成回执。继续前先只读检查原工作区、分支、提交、PR 与测试结果；已有成果直接报告，只补齐本次追加尚未完成的部分。');
+  }
   lines.push('', '<append_instruction>', String((append && append.content) || '').trim(), '</append_instruction>');
   return lines.join('\n');
 }

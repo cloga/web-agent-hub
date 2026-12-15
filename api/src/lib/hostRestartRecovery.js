@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash, randomUUID } = require('node:crypto');
-const { compareHostCapacity } = require('./hostCapacity');
+const { compareHostCapacity, HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
 const { sameOrder } = require('./workOrderContinuation');
 const { buildHandoverInjectionBlock } = require('./workOrderHandover');
@@ -18,6 +18,20 @@ const {
 const HOST_RESTART_CONTINUATION = 'host_restart_continuation';
 const DEFAULT_HOST_RESTART_GRACE_MS = 45 * 1000;
 const HOST_RESTART_LEASE_MS = 120 * 1000;
+const APPEND_ORPHAN_GRACE_MS = 90_000;
+const MAX_APPEND_ORPHAN_RECOVERIES = 2;
+
+function appendOrphanReason(append, host, nowMs) {
+  if (!append?.turnId || append.backgroundWait || host?.draining
+    || !Array.isArray(host?.activeTurnIds) || host.activeTurnIds.includes(append.turnId)) return '';
+  const startedMs = Date.parse(append.startedAt || append.createdAt || '');
+  const observedMs = Date.parse(host.lastSeenAt || '');
+  if (!Number.isFinite(startedMs) || nowMs - startedMs < APPEND_ORPHAN_GRACE_MS
+    || !(observedMs >= startedMs && observedMs <= nowMs && nowMs - observedMs < HOST_ONLINE_TTL_MS)) return '';
+  const hostStartedMs = Date.parse(host.startedAt || '');
+  if (hostStartedMs > startedMs && hostStartedMs <= observedMs) return 'host_restart';
+  return observedMs - startedMs >= APPEND_ORPHAN_GRACE_MS ? 'host_turn_absent' : '';
+}
 
 function resolveHostRestartGraceMs(overrideMs) {
   if (Number.isFinite(overrideMs) && overrideMs >= 0) return overrideMs;
@@ -429,6 +443,7 @@ async function tryDeterministicHostRestartRecovery({
 }
 
 module.exports = {
+  MAX_APPEND_ORPHAN_RECOVERIES, appendOrphanReason,
   HOST_RESTART_CONTINUATION,
   DEFAULT_HOST_RESTART_GRACE_MS,
   resolveHostRestartGraceMs,
