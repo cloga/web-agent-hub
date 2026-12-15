@@ -121,6 +121,17 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     const root = fs.realpathSync(f.root);
     fs.writeFileSync(path.join(root, 'prior.md'), 'earlier report');
     fs.utimesSync(path.join(root, 'prior.md'), new Date(0), new Date(0));
+    const now = Date.now() + 1000;
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const statSync = fs.statSync;
+    t.mock.method(fs, 'statSync', (file, ...args) => {
+      const stat = statSync(file, ...args);
+      if (file === path.join(root, 'new.md') && stat) {
+        // A filesystem can stamp a new write using the preceding kernel clock tick.
+        stat.mtimeMs = stat.birthtimeMs = now - 5;
+      }
+      return stat;
+    });
     let walks = 0;
     const readdirSync = fs.readdirSync;
     t.mock.method(fs, 'readdirSync', (dir, ...args) => {
