@@ -535,6 +535,7 @@ test('PR retarget after L3 approval requeues review instead of dispatching merge
   assert.equal(result.workOrder.verificationStatus, 'pending_verification');
   assert.equal(result.workOrder.approvedHeadSha, '');
   assert.equal(result.workOrder.verificationBaseRetry.forceFull, true);
+  assert.equal(result.workOrder.verificationBaseRetry.scopeChanged, true);
   const replacement = {
     ...result.workOrder, headSha: SHA_A, verificationRunId: 'sm_verify_wo_unified_1_r2',
     verificationPrecheck: { ...precheck, reviewBase: { ...reviewBase, ref: 'release' } },
@@ -547,6 +548,32 @@ test('PR retarget after L3 approval requeues review instead of dispatching merge
   });
   assert.equal(blocked.reason, 'missing_independent_review_for_base');
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('a same-branch advance queues a full review without setting the target scope approval flag', async (t) => {
+  const store = new storeModule.MemoryStore();
+  const workOrder = makeUnifiedOrder({
+    verificationStatus: 'verified', verificationPrecheck: { ...passingStage1(), reviewBase: REVIEW_BASE },
+    verificationHistory: [{
+      verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: REVIEW_BASE,
+      verificationRunId: 'sm_verify_wo_unified_1_r1',
+    }],
+    mergeState: { status: 'merge_eligible' },
+  });
+  await store.createWorkOrder(workOrder.roomId, workOrder);
+  const pull = openReviewedPull();
+  pull.base.sha = MERGE_SHA;
+  t.mock.method(globalThis, 'fetch', () => Response.json(pull));
+  const result = await verifier.dispatchHostPrMerge({
+    store, workOrder, hosts: [makeCapableHost('host-a')],
+    sendToUser: () => assert.fail('A stale review must not be used to merge'),
+  });
+  assert.equal(result.reason, 'stale_review_base');
+  assert.equal(result.workOrder.verificationStatus, 'pending_verification');
+  assert.equal(result.workOrder.mergeState, null);
+  assert.equal(result.workOrder.verificationBaseRetry.forceFull, true);
+  assert.equal(result.workOrder.verificationBaseRetry.scopeChanged, false);
+  assert.notEqual(result.workOrder.verificationScopeRequiresApproval, true);
 });
 
 test('merge lease expiry permits safe redispatch, preserving idempotency and L3 SHA binding', async (t) => {
@@ -888,6 +915,8 @@ for (const transport of [202, 'timeout']) {
     assert.equal(saved.verificationStatus, 'pending_verification');
     assert.equal(saved.mergeState, null);
     assert.equal(saved.verificationBaseRetry.forceFull, true);
+    assert.equal(saved.verificationBaseRetry.scopeChanged, false);
+    assert.deepEqual(saved.verificationBaseRetry.previousBase, REVIEW_BASE);
     assert.equal(saved.approvedHeadSha, '');
     assert.equal(saved.verificationAttempts, 0);
   });
