@@ -103,6 +103,19 @@ function askWorkspaceMatchesRepo(ws, projectRepo) {
     || String(ws.title || '').trim().toLowerCase() === repoKey;
 }
 
+const REMOTE_READONLY_MCP_SERVERS = new Set(['github-mcp-server']);
+
+function isRemoteReadonlyMcpWithoutLocalWorkspace(validated, waitMode) {
+  const mcp = String(validated?.requiredMcp || '').trim().toLowerCase();
+  return Boolean(
+    validated?.requireLocalWorkspace === false
+    && mcp
+    && REMOTE_READONLY_MCP_SERVERS.has(mcp)
+    && !validated?.workspaceId
+    && waitMode !== 'background',
+  );
+}
+
 function resolveAskTargetWorkspace(merged, { projectRepo = '', workspaceId = '' } = {}) {
   const tree = Array.isArray(merged?.workspaceTree)
     ? merged.workspaceTree
@@ -1612,7 +1625,8 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
 
   const scopeIdentity = [member.memberId, smSession.sessionId, validated.question, validated.requiredMcp];
   const requestKey = waitMode ? hashSourceValue(JSON.stringify([smSession.sessionId, auth.sourceMessageId,
-    validated.question, [...validated.targets].sort(), validated.requiredMcp, validated.projectRepo, validated.workspaceId])) : '';
+    validated.question, [...validated.targets].sort(), validated.requiredMcp, validated.projectRepo, validated.workspaceId,
+    ...(validated.requireLocalWorkspace === false ? ['no_local_workspace'] : [])])) : '';
   const runId = waitMode
     ? `smr_${requestKey.slice(0, 60)}`
     : `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -1692,14 +1706,17 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     if (validated.projectRepo || validated.workspaceId) {
       const wsCheck = resolveAskTargetWorkspace(merged, validated);
       if (!wsCheck.ok) {
-        results.push({ ...normalizeSuperMasterAskResult({
-          status: 'failed',
-          error: wsCheck.error,
-          checkedAt: nowIso,
-        }, { hostId: targetHostId, displayName: merged.displayName }), preflightFailure: 'workspace_unavailable' });
-        continue;
+        if (!isRemoteReadonlyMcpWithoutLocalWorkspace(validated, waitMode)) {
+          results.push({ ...normalizeSuperMasterAskResult({
+            status: 'failed',
+            error: wsCheck.error,
+            checkedAt: nowIso,
+          }, { hostId: targetHostId, displayName: merged.displayName }), preflightFailure: 'workspace_unavailable' });
+          continue;
+        }
+      } else {
+        matchedWorkspace = wsCheck.workspace;
       }
-      matchedWorkspace = wsCheck.workspace;
     }
 
     results.push({
@@ -1718,7 +1735,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
         workspaceId: String(matchedWorkspace.workspaceId),
         workspacePath: String(matchedWorkspace.path).trim(),
         projectRepo: validated.projectRepo || (matchedWorkspace.git && matchedWorkspace.git.repo) || '',
-      } : {}),
+      } : (validated.projectRepo ? { projectRepo: validated.projectRepo } : {})),
     };
     const attempt = smSession.sessionRole !== VERIFIER_ROLE
       ? createSourceAttempt(target, matchedWorkspace, hbMap.get(targetHostId)?.askRuntimeId, validated.requiredMcp)

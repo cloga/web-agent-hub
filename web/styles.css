@@ -10384,6 +10384,27 @@ body.msg-sheet-open {
   font-weight: 600;
 }
 
+.sm-superseded-details {
+  margin-top: 4px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  background: var(--surface-muted);
+}
+
+.sm-superseded-summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.sm-pill.is-muted {
+  color: var(--text-muted);
+  background: var(--surface-muted);
+  border-color: var(--border);
+}
+
 .sm-pill {
   display: inline-flex;
   align-items: center;

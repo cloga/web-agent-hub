@@ -10719,7 +10719,35 @@
       || badges.some((badge, index) => !badge.isEqualNode(target.children[index]))) target.replaceChildren(...badges);
   }
 
-  function buildSuperMasterRunCard(runs, entries = runs.map(buildSuperMasterRunBatch)) {
+  function isSuperMasterBatchSuperseded(runs, index) {
+    if (!Array.isArray(runs) || index < 0 || index >= runs.length - 1) return false;
+    const run = runs[index];
+    const results = Array.isArray(run?.results) ? run.results : [];
+    const unavailable = Array.isArray(run?.unavailableSources) ? run.unavailableSources : [];
+    const receipts = results.length ? results : unavailable;
+    if (!receipts.length) return false;
+    const allPreflightFailed = receipts.every((r) =>
+      r && r.status !== 'ok' && (
+        r.preflightFailure === 'workspace_unavailable'
+        || r.preflightFailure === 'readonly_unsupported'
+        || r.status === 'mcp_unavailable'
+      ));
+    if (!allPreflightFailed) return false;
+    return runs.slice(index + 1).some((later) => {
+      const laterResults = Array.isArray(later?.results) ? later.results : [];
+      const laterUnavailable = Array.isArray(later?.unavailableSources) ? later.unavailableSources : [];
+      const laterReceipts = laterResults.length ? laterResults : laterUnavailable;
+      const okCount = Number(later?.okCount ?? laterResults.filter((r) => r.status === 'ok').length);
+      const pending = laterReceipts.filter((r) => r.status === 'pending' || r.status === 'running').length;
+      const checked = Number(later?.checkedCount ?? laterReceipts.length);
+      const missing = Math.max(0, checked - okCount - pending, Number(later?.unavailableCount ?? laterUnavailable.length) - pending);
+      return okCount > 0 && pending === 0 && missing === 0;
+    });
+  }
+
+  function buildSuperMasterRunCard(runs, entries = runs.map((run, index) => buildSuperMasterRunBatch(run, index, {
+    superseded: isSuperMasterBatchSuperseded(runs, index),
+  }))) {
     const row = document.createElement('div');
     row.className = 'sm-collab-row';
     row._collabRuns = runs;
@@ -10735,7 +10763,9 @@
     const sources = new Set();
     let severity = 0;
     let running = false;
-    for (const run of runs) {
+    for (let runIndex = 0; runIndex < runs.length; runIndex += 1) {
+      const run = runs[runIndex];
+      const superseded = isSuperMasterBatchSuperseded(runs, runIndex);
       const unavailable = Array.isArray(run.unavailableSources) ? run.unavailableSources : [];
       const results = Array.isArray(run.results) ? run.results : [];
       const receipts = results.length ? results : unavailable;
@@ -10750,9 +10780,11 @@
       totals.missing += missing;
       totals.incomplete += incomplete;
       running ||= pending > 0 || run.status === 'running' || run.status === 'pending';
-      if (receipts.concat(unavailable).some((r) => formatSuperMasterSourceStatus(r.status).cls === 'is-err')
-          || ['failed', 'forbidden'].includes(run.status)) severity = 2;
-      else if (missing || incomplete || !checked || (run.status && run.status !== 'completed')) severity = Math.max(1, severity);
+      if (!superseded) {
+        if (receipts.concat(unavailable).some((r) => formatSuperMasterSourceStatus(r.status).cls === 'is-err')
+            || ['failed', 'forbidden'].includes(run.status)) severity = 2;
+        else if (missing || incomplete || !checked || (run.status && run.status !== 'completed')) severity = Math.max(1, severity);
+      }
       for (const item of receipts) {
         if (item.hostId) sources.add(item.hostId);
       }
@@ -10844,10 +10876,17 @@
       if (members.length > 1) {
         const after = rows[index].nextElementSibling;
         let batch = 0;
-        for (const entry of entries) {
-          if (entry._activityRun) entry.firstElementChild.textContent = formatSuperMasterBatchLabel(entry._activityRun, batch++);
-        }
-        group = buildSuperMasterRunCard(runs, entries);
+        const normalizedEntries = entries.map((entry) => {
+          if (!entry._activityRun) return entry;
+          const idx = batch++;
+          const superseded = isSuperMasterBatchSuperseded(runs, idx);
+          if (entry.classList.contains('is-superseded-preflight') !== superseded) {
+            return buildSuperMasterRunBatch(entry._activityRun, idx, { superseded });
+          }
+          entry.firstElementChild.textContent = formatSuperMasterBatchLabel(entry._activityRun, idx);
+          return entry;
+        });
+        group = buildSuperMasterRunCard(runs, normalizedEntries);
         group._renderSignature = JSON.stringify(members.map((member) => member._renderSignature));
         output.insertBefore(group, after);
         for (const member of members) {
@@ -10926,13 +10965,21 @@
     row._renderSignature = candidate._renderSignature;
   }
 
-  function formatSuperMasterBatchLabel(run, index) {
-    return `第 ${index + 1} 批${run.createdAt ? ` · ${String(run.createdAt).replace('T', ' ').slice(0, 19)}` : ''}`;
+  function formatLocalDateTime(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return String(ts).replace('T', ' ').slice(0, 19);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
-  function buildSuperMasterRunBatch(run, index) {
+  function formatSuperMasterBatchLabel(run, index) {
+    return `第 ${index + 1} 批${run.createdAt ? ` · ${formatLocalDateTime(run.createdAt)}` : ''}`;
+  }
+
+  function buildSuperMasterRunBatch(run, index, { superseded = false } = {}) {
     const body = document.createElement('div');
-    body.className = 'sm-collab-body';
+    body.className = superseded ? 'sm-collab-body is-superseded-preflight' : 'sm-collab-body';
     body._activityRun = run;
     if (run.runId) body.dataset.runId = run.runId;
     const batchLabel = document.createElement('div');
@@ -10942,7 +10989,7 @@
 
     const unavailable = Array.isArray(run.unavailableSources) ? run.unavailableSources : [];
     const warnings = unavailable.filter((u) => !['pending', 'running'].includes(u.status));
-    if (warnings.length > 0) {
+    if (warnings.length > 0 && !superseded) {
       const warnBox = document.createElement('div');
       warnBox.className = 'sm-warn-box';
       if (run.requiredMcp) {
@@ -10976,14 +11023,14 @@
         const st = isIncompleteSuperMasterReceipt(item)
           ? { label: '未查到', cls: 'is-warn' } : formatSuperMasterSourceStatus(item.status);
         const badge = document.createElement('span');
-        badge.className = `sm-pill ${st.cls}`;
+        badge.className = `sm-pill ${superseded ? 'is-muted' : st.cls}`;
         badge.textContent = st.label;
         head.appendChild(badge);
 
         if (item.checkedAt) {
           const timeEl = document.createElement('span');
           timeEl.className = 'sm-source-time';
-          timeEl.textContent = String(item.checkedAt).replace('T', ' ').slice(0, 19);
+          timeEl.textContent = formatLocalDateTime(item.checkedAt);
           head.appendChild(timeEl);
         }
         itemEl.appendChild(head);
@@ -10994,11 +11041,11 @@
           quoteEl.className = 'sm-source-quote md-body';
           renderMarkdownToElement(quoteEl, answerText, []);
           itemEl.appendChild(quoteEl);
-        } else if (run.requiredMcp && !['ok', 'pending', 'running'].includes(item.status)) {
+        } else if (!superseded && run.requiredMcp && !['ok', 'pending', 'running'].includes(item.status)) {
           itemEl.appendChild(window.superMasterSourceFailure.render(run, item));
         } else {
           const emptyEl = document.createElement('div');
-          emptyEl.className = `sm-source-empty${item.status === 'ok' ? '' : ' is-err'}`;
+          emptyEl.className = `sm-source-empty${item.status === 'ok' || superseded ? '' : ' is-err'}`;
           emptyEl.textContent = item.status === 'ok'
             ? '（节点返回空内容）'
             : (item.error || (['pending', 'running'].includes(item.status) ? '正在等待节点回执' : '未能获取该节点回执'));
@@ -11007,7 +11054,17 @@
 
         list.appendChild(itemEl);
       }
-      body.appendChild(list);
+      if (superseded) {
+        const diag = document.createElement('details');
+        diag.className = 'sm-superseded-details';
+        const diagSummary = document.createElement('summary');
+        diagSummary.className = 'sm-superseded-summary';
+        diagSummary.textContent = '首轮预检未命中（已由后续批次补查成功，点击查看诊断）';
+        diag.append(diagSummary, list);
+        body.appendChild(diag);
+      } else {
+        body.appendChild(list);
+      }
     }
 
     const relatedWos = Array.isArray(run.relatedWorkOrders) ? run.relatedWorkOrders : [];
