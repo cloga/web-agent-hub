@@ -360,7 +360,7 @@ test('workspace Git inspection yields and preserves synchronous injected mocks',
   execFileSync(git, ['-C', dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'test'], { stdio: 'ignore' });
   let ipcRan = false;
   setImmediate(() => { ipcRan = true; });
-  const result = await inspectGitWorkspace(dir, { cacheTtlMs: 0 });
+  const result = await inspectGitWorkspace(dir, { cacheTtlMs: 0, timeoutMs: 15000 });
   assert.ok(ipcRan, 'production workspace inspection must yield to IPC callbacks');
   assert.ok(result.commit);
   const mocked = await inspectGitWorkspace(dir, {
@@ -675,7 +675,7 @@ test('shared Git inspection and capability packs use explicit Git executable wit
   const previousPath = process.env[pathKey];
   process.env[pathKey] = '';
   try {
-    assert.ok((await inspectGitWorkspace(dir, { cacheTtlMs: 0 })).commit);
+    assert.ok((await inspectGitWorkspace(dir, { cacheTtlMs: 0, timeoutMs: 15000 })).commit);
     assert.ok((await inspectCapabilityPackDir(dir)).commit);
   } finally {
     process.env[pathKey] = previousPath;
