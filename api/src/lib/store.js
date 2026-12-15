@@ -790,7 +790,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.triageParentDelivery ? { triageParentDelivery: record.triageParentDelivery } : {}),
     ...(record.handoffRecovery ? { handoffRecovery: record.handoffRecovery } : {}),
     ...(Object.hasOwn(record, 'triageParentHandbackLeaseUntil') ? { triageParentHandbackLeaseUntil: record.triageParentHandbackLeaseUntil } : {}),
-    ...(record.escalationTier ? { escalationTier: record.escalationTier } : {}),
+    ...(Object.hasOwn(record, 'escalationTier') ? { escalationTier: record.escalationTier } : {}),
     ...(record.escalationMeta ? { escalationMeta: record.escalationMeta } : {}),
     ...(record.pendingHumanApproval === true ? { pendingHumanApproval: true } : {}),
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),

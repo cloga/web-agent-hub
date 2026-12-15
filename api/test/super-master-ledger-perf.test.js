@@ -473,3 +473,26 @@ test('bulk-resolve scope=stale returns accurate candidate/limit/excluded feedbac
     resetStoreForTest();
   }
 });
+
+test('summary projection preserves explicit empty escalationTier so hasHumanBoundary matches full record', async () => {
+  const { hasHumanBoundary } = require('../src/lib/humanBoundaryGate');
+  const { store, metrics } = createMockAzureStore();
+  const bigEvidence = 'x'.repeat(28 * 1024);
+  await store.createWorkOrder('sm_tier_157', {
+    workOrderId: 'wo_cleared_tier',
+    title: 'Cleared human boundary after rework',
+    status: 'completed',
+    verificationStatus: 'escalated',
+    escalationTier: '',
+    escalationMeta: { blockerCategory: 'l3_human_approval', reworkFailed: true },
+    verificationEvidence: bigEvidence,
+  });
+  metrics.blobDownloads = 0;
+  const [summary] = await store.listWorkOrders('sm_tier_157', 10, { includeAll: true, projection: 'summary' });
+  const full = await store.getWorkOrder('sm_tier_157', 'wo_cleared_tier');
+  assert.equal(Object.hasOwn(summary, 'escalationTier'), true);
+  assert.equal(summary.escalationTier, '');
+  assert.equal(hasHumanBoundary(full), false);
+  assert.equal(hasHumanBoundary(summary), false);
+});
+
