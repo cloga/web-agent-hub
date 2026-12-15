@@ -306,6 +306,17 @@ function createQueueService({
     await publish(queueSnapshot(session));
   }
 
+  async function annotateRecoveryReceipt(sessionId, receipt, recoveryMeta) {
+    if (!receipt?.messageId) return;
+    try {
+      await store.updateMessageRecoveryMeta(sessionId, receipt, recoveryMeta);
+    } catch (error) {
+      // The queue decision already committed. A transcript annotation failure must not undo it.
+      console.warn('[session.queue] Recovery receipt annotation failed after queue commit.', sessionId, receipt.messageId,
+        Number.isInteger(error?.statusCode) ? error.statusCode : 'storage_error');
+    }
+  }
+
   async function mutate(sessionId, member, method, itemId, body = {}) {
     const newId = `q_${crypto.randomBytes(12).toString('hex')}`;
     const { session, result } = await store.mutateSession(sessionId, async (latest) => {
@@ -1267,7 +1278,8 @@ function createQueueService({
     messages = [],
     now = Date.now(),
   }) {
-    if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
+    const restartReplay = isRestartReplayReceipt(receipt);
+    if (!safeTurnId || !receipt || (!restartReplay && (receipt.role !== 'system' || receipt.status !== 'failed'))) return null;
     if (!isInteractiveHumanSession(latest) || isBackgroundWake(safeTurnId)) return null;
     const retryItem = (latest.queuedTurns || []).find((item) => item && item.retryOfTurnId === safeTurnId) || null;
     if (retryItem) {
@@ -1277,8 +1289,8 @@ function createQueueService({
         interruptedTurnId: safeTurnId,
         sourceTurnId,
         sourceMessageId: originalUserMsg?.messageId || '',
-        reason: 'pre_start_auto_retry',
-        failurePhase: 'pre_start',
+        reason: restartReplay ? 'worker_restart_auto_retry' : 'pre_start_auto_retry',
+        ...(restartReplay ? {} : { failurePhase: 'pre_start' }),
         zeroSideEffect: true,
         autoRetryCount: Math.max(1, Number(retryItem.autoRetryCount || 1)),
         canResume: Boolean(originalUserMsg),
@@ -1286,6 +1298,7 @@ function createQueueService({
         notBeforeAt: retryItem.notBeforeAt || '',
       };
     }
+    if (restartReplay) return null;
     const paused = latest.queuePaused?.interruptedTurnId === safeTurnId ? latest.queuePaused : null;
     const sourceTurnId = sanitizeId(paused?.sourceTurnId || activeTurn?.sourceTurnId) || safeTurnId;
     const originalUserMsg = findOriginalUserMessage(messages, sourceTurnId, safeTurnId);
@@ -1461,9 +1474,7 @@ function createQueueService({
     let finalSession = result.session || null;
     if (result.result?.recovery) {
       const { recovery, shouldBroadcast } = result.result;
-      if (failureRecovery.receipt?.messageId && typeof store.appendMessage === 'function') {
-        await store.appendMessage(sessionId, { ...failureRecovery.receipt, recoveryMeta: recovery.recoveryMeta }).catch(() => {});
-      }
+      await annotateRecoveryReceipt(sessionId, failureRecovery.receipt, recovery.recoveryMeta);
       if (recovery.tier === 'pre_start_auto_retry') {
         const confirmed = await store.mutateSession(sessionId, (latest) => {
           const queue = Array.isArray(latest.queuedTurns) ? latest.queuedTurns : [];
@@ -1486,11 +1497,11 @@ function createQueueService({
       const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
       if (latestSession && !(isOrdinarySuperMaster(latestSession) && (latestSession.archivedAt || latestSession.rolloverTargetId))
         && isInteractiveHumanSession(latestSession) && handled.includes(recoveryTurnId)) {
-        if (failureRecovery.receipt?.messageId && typeof store.appendMessage === 'function') {
+        if (failureRecovery.receipt?.messageId) {
           const persistedReceipt = messages.find((m) => m && m.messageId === failureRecovery.receipt.messageId)
             || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === recoveryTurnId)
             || null;
-          if (!restartReplay && !persistedReceipt?.recoveryMeta) {
+          if (!persistedReceipt?.recoveryMeta) {
             const fallbackMeta = buildHandledRecoveryMeta(latestSession, {
               safeTurnId: recoveryTurnId,
               receipt: failureRecovery.receipt,
@@ -1499,7 +1510,7 @@ function createQueueService({
               now: failureRecovery.now ?? Date.now(),
             });
             if (fallbackMeta) {
-              await store.appendMessage(sessionId, { ...failureRecovery.receipt, recoveryMeta: fallbackMeta }).catch(() => {});
+              await annotateRecoveryReceipt(sessionId, failureRecovery.receipt, fallbackMeta);
             }
           }
         }
@@ -1560,7 +1571,7 @@ function createQueueService({
       const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
       if (latestSession && !(isOrdinarySuperMaster(latestSession) && (latestSession.archivedAt || latestSession.rolloverTargetId))
         && isInteractiveHumanSession(latestSession) && handled.includes(safeTurnId)
-        && receipt.messageId && typeof store.appendMessage === 'function') {
+        && receipt.messageId) {
         const persistedReceipt = messages.find((m) => m && m.messageId === receipt.messageId)
           || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === safeTurnId)
           || null;
@@ -1569,15 +1580,13 @@ function createQueueService({
             safeTurnId, receipt, activeTurn, messages, now,
           });
           if (fallbackMeta) {
-            await store.appendMessage(sessionId, { ...receipt, recoveryMeta: fallbackMeta }).catch(() => {});
+            await annotateRecoveryReceipt(sessionId, receipt, fallbackMeta);
           }
         }
       }
       return null;
     }
-    if (receipt.messageId && typeof store.appendMessage === 'function') {
-      await store.appendMessage(sessionId, { ...receipt, recoveryMeta: applied.outcome.recoveryMeta }).catch(() => {});
-    }
+    await annotateRecoveryReceipt(sessionId, receipt, applied.outcome.recoveryMeta);
     if (applied.shouldBroadcast && updated) {
       await broadcast(updated);
     }
@@ -1621,16 +1630,13 @@ function createQueueService({
       const existing = findRecoveryResolution(updated, targetTurnId, failedReceipt);
       if (changed) await broadcast(updated);
       if (existing && failedReceipt && failedReceipt.recoveryMeta?.resolvedAction !== existing.resolvedAction) {
-        await store.appendMessage(sessionId, {
-          ...failedReceipt,
-          recoveryMeta: {
-            ...failedReceipt.recoveryMeta,
-            interruptedTurnId: targetTurnId,
-            canResume: false,
-            paused: false,
-            resolvedAction: existing.resolvedAction,
-            ...(existing.resolvedAt ? { resolvedAt: existing.resolvedAt } : {}),
-          },
+        await store.updateMessageRecoveryMeta(sessionId, failedReceipt, {
+          ...failedReceipt.recoveryMeta,
+          interruptedTurnId: targetTurnId,
+          canResume: false,
+          paused: false,
+          resolvedAction: existing.resolvedAction,
+          ...(existing.resolvedAt ? { resolvedAt: existing.resolvedAt } : {}),
         });
       }
       if (changed || !updated.queuePaused) await drain(sessionId, { now });

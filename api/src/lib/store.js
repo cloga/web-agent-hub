@@ -2022,11 +2022,22 @@ class MemoryStore {
     return this.getMessage(sessionId, messageId);
   }
 
-  async getMessage(sessionId, messageId) {
+  async updateMessageRecoveryMeta(sessionId, receipt, rawMeta) {
+    const recoveryMeta = sanitizeRecoveryMeta(rawMeta);
+    if (!recoveryMeta) throw new Error('Invalid message recovery metadata.');
+    if (!sessionId || !receipt.messageId || !receipt.createdAt) throw new Error('Recovery receipt identity is missing.');
+    const list = this.messages.get(sessionId) || [];
+    const index = list.findIndex((entry) => entry.messageId === receipt.messageId && entry.createdAt === receipt.createdAt
+      && (receipt.seq == null || entry.seq === receipt.seq));
+    if (index < 0) throw new Error('Recovery receipt not found.');
+    list[index] = { ...list[index], recoveryMeta };
+  }
+
+  async getMessage(sessionId, messageId, { createdAt } = {}) {
     const safeId = sanitizeId(messageId);
     if (!safeId) return null;
     const list = this.messages.get(sessionId) || [];
-    return list.find((m) => m && m.messageId === safeId) || null;
+    return list.find((m) => m && m.messageId === safeId && (!createdAt || m.createdAt === createdAt)) || null;
   }
 
   async listMessages(sessionId, limit = 100) {
@@ -4276,6 +4287,10 @@ class AzureStorageStore {
 
   async appendMessage(sessionId, message, { insertOnly = false } = {}) {
     await this._ensureInit();
+    if (insertOnly && message.messageId) {
+      const saved = await this.getInsertedMessage(sessionId, message.messageId);
+      if (saved) return saved;
+    }
     await this._ensureMessagePageSession(sessionId);
     const createdAt = message.createdAt || new Date().toISOString();
     const messageId = sanitizeId(message.messageId) || `m_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -4386,7 +4401,7 @@ class AzureStorageStore {
           if (entity.payloadBlobKey && entity.payloadBlobKey !== winner.payloadBlobKey) {
             await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists({ abortSignal: roomSweepSignal() });
           }
-          return this._decodeInsertedMessage(winner);
+          return this._decodeMessage(winner);
         }
       }
     } else await this.messagesTable.upsertEntity(entity, 'Replace');
@@ -4405,59 +4420,79 @@ class AzureStorageStore {
     return entry;
   }
 
+  async _getMessageRow(partitionKey, rowKey) {
+    try {
+      return await this.messagesTable.getEntity(partitionKey, rowKey);
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async _getMessageRowAt(sessionId, messageId, createdAt) {
+    const inserted = await this._getMessageRow(sessionId, `once_${messageId}`);
+    if (inserted?.messageId === messageId && inserted.createdAt === createdAt) return inserted;
+    const timed = await this._getMessageRow(sessionId, messageRowKey(createdAt, messageId));
+    return timed?.messageId === messageId && timed.createdAt === createdAt ? timed : null;
+  }
+
+  async updateMessageRecoveryMeta(sessionId, receipt, rawMeta) {
+    const recoveryMeta = sanitizeRecoveryMeta(rawMeta);
+    const safeSid = sanitizeId(sessionId);
+    const safeMid = sanitizeId(receipt.messageId);
+    if (!recoveryMeta) throw new Error('Invalid message recovery metadata.');
+    if (!safeSid || !safeMid || !receipt.createdAt) throw new Error('Recovery receipt identity is missing.');
+    await this._ensureInit();
+    const row = await this._getMessageRowAt(safeSid, safeMid, receipt.createdAt);
+    if (!row || (receipt.seq != null && row.seq !== receipt.seq)) throw new Error('Recovery receipt not found.');
+    if (!row.etag) throw new Error('Recovery receipt ETag is missing.');
+    const recoveryMetaJson = JSON.stringify(recoveryMeta);
+    if (row.recoveryMetaJson === recoveryMetaJson) return;
+    // Annotate the existing entity without rewriting its immutable payload or transcript counters.
+    try {
+      await this.messagesTable.updateEntity({
+        partitionKey: safeSid, rowKey: row.rowKey, recoveryMetaJson,
+      }, 'Merge', { etag: row.etag, abortSignal: roomSweepSignal() });
+    } catch (error) {
+      if (error.statusCode !== 412) throw error;
+      const current = await this._getMessageRow(safeSid, row.rowKey);
+      if (!current || current.seq !== row.seq || current.createdAt !== row.createdAt || current.recoveryMetaJson !== recoveryMetaJson) throw error;
+    }
+  }
+
   async getMessage(sessionId, messageId, { createdAt } = {}) {
     const safeSid = sanitizeId(sessionId);
     const safeMid = sanitizeId(messageId);
     if (!safeSid || !safeMid) return null;
-    if (createdAt) {
-      try {
-        const entity = await this.messagesTable.getEntity(safeSid, messageRowKey(createdAt, safeMid));
-        return await this._decodeInsertedMessage(entity);
-      } catch (error) {
-        if (error.statusCode === 404) return null;
-        throw error;
-      }
-    }
     await this._ensureInit();
+    if (createdAt) {
+      const entity = await this._getMessageRowAt(safeSid, safeMid, createdAt);
+      return entity ? this._decodeMessage(entity) : null;
+    }
     const filter = `PartitionKey eq '${escapeOdata(safeSid)}' and messageId eq '${escapeOdata(safeMid)}'`;
     for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter } })) {
-      try {
-        const unpacked = unpackMessagePayloadFromTable(entity);
-        if (unpacked.mode === 'blob' && unpacked.blobKey) {
-          const buf = await this._downloadJsonBlob(unpacked.blobKey);
-          return JSON.parse(buf.toString('utf8'));
-        }
-
-        if (unpacked.json) {
-          return JSON.parse(unpacked.json);
-        }
-      } catch {
-        // skip corrupted entity
-      }
+      return this._decodeMessage(entity);
     }
     return null;
   }
 
   async getInsertedMessage(sessionId, messageId) {
+    const safeSid = sanitizeId(sessionId);
+    const safeMid = sanitizeId(messageId);
+    if (!safeSid || !safeMid) return null;
     await this._ensureInit();
-    let entity;
-    try {
-      entity = await this.messagesTable.getEntity(sanitizeId(sessionId), `once_${sanitizeId(messageId)}`);
-    } catch (error) {
-      if (error.statusCode === 404) return null;
-      throw error;
-    }
-    return this._decodeInsertedMessage(entity);
+    const entity = await this._getMessageRow(safeSid, `once_${safeMid}`);
+    return entity ? this._decodeMessage(entity) : null;
   }
 
-  async _decodeInsertedMessage(entity) {
+  async _decodeMessage(entity) {
     const payload = unpackMessagePayloadFromTable(entity);
-    if (payload.mode === 'blob' && payload.blobKey) {
-      const buffer = await this._downloadJsonBlob(payload.blobKey);
-      return JSON.parse(buffer.toString('utf8'));
-    }
-    if (!payload.json) throw new Error('Stored insert-only message payload is missing.');
-    return JSON.parse(payload.json);
+    const json = payload.mode === 'blob' && payload.blobKey
+      ? (await this._downloadJsonBlob(payload.blobKey)).toString('utf8') : payload.json;
+    if (!json) throw new Error('Stored message payload is missing.');
+    const message = JSON.parse(json);
+    if (entity.recoveryMetaJson) message.recoveryMeta = JSON.parse(entity.recoveryMetaJson);
+    return message;
   }
 
   async listMessages(sessionId, limit = 100) {
@@ -4477,13 +4512,7 @@ class AzureStorageStore {
     const out = [];
     for (const entity of recent) {
       try {
-        const unpacked = unpackMessagePayloadFromTable(entity);
-        if (unpacked.mode === 'blob' && unpacked.blobKey) {
-          const buf = await this._downloadJsonBlob(unpacked.blobKey);
-          out.push(JSON.parse(buf.toString('utf8')));
-        } else if (unpacked.json) {
-          out.push(JSON.parse(unpacked.json));
-        }
+        out.push(await this._decodeMessage(entity));
       } catch {
         // skip corrupted entity
       }
@@ -4556,10 +4585,7 @@ class AzureStorageStore {
     const hasMore = metadata.length > limit;
     const messages = await Promise.all((after ? metadata.slice(0, limit) : metadata.slice(-limit)).map(async (row) => {
       const entity = await this.messagesTable.getEntity(sanitizeId(sessionId), row.rowKey);
-      const payload = unpackMessagePayloadFromTable(entity);
-      const raw = payload.mode === 'blob'
-        ? (await this._downloadJsonBlob(payload.blobKey)).toString('utf8') : payload.json;
-      return JSON.parse(raw);
+      return this._decodeMessage(entity);
     }));
     return messagePage(messages, session.messageCount, hasMore);
   }
