@@ -372,11 +372,11 @@ function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
 
 function workOrderDeliveryBaseline(workOrder, execMode) {
   const taskType = String((workOrder && workOrder.taskType) || '').trim().toLowerCase();
-  if (isReviewWorkOrder(workOrder)) {
-    return '只读复审交付：不得修改文件、推送或合入。报告首行返回 VERDICT: PASS 或 VERDICT: BLOCK，紧接 PR、完整 SHA 或文件:行号证据，然后展开说明。';
-  }
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
-    return '只读交付：严禁写源码或远端推送；结论区分已核实事实、第三方报告与未知项，并附文件路径或行号证据。';
+    const baseline = '只读交付：严禁写源码或远端推送；结论区分已核实事实、第三方报告与未知项，并附文件路径或行号证据。';
+    return isReviewWorkOrder(workOrder)
+      ? `${baseline} 不得合入。报告首行返回 VERDICT: PASS 或 VERDICT: BLOCK，紧接 PR、完整 SHA 或文件:行号证据，然后展开说明。`
+      : baseline;
   }
   const contract = workOrder?.configSnapshot?.deliveryContract;
   if (contract?.state === 'issue_created') {

@@ -232,10 +232,13 @@ function deliveryProse(text, { forReview = false, allowQuotes = false } = {}) {
     }
     const unquoted = line.replace(INLINE_QUOTE_RE, ' ');
     const example = !ACTUAL_RESULT_RE.test(unquoted) && (allowQuotes || EXAMPLE_RE.test(unquoted));
-    if (!/^ {0,3}>/.test(line) || (!forReview && !example && !EXAMPLE_RE.test(context))) {
+    const blockquote = /^ {0,3}>/.test(line);
+    if (!blockquote) {
       prose.push(example ? unquoted : line);
+    } else if (!forReview && (ACTUAL_RESULT_RE.test(context) || (!example && !EXAMPLE_RE.test(context)))) {
+      prose.push(line.replace(/^ {0,3}>[ \t]?/, ''));
     }
-    if (line.trim()) context = unquoted;
+    if (line.trim() && !blockquote) context = unquoted;
   }
   if (!forReview && fence) prose.push(...content);
   return prose.join('\n');

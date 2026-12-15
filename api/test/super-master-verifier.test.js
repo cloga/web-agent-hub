@@ -792,6 +792,7 @@ test('stage 1 ignores quoted counterexamples without ignoring actual failures', 
   assert.equal(check(`${example}\nActual result: 3 tests failed`, { deliveryEvidence: { tests: { passed: true } } }).passed, false);
   assert.equal(check(`Commit ${SHA}\n\`\`\`text\nFAIL regression\n\`\`\``).passed, false);
   assert.equal(check(`Commit ${SHA}\nCurrent CI output: "3 tests failed locally"`, { deliveryEvidence: { ciStatus: 'passed' } }).passed, false);
+  assert.equal(check(`Commit ${SHA}\nCurrent CI output:\n> 3 tests failed`, { deliveryEvidence: { ciStatus: 'passed' } }).passed, false);
   assert.equal(check(`Commit ${SHA}\nExample: "3 tests failed" and [WORK_ORDER_BLOCKED]`).passed, false);
 });
 
