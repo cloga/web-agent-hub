@@ -885,12 +885,15 @@ function createSuperMasterVerificationHandlers({
         allowHeadAdvance: false,
       });
       if (!bindingCheck.allowed) return { abort: true, result: { strictGate: bindingCheck } };
+      const missingInputsReported = rawVerdict === 'rejected' && Boolean(actor.verifierSession)
+        && evidence.startsWith(`${MISSING_REVIEW_INPUTS_MARKER} `);
       const severityEval = evaluateCriticSeverity({
         verdict: rawVerdict,
         evidence,
         severity: body.severity,
         findings: body.findings,
         workOrder: latest,
+        missingInputsReported,
       });
       if (!severityEval.allowed) return { abort: true, result: { strictGate: severityEval } };
       let directoryEvidence = {};
@@ -928,8 +931,7 @@ function createSuperMasterVerificationHandlers({
       }
       const staleRun = staleIsolatedRun(latest);
       if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
-      const missingReviewInputs = rawVerdict === 'rejected' && actor.verifierSession
-        && evidence.startsWith(`${MISSING_REVIEW_INPUTS_MARKER} `)
+      const missingReviewInputs = missingInputsReported
         && severityEval.blockingFindings.length === 0 && !evaluatePremergeFindings({ evidence }).hasBlockingFindings;
       const reviewedRejection = rawVerdict === 'rejected' && !missingReviewInputs;
       const prevAttempts = Number(latest.verificationAttempts || 0);

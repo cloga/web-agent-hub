@@ -3630,7 +3630,9 @@ for (const hasReviewedBaseline of [false, true]) {
     }));
     const reviewOptions = { isAncestor: (base, head) => base === SHA && head === NEXT_SHA };
     const started = await f.start(reviewOptions);
-    const evidence = '[CRITIC_MISSING_REQUIRED_INPUTS] Exact-head test output is not available.';
+    const evidence = hasReviewedBaseline
+      ? '[CRITIC_MISSING_REQUIRED_INPUTS] Test output is missing; cannot verify whether 3 tests failed.'
+      : '[CRITIC_MISSING_REQUIRED_INPUTS] The exact-head output is missing; cannot tell whether CI failed.';
     const blocked = await f.verify(started, { verdict: 'rejected', evidence });
     assert.equal(blocked.status, 200);
     assert.equal(blocked.jsonBody.verdict, 'rejected');
@@ -3654,22 +3656,39 @@ for (const hasReviewedBaseline of [false, true]) {
     assert.equal(resumed.workOrder.headSha, headSha);
     const { prompt } = f.dispatched.at(-1).envelope.payload;
     assert.match(prompt, hasReviewedBaseline ? /Round 2\+: Scope freeze/ : /Round 1: Review the full delivery diff/);
-    if (hasReviewedBaseline) assert.ok(prompt.includes(`${SHA}..${NEXT_SHA}`));
+    const [packetMsg] = await f.store.listMessages(resumed.verifierSession.sessionId, 5);
+    const packet = JSON.parse(packetMsg.content);
+    assert.equal(packet.priorReviewedSha, hasReviewedBaseline ? SHA : undefined);
+    if (hasReviewedBaseline) assert.equal(packet.reviewScope.diffRange, `${SHA}..${NEXT_SHA}`);
     else assert.doesNotMatch(prompt, /Round 2\+:/);
     assert.match(prompt, /actual diff or concrete verification outputs.*CRITIC_MISSING_REQUIRED_INPUTS/);
   });
 }
 
-test('Critic missing-input marker cannot hide a concrete gate failure', async (t) => {
-  const f = await fixture(t);
-  const started = await f.start();
-  const blocked = await f.verify(started, {
-    verdict: 'rejected',
-    evidence: '[CRITIC_MISSING_REQUIRED_INPUTS] The browser trace is missing, but CI failed on the exact SHA.',
+for (const { evidence, findings, severity } of [
+  { evidence: 'The browser trace is missing, but CI failed on the exact SHA.', severity: 'P0' },
+  { evidence: 'The trace is missing; cannot tell whether CI failed, but CI failed for the exact SHA.', severity: 'P0' },
+  { evidence: 'Cannot verify whether build failed without logs, but check `api-unit` failed on the exact SHA.', severity: 'P0' },
+  { evidence: 'Cannot determine whether CI failed; the unit test command exited with code 1.', severity: 'P0' },
+  {
+    evidence: 'Cannot verify whether CI failed without the exact-head output.',
+    findings: [{ severity: 'P1', category: 'correctness', message: 'A retry writes the same delivery twice.' }],
+    severity: 'P1',
+  },
+  { evidence: 'Cannot tell whether CI failed without output.\n[P1] A retry writes the same delivery twice.', severity: 'P1' },
+]) {
+  test(`Critic missing-input marker cannot hide ${severity} evidence: ${evidence}`, async (t) => {
+    const f = await fixture(t);
+    const started = await f.start();
+    const blocked = await f.verify(started, {
+      verdict: 'rejected',
+      evidence: `[CRITIC_MISSING_REQUIRED_INPUTS] ${evidence}`,
+      ...(findings ? { findings } : {}),
+    });
+    assert.equal(blocked.status, 200);
+    const saved = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+    assert.equal(saved.verificationAttempts, 1);
+    assert.equal(saved.verificationHistory.at(-1).reviewedSha, SHA);
+    assert.equal(saved.verificationHistory.at(-1).effectiveSeverity, severity);
   });
-  assert.equal(blocked.status, 200);
-  const saved = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
-  assert.equal(saved.verificationAttempts, 1);
-  assert.equal(saved.verificationHistory.at(-1).reviewedSha, SHA);
-  assert.equal(saved.verificationHistory.at(-1).effectiveSeverity, 'P0');
-});
+}

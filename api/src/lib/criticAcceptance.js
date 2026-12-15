@@ -12,6 +12,14 @@ const MAX_SEEN_EVENT_IDS = 32;
 const MAX_ADVISORY_FINDINGS = 12;
 const MAX_PROGRESS_HISTORY = 8;
 
+const GATE_SUBJECT = String.raw`(?:CI|(?:unit[ \t]+)?tests?|builds?|(?:CI[ \t]+)?(?:checks?|jobs?)(?:[ \t]+['"\x60]?[\w.-]+['"\x60]?)?)`;
+const GATE_FAILURE_CLAIM = String.raw`(?:${GATE_SUBJECT}(?:[ \t]*(?:/|\bor\b)[ \t]*${GATE_SUBJECT})*[ \t]+(?:(?:has|have)[ \t]+)?failed|exited[ \t]+with[ \t]+(?:(?:exit[ \t]+)?code[ \t]+[1-9]\d*|(?:a[ \t]+)?non[- ]?zero[ \t]+exit[ \t]+code))`;
+const REPORTED_GATE_FAILURE_RE = new RegExp(String.raw`\b${GATE_FAILURE_CLAIM}\b`, 'i');
+const UNCONFIRMED_GATE_FAILURE_RE = new RegExp(
+  String.raw`\b(?:cannot|can['\u2019]t|could[ \t]+not|couldn['\u2019]t|unable[ \t]+to)[ \t]+(?:tell|determine|verify|confirm)[ \t]+(?:whether|if)[ \t]+(?:(?:the|an?|any|required|exact-head|\d+)[ \t]+)*${GATE_FAILURE_CLAIM}\b`,
+  'gi',
+);
+
 const TRUSTED_WAIT_KINDS = new Set(['critic', 'ci', 'background_job', 'subagent']);
 const TRUSTED_WAIT_STATUSES = new Set(['queued', 'in_progress', 'waiting']);
 const BLOCKING_CATEGORIES = new Set([
@@ -278,7 +286,9 @@ function isDiagnosticPrecheckCurrent(workOrder, { currentHeadSha = '', currentDe
   return true;
 }
 
-function evidenceIndicatesGateFailure(evidence, workOrder, { currentHeadSha = '', currentDeliveryKey = '' } = {}) {
+function evidenceIndicatesGateFailure(evidence, workOrder, {
+  currentHeadSha = '', currentDeliveryKey = '', missingInputsReported = false,
+} = {}) {
   if (isDiagnosticPrecheckCurrent(workOrder, { currentHeadSha, currentDeliveryKey })) {
     const precheck = workOrder.verificationPrecheck;
     const diagnosticOnly = precheck.diagnosticOnly === true
@@ -294,7 +304,10 @@ function evidenceIndicatesGateFailure(evidence, workOrder, { currentHeadSha = ''
     }
   }
   const text = String(evidence || '');
-  return /\b[1-9]\d*\s+(?:tests?|checks?|jobs?)\s+failed\b|(?:^|\n)\s*(?:FAIL|ERROR|FATAL)\b|门禁(?:失败|故障)|CI\s*(?:failed|失败)|测试失败|ACL\s*(?:violation|bypass|削弱)/i.test(text);
+  // Strip only the claim governed by uncertainty, not another failure in the same reply.
+  const gateEvidence = missingInputsReported ? text.replace(UNCONFIRMED_GATE_FAILURE_RE, ' ') : text;
+  return /\b[1-9]\d*\s+(?:tests?|checks?|jobs?)\s+failed\b|(?:^|\n)\s*(?:FAIL|ERROR|FATAL)\b|门禁(?:失败|故障)|CI\s*(?:failed|失败)|测试失败|ACL\s*(?:violation|bypass|削弱)/i.test(gateEvidence)
+    || (missingInputsReported && REPORTED_GATE_FAILURE_RE.test(gateEvidence));
 }
 
 function normalizeCriticFinding(raw) {
@@ -338,10 +351,10 @@ function readEvidenceSeverityMarker(evidence) {
   return matches.length === 1 ? normalizeSeverityLevel(matches[0][1]) : '';
 }
 
-function evaluateCriticSeverity({ verdict, evidence, severity, findings, workOrder } = {}) {
+function evaluateCriticSeverity({ verdict, evidence, severity, findings, workOrder, missingInputsReported = false } = {}) {
   const rawFindings = Array.isArray(findings) ? findings.map(normalizeCriticFinding).filter(Boolean) : [];
   const declaredSeverity = normalizeSeverityLevel(severity) || readEvidenceSeverityMarker(evidence);
-  const gateFailureDetected = evidenceIndicatesGateFailure(evidence, workOrder);
+  const gateFailureDetected = evidenceIndicatesGateFailure(evidence, workOrder, { missingInputsReported });
 
   const normalizedFindings = [...rawFindings];
   if (declaredSeverity && !normalizedFindings.some((f) => severityRank(f.severity) <= severityRank(declaredSeverity))) {

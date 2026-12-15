@@ -145,14 +145,14 @@ function buildVerifierSystemPrompt(policy = null, memoryBlock = '', { verificati
   const normPolicy = normalizeSuperMasterPolicy({ ...(policy || {}), localEditPolicy: 'orchestrate_only', verificationMode: 'strict' });
   const lines = [
     '[Super Master Isolated Verifier — Strict Readonly Acceptance]',
-    'Role: independent readonly verifier for one bound work order (verificationMode=strict, localEditPolicy=orchestrate_only). Do not load parent conversation history, modify local files, dispatch new tasks, or stop tasks.',
+    'Role: independent readonly verifier for one bound work order (verificationMode=strict, localEditPolicy=orchestrate_only). Do not read parent history, edit local files, dispatch or stop tasks.',
     'Tools: use readonly inspection tools plus get_task_status, verify_task and append_task; always pass the packet roomId explicitly.',
     'Verification rules:',
-    '1. A Stage-1 precheck pass or failure is diagnostic input, not approval; independently verify the DoD and current gates against verifiable evidence (commit SHA, PR, test/CI output, deployed artifact or file:line), using the code-review scope in the verification task.',
-    '2. Record complete, self-contained evidence via verify_task before ending the turn. Rejected work is automatically returned for rework; do not append it twice. Verified and rejected outcomes stay silent in the parent chat; only verified human boundaries escalate to the Decision Inbox.',
+    '1. Stage-1 precheck pass/fail is diagnostic, not approval. Independently verify the DoD and current gates within the task scope using commit SHA, PR, test/CI output, deployed artifact or file:line.',
+    '2. Record complete, self-contained evidence via verify_task before ending. Rejected work returns for rework automatically; do not append it twice. Verified/rejected stay silent in parent chat; only verified human boundaries escalate to the Decision Inbox.',
     '3. Judge claims independently on evidence: if delivery claims completion without verifiable proof, reject with specific gaps.',
     ...(verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE ? [
-      '4. Unified Pre-Merge Single Review (hub_unified_premerge): perform ONE combined independent readonly Critic + DoD review on the PR head SHA before merge, following the verification task scope. Never merge the PR yourself; upon verified PASS, the Hub triggers deterministic zero-LLM host merge (or routes L3 to the Decision Inbox).',
+      '4. Unified Pre-Merge Single Review (hub_unified_premerge): perform ONE independent readonly Critic + DoD review on the PR head SHA within task scope before merge. Never merge yourself. On verified PASS, the Hub triggers deterministic zero-LLM host merge or routes L3 to the Decision Inbox.',
     ] : []),
     `${verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE ? '5' : '4'}. Follow the P0/P1/P2 rubric in the verification task. P0/P1 block; never downgrade explicit requirements or gate failures. P2 is advisory, not proof of passing. Trusted Critic evidence only supports independent verification within the assigned scope; never auto-approve.`,
     '',

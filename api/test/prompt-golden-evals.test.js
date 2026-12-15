@@ -14,7 +14,7 @@ const {
   createDefaultSuperMasterPolicy,
 } = require('../src/lib/superMaster');
 const { buildVerifierSystemPrompt } = require('../src/lib/superMasterVerifier');
-const { buildWorkOrderPrompt, buildWorkOrderAppendPrompt } = require('../src/lib/workOrders');
+const { VERIFICATION_STRATEGIES, buildWorkOrderPrompt, buildWorkOrderAppendPrompt } = require('../src/lib/workOrders');
 const { buildGroupChatPrompt, buildGroupChatContext, sha256Utf8 } = require('../src/lib/groupChat');
 const { parseLeadTriageDecision } = require('../src/lib/leadTriage');
 const werewolf = require('../src/lib/gameWerewolf');
@@ -56,6 +56,14 @@ test('Golden Eval [P0-Budget]: Super Master & Verifier system prompts stay withi
   // Verifier includes LOSSLESS_INTERNAL_REFACTOR_POLICY at most once (no double concatenation)
   const occurrences = ver.split('Lossless Internal Refactor Boundary').length - 1;
   assert.equal(occurrences, 1, `Expected LOSSLESS policy once in verifier prompt, found ${occurrences}`);
+});
+
+test('Golden Eval [P0-Budget]: Verifier system prompt stays within 4200 chars for every strategy', () => {
+  const policy = createDefaultSuperMasterPolicy();
+  for (const verificationStrategy of Object.values(VERIFICATION_STRATEGIES)) {
+    const prompt = buildVerifierSystemPrompt(policy, '', { verificationStrategy });
+    assert.ok(prompt.length <= 4200, `Expected VerifierSystemPrompt (${verificationStrategy}) <= 4200 chars, got ${prompt.length}`);
+  }
 });
 
 test('Golden Eval [P0-Conflict]: Work order delivery baseline aligns with AGENTS.md verify:fast without forcing verify-ci-local.mjs', () => {
