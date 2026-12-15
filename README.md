@@ -588,6 +588,18 @@ phase are forwarded to its current successor. Session leases serialize sends,
 switches, reply persistence and rollover; concurrent transitions return an
 explicit retryable conflict.
 
+When a primary Super Master session becomes stranded by stuck active/outbox
+turns or repeated native-context failures, `POST /api/super-master/session/reset`
+accepts `{ "sessionId": "...", "carryQueue": true }` (default `true`) from the
+owning member. Under the session lease it reserves a durable rollover intent,
+cancels and clears old pending/active/outbox turns on retired hosts, archives
+the stuck session with `archivedAt` / `nextSessionId` so late host replies are
+fenced, opens a fresh successor session with `handoverSummary`, and migrates
+unsent `queuedTurns` (preserving attachments while stripping stale old-session
+recovery metadata) before immediately draining the new session queue. Work-order
+follow-ups, lead triage, and verification automatically follow `nextSessionId`
+to the successor.
+
 ## Documentation
 
 - **[Setup by Agent (`SETUP_BY_AGENT.md`)](SETUP_BY_AGENT.md)** — Deterministic, non-interactive Azure deployment & `copilot-worker` pairing guide designed for both AI Agents and developers.

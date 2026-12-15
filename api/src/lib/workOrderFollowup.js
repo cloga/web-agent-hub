@@ -790,7 +790,7 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
   return { ...(result || { triggered: false, followup: null }), workOrder };
 }
 
-async function resolveFollowupOwnerSession(store, order) {
+async function resolveFollowupOwnerSession(store, order, { includeRollingOver = false } = {}) {
   const hook = order?.followupHook;
   const ownerId = sanitizeId(
     hook?.ownerSuperMasterSessionId
@@ -805,7 +805,10 @@ async function resolveFollowupOwnerSession(store, order) {
   for (let hops = 0; hops <= 32; hops += 1) {
     if (!session?.isSuperMaster || session.memberId !== ownerMemberId || seen.has(session.sessionId)
       || [LEAD_TRIAGE_ROLE, VERIFIER_ROLE].includes(session.sessionRole)) return null;
-    if (!session.archivedAt) return session.hostId && !session.rolloverTargetId ? session : null;
+    if (!session.archivedAt) {
+      if (!session.hostId) return null;
+      return (!session.rolloverTargetId || includeRollingOver) ? session : null;
+    }
     if (!session.nextSessionId || hops === 32) return null;
     seen.add(session.sessionId);
     session = await store.getSession(session.nextSessionId);
@@ -1150,7 +1153,7 @@ async function wakeWorkOrderFollowup({
     return res.workOrder;
   }
 
-  const parent = await resolveFollowupOwnerSession(store, latest);
+  const parent = await resolveFollowupOwnerSession(store, latest, { includeRollingOver: true });
   if (shouldDeferBackgroundWake(parent)) return latest;
   if (!parent || !(await authorizeRunner(parent, latest))) {
     const res = await disposeWorkOrderFollowup(store, roomId, workOrderId, {
@@ -1537,7 +1540,7 @@ async function reconcileWorkOrderFollowup({
   if (hook.status === FOLLOWUP_STATUSES.RECEIVED) {
     const receivedMs = Date.parse(hook.receivedAt || '') || 0;
     if (receivedMs && nowMs - receivedMs < FOLLOWUP_MISSED_CHECK_MS) return order;
-    const owner = await resolveFollowupOwnerSession(store, order);
+    const owner = await resolveFollowupOwnerSession(store, order, { includeRollingOver: true });
     if (shouldDeferBackgroundWake(owner, { ignoreTurnIds: [hook.wakeTurnId] })) return order;
     const maxAttempts = Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
     if (Number(hook.wakeAttempts || 0) >= maxAttempts) {

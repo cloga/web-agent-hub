@@ -60,7 +60,7 @@ const {
 } = require('../lib/superMaster');
 const {
   withSuperMasterLease, switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
-  rolloverSuperMaster, compactSuperMaster, prepareSuperMasterHandover, recordSuperMasterDelivery,
+  rolloverSuperMaster, resetSuperMaster, compactSuperMaster, prepareSuperMasterHandover, recordSuperMasterDelivery,
 } = require('../lib/superMasterSessions');
 const {
   SUPER_MASTER_REASONING_EFFORTS,
@@ -3138,7 +3138,7 @@ async function submitDirectTurn({
   let compactNotice = null;
   if (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE) {
     const compacted = await compactSuperMaster(store, session, member, nodeMap, hostMap, {
-      automatic: true, messages: history, inputOutboxId,
+      automatic: true, preparationOwner: options.preparationOwner || '', messages: history, inputOutboxId,
     });
     if (!compacted) throw preparationConflict();
     session = compacted.session;
@@ -3587,6 +3587,71 @@ const handleSuperMasterCompact = handleSuperMasterRollover;
 app.http('superMasterSessionCompact', {
   methods: ['POST'], authLevel: 'anonymous', route: 'super-master/session/compact',
   handler: handleSuperMasterCompact,
+});
+
+async function handleSuperMasterReset(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  let body;
+  try { body = await request.json(); } catch {
+    return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+  if (!isPlainObject(body) || !sanitizeId(body.sessionId)) {
+    return { status: 400, jsonBody: { error: 'Supply the Super Master sessionId.' } };
+  }
+  if (body.carryQueue !== undefined && typeof body.carryQueue !== 'boolean') {
+    return { status: 400, jsonBody: { error: 'carryQueue must be a boolean when provided.' } };
+  }
+  const carryQueue = body.carryQueue !== false;
+  const store = getStore();
+  const session = await store.getSession(sanitizeId(body.sessionId));
+  if (!session) return { status: 404, jsonBody: { error: 'Session not found.' } };
+  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+  if (session.memberId !== member.memberId
+    || !canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+    return { status: 403, jsonBody: { error: 'Forbidden' } };
+  }
+  if (!isOrdinarySuperMaster(session) || session.kind === 'room' || session.workOrderId || session.targetWorkOrderId) {
+    return { status: 400, jsonBody: { error: 'Only a primary Super Master can be reset.' } };
+  }
+  const result = await withSuperMasterLease(store, session.sessionId, async (latest) => {
+    if (latest.memberId !== member.memberId
+      || !canMemberAccessSession(member, latest, nodeMap.get(latest.hostId) || null, nodeMap)) {
+      return { status: 403, jsonBody: { error: 'Forbidden' } };
+    }
+    return resetSuperMaster(store, latest, member, nodeMap, hostMap, { carryQueue });
+  }, { waitMs: 5000 });
+  if (result.status !== 201 || !result.jsonBody?.session?.sessionId) {
+    return result;
+  }
+  const sessionQueue = require('./sessionQueue');
+  const { queueSnapshot } = require('../lib/sessionQueue');
+  if (result.jsonBody.previousSession) {
+    await sessionQueue.broadcastSessionQueue(result.jsonBody.previousSession).catch(() => {});
+  }
+  await sessionQueue.broadcastSessionQueue(result.jsonBody.session).catch(() => {});
+  if (result.jsonBody.carriedQueueCount > 0) {
+    try {
+      await sessionQueue.drainSessionQueue(store, result.jsonBody.session.sessionId);
+    } catch (error) {
+      console.warn('[super-master] Carried queue drain after reset deferred for heartbeat recovery:', result.jsonBody.session.sessionId, error.message);
+    }
+  }
+  const refreshed = (await store.getSession(result.jsonBody.session.sessionId)) || result.jsonBody.session;
+  return {
+    status: 201,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      ...result.jsonBody,
+      session: refreshed,
+      queue: queueSnapshot(refreshed),
+    },
+  };
+}
+
+app.http('superMasterSessionReset', {
+  methods: ['POST'], authLevel: 'anonymous', route: 'super-master/session/reset',
+  handler: handleSuperMasterReset,
 });
 
 async function handleDeleteSession(request) {
@@ -8146,6 +8211,7 @@ if (typeof app.timer === 'function') {
 
 module.exports = {
   handleSuperMasterCompact,
+  handleSuperMasterReset,
   buildParticipantInfos,
   submitTurnForMember,
   dispatchTurnStartReliably,

@@ -914,17 +914,54 @@ function normalizeReplyToMeta(raw) {
   };
 }
 
-async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
-  const { session: previous } = await store.mutateSession(sessionId, (latest) => {
-    if (!latest.isSuperMaster || latest.sessionRole === 'super_master_verifier') {
+async function rolloverSuperMasterSession(store, sessionId, handoverSummary, options = {}) {
+  const force = Boolean(options && options.force === true);
+  const carryQueue = options?.carryQueue === true;
+  const sanitizeCarriedTurns = typeof options?.sanitizeCarriedTurns === 'function' ? options.sanitizeCarriedTurns : null;
+  const fallbackCarriedTurns = force && Array.isArray(options?.carriedTurns) ? options.carriedTurns : [];
+  const { session: previous, result: retiredState } = await store.mutateSession(sessionId, (latest) => {
+    if (!latest.isSuperMaster || ['super_master_verifier', 'super_master_lead_triage'].includes(latest.sessionRole)
+      || latest.kind === 'room' || latest.workOrderId || latest.targetWorkOrderId) {
       throw new Error('Only a primary Super Master session can roll over.');
     }
     if (latest.nextSessionId || latest.rolloverTargetId) return { abort: true };
-    if (Object.keys(latest.superMasterActiveTurns || {}).length) throw new Error('Super Master has active turns.');
-    return { patch: {
-      rolloverTargetId: `s_${crypto.randomBytes(8).toString('hex')}`,
-      rolloverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
-    } };
+    if (!force && Object.keys(latest.superMasterActiveTurns || {}).length) throw new Error('Super Master has active turns.');
+    const targetId = `s_${crypto.randomBytes(8).toString('hex')}`;
+    const boundCarried = force
+      ? (sanitizeCarriedTurns
+        ? (carryQueue ? sanitizeCarriedTurns(latest.queuedTurns || [], targetId) : [])
+        : fallbackCarriedTurns.map((item) => ({ ...item, sessionId: targetId })))
+      : [];
+    const captured = force ? {
+      hostId: latest.hostId || '',
+      superMasterActiveTurns: latest.superMasterActiveTurns ? { ...latest.superMasterActiveTurns } : {},
+      queueActiveTurns: latest.queueActiveTurns ? { ...latest.queueActiveTurns } : {},
+      queueOutbox: Array.isArray(latest.queueOutbox) ? [...latest.queueOutbox] : [],
+      queueDispatch: latest.queueDispatch ? { ...latest.queueDispatch } : null,
+      priorQueueCount: Array.isArray(latest.queuedTurns) ? latest.queuedTurns.length : 0,
+    } : null;
+    return {
+      patch: {
+        rolloverTargetId: targetId,
+        rolloverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        ...(force ? {
+          rolloverForce: true,
+          rolloverCarriedTurns: boundCarried,
+          queuedTurns: [],
+          queueActiveTurns: {},
+          queueOutbox: [],
+          queueDispatch: null,
+          queuePaused: null,
+          queueEditLock: null,
+          queueError: '',
+          queueVersion: Number(latest.queueVersion || 0) + 1,
+          superMasterActiveTurns: {},
+          nativeContextSessionId: '',
+          nativeContextNeedsCheckpoint: false,
+        } : {}),
+      },
+      result: captured,
+    };
   });
   if (!previous) throw new Error('Super Master session not found.');
   const targetId = previous.nextSessionId || previous.rolloverTargetId;
@@ -932,22 +969,30 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
   let session = await store.getSession(targetId);
   if (!session) {
     const configKeys = ['memberId', 'hostId', 'title', 'agentType', 'workspaceKey', 'workspaceId',
-      'workspaceTitle', 'workspacePath', 'preferredModel', 'allowPeerMessages', 'blockedPeerSessionIds', 'azureContext'];
+      'workspaceTitle', 'workspacePath', 'preferredModel', 'allowPeerMessages', 'blockedPeerSessionIds',
+      'azureContext', 'chatPreferences'];
     const config = Object.fromEntries(configKeys.filter((key) => previous[key] !== undefined).map((key) => [key, previous[key]]));
+    const effectiveCarried = Array.isArray(previous.rolloverCarriedTurns) && previous.rolloverCarriedTurns.length > 0
+      ? previous.rolloverCarriedTurns.map((item) => ({ ...item, sessionId: targetId }))
+      : [];
     session = await store.createSession({
       ...config, sessionId: targetId, isSuperMaster: true, sessionRole: 'super_master',
       previousSessionId: previous.sessionId, handoverSummary: previous.rolloverSummary || handoverSummary,
+      ...(effectiveCarried.length > 0 ? { queuedTurns: effectiveCarried } : {}),
       ifNotExists: true,
     });
   }
   if (session.previousSessionId !== previous.sessionId || session.memberId !== previous.memberId) {
     throw new Error('Super Master successor lineage does not match the rollover intent.');
   }
+  if (previous.archivedAt && previous.nextSessionId === targetId) {
+    return { session, previousSession: previous, ...(retiredState ? { retiredState } : {}) };
+  }
   const archived = await store.updateSession(sessionId, {
     archivedAt: previous.archivedAt || new Date().toISOString(), nextSessionId: targetId,
-    rolloverSummary: '', superMasterActiveTurns: {},
+    rolloverSummary: '', rolloverCarriedTurns: [], rolloverForce: false, superMasterActiveTurns: {},
   });
-  return { session, previousSession: archived };
+  return { session, previousSession: archived, ...(retiredState ? { retiredState } : {}) };
 }
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
@@ -1315,6 +1360,8 @@ class MemoryStore {
     allowPeerMessages = false,
     blockedPeerSessionIds = [],
     azureContext = null,
+    chatPreferences = null,
+    queuedTurns = [],
     ifNotExists = false,
   }) {
     const id = sanitizeId(sessionId) || `s_${crypto.randomBytes(8).toString('hex')}`;
@@ -1327,6 +1374,13 @@ class MemoryStore {
       ? Array.from(new Set(blockedPeerSessionIds.map((sid) => sanitizeId(sid)).filter(Boolean))).slice(0, 50)
       : [];
     const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 100);
+    const initialQueuedTurns = Array.isArray(queuedTurns)
+      ? queuedTurns.map((item) => ({ ...item, sessionId: id }))
+      : [];
+    const initialQueueReceipts = initialQueuedTurns
+      .filter((item) => item && item.clientItemId && item.id)
+      .map((item) => ({ memberId: item.createdBy || memberId, clientItemId: item.clientItemId, itemId: item.id }))
+      .slice(-50);
     const session = {
       ...(azureContext ? { azureContext: require('./azureRouting').cleanContext(azureContext) } : {}),
       sessionId: id,
@@ -1379,9 +1433,11 @@ class MemoryStore {
       updatedAt: now,
       lastMessagePreview: '',
       messageCount: 0,
-      queuedTurns: [],
+      ...(chatPreferences && typeof chatPreferences === 'object' ? { chatPreferences } : {}),
+      queuedTurns: initialQueuedTurns,
+      ...(initialQueueReceipts.length > 0 ? { queueReceipts: initialQueueReceipts } : {}),
       queueEditLock: null,
-      queueVersion: 0,
+      queueVersion: initialQueuedTurns.length > 0 ? 1 : 0,
       queueCollapsed: false,
     };
     await require('./azureRouting').initializeSessionAzureContext(this, session);
@@ -1435,8 +1491,8 @@ class MemoryStore {
     return session;
   }
 
-  async rolloverSuperMasterSession(sessionId, handoverSummary) {
-    return rolloverSuperMasterSession(this, sessionId, handoverSummary);
+  async rolloverSuperMasterSession(sessionId, handoverSummary, options) {
+    return rolloverSuperMasterSession(this, sessionId, handoverSummary, options);
   }
 
   async deleteSession(sessionId) {
@@ -3125,6 +3181,8 @@ class AzureStorageStore {
     allowPeerMessages = false,
     blockedPeerSessionIds = [],
     azureContext = null,
+    chatPreferences = null,
+    queuedTurns = [],
     ifNotExists = false,
   }) {
     await this._ensureInit();
@@ -3137,6 +3195,13 @@ class AzureStorageStore {
       ? Array.from(new Set(blockedPeerSessionIds.map((sid) => sanitizeId(sid)).filter(Boolean))).slice(0, 50)
       : [];
     const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 100);
+    const initialQueuedTurns = Array.isArray(queuedTurns)
+      ? queuedTurns.map((item) => ({ ...item, sessionId: id }))
+      : [];
+    const initialQueueReceipts = initialQueuedTurns
+      .filter((item) => item && item.clientItemId && item.id)
+      .map((item) => ({ memberId: item.createdBy || memberId, clientItemId: item.clientItemId, itemId: item.id }))
+      .slice(-50);
     const session = {
       ...(azureContext ? { azureContext: require('./azureRouting').cleanContext(azureContext) } : {}),
       sessionId: id,
@@ -3189,9 +3254,11 @@ class AzureStorageStore {
       updatedAt: now,
       lastMessagePreview: '',
       messageCount: 0,
-      queuedTurns: [],
+      ...(chatPreferences && typeof chatPreferences === 'object' ? { chatPreferences } : {}),
+      queuedTurns: initialQueuedTurns,
+      ...(initialQueueReceipts.length > 0 ? { queueReceipts: initialQueueReceipts } : {}),
       queueEditLock: null,
-      queueVersion: 0,
+      queueVersion: initialQueuedTurns.length > 0 ? 1 : 0,
       queueCollapsed: false,
     };
     await require('./azureRouting').initializeSessionAzureContext(this, session);
@@ -3299,8 +3366,8 @@ class AzureStorageStore {
     return session;
   }
 
-  async rolloverSuperMasterSession(sessionId, handoverSummary) {
-    return rolloverSuperMasterSession(this, sessionId, handoverSummary);
+  async rolloverSuperMasterSession(sessionId, handoverSummary, options) {
+    return rolloverSuperMasterSession(this, sessionId, handoverSummary, options);
   }
 
   async deleteSession(sessionId) {

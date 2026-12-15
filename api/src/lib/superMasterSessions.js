@@ -2,17 +2,18 @@
 
 const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
-const { buildEnvelope, EVENT_TYPES, hostGroup, sessionGroup } = require('./protocol');
+const { buildEnvelope, EVENT_TYPES, EXECUTION_MODES, hostGroup, sanitizeId, sessionGroup } = require('./protocol');
+const { sanitizePageContext, buildPromptWithPageContext } = require('./pageContext');
 const { sendToGroup } = require('./webPubSub');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
-const { buildPromptWithPageContext } = require('./pageContext');
 const { pendingTurnDigest } = require('./store');
 const {
-  buildSuperMasterHandoverContext, buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
+  buildSuperMasterHandoverContext, buildSuperMasterRolloverSummary, buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
   isOrdinarySuperMaster, isInteractiveSuperMasterSession, isNativeContextBootstrap, shouldDeferNativeBackgroundCheckpoint,
   nativeWakeOutboxId, resolveSuperMasterEffectiveModel, superMasterRunnerPayload,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
+const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { classifyWorkOrder } = require('./workOrderInbox');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
 
@@ -396,8 +397,216 @@ async function retireCheckpointWakes(store, hostId, pending) {
   }
 }
 
+function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId = '') {
+  if (!Array.isArray(items) || !items.length) return [];
+  const { MAX_QUEUE_ITEMS, MAX_QUEUE_CHARS } = require('./sessionQueue');
+  const safeTargetId = sanitizeId(targetSessionId);
+  const nowIso = new Date().toISOString();
+  const seenIds = new Set();
+  const seenClientIds = new Set();
+  const carried = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    if (carried.length >= MAX_QUEUE_ITEMS) break;
+    const prompt = typeof raw.prompt === 'string' ? raw.prompt.slice(0, 8000) : '';
+    const attachments = Array.isArray(raw.attachments)
+      ? raw.attachments.filter((a) => a && typeof a === 'object' && !Array.isArray(a)).slice(0, 10)
+      : [];
+    if (!prompt.trim() && !attachments.length) continue;
+    const rawId = sanitizeId(raw.id);
+    if (rawId && seenIds.has(rawId)) continue;
+    if (rawId) seenIds.add(rawId);
+    // Always mint a fresh queue item ID so migrated turnIds (`t_${id}`) can never
+    // collide with retired turn.cancel, pendingTurns, or worker _seenTurnIds.
+    const id = `q_${crypto.randomBytes(12).toString('hex')}`;
+    const clientItemId = String(raw.clientItemId || '').slice(0, 100);
+    if (clientItemId && seenClientIds.has(clientItemId)) continue;
+    if (clientItemId) seenClientIds.add(clientItemId);
+    let pageContext;
+    if (raw.pageContext) {
+      try {
+        pageContext = sanitizePageContext(raw.pageContext);
+      } catch {
+        pageContext = undefined;
+      }
+    }
+    const executionMode = typeof raw.executionMode === 'string' && EXECUTION_MODES.includes(raw.executionMode)
+      ? raw.executionMode : '';
+    const rawEffort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim().toLowerCase() : '';
+    const reasoningEffort = rawEffort && SUPER_MASTER_REASONING_EFFORTS.includes(rawEffort) ? rawEffort : '';
+    const candidate = {
+      id,
+      ...(safeTargetId ? { sessionId: safeTargetId } : {}),
+      prompt,
+      attachments,
+      replyTo: null,
+      model: String(raw.model || '').slice(0, 100),
+      ...(pageContext ? { pageContext } : {}),
+      ...(executionMode ? { executionMode } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(clientItemId ? { clientItemId } : {}),
+      createdBy: String(raw.createdBy || fallbackMemberId || '').slice(0, 80),
+      createdAt: String(raw.createdAt || nowIso).slice(0, 40),
+      updatedAt: nowIso,
+    };
+    if (JSON.stringify([...carried, candidate]).length > MAX_QUEUE_CHARS) break;
+    carried.push(candidate);
+  }
+  return carried;
+}
+
+async function resetSuperMaster(store, session, member, nodeMap, hostMap, { carryQueue = true } = {}) {
+  const authorized = (next) => next && next.memberId === member.memberId && isOrdinarySuperMaster(next)
+    && next.previousSessionId === session.sessionId
+    && canMemberAccessSession(member, next, nodeMap.get(next.hostId) || null, nodeMap);
+  const existingSuccessorId = session.nextSessionId || session.rolloverTargetId;
+  if (existingSuccessorId) {
+    const existingSuccessor = await store.getSession(existingSuccessorId);
+    if (existingSuccessor && !authorized(existingSuccessor)) {
+      return { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
+    }
+    if (session.archivedAt && session.nextSessionId) {
+      return {
+        status: 409,
+        jsonBody: {
+          error: '此阶段已归档，请打开当前 Super Master 后重试；未创建重复会话。',
+          code: 'SUPER_MASTER_ARCHIVED',
+          sessionId: session.sessionId,
+          nextSessionId: session.nextSessionId,
+        },
+      };
+    }
+  } else if (session.archivedAt) {
+    return {
+      status: 409,
+      jsonBody: {
+        error: '此阶段已归档，请打开当前 Super Master 后重试；未创建重复会话。',
+        code: 'SUPER_MASTER_ARCHIVED',
+        sessionId: session.sessionId,
+        nextSessionId: '',
+      },
+    };
+  }
+
+  let summary = '';
+  if (!existingSuccessorId) {
+    const page = await store.listMessagePage(session.sessionId, { limit: 80 });
+    const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
+    summary = buildSuperMasterRolloverSummary({ session, messages: page.messages, activeWorkOrders });
+  }
+
+  // Derive carried turns and retired turn/outbox state atomically inside the CAS
+  // so concurrent queue edits/deletes/appends during the async summary reads are never lost or resurrected.
+  const result = await store.rolloverSuperMasterSession(session.sessionId, summary, {
+    force: true,
+    carryQueue: carryQueue !== false,
+    sanitizeCarriedTurns: (items, targetId) => sanitizeCarriedQueueTurns(items, targetId, member.memberId),
+  });
+  if (!authorized(result.session)) {
+    return { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
+  }
+
+  const retired = result.retiredState || {
+    hostId: session.hostId || '',
+    superMasterActiveTurns: session.superMasterActiveTurns || {},
+    queueActiveTurns: session.queueActiveTurns || {},
+    queueOutbox: session.queueOutbox || [],
+    queueDispatch: session.queueDispatch || null,
+    priorQueueCount: Array.isArray(session.queuedTurns) ? session.queuedTurns.length : 0,
+  };
+  const retiredHostIds = new Set();
+  if (retired.hostId) retiredHostIds.add(sanitizeId(retired.hostId));
+  if (session.hostId) retiredHostIds.add(sanitizeId(session.hostId));
+  const cancelPairs = new Map();
+  const addCancel = (hostId, turnId) => {
+    const h = sanitizeId(hostId);
+    const t = String(turnId || '').trim();
+    if (!h || !t) return;
+    retiredHostIds.add(h);
+    cancelPairs.set(`${h}:${t}`, { hostId: h, turnId: t });
+  };
+  for (const [turnId, turn] of Object.entries(retired.superMasterActiveTurns || {})) {
+    addCancel(turn?.hostId || retired.hostId, turnId);
+  }
+  for (const [turnId, turn] of Object.entries(retired.queueActiveTurns || {})) {
+    addCancel(turn?.hostId || retired.hostId, turnId);
+  }
+  for (const entry of retired.queueOutbox || []) {
+    addCancel(entry?.hostId || retired.hostId, entry?.turnId);
+  }
+  if (retired.queueDispatch?.turnId) {
+    addCancel(retired.hostId, retired.queueDispatch.turnId);
+  }
+
+  const outboxIds = new Set();
+  for (const entry of retired.queueOutbox || []) {
+    if (entry?.outboxId) outboxIds.add(entry.outboxId);
+  }
+  if (retired.queueDispatch?.outboxId) outboxIds.add(retired.queueDispatch.outboxId);
+  if (retired.queueDispatch?.inputOutboxId) outboxIds.add(retired.queueDispatch.inputOutboxId);
+  for (const turn of Object.values(retired.queueActiveTurns || {})) {
+    if (turn?.nativeWakeOutboxId) outboxIds.add(turn.nativeWakeOutboxId);
+  }
+  const priorQueueCount = Number(retired.priorQueueCount || 0);
+
+  if (typeof store.deletePendingTurnsForSession === 'function') {
+    for (const hid of retiredHostIds) {
+      await store.deletePendingTurnsForSession(hid, session.sessionId).catch(() => {});
+    }
+  }
+  if (typeof store.deleteQueueOutbox === 'function') {
+    for (const outboxId of outboxIds) {
+      await store.deleteQueueOutbox(session.sessionId, outboxId).catch(() => {});
+    }
+  }
+  const cancelledTurns = [];
+  for (const { hostId, turnId } of cancelPairs.values()) {
+    const cancelRes = await sendToGroup({
+      group: hostGroup(hostId),
+      message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, {}, { sessionId: session.sessionId, hostId, turnId }),
+    }).catch((error) => ({ sent: false, error: error.message }));
+    if (!cancelRes.sent && cancelRes.reason !== 'pubsub_not_configured') {
+      console.warn('[super-master] Old host cancel unavailable during reset; stale replies are fenced', hostId, turnId);
+    }
+    cancelledTurns.push({ hostId, turnId });
+  }
+
+  const carriedQueueCount = Array.isArray(result.session.queuedTurns) ? result.session.queuedTurns.length : 0;
+  const notice = carriedQueueCount > 0
+    ? `已重置并交接自旧会话${cancelledTurns.length ? `（已取消 ${cancelledTurns.length} 个旧轮次）` : ''}，已自动迁移 ${carriedQueueCount} 条待发送消息继续执行；历史对话仍可在设置中回看。`
+    : (carryQueue === false && priorQueueCount > 0
+      ? `已重置并交接自旧会话（已清空原 ${priorQueueCount} 条待发送队列）；历史对话仍可在设置中回看。`
+      : '已重置并交接自旧会话，携带近期摘要与活跃工单；历史对话仍可在设置中回看。');
+  const noticeId = `m_reset_${session.sessionId}`;
+  const existingNotice = typeof store.getMessage === 'function'
+    ? await store.getMessage(result.session.sessionId, noticeId)
+    : null;
+  const message = existingNotice || await postSuperMasterNotice(store, result.session, notice, {
+    messageId: noticeId,
+    resetMeta: {
+      previousSessionId: session.sessionId,
+      carriedQueueCount,
+      cancelledTurnCount: cancelledTurns.length,
+    },
+  });
+
+  return {
+    status: 201,
+    jsonBody: {
+      session: result.session,
+      previousSession: result.previousSession,
+      sessionId: result.session.sessionId,
+      reset: true,
+      carriedQueueCount,
+      cancelledTurns,
+      notice,
+      message,
+    },
+  };
+}
+
 async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
-  automatic = false, background = false, messages, activeWorkOrders, inputOutboxId,
+  automatic = false, background = false, preparationOwner = '', messages, activeWorkOrders, inputOutboxId,
 } = {}) {
   messages ||= (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
   const host = hostMap.get(session.hostId);
@@ -408,9 +617,34 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
   if (nativeSession && nativeSession.busy === false && host.busy === false
     && host.activeTurnsCount === 0 && failedChildren.length) {
     const queued = new Set((await store.listPendingTurns(session.hostId, { limit: 50, sessionId: session.sessionId })).map((turn) => turn.turnId));
-    const active = { ...session.superMasterActiveTurns };
-    for (const [id] of failedChildren) if (!queued.has(id)) delete active[id];
-    session = await store.updateSession(session.sessionId, { superMasterActiveTurns: active });
+    const reconciledIds = failedChildren.map(([id]) => id).filter((id) => !queued.has(id));
+    if (reconciledIds.length) {
+      const { session: cleaned } = await store.mutateSession(session.sessionId, (latest) => {
+        if (!ownsRunnerLease(session, latest)) return { abort: true };
+        const active = { ...(latest.superMasterActiveTurns || {}) };
+        const queueActive = { ...(latest.queueActiveTurns || {}) };
+        let activeChanged = false;
+        let queueActiveChanged = false;
+        for (const id of reconciledIds) {
+          if (active[id]?.parentFailedAt) {
+            delete active[id];
+            activeChanged = true;
+          }
+          if (queueActive[id]) {
+            delete queueActive[id];
+            queueActiveChanged = true;
+          }
+        }
+        if (!activeChanged && !queueActiveChanged) return { abort: true };
+        return {
+          patch: {
+            ...(activeChanged ? { superMasterActiveTurns: active } : {}),
+            ...(queueActiveChanged ? { queueActiveTurns: queueActive } : {}),
+          },
+        };
+      });
+      if (ownsRunnerLease(session, cleaned)) session = cleaned;
+    }
   }
   const nativeBusy = (host?.workspaceTree || []).some((ws) => (ws.sessions || [])
     .some((s) => s.busy && [session.dshSessionId, session.sessionId].includes(s.sessionId)));
@@ -425,14 +659,17 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
   if (automatic && !needsCheckpoint && !contextPressure(session, messages, { nativeContext })) return { session };
   const { session: updated, result: pending } = await store.mutateSession(session.sessionId, async (latest) => {
     if (inputOutboxId && latest.queueDispatch?.inputOutboxId !== inputOutboxId) return { abort: true };
+    const unsettledTurns = Object.values(latest.queueActiveTurns || {}).some((turn) => background || !turn?.cancelRequestedAt);
+    const liveForeignDispatch = latest.queueDispatch
+      && (!preparationOwner || latest.queueDispatch.leaseOwner !== preparationOwner)
+      && Date.parse(latest.queueDispatch.leaseExpiresAt) > Date.now();
+    if (latest.archivedAt || latest.rolloverTargetId || Object.keys(latest.superMasterActiveTurns || {}).length
+      || nativeBusy || unsettledTurns || latest.queueOutbox?.length || liveForeignDispatch) return { abort: true };
     if (!ownsRunnerLease(session, latest)) {
       // Preserve the stale snapshot so activation must rebuild the immutable input under a fresh lease.
       if (inputOutboxId) return { abort: true };
       throw new Error('Super Master lost its runner lease before checkpoint.');
     }
-    const unsettledTurns = Object.entries(latest.queueActiveTurns || {})
-      .some(([turnId, turn]) => !turn.cancelRequestedAt && latest.superMasterCompletedTurns?.[turnId]);
-    if (Object.keys(latest.superMasterActiveTurns || {}).length || nativeBusy || unsettledTurns) return { abort: true };
     const wakes = await checkpointPendingWakes(store, latest, member, nodeMap);
     if (!wakes) return { abort: true };
     const patch = await runnerTransitionPatch(store, latest, latest, member, nodeMap, messages, { activeWorkOrders, pending: wakes });
@@ -442,7 +679,8 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
   if (!pending) {
     if (inputOutboxId && updated?.queueDispatch?.inputOutboxId !== inputOutboxId) return null;
     return automatic ? { session } : { status: 409, jsonBody: {
-      error: '当前仍有执行中的轮次，请完成或停止后再压缩上下文。', code: 'SUPER_MASTER_TURN_ACTIVE',
+      error: '当前仍有执行中的轮次，请完成或停止后再压缩上下文；若会话已卡住可使用「重置并交接新会话」。',
+      code: 'SUPER_MASTER_TURN_ACTIVE',
     } };
   }
   await retireCheckpointWakes(store, session.hostId, pending);
@@ -518,6 +756,7 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
 module.exports = {
   withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice,
   switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
-  rolloverSuperMaster, compactSuperMaster, checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes, runnerTransitionPatch,
-  prepareSuperMasterHandover, recordSuperMasterDelivery,
+  rolloverSuperMaster, resetSuperMaster, sanitizeCarriedQueueTurns, compactSuperMaster,
+  checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes,
+  runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery,
 };
