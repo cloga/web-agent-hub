@@ -5,7 +5,7 @@ const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
-const { isInteractiveSuperMasterSession, runnerEpoch } = require('./superMaster');
+const { isInteractiveSuperMasterSession, isBackgroundWake, runnerEpoch } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 
@@ -35,10 +35,6 @@ function isInteractiveHumanSession(session) {
   if (session.workOrderId || session.hidden) return false;
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) return false;
   return true;
-}
-
-function isBackgroundWake(turnId) {
-  return /^t_(?:triage_handback|followup)_/.test(turnId);
 }
 
 function findOriginalUserMessage(messages, sourceTurnId, turnId) {
@@ -913,8 +909,12 @@ function createQueueService({
     const isPreStartZero = receipt.failurePhase === 'pre_start' && receipt.zeroSideEffect === true;
     const requireNewPage = needsFreshPageContext(latest, receipt, effectiveActiveTurn);
     const prevAutoRetryCount = Math.max(0, Number(effectiveActiveTurn?.autoRetryCount || 0));
+    // A second failure still gets its own recoverable receipt, not ownership
+    // of another turn's explicit pause or permission to clear that pause.
+    const siblingPaused = isInteractiveSuperMasterSession(latest) && latest.queuePaused
+      && latest.queuePaused.interruptedTurnId !== safeTurnId;
 
-    if (isPreStartZero && !requireNewPage && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
+    if (!siblingPaused && isPreStartZero && !requireNewPage && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
       const queue = [...(latest.queuedTurns || [])];
       if (queue.some((item) => item.retryOfTurnId === safeTurnId)) return null;
       const nextRetry = prevAutoRetryCount + 1;
@@ -992,7 +992,7 @@ function createQueueService({
     const shouldPause = (latest.queuedTurns || []).length > 0
       || ((reason === 'native_context' || requireNewPage) && zeroSideEffect && isInteractiveSuperMasterSession(latest)
         && isNativeReplaySource(originalUserMsg));
-    const paused = shouldPause ? {
+    const paused = shouldPause && !siblingPaused ? {
       reason,
       interruptedTurnId: safeTurnId,
       sourceTurnId,
@@ -1428,7 +1428,6 @@ module.exports = {
   hasActiveTurns,
   queueRoutingBinding,
   isInteractiveHumanSession,
-  isBackgroundWake,
   QueueError,
   MAX_QUEUE_CHARS,
   MAX_SESSION_CHARS,

@@ -22,7 +22,7 @@ const {
   triggerSuperMasterWorkOrderVerification,
 } = require('../src/functions/sessions');
 const { loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery } = require('../src/lib/superMasterSessions');
-const { handleSessionQueue, recoverHostQueues } = require('../src/functions/sessionQueue');
+const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
 const {
   registerWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
   FOLLOWUP_MISSED_CHECK_MS,
@@ -333,9 +333,9 @@ test('native context passes the old pressure boundary, preserves the transcript,
 
 const nativeContextLoss = { role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true };
 
-async function registerBackgroundTurn(store, turnId) {
+async function registerBackgroundTurn(store, turnId, hidden = true) {
   const source = await store.appendMessage('sm', {
-    role: 'system', hidden: true, messageId: turnId.replace(/^t_/, 'm_'),
+    role: 'system', hidden, messageId: turnId.replace(/^t_/, 'm_'),
     superMasterVerificationMeta: {
       kind: turnId.startsWith('t_triage_handback_') ? 'lead_triage_handback' : 'work_order_followup',
     },
@@ -446,19 +446,40 @@ test('Super Master: a pending, leased or unobserved split wake keeps the FIFO bl
   assert.ok(starts[0].payload.prompt.endsWith('Keep me'));
 });
 
-test('Super Master: an orphaned background follow-up cannot pause or impersonate a user turn', async (t) => {
+test('Super Master: an orphaned visible follow-up cannot pause or impersonate a user turn', async (t) => {
   const { store, headers, sent, reply } = await fixture(t);
   const id = 't_followup_batch_idle';
-  await registerBackgroundTurn(store, id);
+  await registerBackgroundTurn(store, id, false);
   await handleSessionQueue(req({ prompt: 'Waiting', clientItemId: 'waiting' }, headers, { sessionId: 'sm' }), { operation: 'POST' });
   const now = Date.now() + 120000;
   for (const at of [now, now + 30000]) await recoverHostQueues(store, 'a', { idle: true, now: at });
   const current = await store.getSession('sm');
   assert.ok(!current.queuePaused && !current.superMasterActiveTurns[id] && !current.queueActiveTurns[id]);
   assert.ok(!current.superMasterCompletedTurns?.[id]);
+  await store.updateSession('sm', { superMasterRetiredTurns: [] });
   assert.equal((await reply(id)).status, 409, 'a late wake receipt is fenced even on the initial runner');
   assert.equal(sent.filter((event) => event.type === 'turn.start').length, 1);
   assert.ok(!(await store.listMessages('sm')).some((m) => m.turnId === id && m.status === 'failed'));
+});
+
+test('Super Master: a late orphan keeps the existing user pause and its own recovery action', async (t) => {
+  const { store, headers, submit, reply, sent } = await fixture(t);
+  const older = (await submit('Unanswered')).jsonBody.turnId;
+  await store.ackPendingTurn('a', older);
+  const newer = (await submit('Interrupted')).jsonBody.turnId;
+  const queued = await queueTwoUserMessages(store, headers);
+  await reply(newer, 'a', 'Interrupted', 'sm', { role: 'system', status: 'failed', failurePhase: 'mid_turn' });
+  const paused = (await store.getSession('sm')).queuePaused;
+  assert.equal(paused.interruptedTurnId, newer);
+  const now = Date.now() + 120000;
+  for (const at of [now, now + 30000]) await recoverHostQueues(store, 'a', { idle: true, now: at });
+  const session = await store.getSession('sm');
+  assert.deepEqual(session.queuePaused, paused);
+  assert.deepEqual(session.queuedTurns, queued);
+  assert.equal(sent.filter((event) => event.type === 'turn.start').length, 2);
+  const orphan = (await store.listMessages('sm')).find((item) => item.turnId === older && item.role === 'system');
+  assert.equal(orphan.recoveryMeta.canResume, true);
+  assert.equal(orphan.recoveryMeta.paused, false);
 });
 
 test('native context loss checkpoints and silently replays once ahead of the FIFO queue', async (t) => {
@@ -638,7 +659,7 @@ async function assertUserQueueContinues({ store, reply, sent }, items) {
   assert.deepEqual((await store.getSession('sm')).queuedTurns, []);
 }
 
-async function enqueueHiddenWake(store, { batch = false, resumePending = false } = {}) {
+async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true } = {}) {
   const wakeOptions = {
     store,
     authorizeRunner: async () => true,
@@ -694,9 +715,41 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false }
   const pending = await store.getPendingTurn('a', wakeTurnId);
   assert.equal(pending.envelope.payload.runnerEpoch, 1);
   // The host ACKs on receipt, before a queued turn ever runs.
-  await store.ackPendingTurn('a', wakeTurnId);
+  if (ack) await store.ackPendingTurn('a', wakeTurnId);
   return { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending };
 }
+
+test('Super Master: polling a split pending wake restores only the authorized matching command', async (t) => {
+  const { store } = await fixture(t);
+  const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false });
+  const original = (await store.getSession('sm')).queueActiveTurns[wakeTurnId];
+  await store.updateSession('sm', { queueActiveTurns: {} });
+  const stale = structuredClone(pending);
+  stale.envelope.payload.runnerEpoch++;
+  assert.deepEqual(await filterQueuePendingTurns(store, [stale]), []);
+  assert.deepEqual((await store.getSession('sm')).queueActiveTurns, {});
+  const allowed = await filterQueuePendingTurns(store, [pending]);
+  assert.deepEqual(allowed.map((record) => record.turnId), [wakeTurnId]);
+  assert.equal((await store.getSession('sm')).queueActiveTurns[wakeTurnId].nativeWakeOutboxId, original.nativeWakeOutboxId);
+  assert.equal((await store.getPendingTurn('a', wakeTurnId)).createdAt, pending.createdAt);
+});
+
+test('Super Master: both patrols defer retired wakes during a pause and its protected replay', async (t) => {
+  const { store } = await fixture(t);
+  const { currentOrders: [order], wakeOptions, wakeTurnId } = await enqueueHiddenWake(store);
+  await store.updateSession('sm', { queuePaused: { interruptedTurnId: 'user' }, queueActiveTurns: {} });
+  const nowMs = Date.now() + 32 * 60000;
+  for (const now of [nowMs - 30000, nowMs]) await recoverHostQueues(store, 'a', { idle: true, now });
+  assert.ok(!(await store.getSession('sm')).superMasterActiveTurns[wakeTurnId]);
+  const options = { ...wakeOptions, nowMs, dispatch: () => assert.fail('Recovery must not be preempted') };
+  for (const patch of [{}, { queuePaused: null, queuedTurns: [{ nativeReplayMessageId: 'source' }] },
+    { queuedTurns: [], queueActiveTurns: { retry: { nativeReplayMessageId: 'source' } } }]) {
+    await store.updateSession('sm', patch);
+    await reconcileWorkOrderFollowup({ ...options, order });
+    await detectAndRedeliverMissedFollowups({ ...options, orders: [order] });
+    assert.deepEqual((await store.getWorkOrder('sm', order.workOrderId)).followupHook, order.followupHook);
+  }
+});
 
 for (const batch of [false, true]) {
   test(`native context silently replays an acknowledged ${batch ? 'batched' : 'single'} wake without changing its followup lease`, async (t) => {

@@ -18,7 +18,6 @@ const {
   queuePressureSnapshot,
   isInteractiveHumanSession,
   isNativeReplaySource,
-  isBackgroundWake,
   QueueError,
   ORPHAN_GRACE_MS,
   ORPHAN_IDLE_GRACE_MS,
@@ -28,9 +27,9 @@ const {
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { buildSuperMasterSystemPrompt, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
-  superMasterRunnerPayload } = require('../lib/superMaster');
+  isBackgroundWake, superMasterRunnerPayload } = require('../lib/superMaster');
 const { prepareSuperMasterHandover, runnerTransitionPatch } = require('../lib/superMasterSessions');
-const { authorizeFollowupReplay } = require('../lib/workOrderFollowup');
+const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 
@@ -280,6 +279,36 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
   return result;
 }
 
+// A pending delivery can outlive its queue index. Recover only the original
+// authorized registration, never create a command from a stale polling result.
+async function pendingWakeRegistration(store, session, record) {
+  const { hostId, sessionId, turnId, envelope } = record;
+  const wake = session.superMasterActiveTurns?.[turnId];
+  const payload = envelope?.payload;
+  if (!isInteractiveSuperMasterSession(session) || session.hostId !== hostId || wake?.hostId !== hostId
+    || session.superMasterCompletedTurns?.[turnId] || session.queueActiveTurns?.[turnId]
+    || envelope?.type !== EVENT_TYPES.TURN_START || envelope.hostId !== hostId
+    || envelope.sessionId !== sessionId || envelope.turnId !== turnId
+    || payload?.isSuperMaster !== true || payload.executionMode !== 'readonly' || payload.autoApprove !== false
+    || payload.member?.memberId !== session.memberId || payload.runnerEpoch !== runnerEpoch(session)
+    || payload.runnerEpoch !== wake.runnerEpoch || !wake.sourceMessageId || payload.sourceMessageId !== wake.sourceMessageId) return null;
+  const pending = await store.getPendingTurn(hostId, turnId);
+  if (!pending || pending.createdAt !== record.createdAt
+    || !require('node:util').isDeepStrictEqual(pending.envelope, envelope)) return null;
+  const registration = { hostId, createdAt: wake.startedAt };
+  if (!isInternalHandbackTurn(turnId)) {
+    const member = findMemberById(session.memberId);
+    const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+    const source = await store.getMessage(sessionId, wake.sourceMessageId);
+    if (!member || !await authorizeFollowupWake(store, session, member, nodes, source, turnId)) return null;
+    const outboxId = `wake_${turnId}_${wake.runnerEpoch}`;
+    const retained = (await store.getQueueOutbox(sessionId, outboxId))?.nativeWake;
+    if (retained?.sourceMessageId === wake.sourceMessageId && retained.turnId === turnId
+      && retained.hostId === hostId && retained.runnerEpoch === wake.runnerEpoch) registration.nativeWakeOutboxId = outboxId;
+  }
+  return registration;
+}
+
 async function filterQueuePendingTurns(store, records) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
   const allowed = [];
@@ -316,17 +345,25 @@ async function filterQueuePendingTurns(store, records) {
       const { result: authorized } = await store.mutateSession(record.sessionId, async (current) => {
         const currentRef = current.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
         const currentActive = current.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
+        let restored = null;
+        if (!currentRef && !currentActive && isBackgroundWake(record.turnId) && current.superMasterActiveTurns?.[record.turnId]) {
+          restored = await pendingWakeRegistration(store, current, record);
+          if (!restored) return { abort: true, result: 'stale' };
+        }
         const liveVerifier = Boolean(current.verificationRunId
           && current.queueActiveTurns?.[record.turnId]?.serverVerifierRunId === current.verificationRunId);
         const steeredBy = currentRef?.steeredBy || current.queueActiveTurns?.[record.turnId]?.steeredBy;
-        if ((!currentRef && !currentActive) || currentRef?.deniedAt
+        if ((!currentRef && !currentActive && !restored) || currentRef?.deniedAt
           || current.queueActiveTurns?.[record.turnId]?.cancelRequestedAt || !await resolveQueueMember(store,
           currentRef?.memberId || record.envelope?.payload?.member?.memberId, current, record.hostId, record.envelope, liveVerifier)
           || (steeredBy && !await resolveQueueMember(store, steeredBy, current, record.hostId, record.envelope))) {
           return { abort: true };
         }
-        return { patch: { queueActiveTurns: current.queueActiveTurns || {} }, result: true };
+        const queueActiveTurns = current.queueActiveTurns || {};
+        if (restored) queueActiveTurns[record.turnId] = restored;
+        return { patch: { queueActiveTurns }, result: true };
       });
+      if (authorized === 'stale') continue;
       if (!authorized) {
         if (isInternalHandbackTurn(record.turnId)) {
           await store.ackPendingTurn(record.hostId, record.turnId);
@@ -520,10 +557,11 @@ async function reconcileBackgroundWake(store, session, turnId, { idle, now, grac
     }
     if (now - idleSince < confirmMs) return { abort: true };
     const source = await store.getMessage(sessionId, wake.sourceMessageId);
+    // Urgent follow-up batches are visible system messages, not user input.
     const matchesSource = isInternalHandbackTurn(turnId)
-      ? require('../lib/leadTriage').isLeadTriageHandbackMessage(source)
-      : require('../lib/workOrderFollowup').isFollowupWakeMessage(source);
-    if (source?.hidden !== true || !matchesSource) return { abort: true };
+      ? source?.hidden === true && require('../lib/leadTriage').isLeadTriageHandbackMessage(source)
+      : isFollowupWakeMessage(source);
+    if (!matchesSource) return { abort: true };
     const queueActiveTurns = { ...latest.queueActiveTurns };
     delete queueActiveTurns[turnId];
     delete active[turnId];
@@ -578,7 +616,8 @@ async function recoverHostQueues(store, hostId, {
     const assigned = session.hostId === hostId || (session.kind === 'room'
       && (session.participants || []).some((pid) => (session.participantConfigs?.[pid]?.hostId || pid) === hostId));
     if (!assigned) continue;
-    const wakes = new Set(isInteractiveSuperMasterSession(session)
+    const interactive = isInteractiveSuperMasterSession(session);
+    const wakes = new Set(interactive
       ? Object.keys(session.superMasterActiveTurns || {}).filter(isBackgroundWake) : []);
     const hasQueueState = Boolean(
       wakes.size || (session.queuedTurns || []).length
@@ -643,7 +682,8 @@ async function recoverHostQueues(store, hostId, {
           }
         }
         const sessionListedActive = activeSessionSet !== null && activeSessionSet.has(session.sessionId);
-        const sessionIdle = activeSessionSet !== null ? !sessionListedActive : Boolean(idle);
+        const unknownActivity = interactive && incompleteActivity;
+        const sessionIdle = !unknownActivity && (activeSessionSet !== null ? !sessionListedActive : Boolean(idle));
         const activeForHost = Object.entries(session.queueActiveTurns || {}).filter(([, turn]) => turn.hostId === hostId);
         for (const [turnId, turn] of activeForHost) {
           if (turn.idleObservedAt && (!sessionIdle || activeTurnSet?.has(turnId))) {
@@ -735,12 +775,13 @@ async function recoverHostQueues(store, hostId, {
         for (const turnId of wakes) {
           if (receipts.has(turnId)) continue;
           await reconcileBackgroundWake(store, session, turnId, {
-            idle: sessionIdle && !incompleteActivity && !activeTurnSet?.has(turnId),
+            idle: sessionIdle && !activeTurnSet?.has(turnId),
             now, graceMs: orphanIdleGraceMs, confirmMs: orphanIdleConfirmMs,
           });
         }
         for (const [turnId, turn] of activeForHost) {
           if (wakes.has(turnId) || receipts.has(turnId) || turn.cancelRequestedAt || turn.parentTurnIds?.length) continue;
+          if (unknownActivity || (interactive && sessionListedActive)) continue;
           if (outboxTurnIds.has(turnId)) continue;
           if (activeTurnSet && activeTurnSet.has(turnId)) continue;
           if (await store.getPendingTurn(hostId, turnId)) continue;

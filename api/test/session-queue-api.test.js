@@ -1504,6 +1504,33 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   });
 }
 
+test('incomplete or unidentified drain activity is not idle proof for any Super Master turn', async (t) => {
+  const { store } = await fixture(t);
+  const old = new Date(Date.now() - 120 * 60000).toISOString();
+  const source = await store.appendMessage('s', {
+    role: 'system', hidden: true, superMasterVerificationMeta: { kind: 'work_order_followup' },
+  });
+  for (const activity of [{ draining: true, activeSessionIds: [] },
+    { drainingSessionIds: ['s'], activeSessionIds: [...Array.from({ length: 200 }, (_, i) => `other_${i}`), 's'] }]) {
+    await store.updateSession('s', {
+      isSuperMaster: true, sessionRole: 'super_master',
+      queueActiveTurns: { user: { hostId: 'home-pc', createdAt: old, idleObservedAt: old } },
+      superMasterActiveTurns: {
+        user: { hostId: 'home-pc', startedAt: old, runnerEpoch: 1 },
+        t_followup_split: { hostId: 'home-pc', startedAt: old, runnerEpoch: 1, idleObservedAt: old, sourceMessageId: source.messageId },
+      },
+    });
+    const response = await handleHostHeartbeat(request({ host: 'home-pc', body: {
+      busy: true, activeTurnIds: [], activeTurnsCount: 0, ...activity,
+    } }));
+    assert.equal(response.status, 200);
+    const current = await store.getSession('s');
+    assert.ok(current.queueActiveTurns.user && current.superMasterActiveTurns.t_followup_split);
+    assert.equal(current.queueActiveTurns.user.idleObservedAt, undefined);
+    assert.equal(current.superMasterActiveTurns.t_followup_split.idleObservedAt, undefined);
+  }
+});
+
 for (const active of [{ activeSessionIds: ['s'] }, { activeSessionIds: [], activeTurnIds: ['orphan'] }]) {
   test(`transient idle observation resets on resumed activity ${JSON.stringify(active)}`, async (t) => {
     const { store } = await fixture(t);

@@ -543,7 +543,8 @@ async function handleHostHeartbeat(request) {
     ? new Set(body.activeTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
   // An omitted draining session is not an idle session.
-  const incompleteActivity = (activeSessionIds && activeSessionIds.size !== body.activeSessionIds.length)
+  const incompleteActivity = (body.draining === true && !body.drainingSessionIds?.length)
+    || (activeSessionIds && activeSessionIds.size !== body.activeSessionIds.length)
     || (activeTurnIds && activeTurnIds.size !== body.activeTurnIds.length)
     || (Array.isArray(body.drainingSessionIds) && (body.drainingSessionIds.length > 200
       || body.drainingSessionIds.some((id) => !activeSessionIds?.has(sanitizeId(id)))));

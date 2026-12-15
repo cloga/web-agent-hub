@@ -51,7 +51,7 @@ const {
   loadBoundedPivotRoot,
   isWorkOrderTimeout,
   superMasterRunnerPayload, advanceHostWatermark, runnerEpoch, isOrdinarySuperMaster, isInteractiveSuperMasterSession,
-  selectSuperMasterHost,
+  selectSuperMasterHost, isBackgroundWake,
   resolveReadonlyCapability,
 } = require('../lib/superMaster');
 const {
@@ -1463,8 +1463,8 @@ async function handleAppendMessage(request, {
       }
       if (latest.hostId !== hostAuth.hostId || latest.archivedAt || latest.rolloverTargetId
         || (latest.superMasterHostEpoch || 0) !== (session.superMasterHostEpoch || 0)
-        || (!latest.superMasterActiveTurns?.[body.turnId] && (latest.superMasterHostEpoch > 0 || runnerEpoch(latest) > 1
-          || latest.superMasterRetiredTurns?.some((turn) => turn.turnId === body.turnId && turn.hostId === hostAuth.hostId)))
+        || (!latest.superMasterActiveTurns?.[body.turnId]
+          && (latest.superMasterHostEpoch > 0 || runnerEpoch(latest) > 1 || isBackgroundWake(body.turnId)))
         || (latest.superMasterActiveTurns?.[body.turnId]?.runnerEpoch
           && latest.superMasterActiveTurns[body.turnId].runnerEpoch !== runnerEpoch(latest))) {
         return { status: 409, jsonBody: { error: 'This turn was retired during handover.', code: 'SUPER_MASTER_STALE_TURN' } };

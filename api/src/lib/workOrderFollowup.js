@@ -11,7 +11,7 @@ const {
   canAccessLeadTriage,
 } = require('./leadTriage');
 const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
-const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch } = require('./superMaster');
+const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch, hasUserRecovery } = require('./superMaster');
 
 const FOLLOWUP_STATUSES = Object.freeze({
   REGISTERED: 'registered',
@@ -779,7 +779,11 @@ async function recordFollowupWakeDelivery(store, session, trigger, turnId, paylo
 }
 
 async function authorizeFollowupReplay(store, session, member, nodeMap, source, wakeTurnId) {
-  if (source?.hidden !== true || !isFollowupWakeMessage(source) || !isInteractiveSuperMasterSession(session)) return false;
+  return source?.hidden === true && authorizeFollowupWake(store, session, member, nodeMap, source, wakeTurnId);
+}
+
+async function authorizeFollowupWake(store, session, member, nodeMap, source, wakeTurnId) {
+  if (!isFollowupWakeMessage(source) || !isInteractiveSuperMasterSession(session)) return false;
   for (const { roomId, workOrderId, followupId } of followupWakeTargets(source.superMasterVerificationMeta)) {
     const order = roomId && workOrderId && await store.getWorkOrder(roomId, workOrderId);
     const hook = order?.followupHook;
@@ -816,6 +820,7 @@ async function withFollowupWakeDelivery(store, order, nowMs, action) {
     const turnId = replayTurnId || hook.wakeTurnId;
     const done = completed[turnId];
     const receipt = done?.messageId ? await store.getMessage(session.sessionId, done.messageId) : null;
+    if (!receipt && hasUserRecovery(session)) return { workOrder: latest };
     const pending = hook.wakeHostId && turnId && Boolean(await store.getPendingTurn(hook.wakeHostId, turnId));
     const active = Boolean(queueActive[turnId] || smActive[turnId]);
     const replayScope = replayTurnId && session && !session.archivedAt && !session.rolloverTargetId
@@ -864,6 +869,7 @@ async function wakeWorkOrderFollowup({
   }
 
   const parent = await resolveFollowupOwnerSession(store, latest);
+  if (hasUserRecovery(parent)) return latest;
   if (!parent || !(await authorizeRunner(parent, latest))) {
     const res = await disposeWorkOrderFollowup(store, roomId, workOrderId, {
       disposition: 'blocked',
@@ -906,7 +912,7 @@ async function wakeWorkOrderFollowup({
     if (!ownsLease(current) || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current, effectiveNowMs)
       || (Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     const resolved = await resolveFollowupOwnerSession(store, current);
-    return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
+    return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId && !hasUserRecovery(resolved)
       && await authorizeRunner(resolved, current);
   };
 
@@ -1239,6 +1245,7 @@ module.exports = {
   FOLLOWUP_MESSAGE_KIND,
   recordFollowupWakeDelivery,
   authorizeFollowupReplay,
+  authorizeFollowupWake,
   withFollowupWakeDelivery,
   FOLLOWUP_LEASE_MS,
   FOLLOWUP_MISSED_CHECK_MS,

@@ -389,8 +389,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     && (latest.handoffRecovery?.count || 0) === recoveryCount && handbackDelivery(latest) === deliveryKey;
   const latest = await store.getWorkOrder(roomId, workOrderId);
   if (!pending(latest)) return latest;
+  const { superMasterRunnerPayload, hasUserRecovery } = require('./superMaster');
   const parent = await resolveLeadTriageParent(store, latest);
-  if (!parent || !await authorizeRunner(parent, latest)) return latest;
+  if (!parent || hasUserRecovery(parent) || !await authorizeRunner(parent, latest)) return latest;
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   const leaseUntil = now + 120000;
   const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => (
@@ -418,11 +419,10 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current) || !pending(current) || (Number.isFinite(nowMs) ? nowMs : Date.now()) >= leaseUntil) return false;
     const resolved = await resolveLeadTriageParent(store, current);
-    return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
+    return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId && !hasUserRecovery(resolved)
       && await authorizeRunner(resolved, current);
   };
   const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
-  const { superMasterRunnerPayload } = require('./superMaster');
   const { queueRoutingBinding } = require('./sessionQueue');
   const { saved: delivered } = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!await authorizeDispatch()) return {};
