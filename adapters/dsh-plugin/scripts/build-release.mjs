@@ -48,6 +48,8 @@ export function buildDshPluginRelease({
   outDir = DEFAULT_OUT_DIR,
   minShellVersion = '',
   shellTarballPath = '',
+  commit: commitOverride,
+  builtAt: builtAtOverride,
 } = {}) {
   const pkgPath = path.join(repoRoot, 'adapters', 'dsh-plugin', 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
@@ -71,14 +73,14 @@ export function buildDshPluginRelease({
     throw new Error(`Missing required DSH runtime entry: ${entry}`);
   }
 
-  const builtAt = new Date().toISOString();
-  const commit = getGitCommit(repoRoot);
+  const builtAt = builtAtOverride !== undefined ? String(builtAtOverride) : new Date().toISOString();
+  const commit = commitOverride !== undefined ? String(commitOverride) : getGitCommit(repoRoot);
+  // Keep bundle.bin strictly content-deterministic: commit and builtAt stay in
+  // manifest.json so unchanged DSH sources always produce the same bundle sha256.
   const bundlePayload = {
     format: 'web-agent-hub-dsh-plugin-bundle-v1',
     version,
     minShellVersion: effectiveMinShell,
-    commit,
-    builtAt,
     entry,
     files,
   };
@@ -86,6 +88,7 @@ export function buildDshPluginRelease({
   const jsonBuffer = Buffer.from(JSON.stringify(bundlePayload), 'utf8');
   const uncompressedSha256 = crypto.createHash('sha256').update(jsonBuffer).digest('hex');
   const gzBuffer = zlib.gzipSync(jsonBuffer, { level: 9 });
+  if (gzBuffer.length >= 10) gzBuffer[9] = 0x03; // Canonical RFC 1952 OS byte for cross-OS determinism
   const sha256 = crypto.createHash('sha256').update(gzBuffer).digest('hex');
 
   fs.mkdirSync(outDir, { recursive: true });

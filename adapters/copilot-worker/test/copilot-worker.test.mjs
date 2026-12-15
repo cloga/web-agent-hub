@@ -1384,6 +1384,99 @@ test('supervisor (HTTP CDN mode): builds bundle, verifies sha256, updates isolat
   }
 });
 
+test('buildCopilotWorkerRelease: deterministic bundle.bin keeps sha256 stable across commit/builtAt changes while preserving manifest metadata', async () => {
+  const { buildCopilotWorkerRelease } = await import('../scripts/build-release.mjs');
+  const zlib = await import('node:zlib');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-det-'));
+  const out1 = path.join(tmpRoot, 'out1');
+  const out2 = path.join(tmpRoot, 'out2');
+  const runtimeDir = path.join(tmpRoot, 'runtime');
+  try {
+    const manifest1 = buildCopilotWorkerRelease({
+      outDir: out1,
+      commit: '111111111111',
+      builtAt: '2026-12-16T00:00:00.000Z',
+    });
+    const manifest2 = buildCopilotWorkerRelease({
+      outDir: out2,
+      commit: '222222222222',
+      builtAt: '2026-12-16T00:30:00.000Z',
+    });
+
+    assert.equal(manifest1.commit, '111111111111');
+    assert.equal(manifest2.commit, '222222222222');
+    assert.equal(manifest1.builtAt, '2026-12-16T00:00:00.000Z');
+    assert.equal(manifest2.builtAt, '2026-12-16T00:30:00.000Z');
+    assert.equal(manifest1.sha256, manifest2.sha256);
+    assert.equal(manifest1.uncompressedSha256, manifest2.uncompressedSha256);
+
+    const gz1 = fs.readFileSync(path.join(out1, 'bundle.bin'));
+    const gz2 = fs.readFileSync(path.join(out2, 'bundle.bin'));
+    assert.equal(gz1.equals(gz2), true, 'bundle.bin must be byte-for-byte identical for unchanged worker sources');
+    assert.equal(gz1[9], 0x03, 'gzip header OS byte must be canonicalized');
+
+    const bundle = JSON.parse(zlib.gunzipSync(gz1).toString('utf8'));
+    assert.equal(Object.hasOwn(bundle, 'builtAt'), false);
+    assert.equal(Object.hasOwn(bundle, 'commit'), false);
+
+    // Supervisor must NOT re-download or drain when a later deploy only updates manifest commit/builtAt
+    let activeManifest = manifest1;
+    let bundleFetches = 0;
+    const supervisor = new CopilotWorkerSupervisor({
+      updateMode: 'http',
+      hubUrl: 'https://hub.example.test',
+      runtimeDir,
+      autoUpdate: false,
+      fetchImpl: async (url) => {
+        if (String(url).includes('manifest.json')) {
+          return { ok: true, status: 200, json: async () => activeManifest };
+        }
+        if (String(url).includes('bundle.bin')) {
+          bundleFetches += 1;
+          return { ok: true, status: 200, arrayBuffer: async () => gz1 };
+        }
+        return { ok: false, status: 404 };
+      },
+      spawnImpl: () => createFakeWorkerChild({ activeTurns: 1, queuedTurns: 0, sessionIds: ['s_long'] }),
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    supervisor.start();
+    const first = await supervisor.checkForUpdate({ force: true });
+    assert.equal(first.status, 'updated');
+    assert.equal(bundleFetches, 1);
+
+    activeManifest = manifest2;
+    const second = await supervisor.checkForUpdate();
+    assert.equal(second.status, 'up-to-date');
+    const secondForced = await supervisor.checkForUpdate({ force: true });
+    assert.equal(secondForced.status, 'up-to-date');
+    assert.equal(bundleFetches, 1, 'redeployed manifest with unchanged bundle sha256 must not re-fetch or drain');
+    await supervisor.stop();
+
+    // Negative check: mutating any packaged source file must change both hashes
+    const repoCopy = path.join(tmpRoot, 'repo-copy');
+    const out3 = path.join(tmpRoot, 'out3');
+    for (const rel of Object.keys(bundle.files)) {
+      const dest = path.join(repoCopy, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, bundle.files[rel], 'utf8');
+    }
+    const touched = path.join(repoCopy, 'adapters/copilot-worker/src/index.mjs');
+    fs.appendFileSync(touched, '\n// content change\n', 'utf8');
+    const manifest3 = buildCopilotWorkerRelease({
+      repoRoot: repoCopy,
+      outDir: out3,
+      commit: '111111111111',
+      builtAt: '2026-12-16T00:00:00.000Z',
+    });
+    assert.notEqual(manifest3.sha256, manifest1.sha256);
+    assert.notEqual(manifest3.uncompressedSha256, manifest1.uncompressedSha256);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 test('Copilot tool lifecycle uses the call identity, not the SDK journal event id', () => {
   const state = { fullText: '' };
   const lifecycles = [];
