@@ -1935,7 +1935,7 @@ export function createCopilotRunner({
           handler: async (args) => {
             const execute = turnRef ? turnRef.current?.toolHandlers?.get(spec.name) : spec.execute;
             if (typeof execute !== 'function') {
-              return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound Copilot turn is not active.' });
+              return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound Copilot turn is no longer active.' });
             }
             try {
               const res = await execute(args || {});
