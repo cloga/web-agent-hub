@@ -810,14 +810,38 @@ function parseStructuredInternalDesignReview(body, evidenceText) {
   return { finding, design, alternative, boundary };
 }
 
+function hasActiveHumanDecisionGate(workOrder, state = null, rootOrder = null) {
+  const orders = [workOrder, rootOrder].filter(Boolean);
+  for (const ord of orders) {
+    if (ord.pendingHumanApproval === true
+      || ord.pendingApproval === true
+      || ord.escalationTier === HUMAN_TIER
+      || ord.blockedAsWork?.state === 'awaiting_human_decision'
+      || ord.blockedAsWork?.blockerType === 'l3_human_decision') {
+      return true;
+    }
+  }
+  return Boolean(
+    state?.state === 'awaiting_human_decision'
+    || state?.blockerType === 'l3_human_decision'
+    || state?.unblockAction?.requiresL3Approval === true,
+  );
+}
+
+function hasActiveL3Boundary(workOrder, state = null, rootOrder = null) {
+  if (hasActiveHumanDecisionGate(workOrder, state, rootOrder)) return true;
+  const orders = [workOrder, rootOrder].filter(Boolean);
+  return orders.some((ord) => String(ord.riskTier || '').toUpperCase() === 'L3');
+}
+
 function detectGenuineL3Boundary({
   workOrder,
+  rootOrder = null,
   blockerCategory = '',
   checkedControlPlanes = [],
   whyNotSelfHealable = '',
   internalConflict = null,
   internalDesignReview = null,
-  riskTier = '',
 }) {
   // Reproducing internal conflicts with a recoverable path must NEVER escalate to human L3 decision.
   if (internalConflict && internalConflict.recoverable !== false) {
@@ -832,9 +856,13 @@ function detectGenuineL3Boundary({
     && normalizedCategory !== 'l3_human_approval') {
     return { isL3: false, reason: 'Untried lossless internal redesign must not escalate as human boundary.' };
   }
+  // Derive L3 risk strictly from persisted workOrder / rootOrder records — never trust caller-supplied riskTier.
+  const persistedL3 = String(workOrder?.riskTier || '').toUpperCase() === 'L3'
+    || String(rootOrder?.riskTier || '').toUpperCase() === 'L3'
+    || rootOrder?.pendingHumanApproval === true;
   const orderWithRisk = {
     ...workOrder,
-    ...(String(riskTier || workOrder?.riskTier || '').toUpperCase() === 'L3' ? { pendingHumanApproval: true } : {}),
+    ...(persistedL3 ? { pendingHumanApproval: true } : {}),
   };
   const gate = evaluateHumanBoundaryGate({
     blockerCategory: normalizedCategory,
@@ -876,13 +904,14 @@ function readEffectiveHandoffCompensationCount(workOrder, state) {
   );
 }
 
-function isL3ApprovalValid(workOrder, state, { requiredHeadSha = '', actionKind = '', nowMs = Date.now() } = {}) {
+function isL3ApprovalValid(workOrder, state, { requiredHeadSha = '', actionKind = '', requireWildcard = false, nowMs = Date.now() } = {}) {
   const boundSha = normalizeFullSha(requiredHeadSha || resolveWorkOrderHeadSha(workOrder));
   const record = state?.l3Approval || null;
   if (record && record.approvedBy && record.approvedAt) {
     if (record.expiresAt && Date.parse(record.expiresAt) <= nowMs) return false;
     if (boundSha && record.approvedHeadSha && record.approvedHeadSha !== boundSha) return false;
     if (boundSha && !record.approvedHeadSha) return false;
+    if (requireWildcard && record.approvedActionKind !== '*') return false;
     if (actionKind && record.approvedActionKind && record.approvedActionKind !== '*' && record.approvedActionKind !== actionKind) {
       return false;
     }
@@ -965,7 +994,9 @@ function buildSyncFromHandleVerifyPatch({
   rootPivot = null,
   nextAttempts = 0,
   unifiedNeedsL3Approval = false,
+  escalatedByCircuitBreaker = false,
   generationOverride = null,
+  sourceOrderRef = null,
   nowIso = new Date().toISOString(),
 }) {
   const nowMs = Date.parse(nowIso) || Date.now();
@@ -1016,6 +1047,13 @@ function buildSyncFromHandleVerifyPatch({
       deadlineAt: readonlyEvidenceTask.deadlineAt,
       nextCheckAt: readonlyEvidenceTask.nextCheckAt,
       readonlyEvidenceTask,
+      authorizationScope: {
+        ...(state.authorizationScope || {}),
+        executionMode: resolveWorkOrderExecutionMode(latest),
+        repo,
+        readonlyOnly: true,
+        allowedActions: ['collect_readonly_evidence'],
+      },
       dependencies: normalizeDependencies([
         ...(state.dependencies || []),
         { kind: 'evidence', ref: readonlyEvidenceTask.taskId, status: 'pending', detail: taskArtifacts.join(', ') },
@@ -1059,8 +1097,11 @@ function buildSyncFromHandleVerifyPatch({
   const prevDigest = state.criticLedger.length > 0
     ? state.criticLedger[state.criticLedger.length - 1].entryDigest
     : state.chainAnchorDigest;
+  const lockOwner = sourceOrderRef && sourceOrderRef.roomId && sourceOrderRef.workOrderId
+    ? sourceOrderRef
+    : { roomId: latest.roomId, workOrderId: latest.workOrderId };
   const evidenceId = normalizeSafeId(body.evidenceId || body.eventId || '')
-    || `cv_${sha256Hex(`${generation.generationKey}:${rawVerdict}:${reviewedSha}:${nowIso}`).slice(0, 16)}`;
+    || `cv_${sha256Hex(`${lockOwner.roomId}:${lockOwner.workOrderId}:${generation.generationKey}:${rawVerdict}:${reviewedSha}`).slice(0, 16)}`;
 
   const isolatedCountedRejection = reviewedRejection && Boolean(actor.verifierSession);
   const nextDesignCounts = { ...(state.designRejectionCounts || {}) };
@@ -1190,9 +1231,13 @@ function buildSyncFromHandleVerifyPatch({
     at: nowIso,
   });
   if (generation.verificationRunId) {
-    nextReceiptIndex = recordReceipt(nextReceiptIndex, `run:${latest.roomId}:${latest.workOrderId}:${generation.generationKey}`, {
+    nextReceiptIndex = recordReceipt(nextReceiptIndex, `run:${lockOwner.roomId}:${lockOwner.workOrderId}:${generation.generationKey}`, {
       kind: 'run_verdict_lock',
       evidenceId,
+      effectiveVerdict: entry.verdict,
+      escalatedByCircuitBreaker: Boolean(escalatedByCircuitBreaker),
+      nextAttempts: nextCumulative,
+      boundedPivotClaimed: Boolean(boundedPivot),
       at: nowIso,
     });
   }
@@ -1256,10 +1301,11 @@ async function syncContinuationRootFromHandleVerify(store, {
   rootPivot = null,
   nextAttempts = 0,
   unifiedNeedsL3Approval = false,
+  escalatedByCircuitBreaker = false,
   nowIso = new Date().toISOString(),
 }) {
   if (!root || sameOrder(root, latest) || missingReviewInputs) {
-    return buildSyncFromHandleVerifyPatch({
+    const blockedAsWork = buildSyncFromHandleVerifyPatch({
       latest,
       root: root || latest,
       room,
@@ -1276,17 +1322,52 @@ async function syncContinuationRootFromHandleVerify(store, {
       rootPivot,
       nextAttempts,
       unifiedNeedsL3Approval,
+      escalatedByCircuitBreaker,
       nowIso,
     });
+    return {
+      blockedAsWork,
+      authoritativeAttempts: nextAttempts,
+      authoritativePivot: rootPivot,
+      authoritativeVerdict: effectiveVerdict,
+      authoritativeBreaker: escalatedByCircuitBreaker,
+      alreadyCommitted: false,
+    };
   }
   const childGeneration = resolveWorkOrderGeneration(latest);
+  const childRunLockKey = childGeneration.verificationRunId
+    ? `run:${latest.roomId}:${latest.workOrderId}:${childGeneration.generationKey}`
+    : '';
+  const deterministicEvidenceId = normalizeSafeId(body.evidenceId || body.eventId || '')
+    || `cv_${sha256Hex(`${latest.roomId}:${latest.workOrderId}:${childGeneration.generationKey}:${rawVerdict}:${reviewedSha}`).slice(0, 16)}`;
+
   const rootMut = await store.mutateWorkOrder(root.roomId, root.workOrderId, (original) => {
     const rootIntegrity = verifyBlockedAsWorkIntegrity(original, original.roomId === latest.roomId ? room : null);
     if (!rootIntegrity.trusted) {
       return { abort: true, result: { untrusted: rootIntegrity } };
     }
-    const nextRootAttempts = Math.max(Number(original.verificationAttempts || 0), Number(nextAttempts || 0));
-    const effectiveRootPivot = normalizeBoundedPivot(rootPivot || original.boundedPivot);
+    const originalState = ensureBlockedAsWorkState(original, original, original.roomId === latest.roomId ? room : null);
+    // Idempotency guard: if this exact child run or evidenceId already committed to root (e.g. child CAS retry),
+    // return the already-committed root snapshot without double-counting!
+    const existingLock = (childRunLockKey && originalState.receiptIndex?.[childRunLockKey])
+      || originalState.receiptIndex?.[deterministicEvidenceId]
+      || null;
+    if (existingLock) {
+      return {
+        abort: true,
+        result: {
+          alreadyCommitted: true,
+          syncedRoot: originalState,
+          lockMeta: existingLock,
+        },
+      };
+    }
+
+    const baseRootAttempts = Math.max(Number(original.verificationAttempts || 0), Number(originalState.cumulativeRejections || 0));
+    const nextRootAttempts = reviewedRejection ? baseRootAttempts + 1 : baseRootAttempts;
+    const existingRootPivot = normalizeBoundedPivot(original.boundedPivot || originalState.boundedPivot);
+    const candidatePivot = normalizeBoundedPivot(rootPivot);
+    const effectiveRootPivot = existingRootPivot.count > 0 ? existingRootPivot : candidatePivot;
     const syncedRoot = buildSyncFromHandleVerifyPatch({
       latest: original,
       root: original,
@@ -1294,7 +1375,7 @@ async function syncContinuationRootFromHandleVerify(store, {
       rawVerdict,
       effectiveVerdict,
       evidence,
-      body,
+      body: { ...body, evidenceId: deterministicEvidenceId },
       actor,
       reviewedSha,
       missingReviewInputs: false,
@@ -1304,39 +1385,63 @@ async function syncContinuationRootFromHandleVerify(store, {
       rootPivot: effectiveRootPivot,
       nextAttempts: nextRootAttempts,
       unifiedNeedsL3Approval,
+      escalatedByCircuitBreaker,
       generationOverride: childGeneration,
+      sourceOrderRef: { roomId: latest.roomId, workOrderId: latest.workOrderId },
       nowIso,
     });
     return {
       patch: {
         verificationAttempts: nextRootAttempts,
         ...(effectiveRootPivot.count > 0 ? { boundedPivot: effectiveRootPivot } : {}),
+        ...(effectiveVerdict === 'escalated' ? { pendingHumanApproval: true, escalationTier: HUMAN_TIER } : {}),
         blockedAsWork: syncedRoot,
       },
-      result: { syncedRoot },
+      result: {
+        alreadyCommitted: false,
+        syncedRoot,
+        lockMeta: syncedRoot.receiptIndex?.[childRunLockKey] || syncedRoot.receiptIndex?.[deterministicEvidenceId] || null,
+      },
     };
   });
+
+  if (rootMut.result?.untrusted) {
+    return { untrusted: rootMut.result.untrusted };
+  }
   const syncedRoot = rootMut.result?.syncedRoot;
+  if (!syncedRoot) {
+    return { untrusted: { reasonCode: 'LINEAGE_ROOT_UNAVAILABLE', detail: 'Canonical root work order disappeared during sync.' } };
+  }
+  const lockMeta = rootMut.result?.lockMeta || null;
+  const authoritativeAttempts = syncedRoot.cumulativeRejections;
+  const authoritativePivot = syncedRoot.boundedPivot;
+  const authoritativeVerdict = rootMut.result?.alreadyCommitted && lockMeta?.effectiveVerdict
+    ? lockMeta.effectiveVerdict
+    : effectiveVerdict;
+  const authoritativeBreaker = rootMut.result?.alreadyCommitted && typeof lockMeta?.escalatedByCircuitBreaker === 'boolean'
+    ? lockMeta.escalatedByCircuitBreaker
+    : escalatedByCircuitBreaker;
+
   const childBase = buildSyncFromHandleVerifyPatch({
     latest,
     root: rootMut.workOrder || root,
     room,
     rawVerdict,
-    effectiveVerdict,
+    effectiveVerdict: authoritativeVerdict,
     evidence,
-    body,
+    body: { ...body, evidenceId: deterministicEvidenceId },
     actor,
     reviewedSha,
     missingReviewInputs: false,
     reviewedRejection,
     internalDesignReview,
-    boundedPivot,
-    rootPivot: syncedRoot?.boundedPivot || rootPivot,
-    nextAttempts: syncedRoot?.cumulativeRejections ?? nextAttempts,
+    boundedPivot: rootMut.result?.alreadyCommitted ? Boolean(lockMeta?.boundedPivotClaimed) : boundedPivot,
+    rootPivot: authoritativePivot,
+    nextAttempts: authoritativeAttempts,
     unifiedNeedsL3Approval,
+    escalatedByCircuitBreaker: authoritativeBreaker,
     nowIso,
   });
-  if (!syncedRoot) return childBase;
   const mirrored = {
     ...childBase,
     cumulativeRejections: syncedRoot.cumulativeRejections,
@@ -1349,7 +1454,14 @@ async function syncContinuationRootFromHandleVerify(store, {
     receiptIndex: structuredClone(syncedRoot.receiptIndex),
   };
   mirrored.ledgerDigest = computeBudgetLedgerDigest(mirrored);
-  return mirrored;
+  return {
+    blockedAsWork: mirrored,
+    authoritativeAttempts,
+    authoritativePivot,
+    authoritativeVerdict,
+    authoritativeBreaker,
+    alreadyCommitted: rootMut.result?.alreadyCommitted === true,
+  };
 }
 
 function buildReworkFailureTakeoverPatch({
@@ -1572,24 +1684,32 @@ async function claimBlockedWorkOrder({
       };
     }
 
-    // Never allow a bound host or non-L3 takeover to disarm an active unapproved L3 human boundary.
-    const activeUnapprovedL3 = Boolean(
-      (latest.pendingHumanApproval === true
-        || state.state === 'awaiting_human_decision'
-        || state.blockerType === 'l3_human_decision')
-      && !isL3ApprovalValid(latest, state, { requiredHeadSha: boundHeadSha, nowMs }),
-    );
-    if (activeUnapprovedL3 && !(requestedType === 'l3_human_decision' && !isPlainObject(internalConflict))) {
+    // Never allow a bound host or non-L3 takeover to disarm an active unapproved L3 / human boundary.
+    // A narrow scoped L3 approval (approvedActionKind !== '*') must NOT unlock /takeover to clear the gate.
+    const l3BoundaryActive = hasActiveHumanDecisionGate(latest, state, lineage.root);
+    const wildcardL3Approved = isL3ApprovalValid(latest, state, {
+      requiredHeadSha: boundHeadSha,
+      actionKind: '*',
+      requireWildcard: true,
+      nowMs,
+    });
+    if (l3BoundaryActive && !wildcardL3Approved && !(requestedType === 'l3_human_decision' && !isPlainObject(internalConflict))) {
       return {
         abort: true,
         result: {
           ok: false,
           status: 403,
           code: 'L3_APPROVAL_REQUIRED',
-          error: 'Active unapproved L3 human decision gate cannot be cleared or overridden by a non-L3 takeover.',
+          error: 'Active unapproved L3 / human decision boundary cannot be cleared or overridden by a non-L3 takeover.',
         },
       };
     }
+
+    const supersedeOpenEvidenceTask = (currentTask) => (
+      currentTask && currentTask.status === 'open'
+        ? { ...currentTask, status: 'superseded', supersededAt: nowIso }
+        : currentTask
+    );
 
     const parsedConflict = isPlainObject(internalConflict) ? {
       kind: normalizeText(internalConflict.kind || 'append_conflict', 64) || 'append_conflict',
@@ -1635,12 +1755,12 @@ async function claimBlockedWorkOrder({
     } else if (requestedType === 'l3_human_decision') {
       const l3Check = detectGenuineL3Boundary({
         workOrder: latest,
+        rootOrder: lineage.root,
         blockerCategory,
         checkedControlPlanes,
         whyNotSelfHealable,
         internalConflict: parsedConflict,
         internalDesignReview: readInternalDesignReview(reason),
-        riskTier,
       });
       if (!l3Check.isL3) {
         return {
@@ -1808,6 +1928,7 @@ async function claimBlockedWorkOrder({
         owner: normalizedOwner,
         deadlineAt: alreadyActiveTakeover ? state.deadlineAt : effectiveDeadlineAt,
         nextCheckAt: effectiveNextCheckAt,
+        readonlyEvidenceTask: supersedeOpenEvidenceTask(state.readonlyEvidenceTask),
         dependencies: normalizeDependencies([
           ...dependencies,
           { kind: 'internal_lock', ref: conflictInfo.conflictKey, status: 'pending', detail: conflictInfo.detail },
@@ -1893,6 +2014,7 @@ async function claimBlockedWorkOrder({
         owner: normalizedOwner,
         deadlineAt: effectiveDeadlineAt,
         nextCheckAt: effectiveNextCheckAt,
+        readonlyEvidenceTask: supersedeOpenEvidenceTask(state.readonlyEvidenceTask),
         dependencies: normalizeDependencies([
           ...dependencies,
           {
@@ -1989,6 +2111,7 @@ async function claimBlockedWorkOrder({
       owner: normalizedOwner,
       deadlineAt: effectiveDeadlineAt,
       nextCheckAt: effectiveNextCheckAt,
+      readonlyEvidenceTask: supersedeOpenEvidenceTask(state.readonlyEvidenceTask),
       dependencies: normalizeDependencies(dependencies),
       authorizationScope: baseScope,
       unblockAction: {
@@ -2106,12 +2229,19 @@ async function completeReadonlyEvidenceTask({
       return { abort: true, result: { ok: false, status: 409, code: 'WORK_ORDER_INACTIVE', error: 'Work order became inactive.' } };
     }
     const state = ensureBlockedAsWorkState(latest, lineage.root, room);
+    if (hasActiveHumanDecisionGate(latest, state, lineage.root)
+      && !isL3ApprovalValid(latest, state, { requiredHeadSha: resolveWorkOrderHeadSha(latest), actionKind: 'readonly_evidence_collected', nowMs })) {
+      return { abort: true, result: { ok: false, status: 403, code: 'L3_APPROVAL_REQUIRED', error: 'Active L3 human decision gate cannot be overwritten by a read-only evidence task.' } };
+    }
     const task = state.readonlyEvidenceTask;
     if (!task || task.taskId !== taskId) {
       return { abort: true, result: { ok: false, status: 404, code: 'EVIDENCE_TASK_NOT_FOUND', error: 'Matching read-only evidence task not found.' } };
     }
     if (task.status === 'completed') {
       return { abort: true, result: { ok: true, status: 200, deduplicated: true, blockedAsWork: state, readonlyEvidenceTask: task } };
+    }
+    if (task.status === 'superseded' || state.state !== 'awaiting_readonly_evidence' || state.blockerType !== 'missing_evidence') {
+      return { abort: true, result: { ok: false, status: 409, code: 'EVIDENCE_TASK_SUPERSEDED', error: 'Read-only evidence task was superseded by a newer blocker state.' } };
     }
     if (Date.parse(task.deadlineAt) <= nowMs) {
       const expiredTask = { ...task, status: 'expired', expiredAt: nowIso };
@@ -2513,12 +2643,12 @@ async function recordCriticVerdictToLedger({
   if (rawVerdict === 'escalated') {
     const l3Check = detectGenuineL3Boundary({
       workOrder: existing,
+      rootOrder: lineage.root,
       blockerCategory: body.blockerCategory,
       checkedControlPlanes: body.checkedControlPlanes,
       whyNotSelfHealable: body.whyNotSelfHealable,
       internalConflict: body.internalConflict,
       internalDesignReview,
-      riskTier: body.riskTier,
     });
     if (!l3Check.isL3) {
       return persistRejectedAudit(409, 'L3_BOUNDARY_NOT_MET', `Cannot escalate Critic verdict to human decision: ${l3Check.reason}`);
@@ -2817,9 +2947,10 @@ async function recordCriticVerdictToLedger({
     });
 
     const isSameOrder = rootLatest.roomId === roomId && rootLatest.workOrderId === workOrderId;
+    const propagateEscalationToRoot = !isSameOrder && effectiveVerdict === 'escalated';
     const nextState = {
       ...rootState,
-      ...(isSameOrder ? {
+      ...((isSameOrder || propagateEscalationToRoot) ? {
         state: effectiveVerdict === 'verified'
           ? 'resolved'
           : effectiveVerdict === 'escalated'
@@ -2833,7 +2964,17 @@ async function recordCriticVerdictToLedger({
         owner: effectiveVerdict === 'escalated' ? l3Owner : owner,
         deadlineAt: effectiveVerdict === 'verified' ? '' : deadlineAt,
         nextCheckAt: effectiveVerdict === 'verified' ? '' : nextCheckAt,
-        unblockAction: pivotDecision?.nextAction || rootState.unblockAction,
+        unblockAction: effectiveVerdict === 'escalated'
+          ? {
+            kind: 'await_explicit_l3_approval',
+            readonly: true,
+            requiresL3Approval: true,
+            summary: 'Await explicit Owner L3 approval before executing restricted action.',
+            maxAttempts: 1,
+            attempts: 0,
+            status: 'pending_approval',
+          }
+          : (pivotDecision?.nextAction || rootState.unblockAction),
       } : {}),
       goalBinding: {
         ...rootState.goalBinding,
@@ -2877,6 +3018,12 @@ async function recordCriticVerdictToLedger({
       verificationAttempts: nextRejections,
       boundedPivot: nextPivot,
       blockedAsWork: nextState,
+      ...(propagateEscalationToRoot ? {
+        escalationTier: HUMAN_TIER,
+        pendingHumanApproval: true,
+        verificationAlertPending: true,
+        ...(validatedEscalation ? { escalationMeta: validatedEscalation } : {}),
+      } : {}),
       ...(isSameOrder ? {
         verificationStatus: effectiveVerdict,
         verifiedAt: nowIso,
@@ -3012,6 +3159,12 @@ async function recordCriticVerdictToLedger({
           verificationStatus: effectiveVerdict,
           verifiedAt: nowIso,
           verificationEvidence: evidenceText.slice(0, 600),
+          ...(effectiveVerdict === 'escalated' ? {
+            escalationTier: HUMAN_TIER,
+            pendingHumanApproval: true,
+            verificationAlertPending: true,
+            ...(validatedEscalation ? { escalationMeta: validatedEscalation } : {}),
+          } : {}),
           blockedAsWork: nextChildState,
           ...(alreadySynced ? {} : {
             verificationHistory: appendBounded(childLatest.verificationHistory, {
@@ -3150,13 +3303,11 @@ async function executeBlockedCompensation({
 
     // Strict L3 & execution-scope gate BEFORE executing any side effect.
     // kind === 'l3_approved_action_executed' ALWAYS requires explicit valid Owner L3 approval.
+    // Active L3 boundaries on EITHER latest OR canonical lineage.root are enforced identically.
     const needsL3 = Boolean(
       requiresL3Approval
       || normalizedKind === 'l3_approved_action_executed'
-      || state.blockerType === 'l3_human_decision'
-      || state.state === 'awaiting_human_decision'
-      || state.unblockAction?.requiresL3Approval === true
-      || latest.pendingHumanApproval === true,
+      || hasActiveL3Boundary(latest, state, lineage.root),
     );
     const l3ApprovedNow = needsL3
       ? isL3ApprovalValid(latest, state, { requiredHeadSha: boundHeadSha, actionKind: normalizedKind, nowMs })
@@ -3200,7 +3351,12 @@ async function executeBlockedCompensation({
         },
       };
     }
-    const isReadonlyScope = state.authorizationScope?.readonlyOnly === true || baseMode === 'readonly';
+    const isReadonlyScope = Boolean(
+      state.authorizationScope?.readonlyOnly === true
+      || baseMode === 'readonly'
+      || state.state === 'awaiting_readonly_evidence'
+      || state.blockerType === 'missing_evidence',
+    );
     const isReadonlyKind = READONLY_COMPENSATION_KINDS.has(normalizedKind);
     if (isReadonlyScope && !l3ApprovedNow) {
       if ((actionExecutionMode && actionExecutionMode !== 'readonly') || !isReadonlyKind) {
@@ -3440,12 +3596,15 @@ async function recordExplicitL3Approval({
       }, MAX_HISTORY_ENTRIES),
     };
     nextState.ledgerDigest = computeBudgetLedgerDigest(nextState);
+    const isWildcardApproval = approval.approvedActionKind === '*';
     return {
       patch: {
         blockedAsWork: nextState,
-        humanApprovedAt: nowIso,
-        ...(boundSha ? { approvedHeadSha: boundSha } : {}),
-        pendingHumanApproval: false,
+        ...(isWildcardApproval ? {
+          humanApprovedAt: nowIso,
+          ...(boundSha ? { approvedHeadSha: boundSha } : {}),
+          pendingHumanApproval: false,
+        } : {}),
       },
       result: { ok: true, status: 200, approval, blockedAsWork: nextState },
     };
@@ -3517,8 +3676,20 @@ async function inheritBlockedAsWorkContinuation({
       error: `Target work order ledger is untrusted (${targetIntegrity.reasonCode}).`,
     };
   }
-  if ((targetOrder.continuationOf && !sameOrder(targetOrder.continuationOf, sourceOrder))
-    || (targetOrder.pivotRoot && !sameOrder(targetOrder.pivotRoot, lineage.rootRef))) {
+  const hasConflictingTargetLineage = (candidate) => {
+    if (candidate.continuationOf && !sameOrder(candidate.continuationOf, sourceOrder)) return true;
+    if (candidate.pivotRoot && !sameOrder(candidate.pivotRoot, lineage.rootRef)) {
+      // Production createWorkOrder initializes standalone orders with self-pointing pivotRoot.
+      const isFreshStandaloneSelfRoot = sameOrder(candidate.pivotRoot, candidate)
+        && !candidate.continuationOf
+        && Number(candidate.verificationAttempts || 0) === 0
+        && !Number(candidate.boundedPivot?.count || 0)
+        && !(Array.isArray(candidate.blockedAsWork?.criticLedger) && candidate.blockedAsWork.criticLedger.length > 0);
+      if (!isFreshStandaloneSelfRoot) return true;
+    }
+    return false;
+  };
+  if (hasConflictingTargetLineage(targetOrder)) {
     return {
       ok: false,
       status: 409,
@@ -3603,6 +3774,16 @@ async function inheritBlockedAsWorkContinuation({
     const existingTargetState = isPlainObject(latest.blockedAsWork) ? latest.blockedAsWork : null;
     if (existingTargetState?.receiptIndex?.[safeIdemKey]) {
       return { abort: true, result: { ok: true, status: 200, deduplicated: true, blockedAsWork: existingTargetState } };
+    }
+    if (latest.stoppedAt || latest.status === 'stopped' || latest.supersededBy) {
+      return { abort: true, result: { ok: false, status: 409, code: 'TARGET_WORK_ORDER_INACTIVE', error: 'Target work order became stopped or superseded.' } };
+    }
+    const liveIntegrity = verifyBlockedAsWorkIntegrity(latest, targetRoom);
+    if (!liveIntegrity.trusted) {
+      return { abort: true, result: { ok: false, status: 409, code: 'UNTRUSTED_LEDGER', error: `Target work order ledger is untrusted (${liveIntegrity.reasonCode}).` } };
+    }
+    if (hasConflictingTargetLineage(latest)) {
+      return { abort: true, result: { ok: false, status: 409, code: 'CONTINUATION_CONFLICTING_LINEAGE', error: 'Target work order concurrently joined a different lineage.' } };
     }
     const inheritedState = {
       schemaVersion: BLOCKED_AS_WORK_SCHEMA_VERSION,
@@ -3885,7 +4066,6 @@ async function handleBlockedTakeover(req, { store, env = process.env, now = Date
     whyNotSelfHealable: body.whyNotSelfHealable,
     missingArtifacts: body.missingArtifacts,
     internalConflict: body.internalConflict,
-    riskTier: body.riskTier,
     hostId: auth.source === 'host_token' ? auth.hostId : body.hostId,
     adapterType: body.adapterType,
     idempotencyKey: body.idempotencyKey,
@@ -4132,6 +4312,7 @@ module.exports = {
   ensureBlockedAsWorkState,
   verifyBlockedAsWorkIntegrity,
   resolveTrustedBudgetLineage,
+  resolveWorkOrderGeneration,
   buildUntrustedLedgerHoldPatch,
   enterUntrustedLedgerHold,
   buildSyncFromHandleVerifyPatch,

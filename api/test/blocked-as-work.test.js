@@ -2123,4 +2123,291 @@ test('Red->Green #8: Critic hardening — L3 disarm block, 3rd rejection pivot b
   assert.equal(vsH8.sessionId.startsWith('vs_'), true);
 });
 
+// ---------------------------------------------------------------------------
+// Test 9: Second-Round Critic Concurrency, Scoped L3, Self-Root Handoff &
+// Missing-Evidence Scope Hardening Regression Matrix
+// ---------------------------------------------------------------------------
+
+test('Red->Green #9: CAS retry idempotency, concurrent continuation sync integrity, scoped L3 / humanDecisionPatch / L3 root compensation guards, untrusted riskTier rejection, child escalation persistence, self-root handoff & missing-evidence readonly lock', async () => {
+  const env = makeEnv();
+  const store = new MemoryStore();
+  let nowMs = BASE_MS;
+  const now = () => nowMs;
+  const { humanDecisionPatch, hasHumanBoundary } = require('../src/lib/humanBoundaryGate');
+  const { createSuperMasterVerificationHandlers } = require('../src/lib/superMasterVerificationHandlers');
+
+  // 9a. Scoped L3 approval ('readonly_audit_check') CANNOT be disarmed by /takeover to run 'rework_dispatched'!
+  await seedFixture(store, env, { roomId: 'room-s9a', workOrderId: 'wo-s9a', nowMs });
+  await handleBlockedTakeover(makeReq('room-s9a', 'wo-s9a', {
+    headers: ownerHeaders(env),
+    body: {
+      blockerType: 'l3_human_decision',
+      blockerCategory: 'new_secret_or_credential',
+      checkedControlPlanes: ['work-order-ledger'],
+      whyNotSelfHealable: 'Requires Owner to provision a production signing secret.',
+    },
+  }), { store, env, now });
+  const scopedApp = await handleRecordL3Approval(makeReq('room-s9a', 'wo-s9a', {
+    headers: ownerHeaders(env),
+    body: { approvedHeadSha: SHA_1, approvedActionKind: 'readonly_audit_check' },
+  }), { store, env, now });
+  assert.equal(scopedApp.status, 200);
+  // Narrow approval must NOT unlock /takeover to clear the L3 gate!
+  const disarmAfterScoped = await handleBlockedTakeover(makeReq('room-s9a', 'wo-s9a', {
+    headers: hostHeaders('dsh-host', env),
+    body: { blockerType: 'ordinary_blocked', reason: 'Try clearing L3 after narrow approval', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(disarmAfterScoped.status, 403);
+  assert.equal(disarmAfterScoped.jsonBody.code, 'L3_APPROVAL_REQUIRED');
+  // Unapproved write kind stays blocked, while the explicitly approved kind succeeds!
+  const reworkBlocked = await handleExecuteCompensation(makeReq('room-s9a', 'wo-s9a', {
+    headers: hostHeaders('dsh-host', env),
+    body: { kind: 'rework_dispatched', idempotencyKey: 's9a-rework', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(reworkBlocked.status, 403);
+  assert.equal(reworkBlocked.jsonBody.code, 'L3_APPROVAL_REQUIRED');
+  const auditAllowed = await handleExecuteCompensation(makeReq('room-s9a', 'wo-s9a', {
+    headers: hostHeaders('dsh-host', env),
+    body: { kind: 'readonly_audit_check', idempotencyKey: 's9a-audit', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(auditAllowed.status, 200);
+  assert.equal(auditAllowed.jsonBody.executed, true);
+
+  // 9b. Active humanDecisionPatch (escalationTier='needs_human_decision' without pendingHumanApproval) CANNOT be disarmed by internal_conflict!
+  await seedFixture(store, env, { roomId: 'room-s9b', workOrderId: 'wo-s9b', nowMs });
+  await store.mutateWorkOrder('room-s9b', 'wo-s9b', () => ({
+    patch: humanDecisionPatch({ blockerCategory: 'cost_or_cloud_resource', checkedControlPlanes: ['azure'], whyNotSelfHealable: 'Needs new paid resource.' }),
+  }));
+  const disarmHdp = await handleBlockedTakeover(makeReq('room-s9b', 'wo-s9b', {
+    headers: hostHeaders('dsh-host', env),
+    body: { blockerType: 'internal_conflict', internalConflict: { kind: 'append_conflict', recoverable: true }, adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(disarmHdp.status, 403);
+  assert.equal(disarmHdp.jsonBody.code, 'L3_APPROVAL_REQUIRED');
+  assert.equal(hasHumanBoundary(await store.getWorkOrder('room-s9b', 'wo-s9b')), true);
+
+  // 9c. Stale open readonlyEvidenceTask superseded by l3_human_decision CANNOT overwrite awaiting_human_decision!
+  await seedFixture(store, env, { roomId: 'room-s9c', workOrderId: 'wo-s9c', nowMs });
+  const openEv = await claimBlockedWorkOrder({
+    store, roomId: 'room-s9c', workOrderId: 'wo-s9c', blockerType: 'missing_evidence', missingArtifacts: ['diff'], nowMs,
+  });
+  await handleBlockedTakeover(makeReq('room-s9c', 'wo-s9c', {
+    headers: ownerHeaders(env),
+    body: {
+      blockerType: 'l3_human_decision',
+      blockerCategory: 'new_secret_or_credential',
+      checkedControlPlanes: ['host'],
+      whyNotSelfHealable: 'Needs explicit Owner secret provisioning.',
+    },
+  }), { store, env, now });
+  const staleComplete = await completeReadonlyEvidenceTask({
+    store, roomId: 'room-s9c', workOrderId: 'wo-s9c', taskId: openEv.readonlyEvidenceTask.taskId,
+    evidenceRefs: EVIDENCE_REFS_1, nowMs,
+  });
+  assert.equal(staleComplete.ok, false);
+  assert.equal(staleComplete.status, 403);
+  assert.equal((await store.getWorkOrder('room-s9c', 'wo-s9c')).blockedAsWork.state, 'awaiting_human_decision');
+
+  // 9d. Caller-supplied body.riskTier='L3' on an L2 order MUST NOT bypass evaluateHumanBoundaryGate!
+  await seedFixture(store, env, { roomId: 'room-s9d', workOrderId: 'wo-s9d', riskTier: 'L2', pendingHumanApproval: false, nowMs });
+  const spoofRisk = await handleBlockedTakeover(makeReq('room-s9d', 'wo-s9d', {
+    headers: hostHeaders('dsh-host', env),
+    body: { blockerType: 'l3_human_decision', blockerCategory: 'l3_human_approval', riskTier: 'L3', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(spoofRisk.status, 409);
+  assert.equal(spoofRisk.jsonBody.code, 'L3_BOUNDARY_NOT_MET');
+
+  // 9e. Continuation child of L3 root (created directly without /handoff) CANNOT bypass executeBlockedCompensation!
+  await seedFixture(store, env, { roomId: 'room-s9e', workOrderId: 'wo-s9e-root', riskTier: 'L3', pendingHumanApproval: true, nowMs });
+  await store.createWorkOrder('room-s9e', {
+    workOrderId: 'wo-s9e-child', roomId: 'room-s9e', title: 'Direct L2 child of L3 root',
+    acceptanceCriteria: [...CRITERIA], status: 'blocked', headSha: SHA_1, riskTier: 'L2',
+    continuationOf: { roomId: 'room-s9e', workOrderId: 'wo-s9e-root' },
+    pivotRoot: { roomId: 'room-s9e', workOrderId: 'wo-s9e-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'blocked' } },
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const l3RootCompBlock = await handleExecuteCompensation(makeReq('room-s9e', 'wo-s9e-child', {
+    headers: hostHeaders('dsh-host', env),
+    body: { kind: 'rework_dispatched', idempotencyKey: 's9e-sneak', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(l3RootCompBlock.status, 403);
+  assert.equal(l3RootCompBlock.jsonBody.code, 'L3_APPROVAL_REQUIRED');
+
+  // 9f. Genuine verdict:'escalated' on continuation child persists escalationTier/pendingHumanApproval on child AND propagates to root!
+  await seedFixture(store, env, { roomId: 'room-s9f', workOrderId: 'wo-s9f-root', status: 'completed', nowMs });
+  await store.createWorkOrder('room-s9f', {
+    workOrderId: 'wo-s9f-child', roomId: 'room-s9f', title: 'Escalating child',
+    acceptanceCriteria: [...CRITERIA], status: 'completed', headSha: SHA_1,
+    continuationOf: { roomId: 'room-s9f', workOrderId: 'wo-s9f-root' },
+    pivotRoot: { roomId: 'room-s9f', workOrderId: 'wo-s9f-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-s9f',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const vsS9f = await store.createSession({
+    sessionId: 'vs_s9f', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-s9f', targetWorkOrderId: 'wo-s9f-child', verificationRunId: 'vrun-s9f',
+  });
+  const childEsc = await handleRecordCriticVerdict(makeReq('room-s9f', 'wo-s9f-child', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-s9f-esc', verdict: 'escalated', reviewedSha: SHA_1, criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-s9f' },
+      evidenceRefs: EVIDENCE_REFS_1, evidence: 'Requires new paid Azure Redis cluster.',
+      blockerCategory: 'cost_or_cloud_resource', checkedControlPlanes: ['azure-portal'],
+      whyNotSelfHealable: 'Requires provisioning a new paid cloud resource outside existing budget.',
+      verifierSessionId: vsS9f.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(childEsc.status, 200);
+  const escChild = await store.getWorkOrder('room-s9f', 'wo-s9f-child');
+  const escRoot = await store.getWorkOrder('room-s9f', 'wo-s9f-root');
+  assert.equal(hasHumanBoundary(escChild), true);
+  assert.equal(escChild.pendingHumanApproval, true);
+  assert.equal(escChild.escalationTier, 'needs_human_decision');
+  assert.equal(escRoot.pendingHumanApproval, true);
+  assert.equal(escRoot.blockedAsWork.state, 'awaiting_human_decision');
+
+  // 9g. Production standalone target work order with self-pointing pivotRoot succeeds in /handoff!
+  await seedFixture(store, env, { roomId: 'room-s9g', workOrderId: 'wo-s9g-src', nowMs });
+  await store.createWorkOrder('room-s9g', {
+    workOrderId: 'wo-s9g-tgt', roomId: 'room-s9g', title: 'Production standalone target',
+    acceptanceCriteria: [...CRITERIA], status: 'blocked', headSha: SHA_1,
+    pivotRoot: { roomId: 'room-s9g', workOrderId: 'wo-s9g-tgt' }, // matches sessions.js:5584!
+    targetHostIds: ['copilot-host'], nodes: { 'copilot-host': { hostId: 'copilot-host', workspaceId: 'ws-main', status: 'blocked' } },
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO }, nodes: { 'copilot-host': { workspaceId: 'ws-main' } } },
+  });
+  const selfRootHandoff = await handleHandoffContinuation(makeReq('room-s9g', 'wo-s9g-src', {
+    headers: ownerHeaders(env), body: { targetWorkOrderId: 'wo-s9g-tgt', targetHostId: 'copilot-host' },
+  }), { store, env, now });
+  assert.equal(selfRootHandoff.status, 200, 'Standalone work order with self-pointing pivotRoot must succeed in /handoff');
+
+  // 9h. handleVerifyWorkOrder: (i) missing-evidence narrows authorizationScope to readonlyOnly blocking rework_dispatched;
+  // (ii) child CAS retry does NOT double-count; (iii) concurrent sibling continuation preserves ledger integrity & writes child run_verdict_lock key!
+  const { verifierSession: vsS9hRoot } = await seedFixture(store, env, {
+    roomId: 'room-s9h', workOrderId: 'wo-s9h-root', status: 'completed', verificationStatus: 'verifying',
+    verificationRunId: 'vrun-s9h-root', verifierHostId: 'dsh-host', nowMs,
+  });
+  await store.createWorkOrder('room-s9h', {
+    workOrderId: 'wo-s9h-c1', roomId: 'room-s9h', title: 'Child 1',
+    acceptanceCriteria: [...CRITERIA], status: 'completed', headSha: SHA_1,
+    continuationOf: { roomId: 'room-s9h', workOrderId: 'wo-s9h-root' },
+    pivotRoot: { roomId: 'room-s9h', workOrderId: 'wo-s9h-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-s9h-c1',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  await store.createWorkOrder('room-s9h', {
+    workOrderId: 'wo-s9h-c2', roomId: 'room-s9h', title: 'Child 2',
+    acceptanceCriteria: [...CRITERIA], status: 'completed', headSha: SHA_1,
+    continuationOf: { roomId: 'room-s9h', workOrderId: 'wo-s9h-root' },
+    pivotRoot: { roomId: 'room-s9h', workOrderId: 'wo-s9h-root' },
+    targetHostIds: ['copilot-host'], nodes: { 'copilot-host': { hostId: 'copilot-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-s9h-c2',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'copilot-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const vsC1 = await store.createSession({
+    sessionId: 'vs_s9h_c1', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-s9h', targetWorkOrderId: 'wo-s9h-c1', verificationRunId: 'vrun-s9h-c1',
+  });
+  const vsC2 = await store.createSession({
+    sessionId: 'vs_s9h_c2', hostId: 'copilot-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-s9h', targetWorkOrderId: 'wo-s9h-c2', verificationRunId: 'vrun-s9h-c2',
+  });
+
+  // Force a benign CAS conflict on wo-s9h-c1 after root commits once to verify zero double-counting on child retry!
+  let injectedRetry = false;
+  const origMutate = store.mutateWorkOrder.bind(store);
+  store.mutateWorkOrder = async (rid, wid, mutator, opts) => origMutate(rid, wid, async (snap) => {
+    const out = await mutator(snap);
+    if (!injectedRetry && rid === 'room-s9h' && wid === 'wo-s9h-c1' && out?.patch?.blockedAsWork) {
+      injectedRetry = true;
+      // Bump version of wo-s9h-c1 externally so MemoryStore retries the child mutator once!
+      await origMutate(rid, wid, () => ({ patch: { lastProgressAt: new Date(nowMs).toISOString() } }));
+    }
+    return out;
+  }, opts);
+
+  let activeVs = vsS9hRoot;
+  const s9hHandlers = createSuperMasterVerificationHandlers({
+    getStore: () => store,
+    sendToGroup: async () => ({ sent: true }),
+    sendToUser: async () => ({ sent: true }),
+    loadNodeAndHostMaps: async (s) => ({
+      hostMap: new Map((await s.listHosts()).map((h) => [h.hostId, h])),
+      nodeMap: new Map((await s.listAgentNodes()).map((n) => [n.agentId, n])),
+    }),
+    mergeAgentWithHeartbeat: (node, host) => ({ ...node, ...host }),
+    isWorkOrderOwnerSession: (s) => Boolean(s?.isSuperMaster || s?.kind === 'room'),
+    authenticateWorkOrderActor: async () => ({
+      ok: true, actorType: 'host', hostId: activeVs.hostId,
+      member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+      verifierSession: activeVs, delegatedBySuperMaster: true,
+    }),
+    buildParticipantInfos: () => [],
+    canMemberDispatchHost: () => ({ allowed: true }),
+    resolveWorkOrderNodeWorkspace: () => ({ ready: true }),
+    dispatchAutomaticWorkOrder: async () => ({ status: 201 }),
+    dispatchTurnStartReliably: async () => ({ sent: true }),
+    appendWorkOrder: async () => ({ status: 201, jsonBody: { ok: true } }),
+  });
+
+  // (i) Missing inputs through handleVerifyWorkOrder must narrow authorizationScope so rework_dispatched fails closed!
+  const s9hMissing = await s9hHandlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-s9h', workOrderId: 'wo-s9h-root' },
+    headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: '[CRITIC_MISSING_REQUIRED_INPUTS] Need exact-head diff.' }),
+  });
+  assert.equal(s9hMissing.status, 200);
+  const compDuringMissing = await handleExecuteCompensation(makeReq('room-s9h', 'wo-s9h-root', {
+    headers: hostHeaders('dsh-host', env),
+    body: { kind: 'rework_dispatched', idempotencyKey: 's9h-missing-write', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(compDuringMissing.status, 403);
+  assert.equal(compDuringMissing.jsonBody.code, 'READONLY_SCOPE_REQUIRED');
+
+  // (ii) Child CAS retry during handleVerifyWorkOrder must NOT double-count or trip circuit breaker!
+  activeVs = vsC1;
+  const c1Res = await s9hHandlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-s9h', workOrderId: 'wo-s9h-c1' },
+    headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: VALID_DESIGN_EVIDENCE, evidenceId: 'ev-s9h-c1', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(injectedRetry, true, 'CAS retry must have been triggered');
+  assert.equal(c1Res.status, 200);
+  assert.equal(c1Res.jsonBody.verificationAttempts, 1, 'CAS retry must not double-count rejection #1');
+  assert.equal(c1Res.jsonBody.escalatedByCircuitBreaker, false);
+  const rootAfterC1 = await store.getWorkOrder('room-s9h', 'wo-s9h-root');
+  assert.equal(rootAfterC1.verificationAttempts, 1);
+  assert.equal(rootAfterC1.blockedAsWork.criticLedger.length, 1);
+  assert.ok(rootAfterC1.blockedAsWork.receiptIndex['run:room-s9h:wo-s9h-c1:g:1:0:vrun-s9h-c1'], 'Root must record child run_verdict_lock key');
+
+  // (iii) Sibling continuation wo-s9h-c2 rejection via recordCriticVerdictToLedger advances cleanly to 2 and preserves integrity on root + both children!
+  store.mutateWorkOrder = origMutate;
+  const c2Res = await handleRecordCriticVerdict(makeReq('room-s9h', 'wo-s9h-c2', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-s9h-c2', verdict: 'rejected', designId: DESIGN_A, reviewedSha: SHA_1,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-s9h-c2' },
+      evidenceRefs: EVIDENCE_REFS_1, evidence: VALID_DESIGN_EVIDENCE, verifierSessionId: vsC2.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(c2Res.status, 200);
+  assert.equal(c2Res.jsonBody.verificationAttempts, 2);
+  assert.equal(c2Res.jsonBody.boundedPivotClaimed, true);
+  assert.equal(verifyBlockedAsWorkIntegrity(await store.getWorkOrder('room-s9h', 'wo-s9h-root')).trusted, true);
+  assert.equal(verifyBlockedAsWorkIntegrity(await store.getWorkOrder('room-s9h', 'wo-s9h-c2')).trusted, true);
+});
+
+
 
