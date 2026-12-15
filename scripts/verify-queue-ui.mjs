@@ -407,6 +407,34 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(!q('#queue-banner [role="alert"]'), 'a new pause must not inherit an old recovery error');
       check(!q('[data-queue-recover="resume_interrupted"]') && q('[data-queue-recover="skip_and_continue"]'),
         'a missing execution-only snapshot requires resubmission, not blind continuation');
+      state.messages = [
+        { messageId: 'm-old-paused', turnId: 'old-paused', role: 'system', status: 'failed', content: 'Historical paused notice',
+          recoveryMeta: { interruptedTurnId: 'old-paused', reason: 'native_context', canResume: true, paused: true } },
+        { messageId: 'm-active-paused', turnId: 'active-paused', role: 'system', status: 'failed', content: 'Current paused notice',
+          recoveryMeta: { interruptedTurnId: 'active-paused', reason: 'native_context', canResume: true, paused: true } },
+        { messageId: 'm-unpaused-fail', turnId: 'unpaused-fail', role: 'system', status: 'failed', content: 'Empty-queue failure',
+          recoveryMeta: { interruptedTurnId: 'unpaused-fail', reason: 'mid_turn', canResume: true, paused: false } },
+      ];
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: {
+        ...serverSnapshot(), queuePaused: { interruptedTurnId: 'active-paused', reason: 'native_context' }, recoveredTurnIds: [],
+      } });
+      check(document.querySelectorAll('#messages [data-queue-recover="resume_interrupted"]').length === 1
+        && document.querySelectorAll('#messages [data-queue-recover="skip_and_continue"]').length === 1,
+        'only the currently paused failure renders transcript recovery buttons');
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: {
+        ...serverSnapshot(), queuePaused: null, recoveredTurnIds: ['active-paused'],
+      } });
+      check(document.querySelectorAll('#messages [data-queue-recover="skip_and_continue"]').length === 0
+        && document.querySelectorAll('#messages [data-queue-recover="resume_interrupted"]').length === 1
+        && q('#messages').textContent.includes('Historical paused notice')
+        && q('#messages').textContent.includes('Current paused notice'),
+        'clearing pause hides stale paused buttons while keeping notice text and unrecovered empty-queue resume');
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: {
+        ...serverSnapshot(), queuePaused: null, recoveredTurnIds: ['active-paused', 'unpaused-fail'],
+      } });
+      check(document.querySelectorAll('#messages [data-queue-recover]').length === 0,
+        'recovered empty-queue failures also hide their resume button');
+      state.messages = [];
       handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
       state.sessions[0].dshSessionId = 'desktop';
       state.hosts[0].workspaceTree = [{ sessions: [{ sessionId: 'desktop' }] }];

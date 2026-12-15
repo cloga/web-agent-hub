@@ -253,7 +253,8 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
   assert.equal(f.sent.length, 0);
 
   // resume_interrupted prepends anti-duplicate-side-effect prefix and dispatches immediately
-  await f.service.recover('s2', f.member, { action: 'resume_interrupted' });
+  const resumeSnapshot = await f.service.recover('s2', f.member, { action: 'resume_interrupted' });
+  assert.ok(resumeSnapshot.recoveredTurnIds.includes('t_mid'));
   assert.equal(f.sent.length, 1);
   assert.ok(f.sent[0].envelope.payload.prompt.startsWith(RESUME_INTERRUPTED_PREFIX));
   assert.ok(f.sent[0].envelope.payload.prompt.includes('deploy release v2'));
