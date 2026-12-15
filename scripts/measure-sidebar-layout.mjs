@@ -172,6 +172,25 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
       document.getElementById('app-view').classList.remove('hidden');
       document.querySelector('.sidebar').classList.add('open');
     })()`);
+    const topLevelIcons = await evaluate(`(() => {
+      const icons = [...document.querySelectorAll('.sm-entry-icon, .sidebar-section-icon')];
+      const superMaster = document.querySelector('.sm-entry-icon');
+      return {
+        shapes: icons.map((icon) => [...icon.children].map((part) => [
+          part.localName,
+          ...[...part.attributes].filter(({ name }) => !/^(?:fill|stroke)/.test(name))
+            .map(({ name, value }) => name + '=' + value).sort(),
+        ])),
+        hasLegacyStar: Boolean(superMaster?.querySelector('polygon')),
+        superMasterStroke: superMaster?.getAttribute('stroke-width'),
+      };
+    })()`);
+    assert.equal(topLevelIcons.hasLegacyStar, false, 'Super Master must not reuse the five-point star.');
+    assert.equal(topLevelIcons.superMasterStroke, '2', 'Keep the Super Master icon legible at 15px.');
+    assert.equal(topLevelIcons.shapes.length, 5, 'All five top-level sidebar icons must render.');
+    assert.ok(topLevelIcons.shapes.every((shape) => shape.length), 'Top-level sidebar icons must have visible geometry.');
+    assert.equal(new Set(topLevelIcons.shapes.map((shape) => JSON.stringify(shape))).size, 5,
+      'Super Master, Favorites, Machines, Group Chat, and Agent 游戏房 must use distinct icon geometry.');
     const results = [];
     let touchEnabled = false;
     for (const [viewport, sidebar, touch] of [[1280, 260, false], [1280, 280, false], [1280, 288, false], [360, 280, true], [390, 280, true]]) {

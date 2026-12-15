@@ -20,6 +20,8 @@ CDP commands and parameter names are checked against the running browser's
 
 - Preserve the four top-level icon/text axes; first child guide center is
   `8 + 15/2 = 15.5px`, hence a 15px margin plus half its 1px border.
+- 2026-12-15: Verify five distinct top-level icon shapes. Super Master uses
+  sparkles so the five-point star remains exclusive to Favorites.
 - Compact inner guides to 9px margin plus 4/5px padding; move nested disclosures
   after labels, omit empty disclosure placeholders.
 - At 280px/default 288px desktop sidebar and 360/390px mobile viewports,

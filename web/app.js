@@ -5091,20 +5091,9 @@
     smEntryBtn.className = 'sm-entry-btn';
     smEntryBtn.title = '打开 Super Master 总助手（唯一全局入口，后台任务不中断）';
 
-    const smIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    smIcon.setAttribute('width', '15');
-    smIcon.setAttribute('height', '15');
-    smIcon.setAttribute('viewBox', '0 0 24 24');
-    smIcon.setAttribute('fill', 'none');
-    smIcon.setAttribute('stroke', 'currentColor');
+    const smIcon = createActionSvg('sparkles', 15);
+    smIcon.classList.add('sm-entry-icon');
     smIcon.setAttribute('stroke-width', '2');
-    smIcon.setAttribute('stroke-linecap', 'round');
-    smIcon.setAttribute('stroke-linejoin', 'round');
-    smIcon.setAttribute('class', 'sm-entry-icon');
-    smIcon.setAttribute('aria-hidden', 'true');
-    const smPath = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-    smPath.setAttribute('points', '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2');
-    smIcon.appendChild(smPath);
     smEntryBtn.appendChild(smIcon);
 
     const smLabel = document.createElement('span');
@@ -8025,6 +8014,9 @@
     } else if (name === 'close') {
       add('line', { x1: 18, y1: 6, x2: 6, y2: 18 });
       add('line', { x1: 6, y1: 6, x2: 18, y2: 18 });
+    } else if (name === 'sparkles') {
+      add('path', { d: 'M9 6c1 4.5 2.5 6 7 7-4.5 1-6 2.5-7 7-1-4.5-2.5-6-7-7 4.5-1 6-2.5 7-7Z' });
+      add('path', { d: 'M19 3v6m-3-3h6' });
     } else if (name === 'gamepad') {
       add('line', { x1: 6, y1: 11, x2: 10, y2: 11 });
       add('line', { x1: 8, y1: 9, x2: 8, y2: 13 });
