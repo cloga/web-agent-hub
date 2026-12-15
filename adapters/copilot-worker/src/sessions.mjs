@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
+import { stripHostTaskContexts } from '../../shared/hostTaskContext.mjs';
 import { sanitizeRelayText, stripSystemInjections } from './sanitize.mjs';
 
 const require = createRequire(import.meta.url);
@@ -371,7 +372,7 @@ export function readCopilotSessionHistory(sessionId, {
       };
 
       if (etype === 'user.message') {
-        const content = stripSystemInjections(sanitizeRelayText(data.content || data.text || '', maxMessageChars));
+        const content = stripSystemInjections(sanitizeRelayText(stripHostTaskContexts(data.content || data.text), maxMessageChars));
         if (content) {
           out.push({
             messageId: String(ev.id || data.messageId || `u_${out.length}`),

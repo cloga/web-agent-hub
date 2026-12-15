@@ -158,8 +158,12 @@ appear only on messages with a confirmed turn outcome, not on intermediate
 replies, even after history is replayed.
 
 On reconnect, unkeyed native history can follow a direct turn only within a
-visible, timestamped prompt window. Unattributed progress stays visible but
-is marked as unlinked rather than assigned to the latest prompt. If the room
+visible, timestamped prompt window. Replayed messages stay above the current
+live row without assigning unattributed progress to that turn. Direct chat
+reconciles native user echoes with the original Hub prompt after removing host
+GitHub and Azure execution context. Tool-only fragments between a visible
+prompt and its reply share one execution trace, using the counts and steps
+available from the host. If the room
 reports idle without a per-turn outcome, its unconfirmed streams stop timing
 until realtime activity resumes or a terminal result arrives.
 The live timer is not an accessibility announcement.

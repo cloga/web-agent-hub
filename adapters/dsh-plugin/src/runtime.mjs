@@ -5,6 +5,7 @@ import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, merge
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
+import { stripHostTaskContexts } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
 export const RUNTIME_VERSION = '0.2.96';
@@ -46,7 +47,7 @@ const SUPER_MASTER_PROMPT_WRAPPER_RE =
   /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
 
 export function stripSystemInjections(text) {
-  let cleaned = String(text || '').replace(SYSTEM_INJECTION_BLOCK_RE, '');
+  let cleaned = stripHostTaskContexts(text).replace(SYSTEM_INJECTION_BLOCK_RE, '');
   if (/^\s*<system[-_](?:reminder|notification)>/i.test(cleaned)) {
     return '';
   }

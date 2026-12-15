@@ -31,6 +31,8 @@ import {
 import { createCopilotHubBridge, defaultWorkspacesBaseRoot } from '../src/index.mjs';
 import { CopilotWorkerSupervisor } from '../src/supervisor.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { annotateAzurePrompt } from '../../shared/azureAuth.mjs';
+import { annotateGitHubPrompt } from '../../shared/githubAuth.mjs';
 
 test('sanitize: redacts tokens/keys in relay text and tool details', () => {
   const dirty = 'curl -H "Authorization: Bearer super_secret_token_123456" https://x?' + 'sig=abc123&AccountKey=mykey== gho_abcdefghijklmnopqrstuvwxyz';
@@ -76,10 +78,14 @@ test('sessions: discovers local sessions, detects busy locks with fail-closed id
     );
     fs.writeFileSync(path.join(dir, 'inuse.9999.lock'), '', 'utf8');
     const eventsPath = path.join(dir, 'events.jsonl');
+    const prompt = annotateGitHubPrompt(
+      annotateAzurePrompt('请检查 Bearer secret_token_abcdef123456', { profileId: 'example' }, { homeDir: root }),
+      { profileId: 'example', login: 'example' }, { homeDir: root, env: {} },
+    ).replace(/\n/g, '\r\n');
     fs.writeFileSync(
       eventsPath,
       [
-        JSON.stringify({ type: 'user.message', id: 'u1', data: { content: '请检查 Bearer secret_token_abcdef123456' } }),
+        JSON.stringify({ type: 'user.message', id: 'u1', data: { content: prompt } }),
         JSON.stringify({ type: 'assistant.message', id: 'sub1', agentId: 'sub-1', data: { content: 'subagent internal noise' } }),
         JSON.stringify({ type: 'assistant.message', id: 'a1', data: { content: '已定位根因' } }),
         JSON.stringify({ type: 'session.task_complete', id: 'tc1', data: { summary: 'Autopilot 最终总结：已完成修复' } }),
@@ -115,10 +121,9 @@ test('sessions: discovers local sessions, detects busy locks with fail-closed id
     assert.equal(parsed.repository, 'example-owner/web-agent-hub');
 
     // History sync redacts secrets, includes Autopilot session.task_complete, and excludes subagent messages
-    const history = readCopilotSessionHistory(sid, { sessionStateRoot: root });
+    const history = readCopilotSessionHistory(sid, { sessionStateRoot: root, maxMessageChars: 140 });
     assert.equal(history.length, 3);
-    assert.ok(!history[0].content.includes('secret_token_abcdef123456'));
-    assert.ok(history[0].content.includes('[REDACTED]'));
+    assert.equal(history[0].content, '请检查 [REDACTED]', 'scope blocks are stripped before the history length cap');
     assert.equal(history[1].content, '已定位根因');
     assert.equal(history[2].content, 'Autopilot 最终总结：已完成修复');
   } finally {

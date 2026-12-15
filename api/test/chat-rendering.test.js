@@ -59,6 +59,17 @@ const hostGitHubSuffix = [
   '[/Host GitHub task context]',
 ].join('\n');
 
+const windowsGitHubSuffix = hostGitHubSuffix.replace('/example/gh', JSON.stringify('C:\\Users\\Example\\GitHub').slice(1, -1));
+const azureSuffix = [
+  '[Host Azure task context - explicit command scoping required; not a security sandbox]',
+  'Profile: example',
+  `Set AZURE_CONFIG_DIR=${JSON.stringify('C:\\Users\\Example\\Azure')} on EACH Azure CLI child command; never change the parent process environment.`,
+  'No target subscription supplied; do not assume or change the global default.',
+  '',
+  'NEVER run az account set or change global/default Azure credentials. Do not print or transmit tokens, CLI credential files, raw authentication output, or AZURE_CONFIG_DIR contents.',
+  '[/Host Azure task context]',
+].join('\n');
+
 test('issue-117: native user cleanup recognizes the host suffix but preserves examples', async () => {
   const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
   const end = source.indexOf('  function renderUserMessageContent(', start);
@@ -73,7 +84,10 @@ test('issue-117: native user cleanup recognizes the host suffix but preserves ex
     `${prompt}\n\n[Host GitHub task context]\nMy example\n[/Host GitHub task context]`,
     `${prompt}\n\n\`\`\`text\n${hostGitHubSuffix}\n\`\`\``,
   ];
-  for (const suffix of [hostGitHubSuffix, hostGitHubSuffix.replace(/\n/g, '\r\n'),
+  for (const suffix of [hostGitHubSuffix, azureSuffix, `${azureSuffix}\n\n${windowsGitHubSuffix}`.replace(/\n/g, '\r\n'),
+    windowsGitHubSuffix.replace(/\n/g, '\r'), hostGitHubSuffix.replace(/\n/g, '\r\n'),
+    windowsGitHubSuffix.replace(' - command scoping required; not a security sandbox', ''),
+    `${azureSuffix}\n\n${windowsGitHubSuffix.slice(0, windowsGitHubSuffix.indexOf('Users') + 2)}`,
     hostGitHubSuffix.slice(0, hostGitHubSuffix.indexOf('Missing authentication') + 8),
     hostGitHubSuffix.slice(0, hostGitHubSuffix.indexOf('example/gh'))]) {
     const raw = { role: 'user', content: `${prompt}\n\n${suffix}`, attachments: [{ name: 'file.txt' }] };
@@ -170,6 +184,100 @@ test('real browser: issue-117 native history is idempotent and user actions stay
     await browser.close();
   }
 });
+
+test('real browser: direct chat replay stays before the live turn and groups tool-only fragments', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const browser = await launchBrowser();
+  try {
+    const site = await serveLocalSite();
+    try {
+      for (const [width, hostId] of [[360, 'host-1'], [1280, 'host-0']]) {
+        const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+        try {
+          const at = (offset) => new Date(Date.UTC(2026, 0, 1, 0, 0, offset)).toISOString();
+          const prompt = { role: 'user', messageId: 'hub-prompt', turnId: 'live', seq: 2,
+            content: 'Has the simulated trade started?\nPlease check.', createdAt: at(10) };
+          const prior = { messageId: 'prior', role: 'assistant', content: 'An earlier turn.', seq: 1, createdAt: at(1) };
+          const nativeUser = { role: 'user', messageId: 'native-prompt', createdAt: at(11),
+            content: `${prompt.content}\n\n${azureSuffix}\n\n${windowsGitHubSuffix}`.replace(/\n/g, '\r\n') };
+          const progress = { role: 'assistant', messageId: 'progress', content: 'I will check.', createdAt: at(26) };
+          const fragments = Array.from({ length: 11 }, (_, i) => ({
+            role: 'assistant', messageId: `fragment-${i}`, turnId: `subturn-${i}`, content: ' ',
+            toolCallCount: 2, createdAt: at(12 + i),
+          }));
+          const olderPrompt = { role: 'user', messageId: 'older-prompt', createdAt: at(3), content: 'A separate turn.' };
+          const olderFragment = { ...fragments[0], messageId: 'different-fragment', turnId: 'different-turn',
+            toolCallCount: 7, createdAt: at(4) };
+          const finish = { role: 'assistant', messageId: 'final', turnId: 'live', content: 'The trade is active.',
+            seq: 3, toolCallCount: 1, createdAt: at(30) };
+          let stored = [prior, prompt];
+          await page.route('**/api/**', (route) => route.fulfill({
+            json: new URL(route.request().url()).pathname.endsWith('/messages') ? { messages: stored } : {},
+          }));
+          await page.goto(site.url);
+          await page.evaluate(renderLocalState, 'idle');
+          await page.evaluate((hostId) => {
+            const { state, renderMessages } = window.uxFixture;
+            state.sessions[0].hostId = hostId;
+            state.messages = [];
+            renderMessages();
+          }, hostId);
+          const emit = (type, payload, turnId, ts) => page.evaluate((env) => window.uxFixture.handleHubEvent(env),
+            { type, payload, turnId, ts, sessionId: 'chat', hostId });
+          const load = () => page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
+          const rows = () => page.locator('#messages > .msg-row').evaluateAll((items) => items.map((el) =>
+            el.dataset.messageId || (el.dataset.liveSingleStream ? 'live' : el.dataset.completedTraceTurnId ? 'trace' : 'pending')));
+          const trace = page.locator('#messages details.activity-trace');
+          const step = (label) => ({ label, ordinal: 1, revision: 1, status: 'success' });
+          await page.evaluate(() => { window.uxFixture.state.syncingSessionState = true; });
+          await emit('session.message', { message: nativeUser });
+          await load();
+          assert.deepEqual(await rows(), ['prior', 'hub-prompt', 'pending'], 'WS mirror and API refresh converge on one user row');
+          const snapshot = { active: true, traceRevision: 1, totalCount: 1,
+            traceStartedAt: Date.parse(at(28)), tools: [step('live step')] };
+          await emit('turn.state', snapshot, 'live', at(28));
+          const live = page.locator('[data-live-single-stream]');
+          const liveRow = await live.elementHandle();
+          await live.locator('summary').click();
+          for (const fragment of fragments) {
+            await emit('turn.done', { length: 0, traceRevision: 1, totalCount: 2,
+              tools: [step(fragment.turnId)] }, fragment.turnId, fragment.createdAt);
+          }
+          const replay = [olderPrompt, olderFragment, nativeUser, ...fragments, progress];
+          await emit('session.message', { message: progress });
+          for (let i = 0; i < 2; i++) {
+            await emit('session.history', { messages: replay });
+            assert.deepEqual(await rows(), ['prior', 'older-prompt', 'hub-prompt', 'progress', 'live']);
+            assert.ok(await liveRow.evaluate((el) => el.isConnected && el.querySelector('details').open));
+            assert.equal(await trace.count(), 1, 'no separate tool-only rows or trace from a different user turn');
+            assert.equal(await trace.locator('summary').textContent(), '执行轨迹（累计 23 次）');
+            assert.deepEqual(await trace.locator('.trace-step-text').allTextContents(),
+              ['live step', ...fragments.map((fragment) => fragment.turnId).reverse()].map((label) => `${label} · 成功`));
+          }
+          stored = [prior, prompt, finish];
+          await load();
+          assert.deepEqual(await rows(), ['prior', 'older-prompt', 'hub-prompt', 'progress', 'final', 'trace']);
+          assert.equal(await trace.count(), 1);
+          assert.equal(await trace.locator('summary').textContent(), '执行轨迹（累计 23 次）');
+          assert.equal(await trace.locator('li').count(), 12);
+          assert.ok(await trace.evaluate((el) => el.open), 'the completed trace retains the live disclosure');
+          assert.ok((await page.locator('#messages').textContent()).includes(prompt.content));
+          assert.doesNotMatch(await page.locator('#messages').textContent(), /HOST (?:AZURE|GITHUB) task context|CONFIG_DIR/i);
+          await liveRow.dispose();
+        } finally {
+          await page.close();
+        }
+      }
+      assert.deepEqual(site.unexpected, []);
+    } finally {
+      await site.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 // 2026-12-12: native disclosure state and DOM identity are independent of message data.
 // Contracts: https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/details
 // https://developer.mozilla.org/en-US/docs/Web/API/Node/insertBefore

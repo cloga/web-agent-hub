@@ -209,7 +209,55 @@
     return trace;
   }
 
-  function attachCompletedExecutionTraces(orderedMessages, completedTraces, { isVisibleAnchor } = {}) {
+  function combineExecutionTraces(parts, turnId) {
+    if (parts.length === 1 && parts[0].turnId === turnId) return parts[0];
+    let totalCount = 0;
+    const tools = [];
+    for (const part of parts) {
+      const count = Math.max(traceCount(part), part.tools.length);
+      part.tools.forEach((step, index) => {
+        tools.push({ ...normalizeExecutionStep(step), ordinal: totalCount + (step.ordinal || count - part.tools.length + index + 1) });
+      });
+      totalCount += count;
+    }
+    const counted = (part) => Number.isSafeInteger(part.traceRevision);
+    return { turnId, tools, totalCount,
+      traceRevision: parts.some(counted) ? 0 : undefined,
+      traceIncomplete: parts.some((part) => part.traceIncomplete || (!counted(part) && part.tools.length)),
+    };
+  }
+
+  function directTraceFragmentAnchors(messages, traces, isVisibleAnchor, visibleAssistantTurns) {
+    const anchors = new Map();
+    const hiddenTurns = new Set(messages.filter((msg) => msg?.hidden).map((msg) => msg.turnId).filter(Boolean));
+    let prompt = null;
+    let reply = null;
+    let live = null;
+    let fragments = [];
+    const flush = () => {
+      if (live || reply) for (const turnId of fragments) anchors.set(turnId, live || reply);
+      reply = live = null;
+      fragments = [];
+    };
+    for (const msg of messages) {
+      if (!msg) continue;
+      if (msg.role === 'user') {
+        flush();
+        prompt = isVisibleAnchor(msg) ? msg : null;
+      } else if (prompt && msg._liveTurnAnchor?.root && msg._liveTurnAnchor.root === prompt.turnId) {
+        live = msg;
+      } else if (prompt && msg.role === 'assistant' && !msg.hidden && !msg.superMasterRun && !msg.dispatchMeta
+        && !hiddenTurns.has(msg.turnId) && (!msg.replyToTurnId || msg.replyToTurnId === prompt.turnId)) {
+        const key = msg.turnId || msg.messageId;
+        if (isVisibleAnchor(msg)) reply = msg;
+        else if (traces.has(key) && !visibleAssistantTurns.has(key)) fragments.push(key);
+      }
+    }
+    flush();
+    return anchors;
+  }
+
+  function attachCompletedExecutionTraces(orderedMessages, completedTraces, { isVisibleAnchor, directHistory = false } = {}) {
     const isVisibleAnchorMessage = (message) => {
       if (!message || typeof message !== 'object' || message._completedExecutionTrace || message._liveTurnAnchor) {
         return false;
@@ -244,37 +292,58 @@
     const traces = new Map(completedTraces.map((trace) => [trace.turnId, trace]));
     const visibleAssistantTurns = new Set();
     const silentAssistantTurns = new Set();
-    for (const msg of orderedMessages) {
-      if (msg?.role !== 'assistant' || !msg.turnId) continue;
+    const traceOrder = new Map();
+    const liveTurnIds = new Set(directHistory ? orderedMessages.flatMap((msg) => msg?._liveTurnAnchor
+      ? [msg._liveTurnAnchor.stream.turnId, ...(msg._liveTurnAnchor.stream.steeredTurnIds || [])] : []) : []);
+    for (const [index, msg] of orderedMessages.entries()) {
+      if (msg?.role !== 'assistant') continue;
+      const key = msg.turnId || (directHistory && msg.messageId);
+      if (!key || liveTurnIds.has(key)) continue;
+      traceOrder.set(key, index);
       if (isVisibleAnchorMessage(msg)) {
-        visibleAssistantTurns.add(msg.turnId);
+        visibleAssistantTurns.add(key);
       } else {
-        silentAssistantTurns.add(msg.turnId);
-        continue;
+        silentAssistantTurns.add(key);
+        if (!directHistory || msg.hidden) continue;
       }
       if (!Number.isSafeInteger(msg.toolCallCount) || msg.toolCallCount <= 0) continue;
-      const trace = traces.get(msg.turnId);
-      traces.set(msg.turnId, {
-        ...trace, turnId: msg.turnId, tools: trace?.tools || [], totalCount: msg.toolCallCount,
+      const trace = traces.get(key);
+      if (trace && traceCount(trace) > msg.toolCallCount) continue;
+      traces.set(key, {
+        ...trace, turnId: key, tools: trace?.tools || [], totalCount: msg.toolCallCount,
         traceRevision: trace?.traceRevision ?? 0, traceIncomplete: false,
       });
     }
     if (!traces.size) return orderedMessages;
-    const out = orderedMessages.slice();
+    const fragmentAnchors = directHistory
+      ? directTraceFragmentAnchors(orderedMessages, traces, isVisibleAnchorMessage, visibleAssistantTurns) : new Map();
+    const byAnchor = new Map();
     for (const trace of traces.values()) {
       if (!trace || !trace.turnId) continue;
-      if (silentAssistantTurns.has(trace.turnId) && !visibleAssistantTurns.has(trace.turnId)) continue;
+      const fragmentAnchor = fragmentAnchors.get(trace.turnId);
+      if (!fragmentAnchor && silentAssistantTurns.has(trace.turnId) && !visibleAssistantTurns.has(trace.turnId)) continue;
       const steered = Array.isArray(trace.steeredTurnIds) ? trace.steeredTurnIds : [];
-      const anchor = out.findLastIndex((message) => message
+      const anchor = fragmentAnchor || orderedMessages.findLast((message) => message
         && isVisibleAnchorMessage(message)
         && (Boolean(trace.turnId && message.turnId === trace.turnId)
+          || (directHistory && Boolean(trace.turnId && message.messageId === trace.turnId))
           || Boolean(message.turnId && steered.includes(message.turnId))
           || (message.role === 'user' && Boolean(trace.replyToTurnId && message.turnId === trace.replyToTurnId))));
-      if (anchor >= 0) {
-        out.splice(anchor + 1, 0, { _completedExecutionTrace: trace, _traceAnchorMessage: out[anchor] });
-      }
+      if (!anchor) continue;
+      if (!byAnchor.has(anchor)) byAnchor.set(anchor, []);
+      byAnchor.get(anchor).push(trace);
     }
-    return out;
+    return orderedMessages.flatMap((msg) => {
+      const parts = byAnchor.get(msg);
+      if (!parts) return [msg];
+      if (!directHistory) return [msg, ...parts.reverse().map((trace) => ({ _completedExecutionTrace: trace, _traceAnchorMessage: msg }))];
+      const key = msg.turnId || msg.messageId;
+      parts.sort((a, b) => Number(a.turnId === key) - Number(b.turnId === key)
+        || (traceOrder.get(a.turnId) ?? -1) - (traceOrder.get(b.turnId) ?? -1));
+      if (msg._liveTurnAnchor) return [{ _liveTurnAnchor: { ...msg._liveTurnAnchor, traceFragments: parts } }];
+      const trace = combineExecutionTraces(parts, parts.length > 1 && key ? key : parts[0].turnId);
+      return [msg, { _completedExecutionTrace: trace, _traceAnchorMessage: msg }];
+    });
   }
 
   function startFrontendVersionChecks() {
@@ -7800,22 +7869,25 @@
   const SUPER_MASTER_PROMPT_WRAPPER_RE = /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
   const REPLY_QUOTE_PREFIX_RE = /^\s*\[用户引用了本会话更早的一条消息（[^）]*）\]\r?\n(?:>[^\r\n]*(?:\r?\n|$))*\r?\n?\[用户当前回复\]\r?\n?/;
 
-  function stripNativeHostGitHubContext(text) {
-    // Match the envelope emitted by annotateGitHubPrompt, not user-authored marker names.
-    const header = /(?:^|\r?\n\r?\n)\[Host GitHub task context - command scoping required; not a security sandbox\]\r?\nProfile: [\w.-]+; hostname: github\.com; expected login: (?:[\w-]+|verify before writes)\.\r?\n/g;
-    const match = Array.from(text.matchAll(header)).at(-1);
-    if (!match) return text;
-    const body = text.slice(match.index + match[0].length).replace(/\r\n/g, '\n').trimEnd();
-    const config = /^Active GH_CONFIG_DIR="(?:\\.|[^"\\\n])*"/.exec(body);
-    const scope = config
-      ? `${config[0]}. Set this on EACH gh/Git credential-helper child command; remove GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN in that child only.`
-      : 'Default configuration is read-only: never login, logout, switch accounts or change its files.';
-    const footer = '\nVerify gh api user --jq .login matches the expected login before any GitHub write. Missing authentication does not block read-only conversation.'
-      + '\nNever change the parent process environment, global Git configuration, default GitHub credentials, or another profile. Never print tokens, raw authentication output, or credential files.'
-      + '\n[/Host GitHub task context]';
-    // Older Copilot workers can truncate a history event before the closing marker.
-    const clippedConfig = /^Active GH_CONFIG_DIR="(?:\\.|[^"\\\n])*\\?$/.test(body);
-    return (body && (scope + footer).startsWith(body)) || clippedConfig ? text.slice(0, match.index) : text;
+  function stripNativeHostTaskContexts(text) {
+    const header = new RegExp(String.raw`(?:^|(?:\r\n?|\n){1,2})\[Host (GitHub|Azure) task context( - (?:explicit )?command scoping required; not a security sandbox)?\][ \t]*(?:\r\n?|\n|$)`, 'g');
+    let end = text.length;
+    // Hosts append Azure then GitHub; older workers can cut the last envelope mid-line.
+    for (const match of Array.from(text.matchAll(header)).reverse()) {
+      const body = text.slice(match.index + match[0].length, end).replace(/\r\n?/g, '\n').trimEnd();
+      const close = `[/Host ${match[1]} task context]`;
+      const lines = body.split('\n');
+      const closeLine = lines.findIndex((line) => line.trimEnd() === close);
+      const complete = closeLine > 0 && closeLine === lines.length - 1;
+      const scoped = match[1] === 'GitHub'
+        ? /^Profile: [^\n]+; hostname: github\.com; expected login: /.test(body)
+        : /^Profile: [^\n]+\nSet AZURE_CONFIG_DIR=/.test(body);
+      const clipped = closeLine < 0 && match[2] && !/^[ \t]*(?:```|~~~)/m.test(body)
+        && (body.startsWith('Profile: ') || 'Profile: '.startsWith(body));
+      if (!(complete && scoped) && !clipped) break;
+      end = match.index;
+    }
+    return text.slice(0, end);
   }
 
   function stripPageContextFromHistory(text) {
@@ -7833,7 +7905,7 @@
   function cleanNativeUserMessage(message, fromNative = true) {
     if (!message || message.role !== 'user') return message;
     let content = stripPageContextFromHistory(message.content);
-    if (fromNative) content = stripNativeHostGitHubContext(content);
+    if (fromNative) content = stripNativeHostTaskContexts(content);
     if (!content && !(message.attachments && message.attachments.length)) return null;
     return content === message.content ? message : { ...message, content };
   }
@@ -7851,7 +7923,7 @@
   }
 
   function normalizeUserTextForMatch(text) {
-    return stripSystemInjections(text).replace(/^⚡\s*/, '').trim();
+    return stripSystemInjections(text).replace(/\r\n?/g, '\n').replace(/^⚡\s*/, '').trim();
   }
 
   function renderUserMessageContent(container, rawText) {
@@ -8666,16 +8738,19 @@
     else if (timer) timer.dataset.turnStartedAt = String(stream.startedAt || timer.dataset.turnStartedAt);
     else status.appendChild(createLiveTurnTimerEl(stream.startedAt));
 
-    const tools = stream.tools || [];
     const hint = stream.tool || '';
+    const fragments = row._liveTurn.traceFragments;
+    const displayedTrace = fragments?.length
+      ? combineExecutionTraces([...fragments, stream], stream.turnId) : stream;
+    const tools = displayedTrace.tools || [];
     let trace = row.querySelector('details.activity-trace');
-    if (!trace && (tools.length > (stream.traceRevision === undefined ? 1 : 0) || hint && !stream.queued)) {
-      trace = createExecutionTrace({ ...stream, tools });
+    if (!trace && (fragments?.length || tools.length > (stream.traceRevision === undefined ? 1 : 0) || hint && !stream.queued)) {
+      trace = createExecutionTrace({ ...displayedTrace, tools });
       status.after(trace);
       restoreMessageDetails(row, row.dataset.renderKey);
     }
     if (trace) {
-      const title = executionTraceTitle({ ...stream, tools });
+      const title = executionTraceTitle({ ...displayedTrace, tools });
       if (trace.title !== title) {
         trace.title = title;
         trace.querySelector('.activity-trace-label').textContent = title;
@@ -8687,7 +8762,7 @@
         trace.querySelector('ol').before(note);
       }
       if (note && note.textContent !== hint) note.textContent = hint;
-      renderExecutionTraceList(trace.querySelector('ol'), { ...stream, tools });
+      renderExecutionTraceList(trace.querySelector('ol'), { ...displayedTrace, tools });
     }
 
     let bubble = row.querySelector('[data-live-stream-bubble]');
@@ -8735,7 +8810,7 @@
     });
   }
 
-  function orderChatMessages(messages, streams, inRoom, paging) {
+  function orderChatMessages(messages, streams, inRoom, paging, directHistory = !inRoom) {
     const prompts = new Map(messages.filter((msg) => msg.role === 'user' && msg.turnId).map((msg) => [msg.turnId, msg]));
     const rootOf = (entry) => entry.steeredTurnIds?.findLast((id) => prompts.has(id)) || entry.turnId;
     const replies = new Map();
@@ -8786,15 +8861,24 @@
     for (const stream of streams) {
       const root = inRoom ? stream.replyToTurnId : rootOf(stream);
       const owned = (msg) => msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta
-        && (inRoom ? msg.turnId === stream.turnId : roots.get(msg) === root
-          && (msg.turnId === stream.turnId || (!msg.turnId && msg._nativeHistory)));
-      const anchor = ordered.findLast(owned) || prompts.get(root) || null;
+        && (msg.turnId === stream.turnId || (!inRoom && roots.get(msg) === root && !msg.turnId && msg._nativeHistory));
+      const promptAnchor = prompts.get(root);
+      const ownedAnchor = ordered.findLast(owned);
+      let anchor = ownedAnchor || promptAnchor || null;
+      if (directHistory) {
+        // Replay can add unkeyed progress after the prompt without proving that it belongs
+        // to the active turn. Keep it above the live row without claiming it for Copy Turn.
+        const promptIndex = ordered.indexOf(promptAnchor);
+        const nextPrompt = promptAnchor ? ordered.findIndex((msg, index) => index > promptIndex
+          && msg.role === 'user' && msg.turnId && msg.turnId !== root) : -1;
+        anchor = ordered[nextPrompt < 0 ? ordered.length - 1 : nextPrompt - 1] || null;
+      }
       const progress = ordered.filter((msg) => msg._nativeHistory && owned(msg));
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
-      const sourceLabel = anchor ? '' : unplacedLiveTurnSource(stream, root, oldestMessageAt);
-      after.get(anchor).push({ _liveTurnAnchor: { stream, progress, covered: duplicates, sourceLabel } });
+      const sourceLabel = promptAnchor || ownedAnchor ? '' : unplacedLiveTurnSource(stream, root, oldestMessageAt);
+      after.get(anchor).push({ _liveTurnAnchor: { stream, root, progress, covered: duplicates, sourceLabel } });
     }
     return {
       entries: [...ordered.flatMap((msg) => [
@@ -10910,6 +10994,7 @@
     }
     const activeRoomForOrder = getActiveSession();
     const inRoomRender = isRoomSession(activeRoomForOrder);
+    const directHistory = !inRoomRender && !activeRoomForOrder?.isSuperMaster;
     const activeSingleStream = !inRoomRender && state.streamingTurnId
       ? state.sessionStreams.get(state.activeSessionId) || {
         turnId: state.streamingTurnId, text: state.streamingText, tool: state.streamingTool, tools: state.streamingTools,
@@ -10991,9 +11076,9 @@
       return row;
     };
 
-    const { entries, prompts, roots } = orderChatMessages(state.messages, liveStreams, inRoomRender, state.messagePaging);
+    const { entries, prompts, roots } = orderChatMessages(state.messages, liveStreams, inRoomRender, state.messagePaging, directHistory);
     const orderedMessages = groupSuperMasterMessages(
-      attachCompletedExecutionTraces(entries, completedTraces), state.activeSessionId, state.messages,
+      attachCompletedExecutionTraces(entries, completedTraces, { directHistory }), state.activeSessionId, state.messages,
     );
 
     // Copy the same owned replies the timeline places under each prompt.
@@ -14779,6 +14864,7 @@
     const targetSid = env.sessionId || state.activeSessionId;
     const isActive = !env.sessionId || env.sessionId === state.activeSessionId;
     const roomSession = state.sessions.find((s) => s.sessionId === targetSid);
+    const directHistory = !isRoomSession(roomSession) && !roomSession?.isSuperMaster;
     const incomingTurn = env.turnId || env.payload?.turnId;
     if (['turn.delta', 'turn.tool', 'turn.approval_request', 'turn.question_request'].includes(env.type)
       || (env.type === 'turn.state' && env.payload?.active)) {
@@ -14918,7 +15004,7 @@
             rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), terminalTrace);
           }
         } else {
-          clearSessionStream(targetSid, { preserveTrace: !hasSilentEmptyReply, expectedTurnId: env.turnId, terminal: terminalTrace });
+          clearSessionStream(targetSid, { preserveTrace: directHistory || !hasSilentEmptyReply, expectedTurnId: env.turnId, terminal: terminalTrace });
         }
         if (isRoomSession(roomSession)) removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
         if (targetSid) {
@@ -14960,7 +15046,6 @@
     }
 
     if (env.type === 'session.history') {
-      const directHistory = !isRoomSession(roomSession) && !roomSession?.isSuperMaster;
       const synced = reconcileNativeHistory((env.payload && Array.isArray(env.payload.messages))
         ? env.payload.messages.map((message) => cleanNativeUserMessage(message)).filter(Boolean) : [], directHistory);
       const previous = computeMessagesRenderSignature(state.messages);
@@ -14996,31 +15081,28 @@
 
     if (env.type === 'session.message') {
       const raw = env.payload?.message;
-      const nativeUser = raw?.role === 'user' && !raw.turnId && !raw.seq;
-      const msg = cleanNativeUserMessage(raw, nativeUser);
-      if (msg && (msg.content || msg.superMasterRun)) {
+      const native = raw && (raw._nativeHistory || (!raw.turnId && !raw.seq));
+      const msg = cleanNativeUserMessage(raw, native);
+      if (msg && (msg.content || msg.superMasterRun || msg.attachments?.length
+        || (msg.role === 'assistant' && (msg.turnId || msg.toolCallCount)))) {
         const previous = computeMessagesRenderSignature(state.messages);
-        if (msg.role === 'user' && !isRoomSession(roomSession) && !roomSession?.isSuperMaster) {
-          const hadNewer = state.messagePaging.hasNewer;
-          state.messages = mergeVisibleMessages([nativeUser ? { ...msg, _nativeHistory: true } : msg], { directHistory: true });
-          if (previous !== computeMessagesRenderSignature(state.messages) || hadNewer !== state.messagePaging.hasNewer) renderMessages();
-          return;
-        }
+        const hadNewer = state.messagePaging.hasNewer;
         const hadStream = state.sessionStreams.has(targetSid);
-        const dupIdx = state.messages.findIndex(
-          (m, idx) => m.superMasterRun || msg.superMasterRun ? isSameMessage(m, msg)
-            : (msg.messageId && m.messageId === msg.messageId)
-              || (msg.role === 'system' && msg.turnId && m.role === 'system' && m.turnId === msg.turnId)
-              || (msg.role !== 'assistant' && idx >= state.messages.length - 3 && isSameMessage(m, msg)),
-        );
-        if (dupIdx >= 0) {
-          const before = state.messages[dupIdx];
-          state.messages[dupIdx] = msg.superMasterRun ? mergeSuperMasterRunMessage(before, msg)
-            : msg.messageId && !before.messageId ? mergeAttachmentFields(msg, before) : mergeAttachmentFields(before, msg);
+        if (directHistory && (msg.role === 'user' || msg.role === 'assistant')) {
+          state.messages = mergeVisibleMessages([native ? { ...msg, _nativeHistory: true } : msg], { directHistory: true });
         } else {
-          if (state.messagePaging.viewingOlder) {
+          const dupIdx = state.messages.findIndex(
+            (m, idx) => m.superMasterRun || msg.superMasterRun ? isSameMessage(m, msg)
+              : (msg.messageId && m.messageId === msg.messageId)
+                || (msg.role === 'system' && msg.turnId && m.role === 'system' && m.turnId === msg.turnId)
+                || (msg.role !== 'assistant' && idx >= state.messages.length - 3 && isSameMessage(m, msg)),
+          );
+          if (dupIdx >= 0) {
+            const before = state.messages[dupIdx];
+            state.messages[dupIdx] = msg.superMasterRun ? mergeSuperMasterRunMessage(before, msg)
+              : msg.messageId && !before.messageId ? mergeAttachmentFields(msg, before) : mergeAttachmentFields(before, msg);
+          } else if (state.messagePaging.viewingOlder) {
             state.messagePaging.hasNewer = true;
-            renderMessages();
           } else {
             state.messages.push(msg);
           }
@@ -15042,7 +15124,8 @@
           }
           renderStreamingControls();
         }
-        if (previous !== computeMessagesRenderSignature(state.messages) || (hadStream && !state.sessionStreams.has(targetSid))) {
+        if (previous !== computeMessagesRenderSignature(state.messages) || hadNewer !== state.messagePaging.hasNewer
+          || (hadStream && !state.sessionStreams.has(targetSid))) {
           renderMessages();
         }
       }
@@ -15336,7 +15419,7 @@
         }
         removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
       } else {
-        clearSessionStream(targetSid, { preserveTrace: !hasSilentEmptyReply, expectedTurnId: env.turnId, terminal: terminalTrace });
+        clearSessionStream(targetSid, { preserveTrace: directHistory || !hasSilentEmptyReply, expectedTurnId: env.turnId, terminal: terminalTrace });
       }
       if (state.pendingApproval?.turnId === env.turnId) state.pendingApproval = null;
       if (state.pendingQuestion?.turnId === env.turnId) state.pendingQuestion = null;
