@@ -23,7 +23,7 @@ const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
 } = require('../lib/superMasterMemory');
-const { sendToGroup } = require('../lib/webPubSub');
+const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { azureDirectorySummary } = require('../lib/azureAuth');
 const { githubDirectorySummary, normalizeRepo } = require('../lib/githubAuth');
 const { createGitHubIssueReader, parseIssueRef, unknownPullRequest, MAX_EVIDENCE_PRS } = require('../lib/githubIssueEvidence');
@@ -1058,7 +1058,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
         store,
         workOrder: order,
         hosts: accessibleHosts,
-        send: sendToGroup,
+        sendToUser,
       });
       if (mergeDispatch?.workOrder) order = mergeDispatch.workOrder;
     }

@@ -475,6 +475,7 @@ const {
 } = createSuperMasterVerificationHandlers({
   getStore,
   sendToGroup,
+  sendToUser,
   loadNodeAndHostMaps,
   mergeAgentWithHeartbeat,
   isWorkOrderOwnerSession,

@@ -8,6 +8,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { FOLLOWUP_BATCH_WINDOW_MS, FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
 const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
+const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -194,6 +195,59 @@ async function fixture(t, adapterType = 'copilot-cli') {
   }));
   return { store, smSession, workOrder, hosts, execution, network, dispatched, sent, start, verify };
 }
+
+test('isolated verification dispatches merge as a server frame and the bridge rejects a group frame', async (t) => {
+  const f = await fixture(t);
+  const started = await f.start();
+  await f.store.upsertHost({
+    hostId: 'worker',
+    adapterType: 'copilot-cli',
+    lastSeenAt: new Date().toISOString(),
+    capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 1 },
+  });
+  const deliveryEvidence = {
+    state: 'pr_ready', repo: 'example/project', prNumber: 123,
+    prUrl: 'https://github.com/example/project/pull/123', headSha: SHA, riskTier: 'L2',
+  };
+  await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, (latest) => {
+    const patch = { verificationStrategy: 'hub_unified_premerge', headSha: SHA, deliveryEvidence };
+    const verificationPrecheck = verifier.runStage1DeterministicPrecheck({ ...latest, ...patch }, {
+      githubVerification: {
+        repo: deliveryEvidence.repo, prNumber: deliveryEvidence.prNumber, headSha: SHA, status: 'passed', runId: 1,
+        checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, headSha: SHA, status: 'completed', conclusion: 'success' })),
+      },
+    });
+    assert.equal(verificationPrecheck.passed, true);
+    return { patch: { ...patch, verificationPrecheck } };
+  });
+
+  const result = await f.verify(started, { evidence: `VERDICT: PASS\n${EVIDENCE}` });
+  assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
+  assert.equal(result.jsonBody.workOrder.mergeState.status, 'merging');
+  const sends = f.network.filter(({ envelope }) => envelope.type === 'work_order.merge_pr');
+  assert.equal(sends.length, 1);
+  const [{ url, envelope }] = sends;
+  assert.equal(envelope.payload.expectedHeadSha, SHA);
+  const recipient = new URL(url).pathname;
+
+  const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+  const executed = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'worker', hostToken: 'test-token', adapterType: 'copilot-cli',
+    fetchImpl: async () => ({ ok: true, status: 200 }),
+    executeHostPrMergeImpl: async (payload) => {
+      executed.push(payload.requestId);
+      return { ok: true, merged: true, requestId: payload.requestId, expectedHeadSha: SHA, mergeCommitSha: NEXT_SHA };
+    },
+  });
+  await bridge._handlePubSubMessage({ type: 'message', from: 'group', data: envelope });
+  assert.deepEqual(executed, []);
+  const frame = { type: 'message', from: recipient.includes('/users/') ? 'server' : 'group', data: envelope };
+  await bridge._handlePubSubMessage(frame);
+  await bridge._handlePubSubMessage(frame);
+  assert.deepEqual(executed, [envelope.payload.requestId]);
+  assert.match(recipient, /\/users\/host%3Aworker\/:send$/);
+});
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
   for (const runningVerifier of [false, true]) {
