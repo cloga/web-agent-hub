@@ -69,7 +69,7 @@ const { PRESETS, BOUNDARY, buildReflection } = require('../lib/autonomousPatrol'
 const {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets, summarizeStaleCleanupCandidates,
   workOrderInboxState, validateHumanDecision, humanDecisionStateError,
-  isInternalWorkOrder, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
+  isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
   failureReferenceTime, normalizeReleaseStatus,
 } = require('../lib/workOrderInbox');
 const { LedgerSnapshotCache } = require('../lib/ledgerSnapshotCache');
@@ -772,16 +772,31 @@ async function broadcastBulkResolutions(store, member, orders, context) {
 }
 
 async function sendBulkResolutionNotifications(store, member, orders, context, signal) {
+  let nodeMap;
+  try {
+    const nodes = await store.listAgentNodes();
+    if (signal.aborted) return true;
+    nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  } catch (error) {
+    context?.warn?.('Bulk resolution saved; realtime delivery unconfirmed', error);
+    return true;
+  }
+  const sessionPromises = new Map();
+  const getSessionCached = (roomId) => {
+    if (!sessionPromises.has(roomId)) {
+      sessionPromises.set(roomId, store.getSession(roomId));
+    }
+    return sessionPromises.get(roomId);
+  };
   let syncPending = false;
   for (let index = 0; index < orders.length; index += 8) {
     if (signal.aborted) return true;
     const results = await Promise.all(orders.slice(index, index + 8).map(async ({ roomId, workOrderId }) => {
       try {
-        const [session, order, nodes] = await Promise.all([
-          store.getSession(roomId), store.getWorkOrder(roomId, workOrderId), store.listAgentNodes(),
+        const [session, order] = await Promise.all([
+          getSessionCached(roomId), store.getWorkOrder(roomId, workOrderId),
         ]);
         if (signal.aborted) return true;
-        const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
         if (!session || !order || order.roomId !== roomId || session.sessionRole === VERIFIER_ROLE || !(session.kind === 'room' || session.isSuperMaster)
           || !canMemberAccessSessionRecord(member, session, nodeMap) || !canAccessWorkOrder(member, order, nodeMap)) {
           context?.warn?.('Bulk resolution saved; work-order access changed before realtime delivery');
@@ -798,16 +813,19 @@ async function sendBulkResolutionNotifications(store, member, orders, context, s
   return syncPending;
 }
 
-async function contextualInboxOrder(store, member, nodeMap, session, latest) {
-  const records = await loadInboxRecords(store, member, nodeMap);
-  const order = {
+function normalizeContextualOrder(session, latest) {
+  return {
     ...latest, roomId: session.sessionId,
     ownerKind: session.isSuperMaster || latest.ownerKind === 'super_master' ? 'super_master' : 'room',
     projectRepo: latest.projectRepo || latest.configSnapshot?.projectRepo || session.projectRepo || '',
   };
+}
+
+async function contextualInboxOrder(store, member, nodeMap, session, latest) {
+  const records = await loadInboxRecords(store, member, nodeMap);
+  const order = normalizeContextualOrder(session, latest);
   const others = records.filter((record) => record.order.roomId !== order.roomId || record.order.workOrderId !== order.workOrderId);
-  return projectWorkOrderInbox([...others.map((record) => record.order), order])
-    .find((record) => record.roomId === order.roomId && record.workOrderId === order.workOrderId);
+  return createWorkOrderInboxProjector([...others.map((record) => record.order), order]).projectOne(order);
 }
 
 function bulkStateError(order, projection, scope) {
@@ -854,7 +872,11 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
   try {
     store = getStore();
     const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-    const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap));
+    const rawRecords = await loadInboxRecords(store, member, nodeMap);
+    const projector = createWorkOrderInboxProjector(rawRecords.map(({ order }) => order));
+    const projected = projector.projectAll();
+    const records = rawRecords.map((record, index) => ({ ...record, projection: projected[index] }));
+    const sessionCache = new Map(records.map(({ ownerSession }) => [ownerSession.sessionId, ownerSession]));
     if (body.scope === 'stale') {
       cleanupSummary = summarizeStaleCleanupCandidates(records.map(({ projection }) => projection), { batchLimit: 100 });
     }
@@ -892,10 +914,13 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
     }
     else {
       selected = [];
-      const { workOrdersByOwner } = await loadAccessibleWorkOrders(store, member, nodeMap);
+      let workOrdersByOwner = null;
       for (const id of body.workOrderIds) {
         const matches = records.filter(({ order }) => order.workOrderId === id);
         if (matches.length !== 1) {
+          if (!workOrdersByOwner) {
+            ({ workOrdersByOwner } = await loadAccessibleWorkOrders(store, member, nodeMap));
+          }
           const denied = workOrdersByOwner.some(({ list }) => list.some((order) => order.workOrderId === id));
           return { status: denied ? 403 : 404, jsonBody: { code: denied ? 'FORBIDDEN' : 'NOT_FOUND', error: 'A requested work order is unavailable.' } };
         }
@@ -932,11 +957,11 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
     }
     for (const { ownerSession, order: reviewed, reserved } of selected) {
       const claim = await store.mutateWorkOrder(reviewed.roomId, reviewed.workOrderId, async (latest) => {
-        const freshNodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-        const session = await store.getSession(reviewed.roomId);
+        const session = sessionCache.get(reviewed.roomId) || await store.getSession(reviewed.roomId);
+        if (session) sessionCache.set(reviewed.roomId, session);
         if (!session || session.sessionRole === VERIFIER_ROLE || !(session.kind === 'room' || session.isSuperMaster)
-          || latest.roomId !== reviewed.roomId || !canMemberAccessSessionRecord(member, session, freshNodes)
-          || !canAccessWorkOrder(member, latest, freshNodes)) {
+          || latest.roomId !== reviewed.roomId || !canMemberAccessSessionRecord(member, session, nodeMap)
+          || !canAccessWorkOrder(member, latest, nodeMap)) {
           return { abort: true, result: { error: { status: 403, code: 'FORBIDDEN', error: 'Work-order access changed.' } } };
         }
         const previous = previousDecision(latest);
@@ -945,7 +970,7 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
           return { abort: true, result: { alreadyResolved: true } };
         }
         if (reserved.alreadyResolved) return { abort: true, result: { alreadyResolved: true } };
-        const projection = body.scope === 'stale' ? await contextualInboxOrder(store, member, freshNodes, session, latest) : null;
+        const projection = body.scope === 'stale' ? projector.projectOne(normalizeContextualOrder(session, latest)) : null;
         const stateError = bulkStateError(latest, projection, body.scope);
         if (stateError) return { abort: true, result: { error: stateError } };
         if (latest.humanResolvedAt) return { abort: true, result: { alreadyResolved: true } };
@@ -973,8 +998,7 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
       if (claim.result?.alreadyResolved) alreadyResolvedCount++;
       else resolvedCount++;
       notifications.push({ roomId: reviewed.roomId, workOrderId: reviewed.workOrderId });
-      const freshNodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-      const projection = await contextualInboxOrder(store, member, freshNodes, ownerSession, claim.workOrder);
+      const projection = projector.projectOne(normalizeContextualOrder(ownerSession, claim.workOrder));
       const order = { ...claim.workOrder, ...workOrderInboxState(claim.workOrder, Date.now(), projection) };
       workOrders.push(order);
     }
