@@ -7845,6 +7845,7 @@ body.msg-sheet-open {
   }
 
   .composer-pill-btn {
+    min-width: 44px;
     padding: 0 10px;
     font-size: 0.75rem;
   }
