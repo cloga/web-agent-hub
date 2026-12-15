@@ -215,6 +215,10 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         }
         const rows = [...document.querySelectorAll('.workspace-sessions .tree-session-row')];
         const title = rows[0].querySelector('.tree-session-title');
+        const wsCounts = [...document.querySelectorAll('.workspace-header .workspace-count')]
+          .map((el) => el.getBoundingClientRect())
+          .filter((rect) => rect.width > 0)
+          .map((rect) => rect.right);
         const topIcons = [...document.querySelectorAll('.sm-entry-icon, .sidebar-section-icon')].map((el) => el.getBoundingClientRect().x);
         const topLabels = [...document.querySelectorAll('.sm-entry-label, .sidebar-section-title')].map((el) => el.getBoundingClientRect().x);
         const guidesMatch = (selectors, expected) => selectors.every((selector) => {
@@ -225,6 +229,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           viewport: innerWidth, sidebar: q('.sidebar').getBoundingClientRect().width, touch: ${touch},
           widths: rows.map((row) => row.querySelector('.tree-session-title').getBoundingClientRect().width),
           titleX: title.getBoundingClientRect().x,
+          wsCounts,
           topIcons, topLabels,
           sectionDividers: [...document.querySelectorAll('.session-list > .sidebar-section')]
             .map((el) => parseFloat(getComputedStyle(el).borderBottomWidth)),
@@ -285,6 +290,27 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       metrics.focusWidth = await evaluate(`document.querySelector('.workspace-sessions .tree-session-title').getBoundingClientRect().width`);
       metrics.focusActions = await evaluate(`(() => { const el = document.querySelector('.workspace-sessions .tree-session-actions'); return el ? getComputedStyle(el).opacity : null; })()`);
       await evaluate('document.activeElement.blur()');
+      if (!touch && sidebar === 288) {
+        metrics.wideSingleRow = await evaluate(`(() => {
+          document.documentElement.style.setProperty('--sidebar-width', '340px');
+          const item = document.querySelector('.workspace-sessions .tree-session-item.has-favorite-star:has(.tree-session-actions)');
+          const row = item.querySelector('.tree-session-row').getBoundingClientRect();
+          const title = item.querySelector('.tree-session-title').getBoundingClientRect();
+          const star = item.querySelector('.favorite-star').getBoundingClientRect();
+          const actions = item.querySelector('.tree-session-actions');
+          const box = actions.getBoundingClientRect();
+          const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
+            || a.bottom <= b.top + 0.1 || b.bottom <= a.top + 0.1;
+          const result = {
+            rowHeight: row.height,
+            titleWidth: title.width,
+            clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(getComputedStyle(actions, '::before').width) }, title),
+            starClear: separate(star, title) && separate(star, box),
+          };
+          document.documentElement.style.setProperty('--sidebar-width', '288px');
+          return result;
+        })()`);
+      }
       await evaluate(`document.querySelector('.session-list').scrollTop = 0`);
       if (artifactDir) {
         fs.mkdirSync(artifactDir, { recursive: true });
