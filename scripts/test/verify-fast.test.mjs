@@ -246,6 +246,11 @@ test('missing Git or an unusable merge base falls back to all non-browser checks
   }
   for (const env of [
     { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.ignoreStat', GIT_CONFIG_VALUE_0: 'true' },
+    { GIT_CONFIG_PARAMETERS: "'core.ignoreStat=true'" },
+    { GIT_CONFIG_PARAMETERS: "'credential.https://github.com.helper=copilot' 'core.worktree=/tmp'" },
+    { GIT_CONFIG_PARAMETERS: "'credential.helper=copilot" },
+    { GIT_CONFIG_PARAMETERS: 'credential.helper=copilot' },
+    { GIT_CONFIG_PARAMETERS: "'credential.helper'" },
     { GIT_GRAFT_FILE: 'override' }, { GIT_SHALLOW_FILE: 'override' },
   ]) {
     const { output, children, options } = harness({ env });
@@ -253,6 +258,24 @@ test('missing Git or an unusable merge base falls back to all non-browser checks
     assert.match(output.join('\n'), /Fallback: Git scope is overridden/);
     assert.match(children[0][1].at(-1), /api,adapters,web,guardrails$/);
   }
+  const copilotEnv = {
+    GIT_CONFIG_COUNT: '3',
+    GIT_CONFIG_KEY_0: 'safe.bareRepository', GIT_CONFIG_VALUE_0: 'explicit',
+    GIT_CONFIG_KEY_1: 'credential.interactive', GIT_CONFIG_VALUE_1: 'never',
+    GIT_CONFIG_KEY_2: 'core.fsmonitor', GIT_CONFIG_VALUE_2: 'false',
+    GIT_CONFIG_PARAMETERS: "'credential.https://github.com.helper=' 'credential.https://github.com.helper=copilot'",
+  };
+  const { output: safeOut, children: safeChildren, options: safeOpts } = harness({
+    env: copilotEnv,
+    git: (_command, args) => {
+      const cmd = args[0] === '-c' ? args[4] : args[0];
+      return { status: 0, stdout: cmd === 'rev-parse' ? 'a'.repeat(40) : cmd === 'merge-base' ? 'b'.repeat(40)
+        : cmd === 'ls-files' ? '' : args.includes('--cached') ? '' : 'M\0web/styles.css\0' };
+    },
+  });
+  assert.equal(runFast([], safeOpts), 0);
+  assert.doesNotMatch(safeOut.join('\n'), /Fallback:/);
+  assert.match(safeChildren[0][1].at(-1), /--fast-stages=web$/);
 });
 
 test('Git mode passes the selected merge base to cache checks and normalizes duplicate paths', () => {
@@ -754,6 +777,9 @@ test('API receipt skips a real clean repeat and rejects invalid or ineligible ev
   assert.match(exportFailure.output, /API export guard failed:.*instance-term/);
   assert.doesNotMatch(exportFailure.output, /reused=1|CHECKS PASSED/);
   expectHit(cli([], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false' }));
+  expectHit(cli([], {
+    GIT_CONFIG_PARAMETERS: "'credential.https://github.com.helper=' 'credential.https://github.com.helper=copilot'",
+  }));
   assert.doesNotMatch(fast(['--dry-run']).output, /API test files:|CHECKS PASSED/);
   assert.doesNotMatch(fast(['--files', quotes]).output, /reused=1/);
   assert.doesNotMatch(fast([], { CI: 'true' }).output, /reused=1/);
