@@ -8,6 +8,35 @@ import { applyGitHubHttpsReadiness } from '../../shared/gitRepo.mjs';
 import { runTurnPreflight } from '../../shared/hostPreflight.mjs';
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: newer GitHub auth revokes stale CLI absence without claiming API success`, async (t) => {
+    let readiness = { gh: null, ghPrOwners: [], githubCheckedAt: 1000,
+      probes: { spawnPipe: { ok: true }, githubApi: { ok: false, reason: 'gh_unavailable' } } };
+    const checkedAt = new Date(2000).toISOString();
+    const heartbeats = [];
+    const bridge = new WebAgentHubBridge({
+      adapterType, hubUrl: 'https://hub.example', hostToken: 'fixture',
+      getToolchains: () => readiness,
+      githubAuthController: { getCached: () => ({ cliAvailable: true, checkedAt,
+        profiles: [{ profileId: 'default', login: 'example-owner', status: 'authenticated', checkedAt }] }), dispose() {} },
+      azureAuthController: { getCached: () => ({}), dispose() {} },
+      fetchImpl: async (_url, init) => { heartbeats.push(JSON.parse(init.body)); return { ok: true }; },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    t.after(() => bridge.stop());
+    await bridge.sendHeartbeat();
+    const { controlPlane } = heartbeats.at(-1);
+    assert.equal(controlPlane.toolchains.gh, 'auth:example-owner');
+    assert.deepEqual(controlPlane.probes.githubApi, { ok: false, reason: 'github_probe_pending' });
+    assert.equal(controlPlane.canCreatePr, false);
+    assert.equal(readiness.probes.githubApi.reason, 'gh_unavailable', 'do not mutate the cached snapshot');
+
+    readiness = { ...readiness, gh: 'auth:example-owner', ghPrOwners: ['example-owner'], githubCheckedAt: 3000,
+      probes: { ...readiness.probes, githubApi: { ok: true } } };
+    await bridge.sendHeartbeat();
+    assert.equal(heartbeats.at(-1).controlPlane.probes.githubApi.ok, true);
+    assert.equal(heartbeats.at(-1).controlPlane.canCreatePr, true);
+  });
+
   test(`${adapterType}: a GitHub context with no bindings still requires that profile locally`, async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-context-preflight-'));
     const events = [];

@@ -487,7 +487,8 @@ export class WebAgentHubBridge {
       let ghActiveProfiles;
       if (this.getToolchains) {
         if (readiness || githubAuth.cliAvailable) {
-          const { ghPrOwners, ghActiveProfiles: profiles, githubCheckedAt, probes, ...toolchains } = readiness || {};
+          const { ghPrOwners, ghActiveProfiles: profiles, githubCheckedAt, probes: cachedProbes, ...toolchains } = readiness || {};
+          let probes = cachedProbes;
           ghActiveProfiles = profiles;
           let owners = ghPrOwners;
           if ((!readiness || githubCheckedAt < Date.parse(githubAuth.checkedAt)) && githubAuth.cliAvailable) {
@@ -502,6 +503,9 @@ export class WebAgentHubBridge {
             for (const login of Object.values(ghActiveProfiles)) if (login) logins.set(login.toLowerCase(), login);
             owners = [...logins.values()].slice(0, 8);
             toolchains.gh = owners.length ? `auth:${owners[0]}` : 'unauth';
+          }
+          if (toolchains.gh?.startsWith('auth:') && probes?.githubApi?.reason === 'gh_unavailable') {
+            probes = { ...probes, githubApi: { ok: false, reason: 'github_probe_pending' } };
           }
           controlPlane = { ...controlPlane, toolchains, ...(probes ? { probes } : {}),
             ...(Array.isArray(owners) ? {

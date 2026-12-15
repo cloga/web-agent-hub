@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 import { probeGitHubApi, probeSpawnPipe, runTurnPreflight } from '../../shared/hostPreflight.mjs';
@@ -43,8 +44,8 @@ test('toolchains probe publishes only compact versions and verified GitHub login
   assert.deepEqual(probes.githubApi, { ok: true, profiles: { default: { ok: true } } });
   assert.ok(Buffer.byteLength(JSON.stringify(result)) < 768);
   assert.equal(calls.some(({ binary }) => binary === 'node'), false);
-  for (const { args, options } of calls) {
-    assert.equal(options.timeout, { auth: 3000, api: 2500, '-e': 1000 }[args[0]] || 800);
+  for (const { binary, args, options } of calls) {
+    assert.ok(options.timeout <= (binary === 'gh' ? 5000 : args[0] === '-e' ? 2500 : 800));
     assert.equal(options.windowsHide, true);
     if (!['api', '-e'].includes(args[0])) assert.equal(options.env.GIT_TERMINAL_PROMPT, '0');
     if (args[0] !== '-e') assert.equal(options.env.GH_PROMPT_DISABLED, '1');
@@ -56,17 +57,20 @@ test('toolchains probe publishes only compact versions and verified GitHub login
   assert.match(auth.args.at(-1), /active.*state.*success/);
 });
 
-test('GitHub authentication survives a cold startup longer than 800ms and is cached', () => {
+test('cold GitHub CLI version and API probes succeed within their bounded budgets', () => {
   const { exec, calls } = fakeExec();
+  const simulatedElapsedMs = { '--version': 1800, auth: 2500, api: 4600 };
   const coldExec = (binary, args, options) => {
-    if (binary === 'gh' && args[0] === 'auth' && options.timeout < 2500) {
+    if (binary === 'gh' && options.timeout < simulatedElapsedMs[args[0]]) {
       throw Object.assign(new Error('cold startup'), { code: 'ETIMEDOUT' });
     }
     return exec(binary, args, options);
   };
-  assert.equal(probeHostToolchains({ execFileSyncImpl: coldExec }).gh, 'auth:example-owner');
+  const result = probeHostToolchains({ execFileSyncImpl: coldExec, playwrightSearchRoots: [] });
+  assert.equal(result.gh, 'auth:example-owner');
+  assert.deepEqual(result.probes.githubApi, { ok: true, profiles: { default: { ok: true } } });
   const count = calls.length;
-  assert.equal(probeHostToolchains({ execFileSyncImpl: coldExec }).gh, 'auth:example-owner');
+  assert.equal(probeHostToolchains({ execFileSyncImpl: coldExec }), result);
   assert.equal(calls.length, count);
 });
 
@@ -166,10 +170,89 @@ test('toolchains distinguishes missing gh, unauthenticated gh, timeouts and sani
   assert.deepEqual(versions, { node: process.versions.node.split('.').slice(0, 2).join('.'), git: null, python: null, gh: null,
     ghPrOwners: [], dotnet: null, playwright: false });
   assert.deepEqual(probes.spawnPipe, { ok: false, reason: 'spawn_etimedout' });
+  assert.equal(probes.githubApi.reason, 'github_etimedout');
   assert.ok(!JSON.stringify(result).includes('secret'));
   const { exec } = fakeExec({ python: 'Python 999.999.999', login: 'a'.repeat(39), az: '999.999.999' });
   const compact = probeHostToolchains({ execFileSyncImpl: exec });
   assert.ok(Buffer.byteLength(JSON.stringify(compact)) < 768);
+});
+
+test('missing gh, CLI or API timeout, and pipe timeout are retried within 60 seconds', (t) => {
+  let now = 1000000;
+  t.mock.method(Date, 'now', () => now);
+  for (const [command, code, probe, reason] of [
+    ['gh', 'ENOENT', 'githubApi', 'gh_unavailable'],
+    ['gh', 'ETIMEDOUT', 'githubApi', 'github_etimedout'],
+    ['api', 'ETIMEDOUT', 'githubApi', 'github_etimedout'],
+    ['-e', 'ETIMEDOUT', 'spawnPipe', 'spawn_etimedout'],
+  ]) {
+    let failing = true;
+    const { exec } = fakeExec();
+    const opts = { playwrightSearchRoots: [], execFileSyncImpl(binary, args, options) {
+      if (failing && (command === binary || command === args[0])) throw Object.assign(new Error(code), { code });
+      return exec(binary, args, options);
+    } };
+    const negative = probeHostToolchains(opts);
+    assert.equal(negative.probes[probe].reason, reason);
+    if (command === 'api') assert.equal(negative.gh, 'auth:example-owner');
+    failing = false;
+    now += 1;
+    assert.equal(probeHostToolchains(opts), negative, 'repeated reads must not spawn immediately');
+    now += 59999;
+    const healthy = probeHostToolchains(opts);
+    assert.equal(healthy.gh, 'auth:example-owner');
+    assert.equal(healthy.probes[probe].ok, true);
+  }
+});
+
+test('a timed-out gh version check can still verify auth and the API using the resolved command', () => {
+  let failVersion = false;
+  const { exec } = fakeExec();
+  const opts = { cacheTtlMs: 0, playwrightSearchRoots: [], execFileSyncImpl(binary, args, options) {
+    if (failVersion && binary === 'gh' && args[0] === '--version') {
+      throw Object.assign(new Error('cold startup'), { code: 'ETIMEDOUT' });
+    }
+    return exec(binary, args, options);
+  } };
+  assert.equal(probeHostToolchains(opts).gh, 'auth:example-owner');
+  failVersion = true;
+  const recovered = probeHostToolchains(opts);
+  assert.equal(recovered.gh, 'auth:example-owner');
+  assert.deepEqual(recovered.probes.githubApi, { ok: true, profiles: { default: { ok: true } } });
+});
+
+test('background readiness keeps negative evidence during a short retry and publishes recovery', (t) => {
+  clearToolchainsCache();
+  t.after(clearToolchainsCache);
+  let now = 1000000;
+  const workers = [];
+  t.mock.method(Date, 'now', () => now);
+  class ProbeWorker extends EventEmitter {
+    constructor() { super(); workers.push(this); }
+    terminate() {}
+    unref() {}
+  }
+  const read = () => getCachedHostToolchains(console, { WorkerImpl: ProbeWorker });
+  assert.equal(read(), null);
+  const negative = { probes: { githubApi: { ok: false, reason: 'gh_unavailable' } } };
+  workers[0].emit('message', negative);
+  workers[0].emit('exit', 0);
+  now += 1;
+  assert.equal(read(), negative);
+  assert.equal(workers.length, 1);
+  now += 59999;
+  assert.equal(read(), negative, 'lack of fresh API evidence must not imply readiness');
+  assert.equal(workers.length, 2);
+  const healthy = { gh: 'auth:example-owner', probes: { githubApi: { ok: true } } };
+  workers[1].emit('message', healthy);
+  workers[1].emit('exit', 0);
+  assert.equal(read(), healthy);
+  now += 599999;
+  assert.equal(read(), healthy);
+  assert.equal(workers.length, 2);
+  now += 1;
+  assert.equal(read(), null);
+  assert.equal(workers.length, 3);
 });
 
 test('toolchains cache respects TTL, disabled caching, executor isolation and explicit clearing', (t) => {
@@ -207,13 +290,6 @@ test('background readiness never waits for process probes and becomes available 
   assert.match(value.node, /^\d+\.\d+$/);
   assert.ok(Buffer.byteLength(JSON.stringify(value)) < 768);
   assert.equal(getCachedHostToolchains(), value);
-  t.mock.method(Date, 'now', () => deadline + 600000);
-  let expired = value;
-  for (let attempt = 0; attempt < 100 && expired; attempt++) {
-    expired = getCachedHostToolchains();
-    if (expired) await delay(10);
-  }
-  assert.equal(expired, null, 'expired readiness must not masquerade as a fresh heartbeat after the worker exits');
 });
 
 test('dotnet selects the newest installed SDK, falls back to version and rejects unavailable runtimes', () => {
@@ -298,12 +374,38 @@ test('isolated GitHub profiles contribute authenticated owners even if the defau
   assert.deepEqual(result.probes.githubApi, { ok: true, profiles: { 'example-owner': { ok: true } } });
 });
 
+test('timed-out secondary account enumeration does not overwrite verified default API health', (t) => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wah-profile-timeout-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const configDir = path.join(homeDir, '.web-agent-hub', 'gh-profiles', 'secondary');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
+  const { exec } = fakeExec();
+  const result = probeHostToolchains({
+    homeDir, cacheTtlMs: 0, playwrightSearchRoots: [],
+    execFileSyncImpl(binary, args, options) {
+      if (binary === 'gh' && args[0] === 'auth' && !args.includes('--active')) {
+        throw Object.assign(new Error('account enumeration timed out'), { code: 'ETIMEDOUT' });
+      }
+      return exec(binary, args, options);
+    },
+  });
+  assert.equal(result.gh, 'auth:example-owner');
+  assert.deepEqual(result.ghActiveProfiles, { default: 'example-owner', secondary: null });
+  assert.deepEqual(result.probes.githubApi, { ok: true, profiles: {
+    default: { ok: true }, secondary: { ok: false, reason: 'github_etimedout' },
+  } });
+});
+
 test('GitHub API failures are classified without copying credential-bearing diagnostics', () => {
   const env = { GH_TOKEN: 'fixture', GITHUB_TOKEN: 'fixture', GH_ENTERPRISE_TOKEN: 'fixture',
     GITHUB_ENTERPRISE_TOKEN: 'fixture', GH_DEBUG: 'api' };
   for (const [error, expected] of [
     [null, { ok: true }],
     [{ code: 'EPERM' }, { ok: false, reason: 'github_eperm' }],
+    [{ code: 'ENOENT' }, { ok: false, reason: 'github_enoent' }],
+    [{ code: 'ETIMEDOUT' }, { ok: false, reason: 'github_etimedout' }],
+    [{ stderr: 'net/http: TLS handshake timeout' }, { ok: false, reason: 'github_etimedout' }],
     [{ stderr: 'dial tcp: lookup api.github.com: no such host' }, { ok: false, reason: 'github_dns_failed' }],
     [{ stderr: 'dial tcp: connect: connection refused' }, { ok: false, reason: 'github_connection_refused' }],
     [{ stderr: 'tls: failed to verify certificate' }, { ok: false, reason: 'github_tls_failed' }],
@@ -320,7 +422,7 @@ test('GitHub API failures are classified without copying credential-bearing diag
     } });
     assert.deepEqual(result, expected);
     assert.match(calls[0].args.join(' '), /github\.com.*\/rate_limit$/);
-    assert.ok(calls[0].options.timeout <= 2500);
+    assert.ok(calls[0].options.timeout <= 5000);
     assert.equal(calls[0].options.env.GH_CONFIG_DIR, 'managed');
     for (const key of Object.keys(env)) assert.equal(calls[0].options.env[key], undefined);
   }
@@ -349,6 +451,31 @@ test('write preflight is local, checks the bound profile without creating it, an
     { ok: false, reason: 'workspace_missing' });
 });
 
+test('write preflight accommodates sequential cold Windows process starts under one deadline', async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cold-preflight-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, '.git'));
+  const homeDir = root;
+  const configDir = path.join(root, '.web-agent-hub', 'gh-profiles', 'release');
+  fs.mkdirSync(configDir, { recursive: true });
+  let now = 1000000;
+  t.mock.method(Date, 'now', () => now);
+  const input = { executionMode: 'autopilot', taskType: 'implementation', workspaceDir: root,
+    githubBindings: { 'example-owner/project': 'release' }, githubProfileOptions: { homeDir, env: {} } };
+  const commands = [];
+  const expected = [[1200, 'ok'], [700, 'git version 2.47.0'], [300, 'https://github.com/example-owner/project'], [1800, 'gh version 2.107.0']];
+  const result = await runTurnPreflight(input, { execFileSyncImpl(_binary, args, options) {
+    const [elapsed, output] = expected[commands.length];
+    commands.push(args);
+    assert.ok(options.timeout <= 5000 - (now - 1000000));
+    if (options.timeout < elapsed) throw Object.assign(new Error('cold startup'), { code: 'ETIMEDOUT' });
+    now += elapsed;
+    return output;
+  } });
+  assert.deepEqual(result, { ok: true, githubTaskContext: { profileId: 'release', configDir, repo: 'example-owner/project' } });
+  assert.deepEqual(commands.map((args) => args[0]), ['-e', '--version', 'remote', '--version']);
+});
+
 test('real pipe and Git checks complete within the write turn budget without a GitHub binding', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-live-preflight-'));
   t.after(() => fs.rmdirSync(root));
@@ -356,7 +483,7 @@ test('real pipe and Git checks complete within the write turn budget without a G
   const result = await runTurnPreflight({ executionMode: 'autopilot', taskType: 'refactor',
     workspaceDir: root, repo: 'octocat/example', githubProfileOptions: { homeDir: root, env: {} } });
   assert.deepEqual(result, { ok: true, githubTaskContext: null });
-  assert.ok(performance.now() - started < 2000);
+  assert.ok(performance.now() - started < 5000);
 });
 
 test('a full account display still probes isolated profiles for workspace readiness', (t) => {
