@@ -1341,7 +1341,7 @@ test('supervisor (HTTP CDN mode): builds bundle, verifies sha256, updates isolat
     // 2. Transparently decompressed bundle verifies via uncompressedSha256 and updates cleanly
     bundleMode = 'decompressed';
     const decompRes = await supervisor.checkForUpdate({ force: true });
-    assert.equal(decompRes.status, 'updated');
+    assert.equal(decompRes.status, 'updated', decompRes.reason);
     assert.equal(decompRes.mode, 'http');
     assert.equal(spawnedEntries.length, 2);
     assert.ok(spawnedEntries[1].startsWith(runtimeDir), 'updated worker should launch from isolated runtimeDir');
