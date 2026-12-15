@@ -170,6 +170,12 @@ The live timer is not an accessibility announcement.
 These rules address the gaps identified on 2026-12-14 using [AI SDK request status](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot#status)
 and [WCAG 2.2 status messages](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html).
 
+**2026-12-15 — Direct history replay.** Legacy Worker text is sliced at 3,000
+characters before trimming. Recover whitespace at that boundary only when the
+host template accounts for it; do not reparse modern, source-checked display
+text. Match native echoes in conversation order after reserving proven IDs.
+An already bound alias is not a newer message when viewing an older page.
+
 **2026-12-14 — Shared timeline interactions.** The [shared embed engine](docs/research/2026-12-12-shared-embed-engine.md)
 and [session queue](docs/research/2026-12-session-queue.md) contracts still apply:
 rendered messages are not execution context ([AI SDK UIMessage](https://ai-sdk.dev/docs/reference/ai-sdk-core/ui-message)),

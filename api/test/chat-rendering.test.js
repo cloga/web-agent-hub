@@ -9,8 +9,8 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '..', '..');
 const source = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
 
-const attachCompletedTraces = vm.runInNewContext(`${source.slice(
-  source.indexOf('  function attachCompletedExecutionTraces('),
+const attachCompletedTraces = vm.runInNewContext(`const EXECUTION_TRACE_LIMIT = 80;${source.slice(
+  source.indexOf('  function executionStepLabel('),
   source.indexOf('  function startFrontendVersionChecks('),
 )}\nattachCompletedExecutionTraces`);
 
@@ -102,6 +102,29 @@ test('issue-117: native user cleanup recognizes the host suffix but preserves ex
   for (const content of examples) assert.deepEqual(clean({ role: 'user', content }), { role: 'user', content });
 });
 
+test('issue-117: old Worker single-envelope replay removes host text at whitespace cuts', async () => {
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const clean = vm.runInNewContext(`${source.slice(start, end)}\ncleanNativeUserMessage`);
+  const { sanitizeRelayText, stripSystemInjections } = await import('../../adapters/copilot-worker/src/sanitize.mjs');
+  for (const suffix of [windowsGitHubSuffix, azureSuffix]) {
+    for (const eol of ['\n', '\r', '\r\n']) {
+      const raw = eol.repeat(2) + suffix.replaceAll('\n', eol);
+      const pathEnd = raw.indexOf('"', raw.indexOf('CONFIG_DIR="') + 'CONFIG_DIR="'.length) + 1;
+      for (let cut = pathEnd; cut < raw.length; cut++) {
+        if (!/\s/.test(raw[cut - 1])) continue;
+        const prompt = 'Q'.repeat(3000 - cut);
+        const content = stripSystemInjections(sanitizeRelayText(prompt + raw, 3000));
+        const message = { role: 'user', content };
+        assert.ok(clean(message).content === prompt, `${suffix.split('\n')[0]} ${JSON.stringify(eol)} cut ${cut}`);
+        assert.equal(clean(message, false), message, 'the API prompt remains verbatim');
+        const checked = { ...message, hostTaskContextChecked: true };
+        assert.equal(clean(checked), checked, 'the modern display field remains verbatim');
+      }
+    }
+  }
+});
+
 test('issue-117: old 3000-char replay clipped inside the second envelope removes only host text', async () => {
   const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
   const end = source.indexOf('  function renderUserMessageContent(', start);
@@ -128,6 +151,9 @@ test('issue-117: unmarked native history preserves unfenced authored host exampl
   const { stripHostTaskContexts } = await import('../../adapters/shared/hostTaskContext.mjs');
   const checked = { role: 'user', content: `An exact copy:\n\n${hostGitHubSuffix}`, hostTaskContextChecked: true };
   assert.equal(clean(checked), checked, 'do not parse a modern worker display field twice');
+  // The missing character would be H, not whitespace discarded by the old relay.
+  const copied = `Unfenced excerpt:\n\n${hostGitHubSuffix.split('EACH')[0]}EAC`.padStart(2999, 'Q');
+  assert.equal(clean({ role: 'user', content: copied }).content, copied);
   for (const lines of [hostGitHubSuffix.split('\n'), azureSuffix.split('\n')]) {
     const excerpt = `My example:\n\n${lines.slice(0, 3).join('\n')}`;
     assert.equal(clean({ role: 'user', content: excerpt }).content, excerpt, 'a short copied template prefix was not clipped');
@@ -142,9 +168,46 @@ test('issue-117: unmarked native history preserves unfenced authored host exampl
   }
 });
 
+function coldDirectHistoryFixture() {
+  const start = source.indexOf('  const confirmedNativeUserIds');
+  const end = source.indexOf('  function reconcileNativeHistory(', start);
+  const ctx = vm.createContext({ normalizeUserTextForMatch: (s) => s, getMessageTimestampMs: (m) => Date.parse(m?.createdAt) || 0,
+    mergeAttachmentFields: (preferred) => preferred, mergePendingSuperMasterRuns: (_paging, rows) => rows,
+    cacheHiddenSuperMasterRuns: () => {} });
+  const merge = vm.runInContext(`${source.slice(start, end)}\nmergePagedMessages`, ctx);
+  const hub = { role: 'user', messageId: 'hub_1', turnId: 'T1', content: 'Continue', createdAt: '2026-12-15T00:00:00Z' };
+  const reply = { role: 'assistant', messageId: 'A', turnId: 'T1', createdAt: '2026-12-15T00:00:01Z' };
+  const first = { role: 'user', messageId: 'N1', content: hub.content, createdAt: hub.createdAt, _nativeHistory: true };
+  const second = { ...first, messageId: 'N2', createdAt: '2026-12-15T00:00:03Z' };
+  return { ctx, merge, hub, reply, first, second };
+}
+
+test('issue-117: cold API page followed by native history binds the first echo only', () => {
+  const { merge, hub, reply, first, second } = coldDirectHistoryFixture();
+  let page = merge([], [hub, reply], { directHistory: true });
+  for (let replay = 0; replay < 2; replay++) {
+    page = merge(page, [first, second], { directHistory: true });
+    assert.deepEqual(Array.from(page, (m) => m.messageId), ['hub_1', 'A', 'N2']);
+  }
+});
+
+test('issue-117: an already visible native alias does not mark a paged view as stale', () => {
+  const { ctx, merge, hub, reply, first, second } = coldDirectHistoryFixture();
+  const visibleStart = source.indexOf('  function mergeVisibleMessages(');
+  const visibleEnd = source.indexOf('  function mergePendingSuperMasterRuns(', visibleStart);
+  const mergeVisible = vm.runInContext(`${source.slice(visibleStart, visibleEnd)}\nmergeVisibleMessages`, ctx);
+  ctx.state = { messages: merge([hub, reply], [first], { directHistory: true }),
+    messagePaging: { viewingOlder: true, hasNewer: false } };
+  mergeVisible([first], { directHistory: true });
+  assert.equal(ctx.state.messagePaging.hasNewer, false, 'N1 already belongs to the displayed Hub row');
+  mergeVisible([second], { directHistory: true });
+  assert.equal(ctx.state.messagePaging.hasNewer, true, 'unknown native ID is still offscreen');
+});
+
 test('real browser: issue-117 native history is idempotent and user actions stay clean', async () => {
   const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
   const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const { sanitizeRelayText, stripSystemInjections } = await import('../../adapters/copilot-worker/src/sanitize.mjs');
   const browser = await launchBrowser();
   try {
     const site = await serveLocalSite();
@@ -255,6 +318,35 @@ test('real browser: issue-117 native history is idempotent and user actions stay
           assert.equal(await page.locator('[data-message-id="submitted-hub"]').count(), 1, 'poll and submit receipt agree');
           assert.equal(await page.locator('[data-message-id="after-submit"]').count(), 1, 'API receipt retains the optimistic binding');
           assert.equal(await page.locator('[data-message-id="submitted-native"]').count(), 0, 'original echo is still an alias');
+
+          stored.splice(0, stored.length, first, answer);
+          await page.reload(); // A new realm has no confirmed native IDs.
+          await page.evaluate(renderLocalState, 'idle');
+          await page.evaluate((hostId) => {
+            window.uxFixture.state.sessions[0].hostId = hostId;
+            window.uxFixture.state.messages = [];
+          }, adapter === 'dsh' ? 'host-0' : 'host-1');
+          await load();
+          const cold = [{ ...native('N1', prompt), createdAt: first.createdAt },
+            { ...native('N2', prompt), createdAt: '2026-12-12T00:01:32Z' }];
+          const orderedIds = () => page.locator('#messages .msg-row[data-message-id]').evaluateAll((rows) =>
+            rows.map((row) => row.dataset.messageId));
+          assert.deepEqual(await orderedIds(), [first.messageId, answer.messageId]);
+          for (let i = 0; i < 2; i++) {
+            await replay(cold);
+            assert.deepEqual(await orderedIds(), [first.messageId, answer.messageId, 'N2']);
+          }
+          await page.evaluate(() => Object.assign(window.uxFixture.state.messagePaging, { viewingOlder: true, hasNewer: false }));
+          await replay([cold[0]]);
+          assert.equal(await page.evaluate(() => window.uxFixture.state.messagePaging.hasNewer), false, 'known echo is on this page');
+          await replay([native('offscreen', 'Another prompt')]);
+          assert.equal(await page.evaluate(() => window.uxFixture.state.messagePaging.hasNewer), true, 'unknown message stays offscreen');
+          await page.evaluate(() => { window.uxFixture.state.messagePaging.viewingOlder = false; });
+          const raw = `\n\n${azureSuffix}`.replaceAll('\n', '\r\n');
+          const cut = raw.indexOf('NEVER run az');
+          const clippedPrompt = 'Q'.repeat(3000 - cut);
+          await replay([native('clipped', stripSystemInjections(sanitizeRelayText(clippedPrompt + raw, 3000)))]);
+          assert.equal(await page.locator('[data-message-id="clipped"] .msg-bubble').textContent(), clippedPrompt);
         } finally {
           await page.close();
         }

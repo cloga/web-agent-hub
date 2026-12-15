@@ -70,8 +70,8 @@
   }
 
   function traceCount(stream) {
-    return Number.isSafeInteger(stream.totalCount) && stream.totalCount >= 0
-      ? stream.totalCount : stream.tools.length;
+    return Number.isSafeInteger(stream?.totalCount) && stream.totalCount >= 0
+      ? stream.totalCount : (Array.isArray(stream?.tools) ? stream.tools.length : 0);
   }
 
   function appendExecutionStep(stream, _label, payload = {}) {
@@ -7902,7 +7902,7 @@
   function stripNativeHostTaskContexts(text) {
     const header = new RegExp(String.raw`(?:^|(?:\r\n?|\n){1,2})\[Host (GitHub|Azure) task context( - (?:explicit )?command scoping required; not a security sandbox)?\][ \t]*(?:\r\n?|\n|$)`, 'g');
     const githubHeader = '[Host GitHub task context - command scoping required; not a security sandbox]';
-    const matchesBody = (kind, body, allowClip, afterAzure = false) => {
+    const matchesBody = (kind, body, allowClip, afterAzure = false, trimmedChars = 0, eol = '\n') => {
       const [profile, config = '', subscription = '', tenant = ''] = body.split('\n');
       const github = kind === 'GitHub';
       if (!(github ? /^Profile: [\w.-]+; hostname: github\.com; expected login: (?:[\w-]+|verify before writes)\.$/
@@ -7925,7 +7925,8 @@
           && (body === profile || body === `${profile}\n${config}`);
         const pathText = config.slice(key.length);
         const quoted = /^"(?:[^"\\]|\\.)*"/.exec(pathText);
-        if (!quoted) return allowClip && body === `${profile}\n${config}` && /^"(?:[^"\\]|\\.)*\\?$/.test(pathText);
+        if (!quoted) return allowClip && trimmedChars === 0 && body === `${profile}\n${config}`
+          && /^"(?:[^"\\]|\\.)*\\?$/.test(pathText);
         configLine = key + quoted[0] + (github
           ? '. Set this on EACH gh/Git credential-helper child command; remove GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN in that child only.'
           : ' on EACH Azure CLI child command; never change the parent process environment.');
@@ -7941,7 +7942,12 @@
         'NEVER run az account set or change global/default Azure credentials. Do not print or transmit tokens, CLI credential files, raw authentication output, or AZURE_CONFIG_DIR contents.',
       ]), `[/Host ${kind} task context]`].join('\n');
       // An opening marker and Profile alone are common in user-authored examples.
-      return body === expected || (allowClip && (afterAzure || config.length >= key.length) && expected.startsWith(body));
+      if (body === expected) return true;
+      if (!allowClip || (!afterAzure && config.length < key.length) || !expected.startsWith(body)) return false;
+      // Old workers trimmed after slicing. Only known template whitespace can
+      // account for a short replay; a CRLF costs two characters at the cap.
+      const missing = expected.slice(body.length).replaceAll('\n', eol).slice(0, trimmedChars);
+      return missing.length === trimmedChars && !missing.trim();
     };
     let end = text.length;
     // At the old Worker cap a partial second header is meaningful only after
@@ -7959,7 +7965,10 @@
           if (githubHeader.startsWith(body.slice(next + 2))) body = body.slice(0, next);
         }
       }
-      if (!matchesBody(kind, body, end === 3000 && !pendingGitHub && !!match[2])) {
+      const trimmedChars = 3000 - end;
+      const atOldCap = end === text.length && trimmedChars >= 0 && trimmedChars <= 4; // Two CRLFs at an empty Azure line.
+      const eol = match[0].match(/(?:\r\n|\r|\n)$/)?.[0] || '\n';
+      if (!matchesBody(kind, body, atOldCap && !pendingGitHub && !!match[2], false, trimmedChars, eol)) {
         if (kind === 'GitHub' && end === text.length && text.length <= 3000 && match[2]
           && matchesBody(kind, body, true, true)) {
           pendingGitHub = true;
@@ -15849,16 +15858,16 @@
       match(i, existing.findIndex((previous) => previous.role === 'user' && sameDirectUserId(previous, incoming[i])));
     }
 
-    // Only pair across sources, once per snapshot. Reserve IDs first, then align
-    // legacy rows from the tail when the adapters cannot supply a turn ID.
+    // Reserve proven IDs first, then align legacy rows in conversation order.
+    // A later same-text native turn must not claim an earlier echo's Hub row.
     const attachmentKey = (file) => file.url || file.relativePath || file.filename || file.name;
-    for (const i of userIndexes.reverse()) {
+    for (const i of userIndexes) {
       if (matches.has(i)) continue;
       const current = incoming[i];
       const content = normalizeUserTextForMatch(current.content);
       let best = -1;
       let bestDistance = Infinity;
-      for (let j = existing.length - 1; j >= 0; j--) {
+      for (let j = 0; j < existing.length; j++) {
         const previous = existing[j];
         if (!available.has(j) || previous.role !== 'user'
           || (previous.turnId && current.turnId && previous.turnId !== current.turnId)) continue;
@@ -15955,7 +15964,9 @@
     }
     const ids = new Set(state.messages.map((message) => message.messageId).filter(Boolean));
     const runIds = new Set(state.messages.map((message) => message.superMasterRun?.runId).filter(Boolean));
-    const visible = (message) => ids.has(message.messageId) || runIds.has(message.superMasterRun?.runId);
+    const visible = (message) => ids.has(message.messageId) || runIds.has(message.superMasterRun?.runId)
+      || (directHistory && message.role === 'user' && message._nativeHistory && state.messages.some((row) =>
+        confirmedNativeUserIds.get(row)?.has(message.messageId)));
     const offscreen = incoming.filter((message) => !visible(message));
     if (offscreen.length) paging.hasNewer = true;
     cacheHiddenSuperMasterRuns(paging, offscreen);
