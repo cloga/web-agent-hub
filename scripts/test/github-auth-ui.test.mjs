@@ -52,7 +52,7 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
   const hosts = multiHost ? ['Dev PC', 'Home DSH', ' HOST-2 '] : ['Dev PC'];
   profiles.set('host-0', { [profileId]: { profileId, status: 'auth_required', host: 'github.com' } });
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.route('**/app.js?*', async (route) => {
+  await page.route((url) => url.origin === new URL(site.url).origin && url.pathname === '/app.js', async (route) => {
     const response = await route.fetch();
     const text = await response.text();
     assert.ok(text.includes('window.uxFixture = {'));
