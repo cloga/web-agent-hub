@@ -835,6 +835,39 @@ function hasActiveL3Boundary(workOrder, state = null, rootOrder = null) {
   return orders.some((ord) => String(ord.riskTier || '').toUpperCase() === 'L3');
 }
 
+function isContinuationPivotCandidate({
+  latest,
+  root,
+  rootState = null,
+  internalDesignReview = null,
+  baseAttempts = 0,
+  isolatedVerifier = false,
+}) {
+  if (!isolatedVerifier || !internalDesignReview || baseAttempts !== 1) return false;
+  const effectiveRootState = rootState || root?.blockedAsWork || null;
+  const existingRootPivot = normalizeBoundedPivot(root?.boundedPivot || effectiveRootState?.boundedPivot);
+  if (existingRootPivot.count > 0) return false;
+  if (hasActiveL3Boundary(latest, latest?.blockedAsWork, root) || hasActiveL3Boundary(root, effectiveRootState)) return false;
+  const ledgerFallbackHistory = (effectiveRootState?.criticLedger || [])
+    .filter((e) => e && e.counted === true && e.actor?.isolatedVerifier === true)
+    .map((e) => ({
+      verdict: e.rawVerdict || e.verdict,
+      isolatedVerifier: true,
+      internalDesignReview: e.internalDesignReview || (e.designId ? { design: e.designId } : null),
+    }));
+  const candidateHistory = (latest?.verificationHistory && latest.verificationHistory.length > 0)
+    ? latest.verificationHistory
+    : ((root?.verificationHistory && root.verificationHistory.length > 0)
+      ? root.verificationHistory
+      : ledgerFallbackHistory);
+  return canUseBoundedPivot({
+    ...latest,
+    verificationAttempts: baseAttempts,
+    verificationHistory: candidateHistory,
+    boundedPivot: { count: 0 },
+  }, internalDesignReview, { isolatedVerifier: true });
+}
+
 function detectGenuineL3Boundary({
   workOrder,
   rootOrder = null,
@@ -1308,8 +1341,12 @@ function buildSyncFromHandleVerifyPatch({
         attempts: 0,
         status: 'pending_approval',
       },
+    } : nextBlockedState === 'resolved' ? {
+      unblockAction: null,
     } : (!preserveExistingL3 && state.unblockAction?.requiresL3Approval === true ? {
-      unblockAction: pivotDecision?.nextAction || null,
+      unblockAction: (pivotDecision?.nextAction && pivotDecision.nextAction.requiresL3Approval !== true)
+        ? pivotDecision.nextAction
+        : null,
     } : {})),
     history: appendBounded(state.history, {
       event: 'critic_verdict_synced',
@@ -1482,43 +1519,29 @@ async function syncContinuationRootFromHandleVerify(store, {
       Number(latest.verificationAttempts || 0),
     );
     const existingRootPivot = normalizeBoundedPivot(original.boundedPivot || originalState.boundedPivot);
-    const liveL3Blocked = hasActiveL3Boundary(latest, latest.blockedAsWork, original)
-      || hasActiveL3Boundary(original, originalState);
 
     let claimedPivot = false;
     let effectiveRootPivot = existingRootPivot;
-    if (reviewedRejection && internalDesignReview && !liveL3Blocked && existingRootPivot.count === 0 && baseRootAttempts === 1) {
-      const ledgerFallbackHistory = (originalState.criticLedger || [])
-        .filter((e) => e && e.counted === true && e.actor?.isolatedVerifier === true)
-        .map((e) => ({
-          verdict: e.rawVerdict || e.verdict,
-          isolatedVerifier: true,
-          internalDesignReview: e.internalDesignReview || (e.designId ? { design: e.designId } : null),
-        }));
-      const candidateHistory = (latest.verificationHistory && latest.verificationHistory.length > 0)
-        ? latest.verificationHistory
-        : ((original.verificationHistory && original.verificationHistory.length > 0)
-          ? original.verificationHistory
-          : ledgerFallbackHistory);
-      if (canUseBoundedPivot({
-        ...latest,
-        verificationAttempts: baseRootAttempts,
-        verificationHistory: candidateHistory,
-        boundedPivot: { count: 0 },
-      }, internalDesignReview, { isolatedVerifier: Boolean(actor.verifierSession) })) {
-        claimedPivot = true;
-        effectiveRootPivot = normalizeBoundedPivot({
-          count: 1,
-          design: internalDesignReview.design,
-          alternative: internalDesignReview.alternative,
-          boundary: internalDesignReview.boundary,
-          at: nowIso,
-          verificationRunId: childGeneration.verificationRunId,
-          reviewedSha,
-          roomId: latest.roomId,
-          workOrderId: latest.workOrderId,
-        });
-      }
+    if (reviewedRejection && isContinuationPivotCandidate({
+      latest,
+      root: original,
+      rootState: originalState,
+      internalDesignReview,
+      baseAttempts: baseRootAttempts,
+      isolatedVerifier: Boolean(actor.verifierSession),
+    })) {
+      claimedPivot = true;
+      effectiveRootPivot = normalizeBoundedPivot({
+        count: 1,
+        design: internalDesignReview.design,
+        alternative: internalDesignReview.alternative,
+        boundary: internalDesignReview.boundary,
+        at: nowIso,
+        verificationRunId: childGeneration.verificationRunId,
+        reviewedSha,
+        roomId: latest.roomId,
+        workOrderId: latest.workOrderId,
+      });
     }
 
     const nextRootAttempts = reviewedRejection ? baseRootAttempts + 1 : baseRootAttempts;
@@ -4519,6 +4542,7 @@ module.exports = {
   resolveWorkOrderGeneration,
   hasActiveHumanDecisionGate,
   hasActiveL3Boundary,
+  isContinuationPivotCandidate,
   buildUntrustedLedgerHoldPatch,
   enterUntrustedLedgerHold,
   buildSyncFromHandleVerifyPatch,

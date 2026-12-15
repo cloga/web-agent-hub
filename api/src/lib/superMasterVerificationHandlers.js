@@ -95,6 +95,7 @@ const {
   resolveTrustedBudgetLineage,
   hasActiveHumanDecisionGate,
   hasActiveL3Boundary,
+  isContinuationPivotCandidate,
   buildUntrustedLedgerHoldPatch,
   syncContinuationRootFromHandleVerify,
   buildReworkFailureTakeoverPatch,
@@ -1279,12 +1280,13 @@ function createSuperMasterVerificationHandlers({
           }
         }
         if (reviewedRejection && !childHasExistingHumanBoundary && prevAttempts + 1 >= MAX_VERIFICATION_REJECTIONS) {
-          const willAttemptPivot = Boolean(
-            internalDesignReview
-            && !hasActiveL3Boundary(latest, latest.blockedAsWork, pivotRootOrder)
-            && prevAttempts === 1
-            && !Number(lineageCheck.boundedPivot?.count || 0),
-          );
+          const willAttemptPivot = isContinuationPivotCandidate({
+            latest,
+            root: pivotRootOrder,
+            internalDesignReview,
+            baseAttempts: prevAttempts,
+            isolatedVerifier: Boolean(actor.verifierSession),
+          });
           if (!willAttemptPivot) {
             const previewBreakerTriage = planLeadTriage(latest, {
               failureKey: leadTriageFailureKey(latest, 'verdict'),

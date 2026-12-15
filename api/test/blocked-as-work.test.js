@@ -3058,6 +3058,36 @@ test('Red->Green #12: Cross-path run_verdict_lock anti-flip, approved-L3 & human
   });
   assert.equal((await store.getWorkOrder('room-12b2', 'wo-12b2-root')).verificationAttempts, 1, 'Root must not be mutated when child planLeadTriage aborts');
 
+  // Also verify non-qualifying internalDesignReview (different design) on a triageState=needs_lead_triage child does NOT bypass planLeadTriage pre-check!
+  await seedFixture(store, env, { roomId: 'room-12b3', workOrderId: 'wo-12b3-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await store.mutateWorkOrder('room-12b3', 'wo-12b3-root', () => ({
+    patch: {
+      verificationAttempts: 1,
+      verificationHistory: [{ verdict: 'rejected', isolatedVerifier: true, internalDesignReview: { finding: 'internal_design_bottleneck', design: DESIGN_A, alternative: 'x'.repeat(24), boundary: [...LOSSLESS_BOUNDARY_INVARIANTS] } }],
+    },
+  }));
+  await store.createWorkOrder('room-12b3', {
+    workOrderId: 'wo-12b3-child', roomId: 'room-12b3', title: 'Triage active child', acceptanceCriteria: [...CRITERIA],
+    status: 'completed', headSha: SHA_1, triageState: 'needs_lead_triage',
+    continuationOf: { roomId: 'room-12b3', workOrderId: 'wo-12b3-root' },
+    pivotRoot: { roomId: 'room-12b3', workOrderId: 'wo-12b3-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-12b3',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const vs12b3 = await store.createSession({
+    sessionId: 'vs_12b3', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-12b3', targetWorkOrderId: 'wo-12b3-child', verificationRunId: 'vrun-12b3',
+  });
+  activeActor = { ...activeActor, verifierSession: vs12b3 };
+  await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-12b3', workOrderId: 'wo-12b3-child' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: VALID_DESIGN_EVIDENCE.replace(DESIGN_A, DESIGN_B), evidenceId: 'ev-12b3', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal((await store.getWorkOrder('room-12b3', 'wo-12b3-root')).verificationAttempts, 1, 'Non-qualifying design pivot must not bypass planLeadTriage pre-check');
+
   // 12c. Cross-room continuation (root lacks projectRepo/acceptanceCriteria) CAS retry preserves exact digest parity!
   await store.createSession({ sessionId: 'room-12c-r', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true, title: 'Root Room' });
   await store.createSession({ sessionId: 'room-12c-c', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true, title: 'Child Room', projectRepo: { repo: REPO } });
@@ -3114,10 +3144,23 @@ test('Red->Green #12: Cross-path run_verdict_lock anti-flip, approved-L3 & human
       checkedControlPlanes: ['vault'], whyNotSelfHealable: 'Requires Owner secret provisioning.',
     },
   }), { store, env, now: liveNow });
+  // Trigger a Critic rejection while L3 is active so pivotDecision.nextAction has requiresL3Approval: true!
+  activeActor = { ...activeActor, verifierSession: vs12d };
+  await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-12d', workOrderId: 'wo-12d' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: VALID_DESIGN_EVIDENCE, evidenceId: 'ev-12d-rej', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  const vs12d2 = await store.createSession({
+    sessionId: 'vs_12d_2', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-12d', targetWorkOrderId: 'wo-12d', verificationRunId: 'vrun-12d-2',
+  });
+  await store.mutateWorkOrder('room-12d', 'wo-12d', () => ({
+    patch: { status: 'completed', verificationStatus: 'verifying', verificationRunId: 'vrun-12d-2' },
+  }));
   await handleRecordL3Approval(makeReq('room-12d', 'wo-12d', {
     headers: ownerHeaders(env), body: { approvedHeadSha: SHA_1, approvedActionKind: '*' },
   }), { store, env, now: liveNow });
-  activeActor = { ...activeActor, verifierSession: vs12d };
+  activeActor = { ...activeActor, verifierSession: vs12d2 };
   const v12d = await handlers.handleVerifyWorkOrder({
     params: { sessionId: 'room-12d', workOrderId: 'wo-12d' }, headers: new Headers(),
     json: async () => ({ verdict: 'verified', evidence: `VERDICT: PASS\nCommit ${SHA_1} verified after Owner L3 approval.`, evidenceId: 'ev-12d', evidenceRefs: EVIDENCE_REFS_1 }),
@@ -3125,7 +3168,8 @@ test('Red->Green #12: Cross-path run_verdict_lock anti-flip, approved-L3 & human
   assert.equal(v12d.status, 200);
   const wo12d = await store.getWorkOrder('room-12d', 'wo-12d');
   assert.equal(wo12d.blockedAsWork.state, 'resolved', 'Verified L3-approved order must transition blockedAsWork to resolved');
-  assert.equal(wo12d.blockedAsWork.unblockAction?.requiresL3Approval === true, false);
+  assert.equal(wo12d.blockedAsWork.unblockAction, null, 'Verified L3-approved order must clear stale L3 unblockAction');
+  assert.equal(require('../src/lib/blockedAsWork').hasActiveHumanDecisionGate(wo12d, wo12d.blockedAsWork), false);
 
   // 12e. Live root L3 escalation between lineageCheck and root CAS propagates via authoritativeHumanL3 to child routing!
   await seedFixture(store, env, { roomId: 'room-12e', workOrderId: 'wo-12e-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
