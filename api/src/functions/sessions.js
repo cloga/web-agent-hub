@@ -6260,7 +6260,6 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   const gate = evaluateDispatchGate({
     session,
     executionMode: frozenExecMode,
-    taskType: workOrder.taskType,
     taskType: existing.taskType || 'implementation',
     prompt: content,
     riskActions: body.riskActions,
@@ -6607,6 +6606,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       ...(nodeSnap.workspacePath ? { workspacePath: nodeSnap.workspacePath } : {}),
       ...(nodeSnap.workspacePath || (snap.projectRepo && snap.projectRepo.repo) ? { requireWorkspacePath: true } : {}),
       executionMode: frozenExecMode,
+      taskType: workOrder.taskType,
       deliveryMode: append.route === 'queue' ? 'queue' : 'normal',
       autoApprove: frozenExecMode === 'autopilot',
       ...(appendReasoningEffort ? { reasoningEffort: appendReasoningEffort } : {}),
