@@ -1312,16 +1312,23 @@ function createQueueService({
         const ledger = turn ? active : steers;
         const current = ledger[id];
         const observedIdleAt = Date.parse(current.steerIdleObservedAt || '');
+        const parentHasReceipt = parent?.messageId && parent.hostId === hostId
+          && parent.epoch === (latest.superMasterHostEpoch || 0) && (parent.runnerEpoch || 1) === runnerEpoch(latest);
+        // A linked background wake can disappear from both ledgers without a terminal receipt.
+        const receiptlessWake = !parent && steer?.steerParentTurnId === parentId && isBackgroundWake(parentId)
+          && !(latest.superMasterLease?.expiresAt > Date.now())
+          && latest.queueDispatch?.turnId !== parentId
+          && !latest.queueOutbox?.some((entry) => entry.turnId === parentId);
         // ACK alone does not distinguish an injected Steer from an independent queued delivery.
         const confirmedCandidate = idle && activeTurnIds && !activeTurnIds.has(id) && !activeTurnIds.has(parentId)
-          && parent?.messageId && parent.hostId === hostId && parent.epoch === (latest.superMasterHostEpoch || 0)
-          && (parent.runnerEpoch || 1) === runnerEpoch(latest)
+          && (parentHasReceipt || receiptlessWake)
           && !active[parentId] && !steers[parentId] && !turn?.cancelRequestedAt
           && turn?.createdAt === observedTurn?.createdAt && turn?.deliveredAt === observedTurn?.deliveredAt
           && steer?.sourceMessageId === observedSteer?.sourceMessageId
           && latest.queueDispatch?.turnId !== id
           && !latest.queueOutbox?.some((entry) => entry.turnId === id)
-          && !await store.getPendingTurn(hostId, id);
+          && !await store.getPendingTurn(hostId, id)
+          && (parentHasReceipt || !await store.getPendingTurn(hostId, parentId));
         if (!confirmedCandidate) {
           if (!Number.isFinite(observedIdleAt)) continue;
           const { steerIdleObservedAt, ...rest } = current;

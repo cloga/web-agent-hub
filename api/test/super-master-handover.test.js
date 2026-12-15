@@ -27,7 +27,7 @@ const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = requi
 const { handleAckPendingTurn, handleListPendingTurns } = require('../src/functions/hosts');
 const {
   registerWorkOrderFollowup, cancelWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
-  resolveFollowupOwnerSession, FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS,
+  resolveFollowupOwnerSession, retireStaleWakeTurns, FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS,
 } = require('../src/lib/workOrderFollowup');
 const { flushCoalescedFollowupBatches, detectAndRedeliverMissedFollowups } = require('../src/lib/workOrderFollowupBatch');
 
@@ -490,6 +490,78 @@ async function registerBackgroundTurn(store, turnId, hidden = true) {
   });
   await withSuperMasterLease(store, 'sm', (session) =>
     recordSuperMasterDelivery(store, session, source, turnId, 'queue', { registerQueueActive: true }));
+}
+
+for (const [parentId, retirement] of [
+  ['t_followup_idle', 'idle'],
+  ['t_followup_batch_idle', 'idle'],
+  ['t_triage_handback_idle', 'idle'],
+  ['t_triage_handback_cancelled', 'silent cancellation'],
+  ['t_followup_patrol', 'patrol'],
+]) {
+  test(`receiptless background wake: ${parentId} (${retirement}) releases native Steer only after confirmed idle`, async (t) => {
+    const { store, headers, sent } = await fixture(t);
+    await registerBackgroundTurn(store, parentId, !parentId.startsWith('t_followup_batch_'));
+    const submit = (body) => handleSubmitTurn(req(body, headers, { sessionId: 'sm' }));
+    const steer = await submit({ prompt: 'Redirect this wake', executionMode: 'autopilot', deliveryMode: 'steer' });
+    assert.equal(steer.status, 202);
+    const starts = () => sent.filter((event) => event.type === 'turn.start');
+    const [{ turnId }] = starts();
+    assert.equal(starts()[0].payload.superMasterSteerParentTurnId, parentId);
+    await submit({ prompt: 'Continue FIFO', deliveryMode: 'queue', clientItemId: 'fifo' });
+    const started = Date.now() + 120000;
+    const sweep = (offset, activity = {}) => recoverHostQueues(store, 'a', {
+      now: started + offset, activeSessionIds: [], activeTurnIds: [],
+      orphanIdleGraceMs: 1, orphanIdleConfirmMs: 10, ...activity,
+    });
+    if (retirement === 'silent cancellation') {
+      const { queueActiveTurns } = await store.getSession('sm');
+      queueActiveTurns[parentId].cancelRequestedAt = new Date().toISOString();
+      await store.updateSession('sm', { queueActiveTurns });
+    } else if (retirement === 'patrol') {
+      await store.enqueuePendingTurn('a', parentId, { type: 'turn.start', sessionId: 'sm', turnId: parentId, payload: {} });
+      await retireStaleWakeTurns(store, 'sm', parentId, { wasDelivered: true });
+    }
+    await sweep(0);
+    await sweep(20);
+    await sweep(40);
+    let session = await store.getSession('sm');
+    assert.equal(session.queueActiveTurns[parentId], undefined);
+    assert.equal(session.superMasterActiveTurns[parentId], undefined);
+    assert.equal(session.superMasterCompletedTurns?.[parentId], undefined);
+    assert.ok(session.queueActiveTurns[turnId], 'an unacknowledged Steer is not retired with its wake');
+    assert.ok(session.superMasterActiveTurns[turnId]);
+
+    await store.ackPendingTurn('a', turnId);
+    if (retirement === 'patrol') {
+      await sweep(45);
+      await sweep(56);
+      assert.ok((await store.getSession('sm')).queueActiveTurns[turnId], 'an outstanding parent delivery prevents retirement');
+      await store.ackPendingTurn('a', parentId);
+    }
+    await sweep(60);
+    await sweep(80, { activeTurnIds: [turnId] });
+    await sweep(100);
+    await sweep(120, { incompleteActivity: true });
+    await sweep(140);
+    session = await store.getSession('sm');
+    assert.ok(session.queueActiveTurns[turnId], 'activity or incomplete telemetry resets idle confirmation');
+    assert.ok(session.superMasterActiveTurns[turnId]);
+    assert.equal(starts().length, 1, 'FIFO waits for confirmed recovery');
+
+    await sweep(160);
+    await sweep(180);
+    session = await store.getSession('sm');
+    assert.equal(session.queueActiveTurns[turnId], undefined);
+    assert.equal(session.superMasterActiveTurns[turnId], undefined);
+    assert.equal(session.queuePaused, undefined);
+    assert.equal(starts().length, 2, 'FIFO successor is dispatched once');
+    assert.match(starts().at(-1).payload.prompt, /Continue FIFO$/);
+    const messages = await store.listMessages('sm');
+    assert.equal(messages.filter((message) => message.turnId === turnId && message.role === 'user').length, 1);
+    assert.equal(messages.some((message) => message.turnId === parentId && message.role !== 'user'), false,
+      'silent retirement does not fabricate a terminal receipt');
+  });
 }
 
 test('Super Master: a later receipt cannot settle an acknowledged sibling on either adapter', async (t) => {
