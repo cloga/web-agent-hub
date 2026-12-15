@@ -474,9 +474,18 @@ test('turnPool retires broken client if in-flight idle detach rejects during Pri
   });
   t.after(() => pool.stop());
 
+  const waitWithRef = async (promise) => {
+    const keepAlive = setTimeout(() => {}, 5000);
+    try {
+      return await promise;
+    } finally {
+      clearTimeout(keepAlive);
+    }
+  };
+
   const l1 = await pool.acquire({ poolKey: 'K1', sessionId: 'S1', sessionKey: 'SK1', createClient: () => ({ id: ++seq }) });
   await l1.release({ healthy: true, warmSession: { session: { async disconnect() {} }, sessionId: 'S1', sessionKey: 'SK1', turnRef: { current: null } } });
-  await detachStarted.promise;
+  await waitWithRef(detachStarted.promise);
 
   // Race Priority 2 acquire while idle timer's disconnectSession is pending, then reject disconnectSession.
   const p2 = pool.acquire({ poolKey: 'K1', sessionId: 'S2', sessionKey: 'SK2', createClient: () => ({ id: ++seq }) });
@@ -509,7 +518,7 @@ test('turnPool retires broken client if in-flight idle detach rejects during Pri
 
   const a1 = await pool2.acquire({ poolKey: 'K1', sessionId: 'S_SHARED', sessionKey: 'SK1', createClient: () => ({ id: ++seq2 }) });
   await a1.release({ healthy: true, warmSession: { session: { async disconnect() {} }, sessionId: 'S_SHARED', sessionKey: 'SK1', turnRef: { current: null } } });
-  await started2.promise;
+  await waitWithRef(started2.promise);
 
   let acquiredEarly = false;
   const a2Promise = pool2.acquire({ poolKey: 'K2', sessionId: 'S_SHARED', sessionKey: 'SK2', createClient: () => ({ id: ++seq2 }) })
