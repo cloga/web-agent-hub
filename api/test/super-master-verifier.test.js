@@ -3618,6 +3618,7 @@ for (const { report, hasReviewedBaseline = false } of [
   { report: 'Cannot verify whether 3 tests failed.', hasReviewedBaseline: true },
   { report: 'No tests failed.' },
   { report: 'No API unit tests failed.' },
+  { report: 'None of the tests failed.' },
   { report: 'There is no evidence that 3 tests failed.' },
   { report: '0 tests failed.' },
   { report: 'Zero unit tests failed.' },
@@ -3626,6 +3627,10 @@ for (const { report, hasReviewedBaseline = false } of [
   { report: 'CI checks never failed.' },
   { report: 'CI jobs have not failed.' },
   { report: 'It is unclear whether CI failed.' },
+  { report: 'It is uncertain whether CI failed.' },
+  { report: 'It is uncertain whether CI failed and 3 tests failed locally.' },
+  { report: 'It is unclear whether the --reporter output says 3 tests failed.' },
+  { report: 'I am not certain if any required checks failed.' },
   { report: 'It is not clear if any required checks failed.' },
   { report: 'Unknown if build failed.' },
   { report: 'It is unverified whether 3 tests failed.' },
@@ -3676,7 +3681,10 @@ for (const { report, hasReviewedBaseline = false } of [
     const packet = JSON.parse(packetMsg.content);
     assert.equal(packet.priorReviewedSha, hasReviewedBaseline ? SHA : undefined);
     if (hasReviewedBaseline) assert.equal(packet.reviewScope.diffRange, `${SHA}..${NEXT_SHA}`);
-    else assert.doesNotMatch(prompt, /Round 2\+:/);
+    else {
+      assert.deepEqual(packet.reviewScope, { mode: 'full' });
+      assert.doesNotMatch(prompt, /Round 2\+:/);
+    }
     assert.match(prompt, /actual diff or concrete verification outputs.*CRITIC_MISSING_REQUIRED_INPUTS/);
   });
 }
@@ -3686,6 +3694,11 @@ for (const { evidence, findings, severity } of [
   { evidence: 'No tests failed, but CI failed on api-unit.', severity: 'P0' },
   { evidence: 'No browser trace was available and CI failed on api-unit.', severity: 'P0' },
   { evidence: 'It is unclear whether CI failed; 3 tests failed locally.', severity: 'P0' },
+  ...[' \u2014 ', ' \u2013 ', ' -- ', '; ', '. ', '\r\n', ' yet ', ' and '].map((separator) => ({
+    evidence: `It is unclear whether CI failed${separator}local output confirms 3 tests failed.`,
+    severity: 'P0',
+  })),
+  { evidence: 'None of the tests failed \u2014 CI failed on api-unit.', severity: 'P0' },
   { evidence: 'The trace is missing; cannot tell whether CI failed, but CI failed for the exact SHA.', severity: 'P0' },
   { evidence: 'Cannot verify whether build failed without logs, but check `api-unit` failed on the exact SHA.', severity: 'P0' },
   { evidence: 'Cannot determine whether CI failed; the unit test command exited with code 1.', severity: 'P0' },
@@ -3705,6 +3718,7 @@ for (const { evidence, findings, severity } of [
       ...(findings ? { findings } : {}),
     });
     assert.equal(blocked.status, 200);
+    assert.equal(blocked.jsonBody.verdict, 'rejected');
     const saved = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
     assert.equal(saved.verificationAttempts, 1);
     assert.equal(saved.verificationHistory.at(-1).reviewedSha, SHA);
