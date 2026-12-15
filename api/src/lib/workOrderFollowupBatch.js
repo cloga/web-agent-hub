@@ -21,7 +21,7 @@ const {
   resolveFollowupOwnerSession,
   reconcileFollowupTurnCompleted,
   recordFollowupWakeDelivery,
-  followupWakeDelivery,
+  withFollowupWakeDelivery,
 } = require('./workOrderFollowup');
 
 const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
@@ -595,36 +595,45 @@ async function detectAndRedeliverMissedFollowups({
       || ((Date.parse(hook.enqueuedAt || hook.receivedAt || '') || 0) + FOLLOWUP_REDELIVERY_COOLDOWN_MS);
     if (nowMs < cooldownUntil) continue;
 
-    if (hook.status === FOLLOWUP_STATUSES.ENQUEUED && hook.wakeSessionId && hook.wakeTurnId) {
-      const sm = await store.getSession(hook.wakeSessionId);
-      const { turnId, done } = followupWakeDelivery(sm, hook);
-      const receipt = done?.messageId ? await store.getMessage(sm.sessionId, done.messageId) : null;
+    const recover = async (latest, delivery = {}) => {
+      let current = latest.followupHook;
+      const { session, turnId, receipt, pending, replayTurnId, replayHeld } = delivery;
+      if (replayHeld) return {};
       if (receipt) {
-        await reconcileFollowupTurnCompleted(store, {
-          roomId: order.roomId, workOrderId: order.workOrderId, followupId: hook.followupId,
-        }, sm.sessionId, hook.wakeTurnId, receipt);
-      } else if (hook.wakeHostId && typeof store.ackPendingTurn === 'function') {
-        await store.ackPendingTurn(hook.wakeHostId, turnId).catch(() => {});
+        const settled = await reconcileFollowupTurnCompleted(store, {
+          roomId: order.roomId, workOrderId: order.workOrderId, followupId: current.followupId,
+        }, session.sessionId, current.wakeTurnId, receipt);
+        // Leave a replay receipt bound to its original attempt; revisit the received hook on the next sweep.
+        if (replayTurnId || settled?.followupHook?.status !== FOLLOWUP_STATUSES.RECEIVED
+          || settled.followupHook.wakeTurnId !== current.wakeTurnId) return {};
+        current = settled.followupHook;
+      } else if (pending) {
+        await store.ackPendingTurn(current.wakeHostId, turnId);
       }
-    }
 
-    const maxAttempts = Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
-    if (Number(hook.wakeAttempts || 0) >= maxAttempts) {
-      await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
-        disposition: 'blocked',
-        note: '15 分钟巡检确认跟进无进展且共用 3 次补发上限耗尽，保留为未解决。',
+      const attempts = Number(current.wakeAttempts || 0);
+      if (attempts >= Number(current.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS)) {
+        const result = await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
+          expectedWake: current,
+          disposition: 'blocked',
+          note: '15 分钟巡检确认跟进无进展且共用 3 次补发上限耗尽，保留为未解决。',
+        });
+        return { wasExhausted: result.ok };
+      }
+
+      return markFollowupWakePending(store, order.roomId, order.workOrderId, {
+        expectedWake: current,
+        trigger: current.status === FOLLOWUP_STATUSES.RECEIVED ? 'received_without_disposition' : 'missed_enqueue_recovery',
+        eventKey: `${originRoundKeyOf(latest)}:patrol:${attempts + 1}`,
+        reason: '巡检检测到跟进超时无处置且已过 30 分钟冷却，执行幂等补发。',
+        nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS, // ready for immediate patrol flush
       });
-      exhausted += 1;
-      continue;
-    }
+    };
 
-    const trigger = hook.status === FOLLOWUP_STATUSES.RECEIVED ? 'received_without_disposition' : 'missed_enqueue_recovery';
-    const rearmed = await markFollowupWakePending(store, order.roomId, order.workOrderId, {
-      trigger,
-      eventKey: `${originRoundKeyOf(order)}:patrol:${Number(hook.wakeAttempts || 0) + 1}`,
-      reason: '巡检检测到跟进超时无处置且已过 30 分钟冷却，执行幂等补发。',
-      nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS, // ready for immediate patrol flush
-    });
+    const rearmed = hook.status === FOLLOWUP_STATUSES.ENQUEUED
+      ? await withFollowupWakeDelivery(store, order, nowMs, recover)
+      : await recover(order);
+    if (rearmed.wasExhausted) exhausted += 1;
     if (rearmed.triggered && rearmed.workOrder) toFlush.push(rearmed.workOrder);
   }
 

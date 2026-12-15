@@ -850,7 +850,7 @@ function createQueueService({
           queueOutbox: nextOutbox,
           superMasterCompletedTurns: Object.fromEntries([...Object.entries(latest.superMasterCompletedTurns || {}),
             [turnId, { hostId, epoch: latest.superMasterHostEpoch || 0, runnerEpoch: epoch, nativeContextReplayed: true,
-              ...(replayTurnId ? { nativeWakeReplayTurnId: replayTurnId } : {}) }],
+              ...(replayTurnId ? { nativeWakeReplayTurnId: replayTurnId, nativeWakeReplayedAt: nowIso } : {}) }],
           ].slice(-50)),
           ...(retryItem ? { queuedTurns: [retryItem, ...(latest.queuedTurns || [])] } : {}),
           queuePaused: null,

@@ -17,6 +17,7 @@ const {
   queueSnapshot,
   queuePressureSnapshot,
   isInteractiveHumanSession,
+  isNativeReplaySource,
   QueueError,
   ORPHAN_GRACE_MS,
   ORPHAN_IDLE_GRACE_MS,
@@ -415,7 +416,7 @@ function isPriorDirectOrphan(otherTurnId, otherTurn, parentTurnId, parentTurn) {
 
 async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   receipt = null,
-  backgroundNativeFailure = false,
+  sourceMessage = null,
   now = Date.now(),
   preStartMaxAutoRetries,
   preStartRetryDelaysMs,
@@ -427,6 +428,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   const parentTurnId = turnIds[0];
   const nativeContextStop = receipt?.role === 'system' && receipt.status === 'failed'
     && receipt.failurePhase === 'native_context' && receipt.zeroSideEffect === true;
+  const backgroundNativeFailure = nativeContextStop && sourceMessage && !isNativeReplaySource(sourceMessage);
   const priorOrphanTurnIds = [];
   let activeTurnSnapshot = null;
   if (parentTurnId && hostId) {

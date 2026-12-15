@@ -451,6 +451,7 @@ async function cancelWorkOrderFollowup(store, roomId, workOrderId, { reason = 'c
 async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
   disposition = 'completed',
   expectedFollowupId = '',
+  expectedWake = null,
   successorWorkOrder = null,
   note = '',
   evidence = '',
@@ -484,7 +485,8 @@ async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
     if (!prev) {
       return { abort: true, result: { ok: false, status: 404, code: 'FOLLOWUP_NOT_FOUND', error: 'No follow-up hook registered.' } };
     }
-    if (expectedFollowupId && prev.followupId !== expectedFollowupId) {
+    if ((expectedFollowupId && prev.followupId !== expectedFollowupId)
+      || (expectedWake && !matchesFollowupWake(prev, expectedWake))) {
       return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_REPLACED', error: 'Follow-up hook was replaced.' } };
     }
     if (prev.status === FOLLOWUP_STATUSES.CANCELLED) {
@@ -650,13 +652,14 @@ async function releaseFollowupSuccessorReservation(store, roomId, workOrderId, s
 }
 
 async function markFollowupWakePending(store, roomId, workOrderId, {
-  trigger = '', eventKey = '', reason = '', prMergedEvidence = null, terminalOnly = false, nowMs = Date.now(),
+  trigger = '', eventKey = '', reason = '', prMergedEvidence = null,
+  terminalOnly = false, expectedWake = null, nowMs = Date.now(),
 } = {}) {
   const nowIso = new Date(nowMs).toISOString();
   const isRecovery = RECOVERY_WAKE_TRIGGERS.has(trigger);
   const { workOrder, result } = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
     const prev = latest.followupHook;
-    if (!prev || TERMINAL_FOLLOWUP_STATUSES.has(prev.status)) {
+    if (!prev || TERMINAL_FOLLOWUP_STATUSES.has(prev.status) || (expectedWake && !matchesFollowupWake(prev, expectedWake))) {
       return { abort: true, result: { triggered: false, followup: prev || null } };
     }
     const isTerminalHook = prev.precondition?.kind === 'terminal';
@@ -791,11 +794,44 @@ async function authorizeFollowupReplay(store, session, member, nodeMap, source, 
   return true;
 }
 
-function followupWakeDelivery(session, hook) {
-  const original = session?.superMasterCompletedTurns?.[hook.wakeTurnId];
-  const replayTurnId = original?.nativeWakeReplayTurnId || '';
-  const turnId = replayTurnId || hook.wakeTurnId;
-  return { turnId, replayTurnId, done: session?.superMasterCompletedTurns?.[turnId] };
+function matchesFollowupWake(current, expected) {
+  return current && current.followupId === expected.followupId && current.status === expected.status
+    && current.wakeTurnId === expected.wakeTurnId && current.wakeMessageId === expected.wakeMessageId
+    && current.wakeSessionId === expected.wakeSessionId && current.wakeHostId === expected.wakeHostId;
+}
+
+async function withFollowupWakeDelivery(store, order, nowMs, action) {
+  const expected = order.followupHook;
+  const inspect = async (session) => {
+    const latest = await store.getWorkOrder(order.roomId, order.workOrderId);
+    const hook = latest?.followupHook;
+    if (!hook || !matchesFollowupWake(hook, expected)) return {};
+    const queueActive = session?.queueActiveTurns || {};
+    const smActive = session?.superMasterActiveTurns || {};
+    const completed = session?.superMasterCompletedTurns || {};
+    const original = completed[hook.wakeTurnId];
+    const replayTurnId = original?.nativeWakeReplayTurnId
+      || Object.keys(queueActive).find((id) => queueActive[id].followupWakeTurnId === hook.wakeTurnId)
+      || Object.keys(completed).find((id) => completed[id].followupWakeTurnId === hook.wakeTurnId);
+    const turnId = replayTurnId || hook.wakeTurnId;
+    const done = completed[turnId];
+    const receipt = done?.messageId ? await store.getMessage(session.sessionId, done.messageId) : null;
+    const pending = hook.wakeHostId && turnId && Boolean(await store.getPendingTurn(hook.wakeHostId, turnId));
+    const active = Boolean(queueActive[turnId] || smActive[turnId]);
+    const replayScope = replayTurnId && session && !session.archivedAt && !session.rolloverTargetId
+      && session.hostId === hook.wakeHostId;
+    const replayStarted = Date.parse(original?.nativeWakeReplayedAt || '');
+    // The replay has its own grace window. Even after that window, only runner/queue recovery
+    // can retire a still-tracked turn; the patrol must not take over its receipt binding.
+    const replayHeld = replayScope && !receipt && (active || pending
+      || session.queueOutbox?.some((entry) => entry.turnId === replayTurnId)
+      || (nowMs < replayStarted + FOLLOWUP_MISSED_CHECK_MS
+        && runnerEpoch(session) === (original?.runnerEpoch || 1) + 1));
+    return action(latest, { session, turnId, receipt, pending, active, replayTurnId, replayHeld });
+  };
+  if (!expected.wakeSessionId || !await store.getSession(expected.wakeSessionId)) return inspect(null);
+  // Share the lease used by native replay reservation and receipt persistence.
+  return withSuperMasterLease(store, expected.wakeSessionId, inspect);
 }
 
 async function wakeWorkOrderFollowup({
@@ -915,8 +951,10 @@ async function wakeWorkOrderFollowup({
       return saved;
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
-    if (existingTrigger && await store.getPendingTurn(parent.hostId, turnId)) {
-      return { saved: await activate(existingTrigger) };
+    const pendingPayload = existingTrigger && (await store.getPendingTurn(parent.hostId, turnId))?.envelope?.payload;
+    if (pendingPayload?.prompt && pendingPayload.sourceMessageId === existingTrigger.messageId
+      && pendingPayload.runnerEpoch === runnerEpoch(runner)) {
+      return { saved: await activate(existingTrigger, pendingPayload, pendingPayload.prompt) };
     }
     const context = await buildRunnerContext(runner, { prepareCheckpoint: true });
     if (!context || !(await authorizeDispatch())) return {};
@@ -1125,39 +1163,36 @@ async function reconcileWorkOrderFollowup({
   }
 
   if (hook.status === FOLLOWUP_STATUSES.ENQUEUED) {
-    const enqueuedMs = Date.parse(hook.enqueuedAt || hook.lastWakeAttemptAt || '') || 0;
-    const ownerSession = hook.wakeSessionId ? await store.getSession(hook.wakeSessionId) : null;
-    const { turnId, done } = followupWakeDelivery(ownerSession, hook);
-    const receipt = done?.messageId ? await store.getMessage(ownerSession.sessionId, done.messageId) : null;
-    if (receipt) {
-      return reconcileFollowupTurnCompleted(store, {
-        roomId: order.roomId, workOrderId: order.workOrderId, followupId: hook.followupId,
-      }, ownerSession.sessionId, hook.wakeTurnId, receipt);
-    }
-    if (enqueuedMs && nowMs - enqueuedMs < FOLLOWUP_COALESCE_WINDOW_MS) return order;
-    const stillPending = hook.wakeHostId && turnId
-      ? Boolean(await store.getPendingTurn(hook.wakeHostId, turnId))
-      : false;
-    const stillActive = Boolean(ownerSession?.queueActiveTurns?.[turnId] || ownerSession?.superMasterActiveTurns?.[turnId]);
-    if ((stillPending || stillActive) && enqueuedMs && nowMs - enqueuedMs < FOLLOWUP_MISSED_CHECK_MS) {
-      return order;
-    }
-    const maxAttempts = Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
-    if (Number(hook.wakeAttempts || 0) >= maxAttempts) {
-      return (await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
-        disposition: 'blocked',
-        note: '跟进唤醒已入队但 15 分钟内未获处置且重试耗尽，保留为未解决。',
-      })).workOrder;
-    }
-    if (stillPending && typeof store.ackPendingTurn === 'function') {
-      await store.ackPendingTurn(hook.wakeHostId, turnId).catch(() => {});
-    }
-    const rearmed = await markFollowupWakePending(store, order.roomId, order.workOrderId, {
-      trigger: 'missed_enqueue_recovery',
-      eventKey: `${hook.wakeEventKey}:retry`,
-      reason: '先前跟进唤醒未在窗口内完成，触发有界补偿唤醒。',
+    const { workOrder, triggered } = await withFollowupWakeDelivery(store, order, nowMs, async (
+      latest, { session, turnId, receipt, pending, active, replayHeld },
+    ) => {
+      const current = latest.followupHook;
+      if (receipt) {
+        return { workOrder: await reconcileFollowupTurnCompleted(store, {
+          roomId: order.roomId, workOrderId: order.workOrderId, followupId: current.followupId,
+        }, session.sessionId, current.wakeTurnId, receipt) };
+      }
+      const age = nowMs - (Date.parse(current.enqueuedAt || current.lastWakeAttemptAt || '') || 0);
+      if (replayHeld || age < FOLLOWUP_COALESCE_WINDOW_MS
+        || ((pending || active) && age < FOLLOWUP_MISSED_CHECK_MS)) return { workOrder: latest };
+      const maxAttempts = Number(current.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
+      if (Number(current.wakeAttempts || 0) >= maxAttempts) {
+        return disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
+          expectedWake: current,
+          disposition: 'blocked',
+          note: '跟进唤醒已入队但 15 分钟内未获处置且重试耗尽，保留为未解决。',
+        });
+      }
+      if (pending) await store.ackPendingTurn(current.wakeHostId, turnId);
+      return markFollowupWakePending(store, order.roomId, order.workOrderId, {
+        expectedWake: current,
+        trigger: 'missed_enqueue_recovery',
+        eventKey: `${current.wakeEventKey}:retry`,
+        reason: '先前跟进唤醒未在窗口内完成，触发有界补偿唤醒。',
+      });
     });
-    return wakeWorkOrderFollowup({ store, order: rearmed.workOrder, dispatch, authorizeRunner, buildRunnerContext, nowMs });
+    if (!triggered) return workOrder || order;
+    return wakeWorkOrderFollowup({ store, order: workOrder, dispatch, authorizeRunner, buildRunnerContext, nowMs });
   }
 
   if (hook.status === FOLLOWUP_STATUSES.RECEIVED) {
@@ -1204,7 +1239,7 @@ module.exports = {
   FOLLOWUP_MESSAGE_KIND,
   recordFollowupWakeDelivery,
   authorizeFollowupReplay,
-  followupWakeDelivery,
+  withFollowupWakeDelivery,
   FOLLOWUP_LEASE_MS,
   FOLLOWUP_MISSED_CHECK_MS,
   FOLLOWUP_COALESCE_WINDOW_MS,

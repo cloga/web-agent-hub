@@ -1417,7 +1417,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     ...senderMeta,
   };
   let message;
-  let backgroundNativeFailure = false;
+  let sourceMessage = null;
   if (session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     const persisted = await withSuperMasterLease(store, sessionId, async (latest) => {
       const cancelled = latest.queueActiveTurns?.[body.turnId];
@@ -1535,12 +1535,10 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     }
     message = persisted.jsonBody.message;
     if (persisted.sourceMessageId) {
-      const source = await store.getMessage(sessionId, persisted.sourceMessageId);
-      const ref = source?.superMasterVerificationMeta;
-      if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(source)) {
-        if (isFollowupWakeMessage(source)) {
-          backgroundNativeFailure = source.hidden === true && message.failurePhase === 'native_context'
-            && message.zeroSideEffect === true;
+      sourceMessage = await store.getMessage(sessionId, persisted.sourceMessageId);
+      const ref = sourceMessage?.superMasterVerificationMeta;
+      if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(sourceMessage)) {
+        if (isFollowupWakeMessage(sourceMessage)) {
           await reconcileFollowupTurnCompleted(store, ref, sessionId, persisted.followupWakeTurnId || body.turnId, message);
         } else {
           await reconcileSerialVerification(store, ref, sessionId, body.turnId);
@@ -2194,7 +2192,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
 
   const settleQueue = () => require('./sessionQueue').settleSessionQueue(store, sessionId, [
     body.turnId, ...steeredTurnIds,
-  ], hostAuth.hostId, { receipt: message, backgroundNativeFailure });
+  ], hostAuth.hostId, { receipt: message, sourceMessage });
   if (body.turnId && !isWorkOrderExecution) await settleQueue();
 
   // WorkOrder completion hook: when a backing execution session finishes a turn, update the room WorkOrder
