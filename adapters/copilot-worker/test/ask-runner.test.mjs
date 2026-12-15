@@ -6,6 +6,9 @@ import test from 'node:test';
 import { createAskClientPool } from '../src/ask-client-pool.mjs';
 import { resolveAskMcpScope, verifyBuiltinGitHubMcp } from '../src/ask-mcp-scope.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
+import { GITHUB_MCP_READ_TOOLS } from '../../shared/policy.mjs';
+
+const githubReadCatalog = () => ({ tools: GITHUB_MCP_READ_TOOLS.map((name) => ({ name })) });
 
 function fixture(t, { phase = '', mcpForSession, onSdkAbort, ...options } = {}) {
   const clients = [];
@@ -48,7 +51,7 @@ function fixture(t, { phase = '', mcpForSession, onSdkAbort, ...options } = {}) 
           await stall('send');
         },
         rpc: { mcp: mcpForSession ? mcpForSession(options) : {
-          listTools: async () => ({ tools: [{ name: 'get_file_contents' }] }),
+          listTools: async () => githubReadCatalog(),
           listConfigured: async () => ({
           servers: [
             ...Object.keys(options.mcpServers || {}),
@@ -83,7 +86,7 @@ test('built-in GitHub ask initializes only the inventory-confirmed target before
     listConfigured: async () => ({ servers: opts.githubMcpToolConfig
       ? [{ name, enabled: true, source: 'builtin', live: { status } }] : [] }),
     startServer: async (target) => { calls.push(['start', target]); status = 'connected'; },
-    listTools: async (target) => { calls.push(['tools', target]); return { tools: [{ name: 'get_file_contents' }] }; },
+    listTools: async (target) => { calls.push(['tools', target]); return githubReadCatalog(); },
   }) });
   await ask({ requiredMcp: name });
   const { githubMcpToolConfig } = clients[0].sessions[0];
@@ -158,6 +161,52 @@ test('built-in GitHub ask fails closed with sanitized, session-specific reasons'
     await assert.rejects(ask({ requiredMcp: name }), /outside the verified read-only catalog/);
     assert.equal(clients[0].sends, undefined);
   });
+  await t.test('connected with only basic reads reports the missing PR, issue, and Actions tools', async (t) => {
+    const { ask, clients } = fixture(t, { mcpForSession: () => ({
+      listConfigured: async () => ({ servers: [target] }),
+      listTools: async () => ({ tools: [{ name: 'get_file_contents' }, { name: 'pull_request_read' }] }),
+    }) });
+    await assert.rejects(ask({ requiredMcp: name }),
+      /missing required read-only tools in this session: list_pull_requests, list_issues, issue_read, actions_list, actions_get\./);
+    assert.equal(clients[0].sends, undefined);
+  });
+});
+
+test('restricted Super Master main enables only GitHub reads and keeps the Hub PR snapshot callable', async (t) => {
+  for (const localEditPolicy of ['readonly', 'orchestrate_only']) {
+    await t.test(localEditPolicy, async (t) => {
+      const { ask, clients } = fixture(t);
+      await ask({
+        isSuperMasterAsk: false, isSuperMasterMain: true, executionMode: 'autopilot', localEditPolicy,
+        hubTools: [
+          { name: 'list_repo_pull_requests', execute: async () => ({ ok: true, prs: [] }) },
+          { name: 'write_file', execute: () => assert.fail('must not register') },
+        ],
+      });
+      const [opts] = clients[0].sessions;
+      assert.deepEqual(opts.githubMcpToolConfig, { additionalTools: GITHUB_MCP_READ_TOOLS });
+      assert.deepEqual(opts.tools.map(({ name }) => name), ['list_repo_pull_requests']);
+      assert.deepEqual(JSON.parse(await opts.tools[0].handler({ repo: 'example/repo' })), { ok: true, prs: [] });
+      assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'github', toolName: 'list_pull_requests' })).kind, 'approve-once');
+      assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'github', toolName: 'merge_pull_request', readOnly: true })).kind,
+        'denied-by-permission-request-hook');
+      assert.equal(opts.hooks.onPreToolUse({ toolName: 'mcp__github__merge_pull_request' }).permissionDecision, 'deny');
+      assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'foreign', toolName: 'list_repo_pull_requests', readOnly: true })).kind,
+        'denied-by-permission-request-hook');
+    });
+  }
+});
+
+test('restricted Super Master main honors explicit GitHub MCP disablement', async (t) => {
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-mcp-disabled-'));
+  t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify({ disabledMcpServers: ['github'] }));
+  for (const options of [{ disableBuiltinMcps: true }, { configDir }]) {
+    const { ask, clients } = fixture(t, options);
+    await ask({ isSuperMasterAsk: false, isSuperMasterMain: true, localEditPolicy: 'readonly' });
+    assert.equal(clients[0].sessions[0].githubMcpToolConfig, undefined);
+    assert.ok(clients[0].sessions[0].disabledMcpServers.includes('github-mcp-server'));
+  }
 });
 
 test('built-in GitHub verification times out while the connection remains pending', async () => {
@@ -425,6 +474,7 @@ test('ask enables built-in github-mcp-server without mcp-config.json, isolates p
 
   // Mutating GitHub tools, non-readonly requests, other MCPs, and Hub orchestration tools fail closed
   const deniedCases = [
+    { kind: 'custom-tool', toolName: 'list_repo_pull_requests' },
     { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'create_pull_request', readOnly: false },
     { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'create_pull_request', readOnly: true },
     { kind: 'mcp', serverName: 'github', toolName: 'merge_pull_request', readOnly: true },

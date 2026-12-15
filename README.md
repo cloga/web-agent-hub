@@ -371,6 +371,23 @@ Missing or unverified state blocks the ask, without implying a host login
 failure. Host and runtime policy still apply. The DSH runner does not support a
 scoped MCP target and continues to reject that request.
 
+### Super Master PR snapshots
+
+On either adapter, `list_repo_pull_requests` returns a GitHub PR snapshot
+without a delegated model call. The Hub requires the current Super Master
+session and source message, and an exact GitHub repository reported by a
+workspace the member can access. It returns one updated-descending page
+(at most 30 PRs), with optional check-run counts for the first 15 head SHAs.
+Missing or truncated check evidence cannot imply a pass. An unavailable
+repository or check endpoint returns an error, not an empty snapshot. The
+Hub reuses the repository-bound pre-merge read token if configured; use a
+read-authorized host for other private repositories. Snapshot CI is not
+pre-merge evidence or approval.
+
+On Copilot, the restricted main session and a targeted GitHub ask request
+only named read tools. A targeted ask fails before prompting if PR, Issue,
+or Actions capabilities are missing or an unapproved tool is present.
+
 ### Super Master work-order delivery evidence
 
 Primary and appended work-order turns carry the work-order ID. On completion,

@@ -81,7 +81,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.91',
+    version = '0.2.92',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -2871,6 +2871,36 @@ export class WebAgentHubBridge {
         },
       },
       {
+        name: 'list_repo_pull_requests',
+        description: 'Read an updated-descending GitHub PR snapshot for an accessible registered workspace, without dispatching an agent. CI is a head-SHA check summary, not merge approval.',
+        parameters: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'Exact GitHub owner/repo from the global directory.' },
+            state: { type: 'string', enum: ['open', 'closed', 'all'], default: 'open' },
+            limit: { type: 'integer', minimum: 1, maximum: 30, default: 20 },
+            includeChecks: { type: 'boolean', default: true, description: 'Read checks for at most the first 15 PRs.' },
+          },
+          required: ['repo'],
+          additionalProperties: false,
+        },
+        execute: async ({ repo, state = 'open', limit = 20, includeChecks = true } = {}) => {
+          notify('正在读取 GitHub PR 快照…');
+          const query = new URLSearchParams({
+            superMasterSessionId: smSid, sourceMessageId: srcMsgId, repo, state,
+            limit: String(limit), includeChecks: String(includeChecks),
+          });
+          const res = await this._hubApiRequest('GET', `/api/super-master/pull-requests?${query}`, null, { timeoutMs: 12000 });
+          return {
+            ...res.data, ok: res.ok && res.data?.ok === true, httpStatus: res.httpStatus,
+            ...(!res.ok || res.data?.ok !== true ? {
+              status: res.data?.status || 'unavailable',
+              error: res.error || 'Hub did not return a GitHub PR snapshot.',
+            } : {}),
+          };
+        },
+      },
+      {
         name: 'ask_agents',
         description: '发起有界只读询问，或用同会话 receiptRunId 回查已有批次（不重新派发）。前台等待最多 25 秒；后台接续必须有来源提交执行的证据。支持 projectRepo / workspaceId 与只读 MCP。',
         parameters: {
@@ -4872,6 +4902,8 @@ export class WebAgentHubBridge {
         } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
+        ...(isSuperMasterTurn && (!payload.sessionRole || payload.sessionRole === 'super_master')
+          ? { isSuperMasterMain: true } : {}),
         ...(localEditPolicy ? { localEditPolicy } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
         autoApprove: executionMode === 'autopilot',

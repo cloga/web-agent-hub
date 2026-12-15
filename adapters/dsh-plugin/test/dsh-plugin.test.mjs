@@ -984,12 +984,40 @@ test('policy: readonly requests are deny-first, permit URL and read-only MCP, an
       { kind: 'mcp', toolName: 'github-mcp-server-edit_issue', readOnly: true },
       { kind: 'mcp', toolName: 'github-mcp-server-get_file_contents', readOnly: false },
       { kind: 'mcp', toolName: 'dispatch_task', serverName: 'untrusted' },
+      { kind: 'mcp', toolName: 'list_repo_pull_requests', serverName: 'untrusted', readOnly: true },
       { kind: 'url', managedApprovalRequired: true }, { kind: 'read', requestSandboxBypass: true },
       { kind: 'hook' }, { kind: 'memory' }, {},
     ]) {
       assert.equal(isPermissionAllowedUnderLocalEditPolicy(req, policy), false, JSON.stringify(req));
     }
   }
+});
+
+test('Super Master PR snapshot uses one shared authenticated, source-bound Hub read', async () => {
+  const snapshot = { ok: false, status: 'auth_required', error: 'GitHub denied access.' };
+  const calls = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'fixture', hostToken: 'fixture-token',
+    fetchImpl: async (url, opts) => {
+      calls.push({ url: new URL(url), opts });
+      return Response.json(snapshot, { status: 503 });
+    },
+  });
+  const tool = bridge.buildSuperMasterToolSpecs({ sessionId: 'super-master', sourceMessageId: 'human-message' })
+    .find(({ name }) => name === 'list_repo_pull_requests');
+  for (const policy of ['readonly', 'orchestrate_only']) {
+    assert.equal(isToolAllowedUnderLocalEditPolicy(tool.name, policy), true);
+  }
+  assert.deepEqual(await tool.execute({ repo: 'example/repo', includeChecks: false }), { ...snapshot, httpStatus: 503 });
+  assert.equal(calls.length, 1);
+  const [{ url, opts }] = calls;
+  assert.equal(url.pathname, '/api/super-master/pull-requests');
+  assert.equal(opts.method, 'GET');
+  assert.equal(opts.body, undefined);
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    superMasterSessionId: 'super-master', sourceMessageId: 'human-message', repo: 'example/repo',
+    state: 'open', limit: '20', includeChecks: 'false',
+  });
 });
 for (const mode of [
   { executionMode: 'readonly' },
@@ -3733,6 +3761,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'dispatch_task',
         'get_global_directory',
         'get_task_status',
+        'list_repo_pull_requests',
         'manage_task_followup',
         'read_session_reference',
         'stop_task',
@@ -4217,7 +4246,7 @@ test('WebAgentHubBridge: Super Master localEditPolicy=orchestrate_only hard-bloc
 
     const allowedTools = [
       'view', 'read', 'read_file', 'grep', 'glob', 'web_search', 'web_fetch',
-      'get_global_directory', 'ask_agents', 'dispatch_task', 'append_task',
+      'get_global_directory', 'list_repo_pull_requests', 'ask_agents', 'dispatch_task', 'append_task',
       'get_task_status', 'manage_task_followup', 'stop_task', 'verify_task', 'read_session_reference',
     ];
     for (const toolName of allowedTools) {

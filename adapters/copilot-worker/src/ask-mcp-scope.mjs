@@ -7,7 +7,10 @@ import { GITHUB_MCP_READ_TOOLS } from '../../shared/policy.mjs';
 
 export const BUILTIN_GITHUB_MCP = 'github-mcp-server';
 export const BUILTIN_MCP_NAMES = [BUILTIN_GITHUB_MCP, 'githubiq'];
-const isGitHubName = (name) => name === BUILTIN_GITHUB_MCP || name === 'github';
+const REQUIRED_GITHUB_READ_TOOLS = [
+  'list_pull_requests', 'pull_request_read', 'list_issues', 'issue_read', 'actions_list', 'actions_get',
+];
+export const isBuiltinGitHubMcpName = (name) => name === BUILTIN_GITHUB_MCP || name === 'github';
 
 export function resolveAskMcpScope(ctx, configDir, disabledMcpServers = []) {
   const required = ctx.disableMcp ? '' : String(ctx.requiredMcp || '').trim().toLowerCase();
@@ -18,7 +21,7 @@ export function resolveAskMcpScope(ctx, configDir, disabledMcpServers = []) {
   if (required) {
     const isExplicitlyDisabled = disabledList.some((value) => {
       const id = String(value || '').trim().toLowerCase();
-      return id === required || (required === BUILTIN_GITHUB_MCP && isGitHubName(id));
+      return id === required || (required === BUILTIN_GITHUB_MCP && isBuiltinGitHubMcpName(id));
     });
     if (BUILTIN_MCP_NAMES.includes(required)) {
       if (isExplicitlyDisabled) {
@@ -78,10 +81,10 @@ export async function verifyBuiltinGitHubMcp(mcp, { signal, timeoutMs }) {
       || typeof server?.enabled !== 'boolean')) {
       throw unsupported();
     }
-    if (servers.some(({ name, enabled }) => enabled && !isGitHubName(name))) {
+    if (servers.some(({ name, enabled }) => enabled && !isBuiltinGitHubMcpName(name))) {
       throw new Error('Copilot reported an enabled MCP server outside the requested scope.');
     }
-    const targets = servers.filter(({ name }) => isGitHubName(name));
+    const targets = servers.filter(({ name }) => isBuiltinGitHubMcpName(name));
     if (targets.length === 0) throw new Error('Built-in GitHub MCP was not discovered in this session.');
     if (targets.length !== 1 || targets[0].source !== 'builtin') {
       throw new Error('GitHub MCP built-in provenance could not be verified in this session.');
@@ -131,6 +134,11 @@ export async function verifyBuiltinGitHubMcp(mcp, { signal, timeoutMs }) {
     }
     if (!tools.every(isVerifiedReadTool)) {
       throw new Error('Built-in GitHub MCP exposes tools outside the verified read-only catalog in this session.');
+    }
+    const names = new Set(tools.map(({ name }) => name));
+    const missing = REQUIRED_GITHUB_READ_TOOLS.filter((name) => !names.has(name));
+    if (missing.length) {
+      throw new Error(`Built-in GitHub MCP is missing required read-only tools in this session: ${missing.join(', ')}.`);
     }
   } finally {
     clearTimeout(timer);

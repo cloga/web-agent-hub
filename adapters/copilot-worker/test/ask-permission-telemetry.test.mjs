@@ -83,7 +83,7 @@ function createMockSdkHarness(t, {
         },
         rpc: {
           mcp: {
-            listTools: async () => ({ tools: [{ name: 'list_issues' }] }),
+            listTools: async () => ({ tools: (options.githubMcpToolConfig?.additionalTools || []).map((name) => ({ name })) }),
             listConfigured: async () => ({
               servers: [
                 ...Object.keys(options.mcpServers || {}),
@@ -187,6 +187,7 @@ test('onPreToolUse fails closed on dangerous tools and Hub orchestration tools i
     'dispatch_task',
     'ask_agents',
     'get_global_directory',
+    'list_repo_pull_requests',
     'PowerShell',
     'bash',
     'shell',

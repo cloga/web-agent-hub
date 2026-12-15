@@ -4,12 +4,16 @@ const { normalizeRepo } = require('./githubAuth');
 
 const MAX_EVIDENCE_PRS = 4;
 const DEPLOYMENT_LIMIT = 4;
+const MAX_SNAPSHOT_PRS = 30;
+const MAX_SNAPSHOT_CHECKED_PRS = 15;
 const API = 'https://api.github.com/repos';
 const WEB = 'https://github.com';
 const PREMERGE_REQUIRED_CHECKS = Object.freeze([
   'api-unit', 'adapters-guardrails', 'browser-ux-probes', 'browser-ux-auth', 'browser-ux-suites',
 ]);
 const GITHUB_ACTIONS_APP_ID = 15368;
+const PENDING_CHECK_STATES = ['queued', 'in_progress', 'pending', 'requested', 'waiting'];
+const FAILED_CHECK_CONCLUSIONS = ['failure', 'timed_out', 'startup_failure', 'action_required', 'cancelled'];
 const commitSha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
 const date = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const matchesUrl = (value, expected) => typeof value === 'string' && value.toLowerCase() === expected;
@@ -31,10 +35,14 @@ function parseIssueRef(input) {
   return repo && Number.isSafeInteger(number) && number > 0 ? { repo, number, key: `${repo}#${number}` } : null;
 }
 
-function createGitHubIssueReader(repo) {
+function createGitHubIssueReader(rawRepo) {
+  const repo = normalizeRepo(rawRepo);
+  if (!repo) throw new TypeError('Expected a GitHub owner/repo.');
   const signal = AbortSignal.timeout(8500);
   const prefix = `${API}/${repo}`;
   const web = `${WEB}/${repo}`;
+  const repoReadToken = () => normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
+    ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
   async function read(path, accessToken = '') {
     try {
       const response = await fetch(`${prefix}${path}`, {
@@ -44,8 +52,14 @@ function createGitHubIssueReader(repo) {
           ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
         },
       });
-      if (response.status === 404 || (response.status >= 300 && response.status < 400)) return { missing: true };
-      if (!response.ok) return { unavailable: true };
+      if (response.status === 404 || (response.status >= 300 && response.status < 400)) {
+        return { missing: true, httpStatus: response.status };
+      }
+      if (!response.ok) {
+        const rateLimited = response.status === 429 || (response.status === 403
+          && (response.headers?.get('x-ratelimit-remaining') === '0' || Boolean(response.headers?.get('retry-after'))));
+        return { unavailable: true, httpStatus: response.status, rateLimited };
+      }
       return { value: await response.json(), hasNext: /;\s*rel="next"/.test(response.headers.get('link') || '') };
     } catch (error) {
       if (error instanceof TypeError || error instanceof SyntaxError || ['AbortError', 'TimeoutError'].includes(error.name)) {
@@ -81,14 +95,85 @@ function createGitHubIssueReader(repo) {
     return { value, url };
   }
 
+  function snapshotFailure(page, resource) {
+    if (page.rateLimited) {
+      return { ok: false, repo, status: 'unavailable', error: `GitHub rate limited the ${resource} request. Try again later.` };
+    }
+    if (page.httpStatus === 401 || page.httpStatus === 403) {
+      return { ok: false, repo, status: 'auth_required', error: `GitHub denied the ${resource} request. Use a host with GitHub read access if the repository is private.` };
+    }
+    if (page.httpStatus === 404) {
+      return { ok: false, repo, status: 'not_found', error: `GitHub did not expose ${resource} (not found or private). Use a host with GitHub read access.` };
+    }
+    return { ok: false, repo, status: 'unavailable', error: `GitHub ${resource} are unavailable, incomplete, or timed out.` };
+  }
+
+  async function snapshotChecks(sha, token) {
+    const page = await read(`/commits/${sha}/check-runs?per_page=30&filter=latest`, token);
+    const runs = page.value?.check_runs;
+    const total = page.value?.total_count;
+    if (!Array.isArray(runs) || runs.length > 30 || !Number.isSafeInteger(total) || total < runs.length
+      || runs.some((run) => run?.head_sha !== sha || typeof run.status !== 'string')) {
+      return snapshotFailure(page, 'check runs');
+    }
+    const ciSummary = { total, passed: 0, pending: 0, failed: 0, unknown: 0, truncated: page.hasNext || runs.length < total };
+    for (const { status, conclusion } of runs) {
+      const state = FAILED_CHECK_CONCLUSIONS.includes(conclusion) ? 'failed'
+        : PENDING_CHECK_STATES.includes(status) ? 'pending'
+          : status === 'completed' && conclusion === 'success' ? 'passed' : 'unknown';
+      ciSummary[state] += 1;
+    }
+    const ciStatus = ciSummary.failed ? 'failed' : ciSummary.pending ? 'pending'
+      : total > 0 && ciSummary.passed === total && !ciSummary.truncated ? 'passed' : 'unknown';
+    return { ciStatus, ciSummary };
+  }
+
+  async function listPullRequests({ state = 'open', limit = 20, includeChecks = true } = {}) {
+    if (!['open', 'closed', 'all'].includes(state) || !Number.isSafeInteger(limit) || limit < 1
+      || typeof includeChecks !== 'boolean') {
+      return { ok: false, repo, status: 'invalid_request', error: 'Expected state open, closed, or all; a positive integer limit; and a boolean includeChecks.' };
+    }
+    const perPage = Math.min(limit, MAX_SNAPSHOT_PRS);
+    const token = repoReadToken();
+    const page = await read(`/pulls?state=${state}&sort=updated&direction=desc&per_page=${perPage}`, token);
+    if (!Array.isArray(page.value)) return snapshotFailure(page, 'pull requests');
+    const prs = [];
+    for (const pr of page.value.slice(0, perPage)) {
+      const number = pr?.number;
+      const url = `${web}/pull/${number}`;
+      if (!Number.isSafeInteger(number) || number < 1 || !matchesUrl(pr.html_url, url)
+        || normalizeRepo(pr.base?.repo?.full_name) !== repo || !['open', 'closed'].includes(pr.state)
+        || (state !== 'all' && pr.state !== state) || !date(pr.updated_at) || !commitSha(pr.head?.sha)
+        || typeof pr.title !== 'string' || typeof pr.draft !== 'boolean'
+        || typeof pr.head.ref !== 'string' || typeof pr.base.ref !== 'string') {
+        return snapshotFailure(page, 'pull requests');
+      }
+      prs.push({
+        number, title: pr.title, state: pr.state, isDraft: pr.draft,
+        author: typeof pr.user?.login === 'string' ? pr.user.login : null,
+        headRef: pr.head.ref, baseRef: pr.base.ref, headSha: pr.head.sha, updatedAt: pr.updated_at, url,
+        ciStatus: 'unknown', ciSummary: null,
+      });
+    }
+    if (includeChecks) {
+      const checked = prs.slice(0, MAX_SNAPSHOT_CHECKED_PRS);
+      const bySha = new Map([...new Set(checked.map((pr) => pr.headSha))]
+        .map((sha) => [sha, snapshotChecks(sha, token)]));
+      const results = await Promise.all(checked.map((pr) => bySha.get(pr.headSha)));
+      const failure = results.find((result) => result.ok === false);
+      if (failure) return failure;
+      checked.forEach((pr, index) => Object.assign(pr, results[index]));
+    }
+    return { ok: true, repo, fetchedAt: new Date().toISOString(), truncated: page.hasNext || page.value.length > perPage, prs };
+  }
+
   async function verifyPremerge({ prNumber, headSha }) {
     const binding = { repo, prNumber, headSha };
     const blocked = (reason) => ({ ...binding, status: 'blocked', reason });
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) {
       return blocked('Invalid PR number or head SHA.');
     }
-    const accessToken = normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
-      ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
+    const accessToken = repoReadToken();
     const { value: pr, unavailable } = await getPullRequest(prNumber, accessToken);
     if (!pr) return blocked(unavailable ? 'GitHub PR data is unavailable or rate-limited.' : 'PR was not found in the bound repository.');
     if (pr.state !== 'open' || pr.draft !== false) return blocked('GitHub PR is not open and non-draft.');
@@ -108,7 +193,7 @@ function createGitHubIssueReader(repo) {
     if (!Number.isSafeInteger(run?.id) || run.id < 1 || !Number.isSafeInteger(run.check_suite_id) || run.check_suite_id < 1) {
       return blocked('No GitHub CI workflow run is bound to this PR and exact head SHA.');
     }
-    if (['queued', 'in_progress', 'pending', 'requested', 'waiting'].includes(run.status)) {
+    if (PENDING_CHECK_STATES.includes(run.status)) {
       return { ...binding, status: 'pending', runId: run.id };
     }
     if (run.status !== 'completed' || run.conclusion !== 'success') {
@@ -145,9 +230,9 @@ function createGitHubIssueReader(repo) {
     const complete = Array.isArray(runs) && runs.length > 0 && runs.length === value.total_count && !hasNext;
     let status = 'unknown';
     if (complete && runs.every((run) => typeof run?.status === 'string')) {
-      if (runs.some(({ conclusion }) => ['failure', 'timed_out', 'startup_failure', 'action_required', 'cancelled'].includes(conclusion))) {
+      if (runs.some(({ conclusion }) => FAILED_CHECK_CONCLUSIONS.includes(conclusion))) {
         status = 'failed';
-      } else if (runs.some(({ status: state }) => ['queued', 'in_progress', 'pending', 'requested', 'waiting'].includes(state))) {
+      } else if (runs.some(({ status: state }) => PENDING_CHECK_STATES.includes(state))) {
         status = 'pending';
       } else if (runs.every(({ status: state, conclusion }) => state === 'completed' && conclusion === 'success')) {
         status = 'passed';
@@ -197,7 +282,7 @@ function createGitHubIssueReader(repo) {
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, pullRequestEvidence, verifyPremerge };
+  return { getIssue, getPullRequest, listPullRequests, pullRequestEvidence, verifyPremerge };
 }
 
 module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };
