@@ -34,7 +34,7 @@ const {
 const { serialDeliveryParts } = require('./workOrderSerialVerification');
 const {
   createDependencyPrReader, createWorkOrderDependencyContext, evaluateWorkOrderDependencies, pathsOverlap,
-  persistQueuedDependencyEvaluation, staleWorkOrderPrerequisites,
+  persistQueuedDependencyEvaluation,
 } = require('./workOrderDependencies');
 
 const MAX_DEPENDENCY_RECOVERIES = 8;
@@ -765,13 +765,12 @@ async function evaluateSchedulerFollowupPlane({
         dependencyContexts.set(order.roomId, createWorkOrderDependencyContext(order.roomId, roomOrders));
       }
       const context = dependencyContexts.get(order.roomId);
-      const stale = new Set(staleWorkOrderPrerequisites(order, context, nowMs));
       let depEval;
       try {
         depEval = await evaluateWorkOrderDependencies(order, {
-          context, nowMs, prReader: stale.size ? readStalePr : () => ({ unavailable: true }),
+          context, nowMs, monitor: true, prReader: readStalePr,
         });
-        const resolutions = (depEval.resolutions || []).filter((entry) => stale.has(entry.workOrderId));
+        const resolutions = depEval.stallEvidence.recoverable;
         if (resolutions.length && dependencyRepair?.remaining > 0
           && order.createdBy?.memberId && order.createdBy.memberId === sessionById.get(order.roomId)?.memberId) {
           const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, { nowMs, resolutions });
@@ -792,26 +791,19 @@ async function evaluateSchedulerFollowupPlane({
       const ageMs = Number.isFinite(lastCheckMs) ? Math.max(0, nowMs - lastCheckMs) : Infinity;
       const transitionMs = latestDependencyTransitionMs(order, roomOrders, lastCheckMs);
       const effectiveAgeMs = transitionMs > 0 ? Math.max(0, nowMs - transitionMs) : ageMs;
-      const deadPrerequisites = depEval?.state === 'permanently_blocked'
-        ? depEval.blockers.filter((blocker) => stale.has(blocker.workOrderId)) : [];
+      const deadPrerequisites = depEval?.stallEvidence.deadPrerequisites || [];
       const recovered = dependencyRecoveries.some((item) => item.roomId === order.roomId && item.workOrderId === order.workOrderId);
       if (deadPrerequisites.length) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'queued_blocked_dead_prereq',
-          prerequisiteIds: deadPrerequisites.map((blocker) => blocker.workOrderId),
+          prerequisiteIds: deadPrerequisites,
           ageMs: nowMs - parseMs(order.createdAt),
         });
       } else if (depEval?.state === 'ready' && effectiveAgeMs >= stallMs && !recovered) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'dependencies_ready_not_promoted', ageMs: effectiveAgeMs,
         });
-      } else if (depEval?.state === 'permanently_blocked'
-        && order.dependencyState?.status !== 'permanently_blocked'
-        && effectiveAgeMs >= stallMs) {
-        stalledQueuedBlocked.push({
-          roomId: order.roomId, workOrderId: order.workOrderId, reason: 'dependencies_permanently_blocked_not_surfaced', ageMs: effectiveAgeMs,
-        });
-      } else if (!order.dependencyState?.checkedAt && ageMs >= stallMs && !recovered) {
+      } else if (depEval?.state !== 'permanently_blocked' && !order.dependencyState?.checkedAt && ageMs >= stallMs && !recovered) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'queued_blocked_never_checked', ageMs,
         });

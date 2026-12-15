@@ -3,6 +3,7 @@
 const { normalizeRepo } = require('./githubAuth');
 const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
 const { isInternalWorkOrder } = require('./workOrderInbox');
+const { isActiveAppend } = require('./workOrderAppendLifecycle');
 
 const MAX_LINEAGE_ORDERS = 64;
 const DEAD_STATUSES = new Set([
@@ -30,14 +31,11 @@ function lifecycleLeaseUntil(order) {
   );
 }
 
-function hasActiveRework(order) {
-  return Boolean(order.verificationReworkAppendId && (order.appends || []).some((append) =>
-    append?.appendId === order.verificationReworkAppendId && ['queued', 'running', 'retrying'].includes(append.status)));
-}
+const hasActiveDeliveryAppend = (order) => (order.appends || []).some(isActiveAppend);
 
 function isUnreachable(order, nowMs) {
   if (isClosed(order)) return true;
-  if (lifecycleLeaseUntil(order) > nowMs || hasActiveRework(order)) return false;
+  if (lifecycleLeaseUntil(order) > nowMs || hasActiveDeliveryAppend(order)) return false;
   const phase = order.verificationStatus || order.status;
   if (phase === 'lead_triage_incomplete' || order.status === 'lead_triage_incomplete') return true;
   if (['needs_human_decision', 'escalated', 'needs_lead_triage', 'pending_verification', 'preparing', 'verifying'].includes(phase)) return false;
@@ -60,11 +58,30 @@ function dependencyPr(order) {
   return binding?.repo === orderRepo(order) ? binding : null;
 }
 
+function mergedPrNumber(order) {
+  const merge = order?.mergeState;
+  return merge?.status === 'merged' && (!merge.repo || normalizeRepo(merge.repo) === orderRepo(order))
+    ? Number(merge.prNumber || order.acceptedDelivery?.prNumber) : 0;
+}
+
 function hasMergedDependencyPr(order, binding) {
   const merge = order.mergeState;
-  return binding && merge?.status === 'merged'
-    && (!merge.repo || normalizeRepo(merge.repo) === binding.repo)
-    && Number(merge.prNumber || order.acceptedDelivery?.prNumber) === binding.prNumber;
+  return binding && !hasActiveDeliveryAppend(order) && mergedPrNumber(order) === binding.prNumber
+    && (!binding.headSha || (merge.headSha
+      ? String(merge.headSha).toLowerCase() === binding.headSha : !order.appends?.length));
+}
+
+function prerequisiteQuietSince(order, nowMs) {
+  const lease = lifecycleLeaseUntil(order);
+  if ((!isClosed(order) && (isExecuting(order) || hasActiveDeliveryAppend(order))) || lease > nowMs) return Infinity;
+  // Dependency-state writes touch updatedAt without representing activity on a queued intermediary.
+  return Math.max(lease, ...[
+    order.createdAt, order.status !== 'queued_blocked' ? order.updatedAt : '',
+    order.supersededAt, order.archivedAt, order.stoppedAt, order.humanResolvedAt, order.cancelledAt,
+    order.revokedAt, order.lastTriagedAt, order.triageParentHandbackAt, order.verifiedAt, order.completedAt,
+    order.verificationCompletedAt, order.mergeState?.mergedAt,
+    ...(order.appends || []).flatMap((append) => [append?.completedAt, append?.finishedAt, append?.updatedAt]),
+  ].map(orderTime));
 }
 
 function createWorkOrderLineage(orders) {
@@ -94,6 +111,10 @@ function createWorkOrderLineage(orders) {
     add(ns, 'continuation', refId(order, order.continuationOf), order);
     add(ns, 'pivot', refId(order, order.pivotRoot), order);
     add(ns, 'pr', prKey(binding), order);
+    const previousMerge = mergedPrNumber(order);
+    if (previousMerge && hasActiveDeliveryAppend(order) && binding?.prNumber !== previousMerge) {
+      add(ns, 'pr', `${orderRepo(order)}#${previousMerge}`, order);
+    }
   }
 
   function trace(root, parent) {
@@ -111,6 +132,8 @@ function createWorkOrderLineage(orders) {
         expand('continuation', current.workOrderId),
         expand('pivot', refId(current, current.pivotRoot) || current.workOrderId),
         expand('pr', prKey(prBindings.get(current.workOrderId))),
+        !isClosed(current) && hasActiveDeliveryAppend(current) && mergedPrNumber(current)
+          ? expand('pr', `${orderRepo(current)}#${mergedPrNumber(current)}`) : [],
       ];
       for (const group of edges) {
         for (const order of group) {
@@ -144,6 +167,6 @@ function createWorkOrderLineage(orders) {
 }
 
 module.exports = {
-  orderRepo, ownerOf, orderTime, isExecuting, isClosed, lifecycleLeaseUntil, hasActiveRework, isUnreachable,
-  matchesDependencyScope, hasMergedDependencyPr, createWorkOrderLineage,
+  orderRepo, ownerOf, orderTime, isExecuting, isClosed, hasActiveDeliveryAppend, prerequisiteQuietSince, isUnreachable,
+  matchesDependencyScope, mergedPrNumber, hasMergedDependencyPr, createWorkOrderLineage,
 };

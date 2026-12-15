@@ -4,8 +4,8 @@ const { isDeepStrictEqual } = require('node:util');
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const {
-  orderRepo, ownerOf, orderTime, isExecuting, isClosed, lifecycleLeaseUntil, isUnreachable,
-  hasActiveRework, matchesDependencyScope, hasMergedDependencyPr, createWorkOrderLineage,
+  orderRepo, ownerOf, orderTime, isExecuting, isClosed, prerequisiteQuietSince, isUnreachable,
+  hasActiveDeliveryAppend, matchesDependencyScope, mergedPrNumber, hasMergedDependencyPr, createWorkOrderLineage,
 } = require('./workOrderLineage');
 
 const MAX_DEPENDS_ON = 16;
@@ -21,7 +21,7 @@ function createDependencyPrReader({ signal, env = process.env } = {}) {
     const reader = createGitHubIssueReader(repo, { signal, env });
     const { value, unavailable } = await reader.getPullRequest(prNumber, premergeReadTokenForRepo(repo, env));
     if (unavailable || !value) return { unavailable: true };
-    return { state: value.state, merged: value.merged === true };
+    return { state: value.state, merged: value.merged === true, headSha: value.head?.sha };
   };
 }
 
@@ -221,7 +221,7 @@ function findActiveConflicts(workOrder, allOrders) {
   const conflicts = [];
   for (const other of allOrders || []) {
     if (!other || other.workOrderId === workOrder.workOrderId) continue;
-    if (other.stoppedAt || other.mergeState?.status === 'merged' || !isExecuting(other)) continue;
+    if (isClosed(other) || (!hasActiveDeliveryAppend(other) && (!isExecuting(other) || other.mergeState?.status === 'merged'))) continue;
     const otherRepo = normalizeRepo(other.configSnapshot?.projectRepo?.repo || other.projectRepo?.repo || '');
     if (repo && otherRepo && repo !== otherRepo) continue;
     if (scope && other.conflictScope && scope === other.conflictScope) {
@@ -245,6 +245,7 @@ async function evaluateWorkOrderDependencies(workOrder, {
   prReader = null,
   nowMs = Date.now(),
   context = null,
+  monitor = false,
 } = {}) {
   const { room, lineage } = context?.roomId === workOrder.roomId && context
     ? context : createWorkOrderDependencyContext(workOrder.roomId, roomOrders);
@@ -259,17 +260,19 @@ async function evaluateWorkOrderDependencies(workOrder, {
     return prReads.get(key);
   }
 
+  const quietCutoff = nowMs - DEAD_PREREQUISITE_AGE_MS;
+  const fitsQuietWindow = (since) => since > 0 && since <= quietCutoff;
+  const prKey = ({ repo, prNumber }) => `${repo}#${prNumber}`;
+
   async function inspect(parent, dep) {
     if (dep.kind === 'pr_merged') {
       if (orderRepo(parent) && dep.repo !== orderRepo(parent)) {
         return { dep, reason: 'PR dependency is outside the work order repository.' };
       }
-      const merged = room.some((order) => {
-        const binding = lineage.prBindings.get(order?.workOrderId);
-        return binding?.repo === dep.repo && binding.prNumber === dep.prNumber
-          && matchesDependencyScope(parent, order, dep) && hasMergedDependencyPr(order, binding);
-      });
-      const pr = merged ? { merged: true } : await readPr(dep.repo, dep.prNumber);
+      // An explicit PR dependency is on that immutable GitHub event, not the current delivery.
+      const merged = room.some((order) => matchesDependencyScope(parent, order, dep)
+        && orderRepo(order) === dep.repo && mergedPrNumber(order) === dep.prNumber);
+      const pr = merged ? { merged: true } : monitor ? null : await readPr(dep.repo, dep.prNumber);
       if (pr?.merged === true) return { dep, ready: true };
       if (pr?.state === 'closed' && pr.merged === false) {
         return { dep, reason: `PR ${dep.repo}#${dep.prNumber} was closed without merging.` };
@@ -280,24 +283,36 @@ async function evaluateWorkOrderDependencies(workOrder, {
     }
 
     const root = lineage.byId.get(dep.workOrderId);
+    const queuedSince = orderTime(parent.createdAt);
     if (!matchesDependencyScope(parent, root, dep)) {
-      return { dep, reason: `Prerequisite work order ${dep.workOrderId} is not available in this scope.` };
+      return { dep, quietSince: queuedSince, reason: `Prerequisite work order ${dep.workOrderId} is not available in this scope.` };
     }
     const { candidates, truncated } = lineage.trace(root, parent);
     const valid = candidates.filter((order) => !lineage.waitsOn(order, root, parent));
+    const quietSince = Math.max(queuedSince, ...valid.map((order) => prerequisiteQuietSince(order, nowMs)));
+    const rootStale = fitsQuietWindow(Math.max(queuedSince, prerequisiteQuietSince(root, nowMs)));
+    const activeAppends = new Set(valid.filter((order) => !isClosed(order) && hasActiveDeliveryAppend(order)));
+    const activeAppendPrs = new Set([...activeAppends].flatMap((order) => {
+      const binding = lineage.prBindings.get(order.workOrderId);
+      const previousMerge = mergedPrNumber(order);
+      return [...(binding ? [prKey(binding)] : []), ...(previousMerge ? [`${orderRepo(order)}#${previousMerge}`] : [])];
+    }));
+    const sharesReopenedPr = (binding) => binding && activeAppendPrs.has(prKey(binding));
     const resolved = (order, outcome, binding) => ({
-      dep, ready: true,
+      dep, ready: true, rootStale,
       resolution: order !== root || outcome === 'pr_merged' ? {
         workOrderId: root.workOrderId, replacementWorkOrderId: order.workOrderId, outcome,
-        ...(binding ? { repo: binding.repo, prNumber: binding.prNumber } : {}),
+        ...(binding ? { repo: binding.repo, prNumber: binding.prNumber, ...(binding.headSha ? { headSha: binding.headSha } : {}) } : {}),
       } : null,
     });
     for (const order of valid) {
       const binding = lineage.prBindings.get(order.workOrderId);
+      if (activeAppends.has(order) || sharesReopenedPr(binding)) continue;
       if (hasMergedDependencyPr(order, binding) || (binding && parent.dependencyRecovery?.resolutions?.some((receipt) =>
         receipt.outcome === 'pr_merged' && receipt.workOrderId === root.workOrderId
         && receipt.replacementWorkOrderId === order.workOrderId
-        && receipt.repo === binding.repo && receipt.prNumber === binding.prNumber))) {
+        && receipt.repo === binding.repo && receipt.prNumber === binding.prNumber
+        && (receipt.headSha || '') === binding.headSha))) {
         return resolved(order, 'pr_merged', binding);
       }
       if (order.verificationStatus === 'verified') return resolved(order, 'verified');
@@ -311,12 +326,19 @@ async function evaluateWorkOrderDependencies(workOrder, {
       }
     }
     let unavailable = false;
-    const live = valid.filter((order) => !isUnreachable(order, nowMs));
+    const live = valid.filter((order) => !isUnreachable(order, nowMs)
+      && (activeAppends.has(order) || !sharesReopenedPr(lineage.prBindings.get(order.workOrderId))));
     for (const order of valid) {
       const binding = lineage.prBindings.get(order.workOrderId);
-      if (binding) {
+      if (binding && !activeAppends.has(order) && !sharesReopenedPr(binding)) {
+        if (!Number.isFinite(quietSince) || (monitor && !fitsQuietWindow(quietSince))) {
+          unavailable ||= typeof prReader === 'function';
+          continue;
+        }
         const pr = await readPr(binding.repo, binding.prNumber);
-        if (pr?.merged === true) return resolved(order, 'pr_merged', binding);
+        if (pr?.merged === true && (!binding.headSha || binding.headSha === pr.headSha?.toLowerCase())) {
+          return resolved(order, 'pr_merged', binding);
+        }
         if (typeof prReader === 'function' && (!pr || pr.unavailable || !['open', 'closed'].includes(pr.state))) {
           unavailable = true;
         }
@@ -326,7 +348,7 @@ async function evaluateWorkOrderDependencies(workOrder, {
     live.sort((a, b) => Number(a === root) - Number(b === root) || Number(isExecuting(b)) - Number(isExecuting(a))
       || orderTime(b.createdAt) - orderTime(a.createdAt) || a.workOrderId.localeCompare(b.workOrderId));
     return {
-      dep, live, pending: truncated || unavailable,
+      dep, live, quietSince, rootStale, pending: truncated || unavailable,
       pendingReason: truncated ? 'lineage exceeds the exploration limit' : 'GitHub PR status is unavailable',
       reason: `Prerequisite ${dep.workOrderId} cannot reach ${dep.kind === 'terminal' ? 'completion' : 'verified'}`
         + ` (${root.stoppedAt ? 'stopped' : (root.verificationStatus || root.status)}); no live delivery lineage.`,
@@ -356,34 +378,44 @@ async function evaluateWorkOrderDependencies(workOrder, {
     nodes.set(order.workOrderId, checks);
   }
   const dead = new Set();
+  const quietDead = new Set();
   const surviving = (check) => check.live?.find((order) => !dead.has(order.workOrderId));
   const broken = (check) => !check.ready && !check.pending && !surviving(check);
-  const deadQueue = [];
-  function markDead(id) {
-    if (!dead.has(id) && nodes.get(id).some(broken)) {
-      dead.add(id);
-      deadQueue.push(id);
+  const staleBroken = (check) => broken(check) && fitsQuietWindow(check.quietSince)
+    && (check.live || []).every((order) => quietDead.has(order.workOrderId));
+  // A queued ancestor can be permanently blocked now, but isn't stale until its causal failure is.
+  for (const [result, predicate] of [[dead, broken], [quietDead, staleBroken]]) {
+    const queue = [];
+    const mark = (id) => {
+      if (result.has(id) || !nodes.get(id).some(predicate)) return;
+      result.add(id);
+      queue.push(id);
+    };
+    for (const id of nodes.keys()) mark(id);
+    for (const id of queue) {
+      for (const dependent of dependents.get(id) || []) mark(dependent);
     }
-  }
-  // Propagate known failures backwards; a dependency's alternative live branches can still save it.
-  for (const id of nodes.keys()) markDead(id);
-  for (const id of deadQueue) {
-    for (const dependent of dependents.get(id) || []) markDead(dependent);
   }
 
   const waiting = [];
   const permanent = [];
   const resolutions = [];
+  const recoverable = [];
   for (const check of nodes.get(workOrder.workOrderId)) {
     const { dep } = check;
     if (check.ready) {
-      if (check.resolution) resolutions.push(check.resolution);
+      if (check.resolution) {
+        resolutions.push(check.resolution);
+        if (check.rootStale) recoverable.push(check.resolution);
+      }
     } else if (broken(check)) {
       permanent.push({ ...dep, reason: check.reason });
     } else {
       const current = surviving(check);
       if (current && current.workOrderId !== dep.workOrderId) {
-        resolutions.push({ workOrderId: dep.workOrderId, replacementWorkOrderId: current.workOrderId, outcome: 'waiting' });
+        const resolution = { workOrderId: dep.workOrderId, replacementWorkOrderId: current.workOrderId, outcome: 'waiting' };
+        resolutions.push(resolution);
+        if (check.rootStale) recoverable.push(resolution);
       }
       waiting.push(current ? {
         ...dep, workOrderId: current.workOrderId,
@@ -408,26 +440,9 @@ async function evaluateWorkOrderDependencies(workOrder, {
     reason: blockers.map((item) => item.reason).join(' '),
     blockers,
     ...(resolutions.length ? { resolutions } : {}),
+    ...(monitor ? { stallEvidence: { deadPrerequisites: nodes.get(workOrder.workOrderId)
+      .filter(staleBroken).map(({ dep }) => dep.workOrderId), recoverable } } : {}),
   };
-}
-
-function staleWorkOrderPrerequisites(order, { lineage }, nowMs) {
-  const queuedSince = orderTime(order.createdAt);
-  if (!queuedSince || nowMs - queuedSince < DEAD_PREREQUISITE_AGE_MS) return [];
-  return (order.dependsOn || []).filter((dep) => {
-    if (dep.kind === 'pr_merged') return false;
-    const root = lineage.byId.get(dep.workOrderId);
-    if (!matchesDependencyScope(order, root, dep)) return true;
-    const lease = lifecycleLeaseUntil(root);
-    if (((isExecuting(root) || hasActiveRework(root)) && !isClosed(root)) || lease > nowMs) return false;
-    const transition = Math.max(...[
-      root.supersededAt, root.humanResolvedAt, root.archivedAt, root.stoppedAt, root.cancelledAt,
-      root.lastTriagedAt, root.triageParentHandbackAt, root.completedAt, root.verifiedAt,
-    ].map(orderTime));
-    const inactiveSince = Math.max(queuedSince, lease, transition
-      || orderTime(root.status === 'queued_blocked' ? root.createdAt : root.updatedAt));
-    return nowMs - inactiveSince >= DEAD_PREREQUISITE_AGE_MS;
-  }).map((dep) => dep.workOrderId);
 }
 
 function queuedDependencyBasis(order) {
@@ -476,7 +491,6 @@ module.exports = {
   createDependencyPrReader,
   createWorkOrderDependencyContext,
   evaluateWorkOrderDependencies,
-  staleWorkOrderPrerequisites,
   matchesQueuedDependencySnapshot,
   persistQueuedDependencyEvaluation,
 };

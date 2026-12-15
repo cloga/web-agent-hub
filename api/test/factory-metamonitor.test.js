@@ -199,6 +199,67 @@ test('a stale prerequisite is not reported dead on a failed GitHub read and a co
   assert.equal((await evaluateWorkOrderDependencies(waiter, { roomOrders, prReader: () => ({ unavailable: true }) })).state, 'waiting');
 });
 
+test('dead prerequisite timing follows transitive failures, recent lineage endings and expired recovery leases', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const old = new Date(BASE_MS - 60 * MINUTE_MS).toISOString();
+  const recent = new Date(BASE_MS - MINUTE_MS).toISOString();
+  const repo = 'org/repo';
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId: sm.sessionId, repo });
+  const add = (workOrderId, patch) => seedWorkOrder(store, sm.sessionId, {
+    roomId: sm.sessionId, workOrderId, createdBy: { memberId: 'owner' }, projectRepo: { repo },
+    status: 'completed', createdAt: old, updatedAt: old, ...patch,
+  });
+  const queue = (id, dep) => add(id, { status: 'queued_blocked', dependsOn: [ref(dep)],
+    dependencyState: { status: 'waiting', blockers: [ref(dep)], checkedAt: old } });
+  await add('triaged', { verificationStatus: 'lead_triage_incomplete', lastTriagedAt: old, updatedAt: recent });
+  await queue('middle', 'triaged');
+  await queue('leaf', 'middle');
+  await add('pivot-root', { status: 'superseded', supersededAt: old, supersededBy: ref('pivot-tail') });
+  await add('pivot-tail', { status: 'stopped', stoppedAt: recent });
+  await queue('by-pivot', 'pivot-root');
+  await add('lease-root', { verificationStatus: 'lead_triage_incomplete', triageParentHandbackLeaseUntil: BASE_MS + MINUTE_MS });
+  await queue('by-lease', 'lease-root');
+  await add('rework-root', {
+    verificationStatus: 'lead_triage_incomplete',
+    appends: [{ appendId: 'work', status: 'failed', rework: true, completedAt: recent }],
+  });
+  await queue('by-rework', 'rework-root');
+  const scan = async (nowMs) => {
+    store.roomBatchSweepNotBefore = nowMs + MINUTE_MS;
+    const report = await evaluateFactoryHealth({ store, nowMs, env: ENV, members: MEMBERS });
+    return report.planes.schedulerFollowup.stalledQueuedBlocked
+      .filter((item) => item.reason === 'queued_blocked_dead_prereq').map((item) => item.workOrderId).sort();
+  };
+  assert.deepEqual(await scan(BASE_MS), []);
+  assert.deepEqual(await scan(BASE_MS + 14 * MINUTE_MS - 1), []);
+  assert.deepEqual(await scan(BASE_MS + 14 * MINUTE_MS), ['by-pivot', 'by-rework', 'leaf', 'middle']);
+  assert.deepEqual(await scan(BASE_MS + 16 * MINUTE_MS), ['by-lease', 'by-pivot', 'by-rework', 'leaf', 'middle']);
+});
+
+test('stale anchors do not trigger GitHub reads for running siblings, successors or active rework appends', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const repo = 'org/repo';
+  const old = new Date(BASE_MS - 20 * MINUTE_MS).toISOString();
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId: sm.sessionId, repo });
+  const add = (workOrderId, patch) => seedWorkOrder(store, sm.sessionId, {
+    roomId: sm.sessionId, workOrderId, createdBy: { memberId: 'owner' }, projectRepo: { repo },
+    createdAt: old, updatedAt: old, ...patch,
+  });
+  await add('old-root', { status: 'superseded', supersededBy: ref('live'), prNumber: 90 });
+  await add('live', { status: 'running', prNumber: 90 });
+  await add('unrelated-running', { status: 'running', prNumber: 91 });
+  await add('rework', { status: 'completed', verificationStatus: 'lead_triage_incomplete', prNumber: 92,
+    appends: [{ appendId: 'automatic', status: 'queued', rework: true }] });
+  await add('waiter', { status: 'queued_blocked', dependsOn: [ref('old-root'), ref('unrelated-running'), ref('rework')],
+    dependencyState: { status: 'waiting', blockers: [ref('old-root')], checkedAt: old } });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+  const report = await runFactoryMetamonitor({ store, nowMs: BASE_MS, env: ENV, members: MEMBERS });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(report.planes.schedulerFollowup.stalledQueuedBlocked.length, 0);
+  const waiter = await store.getWorkOrder(sm.sessionId, 'waiter');
+  assert.deepEqual(waiter.dependencyState.blockers.map((b) => b.workOrderId), ['live', 'unrelated-running', 'rework']);
+});
+
 test('all four control planes report healthy with zero model calls and zero side effects when operating normally', async () => {
   const { store } = await seedHealthyFactory(BASE_MS);
   const report = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
@@ -1327,16 +1388,17 @@ test('production state-machine fidelity: no false P0 alarms on normal verifying,
   );
   assert.equal(healthy.incompleteGoals.coveragePct, 100);
 
-  // Verify permanently_blocked queued_blocked dependency IS detected when not yet surfaced!
-  await store.createWorkOrder(sm.sessionId, {
+  // A confirmed dead dependency alerts only once the whole prerequisite has been quiet for 15 minutes.
+  await seedWorkOrder(store, sm.sessionId, {
     workOrderId: 'wo_stopped_prereq',
     roomId: sm.sessionId,
     status: 'stopped',
     stoppedAt: new Date(BASE_MS).toISOString(),
+    createdAt: new Date(BASE_MS).toISOString(), updatedAt: new Date(BASE_MS).toISOString(),
     targetHostIds: ['h1'],
     configSnapshot: { projectRepo: { repo: 'org/repo' } },
   });
-  await store.createWorkOrder(sm.sessionId, {
+  await seedWorkOrder(store, sm.sessionId, {
     workOrderId: 'wo_unsurfaced_perm_blocked',
     roomId: sm.sessionId,
     status: 'queued_blocked',
@@ -1344,11 +1406,15 @@ test('production state-machine fidelity: no false P0 alarms on normal verifying,
     dependencyState: { status: 'waiting', blockers: ['wo_stopped_prereq'], checkedAt: new Date(BASE_MS).toISOString() },
     targetHostIds: ['h1'],
     configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    createdAt: new Date(BASE_MS).toISOString(),
     updatedAt: new Date(BASE_MS).toISOString(),
   });
-  const permBlocked = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: checkMs, env: ENV });
+  const recentTerminal = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: checkMs, env: ENV });
+  assert.equal(recentTerminal.planes.schedulerFollowup.stalledQueuedBlocked.length, 0);
+  const permBlocked = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 15 * MINUTE_MS, env: ENV });
   assert.equal(permBlocked.planes.schedulerFollowup.state, PLANE_STATES.MISSED_TRIGGER);
-  assert.equal(permBlocked.planes.schedulerFollowup.stalledQueuedBlocked[0]?.reason, 'dependencies_permanently_blocked_not_surfaced');
+  assert.equal(permBlocked.planes.schedulerFollowup.stalledQueuedBlocked
+    .find((item) => item.workOrderId === 'wo_unsurfaced_perm_blocked')?.reason, 'queued_blocked_dead_prereq');
 
   // Verify wakeOnTerminal received hook past authoritative redeliveryCooldownUntil is detected <=5m (not extended by receivedAt+30m)!
   const { store: s2, sm: sm2 } = await seedHealthyFactory(BASE_MS);

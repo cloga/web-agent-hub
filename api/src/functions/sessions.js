@@ -7378,10 +7378,17 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   if (!wo || wo.status !== 'queued_blocked' || wo.stoppedAt || wo.verificationStatus === 'stopped') {
     return { changed: false, state: 'skipped' };
   }
-  const roomOrders = typeof store.listWorkOrders === 'function'
-    ? await store.listWorkOrders(roomId, 200, { includeAll: Boolean(wo.dependsOn?.length) }) : [wo];
+  const loadRoomOrders = () => typeof store.listWorkOrders === 'function'
+    ? store.listWorkOrders(roomId, 200, { includeAll: Boolean(wo.dependsOn?.length) }) : [wo];
+  const readPr = prReader || createDependencyPrReader({ signal: AbortSignal.timeout(8500) });
+  const prReads = new Map();
   const depEval = await evaluateWorkOrderDependencies(wo, {
-    roomOrders, nowMs, prReader: prReader || createDependencyPrReader({ signal: AbortSignal.timeout(8500) }),
+    roomOrders: await loadRoomOrders(), nowMs,
+    prReader: (repo, number) => {
+      const read = Promise.resolve().then(() => readPr(repo, number));
+      prReads.set(`${repo}#${number}`, read);
+      return read;
+    },
   });
   const nowIso = new Date(nowMs).toISOString();
   const resolutions = depEval.resolutions || [];
@@ -7397,9 +7404,6 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     }
     return { changed: Boolean(updated), state: depEval.state };
   }
-  const recoveryPatch = resolutions.length && JSON.stringify(wo.dependencyRecovery?.resolutions) !== JSON.stringify(resolutions)
-    ? { dependencyRecovery: { at: nowIso, resolutions } } : {};
-
   // Acquire an atomic dequeue lease to prevent concurrent double-dispatch across simultaneous sweeps.
   const leaseToken = `dq_${crypto.randomUUID().slice(0, 12)}`;
   const leaseExpiresAt = nowMs + DEQUEUE_LEASE_MS;
@@ -7436,6 +7440,16 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
         preserveReportedGitCapabilities: true,
       }),
     });
+
+    // An append can reopen a prerequisite while the PR read or host lookup is in flight.
+    const confirmed = await evaluateWorkOrderDependencies(wo, {
+      roomOrders: await loadRoomOrders(), nowMs,
+      prReader: (repo, number) => prReads.get(`${repo}#${number}`) || { unavailable: true },
+    });
+    if (confirmed.state !== 'ready') return { changed: false, state: 'dependency_changed' };
+    const readyResolutions = confirmed.resolutions || [];
+    const recoveryPatch = readyResolutions.length && JSON.stringify(wo.dependencyRecovery?.resolutions) !== JSON.stringify(readyResolutions)
+      ? { dependencyRecovery: { at: nowIso, resolutions: readyResolutions } } : {};
 
     if (!chosen) {
       const waiting = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {

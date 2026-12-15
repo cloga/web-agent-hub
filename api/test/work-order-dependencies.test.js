@@ -336,6 +336,44 @@ test('dequeue does not dispatch from a PR result after the dependency was edited
   assert.equal(sent.length, 0);
 });
 
+test('dequeue rechecks an upstream append started during a PR read or routing readiness lookup', async (t) => {
+  const { store, smSession, sent } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const projectRepo = { repo: 'example/project' };
+  const createdBy = { memberId: 'owner' };
+  for (const phase of ['pr_read', 'binding_read']) {
+    const prerequisiteId = `wo_base_${phase}`;
+    const workOrderId = `wo_wait_${phase}`;
+    const prNumber = phase === 'pr_read' ? 37 : 38;
+    await store.createWorkOrder(roomId, {
+      workOrderId: prerequisiteId, roomId, projectRepo, createdBy, status: 'completed', verificationStatus: 'pending_delivery',
+      prNumber,
+    });
+    await store.createWorkOrder(roomId, {
+      workOrderId, roomId, projectRepo, createdBy, status: 'queued_blocked', targetHostIds: ['worker-a'],
+      configSnapshot: { projectRepo }, dependsOn: [{ kind: 'verified', workOrderId: prerequisiteId }],
+    });
+    const reopen = async () => {
+      await store.mutateWorkOrder(roomId, prerequisiteId, () => ({ patch: {
+        mergeState: { status: 'merged', prNumber }, status: 'running', appends: [{ appendId: 'new', status: 'running' }],
+      } }));
+    };
+    const getConfig = phase === 'binding_read' ? t.mock.method(store, 'getGithubConfig', reopen) : null;
+    const result = await sessions.promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
+      prReader: async () => {
+        if (phase === 'pr_read') await reopen();
+        return { state: 'closed', merged: true };
+      },
+    });
+    getConfig?.mock.restore();
+    assert.equal(result.state, 'dependency_changed', phase);
+    const saved = await store.getWorkOrder(roomId, workOrderId);
+    assert.equal(saved.status, 'queued_blocked');
+    assert.equal(saved.dequeueLease, null);
+  }
+  assert.equal(sent.length, 0);
+});
+
 test('conflictScope and conflictPaths hold overlapping orders until active order completes', async () => {
   const active = {
     workOrderId: 'wo_1', status: 'running', conflictScope: 'deploy-swa', conflictPaths: ['web/app.js'],
@@ -443,6 +481,72 @@ test('a merged PR releases both conflict locks while the former writer is still 
   for (const candidate of [byPath, byScope]) {
     assert.equal((await evaluateWorkOrderDependencies(candidate, { roomOrders: [writer] })).state, 'ready');
   }
+});
+
+test('a post-merge append holds both locks and invalidates local, cached, remote and same-PR lineage satisfaction', async () => {
+  const prNumber = 53;
+  const writer = lineageOrder('writer', {
+    status: 'running', verificationStatus: 'pending_delivery', mergeState: { status: 'merged', prNumber },
+    acceptedDelivery: { deliveryKey: '1:0' }, conflictPaths: ['api'], conflictScope: 'rollout',
+    appends: [{ appendId: 'next', status: 'running' }],
+  });
+  const oldOrder = lineageOrder('old', { status: 'superseded', supersededBy: lineageRef('writer'), prNumber });
+  const sibling = lineageOrder('alias', { verificationStatus: 'verified', mergeState: { status: 'merged', prNumber } });
+  const byScope = lineageOrder('scope', { conflictScope: 'rollout' });
+  const byPath = lineageOrder('path', { conflictPaths: ['api/src'] });
+  const waiter = lineageOrder('waiter', {
+    dependsOn: [lineageRef('old')], dependencyRecovery: { resolutions: [
+      { outcome: 'pr_merged', workOrderId: 'old', replacementWorkOrderId: 'writer', repo: 'example/project', prNumber },
+    ] },
+  });
+  const roomOrders = [writer, oldOrder, sibling];
+  let prReads = 0;
+  for (const appendStatus of ['queued', 'running']) {
+    writer.appends[0].status = appendStatus;
+    for (const locked of [byPath, byScope]) {
+      assert.equal((await evaluateWorkOrderDependencies(locked, { roomOrders })).state, 'waiting');
+    }
+    for (const kind of ['verified', 'terminal']) {
+      for (const id of ['old', 'writer', 'alias']) {
+        waiter.dependsOn = [lineageRef(id, kind)];
+        const result = await evaluateWorkOrderDependencies(waiter, {
+          roomOrders, prReader: () => { prReads++; return { state: 'closed', merged: true }; },
+        });
+        assert.deepEqual(result.blockers.map((blocker) => blocker.workOrderId), ['writer']);
+        assert.equal(result.state, 'waiting');
+      }
+      assert.equal(prReads, 0, 'must not read the previous PR while its new delivery is active');
+    }
+  }
+  const explicitPr = { ...waiter, dependsOn: [{ kind: 'pr_merged', repo: 'example/project', prNumber }] };
+  assert.equal((await evaluateWorkOrderDependencies(explicitPr, { roomOrders })).state, 'ready');
+  writer.appends.unshift({ appendId: 'prior', status: 'completed' });
+  assert.equal((await evaluateWorkOrderDependencies(waiter, { roomOrders })).blockers[0].workOrderId, 'writer');
+  writer.appends.shift();
+  writer.appends[0].status = 'completed';
+  writer.status = 'completed';
+  writer.verificationStatus = 'verified';
+  assert.equal((await evaluateWorkOrderDependencies(waiter, { roomOrders })).state, 'ready');
+});
+
+test('only merge evidence for the current delivery head can settle a completed append', async () => {
+  const before = 'a'.repeat(40);
+  const after = 'b'.repeat(40);
+  const prNumber = 55;
+  const writer = lineageOrder('writer', {
+    verificationStatus: 'pending_delivery', mergeState: { status: 'merged', prNumber, headSha: before },
+    appends: [{ appendId: 'current', status: 'completed', deliveryEvidence: { prNumber, headSha: after } }],
+  });
+  const waiter = lineageOrder('waiter', {
+    dependsOn: [lineageRef('writer')], dependencyRecovery: { resolutions: [
+      { outcome: 'pr_merged', workOrderId: 'writer', replacementWorkOrderId: 'writer', repo: 'example/project', prNumber, headSha: before },
+    ] },
+  });
+  const evaluate = (headSha) => evaluateWorkOrderDependencies(waiter, {
+    roomOrders: [writer], prReader: () => ({ state: 'closed', merged: true, headSha }),
+  });
+  assert.equal((await evaluate(before)).state, 'waiting');
+  assert.equal((await evaluate(after)).state, 'ready');
 });
 
 test('dequeue skips pushHealth=blocked preferred host and falls back via compareHostCapacity', async (t) => {
