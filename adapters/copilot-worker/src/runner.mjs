@@ -1024,6 +1024,7 @@ export function createCopilotRunner({
     }
   };
   const activeSdkSessions = new Map(); // runner/queue key -> live CopilotSession (native steer & live MCP RPC)
+  const activeSuperMasterAutopilot = new Set();
   let skillBudgetInfo = null;
   const mcpController = createMcpController({
     sdkLoader,
@@ -1675,7 +1676,11 @@ export function createCopilotRunner({
       ? createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex')
       : 'default';
     const safeModel = normalizeModelId(ctx.model || defaultModel);
-    const execMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
+    const policyExecMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
+    const nativeModeManaged = !isAsk && !scoped && !ctx.externalSessionId;
+    const superMasterMain = nativeModeManaged && ctx.isSuperMasterMain === true;
+    const execMode = superMasterMain && policyExecMode === 'readonly' && ctx.superMasterNativeAutopilot === true
+      ? 'autopilot' : policyExecMode;
     const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
     const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
     const rawReasoningEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
@@ -1707,7 +1712,7 @@ export function createCopilotRunner({
         }));
       }
     }
-    const readonly = execMode === 'readonly' || restrictedLocalEdit;
+    const readonly = policyExecMode === 'readonly' || restrictedLocalEdit;
     const readonlySuperMaster = ctx.isSuperMasterMain === true && !scoped && readonly && !isNoTools;
     const githubDisabledInSettings = disabledMcpServers.some((name) => isBuiltinGitHubMcpName(name.toLowerCase()));
     const builtinGitHubRead = scopedBuiltinGitHub
@@ -1722,8 +1727,8 @@ export function createCopilotRunner({
       : [];
     const systemPromptText = [
       typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
-      toolPolicyPrompt({ executionMode: execMode, localEditPolicy }),
-      ctx.interactiveWrap?.instructions,
+      toolPolicyPrompt({ executionMode: policyExecMode, localEditPolicy }),
+      !superMasterMain && ctx.interactiveWrap?.instructions,
     ].filter(Boolean).join('\n\n');
     const nativeContextEligible = !isAsk && !isNoTools && ctx.nativeContextEligible === true;
     const nativeContextSessionId = nativeContextEligible ? ctx.nativeContextSessionId : '';
@@ -1744,24 +1749,23 @@ export function createCopilotRunner({
     const supportsAutopilotExecutionConfig = Boolean(
       mod?.RuntimeConnection?.forSpawnedStdio || mod?.default?.RuntimeConnection?.forSpawnedStdio,
     );
-    const nativeModeManaged = !isAsk && !scoped && !ctx.externalSessionId;
+    const superMasterAutopilot = superMasterMain && execMode === 'autopilot' && !isNoTools;
     const desiredNativeMode = nativeModeManaged
-      ? ((execMode === 'autopilot' && !readonly && !isNoTools && !interactiveWrap) ? 'autopilot' : 'interactive')
+      ? (superMasterAutopilot || (execMode === 'autopilot' && !readonly && !isNoTools && !interactiveWrap) ? 'autopilot' : 'interactive')
       : '';
     const warmSessionEligible = !isAsk && !scoped && !ctx.externalSessionId;
     const sessionKey = warmSessionEligible ? createHash('sha256').update(JSON.stringify({
       poolKey: turnPoolKey,
-      execMode,
-      desiredNativeMode,
-      autopilotMaxContinues: desiredNativeMode === 'autopilot' ? safeAutopilotMaxContinues : null,
+      execMode: isNoTools ? 'no_tools' : readonly ? 'readonly' : superMasterMain ? 'super_master' : policyExecMode,
       localEditPolicy,
       readonly,
       readonlySuperMaster,
       isNoTools,
       nativeContextEligible,
       nativeCompactionRatio: nativeContextEligible ? nativeCompactionRatio : null,
-      hasHooks: Boolean(readonly || isNoTools || interactiveWrap),
-      hasInteractiveWrap: Boolean(interactiveWrap),
+      superMasterMain,
+      hasHooks: Boolean(readonly || isNoTools || interactiveWrap || superMasterMain),
+      hasInteractiveWrap: !superMasterMain && Boolean(interactiveWrap),
       sessionDisabledMcps,
       builtinGitHubRead,
       resolvedSkillDirs,
@@ -1884,6 +1888,15 @@ export function createCopilotRunner({
       }
       let lastActivity = Date.now();
       let awaitingApprovalCount = 0;
+      let nativeAutopilotActive = false;
+      let aborted = false;
+      const updateAutopilotCap = async (maxContinues) => {
+        const result = await withBoundedTimeout(session.rpc.options.update({
+          // A zero cap emits autopilot_stopped; disabling continuation can leave sendAndWait waiting.
+          autopilot: { continuationEnabled: true, maxContinues },
+        }), 3000, 'Copilot SDK autopilot policy update timed out');
+        if (result?.success !== true) throw new Error('Copilot SDK did not apply the autopilot policy.');
+      };
       const denyTool = (message) => ({
         kind: 'denied-by-permission-request-hook',
         message,
@@ -1937,7 +1950,7 @@ export function createCopilotRunner({
             return { permissionDecision: 'deny', permissionDecisionReason: 'Super Master ask cannot invoke Hub orchestration tools.' };
           }
           if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
-            if (isAsk || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
+            if (isAsk || superMasterAutopilot || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
               logAndRecordDenial({
                 phase: 'pre_tool_use',
                 kind: 'pre_tool_use',
@@ -1961,6 +1974,8 @@ export function createCopilotRunner({
         },
         onPostToolUse: interactiveWrap ? wrapAtToolBoundary : null,
         onPostToolUseFailure: interactiveWrap ? wrapAtToolBoundary : null,
+        onUserPromptSubmitted: interactiveWrap?.instructions
+          ? () => ({ additionalContext: interactiveWrap.instructions }) : null,
         onPermissionRequest: async (req) => {
           lastActivity = Date.now();
           const reqToolName = String((req && req.toolName) || '').trim();
@@ -2161,7 +2176,8 @@ export function createCopilotRunner({
           ...(nativeContextEligible ? {
             infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
           } : {}),
-          ...(desiredNativeMode === 'autopilot' && (supportsAutopilotExecutionConfig || autopilotMaxContinuesExplicit) ? {
+          ...(desiredNativeMode === 'autopilot' && !superMasterAutopilot
+            && (supportsAutopilotExecutionConfig || autopilotMaxContinuesExplicit) ? {
             execution: {
               autopilot: {
                 continuationEnabled: safeAutopilotMaxContinues > 0,
@@ -2183,7 +2199,7 @@ export function createCopilotRunner({
           ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
           ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
           ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-          ...((readonly || isNoTools || interactiveWrap) ? {
+          ...((readonly || isNoTools || interactiveWrap || superMasterMain) ? {
             hooks: {
               onPreToolUse: turnRef
                 ? (args) => {
@@ -2193,10 +2209,13 @@ export function createCopilotRunner({
                   return turnRef.current.onPreToolUse(args);
                 }
                 : turnBindings.onPreToolUse,
-              ...(interactiveWrap ? {
+              ...(interactiveWrap || superMasterMain ? {
                 onPostToolUse: turnRef ? () => turnRef.current?.onPostToolUse?.() : turnBindings.onPostToolUse,
                 // The SDK failure hook's text may come from tool output, not the transport.
                 onPostToolUseFailure: turnRef ? () => turnRef.current?.onPostToolUseFailure?.() : turnBindings.onPostToolUseFailure,
+              } : {}),
+              ...(superMasterMain ? {
+                onUserPromptSubmitted: () => turnRef.current?.onUserPromptSubmitted?.(),
               } : {}),
             },
           } : {}),
@@ -2298,11 +2317,18 @@ export function createCopilotRunner({
       }
 
       const modeSignal = ctx.signal;
-      const syncNativeSessionMode = async (targetSession) => {
+      const syncNativeSessionMode = async (targetSession, targetMode = desiredNativeMode) => {
         const modeRpc = targetSession?.rpc?.mode;
         const hasGet = typeof modeRpc?.get === 'function';
         const hasSet = typeof modeRpc?.set === 'function';
-        if (!desiredNativeMode) {
+        const recordMode = (effective, fallback = false) => telemetry.setAgentMode({
+          requested: desiredNativeMode, effective, fallback: fallback || targetMode !== desiredNativeMode,
+        });
+        const fallbackToInteractive = (reason) => {
+          logger.warn('[copilot-worker] SDK Super Master autopilot unavailable; enforcing interactive:', reason);
+          return syncNativeSessionMode(targetSession, 'interactive');
+        };
+        if (!targetMode) {
           if (hasGet) {
             try {
               const current = normalizeNativeAgentMode(await withBoundedTimeout(
@@ -2333,21 +2359,22 @@ export function createCopilotRunner({
             if (modeSignal?.aborted || isCopilotAuthError(msg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(msg))) {
               throw err;
             }
-            if (desiredNativeMode === 'autopilot') {
-              telemetry.setAgentMode({ requested: desiredNativeMode, effective: 'interactive', fallback: true });
+            if (targetMode === 'autopilot') {
+              if (superMasterAutopilot) return fallbackToInteractive(msg);
+              recordMode('interactive', true);
               logger.warn('[copilot-worker] SDK rpc.mode.get failed while enabling autopilot; falling back to interactive:', msg);
               return;
             }
             logger.warn('[copilot-worker] SDK rpc.mode.get failed while verifying interactive mode:', msg);
           }
         }
-        if (currentMode === desiredNativeMode) {
-          telemetry.setAgentMode({ requested: desiredNativeMode, effective: currentMode, fallback: false });
+        if (currentMode === targetMode) {
+          recordMode(currentMode);
           return;
         }
         if (!hasSet) {
-          if (desiredNativeMode === 'autopilot') {
-            telemetry.setAgentMode({ requested: desiredNativeMode, effective: currentMode || 'interactive', fallback: true });
+          if (targetMode === 'autopilot') {
+            recordMode(currentMode || 'interactive', true);
             return;
           }
           if (hasGet && currentMode !== 'interactive') {
@@ -2355,15 +2382,15 @@ export function createCopilotRunner({
               `Copilot SDK session mode is ${currentMode || 'unverified'} and does not expose rpc.mode.set to enforce interactive.`,
             );
           }
-          telemetry.setAgentMode({ requested: desiredNativeMode, effective: currentMode || 'interactive', fallback: false });
+          recordMode(currentMode || 'interactive');
           return;
         }
         let setRes;
         let verifiedMode = '';
         try {
           const setReq = currentMode
-            ? { mode: desiredNativeMode, expectedMode: currentMode }
-            : { mode: desiredNativeMode };
+            ? { mode: targetMode, expectedMode: currentMode }
+            : { mode: targetMode };
           setRes = await withBoundedTimeout(
             withAbortSignal(() => modeRpc.set(setReq), modeSignal),
             lifecycleTimeoutMs,
@@ -2382,9 +2409,10 @@ export function createCopilotRunner({
           if (modeSignal?.aborted || isCopilotAuthError(msg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(msg))) {
             throw err;
           }
-          if (desiredNativeMode === 'autopilot') {
+          if (targetMode === 'autopilot') {
+            if (superMasterAutopilot) return fallbackToInteractive(msg);
             const effective = currentMode || 'interactive';
-            telemetry.setAgentMode({ requested: desiredNativeMode, effective, fallback: true });
+            recordMode(effective, true);
             logger.warn(`[copilot-worker] SDK rpc.mode.set(autopilot) failed; falling back to ${effective}:`, msg);
             return;
           }
@@ -2397,16 +2425,17 @@ export function createCopilotRunner({
           && setRes?.modeApplied !== false
           && setResStatus !== 'cancelled'
           && setResStatus !== 'confirmation_required'
-          && (!setResMode || setResMode === desiredNativeMode)
-          && (!hasGet || verifiedMode === desiredNativeMode),
+          && (!setResMode || setResMode === targetMode)
+          && (!hasGet || verifiedMode === targetMode),
         );
         if (confirmed) {
-          telemetry.setAgentMode({ requested: desiredNativeMode, effective: verifiedMode || setResMode || desiredNativeMode, fallback: false });
+          recordMode(verifiedMode || setResMode || targetMode);
           return;
         }
-        if (desiredNativeMode === 'autopilot') {
+        if (targetMode === 'autopilot') {
+          if (superMasterAutopilot) return fallbackToInteractive(`mode not verified (status=${setResStatus || 'unknown'})`);
           const effective = verifiedMode || setResMode || currentMode || 'interactive';
-          telemetry.setAgentMode({ requested: desiredNativeMode, effective, fallback: true });
+          recordMode(effective, true);
           logger.warn(
             `[copilot-worker] SDK rpc.mode.set(autopilot) was not applied (status=${setRes?.status || 'unknown'}, verified=${verifiedMode || setResMode || 'unknown'}); continuing in ${effective}.`,
           );
@@ -2416,7 +2445,23 @@ export function createCopilotRunner({
           `Copilot SDK refused to switch session mode to interactive (status=${setRes?.status || 'unknown'}, verified=${verifiedMode || setResMode || currentMode || 'unknown'}).`,
         );
       };
-      await syncNativeSessionMode(session);
+      let nativeMode = desiredNativeMode;
+      if (superMasterAutopilot) {
+        try {
+          if (typeof session.rpc?.mode?.get !== 'function' || typeof session.rpc?.mode?.set !== 'function'
+            || typeof session.rpc?.options?.update !== 'function') {
+            throw new Error('SDK does not expose mode readback and autopilot policy updates.');
+          }
+          await withAbortSignal(() => updateAutopilotCap(safeAutopilotMaxContinues), ctx.signal);
+        } catch (error) {
+          if (ctx.signal?.aborted || isCopilotAuthError(error.message)
+            || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(error.message))) throw error;
+          logger.warn('[copilot-worker] Cannot bound Super Master autopilot; enforcing interactive:', error.message);
+          nativeMode = 'interactive';
+        }
+      }
+      await syncNativeSessionMode(session, nativeMode);
+      nativeAutopilotActive = superMasterAutopilot && telemetry.snapshot().effectiveAgentMode === 'autopilot';
 
       if (scoped) {
         askSession = session;
@@ -2593,7 +2638,6 @@ export function createCopilotRunner({
         rejectWait = reject;
       });
       guardPromise.catch(() => {});
-      let aborted = false;
       const triggerAbort = (error) => {
         if (aborted) return;
         aborted = true;
@@ -2610,7 +2654,8 @@ export function createCopilotRunner({
         isAwaitingApproval: () => awaitingApprovalCount > 0,
         onTimeout: triggerAbort,
         // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
-        onSoftWrapUp: interactiveWrap ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
+        onSoftWrapUp: interactiveWrap || nativeAutopilotActive
+          ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
       });
 
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
@@ -2633,7 +2678,8 @@ export function createCopilotRunner({
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         enteredSendAndWait = true;
         askLifecycle?.submitted();
-        interactiveWrap?.start();
+        interactiveWrap?.start({ advisories: !nativeAutopilotActive });
+        if (nativeAutopilotActive) activeSuperMasterAutopilot.add(session);
         const sendPromise = Promise.resolve(
           session.sendAndWait(
             {
@@ -2694,6 +2740,7 @@ export function createCopilotRunner({
             if (error.name !== 'TimeoutError') throw error;
           });
         }
+        activeSuperMasterAutopilot.delete(session);
         for (const key of activeSessionKeys) {
           if (activeSdkSessions.get(key) === session) activeSdkSessions.delete(key);
         }
@@ -2804,9 +2851,10 @@ export function createCopilotRunner({
     getPoolStats() {
       return turnPool.stats();
     },
-    async steer(sessionId, { prompt }) {
+    async steer(sessionId, { prompt, requireSuperMasterAutopilot = false }) {
       const liveSession = activeSdkSessions.get(sessionId);
-      if (!liveSession || typeof liveSession.send !== 'function') return false;
+      if (!liveSession || typeof liveSession.send !== 'function'
+        || (requireSuperMasterAutopilot && !activeSuperMasterAutopilot.has(liveSession))) return false;
       await liveSession.send({ prompt: String(prompt || ''), mode: 'immediate' });
       return true;
     },

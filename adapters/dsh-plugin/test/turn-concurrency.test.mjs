@@ -277,7 +277,8 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
             send: () => assert.fail('Budget must not send a second prompt'),
             abort: () => assert.fail('Budget must not abort the current prompt'),
             sendAndWait: ({ prompt }) => new Promise((resolve) => started({
-              prompt, resumed, instructions: systemMessage?.content,
+              prompt, resumed, instructions: [systemMessage?.content, hooks?.onUserPromptSubmitted?.({ prompt })?.additionalContext]
+                .filter(Boolean).join('\n\n'),
               tool: (name) => tools.find((tool) => tool.name === name).handler,
               deny: (name, args) => hooks.onPreToolUse({ toolName: name, toolArgs: args })?.permissionDecisionReason,
               boundary: (name = 'view', args = {}, code) => code
@@ -709,6 +710,135 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(await starts[0].boundary(), undefined);
     starts[0].finish();
     await until(() => !h.bridge.hasActiveWork());
+  });
+}
+
+for (const adapterType of ['copilot-cli', 'dsh']) {
+  test(`${adapterType}: authenticated Super Master wake keeps readonly policy without requiring queue pressure`, async (t) => {
+    const h = harness(t, adapterType);
+    h.start('wake', 'sm_epoch_1', {
+      isSuperMaster: true, sourceMessageId: 'wake-source', turnProfile: 'super_master_background',
+      localEditPolicy: 'orchestrate_only', executionMode: 'readonly',
+    }, 'server');
+    await until(() => h.calls.length === 1);
+    const [ctx] = h.calls;
+    assert.equal(ctx.executionMode, 'readonly');
+    assert.equal(ctx.autoApprove, false);
+    assert.equal(ctx.interactiveWrap, undefined);
+    assert.equal(ctx.superMasterNativeAutopilot, adapterType === 'copilot-cli' ? true : undefined);
+    h.gates.get('wake')();
+  });
+}
+
+test('Copilot bridge injects only authenticated Super Master Steer bound to the current turn', async (t) => {
+  const h = harness(t, 'copilot-cli');
+  const payload = {
+    isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive',
+    localEditPolicy: 'orchestrate_only', executionMode: 'readonly', superMasterNativeAutopilot: true,
+    queuePressure: { queuedTurns: 0, queueVersion: 10 },
+  };
+  const active = h.start('parent', 'sm_epoch_1', payload, 'server');
+  await until(() => h.calls.length === 1);
+  const [ctx] = h.calls;
+  assert.equal(ctx.executionMode, 'readonly');
+  assert.equal(ctx.autoApprove, false);
+  assert.ok(ctx.interactiveWrap);
+  assert.equal(ctx.superMasterNativeAutopilot, true);
+  const steer = (id, parent) => h.start(id, 'sm_epoch_1', {
+    ...payload, deliveryMode: 'steer', superMasterSteerParentTurnId: parent,
+  }, 'server');
+  await h.start('untrusted', 'sm_epoch_1', { ...payload, deliveryMode: 'steer', superMasterSteerParentTurnId: 'parent' }, 'group');
+  await steer('stale-steer', 'other');
+  await h.start('ordinary', 'sm_epoch_1', payload, 'server');
+  assert.equal(h.steers.length, 0);
+  await steer('live-steer', 'parent');
+  assert.equal(h.steers.length, 1);
+  assert.equal(h.steers[0].requireSuperMasterAutopilot, true);
+  assert.deepEqual([...h.bridge.sessionQueues.values()][0].map((turn) => turn.turnId), ['stale-steer', 'ordinary']);
+  h.gates.get('parent')();
+  await active;
+  for (const id of ['stale-steer', 'ordinary']) {
+    await until(() => h.gates.has(id));
+    h.gates.get(id)();
+  }
+});
+
+for (const outcome of ['false', 'reject', 'late acceptance']) {
+  test(`Copilot native Steer handles ${outcome} after the parent ends`, async (t) => {
+    const h = harness(t, 'copilot-cli');
+    let finishSteer;
+    let steerCalls = 0;
+    h.bridge.runner.steer = () => {
+      steerCalls++;
+      return new Promise((resolve, reject) => {
+        finishSteer = outcome === 'reject' ? () => reject(new Error('SDK send failed'))
+          : () => resolve(outcome === 'late acceptance');
+      });
+    };
+    const payload = {
+      isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive',
+      localEditPolicy: 'orchestrate_only', executionMode: 'readonly', superMasterNativeAutopilot: true,
+    };
+    const parent = h.start('parent', 'sm_epoch_1', payload, 'server');
+    await until(() => h.gates.has('parent'));
+    const send = () => h.start('steer', 'sm_epoch_1', {
+      ...payload, deliveryMode: 'steer', superMasterSteerParentTurnId: 'parent',
+    }, 'server');
+    const steering = send();
+    await until(() => finishSteer);
+    await send();
+    if (outcome === 'reject') {
+      await h.start('next', 'sm_epoch_1', payload, 'server');
+      await h.start('next-in-fifo', 'sm_epoch_1', payload, 'server');
+    }
+    h.gates.get('parent')();
+    await parent;
+    await h.bridge.sendHeartbeat();
+    const announced = h.requests.some(({ body }) => body?.activeTurnIds?.includes('steer'));
+    finishSteer();
+    await steering;
+    assert.equal(steerCalls, 1);
+    const remaining = outcome === 'late acceptance' ? [] : outcome === 'reject' ? ['next', 'next-in-fifo', 'steer'] : ['steer'];
+    for (const id of remaining) {
+      await until(() => h.gates.has(id));
+      assert.equal(h.calls.find((turn) => turn.turnId === id).signal.aborted, false);
+      h.gates.get(id)();
+    }
+    await until(() => !h.bridge.hasActiveWork());
+    assert.deepEqual(h.calls.map((turn) => turn.turnId), ['parent', ...remaining]);
+    assert.ok(announced);
+  });
+}
+
+for (const termination of ['runner failure', 'hard timeout', 'idle reap', 'shutdown']) {
+  test(`Copilot reports accepted Steers with parent ${termination}`, async (t) => {
+    const h = harness(t, 'copilot-cli');
+    let fail;
+    h.bridge.runner.runTurn = () => new Promise((_, reject) => { fail = reject; });
+    const payload = {
+      isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive',
+      localEditPolicy: 'orchestrate_only', executionMode: 'readonly', superMasterNativeAutopilot: true,
+      reportFailureToHub: true,
+    };
+    const parent = h.start('parent', 'sm_epoch_1', payload, 'server');
+    await until(() => fail);
+    await h.start('accepted', 'sm_epoch_1', {
+      ...payload, deliveryMode: 'steer', superMasterSteerParentTurnId: 'parent',
+    }, 'server');
+    if (termination === 'idle reap') {
+      h.bridge.staleTurnIdleMs = 5;
+      assert.deepEqual(h.bridge.reapStaleTurns(Date.now() + 100), ['parent']);
+    }
+    if (termination === 'shutdown') await h.bridge.flushActiveTurnsOnShutdown();
+    fail(Object.assign(new Error('Parent failed'), { timedOut: termination === 'hard timeout', zeroSideEffect: true }));
+    await parent;
+    const status = termination === 'shutdown' ? 'interrupted' : 'failed';
+    await until(() => h.requests.some(({ body }) => body?.status === status));
+    const receipt = h.requests.find(({ body }) => body?.status === status).body;
+    assert.equal(receipt.turnId, 'parent');
+    assert.deepEqual(receipt.steeredTurnIds, ['accepted']);
+    if (status === 'failed') assert.equal(receipt.timedOut, termination !== 'runner failure');
+    if (termination === 'runner failure' || termination === 'hard timeout') assert.equal(receipt.zeroSideEffect, false);
   });
 }
 

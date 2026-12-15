@@ -456,7 +456,7 @@ async function dispatchBatchBucket({
     ].join('\n');
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...runnerContext,
-      ...superMasterRunnerPayload(runner),
+      ...superMasterRunnerPayload(runner, { background: true }),
       ...(modelRouting.confirmedModel ? { model: modelRouting.confirmedModel } : {}),
       autoWakeModelRouting: modelRouting,
       workspacePath: runner.workspacePath || undefined,

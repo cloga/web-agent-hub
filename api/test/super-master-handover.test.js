@@ -27,7 +27,7 @@ const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = requi
 const { handleAckPendingTurn, handleListPendingTurns } = require('../src/functions/hosts');
 const {
   registerWorkOrderFollowup, cancelWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
-  resolveFollowupOwnerSession, FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS,
+  resolveFollowupOwnerSession, retireStaleWakeTurns, FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS,
 } = require('../src/lib/workOrderFollowup');
 const { flushCoalescedFollowupBatches, detectAndRedeliverMissedFollowups } = require('../src/lib/workOrderFollowupBatch');
 
@@ -213,6 +213,10 @@ test('fresh idle heartbeat reconciles absorbed steering failures without discard
   assert.equal((await rollover()).status, 409);
   store.hosts.get('a').busy = false;
   store.hosts.get('a').activeTurnsCount = 0;
+  const now = Date.now();
+  await recoverHostQueues(store, 'a', { activeSessionIds: [], activeTurnIds: [], now, orphanIdleConfirmMs: 1 });
+  assert.equal((await rollover()).status, 409);
+  await recoverHostQueues(store, 'a', { activeSessionIds: [], activeTurnIds: [], now: now + 2, orphanIdleConfirmMs: 1 });
   const next = await rollover();
   assert.equal(next.status, 201);
   assert.match(JSON.stringify(next.jsonBody.session.compactCheckpoint), /Original instruction/);
@@ -486,6 +490,78 @@ async function registerBackgroundTurn(store, turnId, hidden = true) {
   });
   await withSuperMasterLease(store, 'sm', (session) =>
     recordSuperMasterDelivery(store, session, source, turnId, 'queue', { registerQueueActive: true }));
+}
+
+for (const [parentId, retirement] of [
+  ['t_followup_idle', 'idle'],
+  ['t_followup_batch_idle', 'idle'],
+  ['t_triage_handback_idle', 'idle'],
+  ['t_triage_handback_cancelled', 'silent cancellation'],
+  ['t_followup_patrol', 'patrol'],
+]) {
+  test(`receiptless background wake: ${parentId} (${retirement}) releases native Steer only after confirmed idle`, async (t) => {
+    const { store, headers, sent } = await fixture(t);
+    await registerBackgroundTurn(store, parentId, !parentId.startsWith('t_followup_batch_'));
+    const submit = (body) => handleSubmitTurn(req(body, headers, { sessionId: 'sm' }));
+    const steer = await submit({ prompt: 'Redirect this wake', executionMode: 'autopilot', deliveryMode: 'steer' });
+    assert.equal(steer.status, 202);
+    const starts = () => sent.filter((event) => event.type === 'turn.start');
+    const [{ turnId }] = starts();
+    assert.equal(starts()[0].payload.superMasterSteerParentTurnId, parentId);
+    await submit({ prompt: 'Continue FIFO', deliveryMode: 'queue', clientItemId: 'fifo' });
+    const started = Date.now() + 120000;
+    const sweep = (offset, activity = {}) => recoverHostQueues(store, 'a', {
+      now: started + offset, activeSessionIds: [], activeTurnIds: [],
+      orphanIdleGraceMs: 1, orphanIdleConfirmMs: 10, ...activity,
+    });
+    if (retirement === 'silent cancellation') {
+      const { queueActiveTurns } = await store.getSession('sm');
+      queueActiveTurns[parentId].cancelRequestedAt = new Date().toISOString();
+      await store.updateSession('sm', { queueActiveTurns });
+    } else if (retirement === 'patrol') {
+      await store.enqueuePendingTurn('a', parentId, { type: 'turn.start', sessionId: 'sm', turnId: parentId, payload: {} });
+      await retireStaleWakeTurns(store, 'sm', parentId, { wasDelivered: true });
+    }
+    await sweep(0);
+    await sweep(20);
+    await sweep(40);
+    let session = await store.getSession('sm');
+    assert.equal(session.queueActiveTurns[parentId], undefined);
+    assert.equal(session.superMasterActiveTurns[parentId], undefined);
+    assert.equal(session.superMasterCompletedTurns?.[parentId], undefined);
+    assert.ok(session.queueActiveTurns[turnId], 'an unacknowledged Steer is not retired with its wake');
+    assert.ok(session.superMasterActiveTurns[turnId]);
+
+    await store.ackPendingTurn('a', turnId);
+    if (retirement === 'patrol') {
+      await sweep(45);
+      await sweep(56);
+      assert.ok((await store.getSession('sm')).queueActiveTurns[turnId], 'an outstanding parent delivery prevents retirement');
+      await store.ackPendingTurn('a', parentId);
+    }
+    await sweep(60);
+    await sweep(80, { activeTurnIds: [turnId] });
+    await sweep(100);
+    await sweep(120, { incompleteActivity: true });
+    await sweep(140);
+    session = await store.getSession('sm');
+    assert.ok(session.queueActiveTurns[turnId], 'activity or incomplete telemetry resets idle confirmation');
+    assert.ok(session.superMasterActiveTurns[turnId]);
+    assert.equal(starts().length, 1, 'FIFO waits for confirmed recovery');
+
+    await sweep(160);
+    await sweep(180);
+    session = await store.getSession('sm');
+    assert.equal(session.queueActiveTurns[turnId], undefined);
+    assert.equal(session.superMasterActiveTurns[turnId], undefined);
+    assert.equal(session.queuePaused, undefined);
+    assert.equal(starts().length, 2, 'FIFO successor is dispatched once');
+    assert.match(starts().at(-1).payload.prompt, /Continue FIFO$/);
+    const messages = await store.listMessages('sm');
+    assert.equal(messages.filter((message) => message.turnId === turnId && message.role === 'user').length, 1);
+    assert.equal(messages.some((message) => message.turnId === parentId && message.role !== 'user'), false,
+      'silent retirement does not fabricate a terminal receipt');
+  });
 }
 
 test('Super Master: a later receipt cannot settle an acknowledged sibling on either adapter', async (t) => {
@@ -809,7 +885,7 @@ async function assertUserQueueContinues({ store, reply, sent }, items) {
 }
 
 async function prepareHiddenWake(store, {
-  batch = false, interrupt = false, previousAttempts = 0, precondition = { kind: 'verified' },
+  batch = false, interrupt = false, previousAttempts = 0, precondition = { kind: 'verified' }, live = false,
   ids = batch ? ['wake_a', 'wake_b'] : ['wake_a'],
 } = {}) {
   const wakeOptions = {
@@ -819,7 +895,7 @@ async function prepareHiddenWake(store, {
       member: { memberId: 'owner', role: 'owner' },
       policy: { localEditPolicy: 'orchestrate_only' },
     }),
-    dispatch: async (target, hostId, envelope, options) => {
+    dispatch: live ? dispatchTurnStartReliably : async (target, hostId, envelope, options) => {
       await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
       assert.equal(await options.beforeSend(), true);
       return { sent: true };
@@ -868,9 +944,9 @@ async function prepareHiddenWake(store, {
   return { orders, wakeOptions, pending };
 }
 
-async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true } = {}) {
+async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true, live = false } = {}) {
   const epoch = (await store.getSession('sm')).runnerEpoch || 1;
-  const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, interrupt: resumePending });
+  const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, interrupt: resumePending, live });
   if (batch) {
     await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
     const result = await flushCoalescedFollowupBatches({ ...wakeOptions, orders });
@@ -883,6 +959,7 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false, 
   assert.ok(currentOrders.every(({ followupHook }) => followupHook.status === 'enqueued' && followupHook.wakeTurnId === wakeTurnId));
   const pending = await store.getPendingTurn('a', wakeTurnId);
   assert.equal(pending.envelope.payload.runnerEpoch, epoch);
+  assert.equal(pending.envelope.payload.turnProfile, 'super_master_background');
   // The host ACKs on receipt, before a queued turn ever runs.
   if (ack) await store.ackPendingTurn('a', wakeTurnId);
   return { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending };
@@ -1716,6 +1793,22 @@ for (const change of ['new claim', 'pending merge receipt']) {
     assert.deepEqual(await store.getPendingTurn('a', pending.turnId), pending);
   });
 }
+
+test('a live and polled background wake keeps readonly authorization without queue pressure', async (t) => {
+  const { store, sent, headers } = await fixture(t);
+  const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false, live: true });
+  const start = sent.find((event) => event.type === 'turn.start' && event.turnId === wakeTurnId);
+  assert.equal(start.payload.executionMode, 'readonly');
+  assert.equal(start.payload.autoApprove, false);
+  assert.equal(start.payload.queuePressure, undefined);
+
+  await handleSessionQueue(req({ prompt: 'New user message', clientItemId: 'queued-behind-wake' }, headers, { sessionId: 'sm' }),
+    { operation: 'POST' });
+  assert.deepEqual((await store.getSession('sm')).queuedTurns.map((item) => item.prompt), ['New user message']);
+  assert.equal(sent.some((event) => event.type === 'turn.queue_pressure' && event.turnId === wakeTurnId), false);
+  const [polled] = await filterQueuePendingTurns(store, [pending]);
+  assert.equal(polled.envelope.payload.queuePressure, undefined);
+});
 
 test('native context does not rotate a cold replacement again for an adjacent background wake', async (t) => {
   const { store, reply, submit, rollover, sent } = await fixture(t);
@@ -3423,13 +3516,13 @@ test('compactSuperMaster failedChildren cleanup uses CAS and never resurrects co
     superMasterActiveTurns: { t_child: { hostId: 'a', parentFailedAt: failedAt } },
     queueActiveTurns: {
       t_parent: { hostId: 'a', createdAt: failedAt },
-      t_child: { hostId: 'a', createdAt: failedAt, parentTurnIds: ['t_parent'] },
+      t_child: { hostId: 'a', createdAt: failedAt },
     },
   });
-  const listPending = store.listPendingTurns.bind(store);
+  const getPending = store.getPendingTurn.bind(store);
   let settledParent = false;
-  store.listPendingTurns = async (...args) => {
-    const res = await listPending(...args);
+  store.getPendingTurn = async (...args) => {
+    const res = await getPending(...args);
     if (!settledParent) {
       settledParent = true;
       await settleSessionQueue(store, 'sm', ['t_parent'], 'a');

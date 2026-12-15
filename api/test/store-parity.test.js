@@ -27,6 +27,7 @@ const sessionQueue = require('../src/functions/sessionQueue');
 const { handleAppendMessage, reconcileWorkOrderLiveness, submitTurnForMember } = require('../src/functions/sessions');
 const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
+const { shouldDeferBackgroundWake } = require('../src/lib/superMaster');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
@@ -62,6 +63,7 @@ function createMockTableClient({ supportsCas = true } = {}) {
       const pkGeMatch = /PartitionKey ge '([^']+)'/.exec(filter);
       const pkLtMatch = /PartitionKey lt '([^']+)'/.exec(filter);
       const memberMatch = /memberId eq '([^']+)'/.exec(filter);
+      const messageMatch = /messageId eq '([^']+)'/.exec(filter);
       const lower = /RowKey ge '([^']*)'/.exec(filter);
       const after = /RowKey gt '([^']*)'/.exec(filter);
       const scan = async function* () {
@@ -73,6 +75,7 @@ function createMockTableClient({ supportsCas = true } = {}) {
           if (pkGeMatch && row.partitionKey < pkGeMatch[1]) continue;
           if (pkLtMatch && row.partitionKey >= pkLtMatch[1]) continue;
           if (memberMatch && row.memberId !== memberMatch[1]) continue;
+          if (messageMatch && row.messageId !== messageMatch[1]) continue;
           if (lower && row.rowKey < lower[1]) continue;
           if (after && row.rowKey <= after[1]) continue;
           yield structuredClone(row);
@@ -773,6 +776,99 @@ test('both adapters supply primary and append candidates during a rolling bridge
             assert.deepEqual(isAppend ? order.appends[0].deliveryEvidence : order.deliveryEvidence, evidence);
           });
         }
+      });
+    }
+  }
+});
+
+test('Super Master Steer terminal and orphan recovery settle both active ledgers on both stores', async (t) => {
+  const members = process.env.HUB_MEMBERS_JSON;
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
+  t.after(() => {
+    if (members === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = members;
+  });
+  for (const [name, create] of [['Memory', () => new MemoryStore()], ['Azure', createAzureStore]]) {
+    for (const mode of ['failure receipt', 'timeout receipt', 'idle orphan', 'old receipt replay', 'receipt write interrupted']) {
+      await t.test(`${name}: ${mode}`, async (t) => {
+        const store = create();
+        const now = Date.now();
+        const old = new Date(now - 100 * 60_000).toISOString();
+        const hostId = 'host';
+        const sessionId = 'sm';
+        const queueTurn = { hostId, createdAt: old };
+        const smTurn = { hostId, runnerEpoch: 1, startedAt: old };
+        const fallbackParent = mode === 'failure receipt' ? 'other-parent' : 'parent';
+        await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+        await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+        await store.createSession({ sessionId, hostId, memberId: 'owner', isSuperMaster: true, sessionRole: 'super_master' });
+        await store.updateSession(sessionId, {
+          queueActiveTurns: {
+            parent: queueTurn,
+            absorbed: { ...queueTurn, parentTurnIds: ['parent'] },
+            fallback: { ...queueTurn, parentTurnIds: [fallbackParent] },
+          },
+          superMasterActiveTurns: {
+            parent: { ...smTurn, sourceMessageId: 'p' },
+            absorbed: { ...smTurn, sourceMessageId: 'a', steerParentTurnId: 'parent' },
+            fallback: { ...smTurn, sourceMessageId: 'f', steerParentTurnId: fallbackParent },
+          },
+        });
+        for (const [messageId, turnId] of [['p', 'parent'], ['a', 'absorbed'], ['f', 'fallback']]) {
+          await store.appendMessage(sessionId, { messageId, turnId, role: 'user', content: turnId });
+        }
+        await store.enqueuePendingTurn(hostId, 'fallback', {
+          type: 'turn.start', hostId, sessionId, turnId: 'fallback', payload: { member: { memberId: 'owner' } },
+        });
+        const failure = { turnId: 'parent', role: 'system', status: 'failed', content: 'Parent failed' };
+        const append = (body) => handleAppendMessage({
+          params: { sessionId }, json: async () => body,
+        }, { authenticatedHost: { hostId }, store });
+        const recover = (tick, activeTurnIds = []) => sessionQueue.recoverHostQueues(store, hostId, {
+          activeSessionIds: [], activeTurnIds, now: tick, orphanIdleConfirmMs: 1,
+        });
+        if (mode === 'idle orphan') {
+          await recover(now, ['absorbed']);
+          assert.ok((await store.getSession(sessionId)).superMasterActiveTurns.absorbed);
+          await recover(now + 2);
+          await recover(now + 4);
+        } else if (mode === 'old receipt replay') {
+          assert.equal((await append(failure)).status, 201);
+          assert.ok((await store.getSession(sessionId)).superMasterActiveTurns.absorbed);
+          const current = await store.getSession(sessionId);
+          // A legacy heartbeat could have dropped only the queue ledger row.
+          const { absorbed, ...queueActiveTurns } = current.queueActiveTurns;
+          await store.updateSession(sessionId, { queueActiveTurns });
+          await recover(now + 2, ['absorbed']);
+          assert.ok((await store.getSession(sessionId)).superMasterActiveTurns.absorbed);
+          await recover(now + 4);
+          await recover(now + 6);
+        } else if (mode === 'receipt write interrupted') {
+          const error = new Error('Interrupted after storing completion and before settling the queue');
+          t.mock.method(sessionQueue, 'settleSessionQueue', async () => { throw error; }, { times: 1 });
+          await assert.rejects(append({ ...failure, steeredTurnIds: ['absorbed'] }), error);
+          assert.ok((await store.getSession(sessionId)).queueActiveTurns.absorbed);
+          assert.ok((await store.getSession(sessionId)).superMasterActiveTurns.absorbed);
+          assert.equal((await append(failure)).status, 201);
+        } else {
+          const terminal = { ...failure, timedOut: mode === 'timeout receipt',
+            steeredTurnIds: mode === 'failure receipt' ? ['absorbed', 'fallback'] : ['absorbed'] };
+          const response = await append(terminal);
+          assert.equal(response.status, 201);
+          assert.deepEqual(response.jsonBody.message.steeredTurnIds, ['absorbed']);
+          assert.equal((await append(terminal)).status, 201);
+        }
+        const session = await store.getSession(sessionId);
+        assert.deepEqual(Object.keys(session.queueActiveTurns), ['fallback']);
+        assert.deepEqual(Object.keys(session.superMasterActiveTurns), ['fallback']);
+        assert.ok(await store.getPendingTurn(hostId, 'fallback'));
+        assert.equal(shouldDeferBackgroundWake(session), true);
+        assert.equal((await append({ turnId: 'fallback', role: 'assistant', content: 'Standalone result' })).status, 201);
+        const settled = await store.getSession(sessionId);
+        assert.deepEqual(settled.queueActiveTurns, {});
+        assert.deepEqual(settled.superMasterActiveTurns, {});
+        assert.equal(shouldDeferBackgroundWake(settled), false);
+        assert.equal((await store.listMessages(sessionId)).filter((m) => m.turnId === 'absorbed' && m.role === 'user').length, 1);
       });
     }
   }
