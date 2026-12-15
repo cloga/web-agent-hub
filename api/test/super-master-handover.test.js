@@ -2324,3 +2324,74 @@ test('background compactSuperMaster defers on stranded queueActiveTurns or queue
   assert.equal(blockedByOutbox.session.runnerEpoch, 1);
   assert.equal(blockedByOutbox.session.nativeContextNeedsCheckpoint, true);
 });
+
+test('force reset atomically captures concurrent queue deletes and appends without losing or resurrecting items', async (t) => {
+  const { store, sent, headers } = await fixture(t);
+  await store.updateSession('sm', {
+    superMasterActiveTurns: { t_busy: { hostId: 'a', sourceMessageId: 'u0', runnerEpoch: 1, startedAt: new Date().toISOString() } },
+    queueActiveTurns: { t_busy: { hostId: 'a', createdAt: new Date().toISOString() } },
+    queuedTurns: [
+      { id: 'q_delete_me', sessionId: 'sm', prompt: 'Delete me before reset', attachments: [], clientItemId: 'cid-del', createdBy: 'owner' },
+    ],
+  });
+  const listWorkOrders = store.listWorkOrders.bind(store);
+  let mutatedOnce = false;
+  store.listWorkOrders = async (...args) => {
+    if (!mutatedOnce) {
+      mutatedOnce = true;
+      const del = await handleSessionQueue(req({}, headers, { sessionId: 'sm', itemId: 'q_delete_me' }), { operation: 'DELETE' });
+      assert.equal(del.status, 200);
+      const add = await handleSessionQueue(
+        req({ prompt: 'Brand new urgent message', clientItemId: 'cid-urgent' }, headers, { sessionId: 'sm' }),
+        { operation: 'POST' },
+      );
+      assert.equal(add.status, 201);
+    }
+    return listWorkOrders(...args);
+  };
+
+  const reset = await handleSuperMasterReset(req({ sessionId: 'sm' }, headers));
+  assert.equal(reset.status, 201);
+  assert.equal(reset.jsonBody.carriedQueueCount, 1);
+  const nextId = reset.jsonBody.session.sessionId;
+  const dispatched = sent.filter((event) => event.type === 'turn.start' && event.sessionId === nextId);
+  assert.equal(dispatched.length, 1);
+  assert.match(dispatched[0].payload.prompt, /Brand new urgent message/);
+  assert.doesNotMatch(dispatched[0].payload.prompt, /Delete me before reset/);
+});
+
+test('archived Super Master rejects RECOVER/PATCH/DELETE/STEER queue mutations and enforces owner ACL', async (t) => {
+  const { store, headers } = await fixture(t);
+  await store.appendMessage('sm', msg('u_failed', 'user', 'Interrupted prompt', 't_fail_1'));
+  await store.appendMessage('sm', {
+    messageId: 'm_fail_1', turnId: 't_fail_1', role: 'system', status: 'failed',
+    failurePhase: 'mid_turn', zeroSideEffect: false, content: 'Interrupted',
+  });
+  const reset = await handleSuperMasterReset(req({ sessionId: 'sm' }, headers));
+  assert.equal(reset.status, 201);
+
+  for (const [operation, body, itemId] of [
+    ['RECOVER', { action: 'resume_interrupted', turnId: 't_fail_1' }, ''],
+    ['RECOVER', { action: 'skip_and_continue', turnId: 't_fail_1' }, ''],
+    ['PATCH', { queueCollapsed: true }, ''],
+    ['DELETE', {}, ''],
+    ['STEER', {}, 'q_any'],
+  ]) {
+    const res = await handleSessionQueue(req(body, headers, { sessionId: 'sm', ...(itemId ? { itemId } : {}) }), { operation });
+    assert.equal(res.status, 409, `${operation} on archived Super Master must fail closed with 409`);
+  }
+
+  // Non-owner member with shared host access must receive 403 and never mutate the archived row.
+  await store.createSession({ sessionId: 'other-archived', memberId: 'another', hostId: 'a', isSuperMaster: true });
+  await store.updateSession('other-archived', { archivedAt: new Date().toISOString() });
+  const nonOwnerRecover = await handleSessionQueue(
+    req({ action: 'resume_interrupted', turnId: 't_fail_1' }, headers, { sessionId: 'other-archived' }),
+    { operation: 'RECOVER' },
+  );
+  assert.equal(nonOwnerRecover.status, 403);
+  const archivedRow = await store.getSession('sm');
+  assert.deepEqual(archivedRow.queuedTurns, []);
+  assert.equal(archivedRow.queueDispatch, null);
+  assert.equal(archivedRow.queueError || '', '');
+  assert.equal((archivedRow.queueRecoveredTurns || []).length, 0);
+});

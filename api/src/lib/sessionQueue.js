@@ -258,6 +258,14 @@ function createQueueService({
   async function mutate(sessionId, member, method, itemId, body = {}) {
     const newId = `q_${crypto.randomBytes(12).toString('hex')}`;
     const { session, result } = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest)) {
+        if (latest.memberId !== member.memberId) {
+          throw new QueueError(403, 'Only the Super Master owner may modify this session queue.');
+        }
+        if (latest.archivedAt || latest.rolloverTargetId) {
+          throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+        }
+      }
       const queue = [...(latest.queuedTurns || [])];
       const lock = liveEditLock(latest);
       const ownsLock = lock && lock.memberId === member.memberId && lock.lockToken === body.lockToken;
@@ -266,9 +274,6 @@ function createQueueService({
       const now = new Date().toISOString();
       let patch = {};
       if (method === 'POST') {
-        if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) {
-          throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
-        }
         const interactiveSuperMaster = isInteractiveSuperMasterSession(latest);
         if (interactiveSuperMaster && latest.memberId !== member.memberId) {
           throw new QueueError(403, 'Only the Super Master owner may send this session.');
@@ -648,6 +653,7 @@ function createQueueService({
     await flushOutbox(sessionId);
     const owner = crypto.randomUUID();
     const { session, result: claim } = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
       const previous = latest.queueDispatch;
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
@@ -1364,6 +1370,14 @@ function createQueueService({
     }
     const current = await store.getSession(sessionId);
     if (!current) throw new QueueError(404, 'Session not found.');
+    if (isOrdinarySuperMaster(current)) {
+      if (current.memberId !== member.memberId) {
+        throw new QueueError(403, 'Only the Super Master owner may recover this session.');
+      }
+      if (current.archivedAt || current.rolloverTargetId) {
+        throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+      }
+    }
     if (action === 'resume_interrupted' && current.workOrderId && current.workOrderRoomId) {
       throw new QueueError(409, 'Use work-order retry or append to resume this execution.');
     }
@@ -1410,6 +1424,14 @@ function createQueueService({
     if (action === 'skip_and_continue') {
       const expectedPausedAt = !requestedTurnId ? String(current.queuePaused?.pausedAt || '') : '';
       const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
+        if (isOrdinarySuperMaster(latest)) {
+          if (latest.memberId !== member.memberId) {
+            throw new QueueError(403, 'Only the Super Master owner may recover this session.');
+          }
+          if (latest.archivedAt || latest.rolloverTargetId) {
+            throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+          }
+        }
         if (findRecoveryResolution(latest, targetTurnId, failedReceipt)) return { abort: true };
         if (latest.queuePaused) {
           const latestPausedTurnId = sanitizeId(latest.queuePaused.interruptedTurnId);
@@ -1461,6 +1483,14 @@ function createQueueService({
       },
     });
     const { session: updated, result: changed } = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest)) {
+        if (latest.memberId !== member.memberId) {
+          throw new QueueError(403, 'Only the Super Master owner may recover this session.');
+        }
+        if (latest.archivedAt || latest.rolloverTargetId) {
+          throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+        }
+      }
       if (findRecoveryResolution(latest, targetTurnId, failedReceipt)) return { abort: true };
       const latestPausedTurnId = sanitizeId(latest.queuePaused?.interruptedTurnId);
       if (latest.queuePaused && latestPausedTurnId !== targetTurnId) {

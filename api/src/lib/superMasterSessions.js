@@ -322,7 +322,34 @@ async function resetSuperMaster(store, session, member, nodeMap, hostMap, { carr
     };
   }
 
+  let summary = '';
+  if (!existingSuccessorId) {
+    const page = await store.listMessagePage(session.sessionId, { limit: 80 });
+    const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
+    summary = buildSuperMasterRolloverSummary({ session, messages: page.messages, activeWorkOrders });
+  }
+
+  // Derive carried turns and retired turn/outbox state atomically inside the CAS
+  // so concurrent queue edits/deletes/appends during the async summary reads are never lost or resurrected.
+  const result = await store.rolloverSuperMasterSession(session.sessionId, summary, {
+    force: true,
+    carryQueue: carryQueue !== false,
+    sanitizeCarriedTurns: (items, targetId) => sanitizeCarriedQueueTurns(items, targetId, member.memberId),
+  });
+  if (!authorized(result.session)) {
+    return { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
+  }
+
+  const retired = result.retiredState || {
+    hostId: session.hostId || '',
+    superMasterActiveTurns: session.superMasterActiveTurns || {},
+    queueActiveTurns: session.queueActiveTurns || {},
+    queueOutbox: session.queueOutbox || [],
+    queueDispatch: session.queueDispatch || null,
+    priorQueueCount: Array.isArray(session.queuedTurns) ? session.queuedTurns.length : 0,
+  };
   const retiredHostIds = new Set();
+  if (retired.hostId) retiredHostIds.add(sanitizeId(retired.hostId));
   if (session.hostId) retiredHostIds.add(sanitizeId(session.hostId));
   const cancelPairs = new Map();
   const addCancel = (hostId, turnId) => {
@@ -332,48 +359,29 @@ async function resetSuperMaster(store, session, member, nodeMap, hostMap, { carr
     retiredHostIds.add(h);
     cancelPairs.set(`${h}:${t}`, { hostId: h, turnId: t });
   };
-  for (const [turnId, turn] of Object.entries(session.superMasterActiveTurns || {})) {
-    addCancel(turn?.hostId || session.hostId, turnId);
+  for (const [turnId, turn] of Object.entries(retired.superMasterActiveTurns || {})) {
+    addCancel(turn?.hostId || retired.hostId, turnId);
   }
-  for (const [turnId, turn] of Object.entries(session.queueActiveTurns || {})) {
-    addCancel(turn?.hostId || session.hostId, turnId);
+  for (const [turnId, turn] of Object.entries(retired.queueActiveTurns || {})) {
+    addCancel(turn?.hostId || retired.hostId, turnId);
   }
-  for (const entry of session.queueOutbox || []) {
-    addCancel(entry?.hostId || session.hostId, entry?.turnId);
+  for (const entry of retired.queueOutbox || []) {
+    addCancel(entry?.hostId || retired.hostId, entry?.turnId);
   }
-  if (session.queueDispatch?.turnId) {
-    addCancel(session.hostId, session.queueDispatch.turnId);
+  if (retired.queueDispatch?.turnId) {
+    addCancel(retired.hostId, retired.queueDispatch.turnId);
   }
 
   const outboxIds = new Set();
-  for (const entry of session.queueOutbox || []) {
+  for (const entry of retired.queueOutbox || []) {
     if (entry?.outboxId) outboxIds.add(entry.outboxId);
   }
-  if (session.queueDispatch?.outboxId) outboxIds.add(session.queueDispatch.outboxId);
-  if (session.queueDispatch?.inputOutboxId) outboxIds.add(session.queueDispatch.inputOutboxId);
-  for (const turn of Object.values(session.queueActiveTurns || {})) {
+  if (retired.queueDispatch?.outboxId) outboxIds.add(retired.queueDispatch.outboxId);
+  if (retired.queueDispatch?.inputOutboxId) outboxIds.add(retired.queueDispatch.inputOutboxId);
+  for (const turn of Object.values(retired.queueActiveTurns || {})) {
     if (turn?.nativeWakeOutboxId) outboxIds.add(turn.nativeWakeOutboxId);
   }
-
-  const priorQueueCount = Array.isArray(session.queuedTurns) ? session.queuedTurns.length : 0;
-  let summary = '';
-  let carriedTurns = [];
-  if (!existingSuccessorId) {
-    const page = await store.listMessagePage(session.sessionId, { limit: 80 });
-    const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
-    summary = buildSuperMasterRolloverSummary({ session, messages: page.messages, activeWorkOrders });
-    carriedTurns = carryQueue === false
-      ? []
-      : sanitizeCarriedQueueTurns(session.queuedTurns || [], '', member.memberId);
-  }
-
-  const result = await store.rolloverSuperMasterSession(session.sessionId, summary, {
-    force: true,
-    carriedTurns,
-  });
-  if (!authorized(result.session)) {
-    return { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
-  }
+  const priorQueueCount = Number(retired.priorQueueCount || 0);
 
   if (typeof store.deletePendingTurnsForSession === 'function') {
     for (const hid of retiredHostIds) {
@@ -397,9 +405,7 @@ async function resetSuperMaster(store, session, member, nodeMap, hostMap, { carr
     cancelledTurns.push({ hostId, turnId });
   }
 
-  const carriedQueueCount = Array.isArray(result.session.queuedTurns)
-    ? result.session.queuedTurns.length
-    : carriedTurns.length;
+  const carriedQueueCount = Array.isArray(result.session.queuedTurns) ? result.session.queuedTurns.length : 0;
   const notice = carriedQueueCount > 0
     ? `已重置并交接自旧会话${cancelledTurns.length ? `（已取消 ${cancelledTurns.length} 个旧轮次）` : ''}，已自动迁移 ${carriedQueueCount} 条待发送消息继续执行；历史对话仍可在设置中回看。`
     : (carryQueue === false && priorQueueCount > 0

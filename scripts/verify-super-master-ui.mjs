@@ -280,7 +280,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
             notice: '已重置并交接自旧会话，已自动迁移 2 条待发送消息继续执行',
             queue: {
               sessionId: resetNext.sessionId,
-              queueVersion: 1,
+              queueVersion: ${++nativeReplayQueueVersion},
               queuedTurns: [
                 { id: 'q_r1', prompt: 'Migrated item 1' },
                 { id: 'q_r2', prompt: 'Migrated item 2' },
@@ -606,6 +606,11 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       check(state.queuedTurns.filter((item) => item.sessionId === resetNext.sessionId).length === 2, 'reset migrates queued items to new session');
       check(state.sessions.some((s) => s.sessionId === old.sessionId && s.archivedAt), 'reset archives old session');
       check(preview.includes('已自动迁移 2 条待发送消息'), 'reset surfaces handover notice');
+      // Monotonic serverQueue.accept must reject older out-of-order queue snapshots on the new session.
+      check(app.serverQueue.accept({ sessionId: resetNext.sessionId, queueVersion: 0, queuedTurns: [] }, resetNext.sessionId) === false,
+        'stale out-of-order queue snapshot cannot overwrite accepted reset queue');
+      check(state.queuedTurns.filter((item) => item.sessionId === resetNext.sessionId).length === 2,
+        'migrated queue remains intact after stale snapshot rejection');
       return { calls, resetCalls, width: innerWidth };
     } finally {
       restore(); Object.assign(state, saved);

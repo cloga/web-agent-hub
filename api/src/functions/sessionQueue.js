@@ -1014,6 +1014,14 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
     if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) {
       return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
     }
+    if (method !== 'GET' && isOrdinarySuperMaster(session)) {
+      if (session.memberId !== member.memberId) {
+        throw new QueueError(403, 'Only the Super Master owner may modify this session queue.');
+      }
+      if (session.archivedAt || session.rolloverTargetId) {
+        throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+      }
+    }
     const itemId = sanitizeId(request.params?.itemId);
     if (method === 'GET') {
       return {

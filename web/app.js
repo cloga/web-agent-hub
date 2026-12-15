@@ -10405,7 +10405,7 @@
       closeSuperMasterPolicyModal();
       if (data.session?.sessionId) {
         await selectSession(data.session.sessionId);
-        if (data.queue) applyQueueSnapshot(data.queue);
+        if (data.queue) serverQueue.accept(data.queue, data.session.sessionId);
       }
       renderStreamingControls();
       showTurnRailPreview('Super Master', data.notice || '已重置并交接至新会话。', 5000);
