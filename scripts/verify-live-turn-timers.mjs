@@ -207,7 +207,8 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             await loadMessages(sessionId, { isPoll: true });
             check(status().includes('待同步') && !row().querySelector('[data-turn-started-at]'),
               'new room idle snapshot suspends the timer without inventing a terminal result');
-            check(roomBadgeIs('idle'), 'unsynced streams do not keep the room badge running');
+            check(Boolean(document.querySelector('.room-list .tree-session-row.state-idle:not(:has(.session-status-badge))')),
+              'unsynced streams return the room row to idle with no visible status badge');
             roomSnapshot = undefined;
             event('turn.state', { ...stale, text: '', textEpoch: 1, textEnd: 0 }, turnId, 2);
             event('turn.delta', { delta: '', textEpoch: 1, textEnd: 0 }, otherTurn, 2);

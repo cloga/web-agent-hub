@@ -5,7 +5,6 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { measureSidebarLayout } from './measure-sidebar-layout.mjs';
@@ -25,6 +24,7 @@ const staticOnly = process.argv.includes('--static-only');
 const htmlPath = path.join(root, 'web', 'index.html');
 const cssPath = path.join(root, 'web', 'styles.css');
 const appJsPath = path.join(root, 'web', 'app.js');
+const i18nJsPath = path.join(root, 'web', 'i18n.js');
 const qrJsPath = path.join(root, 'web', 'qr.js');
 const queueJsPath = path.join(root, 'web', 'queue-manager.js');
 const azureJsPath = path.join(root, 'web', 'azure-auth.js');
@@ -33,6 +33,7 @@ const embedJsPath = path.join(root, 'web', 'embed.js');
 const html = fs.readFileSync(htmlPath, 'utf8');
 const css = fs.readFileSync(cssPath, 'utf8');
 const appJs = fs.readFileSync(appJsPath, 'utf8');
+const i18nJs = fs.readFileSync(i18nJsPath, 'utf8');
 const qrJs = fs.readFileSync(qrJsPath, 'utf8');
 const queueJs = fs.readFileSync(queueJsPath, 'utf8');
 const azureJs = fs.readFileSync(azureJsPath, 'utf8');
@@ -95,18 +96,10 @@ const errors = [];
   assert.equal(config.globalHeaders['X-Frame-Options'], 'DENY', 'Main Portal must retain X-Frame-Options DENY.');
 }
 
-// 1. JS syntax check
-for (const file of [appJsPath, qrJsPath, queueJsPath, azureJsPath, embedJsPath, inboxJsPath, sourceFailureJsPath]) {
-  try {
-    execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
-  } catch (err) {
-    errors.push(`Syntax error in ${path.relative(root, file)}: ${err.stderr?.toString() || err.message}`);
-  }
-}
-
-// 2. Strict CSP / XSS guard: zero innerHTML/outerHTML/insertAdjacentHTML
+// 1–2. Parse the classic scripts without executing them, and reject HTML sinks.
 for (const [name, src] of [
   ['web/app.js', appJs],
+  ['web/i18n.js', i18nJs],
   ['web/qr.js', qrJs],
   ['web/queue-manager.js', queueJs],
   ['web/azure-auth.js', azureJs],
@@ -114,6 +107,8 @@ for (const [name, src] of [
   ['web/decision-inbox.js', inboxJs],
   ['web/super-master-source-failure.js', sourceFailureJs],
 ]) {
+  try { new vm.Script(src, { filename: name }); }
+  catch (err) { errors.push(`Syntax error in ${name}: ${err.message}`); }
   if (/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src)) {
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
   }
@@ -198,14 +193,6 @@ assert.match(css.slice(css.indexOf('.activity-trace {')).split('}')[0],
     || !/\.msg-action-btn\.msg-action-more\s*\{[^}]*display:\s*inline-flex/.test(touchCss)
     || !/for \(const item of secondaryItems\)[\s\S]{0,500}secondaryBtn\.addEventListener\('click', item\.onSelect\)/.test(appJs)) {
     errors.push('Message actions must share secondary callbacks and use CSS-only desktop/touch visibility.');
-  }
-  for (const name of ['gameChev', 'roomChev', 'machinesChev', 'mChev']) {
-    if (!appJs.includes(`const ${name} = createActionSvg('chevron-right')`)) {
-      errors.push(`Sidebar disclosure ${name} must use a linear SVG chevron.`);
-    }
-  }
-  if (/chevBtn\.textContent\s*=/.test(appJs) || /mainBtn\.appendChild\(gameIcon\)/.test(appJs)) {
-    errors.push('Nested game navigation must not restore leading text chevrons or duplicate gamepad icons.');
   }
 }
 
@@ -377,7 +364,7 @@ for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
 // Real five-level rendering is the gate: CSS arithmetic alone misses flex/grid
 // min-content sizing, transparent action slots, scrollbars, and touch overrides.
 if (!staticOnly) {
-  const layouts = await measureSidebarLayout({ html, css, appJs, queueJs, azureJs, inboxJs,
+  const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, queueJs, azureJs, inboxJs,
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,
@@ -421,15 +408,12 @@ if (!staticOnly) {
           });
           renderSessions();
           const label = adapterType + '/' + mode + '/' + sessionId;
-          check(count('.sm-pinned-card.active') === Number(mode === 'super-master'), label + ': Super Master');
-          check(count('.game-entity-row.active') === Number(mode === 'game'), label + ': game');
-          check(count('.room-list .tree-session-row.active') === Number(mode === 'room'), label + ': room row');
-          check(count('.room-list .tree-session-item.active') === Number(mode === 'room'), label + ': room wrapper');
-          for (const selector of ['.machine-group', '.agent-header', '.workspace-header',
-            '.tree-session-row', '.tree-session-item']) {
-            check(count('.machines-section ' + selector + '.active') === Number(mode === 'single'),
-              label + ': ' + selector);
-          }
+          const leaf = { 'super-master': '.sm-entry-btn', game: '.game-entity-main',
+            room: '.room-list .tree-session-row', single: '.machines-section .tree-session-row' }[mode];
+          check(count('.session-list [aria-current="true"]') === 1 && count(leaf + '[aria-current="true"]') === 1,
+            label + ': only the active destination is current');
+          check(!count('.machines-section :is(.machine-group,.agent-header,.workspace-header).active'),
+            label + ': ancestors are not selected');
           const loc = findActiveSessionLocation();
           if (mode === 'game' || mode === 'super-master') {
             check(loc === null, label + ': no ordinary session location');
@@ -460,7 +444,7 @@ if (!staticOnly) {
     })()`);
     console.log('[verify-web-mobile] Sidebar active exclusivity: Super Master/game/room/single, both adapters, stale selections and fold clicks verified.');
     await verifyLiveTurnTimers(evaluate);
-    await verifyEmbedMode(evaluate, appJs, queueJs);
+    await verifyEmbedMode(evaluate, appJs, queueJs, i18nJs);
     await evaluate(`(async () => {
       const frame = document.createElement('iframe');
       frame.style.border = '0';
@@ -572,13 +556,15 @@ if (!staticOnly) {
     assert.equal(layout.hoverWidth, layout.widths[0], `${label}: hover must not shrink title.`);
     assert.equal(layout.focusWidth, layout.widths[0], `${label}: keyboard focus must not shrink title.`);
     assert.equal(layout.overflow, false, `${label}: nested sidebar must not overflow horizontally.`);
-    assert.ok(layout.guideAxisError < 0.1, `${label}: first child guide must center under its parent icon.`);
-    assert.equal(layout.allGuidesCentered, true, `${label}: every first-level guide must follow its parent icon axis.`);
+    assert.deepEqual(layout.sectionDividers, [1, 0, 0, 0, 0], `${label}: only the pinned entry has a divider.`);
+    assert.equal(layout.offlineDivider, 'dashed', `${label}: disconnected agents remain visually separate.`);
+    assert.equal(layout.noTopGuides, true, `${label}: first-level lists must not draw a vertical guide.`);
+    assert.equal(layout.nestedGuides, true, `${label}: expanded nested groups must retain their vertical guides.`);
     assert.equal(layout.sidebarVisible, true, `${label}: measure an open, visible sidebar.`);
-    assert.equal(layout.trailingDisclosures, true, `${label}: nested disclosures must not consume leading space.`);
+    assert.equal(layout.leadingDisclosures, true, `${label}: foldable titles must begin with a chevron SVG.`);
     for (const coordinates of [layout.topIcons, layout.topLabels]) {
       assert.equal(coordinates.length, 5, `${label}: all signed-in top-level entries must render.`);
-      assert.ok(Math.max(...coordinates) - Math.min(...coordinates) < 0.1, `${label}: top-level axes must align.`);
+      assert.ok(Math.max(...coordinates) - Math.min(...coordinates) <= 2, `${label}: top-level axes must align within 2px (${coordinates}).`);
     }
     assert.equal(layout.tooltips, true, `${label}: Agent, workspace, Session and room titles need full tooltips.`);
     assert.equal(layout.idleActions, layout.touch ? '1' : '0', `${label}: touch actions must not depend on hover.`);

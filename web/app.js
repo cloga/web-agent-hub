@@ -1,6 +1,7 @@
 (function () {
   'use strict';
 
+  const nav = window.SidebarI18n.t;
   const THEME_META_COLOR = {
     tech: '#0E1116',
     business: '#F6F7F9',
@@ -944,6 +945,7 @@
     const data = await api(`/api/embed/config?site=${encodeURIComponent(embedState.siteId)}`, { timeoutMs: 15000 });
     embedState.site = data.site;
     embedState.emptyReason = data.emptyReason || '';
+    embedState.emptyReasonCode = data.emptyReasonCode || '';
     state.hosts = data.agents || [];
     state.sessions = data.sessions || [];
     if (!state.hosts.some((host) => host.hostId === state.selectedHostId)) {
@@ -1905,6 +1907,31 @@
     els.sidebarBackdrop.classList.toggle('hidden', !open);
   }
 
+  function renderSidebarChrome() {
+    const languageButton = document.getElementById('sidebar-language-btn');
+    languageButton.textContent = window.SidebarI18n.getLanguage() === 'en' ? '中文' : 'EN';
+    for (const [id, key] of [
+      ['sidebar-language-btn', 'switchLanguage'], ['sidebar-close-btn', 'closeSidebar'],
+      ['menu-btn', 'toggleSidebar'], ['logout-btn', 'logout'],
+    ]) {
+      const control = document.getElementById(id);
+      control.title = nav(key);
+      control.setAttribute('aria-label', control.title);
+    }
+    els.sidebar.setAttribute('aria-label', nav('history'));
+    els.sidebarResizer.title = nav('dragResize');
+    els.sidebarResizer.setAttribute('aria-label', nav('resize'));
+    document.getElementById('embed-new-session').textContent = nav('repoChat');
+    const theme = document.getElementById('embed-theme');
+    theme.labels[0].textContent = nav('theme');
+    theme.setAttribute('aria-label', nav('theme'));
+    for (const option of theme.options) option.textContent = nav(option.value);
+    renderDevicesUpdateBadge();
+    updateSidebarFoldAllButton();
+    updateSidebarReorderButton();
+    renderThemeCopy();
+  }
+
   function roleLabel(role) {
     if (role === 'owner') return '管理员';
     if (role === 'kid') return '学习模式';
@@ -1935,15 +1962,17 @@
   function renderThemeCopy() {
     const brand = state.theme === 'tech'
       ? 'Agent Hub'
-      : (state.theme === 'business' ? 'AI 工作台' : '家庭 AI 助手');
+      : nav(state.theme === 'business' ? 'workbench' : 'family');
     if (els.brandTitle) {
       els.brandTitle.textContent = brand;
     }
     const hostLabel = (window.location && window.location.host) ? window.location.host : 'Web Agent Hub';
     document.title = `${brand} · ${hostLabel}`;
     if (state.member && els.memberBadge) {
-      const m = getThemedMemberDisplay(state.member);
-      els.memberBadge.textContent = `${m.name} · ${m.role}`;
+      const { displayName, memberId, role } = state.member;
+      const roleName = nav(role === 'owner' ? 'owner' : role === 'kid' ? 'kid' : 'member');
+      const name = displayName || memberId;
+      els.memberBadge.textContent = name ? `${name} · ${roleName}` : roleName;
     }
   }
 
@@ -1988,15 +2017,15 @@
     const ts = Date.parse(iso);
     if (!Number.isFinite(ts) || ts <= 0) return '';
     const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-    if (diffSec < 60) return '刚刚';
+    if (diffSec < 60) return nav('now');
     const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60) return `${diffMin}分钟`;
+    if (diffMin < 60) return nav('minutes', diffMin);
     const diffHr = Math.floor(diffMin / 60);
-    if (diffHr < 24) return `${diffHr}小时`;
+    if (diffHr < 24) return nav('hours', diffHr);
     const diffDay = Math.floor(diffHr / 24);
-    if (diffDay < 30) return `${diffDay}天`;
+    if (diffDay < 30) return nav('days', diffDay);
     const diffMo = Math.floor(diffDay / 30);
-    return `${diffMo}个月`;
+    return nav('months', diffMo);
   }
 
   function getActiveSession() {
@@ -3484,9 +3513,8 @@
     const outdatedCount = state.hosts.filter((h) => h.updateAvailable).length;
     const hasUpdate = outdatedCount > 0;
     els.devicesBtn.classList.toggle('has-update', hasUpdate);
-    els.devicesBtn.title = hasUpdate
-      ? `设置与管理（${outdatedCount} 个宿主机节点可更新）`
-      : '设置';
+    els.devicesBtn.title = nav(hasUpdate ? 'settingsUpdates' : 'settings', outdatedCount);
+    els.devicesBtn.setAttribute('aria-label', els.devicesBtn.title);
   }
 
   function normalizeMachineKey(machine) {
@@ -3989,7 +4017,7 @@
 
   async function deleteWebSession(sessionId, title) {
     if (!sessionId) return;
-    if (!window.confirm(`确认删除网页对话「${title || '新对话'}」？\n（仅删除云端网页记录，不影响桌面端历史）`)) {
+    if (!window.confirm(nav('confirmDelete', title || nav('newChat')))) {
       return;
     }
     try {
@@ -4019,7 +4047,7 @@
       }
       renderSessions();
     } catch (err) {
-      alert(`删除失败：${err.message}`);
+      alert(nav('deleteFailed', err.message));
     }
   }
 
@@ -4120,8 +4148,8 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'room-edit-btn';
-    btn.title = `重命名「${title || '新对话'}」`;
-    btn.setAttribute('aria-label', `重命名「${title || '新对话'}」`);
+    btn.title = nav('rename', title || nav('newChat'));
+    btn.setAttribute('aria-label', btn.title);
     const svgNs = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(svgNs, 'svg');
     svg.setAttribute('width', '12');
@@ -4151,8 +4179,8 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'tree-session-del-btn';
-    btn.title = '删除此网页对话';
-    btn.setAttribute('aria-label', `删除 ${title || '新对话'}`);
+    btn.title = nav('deleteChat');
+    btn.setAttribute('aria-label', nav('deleteNamed', title || nav('newChat')));
     const svgNs = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(svgNs, 'svg');
     svg.setAttribute('width', '13');
@@ -4227,7 +4255,7 @@
     els.sidebarReorderBtn.classList.toggle('hidden', !canReorder);
     els.sidebarReorderBtn.classList.toggle('active', state.sidebarReorderMode);
     els.sidebarReorderBtn.setAttribute('aria-pressed', String(state.sidebarReorderMode));
-    const label = state.sidebarReorderMode ? '完成排序' : '调整排序';
+    const label = nav(state.sidebarReorderMode ? 'doneReordering' : 'reorder');
     els.sidebarReorderBtn.title = label;
     els.sidebarReorderBtn.setAttribute('aria-label', label);
     if (els.sessionList) {
@@ -4248,11 +4276,10 @@
       || state.foldableAgentIds.length > 0
       || state.hasFoldableRooms;
     els.sidebarFoldAllBtn.classList.toggle('hidden', !hasFoldable);
-    if (!hasFoldable) return;
     const expandAction = !state.anyWorkspaceExpanded;
-    const label = expandAction ? '全部展开' : '全部收起';
+    const label = nav(expandAction ? 'expandAll' : 'collapseAll');
     els.sidebarFoldAllBtn.title = label;
-    els.sidebarFoldAllBtn.setAttribute('aria-label', `${label}侧边栏`);
+    els.sidebarFoldAllBtn.setAttribute('aria-label', label);
     if (els.sidebarFoldCollapseIcon) {
       els.sidebarFoldCollapseIcon.classList.toggle('hidden', expandAction);
     }
@@ -4320,9 +4347,7 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'workspace-more-btn';
-    btn.textContent = isListExpanded
-      ? '收起部分会话'
-      : `展开其余 ${hiddenCount} 条`;
+    btn.textContent = nav(isListExpanded ? 'fewerChats' : 'moreChats', hiddenCount);
     btn.addEventListener('click', () => {
       if (isListExpanded) state.expandedSessionLists.delete(wsKey);
       else state.expandedSessionLists.add(wsKey);
@@ -4355,12 +4380,13 @@
         return { hostId: host.hostId, wsKey, isOffline: false };
       }
     }
-    return { hostId: host.hostId, wsKey: `${host.hostId}:__web__`, isOffline: false };
+    return { hostId: host.hostId, wsKey: `${host.hostId}:__web_loose__`, isOffline: false };
   }
 
   function revealActiveSession({ openMobileSidebar = false, flash = true } = {}) {
     const loc = findActiveSessionLocation();
     if (!loc) return;
+    if (!embedMode) currentFavorites().selectedKey = '';
     if (loc.isRoom) {
       if (state.roomsCollapsed) {
         state.roomsCollapsed = false;
@@ -4613,7 +4639,7 @@
   function createSidebarSessionMeta(status, relativeTime) {
     const meta = document.createElement('span');
     meta.className = 'tree-session-meta';
-    meta.appendChild(createSessionStatusIndicator(status, { compact: true }));
+    if (status.state !== 'idle') meta.appendChild(createSessionStatusIndicator(status, { compact: true }));
     const time = document.createElement('span');
     time.className = 'tree-session-time';
     time.textContent = relativeTime;
@@ -4633,7 +4659,7 @@
   function currentFavorites() {
     if (favorites?.member !== state.member) {
       favorites = { member: state.member, snapshot: null, request: 0, applied: 0, listApplied: 0, invalidatedThrough: 0, error: '', pending: false,
-        collapsed: false, expanded: false, details: '', locatedSessionId: '', itemRevisions: new Map(),
+        collapsed: false, expanded: false, details: '', selectedKey: '', locatedSessionId: '', itemRevisions: new Map(),
         openIntent: null, openedBinding: null };
     }
     return favorites;
@@ -4705,7 +4731,7 @@
       }
       if (sequence <= view.invalidatedThrough || sequence < view.listApplied) return null;
       view.listApplied = sequence;
-      applyFavorites(view, sequence, data.favorites, data.favorites ? '' : '暂时无法读取收藏。', true);
+      applyFavorites(view, sequence, data.favorites, data.favorites ? '' : 'unavailableFavorites', true);
       const binding = view.openedBinding;
       if (binding) {
         const sameSession = (entry) => entry.key === binding.key
@@ -4720,8 +4746,8 @@
       }
       return data;
     } catch (error) {
-      if (isFavoriteAccessDenied(error)) invalidateFavoriteAccess(view, error.message);
-      else applyFavorites(view, sequence, null, error.message);
+      if (isFavoriteAccessDenied(error)) invalidateFavoriteAccess(view, 'unavailableFavorites');
+      else applyFavorites(view, sequence, null, 'unavailableFavorites');
       if (currentFavorites() === view) renderSessions();
       throw error;
     }
@@ -4743,7 +4769,7 @@
       });
       reread = !applyFavorites(view, sequence, data.favorites);
     } catch (error) {
-      const message = `收藏未保存：${error.message}`;
+      const message = error.code === 'FAVORITES_LIMIT_UNAVAILABLE' ? 'favoriteLimit' : 'favoriteSaveError';
       if (isFavoriteAccessDenied(error)) {
         invalidateFavoriteAccess(view, message);
       } else if (error.data?.favorites) {
@@ -4776,8 +4802,8 @@
     button.className = 'favorite-icon favorite-star';
     button.dataset.favoriteControl = `${scope}:star:${key}`;
     button.setAttribute('aria-pressed', String(saved));
-    button.setAttribute('aria-label', `${title}：收藏`);
-    button.title = saved ? '取消收藏' : '添加收藏';
+    button.setAttribute('aria-label', nav('star', title));
+    button.title = nav(saved ? 'removeFavorite' : 'saveFavorite');
     button.setAttribute('aria-disabled', String(!view.snapshot || view.pending || navigator.onLine === false));
     button.appendChild(createFavoriteIcon(saved));
     button.addEventListener('click', () => editFavorite({ key, action: saved ? 'remove' : 'add' }));
@@ -4802,7 +4828,7 @@
   function createMachineSessionItem(row, status, hostId, dshSessionId, sessionId, title, ...actions) {
     if (!actions.length && (embedMode || !state.member)) return row;
     const wrap = document.createElement('div');
-    wrap.className = `tree-session-item state-${status.state}${row.classList.contains('active') ? ' active' : ''}`;
+    wrap.className = `tree-session-item state-${status.state}`;
     const key = favoriteKey(hostId, dshSessionId, sessionId);
     row.dataset.favoriteOriginal = key;
     row.dataset.favoriteControl = `original:${key}`;
@@ -4823,6 +4849,7 @@
       || host.workspaceTree?.find((ws) => ws.workspaceId === item.workspaceId);
     const wsKey = `${item.hostId}:${workspace?.workspaceId || '__web_loose__'}`;
     currentFavorites().locatedSessionId = item.sessionId;
+    currentFavorites().selectedKey = '';
     state.machinesSectionCollapsed = false;
     uncollapseMachineForHost(item.hostId);
     state.collapsedAgents.delete(item.hostId);
@@ -4837,7 +4864,7 @@
       row.focus({ preventScroll: true });
       row.scrollIntoView({ block: 'center' });
     } else {
-      currentFavorites().error = '原会话暂未出现在机器树中。';
+      currentFavorites().error = 'notInTree';
       renderSessions();
     }
   }
@@ -4858,12 +4885,12 @@
       if (index >= 0) state.sessions[index] = session;
       else state.sessions.unshift(session);
       if (index < 0 && !item.sessionId) view.openedBinding = { key: item.key, session, through: view.request };
-      await selectSession(session.sessionId, { expandTree: false });
+      await selectSession(session.sessionId, { expandTree: false, favoriteSource: item.key });
       if (currentFavorites() === view && (view.openIntent === intent
         || (!view.openIntent && state.activeSessionId === session.sessionId && !state.gameRoom?.active))) toggleSidebar(false);
     } catch (error) {
       if (currentFavorites() !== view) return;
-      const message = `无法打开收藏：${error.message}`;
+      const message = 'favoriteOpenError';
       if (isFavoriteAccessDenied(error)) {
         invalidateFavoriteAccess(view, message);
       } else if (error.status === 404) {
@@ -4875,47 +4902,65 @@
     }
   }
 
+  function createSidebarSection({ key, className, icon, collapsed, count, setCollapsed }) {
+    const section = document.createElement('section');
+    section.className = `sidebar-section ${className}${collapsed ? ' collapsed' : ''}`;
+    // Keep the room aliases used by embed mode and existing room controls.
+    const part = (name) => `sidebar-section-${name}${key === 'rooms' ? ` room-section-${name}` : ''}`;
+    const header = document.createElement('div');
+    header.className = part('header');
+    const disclosure = document.createElement('button');
+    disclosure.type = 'button';
+    disclosure.className = part('title-wrap');
+    disclosure.dataset.sidebarDisclosure = key;
+    disclosure.setAttribute('aria-expanded', String(!collapsed));
+    disclosure.title = nav(collapsed ? 'expand' : 'collapse', nav(key));
+    disclosure.setAttribute('aria-label', disclosure.title);
+    const label = document.createElement('span');
+    label.className = part('title');
+    label.textContent = nav(key);
+    const chevron = createActionSvg('chevron-right');
+    chevron.classList.add(...part('chev').split(' '));
+    icon.classList.add('sidebar-section-icon');
+    disclosure.append(chevron, icon, label);
+    if (collapsed && count != null) {
+      const badge = document.createElement('span');
+      badge.className = part('count');
+      badge.textContent = String(count);
+      disclosure.appendChild(badge);
+    }
+    disclosure.addEventListener('click', () => {
+      setCollapsed(!collapsed);
+      renderSidebarDisclosure(disclosure);
+    });
+    header.appendChild(disclosure);
+    section.appendChild(header);
+    return { section, header, disclosure };
+  }
+
   function renderFavoritesSection(activeSession = null) {
     if (embedMode || !state.member) return null;
     const view = currentFavorites();
     const offline = navigator.onLine === false;
     const items = offline ? [] : view.snapshot?.items || [];
-    const section = document.createElement('section');
-    section.className = 'sidebar-section favorites-section';
-    const header = document.createElement('div');
-    header.className = 'sidebar-section-header';
-    const disclosure = document.createElement('button');
-    disclosure.type = 'button';
-    disclosure.className = 'sidebar-section-title-wrap';
-    disclosure.dataset.sidebarDisclosure = 'favorites';
-    disclosure.setAttribute('aria-expanded', String(!view.collapsed));
-    const label = document.createElement('span');
-    label.className = 'sidebar-section-title';
-    label.textContent = 'Favorites';
-    const chevron = createActionSvg('chevron-right');
-    chevron.classList.add('sidebar-section-chev');
-    const icon = createFavoriteIcon();
-    icon.classList.add('sidebar-section-icon');
-    disclosure.append(icon, label, chevron);
-    disclosure.addEventListener('click', () => {
-      view.collapsed = !view.collapsed;
-      renderSidebarDisclosure(disclosure);
+    const { section } = createSidebarSection({
+      key: 'favorites', className: 'favorites-section', icon: createFavoriteIcon(), collapsed: view.collapsed,
+      count: view.snapshot && !offline ? items.length : null, setCollapsed: (value) => { view.collapsed = value; },
     });
-    header.appendChild(disclosure);
-    section.appendChild(header);
     const notice = document.createElement('div');
     notice.className = 'favorite-notice';
     notice.setAttribute('role', view.error ? 'alert' : 'status');
-    notice.textContent = offline ? '网络离线，收藏保留，恢复连接后可用。'
-      : view.error || (!view.collapsed ? (view.snapshot ? (items.length ? '' : '点击会话旁的星标添加收藏。') : '正在读取收藏…') : '');
+    const noticeKey = offline ? 'offlineFavorites' : view.error || (!view.collapsed
+      ? (view.snapshot ? (items.length ? '' : 'emptyFavorites') : 'loadingFavorites') : '');
+    notice.textContent = noticeKey ? nav(noticeKey) : '';
     if (notice.textContent) section.appendChild(notice);
     if (view.canClearUnavailable && view.snapshot && !offline) {
       const clear = document.createElement('button');
       clear.type = 'button';
       clear.className = 'workspace-more-btn';
-      clear.textContent = '清理不可用收藏';
+      clear.textContent = nav('clearFavorites');
       clear.addEventListener('click', () => {
-        if (window.confirm('移除所有当前不可用的收藏（包括暂未同步的会话）？这不会删除原会话。')) {
+        if (window.confirm(nav('confirmClear'))) {
           editFavorite({ action: 'clear-unavailable' });
         }
       });
@@ -4939,7 +4984,7 @@
         sessionId, dshSessionId: item.dshSessionId, updatedAt: item.updatedAt, isBusy: item.busy, isActive,
       });
       button.setAttribute('aria-disabled', String(!item.sessionId && !item.online));
-      if (isActive) button.setAttribute('aria-current', 'true');
+      if (isActive && view.selectedKey === item.key) button.setAttribute('aria-current', 'true');
       const primary = document.createElement('span');
       primary.className = 'favorite-primary';
       const title = document.createElement('span');
@@ -4948,22 +4993,25 @@
       primary.append(title, createSidebarSessionMeta(status, formatRelativeTime(item.updatedAt)));
       const secondary = document.createElement('span');
       secondary.className = 'favorite-source';
-      const machine = item.machine || '未知宿主机';
-      const agent = item.agent || '未知 Agent';
-      const path = [machine, agent, item.workspaceTitle || '未分组', item.title].join(' → ');
+      const machine = item.machine || nav('unknownMachine');
+      const agent = item.agent || nav('unknownAgent');
+      const path = [machine, agent, item.workspaceTitle || nav('ungrouped'), item.title].join(' → ');
       const fullPath = item.workspacePath ? `${path} (${item.workspacePath})` : path;
       secondary.textContent = `${machine} · ${agent}`;
       button.title = `${fullPath} · ${status.label}${item.updatedAt ? ` · ${item.updatedAt}` : ''}`;
-      button.append(primary, secondary);
+      const copy = document.createElement('span');
+      copy.className = 'favorite-copy';
+      copy.append(primary, secondary);
+      button.append(createSidebarLeadingIcon('chat'), copy);
       button.addEventListener('click', () => openFavorite(item));
       const details = document.createElement('button');
       details.type = 'button';
       details.className = 'favorite-icon favorite-more';
       details.dataset.favoriteControl = `details:${item.key}`;
-      details.setAttribute('aria-label', `${item.title}：路径与收藏操作`);
+      details.setAttribute('aria-label', nav('details', item.title));
       details.setAttribute('aria-expanded', String(view.details === item.key));
       details.title = fullPath;
-      details.appendChild(createActionSvg('chevron-right'));
+      details.appendChild(createActionSvg('more'));
       details.addEventListener('click', () => {
         view.details = view.details === item.key ? '' : item.key;
         renderSessions();
@@ -4977,9 +5025,9 @@
         pathLabel.textContent = fullPath;
         panel.appendChild(pathLabel);
         for (const [id, text, disabled, onClick] of [
-          ['locate', '定位原会话', !item.online, () => locateFavorite(item)],
-          ['up', '上移', view.pending || !items[index - 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index - 1].key, position: 'before' })],
-          ['down', '下移', view.pending || !items[index + 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index + 1].key, position: 'after' })],
+          ['locate', nav('locate'), !item.online, () => locateFavorite(item)],
+          ['up', nav('up'), view.pending || !items[index - 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index - 1].key, position: 'before' })],
+          ['down', nav('down'), view.pending || !items[index + 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index + 1].key, position: 'after' })],
         ]) {
           const action = document.createElement('button');
           action.type = 'button';
@@ -4999,7 +5047,7 @@
       more.className = 'workspace-more-btn';
       more.dataset.favoriteControl = 'show-more';
       more.setAttribute('aria-expanded', String(view.expanded));
-      more.textContent = view.expanded ? '收起更多收藏' : `展开其余 ${items.length - 8} 个收藏`;
+      more.textContent = nav(view.expanded ? 'fewerFavorites' : 'moreFavorites', items.length - 8);
       more.addEventListener('click', () => {
         view.expanded = !view.expanded;
         renderSessions();
@@ -5032,7 +5080,7 @@
         workspaceTree: [],
       }));
 
-    if (hosts.length === 0 && !state.sessions.some((session) => session.kind === 'room')) {
+    if ((embedMode || !state.member) && hosts.length === 0 && !state.sessions.some((session) => session.kind === 'room')) {
       state.foldableWorkspaceKeys = [];
       state.foldableMachineKeys = [];
       state.foldableAgentIds = [];
@@ -5043,7 +5091,9 @@
       updateSidebarReorderButton();
       const empty = document.createElement('div');
       empty.className = 'tree-empty';
-      empty.textContent = embedMode ? embedState.emptyReason || '暂无匹配仓库的在线节点' : '暂无可用 Agent 节点';
+      const reason = ['no_online_hosts', 'no_healthy_hosts', 'no_matching_workspace'].includes(embedState.emptyReasonCode)
+        ? embedState.emptyReasonCode : 'noRepo';
+      empty.textContent = nav(embedMode ? reason : 'noAgents', embedState.site?.repoDisplay || embedState.site?.repo);
       const favoritesSection = renderFavoritesSection();
       if (favoritesSection) els.sessionList.appendChild(favoritesSection);
       els.sessionList.appendChild(empty);
@@ -5056,6 +5106,12 @@
     const isSuperMasterActive = !isGameRoomActive && Boolean(activeSession && activeSession.isSuperMaster);
     const isMachineViewActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive;
     const favoriteView = currentFavorites();
+    const visibleFavorites = !embedMode && !favoriteView.collapsed && navigator.onLine !== false
+      ? favoriteView.snapshot?.items || [] : [];
+    const favoriteSelected = isMachineViewActive && activeSession && visibleFavorites.some((item, index) =>
+      (favoriteView.expanded || index < 8) && item.key === favoriteView.selectedKey && (item.sessionId
+        ? item.sessionId === activeSession.sessionId
+        : item.hostId === activeSession.hostId && item.dshSessionId && item.dshSessionId === activeSession.dshSessionId));
     const locatedSessionId = !embedMode && favoriteView.snapshot?.items.some((item) => item.sessionId === favoriteView.locatedSessionId)
       ? favoriteView.locatedSessionId : '';
     const roomEpochMs = (r) => {
@@ -5082,14 +5138,15 @@
     const smSec = document.createElement('div');
     smSec.className = 'sidebar-section super-master-section';
     const smCard = document.createElement('div');
-    smCard.className = `sm-pinned-card${isSuperMasterActive ? ' active' : ''}`;
+    smCard.className = 'sm-pinned-card';
 
     const smTop = document.createElement('div');
     smTop.className = 'sm-pinned-top';
     const smEntryBtn = document.createElement('button');
     smEntryBtn.type = 'button';
     smEntryBtn.className = 'sm-entry-btn';
-    smEntryBtn.title = '打开 Super Master 总助手（唯一全局入口，后台任务不中断）';
+    if (isSuperMasterActive) smEntryBtn.setAttribute('aria-current', 'true');
+    smEntryBtn.title = nav('openMaster');
 
     const smIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     smIcon.setAttribute('width', '15');
@@ -5109,11 +5166,16 @@
 
     const smLabel = document.createElement('span');
     smLabel.className = 'sm-entry-label';
-    smLabel.textContent = 'Super Master';
+    smLabel.textContent = nav('superMaster');
     smEntryBtn.appendChild(smLabel);
 
     if (smHighestStatus && smHighestStatus.state !== 'idle') {
       smEntryBtn.appendChild(createSessionStatusIndicator(smHighestStatus, { compact: true }));
+    } else if (getHostInfo(primarySmSession?.hostId || state.superMasterHostId)?.online) {
+      const dot = document.createElement('span');
+      dot.className = 'sm-online-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      smEntryBtn.appendChild(dot);
     }
     smEntryBtn.addEventListener('click', () => {
       if (primarySmSession) {
@@ -5134,42 +5196,17 @@
     const gameCatalog = (grState && Array.isArray(grState.catalog) && grState.catalog.length > 0)
       ? grState.catalog
       : [{ gameType: 'undercover', name: '谁是卧底', available: true }];
-    const gameNavSec = document.createElement('div');
-    gameNavSec.className = `sidebar-section game-room-nav-section${state.gameRoomsCollapsed ? ' collapsed' : ''}`;
-    const gameHead = document.createElement('div');
-    gameHead.className = 'sidebar-section-header';
-    const gameTitleWrap = document.createElement('button');
-    gameTitleWrap.type = 'button';
-    gameTitleWrap.className = 'sidebar-section-title-wrap';
-    gameTitleWrap.setAttribute('aria-expanded', String(!state.gameRoomsCollapsed));
-    gameTitleWrap.title = state.gameRoomsCollapsed ? '展开 Agent 游戏房' : '收起 Agent 游戏房';
-    const gameChev = createActionSvg('chevron-right');
-    gameChev.classList.add('sidebar-section-chev');
-    gameChev.setAttribute('aria-hidden', 'true');
-    const gameSecTitle = document.createElement('span');
-    gameSecTitle.className = 'sidebar-section-title';
-    gameSecTitle.textContent = 'Agent 游戏房';
-    gameTitleWrap.appendChild(createSidebarSectionIcon('gamepad'));
-    gameTitleWrap.appendChild(gameSecTitle);
-    if (gameCatalog.length > 0) {
-      const gCount = document.createElement('span');
-      gCount.className = 'sidebar-section-count';
-      gCount.textContent = String(gameCatalog.length);
-      gameTitleWrap.appendChild(gCount);
-    }
-    gameTitleWrap.appendChild(gameChev);
-    gameTitleWrap.dataset.sidebarDisclosure = 'games';
-    gameTitleWrap.addEventListener('click', () => {
-      state.gameRoomsCollapsed = !state.gameRoomsCollapsed;
-      renderSidebarDisclosure(gameTitleWrap);
+    const { section: gameNavSec } = createSidebarSection({
+      key: 'games', className: 'game-room-nav-section', icon: createSidebarSectionIcon('gamepad'),
+      collapsed: state.gameRoomsCollapsed, count: gameCatalog.length,
+      setCollapsed: (value) => { state.gameRoomsCollapsed = value; },
     });
-    gameHead.appendChild(gameTitleWrap);
-    gameNavSec.appendChild(gameHead);
 
     const gameEntityList = document.createElement('div');
     gameEntityList.className = 'game-entity-list';
     for (const item of gameCatalog) {
       const gType = item.gameType || 'undercover';
+      const gameName = ['undercover', 'werewolf', 'sandbox_rpg'].includes(gType) ? nav(gType) : item.name || gType;
       const matches = (grState && Array.isArray(grState.games) ? grState.games : [])
         .filter((g) => (g.gameType || 'undercover') === gType);
       const isExpanded = Boolean(grState && grState.expandedGameTypes && grState.expandedGameTypes.has(gType));
@@ -5184,7 +5221,7 @@
       chevBtn.type = 'button';
       chevBtn.className = 'game-entity-chev';
       chevBtn.setAttribute('aria-expanded', String(isExpanded));
-      chevBtn.title = isExpanded ? `收起${item.name}局次` : `展开${item.name}局次`;
+      chevBtn.title = nav(isExpanded ? 'collapseMatches' : 'expandMatches', gameName);
       chevBtn.setAttribute('aria-label', chevBtn.title);
       chevBtn.dataset.sidebarDisclosure = `game:${gType}`;
       chevBtn.appendChild(createActionSvg('chevron-right'));
@@ -5197,21 +5234,19 @@
       const mainBtn = document.createElement('button');
       mainBtn.type = 'button';
       mainBtn.className = 'game-entity-main';
-      mainBtn.title = `打开「${item.name}」大厅`;
+      if (isLobbyActive) mainBtn.setAttribute('aria-current', 'true');
+      mainBtn.appendChild(createSidebarLeadingIcon('gamepad'));
+      mainBtn.title = nav('openLobby', gameName);
       const nameSpan = document.createElement('span');
       nameSpan.className = 'game-entity-name';
-      nameSpan.textContent = item.name || gType;
+      nameSpan.textContent = gameName;
       mainBtn.appendChild(nameSpan);
       const liveMatchesCount = matches.filter((m) => m && m.phase !== 'finished').length;
-      if (matches.length > 0) {
-        const cnt = document.createElement('span');
-        cnt.className = `game-entity-count${liveMatchesCount > 0 ? ' has-live' : ''}`;
-        cnt.textContent = `${matches.length}局`;
-        if (liveMatchesCount > 0) {
-          cnt.title = `${liveMatchesCount} 局进行中 / 共 ${matches.length} 局`;
-        }
-        mainBtn.appendChild(cnt);
-      }
+      const cnt = document.createElement('span');
+      cnt.className = `game-entity-count${liveMatchesCount > 0 ? ' has-live' : ''}`;
+      cnt.textContent = liveMatchesCount ? nav('live', liveMatchesCount) : nav(matches.length === 1 ? 'oneGame' : 'totalGames', matches.length);
+      cnt.title = nav('matchCount', liveMatchesCount, matches.length);
+      mainBtn.appendChild(cnt);
       mainBtn.addEventListener('click', () => {
         grState.activeGameType = gType;
         openGameRoomLobby();
@@ -5221,8 +5256,8 @@
       const quickNewBtn = document.createElement('button');
       quickNewBtn.type = 'button';
       quickNewBtn.className = 'room-create-btn';
-      quickNewBtn.title = `开一局新「${item.name}」`;
-      quickNewBtn.setAttribute('aria-label', `开一局新${item.name}`);
+      quickNewBtn.title = nav('newMatch', gameName);
+      quickNewBtn.setAttribute('aria-label', quickNewBtn.title);
       quickNewBtn.textContent = '+';
       quickNewBtn.addEventListener('click', () => {
         grState.activeGameType = gType;
@@ -5231,7 +5266,13 @@
       });
 
       row.appendChild(mainBtn);
-      row.appendChild(chevBtn);
+      if (matches.length) row.appendChild(chevBtn);
+      else {
+        const space = document.createElement('span');
+        space.className = 'game-entity-placeholder';
+        space.setAttribute('aria-hidden', 'true');
+        row.appendChild(space);
+      }
       row.appendChild(quickNewBtn);
       group.appendChild(row);
 
@@ -5256,16 +5297,16 @@
           const mBtn = document.createElement('button');
           mBtn.type = 'button';
           mBtn.className = 'game-match-subitem';
+          if (isMatchActive) mBtn.setAttribute('aria-current', 'true');
           const mTitle = document.createElement('span');
           mTitle.className = 'game-match-subitem-title';
-          mTitle.textContent = `${m.title || '对局'} · ${m.gameType === 'sandbox_rpg' ? '导演' : m.playMode === 'play' ? '我来玩' : '观战'}`;
+          mTitle.textContent = `${m.title || nav('match')} · ${nav(m.gameType === 'sandbox_rpg' ? 'director' : m.playMode === 'play' ? 'play' : 'watch')}`;
           const mMeta = document.createElement('span');
           mMeta.className = 'game-match-subitem-meta';
           mMeta.textContent = m.phase === 'finished'
-            ? (m.gameType === 'werewolf'
-              ? (m.winner === 'wolf' ? '狼人胜' : '好人胜')
-              : (m.winner === 'undercover' ? '卧底胜' : '平民胜'))
-            : `第${m.round}轮`;
+            ? nav(m.gameType === 'werewolf' ? (m.winner === 'wolf' ? 'wolvesWin' : 'villagersWin')
+              : m.gameType === 'sandbox_rpg' ? 'finished' : m.winner === 'undercover' ? 'spyWin' : 'civiliansWin')
+            : nav('round', m.round);
           mBtn.appendChild(mTitle);
           mBtn.appendChild(mMeta);
           mBtn.addEventListener('click', () => {
@@ -5278,8 +5319,8 @@
           const delBtn = document.createElement('button');
           delBtn.type = 'button';
           delBtn.className = 'game-match-del-btn';
-          delBtn.title = '删除该对局';
-          delBtn.setAttribute('aria-label', '删除该对局');
+          delBtn.title = nav('deleteMatch');
+          delBtn.setAttribute('aria-label', delBtn.title);
           const delSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
           delSvg.setAttribute('viewBox', '0 0 24 24');
           delSvg.setAttribute('width', '13');
@@ -5318,7 +5359,7 @@
       }
       gameEntityList.appendChild(group);
     }
-    gameNavSec.appendChild(gameEntityList);
+    if (!state.gameRoomsCollapsed) gameNavSec.appendChild(gameEntityList);
 
     const roomSessions = state.sessions
       .filter((s) => s.kind === 'room')
@@ -5332,23 +5373,11 @@
       if (serverCount > 0) return serverCount;
       return room.busy ? 1 : 0;
     };
-    const roomSec = document.createElement('div');
-    roomSec.className = `sidebar-section room-section${state.roomsCollapsed ? ' collapsed' : ''}`;
-    const roomHead = document.createElement('div');
-    roomHead.className = 'sidebar-section-header room-section-header';
-    const roomTitleWrap = document.createElement('button');
-    roomTitleWrap.type = 'button';
-    roomTitleWrap.className = 'sidebar-section-title-wrap room-section-title-wrap';
-    roomTitleWrap.setAttribute('aria-expanded', String(!state.roomsCollapsed));
-    roomTitleWrap.title = state.roomsCollapsed ? '展开 Group Chat' : '收起 Group Chat';
-    const roomChev = createActionSvg('chevron-right');
-    roomChev.classList.add('sidebar-section-chev', 'room-section-chev');
-    roomChev.setAttribute('aria-hidden', 'true');
-    const roomTitle = document.createElement('span');
-    roomTitle.className = 'sidebar-section-title room-section-title';
-    roomTitle.textContent = 'Group Chat';
-    roomTitleWrap.appendChild(createSidebarSectionIcon('users'));
-    roomTitleWrap.appendChild(roomTitle);
+    const { section: roomSec, header: roomHead, disclosure: roomTitleWrap } = createSidebarSection({
+      key: 'rooms', className: 'room-section', icon: createSidebarSectionIcon('users'),
+      collapsed: state.roomsCollapsed, count: roomSessions.length,
+      setCollapsed: (value) => { state.roomsCollapsed = value; },
+    });
     const roomStatuses = roomSessions.map((room) => {
       const isActive = isRoomActive && room.sessionId === state.activeSessionId;
       const busyCount = getRoomBusyCount(room);
@@ -5369,15 +5398,11 @@
           isBusy: busyCount > 0,
           busyCount,
           leadOffline,
-          leadOfflineLabel: `群主离线 (${(leadHostInfo && leadHostInfo.displayName) || leadHostId})`,
+          leadOfflineLabel: nav('leadOfflineName', leadHostInfo?.displayName || leadHostId),
         }),
       };
     });
-    if (roomSessions.length > 0) {
-      const roomCount = document.createElement('span');
-      roomCount.className = 'sidebar-section-count room-section-count';
-      roomCount.textContent = String(roomSessions.length);
-      roomTitleWrap.appendChild(roomCount);
+    if (state.roomsCollapsed) {
       const highestRoomStatus = pickHighestSessionStatus(roomStatuses.map((r) => r.status));
       if (highestRoomStatus.state !== 'idle') {
         const indicator = createSessionStatusIndicator(highestRoomStatus, { compact: true });
@@ -5385,28 +5410,20 @@
         roomTitleWrap.appendChild(indicator);
       }
     }
-    roomTitleWrap.appendChild(roomChev);
-    roomTitleWrap.dataset.sidebarDisclosure = 'rooms';
-    roomTitleWrap.addEventListener('click', () => {
-      state.roomsCollapsed = !state.roomsCollapsed;
-      renderSidebarDisclosure(roomTitleWrap);
-    });
     const roomCreateBtn = document.createElement('button');
     roomCreateBtn.type = 'button';
     roomCreateBtn.className = 'room-create-btn';
-    roomCreateBtn.title = '新建 Group Chat（多 Agent 协作群）';
-    roomCreateBtn.setAttribute('aria-label', '新建 Group Chat');
+    roomCreateBtn.title = nav('newRoom');
+    roomCreateBtn.setAttribute('aria-label', roomCreateBtn.title);
     roomCreateBtn.textContent = '+';
     roomCreateBtn.addEventListener('click', () => openRoomModal(null));
-    roomHead.appendChild(roomTitleWrap);
     roomHead.appendChild(roomCreateBtn);
-    roomSec.appendChild(roomHead);
     const roomList = document.createElement('div');
     roomList.className = 'room-list';
     if (roomSessions.length === 0) {
       const emptyRoom = document.createElement('div');
       emptyRoom.className = 'tree-empty';
-      emptyRoom.textContent = '点 + 建多 Agent 协作群';
+      emptyRoom.textContent = nav('emptyRooms');
       roomList.appendChild(emptyRoom);
     } else {
       for (const entry of roomStatuses) {
@@ -5414,6 +5431,7 @@
         const row = document.createElement('button');
         row.type = 'button';
         row.className = `tree-session-row state-${status.state}${isActive ? ' active' : ''}`;
+        if (isActive) row.setAttribute('aria-current', 'true');
         const iconSpan = document.createElement('span');
         iconSpan.className = `tree-session-icon state-${status.state}${status.state === 'active' ? ' busy' : ''}`;
         const svgNs = 'http://www.w3.org/2000/svg';
@@ -5430,12 +5448,13 @@
         iconSpan.appendChild(svg);
         const t = document.createElement('span');
         t.className = 'tree-session-title';
-        t.textContent = room.title || 'Group Chat';
+        t.textContent = room.title || nav('rooms');
         const participants = Array.isArray(room.participants) ? room.participants : [];
         const onlineCount = participants.filter((hid) => Boolean(getHostInfo(hid)?.online)).length;
         const relTime = formatRelativeTime(room.updatedAt || room.createdAt);
-        const leadTitleNote = leadOffline ? ` · 群主离线 (${(leadHostInfo && leadHostInfo.displayName) || leadHostId})` : '';
-        row.title = `${room.title || 'Group Chat'} · ${status.label} · ${onlineCount}/${participants.length} 在线${leadTitleNote}${relTime ? ` · ${relTime}` : ''}`;
+        const leadNote = leadOffline ? nav('leadOfflineName', leadHostInfo?.displayName || leadHostId) : '';
+        row.title = [t.textContent, status.label, nav('participantsOnline', onlineCount, participants.length),
+          leadNote !== status.label && leadNote, relTime].filter(Boolean).join(' · ');
 
         row.appendChild(iconSpan);
         row.appendChild(t);
@@ -5444,8 +5463,8 @@
         const editBtn = document.createElement('button');
         editBtn.type = 'button';
         editBtn.className = 'room-edit-btn';
-        editBtn.title = `重命名「${room.title || 'Group Chat'}」`;
-        editBtn.setAttribute('aria-label', `重命名「${room.title || 'Group Chat'}」`);
+        editBtn.title = nav('rename', t.textContent);
+        editBtn.setAttribute('aria-label', editBtn.title);
         const editSvg = document.createElementNS(svgNs, 'svg');
         editSvg.setAttribute('width', '12'); editSvg.setAttribute('height', '12');
         editSvg.setAttribute('viewBox', '0 0 24 24'); editSvg.setAttribute('fill', 'none');
@@ -5461,11 +5480,11 @@
           openRoomModal(room, { focusTitle: true });
         });
         const wrap = document.createElement('div');
-        wrap.className = `tree-session-item state-${status.state}${isActive ? ' active' : ''}`;
+        wrap.className = `tree-session-item state-${status.state}`;
         wrap.appendChild(row);
         wrap.appendChild(createSidebarSessionActions(
           editBtn,
-          createSessionDeleteButton(room.sessionId, room.title || 'Group Chat'),
+          createSessionDeleteButton(room.sessionId, t.textContent),
         ));
         roomList.appendChild(wrap);
       }
@@ -5484,7 +5503,7 @@
     const createDragHandleIcon = (titleText) => {
       const handle = document.createElement('span');
       handle.className = 'sidebar-drag-handle';
-      handle.title = titleText || '拖动调整顺序';
+      handle.title = titleText || nav('drag');
       handle.setAttribute('aria-hidden', 'true');
       const svgNs = 'http://www.w3.org/2000/svg';
       const svg = document.createElementNS(svgNs, 'svg');
@@ -5637,8 +5656,8 @@
 
       const row = document.createElement('div');
       row.className = 'agent-header offline';
-      const machineSuffix = host.machine && !sameHostLabel(host.machine, host.hostId) ? `（宿主机：${host.machine}）` : '';
-      row.title = `${hostTooltip(host)}${machineSuffix} 当前离线`;
+      const machineSuffix = host.machine && !sameHostLabel(host.machine, host.hostId) ? nav('machine', host.machine) : '';
+      row.title = [hostTooltip(host), machineSuffix, nav('offline')].filter(Boolean).join(' · ');
 
       const inner = document.createElement('div');
       inner.className = 'agent-toggle offline-toggle';
@@ -5658,10 +5677,10 @@
       meta.appendChild(nameEl);
       const badge = document.createElement('span');
       badge.className = 'agent-offline-badge';
-      badge.textContent = '离线';
+      badge.textContent = nav('offline');
       let dragHandle = null;
       if (reorderCtx && reorderCtx.enabled) {
-        dragHandle = createDragHandleIcon('拖动调整 Agent 顺序');
+        dragHandle = createDragHandleIcon(nav('dragAgent'));
         row.appendChild(dragHandle);
       }
       inner.appendChild(avatar);
@@ -5671,14 +5690,14 @@
       row.appendChild(inner);
       if ((reorderCtx && reorderCtx.enabled) || host.updateAvailable) {
         const moreBtn = createSidebarMoreButton({
-          label: `${host.displayName || host.hostId} 更多操作`,
+          label: nav('moreActions', host.displayName || host.hostId),
           hasUpdate: Boolean(host.updateAvailable),
           onOpen: (btn) => {
             const menuItems = [];
             if (host.updateAvailable) {
               menuItems.push({
-                label: '查看升级',
-                meta: host.recommendedVersion ? `v${host.recommendedVersion}` : '有更新',
+                label: nav('viewUpdates'),
+                meta: host.recommendedVersion ? `v${host.recommendedVersion}` : nav('update'),
                 accent: true,
                 onSelect: () => {
                   const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
@@ -5692,14 +5711,14 @@
               const idx = reorderCtx.visibleIds.indexOf(host.hostId);
               if (menuItems.length > 0) menuItems.push({ divider: true });
               menuItems.push({
-                label: '上移',
+                label: nav('up'),
                 disabled: idx <= 0,
                 onSelect: () => {
                   if (idx > 0) reorderCtx.onCommit(host.hostId, reorderCtx.visibleIds[idx - 1], 'before');
                 },
               });
               menuItems.push({
-                label: '下移',
+                label: nav('down'),
                 disabled: idx < 0 || idx >= reorderCtx.visibleIds.length - 1,
                 onSelect: () => {
                   if (idx >= 0 && idx < reorderCtx.visibleIds.length - 1) {
@@ -5734,7 +5753,7 @@
     const machineGroupMap = new Map();
     for (const host of groupedHosts) {
       const mKey = normalizeMachineKey(host.machine);
-      const mLabel = String(host.machine || '').trim() || '未知宿主机';
+      const mLabel = String(host.machine || '').trim() || nav('unknownMachine');
       if (!machineGroupMap.has(mKey)) {
         const entry = { key: mKey, label: mLabel, hosts: [] };
         machineGroupMap.set(mKey, entry);
@@ -5765,69 +5784,49 @@
     const foldableMachineKeys = [];
     const visibleMachineKeys = orderedMachineGroups.map((g) => g.key);
 
-    const machinesSec = document.createElement('div');
-    machinesSec.className = `sidebar-section machines-section${state.machinesSectionCollapsed ? ' collapsed' : ''}`;
-    const machinesHead = document.createElement('div');
-    machinesHead.className = 'sidebar-section-header';
-    const machinesTitleWrap = document.createElement('button');
-    machinesTitleWrap.type = 'button';
-    machinesTitleWrap.className = 'sidebar-section-title-wrap';
-    machinesTitleWrap.setAttribute('aria-expanded', String(!state.machinesSectionCollapsed));
-    machinesTitleWrap.title = state.machinesSectionCollapsed ? '展开 Machines' : '收起 Machines';
-    const machinesChev = createActionSvg('chevron-right');
-    machinesChev.classList.add('sidebar-section-chev');
-    machinesChev.setAttribute('aria-hidden', 'true');
-    const machinesTitle = document.createElement('span');
-    machinesTitle.className = 'sidebar-section-title';
-    machinesTitle.textContent = 'Machines';
-    machinesTitleWrap.appendChild(createSidebarSectionIcon('server'));
-    machinesTitleWrap.appendChild(machinesTitle);
-    const sectionItemCount = showMachineHeaders ? orderedMachineGroups.length : groupedHosts.length;
-    if (sectionItemCount > 0) {
-      const machinesCount = document.createElement('span');
-      machinesCount.className = 'sidebar-section-count';
-      machinesCount.textContent = String(sectionItemCount);
-      machinesTitleWrap.appendChild(machinesCount);
-    }
-    machinesTitleWrap.appendChild(machinesChev);
-    machinesTitleWrap.dataset.sidebarDisclosure = 'machines';
-    machinesTitleWrap.addEventListener('click', () => {
-      state.machinesSectionCollapsed = !state.machinesSectionCollapsed;
-      renderSidebarDisclosure(machinesTitleWrap);
+    const { section: machinesSec } = createSidebarSection({
+      key: 'machines', className: 'machines-section', icon: createSidebarSectionIcon('server'),
+      collapsed: state.machinesSectionCollapsed, count: showMachineHeaders ? orderedMachineGroups.length : groupedHosts.length,
+      setCollapsed: (value) => { state.machinesSectionCollapsed = value; },
     });
-    machinesHead.appendChild(machinesTitleWrap);
-    machinesSec.appendChild(machinesHead);
 
     const machinesList = document.createElement('div');
     machinesList.className = 'machine-list';
+    // A native session can be mirrored in multiple workspaces. Mark only one visible destination.
+    let machineDestinationMarked = false;
+    const markMachineDestination = (row, isActive) => {
+      if (!isActive || favoriteSelected || machineDestinationMarked) return;
+      machineDestinationMarked = true;
+      row.classList.add('active');
+      row.setAttribute('aria-current', 'true');
+    };
 
     for (const mGroup of orderedMachineGroups) {
       if (showMachineHeaders) {
         foldableMachineKeys.push(mGroup.key);
       }
       if (state.machinesSectionCollapsed) continue;
-      const hasActiveMachine = isMachineViewActive && mGroup.hosts.some((h) => h.hostId === state.selectedHostId);
       const isMachineCollapsed = showMachineHeaders && state.collapsedMachines.has(mGroup.key);
       const container = showMachineHeaders ? document.createElement('div') : machinesList;
       if (showMachineHeaders) {
         const onlineInGroup = mGroup.hosts.filter((h) => h.online).length;
         const updatableHosts = mGroup.hosts.filter((h) => h && h.updateAvailable);
-        container.className = `machine-group${hasActiveMachine ? ' active' : ''}${isMachineCollapsed ? ' collapsed' : ''}`;
+        container.className = `machine-group${isMachineCollapsed ? ' collapsed' : ''}`;
         const mh = document.createElement('div');
         mh.className = 'machine-group-header';
 
         let machineDragHandle = null;
         if (orderedMachineGroups.length > 1) {
-          machineDragHandle = createDragHandleIcon('拖动调整宿主机顺序');
+          machineDragHandle = createDragHandleIcon(nav('dragMachine'));
           mh.appendChild(machineDragHandle);
         }
 
         const mToggle = document.createElement('button');
         mToggle.type = 'button';
         mToggle.className = 'machine-toggle';
-        const statusSummary = `${onlineInGroup}/${mGroup.hosts.length} 个 Agent 在线`;
-        const updSummary = updatableHosts.length > 0 ? ` · ${updatableHosts.length} 个可更新` : '';
-        mToggle.title = `宿主机：${mGroup.label}（${statusSummary}${updSummary}，点击${isMachineCollapsed ? '展开' : '收起'}）`;
+        const statusSummary = nav('hostOnline', onlineInGroup, mGroup.hosts.length);
+        const updSummary = updatableHosts.length > 0 ? nav('updates', updatableHosts.length) : '';
+        mToggle.title = [nav(isMachineCollapsed ? 'expand' : 'collapse', mGroup.label), statusSummary, updSummary].filter(Boolean).join(' · ');
         mToggle.setAttribute('aria-expanded', String(!isMachineCollapsed));
 
         const mChev = createActionSvg('chevron-right');
@@ -5850,10 +5849,10 @@
         mCount.className = 'machine-group-count';
         mCount.textContent = `${onlineInGroup}/${mGroup.hosts.length}`;
 
+        mToggle.appendChild(mChev);
         mToggle.appendChild(mIcon);
         mToggle.appendChild(mName);
         mToggle.appendChild(mCount);
-        mToggle.appendChild(mChev);
         mToggle.dataset.sidebarDisclosure = `machine:${mGroup.key}`;
         mToggle.addEventListener('click', () => {
           if (state.collapsedMachines.has(mGroup.key)) state.collapsedMachines.delete(mGroup.key);
@@ -5866,15 +5865,15 @@
         if (orderedMachineGroups.length > 1 || updatableHosts.length > 0) {
           const machineIdx = visibleMachineKeys.indexOf(mGroup.key);
           const moreBtn = createSidebarMoreButton({
-            label: `${mGroup.label} 更多操作${updatableHosts.length > 0 ? `（${updatableHosts.length} 个 Agent 可更新）` : ''}`,
+            label: [nav('moreActions', mGroup.label), updSummary].filter(Boolean).join(' · '),
             hasUpdate: updatableHosts.length > 0,
             onOpen: (btn) => {
               const menuItems = [];
               if (updatableHosts.length > 0) {
                 const target = updatableHosts.find((h) => h.online) || updatableHosts[0];
                 menuItems.push({
-                  label: updatableHosts.length > 1 ? `查看 ${updatableHosts.length} 个可更新 Agent` : '查看升级',
-                  meta: target && target.recommendedVersion ? `v${target.recommendedVersion}` : '有更新',
+                  label: nav(updatableHosts.length > 1 ? 'viewAgentUpdates' : 'viewUpdates', updatableHosts.length),
+                  meta: target && target.recommendedVersion ? `v${target.recommendedVersion}` : nav('update'),
                   accent: true,
                   onSelect: () => {
                     if (updatableHosts.length > 1 && state.collapsedMachines.has(mGroup.key)) {
@@ -5894,7 +5893,7 @@
               if (orderedMachineGroups.length > 1) {
                 if (menuItems.length > 0) menuItems.push({ divider: true });
                 menuItems.push({
-                  label: '上移',
+                  label: nav('up'),
                   disabled: machineIdx <= 0,
                   onSelect: () => {
                     if (machineIdx <= 0) return;
@@ -5910,7 +5909,7 @@
                   },
                 });
                 menuItems.push({
-                  label: '下移',
+                  label: nav('down'),
                   disabled: machineIdx < 0 || machineIdx >= visibleMachineKeys.length - 1,
                   onSelect: () => {
                     if (machineIdx < 0 || machineIdx >= visibleMachineKeys.length - 1) return;
@@ -6005,9 +6004,8 @@
 
       const isAgentCollapsed = state.collapsedAgents.has(host.hostId);
       if (!isAgentCollapsed) anyWorkspaceExpanded = true;
-      const isSelectedHost = isMachineViewActive && state.selectedHostId === host.hostId;
       const header = document.createElement('div');
-      header.className = `agent-header${isSelectedHost ? ' active' : ''}`;
+      header.className = 'agent-header';
 
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';
@@ -6016,7 +6014,7 @@
 
       let agentDragHandle = null;
       if (agentReorderCtx.enabled) {
-        agentDragHandle = createDragHandleIcon('拖动调整 Agent 顺序');
+        agentDragHandle = createDragHandleIcon(nav('dragAgent'));
         header.appendChild(agentDragHandle);
       }
 
@@ -6026,7 +6024,7 @@
       const badge = document.createElement('span');
       badge.className = `agent-status-badge ${host.online ? 'online' : 'offline'}`;
       const identity = hostTooltip(host);
-      badge.title = `${identity} · ${hostActivityLabel(host)}`;
+      badge.title = `${identity} · ${hostActivityLabel(host, nav)}`;
       avatar.appendChild(badge);
 
       const meta = document.createElement('span');
@@ -6039,23 +6037,21 @@
       if (host.online && Number(host.activeTurnsCount) > 0) {
         const activity = document.createElement('span');
         activity.className = 'agent-type-pill';
-        activity.textContent = hostActivityLabel(host);
+        activity.textContent = hostActivityLabel(host, nav);
         meta.appendChild(activity);
       }
 
       const adapterLabel = String(host.adapterType || 'dsh').toUpperCase();
       const machine = host.machine && !sameHostLabel(host.machine, host.hostId) ? ` · ${host.machine}` : '';
-      header.title = toggleBtn.title = `${identity}（${adapterLabel}${machine}）`;
+      header.title = toggleBtn.title = `${identity} (${adapterLabel}${machine})`;
       nameSpan.title = toggleBtn.title;
 
-      const chev = document.createElement('span');
-      chev.className = `tree-chevron${isAgentCollapsed ? ' collapsed' : ''}`;
-      chev.setAttribute('aria-hidden', 'true');
-      chev.textContent = '▾';
-
+      const chev = createActionSvg('chevron-right');
+      chev.classList.add('tree-chevron');
+      toggleBtn.dataset.sidebarDisclosure = `agent:${host.hostId}`;
+      toggleBtn.appendChild(chev);
       toggleBtn.appendChild(avatar);
       toggleBtn.appendChild(meta);
-      toggleBtn.appendChild(chev);
       toggleBtn.addEventListener('click', () => {
         const activeLoc = findActiveSessionLocation();
         const ownsActive = Boolean(activeLoc && activeLoc.hostId === host.hostId);
@@ -6070,13 +6066,13 @@
         }
         if (state.collapsedAgents.has(host.hostId)) state.collapsedAgents.delete(host.hostId);
         else state.collapsedAgents.add(host.hostId);
-        renderSessions();
+        renderSidebarDisclosure(toggleBtn);
       });
 
       const addHostBtn = document.createElement('button');
       addHostBtn.type = 'button';
       addHostBtn.className = 'tree-action-btn';
-      addHostBtn.title = `在 ${identity} 新建对话`;
+      addHostBtn.title = nav('newChatIn', identity);
       addHostBtn.setAttribute('aria-label', addHostBtn.title);
       addHostBtn.textContent = '+';
       addHostBtn.addEventListener('click', (e) => {
@@ -6090,14 +6086,14 @@
       header.appendChild(addHostBtn);
       if (host.updateAvailable || agentReorderCtx.enabled) {
         const moreBtn = createSidebarMoreButton({
-          label: `${fullHostName} 更多操作${host.updateAvailable ? '（有可用更新）' : ''}`,
+          label: [nav('moreActions', fullHostName), host.updateAvailable && nav('update')].filter(Boolean).join(' · '),
           hasUpdate: Boolean(host.updateAvailable),
           onOpen: (btn) => {
             const menuItems = [];
             if (host.updateAvailable) {
               menuItems.push({
-                label: '查看升级',
-                meta: host.recommendedVersion ? `v${host.recommendedVersion}` : '有更新',
+                label: nav('viewUpdates'),
+                meta: host.recommendedVersion ? `v${host.recommendedVersion}` : nav('update'),
                 accent: true,
                 onSelect: () => {
                   const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
@@ -6111,14 +6107,14 @@
               const idx = agentReorderCtx.visibleIds.indexOf(host.hostId);
               if (menuItems.length > 0) menuItems.push({ divider: true });
               menuItems.push({
-                label: '上移',
+                label: nav('up'),
                 disabled: idx <= 0,
                 onSelect: () => {
                   if (idx > 0) agentReorderCtx.onCommit(host.hostId, agentReorderCtx.visibleIds[idx - 1], 'before');
                 },
               });
               menuItems.push({
-                label: '下移',
+                label: nav('down'),
                 disabled: idx < 0 || idx >= agentReorderCtx.visibleIds.length - 1,
                 onSelect: () => {
                   if (idx >= 0 && idx < agentReorderCtx.visibleIds.length - 1) {
@@ -6168,7 +6164,7 @@
           for (const dup of (allWebByDshId.get(ds.sessionId) || [])) {
             matchedWebIds.add(dup.sessionId);
           }
-          const linkedTitle = linked && linked.title && linked.title !== '新对话' && linked.title !== '未命名'
+          const linkedTitle = linked && linked.title && (linked.titleCustom || (linked.title !== '新对话' && linked.title !== '未命名'))
             ? linked.title
             : '';
           const linkedTs = (linked && linked.updatedAt) || '';
@@ -6180,7 +6176,7 @@
             dshSessionId: ds.sessionId,
             title: (linked && linked.titleCustom && linkedTitle)
               ? linkedTitle
-              : ((ds.title && ds.title !== '未命名') ? ds.title : (linkedTitle || '未命名')),
+              : ((ds.title && ds.title !== '未命名') ? ds.title : (linkedTitle || ds.title || '')),
             updatedAt: mergedUpdatedAt,
             busy: Boolean(ds.busy),
             source: ds.source || '',
@@ -6208,7 +6204,7 @@
               kind: 'web',
               hubSessionId: s.sessionId,
               dshSessionId: s.dshSessionId || '',
-              title: s.title || '新对话',
+              title: s.title || '',
               updatedAt: s.updatedAt || s.createdAt || '',
             });
           }
@@ -6273,24 +6269,25 @@
           wsGroup.className = 'workspace-group';
 
           const wsHeader = document.createElement('div');
-          wsHeader.className = `workspace-header${hasActive ? ' active' : ''}`;
+          wsHeader.className = 'workspace-header';
 
           const wsToggle = document.createElement('button');
           wsToggle.type = 'button';
           wsToggle.className = 'workspace-toggle';
-          wsToggle.setAttribute('aria-expanded', String(!isWsCollapsed));
-          const wsChev = document.createElement('span');
-          wsChev.className = wsSessions.length > 0
-            ? `tree-chevron${isWsCollapsed ? ' collapsed' : ''}`
-            : 'tree-chevron tree-chevron-placeholder';
+          if (wsSessions.length) wsToggle.setAttribute('aria-expanded', String(!isWsCollapsed));
+          else wsToggle.disabled = true;
+          const wsChev = wsSessions.length ? createActionSvg('chevron-right') : document.createElement('span');
+          wsChev.classList.add('tree-chevron');
+          if (!wsSessions.length) wsChev.classList.add('tree-chevron-placeholder');
           wsChev.setAttribute('aria-hidden', 'true');
-          if (wsSessions.length > 0) wsChev.textContent = '▾';
+          wsToggle.dataset.sidebarDisclosure = `workspace:${wsKey}`;
+          wsToggle.appendChild(wsChev);
           const isUngrouped = ws.workspaceId === '__ungrouped__';
           const wsIcon = createWorkspaceIconSvg({
             isOpen: !isWsCollapsed,
             isUngrouped,
           });
-          const fullWsTitle = ws.title || '工作区';
+          const fullWsTitle = isUngrouped ? nav('ungrouped') : ws.title || nav('workspace');
           const wsTitle = document.createElement('span');
           wsTitle.className = 'workspace-title';
           wsTitle.textContent = fullWsTitle;
@@ -6313,24 +6310,19 @@
           wsToggle.appendChild(wsTitle);
           if (wsHighestStatus.state !== 'idle' && (isWsCollapsed || wsHighestStatus.state === 'attention')) {
             wsToggle.appendChild(createSessionStatusIndicator(wsHighestStatus, { compact: true }));
-          } else if (hasActive) {
-            const activeDot = document.createElement('span');
-            activeDot.className = 'workspace-active-dot';
-            activeDot.setAttribute('aria-hidden', 'true');
-            wsToggle.appendChild(activeDot);
           }
           wsToggle.appendChild(wsCount);
-          wsToggle.appendChild(wsChev);
           wsToggle.addEventListener('click', () => {
             if (wsSessions.length === 0) return;
             setWorkspaceExpanded(wsKey, isWsCollapsed);
-            renderSessions();
+            renderSidebarDisclosure(wsToggle);
           });
 
           const addWsBtn = document.createElement('button');
           addWsBtn.type = 'button';
           addWsBtn.className = 'tree-action-btn';
-          addWsBtn.title = `在「${ws.title}」新建对话`;
+          addWsBtn.title = nav('newChatIn', fullWsTitle);
+          addWsBtn.setAttribute('aria-label', addWsBtn.title);
           addWsBtn.textContent = '+';
           addWsBtn.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -6368,8 +6360,10 @@
               });
               const row = document.createElement('button');
               row.type = 'button';
-              row.className = `tree-session-row state-${itemStatus.state}${isActive ? ' active' : ''}`;
-              row.title = `${item.title || '未命名'} · ${itemStatus.label}`;
+              row.className = `tree-session-row state-${itemStatus.state}`;
+              markMachineDestination(row, isActive);
+              const rowTitle = item.title || nav(item.kind === 'web' ? 'newChat' : 'untitled');
+              row.title = `${rowTitle} · ${itemStatus.label}`;
               const t = document.createElement('span');
               t.className = 'tree-session-title';
               const iconSpan = document.createElement('span');
@@ -6413,7 +6407,7 @@
               }
               iconSpan.appendChild(svg);
               row.appendChild(iconSpan);
-              t.textContent = item.title;
+              t.textContent = rowTitle;
               row.appendChild(t);
               row.appendChild(createSidebarSessionMeta(itemStatus, formatRelativeTime(item.updatedAt)));
               row.addEventListener('click', () => {
@@ -6436,7 +6430,7 @@
               const actions = item.hubSessionId ? [createSessionRenameButton(item.hubSessionId, item.title)] : [];
               if (item.kind === 'web' && item.hubSessionId) actions.push(createSessionDeleteButton(item.hubSessionId, item.title));
               listEl.appendChild(createMachineSessionItem(row, itemStatus,
-                host.hostId, item.dshSessionId, item.hubSessionId, item.title, ...actions));
+                host.hostId, item.dshSessionId, item.hubSessionId, rowTitle, ...actions));
             }
             if (canToggleMore) {
               listEl.appendChild(createWorkspaceMoreButton(wsKey, hiddenCount, isListExpanded));
@@ -6459,22 +6453,22 @@
 
           if (syncedTree.length > 0) {
             const wsHeader = document.createElement('div');
-            wsHeader.className = `workspace-header${looseHasActive ? ' active' : ''}`;
+            wsHeader.className = 'workspace-header';
             const wsToggle = document.createElement('button');
             wsToggle.type = 'button';
             wsToggle.className = 'workspace-toggle';
             wsToggle.setAttribute('aria-expanded', String(isLooseExpanded));
-            const wsChev = document.createElement('span');
-            wsChev.className = `tree-chevron${isLooseExpanded ? '' : ' collapsed'}`;
-            wsChev.setAttribute('aria-hidden', 'true');
-            wsChev.textContent = '▾';
+            const wsChev = createActionSvg('chevron-right');
+            wsChev.classList.add('tree-chevron');
+            wsToggle.dataset.sidebarDisclosure = `workspace:${looseWsKey}`;
+            wsToggle.appendChild(wsChev);
             wsToggle.appendChild(createWorkspaceIconSvg({
               isOpen: isLooseExpanded,
               isUngrouped: true,
             }));
             const wsTitle = document.createElement('span');
             wsTitle.className = 'workspace-title';
-            wsTitle.textContent = '网页对话';
+            wsTitle.textContent = nav('webChats');
             wsTitle.title = wsTitle.textContent;
             const wsCount = document.createElement('span');
             wsCount.className = 'workspace-count';
@@ -6489,17 +6483,11 @@
             wsToggle.appendChild(wsTitle);
             if (looseHighestStatus.state !== 'idle' && (!isLooseExpanded || looseHighestStatus.state === 'attention')) {
               wsToggle.appendChild(createSessionStatusIndicator(looseHighestStatus, { compact: true }));
-            } else if (looseHasActive) {
-              const activeDot = document.createElement('span');
-              activeDot.className = 'workspace-active-dot';
-              activeDot.setAttribute('aria-hidden', 'true');
-              wsToggle.appendChild(activeDot);
             }
             wsToggle.appendChild(wsCount);
-            wsToggle.appendChild(wsChev);
             wsToggle.addEventListener('click', () => {
               setWorkspaceExpanded(looseWsKey, !isLooseExpanded);
-              renderSessions();
+              renderSidebarDisclosure(wsToggle);
             });
             wsHeader.appendChild(wsToggle);
             webGroup.appendChild(wsHeader);
@@ -6510,7 +6498,7 @@
             if (looseSessions.length === 0) {
               const empty = document.createElement('div');
               empty.className = 'tree-empty';
-              empty.textContent = host.online ? '暂无会话，点击 + 开始' : '节点离线，上线后自动同步工作区';
+              empty.textContent = nav(host.online ? 'noChats' : 'syncOffline');
               listEl.appendChild(empty);
             } else {
               const { visibleItems, hiddenCount, canToggleMore, isListExpanded } = sliceVisibleWorkspaceSessions(
@@ -6529,7 +6517,8 @@
                 });
                 const row = document.createElement('button');
                 row.type = 'button';
-                row.className = `tree-session-row state-${sStatus.state}${isActive ? ' active' : ''}`;
+                row.className = `tree-session-row state-${sStatus.state}`;
+                markMachineDestination(row, isActive);
                 const iconSpan = document.createElement('span');
                 iconSpan.className = `tree-session-icon state-${sStatus.state}${sStatus.state === 'active' ? ' busy' : ''}`;
                 const svgNs = 'http://www.w3.org/2000/svg';
@@ -6550,7 +6539,7 @@
                 row.appendChild(iconSpan);
                 const t = document.createElement('span');
                 t.className = 'tree-session-title';
-                const fullLooseTitle = s.title || '新对话';
+                const fullLooseTitle = s.title || nav('newChat');
                 t.textContent = fullLooseTitle;
                 row.title = `${fullLooseTitle} · ${sStatus.label}`;
                 row.appendChild(t);
@@ -6588,7 +6577,7 @@
       if (orderedMachineGroups.length === 0) {
         const emptyMachines = document.createElement('div');
         emptyMachines.className = 'tree-empty';
-        emptyMachines.textContent = '暂无在线宿主机';
+        emptyMachines.textContent = nav('noMachines');
         machinesList.appendChild(emptyMachines);
       } else {
         anyWorkspaceExpanded = true;
@@ -6610,7 +6599,7 @@
       offlineSection.className = 'offline-agents-section';
       const heading = document.createElement('div');
       heading.className = 'offline-agents-heading';
-      heading.textContent = `未连接 (${unlinkedOfflineHosts.length})`;
+      heading.textContent = nav('disconnected', unlinkedOfflineHosts.length);
       offlineSection.appendChild(heading);
 
       for (const host of unlinkedOfflineHosts) {
@@ -8034,6 +8023,8 @@
       add('line', { x1: 15, y1: 12, x2: 15.01, y2: 12 });
       add('line', { x1: 18, y1: 10, x2: 18.01, y2: 10 });
       add('path', { d: 'M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z' });
+    } else if (name === 'chat') {
+      add('path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' });
     } else if (name === 'users') {
       add('path', { d: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2' });
       add('circle', { cx: 9, cy: 7, r: 4 });
@@ -8052,6 +8043,12 @@
     const svg = createActionSvg(name, 15);
     svg.setAttribute('stroke-width', '1.9');
     svg.setAttribute('class', 'sidebar-section-icon');
+    return svg;
+  }
+
+  function createSidebarLeadingIcon(name) {
+    const svg = createActionSvg(name, 16);
+    svg.setAttribute('class', 'sidebar-leading-icon');
     return svg;
   }
 
@@ -14331,16 +14328,16 @@
     const hasActiveQuestion = Boolean(isActive && state.pendingQuestion);
     const bgAtt = sessionId ? state.sessionAttention.get(sessionId) : null;
     if (hasActiveApproval) {
-      return { state: 'attention', label: '待确认审批' };
+      return { state: 'attention', label: nav('approval') };
     }
     if (hasActiveQuestion) {
-      return { state: 'attention', label: '待回答问题' };
+      return { state: 'attention', label: nav('question') };
     }
     if (bgAtt) {
-      return { state: 'attention', label: bgAtt.label || '需要关注' };
+      return { state: 'attention', label: nav(['approval', 'question', 'error'].includes(bgAtt.kind) ? bgAtt.kind : 'attention') };
     }
     if (leadOffline) {
-      return { state: 'attention', label: leadOfflineLabel || '群主离线，需关注' };
+      return { state: 'attention', label: leadOfflineLabel || nav('leadOffline') };
     }
 
     // 2. Active (running / streaming)
@@ -14349,7 +14346,7 @@
     if (liveStream || isBusy || effectiveBusyCount > 0) {
       return {
         state: 'active',
-        label: effectiveBusyCount > 1 ? `运行中 (${effectiveBusyCount})` : '运行中',
+        label: effectiveBusyCount > 1 ? `${nav('running')} (${effectiveBusyCount})` : nav('running'),
         count: effectiveBusyCount > 1 ? effectiveBusyCount : 0,
       };
     }
@@ -14362,12 +14359,12 @@
       const readMs = getSessionReadMs(sessionId, dshSessionId);
       const hasNewerTimestamp = Number.isFinite(updMs) && state.sessionReadBaselineSeeded && (updMs > readMs + 1500);
       if (flaggedUnread || hasNewerTimestamp) {
-        return { state: 'unread', label: '有新消息' };
+        return { state: 'unread', label: nav('unread') };
       }
     }
 
     // 4. Idle
-    return { state: 'idle', label: '空闲' };
+    return { state: 'idle', label: nav('idle') };
   }
 
   function ensureRoomStream(targetSid, roomSession, turnId, hostId, participantId = '') {
@@ -14432,15 +14429,15 @@
     return false;
   }
 
-  function hostActivityLabel(host) {
-    if (!host.online) return '离线';
+  function hostActivityLabel(host, translate) {
+    if (!host.online) return translate ? translate('offline') : '离线';
     const active = Math.max(0, Math.floor(Number(host.activeTurnsCount) || 0));
-    if (!active) return '在线';
-    return `运行 ${active}`;
+    if (!active) return translate ? translate('online') : '在线';
+    return translate ? translate('runningCount', active) : `运行 ${active}`;
   }
 
   function pickHighestSessionStatus(statusList = []) {
-    let best = { state: 'idle', label: '空闲', count: 0 };
+    let best = { state: 'idle', label: nav('idle'), count: 0 };
     for (const st of statusList) {
       if (!st) continue;
       if ((SESSION_STATUS_PRIORITY[st.state] || 0) > (SESSION_STATUS_PRIORITY[best.state] || 0)) {
@@ -14451,7 +14448,7 @@
   }
 
   function createSessionStatusIndicator(status, { compact = false } = {}) {
-    const st = status || { state: 'idle', label: '空闲' };
+    const st = status || { state: 'idle', label: nav('idle') };
     const pill = document.createElement('span');
     pill.className = `session-status-badge state-${st.state}${compact ? ' compact' : ''}`;
     pill.title = st.label || '';
@@ -15278,9 +15275,10 @@
     } catch {}
   }
 
-  async function selectSession(sessionId, { expandTree = true } = {}) {
+  async function selectSession(sessionId, { expandTree = true, favoriteSource = '' } = {}) {
     if (!embedMode) {
       const view = currentFavorites();
+      view.selectedKey = favoriteSource;
       view.locatedSessionId = '';
       view.openIntent = null;
     }
@@ -16542,6 +16540,13 @@
   });
   window.addEventListener('online', () => { if (!embedMode && state.member) refreshSessionsStatus().catch(() => {}); });
 
+  renderSidebarChrome();
+  document.getElementById('sidebar-language-btn').addEventListener('click', () => {
+    const locale = window.SidebarI18n.getLanguage() === 'en' ? 'zh-CN' : 'en';
+    window.SidebarI18n.setLanguage(locale);
+    renderSidebarChrome();
+    renderSessions();
+  });
   els.menuBtn.addEventListener('click', () => toggleSidebar(!els.sidebar.classList.contains('open')));
   els.sidebarBackdrop.addEventListener('click', () => toggleSidebar(false));
   if (els.sidebarCloseBtn) {

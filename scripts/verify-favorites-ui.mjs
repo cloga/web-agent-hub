@@ -43,7 +43,12 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
         || ((!fixture.hideWest || entry.key !== west.key) && !fixture.deletedIds.has(entry.sessionId)))
         .map((entry) => fixture.awaitingBinding && entry.dshSessionId ? { ...entry, sessionId: '' } : entry)) });
     const restore = setSuperMasterTestHooks({
-      selectSession: async (id, opts) => { fixture.opened.push({ id, opts }); },
+      // Capture navigation without opening a realtime connection. Keep its origin
+      // so subsequent renders can distinguish a favorite from the original row.
+      selectSession: async (id, opts) => {
+        fixture.opened.push({ id, opts });
+        layoutFixture.currentFavorites().selectedKey = opts.favoriteSource;
+      },
       api: async (route, options) => {
         if (route === '/api/sessions' && !options) {
           if (fixture.delayList) {
@@ -180,7 +185,8 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
     })()`);
     await activate(`${westRow} .favorite-open`);
     await check(`favoritesProbe.opened.length === 1 && favoritesProbe.opened[0].id === 'synthetic-0'
-      && favoritesProbe.opened[0].opts.expandTree === false`, 'open original directly without requiring tree expansion');
+      && favoritesProbe.opened[0].opts.expandTree === false
+      && favoritesProbe.opened[0].opts.favoriteSource === JSON.stringify(['synthetic-0'])`, 'open original directly from this favorite without requiring tree expansion');
     await evaluate(`(async () => {
       const { state, refreshSessionsStatus, renderSessions } = layoutFixture;
       const game = state.gameRoom;
@@ -198,8 +204,8 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
       if (open.getAttribute('aria-current') !== 'true' || !open.title.includes('待确认审批')) {
         throw new Error('Opened native Favorite must show current and pending status before its next binding snapshot');
       }
-      if (document.querySelectorAll('.favorite-open[aria-current="true"]').length !== 1) {
-        throw new Error('Identical native session IDs on other hosts must not be current');
+      if (document.querySelectorAll('.session-list [aria-current="true"]').length !== 1) {
+        throw new Error('Neither the original tree row nor another host with the same native ID may also be current');
       }
       state.gameRoom = { ...game, active: true };
       renderSessions();
@@ -214,7 +220,7 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
     })()`);
     await evaluate(`document.querySelector('.sidebar').classList.add('open'); favoritesProbe.fail = true`);
     await activate(`${westRow} .favorite-star`);
-    await check(`document.querySelector('.favorite-notice[role="alert"]').textContent.includes('Synthetic write failure')
+    await check(`document.querySelector('.favorite-notice[role="alert"]').textContent === window.SidebarI18n.t('favoriteSaveError')
       && document.querySelector('${westRow} .favorite-star').getAttribute('aria-pressed') === 'true'`, 'write failure retains the saved state and is visible');
     await evaluate(`favoritesProbe.fail = false; document.querySelector('.session-list').scrollTop = 0`);
     await check(`Array.from(document.querySelectorAll('.favorite-source')).every((el) => {

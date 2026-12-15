@@ -1,0 +1,268 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { launchBrowser } from '../ux-probe/browser.mjs';
+import { renderLocalState, serveLocalSite } from '../ux-probe/local-site.mjs';
+
+const copy = {
+  'zh-CN': { heads: ['收藏', '机器', '群聊', '游戏房'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
+    times: ['刚刚', '7分钟', '3小时', '1天'], count: '5局' },
+  en: { heads: ['Favorites', 'Machines', 'Group Chat', 'Game Room'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
+    times: ['just now', '7m', '3h', '1d'], count: '5 live' },
+};
+const header = '.sidebar-section-header .sidebar-section-title-wrap';
+const current = '.session-list [aria-current="true"]';
+
+async function seed(page, touch) {
+  await page.evaluate(renderLocalState, 'idle');
+  await page.evaluate(() => {
+    const { state, currentFavorites, renderSessions } = window.uxFixture;
+    const now = Date.now();
+    const items = [0, 7, 180, 1440].map((minutes, i) => ({
+      sessionId: i ? `history-${i}` : 'chat', hostId: 'host-0', workspaceId: 'repo',
+      title: ['Chat', 'Build', 'Review', 'Archive'][i], updatedAt: new Date(now - minutes * 60_000).toISOString(),
+    }));
+    state.sessions = [...items, { sessionId: 'room', kind: 'room', title: 'Team', participants: [] }];
+    currentFavorites().snapshot = { memberId: state.member.memberId, revision: 1,
+      items: items.map((item, i) => ({ ...item, key: JSON.stringify([item.sessionId]), machine: 'Box', agent: 'DSH',
+        workspaceTitle: 'Demo', online: true, busy: i === 1 })) };
+    // Include a finished game: the capsule counts live games, not total games.
+    state.gameRoom.games = Array.from({ length: 6 }, (_, i) => ({ gameType: 'undercover', gameId: `g${i}`,
+      title: `Board ${i}`, phase: i === 5 ? 'finished' : 'active', round: 1 }));
+    renderSessions();
+  });
+  if (touch) {
+    await page.locator('#menu-btn').tap();
+    await page.waitForFunction(() => Math.abs(document.querySelector('.sidebar.open')?.getBoundingClientRect().x) < 1);
+  }
+}
+
+async function checkCopy(page, language) {
+  const expected = copy[language];
+  assert.equal(await page.locator('html').getAttribute('lang'), language);
+  assert.deepEqual(await page.locator(`${header} .sidebar-section-title`).allTextContents(), expected.heads);
+  assert.deepEqual(await page.locator('.game-entity-name').allTextContents(), expected.games);
+  assert.deepEqual(await page.locator('.favorite-open .tree-session-time').allTextContents(), expected.times);
+  assert.equal(await page.locator('.game-entity-count').first().textContent(), expected.count);
+  for (const selector of ['.game-entity-row .room-create-btn', '.favorite-more', '#sidebar-reorder-btn', '#sidebar-close-btn']) {
+    const label = await page.locator(selector).first().getAttribute('aria-label');
+    assert.ok(label && /\p{Script=Han}/u.test(label) === (language === 'zh-CN'), `${language}: ${selector} aria-label: ${label}`);
+  }
+  for (const selector of [header, '.game-entity-main', '.favorite-open']) {
+    const titles = await page.locator(selector).evaluateAll(nodes => nodes.map(n => n.title));
+    assert.ok(titles.length && titles.every(text => text && /\p{Script=Han}/u.test(text) === (language === 'zh-CN')),
+      `${language}: ${selector} titles: ${titles}`);
+  }
+  await checkSidebarLanguage(page, language);
+}
+
+async function checkSidebarLanguage(page, language) {
+  const leaks = await page.locator('#sidebar').evaluate((sidebar, language) => {
+    // Fixture-provided names are intentionally English; brand/product names may remain unchanged in Chinese.
+    const wrong = language === 'en' ? /\p{Script=Han}/u :
+      /\b(?:Favorites|Machines|Group Chat|Game Room|Who's the Spy|Werewolf|RPG Sandbox|just now|\d+[mhd]|\d+ live|expand|collapse|unread|offline|online|running|idle|lobby|settings|sign out|new game|spectate|rounds?|remove favorite|reorder|rename|delete)\b/i;
+    const found = [];
+    for (const el of [sidebar, ...sidebar.querySelectorAll('*')]) {
+      if (!el.getClientRects().length || getComputedStyle(el).visibility === 'hidden') continue;
+      const entries = [['title', el.getAttribute('title')], ['aria-label', el.getAttribute('aria-label')],
+        ...[...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => ['text', n.textContent.trim()])];
+      for (const [kind, value] of entries) {
+        if (el.id === 'sidebar-language-btn' && kind === 'text' && value === '中文') continue;
+        if (value && wrong.test(value)) found.push(`${el.id || el.getAttribute('class') || el.tagName}.${kind}: ${value}`);
+      }
+    }
+    return [...new Set(found)];
+  }, language);
+  assert.deepEqual(leaks, [], `${language}: unexpected language in the rendered sidebar, including accessible names and tooltips`);
+}
+
+const spread = values => Math.max(...values) - Math.min(...values);
+async function checkLayout(page) {
+  const heads = await page.locator(header).evaluateAll(nodes => nodes.map(node => {
+    const box = cls => node.querySelector(cls).getBoundingClientRect();
+    const c = box('.sidebar-section-chev'), i = box('.sidebar-section-icon'), t = box('.sidebar-section-title');
+    return { label: node.textContent, chevron: c.x, icon: i.x, title: t.x, chevronSize: c.width, iconSize: i.width,
+      font: getComputedStyle(node.querySelector('.sidebar-section-title')).fontSize,
+      weight: getComputedStyle(node.querySelector('.sidebar-section-title')).fontWeight };
+  }));
+  assert.equal(heads.length, 4);
+  assert.ok(heads.every(h => h.chevron < h.icon && h.icon < h.title && h.chevronSize === 14 && h.iconSize === 15 && h.font === '13px' && h.weight === '600')
+    && ['chevron', 'icon', 'title'].every(key => spread(heads.map(h => h[key])) <= 2),
+  `four headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
+  const xs = await page.locator('.favorite-open .tree-session-title, .game-entity-name, .machine-group-name, .room-list .tree-session-title')
+    .evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x })));
+  assert.ok(xs.length >= 9 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
+  const clips = await page.evaluate(() => {
+    const drawer = document.querySelector('.sidebar').getBoundingClientRect();
+    const problems = [];
+    if (document.documentElement.scrollWidth > innerWidth || drawer.left < -1 || drawer.right > innerWidth + 1) {
+      problems.push({ viewport: innerWidth, document: document.documentElement.scrollWidth, drawer: [drawer.left, drawer.right] });
+    }
+    for (const el of document.querySelectorAll('.session-list,.sidebar-section-header,.favorite-row,.game-entity-row,.sidebar-section-title,.game-entity-name,.game-entity-count,.tree-session-time,.machine-group-count')) {
+      const box = el.getBoundingClientRect();
+      if (box.width && (el.scrollWidth > el.clientWidth + 1 || box.left < drawer.left - 1 || box.right > drawer.right + 1)) problems.push(el.className);
+    }
+    return problems;
+  });
+  assert.deepEqual(clips, [], 'sidebar labels, counts and rows fit inside the drawer');
+  const chips = await page.locator('.machine-group-count,.game-entity-count').evaluateAll(nodes => nodes.map(n => {
+    const s = getComputedStyle(n); return [s.fontVariantNumeric, s.borderRadius, s.fontSize, s.backgroundColor];
+  }));
+  assert.ok(chips.length >= 2 && chips.every(c => c[0].includes('tabular-nums') && c[1] !== '0px' && c[1] === chips[0][1] && c[2] === chips[0][2]), `count capsules: ${JSON.stringify(chips)}`);
+}
+
+async function checkDisclosures(page, language) {
+  for (const [section, count] of [['favorites', 4], ['machines', 2], ['rooms', 1], ['games', 3]]) {
+    const button = page.locator(`[data-sidebar-disclosure="${section}"]`);
+    const badge = button.locator('.sidebar-section-count:visible');
+    assert.equal(await badge.count(), 0, `expanded ${section} needs no summary count`);
+    await button.focus(); await page.keyboard.press('Enter');
+    assert.equal(await button.getAttribute('aria-expanded'), 'false');
+    assert.equal(await badge.textContent(), String(count), `collapsed ${section} summarizes children`);
+    await checkSidebarLanguage(page, language);
+    await button.press('Enter');
+    assert.equal(await button.getAttribute('aria-expanded'), 'true');
+  }
+  const rows = page.locator('.game-entity-row');
+  assert.equal(await rows.nth(1).locator('button[aria-expanded]').count(), 0, 'game without matches has no false disclosure');
+  await rows.first().locator('.game-entity-chev').click();
+  assert.equal(await page.locator('.game-match-subitem').count(), 6);
+  await checkSidebarLanguage(page, language);
+  await rows.first().locator('.game-entity-chev').click();
+  assert.equal(await page.locator('.game-match-subitem:visible').count(), 0);
+}
+
+async function checkCurrent(page, selector) {
+  const selected = page.locator(current);
+  assert.equal(await selected.count(), 1, 'one current location, even when its favorite and source are both present');
+  assert.equal(await selected.evaluate((el, selector) => el.matches(selector), selector), true, `expected selection at ${selector}`);
+  const paint = await selected.evaluate(el => {
+    const ref = document.createElement('span');
+    ref.style.backgroundColor = 'color-mix(in srgb, var(--accent) 12%, transparent)';
+    ref.style.boxShadow = 'inset 2.5px 0 0 var(--accent)';
+    el.append(ref);
+    const matches = ['backgroundColor', 'boxShadow'].every(key => getComputedStyle(el)[key] === getComputedStyle(ref)[key]);
+    ref.remove(); return matches;
+  });
+  assert.ok(paint, 'current button paints the 12% accent fill and inset 2.5px indicator');
+}
+
+async function checkActions(page, touch) {
+  const paint = node => {
+    let opacity = 1;
+    for (let el = node; el; el = el.parentElement) { const s = getComputedStyle(el); opacity *= s.opacity; if (s.visibility === 'hidden' || s.display === 'none') return 0; }
+    return opacity;
+  };
+  for (const [rowSelector, open, selector] of [
+    ['.favorite-row', '.favorite-open', '.favorite-star'], ['.favorite-row', '.favorite-open', '.favorite-more'],
+    ['.game-entity-row', '.game-entity-main', '.room-create-btn'],
+  ]) {
+    const row = page.locator(rowSelector).first(), action = row.locator(selector);
+    if (touch) {
+      await action.scrollIntoViewIfNeeded();
+      const box = await action.boundingBox();
+      assert.ok(box.width >= 36 && box.height >= 36 && await action.evaluate(paint) > 0, `touch ${selector}: ${JSON.stringify(box)}`);
+      await action.tap({ trial: true }); // Real pointer actionability, not just a non-zero box.
+    } else {
+      await page.mouse.move(900, 200);
+      await page.evaluate(() => document.activeElement.blur());
+      await row.evaluate(async el => { await Promise.all(el.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {}))); });
+      assert.equal(await action.evaluate(paint), 0, `idle ${selector} must be quiet`);
+      const label = row.locator('.tree-session-title,.game-entity-name');
+      const idleWidth = (await label.boundingBox()).width;
+      await row.hover();
+      await row.evaluate(async el => { await Promise.all(el.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {}))); });
+      assert.ok(await action.evaluate(paint) > 0, `hover reveals ${selector}`);
+      assert.equal((await label.boundingBox()).width, idleWidth, `revealing ${selector} cannot consume label width`);
+      await page.mouse.move(900, 200);
+      await row.locator(open).focus();
+      await page.keyboard.press('Tab');
+      assert.ok(await row.evaluate(el => el.contains(document.activeElement)), `Tab reaches a ${rowSelector} action`);
+      await row.evaluate(async el => { await Promise.all(el.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {}))); });
+      assert.ok(await action.evaluate(paint) > 0, `focus-within reveals ${selector}`);
+    }
+  }
+}
+
+async function checkAliasNavigation(page, touch) {
+  const { session, messages } = await page.evaluate(() => ({
+    session: uxFixture.state.sessions.find(s => s.sessionId === 'chat'), messages: uxFixture.state.messages,
+  }));
+  // Only service replies are synthetic. Favorite-open, selectSession, rerender and drawer handlers are real.
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/sessions' && route.request().method() === 'POST') return route.fulfill({ json: { session } });
+    if (path === '/api/pubsub/negotiate') return route.fulfill({ json: { mode: 'polling' } });
+    if (path === '/api/sessions/chat/messages') return route.fulfill({ json: { messages, session } });
+    if (path === '/api/sessions/chat/queue') return route.fulfill({ json: { sessionId: 'chat', queuedTurns: [], queueVersion: 1 } });
+    return route.fallback();
+  });
+  await page.locator('.favorite-open').first().click();
+  await page.locator('.favorite-open[aria-current="true"]').waitFor({ state: 'attached' });
+  if (touch) {
+    await page.waitForFunction(() => !document.querySelector('.sidebar').classList.contains('open'));
+    await page.locator('#menu-btn').tap();
+  }
+  await checkCurrent(page, '.favorite-open');
+  await page.locator('.machines-section .tree-session-row').filter({ has: page.getByText('Chat', { exact: true }) }).click();
+  await checkCurrent(page, '.tree-session-row');
+}
+
+async function checkGameNavigation(page, touch) {
+  const games = await page.evaluate(() => uxFixture.state.gameRoom.games);
+  await page.route('**/api/games', route => route.fulfill({ json: { games } }));
+  const finalGame = { ...games.at(-1), seats: [], events: [], winner: 'civilian' };
+  await page.route(`**/api/games/${finalGame.gameId}?*`, route => route.fulfill({ json: { game: finalGame, ttsEnabled: false } }));
+  const showDrawer = async () => {
+    if (touch && !await page.locator('.sidebar.open').count()) await page.locator('#menu-btn').tap();
+  };
+  await showDrawer();
+  const row = page.locator('.game-entity-row').first();
+  if (!touch) await row.hover();
+  await row.locator('.room-create-btn').click();
+  await page.waitForFunction(() => uxFixture.state.gameRoom.gamesLoaded);
+  await showDrawer();
+  await checkCurrent(page, '.game-entity-main');
+  await row.locator('.game-entity-chev').click();
+  await page.locator('.game-match-subitem').filter({ hasText: finalGame.title }).click();
+  await page.locator('.game-match-subitem[aria-current="true"]').waitFor({ state: 'attached' });
+  await showDrawer();
+  await checkCurrent(page, '.game-match-subitem');
+}
+
+for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US', 'en'], [390, 844, true, 'zh-TW', 'zh-CN']]) {
+  test(`real browser: bilingual sidebar at ${width}×${height}: alignment, selection, actions and persisted language`, { timeout: 60000 }, async t => {
+    const site = await serveLocalSite(); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height }, hasTouch: touch, isMobile: touch, locale, reducedMotion: 'reduce' });
+    page.setDefaultTimeout(5000);
+    await page.goto(site.url); await seed(page, touch);
+    assert.equal(await page.evaluate(() => matchMedia('(hover: none)').matches), touch);
+    await checkLayout(page); await checkCopy(page, initial); await checkCurrent(page, '.tree-session-row');
+    const sm = await page.locator('.sm-entry-btn').evaluate(el => { const s = getComputedStyle(el); return [s.borderTopWidth,s.borderRightWidth,s.borderBottomWidth,s.borderLeftWidth,s.boxShadow]; });
+    assert.deepEqual(sm, ['0px','0px','0px','0px','none'], 'inactive Super Master has no permanent outline');
+    assert.equal(await page.locator('.favorite-row .session-status-dot').count(), 1, 'only busy Build, not idle history, shows a dot');
+    const dots = await page.locator('.favorite-row .session-status-dot,.machine-status-dot.online').evaluateAll(nodes => nodes.map(n => {
+      const s = getComputedStyle(n), r = n.getBoundingClientRect(); return [r.width, r.height, s.backgroundColor];
+    }));
+    assert.equal(dots.length, 3, 'two online machines and one busy favorite');
+    assert.ok(dots.every(([w,h,bg]) => w === 6 && h === 6 && bg !== 'rgba(0, 0, 0, 0)'), `6px solid active dots: ${JSON.stringify(dots)}`);
+    await checkActions(page, touch);
+    await checkDisclosures(page, initial);
+    const rooms = page.locator('[data-sidebar-disclosure="rooms"]');
+    await rooms.click();
+    assert.equal(await rooms.getAttribute('aria-expanded'), 'false');
+    const before = await page.locator('#messages').innerText();
+    await page.evaluate(() => { document.querySelector('#prompt-input').value = 'Keep my draft'; });
+    const next = initial === 'en' ? 'zh-CN' : 'en';
+    await page.locator('#sidebar-language-btn').click();
+    assert.equal(await rooms.getAttribute('aria-expanded'), 'false', 'language change preserves disclosure');
+    assert.equal(await page.locator('#messages').innerText(), before, 'language change preserves chat');
+    assert.equal(await page.locator('#prompt-input').inputValue(), 'Keep my draft');
+    await checkCopy(page, next); await checkCurrent(page, '.tree-session-row');
+    await rooms.click(); await checkLayout(page);
+    await page.reload(); await seed(page, touch); await checkCopy(page, next);
+    await checkAliasNavigation(page, touch);
+    await checkGameNavigation(page, touch);
+    assert.deepEqual(site.unexpected, []);
+  });
+}
