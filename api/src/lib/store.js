@@ -10,6 +10,7 @@ const githubOperations = require('./githubOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
+const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
 const {
   MESSAGE_TABLE_CHUNK_CHARS, MESSAGE_TABLE_MAX_CHUNKS,
@@ -652,16 +653,31 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
 
+function sweepMemoryPage(records, idField, afterId, limit) {
+  return records.filter((row) => row[idField] > afterId)
+    .sort((a, b) => a[idField] < b[idField] ? -1 : a[idField] > b[idField] ? 1 : 0)
+    .slice(0, limit);
+}
+
+async function* sweepTableRows(table, filter, afterId, limit, abortSignal) {
+  const iterator = table.listEntities({
+    queryOptions: { filter: `${filter} and RowKey gt '${escapeOdata(afterId)}'` },
+    abortSignal,
+  }).byPage({ maxPageSize: limit });
+  for await (const page of iterator) yield* page;
+}
+
 class MemoryStore {
   async claimRoomBatchSweep(nowMs, leaseUntil) {
     if (this.roomBatchSweepNotBefore > nowMs) return false;
     this.roomBatchSweepNotBefore = leaseUntil;
-    return true;
+    return { cursor: structuredClone(this.roomBatchSweepCursor ?? null) };
   }
 
-  async finishRoomBatchSweep(leaseUntil, nextAt) {
+  async finishRoomBatchSweep(leaseUntil, nextAt, cursor = null) {
     if (this.roomBatchSweepNotBefore !== leaseUntil) return false;
     this.roomBatchSweepNotBefore = nextAt;
+    this.roomBatchSweepCursor = structuredClone(cursor);
     return true;
   }
 
@@ -1028,9 +1044,11 @@ class MemoryStore {
     return this.sessions.get(sessionId) || null;
   }
 
-  async listSessionsForMember(memberId, includeAll = false) {
+  async listSessionsForMember(memberId, includeAll = false, { sweepAfterId, limit, abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     const all = Array.from(this.sessions.values());
     const filtered = includeAll ? all : all.filter((s) => s.memberId === memberId);
+    if (sweepAfterId !== undefined) return sweepMemoryPage(filtered, 'sessionId', sweepAfterId, limit);
     return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
@@ -1105,10 +1123,14 @@ class MemoryStore {
     return rec ? JSON.parse(JSON.stringify(rec)) : null;
   }
 
-  async listWorkOrders(roomId, limit = 50, { includeAll = false } = {}) {
+  async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     const rid = sanitizeId(roomId);
     const roomMap = this.workOrders.get(rid);
     if (!roomMap) return [];
+    if (sweepAfterId !== undefined) {
+      return structuredClone(sweepMemoryPage([...roomMap.values()], 'workOrderId', sweepAfterId, limit));
+    }
     return Array.from(roomMap.values())
       .map((r) => JSON.parse(JSON.stringify(r)))
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
@@ -1886,23 +1908,25 @@ class AzureStorageStore {
   async claimRoomBatchSweep(nowMs, leaseUntil) {
     const previous = await this._getRoomBatchSweepEntity();
     if (Date.parse(previous?.notBefore) > nowMs) return false;
-    const entity = { ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(leaseUntil).toISOString() };
+    const cursorJson = previous?.cursorJson ?? 'null';
+    const entity = { ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(leaseUntil).toISOString(), cursorJson };
+    const cursor = JSON.parse(cursorJson);
     try {
       if (previous) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: previous.etag });
       else await this.sessionsTable.createEntity(entity);
-      return true;
+      return { cursor };
     } catch (error) {
       if (error.statusCode === (previous ? 412 : 409)) return false;
       throw error;
     }
   }
 
-  async finishRoomBatchSweep(leaseUntil, nextAt) {
+  async finishRoomBatchSweep(leaseUntil, nextAt, cursor = null) {
     const previous = await this._getRoomBatchSweepEntity();
     if (Date.parse(previous?.notBefore) !== leaseUntil) return false;
     try {
       await this.sessionsTable.updateEntity({
-        ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(nextAt).toISOString(),
+        ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(nextAt).toISOString(), cursorJson: JSON.stringify(cursor),
       }, 'Replace', { etag: previous.etag });
       return true;
     } catch (error) {
@@ -2003,10 +2027,10 @@ class AzureStorageStore {
   constructor(connectionString, { blobPublicBaseUrl = '' } = {}) {
     const { TableClient } = require('@azure/data-tables');
     const { BlobServiceClient, StorageSharedKeyCredential } = require('@azure/storage-blob');
-    this.hostsTable = TableClient.fromConnectionString(connectionString, TABLES.HOSTS);
-    this.sessionsTable = TableClient.fromConnectionString(connectionString, TABLES.SESSIONS);
-    this.messagesTable = TableClient.fromConnectionString(connectionString, TABLES.MESSAGES);
-    this.authTable = TableClient.fromConnectionString(connectionString, TABLES.AUTH);
+    this.hostsTable = TableClient.fromConnectionString(connectionString, TABLES.HOSTS, roomSweepStorageOptions);
+    this.sessionsTable = TableClient.fromConnectionString(connectionString, TABLES.SESSIONS, roomSweepStorageOptions);
+    this.messagesTable = TableClient.fromConnectionString(connectionString, TABLES.MESSAGES, roomSweepStorageOptions);
+    this.authTable = TableClient.fromConnectionString(connectionString, TABLES.AUTH, roomSweepStorageOptions);
     this.blobContainer = BlobServiceClient.fromConnectionString(connectionString).getContainerClient(BLOB_CONTAINER);
     const { accountName, accountKey } = parseStorageConnectionString(connectionString);
     this.storageCredential = accountName && accountKey
@@ -2018,13 +2042,15 @@ class AzureStorageStore {
 
   async _ensureInit() {
     if (this._initialized) return;
+    const abortSignal = roomSweepSignal();
     await Promise.all([
       this.hostsTable.createTable().catch(() => {}),
       this.sessionsTable.createTable().catch(() => {}),
       this.messagesTable.createTable().catch(() => {}),
       this.authTable.createTable().catch(() => {}),
-      this.blobContainer.createIfNotExists().catch(() => {}),
+      this.blobContainer.createIfNotExists({ abortSignal }).catch(() => {}),
     ]);
+    abortSignal?.throwIfAborted();
     this._initialized = true;
   }
 
@@ -2208,6 +2234,7 @@ class AzureStorageStore {
       // Separate upload keys prevent a losing immutable insert from overwriting the winner's payload.
       entity.payloadBlobKey = `queue-outbox/${sanitizeId(sessionId)}/${sanitizeId(outboxId)}/${crypto.randomUUID()}.json`;
       await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).uploadData(Buffer.from(raw, 'utf8'), {
+        abortSignal: roomSweepSignal(),
         blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
       });
     }
@@ -2217,7 +2244,9 @@ class AzureStorageStore {
     } catch (error) {
       // A transport failure may be an accepted insert; retain its blob until recovery can inspect the row.
       if (error.statusCode !== 409) throw error;
-      if (entity.payloadBlobKey) await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+      if (entity.payloadBlobKey) {
+        await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists({ abortSignal: roomSweepSignal() });
+      }
       return this.getQueueOutbox(sessionId, outboxId);
     }
   }
@@ -2233,7 +2262,7 @@ class AzureStorageStore {
     }
     const packed = unpackMessagePayloadFromTable(entity);
     const raw = packed.mode === 'blob'
-      ? (await this.blobContainer.getBlockBlobClient(packed.blobKey).downloadToBuffer()).toString('utf8')
+      ? (await this._downloadJsonBlob(packed.blobKey)).toString('utf8')
       : packed.json;
     return JSON.parse(raw);
   }
@@ -2262,7 +2291,9 @@ class AzureStorageStore {
       throw error;
     }
     // Delete Blob first: an interrupted delete remains discoverable through its Table row.
-    if (entity.payloadBlobKey) await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+    if (entity.payloadBlobKey) {
+      await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists({ abortSignal: roomSweepSignal() });
+    }
     try {
       await this.messagesTable.deleteEntity(pk, rk);
     } catch (error) {
@@ -2297,7 +2328,7 @@ class AzureStorageStore {
     const packed = unpackMessagePayloadFromTable(entity);
     let json = packed.json;
     if (packed.mode === 'blob' && packed.blobKey) {
-      json = (await this.blobContainer.getBlockBlobClient(packed.blobKey).downloadToBuffer()).toString('utf8');
+      json = (await this._downloadJsonBlob(packed.blobKey)).toString('utf8');
     }
     if (!json) return null;
     const record = JSON.parse(json);
@@ -2350,6 +2381,7 @@ class AzureStorageStore {
       const blockBlob = this.blobContainer.getBlockBlobClient(blobKey);
       const buf = Buffer.from(rawJson, 'utf8');
       await blockBlob.uploadData(buf, {
+        abortSignal: roomSweepSignal(),
         blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
       });
       entity.payloadBlobKey = blobKey;
@@ -2393,13 +2425,15 @@ class AzureStorageStore {
         }
         if (readOk && current && pendingLeaseCompare(current, fence) === 0) {
           if (entity.payloadBlobKey && current.payloadBlobKey !== entity.payloadBlobKey) {
-            await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists().catch(() => {});
+            await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey)
+              .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
           }
           if (current.ackedAt) return null;
           return (await this._readPendingTurnEntity(current)) || record;
         }
         if (readOk && entity.payloadBlobKey && current?.payloadBlobKey !== entity.payloadBlobKey) {
-          await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists().catch(() => {});
+          await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey)
+            .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
         }
         throw error;
       }
@@ -2413,7 +2447,8 @@ class AzureStorageStore {
       if (readErr.statusCode === 404) latestReadOk = true;
     }
     if (entity.payloadBlobKey && latestReadOk && latestEntity?.payloadBlobKey !== entity.payloadBlobKey) {
-      await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists().catch(() => {});
+      await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey)
+        .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
     }
     if (matchedLease) {
       if (!latestEntity || latestEntity.ackedAt || pendingLeaseCompare(latestEntity, fence) !== 0) return null;
@@ -2444,7 +2479,7 @@ class AzureStorageStore {
         const unpacked = unpackMessagePayloadFromTable(entity);
         let raw = unpacked.json;
         if (unpacked.mode === 'blob' && unpacked.blobKey) {
-          raw = (await this.blobContainer.getBlockBlobClient(unpacked.blobKey).downloadToBuffer()).toString('utf8');
+          raw = (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8');
         }
         if (!raw) continue;
         const parsed = JSON.parse(raw);
@@ -2508,7 +2543,8 @@ class AzureStorageStore {
         try {
           await this.messagesTable.updateEntity(tombstone, 'Replace', { etag: existing.etag });
           if (existing.payloadBlobKey) {
-            await this.blobContainer.getBlockBlobClient(existing.payloadBlobKey).deleteIfExists().catch(() => {});
+            await this.blobContainer.getBlockBlobClient(existing.payloadBlobKey)
+              .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
           }
           return true;
         } catch (error) {
@@ -2686,20 +2722,24 @@ class AzureStorageStore {
     }
   }
 
-  async listSessionsForMember(memberId, includeAll = false) {
+  async listSessionsForMember(memberId, includeAll = false, { sweepAfterId, limit, abortSignal } = {}) {
     await this._ensureInit();
     const filter = includeAll
       ? "PartitionKey eq 'session'"
       : `PartitionKey eq 'session' and memberId eq '${escapeOdata(memberId)}'`;
     const out = [];
-    for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter } })) {
+    const paged = sweepAfterId !== undefined;
+    const rows = paged ? sweepTableRows(this.sessionsTable, filter, sweepAfterId, limit, abortSignal)
+      : this.sessionsTable.listEntities({ queryOptions: { filter }, abortSignal });
+    for await (const entity of rows) {
       try {
         out.push(JSON.parse(unpackMessagePayloadFromTable(entity).json));
       } catch {
         // skip
       }
+      if (paged && out.length === limit) break;
     }
-    return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return paged ? out : out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false } = {}) {
@@ -2782,12 +2822,19 @@ class AzureStorageStore {
     return true;
   }
 
+  _downloadJsonBlob(blobKey) {
+    const abortSignal = roomSweepSignal();
+    abortSignal?.throwIfAborted();
+    return this.blobContainer.getBlockBlobClient(blobKey).downloadToBuffer(0, undefined, { abortSignal });
+  }
+
   async _packWorkOrderPayload(record) {
     const raw = JSON.stringify(record);
     const packed = packMessagePayloadForTable(raw);
     if (packed.mode !== 'blob') return packed.fields;
     const blobKey = `work-orders/${record.roomId}/${record.workOrderId}/${crypto.randomBytes(16).toString('hex')}.json`;
     await this.blobContainer.getBlockBlobClient(blobKey).uploadData(Buffer.from(raw, 'utf8'), {
+      abortSignal: roomSweepSignal(),
       blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
     });
     return { ...packed.fields, payloadBlobKey: blobKey };
@@ -2796,7 +2843,7 @@ class AzureStorageStore {
   async _readWorkOrderPayload(entity) {
     const unpacked = unpackMessagePayloadFromTable(entity);
     const raw = unpacked.mode === 'blob'
-      ? (await this.blobContainer.getBlockBlobClient(unpacked.blobKey).downloadToBuffer()).toString('utf8')
+      ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
       : unpacked.json;
     return JSON.parse(raw);
   }
@@ -2842,13 +2889,25 @@ class AzureStorageStore {
     }
   }
 
-  async listWorkOrders(roomId, limit = 50, { includeAll = false } = {}) {
+  async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal } = {}) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const out = [];
-    for await (const entity of this.sessionsTable.listEntities({
-      queryOptions: { filter: `PartitionKey eq 'wo_${escapeOdata(rid)}'` },
-    })) {
+    const filter = `PartitionKey eq 'wo_${escapeOdata(rid)}'`;
+    const paged = sweepAfterId !== undefined;
+    if (paged) {
+      const page = [];
+      for await (const entity of sweepTableRows(this.sessionsTable, filter, sweepAfterId, limit, abortSignal)) {
+        page.push(entity);
+        if (page.length === limit) break;
+      }
+      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity)));
+      return loaded.map((result) => {
+        if (result.status === 'rejected') throw result.reason;
+        return result.value;
+      });
+    }
+    for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter }, abortSignal })) {
       out.push(await this._readWorkOrderPayload(entity));
     }
     return out
@@ -3382,7 +3441,7 @@ class AzureStorageStore {
       } catch (err) {
         if (err && (err.statusCode === 412 || /PreconditionFailed|UpdateConditionNotSatisfied/i.test(String(err.message || '')))) {
           if (payloadFields.payloadBlobKey) {
-            await this.blobContainer.getBlockBlobClient(payloadFields.payloadBlobKey).deleteIfExists();
+            await this.blobContainer.getBlockBlobClient(payloadFields.payloadBlobKey).deleteIfExists({ abortSignal: roomSweepSignal() });
           }
           continue;
         }
@@ -3483,6 +3542,7 @@ class AzureStorageStore {
       const buf = Buffer.from(serialized, 'utf8');
       const client = this.blobContainer.getBlockBlobClient(blobKey);
       await client.uploadData(buf, {
+        abortSignal: roomSweepSignal(),
         blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
       });
       entity.payloadBlobKey = blobKey;
@@ -3501,7 +3561,7 @@ class AzureStorageStore {
         const winner = await this.messagesTable.getEntity(entity.partitionKey, rowKey);
         if (winner.seq !== seq) {
           if (entity.payloadBlobKey && entity.payloadBlobKey !== winner.payloadBlobKey) {
-            await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+            await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists({ abortSignal: roomSweepSignal() });
           }
           return this._decodeInsertedMessage(winner);
         }
@@ -3541,8 +3601,7 @@ class AzureStorageStore {
       try {
         const unpacked = unpackMessagePayloadFromTable(entity);
         if (unpacked.mode === 'blob' && unpacked.blobKey) {
-          const client = this.blobContainer.getBlockBlobClient(unpacked.blobKey);
-          const buf = await client.downloadToBuffer();
+          const buf = await this._downloadJsonBlob(unpacked.blobKey);
           return JSON.parse(buf.toString('utf8'));
         }
 
@@ -3571,7 +3630,7 @@ class AzureStorageStore {
   async _decodeInsertedMessage(entity) {
     const payload = unpackMessagePayloadFromTable(entity);
     if (payload.mode === 'blob' && payload.blobKey) {
-      const buffer = await this.blobContainer.getBlockBlobClient(payload.blobKey).downloadToBuffer();
+      const buffer = await this._downloadJsonBlob(payload.blobKey);
       return JSON.parse(buffer.toString('utf8'));
     }
     if (!payload.json) throw new Error('Stored insert-only message payload is missing.');
@@ -3597,8 +3656,7 @@ class AzureStorageStore {
       try {
         const unpacked = unpackMessagePayloadFromTable(entity);
         if (unpacked.mode === 'blob' && unpacked.blobKey) {
-          const client = this.blobContainer.getBlockBlobClient(unpacked.blobKey);
-          const buf = await client.downloadToBuffer();
+          const buf = await this._downloadJsonBlob(unpacked.blobKey);
           out.push(JSON.parse(buf.toString('utf8')));
         } else if (unpacked.json) {
           out.push(JSON.parse(unpacked.json));
@@ -3677,7 +3735,7 @@ class AzureStorageStore {
       const entity = await this.messagesTable.getEntity(sanitizeId(sessionId), row.rowKey);
       const payload = unpackMessagePayloadFromTable(entity);
       const raw = payload.mode === 'blob'
-        ? (await this.blobContainer.getBlockBlobClient(payload.blobKey).downloadToBuffer()).toString('utf8') : payload.json;
+        ? (await this._downloadJsonBlob(payload.blobKey)).toString('utf8') : payload.json;
       return JSON.parse(raw);
     }));
     return messagePage(messages, session.messageCount, hasMore);

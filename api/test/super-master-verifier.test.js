@@ -2288,45 +2288,137 @@ test('HTTP heartbeats alone flush due batches and recover a lost follow-up turn'
     envelope.type === 'turn.start' && envelope.turnId.startsWith('t_followup_batch_')).length, 2);
 });
 
-test('a slow sweep does not block HTTP heartbeats or overlap with the next sweep', async (t) => {
+test('heartbeats deduct pre-sweep IO from the scan budget and skip below 500ms', async (t) => {
   const f = await fixture(t);
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: start });
   t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
   t.mock.method(sessionQueue, 'recoverHostQueues', async () => {});
-  const warning = t.mock.method(console, 'error', () => {}).mock;
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  const finished = Promise.withResolvers();
-  const list = f.store.listWorkOrders.bind(f.store);
-  const scans = t.mock.method(f.store, 'listWorkOrders', async (...args) => {
-    entered.resolve();
-    await release.promise;
-    return list(...args);
-  }).mock;
-  const finish = f.store.finishRoomBatchSweep.bind(f.store);
-  t.mock.method(f.store, 'finishRoomBatchSweep', async (...args) => {
-    const result = await finish(...args);
-    finished.resolve();
-    return result;
+  const sweep = t.mock.method(sessions, 'runRoomBatchSweepTick', async () => {}).mock;
+  const pending = t.mock.method(f.store, 'listPendingTurns', async () => [{ turnId: 'pending' }]).mock;
+  let preSweepMs = 0;
+  const getNode = f.store.getAgentNode.bind(f.store);
+  t.mock.method(f.store, 'getAgentNode', async (...args) => {
+    t.mock.timers.setTime(Date.now() + 100);
+    return getNode(...args);
   });
-  const heartbeat = (hostId) => handleHostHeartbeat(request({
-    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId },
-  }));
-  const first = heartbeat('worker');
-  await entered.promise;
-  assert.equal((await heartbeat('reviewer')).status, 200);
-  t.mock.timers.tick(8_000);
-  assert.equal((await first).status, 200);
-  assert.match(warning.calls[0].arguments.join(' '), /room batch sweep timed out/);
-  t.mock.timers.tick(60_000);
-  assert.equal((await heartbeat('reviewer')).status, 200);
-  assert.equal(scans.callCount(), 1);
+  const upsert = f.store.upsertHost.bind(f.store);
+  t.mock.method(f.store, 'upsertHost', async (...args) => {
+    t.mock.timers.setTime(Date.now() + preSweepMs - 100);
+    return upsert(...args);
+  });
+  const heartbeat = async (prelude) => {
+    preSweepMs = prelude;
+    const enteredAt = Date.now();
+    const response = await handleHostHeartbeat(request({
+      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+    }));
+    assert.equal(response.status, 200);
+    assert.equal(response.jsonBody.pendingTurnCount, 1);
+    return enteredAt;
+  };
+  const quick = await heartbeat(100);
+  const slow = await heartbeat(2_500);
+  const edge = await heartbeat(5_500);
+  await heartbeat(5_501);
+  assert.deepEqual(sweep.calls.map(({ arguments: [, nowMs, options] }) => [nowMs, options?.deadlineAtMs]), [
+    [quick + 100, quick + 100 + 4_500],
+    [slow + 2_500, slow + 6_000],
+    [edge + 5_500, edge + 6_000],
+  ]);
+  assert.equal(pending.callCount(), 4);
+});
 
-  release.resolve();
-  await finished.promise;
-  await new Promise(setImmediate);
-  assert.equal((await heartbeat('reviewer')).status, 200);
-  assert.equal(scans.callCount(), 2);
+test('a slow SWA sweep cancels its read and a cold heartbeat resumes and flushes follow-ups', async (t) => {
+  const f = await fixture(t);
+  const nowMs = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: nowMs });
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
+  t.mock.method(sessionQueue, 'recoverHostQueues', async () => {});
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({
+    patch: { taskType: 'review', verificationStatus: '', configSnapshot: { ...order.configSnapshot, executionMode: 'readonly' } },
+  }));
+  await registerWorkOrderFollowup(f.store, roomId, workOrderId, {
+    precondition: { kind: 'terminal' }, wakeOnTerminal: true, ownerMemberId: 'owner',
+    nextGoal: 'Read the readonly review.', nowMs,
+  });
+  for (const sessionId of ['aaa_completed', 'bbb_slow', 'zzz_final']) {
+    await f.store.createSession({ sessionId, kind: 'room', memberId: 'owner', leadHostId: 'worker' });
+  }
+  await f.store.updateSession('zzz_final', { activeHopChain: {
+    rootTurnId: 'batch_root', phase: 'worker_batch', activeTurns: {},
+    activeBatch: {
+      kind: 'all_discussion', summaryTriggered: false, tasks: {},
+      deadlineAt: new Date(nowMs + FOLLOWUP_BATCH_WINDOW_MS).toISOString(),
+    },
+  } });
+  const early = await f.store.createWorkOrder('aaa_completed', delivery({
+    dispatchedBySuperMasterSessionId: roomId, ownerKind: 'super_master', taskType: 'review',
+    configSnapshot: { projectRepo: { repo: 'example/project' }, executionMode: 'readonly' },
+  }));
+  assert.equal((await registerWorkOrderFollowup(f.store, early.roomId, early.workOrderId, {
+    precondition: { kind: 'terminal' }, wakeOnTerminal: true, ownerMemberId: 'owner',
+    nextGoal: 'Read the other review.', nowMs,
+  })).ok, true);
+  t.mock.timers.setTime(nowMs + FOLLOWUP_BATCH_WINDOW_MS);
+  const entered = Promise.withResolvers();
+  const visited = [];
+  let activeReads = 0;
+  const list = f.store.listWorkOrders.bind(f.store);
+  t.mock.method(f.store, 'listWorkOrders', async (id, limit, options) => {
+    visited.push(id);
+    if (id !== 'bbb_slow') return list(id, limit, options);
+    activeReads += 1;
+    entered.resolve();
+    try {
+      await new Promise((_, reject) => {
+        const signal = options?.abortSignal;
+        if (signal?.aborted) reject(signal.reason);
+        else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    } finally { activeReads -= 1; }
+  });
+  const heartbeat = () => handleHostHeartbeat(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'sm-host' },
+    body: { models: ['gemini-4-neon', 'gpt-6.3-astra'], modelsSource: 'live' },
+  }));
+  const first = heartbeat();
+  await entered.promise;
+  t.mock.timers.tick(4_500);
+  const response = await Promise.race([first, new Promise((resolve) => setImmediate(resolve))]);
+  assert.equal(response?.status, 200, 'the HTTP response must not wait on an uncancellable scan');
+  assert.deepEqual(visited, ['aaa_completed', 'bbb_slow']);
+  assert.equal(activeReads, 0, 'the old SDK scan must be settled, not simply unawaited');
+  assert.equal((await f.store.getSession('zzz_final')).activeHopChain.phase, 'worker_batch');
+
+  // Carry only persisted records to the new instance, dropping any per-instance throttles and mocks.
+  const cold = Object.assign(new storeModule.MemoryStore(), structuredClone(Object.fromEntries(
+    Object.entries(f.store).filter(([, value]) => typeof value !== 'function'),
+  )));
+  storeModule.resetStoreForTest(cold);
+  const resumed = t.mock.method(cold, 'listWorkOrders').mock;
+  const sweepRooms = () => resumed.calls.filter(({ arguments: [, , options] }) => options?.sweepAfterId !== undefined)
+    .map(({ arguments: [id] }) => id);
+  const resumedHeartbeat = await heartbeat();
+  assert.equal(resumedHeartbeat.status, 200);
+  assert.equal(resumedHeartbeat.jsonBody.pendingTurnCount, 1);
+  assert.deepEqual(sweepRooms(), ['bbb_slow', roomId, 'zzz_final']);
+  assert.equal((await cold.getSession('zzz_final')).activeHopChain.phase, 'done');
+  const initial = (await cold.getWorkOrder(roomId, workOrderId)).followupHook;
+  assert.equal(initial.status, 'enqueued');
+  assert.equal((await cold.getWorkOrder(early.roomId, early.workOrderId)).followupHook.wakeTurnId, initial.wakeTurnId,
+    'Due same-scope hooks on either side of the checkpoint must flush together');
+  assert.ok(await cold.getPendingTurn('sm-host', initial.wakeTurnId));
+  await cold.ackPendingTurn('sm-host', initial.wakeTurnId);
+
+  t.mock.timers.tick(FOLLOWUP_BATCH_WINDOW_MS + FOLLOWUP_REDELIVERY_COOLDOWN_MS);
+  assert.equal((await heartbeat()).status, 200);
+  assert.equal(sweepRooms()[3], 'aaa_completed', 'completed sweep resets the checkpoint');
+  const recovered = (await cold.getWorkOrder(roomId, workOrderId)).followupHook;
+  assert.equal(recovered.wakeAttempts, 2);
+  assert.notEqual(recovered.wakeTurnId, initial.wakeTurnId);
+  assert.ok(await cold.getPendingTurn('sm-host', recovered.wakeTurnId));
 });
 
 test('reconciliation does not redispatch verification for a previously completed readonly review', async (t) => {

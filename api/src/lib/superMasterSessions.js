@@ -10,12 +10,16 @@ const {
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
+const { roomSweepSignal } = require('./roomSweepDeadline');
 
 async function withSuperMasterLease(store, sessionId, action, { waitMs = 0 } = {}) {
   const token = crypto.randomBytes(12).toString('hex');
-  const deadline = Date.now() + waitMs;
+  const signal = roomSweepSignal();
+  // A bounded sweep can retry a busy runner on its next pass.
+  const deadline = Date.now() + (signal ? 0 : waitMs);
   let claim;
   do {
+    signal?.throwIfAborted();
     claim = await store.mutateSession(sessionId, (latest) => {
       if (latest.superMasterLease?.expiresAt > Date.now()) return { abort: true };
       return { patch: { superMasterLease: { token, expiresAt: Date.now() + 120000 } }, result: true };

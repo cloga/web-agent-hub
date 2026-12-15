@@ -637,6 +637,7 @@ async function detectAndRedeliverMissedFollowups({
 }
 
 module.exports = {
+  batchScopeKeyOf,
   FOLLOWUP_BATCH_WINDOW_MS,
   FOLLOWUP_REDELIVERY_COOLDOWN_MS,
   AUTO_WAKE_LOW_RISK_MODEL,

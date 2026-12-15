@@ -2,7 +2,9 @@
 
 const crypto = require('node:crypto');
 const { redact } = require('./anomalyInbox');
-const { reconcileMissedHandoffs } = require('./missedHandoffs');
+const { beginHandoffPage, finishHandoffPage, reconcileMissedHandoff } = require('./missedHandoffs');
+const { withRoomSweepDeadline } = require('./roomSweepDeadline');
+const { batchScopeKeyOf } = require('./workOrderFollowupBatch');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadMembers } = require('./auth');
 const {
@@ -37,6 +39,9 @@ const WORK_ORDER_RECONCILE_BACKOFF_BASE_MS = 30 * 1000;
 const WORK_ORDER_RECONCILE_MAX_BACKOFF_MS = 15 * 60 * 1000;
 const ROOM_SWEEP_INTERVAL_MS = 60 * 1000;
 const ROOM_SWEEP_LEASE_MS = 2 * ROOM_SWEEP_INTERVAL_MS;
+const ROOM_SWEEP_CHECKPOINT_MS = 1_000;
+const ROOM_SWEEP_PAGE_SIZE = 16;
+const ROOM_SWEEP_MAX_FOLLOWUPS = 16;
 const workOrderReconcileFailureState = new WeakMap();
 const roomSweepState = new WeakMap();
 
@@ -694,11 +699,25 @@ function createRoomBatchReconciler({
     return updated;
   }
 
-  async function reconcileAllExpiredRoomBatches(store = getStore(), nowMs = Date.now()) {
-    if (!store || typeof store.listSessionsForMember !== 'function') return { swept: 0, triggered: 0 };
-    const allSessions = await store.listSessionsForMember('', true);
+  async function reconcileAllExpiredRoomBatches(store = getStore(), nowMs = Date.now(), {
+    deadlineAtMs = Infinity, cursor = null,
+  } = {}) {
+    return withRoomSweepDeadline(deadlineAtMs, (abortSignal) => reconcileRooms(store, nowMs, cursor, deadlineAtMs, abortSignal));
+  }
+
+  async function reconcileRooms(store, nowMs, cursor, deadlineAtMs, abortSignal) {
+    const checkpoint = { roomId: '', stage: 'rooms', afterOrderId: '', followups: [], ...cursor };
+    const stopped = () => abortSignal?.aborted || Date.now() >= deadlineAtMs;
+    const checkDeadline = () => {
+      abortSignal?.throwIfAborted();
+      if (stopped()) throw new DOMException('Room sweep deadline reached', 'TimeoutError');
+    };
+    const loadMaps = async () => {
+      if (!hostMap) ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
+      checkDeadline();
+    };
     const timeoutMs = resolveBatchTimeoutMs();
-    const expired = allSessions.filter((s) => {
+    const batchExpired = (s) => {
       if (!s || s.kind !== 'room') return false;
       const c = s.activeHopChain;
       if (!c || c.stopped || !c.activeBatch) return false;
@@ -709,176 +728,234 @@ function createRoomBatchReconciler({
       }
       const dMs = c.activeBatch.deadlineAt ? Date.parse(c.activeBatch.deadlineAt) : NaN;
       return Number.isFinite(dMs) && nowMs >= dMs;
-    });
-    const rooms = allSessions.filter((s) => s && (s.kind === 'room'
-      || (s.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(s.sessionRole))));
+    };
     let hostMap = null;
     let nodeMap = null;
+    let swept = 0;
+    let triggered = 0;
     let workOrdersReconciled = 0;
-    const activeFollowupOrders = [];
     let workOrdersSkipped = 0;
     const workOrderErrors = [];
-    if (typeof store.listWorkOrders === 'function') {
-      const failureMap = getWorkOrderFailureMap(store);
-      for (const room of rooms) {
-        let wos;
+    const failureMap = getWorkOrderFailureMap(store);
+    async function reconcileOrder(room, wo) {
+      if (wo.stoppedAt || wo.verificationStatus === 'stopped') return;
+      const failureKey = `${room.sessionId}:${wo.workOrderId || ''}`;
+      const woVersion = String(wo.updatedAt || '');
+      const priorFailure = failureMap.get(failureKey);
+      if (priorFailure?.updatedAt === woVersion
+        && (priorFailure.failures >= WORK_ORDER_RECONCILE_MAX_FAILURES || nowMs < priorFailure.nextRetryAt)) {
+        workOrdersSkipped += 1;
+        return;
+      }
+      try {
+        await loadMaps();
+        const next = wo.status === 'running'
+          ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
+          : wo;
+        checkDeadline();
+        const runFollowupReconcile = async (targetOrder) => {
+          if (targetOrder?.followupHook
+            && !['disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
+            if (targetOrder.followupHook.wakeOnTerminal && typeof flushFollowupBatches === 'function') {
+              checkpoint.followups.push([targetOrder.roomId, targetOrder.workOrderId]);
+            } else if (typeof reconcileFollowup === 'function') {
+              await reconcileFollowup(store, targetOrder, nowMs);
+            }
+          }
+        };
+        if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
+        if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
+          await wakeTriage(store, next, { nowMs });
+        } else if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+          // Only retry handbacks recorded by this flow; legacy rows are scan-only.
+          if (isLeadTriageHandbackRetryDue(next, nowMs)
+            && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')) await wakeTriage(store, next, { nowMs });
+          else await runFollowupReconcile(next);
+        } else if (hasAutonomyExhaustionSignal(next)) {
+          await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
+        } else {
+          let handledTimeout = false;
+          if (next.dispatchedBySuperMasterSessionId) {
+            if (isWorkOrderTimeout(next) && !next.supersededBy
+              && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
+              && next.configSnapshot?.executionMode !== 'readonly'
+              && !(next.appends || []).some((append) => ['running', 'queued'].includes(append.status))) {
+              await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
+              handledTimeout = true;
+            } else {
+              if (next.verificationAlertPending && next.verificationStatus === 'escalated') {
+                await notifyVerificationEscalation(store, next, sendToGroup);
+              }
+              if (next.verificationReworkPending) {
+                const member = loadMembers().find((m) => m.memberId === room.memberId);
+                if (!member) throw new Error('Verification rework owner is unavailable.');
+                const reworkHostId = next.verifierHostId || room.hostId || '';
+                await returnVerifierRework(store, next, {
+                  ok: true, actorType: 'host', member, hostId: reworkHostId,
+                  delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: reworkHostId,
+                });
+              } else if (!['running', 'queued', 'retrying'].includes(next.status)
+                && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus)) {
+                await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
+              } else if (next.verificationStatus === 'verifying') {
+                await reconcileVerificationRun({
+                  store, workOrder: next, hosts: Array.from(hostMap.values()).map((h) => ({ ...h, online: isHostOnline(h, nowMs) })),
+                  send: sendToGroup, nowMs, wakeTriage: (order) => wakeTriage(store, order),
+                });
+              }
+            }
+          }
+          if (!handledTimeout) await runFollowupReconcile(next);
+        }
+        failureMap.delete(failureKey);
+      } catch (error) {
+        if (stopped()) throw error;
+        const safeError = redact(error?.message || String(error || 'work order reconciliation failed'), 240);
+        const prevCount = priorFailure && priorFailure.updatedAt === woVersion ? priorFailure.failures : 0;
+        const failures = prevCount + 1;
+        const exhausted = failures >= WORK_ORDER_RECONCILE_MAX_FAILURES;
+        const backoffMs = Math.min(
+          WORK_ORDER_RECONCILE_MAX_BACKOFF_MS,
+          WORK_ORDER_RECONCILE_BACKOFF_BASE_MS * (2 ** (failures - 1)),
+        );
+        failureMap.set(failureKey, {
+          failures,
+          lastError: safeError,
+          lastFailedAt: nowMs,
+          nextRetryAt: exhausted ? Infinity : nowMs + backoffMs,
+          exhausted,
+          updatedAt: woVersion,
+        });
+        const record = {
+          roomId: redact(room.sessionId, 100),
+          workOrderId: redact(wo.workOrderId, 100),
+          error: safeError,
+          failures,
+          exhausted,
+        };
+        workOrderErrors.push(record);
+        console.warn('[room.reconciler] Work order reconciliation failed; isolated from sweep.', record);
+      }
+    }
+
+    async function flushCheckpointedFollowups() {
+      checkpoint.flushing = true;
+      checkDeadline();
+      // Re-read durable hooks on resume. The checkpoint holds only a bounded set of IDs, not payloads.
+      const loaded = await Promise.allSettled(checkpoint.followups.map(([roomId, orderId]) => store.getWorkOrder(roomId, orderId)));
+      checkDeadline();
+      const groups = new Map();
+      for (let i = 0; i < loaded.length; i++) {
+        const result = loaded[i];
+        if (result.status === 'rejected') throw result.reason;
+        const order = result.value;
+        if (!order?.followupHook) continue;
+        const key = batchScopeKeyOf(order, order.followupHook);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({ ref: checkpoint.followups[i], order });
+      }
+      for (const items of groups.values()) {
+        checkDeadline();
+        const orders = items.map(({ order }) => order);
+        await flushFollowupBatches(store, orders, nowMs);
+        checkDeadline();
+        if (typeof detectMissedFollowups === 'function') await detectMissedFollowups(store, orders, nowMs);
+        checkDeadline();
+        const finishedRefs = new Set(items.map(({ ref }) => ref));
+        checkpoint.followups = checkpoint.followups.filter((ref) => !finishedRefs.has(ref));
+      }
+      checkpoint.followups = [];
+      checkpoint.flushing = false;
+    }
+
+    async function scanOrders(room) {
+      while (room && typeof store.listWorkOrders === 'function') {
+        checkDeadline();
+        let orders;
         try {
-          wos = await store.listWorkOrders(room.sessionId, 200, { includeAll: true });
+          orders = await store.listWorkOrders(room.sessionId, ROOM_SWEEP_PAGE_SIZE, {
+            sweepAfterId: checkpoint.afterOrderId, abortSignal,
+          });
         } catch (error) {
+          if (stopped()) throw error;
           const safeError = redact(error?.message || String(error || 'listWorkOrders failed'), 240);
           console.warn('[room.reconciler] Failed to list room work orders; isolated from sweep.', redact(room.sessionId, 100), safeError);
-          workOrderErrors.push({
-            roomId: redact(room.sessionId, 100),
-            workOrderId: '',
-            error: safeError,
-            failures: 1,
-            exhausted: false,
-          });
-          continue;
+          workOrderErrors.push({ roomId: redact(room.sessionId, 100), workOrderId: '', error: safeError, failures: 1, exhausted: false });
+          break;
         }
-        try {
-          await reconcileMissedHandoffs({ store, room, orders: wos, nowMs, loadNodeAndHostMaps, wakeTriage,
-            resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup });
-        } catch (error) {
-          console.warn('[handoff] Page deferred', error.name);
-        }
-        for (const wo of wos) {
-          if (!wo || wo.stoppedAt || wo.verificationStatus === 'stopped') continue;
-          const failureKey = `${room.sessionId}:${wo.workOrderId || ''}`;
-          const woVersion = String(wo.updatedAt || '');
-          const priorFailure = failureMap.get(failureKey);
-          if (priorFailure && priorFailure.updatedAt === woVersion) {
-            if (priorFailure.failures >= WORK_ORDER_RECONCILE_MAX_FAILURES) {
-              workOrdersSkipped += 1;
-              continue;
-            }
-            if (nowMs < priorFailure.nextRetryAt) {
-              workOrdersSkipped += 1;
-              continue;
-            }
-          }
-          try {
-            if (!hostMap) {
-              ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
-            }
-            const next = wo.status === 'running'
-              ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
-              : wo;
-            const runFollowupReconcile = async (targetOrder) => {
-              if (targetOrder?.followupHook
-                && !['disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
-                if (targetOrder.followupHook.wakeOnTerminal && typeof flushFollowupBatches === 'function') {
-                  activeFollowupOrders.push(targetOrder);
-                } else if (typeof reconcileFollowup === 'function') {
-                  await reconcileFollowup(store, targetOrder, nowMs);
-                }
-              }
-            };
-            if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
-            if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
-              await wakeTriage(store, next, { nowMs });
-            } else if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
-              // Only retry handbacks recorded by this flow; legacy rows are scan-only.
-              if (isLeadTriageHandbackRetryDue(next, nowMs)
-                && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')) await wakeTriage(store, next, { nowMs });
-              else await runFollowupReconcile(next);
-            } else if (hasAutonomyExhaustionSignal(next)) {
-              await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
+        for (const order of orders) {
+          checkDeadline();
+          const handoff = checkpoint.handoff;
+          if (handoff && order.workOrderId > handoff.afterOrderId) {
+            if (handoff.remaining > 0) {
+              await reconcileMissedHandoff({ store, room, order, nowMs, loadNodeAndHostMaps, wakeTriage,
+                resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup });
+              checkDeadline();
+              handoff.afterOrderId = order.workOrderId;
+                handoff.remaining -= 1;
             } else {
-              let handledTimeout = false;
-              if (next.dispatchedBySuperMasterSessionId) {
-                if (isWorkOrderTimeout(next) && !next.supersededBy
-                  && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
-                  && next.configSnapshot?.executionMode !== 'readonly'
-                  && !(next.appends || []).some((append) => ['running', 'queued'].includes(append.status))) {
-                  await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
-                  handledTimeout = true;
-                } else {
-                  if (next.verificationAlertPending && next.verificationStatus === 'escalated') {
-                    await notifyVerificationEscalation(store, next, sendToGroup);
-                  }
-                  if (next.verificationReworkPending) {
-                    const member = loadMembers().find((m) => m.memberId === room.memberId);
-                    if (!member) throw new Error('Verification rework owner is unavailable.');
-                    const reworkHostId = next.verifierHostId || room.hostId || '';
-                    await returnVerifierRework(store, next, {
-                      ok: true, actorType: 'host', member, hostId: reworkHostId,
-                      delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: reworkHostId,
-                    });
-                  } else if (!['running', 'queued', 'retrying'].includes(next.status)
-                    && ['pending_delivery', 'pending_verification'].includes(next.verificationStatus)) {
-                    await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
-                  } else if (next.verificationStatus === 'verifying') {
-                    await reconcileVerificationRun({
-                      store, workOrder: next, hosts: Array.from(hostMap.values()).map((h) => ({ ...h, online: isHostOnline(h, nowMs) })),
-                      send: sendToGroup, nowMs, wakeTriage: (order) => wakeTriage(store, order),
-                    });
-                  }
-                }
-              }
-              if (!handledTimeout) {
-                await runFollowupReconcile(next);
-              }
+              await finishHandoffPage(store, room, nowMs, handoff.afterOrderId);
+              checkpoint.handoff = null;
             }
-            failureMap.delete(failureKey);
-          } catch (error) {
-            const safeError = redact(error?.message || String(error || 'work order reconciliation failed'), 240);
-            const prevCount = priorFailure && priorFailure.updatedAt === woVersion ? priorFailure.failures : 0;
-            const failures = prevCount + 1;
-            const exhausted = failures >= WORK_ORDER_RECONCILE_MAX_FAILURES;
-            const backoffMs = Math.min(
-              WORK_ORDER_RECONCILE_MAX_BACKOFF_MS,
-              WORK_ORDER_RECONCILE_BACKOFF_BASE_MS * (2 ** (failures - 1)),
-            );
-            failureMap.set(failureKey, {
-              failures,
-              lastError: safeError,
-              lastFailedAt: nowMs,
-              nextRetryAt: exhausted ? Infinity : nowMs + backoffMs,
-              exhausted,
-              updatedAt: woVersion,
-            });
-            const record = {
-              roomId: redact(room.sessionId, 100),
-              workOrderId: redact(wo.workOrderId, 100),
-              error: safeError,
-              failures,
-              exhausted,
-            };
-            workOrderErrors.push(record);
-            console.warn('[room.reconciler] Work order reconciliation failed; isolated from sweep.', record);
+          }
+          checkDeadline();
+          await reconcileOrder(room, order);
+          abortSignal?.throwIfAborted();
+          checkpoint.afterOrderId = order.workOrderId;
+          checkDeadline();
+          if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+        }
+        if (orders.length < ROOM_SWEEP_PAGE_SIZE) break;
+      }
+      if (room && checkpoint.handoff?.afterOrderId) {
+        checkDeadline();
+        await finishHandoffPage(store, room, nowMs, '');
+      }
+      checkpoint.handoff = null;
+      checkpoint.afterOrderId = '';
+      checkpoint.stage = 'rooms';
+    }
+
+    let nextCursor = null;
+    try {
+      checkDeadline();
+      if (checkpoint.flushing) await flushCheckpointedFollowups();
+      if (checkpoint.stage === 'orders') await scanOrders(await store.getSession(checkpoint.roomId));
+      while (checkpoint.stage === 'rooms') {
+        checkDeadline();
+        const rooms = await store.listSessionsForMember('', true, {
+          sweepAfterId: checkpoint.roomId, limit: ROOM_SWEEP_PAGE_SIZE, abortSignal,
+        });
+        for (const room of rooms) {
+          checkDeadline();
+          if (batchExpired(room)) {
+            await loadMaps();
+            try {
+              if (await reconcileRoomBatchTimeout(store, room, { hostMap, nodeMap, nowMs })) triggered += 1;
+            } catch (error) {
+              if (stopped()) throw error;
+              console.warn('[room.reconciler] Room batch timeout deferred.', redact(room.sessionId, 100), redact(error.message, 240));
+            }
+            checkDeadline();
+          }
+          swept += 1;
+          checkpoint.roomId = room.sessionId;
+          if (room.kind === 'room' || (room.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(room.sessionRole))) {
+            checkpoint.stage = 'orders';
+            checkpoint.handoff = beginHandoffPage(room, nowMs);
+            await scanOrders(room);
           }
         }
+        if (rooms.length < ROOM_SWEEP_PAGE_SIZE) checkpoint.stage = 'followups';
       }
-      if (activeFollowupOrders.length > 0) {
-        if (typeof flushFollowupBatches === 'function') {
-          await flushFollowupBatches(store, activeFollowupOrders, nowMs);
-        }
-        if (typeof detectMissedFollowups === 'function') {
-          await detectMissedFollowups(store, activeFollowupOrders, nowMs);
-        }
-      }
-    }
-    if (expired.length === 0) {
-      return {
-        swept: allSessions.length,
-        triggered: 0,
-        workOrdersTimedOut: workOrdersReconciled,
-        workOrdersReconciled,
-        workOrderErrors,
-        workOrdersSkipped,
-      };
-    }
-    if (!hostMap || !nodeMap) {
-      ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
-    }
-    let triggered = 0;
-    for (const s of expired) {
-      const res = await reconcileRoomBatchTimeout(store, s, { hostMap, nodeMap, nowMs }).catch(() => null);
-      if (res) triggered += 1;
+      if (checkpoint.followups.length > 0) await flushCheckpointedFollowups();
+    } catch (error) {
+      if (!stopped()) throw error;
+      nextCursor = checkpoint;
     }
     return {
-      swept: allSessions.length,
+      cursor: nextCursor,
+      swept,
       triggered,
       workOrdersTimedOut: workOrdersReconciled,
       workOrdersReconciled,
@@ -887,18 +964,27 @@ function createRoomBatchReconciler({
     };
   }
 
-  async function runRoomBatchSweepTick(store = getStore(), nowMs = Date.now()) {
+  async function runRoomBatchSweepTick(store = getStore(), nowMs = Date.now(), { deadlineAtMs } = {}) {
     const previous = roomSweepState.get(store);
     if (previous?.running || previous?.nextAt > nowMs) return;
-    const state = { running: true, nextAt: nowMs + ROOM_SWEEP_INTERVAL_MS };
+    const leaseUntil = nowMs + ROOM_SWEEP_LEASE_MS;
+    const scanDeadline = Math.min(deadlineAtMs ?? Infinity, leaseUntil - ROOM_SWEEP_CHECKPOINT_MS);
+    if (Date.now() >= scanDeadline) return;
+    const state = { running: true, nextAt: nowMs };
     roomSweepState.set(store, state);
     try {
-      const leaseUntil = nowMs + ROOM_SWEEP_LEASE_MS;
-      if (!(await store.claimRoomBatchSweep(nowMs, leaseUntil))) return;
+      const claim = await withRoomSweepDeadline(scanDeadline, () => store.claimRoomBatchSweep(nowMs, leaseUntil));
+      if (!claim) return;
+      let cursor = claim.cursor;
+      state.nextAt = nowMs + ROOM_SWEEP_INTERVAL_MS;
       try {
-        await reconcileAllExpiredRoomBatches(store, nowMs);
+        ({ cursor } = await reconcileAllExpiredRoomBatches(store, nowMs, { deadlineAtMs: scanDeadline, cursor }));
+        if (cursor) state.nextAt = Date.now();
       } finally {
-        await store.finishRoomBatchSweep(leaseUntil, state.nextAt);
+        const checkpointDeadline = Math.min(scanDeadline + ROOM_SWEEP_CHECKPOINT_MS, leaseUntil);
+        const saved = await withRoomSweepDeadline(checkpointDeadline,
+          () => store.finishRoomBatchSweep(leaseUntil, state.nextAt, cursor));
+        if (!saved) console.warn('[room.reconciler] Sweep lease lost before saving checkpoint.');
       }
     } finally {
       state.running = false;
