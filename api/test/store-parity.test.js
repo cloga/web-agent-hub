@@ -238,6 +238,28 @@ test('explicit evidence and fenced evidence must agree on PR identity and exact-
   }
 });
 
+test('fence markers inside JSON strings cannot hide conflicting exact-head failures', async () => {
+  const explicit = prReady();
+  for (const [separator, marker] of [['\u2028', '```'], ['\u2029', '~~~']]) {
+    const failed = {
+      note: ['escaped " and \\', marker, 'trailing \\'].join(separator),
+      ...explicit,
+      checkRuns: [{ ...explicit.checkRuns[0], conclusion: 'failure' }],
+    };
+    const content = [`${marker}json`, JSON.stringify(failed), marker].join(separator);
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const order = await complete('original', { deliveryEvidence: explicit, content });
+    assert.equal(order.deliveryEvidence ?? null, null, marker);
+    const precheck = runStage1DeterministicPrecheck(order);
+    assert.equal(precheck.passed, false);
+    assert.equal(precheck.inFlight, false);
+
+    const completeFencedOnly = await startEvidenceOrder(new MemoryStore());
+    const fencedOnly = await completeFencedOnly('original', { content });
+    assert.deepEqual(fencedOnly.deliveryEvidence?.checkRuns, failed.checkRuns, marker);
+  }
+});
+
 test('complementary exact-head required checks merge and pass Stage-1 after both stores read them back', async () => {
   const evidence = prReady();
   const api = evidence.checkRuns[0];

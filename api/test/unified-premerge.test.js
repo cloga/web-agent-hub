@@ -360,6 +360,19 @@ test('Stage-1 precheck for hub_unified_premerge enforces exact-SHA PR CI fail-cl
   }).passed, false);
 });
 
+test('Stage-1 rejects explicit CI failure while an exact-head required check is queued', () => {
+  const order = makeUnifiedOrder();
+  const evidence = order.deliveryEvidence;
+  evidence.checkRuns[0] = { ...evidence.checkRuns[0], status: 'queued', conclusion: '' };
+  for (const status of ['failure', 'error', 'cancelled', 'timed_out']) {
+    evidence.ciStatus = status;
+    const result = verifier.runStage1DeterministicPrecheck(order);
+    assert.equal(result.passed, false);
+    assert.equal(result.inFlight, false, status);
+    assert.match(result.shortCircuitReason, new RegExp(`Structured CI status reports ${status}`));
+  }
+});
+
 test('Stage-1 considers only required checks bound to the delivered SHA', () => {
   const order = makeUnifiedOrder();
   const evidence = order.deliveryEvidence;

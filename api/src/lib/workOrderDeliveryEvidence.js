@@ -35,10 +35,32 @@ function fencedEvidence(sources) {
     let delimiter = '';
     let fenceLength = 0;
     let jsonStart = -1;
-    for (const ending of source.matchAll(/\r\n|[\r\n\u2028\u2029]|$/g)) {
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i <= source.length; i++) {
+      const char = source[i];
+      const physicalBreak = char === '\r' || char === '\n';
+      if (jsonStart >= 0) {
+        if (physicalBreak) {
+          // Raw CR/LF cannot be part of a JSON string, even after a backslash.
+          inString = escaped = false;
+        } else if (escaped) {
+          escaped = false;
+        } else if (inString && char === '\\') {
+          escaped = true;
+        } else if (char === '"') {
+          inString = !inString;
+        }
+        if (inString && char !== undefined) {
+          if (i - jsonStart >= MAX_JSON_FENCE_CHARS) return null;
+          continue;
+        }
+      }
+      if (!physicalBreak && char !== '\u2028' && char !== '\u2029' && char !== undefined) continue;
       const lineStart = start;
-      const lineEnd = ending.index;
-      start = lineEnd + ending[0].length;
+      const lineEnd = i;
+      if (char === '\r' && source[i + 1] === '\n') i++;
+      start = char === undefined ? i : i + 1;
       let cursor = lineStart;
       while (cursor < lineEnd && cursor < lineStart + 3 && source[cursor] === ' ') cursor++;
       const marker = source[cursor];

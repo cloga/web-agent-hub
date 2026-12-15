@@ -261,13 +261,13 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
       }
     }
   }
+  const ciFailed = FAILED_CI_STATUSES.has(structuredCiStatus);
   const waitingForCi = unified ? unifiedPendingRequired : (
-    !FAILED_CI_STATUSES.has(structuredCiStatus)
-    && (structuredState === 'in_flight' || IN_FLIGHT_CI_STATUSES.has(structuredCiStatus) || pendingChecks.length > 0)
+    structuredState === 'in_flight' || IN_FLIGHT_CI_STATUSES.has(structuredCiStatus) || pendingChecks.length > 0
   );
-  const inFlight = activeOrderStatus || (failedChecks.length === 0 && waitingForCi);
+  const inFlight = activeOrderStatus || (!ciFailed && failedChecks.length === 0 && waitingForCi);
   if (workOrder.status !== 'completed') blockers.push(`Terminal delivery is ${workOrder.status || 'unknown'}, not completed.`);
-  if (FAILED_CI_STATUSES.has(structuredCiStatus)) {
+  if (ciFailed) {
     blockers.push(`Structured CI status reports ${structuredCiStatus}.`);
   }
   for (const check of failedChecks.slice(0, 5)) {
