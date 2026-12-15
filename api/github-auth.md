@@ -46,9 +46,12 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   returned by the existing messages-polling API for HTTP fallback. No codes or credentials are broadcast.
   Bound-session operation success replaces that snapshot, bypassing notification dedup, preserving a
   validated authenticated `login`; `ts` increases strictly per host/profile/repo even if the clock rolls back.
+  Background authentication clears guidance without rewriting an interactive success confirmation.
   Operations without `sessionId` update heartbeat only; clients still need heartbeat freshness guards.
-- Status dedup is persisted by host/session/profile/repo, 60s after successful delivery;
-  a 10s in-flight lease prevents concurrent sends. Failed delivery releases the lease for retries.
+- Status dedup is persisted by host/session/profile/repo and compares the last status and safe login.
+  Identical evidence is suppressed for 60s after delivery or while its 10s lease is active;
+  changed evidence replaces the lease and is published immediately. Failed delivery releases
+  the current lease for retries.
   Profile metadata updates use ETags and never reset host liveness, models, or active turns.
   Update route/token/record bind omitted body IDs; supplied IDs must match. Host failure states
   `login_failed`, `cli_unavailable`, `auth_required` normalize to `failed` with allowlisted errors.
@@ -58,6 +61,7 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   persistence completes. Host success retries and owner operation polls repair interrupted
   projections; profile slots remain busy during repair until expiry. Browser cancellation
   retains its retry path when transport fails, even after polling terminal `cancelled`.
+  Cancelling an original `profile_busy` operation uses the same polling and stops at expiry.
 - `turn.start` resolves the current session owner's binding using host workspace Git metadata or
   same-owner project provenance, never browser-supplied context. It projects only
   `payload.githubContext:{profileId,repo}` and `payload.githubBindings:{[repo]:profileId}` (strings),

@@ -1,6 +1,7 @@
 import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import Module, { createRequire } from 'node:module';
 import path from 'node:path';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
@@ -732,6 +733,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       await card.getByText(SIGNED_IN, { exact: true }).waitFor();
       await page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
       await card.getByText(SIGNED_IN, { exact: true }).waitFor();
+      await page.evaluate((event) => window.uxFixture.handleHubEvent({
+        ...event, ts: new Date(Date.now() + 1000).toISOString(),
+        payload: { ...event.payload, status: 'authenticated', repo: 'example-org/other', login: 'other-login' },
+      }), required);
+      assert.equal(await card.count(), 1);
+      assert.equal(await card.getByText(SIGNED_IN, { exact: true }).isVisible(), true);
+      assert.match(await card.locator('.mcp-auth-card-subtitle').textContent(), /example-org\/web-agent-hub$/);
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });
@@ -872,6 +880,93 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       await chatCard.getByRole('button', { name: '取消原操作', exact: true }).click();
       await chatCard.getByText(/已取消原操作，现在可以重试/).waitFor();
       assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
+
+  for (const status of [202, 503]) {
+    test(`profile_busy cancellation polls and recovers after HTTP ${status}`, async () => {
+      const f = await fixture(360), { page } = f;
+      try {
+        const operationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+        const operationPath = `/operations/${operationId}`;
+        f.setBusy((now) => {
+          const expiresAt = new Date(now + 10000).toISOString();
+          return { error: 'profile_busy', expiresAt,
+            activeOperation: { operationId, action: 'login', status: 'code_ready', expiresAt } };
+        });
+        if (status === 202) f.deferCancel(1);
+        else f.failCancel(20);
+        await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+        const card = page.locator('#messages .github-auth-card');
+        const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
+        await login.click();
+        const [initial] = await Promise.all([
+          page.waitForResponse((r) => r.url().endsWith(`${operationPath}/cancel`) && r.status() === status),
+          page.waitForResponse((r) => r.url().endsWith(operationPath) && r.request().method() === 'GET', { timeout: 5000 }),
+          card.getByRole('button', { name: '取消原操作', exact: true }).click(),
+        ]);
+        if (status === 202) {
+          assert.deepEqual(await initial.json(), { cancelDelivered: false });
+          await card.getByText('已取消原操作，现在可以重试。', { exact: true }).waitFor();
+          assert.equal(f.calls.filter(({ path }) => path.endsWith(`${operationPath}/cancel`)).length, 2);
+        } else {
+          await card.getByText('正在取消，等待送达…', { exact: true }).waitFor();
+          await page.clock.fastForward(11000);
+          await card.getByText('操作超时，请重试', { exact: true }).waitFor();
+          f.setBusy(null);
+        }
+        f.setState('code_ready');
+        await login.click();
+        await card.locator('.github-device-code').waitFor();
+      } finally { await f.close(); }
+    });
+  }
+
+  test('rapid host recovery persists and broadcasts the envelope that removes the browser guidance card', async (t) => {
+    const require = createRequire(import.meta.url);
+    const load = Module._load;
+    const registration = t.mock.method(Module, '_load', function (name, ...args) {
+      return name === '@azure/functions' ? { app: { http() {} } } : load.call(this, name, ...args);
+    });
+    const { handleGithubStatus } = require('../../api/src/functions/githubAuth.js');
+    const { MemoryStore, resetStoreForTest } = require('../../api/src/lib/store.js');
+    registration.mock.restore();
+    for (const [name, value] of Object.entries({
+      HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]),
+      HUB_HOST_TOKENS_JSON: JSON.stringify({ 'host-0': 'test-host-token' }),
+      WEB_PUBSUB_CONNECTION_STRING: 'Endpoint=https://unit.test;AccessKey=dummy-test-key',
+    })) {
+      const previous = process.env[name];
+      process.env[name] = value;
+      t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+    }
+    const store = new MemoryStore();
+    resetStoreForTest(store);
+    await store.upsertHost({ hostId: 'host-0' });
+    store.sessions.set('chat', { sessionId: 'chat', hostId: 'host-0', memberId: 'owner' });
+    const sent = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      assert.match(String(url), /session%3Achat/);
+      sent.push(JSON.parse(options.body));
+      return { ok: true, status: 202 };
+    });
+    const report = (status, extra) => handleGithubStatus({
+      params: { hostId: 'host-0' },
+      headers: new Map([['x-hub-host-id', 'host-0'], ['authorization', 'Bearer test-host-token']]),
+      json: async () => ({ sessionId: 'chat', profileId: PROFILE_ID, repo: PROJECT_REPO, status, ...extra }),
+    });
+    const f = await fixture(390), { page } = f;
+    try {
+      const card = page.locator('#messages .github-auth-card');
+      assert.equal((await report('auth_required')).status, 200);
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[0]);
+      await card.getByText('需要登录 GitHub', { exact: true }).waitFor();
+      assert.deepEqual((await report('authenticated', { login: LOGIN })).jsonBody, { ok: true, deduped: false });
+      assert.equal(sent.length, 2);
+      assert.ok(Date.parse(sent[1].ts) - Date.parse(sent[0].ts) < 60000);
+      assert.deepEqual((await store.getSession('chat')).githubAuthStatuses, [sent[1]]);
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[1]);
+      assert.equal(await card.count(), 0);
     } finally { await f.close(); }
   });
 

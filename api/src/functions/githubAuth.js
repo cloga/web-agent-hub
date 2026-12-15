@@ -357,10 +357,11 @@ async function handleGithubStatus(request) {
   const member = session && findMemberById(session.memberId);
   if (!member || member.role !== 'owner' || !await sessionForOwner(store, member, body.sessionId, auth.hostId)
     || !await hostForOwner(store, member, auth.hostId)) return response(404, { error: 'session_not_found' });
-  const lease = await store.claimGithubStatus(auth.hostId, body.sessionId, body.profileId, repo);
-  if (!lease) return response(200, { ok: true, deduped: true });
+  const login = body.status === 'authenticated' ? safeLogin(body.login) : '';
   const payload = { sessionId: body.sessionId, hostId: auth.hostId, profileId: body.profileId, repo, status: body.status,
-    ...(body.status === 'authenticated' && safeLogin(body.login) ? { login: safeLogin(body.login) } : {}) };
+    ...(login ? { login } : {}) };
+  const lease = await store.claimGithubStatus(payload);
+  if (!lease) return response(200, { ok: true, deduped: true });
   let sent = false;
   try {
     const envelope = await persistStatusEnvelope(store, member, payload);

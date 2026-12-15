@@ -489,7 +489,7 @@ test('status delivery is session/owner/host checked, durable-deduped, bounded TT
     assert.notEqual((await handlers.handleGithubStatus(hostRequest(bad))).status, 200);
   }
   assert.equal((await handlers.handleGithubStatus(hostRequest(body))).status, 200);
-  assert.equal((await handlers.handleGithubStatus(hostRequest({ ...body, status: 'error' }))).jsonBody.deduped, true);
+  assert.equal((await handlers.handleGithubStatus(hostRequest(body))).jsonBody.deduped, true);
   assert.equal(messages.length, 1);
   assert.match(messages[0].url, /session%3Amine/);
   assert.equal(messages[0].body.type, EVENT_TYPES.GITHUB_AUTH_STATUS);
@@ -497,9 +497,26 @@ test('status delivery is session/owner/host checked, durable-deduped, bounded TT
   assert.deepEqual((await store.getSession('mine')).githubAuthStatuses[0], messages[0].body);
   assert.doesNotMatch(JSON.stringify(messages), /SECRET|userCode|verificationUri/);
   const realNow = Date.now;
-  Date.now = () => realNow() + 61000;
-  try { assert.equal((await handlers.handleGithubStatus(hostRequest(body))).jsonBody.deduped, false); }
-  finally { Date.now = realNow; }
+  const clock = realNow();
+  Date.now = () => clock + 5000;
+  try {
+    for (const evidence of [
+      { status: 'authenticated', login: 'octocat' },
+      { status: 'authenticated', login: 'second-user' },
+      { status: 'auth_required' },
+    ]) {
+      const report = { ...body, ...evidence };
+      assert.deepEqual((await handlers.handleGithubStatus(hostRequest(report))).jsonBody, { ok: true, deduped: false });
+      assert.deepEqual((await handlers.handleGithubStatus(hostRequest(report))).jsonBody, { ok: true, deduped: true });
+      const snapshot = (await store.getSession('mine')).githubAuthStatuses;
+      assert.deepEqual(snapshot, [messages.at(-1).body]);
+      assert.equal(snapshot[0].payload.status, evidence.status);
+      assert.equal(snapshot[0].payload.login, evidence.login);
+    }
+    assert.equal(messages.length, 4);
+    Date.now = () => clock + 66000;
+    assert.equal((await handlers.handleGithubStatus(hostRequest(body))).jsonBody.deduped, false);
+  } finally { Date.now = realNow; }
   const retryBody = { ...body, repo: 'acme/retry' };
   globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => '' });
   assert.equal((await handlers.handleGithubStatus(hostRequest(retryBody))).status, 503);
@@ -577,11 +594,22 @@ test('Azure storage operations and status dedup use ETags across instances, not 
     return { ...r, state: { status: 'cancelled' } };
   })));
   assert.equal(updated.filter(Boolean).length, 1);
-  const claims = await Promise.all(stores.map((s) => s.claimGithubStatus('pc', 'mine', 'work', 'acme/repo')));
+  const required = { hostId: 'pc', sessionId: 'mine', profileId: 'work', repo: 'acme/repo', status: 'auth_required' };
+  const authenticated = { ...required, status: 'authenticated', login: 'octocat' };
+  const claims = await Promise.all(stores.map((s) => s.claimGithubStatus(required)));
   assert.equal(claims.filter(Boolean).length, 1);
-  const lease = claims.find(Boolean);
-  await stores[0].finishGithubStatus(lease, false);
-  assert.ok(await stores[1].claimGithubStatus('pc', 'mine', 'work', 'acme/repo'));
+  assert.equal(await stores[0].finishGithubStatus(claims.find(Boolean), true), true);
+  assert.equal(await stores[1].claimGithubStatus(required), null);
+  const recovery = await stores[1].claimGithubStatus(authenticated);
+  assert.ok(recovery);
+  assert.equal(await stores[0].finishGithubStatus(recovery, true), true);
+  assert.equal(await stores[1].claimGithubStatus(authenticated), null);
+  const reversal = await stores[0].claimGithubStatus(required);
+  assert.ok(reversal);
+  assert.equal(await stores[1].finishGithubStatus(recovery, false), false);
+  assert.equal(await stores[1].claimGithubStatus(required), null);
+  await stores[0].finishGithubStatus(reversal, false);
+  assert.ok(await stores[1].claimGithubStatus(required));
   await stores[0].saveGithubConfig('owner', { bindings: { 'acme/*': { profileId: 'work' } } });
   assert.deepEqual(await stores[1].getGithubConfig('owner'), { bindings: { 'acme/*': { profileId: 'work' } } });
   const replacement = { ...record, operationId: '10000000-0000-0000-0000-000000000001' };
@@ -589,7 +617,7 @@ test('Azure storage operations and status dedup use ETags across instances, not 
   assert.equal((await stores[0].getGithubOperation(id)).state.status, 'cancelled');
   table.getEntity = async () => { throw { statusCode: 503 }; };
   await assert.rejects(stores[0].getGithubOperation(id), (e) => e.statusCode === 503);
-  await assert.rejects(stores[0].claimGithubStatus('pc', 'mine', 'work', 'acme/repo'), (e) => e.statusCode === 503);
+  await assert.rejects(stores[0].claimGithubStatus(required), (e) => e.statusCode === 503);
   await assert.rejects(stores[0].getGithubConfig('owner'), (e) => e.statusCode === 503);
 });
 

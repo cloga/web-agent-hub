@@ -81,26 +81,31 @@ async function updateGithubOperation(store, id, mutate) {
   throw new Error('GitHub operation update contention.');
 }
 
-async function claimGithubStatus(store, hostId, sessionId, profileId, repo) {
+async function claimGithubStatus(store, { hostId, sessionId, profileId, repo, status, login }) {
   const rowKey = `status_${hash([hostId, sessionId, profileId, repo || ''])}`;
+  const fingerprint = hash([status, login || '']);
   const leaseId = crypto.randomUUID();
   const now = Date.now();
-  const next = { partitionKey, rowKey, leaseId, expiresAt: now + 10000 };
+  const next = { partitionKey, rowKey, leaseId, fingerprint, expiresAt: now + 10000 };
+  const duplicate = (previous) => previous?.fingerprint === fingerprint && previous.expiresAt > now;
   if (!store.sessionsTable) {
-    if ((store.githubStatus.get(rowKey)?.expiresAt || 0) > now) return null;
+    if (duplicate(store.githubStatus.get(rowKey))) return null;
     // Drop expired leases rather than retaining unbounded in-process dedup history.
     for (const [key, lease] of store.githubStatus) if (lease.expiresAt <= now) store.githubStatus.delete(key);
     store.githubStatus.set(rowKey, next);
     return { rowKey, leaseId };
   }
   await store._ensureInit();
-  const previous = await entity(store, rowKey);
-  if (previous && previous.expiresAt > now) return null;
-  try {
-    if (previous) await store.sessionsTable.updateEntity(next, 'Replace', { etag: previous.etag });
-    else await store.sessionsTable.createEntity(next);
-  } catch (error) { if (conflict(error)) return null; throw error; }
-  return { rowKey, leaseId };
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const previous = await entity(store, rowKey);
+    if (duplicate(previous)) return null;
+    try {
+      if (previous) await store.sessionsTable.updateEntity(next, 'Replace', { etag: previous.etag });
+      else await store.sessionsTable.createEntity(next);
+      return { rowKey, leaseId };
+    } catch (error) { if (!conflict(error)) throw error; }
+  }
+  throw new Error('GitHub status claim contention.');
 }
 async function finishGithubStatus(store, lease, sent) {
   if (!store.sessionsTable) {
@@ -115,7 +120,8 @@ async function finishGithubStatus(store, lease, sent) {
   if (!current || current.leaseId !== lease.leaseId) return false;
   try {
     await store.sessionsTable.updateEntity({
-      partitionKey, rowKey: lease.rowKey, leaseId: lease.leaseId, expiresAt: sent ? Date.now() + 60000 : 0,
+      partitionKey, rowKey: lease.rowKey, leaseId: lease.leaseId, fingerprint: current.fingerprint,
+      expiresAt: sent ? Date.now() + 60000 : 0,
     }, 'Replace', { etag: current.etag });
     return true;
   } catch (error) { if (error.statusCode === 412) return false; throw error; }

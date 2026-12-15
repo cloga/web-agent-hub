@@ -7,7 +7,7 @@ export const auditedTestDigests = new Map([
   ['critic-severity-progress', '61e9f032d3f7a8ed308435c693bc5673a873b88de0bbf6bc9e39cf0fd602206e'],
   ['decision-inbox', '7645bbdf0db106d140e169dbffc4455604674b0b36ba34c062323b0efe360c69'],
   ['export-opensource', 'aeac4700bedbf0285f889051bb53513468b0cf5c88cbc66cfc7e8bdaf3ac1b87'],
-  ['github-auth', '8f1e480db05c5dd67d0ea3d63bbcff25ab0792ac39609530ab7da1728e92ef45'],
+  ['github-auth', 'c78bfecaed7dd7e75122132e7d22af1d0c5f88eeb5e149315f745f2dc1debf47'],
   ['group-chat', '0b0f1b005ce93302714e6cb67f5c2b8cf48cec06239423ac1b99ba3fc9612c63'],
   ['message-pagination', '59681c7e2eee09fdb8353de39ea52ad81a552c4a07923cca84e067b060c8fe58'],
   ['opensource-readiness', '12dfdbf1b5f038587bbec0b1a249af9429e5db4fb5a3514c50877f3991ee1dac'],

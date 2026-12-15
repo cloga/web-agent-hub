@@ -147,6 +147,10 @@
       const previousEvidenceAt = entry?.evidenceAt || 0;
       if (entry && evidenceAt < previousEvidenceAt) return false;
       const authenticated = payload.status === 'authenticated';
+      if (authenticated && (entry?.active || entry?.submitting || entry?.interactiveSuccess)) {
+        if (payload.repo === entry.repo) entry.evidenceAt = evidenceAt;
+        return true;
+      }
       const created = !entry;
       if (!entry) {
         if (this.entries.size >= 128) {
@@ -165,7 +169,7 @@
         if (authenticated) {
           entry.status = 'succeeded';
           entry.login = typeof payload.login === 'string' ? payload.login.slice(0, 39) : '';
-          if (!entry.interactiveSuccess) entry.dismissed = true;
+          entry.dismissed = true;
         } else {
           entry.status = 'auth_required';
           entry.login = '';
@@ -317,10 +321,12 @@
     async cancelBusy(entry) {
       const activeOp = entry?.busy?.activeOperation;
       if (!activeOp || entry.active || entry.submitting || entry.cancelling || !this.isOwner()) return;
+      const generation = this.generation;
       this.clearBusy(entry);
-      entry.active = { operationId: activeOp.operationId, expiresAt: activeOp.expiresAt };
+      const active = entry.active = { operationId: activeOp.operationId, expiresAt: activeOp.expiresAt, busyUnlock: true };
       entry.error = entry.notice = '';
-      await this.cancel(entry, { busyUnlock: true });
+      await this.cancel(entry);
+      if (generation === this.generation && entry.active === active) void this.poll(entry);
     }
     resumeBusy(entry, { openDialog = false } = {}) {
       const activeOp = entry?.busy?.activeOperation;
@@ -435,7 +441,7 @@
         }
       }
     }
-    async cancel(entry, { busyUnlock = false } = {}) {
+    async cancel(entry) {
       const active = entry.active, generation = this.generation;
       if (!active || entry.cancelling || !this.isOwner()) return;
       entry.cancelling = true;
@@ -450,10 +456,10 @@
         if (result?.cancelDelivered === false) return;
         this.endOperation(entry, 'cancelled');
         entry.error = '';
-        entry.notice = busyUnlock ? '已取消原操作，现在可以重试。' : '';
+        entry.notice = active.busyUnlock ? '已取消原操作，现在可以重试。' : '';
       } catch (error) {
         if (generation === this.generation && entry.active === active) {
-          if (busyUnlock && error.status === 409 && String(error.message || '').includes('operation_terminal')) {
+          if (active.busyUnlock && error.status === 409 && String(error.message || '').includes('operation_terminal')) {
             this.endOperation(entry, 'cancelled');
             entry.error = '';
             entry.notice = '原操作已结束，现在可以重试。';
