@@ -482,10 +482,13 @@ test('same target blocks settlement across merge-no-deploy, deploy SHA mismatch,
     },
   }), f.opts(70));
   assert.equal(dshRcpt.status, 200);
-  assert.equal(dshRcpt.jsonBody.evaluation.nodes.host_rollout.status, 'pending');
-  assert.equal(dshRcpt.jsonBody.evaluation.auditChain.hostVersions.dsh.converged, true);
-  assert.equal(dshRcpt.jsonBody.evaluation.auditChain.hostVersions['copilot-cli'].converged, false);
-  assert.equal(dshRcpt.jsonBody.evaluation.settled, false);
+  assert.equal(dshRcpt.jsonBody.evaluation, undefined, 'host callers must not receive owner-only evaluation/auditChain');
+  assert.equal(dshRcpt.jsonBody.receipt.adapterConverged, true);
+  const singleSideRead = await handleGetGoalGate(makeReq(roomId, workOrderId, { headers: f.ownerHeaders }), f.opts(71));
+  assert.equal(singleSideRead.jsonBody.evaluation.nodes.host_rollout.status, 'pending');
+  assert.equal(singleSideRead.jsonBody.evaluation.auditChain.hostVersions.dsh.converged, true);
+  assert.equal(singleSideRead.jsonBody.evaluation.auditChain.hostVersions['copilot-cli'].converged, false);
+  assert.equal(singleSideRead.jsonBody.evaluation.settled, false);
   const settleSingleSide = await handleSettleGoalGate(makeReq(roomId, workOrderId, {
     headers: f.ownerHeaders,
     body: { idempotencyKey: 'settle-try-single-host' },
@@ -524,7 +527,10 @@ test('same target blocks settlement across merge-no-deploy, deploy SHA mismatch,
     },
   }), f.opts(90));
   assert.equal(copRcpt.status, 200);
-  assert.equal(copRcpt.jsonBody.evaluation.nodes.host_rollout.status, 'passed');
+  assert.equal(copRcpt.jsonBody.evaluation, undefined);
+  assert.equal(copRcpt.jsonBody.receipt.adapterConverged, true);
+  const bothSidesRead = await handleGetGoalGate(makeReq(roomId, workOrderId, { headers: f.ownerHeaders }), f.opts(91));
+  assert.equal(bothSidesRead.jsonBody.evaluation.nodes.host_rollout.status, 'passed');
   persisted = await store.getWorkOrder(roomId, workOrderId);
   assert.equal(persisted.releaseStatus.hostUpdated.status, 'confirmed');
 
@@ -1210,25 +1216,26 @@ test('preserves pre-merge L3/Critic/CI safeguards, active-turn deferral, and exp
   assert.ok(hrMan.jsonBody.evaluation.missingItems.some((m) => m.code === 'HOST_ACTIVE_TURN_DEFERRED_dsh'));
   assert.ok(hrMan.jsonBody.evaluation.missingItems.some((m) => m.code === 'HOST_ROLLOUT_AUTHORIZATION_REQUIRED_dsh'));
 
-  // Host restart while busy is rejected
-  const busyRestart = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+  // Host receipt while busy is rejected even when restartedHost is omitted
+  const busyOmit = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
     headers: hrFix.dshHostHeaders,
     body: {
       kind: 'host_effective_receipt',
-      receiptId: 'hr-rcpt-busy',
+      receiptId: 'hr-rcpt-busy-omit',
       hostId: 'dsh-host-1',
       adapterType: 'dsh',
       deployedCommitSha: MERGE_SHA,
       runningVersion: '0.2.100',
+      shellVersion: '0.2.24',
       manifestSha256: DSH_MANIFEST_SHA256,
-      restartedHost: true,
       effectiveAt: isoAt(40),
     },
   }), hrFix.opts(42));
-  assert.equal(busyRestart.status, 409);
-  assert.equal(busyRestart.jsonBody.code, 'HOST_ACTIVE_TURN_DEFERRED');
+  assert.equal(busyOmit.status, 409);
+  assert.equal(busyOmit.jsonBody.code, 'HOST_ACTIVE_TURN_DEFERRED');
+  assert.equal(busyOmit.jsonBody.evaluation, undefined);
 
-  // Once active turn finishes, restart WITHOUT Owner authorization is STILL rejected
+  // Once active turn finishes, receipt WITHOUT Owner authorization is STILL rejected even if restartedHost is omitted
   await store.upsertHost({
     hostId: 'dsh-host-1',
     adapterType: 'dsh',
@@ -1247,15 +1254,15 @@ test('preserves pre-merge L3/Critic/CI safeguards, active-turn deferral, and exp
       adapterType: 'dsh',
       deployedCommitSha: MERGE_SHA,
       runningVersion: '0.2.100',
+      shellVersion: '0.2.24',
       manifestSha256: DSH_MANIFEST_SHA256,
-      restartedHost: true,
       effectiveAt: isoAt(45),
     },
   }), hrFix.opts(46));
   assert.equal(unauthRestart.status, 409);
   assert.equal(unauthRestart.jsonBody.code, 'HOST_RESTART_UNAUTHORIZED');
 
-  // Owner grants explicit host_rollout_authorization bound to mergeCommitSha + targetVersion
+  // Owner grants explicit host_rollout_authorization bound to mergeCommitSha + targetVersion at t+50
   assert.equal((await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
     headers: hrFix.ownerHeaders,
     body: {
@@ -1269,7 +1276,43 @@ test('preserves pre-merge L3/Critic/CI safeguards, active-turn deferral, and exp
     },
   }), hrFix.opts(52))).status, 200);
 
-  // Now authenticated host receipt succeeds and converges DSH
+  // Retroactive receipt (effectiveAt before approvedAt) is rejected
+  const retroactiveRcpt = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.dshHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'hr-rcpt-retro',
+      hostId: 'dsh-host-1',
+      adapterType: 'dsh',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.100',
+      shellVersion: '0.2.24',
+      manifestSha256: DSH_MANIFEST_SHA256,
+      effectiveAt: isoAt(49),
+    },
+  }), hrFix.opts(53));
+  assert.equal(retroactiveRcpt.status, 409);
+  assert.equal(retroactiveRcpt.jsonBody.code, 'HOST_RESTART_UNAUTHORIZED');
+
+  // Receipt still reporting old shellVersion < minShellVersion is rejected
+  const oldShellRcpt = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.dshHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'hr-rcpt-old-shell',
+      hostId: 'dsh-host-1',
+      adapterType: 'dsh',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.100',
+      shellVersion: '0.2.23',
+      manifestSha256: DSH_MANIFEST_SHA256,
+      effectiveAt: isoAt(54),
+    },
+  }), hrFix.opts(55));
+  assert.equal(oldShellRcpt.status, 409);
+  assert.equal(oldShellRcpt.jsonBody.code, 'HOST_SHELL_VERSION_BELOW_MINIMUM');
+
+  // Now authenticated post-approval host receipt with upgraded shellVersion succeeds and converges DSH
   const okRestart = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
     headers: hrFix.dshHostHeaders,
     body: {
@@ -1279,15 +1322,19 @@ test('preserves pre-merge L3/Critic/CI safeguards, active-turn deferral, and exp
       adapterType: 'dsh',
       deployedCommitSha: MERGE_SHA,
       runningVersion: '0.2.100',
+      shellVersion: '0.2.24',
       manifestSha256: DSH_MANIFEST_SHA256,
       restartedHost: true,
       effectiveAt: isoAt(55),
     },
   }), hrFix.opts(60));
   assert.equal(okRestart.status, 200);
-  assert.equal(okRestart.jsonBody.evaluation.nodes.host_rollout.status, 'passed');
-  assert.equal(okRestart.jsonBody.evaluation.auditChain.hostVersions['copilot-cli'].applicable, false);
-  assert.match(okRestart.jsonBody.evaluation.auditChain.hostVersions['copilot-cli'].notApplicableReason, /DSH thin-shell only/);
+  assert.equal(okRestart.jsonBody.evaluation, undefined);
+  assert.equal(okRestart.jsonBody.receipt.adapterConverged, true);
+  const hrOwnerRead = await handleGetGoalGate(makeReq(hrFix.roomId, hrFix.workOrderId, { headers: hrFix.ownerHeaders }), hrFix.opts(61));
+  assert.equal(hrOwnerRead.jsonBody.evaluation.nodes.host_rollout.status, 'passed');
+  assert.equal(hrOwnerRead.jsonBody.evaluation.auditChain.hostVersions['copilot-cli'].applicable, false);
+  assert.match(hrOwnerRead.jsonBody.evaluation.auditChain.hostVersions['copilot-cli'].notApplicableReason, /DSH thin-shell only/);
 
   // Later heartbeat drift back to old version after effectiveAt blocks host_rollout again
   const savedOrder = await store.getWorkOrder(hrFix.roomId, hrFix.workOrderId);
@@ -1562,4 +1609,287 @@ test('Store Parity: MemoryStore, AzureStorageStore(CAS), and AzureStorageStore(n
 
   assert.deepEqual(snapshots[1], snapshots[0]);
   assert.deepEqual(snapshots[2], snapshots[0]);
+});
+
+test('Critic regressions: host scope isolation, non-evicting receiptIndex, reworked append delivery, latest Critic verdict, shared protocol_live snapshot, merge_only scenario SHA, and extended implementers', async () => {
+  const store = new MemoryStore();
+  const f = await seedFixture(store, { liveTrack: 'protocol_live' });
+  const { roomId, workOrderId } = f;
+
+  assert.equal((await handleRegisterGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: {
+      profile: 'host_rollout',
+      deploymentTarget: 'production-swa',
+      hostRollout: {
+        applicableAdapters: ['dsh'],
+        notApplicableAdapters: { 'copilot-cli': 'DSH only rollout test.' },
+        targetHostIds: { dsh: ['dsh-host-1'] },
+      },
+    },
+  }), f.opts(10))).status, 200);
+
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'dep-orig',
+      status: 'confirmed',
+      environmentKind: 'authorized_live',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      version: '1.0.2',
+      manifestSha256: DEPLOY_MANIFEST_SHA256,
+      deployedAt: isoAt(15),
+    },
+  }), f.opts(16))).status, 200);
+
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'host_manifest',
+      receiptId: 'man-dsh-scope',
+      adapterType: 'dsh',
+      commitSha: MERGE_SHA,
+      version: '0.2.100',
+      sha256: DSH_MANIFEST_SHA256,
+      publishedAt: isoAt(18),
+    },
+  }), f.opts(19))).status, 200);
+
+  // P1 #1: Non-target/unregistered env-only rogue-host cannot mutate Goal Gate, leak evaluation, or evict receiptIndex
+  const rogueHeaders = { 'x-hub-host-id': 'rogue-host', 'x-hub-host-token': 'rogue-token' };
+  const rogueRes = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: rogueHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'rogue-rcpt-1',
+      hostId: 'rogue-host',
+      adapterType: 'dsh',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.100',
+      manifestSha256: DSH_MANIFEST_SHA256,
+      effectiveAt: isoAt(20),
+    },
+  }), f.opts(21));
+  assert.equal(rogueRes.status, 403);
+  assert.equal(rogueRes.jsonBody.code, 'HOST_NOT_IN_ROLLOUT_SCOPE');
+  assert.equal(rogueRes.jsonBody.evaluation, undefined);
+
+  // Even a registered copilot-host-1 outside targetHostIds is rejected without mutating receiptIndex or history
+  const outOfScope = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.copilotHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'out-of-scope-1',
+      hostId: 'copilot-host-1',
+      adapterType: 'copilot-cli',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.104',
+      manifestSha256: COPILOT_MANIFEST_SHA256,
+      effectiveAt: isoAt(20),
+    },
+  }), f.opts(21));
+  assert.equal(outOfScope.status, 403);
+  assert.equal(outOfScope.jsonBody.evaluation, undefined);
+
+  // Replaying dep-orig with altered payload is STILL rejected (never evicted)
+  const replayDep = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'dep-orig',
+      status: 'confirmed',
+      environmentKind: 'authorized_live',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      version: '9.9.9',
+      manifestSha256: DEPLOY_MANIFEST_SHA256,
+      deployedAt: isoAt(15),
+    },
+  }), f.opts(22));
+  assert.equal(replayDep.status, 409);
+  assert.equal(replayDep.jsonBody.code, 'REPLAYED_EVIDENCE_ID');
+
+  // P1 #5: protocol_live requires probeHostId+probeRunId on liveVerified=true AND survives shared-slot overwrite
+  const unrefProbe = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment_probe',
+      receiptId: 'probe-unref-1',
+      environmentKind: 'authorized_live',
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      probeTrack: 'protocol_live',
+      liveVerified: true,
+      probeEvidence: 'self-reported without server probe slot',
+      checkedAt: isoAt(25),
+    },
+  }), f.opts(26));
+  assert.equal(unrefProbe.status, 400);
+  assert.equal(unrefProbe.jsonBody.code, 'PROTOCOL_PROBE_REF_REQUIRED');
+
+  await store.saveProtocolProbe('dsh-host-1', undefined, {
+    runId: 'probe-wo1',
+    track: 'protocol_live',
+    dryRun: true,
+    targetDeploymentCommit: MERGE_SHA,
+    hostId: 'dsh-host-1',
+    adapterType: 'dsh',
+    adapterVersion: '0.2.100',
+    status: 'passed',
+    receivedAt: isoAt(24),
+  });
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment_probe',
+      receiptId: 'probe-snap-1',
+      environmentKind: 'authorized_live',
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      probeTrack: 'protocol_live',
+      probeHostId: 'dsh-host-1',
+      probeRunId: 'probe-wo1',
+      liveVerified: true,
+      probeEvidence: 'server-verified protocol_live loopback',
+      checkedAt: isoAt(26),
+    },
+  }), f.opts(27))).status, 200);
+
+  // Overwrite shared host probe slot with another PR's probe -> wo-1 remains passed via immutable snapshot
+  const priorSlot = await store.getProtocolProbe('dsh-host-1');
+  await store.saveProtocolProbe('dsh-host-1', priorSlot.etag, {
+    runId: 'probe-wo2',
+    track: 'protocol_live',
+    dryRun: true,
+    targetDeploymentCommit: OLD_MERGE_SHA,
+    hostId: 'dsh-host-1',
+    adapterType: 'dsh',
+    adapterVersion: '0.2.100',
+    status: 'passed',
+    receivedAt: isoAt(28),
+  });
+  const afterOverwrite = await handleGetGoalGate(makeReq(roomId, workOrderId, { headers: f.ownerHeaders }), f.opts(29));
+  assert.equal(afterOverwrite.jsonBody.evaluation.nodes.deployment_probe.status, 'passed');
+
+  // P1 #3: Reworked work order with round-1 top-level deliveryEvidence (SHA1) and append deliveryEvidence (SHA2) passes ci_and_review
+  const sha2 = '3'.repeat(40);
+  const reworked = buildVerifiedMergedWorkOrder({
+    roomId: 'room-rw',
+    workOrderId: 'wo-rw',
+    prHeadSha: sha2,
+    liveTrack: 'exempt',
+    docsTestsOnly: true,
+  });
+  reworked.deliveryEvidence = { ...reworked.deliveryEvidence, headSha: PR_HEAD_SHA };
+  reworked.appends = [{
+    appendId: 'app-rework-1',
+    status: 'completed',
+    targetHostId: 'rework-host',
+    execSessionId: 'rework-exec-session',
+    deliveryEvidence: { ...reworked.verificationPrecheck.prReady, headSha: sha2 },
+  }];
+  reworked.verificationPrecheck.deliveryKey = '1:1';
+  const rwEval = evaluateDeliveryGoalGate({
+    workOrder: {
+      ...reworked,
+      goalGate: {
+        dod: {
+          profile: 'merge_only',
+          notApplicableReasons: {
+            deployment: 'Docs/tests only.',
+            host_rollout: 'No host change.',
+            deployment_probe: 'Docs/tests only.',
+            independent_scenario: 'Docs/tests only.',
+          },
+        },
+      },
+    },
+    recommendedVersions: RECOMMENDED,
+    nowMs: BASE_TIME + 30_000,
+  });
+  assert.equal(rwEval.nodes.ci_and_review.status, 'passed');
+  assert.equal(rwEval.nodes.merge.status, 'passed');
+  assert.equal(rwEval.readyToSettle, true);
+
+  // P1 #4: Superseded verified Critic entry followed by a rejected Critic entry MUST NOT pass ci_and_review
+  const rejectedLatest = buildVerifiedMergedWorkOrder({ roomId: 'room-rej', workOrderId: 'wo-rej' });
+  rejectedLatest.verificationRunId = 'run-2';
+  rejectedLatest.verificationHistory = [
+    { verdict: 'verified', isolatedVerifier: true, stage1ShortCircuit: false, reviewedSha: PR_HEAD_SHA, verificationRunId: 'run-1', at: isoAt(-40) },
+    { verdict: 'rejected', isolatedVerifier: true, stage1ShortCircuit: false, reviewedSha: PR_HEAD_SHA, verificationRunId: 'run-2', at: isoAt(-20) },
+  ];
+  const rejEval = evaluateDeliveryGoalGate({ workOrder: rejectedLatest, recommendedVersions: RECOMMENDED, nowMs: BASE_TIME + 30_000 });
+  assert.equal(rejEval.nodes.ci_and_review.status, 'pending');
+  assert.equal(rejEval.auditChain.premergeSafeguards.independentCriticPassed, false);
+  assert.ok(rejEval.missingItems.some((m) => m.code === 'INDEPENDENT_CRITIC_REQUIRED'));
+
+  // P2 #1 & #2: merge_only with requireScenario=true rejects mismatched deployedCommitSha AND excludes targetHostId/targets/appends implementers
+  const mOnlyFix = await seedFixture(store, {
+    roomId: 'room-mo-scn',
+    workOrderId: 'wo-mo-scn',
+    liveTrack: 'exempt',
+    docsTestsOnly: true,
+  });
+  await store.mutateWorkOrder(mOnlyFix.roomId, mOnlyFix.workOrderId, (latest) => ({
+    patch: {
+      targetHostId: 'legacy-host',
+      targets: [{ hostId: 'targets-host', sessionId: 'targets-sess' }],
+      appends: [{
+        appendId: 'app-1',
+        status: 'completed',
+        targetHostId: 'append-host',
+        execSessionId: 'append-sess',
+        deliveryEvidence: latest.deliveryEvidence,
+      }],
+      verificationPrecheck: { ...latest.verificationPrecheck, deliveryKey: '1:1' },
+    },
+  }));
+  assert.equal((await handleRegisterGoalGate(makeReq(mOnlyFix.roomId, mOnlyFix.workOrderId, {
+    headers: mOnlyFix.ownerHeaders,
+    body: {
+      profile: 'merge_only',
+      requireScenario: true,
+      notApplicableReasons: {
+        deployment: 'Merge-only target.',
+        host_rollout: 'No host change.',
+        deployment_probe: 'Docs/tests only.',
+      },
+    },
+  }), mOnlyFix.opts(10))).status, 200);
+
+  for (const forbiddenRegistrar of ['legacy-host', 'targets-host', 'targets-sess', 'append-host', 'append-sess']) {
+    const blocked = await handleRegisterScenario(makeReq(mOnlyFix.roomId, mOnlyFix.workOrderId, {
+      headers: mOnlyFix.acceptorHeaders,
+      body: baseScenarioBody({ targetProfile: 'merge_only', registeredBy: forbiddenRegistrar }),
+    }), mOnlyFix.opts(12));
+    assert.equal(blocked.status, 403, `expected ${forbiddenRegistrar} to be blocked as implementer`);
+  }
+
+  const moScn = (await handleRegisterScenario(makeReq(mOnlyFix.roomId, mOnlyFix.workOrderId, {
+    headers: mOnlyFix.acceptorHeaders,
+    body: baseScenarioBody({ targetProfile: 'merge_only' }),
+  }), mOnlyFix.opts(14))).jsonBody.scenario;
+
+  const wrongMergeSha = await handleRecordEvidence(makeReq(mOnlyFix.roomId, mOnlyFix.workOrderId, {
+    headers: mOnlyFix.acceptorHeaders,
+    body: {
+      kind: 'independent_scenario',
+      receiptId: 'mo-bad-sha',
+      environmentKind: 'authorized_live',
+      scenarioId: moScn.scenarioId,
+      scenarioVersion: moScn.version,
+      scenarioDigest: moScn.digest,
+      deployedCommitSha: OLD_MERGE_SHA,
+      passed: true,
+      expectationResults: [
+        { id: 'exp_manifest_match', passed: true },
+        { id: 'exp_user_reply', passed: true },
+      ],
+      executedAt: isoAt(18),
+    },
+  }), mOnlyFix.opts(20));
+  assert.equal(wrongMergeSha.status, 409);
+  assert.equal(wrongMergeSha.jsonBody.code, 'EVIDENCE_SHA_MISMATCH');
 });

@@ -14,6 +14,7 @@ const { LIVE_E2E_TRACKS, mergedReleaseFields, projectLiveRelease } = require('./
 const { ROLES, sanitizeId } = require('./protocol');
 const { getStore } = require('./store');
 const { normalizeReleaseStatus } = require('./workOrderInbox');
+const { deliveryAppends, latestDeliveryAppend } = require('./workOrders');
 
 const GOAL_GATE_SCHEMA_VERSION = 1;
 const DOD_PROFILES = Object.freeze(['merge_only', 'cloud_deploy', 'host_rollout']);
@@ -42,7 +43,7 @@ const MAX_RECHECK_INTERVAL_SEC = 86_400;
 const MAX_CLOCK_SKEW_MS = 60_000;
 const MAX_HISTORY_ENTRIES = 30;
 const MAX_REJECTED_ENTRIES = 20;
-const MAX_RECEIPT_INDEX_ENTRIES = 80;
+const MAX_RECEIPT_INDEX_PER_SCOPE = 25;
 const MAX_SCENARIO_HISTORY_ENTRIES = 10;
 const MAX_SYNTHETIC_RUN_ENTRIES = 12;
 
@@ -287,13 +288,102 @@ function resolveRecommendedVersions(override) {
   return require('../functions/hosts').RECOMMENDED_ADAPTER_VERSIONS;
 }
 
+function resolveLatestDeliveryEvidence(workOrder = {}) {
+  const latest = latestDeliveryAppend(workOrder.appends);
+  if (latest) {
+    return isPlainObject(latest.deliveryEvidence) ? latest.deliveryEvidence : null;
+  }
+  return isPlainObject(workOrder.deliveryEvidence) ? workOrder.deliveryEvidence : null;
+}
+
+function resolveTargetHostIdsForAdapter(adapter, hrCfg, hostMap, nodeMap) {
+  const explicitHostIds = Array.isArray(hrCfg?.targetHostIds?.[adapter]) ? hrCfg.targetHostIds[adapter] : null;
+  if (explicitHostIds && explicitHostIds.length > 0) return explicitHostIds;
+  const discovered = new Set();
+  for (const host of hostMap.values()) {
+    if (host.adapterType === adapter && nodeMap.get(host.hostId)?.enabled !== false) {
+      discovered.add(host.hostId);
+    }
+  }
+  for (const node of nodeMap.values()) {
+    if (node.adapterType === adapter && node.enabled !== false) {
+      discovered.add(node.agentId);
+    }
+  }
+  return [...discovered].sort();
+}
+
+function computeAdapterRestartRequirement(hrCfg, manifest, targetIds, hostMap) {
+  let restartRequired = Boolean(
+    hrCfg?.requiresHostRestart === true
+    || manifest?.requiresHostRestart === true
+    || manifest?.minShellVersionBump === true,
+  );
+  const minShellVersion = manifest?.minShellVersion ? (parseSemver(manifest.minShellVersion)?.normalized || '') : '';
+  if (minShellVersion) {
+    for (const hid of targetIds) {
+      const liveHost = hostMap.get(hid);
+      const currentShell = liveHost?.shellVersion ? (parseSemver(liveHost.shellVersion)?.normalized || '') : '';
+      if (!currentShell || compareSemver(currentShell, minShellVersion) < 0) {
+        restartRequired = true;
+      }
+    }
+  }
+  return { restartRequired, minShellVersion };
+}
+
+function buildProtocolProbeSnapshot({ roomId, workOrderId, slotValue }) {
+  const payload = {
+    runId: String(slotValue.runId || ''),
+    hostId: String(slotValue.hostId || ''),
+    track: String(slotValue.track || ''),
+    dryRun: slotValue.dryRun === true,
+    targetDeploymentCommit: normalizeFullSha(slotValue.targetDeploymentCommit || ''),
+    adapterType: String(slotValue.adapterType || ''),
+    adapterVersion: String(slotValue.adapterVersion || ''),
+    receivedAt: normalizeIsoTimestamp(slotValue.receivedAt || ''),
+    status: String(slotValue.status || ''),
+  };
+  return {
+    ...payload,
+    digest: canonicalHash({ roomId: String(roomId || ''), workOrderId: String(workOrderId || ''), ...payload }),
+  };
+}
+
+function verifyProtocolProbeSnapshot(snapshot, { roomId, workOrderId, probeHostId, probeRunId, mergeCommitSha, deployedAt }) {
+  if (!isPlainObject(snapshot)) return false;
+  const storedDigest = normalizeHex64(snapshot.digest);
+  if (!storedDigest) return false;
+  if (snapshot.runId !== probeRunId || snapshot.hostId !== probeHostId || snapshot.track !== 'protocol_live'
+    || snapshot.dryRun !== true || snapshot.status !== 'passed'
+    || snapshot.targetDeploymentCommit !== mergeCommitSha) {
+    return false;
+  }
+  const receivedAt = normalizeIsoTimestamp(snapshot.receivedAt || '');
+  if (!receivedAt || !deployedAt || Date.parse(receivedAt) < Date.parse(deployedAt)) return false;
+  const expected = buildProtocolProbeSnapshot({ roomId, workOrderId, slotValue: snapshot });
+  return expected.digest === storedDigest;
+}
+
 function collectImplementerIdentities(workOrder = {}, dod = null) {
   const out = new Set();
   const add = (value) => {
     const clean = String(value || '').trim().toLowerCase();
     if (clean) out.add(clean);
   };
+  add(workOrder.targetHostId);
   if (Array.isArray(workOrder.targetHostIds)) workOrder.targetHostIds.forEach(add);
+  if (Array.isArray(workOrder.targets)) {
+    for (const target of workOrder.targets) {
+      if (typeof target === 'string') {
+        add(target);
+      } else if (isPlainObject(target)) {
+        add(target.hostId);
+        add(target.sessionId);
+        add(target.execSessionId);
+      }
+    }
+  }
   if (isPlainObject(workOrder.nodes)) {
     for (const [key, node] of Object.entries(workOrder.nodes)) {
       add(key);
@@ -303,15 +393,24 @@ function collectImplementerIdentities(workOrder = {}, dod = null) {
       }
     }
   }
+  if (Array.isArray(workOrder.appends)) {
+    for (const append of workOrder.appends) {
+      if (!isPlainObject(append)) continue;
+      add(append.targetHostId);
+      add(append.hostId);
+      add(append.execSessionId);
+    }
+  }
   if (isPlainObject(workOrder.mergeState)) add(workOrder.mergeState.hostId);
   if (Array.isArray(dod?.implementerIds)) dod.implementerIds.forEach(add);
   return out;
 }
 
 function extractDeclaredLiveTrack(workOrder = {}) {
+  const latestDelivery = resolveLatestDeliveryEvidence(workOrder);
   const candidates = [
     workOrder.verificationPrecheck?.prReady?.live_e2e?.track,
-    workOrder.deliveryEvidence?.live_e2e?.track,
+    latestDelivery?.live_e2e?.track,
     workOrder.releaseStatus?.probeTrack,
   ];
   for (const track of candidates) {
@@ -528,11 +627,12 @@ function appendBounded(list, item, max) {
 
 function recordReceiptIndex(index, receiptId, entry) {
   const next = { ...(isPlainObject(index) ? index : {}) };
-  next[receiptId] = entry;
-  const keys = Object.keys(next);
-  if (keys.length > MAX_RECEIPT_INDEX_ENTRIES) {
-    keys.sort((a, b) => String(next[a]?.at || '').localeCompare(String(next[b]?.at || '')));
-    for (const staleKey of keys.slice(0, keys.length - MAX_RECEIPT_INDEX_ENTRIES)) {
+  const scope = String(entry?.scope || entry?.kind || 'default');
+  next[receiptId] = { ...entry, scope };
+  const scopedKeys = Object.keys(next).filter((key) => String(next[key]?.scope || next[key]?.kind || 'default') === scope);
+  if (scopedKeys.length > MAX_RECEIPT_INDEX_PER_SCOPE) {
+    scopedKeys.sort((a, b) => String(next[a]?.at || '').localeCompare(String(next[b]?.at || '')));
+    for (const staleKey of scopedKeys.slice(0, scopedKeys.length - MAX_RECEIPT_INDEX_PER_SCOPE)) {
       delete next[staleKey];
     }
   }
@@ -544,7 +644,8 @@ function extractLedgerPremergeAndMerge(workOrder = {}) {
   const prReady = isPlainObject(precheck?.prReady) ? precheck.prReady : null;
   const gh = isPlainObject(precheck?.githubVerification) ? precheck.githubVerification : null;
   const merge = isPlainObject(workOrder.mergeState) ? workOrder.mergeState : null;
-  const delivery = isPlainObject(workOrder.deliveryEvidence) ? workOrder.deliveryEvidence : null;
+  const delivery = resolveLatestDeliveryEvidence(workOrder);
+  const expectedDeliveryKey = `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`;
   const releaseNormalized = normalizeReleaseStatus(workOrder);
   const releaseProjected = projectLiveRelease(workOrder.releaseStatus);
 
@@ -565,6 +666,7 @@ function extractLedgerPremergeAndMerge(workOrder = {}) {
   const requiredChecksPassed = Boolean(
     precheck?.passed === true
     && precheck.inFlight !== true
+    && (!precheck.deliveryKey || precheck.deliveryKey === expectedDeliveryKey)
     && prReady && gh
     && gh.status === 'passed'
     && Number.isSafeInteger(gh.runId) && gh.runId > 0
@@ -584,15 +686,19 @@ function extractLedgerPremergeAndMerge(workOrder = {}) {
     ))),
   );
 
+  const dispatchedAt = normalizeIsoTimestamp(merge?.dispatchedAt || '');
   const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
-  const matchingCritic = [...history].reverse().find((entry) => (
-    isPlainObject(entry)
-    && entry.verdict === 'verified'
-    && entry.isolatedVerifier === true
-    && entry.stage1ShortCircuit !== true
-    && normalizeFullSha(entry.reviewedSha) === prHeadSha
-    && (!workOrder.verificationRunId || !entry.verificationRunId || entry.verificationRunId === workOrder.verificationRunId)
-  ));
+  const latestReview = history.at(-1);
+  const latestReviewAt = normalizeIsoTimestamp(latestReview?.at || '');
+  const matchingCritic = Boolean(
+    isPlainObject(latestReview)
+    && latestReview.verdict === 'verified'
+    && latestReview.isolatedVerifier === true
+    && latestReview.stage1ShortCircuit !== true
+    && normalizeFullSha(latestReview.reviewedSha) === prHeadSha
+    && (!workOrder.verificationRunId || latestReview.verificationRunId === workOrder.verificationRunId)
+    && (!dispatchedAt || (latestReviewAt && Date.parse(latestReviewAt) <= Date.parse(dispatchedAt))),
+  );
   const mergeReviewAligned = !merge || (
     merge.reviewerVerified === true
     && normalizeFullSha(merge.reviewedHeadSha) === prHeadSha
@@ -610,7 +716,6 @@ function extractLedgerPremergeAndMerge(workOrder = {}) {
   const approvedHeadSha = normalizeFullSha(workOrder.approvedHeadSha || '');
   const mergeApprovedHeadSha = normalizeFullSha(merge?.approvedHeadSha || '');
   const humanApprovedAt = normalizeIsoTimestamp(workOrder.humanApprovedAt || '');
-  const dispatchedAt = normalizeIsoTimestamp(merge?.dispatchedAt || '');
   const l3ApprovalSatisfied = !l3ApprovalRequired || Boolean(
     !workOrder.pendingHumanApproval
     && !workOrder.pendingApproval
@@ -983,44 +1088,19 @@ function evaluateDeliveryGoalGate({
         }
       }
 
-      const explicitHostIds = Array.isArray(hrCfg.targetHostIds?.[adapter]) ? hrCfg.targetHostIds[adapter] : null;
-      let targetIds = [];
-      if (explicitHostIds && explicitHostIds.length > 0) {
-        targetIds = explicitHostIds;
-      } else {
-        const discovered = new Set();
-        for (const host of hostMap.values()) {
-          if (host.adapterType === adapter && nodeMap.get(host.hostId)?.enabled !== false) {
-            discovered.add(host.hostId);
-          }
-        }
-        for (const node of nodeMap.values()) {
-          if (node.adapterType === adapter && node.enabled !== false) {
-            discovered.add(node.agentId);
-          }
-        }
-        targetIds = [...discovered].sort();
-      }
+      const targetIds = resolveTargetHostIdsForAdapter(adapter, hrCfg, hostMap, nodeMap);
 
       if (targetIds.length === 0) {
         adapterMissing.push(makeMissing('host_rollout', `HOST_TARGET_MISSING_${adapter}`, `No enabled target host found for adapter "${adapter}".`, 'register_target_host'));
       }
 
-      let adapterNeedsRestartAuth = Boolean(
-        hrCfg.requiresHostRestart === true
-        || manifest?.requiresHostRestart === true
-        || manifest?.minShellVersionBump === true,
-      );
-      for (const hid of targetIds) {
-        const liveHost = hostMap.get(hid);
-        if (manifest?.minShellVersion && liveHost?.shellVersion
-          && parseSemver(liveHost.shellVersion) && parseSemver(manifest.minShellVersion)
-          && compareSemver(liveHost.shellVersion, manifest.minShellVersion) < 0) {
-          adapterNeedsRestartAuth = true;
-        }
-      }
+      const {
+        restartRequired: adapterNeedsRestartAuth,
+        minShellVersion: requiredMinShellVersion,
+      } = computeAdapterRestartRequirement(hrCfg, manifest, targetIds, hostMap);
 
       let adapterAuthSatisfied = true;
+      let validAuthRec = null;
       if (adapterNeedsRestartAuth) {
         hostRestartAuthRequired = true;
         const authRec = state.evidence.hostRolloutAuthorizations?.[adapter] || state.evidence.hostRolloutAuthorizations?.all || null;
@@ -1033,7 +1113,9 @@ function evaluateDeliveryGoalGate({
           && authRec.approvedBy && !implementers.has(authRec.approvedBy.toLowerCase())
           && authRec.approvedAt && Date.parse(authRec.approvedAt) >= Date.parse(ledger.mergedAt),
         );
-        if (!authOk) {
+        if (authOk) {
+          validAuthRec = authRec;
+        } else {
           adapterAuthSatisfied = false;
           hostRestartAuthSatisfied = false;
           adapterMissing.push(makeMissing(
@@ -1064,6 +1146,23 @@ function evaluateDeliveryGoalGate({
         }
         const capacity = liveHost ? normalizeHostCapacity(liveHost) : { busy: false, activeTurnsCount: 0 };
         const receipt = state.evidence.hostEffectiveReceipts?.[hid] || null;
+        const receiptAfterAuth = !adapterNeedsRestartAuth || Boolean(
+          validAuthRec && receipt?.effectiveAt && Date.parse(receipt.effectiveAt) >= Date.parse(validAuthRec.approvedAt),
+        );
+        const receiptShellVersion = receipt?.shellVersion ? (parseSemver(receipt.shellVersion)?.normalized || '') : '';
+        const liveShellVersion = liveHost?.shellVersion ? (parseSemver(liveHost.shellVersion)?.normalized || '') : '';
+        const receiptShellOk = !requiredMinShellVersion || Boolean(
+          receiptShellVersion && compareSemver(receiptShellVersion, requiredMinShellVersion) >= 0,
+        );
+        const heartbeatShellDrifted = Boolean(
+          requiredMinShellVersion
+          && liveShellVersion
+          && liveHost?.lastSeenAt
+          && receipt?.effectiveAt
+          && Number.isFinite(Date.parse(liveHost.lastSeenAt))
+          && Date.parse(liveHost.lastSeenAt) > Date.parse(receipt.effectiveAt)
+          && compareSemver(liveShellVersion, requiredMinShellVersion) < 0,
+        );
         const receiptMatches = Boolean(
           manifestValid
           && receipt
@@ -1074,7 +1173,9 @@ function evaluateDeliveryGoalGate({
           && receipt.deployedCommitSha === ledger.mergeCommitSha
           && receipt.runningVersion === manifest.version
           && receipt.manifestSha256 === manifest.sha256
-          && receipt.effectiveAt && Date.parse(receipt.effectiveAt) >= Date.parse(manifest.publishedAt),
+          && receipt.effectiveAt && Date.parse(receipt.effectiveAt) >= Date.parse(manifest.publishedAt)
+          && receiptAfterAuth
+          && receiptShellOk,
         );
         const heartbeatDrifted = Boolean(
           receiptMatches
@@ -1084,14 +1185,31 @@ function evaluateDeliveryGoalGate({
           && Date.parse(liveHost.lastSeenAt) > Date.parse(receipt.effectiveAt)
           && parseSemver(liveHost.version)?.normalized !== manifest.version,
         );
+        const busyDuringOrWithoutConvergence = Boolean(
+          capacity.busy && (!receiptMatches || heartbeatDrifted || heartbeatShellDrifted
+            || (adapterNeedsRestartAuth && liveHost?.lastSeenAt && receipt?.effectiveAt
+              && Date.parse(liveHost.lastSeenAt) >= Date.parse(receipt.effectiveAt))),
+        );
         if (receipt?.runningVersion) {
-          runningVersions.push({ hostId: hid, version: receipt.runningVersion, effectiveAt: receipt.effectiveAt, matched: receiptMatches && !heartbeatDrifted });
+          runningVersions.push({
+            hostId: hid,
+            version: receipt.runningVersion,
+            ...(receiptShellVersion ? { shellVersion: receiptShellVersion } : {}),
+            effectiveAt: receipt.effectiveAt,
+            matched: receiptMatches && !heartbeatDrifted && !heartbeatShellDrifted && !busyDuringOrWithoutConvergence,
+          });
         } else if (liveHost?.version) {
-          runningVersions.push({ hostId: hid, version: liveHost.version, effectiveAt: liveHost.lastSeenAt || '', matched: false });
+          runningVersions.push({
+            hostId: hid,
+            version: liveHost.version,
+            ...(liveShellVersion ? { shellVersion: liveShellVersion } : {}),
+            effectiveAt: liveHost.lastSeenAt || '',
+            matched: false,
+          });
         }
-        if (!receiptMatches || heartbeatDrifted) {
+        if (!receiptMatches || heartbeatDrifted || heartbeatShellDrifted || busyDuringOrWithoutConvergence) {
           allHostsConverged = false;
-          if (capacity.busy) {
+          if (busyDuringOrWithoutConvergence) {
             activeTurnsBlocking = true;
             adapterMissing.push(makeMissing(
               'host_rollout',
@@ -1104,6 +1222,20 @@ function evaluateDeliveryGoalGate({
               'host_rollout',
               `HOST_VERSION_DRIFT_${adapter}`,
               `Host "${hid}" (${adapter}) heartbeat reported version "${liveHost.version}" instead of manifest version "${manifest.version}".`,
+              'rollout_missing_adapter_hosts',
+            ));
+          } else if ((receipt && !receiptShellOk) || heartbeatShellDrifted) {
+            adapterMissing.push(makeMissing(
+              'host_rollout',
+              `HOST_SHELL_VERSION_BELOW_MINIMUM_${adapter}`,
+              `Host "${hid}" (${adapter}) shellVersion does not satisfy required minShellVersion "${requiredMinShellVersion}".`,
+              'rollout_missing_adapter_hosts',
+            ));
+          } else if (receipt && adapterNeedsRestartAuth && validAuthRec && !receiptAfterAuth) {
+            adapterMissing.push(makeMissing(
+              'host_rollout',
+              `HOST_RECEIPT_PRECEDES_AUTHORIZATION_${adapter}`,
+              `Host "${hid}" (${adapter}) rollout receipt precedes owner restart authorization and cannot retroactively satisfy restart approval.`,
               'rollout_missing_adapter_hosts',
             ));
           } else if (!receipt) {
@@ -1151,6 +1283,8 @@ function evaluateDeliveryGoalGate({
     const blocked = hrMissing.some((m) => (
       m.code.startsWith('HOST_ROLLOUT_AUTHORIZATION_REQUIRED_')
       || m.code.startsWith('HOST_ACTIVE_TURN_DEFERRED_')
+      || m.code.startsWith('HOST_SHELL_VERSION_BELOW_MINIMUM_')
+      || m.code.startsWith('HOST_RECEIPT_PRECEDES_AUTHORIZATION_')
       || m.code.startsWith('SYNTHETIC_HOST_MANIFEST_')
       || m.code.startsWith('HOST_MANIFEST_SHA_MISMATCH_')
       || m.code.startsWith('HOST_MANIFEST_VERSION_BELOW_RECOMMENDED_')
@@ -1212,18 +1346,22 @@ function evaluateDeliveryGoalGate({
       } else if (ledger.declaredTrack && ledger.declaredTrack !== 'exempt' && probe.probeTrack !== ledger.declaredTrack) {
         probeMissing.push(makeMissing('deployment_probe', 'PROBE_TRACK_MISMATCH', `Probe track "${probe.probeTrack}" does not match declared PR live_e2e track "${ledger.declaredTrack}".`, 'run_deployment_probe'));
       }
-      if (probe.probeTrack === 'protocol_live' && probe.probeHostId && probe.probeRunId
-        && Object.hasOwn(protocolProbes, probe.probeHostId)) {
-        const slot = protocolProbes[probe.probeHostId];
-        const value = slot?.value || null;
-        const slotReceivedBeforeDeploy = Boolean(
-          value?.receivedAt && dep?.deployedAt && Date.parse(value.receivedAt) < Date.parse(dep.deployedAt),
-        );
-        if (!value || value.runId !== probe.probeRunId || value.hostId !== probe.probeHostId
-          || value.track !== 'protocol_live' || value.status !== 'passed'
-          || value.dryRun !== true || value.targetDeploymentCommit !== ledger.mergeCommitSha
-          || slotReceivedBeforeDeploy) {
-          probeMissing.push(makeMissing('deployment_probe', 'PROTOCOL_LIVE_PROBE_UNCONFIRMED', `Server protocol probe slot for host "${probe.probeHostId}" does not confirm passing run "${probe.probeRunId}" on ${ledger.mergeCommitSha.slice(0, 12)}.`, 'run_deployment_probe'));
+      if (probe.probeTrack === 'protocol_live' && probe.liveVerified === true) {
+        const snapshotValid = verifyProtocolProbeSnapshot(probe.verifiedProtocolProbe, {
+          roomId: workOrder?.roomId || '',
+          workOrderId: workOrder?.workOrderId || '',
+          probeHostId: probe.probeHostId,
+          probeRunId: probe.probeRunId,
+          mergeCommitSha: ledger.mergeCommitSha,
+          deployedAt: dep?.deployedAt || '',
+        });
+        if (!probe.probeHostId || !probe.probeRunId || !snapshotValid) {
+          probeMissing.push(makeMissing(
+            'deployment_probe',
+            'PROTOCOL_LIVE_PROBE_UNCONFIRMED',
+            `protocol_live probe requires a server-verified post-deploy protocol probe snapshot for ${ledger.mergeCommitSha.slice(0, 12)}.`,
+            'run_deployment_probe',
+          ));
         }
       }
       if (probe.stage === 'live_failed' || probe.liveVerified !== true) {
@@ -1314,16 +1452,18 @@ function evaluateDeliveryGoalGate({
         || scenarioExec.scenarioDigest !== scenario.digest) {
         scnMissing.push(makeMissing('independent_scenario', 'SCENARIO_VERSION_OR_DIGEST_MISMATCH', `Scenario execution does not match active Scenario "${scenario.scenarioId}" v${scenario.version} digest.`, 'run_independent_scenario'));
       }
+      if (scenarioExec.deployedCommitSha !== ledger.mergeCommitSha) {
+        scnMissing.push(makeMissing('independent_scenario', 'SCENARIO_SHA_MISMATCH', `Scenario execution commit ${String(scenarioExec.deployedCommitSha || '').slice(0, 12)} does not match confirmed commit ${ledger.mergeCommitSha.slice(0, 12)}.`, 'run_independent_scenario'));
+      }
       if (dod.profile !== 'merge_only') {
-        if (scenarioExec.deployedCommitSha !== ledger.mergeCommitSha) {
-          scnMissing.push(makeMissing('independent_scenario', 'SCENARIO_SHA_MISMATCH', `Scenario execution commit ${String(scenarioExec.deployedCommitSha || '').slice(0, 12)} does not match deployed commit ${ledger.mergeCommitSha.slice(0, 12)}.`, 'run_independent_scenario'));
-        }
         if (dod.deploymentTarget && scenarioExec.deploymentTarget !== dod.deploymentTarget) {
           scnMissing.push(makeMissing('independent_scenario', 'SCENARIO_TARGET_MISMATCH', `Scenario target "${scenarioExec.deploymentTarget}" does not match deployment target "${dod.deploymentTarget}".`, 'run_independent_scenario'));
         }
         if (!scenarioExec.executedAt || Date.parse(scenarioExec.executedAt) < Date.parse(dep.deployedAt)) {
           scnMissing.push(makeMissing('independent_scenario', 'STALE_SCENARIO_TIMESTAMP', 'Scenario execution timestamp precedes deployment timestamp.', 'run_independent_scenario'));
         }
+      } else if (!scenarioExec.executedAt || Date.parse(scenarioExec.executedAt) < Date.parse(ledger.mergedAt)) {
+        scnMissing.push(makeMissing('independent_scenario', 'STALE_SCENARIO_TIMESTAMP', 'Scenario execution timestamp precedes merge timestamp.', 'run_independent_scenario'));
       }
       if (dod.profile === 'host_rollout') {
         const observed = isPlainObject(scenarioExec.observedHostVersions) ? scenarioExec.observedHostVersions : {};
@@ -2044,6 +2184,10 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
     evalCtx.protocolProbes[body.probeHostId] = await store.getProtocolProbe(body.probeHostId);
   }
 
+  const isHostCaller = auth.source === 'host_token';
+  const hostMap = new Map(evalCtx.hosts.filter((h) => h?.hostId).map((h) => [h.hostId, h]));
+  const nodeMap = new Map(evalCtx.agentNodes.filter((n) => n?.agentId).map((n) => [n.agentId, n]));
+
   const mutated = await store.mutateWorkOrder(params.roomId, params.workOrderId, (latest) => {
     const gate = ensureGoalGateState(latest.goalGate);
     if (!gate.dod) {
@@ -2051,6 +2195,32 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
     }
     if (gate.settlement?.status === 'settled') {
       return { abort: true, result: { status: 409, code: 'GOAL_GATE_ALREADY_SETTLED', error: 'Goal Gate is already settled and immutable.' } };
+    }
+
+    // Authorize host_effective_receipt scope BEFORE any mutation, receipt lookup, or response shaping.
+    let authorizedHostScope = null;
+    if (kind === 'host_effective_receipt') {
+      if (gate.dod.profile !== 'host_rollout') {
+        return { abort: true, result: { status: 403, code: 'HOST_NOT_IN_ROLLOUT_SCOPE', error: 'host_effective_receipt only applies to host_rollout DoD.' } };
+      }
+      const reqHostId = String(body.hostId || '').trim();
+      if (!validStrictId(reqHostId) || reqHostId !== authenticatedHost.hostId) {
+        return { abort: true, result: { status: 403, code: 'HOST_ID_MISMATCH', error: 'Host effective receipt hostId must match authenticated host credentials.' } };
+      }
+      const liveHost = hostMap.get(reqHostId) || null;
+      const agentNode = nodeMap.get(reqHostId) || authenticatedHost.agentNode || null;
+      const storedAdapterType = liveHost?.adapterType || agentNode?.adapterType || '';
+      const reqAdapterType = String(body.adapterType || '').trim();
+      if (!storedAdapterType || !HOST_ADAPTER_TYPES.includes(storedAdapterType)
+        || reqAdapterType !== storedAdapterType
+        || !gate.dod.hostRollout.applicableAdapters.includes(reqAdapterType)) {
+        return { abort: true, result: { status: 403, code: 'HOST_NOT_IN_ROLLOUT_SCOPE', error: `Host "${reqHostId}" is not a registered applicable host for adapter "${reqAdapterType || 'unknown'}".` } };
+      }
+      const targetIds = resolveTargetHostIdsForAdapter(reqAdapterType, gate.dod.hostRollout, hostMap, nodeMap);
+      if (!targetIds.includes(reqHostId)) {
+        return { abort: true, result: { status: 403, code: 'HOST_NOT_IN_ROLLOUT_SCOPE', error: `Host "${reqHostId}" is not in the authorized target host list for "${reqAdapterType}".` } };
+      }
+      authorizedHostScope = { hostId: reqHostId, adapterType: reqAdapterType, liveHost, targetIds };
     }
 
     const ledger = extractLedgerPremergeAndMerge(latest);
@@ -2104,7 +2274,7 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       nextGate.tracking = buildTrackingSnapshot(evaluation);
       return {
         patch: { goalGate: nextGate },
-        result: { status, code, error, accepted: false, evaluation },
+        result: { status, code, error, accepted: false, ...(isHostCaller ? {} : { evaluation }) },
       };
     };
 
@@ -2114,9 +2284,29 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
     }
 
     const payloadDigest = canonicalHash({ kind, body });
+    const receiptScope = kind === 'host_effective_receipt'
+      ? `host_effective_receipt:${authorizedHostScope.hostId}`
+      : kind === 'host_manifest'
+        ? `host_manifest:${String(body.adapterType || '').trim()}`
+        : kind;
     const priorReceipt = gate.receiptIndex?.[receiptId];
     if (priorReceipt) {
       if (priorReceipt.digest === payloadDigest && priorReceipt.kind === kind) {
+        if (isHostCaller) {
+          return {
+            abort: true,
+            result: {
+              status: 200,
+              accepted: true,
+              deduplicated: true,
+              hostAck: {
+                receiptId,
+                hostId: authorizedHostScope.hostId,
+                adapterType: authorizedHostScope.adapterType,
+              },
+            },
+          };
+        }
         const evaluation = evaluateDeliveryGoalGate({
           workOrder: latest,
           ...evalCtx,
@@ -2306,24 +2496,10 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
         },
       };
     } else if (kind === 'host_effective_receipt') {
-      if (gate.dod.profile !== 'host_rollout') {
-        return persistRejected(409, 'NODE_NOT_APPLICABLE', 'host_effective_receipt only applies to host_rollout DoD.');
-      }
       if (isSynthetic) {
         return persistRejected(409, 'SYNTHETIC_EVIDENCE_NOT_LIVE', 'Synthetic host effective receipt cannot satisfy live host rollout.', { recordSynthetic: true });
       }
-      const hostId = String(body.hostId || '').trim();
-      if (!validStrictId(hostId) || hostId !== authenticatedHost.hostId) {
-        return persistRejected(403, 'HOST_ID_MISMATCH', 'Host effective receipt hostId must match authenticated host credentials.');
-      }
-      const liveHost = evalCtx.hosts.find((h) => h.hostId === hostId) || null;
-      const agentNode = evalCtx.agentNodes.find((n) => n.agentId === hostId) || authenticatedHost.agentNode || null;
-      const adapterType = String(body.adapterType || '').trim();
-      const storedAdapterType = liveHost?.adapterType || agentNode?.adapterType || '';
-      if (!HOST_ADAPTER_TYPES.includes(adapterType) || (storedAdapterType && storedAdapterType !== adapterType)
-        || !gate.dod.hostRollout.applicableAdapters.includes(adapterType)) {
-        return persistRejected(409, 'HOST_ADAPTER_MISMATCH', `Host "${hostId}" adapterType "${adapterType}" does not match registered host/DoD.`);
-      }
+      const { hostId, adapterType, liveHost, targetIds } = authorizedHostScope;
       const manifest = gate.evidence.hostManifests?.[adapterType];
       if (!manifest) {
         return persistRejected(409, 'HOST_MANIFEST_MISSING', `No release manifest recorded for "${adapterType}" before host receipt.`);
@@ -2332,26 +2508,18 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       const runningVersion = parseSemver(body.runningVersion || body.adapterVersion || '')?.normalized || '';
       const manifestSha256 = normalizeHex64(body.manifestSha256 || '');
       const effectiveAt = normalizeIsoTimestamp(body.effectiveAt || nowIso);
+      const reportedShellVersion = body.shellVersion !== undefined
+        ? (parseSemver(body.shellVersion)?.normalized || '')
+        : '';
+      if (body.shellVersion !== undefined && !reportedShellVersion) {
+        return persistRejected(400, 'INVALID_SHELL_VERSION', 'shellVersion must be a valid semver string.');
+      }
       if (body.interruptedActiveTurn === true) {
         return persistRejected(409, 'HOST_ACTIVE_TURN_INTERRUPTED', 'Host rollout receipts that interrupted active turns are rejected.');
       }
       const liveCapacity = liveHost ? normalizeHostCapacity(liveHost) : { busy: false, activeTurnsCount: 0 };
-      if (body.restartedHost === true) {
-        if (liveCapacity.busy) {
-          return persistRejected(409, 'HOST_ACTIVE_TURN_DEFERRED', `Host "${hostId}" has active turns and must not restart until active turns finish.`);
-        }
-        const authRec = gate.evidence.hostRolloutAuthorizations?.[adapterType]
-          || gate.evidence.hostRolloutAuthorizations?.all || null;
-        const authValid = Boolean(
-          authRec
-          && authRec.mergeCommitSha === ledger.mergeCommitSha
-          && authRec.targetVersion === manifest.version
-          && authRec.approvedBy && !implementers.has(authRec.approvedBy.toLowerCase())
-          && authRec.approvedAt && Date.parse(authRec.approvedAt) >= Date.parse(ledger.mergedAt),
-        );
-        if (!authValid) {
-          return persistRejected(409, 'HOST_RESTART_UNAUTHORIZED', `Explicit owner authorization for "${adapterType}"@${manifest.version} is required before host restart.`);
-        }
+      if (liveCapacity.busy) {
+        return persistRejected(409, 'HOST_ACTIVE_TURN_DEFERRED', `Host "${hostId}" has active turns; rollout must stay deferred until active turns finish.`);
       }
       if (deployedCommitSha !== ledger.mergeCommitSha) {
         return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Host receipt commit "${deployedCommitSha || 'missing'}" does not match confirmed merge commit "${ledger.mergeCommitSha}".`);
@@ -2362,6 +2530,64 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       if (!effectiveAt || isFutureTimestamp(effectiveAt, nowMs) || Date.parse(effectiveAt) < Date.parse(manifest.publishedAt)) {
         return persistRejected(409, 'STALE_EVIDENCE_TIMESTAMP', 'Host receipt effectiveAt must be on or after manifest publication time.');
       }
+      const { restartRequired, minShellVersion } = computeAdapterRestartRequirement(
+        gate.dod.hostRollout,
+        manifest,
+        targetIds,
+        hostMap,
+      );
+      if (restartRequired || body.restartedHost === true) {
+        const authRec = gate.evidence.hostRolloutAuthorizations?.[adapterType]
+          || gate.evidence.hostRolloutAuthorizations?.all || null;
+        const authValid = Boolean(
+          authRec
+          && authRec.mergeCommitSha === ledger.mergeCommitSha
+          && authRec.targetVersion === manifest.version
+          && authRec.approvedBy && !implementers.has(authRec.approvedBy.toLowerCase())
+          && authRec.approvedAt
+          && Date.parse(authRec.approvedAt) >= Date.parse(ledger.mergedAt)
+          && Date.parse(effectiveAt) >= Date.parse(authRec.approvedAt),
+        );
+        if (!authValid) {
+          return persistRejected(409, 'HOST_RESTART_UNAUTHORIZED', `Explicit owner authorization for "${adapterType}"@${manifest.version} issued before rollout is required.`);
+        }
+      }
+      if (minShellVersion) {
+        const effectiveShell = reportedShellVersion || (liveHost?.shellVersion ? (parseSemver(liveHost.shellVersion)?.normalized || '') : '');
+        if (!effectiveShell || compareSemver(effectiveShell, minShellVersion) < 0) {
+          return persistRejected(
+            409,
+            'HOST_SHELL_VERSION_BELOW_MINIMUM',
+            `Host "${hostId}" shellVersion "${effectiveShell || 'missing'}" is below required minShellVersion "${minShellVersion}".`,
+          );
+        }
+      }
+      const normalizedShell = reportedShellVersion
+        || (minShellVersion && liveHost?.shellVersion ? parseSemver(liveHost.shellVersion).normalized : '');
+      const existingHostReceipt = gate.evidence.hostEffectiveReceipts?.[hostId];
+      if (existingHostReceipt
+        && existingHostReceipt.deployedCommitSha === deployedCommitSha
+        && existingHostReceipt.runningVersion === runningVersion
+        && existingHostReceipt.manifestSha256 === manifestSha256
+        && (existingHostReceipt.shellVersion || '') === normalizedShell) {
+        return {
+          abort: true,
+          result: {
+            status: 200,
+            accepted: true,
+            deduplicated: true,
+            hostAck: {
+              receiptId: existingHostReceipt.receiptId,
+              hostId: existingHostReceipt.hostId,
+              adapterType: existingHostReceipt.adapterType,
+              deployedCommitSha: existingHostReceipt.deployedCommitSha,
+              runningVersion: existingHostReceipt.runningVersion,
+              ...(existingHostReceipt.shellVersion ? { shellVersion: existingHostReceipt.shellVersion } : {}),
+              effectiveAt: existingHostReceipt.effectiveAt,
+            },
+          },
+        };
+      }
       nextEvidence.hostEffectiveReceipts = {
         ...nextEvidence.hostEffectiveReceipts,
         [hostId]: {
@@ -2370,6 +2596,7 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
           adapterType,
           deployedCommitSha,
           runningVersion,
+          ...(normalizedShell ? { shellVersion: normalizedShell } : {}),
           manifestSha256,
           effectiveAt,
           synthetic: false,
@@ -2419,18 +2646,25 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
         || (Boolean(body.probeHostId) && (!probeHostId || !probeRunId))) {
         return persistRejected(400, 'INCOMPLETE_PROTOCOL_PROBE_REF', 'Supply both valid probeHostId and probeRunId together when linking a protocol_live probe.');
       }
-      if (probeTrack === 'protocol_live' && probeHostId && probeRunId) {
+      let verifiedProtocolProbe = null;
+      if (probeTrack === 'protocol_live' && body.liveVerified === true) {
+        if (!probeHostId || !probeRunId) {
+          return persistRejected(400, 'PROTOCOL_PROBE_REF_REQUIRED', 'Passing protocol_live probe evidence must reference a server-verified probeHostId and probeRunId.');
+        }
         const slot = evalCtx.protocolProbes[probeHostId];
         const value = slot?.value || null;
-        const slotReceivedBeforeDeploy = Boolean(
-          value?.receivedAt && dep?.deployedAt && Date.parse(value.receivedAt) < Date.parse(dep.deployedAt),
-        );
-        if (body.liveVerified === true && (!value || value.runId !== probeRunId || value.hostId !== probeHostId
+        const slotReceivedAt = normalizeIsoTimestamp(value?.receivedAt || '');
+        if (!value || value.runId !== probeRunId || value.hostId !== probeHostId
           || value.track !== 'protocol_live' || value.status !== 'passed'
           || value.dryRun !== true || value.targetDeploymentCommit !== ledger.mergeCommitSha
-          || slotReceivedBeforeDeploy)) {
+          || !slotReceivedAt || Date.parse(slotReceivedAt) < Date.parse(dep.deployedAt)) {
           return persistRejected(409, 'PROTOCOL_LIVE_PROBE_UNCONFIRMED', 'Server protocol probe ledger does not confirm a post-deploy passing run for this host and commit.');
         }
+        verifiedProtocolProbe = buildProtocolProbeSnapshot({
+          roomId: latest.roomId,
+          workOrderId: latest.workOrderId,
+          slotValue: value,
+        });
       }
       const stage = body.liveVerified ? 'live_verified' : 'live_failed';
       observationPassed = body.liveVerified === true;
@@ -2447,6 +2681,7 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
         probeEvidence,
         ...(probeHostId ? { probeHostId } : {}),
         ...(probeRunId ? { probeRunId } : {}),
+        ...(verifiedProtocolProbe ? { verifiedProtocolProbe } : {}),
         reportedBy: auth.actorId,
       };
       nextReleaseStatus = {
@@ -2490,6 +2725,7 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       if (Object.hasOwn(body, 'expectations') || Object.hasOwn(body, 'steps')) {
         return persistRejected(409, 'SCENARIO_INLINE_OVERRIDE_REJECTED', 'Execution payload cannot override or replace registered scenario steps or expectations.');
       }
+      const rawCommitProvided = body.deployedCommitSha !== undefined || body.commitSha !== undefined;
       let deployedCommitSha = normalizeFullSha(body.deployedCommitSha || body.commitSha || '');
       let deploymentTarget = normalizeTarget(body.deploymentTarget || '');
       const executedAt = normalizeIsoTimestamp(body.executedAt || nowIso);
@@ -2511,10 +2747,13 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
           return persistRejected(409, 'STALE_EVIDENCE_TIMESTAMP', 'Scenario executedAt precedes deployment timestamp.');
         }
       } else {
+        if (rawCommitProvided && deployedCommitSha !== ledger.mergeCommitSha) {
+          return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Scenario commit "${deployedCommitSha || 'invalid'}" does not match confirmed merge commit "${ledger.mergeCommitSha}".`);
+        }
         if (Date.parse(executedAt) < Date.parse(ledger.mergedAt)) {
           return persistRejected(409, 'STALE_EVIDENCE_TIMESTAMP', 'Scenario executedAt precedes merge timestamp.');
         }
-        deployedCommitSha ||= ledger.mergeCommitSha;
+        deployedCommitSha = ledger.mergeCommitSha;
       }
 
       const observedHostVersions = {};
@@ -2578,6 +2817,7 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       evidence: nextEvidence,
       receiptIndex: recordReceiptIndex(gate.receiptIndex, receiptId, {
         kind,
+        scope: receiptScope,
         digest: payloadDigest,
         at: nowIso,
       }),
@@ -2625,6 +2865,27 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       }
     }
     nextGate.tracking = buildTrackingSnapshot(evaluation);
+    if (isHostCaller) {
+      const savedReceipt = nextEvidence.hostEffectiveReceipts[authorizedHostScope.hostId];
+      return {
+        patch: { goalGate: nextGate, releaseStatus: nextReleaseStatus },
+        result: {
+          status: 200,
+          accepted: true,
+          deduplicated: false,
+          hostAck: {
+            receiptId: savedReceipt.receiptId,
+            hostId: savedReceipt.hostId,
+            adapterType: savedReceipt.adapterType,
+            deployedCommitSha: savedReceipt.deployedCommitSha,
+            runningVersion: savedReceipt.runningVersion,
+            ...(savedReceipt.shellVersion ? { shellVersion: savedReceipt.shellVersion } : {}),
+            effectiveAt: savedReceipt.effectiveAt,
+            adapterConverged: evaluation.auditChain.hostVersions[savedReceipt.adapterType]?.converged === true,
+          },
+        },
+      };
+    }
     return {
       patch: { goalGate: nextGate, releaseStatus: nextReleaseStatus },
       result: { status: 200, accepted: true, deduplicated: false, observationPassed, evaluation },
@@ -2637,8 +2898,16 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       mutated.result.status,
       mutated.result.code,
       mutated.result.error,
-      { accepted: false, ...(mutated.result.evaluation ? { evaluation: mutated.result.evaluation } : {}) },
+      { accepted: false, ...(!isHostCaller && mutated.result.evaluation ? { evaluation: mutated.result.evaluation } : {}) },
     );
+  }
+  if (isHostCaller) {
+    return reply(200, {
+      ok: true,
+      accepted: true,
+      deduplicated: mutated.result.deduplicated === true,
+      receipt: mutated.result.hostAck,
+    });
   }
   return reply(200, {
     ok: true,
