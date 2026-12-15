@@ -1,6 +1,7 @@
 'use strict';
 
 const { redact } = require('./anomalyInbox');
+const { hasHumanBoundary } = require('./humanBoundaryGate');
 
 const BOUNDARY = 'L1/L2: bounded, reversible repairs within existing repository and permissions, with tests and PR evidence. L3: credentials, access expansion, production policy, destructive actions or human approvals require a human decision. Never send external messages automatically.';
 const PRESETS = Object.freeze([
@@ -16,11 +17,12 @@ const PRESETS = Object.freeze([
 
 function buildReflection(orders, anomalies, { days = 7, now = Date.now() } = {}) {
   const friction = new Map();
-  const add = (kind, reason, evidence, count = 1) => {
+  const add = (kind, reason, evidence, count = 1, requiresHumanDecision = false) => {
     const message = redact(reason || kind, 500);
     const key = `${kind}:${message.replace(/\b\d+\b/g, '#')}`;
     const entry = friction.get(key) || { kind, reason: message, occurrences: 0, evidence: [] };
     entry.occurrences += count;
+    entry.requiresHumanDecision ||= requiresHumanDecision;
     if (entry.evidence.length < 10) entry.evidence.push(evidence);
     friction.set(key, entry);
   };
@@ -29,6 +31,7 @@ function buildReflection(orders, anomalies, { days = 7, now = Date.now() } = {})
     const time = Date.parse(order.updatedAt || order.createdAt);
     if (!Number.isFinite(time) || time < cutoff) continue;
     const evidence = { roomId: order.roomId, workOrderId: order.workOrderId };
+    const human = hasHumanBoundary(order);
     if (order.verificationStatus === 'escalated' || order.status === 'escalated') {
       add('escalation', order.escalationMeta?.whyNotSelfHealable || order.escalationMeta?.blockerCategory
         || order.escalationMeta?.reason || order.escalationReason || order.verificationEvidence || 'Escalated work order', evidence);
@@ -36,11 +39,12 @@ function buildReflection(orders, anomalies, { days = 7, now = Date.now() } = {})
     for (const review of order.verificationHistory || []) {
       const at = Date.parse(review.at || review.reviewedAt || order.updatedAt);
       if (at < cutoff) continue;
-      if (review.verdict === 'rejected' || review.status === 'rejected') add('rejection', review.reason || review.evidence || review.summary || review.feedback, evidence);
+      if (review.verdict === 'rejected' || review.status === 'rejected') add('rejection', review.reason || review.evidence || review.summary || review.feedback, evidence, 1, human);
     }
     const durationMs = Number(order.durationMs) || Date.parse(order.completedAt || order.updatedAt) - Date.parse(order.startedAt || order.createdAt);
-    if (['timed_out', 'timeout'].includes(order.status) || order.timedOut || durationMs >= 20 * 60000) {
-      add('latency', order.status === 'timed_out' || order.timedOut ? 'Work order timeout' : 'Work order duration >= 20 minutes', evidence);
+    const timedOut = ['timed_out', 'timeout'].includes(order.status) || order.timedOut;
+    if (timedOut || durationMs >= 20 * 60000) {
+      add('latency', timedOut ? 'Work order timeout' : 'Work order duration >= 20 minutes', evidence, 1, human);
     }
   }
   for (const anomaly of anomalies.items) {
@@ -48,7 +52,7 @@ function buildReflection(orders, anomalies, { days = 7, now = Date.now() } = {})
   }
   const repeated = [...friction.values()].filter((entry) => entry.occurrences >= 2);
   const candidate = (entry) => {
-    const human = entry.kind === 'escalation' || /credential|permission|oauth|2fa|secret|approval|production policy/i.test(entry.reason);
+    const human = entry.requiresHumanDecision || entry.kind === 'escalation' || /credential|permission|oauth|2fa|secret|approval|production policy/i.test(entry.reason);
     return {
       ...entry, level: human ? 'L3' : entry.kind === 'runtime' ? 'L2' : 'L1',
       requiresHumanDecision: human, automaticAction: false,
