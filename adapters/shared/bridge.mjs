@@ -96,7 +96,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.100',
+    version = '0.2.101',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -406,6 +406,7 @@ export class WebAgentHubBridge {
       const readiness = this.getToolchains?.(this.logger);
       const gitAuthEvidence = JSON.stringify([
         readiness?.gh, readiness?.ghPrOwners, readiness?.ghActiveProfiles, githubAuth.cliAvailable,
+        Boolean(githubAuth.cliUpgradeRequired),
         githubAuth.profiles.map(({ profileId, status, login }) => [profileId, status, login]),
       ]);
       if (this._gitAuthEvidence !== gitAuthEvidence) {

@@ -7,9 +7,10 @@ const PROFILE_STATUSES = new Set(['authenticated', 'auth_required', 'error']);
 const OPERATION_STATUSES = new Set(['pending', 'code_ready', 'succeeded', 'failed', 'cancelled', 'timed_out']);
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
 const OPERATION_TTL_MS = 10 * 60000;
-const ERRORS = new Set(['cli_unavailable', 'auth_required', 'login_failed', 'timeout', 'cancelled',
+const ERRORS = new Set(['cli_unavailable', 'cli_upgrade_required', 'auth_required', 'login_failed', 'timeout', 'cancelled',
   'invalid_profile', 'operation_failed', 'profile_busy', 'default_profile_forbidden', 'github_operation_failed',
   'device_login_unconfigured']);
+const CLI_VERSION_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 
 function isValidProfileId(value) {
   return typeof value === 'string' && PROFILE_RE.test(value) && !['default', 'native'].includes(value.toLowerCase());
@@ -38,7 +39,11 @@ function sanitizeGithubAuth(raw) {
     });
     if (profiles.length === 16) break;
   }
+  const cliUpgradeRequired = raw.cliUpgradeRequired === true;
+  const cliVersion = cliUpgradeRequired && typeof raw.cliVersion === 'string' && CLI_VERSION_RE.test(raw.cliVersion)
+    ? raw.cliVersion : '';
   return { cliAvailable: raw.cliAvailable === true,
+    ...(cliUpgradeRequired ? { cliUpgradeRequired: true, ...(cliVersion ? { cliVersion } : {}) } : {}),
     ...(typeof raw.deviceLoginConfigured === 'boolean' ? { deviceLoginConfigured: raw.deviceLoginConfigured } : {}),
     ...(typeof raw.supportsRemoteClientId === 'boolean' ? { supportsRemoteClientId: raw.supportsRemoteClientId } : {}),
     checkedAt: timestamp(raw.checkedAt), profiles };

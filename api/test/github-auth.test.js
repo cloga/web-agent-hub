@@ -843,6 +843,66 @@ test('Azure rejects a snapshot if the lease changes after its ETag was read', as
   assert.equal(await peer.claimGithubStatus(authenticated), null);
 });
 
+test('cli_upgrade_required status, sanitized cliVersion and gh_upgrade_required probe round-trip and clear on success', async (t) => {
+  const { store } = setup(t);
+  const sanitized = github.sanitizeGithubAuth({
+    cliAvailable: true,
+    cliUpgradeRequired: true,
+    cliVersion: '2.71.2',
+    checkedAt: '2026-12-15T12:00:00.000Z',
+    profiles: [{ profileId: 'work', status: 'error', host: 'github.com', checkedAt: '2026-12-15T12:00:00.000Z' }],
+  });
+  assert.equal(sanitized.cliUpgradeRequired, true);
+  assert.equal(sanitized.cliVersion, '2.71.2');
+  const invalidVer = github.sanitizeGithubAuth({
+    cliAvailable: true,
+    cliUpgradeRequired: true,
+    cliVersion: '2.71.2; rm -rf /',
+    checkedAt: '2026-12-15T12:00:00.000Z',
+    profiles: [],
+  });
+  assert.equal(invalidVer.cliUpgradeRequired, true);
+  assert.equal(invalidVer.cliVersion, undefined);
+  const healthyVer = github.sanitizeGithubAuth({
+    cliAvailable: true,
+    cliVersion: '2.103.3',
+    checkedAt: '2026-12-15T12:00:00.000Z',
+    profiles: [],
+  });
+  assert.equal(healthyVer.cliUpgradeRequired, undefined);
+  assert.equal(healthyVer.cliVersion, undefined);
+
+  const hbRes = await handleHostHeartbeat(hostRequest({
+    githubAuth: {
+      cliAvailable: true, cliUpgradeRequired: true, cliVersion: '2.71.2',
+      deviceLoginConfigured: true, checkedAt: '2026-12-15T12:00:00.000Z',
+      profiles: [{ profileId: 'work', status: 'error', host: 'github.com', checkedAt: '2026-12-15T12:00:00.000Z' }],
+    },
+    controlPlane: { probes: { githubApi: { ok: false, reason: 'gh_upgrade_required' } } },
+  }));
+  assert.equal(hbRes.status, 200);
+  const hb = await store.getHost('pc');
+  assert.equal(hb.githubAuth.cliUpgradeRequired, true);
+  assert.equal(hb.githubAuth.cliVersion, '2.71.2');
+  assert.deepEqual(hb.controlPlane.probes.githubApi, { ok: false, reason: 'gh_upgrade_required' });
+
+  const opId = (await start(store)).jsonBody.operationId;
+  const upd = await handlers.handleUpdateGithubOperation(opRequest(opId, { status: 'cli_upgrade_required' }));
+  assert.equal(upd.status, 200);
+  const polled = await handlers.handleGetGithubOperation(request({}, 'owner', { opId }));
+  assert.equal(polled.jsonBody.status, 'failed');
+  assert.equal(polled.jsonBody.error, 'cli_upgrade_required');
+
+  // Once gh is upgraded and a subsequent operation succeeds, stale upgrade metadata clears
+  const op2 = (await start(store)).jsonBody.operationId;
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(op2, {
+    status: 'succeeded', profile: { ...profile(), checkedAt: '2026-12-15T12:05:00.000Z' },
+  }))).status, 200);
+  const after = await store.getHost('pc');
+  assert.equal(after.githubAuth.cliUpgradeRequired, undefined);
+  assert.equal(after.githubAuth.cliVersion, undefined);
+});
+
 test('Azure heartbeat round-trips sanitized GitHub metadata and preserves it when omitted', async (t) => {
   setup(t);
   const table = tableMock();

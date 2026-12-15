@@ -69,7 +69,7 @@ function sanitizeHostCapabilities(raw) {
 const HOST_PROBE_REASONS = {
   spawnPipe: new Set(['spawn_eperm', 'spawn_eacces', 'spawn_etimedout', 'spawn_enoent', 'spawn_invalid_output', 'spawn_failed']),
   playwrightBrowser: new Set(['playwright_unavailable', 'browser_binary_missing', 'browser_probe_failed']),
-  githubApi: new Set(['gh_unavailable', 'github_auth_required', 'github_api_failed', 'github_unauthorized', 'github_forbidden',
+  githubApi: new Set(['gh_unavailable', 'gh_upgrade_required', 'github_auth_required', 'github_api_failed', 'github_unauthorized', 'github_forbidden',
     'github_dns_failed', 'github_connection_refused', 'github_tls_failed', 'github_eperm', 'github_eacces', 'github_etimedout',
     'github_enoent', 'github_probe_pending']),
 };
