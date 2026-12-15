@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const Module = require('node:module');
 const { performance } = require('node:perf_hooks');
+const { indexedTable } = require('./helpers/indexed-table');
 
 const origLoad = Module._load;
 Module._load = function patchedLoad(request, parent, isMain) {
@@ -50,74 +51,60 @@ function makeReq({ method = 'GET', url = 'http://localhost/api/super-master/work
 }
 
 function createMockAzureStore({ tableScanDelayMs = 0, blobReadDelayMs = 0 } = {}) {
-  const store = Object.create(AzureStorageStore.prototype);
   const metrics = {
     tableScans: 0,
+    pointReads: 0,
+    orderQueries: [],
     blobUploads: 0,
     blobDownloads: 0,
+    viewBytes: 0,
   };
   const makeTable = () => {
-    const rows = new Map();
-    const keyOf = (pk, rk) => `${pk}\0${rk}`;
-    return {
-      rows,
-      async createTable() {},
-      async getEntity(pk, rk) {
-        const entry = rows.get(keyOf(pk, rk));
-        if (!entry) {
-          const err = new Error('Not found');
-          err.statusCode = 404;
-          throw err;
-        }
-        return { ...entry };
-      },
-      async createEntity(entity) {
-        const k = keyOf(entity.partitionKey, entity.rowKey);
-        if (rows.has(k)) {
-          const err = new Error('Conflict');
-          err.statusCode = 409;
-          throw err;
-        }
-        rows.set(k, { ...entity, etag: `etag_${Date.now()}_${Math.random()}` });
-      },
-      async upsertEntity(entity) {
-        rows.set(keyOf(entity.partitionKey, entity.rowKey), { ...entity, etag: `etag_${Date.now()}_${Math.random()}` });
-      },
-      async updateEntity(entity) {
-        rows.set(keyOf(entity.partitionKey, entity.rowKey), { ...entity, etag: `etag_${Date.now()}_${Math.random()}` });
-      },
-      async deleteEntity(pk, rk) {
-        rows.delete(keyOf(pk, rk));
-      },
-      async *listEntities({ queryOptions } = {}) {
-        metrics.tableScans += 1;
-        if (tableScanDelayMs > 0) await new Promise((r) => setTimeout(r, tableScanDelayMs));
-        const filter = queryOptions?.filter || '';
-        const pkMatch = filter.match(/PartitionKey eq '([^']+)'/);
-        const wantedPk = pkMatch ? pkMatch[1].replace(/''/g, "'") : null;
-        for (const entry of rows.values()) {
-          if (!wantedPk || entry.partitionKey === wantedPk) yield { ...entry };
-        }
-      },
+    const { table } = indexedTable({ emptyPage: true });
+    const get = table.getEntity;
+    table.getEntity = (...args) => { metrics.pointReads++; return get(...args); };
+    const list = table.listEntities;
+    table.listEntities = (options) => {
+      metrics.tableScans++;
+      const filter = options?.queryOptions?.filter || '';
+      if (filter.startsWith("PartitionKey eq 'wo_")) metrics.orderQueries.push(filter);
+      if (!tableScanDelayMs) return list(options);
+      const iterate = async function* (iterator) {
+        await new Promise((r) => setTimeout(r, tableScanDelayMs));
+        yield* iterator;
+      };
+      return Object.assign(iterate(list(options)), {
+        byPage: (pageOptions) => iterate(list(options).byPage(pageOptions)),
+      });
     };
+    return table;
   };
+  let version = 0;
   const blobs = new Map();
-  store.hostsTable = makeTable();
-  store.sessionsTable = makeTable();
-  store.messagesTable = makeTable();
-  store.authTable = makeTable();
-  store.blobContainer = {
+  const backing = {
+    hostsTable: makeTable(), sessionsTable: makeTable(), messagesTable: makeTable(), authTable: makeTable(),
+  };
+  backing.blobContainer = {
     async createIfNotExists() {},
     getBlockBlobClient(blobKey) {
       return {
         async uploadData(buf) {
-          metrics.blobUploads += 1;
-          blobs.set(blobKey, Buffer.from(buf));
+          if (blobKey.startsWith('work-orders/')) metrics.blobUploads++;
+          const etag = String(++version);
+          blobs.set(blobKey, { data: Buffer.from(buf), etag });
+          return { etag };
         },
-        async downloadToBuffer() {
-          metrics.blobDownloads += 1;
-          if (blobReadDelayMs > 0) await new Promise((r) => setTimeout(r, blobReadDelayMs));
-          return blobs.get(blobKey) || Buffer.from('{}');
+        async downloadToBuffer(offset = 0, count, { conditions } = {}) {
+          if (blobKey.startsWith('work-orders/')) {
+            metrics.blobDownloads++;
+            if (blobReadDelayMs > 0) await new Promise((r) => setTimeout(r, blobReadDelayMs));
+          }
+          const blob = blobs.get(blobKey);
+          if (!blob) throw Object.assign(new Error('Blob missing'), { statusCode: 404 });
+          if (conditions?.ifMatch && conditions.ifMatch !== blob.etag) throw Object.assign(new Error('Blob changed'), { statusCode: 412 });
+          const result = blob.data.subarray(offset, count === undefined ? undefined : offset + count);
+          if (blobKey.startsWith('ledger-views/')) metrics.viewBytes += result.length;
+          return result;
         },
         async deleteIfExists() {
           blobs.delete(blobKey);
@@ -125,11 +112,8 @@ function createMockAzureStore({ tableScanDelayMs = 0, blobReadDelayMs = 0 } = {}
       };
     },
   };
-  store.storageCredential = null;
-  store.blobPublicBaseUrl = '';
-  store._initialized = true;
-  store._ledgerRevision = 0;
-  return { store, metrics };
+  const open = () => Object.assign(Object.create(AzureStorageStore.prototype), backing, { _initialized: true, _ledgerRevision: 0 });
+  return { store: open(), open, metrics };
 }
 
 test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoids per-page rescans, avoids Blob downloads, preserves ACL & drift safety, and completes well under 20s', async () => {
@@ -236,6 +220,7 @@ test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoid
 
     // Reset counters before full 7-page refresh
     metrics.tableScans = 0;
+    metrics.orderQueries.length = 0;
     metrics.blobDownloads = 0;
 
     const startedAt = performance.now();
@@ -274,10 +259,9 @@ test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoid
     assert.equal(httpRequests, 7);
     assert.equal(collected.size, 660);
     assert.equal(total, 660);
-    const refreshTableScans = metrics.tableScans;
+    const refreshTableScans = metrics.orderQueries.length;
     const refreshBlobDownloads = metrics.blobDownloads;
-    // 1 scan for agentNodes + 1 scan for sessions + 2 scans for smA/roomA partitions = 4 table scans total (NOT 7 * 4 = 28!)
-    assert.ok(refreshTableScans <= 6, `expected <=6 table scans for 7-page refresh, got ${refreshTableScans}`);
+    assert.equal(refreshTableScans, 2, 'only the two visible legacy rooms need materialization');
     // Only the 16 legacy Blob records without listSummaryJson are downloaded (in parallel, once across all 7 pages — NOT 132*7=924!)
     assert.equal(refreshBlobDownloads, 16, `expected only 16 legacy Blob downloads across 7 pages (0 for 116 indexed Blobs), got ${refreshBlobDownloads}`);
     assert.ok(elapsedMs < 5000, `expected 7-page refresh well below 20s budget, got ${elapsedMs.toFixed(1)}ms`);
@@ -336,6 +320,91 @@ test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoid
   } finally {
     resetStoreForTest();
   }
+});
+
+test('10,000-order ledger reads bounded pages even across cold API instances', async (t) => {
+  const { store, open, metrics } = createMockAzureStore();
+  const memory = new MemoryStore();
+  t.after(() => resetStoreForTest());
+  const memberId = 'member_a_157';
+  const roomId = 'scale42';
+  for (const backing of [store, memory]) {
+    await backing.saveAgentNode({ agentId: 'visible', allowedMembers: [memberId] });
+    await backing.saveAgentNode({ agentId: 'private', allowedMembers: ['member_b_157'] });
+    await backing.createSession({ sessionId: roomId, memberId, hostId: 'visible', kind: 'room', participants: ['visible'] });
+  }
+  const synthetic = new Map();
+  const tied = '2026-01-01T00:00:00.000Z';
+  for (let i = 0; i < 10_000; i++) {
+    const workOrderId = `scale_${String(i).padStart(5, '0')}`;
+    const order = {
+      workOrderId, roomId, title: `Order ${i}`, createdAt: tied, updatedAt: tied,
+      targetHostId: i % 10 === 0 ? 'private' : 'visible',
+      status: i % 3 === 0 ? 'running' : 'completed',
+      ...(i % 7 === 0 ? { pendingHumanApproval: true, verificationStatus: 'escalated' } : {}),
+    };
+    synthetic.set(workOrderId, order);
+    await store.sessionsTable.createEntity({ partitionKey: `wo_${roomId}`, rowKey: workOrderId, payloadJson: JSON.stringify(order) });
+  }
+  memory.workOrders.set(roomId, synthetic);
+  const ledger = async (backing, offset = 0, snapshotKey = '', limit = 100) => {
+    resetStoreForTest(backing);
+    const query = new URLSearchParams({ offset, limit, snapshotKey });
+    const response = await handleSuperMasterWorkOrders(makeReq({
+      headers: { cookie: cookieFor(memberId) }, url: `http://localhost/api/super-master/work-orders?${query}`,
+    }), { error: (...args) => t.diagnostic(args.join(' ')) });
+    assert.equal(response.status, 200);
+    const { generatedAt, ...body } = response.jsonBody;
+    return body;
+  };
+  const expected = await ledger(memory);
+  const initialized = await ledger(store);
+  assert.deepEqual(initialized, expected);
+  assert.equal(initialized.total, 9000);
+  assert.ok(initialized.counts.needsDecision && initialized.counts.inFlight && initialized.counts.completedDigest);
+  assert.equal(metrics.orderQueries.length, 1, 'legacy rows are materialized once in a key range');
+
+  metrics.orderQueries.length = 0;
+  const timings = [];
+  for (let i = 0; i < 20; i++) {
+    metrics.tableScans = metrics.viewBytes = metrics.pointReads = 0;
+    const start = performance.now();
+    const first = await ledger(open());
+    timings.push(performance.now() - start);
+    assert.deepEqual(first, expected);
+    assert.equal(metrics.tableScans, 2, 'only current session and node ACL listings');
+    assert.equal(metrics.pointReads, 2, 'one room revision and one view manifest');
+    assert.ok(metrics.viewBytes < 16 * 1024, 'only one compressed page crosses the storage boundary');
+  }
+  assert.equal(metrics.orderQueries.length, 0, 'a persisted ledger page must never read order rows');
+
+  const ids = [];
+  for (let offset = 0; offset < expected.total; offset += 97) {
+    const page = await ledger(open(), offset, expected.snapshotKey, 97);
+    assert.equal(page.snapshotKey, expected.snapshotKey);
+    ids.push(...page.workOrders.map(({ workOrderId }) => workOrderId));
+  }
+  assert.deepEqual(ids, [...synthetic.values()].filter((row) => row.targetHostId === 'visible').map(({ workOrderId }) => workOrderId));
+  assert.equal(metrics.orderQueries.length, 0);
+
+  // An old generation cannot be served after an atomic order mutation or an ACL change.
+  await store.mutateWorkOrder(roomId, 'scale_00001', () => ({ patch: { targetHostId: 'private' } }));
+  const changed = await ledger(open(), 0, expected.snapshotKey);
+  assert.equal(changed.total, expected.total - 1);
+  assert.notEqual(changed.snapshotKey, expected.snapshotKey);
+  assert.equal(metrics.orderQueries.length, 1);
+  assert.match(metrics.orderQueries[0], /RowKey gt '!ledger1_0000000000000000'/);
+  await store.saveAgentNode({ agentId: 'private', allowedMembers: [memberId] });
+  assert.equal((await ledger(open())).total, 10_000);
+  await store.mutateWorkOrder(roomId, 'scale_00002', () => ({ patch: { recoveredFromSession: true } }));
+  await store.sessionsTable.deleteEntity(`wo_${roomId}`, '!ledger1_0000000000000002');
+  metrics.orderQueries.length = 0;
+  assert.equal((await ledger(open())).total, 9999, 'a missing delta must not yield a stale ledger');
+  assert.equal(metrics.orderQueries.length, 2, 'fingerprint mismatch repairs the checkpoint from canonical rows');
+  assert.equal((await ledger(open())).total, 9999);
+  assert.equal(metrics.orderQueries.length, 2, 'repaired view does not regress to a partition read');
+  timings.sort((a, b) => a - b);
+  t.diagnostic(`10k ledger cold first-page P95=${timings[18].toFixed(1)} ms, 1 HTTP request, 0 work-order queries, <16 KiB view read`);
 });
 
 test('projectWorkOrderInbox O(N) successor indexing handles 700 orders with failed/similar titles well under 1s', () => {

@@ -36,6 +36,8 @@ const MIN_MS = 60 * 1000;
 const BASE_TIME = Date.parse('2026-12-15T00:00:00.000Z');
 const sha = (n, prefix = 'a') => n.toString(16).padStart(40, prefix);
 
+const { applyTableActions } = require('./helpers/indexed-table');
+
 function createMockTableClient() {
   const rows = new Map();
   let version = 0;
@@ -72,21 +74,8 @@ function createMockTableClient() {
       rows.delete(key);
     },
     async submitTransaction(actions) {
-      for (const [kind, entry, mode, condition] of actions) {
-        assert.equal(entry.partitionKey, actions[0][1].partitionKey);
-        const current = rows.get(keyOf(entry.partitionKey, entry.rowKey));
-        if (kind === 'create') {
-          if (current) throw makeError(409);
-        } else {
-          assert.equal(kind, 'update');
-          assert.equal(mode, 'Replace');
-          if (!current) throw makeError(404);
-          if (current.etag !== condition.etag) throw makeError(412);
-        }
-      }
-      for (const [, entry] of actions) {
-        rows.set(keyOf(entry.partitionKey, entry.rowKey), { ...structuredClone(entry), etag: String(++version) });
-      }
+      applyTableActions(rows, actions, keyOf,
+        (entry) => rows.set(keyOf(entry.partitionKey, entry.rowKey), { ...structuredClone(entry), etag: String(++version) }));
     },
     listEntities({ queryOptions, abortSignal } = {}) {
       const filter = String(queryOptions?.filter || '');

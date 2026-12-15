@@ -1,7 +1,16 @@
 'use strict';
 
+const { promisify } = require('node:util');
+const { randomUUID } = require('node:crypto');
+const { gzip, gunzip } = require('node:zlib');
+const { getRow, writeConflict } = require('./tablePagination');
+
+const compress = promisify(gzip);
+const decompress = promisify(gunzip);
 const DEFAULT_TTL_MS = 15_000;
 const DEFAULT_MAX_ENTRIES = 64;
+const VIEW_PARTITION = 'ledgerView1';
+const VIEW_BLOCK = 100;
 
 class LedgerSnapshotCache {
   constructor({ ttlMs = DEFAULT_TTL_MS, maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
@@ -40,6 +49,9 @@ class LedgerSnapshotCache {
     while (state.byKey.size > this.maxEntries) {
       const oldestKey = state.byKey.keys().next().value;
       if (oldestKey === undefined) break;
+      const { memberId, role, status, bucket } = state.byKey.get(oldestKey);
+      const filterKey = this._filterKey(memberId, role, status, bucket);
+      if (state.latestByFilter.get(filterKey) === state.byKey.get(oldestKey)) state.latestByFilter.delete(filterKey);
       state.byKey.delete(oldestKey);
     }
   }
@@ -61,7 +73,8 @@ class LedgerSnapshotCache {
     return entry;
   }
 
-  set(store, { memberId, role, status, bucket, snapshotKey, generatedAt, counts, orders, total, revision = null, nowMs = Date.now() }) {
+  set(store, { memberId, role, status, bucket, snapshotKey, generatedAt, counts, orders, total,
+    revision = null, nowMs = Date.now(), expiresAt = null }) {
     if (!store || typeof store !== 'object' || !snapshotKey) return;
     const state = this._bucket(store);
     this._prune(state, nowMs);
@@ -76,7 +89,7 @@ class LedgerSnapshotCache {
       orders,
       total,
       revision,
-      expiresAtMs: nowMs + this.ttlMs,
+      expiresAtMs: Math.min(nowMs + this.ttlMs, expiresAt ?? Infinity),
     };
     const cacheKey = this._snapshotCacheKey(memberId, role, status, bucket, snapshotKey);
     state.byKey.delete(cacheKey);
@@ -90,4 +103,71 @@ class LedgerSnapshotCache {
   }
 }
 
-module.exports = { LedgerSnapshotCache };
+class AzureLedgerPageCache {
+  constructor(table, blobs) {
+    this.table = table;
+    this.blobs = blobs;
+  }
+
+  async read(key, revision, { offset, limit, nowMs }) {
+    const meta = await getRow(this.table, VIEW_PARTITION, key);
+    if (!meta || meta.revision !== revision || (meta.expiresAt !== undefined && meta.expiresAt <= nowMs)) return null;
+    const { counts, total, snapshotKey } = JSON.parse(meta.summary);
+    if (offset >= total) return { counts, total, snapshotKey, orders: [] };
+    const end = Math.min(total, offset + limit);
+    const first = Math.floor(offset / VIEW_BLOCK);
+    const last = Math.floor((end - 1) / VIEW_BLOCK);
+    const positions = JSON.parse(meta.positions);
+    const blob = this.blobs.getBlockBlobClient(meta.blobKey);
+    const blocks = await Promise.all(positions.slice(first, last + 1).map(async (start, i) => {
+      try {
+        return await blob.downloadToBuffer(start, positions[first + i + 1] - start, { conditions: { ifMatch: meta.blobEtag } });
+      } catch (error) {
+        if ([404, 412].includes(error.statusCode)) return null;
+        throw error;
+      }
+    }));
+    if (blocks.some((block) => !block)) return null;
+    const orders = (await Promise.all(blocks.map(async (block) => JSON.parse((await decompress(block)).toString('utf8'))))).flat();
+    return { counts, total, snapshotKey, orders: orders.slice(offset % VIEW_BLOCK, offset % VIEW_BLOCK + limit) };
+  }
+
+  async save(key, revision, { counts, total, snapshotKey, orders, expiresAt }) {
+    const previous = await getRow(this.table, VIEW_PARTITION, key);
+    const positions = [0];
+    const blocks = [];
+    for (let offset = 0; offset < orders.length; offset += VIEW_BLOCK) {
+      const block = await compress(JSON.stringify(orders.slice(offset, offset + VIEW_BLOCK)));
+      blocks.push(block);
+      positions.push(positions.at(-1) + block.length);
+    }
+    const directory = JSON.stringify(positions);
+    if (directory.length > 28_000) return;
+    let blobKey, blobEtag, blob;
+    if (blocks.length) {
+      blobKey = `ledger-views/v1/${key}/${randomUUID()}.gz`;
+      blob = this.blobs.getBlockBlobClient(blobKey);
+      ({ etag: blobEtag } = await blob.uploadData(Buffer.concat(blocks)));
+      if (!blobEtag) throw new Error('Ledger view upload did not return a Blob ETag.');
+    }
+    const meta = {
+      partitionKey: VIEW_PARTITION, rowKey: key, revision, ...(blob ? { blobKey, blobEtag } : {}),
+      ...(expiresAt !== null ? { expiresAt } : {}), positions: directory,
+      summary: JSON.stringify({ counts, total, snapshotKey }),
+    };
+    try {
+      if (previous) await this.table.updateEntity(meta, 'Replace', { etag: previous.etag });
+      else await this.table.createEntity(meta);
+    } catch (error) {
+      if (!writeConflict(error)) throw error;
+      const current = await getRow(this.table, VIEW_PARTITION, key);
+      if (!blob || current?.blobKey !== blobKey) {
+        await blob?.deleteIfExists();
+        return;
+      }
+    }
+    if (previous?.blobKey) await this.blobs.getBlockBlobClient(previous.blobKey).deleteIfExists();
+  }
+}
+
+module.exports = { AzureLedgerPageCache, LedgerSnapshotCache };

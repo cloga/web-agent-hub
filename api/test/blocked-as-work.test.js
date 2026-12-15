@@ -66,6 +66,8 @@ const EVIDENCE_REFS_3 = [
   { kind: 'test_log', ref: 'blocked-as-work.test.js', digest: 'c'.repeat(16) },
 ];
 
+const { applyTableActions, indexedTable } = require('./helpers/indexed-table');
+
 function createMockTableClient({ supportsCas = true } = {}) {
   const rows = new Map();
   let version = 0;
@@ -116,6 +118,15 @@ function createMockTableClient({ supportsCas = true } = {}) {
   };
 
   if (supportsCas) {
+    table.submitTransaction = async (actions) => {
+      try {
+        applyTableActions(rows, actions, keyOf,
+          (entry) => rows.set(keyOf(entry.partitionKey, entry.rowKey), { ...structuredClone(entry), etag: String(++version) }));
+      } catch (error) {
+        if (error.statusCode === 412) casConflicts++;
+        throw error;
+      }
+    };
     table.createEntity = async (entity) => {
       const key = keyOf(entity.partitionKey, entity.rowKey);
       if (rows.has(key)) throw makeError(409);
@@ -163,7 +174,7 @@ function createAzureStore({ backing = null } = {}) {
     authTable: createMockTableClient(),
     hostsTable: createMockTableClient(),
     sessionsTable: createMockTableClient(),
-    messagesTable: createMockTableClient(),
+    messagesTable: indexedTable(),
     blobContainer: createMockBlobContainer(),
   };
   const store = Object.create(AzureStorageStore.prototype);
