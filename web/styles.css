@@ -4374,10 +4374,16 @@ body.is-resizing-sidebar {
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent), var(--shadow);
 }
 
-.md-body a {
+.md-body a,
+.msg-row.user .msg-bubble a {
   color: var(--link);
   text-decoration: underline;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+
+.msg-row.user .msg-bubble a {
+  color: color-mix(in srgb, var(--link) 85%, var(--user-bubble-text));
 }
 
 .md-hr {
@@ -9516,6 +9522,7 @@ body.msg-sheet-open {
 .inbox-details > summary, .inbox-review-result { font-weight: 600; }
 .inbox-card .inbox-preview-note { margin: 4px 0 8px; color: var(--text-muted); }
 .inbox-markdown { min-width: 0; margin: 4px 0 10px; white-space: normal; }
+.inbox-markdown a { color: color-mix(in srgb, var(--link) 85%, var(--text)); }
 .inbox-card .inbox-markdown p { margin: 0.6em 0; }
 .inbox-markdown .md-table th, .inbox-markdown .md-table td { min-width: 5em; white-space: normal; }
 .inbox-markdown .md-code-wrap pre, .inbox-evidence { white-space: pre-wrap; overflow-wrap: anywhere; }

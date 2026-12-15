@@ -4,8 +4,8 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-const start = source.indexOf('  function appendInlineMarkdown(');
-const end = source.indexOf('  function setSessionSyncing(', start);
+const start = source.indexOf('  function extractPathBasename(');
+const end = source.indexOf('  function isNearMessageBottom(', start);
 
 function element(tagName) {
   return {
@@ -30,7 +30,9 @@ const scope = {
     createTextNode: (textContent) => ({ textContent }),
   },
 };
-runInNewContext(`${source.slice(start, end)}\nthis.render = renderMarkdownToElement;`, scope);
+runInNewContext(`${source.slice(start, end)}
+this.render = renderMarkdownToElement;
+this.renderUser = renderUserMessageContent;`, scope);
 
 function render(text, root = element('root')) {
   scope.render(root, text, [], { lightweightCode: true });
@@ -41,6 +43,21 @@ function find(root, tag) {
   if (!root) return undefined;
   if (root.tagName === tag) return root;
   return root.children?.map((child) => find(child, tag)).find(Boolean);
+}
+
+function findLinks(root) {
+  if (root.tagName === 'a') return [root];
+  return root.children?.flatMap(findLinks) || [];
+}
+
+function assertLinks(root, hrefs) {
+  const links = findLinks(root);
+  assert.deepEqual(links.map((link) => link.href), hrefs);
+  for (const link of links) {
+    assert.equal(link.target, '_blank');
+    assert.equal(link.rel, 'noopener noreferrer');
+    assert.equal(link.children.flatMap(findLinks).length, 0);
+  }
 }
 
 test('renders the reported table and short delimiter alignment', () => {
@@ -191,4 +208,79 @@ test('read-only evidence Markdown keeps explicit web links but cannot load image
   assert.equal(find(root, 'button'), undefined);
   assert.match(root.textContent, /示意图片.*本地报告.*危险.*<img/);
   assert.doesNotMatch(root.textContent, /example\.invalid|javascript:/);
+});
+
+test('autolinks encoded URLs, query strings, hashes and trailing slashes without sentence punctuation', () => {
+  const work = 'https://o365exchange.visualstudio.com/O365%20Core/_workitems/edit/8155458';
+  const artifact = 'https://artifacts.turing.azure.com/sites/flight-review-extra-signoff-team-discovery-8081674-20261105/';
+  const wiki = 'https://en.wikipedia.org/wiki/Foo_(bar)?key=(a(b))&space=%20#top';
+  const ipv6 = 'http://[::1]';
+  const text = `工单：${work}。，、；：！？）】）」》 产物：<${artifact}> "${wiki})]};:!,.?" '${ipv6}'.`;
+  const root = render(text);
+  assertLinks(root, [work, artifact, wiki, ipv6]);
+  assert.equal(root.textContent, text.replace(`<${artifact}>`, artifact));
+});
+
+test('does not link code spans or either fence type, even inside quotes', () => {
+  const outside = 'https://example.test/visible';
+  const text = [
+    'Use `https://example.test/inline` and `` ` https://example.test/double ``.',
+    'Across `two lines:',
+    'https://example.test/multiline`.',
+    '```sh',
+    'https://example.test/backticks',
+    '```',
+    '~~~text',
+    'https://example.test/tildes',
+    '~~~',
+    '> ~~~text',
+    '> https://example.test/quoted',
+    '> ~~~',
+    '- Item',
+    '- ```sh',
+    '  https://example.test/list',
+    '  ```',
+    outside,
+  ].join('\n');
+  assertLinks(render(text), [outside]);
+  const user = element('root');
+  scope.renderUser(user, text);
+  assertLinks(user, [outside]);
+  assert.equal(user.textContent, text);
+});
+
+test('honors Markdown links and images without autolinking their labels or destinations', () => {
+  const destination = 'https://example.test/Foo_(bar)';
+  const image = 'https://example.test/image_(wide).png';
+  const root = render(`[https://[::1]/label](${destination}) ![reference](${image})`);
+  assertLinks(root, [destination, image]);
+  assert.equal(findLinks(root)[0].textContent, 'https://[::1]/label');
+  assert.match(findLinks(root)[1].textContent, /reference/);
+});
+
+test('rejects unsafe URLs and keeps read-only evidence free of image and host file actions', () => {
+  const text = '[js](javascript:alert(1)) [data](<data:text/html,test>) [file](file:///a.txt) '
+    + '[vb](<vbscript:script>) ![image](file:///a.png) [local](./report.md) '
+    + 'javascript:alert(1) data:text/plain,https://example.test/nested file://https://example.test/nested '
+    + '<iframe src="https://example.test/raw-html"></iframe> '
+    + '<https://user:pass@example.test/private> https://example.test/report';
+  const readonly = element('root');
+  scope.render(readonly, text, [], { readOnly: true, lightweightCode: true });
+  assertLinks(readonly, ['https://example.test/report']);
+  assert.equal(find(readonly, 'img'), undefined);
+  assert.equal(find(readonly, 'button'), undefined);
+  assertLinks(render(text), ['https://user:pass@example.test/private', 'https://example.test/report']);
+});
+
+test('autolinks user prompts without exposing hidden system context or changing plain-text layout', () => {
+  const root = element('root');
+  const ctx = 'https://example.test/context';
+  const task = 'http://example.test/task?step=1#notes';
+  scope.renderUser(root, `<system-reminder>https://example.test/hidden</system-reminder>
+[SWA 网页上下文] ${ctx}
+[用户指令]
+Keep   the spacing.\nOpen ${task}.`);
+  assertLinks(find(root, 'details'), [ctx]);
+  assertLinks(root.children[1], [task]);
+  assert.equal(root.children[1].textContent, `Keep   the spacing.\nOpen ${task}.`);
 });

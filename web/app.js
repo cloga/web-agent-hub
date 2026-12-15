@@ -6695,12 +6695,12 @@
         });
         wrap.appendChild(btn);
       } else if (att.url) {
-        const link = document.createElement('a');
-        link.className = 'attachment-link';
         const useDirectRedirect = Number(att.size) > 15 * 1024 * 1024;
-        link.href = useDirectRedirect
+        const href = useDirectRedirect
           ? (att.url.includes('?') ? `${att.url}&redirect=1` : `${att.url}?redirect=1`)
           : att.url;
+        const link = createNavigationLink(href);
+        link.className = 'attachment-link';
         link.download = att.filename || 'download';
         link.textContent = `📄 ${att.relativePath || att.filename || '下载文件'}`;
         wrap.appendChild(link);
@@ -6905,11 +6905,8 @@
 
     // External URLs are blocked by CSP img-src 'self' data: blob:, so expose a safe external link
     if (/^https?:\/\//i.test(rawTarget)) {
-      const a = document.createElement('a');
+      const a = createNavigationLink(rawTarget);
       a.className = 'inline-file-link';
-      a.href = rawTarget;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
       a.textContent = `🖼️ ${label}`;
       wrap.appendChild(a);
       return wrap;
@@ -6977,124 +6974,166 @@
     return wrap;
   }
 
-  function appendInlineMarkdown(parent, text, attachments = [], depth = 0, options = {}, tableCell = false) {
-    const inlineTokens = /\*\*[^*]+\*\*|\*[^*\n]+\*|!\[([^\]]*)\]\((?:<([^>\r\n]+)>|([^)\r\n]+))\)|\[([^\]]+)\]\((?:<([^>\r\n]+)>|(https?:\/\/[^\s)]+)|([A-Za-z]:[\\/][^)\r\n]+|\/[^)\r\n]+|(?:\.\.?[\\/])?(?:[^)\s<>]+[\\/])*[^)\s<>]+\.(?:png|jpe?g|webp|gif|pdf|docx?|pptx?|xlsx?|csv|md|txt|zip)))\)/;
-    const codeSpans = tableCell ? tableCodeSpans(text) : null;
-    const inlineText = codeSpans ? maskTableCodeContents(text, codeSpans) : text;
-    const masked = inlineText !== text;
-    const tokenRe = new RegExp('(' + (tableCell ? '`+' : '`[^`]+`') + '|' + inlineTokens.source + ')', masked ? 'dgi' : 'gi');
-    const unmaskedTokenRe = masked ? new RegExp(`^(?:${inlineTokens.source})$`, 'i') : null;
+  function createNavigationLink(href) {
+    const link = document.createElement('a');
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    return link;
+  }
+
+  function isMarkdownWebUrl(target, { readOnly } = {}) {
+    if (!/^https?:\/\/[^\s<>`\\\x00-\x1f\x7f]+$/i.test(target) || !URL.canParse(target)) return false;
+    if (!readOnly) return true;
+    const { username, password } = new URL(target);
+    return !username && !password;
+  }
+
+  function trimBareUrl(candidate) {
+    const pairs = { '(': ')', '[': ']', '{': '}' };
+    const stack = [];
+    const matchedClosers = new Set();
+    for (let i = 0; i < candidate.length; i += 1) {
+      const char = candidate[i];
+      if (pairs[char]) stack.push(pairs[char]);
+      else if (char === stack.at(-1)) {
+        stack.pop();
+        matchedClosers.add(i);
+      }
+    }
+    let end = candidate.length;
+    while (end && (/[.,;:!?]/.test(candidate[end - 1])
+      || (/[)\]}]/.test(candidate[end - 1]) && !matchedClosers.has(end - 1)))) end -= 1;
+    return candidate.slice(0, end);
+  }
+
+  function readMarkdownDestination(text, start) {
+    if (text[start] === '<') {
+      const angle = /^<([^<>\r\n]+)>\)/.exec(text.slice(start));
+      return angle && { start: start + 1, end: start + 1 + angle[1].length, next: start + angle[0].length, angled: true };
+    }
+    let depth = 0;
+    for (let i = start; i < text.length; i += 1) {
+      const char = text[i];
+      if (char === '\r' || char === '\n') break;
+      if (char === '(') depth += 1;
+      if (char === ')') {
+        if (!depth) return { start, end: i, next: i + 1 };
+        depth -= 1;
+      }
+    }
+    return null;
+  }
+
+  function appendMarkdownText(parent, text, plainText) {
+    if (!text) return;
+    const lines = plainText ? [text] : text.split('\n');
+    lines.forEach((line, i) => {
+      if (i) parent.appendChild(document.createElement('br'));
+      if (line) parent.appendChild(document.createTextNode(line));
+    });
+  }
+
+  function appendExplicitMarkdown(parent, token, target, angled, attachments, options) {
+    const image = token.startsWith('!');
+    const label = token.slice(image ? 2 : 1, -2);
+    if (isMarkdownWebUrl(target, options) && (!image || (!options.readOnly && !options.plainText))) {
+      if (image) parent.appendChild(buildInlineImageNode(label.trim(), target, attachments, options));
+      else {
+        const link = createNavigationLink(target);
+        if (options.plainText) link.textContent = label;
+        else appendInlineCodeLabel(link, label);
+        parent.appendChild(link);
+      }
+      return true;
+    }
+    if (options.plainText) return false;
+    if (options.readOnly) {
+      appendInlineCodeLabel(parent, label || (image ? '图片' : ''));
+      return true;
+    }
+    const drivePath = /^[a-z]:[\\/]/i.test(target);
+    if (!target || (!drivePath && /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(target))) return false;
+    if (image) {
+      parent.appendChild(buildInlineImageNode(label.trim(), target, attachments, options));
+    } else if (angled || drivePath || target.startsWith('/') || /^[^\s<>]+\.(?:png|jpe?g|webp|gif|pdf|docx?|pptx?|xlsx?|csv|md|txt|zip)$/i.test(target)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'inline-file-link';
+      btn.title = `点击下载本地文件：${target}`;
+      btn.textContent = '📄 ';
+      appendInlineCodeLabel(btn, label);
+      btn.addEventListener('click', () => requestHostFileDownload(target, attachments, btn, options));
+      parent.appendChild(btn);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  function appendInlineMarkdown(parent, text, attachments = [], depth = 0, options = {}) {
+    // Code, explicit Markdown, and raw tags take precedence over autolinks.
+    const tokenRe = /`+|\*\*[^*\r\n]+\*\*|\*[^*\r\n]+\*|!?\[(?:[^[\]\r\n]|\[[^[\]\r\n]*\])*\]\(|<(?<angle>https?:\/\/[^\s<>`\x00]+)>|<\/?[a-z][\w:-]*(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>|\b(?:javascript|vbscript|data|file|ftp|mailto):[^\s<>`\x00]*|(?<bare>\bhttps?:\/\/[^\s<>`"'\\\x00。．，、；：！？…）】」』》〉”’]+)/gi;
+    const codeSpans = inlineCodeSpans(text);
+    const inlineText = maskInlineCodeContents(text, codeSpans);
     let last = 0;
     let match;
     while ((match = tokenRe.exec(inlineText)) !== null) {
-      match.indices?.forEach((range, index) => {
-        if (range) match[index] = text.slice(...range);
-      });
-      if (unmaskedTokenRe) {
-        const targetGroup = [3, 4, 6, 7, 8].find((index) => match[index] !== undefined);
-        if (targetGroup !== undefined) {
-          const target = match[targetGroup];
-          const prefix = match[0].startsWith('![') ? '!' : '';
-          const destination = targetGroup === 3 || targetGroup === 6 ? `<${target}>` : target;
-          if (unmaskedTokenRe.exec(`${prefix}[label](${destination})`)?.[targetGroup - 1] !== target) {
-            tokenRe.lastIndex = match.index + prefix.length + 1;
-            continue;
+      appendMarkdownText(parent, text.slice(last, match.index), options.plainText);
+      const tok = text.slice(match.index, tokenRe.lastIndex);
+      const { angle, bare } = match.groups;
+      if (tok.startsWith('`')) {
+        const opening = match.index + Number(isTableEscaped(text, match.index));
+        const span = codeSpans.get(opening);
+        if (span) tokenRe.lastIndex = span.end;
+        if (span && !options.plainText) {
+          appendMarkdownText(parent, text.slice(match.index, opening), false);
+          const code = document.createElement('code');
+          code.textContent = text.slice(span.openEnd, span.close).replace(/\n/g, ' ');
+          parent.appendChild(code);
+        } else {
+          appendMarkdownText(parent, text.slice(match.index, tokenRe.lastIndex), options.plainText);
+        }
+      } else if (tok.startsWith('*')) {
+        const delimiter = tok.startsWith('**') ? '**' : '*';
+        const inner = tok.slice(delimiter.length, -delimiter.length);
+        const wrap = options.plainText ? parent : document.createElement(delimiter === '**' ? 'strong' : 'em');
+        if (options.plainText) appendMarkdownText(parent, delimiter, true);
+        if (depth < 3) appendInlineMarkdown(wrap, inner, attachments, depth + 1, options);
+        else appendMarkdownText(wrap, inner, options.plainText);
+        if (options.plainText) appendMarkdownText(parent, delimiter, true);
+        else parent.appendChild(wrap);
+      } else if (angle || bare) {
+        const url = angle || trimBareUrl(bare);
+        if (isMarkdownWebUrl(url, options)) {
+          const link = createNavigationLink(url);
+          link.textContent = url;
+          parent.appendChild(link);
+          if (bare) tokenRe.lastIndex = match.index + url.length;
+        } else {
+          appendMarkdownText(parent, tok, options.plainText);
+        }
+      } else if (tok.startsWith('[') || tok.startsWith('![')) {
+        const destination = readMarkdownDestination(inlineText, tokenRe.lastIndex);
+        if (!destination) {
+          appendMarkdownText(parent, tok, options.plainText);
+        } else {
+          const { start, end, next, angled } = destination;
+          const rawTarget = text.slice(start, end);
+          tokenRe.lastIndex = next;
+          if (rawTarget !== inlineText.slice(start, end)
+            || !appendExplicitMarkdown(parent, tok, rawTarget.trim(), angled, attachments, options)) {
+            const literal = text.slice(match.index, next);
+            if (options.plainText) appendMarkdownText(parent, literal, true);
+            else appendInlineCodeLabel(parent, literal);
           }
         }
-      }
-      if (match.index > last) {
-        parent.appendChild(document.createTextNode(text.slice(last, match.index)));
-      }
-      const tok = match[0];
-      if (tok.startsWith('`') && tok.endsWith('`')) {
-        const opening = codeSpans?.has(match.index + 1) ? match.index + 1 : match.index;
-        const span = opening < tokenRe.lastIndex ? codeSpans?.get(opening) : undefined;
-        if (tableCell && !span) {
-          parent.appendChild(document.createTextNode(tok));
-        } else {
-          if (opening > match.index) parent.appendChild(document.createTextNode('`'));
-          const code = document.createElement('code');
-          code.textContent = span ? text.slice(span.openEnd, span.close) : tok.slice(1, -1);
-          parent.appendChild(code);
-          if (span) tokenRe.lastIndex = span.end;
-        }
-      } else if (tok.startsWith('**') && tok.endsWith('**')) {
-        const strong = document.createElement('strong');
-        const inner = tok.slice(2, -2);
-        if (depth < 3) {
-          appendInlineMarkdown(strong, inner, attachments, depth + 1, options, tableCell);
-        } else {
-          strong.textContent = inner;
-        }
-        parent.appendChild(strong);
-      } else if (tok.startsWith('*') && tok.endsWith('*')) {
-        const em = document.createElement('em');
-        const inner = tok.slice(1, -1);
-        if (depth < 3) {
-          appendInlineMarkdown(em, inner, attachments, depth + 1, options, tableCell);
-        } else {
-          em.textContent = inner;
-        }
-        parent.appendChild(em);
-      } else if (options.readOnly && (tok.startsWith('![') || match[5])) {
-        const label = tok.startsWith('![') ? match[2] || '图片' : match[5];
-        const target = String(match[6] || match[7] || '').trim();
-        const url = /^https?:\/\//i.test(target) && URL.canParse(target) ? new URL(target) : null;
-        if (url && !url.username && !url.password) {
-          const a = document.createElement('a');
-          a.href = url.href;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          if (tableCell) appendTableCodeLabel(a, label);
-          else a.textContent = label;
-          parent.appendChild(a);
-        } else {
-          parent.appendChild(document.createTextNode(label));
-        }
-      } else if (tok.startsWith('![')) {
-        const altText = String(match[2] || '').trim();
-        const rawTarget = String(match[3] || match[4] || '').trim();
-        if (rawTarget) {
-          parent.appendChild(buildInlineImageNode(altText, rawTarget, attachments, options));
-        } else {
-          parent.appendChild(document.createTextNode(tok));
-        }
-      } else if (match[5] && match[7]) {
-        const a = document.createElement('a');
-        a.href = match[7];
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        if (tableCell) appendTableCodeLabel(a, match[5]);
-        else a.textContent = match[5];
-        parent.appendChild(a);
-      } else if (match[5] && (match[6] || match[8])) {
-        const rawTarget = (match[6] || match[8] || '').trim();
-        if (/^https?:\/\//i.test(rawTarget)) {
-          const a = document.createElement('a');
-          a.href = rawTarget;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          if (tableCell) appendTableCodeLabel(a, match[5]);
-          else a.textContent = match[5];
-          parent.appendChild(a);
-        } else {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'inline-file-link';
-          btn.title = `点击下载本地文件：${rawTarget}`;
-          btn.textContent = tableCell ? '📄 ' : `📄 ${match[5]}`;
-          if (tableCell) appendTableCodeLabel(btn, match[5]);
-          btn.addEventListener('click', () => {
-            requestHostFileDownload(rawTarget, attachments, btn, options);
-          });
-          parent.appendChild(btn);
-        }
+      } else {
+        appendMarkdownText(parent, tok, options.plainText);
       }
       last = tokenRe.lastIndex;
     }
-    if (last < text.length) {
-      parent.appendChild(document.createTextNode(text.slice(last)));
-    }
+    appendMarkdownText(parent, text.slice(last), options.plainText);
   }
 
   function formatCodeLangLabel(rawLang) {
@@ -7380,7 +7419,9 @@
     return (index - start) % 2 === 1;
   }
 
-  function tableCodeSpans(text) {
+  function inlineCodeSpans(text) {
+    const spans = new Map();
+    if (!text.includes('`')) return spans;
     const runs = [...text.matchAll(/`+/g)].map(({ 0: ticks, index }) => ({ index, length: ticks.length }));
     const nextByLength = new Map();
     for (let i = runs.length - 1; i >= 0; i -= 1) {
@@ -7389,7 +7430,6 @@
       run.close = nextByLength.get(run.index + run.length - run.opening);
       nextByLength.set(run.length, run.index);
     }
-    const spans = new Map();
     let end = 0;
     for (const { index, length, opening, close } of runs) {
       if (index < end || close === undefined) continue;
@@ -7400,7 +7440,7 @@
     return spans;
   }
 
-  function maskTableCodeContents(text, spans) {
+  function maskInlineCodeContents(text, spans) {
     if (!spans.size) return text;
     // Keep token offsets so the inline renderer can recover the original text.
     const parts = [];
@@ -7412,21 +7452,21 @@
     return parts.join('') + text.slice(start);
   }
 
-  function appendTableCodeLabel(link, text) {
+  function appendInlineCodeLabel(parent, text) {
     let start = 0;
-    for (const [opening, { openEnd, close, end }] of tableCodeSpans(text)) {
-      if (start < opening) link.appendChild(document.createTextNode(text.slice(start, opening)));
+    for (const [opening, { openEnd, close, end }] of inlineCodeSpans(text)) {
+      appendMarkdownText(parent, text.slice(start, opening), false);
       const code = document.createElement('code');
-      code.textContent = text.slice(openEnd, close);
-      link.appendChild(code);
+      code.textContent = text.slice(openEnd, close).replace(/\n/g, ' ');
+      parent.appendChild(code);
       start = end;
     }
-    if (start < text.length) link.appendChild(document.createTextNode(text.slice(start)));
+    appendMarkdownText(parent, text.slice(start), false);
   }
 
   function splitTableRow(line) {
     const text = line.trim();
-    const spans = tableCodeSpans(text);
+    const spans = inlineCodeSpans(text);
     const cells = [];
     let cell = '';
     let hasPipe = false;
@@ -7470,34 +7510,55 @@
     return { headers, aligns };
   }
 
+  function matchMarkdownFence(line) {
+    const match = line.match(/^([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?)(`{3,}|~{3,})(.*)$/);
+    return match?.[2][0] === '`' && match[3].includes('`') ? null : match;
+  }
+
+  function markdownFenceClose(fence) {
+    return new RegExp(`^\\s*${fence[2][0]}{${fence[2].length},}\\s*$`);
+  }
+
+  function appendLinkableLines(container, lines, attachments, options) {
+    const withoutQuote = (line) => line.replace(/^(?:[ \t]*>[ \t]?)+/, '');
+    let start = 0;
+    for (let i = 0; i < lines.length; i += 1) {
+      const fence = matchMarkdownFence(withoutQuote(lines[i]));
+      if (!fence) continue;
+      if (start < i) appendInlineMarkdown(container, `${lines.slice(start, i).join('\n')}\n`, attachments, 0, options);
+      const close = markdownFenceClose(fence);
+      let end = i + 1;
+      while (end < lines.length && !close.test(withoutQuote(lines[end]))) end += 1;
+      start = end + 1;
+      const fencedText = lines.slice(i, start).join('\n') + (start < lines.length ? '\n' : '');
+      appendMarkdownText(container, fencedText, options.plainText);
+      i = end;
+    }
+    if (start < lines.length) appendInlineMarkdown(container, lines.slice(start).join('\n'), attachments, 0, options);
+  }
+
   function renderMarkdownToElement(container, rawText, attachments = [], options = {}) {
     container.textContent = '';
     const text = String(rawText || '').replace(/\r\n/g, '\n');
     const lines = text.split('\n');
     let i = 0;
 
-    const matchFenceOpen = (s) => {
-      const match = s.match(/^(\s*)(`{3,}|~{3,})([^\r\n]*)$/);
-      return match?.[2][0] === '`' && match[3].includes('`') ? null : match;
-    };
     const matchHeading = (s) => s.match(/^ {0,3}(#{1,6})\s+(.+)$/);
     const isHorizontalRule = (s) => /^\s*(?:---+|___+|\*\*\*+)\s*$/.test(s);
     const isBlockquoteLine = (s) => /^\s*>\s?/.test(String(s || ''));
     const unorderedListMarker = /^\s*([-*+])\s+/;
     const orderedListMarker = /^\s*(\d+)([.)])\s+/;
-    const startsOtherBlock = (s) => !s.trim() || matchFenceOpen(s) || matchHeading(s)
+    const startsOtherBlock = (s) => !s.trim() || matchMarkdownFence(s) || matchHeading(s)
       || isHorizontalRule(s) || isBlockquoteLine(s) || unorderedListMarker.test(s) || orderedListMarker.test(s);
 
     while (i < lines.length) {
       const line = lines[i];
 
       // Fenced code block (supports indented fences inside lists and ``` / ~~~)
-      const fenceMatch = matchFenceOpen(line);
+      const fenceMatch = matchMarkdownFence(line);
       if (fenceMatch) {
         const fenceIndent = fenceMatch[1].length;
-        const fenceChar = fenceMatch[2][0];
-        const fenceLen = fenceMatch[2].length;
-        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+        const closeRe = markdownFenceClose(fenceMatch);
         const lang = (fenceMatch[3] || '').trim().split(/\s+/)[0] || 'code';
         const codeLines = [];
         i += 1;
@@ -7603,7 +7664,7 @@
           const th = document.createElement('th');
           const al = aligns[idx] || 'left';
           if (al !== 'left') th.className = `align-${al}`;
-          appendInlineMarkdown(th, cellText, attachments, 0, options, true);
+          appendInlineMarkdown(th, cellText, attachments, 0, options);
           headTr.appendChild(th);
         });
         thead.appendChild(headTr);
@@ -7618,7 +7679,7 @@
               const td = document.createElement('td');
               const al = aligns[c] || 'left';
               if (al !== 'left') td.className = `align-${al}`;
-              appendInlineMarkdown(td, rowCells[c] || '', attachments, 0, options, true);
+              appendInlineMarkdown(td, rowCells[c] || '', attachments, 0, options);
               tr.appendChild(td);
             }
             tbody.appendChild(tr);
@@ -7639,10 +7700,7 @@
           qLines.push(lines[i].replace(/^\s*>\s?/, ''));
           i += 1;
         }
-        qLines.forEach((ql, idx) => {
-          if (idx > 0) bq.appendChild(document.createElement('br'));
-          appendInlineMarkdown(bq, ql, attachments, 0, options);
-        });
+        appendLinkableLines(bq, qLines, attachments, options);
         container.appendChild(bq);
         continue;
       }
@@ -7651,7 +7709,7 @@
       const ulStartMatch = line.match(unorderedListMarker);
       if (ulStartMatch) {
         const ul = document.createElement('ul');
-        for (let item = ulStartMatch; item?.[1] === ulStartMatch[1]; item = lines[i]?.match(unorderedListMarker)) {
+        for (let item = ulStartMatch; item?.[1] === ulStartMatch[1] && !matchMarkdownFence(lines[i]); item = lines[i]?.match(unorderedListMarker)) {
           const li = document.createElement('li');
           appendInlineMarkdown(li, lines[i].slice(item[0].length), attachments, 0, options);
           ul.appendChild(li);
@@ -7669,7 +7727,7 @@
         if (Number.isFinite(startNum) && startNum > 1) {
           ol.start = startNum;
         }
-        for (let item = olStartMatch; item?.[2] === olStartMatch[2]; item = lines[i]?.match(orderedListMarker)) {
+        for (let item = olStartMatch; item?.[2] === olStartMatch[2] && !matchMarkdownFence(lines[i]); item = lines[i]?.match(orderedListMarker)) {
           const li = document.createElement('li');
           appendInlineMarkdown(li, lines[i].slice(item[0].length), attachments, 0, options);
           ol.appendChild(li);
@@ -7690,10 +7748,7 @@
         i += 1;
       }
       const p = document.createElement('p');
-      pLines.forEach((pl, idx) => {
-        if (idx > 0) p.appendChild(document.createElement('br'));
-        appendInlineMarkdown(p, pl, attachments, 0, options);
-      });
+      appendInlineMarkdown(p, pLines.join('\n'), attachments, 0, options);
       container.appendChild(p);
     }
   }
@@ -7778,7 +7833,9 @@
   }
 
   function renderUserMessageContent(container, rawText) {
-    const text = stripSystemInjections(rawText);
+    const text = stripSystemInjections(rawText).replace(/\r\n/g, '\n');
+    const options = { plainText: true };
+    container.textContent = '';
     // Fold structured relay context headers ([SWA 网页上下文] / [执行约束] ... [用户指令])
     // so the user's actual instruction stands out cleanly without boilerplate clutter.
     const idx = text.indexOf('[用户指令]');
@@ -7791,16 +7848,16 @@
       summary.textContent = '附带上下文与执行约束（点击展开）';
       const body = document.createElement('div');
       body.className = 'user-ctx-body';
-      body.textContent = ctxPart;
+      appendLinkableLines(body, ctxPart.split('\n'), [], options);
       details.appendChild(summary);
       details.appendChild(body);
       container.appendChild(details);
       const main = document.createElement('div');
-      main.textContent = userPart || text;
+      appendLinkableLines(main, (userPart || text).split('\n'), [], options);
       container.appendChild(main);
       return;
     }
-    container.textContent = text;
+    appendLinkableLines(container, text.split('\n'), [], options);
   }
 
   function isNearMessageBottom(threshold = 64) {
