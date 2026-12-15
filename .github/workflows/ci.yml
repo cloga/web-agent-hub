@@ -57,28 +57,36 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: scripts/ux-probe/package-lock.json
+      - name: Determine whether browser probes are required
+        id: scope
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/ci-browser-scope.mjs
       - name: Cache Playwright Chromium binaries
+        if: steps.scope.outputs.run_browser == 'true'
         id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/wah-ux-browsers
           key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}
       - name: Install pinned browser dependencies
+        if: steps.scope.outputs.run_browser == 'true'
         run: npm --prefix scripts/ux-probe ci --no-audit --no-fund
       - name: Install Chromium and system dependencies
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
         run: node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
       - name: Verify or install system dependencies for cached Chromium
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit == 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
         run: |
@@ -96,6 +104,7 @@ jobs:
             echo "Cached Chromium shared libraries satisfied ($CHROME_BIN); skipping install-deps."
           fi
       - name: Run desktop and mobile UX probes
+        if: steps.scope.outputs.run_browser == 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
           HUB_LOCAL_CI_NO_LOCK: '1'
@@ -107,28 +116,36 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: scripts/ux-probe/package-lock.json
+      - name: Determine whether browser auth tests are required
+        id: scope
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/ci-browser-scope.mjs
       - name: Cache Playwright Chromium binaries
+        if: steps.scope.outputs.run_browser == 'true'
         id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/wah-ux-browsers
           key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}
       - name: Install pinned browser dependencies
+        if: steps.scope.outputs.run_browser == 'true'
         run: npm --prefix scripts/ux-probe ci --no-audit --no-fund
       - name: Install Chromium and system dependencies
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
         run: node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
       - name: Verify or install system dependencies for cached Chromium
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit == 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
         run: |
@@ -146,6 +163,7 @@ jobs:
             echo "Cached Chromium shared libraries satisfied ($CHROME_BIN); skipping install-deps."
           fi
       - name: Run GitHub auth browser tests
+        if: steps.scope.outputs.run_browser == 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
           HUB_LOCAL_CI_NO_LOCK: '1'
@@ -157,28 +175,36 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: scripts/ux-probe/package-lock.json
+      - name: Determine whether browser suites are required
+        id: scope
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/ci-browser-scope.mjs
       - name: Cache Playwright Chromium binaries
+        if: steps.scope.outputs.run_browser == 'true'
         id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/wah-ux-browsers
           key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}
       - name: Install pinned browser dependencies
+        if: steps.scope.outputs.run_browser == 'true'
         run: npm --prefix scripts/ux-probe ci --no-audit --no-fund
       - name: Install Chromium and system dependencies
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
         run: node scripts/ux-probe/node_modules/playwright/cli.js install chromium --only-shell --with-deps
       - name: Verify or install system dependencies for cached Chromium
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit == 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
         run: |
@@ -196,6 +222,7 @@ jobs:
             echo "Cached Chromium shared libraries satisfied ($CHROME_BIN); skipping install-deps."
           fi
       - name: Run API and repository browser test suites
+        if: steps.scope.outputs.run_browser == 'true'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers
           HUB_LOCAL_CI_NO_LOCK: '1'
