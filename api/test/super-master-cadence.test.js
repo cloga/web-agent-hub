@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
+const { METAMONITOR_STATE_KEY } = require('../src/lib/factoryMetamonitor');
 const originalLoad = Module._load;
 Module._load = function (name) {
   if (name === '@azure/functions') return { app: { http() {} } };
@@ -34,6 +35,96 @@ async function healthyHost(store, hostId, memberId) {
 }
 const successfulDispatch = async () => ({ status: 201, jsonBody: { workOrder: { workOrderId: 'wo_dispatched' } } });
 const tick = (args) => runSuperMasterCadence({ dispatch: successfulDispatch, ...args });
+async function recordCriticalFallback(store, nowMs, sessionId = 'sm_a', repo = 'org/repo') {
+  await store.updateSession(sessionId, { projectRepo: { repo } });
+  await store.recordAnomaly({
+    category: 'silent_degradation', severity: 'critical', source: 'verification_strategy',
+    memberId: member.memberId, sessionId, hostId: 'h1', message: 'Fallback',
+  }, nowMs - 1);
+}
+
+test('healthy daily cadence and isolated warning complete without an LLM handoff', async () => {
+  const store = await fixture();
+  const nowMs = Date.now();
+  Object.assign(store.hosts.get('h1'), {
+    lastSeenAt: new Date(nowMs).toISOString(), mcpServers: [{ status: 'error' }],
+  });
+  await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
+  await store.recordAnomaly({
+    category: 'silent_degradation', severity: 'warning', source: 'verification_strategy',
+    memberId: member.memberId, sessionId: 'sm_a', hostId: 'h1', message: 'Fallback',
+  }, nowMs - 1000);
+  const outcome = await tick({
+    store, nowMs, members: [member], dispatch: () => assert.fail('No persistent or high-impact anomaly'),
+  });
+  assert.deepEqual(outcome, { completed: 1, dispatched: 0, repaired: 0, mode: 'active' });
+  const daily = (await store.getSession('sm_a')).superMasterCadence.tasks.daily_proactive;
+  assert.equal(daily.lastSuccessAt, new Date(nowMs).toISOString());
+});
+
+test('daily cadence targets corroborated inbox and failed deployment evidence without leaking samples', async () => {
+  const store = await fixture();
+  const nowMs = Date.now();
+  store.hosts.get('h1').lastSeenAt = new Date(nowMs).toISOString();
+  store.hosts.get('h1').workspaceTree[0].git.repo = 'cloga/web-agent-hub';
+  await store.updateSession('sm_a', { projectRepo: { repo: 'cloga/web-agent-hub' } });
+  await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
+  const upload = {
+    status: 'failed', source: 'post_merge_production', note: 'production_upload_failed',
+    failedAt: nowMs - 5000, sha: 'b'.repeat(40),
+    runUrl: 'https://github.com/cloga/web-agent-hub-deploy/actions/runs/123/attempts/1',
+  };
+  for (const workOrderId of ['wo_upload', 'wo_resolved']) {
+    await store.createWorkOrder('sm_a', {
+      roomId: 'sm_a', workOrderId, targetHostIds: ['h1'], taskType: 'implementation',
+      configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+      ...(workOrderId === 'wo_resolved' ? { humanResolvedAt: new Date(nowMs - 1000).toISOString() } : {}),
+      releaseStatus: { deployed: upload },
+    });
+  }
+  for (const [index, baseline] of ['sm_a', 'sm_a', 'inaccessible', 'inaccessible'].entries()) {
+    await store.recordAnomaly({
+      category: 'silent_degradation', severity: 'warning', source: 'verification_strategy',
+      memberId: member.memberId, sessionId: baseline, hostId: 'h1',
+      message: 'Fallback', sample: 'PRIVATE_SAMPLE_SHOULD_NOT_LEAVE_STORAGE',
+    }, nowMs - (index % 2 + 1) * 3_600_000);
+  }
+  const calls = [];
+  const outcome = await tick({
+    store, nowMs, members: [member],
+    dispatch: async ({ body }) => { calls.push(body); return successfulDispatch(); },
+  });
+  assert.equal(outcome.dispatched, 2);
+  assert.ok(calls.every((body) => body.executionMode === 'readonly' && body.projectRepo.repo === 'cloga/web-agent-hub'));
+  assert.ok(calls.some((body) => body.prompt.includes('wo_upload') && body.prompt.includes(upload.sha)));
+  assert.ok(calls.some((body) => body.prompt.includes('verification_strategy') && body.prompt.includes('"occurrences":2')));
+  assert.doesNotMatch(JSON.stringify(calls), /PRIVATE_SAMPLE|inaccessible|wo_resolved/);
+});
+
+test('daily cadence uses a current owner-bound patrol alert, not a stale or resolved one', async () => {
+  const owner = { ...member, role: 'owner' };
+  const nowMs = Date.now();
+  for (const state of ['stale', 'resolved', 'open']) {
+    const store = await fixture();
+    store.hosts.get('h1').lastSeenAt = new Date(nowMs).toISOString();
+    store.hosts.get('h1').workspaceTree[0].git.repo = 'cloga/web-agent-hub';
+    await setSuperMasterCadence({ store, member: owner, settings: { weekly_dreaming: false } });
+    await store.saveProtocolProbe(METAMONITOR_STATE_KEY, undefined, {
+      lastCheckedAt: new Date(nowMs - (state === 'stale' ? 600_000 : 1000)).toISOString(),
+      alerts: { active: [{
+        alertId: 'fm_verification', owner: owner.memberId, plane: 'verification', state: 'missed_trigger',
+        severity: 'P0', status: state === 'resolved' ? 'resolved' : 'open', reason: 'PRIVATE_PATROL_REASON',
+      }] },
+    });
+    const calls = [];
+    await tick({ store, nowMs, members: [owner], dispatch: async ({ body }) => { calls.push(body); return successfulDispatch(); } });
+    assert.equal(calls.length, state === 'open' ? 1 : 0);
+    if (state === 'open') {
+      assert.match(calls[0].prompt, /fm_verification.*audit_pending_and_expired_verification_leases/);
+      assert.doesNotMatch(calls[0].prompt, /PRIVATE_PATROL_REASON/);
+    }
+  }
+});
 
 test('defaults are enabled server-owned tasks; concurrent/repeated ticks claim one authoritative session', async () => {
   const store = await fixture();
@@ -132,7 +223,9 @@ test('concurrent heartbeats from different associated hosts share authoritative 
 
 test('daily diagnoses and backend repairs are actually invoked once under concurrent heartbeats', async () => {
   const store = await fixture();
-  store.hosts.get('h1').mcpServers = [{ status: 'error' }];
+  const nowMs = Date.now();
+  store.hosts.get('h1').lastSeenAt = new Date(nowMs).toISOString();
+  await recordCriticalFallback(store, nowMs);
   const root = {
     roomId: 'sm_b', workOrderId: 'timeout', status: 'failed', error: 'SDK timed_out',
     dispatchedBySuperMasterSessionId: 'sm_b',
@@ -147,7 +240,7 @@ test('daily diagnoses and backend repairs are actually invoked once under concur
     return { status: 200, jsonBody: { workOrder: { workOrderId: 'replacement', roomId: 'sm_b' } } };
   };
   await Promise.all(Array.from({ length: 4 }, () =>
-    tick({ store, nowMs: NOW, members: [member], triggerHostId: 'h1', dispatch, repair })));
+    tick({ store, nowMs, members: [member], triggerHostId: 'h1', dispatch, repair })));
   assert.equal(repaired.length, 1);
   assert.equal(repaired[0].roomId, 'sm_b');
   assert.equal(repaired[0].defect, 'orphan_timeout');
@@ -229,13 +322,15 @@ test('policy rejection and missing callbacks or healthy routes never become succ
 test('one host/defect circuit spans projects and sessions with a strict 24h boundary', async () => {
   const store = await fixture();
   const host = store.hosts.get('h1');
-  host.mcpServers = [{ status: 'error' }];
+  const now = Date.now();
   host.workspaceTree.push({ workspaceId: 'ws2', path: 'C:\\work\\second', git: { repo: 'org/second' } });
   await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
   const keys = [];
   const dispatch = async ({ body }) => { keys.push(body.dispatchKey); return successfulDispatch(); };
   const run = async (nowMs) => {
     host.lastSeenAt = new Date(nowMs).toISOString();
+    await recordCriticalFallback(store, nowMs);
+    await recordCriticalFallback(store, nowMs, 'sm_b', 'org/second');
     await store.mutateSession('sm_a', (latest) => ({
       patch: { superMasterCadence: {
         ...latest.superMasterCadence,
@@ -246,11 +341,11 @@ test('one host/defect circuit spans projects and sessions with a strict 24h boun
     }));
     return tick({ store, nowMs, members: [member], dispatch });
   };
-  await run(NOW);
+  await run(now);
   assert.equal(keys.length, 1, 'same host/defect in a second project cannot bypass the circuit');
-  await run(NOW + 86400000 - 1);
+  await run(now + 86400000 - 1);
   assert.equal(keys.length, 1);
-  await run(NOW + 86400000);
+  await run(now + 86400000);
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1], 'a new allowed cycle gets a new durable dispatch key');
 });
@@ -294,8 +389,8 @@ test('resolved signals cannot abandon a durable child after enqueue failure', as
   const store = await fixture();
   await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
   const host = store.hosts.get('h1');
-  host.mcpServers = [{ status: 'error' }];
   const nowMs = Date.now();
+  await recordCriticalFallback(store, nowMs);
   host.lastSeenAt = new Date(nowMs).toISOString();
   const enqueue = store.enqueuePendingTurn.bind(store);
   let unavailable = true;
@@ -305,7 +400,7 @@ test('resolved signals cannot abandon a durable child after enqueue failure', as
   });
   await assert.rejects(tick({ store, nowMs, members: [member], dispatch: dispatchAutomaticWorkOrder }), /Queue unavailable/);
   const [child] = await store.listWorkOrders('sm_a');
-  host.mcpServers = [];
+  store.anomalies.clear();
   unavailable = false;
   host.lastSeenAt = new Date(nowMs + 300001).toISOString();
   const result = await tick({ store, nowMs: nowMs + 300001, members: [member], dispatch: dispatchAutomaticWorkOrder });

@@ -274,4 +274,7 @@ function createPostMergeDeployReader({ env = process.env, fetchImpl = globalThis
   return { enabled: Boolean(origin), compare, merge, hostTargets, rolloutTarget, liveDeployment, deployRun };
 }
 
-module.exports = { SOURCE_REPO, PRODUCTION_TARGET, POST_MERGE_DEPLOY_SOURCE, createPostMergeDeployReader, sha };
+module.exports = {
+  SOURCE_REPO, DEPLOY_REPO, PRODUCTION_TARGET, PRODUCTION_ORIGIN, POST_MERGE_DEPLOY_SOURCE,
+  configuredOrigin, createPostMergeDeployReader, sha, version,
+};

@@ -13,6 +13,7 @@ const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
 const { redact, recordUnifiedPremergeDegradation } = require('../lib/anomalyInbox');
+const { observePostDeployCanary } = require('../lib/postDeployCanary');
 const { app } = require('@azure/functions');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const {
@@ -6032,6 +6033,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     if (resumed.error) return resumed.error;
     workOrder = resumed.workOrder;
   }
+  const canaryHosts = [];
   for (const item of automaticActor || continuationOf ? [] : plannedDispatches) {
     const execPrompt = buildWorkOrderPrompt({
       workOrder,
@@ -6070,7 +6072,20 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         sessionGroup: sessionGroup(item.execSessionId),
       },
     );
-    await dispatchTurnStartReliably(store, item.hostId, env);
+    const delivery = await dispatchTurnStartReliably(store, item.hostId, env);
+    if (delivery?.reason !== 'already_delivered') {
+      canaryHosts.push({
+        hostId: item.hostId, adapterType: item.nodeSnap.adapterType,
+        version: hostMap.get(item.hostId)?.version, strategy: env.payload.verificationStrategy,
+      });
+    }
+  }
+  if (canaryHosts.length) {
+    try {
+      await observePostDeployCanary({ store, order: workOrder, targetHosts: canaryHosts });
+    } catch (error) {
+      console.warn('[post-deploy-canary] Could not record first production handoff:', error.code || error.name);
+    }
   }
 
   if (allImmediatelyTerminal) {
