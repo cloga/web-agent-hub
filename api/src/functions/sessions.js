@@ -259,6 +259,16 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
     await cleanupUnactivatedBackgroundPending();
     return { sent: false, reason: 'already_delivered' };
   }
+  if (envelope.payload?.turnProfile === 'super_master_background') {
+    try {
+      const current = await store.getSession(envelope.sessionId);
+      if (current) envelope = { ...envelope, payload: {
+        ...envelope.payload, queuePressure: require('../lib/sessionQueue').queuePressureSnapshot(current),
+      } };
+    } catch (error) {
+      console.warn('[session.queue] Background start pressure unavailable:', error.message);
+    }
+  }
   const delivery = envelope.payload?.queuePressure
     ? sendToUser({ userId: `host:${safeHostId}`, message: envelope, authorizeTransport })
     : sendToGroup({ group: hostGroup(safeHostId), message: envelope, authorizeTransport });

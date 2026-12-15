@@ -286,6 +286,7 @@ npm --prefix adapters/copilot-worker install --no-audit --no-fund
 可选调优环境变量（均自带安全默认值）：
 - `COPILOT_WORKER_ENGINE`：`sdk`（默认，缺失时自动降级 `acp`）/ `acp` / `cli`（推荐在各宿主机安装 `@github/copilot-sdk`，避免回退 ACP 导致非图片附件无法原生透传，且 `copilot --acp` 与 DSH Cordis 均不暴露 Copilot 原生 `autopilot` 会话模式切换）
 - `COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES`：默认 `5`（范围 `0–50`）。在 SDK v4 / CLI 引擎下，Hub 自建且未受限于只读/无工具/`interactiveWrap` 的 `executionMode=autopilot` 回合会同步切换到底层 Copilot 原生 `autopilot` 会话模式（外部接管的 Copilot Desktop 会话保持桌面端原模式不改写）；设为 `0` 时关闭自动续步。
+- Super Master background wakes use native SDK autopilot with at most three continuations (or fewer if configured above). The local read-only tool policy stays in force. A queued message, soft wrap, or cancellation stops further continuations. Foreground chat uses interactive mode on the same warm session when its configuration is unchanged. An SDK that cannot verify mode and set the continuation cap falls back to interactive. DSH Cordis and ACP do not expose this SDK continuation policy; their read-only wake behavior is unchanged.
 - `COPILOT_WORKER_SOFT_WRAP_UP_MS`：默认 `0`（关闭），不会因回合已运行 30 分钟向对话注入一条用户消息。仅显式设为正数时，普通 SDK 回合才会发送一次软收尾提示（可能显示为用户消息）；接受 `0` 到 `2147483647` 的有限毫秒值，超出范围或非有限值会报错。空闲超时、活性续租、硬顶和手动停止不受影响。
 - `COPILOT_WORKER_MAX_TURN_TIMEOUT_MS`：默认 `5400000`（90 分钟），不低于基础预算。SDK/ACP/CLI 默认基础租约 40 分钟，最近 3 分钟有活动或仍等待审批时每次续期最多 15 分钟，但不突破硬顶；无输出仍在 10 分钟回收，审批等待暂停空闲计数。失败回执保留最后进展与底层会话 ID，可据此续跑（不会自动重试）。
 - `COPILOT_CLI_BIN`：指定新版 `copilot` 可执行文件路径（避免旧版内置 runtime 无法复用桌面端 OAuth 凭据）

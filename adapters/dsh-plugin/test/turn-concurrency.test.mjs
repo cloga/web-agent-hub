@@ -712,6 +712,35 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   });
 }
 
+for (const adapterType of ['copilot-cli', 'dsh']) {
+  test(`${adapterType}: authenticated Super Master wake keeps readonly policy and observes same-session backlog`, async (t) => {
+    const h = harness(t, adapterType);
+    h.start('wake', 'sm_epoch_1', {
+      isSuperMaster: true, sourceMessageId: 'wake-source', turnProfile: 'super_master_background',
+      localEditPolicy: 'orchestrate_only', executionMode: 'readonly', queuePressure: { queuedTurns: 0, queueVersion: 10 },
+    }, 'server');
+    await until(() => h.calls.length === 1);
+    const [ctx] = h.calls;
+    assert.equal(ctx.executionMode, 'readonly');
+    assert.equal(ctx.autoApprove, false);
+    assert.equal(ctx.interactiveWrap, undefined);
+    assert.equal(ctx.superMasterBackgroundAutopilot, adapterType === 'copilot-cli' ? true : undefined);
+    if (adapterType === 'copilot-cli') {
+      const pressure = (sessionId, queueVersion, queuedTurns, from = 'server') => h.pubsub({
+        type: 'turn.queue_pressure', hostId: 'host', sessionId, turnId: 'wake', payload: { queuedTurns, queueVersion },
+      }, from);
+      await pressure('different', 11, 1);
+      await pressure('room', 9, 1);
+      await pressure('room', 11, 1, 'group');
+      assert.equal(ctx.shouldYieldAutopilot(), false);
+      await pressure('room', 12, 1);
+      await pressure('room', 13, 0);
+      assert.equal(ctx.shouldYieldAutopilot(), true);
+    }
+    h.gates.get('wake')();
+  });
+}
+
 for (const cancel of [false, true]) {
   test(`DSH removes a claimed prompt returned after ${cancel ? 'explicit cancellation' : 'pre-admission failure'}`, async (t) => {
     let turn;

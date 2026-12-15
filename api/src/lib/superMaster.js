@@ -19,11 +19,12 @@ function runnerEpoch(session) {
   return Number.isSafeInteger(value) && value > 0 ? Math.min(value, MAX_RUNNER_EPOCH) : 1;
 }
 
-function superMasterRunnerPayload(session) {
+function superMasterRunnerPayload(session, { background = false } = {}) {
   const epoch = runnerEpoch(session);
   // participantId also isolates older bridges that do not forward sessionEpoch.
   return {
     runnerEpoch: epoch, sessionEpoch: epoch, participantId: `sm_epoch_${epoch}`, dshSessionId: undefined,
+    ...(background && isInteractiveSuperMasterSession(session) ? { turnProfile: 'super_master_background' } : {}),
     ...(isOrdinarySuperMaster(session) ? {
       nativeContextEligible: true,
       nativeContextSessionId: session.nativeContextSessionId || undefined,

@@ -809,7 +809,7 @@ async function assertUserQueueContinues({ store, reply, sent }, items) {
 }
 
 async function prepareHiddenWake(store, {
-  batch = false, interrupt = false, previousAttempts = 0, precondition = { kind: 'verified' },
+  batch = false, interrupt = false, previousAttempts = 0, precondition = { kind: 'verified' }, live = false,
   ids = batch ? ['wake_a', 'wake_b'] : ['wake_a'],
 } = {}) {
   const wakeOptions = {
@@ -819,7 +819,7 @@ async function prepareHiddenWake(store, {
       member: { memberId: 'owner', role: 'owner' },
       policy: { localEditPolicy: 'orchestrate_only' },
     }),
-    dispatch: async (target, hostId, envelope, options) => {
+    dispatch: live ? dispatchTurnStartReliably : async (target, hostId, envelope, options) => {
       await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
       assert.equal(await options.beforeSend(), true);
       return { sent: true };
@@ -868,9 +868,9 @@ async function prepareHiddenWake(store, {
   return { orders, wakeOptions, pending };
 }
 
-async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true } = {}) {
+async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true, live = false } = {}) {
   const epoch = (await store.getSession('sm')).runnerEpoch || 1;
-  const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, interrupt: resumePending });
+  const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, interrupt: resumePending, live });
   if (batch) {
     await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
     const result = await flushCoalescedFollowupBatches({ ...wakeOptions, orders });
@@ -883,6 +883,7 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false, 
   assert.ok(currentOrders.every(({ followupHook }) => followupHook.status === 'enqueued' && followupHook.wakeTurnId === wakeTurnId));
   const pending = await store.getPendingTurn('a', wakeTurnId);
   assert.equal(pending.envelope.payload.runnerEpoch, epoch);
+  assert.equal(pending.envelope.payload.turnProfile, 'super_master_background');
   // The host ACKs on receipt, before a queued turn ever runs.
   if (ack) await store.ackPendingTurn('a', wakeTurnId);
   return { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending };
@@ -1716,6 +1717,23 @@ for (const change of ['new claim', 'pending merge receipt']) {
     assert.deepEqual(await store.getPendingTurn('a', pending.turnId), pending);
   });
 }
+
+test('a live and polled background wake receives queue pressure without changing its readonly authorization', async (t) => {
+  const { store, sent, headers } = await fixture(t);
+  const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false, live: true });
+  const start = sent.find((event) => event.type === 'turn.start' && event.turnId === wakeTurnId);
+  assert.equal(start.payload.executionMode, 'readonly');
+  assert.equal(start.payload.autoApprove, false);
+  assert.equal(start.payload.queuePressure.queuedTurns, 0);
+
+  await handleSessionQueue(req({ prompt: 'New user message', clientItemId: 'queued-behind-wake' }, headers, { sessionId: 'sm' }),
+    { operation: 'POST' });
+  const update = sent.find((event) => event.type === 'turn.queue_pressure' && event.turnId === wakeTurnId);
+  assert.equal(update.payload.queuedTurns, 1);
+  assert.ok(update.payload.queueVersion > start.payload.queuePressure.queueVersion);
+  const [polled] = await filterQueuePendingTurns(store, [pending]);
+  assert.deepEqual(polled.envelope.payload.queuePressure, update.payload);
+});
 
 test('native context does not rotate a cold replacement again for an adjacent background wake', async (t) => {
   const { store, reply, submit, rollover, sent } = await fixture(t);

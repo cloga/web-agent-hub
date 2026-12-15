@@ -812,3 +812,158 @@ test('turnPool reuses warm native autopilot session without redundant mode.set a
   assert.equal(setCount, 2);
 });
 
+function makeSuperMasterModeFixture(t, { softWrapUpMs = 0 } = {}) {
+  const state = { creates: 0, resumes: 0, modeSets: [], caps: [], rounds: 0, aborts: 0, warnings: [] };
+  class Client {
+    async start() {}
+    async stop() {}
+    async ping() {}
+    async createSession(opts) {
+      state.creates++;
+      return this.open(`sdk-${state.creates}`, opts);
+    }
+    async resumeSession(id, opts) {
+      state.resumes++;
+      return this.open(id, opts);
+    }
+    open(sessionId, opts) {
+      let mode = 'interactive';
+      let cap = 5;
+      let emit;
+      return {
+        sessionId,
+        rpc: {
+          options: {
+            async update({ autopilot }) {
+              if (state.rejectCap) return { success: false };
+              assert.equal(autopilot.continuationEnabled, true);
+              state.caps.push(cap = autopilot.maxContinues);
+              return { success: true };
+            },
+          },
+          mode: {
+            async get() { return mode; },
+            async set({ mode: next, expectedMode }) {
+              assert.equal(expectedMode, mode);
+              state.modeSets.push(next);
+              if (next === 'autopilot' && state.failEnable) {
+                if (state.failEnable === 'after applying') mode = next;
+                throw new Error('SDK refused autopilot');
+              }
+              mode = next;
+              return { status: 'unchanged', modeApplied: true };
+            },
+          },
+        },
+        on(handler) { emit = handler; return () => { emit = undefined; }; },
+        async disconnect() {},
+        async abort() { state.aborts++; },
+        async send() { assert.fail('A native wake must not send a new user prompt to wrap up'); },
+        async sendAndWait() {
+          state.opts = opts;
+          state.promptContext = opts.hooks?.onUserPromptSubmitted?.();
+          state.rounds = 0;
+          do {
+            state.rounds++;
+            emit?.({ type: 'assistant.turn_start', data: { agentMode: mode } });
+            emit?.({ type: 'assistant.message', data: { messageId: `m-${state.rounds}`, content: 'Result' } });
+            await state.beforeStop?.();
+            await opts.hooks?.onAgentStop?.();
+          } while (mode === 'autopilot' && state.rounds <= cap && state.aborts === 0);
+        },
+      };
+    }
+  }
+  const runner = createCopilotRunner({
+    engine: 'sdk', copilotBin: 'copilot', disableBuiltinMcps: true, sessionMapPath: '',
+    sdkLoader: async () => ({ CopilotClient: Client }), idleTimeoutMs: 0, softWrapUpMs,
+    logger: { warn: (...args) => state.warnings.push(args.join(' ')), info() {} },
+  });
+  t.after(() => runner.stop());
+  const turn = (overrides = {}) => runner.runTurn({
+    sessionId: 'sm', prompt: 'Reconcile delivery', workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+    isSuperMasterMain: true, localEditPolicy: 'orchestrate_only', executionMode: 'autopilot',
+    onTool() {}, onDelta() {},
+    ...overrides,
+  });
+  return { state, turn };
+}
+
+test('Super Master foreground and bounded background autopilot keep the same read-only SDK session', async (t) => {
+  const { state, turn } = makeSuperMasterModeFixture(t);
+  const interactiveWrap = { instructions: 'Foreground instructions', start() {}, stop() {}, denyTool() {} };
+  const foreground = () => turn({ executionMode: 'readonly', interactiveWrap });
+  assert.equal((await foreground()).telemetry.effectiveAgentMode, 'interactive');
+  assert.deepEqual(state.promptContext, { additionalContext: interactiveWrap.instructions });
+
+  state.beforeStop = async () => {
+    for (const [toolName, kind] of [['write_file', 'write'], ['powershell', 'shell'], ['task', 'custom-tool']]) {
+      assert.ok(state.opts.excludedTools.includes(toolName));
+      assert.equal(state.opts.hooks.onPreToolUse({ toolName }).permissionDecision, 'deny');
+      assert.equal((await state.opts.onPermissionRequest({ toolName, kind })).kind, 'denied-by-permission-request-hook');
+    }
+    assert.deepEqual(state.opts.includedBuiltinAgents, []);
+    assert.equal(state.opts.hooks.onPreToolUse({ toolName: 'view' }), undefined);
+  };
+  const background = await turn({ executionMode: 'readonly', superMasterBackgroundAutopilot: true });
+  assert.equal(background.telemetry.effectiveAgentMode, 'autopilot');
+  assert.equal(background.telemetry.sessionReused, true);
+  assert.equal(state.promptContext, undefined);
+  assert.equal(state.rounds, 4, 'one initial round plus three native continuations');
+  assert.deepEqual(state.caps, [3]);
+
+  state.beforeStop = undefined;
+  assert.equal((await foreground()).telemetry.effectiveAgentMode, 'interactive');
+  state.failEnable = true;
+  const fallback = await turn();
+  assert.equal(fallback.telemetry.effectiveAgentMode, 'interactive');
+  assert.equal(fallback.telemetry.agentModeFallback, true);
+  assert.equal(fallback.telemetry.sessionReused, true);
+  state.failEnable = 'after applying';
+  assert.equal((await turn()).telemetry.effectiveAgentMode, 'interactive');
+  state.failEnable = false;
+  state.rejectCap = true;
+  assert.equal((await turn()).telemetry.agentModeFallback, true);
+  assert.deepEqual(state.modeSets, ['autopilot', 'interactive', 'autopilot', 'autopilot', 'interactive']);
+  assert.ok(state.warnings.some((line) => /enforcing interactive/.test(line)));
+  assert.deepEqual([state.creates, state.resumes], [1, 0]);
+});
+
+test('Super Master autopilot is not requested by scoped, no-tools, or independent read-only turns', async (t) => {
+  const { state, turn } = makeSuperMasterModeFixture(t);
+  for (const overrides of [
+    { isSuperMasterMain: false, executionMode: 'readonly' },
+    { isSuperMasterMain: false, executionMode: 'readonly', superMasterBackgroundAutopilot: true },
+    { executionMode: 'no_tools', superMasterBackgroundAutopilot: true },
+    { isSuperMasterAsk: true, superMasterBackgroundAutopilot: true },
+  ]) {
+    assert.equal((await turn(overrides)).telemetry.effectiveAgentMode, 'interactive');
+  }
+  assert.deepEqual(state.modeSets, []);
+  assert.deepEqual(state.caps, []);
+});
+
+for (const reason of ['queue pressure', 'soft wrap', 'abort']) {
+  test(`Super Master native autopilot yields at the first stop boundary after ${reason}`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { state, turn } = makeSuperMasterModeFixture(t, { softWrapUpMs: 50 });
+    const controller = new AbortController();
+    let queued = false;
+    state.beforeStop = async () => {
+      if (reason === 'queue pressure') queued = true;
+      else if (reason === 'soft wrap') t.mock.timers.tick(50);
+      else controller.abort();
+    };
+    const result = turn({ signal: controller.signal, shouldYieldAutopilot: () => queued });
+    if (reason === 'abort') {
+      await assert.rejects(result, /取消|cancelled/i);
+      assert.equal(state.aborts, 1);
+    } else {
+      assert.equal((await result).text, 'Result');
+      assert.deepEqual(state.caps, [3, 0]);
+    }
+    assert.equal(state.rounds, 1);
+  });
+}
+

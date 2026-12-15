@@ -82,6 +82,12 @@ function isInteractiveSuperMaster(payload) {
     && (!payload.sessionRole || payload.sessionRole === 'super_master') && !payload.isPeerMessage;
 }
 
+function isBackgroundSuperMaster(payload) {
+  return payload?.turnProfile === 'super_master_background' && payload.isSuperMaster && payload.sourceMessageId
+    && (!payload.sessionRole || payload.sessionRole === 'super_master')
+    && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId && payload.executionMode === 'readonly';
+}
+
 export function resolveTurnQueueKey(sessionId, participantId) {
   const pid = participantId ? String(participantId).trim().slice(0, 80) : '';
   return pid ? `${sessionId}#p:${pid}` : sessionId;
@@ -1964,7 +1970,7 @@ export class WebAgentHubBridge {
       // While Azure authorization is pending, keep buffering pressure as pre-start state.
       if (active?.acceptsQueuePressure !== undefined) {
         if (active.acceptsQueuePressure && active.sessionId === env.sessionId) {
-          active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
+          active.updateQueuePressure(env.payload);
         }
         return;
       }
@@ -2253,7 +2259,8 @@ export class WebAgentHubBridge {
 
     if (env.type === 'turn.start') {
       const sid = env.sessionId;
-      if (fromHub && env.hostId === this.hostId && isInteractiveSuperMaster(env.payload)) {
+      if (fromHub && env.hostId === this.hostId
+        && (isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload))) {
         env = { ...env, [TRUSTED_PRESSURE_START]: true };
       }
       const queueKey = resolveTurnQueueKey(sid, env.payload?.participantId);
@@ -4733,7 +4740,18 @@ export class WebAgentHubBridge {
         participantId ? { participantId } : {}, undefined, { recordActivity: false }),
     }) : undefined;
     const acceptsQueuePressure = env[TRUSTED_PRESSURE_START] === true;
-    if (acceptsQueuePressure) interactiveWrap?.updateQueuePressure(env.turnId, env.payload.queuePressure);
+    const backgroundAutopilot = this.adapterType === 'copilot-cli' && acceptsQueuePressure && isBackgroundSuperMaster(env.payload);
+    let queuePressure;
+    let backgroundYield = false;
+    const updateQueuePressure = (snapshot) => {
+      interactiveWrap?.updateQueuePressure(env.turnId, snapshot);
+      if (!backgroundAutopilot) return;
+      const next = newerQueuePressure(queuePressure?.queueVersion ?? -1, snapshot);
+      if (!next) return;
+      queuePressure = next;
+      if (next.queuedTurns > 0) backgroundYield = true;
+    };
+    if (acceptsQueuePressure) updateQueuePressure(env.payload.queuePressure);
     const activeState = {
       sessionId: env.sessionId,
       participantId,
@@ -4749,6 +4767,10 @@ export class WebAgentHubBridge {
       lastActivityAt: startedAt,
       interactiveWrap,
       acceptsQueuePressure,
+      updateQueuePressure,
+      ...(backgroundAutopilot && queuePressure ? {
+        shouldYieldAutopilot: () => backgroundYield || this.sessionQueues.get(queueKey)?.length > 0,
+      } : {}),
     };
     // Reserve the participant before workspace discovery or any other asynchronous setup.
     this.activeSessionTurns.set(queueKey, activeState);
@@ -4923,6 +4945,7 @@ export class WebAgentHubBridge {
       deliveryBinding,
       interactiveWrap,
       acceptsQueuePressure: activeState.acceptsQueuePressure,
+      updateQueuePressure: activeState.updateQueuePressure,
       cancel: cancelTurn,
       startedAt,
       lastActivityAt: startedAt,
@@ -5094,6 +5117,10 @@ export class WebAgentHubBridge {
         executionMode,
         ...(isSuperMasterTurn && (!payload.sessionRole || payload.sessionRole === 'super_master')
           ? { isSuperMasterMain: true } : {}),
+        ...(activeState.shouldYieldAutopilot ? {
+          superMasterBackgroundAutopilot: true,
+          shouldYieldAutopilot: activeState.shouldYieldAutopilot,
+        } : {}),
         ...(localEditPolicy ? { localEditPolicy } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
         autoApprove: executionMode === 'autopilot',

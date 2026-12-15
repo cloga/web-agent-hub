@@ -61,7 +61,8 @@ function getRecoveryHousekeeping(store) {
 async function publishQueuePressure(session, turnId, hostId) {
   if (!session || !isInteractiveSuperMasterSession(session) || session.hostId !== hostId) return;
   const active = session.queueActiveTurns?.[turnId];
-  if (!active?.interactivePressure || active.hostId !== hostId || active.cancelRequestedAt) return;
+  if (!active || !(active.interactivePressure || isBackgroundWake(turnId))
+    || active.hostId !== hostId || active.cancelRequestedAt) return;
   try {
     const result = await sendToUser({
       userId: `host:${hostId}`,
@@ -240,7 +241,7 @@ function serviceFor(store, overrides = {}) {
       ]);
       const handover = await prepareSuperMasterHandover(store, session, member, nodeMap, history.messages);
       const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
-        ...superMasterRunnerPayload(session),
+        ...superMasterRunnerPayload(session, { background: true }),
         prompt: [handover, wake.prompt].filter(Boolean).join('\n'),
         workspacePath: session.workspacePath || undefined,
         member: toPublicMember(member),
@@ -260,7 +261,7 @@ function serviceFor(store, overrides = {}) {
     },
     publish: broadcastQueue,
     publishPressure: (session) => Promise.all(Object.entries(session.queueActiveTurns || {})
-      .filter(([, turn]) => turn.interactivePressure)
+      .filter(([turnId, turn]) => turn.interactivePressure || isBackgroundWake(turnId))
       .map(([turnId, turn]) => publishQueuePressure(session, turnId, turn.hostId))),
     submit: (...args) => require('./sessions').submitTurnForMember(...args),
     dispatch: async (store, hostId, envelope, options) => {
@@ -433,7 +434,7 @@ async function filterQueuePendingTurns(store, records) {
       const source = ref && await store.getWorkOrder(ref.roomId, ref.workOrderId);
       if (!source || source.stoppedAt || !sameOrder(source.supersededBy, bound.order)) continue;
     }
-    allowed.push(bound.envelope?.payload?.turnProfile === 'super_master_interactive' && session
+    allowed.push(['super_master_interactive', 'super_master_background'].includes(bound.envelope?.payload?.turnProfile) && session
       ? { ...record, envelope: { ...bound.envelope, payload: {
         ...bound.envelope.payload, queuePressure: queuePressureSnapshot(session),
       } } }
