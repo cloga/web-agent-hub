@@ -316,6 +316,13 @@ test('direct-chat distinguishes matching clipped prompts from competing same-tex
       const ids = Array.from(replay(hubPair, skewed), (row) => row.messageId);
       assert.ok(ids.includes(skewed[2].messageId) && ids.includes(skewed[3].messageId), 'an ambiguous echo cannot swallow a later turn');
     }
+    for (const firstAt of [6, 10]) {
+      const hubPair = [prompt('one', 10, 'Continue'), final('one', 18)];
+      const ambiguous = [native(prompt('two', 0, 'Continue'), firstAt), native(final('two', 0), firstAt + 1),
+        native(hubPair[0], 11), native(hubPair[1], 15)];
+      const ids = Array.from(replay(hubPair, ambiguous), (row) => row.messageId);
+      assert.ok(ambiguous.every((row) => ids.includes(row.messageId)), 'neither plausible native turn may be hidden');
+    }
     const repeated = [prompt('one', 10, 'Continue'), final('one', 15), prompt('two', 26, 'Continue'), final('two', 35)];
     const echoes = repeated.map((row, index) => native(row, [11, 14, 27, 34][index]));
     assert.deepEqual(Array.from(replay(repeated, echoes)), repeated, 'confirmed earlier matches do not block later turns');

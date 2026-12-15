@@ -16347,6 +16347,7 @@
     // Reserve proven IDs first, then align legacy rows in conversation order.
     // A later same-text native turn must not claim an earlier echo's Hub row.
     const attachmentKey = (file) => file.url || file.relativePath || file.filename || file.name;
+    const promptsWithReplies = new Set([...existing, ...incoming].map((row) => nativeAssistantPrompts.get(row)));
     const timing = (hub, native, hubRows) => {
       const hubAt = getMessageTimestampMs(hub);
       const nativeAt = getMessageTimestampMs(native);
@@ -16396,15 +16397,18 @@
             && (!native.turnId || !other.turnId || native.turnId === other.turnId)
             && timing(other, native, hubRows).eligible && normalizeUserTextForMatch(other.content).startsWith(nativeContent);
         })) continue;
-        // A nearby earlier same-text prompt may be the real echo from a skewed host.
-        // Do not bind a later guess and mistake its assistant reply for this turn's.
+        // Do not let an ambiguous prompt alias hide a separate assistant reply.
         if (nativeAt && hubAt && nativeRows.some((other, index) => {
           if (other === native || other.role !== 'user' || !other._nativeHistory
             || (previous._nativeHistory ? !available.has(index) : matches.has(index))
-            || (other.turnId && other.turnId !== hub.turnId)) return false;
+            || (other.turnId && other.turnId !== hub.turnId)
+            || normalizeUserTextForMatch(other.content) !== nativeContent) return false;
           const otherAt = getMessageTimestampMs(other);
-          return otherAt && otherAt >= hubAt - 30000 && otherAt < nativeAt
-            && normalizeUserTextForMatch(other.content) === nativeContent;
+          if (!otherAt || otherAt < hubAt - 30000) return false;
+          if (otherAt <= nativeAt) return true;
+          // Keep the legacy exact-time user echo only if no assistant history is at stake.
+          const competingReply = promptsWithReplies.has(native) || promptsWithReplies.has(other);
+          return (nativeAt !== hubAt || competingReply) && timing(hub, other, hubRows).eligible;
         })) continue;
         if (!sameText) prefixMatches++;
         if ((sameText && !exact) || distance < bestDistance) {
