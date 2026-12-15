@@ -33,6 +33,8 @@ Each plane reports exactly one explicit state:
 
 Paused and unreadable states are never collapsed into `healthy`, and never trigger duplicate recovery actions.
 
+The incomplete-goal audit excludes a current-generation external merge only when no approval, execution, follow-up, or Goal Gate settlement remains pending. Outstanding work stays visible with an owner and next action; the merge receipt never counts as independent verification.
+
 ### Queued prerequisite recovery (2026-12-16, #325)
 
 The queue follows `supersededBy`, `continuationOf`, `pivotRoot`, and current PR bindings within the same room, repository, and owner. It preserves `dependsOn` and shows the actual successor in `dependencyState.blockers`. Unreachable branches propagate to all affected descendants from the same snapshot. A merged work order no longer reserves write conflicts during closeout, but a queued or running append keeps those locks and prevents earlier merge evidence from satisfying a work-order dependency. An explicit `pr_merged` dependency still means that the named PR was merged.

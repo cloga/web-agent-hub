@@ -1149,6 +1149,74 @@ test('HTTP endpoints and independent timer: auth, plane filter, read-only GET, h
   assert.equal(hbStale.jsonBody.metamonitorStatus, PLANE_STATES.MISSED_TRIGGER);
 });
 
+function externalMergeOrder(sm, workOrderId, overrides = {}) {
+  const mergedAt = new Date(BASE_MS - MINUTE_MS).toISOString();
+  const mergeCommitSha = 'a'.repeat(40);
+  return {
+    workOrderId,
+    status: 'completed',
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    verificationStatus: 'merged_externally',
+    mergeState: {
+      status: 'merged', repo: 'org/repo', prNumber: 24, headSha: 'b'.repeat(40), mergeCommitSha, mergedAt,
+      reconciliation: { source: 'github_pull_request', externalGeneration: `1:${overrides.appends?.length || 0}` },
+    },
+    releaseStatus: { merged: { status: 'confirmed', prNumber: 24, sha: mergeCommitSha } },
+    ...overrides,
+  };
+}
+
+test('factory health GET and POST omit a fully closed external merge without marking it verified', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const order = externalMergeOrder(sm, 'wo_external_merge');
+  await store.createWorkOrder(sm.sessionId, order);
+  const { mod } = loadFactoryFunctionsWithCapture();
+  const cookie = buildSessionCookie(signSessionToken('owner', ENV)).split(';')[0];
+
+  for (const [handler, suffix] of [[mod.handleFactoryHealthGet, ''], [mod.handleFactoryHealthCheckPost, '/check']]) {
+    const response = await handler(
+      makeHttpRequest({ cookie, url: `https://hub.example.test/api/super-master/factory-health${suffix}` }),
+      null, { store, env: ENV, nowMs: BASE_MS + 30_000 },
+    );
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.jsonBody.incompleteGoals.items, []);
+    assert.equal(response.jsonBody.incompleteGoals.coveragePct, 100);
+  }
+  assert.equal((await store.getWorkOrder(sm.sessionId, order.workOrderId)).verificationStatus, 'merged_externally');
+});
+
+test('factory health keeps approval, active work and unsettled goals accountable after external merge', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const cases = [
+    ['human', { pendingHumanApproval: true }, 'await_l3_human_approval'],
+    ['approval', { pendingApproval: true, goalGate: { settlement: { status: 'unsettled' } } }, 'await_l3_human_approval'],
+    ['append', { appends: [{ appendId: 'active', status: 'running' }] }, 'reconcile_active_execution'],
+    ['followup', { followupHook: { status: 'pending' } }, 'wake_and_dispose_followup'],
+    ['goal', { goalGate: { dod: { profile: 'cloud_deploy' }, settlement: { status: 'unsettled' } } }, 'inspect_goal_gate'],
+    ['stale-receipt', { batchAttempt: 2 }, 'inspect_external_merge_receipt'],
+  ];
+  for (const [id, overrides] of cases) await store.createWorkOrder(sm.sessionId, externalMergeOrder(sm, id, overrides));
+
+  const { incompleteGoals } = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
+  assert.equal(incompleteGoals.total, cases.length);
+  assert.equal(incompleteGoals.l3GatedCount, 2);
+  for (const [id, overrides, nextAction] of cases) {
+    const item = incompleteGoals.items.find(({ workOrderId }) => workOrderId === id);
+    assert.ok(item, id);
+    assert.equal(item.owner, 'owner', id);
+    assert.equal(item.covered, true, id);
+    assert.ok(Number.isFinite(Date.parse(item.deadlineAt)), id);
+    assert.equal(item.nextAction, nextAction, id);
+    assert.equal(item.verificationStatus, 'merged_externally', id);
+    if (item.isL3Gated) assert.equal(item.blocked, true, id);
+    const order = await store.getWorkOrder(sm.sessionId, id);
+    assert.equal(order.verificationStatus, 'merged_externally', id);
+    assert.equal(order.pendingHumanApproval, overrides.pendingHumanApproval, id);
+    assert.equal(order.pendingApproval, overrides.pendingApproval, id);
+  }
+  assert.equal(incompleteGoals.coveragePct, 100);
+});
+
 test('orphaned blocked work order without bounded nextAction is detected in incompleteGoals audit', async () => {
   const { store, sm } = await seedHealthyFactory(BASE_MS);
   await store.createWorkOrder(sm.sessionId, {
