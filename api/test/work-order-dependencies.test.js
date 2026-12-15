@@ -423,6 +423,56 @@ test('dependencies follow explicit, reverse, pivot and bound PR lineage to the a
   assert.equal((await evaluateWorkOrderDependencies(queue, { roomOrders: [...roomOrders].reverse() })).state, 'ready');
 });
 
+test('pivot and PR sibling discovery do not fall back to a rejected ancestor', async () => {
+  for (const by of ['pivot', 'same PR', 'non-triage supersession']) {
+    const rejected = lineageOrder('rejected', {
+      verificationStatus: 'rejected',
+      ...(by === 'pivot' ? { pivotRoot: lineageRef('rejected') } : { prNumber: 23 }),
+      ...(by === 'non-triage supersession' ? { supersededBy: lineageRef('attempt'), triageState: '' } : {}),
+    });
+    const attempt = lineageOrder('attempt', {
+      status: 'running',
+      ...(by === 'pivot' ? { pivotRoot: lineageRef('rejected') } : { prNumber: 23 }),
+    });
+    const queue = lineageOrder('queue', { status: 'queued_blocked', dependsOn: [lineageRef('attempt', 'terminal')] });
+    let remoteReads = 0;
+    const evaluate = () => evaluateWorkOrderDependencies(queue, {
+      roomOrders: [rejected, queue, attempt],
+      prReader: (_repo, number) => {
+        remoteReads++;
+        return { state: 'closed', merged: number !== 23 };
+      },
+    });
+    const running = await evaluate();
+    assert.equal(running.state, 'waiting', by);
+    assert.deepEqual(running.blockers.map((item) => item.workOrderId), ['attempt'], by);
+    queue.dependsOn = [lineageRef('attempt')];
+    for (const status of ['stopped', 'failed']) {
+      attempt.status = status;
+      const failed = await evaluate();
+      assert.equal(failed.state, 'permanently_blocked', `${by}: ${status}`);
+      assert.deepEqual(failed.blockers.map((item) => item.workOrderId), ['attempt']);
+    }
+    assert.equal(remoteReads, by === 'pivot' ? 0 : 2);
+    attempt.status = 'completed';
+    attempt.verificationStatus = 'verified';
+    queue.dependsOn = [lineageRef('rejected')];
+    assert.equal((await evaluate()).state, 'ready', `forward ${by}`);
+  }
+});
+
+test('an inferred same-PR edge does not move backwards, even through a newer continuation', async () => {
+  const original = lineageOrder('original', { prNumber: 23, verificationStatus: 'verified', createdAt: '2026-12-15T20:00:00Z' });
+  const attempt = lineageOrder('attempt', { status: 'failed', prNumber: 23, createdAt: '2026-12-15T21:00:00Z' });
+  const next = lineageOrder('next', {
+    status: 'failed', prNumber: 23, continuationOf: lineageRef('attempt'), createdAt: '2026-12-15T22:00:00Z',
+  });
+  const queue = lineageOrder('queue', { status: 'queued_blocked', dependsOn: [lineageRef('attempt')] });
+  assert.equal((await evaluateWorkOrderDependencies(queue, { roomOrders: [next, original, attempt] })).state, 'permanently_blocked');
+  next.verificationStatus = 'verified';
+  assert.equal((await evaluateWorkOrderDependencies(queue, { roomOrders: [next, original, attempt] })).state, 'ready');
+});
+
 test('cyclic lineage and same PR evidence cannot escape room, repo, owner, or self-dependency boundaries', async () => {
   const root = lineageOrder('root', {
     status: 'superseded', supersededBy: lineageRef('cycle'), deliveryEvidence: { prNumber: 27 },
@@ -488,10 +538,12 @@ test('a post-merge append holds both locks and invalidates local, cached, remote
   const writer = lineageOrder('writer', {
     status: 'running', verificationStatus: 'pending_delivery', mergeState: { status: 'merged', prNumber },
     acceptedDelivery: { deliveryKey: '1:0' }, conflictPaths: ['api'], conflictScope: 'rollout',
-    appends: [{ appendId: 'next', status: 'running' }],
+    createdAt: '2026-12-15T20:00:00Z', appends: [{ appendId: 'next', status: 'running' }],
   });
   const oldOrder = lineageOrder('old', { status: 'superseded', supersededBy: lineageRef('writer'), prNumber });
-  const sibling = lineageOrder('alias', { verificationStatus: 'verified', mergeState: { status: 'merged', prNumber } });
+  const sibling = lineageOrder('alias', {
+    verificationStatus: 'verified', mergeState: { status: 'merged', prNumber }, createdAt: '2026-12-15T21:00:00Z',
+  });
   const byScope = lineageOrder('scope', { conflictScope: 'rollout' });
   const byPath = lineageOrder('path', { conflictPaths: ['api/src'] });
   const waiter = lineageOrder('waiter', {
@@ -526,6 +578,7 @@ test('a post-merge append holds both locks and invalidates local, cached, remote
   writer.appends[0].status = 'completed';
   writer.status = 'completed';
   writer.verificationStatus = 'verified';
+  waiter.dependsOn = [lineageRef('writer')];
   assert.equal((await evaluateWorkOrderDependencies(waiter, { roomOrders })).state, 'ready');
 });
 

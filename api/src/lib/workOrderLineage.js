@@ -32,6 +32,7 @@ function lifecycleLeaseUntil(order) {
 }
 
 const hasActiveDeliveryAppend = (order) => (order.appends || []).some(isActiveAppend);
+const isRejectedDelivery = (order) => order.verificationStatus === 'rejected';
 
 function isUnreachable(order, nowMs) {
   if (isClosed(order)) return true;
@@ -39,7 +40,8 @@ function isUnreachable(order, nowMs) {
   const phase = order.verificationStatus || order.status;
   if (phase === 'lead_triage_incomplete' || order.status === 'lead_triage_incomplete') return true;
   if (['needs_human_decision', 'escalated', 'needs_lead_triage', 'pending_verification', 'preparing', 'verifying'].includes(phase)) return false;
-  return DEAD_STATUSES.has(order.status) && !order.verificationReworkPending;
+  return (DEAD_STATUSES.has(order.status) || (isRejectedDelivery(order) && !isExecuting(order)))
+    && !order.verificationReworkPending;
 }
 
 function matchesDependencyScope(parent, target, dep) {
@@ -93,6 +95,8 @@ function createWorkOrderLineage(orders) {
     return order.roomId && repo && ownerOf(order) ? JSON.stringify([order.roomId, repo, ownerOf(order)]) : '';
   };
   const refId = (order, ref) => ref?.roomId === order.roomId ? ref.workOrderId : '';
+  const successorId = (order) => refId(order, order.supersededBy)
+    || (!order.supersededBy ? order.supersededByWorkOrderId : '');
   const prKey = (binding) => binding ? `${binding.repo}#${binding.prNumber}` : '';
   const indexKey = (namespace, kind, value) => JSON.stringify([namespace, kind, value]);
   function add(namespace, kind, value, order) {
@@ -109,6 +113,7 @@ function createWorkOrderLineage(orders) {
     if (binding) prBindings.set(order.workOrderId, binding);
     if (!ns) continue;
     add(ns, 'continuation', refId(order, order.continuationOf), order);
+    add(ns, 'supersededSource', successorId(order), order);
     add(ns, 'pivot', refId(order, order.pivotRoot), order);
     add(ns, 'pr', prKey(binding), order);
     const previousMerge = mergedPrNumber(order);
@@ -121,23 +126,43 @@ function createWorkOrderLineage(orders) {
     const ns = scope(root);
     const candidates = [root];
     if (!ns || ns !== scope(parent)) return { candidates, truncated: false };
-    const visited = new Set([root.workOrderId, parent.workOrderId]);
     const expand = (kind, key) => key ? index.get(indexKey(ns, kind, key)) || [] : [];
+    // Pivot roots and PR aliases can discover siblings, but never turn known predecessors into replacements.
+    const visited = new Set([root.workOrderId, parent.workOrderId]);
+    const predecessors = [root];
+    for (const order of predecessors) {
+      const sources = [
+        [byId.get(refId(order, order.pivotRoot)), byId.get(refId(order, order.continuationOf))],
+        expand('supersededSource', order.workOrderId),
+      ];
+      for (const group of sources) {
+        for (const source of group) {
+          if (!source || visited.has(source.workOrderId) || scope(source) !== ns) continue;
+          if (predecessors.length === MAX_LINEAGE_ORDERS) return { candidates, truncated: true };
+          visited.add(source.workOrderId);
+          predecessors.push(source);
+        }
+      }
+    }
     for (let cursor = 0; cursor < candidates.length; cursor++) {
       const current = candidates[cursor];
-      const successor = byId.get(refId(current, current.supersededBy)
-        || (!current.supersededBy ? current.supersededByWorkOrderId : ''));
-      const edges = [
-        successor ? [successor] : [],
-        expand('continuation', current.workOrderId),
-        expand('pivot', refId(current, current.pivotRoot) || current.workOrderId),
-        expand('pr', prKey(prBindings.get(current.workOrderId))),
-        !isClosed(current) && hasActiveDeliveryAppend(current) && mergedPrNumber(current)
-          ? expand('pr', `${orderRepo(current)}#${mergedPrNumber(current)}`) : [],
+      const successor = byId.get(successorId(current));
+      const groups = [
+        { orders: successor ? [successor] : [] },
+        { orders: expand('continuation', current.workOrderId) },
+        { inferred: true, orders: expand('pivot', refId(current, current.pivotRoot) || current.workOrderId) },
+        { inferred: true, samePr: true, orders: expand('pr', prKey(prBindings.get(current.workOrderId))) },
+        { inferred: true, samePr: true, orders: !isClosed(current) && hasActiveDeliveryAppend(current)
+          ? expand('pr', `${orderRepo(current)}#${mergedPrNumber(current)}`) : [] },
       ];
-      for (const group of edges) {
-        for (const order of group) {
+      const currentAt = orderTime(current.createdAt);
+      for (const group of groups) {
+        for (const order of group.orders) {
           if (visited.has(order.workOrderId) || scope(order) !== ns || isInternalWorkOrder(order)) continue;
+          const reopened = group.samePr && !isClosed(order) && hasActiveDeliveryAppend(order);
+          // A newly opened append is current work even when its same-PR record predates the anchor.
+          const candidateAt = group.inferred && !reopened ? orderTime(order.createdAt) : 0;
+          if (candidateAt && candidateAt < currentAt) continue;
           if (candidates.length === MAX_LINEAGE_ORDERS) return { candidates, truncated: true };
           visited.add(order.workOrderId);
           candidates.push(order);
@@ -167,6 +192,7 @@ function createWorkOrderLineage(orders) {
 }
 
 module.exports = {
-  orderRepo, ownerOf, orderTime, isExecuting, isClosed, hasActiveDeliveryAppend, prerequisiteQuietSince, isUnreachable,
+  orderRepo, ownerOf, orderTime, isExecuting, isClosed, hasActiveDeliveryAppend, prerequisiteQuietSince,
+  isRejectedDelivery, isUnreachable,
   matchesDependencyScope, mergedPrNumber, hasMergedDependencyPr, createWorkOrderLineage,
 };

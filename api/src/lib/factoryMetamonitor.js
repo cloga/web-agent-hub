@@ -33,9 +33,10 @@ const {
 } = require('./workOrderFollowupBatch');
 const { serialDeliveryParts } = require('./workOrderSerialVerification');
 const {
-  createDependencyPrReader, createWorkOrderDependencyContext, evaluateWorkOrderDependencies, pathsOverlap,
+  DEAD_PREREQUISITE_AGE_MS, createDependencyPrReader, createWorkOrderDependencyContext, evaluateWorkOrderDependencies, pathsOverlap,
   persistQueuedDependencyEvaluation,
 } = require('./workOrderDependencies');
+const { matchesDependencyScope } = require('./workOrderLineage');
 
 const MAX_DEPENDENCY_RECOVERIES = 8;
 const MAX_DEAD_PREREQUISITE_PR_READS = 8;
@@ -515,7 +516,7 @@ function collectSemanticCompletionTimes(rec) {
   return raw.map(parseMs).filter(Number.isFinite);
 }
 
-function latestDependencyTransitionMs(order, roomOrders, lastCheckMs) {
+function latestDependencyTransitionMs(order, { room, lineage }, lastCheckMs, evaluation) {
   let anchor = Number.isFinite(lastCheckMs) ? lastCheckMs : 0;
   const note = (value) => {
     const ms = parseMs(value);
@@ -531,11 +532,11 @@ function latestDependencyTransitionMs(order, roomOrders, lastCheckMs) {
       note(rec.updatedAt);
     }
   };
-  const list = Array.isArray(roomOrders) ? roomOrders : [];
+  const directIds = new Set();
   for (const dep of order.dependsOn || []) {
     if (!dep) continue;
     if (dep.kind === 'pr_merged') {
-      const merged = list.find((o) => (
+      const merged = room.find((o) => (
         o?.mergeState?.status === 'merged'
         && Number(o.mergeState.prNumber) === Number(dep.prNumber)
         && (!dep.repo || String(o.mergeState.repo || '').toLowerCase() === String(dep.repo).toLowerCase())
@@ -552,13 +553,30 @@ function latestDependencyTransitionMs(order, roomOrders, lastCheckMs) {
       }
       continue;
     }
-    const prereq = list.find((o) => o?.workOrderId === dep.workOrderId);
-    noteRecordTransition(prereq);
+    directIds.add(dep.workOrderId);
+    const prereq = lineage.byId.get(dep.workOrderId);
+    if (matchesDependencyScope(order, prereq, dep)) noteRecordTransition(prereq);
+  }
+  const replacements = new Set();
+  for (const resolution of evaluation?.resolutions || []) {
+    replacements.add(resolution.replacementWorkOrderId);
+    note(resolution.mergedAt);
+  }
+  for (const blocker of [...(order.dependencyState?.blockers || []), ...(evaluation?.blockers || [])]) {
+    if (['terminal', 'verified'].includes(blocker?.kind)) replacements.add(blocker.workOrderId);
+  }
+  let followedReplacement = false;
+  for (const id of replacements) {
+    if (directIds.has(id)) continue;
+    const replacement = lineage.byId.get(id);
+    if (!matchesDependencyScope(order, replacement, {})) continue;
+    followedReplacement = true;
+    noteRecordTransition(replacement);
   }
   const hasScope = Boolean(order.conflictScope);
   const hasPaths = Array.isArray(order.conflictPaths) && order.conflictPaths.length > 0;
   if (hasScope || hasPaths) {
-    for (const other of list) {
+    for (const other of room) {
       if (!other || other.workOrderId === order.workOrderId) continue;
       const scopeMatch = hasScope && other.conflictScope === order.conflictScope;
       const pathMatch = hasPaths && Array.isArray(other.conflictPaths) && other.conflictPaths.length > 0
@@ -566,7 +584,7 @@ function latestDependencyTransitionMs(order, roomOrders, lastCheckMs) {
       if (scopeMatch || pathMatch) noteRecordTransition(other);
     }
   }
-  return anchor;
+  return { anchor, followedReplacement };
 }
 
 function mergeOrdersByPr(orders) {
@@ -789,8 +807,9 @@ async function evaluateSchedulerFollowupPlane({
       }
       const lastCheckMs = parseMs(order.dependencyState?.checkedAt) || parseMs(order.updatedAt) || parseMs(order.createdAt);
       const ageMs = Number.isFinite(lastCheckMs) ? Math.max(0, nowMs - lastCheckMs) : Infinity;
-      const transitionMs = latestDependencyTransitionMs(order, roomOrders, lastCheckMs);
-      const effectiveAgeMs = transitionMs > 0 ? Math.max(0, nowMs - transitionMs) : ageMs;
+      const { anchor, followedReplacement } = latestDependencyTransitionMs(order, context, lastCheckMs, depEval);
+      const effectiveAgeMs = anchor > 0 ? Math.max(0, nowMs - anchor) : ageMs;
+      const promotionStallMs = followedReplacement ? Math.max(stallMs, DEAD_PREREQUISITE_AGE_MS) : stallMs;
       const deadPrerequisites = depEval?.stallEvidence.deadPrerequisites || [];
       const recovered = dependencyRecoveries.some((item) => item.roomId === order.roomId && item.workOrderId === order.workOrderId);
       if (deadPrerequisites.length) {
@@ -799,11 +818,12 @@ async function evaluateSchedulerFollowupPlane({
           prerequisiteIds: deadPrerequisites,
           ageMs: nowMs - parseMs(order.createdAt),
         });
-      } else if (depEval?.state === 'ready' && effectiveAgeMs >= stallMs && !recovered) {
+      } else if (depEval?.state === 'ready' && effectiveAgeMs >= promotionStallMs && !recovered) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'dependencies_ready_not_promoted', ageMs: effectiveAgeMs,
         });
-      } else if (depEval?.state !== 'permanently_blocked' && !order.dependencyState?.checkedAt && ageMs >= stallMs && !recovered) {
+      } else if (depEval?.state !== 'ready' && depEval?.state !== 'permanently_blocked'
+        && !order.dependencyState?.checkedAt && ageMs >= stallMs && !recovered) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'queued_blocked_never_checked', ageMs,
         });

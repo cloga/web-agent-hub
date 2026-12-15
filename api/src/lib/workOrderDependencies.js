@@ -4,7 +4,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const {
-  orderRepo, ownerOf, orderTime, isExecuting, isClosed, prerequisiteQuietSince, isUnreachable,
+  orderRepo, ownerOf, orderTime, isExecuting, isClosed, prerequisiteQuietSince, isRejectedDelivery, isUnreachable,
   hasActiveDeliveryAppend, matchesDependencyScope, mergedPrNumber, hasMergedDependencyPr, createWorkOrderLineage,
 } = require('./workOrderLineage');
 
@@ -21,7 +21,7 @@ function createDependencyPrReader({ signal, env = process.env } = {}) {
     const reader = createGitHubIssueReader(repo, { signal, env });
     const { value, unavailable } = await reader.getPullRequest(prNumber, premergeReadTokenForRepo(repo, env));
     if (unavailable || !value) return { unavailable: true };
-    return { state: value.state, merged: value.merged === true, headSha: value.head?.sha };
+    return { state: value.state, merged: value.merged === true, headSha: value.head?.sha, mergedAt: value.merged_at };
   };
 }
 
@@ -298,22 +298,23 @@ async function evaluateWorkOrderDependencies(workOrder, {
       return [...(binding ? [prKey(binding)] : []), ...(previousMerge ? [`${orderRepo(order)}#${previousMerge}`] : [])];
     }));
     const sharesReopenedPr = (binding) => binding && activeAppendPrs.has(prKey(binding));
-    const resolved = (order, outcome, binding) => ({
+    const resolved = (order, outcome, binding, mergedAt) => ({
       dep, ready: true, rootStale,
       resolution: order !== root || outcome === 'pr_merged' ? {
         workOrderId: root.workOrderId, replacementWorkOrderId: order.workOrderId, outcome,
         ...(binding ? { repo: binding.repo, prNumber: binding.prNumber, ...(binding.headSha ? { headSha: binding.headSha } : {}) } : {}),
+        ...(orderTime(mergedAt) ? { mergedAt } : {}),
       } : null,
     });
     for (const order of valid) {
       const binding = lineage.prBindings.get(order.workOrderId);
-      if (activeAppends.has(order) || sharesReopenedPr(binding)) continue;
-      if (hasMergedDependencyPr(order, binding) || (binding && parent.dependencyRecovery?.resolutions?.some((receipt) =>
-        receipt.outcome === 'pr_merged' && receipt.workOrderId === root.workOrderId
-        && receipt.replacementWorkOrderId === order.workOrderId
-        && receipt.repo === binding.repo && receipt.prNumber === binding.prNumber
-        && (receipt.headSha || '') === binding.headSha))) {
-        return resolved(order, 'pr_merged', binding);
+      if (isRejectedDelivery(order) || activeAppends.has(order) || sharesReopenedPr(binding)) continue;
+      const receipt = binding && parent.dependencyRecovery?.resolutions?.find((entry) =>
+        entry.outcome === 'pr_merged' && entry.workOrderId === root.workOrderId
+        && entry.replacementWorkOrderId === order.workOrderId && entry.repo === binding.repo
+        && entry.prNumber === binding.prNumber && (entry.headSha || '') === binding.headSha);
+      if (hasMergedDependencyPr(order, binding) || receipt) {
+        return resolved(order, 'pr_merged', binding, receipt?.mergedAt);
       }
       if (order.verificationStatus === 'verified') return resolved(order, 'verified');
       if (order.status === 'completed' && !isClosed(order)
@@ -330,14 +331,14 @@ async function evaluateWorkOrderDependencies(workOrder, {
       && (activeAppends.has(order) || !sharesReopenedPr(lineage.prBindings.get(order.workOrderId))));
     for (const order of valid) {
       const binding = lineage.prBindings.get(order.workOrderId);
-      if (binding && !activeAppends.has(order) && !sharesReopenedPr(binding)) {
+      if (binding && !isRejectedDelivery(order) && !activeAppends.has(order) && !sharesReopenedPr(binding)) {
         if (!Number.isFinite(quietSince) || (monitor && !fitsQuietWindow(quietSince))) {
           unavailable ||= typeof prReader === 'function';
           continue;
         }
         const pr = await readPr(binding.repo, binding.prNumber);
         if (pr?.merged === true && (!binding.headSha || binding.headSha === pr.headSha?.toLowerCase())) {
-          return resolved(order, 'pr_merged', binding);
+          return resolved(order, 'pr_merged', binding, pr.mergedAt);
         }
         if (typeof prReader === 'function' && (!pr || pr.unavailable || !['open', 'closed'].includes(pr.state))) {
           unavailable = true;
@@ -481,6 +482,7 @@ module.exports = {
   MAX_DEPENDS_ON,
   MAX_CONFLICT_PATHS,
   DEQUEUE_LEASE_MS,
+  DEAD_PREREQUISITE_AGE_MS,
   normalizeConflictScope,
   normalizeConflictPaths,
   normalizeDependsOn,
