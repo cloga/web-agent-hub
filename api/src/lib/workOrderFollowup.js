@@ -11,7 +11,8 @@ const {
   canAccessLeadTriage,
 } = require('./leadTriage');
 const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
-const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch, hasUserRecovery } = require('./superMaster');
+const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch, hasUserRecovery,
+  nativeWakeOutboxId: wakePacketId } = require('./superMaster');
 
 const FOLLOWUP_STATUSES = Object.freeze({
   REGISTERED: 'registered',
@@ -766,7 +767,7 @@ async function recordFollowupWakeDelivery(store, session, trigger, turnId, paylo
   if (prompt && trigger.hidden === true && isFollowupWakeMessage(trigger) && isInteractiveSuperMasterSession(session)) {
     // The host ACKs pending commands before running them. Retain the server-built packet separately
     // from the transcript and public queue until this attempt settles.
-    nativeWakeOutboxId = `wake_${turnId}_${runnerEpoch(session)}`;
+    nativeWakeOutboxId = wakePacketId(turnId, runnerEpoch(session));
     await store.putQueueOutbox(session.sessionId, nativeWakeOutboxId, {
       createdAt: new Date().toISOString(),
       nativeWake: {

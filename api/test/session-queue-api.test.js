@@ -1511,6 +1511,8 @@ test('incomplete or unidentified drain activity is not idle proof for any Super 
     role: 'system', hidden: true, superMasterVerificationMeta: { kind: 'work_order_followup' },
   });
   for (const activity of [{ draining: true, activeSessionIds: [] },
+    { activeTurnsCount: 1, drainingSessionIds: ['other'], activeSessionIds: ['other'] },
+    { queuedTurnsCount: 1, activeSessionIds: ['other'] },
     { drainingSessionIds: ['s'], activeSessionIds: [...Array.from({ length: 200 }, (_, i) => `other_${i}`), 's'] }]) {
     await store.updateSession('s', {
       isSuperMaster: true, sessionRole: 'super_master',

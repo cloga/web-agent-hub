@@ -1,5 +1,6 @@
 'use strict';
 
+const { isDeepStrictEqual } = require('node:util');
 const { bindWorkOrderTurn, findStoredAppendReceipt, getMainReceipt, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
@@ -27,7 +28,7 @@ const {
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { buildSuperMasterSystemPrompt, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
-  isBackgroundWake, superMasterRunnerPayload } = require('../lib/superMaster');
+  isBackgroundWake, nativeWakeOutboxId, superMasterRunnerPayload } = require('../lib/superMaster');
 const { prepareSuperMasterHandover, runnerTransitionPatch } = require('../lib/superMasterSessions');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
@@ -279,29 +280,31 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
   return result;
 }
 
-// A pending delivery can outlive its queue index. Recover only the original
-// authorized registration, never create a command from a stale polling result.
+// A poll can race a late ACK even after its queue registration was repaired.
+// Check the original binding on every poll; only rebuild a missing index.
 async function pendingWakeRegistration(store, session, record) {
   const { hostId, sessionId, turnId, envelope } = record;
   const wake = session.superMasterActiveTurns?.[turnId];
+  const existing = session.queueActiveTurns?.[turnId];
   const payload = envelope?.payload;
   if (!isInteractiveSuperMasterSession(session) || session.hostId !== hostId || wake?.hostId !== hostId
-    || session.superMasterCompletedTurns?.[turnId] || session.queueActiveTurns?.[turnId]
+    || session.superMasterCompletedTurns?.[turnId] || (existing && existing.hostId !== hostId)
     || envelope?.type !== EVENT_TYPES.TURN_START || envelope.hostId !== hostId
     || envelope.sessionId !== sessionId || envelope.turnId !== turnId
-    || payload?.isSuperMaster !== true || payload.executionMode !== 'readonly' || payload.autoApprove !== false
+    || payload?.isSuperMaster !== true || payload.queueManaged !== true
+    || payload.executionMode !== 'readonly' || payload.autoApprove !== false
     || payload.member?.memberId !== session.memberId || payload.runnerEpoch !== runnerEpoch(session)
     || payload.runnerEpoch !== wake.runnerEpoch || !wake.sourceMessageId || payload.sourceMessageId !== wake.sourceMessageId) return null;
   const pending = await store.getPendingTurn(hostId, turnId);
-  if (!pending || pending.createdAt !== record.createdAt
-    || !require('node:util').isDeepStrictEqual(pending.envelope, envelope)) return null;
-  const registration = { hostId, createdAt: wake.startedAt };
+  if (!pending || pending.createdAt !== record.createdAt || !isDeepStrictEqual(pending.envelope, envelope)) return null;
+  const registration = existing || { hostId, createdAt: wake.startedAt };
   if (!isInternalHandbackTurn(turnId)) {
     const member = findMemberById(session.memberId);
     const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
     const source = await store.getMessage(sessionId, wake.sourceMessageId);
     if (!member || !await authorizeFollowupWake(store, session, member, nodes, source, turnId)) return null;
-    const outboxId = `wake_${turnId}_${wake.runnerEpoch}`;
+    if (existing) return existing;
+    const outboxId = nativeWakeOutboxId(turnId, wake.runnerEpoch);
     const retained = (await store.getQueueOutbox(sessionId, outboxId))?.nativeWake;
     if (retained?.sourceMessageId === wake.sourceMessageId && retained.turnId === turnId
       && retained.hostId === hostId && retained.runnerEpoch === wake.runnerEpoch) registration.nativeWakeOutboxId = outboxId;
@@ -346,7 +349,7 @@ async function filterQueuePendingTurns(store, records) {
         const currentRef = current.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
         const currentActive = current.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
         let restored = null;
-        if (!currentRef && !currentActive && isBackgroundWake(record.turnId) && current.superMasterActiveTurns?.[record.turnId]) {
+        if (current.isSuperMaster && isBackgroundWake(record.turnId)) {
           restored = await pendingWakeRegistration(store, current, record);
           if (!restored) return { abort: true, result: 'stale' };
         }
@@ -360,7 +363,7 @@ async function filterQueuePendingTurns(store, records) {
           return { abort: true };
         }
         const queueActiveTurns = current.queueActiveTurns || {};
-        if (restored) queueActiveTurns[record.turnId] = restored;
+        if (restored && !currentActive) queueActiveTurns[record.turnId] = restored;
         return { patch: { queueActiveTurns }, result: true };
       });
       if (authorized === 'stale') continue;
@@ -555,7 +558,10 @@ async function reconcileBackgroundWake(store, session, turnId, { idle, now, grac
       active[turnId] = { ...wake, idleObservedAt: new Date(now).toISOString() };
       return { patch: { superMasterActiveTurns: active } };
     }
-    if (now - idleSince < confirmMs) return { abort: true };
+    // A terminal append can commit before its session bookkeeping. Never
+    // retire against a receipt scan from an older version of the transcript.
+    if (now - idleSince < confirmMs || latest.messageSeq !== session.messageSeq
+      || latest.messageCount !== session.messageCount) return { abort: true };
     const source = await store.getMessage(sessionId, wake.sourceMessageId);
     // Urgent follow-up batches are visible system messages, not user input.
     const matchesSource = isInternalHandbackTurn(turnId)

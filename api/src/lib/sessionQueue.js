@@ -5,7 +5,7 @@ const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
-const { isInteractiveSuperMasterSession, isBackgroundWake, runnerEpoch } = require('./superMaster');
+const { isInteractiveSuperMasterSession, isBackgroundWake, nativeWakeOutboxId, runnerEpoch } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 
@@ -543,6 +543,8 @@ function createQueueService({
       if (latest?.queueDispatch?.outboxId === record.outboxId
         || latest?.queueDispatch?.inputOutboxId === record.outboxId
         || Object.values(latest?.queueActiveTurns || {}).some((turn) => turn.nativeWakeOutboxId === record.outboxId)
+        || Object.entries(latest?.superMasterActiveTurns || {}).some(([id, wake]) =>
+          isBackgroundWake(id) && nativeWakeOutboxId(id, wake.runnerEpoch) === record.outboxId)
         || latest?.queueOutbox?.some((ref) => ref.outboxId === record.outboxId)) continue;
       await store.deleteQueueOutbox(sessionId, record.outboxId);
     }

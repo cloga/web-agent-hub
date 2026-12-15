@@ -44,6 +44,10 @@ function isBackgroundWake(turnId) {
   return /^t_(?:triage_handback|followup)_/.test(turnId);
 }
 
+function nativeWakeOutboxId(turnId, epoch) {
+  return `wake_${turnId}_${epoch}`;
+}
+
 function hasUserRecovery(session) {
   return Boolean(session?.queuePaused || session?.queuedTurns?.some((item) => item.nativeReplayMessageId)
     || Object.values(session?.queueActiveTurns || {}).some((turn) => turn.nativeReplayMessageId));
@@ -1598,6 +1602,7 @@ module.exports = {
   isOrdinarySuperMaster,
   isInteractiveSuperMasterSession,
   isBackgroundWake,
+  nativeWakeOutboxId,
   hasUserRecovery,
   advanceHostWatermark,
   buildCompactCheckpoint,

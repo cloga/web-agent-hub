@@ -720,10 +720,15 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false, 
 }
 
 test('Super Master: polling a split pending wake restores only the authorized matching command', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { store } = await fixture(t);
   const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false });
   const original = (await store.getSession('sm')).queueActiveTurns[wakeTurnId];
   await store.updateSession('sm', { queueActiveTurns: {} });
+  // Outbox GC starts at ten minutes, but an unclaimed command is valid for fifteen.
+  t.mock.timers.tick(11 * 60000);
+  await recoverHostQueues(store, 'a', { idle: true });
+  assert.ok(await store.getQueueOutbox('sm', original.nativeWakeOutboxId));
   const stale = structuredClone(pending);
   stale.envelope.payload.runnerEpoch++;
   assert.deepEqual(await filterQueuePendingTurns(store, [stale]), []);
@@ -732,6 +737,29 @@ test('Super Master: polling a split pending wake restores only the authorized ma
   assert.deepEqual(allowed.map((record) => record.turnId), [wakeTurnId]);
   assert.equal((await store.getSession('sm')).queueActiveTurns[wakeTurnId].nativeWakeOutboxId, original.nativeWakeOutboxId);
   assert.equal((await store.getPendingTurn('a', wakeTurnId)).createdAt, pending.createdAt);
+  assert.deepEqual(await filterQueuePendingTurns(store, [stale]), []);
+  await store.ackPendingTurn('a', wakeTurnId);
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+});
+
+test('Super Master: terminal saved during the idle scan wins over retirement', async (t) => {
+  const { store, reply } = await fixture(t);
+  const { wakeTurnId, currentOrders: [order] } = await enqueueHiddenWake(store);
+  const now = Date.now() + 120000;
+  await recoverHostQueues(store, 'a', { idle: true, now });
+  const list = store.listMessages.bind(store);
+  t.mock.method(store, 'listMessages', async (...args) => {
+    const snapshot = await list(...args);
+    await store.appendMessage('sm', {
+      turnId: wakeTurnId, messageId: 'saved-before-crash', role: 'assistant', status: 'completed', content: 'Finished',
+    });
+    return snapshot;
+  }, { times: 1 });
+  await recoverHostQueues(store, 'a', { idle: true, now: now + 30000 });
+  assert.ok((await store.getSession('sm')).superMasterActiveTurns[wakeTurnId]);
+  await recoverHostQueues(store, 'a', { idle: true, now: now + 60000 });
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.receivedMessageId, 'saved-before-crash');
+  assert.equal((await reply(wakeTurnId)).jsonBody.message.messageId, 'saved-before-crash');
 });
 
 test('Super Master: both patrols defer retired wakes during a pause and its protected replay', async (t) => {
