@@ -267,6 +267,7 @@ test('verified reports: structured gaps and actual omissions block; examples and
     [anchor, { evidenceComplete: false }, ['evidenceComplete']],
     [anchor, { missingEvidence: 'diff' }, ['missingEvidence']],
     [`VERDICT: PASS\nreviewEvidence: {"missingEvidence":["job log"]}\n${anchor}`, {}, ['job log']],
+    [`VERDICT: PASS\n\nreviewEvidence: {"missingEvidence":["diff"]}\n${anchor}`, {}, ['diff']],
     [`reviewEvidence: {bad json}\n${anchor}`, {}, ['reviewEvidence']],
     [`${anchor} Missing diff.`, {}, ['diff']],
     [`${anchor} I could not inspect the actual diff.`, {}, ['diff']],
@@ -286,6 +287,12 @@ test('verified reports: structured gaps and actual omissions block; examples and
   const ok = await verify(`VERDICT: PASS\n${anchor} 未发现缺失，无需补充。反例：“missing diff”；example: \`CI failed\`.`,
     { missingEvidence: [], evidenceComplete: true });
   assert.equal(ok.status, 200);
+
+  // Light verification mode must not be forced into strict anchor/status checks by a VERDICT: PASS header.
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: false, verificationMode: 'light' });
+  await store.mutateWorkOrder(params.sessionId, params.workOrderId, () => ({ patch: { status: 'running', verificationStatus: 'pending' } }));
+  const lightOk = await verify('VERDICT: PASS\nLooks good.', { missingEvidence: [], evidenceComplete: true });
+  assert.equal(lightOk.status, 200);
 });
 
 test('a quoted failure example is not an observed gate failure', () => {

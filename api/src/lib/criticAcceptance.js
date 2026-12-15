@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { readInternalDesignReview, evaluateStrictVerificationGate } = require('./superMaster');
+const { readInternalDesignReview } = require('./superMaster');
 const { latestDeliveryAppend } = require('./workOrders');
 
 const MAX_PROGRESS_CHECKPOINTS = 5;
@@ -316,17 +316,23 @@ function readCriticEvidence(report) {
   }
   collect(report);
   const raw = String(report.evidence || '').trim();
-  const body = raw.replace(/^VERDICT:[ \t]*PASS[ \t]*(?:\r?\n|$)/i, '');
-  const header = /^reviewEvidence:[ \t]*([^\r\n]*)(?:\r?\n|$)/i.exec(body);
-  if (header) {
+  const body = raw
+    .replace(/^VERDICT:[ \t]*PASS[ \t]*(?:(?:\r?\n)+|$)/i, '')
+    .replace(/^(?:[ \t]*\r?\n)+/, '');
+  const header = /^reviewEvidence:[ \t]*([^\r\n]*)(?:(?:\r?\n)+|$)/i.exec(body);
+  function parseHeaderJson(jsonText) {
     try {
-      const fields = JSON.parse(header[1]);
+      const fields = JSON.parse(jsonText);
       if (!fields || typeof fields !== 'object' || Array.isArray(fields)) throw new TypeError();
       collect(fields);
     } catch { missing.add('reviewEvidence'); }
   }
+  if (header) parseHeaderJson(header[1]);
   const evidence = body.slice(header?.[0].length || 0);
   const claims = withoutReviewExamples(evidence);
+  for (const [, inlineJson] of claims.matchAll(/^[ \t]*reviewEvidence:[ \t]*([^\r\n]*)$/gim)) {
+    parseHeaderJson(inlineJson);
+  }
   // Legacy reports: look for an admission about the artifact, not the mere
   // presence of words like "missing" somewhere in a paragraph about the diff.
   const admissions = [
@@ -713,15 +719,9 @@ function validateDeliveryBindingMatch({
   // This is the verify request boundary that receives the original structured
   // body. A completeness declaration can veto a PASS, never grant one.
   if (String(body.verdict || '').trim().toLowerCase() === 'verified') {
-    const { missingEvidence, evidence, hasHeader } = readCriticEvidence(body);
+    const { missingEvidence } = readCriticEvidence(body);
     if (missingEvidence.length) return { allowed: false, status: 409, code: 'CRITIC_EVIDENCE_INCOMPLETE',
       error: 'Critic review is missing required evidence.', missingEvidence };
-    if (hasHeader) {
-      // The verdict word PASS and JSON metadata are not verification anchors.
-      const gate = evaluateStrictVerificationGate({ policy: { verificationMode: 'strict' }, workOrder,
-        verdict: 'verified', evidence, isSuperMasterSession: true });
-      if (!gate.allowed) return gate;
-    }
   }
   return { allowed: true };
 }
