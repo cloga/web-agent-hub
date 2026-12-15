@@ -10277,11 +10277,17 @@
     const activeSessionId = state.activeSessionId;
     const readonly = isReadonlyWatchSession(getActiveSession());
     const paused = state.queuePausedMap?.get(activeSessionId) || null;
+    const recoveredTurns = state.queueRecoveredMap?.get(activeSessionId) || null;
     const isFailedSystem = Boolean(msg && msg.role === 'system' && msg.status === 'failed' && msg.turnId);
     const meta = msg && msg.recoveryMeta && typeof msg.recoveryMeta === 'object' ? msg.recoveryMeta : null;
     const matchesPaused = Boolean(paused && paused.interruptedTurnId && paused.interruptedTurnId === msg.turnId);
-    const showActions = isFailedSystem && !readonly
-      && (paused ? matchesPaused : meta && meta.canResume !== false && meta.reason !== 'pre_start_auto_retry');
+    const alreadyRecovered = Boolean(recoveredTurns?.has(msg.turnId)
+      || state.queuedTurns.some((q) => q.sessionId === activeSessionId && q.recoverOfTurnId === msg.turnId));
+    // Historical paused turns only keep action buttons while their pause is still active.
+    const showActions = isFailedSystem && !readonly && !alreadyRecovered
+      && (paused
+        ? matchesPaused
+        : Boolean(meta && meta.canResume !== false && !meta.paused && meta.reason !== 'pre_start_auto_retry'));
     if (showActions) {
       const actions = document.createElement('div');
       actions.className = 'system-event-actions';
@@ -10297,8 +10303,7 @@
       });
       if (paused?.canResume !== false && meta?.canResume !== false) actions.appendChild(resumeBtn);
 
-      const hasQueued = state.queuedTurns.some((q) => q.sessionId === activeSessionId);
-      if (matchesPaused || (meta?.paused && hasQueued)) {
+      if (matchesPaused) {
         const skipBtn = document.createElement('button');
         skipBtn.type = 'button';
         skipBtn.className = 'queue-recover-btn';
@@ -10310,7 +10315,7 @@
         });
         actions.appendChild(skipBtn);
       }
-      row.appendChild(actions);
+      if (actions.childElementCount > 0) row.appendChild(actions);
     }
     return row;
   }
@@ -11756,12 +11761,19 @@
     }
     state.queueLocks ||= new Map();
     state.queuePausedMap ||= new Map();
+    state.queueRecoveredMap ||= new Map();
     const prevPaused = state.queuePausedMap.get(snapshot.sessionId) || null;
     const nextPaused = snapshot.queuePaused || null;
+    const prevRecovered = state.queueRecoveredMap.get(snapshot.sessionId) || null;
+    const hasRecoveredList = Array.isArray(snapshot.recoveredTurnIds);
+    const nextRecovered = hasRecoveredList ? new Set(snapshot.recoveredTurnIds) : (prevRecovered || new Set());
+    const recoveredChanged = hasRecoveredList && (!prevRecovered || prevRecovered.size !== nextRecovered.size
+      || snapshot.recoveredTurnIds.some((id) => !prevRecovered.has(id)));
     if (!nextPaused || prevPaused?.interruptedTurnId !== nextPaused.interruptedTurnId
       || prevPaused?.pausedAt !== nextPaused.pausedAt) state.queueRecoveryErrors?.delete(snapshot.sessionId);
     state.queueLocks.set(snapshot.sessionId, snapshot.editLock);
     state.queuePausedMap.set(snapshot.sessionId, nextPaused);
+    state.queueRecoveredMap.set(snapshot.sessionId, nextRecovered);
     state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId)
       .concat(snapshot.queuedTurns.map((item) => ({ ...item, sessionId: snapshot.sessionId })));
     if (snapshot.sessionId !== state.activeSessionId) return;
@@ -11775,7 +11787,8 @@
       }
     }
     renderQueueBanner();
-    if (JSON.stringify(prevPaused) !== JSON.stringify(nextPaused) && typeof renderMessages === 'function') {
+    if ((JSON.stringify(prevPaused) !== JSON.stringify(nextPaused) || recoveredChanged)
+      && typeof renderMessages === 'function') {
       renderMessages();
     }
     if (snapshot.queueError) queueEditError(`队列暂停：${typeof snapshot.queueError === 'string'
@@ -15563,6 +15576,7 @@
       sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
       queueVersion: data.session.queueVersion, queueCollapsed: data.session.queueCollapsed,
       queueError: data.session.queueError, queuePaused: data.session.queuePaused || null,
+      recoveredTurnIds: data.session.recoveredTurnIds || data.session.queueRecoveredTurns || [],
     }, sessionId);
     if (
       requestSeq !== state.loadMessagesSeq

@@ -128,6 +128,7 @@ function queueSnapshot(session) {
     queueCollapsed: Boolean(session.queueCollapsed),
     queueError: session.queueError || '',
     queuePaused: session.queuePaused || null,
+    recoveredTurnIds: Array.isArray(session.queueRecoveredTurns) ? session.queueRecoveredTurns : [],
     ...(isInteractiveSuperMasterSession(session) && session.activeRunner ? { activeRunner: session.activeRunner } : {}),
   };
 }
