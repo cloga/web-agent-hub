@@ -166,6 +166,7 @@ function readonlyBody(scope, finding, dreaming = false, reasoningTelemetry = nul
   } : {
     subjectHostId: finding.targetHostId, defect: finding.defect, projectRepo: finding.projectRepo || '',
     summary: finding.summary,
+    ...(finding.investigation ? { evidence: finding.investigation, nextCheck: finding.suggestedAction } : {}),
   };
   let prompt = `${READONLY_BOUNDARY}\n${JSON.stringify(metadata)}`;
   if (dreaming && prompt.length > 1800 && Array.isArray(metadata.sessions)) {
@@ -300,7 +301,7 @@ async function runSuperMasterCadence({
     for (const def of DEFINITIONS) {
       const token = await claimTask(store, ownerSession, def, nowMs);
       if (!token) continue;
-      const scope = await loadProactiveScope(store, member, nowMs);
+      const scope = await loadProactiveScope(store, member, nowMs, sessions);
       const scan = await scanSuperMasterProactive({ store, member, nowMs, scope });
       const daily = def.taskId === 'daily_proactive';
       const current = await store.getSession(ownerSession.sessionId);
@@ -310,13 +311,14 @@ async function runSuperMasterCadence({
         .map((record) => record.finding);
       const deferredUnroutable = [];
       const fresh = daily ? scan.findings.filter((f) => {
-        if (f.recentlyDispatched || !(f.autoFixable || f.category === 'unhealthy_host')) return false;
-        if (!f.autoFixable && f.category === 'unhealthy_host' && !hasReadonlyRoute(scope, f.projectRepo)) {
+        if (f.recentlyDispatched || !(f.autoFixable || f.investigation)) return false;
+        if (!f.autoFixable && !hasReadonlyRoute(scope, f.projectRepo)) {
           deferredUnroutable.push({ targetHostId: f.targetHostId, defect: f.defect, projectRepo: f.projectRepo || '' });
           return false;
         }
         return true;
-      }).sort((a, b) => Number(b.autoFixable) - Number(a.autoFixable) || a.dedupeKey.localeCompare(b.dedupeKey))
+      }).sort((a, b) => Number(b.autoFixable) - Number(a.autoFixable)
+        || Number(Boolean(b.investigation)) - Number(Boolean(a.investigation)) || a.dedupeKey.localeCompare(b.dedupeKey))
         : [{ targetHostId: ownerSession.hostId, defect: 'weekly_dreaming', dedupeKey: `dreaming_${hash(member.memberId)}` }];
       const candidates = [...pending, ...fresh];
       let reasoningTelemetry = null;

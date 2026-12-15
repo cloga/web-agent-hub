@@ -21,6 +21,7 @@ const { handleSuperMasterAsk } = require('../src/functions/superMaster');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 const { computeDispatchKey } = require('../src/lib/workOrders');
+const { readPostDeployCanary } = require('../src/lib/postDeployCanary');
 const { handleAckPendingTurn, handleListPendingTurns, handleHostHeartbeat } = require('../src/functions/hosts');
 Module._load = originalLoad;
 
@@ -490,28 +491,47 @@ test('createWorkOrder runs strict delegation policy before dedup, atomically blo
   assert.equal(recovered.status, 201);
 });
 
-async function singleRepoFixture(t) {
+async function singleRepoFixture(t, repo = 'sample/first') {
   const { store, events } = await fixture(t, 'copilot-cli');
-  process.env.HUB_GITHUB_PREMERGE_READ_REPO = 'sample/first';
+  process.env.HUB_GITHUB_PREMERGE_READ_REPO = repo;
   await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
   for (const hostId of ['worker', 'legacy']) {
     await store.upsertHost({
       hostId, adapterType: 'copilot-cli',
       capabilities: hostId === 'worker' ? { unifiedPremerge: true, unifiedPremergeContractVersion: 1 } : {},
       workspaceTree: ['first', 'other'].map((name) => ({
-        workspaceId: name, path: path.join(os.tmpdir(), name), git: { repo: `sample/${name}` },
+        workspaceId: name, path: path.join(os.tmpdir(), name), git: { repo: name === 'first' ? repo : 'sample/other' },
       })),
     });
   }
   const trigger = await store.appendMessage('s', { role: 'user', content: 'Implement a feature.' });
   const base = {
-    targetHostId: 'worker', projectRepo: 'sample/first', executionMode: 'autopilot',
+    targetHostId: 'worker', projectRepo: repo, executionMode: 'autopilot',
     superMasterSessionId: 's', sourceMessageId: trigger.messageId,
     prompt: 'Change the queue icon.', acceptanceCriteria: ['Keep the existing guardrails.'],
   };
   const dispatch = (extra, url) => handleCreateWorkOrder({ ...request({ host: 'home-pc', body: { ...base, ...extra } }), url });
   return { store, events, trigger, dispatch, base };
 }
+
+test('production canary records the same strategy sent in the first real pending turn', async (t) => {
+  const { store, dispatch } = await singleRepoFixture(t, 'cloga/web-agent-hub');
+  process.env.HUB_PUBLIC_URL = 'https://ai.cloga.cc';
+  const release = { sha: 'a'.repeat(40), versions: { dsh: '0.2.100', 'copilot-cli': '0.2.104' } };
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...options) => typeof file === 'string' && path.basename(file) === 'production-release.json'
+    ? JSON.stringify(release) : read(file, ...options));
+  await store.upsertHost({ hostId: 'worker', version: '0.2.104' });
+
+  const res = await dispatch();
+  assert.equal(res.status, 201, JSON.stringify(res.jsonBody));
+  const [pending] = await store.listPendingTurns('worker');
+  const receipt = await readPostDeployCanary(store);
+  assert.equal(receipt.status, 'passed');
+  assert.equal(receipt.workOrderId, pending.envelope.payload.workOrderId);
+  assert.equal(receipt.hosts[0].strategy, pending.envelope.payload.verificationStrategy);
+  assert.equal(receipt.releaseSha, release.sha);
+});
 
 test('a direct single-repo feature keeps one executor and leaves Critic and merge to the Hub', async (t) => {
   const { store, events, trigger, dispatch } = await singleRepoFixture(t);

@@ -8,6 +8,7 @@ node_modules/
 dist/
 adapters/dsh-plugin/lib/
 web/releases/
+/api/production-release.json
 *.tgz
 .DS_Store
 Thumbs.db

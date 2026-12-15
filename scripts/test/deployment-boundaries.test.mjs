@@ -211,6 +211,37 @@ test('deployment CLI stamps default and explicit staged HTML without rewriting c
   assert.equal(await readFile(config, 'utf8'), baseline, 'validate all assets before writing either output');
 });
 
+test('managed production preflight stamps the exact checkout and both adapter package versions into the API upload', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'wah-release-stamp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const put = async (file, contents) => {
+    const target = join(dir, ...file.split('/'));
+    await mkdir(join(target, '..'), { recursive: true });
+    await writeFile(target, contents);
+  };
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', 'Fixture checkout');
+  await put('scripts/configure-swa-deployment.mjs', read('scripts/configure-swa-deployment.mjs'));
+  await put('web/staticwebapp.config.json', read('web/staticwebapp.config.json'));
+  await put('web/index.html', '<title>Fixture</title>');
+  await put('adapters/dsh-plugin/package.json', '{"version":"0.2.100"}');
+  await put('adapters/copilot-worker/package.json', '{"version":"0.2.104"}');
+  await mkdir(join(dir, 'api'));
+  const result = spawnSync(process.execPath, [join(dir, 'scripts', 'configure-swa-deployment.mjs')], {
+    cwd: dir, encoding: 'utf8',
+    env: {
+      ...process.env, GITHUB_OUTPUT: '', HUB_DEPLOY_URL: 'https://ai.cloga.cc',
+      HUB_DEPLOY_CONNECT_ORIGINS_JSON: '["https://connect.example.test"]',
+      HUB_DEPLOY_FRAME_ANCESTORS_JSON: '["https://embed.example.test"]',
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'api', 'production-release.json'), 'utf8')), {
+    sha: git('rev-parse', 'HEAD'), versions: { dsh: '0.2.100', 'copilot-cli': '0.2.104' },
+  });
+});
+
 test('bootstrap refuses a used, ambiguous or mismatched Azure target before touching upload credentials', () => {
   const harness = `
     function az {

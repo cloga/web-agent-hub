@@ -118,6 +118,36 @@ Unattributed platform failures produce only a fixed owner-only finding; messages
 and samples never leave the scan. Host scheduler presets remain independent saved
 templates; the enabled server cadence does not install or activate those host jobs.
 
+### Production first-order canary and daily investigation (#166)
+
+Verified 2026-12-20. Recheck if the managed SWA preflight, runtime routing contract,
+or adapter release source changes. [Google SRE canarying](https://sre.google/workbook/canarying-releases/)
+motivates using version-bound real traffic rather than a successful build;
+[Prometheus alerting practices](https://prometheus.io/docs/practices/alerting/)
+motivate using recurring symptoms or confirmed high-impact failures rather than
+generic scans. This is a passive assertion, not a staged rollout or rollback gate.
+
+- The default managed production SWA preflight generates `api/production-release.json`
+  from the exact checkout SHA and both adapter package versions. On the canonical
+  `HUB_PUBLIC_URL`, the first fully handed-off, change-enabled, new Super Master order
+  for `cloga/web-agent-hub` creates `protocol-probe` row `!post-deploy-canary:<SHA>`.
+  Concurrent dispatches cannot overwrite the first recorded handoff. Read-only,
+  deterministic delivery, verification intentionally disabled, automation and
+  continuation are excluded. To pass, the order and its turn envelopes must use
+  `hub_unified_premerge`, and each participating adapter's heartbeat must match its
+  exact release version. A missing receipt is unconfirmed. A passing receipt proves
+  production routing to the durable pending-turn path, not host ACK, Critic or merge.
+- Daily readonly investigations require a recent corroborated inbox anomaly (at least
+  two occurrences within 24h in the same authorized scope, or one critical signal),
+  a fresh, open, actionable owner-bound P0 factory patrol alert, a verified failed
+  production upload on a visible order, or a failed current-release canary. Only
+  allowlisted metadata, evidence pointers and a tailored next check enter the prompt.
+  Ordinary host health suggestions are scan-only; existing deterministic repairs,
+  action budgets, durable replay and ACL checks are unchanged. Healthy daily runs
+  persist success without creating an LLM work order; weekly Dreaming is independent.
+- No synthetic traffic, new scheduler, paid service or manual production probe.
+  Verify with `node --test api/test/post-deploy-canary.test.js api/test/session-queue-api.test.js api/test/super-master-cadence.test.js scripts/test/deployment-boundaries.test.mjs`.
+
 Timeout continuation retains the initial instruction and all ordered append/rework
 instructions, refusing oversized effective history rather than truncating boundaries.
 Its root fence is finalized before replayable source retirement, so a crash cannot

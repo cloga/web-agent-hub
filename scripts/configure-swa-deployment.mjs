@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -134,6 +135,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const html = htmlOut === undefined ? undefined : stampWebAssetHashes(readFileSync(indexPath, 'utf8'));
   if (deployment) writeFileSync(values.out ?? configPath, `${JSON.stringify(deployment.config, null, 2)}\n`);
   if (htmlOut !== undefined) writeFileSync(htmlOut, html);
+  if (deployment?.url === 'https://ai.cloga.cc' && values.out === undefined) {
+    const root = resolve(WEB_ROOT, '..');
+    const sha = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+    const versions = Object.fromEntries(Object.entries({
+      dsh: 'dsh-plugin', 'copilot-cli': 'copilot-worker',
+    }).map(([adapter, path]) => [adapter, JSON.parse(readFileSync(join(root, 'adapters', path, 'package.json'), 'utf8')).version]));
+    if (!/^(?!0{40}$)[a-f0-9]{40}$/.test(sha) ||
+      Object.values(versions).some((version) => typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version))) {
+      throw new Error('Cannot stamp production API: checkout SHA or adapter package versions are invalid.');
+    }
+    writeFileSync(join(root, 'api', 'production-release.json'), `${JSON.stringify({ sha, versions })}\n`);
+  }
   if (deployment && process.env.GITHUB_OUTPUT) {
     writeFileSync(process.env.GITHUB_OUTPUT, `url=${deployment.url}\n`, { flag: 'a' });
   }

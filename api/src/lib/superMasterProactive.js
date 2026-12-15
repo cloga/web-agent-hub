@@ -4,11 +4,16 @@ const { createHash } = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
 const { isWorkOrderTimeout, resolveReadonlyCapability, loadReadonlyCapabilityFailures } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
+const { readPostDeployCanary } = require('./postDeployCanary');
+const { SOURCE_REPO, DEPLOY_REPO, POST_MERGE_DEPLOY_SOURCE, sha } = require('./postMergeDeployEvidence');
+const { CONTROL_PLANES, BOUNDED_NEXT_ACTIONS, readFactoryMetamonitorHeartbeat } = require('./factoryMetamonitor');
 const { LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, needsLeadTriageHandback, hasLeadTriageHandbackIntent,
   resolveLeadTriageParent, canAccessLeadTriage } = require('./leadTriage');
 
 const DAY_MS = 86400000;
 const time = (value) => Date.parse(value || '') || 0;
+const recent = (at, nowMs) => at > nowMs - DAY_MS && at <= nowMs;
+const deployRunUrl = new RegExp(`^https://github\\.com/${DEPLOY_REPO}/actions/runs/[1-9]\\d*/attempts/[1-9]\\d*$`);
 const repoOf = (value) => String(typeof value === 'string' ? value : value?.repo || '').toLowerCase();
 const projectOf = (order, session) => repoOf(order.configSnapshot?.projectRepo || session.projectRepo);
 const targetIds = (order) => [...new Set([
@@ -39,10 +44,10 @@ function verificationProgressAt(order, verifierUpdatedAt = '') {
   ) || time(order.updatedAt || order.createdAt);
 }
 
-async function loadProactiveScope(store, member, nowMs) {
+async function loadProactiveScope(store, member, nowMs, knownSessions) {
   const [heartbeats, nodes, sessions] = await Promise.all([
     store.listHosts(), typeof store.listAgentNodes === 'function' ? store.listAgentNodes() : [],
-    store.listSessionsForMember(member.memberId, false),
+    knownSessions || store.listSessionsForMember(member.memberId, false),
   ]);
   const nodeMap = new Map(nodes.map((n) => [n.agentId, n]));
   const heartbeatById = new Map(heartbeats.map((h) => [h.hostId, h]));
@@ -115,7 +120,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
   const findings = [];
   const signalKeys = new Set();
   const add = (category, hostId, defect, summary, suggestedAction, {
-    severity = 'warning', project = '', scopeId = '', autoFixable = false, ref,
+    severity = 'warning', project = '', scopeId = '', autoFixable = false, ref, investigation,
   } = {}) => {
     if (category === 'unhealthy_host' && scope.hostMap.get(hostId)?.mutedDefects?.includes(defect)) return;
     const key = dedupeKey(member.memberId, hostId, defect, scopeId || project);
@@ -133,6 +138,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
       defect, summary, suggestedAction, recentlyDispatched,
       ...(project ? { projectRepo: project } : {}),
       ...(ref ? { roomId: ref.roomId, workOrderId: ref.workOrderId, repairOperation: ref.operation } : {}),
+      ...(investigation ? { investigation } : {}),
     });
   };
   for (const host of scope.hosts.filter((h) => h.online)) {
@@ -177,6 +183,18 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
   }
   for (const { order, session, ids, project } of scope.orders) {
     if (internal(order) || superseded(order) || order.stoppedAt || order.verificationStatus === 'stopped') continue;
+    const deployed = order.releaseStatus?.deployed;
+    if (project === SOURCE_REPO && !order.humanResolvedAt && deployed?.status === 'failed'
+      && deployed.source === POST_MERGE_DEPLOY_SOURCE && deployed.note === 'production_upload_failed'
+      && Number.isFinite(deployed.failedAt) && recent(deployed.failedAt, nowMs)
+      && sha(deployed.sha) && deployRunUrl.test(deployed.runUrl)) {
+      add('runtime_anomaly', '', 'production_upload_failed', 'A verified production upload failed.',
+        'Inspect the failed upload attempt and the bound deployment ledger; do not rerun or deploy.',
+        { project, severity: 'error', investigation: {
+          source: POST_MERGE_DEPLOY_SOURCE, roomId: session.sessionId, workOrderId: order.workOrderId,
+          releaseSha: deployed.sha, runUrl: deployed.runUrl,
+        } });
+    }
     if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
       const ageFrom = time(order.lastTriagedAt) || time(order.updatedAt);
       if (needsLeadTriageHandback(order) && ageFrom && nowMs - ageFrom > 10 * 60000
@@ -268,10 +286,23 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
         { project, scopeId: `${project}:${session.sessionId}` });
     }
   }
+  const degradation = new Map();
+  const collectDegradation = (anomaly, hostId, project, sessionId = '') => {
+    const key = JSON.stringify([anomaly.source, hostId, project, sessionId, anomaly.fingerprint]);
+    const group = degradation.get(key) || { hostId, project, sessionId, source: anomaly.source, occurrences: 0 };
+    group.occurrences += recent(time(anomaly.firstSeenAt), nowMs) && Number.isSafeInteger(anomaly.occurrences)
+      && anomaly.occurrences > 0 ? anomaly.occurrences : 1;
+    group.critical ||= anomaly.severity === 'critical';
+    degradation.set(key, group);
+  };
   if (typeof store.listAnomalies === 'function') {
     for (const anomaly of await store.listAnomalies()) {
       const at = time(anomaly.lastSeenAt);
-      if (!at || at <= nowMs - DAY_MS || at > nowMs) continue;
+      if (!at || !recent(at, nowMs)) continue;
+      if (anomaly.category === 'silent_degradation' && anomaly.source === 'heartbeat_gh_probe'
+        && member.role === 'owner' && !anomaly.memberId && !anomaly.sessionId && scope.hostMap.has(anomaly.hostId)) {
+        collectDegradation(anomaly, anomaly.hostId, SOURCE_REPO);
+      }
       if (!anomaly.memberId && !anomaly.sessionId && !anomaly.hostId) {
         if (member.role === 'owner') add('runtime_anomaly', '', 'platform_runtime_error',
           'Unattributed platform runtime failures require owner inspection.',
@@ -292,9 +323,54 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
       const project = related?.project || repoOf(session.projectRepo);
       if (!hostId || (!project && !session.isSuperMaster) || !scope.allowedHost(hostId)
         || !(related ? related.ids : sessionHosts).includes(hostId)) continue;
+      if (project && anomaly.category === 'silent_degradation' && anomaly.source === 'verification_strategy') {
+        collectDegradation(anomaly, hostId, project, session.sessionId);
+      }
       add('runtime_anomaly', hostId, 'runtime_error', 'Scoped runtime anomalies require inspection.',
         'Inspect the scoped runtime metadata read-only; do not expose raw anomaly messages.',
         { project, scopeId: `${project}:${session.sessionId}` });
+    }
+  }
+  for (const { source, hostId, project, sessionId, occurrences, critical } of degradation.values()) {
+    if (!critical && occurrences < 2) continue;
+    add('runtime_anomaly', hostId, `silent_degradation_${source}`, 'Repeated or critical control-plane fallback.',
+      source === 'verification_strategy' ? 'Compare the recorded route against the expected premerge policy.'
+        : 'Compare host GitHub readiness against same-owner workspace push health.',
+      { project, severity: critical ? 'critical' : 'warning', investigation: {
+        source, occurrences, ...(sessionId ? { sessionId } : {}),
+      } });
+  }
+  if (typeof store.getProtocolProbe === 'function') {
+    const canary = await readPostDeployCanary(store);
+    if (canary?.status === 'failed' && canary.memberId === member.memberId && recent(time(canary.observedAt), nowMs)
+      && scope.orders.some(({ order, session, project, ids }) => project === SOURCE_REPO && session.sessionId === canary.roomId
+        && order.workOrderId === canary.workOrderId && !order.humanResolvedAt && !order.stoppedAt && !superseded(order)
+        && canary.hosts.every((host) => ids.includes(host.hostId)))) {
+      const mismatchedHosts = canary.hosts.filter((host) =>
+        host.version !== host.expectedVersion || host.strategy !== canary.expectedStrategy).slice(0, 2);
+      add('runtime_anomaly', '', 'first_production_handoff_failed', 'First production work order missed the release canary.',
+        'Compare the recorded route and host versions with the stamped production release.',
+        { project: SOURCE_REPO, severity: 'error', investigation: {
+          source: 'post_deploy_canary', roomId: canary.roomId, workOrderId: canary.workOrderId,
+          releaseSha: canary.releaseSha, actualStrategy: canary.actualStrategy, expectedStrategy: canary.expectedStrategy,
+          fallbackReason: canary.fallbackReason, mismatchedHosts,
+        } });
+    }
+    if (member.role === 'owner') {
+      const patrol = await readFactoryMetamonitorHeartbeat({ store, nowMs });
+      if (patrol.readError) throw new Error(`Factory patrol receipt unavailable: ${patrol.readError}`);
+      if (!patrol.stale && time(patrol.lastCheckedAt) <= nowMs) {
+        for (const alert of patrol.alerts) {
+          if (alert.owner !== member.memberId || alert.status !== 'open' || alert.severity !== 'P0'
+            || alert.autoActionSuppressed || !CONTROL_PLANES.includes(alert.plane)
+            || !['failed', 'missed_trigger'].includes(alert.state)) continue;
+          add('runtime_anomaly', '', `factory_${alert.plane}`, 'An active P0 factory patrol alert requires investigation.',
+            BOUNDED_NEXT_ACTIONS[alert.plane][alert.state],
+            { project: SOURCE_REPO, severity: 'critical', investigation: {
+              source: 'factory_metamonitor', alertId: alert.alertId, plane: alert.plane, state: alert.state,
+            } });
+        }
+      }
     }
   }
   return {
