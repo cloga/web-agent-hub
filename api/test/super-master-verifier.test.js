@@ -867,9 +867,9 @@ test('stage 1 rejects missing, embedded, contradictory, unanchored and unauthori
   const anchored = { ...order, resultPreview: 'api/test/fix.test.js:42\nVERDICT: PASS' };
   assert.equal(verifier.runStage1DeterministicPrecheck(anchored).passed, true);
   assert.equal(verifier.runStage1DeterministicPrecheck({ ...anchored, pendingHumanApproval: true }).passed, false);
-  assert.equal(verifier.runStage1DeterministicPrecheck({
+  assert.equal(verifier.isDeterministicDeliveryOrder({
     ...anchored, configSnapshot: { ...order.configSnapshot, executionMode: 'autopilot' },
-  }).passed, false);
+  }), false);
 });
 
 test('verification packet uses latest terminal append, bounded rejection evidence, and no parent history', () => {

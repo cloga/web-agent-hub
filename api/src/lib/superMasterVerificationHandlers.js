@@ -46,6 +46,7 @@ const {
   normalizeFullSha,
   isUnifiedPremergeOrder,
   isDeterministicDeliveryOrder,
+  runStage1DeterministicPrecheck,
   verifiedPremergePr,
   evaluatePremergeFindings,
   startIsolatedVerification,
@@ -558,6 +559,24 @@ function createSuperMasterVerificationHandlers({
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行未完成，请核查失败节点和工作区。',
         (latest) => executionFailed(latest) && (isDeterministicDeliveryOrder(latest) || isReadonlyReview(latest) || !isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy }))
           && !latest.pendingHumanApproval && !latest.pendingApproval) };
+    }
+    if (readonlyReview && !runStage1DeterministicPrecheck(workOrder).passed) {
+      const awaitingVerification = (order) => ['pending_delivery', 'pending_verification'].includes(order.verificationStatus)
+        && !order.pendingHumanApproval && !order.pendingApproval;
+      if (!isOrderTerminal(workOrder) || !awaitingVerification(workOrder)) return { workOrder };
+      const { workOrder: updated, result } = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
+        if (!isReadonlyReview(latest) || !isOrderTerminal(latest) || !awaitingVerification(latest)
+          || latest.stoppedAt || latest.supersededBy || latest.humanResolvedAt || latest.humanApprovedAt) return { abort: true };
+        // A review without an explicit Stage-1 verdict settles as a delivery, not a Hub acceptance verdict.
+        return { patch: { verificationStatus: '', verificationSerial: null }, result: true };
+      });
+      if (result) {
+        await sendToGroup({
+          group: sessionGroup(roomId),
+          message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: updated, summary: summarizeWorkOrder(updated) }, { sessionId: roomId }),
+        });
+      }
+      return { workOrder: updated };
     }
     if (policy.parallelVerification || deterministic) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);

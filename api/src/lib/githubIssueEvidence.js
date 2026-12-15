@@ -41,14 +41,8 @@ function createGitHubIssueReader(rawRepo) {
   const signal = AbortSignal.timeout(8500);
   const prefix = `${API}/${repo}`;
   const web = `${WEB}/${repo}`;
-<<<<<<< HEAD
   const repoReadToken = () => normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
     ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
-||||||| parent of f088dc7e (Verify review and GitHub operation deliveries deterministically)
-=======
-  const premergeReadToken = normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
-    ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
->>>>>>> f088dc7e (Verify review and GitHub operation deliveries deterministically)
   async function read(path, accessToken = '') {
     try {
       const response = await fetch(`${prefix}${path}`, {
@@ -107,7 +101,6 @@ function createGitHubIssueReader(rawRepo) {
     return { value, url };
   }
 
-<<<<<<< HEAD
   function snapshotFailure(page, resource) {
     if (page.rateLimited) {
       return { ok: false, repo, status: 'unavailable', error: `GitHub rate limited the ${resource} request. Try again later.` };
@@ -180,8 +173,6 @@ function createGitHubIssueReader(rawRepo) {
     return { ok: true, repo, fetchedAt: new Date().toISOString(), truncated: page.hasNext || page.value.length > perPage, prs };
   }
 
-||||||| parent of f088dc7e (Verify review and GitHub operation deliveries deterministically)
-=======
   async function verifyOperation(candidate) {
     const blocked = (reason) => ({ ...candidate, status: 'blocked', reason });
     // GitHub timestamps have second precision; the dispatch clock also records milliseconds.
@@ -189,16 +180,17 @@ function createGitHubIssueReader(rawRepo) {
     const isRecent = (value) => date(value) && Date.parse(value) >= notBefore;
     if (candidate.repo !== repo || !Number.isFinite(notBefore)) return blocked('Invalid GitHub operation binding.');
     const validNumber = (number) => Number.isSafeInteger(number) && number > 0;
+    const accessToken = repoReadToken();
     if (candidate.state === 'issue_created' && validNumber(candidate.issueNumber) && candidate.title) {
       const publicIssue = await getIssueRecord(candidate.issueNumber);
-      const { value, unavailable } = !publicIssue.value && premergeReadToken
-        ? await getIssueRecord(candidate.issueNumber, premergeReadToken) : publicIssue;
+      const { value, unavailable } = !publicIssue.value && accessToken
+        ? await getIssueRecord(candidate.issueNumber, accessToken) : publicIssue;
       if (unavailable) return blocked('GitHub issue data is unavailable or rate-limited.');
       if (value?.title === candidate.title && isRecent(value.created_at)) return { ...candidate, status: 'passed' };
       return blocked('GitHub does not confirm creation of the requested issue during the order.');
     }
     if (candidate.state === 'pr_merged' && validNumber(candidate.prNumber) && commitSha(candidate.headSha) && commitSha(candidate.mergeSha)) {
-      const { value, unavailable } = await getPullRequest(candidate.prNumber, premergeReadToken);
+      const { value, unavailable } = await getPullRequest(candidate.prNumber, accessToken);
       if (unavailable) return blocked('GitHub PR data is unavailable or rate-limited.');
       if (value?.merged === true && isRecent(value.merged_at) && value.head?.sha === candidate.headSha
         && value.merge_commit_sha === candidate.mergeSha) return { ...candidate, status: 'passed' };
@@ -207,21 +199,13 @@ function createGitHubIssueReader(rawRepo) {
     return blocked('Invalid GitHub operation receipt.');
   }
 
->>>>>>> f088dc7e (Verify review and GitHub operation deliveries deterministically)
   async function verifyPremerge({ prNumber, headSha }) {
     const binding = { repo, prNumber, headSha };
     const blocked = (reason) => ({ ...binding, status: 'blocked', reason });
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) {
       return blocked('Invalid PR number or head SHA.');
     }
-<<<<<<< HEAD
     const accessToken = repoReadToken();
-||||||| parent of f088dc7e (Verify review and GitHub operation deliveries deterministically)
-    const accessToken = normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
-      ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
-=======
-    const accessToken = premergeReadToken;
->>>>>>> f088dc7e (Verify review and GitHub operation deliveries deterministically)
     const { value: pr, unavailable } = await getPullRequest(prNumber, accessToken);
     if (!pr) return blocked(unavailable ? 'GitHub PR data is unavailable or rate-limited.' : 'PR was not found in the bound repository.');
     if (pr.state !== 'open' || pr.draft !== false) return blocked('GitHub PR is not open and non-draft.');

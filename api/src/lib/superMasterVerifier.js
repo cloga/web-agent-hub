@@ -48,7 +48,8 @@ function isUnifiedPremergeOrder(workOrder) {
 }
 
 function isDeterministicDeliveryOrder(workOrder) {
-  return isReviewWorkOrder(workOrder) || Boolean(workOrder?.configSnapshot?.deliveryContract);
+  return (isReviewWorkOrder(workOrder) && workOrder?.configSnapshot?.executionMode === 'readonly')
+    || Boolean(workOrder?.configSnapshot?.deliveryContract);
 }
 
 function normalizePrReadyEvidence(workOrder) {
@@ -245,8 +246,7 @@ function deliveryProse(text, { forReview = false, allowQuotes = false } = {}) {
 }
 
 function anchoredReviewVerdict(workOrder, text, blockers) {
-  if (!isReviewWorkOrder(workOrder)) return '';
-  if (workOrder.configSnapshot?.executionMode !== 'readonly') blockers.push('Review delivery requires a read-only execution snapshot.');
+  if (!isReviewWorkOrder(workOrder) || workOrder.configSnapshot?.executionMode !== 'readonly') return '';
   const report = deliveryProse(text, { forReview: true });
   const verdicts = report.split('\n').map((line) => /^\s*VERDICT:\s*(PASS|BLOCK)\s*$/i.exec(line.replace(/\*\*|__/g, ''))).filter(Boolean);
   const verdict = verdicts.length === 1 ? verdicts[0][1].toUpperCase() : '';
