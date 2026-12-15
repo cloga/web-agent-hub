@@ -12,6 +12,7 @@ const SUPER_MASTER_COMPACT_BYTES = 80 * 1024;
 const NATIVE_CONTEXT_MAX_MESSAGES = 1000;
 const NATIVE_CONTEXT_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_RUNNER_EPOCH = 2147483647;
+const NATIVE_CONTEXT_BOOTSTRAP_GRACE_MS = 120_000;
 
 function runnerEpoch(session) {
   const value = Number(session.runnerEpoch);
@@ -39,6 +40,15 @@ function isOrdinarySuperMaster(session) {
 function isInteractiveSuperMasterSession(session) {
   return session.kind !== 'room' && !session.workOrderId && !session.archivedAt
     && !session.rolloverTargetId && isOrdinarySuperMaster(session);
+}
+
+function isNativeContextBootstrap(session) {
+  return session.nativeContextBootstrapEpoch === runnerEpoch(session) && !session.nativeContextSessionId;
+}
+
+function shouldDeferNativeBackgroundCheckpoint(session) {
+  return isNativeContextBootstrap(session)
+    && Date.now() < Date.parse(session.lastCompactedAt) + NATIVE_CONTEXT_BOOTSTRAP_GRACE_MS;
 }
 
 function isNativeWakeReplay(turnId) {
@@ -1659,6 +1669,8 @@ module.exports = {
   superMasterRunnerPayload,
   isOrdinarySuperMaster,
   isInteractiveSuperMasterSession,
+  isNativeContextBootstrap,
+  shouldDeferNativeBackgroundCheckpoint,
   isNativeWakeReplay,
   isBackgroundWake,
   nativeWakeOutboxId,

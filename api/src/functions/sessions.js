@@ -1573,6 +1573,7 @@ async function handleAppendMessage(request, {
           ...(isOrdinarySuperMaster(current) && sourceMessageId && (observedNativeContextId || contextLost) ? {
             nativeContextSessionId: contextLost ? '' : observedNativeContextId,
             nativeContextNeedsCheckpoint: contextLost,
+            ...(!contextLost ? { nativeContextBootstrapEpoch: 0 } : {}),
           } : {}),
           superMasterCompletedTurns: Object.fromEntries([...Object.entries(current.superMasterCompletedTurns || {}),
             [body.turnId, { messageId: saved.messageId, sourceMessageId, hostId: hostAuth.hostId, epoch: current.superMasterHostEpoch || 0,
