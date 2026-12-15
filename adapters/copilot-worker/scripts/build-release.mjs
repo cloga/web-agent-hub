@@ -17,6 +17,7 @@ const INCLUDE_FILES = [
   'adapters/copilot-worker/src/models.mjs',
   'adapters/copilot-worker/src/runner.mjs',
   'adapters/copilot-worker/src/ask-client-pool.mjs',
+  'adapters/copilot-worker/src/turn-client-pool.mjs',
   'adapters/copilot-worker/src/ask-mcp-scope.mjs',
   'adapters/copilot-worker/src/turnLease.mjs',
   'adapters/copilot-worker/src/sanitize.mjs',

@@ -10,7 +10,7 @@ import { GITHUB_MCP_READ_TOOLS } from '../../shared/policy.mjs';
 
 const githubReadCatalog = () => ({ tools: GITHUB_MCP_READ_TOOLS.map((name) => ({ name })) });
 
-function fixture(t, { phase = '', mcpForSession, onSdkAbort, ...options } = {}) {
+function fixture(t, { phase = '', mcpForSession, onSdkAbort, onSend, ...options } = {}) {
   const clients = [];
   const entered = Promise.withResolvers();
   const stall = (name) => {
@@ -44,6 +44,7 @@ function fixture(t, { phase = '', mcpForSession, onSdkAbort, ...options } = {}) 
         disconnect: async () => { this.disconnected.push(sessionId); },
         sendAndWait: async () => {
           this.sends = (this.sends || 0) + 1;
+          if (typeof onSend === 'function') await onSend(options);
           if (onSdkAbort) {
             listener?.({ type: 'assistant.turn_start', agentId: 'subagent' });
             listener?.({ type: 'assistant.turn_start' });
@@ -175,7 +176,21 @@ test('built-in GitHub ask fails closed with sanitized, session-specific reasons'
 test('restricted Super Master main enables only GitHub reads and keeps the Hub PR snapshot callable', async (t) => {
   for (const localEditPolicy of ['readonly', 'orchestrate_only']) {
     await t.test(localEditPolicy, async (t) => {
-      const { ask, clients } = fixture(t);
+      let verifiedActive = false;
+      const { ask, clients } = fixture(t, {
+        onSend: async (opts) => {
+          assert.deepEqual(opts.githubMcpToolConfig, { additionalTools: GITHUB_MCP_READ_TOOLS });
+          assert.deepEqual(opts.tools.map(({ name }) => name), ['list_repo_pull_requests']);
+          assert.deepEqual(JSON.parse(await opts.tools[0].handler({ repo: 'example/repo' })), { ok: true, prs: [] });
+          assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'github', toolName: 'list_pull_requests' })).kind, 'approve-once');
+          assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'github', toolName: 'merge_pull_request', readOnly: true })).kind,
+            'denied-by-permission-request-hook');
+          assert.equal(opts.hooks.onPreToolUse({ toolName: 'mcp__github__merge_pull_request' }).permissionDecision, 'deny');
+          assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'foreign', toolName: 'list_repo_pull_requests', readOnly: true })).kind,
+            'denied-by-permission-request-hook');
+          verifiedActive = true;
+        },
+      });
       await ask({
         isSuperMasterAsk: false, isSuperMasterMain: true, executionMode: 'autopilot', localEditPolicy,
         hubTools: [
@@ -183,15 +198,11 @@ test('restricted Super Master main enables only GitHub reads and keeps the Hub P
           { name: 'write_file', execute: () => assert.fail('must not register') },
         ],
       });
+      assert.equal(verifiedActive, true);
+      // After turn completion, idle warm session callbacks fail closed.
       const [opts] = clients[0].sessions;
-      assert.deepEqual(opts.githubMcpToolConfig, { additionalTools: GITHUB_MCP_READ_TOOLS });
-      assert.deepEqual(opts.tools.map(({ name }) => name), ['list_repo_pull_requests']);
-      assert.deepEqual(JSON.parse(await opts.tools[0].handler({ repo: 'example/repo' })), { ok: true, prs: [] });
-      assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'github', toolName: 'list_pull_requests' })).kind, 'approve-once');
-      assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'github', toolName: 'merge_pull_request', readOnly: true })).kind,
-        'denied-by-permission-request-hook');
-      assert.equal(opts.hooks.onPreToolUse({ toolName: 'mcp__github__merge_pull_request' }).permissionDecision, 'deny');
-      assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'foreign', toolName: 'list_repo_pull_requests', readOnly: true })).kind,
+      assert.equal(JSON.parse(await opts.tools[0].handler({ repo: 'example/repo' })).code, 'TURN_INACTIVE');
+      assert.equal((await opts.onPermissionRequest({ kind: 'mcp', serverName: 'github', toolName: 'list_pull_requests' })).kind,
         'denied-by-permission-request-hook');
     });
   }

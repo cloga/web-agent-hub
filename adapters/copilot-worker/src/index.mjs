@@ -121,6 +121,10 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     skillDirs: env.COPILOT_WORKER_SKILL_DIRS || '',
     defaultModel: env.COPILOT_WORKER_DEFAULT_MODEL || '',
     sessionStateRoot,
+    ...(env.COPILOT_WORKER_TURN_POOL_MAX !== undefined ? { turnPoolMax: Number(env.COPILOT_WORKER_TURN_POOL_MAX) } : {}),
+    ...(env.COPILOT_WORKER_CLIENT_IDLE_MS !== undefined ? { turnClientIdleMs: Number(env.COPILOT_WORKER_CLIENT_IDLE_MS) } : {}),
+    ...(env.COPILOT_WORKER_SESSION_IDLE_MS !== undefined ? { turnSessionIdleMs: Number(env.COPILOT_WORKER_SESSION_IDLE_MS) } : {}),
+    ...(env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS !== undefined ? { skillBudgetCacheTtlMs: Number(env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS) } : {}),
     logger,
   });
 
@@ -314,6 +318,9 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   if (origStartDraining) {
     bridge.startDraining = (onDrained) => {
       stopWatcher();
+      if (runner && typeof runner.drainIdle === 'function') {
+        Promise.resolve(runner.drainIdle()).catch(() => {});
+      }
       return origStartDraining(onDrained);
     };
   }

@@ -744,13 +744,26 @@ export function createCordisRunner(ctx) {
       }
 
       async function execute() {
+        const hadLiveAgent = !isSuperMasterAsk && typeof ctx.agents.get === 'function' && Boolean(ctx.agents.get(dshSessionId));
+        const openStartedAt = Date.now();
         const agent = await withAbortSignal(open, isSuperMasterAsk ? signal : undefined).catch((error) => {
           const err = error instanceof Error ? error : new Error(String(error));
           err.externalSessionId = dshSessionId;
           throw err;
         });
+        const sessionOpenMs = Math.max(0, Date.now() - openStartedAt);
         try {
-          return await runAgentTurn(agent);
+          const res = await runAgentTurn(agent);
+          return {
+            ...res,
+            telemetry: {
+              ...(res?.telemetry || {}),
+              clientStartMs: 0,
+              sessionOpenMs,
+              clientReused: true,
+              sessionReused: hadLiveAgent,
+            },
+          };
         } finally {
           if (askHandle) await withAbortSignal(disposeAsk, AbortSignal.timeout(3000));
         }

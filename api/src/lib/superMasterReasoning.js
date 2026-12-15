@@ -286,6 +286,10 @@ function sanitizeTurnTelemetry(raw) {
   if (ttftMs !== null) out.ttftMs = ttftMs;
   const durationMs = boundedInt(raw.durationMs);
   if (durationMs !== null) out.durationMs = durationMs;
+  for (const key of ['prepareMs', 'clientStartMs', 'sessionOpenMs', 'persistMs']) {
+    const val = boundedInt(raw[key]);
+    if (val !== null) out[key] = val;
+  }
   const toolCalls = boundedInt(raw.toolCalls, 10000);
   if (toolCalls !== null) out.toolCalls = toolCalls;
   const toolFailures = boundedInt(raw.toolFailures, 10000);
@@ -339,6 +343,9 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
     if (safeTelemetry.effortFallback === true) meta.effortFallback = true;
     if (safeTelemetry.ttftMs !== undefined) meta.ttftMs = safeTelemetry.ttftMs;
     if (safeTelemetry.durationMs !== undefined) meta.durationMs = safeTelemetry.durationMs;
+    for (const key of ['prepareMs', 'clientStartMs', 'sessionOpenMs', 'persistMs']) {
+      if (safeTelemetry[key] !== undefined) meta[key] = safeTelemetry[key];
+    }
     if (safeTelemetry.toolCalls !== undefined) meta.toolCalls = safeTelemetry.toolCalls;
     if (safeTelemetry.toolFailures !== undefined) meta.toolFailures = safeTelemetry.toolFailures;
     if (safeTelemetry.delegatedMaxEffort) meta.delegatedMaxEffort = safeTelemetry.delegatedMaxEffort;
@@ -356,7 +363,7 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
   }
 
   // Enforce strict < 400 byte budget
-  for (const key of ['classifierReason', 'delegatedMaxEffort', 'ttftMs']) {
+  for (const key of ['persistMs', 'prepareMs', 'sessionOpenMs', 'clientStartMs', 'classifierReason', 'delegatedMaxEffort', 'ttftMs']) {
     if (Buffer.byteLength(JSON.stringify(meta)) < 400) break;
     delete meta[key];
   }

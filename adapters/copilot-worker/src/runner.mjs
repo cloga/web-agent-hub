@@ -44,6 +44,7 @@ import {
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
+import { createTurnClientPool } from './turn-client-pool.mjs';
 import {
   BUILTIN_GITHUB_MCP, BUILTIN_MCP_NAMES, isBuiltinGitHubMcpName, resolveAskMcpScope, verifyBuiltinGitHubMcp,
 } from './ask-mcp-scope.mjs';
@@ -159,6 +160,10 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
   let effortFallback = false;
   let firstDeltaAt = null;
   let delegatedMaxEffort = '';
+  let clientStartMs = null;
+  let sessionOpenMs = null;
+  let clientReused;
+  let sessionReused;
   const counts = {
     toolCalls: 0,
     toolSuccesses: 0,
@@ -171,6 +176,12 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
       if (firstDeltaAt === null && String(chunk || '').length > 0) {
         firstDeltaAt = Date.now();
       }
+    },
+    setPhaseTiming(timing = {}) {
+      if (Number.isFinite(timing.clientStartMs)) clientStartMs = Math.max(0, Math.round(timing.clientStartMs));
+      if (Number.isFinite(timing.sessionOpenMs)) sessionOpenMs = Math.max(0, Math.round(timing.sessionOpenMs));
+      if (typeof timing.clientReused === 'boolean') clientReused = timing.clientReused;
+      if (typeof timing.sessionReused === 'boolean') sessionReused = timing.sessionReused;
     },
     setRequestedEffort(effort) {
       const norm = TELEMETRY_EFFORT_RANK[String(effort || '').trim().toLowerCase()]
@@ -227,6 +238,10 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
         requestedEffort: normalizedReq,
         effectiveEffort,
         effortFallback,
+        ...(clientStartMs !== null ? { clientStartMs } : {}),
+        ...(sessionOpenMs !== null ? { sessionOpenMs } : {}),
+        ...(typeof clientReused === 'boolean' ? { clientReused } : {}),
+        ...(typeof sessionReused === 'boolean' ? { sessionReused } : {}),
         ...(delegatedMaxEffort ? { delegatedMaxEffort } : {}),
       };
     },
@@ -824,10 +839,30 @@ export function createCopilotRunner({
   startupRetryDelayMs = 1500,
   startupMaxRetries = 1,
   startupTimeoutMs = 0,
+  turnPoolMax = Number(process.env.COPILOT_WORKER_TURN_POOL_MAX ?? 4),
+  turnClientIdleMs = Number(process.env.COPILOT_WORKER_CLIENT_IDLE_MS ?? 300_000),
+  turnSessionIdleMs = Number(process.env.COPILOT_WORKER_SESSION_IDLE_MS ?? 90_000),
+  skillBudgetCacheTtlMs = Number(process.env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS ?? 60_000),
   spawnImpl = spawn,
   sdkLoader = null,
   logger = console,
 } = {}) {
+  const safeSkillBudgetCacheTtlMs = Number.isFinite(Number(skillBudgetCacheTtlMs))
+    ? Math.max(0, Math.floor(Number(skillBudgetCacheTtlMs)))
+    : 60_000;
+  let skillBudgetCache = null; // { key, at, budget }
+  const getCachedSkillBudget = (dirs) => {
+    const key = JSON.stringify(dirs);
+    if (safeSkillBudgetCacheTtlMs > 0 && skillBudgetCache && skillBudgetCache.key === key
+      && (Date.now() - skillBudgetCache.at) < safeSkillBudgetCacheTtlMs) {
+      return { budget: skillBudgetCache.budget, cached: true };
+    }
+    const budget = scanSkillBudget({ skillDirectories: dirs });
+    if (safeSkillBudgetCacheTtlMs > 0) {
+      skillBudgetCache = { key, at: Date.now(), budget };
+    }
+    return { budget, cached: false };
+  };
   const safeStartupRetryDelayMs = Number.isFinite(Number(startupRetryDelayMs))
     ? Math.max(0, Math.floor(Number(startupRetryDelayMs)))
     : 1500;
@@ -1405,7 +1440,65 @@ export function createCopilotRunner({
         .catch(() => logger.warn('[copilot-worker] Could not remove scoped Copilot config directory.'));
     }
   };
+  const stopClientSafely = async (targetClient, force = false) => {
+    if (!targetClient) return;
+    if (force && typeof targetClient.forceStop === 'function') {
+      await withBoundedTimeout(
+        Promise.resolve().then(() => targetClient.forceStop()).catch(() => {}),
+        1000,
+        'Copilot client force-stop timed out',
+      ).catch(() => {});
+      return;
+    }
+    if (typeof targetClient.stop === 'function') {
+      let stopTimedOut = false;
+      let stopTimer = null;
+      await Promise.race([
+        Promise.resolve(targetClient.stop()).catch(() => {}),
+        new Promise((resolve) => {
+          stopTimer = setTimeout(() => {
+            stopTimedOut = true;
+            resolve();
+          }, 5000);
+          if (typeof stopTimer.unref === 'function') stopTimer.unref();
+        }),
+      ]).finally(() => {
+        if (stopTimer) clearTimeout(stopTimer);
+      });
+      if (stopTimedOut && typeof targetClient.forceStop === 'function') {
+        try {
+          await Promise.race([
+            Promise.resolve(targetClient.forceStop()).catch(() => {}),
+            new Promise((r) => setTimeout(r, 1000)),
+          ]);
+        } catch {}
+      }
+    } else if (typeof targetClient.forceStop === 'function') {
+      try {
+        await Promise.race([
+          Promise.resolve(targetClient.forceStop()).catch(() => {}),
+          new Promise((r) => setTimeout(r, 1000)),
+        ]);
+      } catch {}
+    }
+  };
+  const disconnectSdkSession = async (targetSession, signal) => {
+    if (!targetSession || typeof targetSession.disconnect !== 'function') return;
+    await withBoundedTimeout(
+      withAbortSignal(() => targetSession.disconnect(), signal),
+      3000,
+      'Copilot session disconnect timed out',
+    );
+  };
   const askPool = createAskClientPool({ destroy: (handle) => destroyScopedClient(handle, true) });
+  const turnPool = createTurnClientPool({
+    destroyClient: (handle, force = false) => stopClientSafely(handle?.client, force),
+    disconnectSession: (session) => disconnectSdkSession(session),
+    clientIdleMs: turnClientIdleMs,
+    sessionIdleMs: turnSessionIdleMs,
+    max: turnPoolMax,
+    logger,
+  });
 
   async function runViaSdk(ctx, retryDisconnected = true) {
     const isAsk = ctx.isSuperMasterAsk === true;
@@ -1462,15 +1555,113 @@ export function createCopilotRunner({
       }
       return { client, configDirectory: isAsk ? fs.mkdtempSync(path.join(os.tmpdir(), 'hub-copilot-scope-')) : '' };
     };
+    const envHash = env
+      ? createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex')
+      : 'default';
+    const safeModel = normalizeModelId(ctx.model || defaultModel);
+    const execMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
+    const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
+    const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
+    const rawReasoningEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
+    const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
+      ? rawReasoningEffort
+      : (isAsk ? 'low' : '');
+    const isNoTools = execMode === 'no_tools';
+    const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || ctx.isSuperMasterAsk === true)
+      ? []
+      : resolveSkillDirectories({
+        skillDirectories,
+        skillDirs,
+        configDir,
+      });
+    if (resolvedSkillDirs.length > 0) {
+      const { budget, cached } = getCachedSkillBudget(resolvedSkillDirs);
+      skillBudgetInfo = budget.errors.length === 0 ? {
+        totalSkills: budget.totalSkills,
+        totalChars: budget.descriptionChars,
+        budgetChars: budget.budgetChars,
+        exceeded: budget.exceeded,
+      } : null;
+      if (budget.exceeded || budget.errors.length > 0) {
+        const { totalSkills, uniqueSkills, descriptionChars, deduplicatedDescriptionChars, budgetChars, exceeded } = budget;
+        logger.warn('[copilot-worker] skill-budget', JSON.stringify({
+          totalSkills, uniqueSkills, descriptionChars, deduplicatedDescriptionChars, budgetChars, exceeded,
+          duplicateNames: budget.duplicates.map(({ name }) => name),
+          scanErrors: budget.errors.length,
+        }));
+      }
+    }
+    const readonly = execMode === 'readonly' || restrictedLocalEdit;
+    const readonlySuperMaster = ctx.isSuperMasterMain === true && !scoped && readonly && !isNoTools;
+    const githubDisabledInSettings = disabledMcpServers.some((name) => isBuiltinGitHubMcpName(name.toLowerCase()));
+    const builtinGitHubRead = scopedBuiltinGitHub
+      || (readonlySuperMaster && !effectiveDisableBuiltinMcps && !githubDisabledInSettings);
+    const sessionDisabledMcps = scoped ? mcpScope.disabledMcpServers : [...new Set([
+      ...disabledMcpServers,
+      ...(readonlySuperMaster && effectiveDisableBuiltinMcps ? BUILTIN_MCP_NAMES
+        : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
+    ])];
+    const allowedHubToolSpecs = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
+      ? ctx.hubTools.filter((spec) => !readonly || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly'))
+      : [];
+    const systemPromptText = [
+      typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
+      toolPolicyPrompt({ executionMode: execMode, localEditPolicy }),
+      ctx.interactiveWrap?.instructions,
+    ].filter(Boolean).join('\n\n');
+    const nativeContextEligible = !isAsk && !isNoTools && ctx.nativeContextEligible === true;
+    const nativeContextSessionId = nativeContextEligible ? ctx.nativeContextSessionId : '';
+    const existingSid = isAsk ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
+    // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
+    const nativeCompactionRatio = 0.81;
+    const interactiveWrap = ctx.interactiveWrap;
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
-      ctx.githubConfigDir, ctx.azureConfigDir,
-      createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex'),
+      ctx.githubConfigDir, ctx.azureConfigDir, envHash,
     ]) : '';
+    const turnPoolKey = !isAsk ? JSON.stringify([
+      copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, scoped ? mcpScope.key : '', persistentScope,
+      ctx.workspaceDir || '', ctx.member?.memberId || '', ctx.member?.workspaceKey || '', ctx.member?.role || '',
+      ctx.githubConfigDir || '', ctx.azureConfigDir || '', envHash,
+    ]) : '';
+    const warmSessionEligible = !isAsk && !scoped && !ctx.externalSessionId;
+    const sessionKey = warmSessionEligible ? createHash('sha256').update(JSON.stringify({
+      poolKey: turnPoolKey,
+      model: safeModel,
+      reasoningEffort,
+      execMode,
+      localEditPolicy,
+      readonly,
+      readonlySuperMaster,
+      isNoTools,
+      nativeContextEligible,
+      nativeCompactionRatio: nativeContextEligible ? nativeCompactionRatio : null,
+      hasHooks: Boolean(readonly || isNoTools || interactiveWrap),
+      hasInteractiveWrap: Boolean(interactiveWrap),
+      sessionDisabledMcps,
+      builtinGitHubRead,
+      resolvedSkillDirs,
+      configDirectory: !scoped && isCopilotRuntimeBin(copilotBin) && configDir ? configDir : '',
+      systemPromptText,
+      tools: allowedHubToolSpecs.map((spec) => ({
+        name: spec.name,
+        description: spec.description || spec.name,
+        parameters: spec.parameters || { type: 'object', properties: {} },
+      })),
+    })).digest('hex') : '';
     const lease = poolKey ? await askPool.acquire(poolKey, createClient, askSignal) : null;
-    let handle = lease?.client || createClient();
+    const turnLease = !isAsk ? await turnPool.acquire({
+      poolKey: turnPoolKey,
+      sessionId: warmSessionEligible ? (existingSid || '') : '',
+      sessionKey,
+      createClient,
+      signal: ctx.signal,
+    }) : null;
+    let handle = lease?.client || turnLease?.handle || createClient();
     let { client, configDirectory } = handle;
+    const clientReused = Boolean(lease?.reused || turnLease?.clientReused);
+    const sessionReused = Boolean(turnLease?.sessionReused && turnLease.warmSession);
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
     const effectiveStartTimeoutMs = safeStartupTimeoutMs || lifecycleTimeoutMs;
     const initialRawEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
@@ -1479,43 +1670,17 @@ export function createCopilotRunner({
       : (isAsk ? 'low' : 'auto');
     const telemetry = createTurnTelemetryTracker(Date.now(), { requestedEffort: initialEffort });
     let askSession;
+    let session;
+    let turnRef = null;
+    let effectiveSdkSid = existingSid || '';
+    let usedEffortFallback = false;
+    let nativeContextVerified = false;
     let healthy = false;
     let reconnect = false;
     let enteredSendAndWait = false;
-    const safeStopClient = async (targetClient) => {
-      if (!targetClient) return;
-      if (typeof targetClient.stop === 'function') {
-        let stopTimedOut = false;
-        let stopTimer = null;
-        await Promise.race([
-          Promise.resolve(targetClient.stop()).catch(() => {}),
-          new Promise((resolve) => {
-            stopTimer = setTimeout(() => {
-              stopTimedOut = true;
-              resolve();
-            }, 5000);
-            if (typeof stopTimer.unref === 'function') stopTimer.unref();
-          }),
-        ]).finally(() => {
-          if (stopTimer) clearTimeout(stopTimer);
-        });
-        if (stopTimedOut && typeof targetClient.forceStop === 'function') {
-          try {
-            await Promise.race([
-              Promise.resolve(targetClient.forceStop()).catch(() => {}),
-              new Promise((r) => setTimeout(r, 1000)),
-            ]);
-          } catch {}
-        }
-      } else if (typeof targetClient.forceStop === 'function') {
-        try {
-          await Promise.race([
-            Promise.resolve(targetClient.forceStop()).catch(() => {}),
-            new Promise((r) => setTimeout(r, 1000)),
-          ]);
-        } catch {}
-      }
-    };
+    let clientStartMs = 0;
+    let sessionOpenMs = 0;
+    const safeStopClient = (targetClient) => stopClientSafely(targetClient, false);
     const sleepAbortable = (ms, signal) => {
       if (!ms || ms <= 0) return Promise.resolve();
       return new Promise((resolve, reject) => {
@@ -1535,9 +1700,10 @@ export function createCopilotRunner({
       });
     };
     try {
-      if (!lease?.reused) {
+      if (!clientReused) {
         const retryWaitSignal = askSignal || ctx.signal;
         const maxStartAttempts = 1 + safeStartupMaxRetries;
+        const clientStartBegin = Date.now();
         for (let attempt = 0; attempt < maxStartAttempts; attempt += 1) {
           if (typeof ctx.onTool === 'function') {
             ctx.onTool(attempt === 0 ? '正在连接 Copilot 引擎…' : 'Copilot 引擎启动重试中…');
@@ -1549,6 +1715,7 @@ export function createCopilotRunner({
               effectiveStartTimeoutMs,
               `Copilot SDK 启动超时（>${Math.max(1, Math.round(effectiveStartTimeoutMs / 1000))}s）`,
             );
+            clientStartMs = Math.max(0, Date.now() - clientStartBegin);
             break;
           } catch (startErr) {
             const elapsedMs = Math.max(0, Date.now() - startAttemptAt);
@@ -1582,82 +1749,20 @@ export function createCopilotRunner({
             throw startErr;
           }
         }
-      }
-      const safeModel = normalizeModelId(ctx.model || defaultModel);
-      const execMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
-      const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
-      const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
-      const rawReasoningEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-      const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
-        ? rawReasoningEffort
-        : (isAsk ? 'low' : '');
-      const isNoTools = execMode === 'no_tools';
-      const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || ctx.isSuperMasterAsk === true)
-        ? []
-        : resolveSkillDirectories({
-          skillDirectories,
-          skillDirs,
-          configDir,
-        });
-      if (resolvedSkillDirs.length > 0) {
-        const budget = scanSkillBudget({ skillDirectories: resolvedSkillDirs });
-        skillBudgetInfo = budget.errors.length === 0 ? {
-          totalSkills: budget.totalSkills,
-          totalChars: budget.descriptionChars,
-          budgetChars: budget.budgetChars,
-          exceeded: budget.exceeded,
-        } : null;
-        if (budget.exceeded || budget.errors.length > 0) {
-          const { totalSkills, uniqueSkills, descriptionChars, deduplicatedDescriptionChars, budgetChars, exceeded } = budget;
-          logger.warn('[copilot-worker] skill-budget', JSON.stringify({
-            totalSkills, uniqueSkills, descriptionChars, deduplicatedDescriptionChars, budgetChars, exceeded,
-            duplicateNames: budget.duplicates.map(({ name }) => name),
-            scanErrors: budget.errors.length,
-          }));
-        }
+      } else if (!isAsk && typeof client.ping === 'function') {
+        await withBoundedTimeout(
+          withAbortSignal(() => client.ping(), ctx.signal),
+          3000,
+          'Copilot SDK client ping timed out',
+        );
       }
       let lastActivity = Date.now();
       let awaitingApprovalCount = 0;
-      const readonly = execMode === 'readonly' || restrictedLocalEdit;
-      const readonlySuperMaster = ctx.isSuperMasterMain === true && !scoped && readonly && !isNoTools;
-      const githubDisabledInSettings = disabledMcpServers.some((name) => isBuiltinGitHubMcpName(name.toLowerCase()));
-      const builtinGitHubRead = scopedBuiltinGitHub
-        || (readonlySuperMaster && !effectiveDisableBuiltinMcps && !githubDisabledInSettings);
-      const sessionDisabledMcps = scoped ? mcpScope.disabledMcpServers : [...new Set([
-        ...disabledMcpServers,
-        ...(readonlySuperMaster && effectiveDisableBuiltinMcps ? BUILTIN_MCP_NAMES
-          : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
-      ])];
-      const sdkTools = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
-        ? ctx.hubTools.filter((spec) => !readonly || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly')).map((spec) => ({
-          name: spec.name,
-          description: spec.description || spec.name,
-          parameters: spec.parameters || { type: 'object', properties: {} },
-          skipPermission: true,
-          defer: 'never',
-          handler: async (args) => {
-            try {
-              const res = await spec.execute(args || {});
-              return typeof res === 'string' ? res : JSON.stringify(res);
-            } catch (err) {
-              return formatHubToolError(err);
-            }
-          },
-        }))
-        : [];
-      const systemPromptText = [
-        typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
-        toolPolicyPrompt({ executionMode: execMode, localEditPolicy }),
-        ctx.interactiveWrap?.instructions,
-      ].filter(Boolean).join('\n\n');
       const denyTool = (message) => ({
         kind: 'denied-by-permission-request-hook',
         message,
         interrupt: false,
       });
-      const nativeContextEligible = !isAsk && !isNoTools && ctx.nativeContextEligible === true;
-      const nativeContextSessionId = nativeContextEligible ? ctx.nativeContextSessionId : '';
-      const existingSid = isAsk ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
       let isResumedSession = Boolean(existingSid);
       const logAndRecordDenial = ({ phase, kind, toolName, reasonCode }) => {
         const safeKind = sanitizeTelemetryToken(kind, MAX_TELEMETRY_KIND_LEN) || 'unknown';
@@ -1674,95 +1779,62 @@ export function createCopilotRunner({
           reasonCode: sanitizeTelemetryToken(reasonCode, 64) || 'denied',
         });
       };
-      // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
-      const nativeCompactionRatio = 0.81;
-      const interactiveWrap = ctx.interactiveWrap;
-      const handoffTools = new Set(interactiveWrap ? sdkTools.map(({ name }) => name) : []);
+      const handoffTools = new Set(interactiveWrap ? allowedHubToolSpecs.map(({ name }) => name) : []);
       const wrapAtToolBoundary = () => {
         const additionalContext = interactiveWrap.takeNotice();
         return additionalContext ? { additionalContext } : undefined;
       };
-      const sessionOpts = {
-        ...(nativeContextEligible ? {
-          infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
-        } : {}),
-        ...(safeModel ? { model: safeModel } : {}),
-        ...(reasoningEffort ? { reasoningEffort } : {}),
-        ...(scoped ? {
-          configDirectory,
-          enableConfigDiscovery: false,
-          enableSkills: false,
-          enableFileHooks: false,
-          enableSessionStore: persistentScope,
-          mcpServers: mcpScope.mcpServers,
-        } : {}),
-        ...(scoped || sessionDisabledMcps.length > 0 ? { disabledMcpServers: sessionDisabledMcps } : {}),
-        ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
-        ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
-        ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-        ...((readonly || isNoTools || interactiveWrap) ? {
-          hooks: {
-            onPreToolUse: ({ toolName, toolArgs } = {}) => {
-              const rawToolName = String(toolName || '').trim();
-              const lowerToolName = rawToolName.toLowerCase();
-              const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
-              if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
-              if (!readonly && !isNoTools) return;
-              if (isNoTools) {
-                logAndRecordDenial({
-                  phase: 'pre_tool_use',
-                  kind: 'pre_tool_use',
-                  toolName: rawToolName || 'tool',
-                  reasonCode: 'no_tools_isolation',
-                });
-                return { permissionDecision: 'deny', permissionDecisionReason: 'No-tools game isolation.' };
-              }
-              if (isAsk && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) {
-                logAndRecordDenial({
-                  phase: 'pre_tool_use',
-                  kind: 'pre_tool_use',
-                  toolName: rawToolName,
-                  reasonCode: 'ask_hub_orchestration_blocked',
-                });
-                return { permissionDecision: 'deny', permissionDecisionReason: 'Super Master ask cannot invoke Hub orchestration tools.' };
-              }
-              if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
-                if (isAsk || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
-                  logAndRecordDenial({
-                    phase: 'pre_tool_use',
-                    kind: 'pre_tool_use',
-                    toolName: rawToolName,
-                    reasonCode: 'readonly_unsafe_tool_blocked',
-                  });
-                  return { permissionDecision: 'deny', permissionDecisionReason: 'Read-only policy blocked write or execution tool.' };
-                }
-                // Non-ask readonly keeps 'ask' so onPermissionRequest emits a non-interrupting
-                // fail-closed denial (preserves existing copilot-worker.test.mjs contract).
-                return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
-              }
-              // Fresh isolated ask sessions have no remembered approvals; return undefined so
-              // Copilot SDK preserves native permission classification (read/url/mcp with serverName & readOnly).
-              if (isAsk) return;
-              if (isToolAllowedUnderLocalEditPolicy(rawToolName, 'readonly')) return;
-              // Fresh non-ask readonly sessions also have no historical approvals; preserve native kind:'mcp'.
-              if (!isResumedSession) return;
-              // Force classification on resumed sessions in case an earlier approval was remembered.
-              return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
-            },
-            ...(interactiveWrap ? {
-              onPostToolUse: wrapAtToolBoundary,
-              // The SDK failure hook's text may come from tool output, not the transport.
-              onPostToolUseFailure: wrapAtToolBoundary,
-            } : {}),
-          },
-        } : {}),
-        ...(sdkTools.length > 0 ? { tools: sdkTools } : {}),
-        ...(systemPromptText
-          ? { systemMessage: { mode: isNoTools ? 'replace' : 'append', content: systemPromptText } }
-          : {}),
-        workingDirectory: ctx.workspaceDir,
-        ...(!scoped && isCopilotRuntimeBin(copilotBin) && configDir ? { configDirectory: configDir } : {}),
-        ...(resolvedSkillDirs.length > 0 ? { skillDirectories: resolvedSkillDirs } : {}),
+      const turnBindings = {
+        toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, spec.execute])),
+        onPreToolUse: ({ toolName, toolArgs } = {}) => {
+          const rawToolName = String(toolName || '').trim();
+          const lowerToolName = rawToolName.toLowerCase();
+          const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
+          if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
+          if (!readonly && !isNoTools) return;
+          if (isNoTools) {
+            logAndRecordDenial({
+              phase: 'pre_tool_use',
+              kind: 'pre_tool_use',
+              toolName: rawToolName || 'tool',
+              reasonCode: 'no_tools_isolation',
+            });
+            return { permissionDecision: 'deny', permissionDecisionReason: 'No-tools game isolation.' };
+          }
+          if (isAsk && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) {
+            logAndRecordDenial({
+              phase: 'pre_tool_use',
+              kind: 'pre_tool_use',
+              toolName: rawToolName,
+              reasonCode: 'ask_hub_orchestration_blocked',
+            });
+            return { permissionDecision: 'deny', permissionDecisionReason: 'Super Master ask cannot invoke Hub orchestration tools.' };
+          }
+          if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
+            if (isAsk || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
+              logAndRecordDenial({
+                phase: 'pre_tool_use',
+                kind: 'pre_tool_use',
+                toolName: rawToolName,
+                reasonCode: 'readonly_unsafe_tool_blocked',
+              });
+              return { permissionDecision: 'deny', permissionDecisionReason: 'Read-only policy blocked write or execution tool.' };
+            }
+            // Non-ask readonly keeps 'ask' so onPermissionRequest emits a non-interrupting
+            // fail-closed denial (preserves existing copilot-worker.test.mjs contract).
+            return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
+          }
+          // Fresh isolated ask sessions have no remembered approvals; return undefined so
+          // Copilot SDK preserves native permission classification (read/url/mcp with serverName & readOnly).
+          if (isAsk) return;
+          if (isToolAllowedUnderLocalEditPolicy(rawToolName, 'readonly')) return;
+          // Fresh non-ask readonly sessions also have no historical approvals; preserve native kind:'mcp'.
+          if (!isResumedSession) return;
+          // Force classification on resumed sessions in case an earlier approval was remembered.
+          return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
+        },
+        onPostToolUse: interactiveWrap ? wrapAtToolBoundary : null,
+        onPostToolUseFailure: interactiveWrap ? wrapAtToolBoundary : null,
         onPermissionRequest: async (req) => {
           lastActivity = Date.now();
           const reqToolName = String((req && req.toolName) || '').trim();
@@ -1841,77 +1913,160 @@ export function createCopilotRunner({
           }
         },
       };
-      const isReasoningEffortUnsupportedError = (err) => {
-        const msg = String((err && err.message) || err || '');
-        if (!msg || isCopilotAuthError(msg)) return false;
-        return /reasoning|effort|unsupported|invalid\s+param|unknown\s+option|not\s+supported/i.test(msg);
-      };
-      const createSdkSessionWithReasoningFallback = async (opts) => {
-        try {
-          return await withBoundedTimeout(
-            withAbortSignal(() => client.createSession(opts), askSignal),
-            lifecycleTimeoutMs,
-            `Copilot SDK 会话初始化超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
-          );
-        } catch (err) {
-          if (!askSignal?.aborted && opts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
-            telemetry.recordEffortFallback();
-            logger.warn(`[copilot-worker] SDK createSession rejected reasoningEffort=${opts.reasoningEffort}, retrying without reasoningEffort:`, err && err.message ? err.message : err);
-            const { reasoningEffort: _dropped, ...fallbackOpts } = opts;
+
+      if (sessionReused) {
+        session = turnLease.warmSession.session;
+        turnRef = turnLease.warmSession.turnRef;
+        turnRef.current = turnBindings;
+        isResumedSession = true;
+        if (turnLease.warmSession.effortFallback) {
+          usedEffortFallback = true;
+          telemetry.recordEffortFallback();
+        }
+        sessionOpenMs = 0;
+      } else {
+        turnRef = { current: turnBindings };
+        const sdkTools = allowedHubToolSpecs.map((spec) => ({
+          name: spec.name,
+          description: spec.description || spec.name,
+          parameters: spec.parameters || { type: 'object', properties: {} },
+          skipPermission: true,
+          defer: 'never',
+          handler: async (args) => {
+            const execute = turnRef.current?.toolHandlers?.get(spec.name);
+            if (typeof execute !== 'function') {
+              return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound Copilot turn is not active.' });
+            }
+            try {
+              const res = await execute(args || {});
+              return typeof res === 'string' ? res : JSON.stringify(res);
+            } catch (err) {
+              return formatHubToolError(err);
+            }
+          },
+        }));
+        const sessionOpts = {
+          ...(nativeContextEligible ? {
+            infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
+          } : {}),
+          ...(safeModel ? { model: safeModel } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(scoped ? {
+            configDirectory,
+            enableConfigDiscovery: false,
+            enableSkills: false,
+            enableFileHooks: false,
+            enableSessionStore: persistentScope,
+            mcpServers: mcpScope.mcpServers,
+          } : {}),
+          ...(scoped || sessionDisabledMcps.length > 0 ? { disabledMcpServers: sessionDisabledMcps } : {}),
+          ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
+          ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
+          ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
+          ...((readonly || isNoTools || interactiveWrap) ? {
+            hooks: {
+              onPreToolUse: (args) => {
+                if (!turnRef.current) {
+                  return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
+                }
+                return turnRef.current.onPreToolUse(args);
+              },
+              ...(interactiveWrap ? {
+                onPostToolUse: () => turnRef.current?.onPostToolUse?.(),
+                // The SDK failure hook's text may come from tool output, not the transport.
+                onPostToolUseFailure: () => turnRef.current?.onPostToolUseFailure?.(),
+              } : {}),
+            },
+          } : {}),
+          ...(sdkTools.length > 0 ? { tools: sdkTools } : {}),
+          ...(systemPromptText
+            ? { systemMessage: { mode: isNoTools ? 'replace' : 'append', content: systemPromptText } }
+            : {}),
+          workingDirectory: ctx.workspaceDir,
+          ...(!scoped && isCopilotRuntimeBin(copilotBin) && configDir ? { configDirectory: configDir } : {}),
+          ...(resolvedSkillDirs.length > 0 ? { skillDirectories: resolvedSkillDirs } : {}),
+          onPermissionRequest: async (req) => {
+            if (!turnRef.current) return denyTool('Copilot turn is no longer active.');
+            return turnRef.current.onPermissionRequest(req);
+          },
+        };
+        const isReasoningEffortUnsupportedError = (err) => {
+          const msg = String((err && err.message) || err || '');
+          if (!msg || isCopilotAuthError(msg)) return false;
+          return /reasoning|effort|unsupported|invalid\s+param|unknown\s+option|not\s+supported/i.test(msg);
+        };
+        const createSdkSessionWithReasoningFallback = async (opts) => {
+          try {
             return await withBoundedTimeout(
-              withAbortSignal(() => client.createSession(fallbackOpts), askSignal),
+              withAbortSignal(() => client.createSession(opts), askSignal),
               lifecycleTimeoutMs,
               `Copilot SDK 会话初始化超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
             );
-          }
-          throw err;
-        }
-      };
-      if (typeof ctx.onTool === 'function') {
-        ctx.onTool(existingSid ? '正在加载会话上下文…' : '正在创建 Copilot 会话…');
-      }
-      let session;
-      if (existingSid && typeof client.resumeSession === 'function') {
-        try {
-          session = await withBoundedTimeout(
-            client.resumeSession(existingSid, sessionOpts),
-            lifecycleTimeoutMs,
-            `Copilot SDK 恢复会话超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
-          );
-        } catch (resumeErr) {
-          const resumeMsg = resumeErr && resumeErr.message ? resumeErr.message : String(resumeErr || '');
-          if (isCopilotAuthError(resumeMsg)) throw resumeErr;
-          if (sessionOpts.reasoningEffort && isReasoningEffortUnsupportedError(resumeErr)) {
-            telemetry.recordEffortFallback();
-            logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) rejected reasoningEffort=${sessionOpts.reasoningEffort}, retrying without reasoningEffort:`, resumeMsg);
-            const { reasoningEffort: _dropped, ...fallbackOpts } = sessionOpts;
-            try {
-              session = await withBoundedTimeout(
-                client.resumeSession(existingSid, fallbackOpts),
+          } catch (err) {
+            if (!askSignal?.aborted && opts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
+              usedEffortFallback = true;
+              telemetry.recordEffortFallback();
+              logger.warn(`[copilot-worker] SDK createSession rejected reasoningEffort=${opts.reasoningEffort}, retrying without reasoningEffort:`, err && err.message ? err.message : err);
+              const { reasoningEffort: _dropped, ...fallbackOpts } = opts;
+              return await withBoundedTimeout(
+                withAbortSignal(() => client.createSession(fallbackOpts), askSignal),
                 lifecycleTimeoutMs,
-                `Copilot SDK 恢复会话超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
+                `Copilot SDK 会话初始化超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
               );
-            } catch (retryResumeErr) {
-              const retryMsg = retryResumeErr && retryResumeErr.message ? retryResumeErr.message : String(retryResumeErr || '');
-              if (isCopilotAuthError(retryMsg) || nativeContextSessionId) throw retryResumeErr;
-              logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) fallback failed, creating new session:`, retryMsg);
+            }
+            throw err;
+          }
+        };
+        if (typeof ctx.onTool === 'function') {
+          ctx.onTool(existingSid ? '正在加载会话上下文…' : '正在创建 Copilot 会话…');
+        }
+        const sessionOpenStart = Date.now();
+        if (existingSid && typeof client.resumeSession === 'function') {
+          try {
+            session = await withBoundedTimeout(
+              client.resumeSession(existingSid, sessionOpts),
+              lifecycleTimeoutMs,
+              `Copilot SDK 恢复会话超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
+            );
+          } catch (resumeErr) {
+            const resumeMsg = resumeErr && resumeErr.message ? resumeErr.message : String(resumeErr || '');
+            if (isCopilotAuthError(resumeMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(resumeMsg))) throw resumeErr;
+            if (sessionOpts.reasoningEffort && isReasoningEffortUnsupportedError(resumeErr)) {
+              usedEffortFallback = true;
+              telemetry.recordEffortFallback();
+              logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) rejected reasoningEffort=${sessionOpts.reasoningEffort}, retrying without reasoningEffort:`, resumeMsg);
+              const { reasoningEffort: _dropped, ...fallbackOpts } = sessionOpts;
+              try {
+                session = await withBoundedTimeout(
+                  client.resumeSession(existingSid, fallbackOpts),
+                  lifecycleTimeoutMs,
+                  `Copilot SDK 恢复会话超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
+                );
+              } catch (retryResumeErr) {
+                const retryMsg = retryResumeErr && retryResumeErr.message ? retryResumeErr.message : String(retryResumeErr || '');
+                if (isCopilotAuthError(retryMsg) || nativeContextSessionId
+                  || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(retryMsg))) throw retryResumeErr;
+                logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) fallback failed, creating new session:`, retryMsg);
+                if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
+                isResumedSession = false;
+                session = await createSdkSessionWithReasoningFallback(fallbackOpts);
+              }
+            } else {
+              if (nativeContextSessionId) throw resumeErr;
+              logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) failed, creating new session:`, resumeMsg);
               if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
               isResumedSession = false;
-              session = await createSdkSessionWithReasoningFallback(fallbackOpts);
+              session = await createSdkSessionWithReasoningFallback(sessionOpts);
             }
-          } else {
-            if (nativeContextSessionId) throw resumeErr;
-            logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) failed, creating new session:`, resumeMsg);
-            if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
-            isResumedSession = false;
-            session = await createSdkSessionWithReasoningFallback(sessionOpts);
           }
+        } else {
+          if (nativeContextSessionId) throw new Error('SDK cannot resume the verified native context.');
+          isResumedSession = false;
+          session = await createSdkSessionWithReasoningFallback(sessionOpts);
         }
-      } else {
-        if (nativeContextSessionId) throw new Error('SDK cannot resume the verified native context.');
-        isResumedSession = false;
-        session = await createSdkSessionWithReasoningFallback(sessionOpts);
+        sessionOpenMs = Math.max(0, Date.now() - sessionOpenStart);
       }
+      telemetry.setPhaseTiming({ clientStartMs, sessionOpenMs, clientReused, sessionReused });
       if (nativeContextSessionId && session.sessionId !== nativeContextSessionId) {
         throw new Error('SDK resumed a different session than the verified native context.');
       }
@@ -1945,7 +2100,7 @@ export function createCopilotRunner({
         errors: [],
         lastReasoningHintAt: 0,
       };
-      const effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
+      effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       let nativeCompactionFailed = false;
       const pendingCompactions = new Set();
       const readNativeCompactionState = async (probe) => {
@@ -2137,6 +2292,7 @@ export function createCopilotRunner({
           : (eventsModel || state.observedModel || '');
         const nativeContext = nativeContextEligible && session.sessionId
           && await verifyNativeContext({ verifyThreshold: true });
+        nativeContextVerified = Boolean(nativeContext);
         healthy = true;
         return {
           text: state.fullText,
@@ -2174,8 +2330,12 @@ export function createCopilotRunner({
         if (typeof unsub === 'function') unsub();
       }
     } catch (error) {
-      reconnect = retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
-        && SDK_DISCONNECT_RE.test(error?.message || '');
+      const disconnectedMsg = error?.message || '';
+      reconnect = isAsk
+        ? Boolean(retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
+          && SDK_DISCONNECT_RE.test(disconnectedMsg))
+        : Boolean(retryDisconnected && turnLease?.clientReused && !enteredSendAndWait && !ctx.signal?.aborted
+          && (SDK_DISCONNECT_RE.test(disconnectedMsg) || /Copilot SDK client ping timed out/i.test(disconnectedMsg)));
       if (!reconnect) {
         if (error && typeof error === 'object') {
           if (!error.telemetry) {
@@ -2224,6 +2384,32 @@ export function createCopilotRunner({
         } else {
           await destroyScopedClient(handle, !healthy);
         }
+      } else if (turnLease) {
+        let canReuseClient = healthy && !ctx.signal?.aborted
+          && (!session || typeof session.disconnect === 'function');
+        const canKeepWarmSession = canReuseClient && warmSessionEligible
+          && (!nativeContextEligible || nativeContextVerified)
+          && Boolean(effectiveSdkSid && session && typeof session.disconnect === 'function');
+        if (canKeepWarmSession && turnRef) turnRef.current = null;
+        if (canReuseClient && !canKeepWarmSession && session && typeof session.disconnect === 'function') {
+          try {
+            await disconnectSdkSession(session);
+          } catch {
+            canReuseClient = false;
+            logger.warn('[copilot-worker] Copilot session cleanup failed; retiring pooled client.');
+          }
+        }
+        await turnLease.release({
+          healthy: canReuseClient,
+          warmSession: canKeepWarmSession ? {
+            session,
+            sessionId: effectiveSdkSid,
+            sessionKey,
+            turnRef,
+            effortFallback: usedEffortFallback,
+          } : null,
+          replaceHandle: handle,
+        });
       } else {
         await safeStopClient(client);
       }
@@ -2231,10 +2417,18 @@ export function createCopilotRunner({
     return runViaSdk(ctx, false);
   }
 
+  const detachWarmForMcp = async (opts) => {
+    const sid = opts?.externalSessionId || (opts?.sessionId ? sessionMap.get(opts.sessionId) : '');
+    if (sid) await turnPool.detachSession(sid).catch(() => {});
+  };
+
   return {
     askAttemptEvidence: true,
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
+    },
+    getPoolStats() {
+      return turnPool.stats();
     },
     async steer(sessionId, { prompt }) {
       const liveSession = activeSdkSessions.get(sessionId);
@@ -2242,26 +2436,46 @@ export function createCopilotRunner({
       await liveSession.send({ prompt: String(prompt || ''), mode: 'immediate' });
       return true;
     },
-    listMcpServers(opts) {
+    async listMcpServers(opts) {
+      if (!opts?.passiveOnly) await detachWarmForMcp(opts);
       return mcpController.listMcpServers(opts);
     },
-    startMcpOAuth(opts) {
+    async startMcpOAuth(opts) {
+      await detachWarmForMcp(opts);
       return mcpController.startMcpOAuth(opts);
     },
-    completeMcpOAuth(opts) {
-      return mcpController.completeMcpOAuth(opts);
+    async completeMcpOAuth(opts) {
+      await detachWarmForMcp(opts);
+      try {
+        return await mcpController.completeMcpOAuth(opts);
+      } finally {
+        await turnPool.invalidateIdle().catch(() => {});
+      }
     },
-    reconnectMcpServer(opts) {
-      return mcpController.reconnectMcpServer(opts);
+    async reconnectMcpServer(opts) {
+      await detachWarmForMcp(opts);
+      try {
+        return await mcpController.reconnectMcpServer(opts);
+      } finally {
+        await turnPool.invalidateIdle().catch(() => {});
+      }
     },
-    toggleMcpServer(opts) {
-      return mcpController.toggleMcpServer(opts);
+    async toggleMcpServer(opts) {
+      await detachWarmForMcp(opts);
+      try {
+        return await mcpController.toggleMcpServer(opts);
+      } finally {
+        await turnPool.invalidateIdle().catch(() => {});
+      }
     },
     disposeMcpSessions() {
       return mcpController.disposeAll();
     },
+    drainIdle() {
+      return Promise.all([turnPool.drainIdle(), mcpController.disposeAll()]);
+    },
     stop() {
-      return Promise.all([askPool.stop(), mcpController.disposeAll()]);
+      return Promise.all([askPool.stop(), turnPool.stop(), mcpController.disposeAll()]);
     },
     async runTurn(turnCtx) {
       if (ownerOnly && (!turnCtx.member || turnCtx.member.role !== 'owner')) {

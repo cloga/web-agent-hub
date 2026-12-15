@@ -119,6 +119,7 @@ export class WebAgentHubBridge {
     deltaIntervalMs = 120,
     heartbeatIntervalMs = 30000,
     heartbeatCollectTimeoutMs = 8000,
+    workspaceTreeCacheTtlMs = 15000,
     heartbeatTimeoutMs = 10000,
     httpTimeoutMs = 15000,
     ackTimeoutMs = 8000,
@@ -159,6 +160,11 @@ export class WebAgentHubBridge {
     this.executeHostPrMergeImpl = typeof executeHostPrMergeImpl === 'function' ? executeHostPrMergeImpl : executeHostPrMerge;
     this.getModels = typeof getModels === 'function' ? getModels : null;
     this.getWorkspaceTree = typeof getWorkspaceTree === 'function' ? getWorkspaceTree : null;
+    this.workspaceTreeCacheTtlMs = Number.isFinite(Number(workspaceTreeCacheTtlMs))
+      ? Math.max(0, Math.floor(Number(workspaceTreeCacheTtlMs)))
+      : 15000;
+    this._workspaceTreeCache = null; // { fn, at, value }
+    this._workspaceTreeInFlight = null; // { fn, promise }
     this.getMcpServers = typeof getMcpServers === 'function' ? getMcpServers : null;
     this.getScheduledTasks = typeof getScheduledTasks === 'function' ? getScheduledTasks : null;
     this.readSessionHistory = typeof readSessionHistory === 'function' ? readSessionHistory : null;
@@ -334,6 +340,39 @@ export class WebAgentHubBridge {
     });
   }
 
+  _invalidateWorkspaceTreeCache() {
+    this._workspaceTreeCache = null;
+  }
+
+  async _getCachedWorkspaceTree({ forceFresh = false } = {}) {
+    const fn = this.getWorkspaceTree;
+    if (typeof fn !== 'function') return [];
+    const ttl = this.workspaceTreeCacheTtlMs;
+    const cached = this._workspaceTreeCache;
+    if (!forceFresh && ttl > 0 && cached && cached.fn === fn && (Date.now() - cached.at) < ttl) {
+      return cached.value;
+    }
+    if (!forceFresh && this._workspaceTreeInFlight && this._workspaceTreeInFlight.fn === fn) {
+      return this._workspaceTreeInFlight.promise;
+    }
+    const promise = Promise.resolve()
+      .then(() => fn())
+      .then((tree) => {
+        const list = Array.isArray(tree) ? tree : [];
+        if (this.getWorkspaceTree === fn && ttl > 0) {
+          this._workspaceTreeCache = { fn, at: Date.now(), value: list };
+        }
+        return list;
+      });
+    const entry = { fn, promise };
+    this._workspaceTreeInFlight = entry;
+    try {
+      return await promise;
+    } finally {
+      if (this._workspaceTreeInFlight === entry) this._workspaceTreeInFlight = null;
+    }
+  }
+
   _invalidateGitWorkspaceReadiness() {
     clearGitInspectCache();
     if (this._lastWorkspaceTree) this._lastWorkspaceTree = this._lastWorkspaceTree.map(({ git, ...ws }) => ws);
@@ -375,7 +414,7 @@ export class WebAgentHubBridge {
           : [],
         this.getWorkspaceTree
           ? this._withTimeout(
-            Promise.resolve().then(() => this.getWorkspaceTree()).catch(() => []),
+            this._getCachedWorkspaceTree({ forceFresh: true }).catch(() => []),
             this.heartbeatCollectTimeoutMs,
             TIMEOUT,
           )
@@ -861,6 +900,9 @@ export class WebAgentHubBridge {
       this.heartbeatTimer = null;
     }
     this._stopFallbackPoll();
+    if (this.runner && typeof this.runner.drainIdle === 'function') {
+      Promise.resolve(this.runner.drainIdle()).catch(() => {});
+    }
     this._checkDrainComplete();
   }
 
@@ -4111,7 +4153,7 @@ export class WebAgentHubBridge {
       }
       if (this.getWorkspaceTree) {
         try {
-          const tree = await Promise.resolve(this.getWorkspaceTree());
+          const tree = await this._getCachedWorkspaceTree();
           for (const ws of (Array.isArray(tree) ? tree : [])) {
             if (ws && typeof ws.path === 'string' && ws.path.trim()) {
               roots.push(ws.path);
@@ -4195,6 +4237,7 @@ export class WebAgentHubBridge {
         ref: String(payload.ref || ''),
         managedRoot: this.managedReposRoot,
       });
+      this._invalidateWorkspaceTreeCache();
       await this.sendHeartbeat().catch(() => {});
       this.publishToSession(sessionId, 'repo.init_result', '', {
         requestId,
@@ -4774,24 +4817,39 @@ export class WebAgentHubBridge {
     let workspaceDir;
     try {
       if (payload.workspacePath && typeof payload.workspacePath === 'string') {
-        const allowedPaths = [];
-        if (member.role !== 'owner') {
-          try {
-            allowedPaths.push(resolveMemberWorkspace(member.workspaceKey || member.memberId, this.workspacesMap, this.workspacesBaseRoot));
-          } catch {}
-          if (this.getWorkspaceTree) {
+        const collectAllowedPaths = async (forceFresh = false) => {
+          const paths = [];
+          if (member.role !== 'owner') {
             try {
-              const tree = await Promise.resolve(this.getWorkspaceTree());
-              for (const ws of (Array.isArray(tree) ? tree : [])) {
-                if (ws && typeof ws.path === 'string' && ws.path.trim()) allowedPaths.push(ws.path);
-              }
+              paths.push(resolveMemberWorkspace(member.workspaceKey || member.memberId, this.workspacesMap, this.workspacesBaseRoot));
             } catch {}
+            if (this.getWorkspaceTree) {
+              try {
+                const tree = await this._getCachedWorkspaceTree({ forceFresh });
+                for (const ws of (Array.isArray(tree) ? tree : [])) {
+                  if (ws && typeof ws.path === 'string' && ws.path.trim()) paths.push(ws.path);
+                }
+              } catch {}
+            }
+          }
+          return paths;
+        };
+        const hadCachedTree = Boolean(this._workspaceTreeCache && this._workspaceTreeCache.fn === this.getWorkspaceTree);
+        try {
+          workspaceDir = validateRequestedWorkspacePath(payload.workspacePath, {
+            role: member && member.role ? member.role : 'family',
+            allowedWorkspacePaths: await collectAllowedPaths(false),
+          });
+        } catch (firstErr) {
+          if (member.role !== 'owner' && this.getWorkspaceTree && hadCachedTree) {
+            workspaceDir = validateRequestedWorkspacePath(payload.workspacePath, {
+              role: member && member.role ? member.role : 'family',
+              allowedWorkspacePaths: await collectAllowedPaths(true),
+            });
+          } else {
+            throw firstErr;
           }
         }
-        workspaceDir = validateRequestedWorkspacePath(payload.workspacePath, {
-          role: member && member.role ? member.role : 'family',
-          allowedWorkspacePaths: allowedPaths,
-        });
       } else if (payload.requireWorkspacePath) {
         if (requiresPreflight) return reportPreflightFailure('workspace_missing');
         throw new Error('项目讨论室未匹配到本地仓库工作区，已拦截静默降级，请先在群设置中确认初始化。');
@@ -5001,6 +5059,8 @@ export class WebAgentHubBridge {
           });
         },
       });
+      const runnerStartedAt = Date.now();
+      const prepareMs = Math.max(0, runnerStartedAt - (activeState.startedAt || startedAt));
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
@@ -5166,6 +5226,11 @@ export class WebAgentHubBridge {
       const turnTelemetry = {
         ttftMs: rawTel && Number.isFinite(rawTel.ttftMs) ? Math.max(0, Math.round(rawTel.ttftMs)) : fallbackTtftMs,
         durationMs: rawTel && Number.isFinite(rawTel.durationMs) ? Math.max(0, Math.round(rawTel.durationMs)) : durationMs,
+        prepareMs,
+        ...(rawTel && Number.isFinite(rawTel.clientStartMs) ? { clientStartMs: Math.max(0, Math.round(rawTel.clientStartMs)) } : {}),
+        ...(rawTel && Number.isFinite(rawTel.sessionOpenMs) ? { sessionOpenMs: Math.max(0, Math.round(rawTel.sessionOpenMs)) } : {}),
+        ...(typeof rawTel?.clientReused === 'boolean' ? { clientReused: rawTel.clientReused } : {}),
+        ...(typeof rawTel?.sessionReused === 'boolean' ? { sessionReused: rawTel.sessionReused } : {}),
         ...(toolTrace.traceIncomplete ? {} : { toolCalls: toolTrace.totalCount }),
         toolFailures: rawTel && Number.isFinite(rawTel.toolFailures) ? Math.max(0, Math.round(rawTel.toolFailures)) : 0,
         requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
@@ -5183,6 +5248,7 @@ export class WebAgentHubBridge {
       }
       const deliveryFields = deliveryLifecycleTracker.buildTerminalDeliveryFields();
       const waiting = deliveryFields.deliveryState === 'in_flight';
+      const persistStartedAt = Date.now();
       await this._persistMessageWithRetry(sessionId, {
         ...(!waiting ? mainWorkOrderReceiptFields(deliveryBinding, turnId) : {}),
         turnId,
@@ -5209,6 +5275,8 @@ export class WebAgentHubBridge {
         modelConfirmed,
         ...deliveryFields,
       });
+      const persistMs = Math.max(0, Date.now() - persistStartedAt);
+      const doneTurnTelemetry = { ...turnTelemetry, persistMs };
 
       if (waiting) {
         this.publishToSession(sessionId, 'turn.state', turnId, { active: false, deliveryState: 'in_flight' });
@@ -5219,7 +5287,7 @@ export class WebAgentHubBridge {
         attachments: outputAttachments,
         durationMs,
         ...toolTrace,
-        turnTelemetry,
+        turnTelemetry: doneTurnTelemetry,
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),

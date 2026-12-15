@@ -247,7 +247,17 @@ test('onPreToolUse fails closed on dangerous tools and Hub orchestration tools i
 
 test('non-ask readonly preserves native MCP on fresh sessions and forces ask only on resumed sessions', async (t) => {
   // 1. Fresh readonly session -> workiq-retrieve returns undefined and gets approved via native kind:'mcp'
-  const freshHarness = createMockSdkHarness(t);
+  let freshGate;
+  const freshHarness = createMockSdkHarness(t, {
+    onSendAndWait: async ({ options, emit }) => {
+      freshGate = await simulateSdkToolGate(options, {
+        toolName: 'workiq-retrieve',
+        nativeRequest: { kind: 'mcp', serverName: 'WorkIQ', toolName: 'retrieve', toolTitle: 'Retrieve', readOnly: true },
+      });
+      emit({ type: 'assistant.message', data: { messageId: 'm1', content: 'OK' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
   await freshHarness.runner.runTurn({
     sessionId: 'ro-fresh',
     executionMode: 'readonly',
@@ -256,17 +266,31 @@ test('non-ask readonly preserves native MCP on fresh sessions and forces ask onl
     member: { memberId: 'owner', role: 'owner' },
     onDelta() {},
   });
-  const freshOpts = freshHarness.clients[0].sessions[0];
-  const freshGate = await simulateSdkToolGate(freshOpts, {
-    toolName: 'workiq-retrieve',
-    nativeRequest: { kind: 'mcp', serverName: 'WorkIQ', toolName: 'retrieve', toolTitle: 'Retrieve', readOnly: true },
-  });
   assert.equal(freshGate.preResult, undefined);
   assert.equal(freshGate.permReq.kind, 'mcp');
   assert.equal(freshGate.allowed, true);
+  // Once idle in the warm session pool, stale hook callbacks must fail closed.
+  const idleOpts = freshHarness.clients[0].sessions[0];
+  assert.equal(idleOpts.hooks.onPreToolUse({ toolName: 'workiq-retrieve' })?.permissionDecision, 'deny');
 
   // 2. Resumed readonly session -> non-whitelisted tool returns 'ask'; whitelisted tool returns undefined
-  const resumedHarness = createMockSdkHarness(t);
+  let resumedPreView;
+  let resumedPreDispatch;
+  let resumedPreWorkiq;
+  let resumedEditGate;
+  const resumedHarness = createMockSdkHarness(t, {
+    onSendAndWait: async ({ options, emit }) => {
+      resumedPreView = options.hooks.onPreToolUse({ toolName: 'view' });
+      resumedPreDispatch = options.hooks.onPreToolUse({ toolName: 'dispatch_task' });
+      resumedPreWorkiq = options.hooks.onPreToolUse({ toolName: 'workiq-retrieve' });
+      resumedEditGate = await simulateSdkToolGate(options, {
+        toolName: 'edit_file',
+        nativeRequest: { kind: 'write', toolName: 'edit_file' },
+      });
+      emit({ type: 'assistant.message', data: { messageId: 'm2', content: 'OK' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
   await resumedHarness.runner.runTurn({
     sessionId: 'ro-resumed',
     externalSessionId: 'existing-sdk-sid-1',
@@ -276,19 +300,22 @@ test('non-ask readonly preserves native MCP on fresh sessions and forces ask onl
     member: { memberId: 'owner', role: 'owner' },
     onDelta() {},
   });
-  const resumedOpts = resumedHarness.clients[0].resumedSessions[0].options;
-  assert.equal(resumedOpts.hooks.onPreToolUse({ toolName: 'view' }), undefined);
-  assert.equal(resumedOpts.hooks.onPreToolUse({ toolName: 'dispatch_task' }), undefined);
-  assert.equal(resumedOpts.hooks.onPreToolUse({ toolName: 'workiq-retrieve' })?.permissionDecision, 'ask');
-  const resumedEditGate = await simulateSdkToolGate(resumedOpts, {
-    toolName: 'edit_file',
-    nativeRequest: { kind: 'write', toolName: 'edit_file' },
-  });
+  assert.equal(resumedPreView, undefined);
+  assert.equal(resumedPreDispatch, undefined);
+  assert.equal(resumedPreWorkiq?.permissionDecision, 'ask');
   assert.equal(resumedEditGate.preResult?.permissionDecision, 'ask');
   assert.equal(resumedEditGate.allowed, false);
 
   // 3. Resumed session fails and falls back to creating a new session -> treated as fresh (no 'ask' downgrade)
-  const fallbackHarness = createMockSdkHarness(t, { resumeFails: true });
+  let fallbackPreWorkiq;
+  const fallbackHarness = createMockSdkHarness(t, {
+    resumeFails: true,
+    onSendAndWait: async ({ options, emit }) => {
+      fallbackPreWorkiq = options.hooks.onPreToolUse({ toolName: 'workiq-retrieve' });
+      emit({ type: 'assistant.message', data: { messageId: 'm3', content: 'OK' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
   await fallbackHarness.runner.runTurn({
     sessionId: 'ro-fallback',
     externalSessionId: 'stale-sdk-sid',
@@ -297,8 +324,7 @@ test('non-ask readonly preserves native MCP on fresh sessions and forces ask onl
     member: { memberId: 'owner', role: 'owner' },
     onDelta() {},
   });
-  const fallbackOpts = fallbackHarness.clients[0].sessions[0];
-  assert.equal(fallbackOpts.hooks.onPreToolUse({ toolName: 'workiq-retrieve' }), undefined);
+  assert.equal(fallbackPreWorkiq, undefined);
 });
 
 test('onPermissionRequest kind=hook defense-in-depth approves only strictly safe readonly tools and enforces MCP scope', async (t) => {

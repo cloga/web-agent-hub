@@ -1,0 +1,419 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createCopilotRunner } from '../src/runner.mjs';
+import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+
+function makeSdkFixture(t, {
+  onSend,
+  failPingOnClient,
+  failResumeDisconnectOnClient,
+  runnerOptions = {},
+} = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-turn-pool-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const clients = [];
+  let seq = 0;
+
+  class MockClient {
+    constructor(options) {
+      this.id = ++seq;
+      this.options = options;
+      this.starts = 0;
+      this.stops = 0;
+      this.pings = 0;
+      this.creates = [];
+      this.resumes = [];
+      this.disconnected = [];
+      clients.push(this);
+    }
+    async start() {
+      this.starts += 1;
+    }
+    async ping() {
+      this.pings += 1;
+      if (typeof failPingOnClient === 'function' && failPingOnClient(this)) {
+        throw new Error('RPC connection closed');
+      }
+      return { ok: true };
+    }
+    async stop() {
+      this.stops += 1;
+    }
+    async forceStop() {
+      this.stops += 1;
+    }
+    _buildSession(sessionId, options) {
+      let listener = null;
+      const emit = (ev) => { if (listener) listener(ev); };
+      const client = this;
+      return {
+        sessionId,
+        on(fn) {
+          listener = fn;
+          return () => { if (listener === fn) listener = null; };
+        },
+        async abort() {},
+        async disconnect() {
+          client.disconnected.push(sessionId);
+        },
+        async sendAndWait(payload) {
+          if (typeof onSend === 'function') {
+            await onSend({ client, sessionId, options, payload, emit });
+          } else {
+            emit({ type: 'assistant.message_delta', data: { deltaContent: 'ok' } });
+            emit({ type: 'assistant.message', data: { messageId: `m-${Date.now()}`, content: 'ok' } });
+            emit({ type: 'session.idle', data: {} });
+          }
+        },
+      };
+    }
+    async createSession(options) {
+      this.creates.push(options);
+      return this._buildSession(`sdk-${this.id}-${this.creates.length}`, options);
+    }
+    async resumeSession(sessionId, options) {
+      if (typeof failResumeDisconnectOnClient === 'function' && failResumeDisconnectOnClient(this)) {
+        throw new Error('RPC connection closed');
+      }
+      this.resumes.push({ sessionId, options });
+      return this._buildSession(sessionId, options);
+    }
+  }
+
+  const runner = createCopilotRunner({
+    copilotBin: 'copilot',
+    engine: 'sdk',
+    disableBuiltinMcps: true,
+    sessionMapPath: path.join(root, 'session-map.json'),
+    sdkLoader: async () => ({ CopilotClient: MockClient }),
+    idleTimeoutMs: 0,
+    ...runnerOptions,
+  });
+  t.after(() => runner.stop());
+  return { root, clients, runner };
+}
+
+test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub turns and routes per-turn callbacks via activeTurnRef', async (t) => {
+  const toolLog = [];
+  const approvalLog = [];
+  let turnIndex = 0;
+  const { root, clients, runner } = makeSdkFixture(t, {
+    onSend: async ({ options, emit }) => {
+      turnIndex += 1;
+      const res = JSON.parse(await options.tools[0].handler({ n: turnIndex }));
+      toolLog.push(res);
+      const approval = await options.onPermissionRequest({ kind: 'shell', toolName: 'powershell', command: `echo ${turnIndex}` });
+      approvalLog.push(approval.kind);
+      emit({ type: 'assistant.message_delta', data: { deltaContent: `reply-${turnIndex}` } });
+      emit({ type: 'assistant.message', data: { messageId: `m-${turnIndex}`, content: `reply-${turnIndex}` } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+
+  const toolDef = (label) => [{
+    name: 'custom_probe',
+    description: 'Run a probe',
+    parameters: { type: 'object', properties: { n: { type: 'number' } } },
+    execute: async ({ n }) => ({ turn: label, n }),
+  }];
+
+  const r1 = await runner.runTurn({
+    sessionId: 'hub-chat-1',
+    executionMode: 'hitl',
+    model: 'gpt-6.3-astra',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'first',
+    hubTools: toolDef('turn1'),
+    onApproval: async () => 'allowed-once',
+    onDelta() {},
+  });
+  assert.equal(r1.telemetry.clientReused, false);
+  assert.equal(r1.telemetry.sessionReused, false);
+  assert.equal(typeof r1.telemetry.clientStartMs, 'number');
+  assert.equal(typeof r1.telemetry.sessionOpenMs, 'number');
+
+  // While idle in warm pool, captured callbacks must fail closed.
+  const capturedOpts = clients[0].creates[0];
+  assert.equal(JSON.parse(await capturedOpts.tools[0].handler({ n: 99 })).code, 'TURN_INACTIVE');
+  assert.equal((await capturedOpts.onPermissionRequest({ kind: 'shell', toolName: 'powershell' })).kind, 'denied-by-permission-request-hook');
+
+  const r2 = await runner.runTurn({
+    sessionId: 'hub-chat-1',
+    executionMode: 'hitl',
+    model: 'gpt-6.3-astra',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'second',
+    hubTools: toolDef('turn2'),
+    onApproval: async () => 'rejected',
+    onDelta() {},
+  });
+
+  assert.equal(clients.length, 1, 'must reuse single resident CopilotClient');
+  assert.equal(clients[0].starts, 1);
+  assert.equal(clients[0].pings, 1);
+  assert.equal(clients[0].creates.length, 1);
+  assert.equal(clients[0].resumes.length, 0, 'warm CopilotSession must skip resumeSession');
+  assert.equal(r2.telemetry.clientReused, true);
+  assert.equal(r2.telemetry.sessionReused, true);
+  assert.equal(r2.telemetry.clientStartMs, 0);
+  assert.equal(r2.telemetry.sessionOpenMs, 0);
+  assert.deepEqual(toolLog, [{ turn: 'turn1', n: 1 }, { turn: 'turn2', n: 2 }]);
+  assert.deepEqual(approvalLog, ['approve-once', 'denied-interactively-by-user']);
+});
+
+test('warm session invalidates and resumes cleanly when model, reasoningEffort, executionMode, or tool schema changes', async (t) => {
+  const { root, clients, runner } = makeSdkFixture(t);
+  const base = {
+    sessionId: 'hub-chat-opts',
+    executionMode: 'autopilot',
+    model: 'gpt-6.3-astra',
+    reasoningEffort: 'high',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'hi',
+    onDelta() {},
+  };
+
+  await runner.runTurn(base);
+  const rModel = await runner.runTurn({ ...base, model: 'gemini-4-neon' });
+  assert.equal(clients.length, 1);
+  assert.equal(clients[0].disconnected.length, 1, 'old warm session must disconnect on model change');
+  assert.equal(clients[0].resumes.length, 1);
+  assert.equal(rModel.telemetry.clientReused, true);
+  assert.equal(rModel.telemetry.sessionReused, false);
+
+  const rMode = await runner.runTurn({ ...base, model: 'gemini-4-neon', executionMode: 'readonly' });
+  assert.equal(clients.length, 1);
+  assert.equal(clients[0].disconnected.length, 2);
+  assert.equal(clients[0].resumes.length, 2);
+  assert.equal(rMode.telemetry.sessionReused, false);
+});
+
+test('turnPool strictly isolates member, workspaceDir, githubConfigDir, azureConfigDir and never holds warm sessions on Desktop externalSessionId', async (t) => {
+  const { root, clients, runner } = makeSdkFixture(t, { runnerOptions: { ownerOnly: false } });
+  const wsA = path.join(root, 'ws-a');
+  const wsB = path.join(root, 'ws-b');
+  fs.mkdirSync(wsA);
+  fs.mkdirSync(wsB);
+
+  const run = (overrides) => runner.runTurn({
+    sessionId: 'iso',
+    executionMode: 'autopilot',
+    workspaceDir: wsA,
+    member: { memberId: 'm1', workspaceKey: 'm1', role: 'owner' },
+    prompt: 'hi',
+    onDelta() {},
+    ...overrides,
+  });
+
+  await run({ sessionId: 'iso-1' });
+  await run({ sessionId: 'iso-2', workspaceDir: wsB });
+  await run({ sessionId: 'iso-3', member: { memberId: 'm2', workspaceKey: 'm2', role: 'family' } });
+  await run({ sessionId: 'iso-4', githubConfigDir: path.join(root, 'gh-alt') });
+  assert.equal(clients.length, 4, 'distinct workspace/member/profile must never share a client');
+
+  // Desktop-bound externalSessionId reuses client but always disconnects its session immediately.
+  const desktop1 = await run({ sessionId: 'desk-1', externalSessionId: 'desktop-sid-1' });
+  const desktop2 = await run({ sessionId: 'desk-1', externalSessionId: 'desktop-sid-1' });
+  assert.equal(desktop1.telemetry.clientReused, true);
+  assert.equal(desktop2.telemetry.clientReused, true);
+  assert.equal(desktop2.telemetry.sessionReused, false);
+  assert.ok(clients[0].disconnected.includes('desktop-sid-1'));
+});
+
+test('turnPool overflows to ephemeral client when all slots are busy and transparently reconnects on stale idle client', async (t) => {
+  const gate = Promise.withResolvers();
+  const startedFirst = Promise.withResolvers();
+  let calls = 0;
+  const { root, clients, runner } = makeSdkFixture(t, {
+    runnerOptions: { turnPoolMax: 1 },
+    failPingOnClient: (c) => c.id === 1 && c.pings === 1,
+    onSend: async ({ payload, emit }) => {
+      calls += 1;
+      if (payload.prompt === 'slow-1') {
+        startedFirst.resolve();
+        await gate.promise;
+      }
+      emit({ type: 'assistant.message', data: { messageId: `m-${calls}`, content: 'done' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+
+  const base = {
+    executionMode: 'autopilot',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    onDelta() {},
+  };
+
+  // Concurrent overflow when max=1: second turn completes immediately on ephemeral client without waiting.
+  const p1 = runner.runTurn({ ...base, sessionId: 's1', prompt: 'slow-1' });
+  await startedFirst.promise;
+  const rOverflow = await runner.runTurn({ ...base, sessionId: 's2', prompt: 'fast-overflow' });
+  assert.equal(rOverflow.text, 'done');
+  assert.equal(clients.length, 2);
+  assert.equal(clients[1].stops, 1, 'ephemeral overflow client must stop on release');
+  gate.resolve();
+  await p1;
+  assert.equal(clients[0].stops, 0, 'pooled client stays warm after turn 1');
+
+  // Next turn hits pooled client #1 -> ping fails with disconnect -> retires #1 and reconnects on #3!
+  const rRecovered = await runner.runTurn({ ...base, sessionId: 's1', prompt: 'after-disconnect' });
+  assert.equal(rRecovered.text, 'done');
+  assert.equal(clients[0].stops, 1, 'stale client must be stopped');
+  assert.equal(clients.length, 3);
+  assert.equal(clients[2].starts, 1);
+  assert.equal(clients[2].resumes.length, 1, 'reconnected client resumes original session');
+});
+
+test('warm session and pooled client expire on idle TTLs and release immediately on bridge.startDraining()', async (t) => {
+  const { root, clients, runner } = makeSdkFixture(t, {
+    runnerOptions: { turnSessionIdleMs: 40, turnClientIdleMs: 120 },
+  });
+  const base = {
+    sessionId: 'ttl-s',
+    executionMode: 'autopilot',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'hi',
+    onDelta() {},
+  };
+
+  await runner.runTurn(base);
+  assert.deepEqual(runner.getPoolStats(), { total: 1, live: 1, busy: 0, idle: 1, warmSessions: 1 });
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(clients[0].disconnected.length, 1, 'warm session must disconnect after sessionIdleMs');
+  assert.equal(clients[0].stops, 0, 'client stays warm until clientIdleMs');
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(clients[0].stops, 1, 'client must stop after clientIdleMs');
+  assert.equal(runner.getPoolStats().live, 0);
+
+  // Verify bridge.startDraining() immediately releases idle pooled clients
+  const { root: root2, clients: clients2, runner: runner2 } = makeSdkFixture(t, {
+    runnerOptions: { turnSessionIdleMs: 60_000, turnClientIdleMs: 60_000 },
+  });
+  await runner2.runTurn({ ...base, workspaceDir: root2, sessionId: 'drain-s' });
+  assert.equal(runner2.getPoolStats().warmSessions, 1);
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example', hostId: 'h', hostToken: 't', adapterType: 'copilot-cli', runner: runner2,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  let drained = false;
+  bridge.startDraining(() => { drained = true; });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(drained, true);
+  assert.equal(clients2[0].stops, 1, 'startDraining must stop idle pooled clients immediately');
+  assert.equal(runner2.getPoolStats().live, 0);
+});
+
+test('bridge emits prepareMs/clientStartMs/sessionOpenMs/persistMs telemetry and caches getWorkspaceTree with miss fallback', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-bridge-cache-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ws1 = path.join(root, 'ws1');
+  const ws2 = path.join(root, 'ws2');
+  fs.mkdirSync(ws1);
+  fs.mkdirSync(ws2);
+
+  let treeCalls = 0;
+  let includeWs2 = false;
+  const persisted = [];
+  const published = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'h',
+    hostToken: 't',
+    adapterType: 'copilot-cli',
+    workspacesBaseRoot: root,
+    workspaceTreeCacheTtlMs: 30_000,
+    getWorkspaceTree: () => {
+      treeCalls += 1;
+      return includeWs2
+        ? [{ workspaceId: 'w1', path: ws1 }, { workspaceId: 'w2', path: ws2 }]
+        : [{ workspaceId: 'w1', path: ws1 }];
+    },
+    runner: {
+      runTurn: async ({ onDelta }) => {
+        onDelta('hi');
+        return {
+          text: 'hi',
+          telemetry: { clientStartMs: 0, sessionOpenMs: 12, clientReused: true, sessionReused: false, ttftMs: 5, durationMs: 20 },
+        };
+      },
+    },
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/messages')) persisted.push(JSON.parse(init.body));
+      return { ok: true, status: 201, json: async () => ({}) };
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  bridge.publishToSession = (sid, type, turnId, payload) => published.push({ sid, type, turnId, payload });
+
+  const envFor = (turnId, workspacePath) => ({
+    v: '1.0', type: 'turn.start', sessionId: 's-cache', turnId, hostId: 'h',
+    payload: { prompt: 'hello', workspacePath, member: { memberId: 'fam', workspaceKey: 'fam', role: 'family' } },
+  });
+
+  await bridge._runTurn(envFor('t1', ws1));
+  await bridge._runTurn(envFor('t2', ws1));
+  assert.equal(treeCalls, 1, 'second turn within TTL must hit cached workspaceTree');
+
+  // Newly added workspace triggers automatic fresh fallback even within TTL.
+  includeWs2 = true;
+  await bridge._runTurn(envFor('t3', ws2));
+  assert.equal(treeCalls, 2, 'cache miss on workspacePath must refresh tree once');
+
+  const msgTel = persisted[0].turnTelemetry;
+  assert.equal(typeof msgTel.prepareMs, 'number');
+  assert.equal(msgTel.clientStartMs, 0);
+  assert.equal(msgTel.sessionOpenMs, 12);
+  assert.equal(msgTel.clientReused, true);
+  assert.equal(msgTel.sessionReused, false);
+  const doneEvt = published.find((e) => e.type === 'turn.done' && e.turnId === 't1');
+  assert.equal(doneEvt.payload.turnTelemetry.persistMs >= 0, true);
+});
+
+test('toggleMcpServer invalidates idle pooled clients and skillBudgetCache avoids redundant directory walks within TTL', async (t) => {
+  const { root, clients, runner } = makeSdkFixture(t, {
+    runnerOptions: { configDir: undefined, skillBudgetCacheTtlMs: 60_000 },
+  });
+  const cfgDir = path.join(root, 'cfg');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const skillsDir = path.join(root, 'skills', 'demo');
+  fs.mkdirSync(skillsDir, { recursive: true });
+  fs.writeFileSync(path.join(skillsDir, 'SKILL.md'), '---\nname: demo\ndescription: Short demo skill\n---\n');
+
+  const { clients: clients2, runner: runner2 } = makeSdkFixture(t, {
+    runnerOptions: { configDir: cfgDir, skillDirectories: [path.join(root, 'skills')], skillBudgetCacheTtlMs: 60_000 },
+  });
+  const base = {
+    sessionId: 'mcp-inv',
+    executionMode: 'autopilot',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'hi',
+    onDelta() {},
+  };
+
+  await runner2.runTurn(base);
+  assert.equal(runner2.getPoolStats().live, 1);
+  assert.equal(runner2.getSkillBudgetInfo().totalSkills, 1);
+  // Modify skill on disk within TTL -> cache hit still returns prior snapshot without re-walking
+  fs.writeFileSync(path.join(skillsDir, 'SKILL.md'), '---\nname: demo\ndescription: Changed description text\n---\n');
+  await runner2.runTurn(base);
+  assert.equal(clients2.length, 1, 'warm session reused before MCP toggle');
+  assert.equal(runner2.getSkillBudgetInfo().totalChars, 'Short demo skill'.length);
+
+  // Toggling an MCP server must detach warm session and retire idle pooled clients
+  await runner2.toggleMcpServer({ sessionId: 'mcp-inv', serverId: 'workiq', enabled: false, workspaceDir: root }).catch(() => {});
+  assert.equal(runner2.getPoolStats().live, 0, 'idle pooled client must be evicted after MCP toggle');
+  assert.equal(clients2[0].stops, 1);
+  await runner2.runTurn(base);
+  assert.ok(clients2.length >= 2, 'turn after MCP toggle starts a fresh client');
+  assert.equal(clients.length, 0);
+  await runner.stop();
+});
