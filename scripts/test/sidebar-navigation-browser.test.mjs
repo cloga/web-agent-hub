@@ -276,6 +276,20 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     await page.reload(); await seed(page, touch); await checkCopy(page, next);
     await checkAliasNavigation(page, touch);
     await checkGameNavigation(page, touch);
+    // Verify top-right Collapse All / Expand All controls Game Room alongside Rooms & Machines
+    const foldAllBtn = page.locator('#sidebar-fold-all-btn');
+    const gamesDisclosure = page.locator('[data-sidebar-disclosure="games"]');
+    if (await gamesDisclosure.getAttribute('aria-expanded') === 'false') {
+      await gamesDisclosure.click();
+    }
+    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
+    await foldAllBtn.click();
+    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Game Room');
+    assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 0);
+    await foldAllBtn.click();
+    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Game Room');
+    assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
     assert.deepEqual(site.unexpected, []);
   });
 }

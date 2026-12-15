@@ -619,6 +619,7 @@
     foldableMachineKeys: [],
     foldableAgentIds: [],
     hasFoldableRooms: false,
+    hasFoldableGameRooms: false,
     anyWorkspaceExpanded: false,
     hostRefreshTimer: null,
     sessions: [],
@@ -4378,7 +4379,8 @@
     const hasFoldable = state.foldableWorkspaceKeys.length > 0
       || state.foldableMachineKeys.length > 0
       || state.foldableAgentIds.length > 0
-      || state.hasFoldableRooms;
+      || state.hasFoldableRooms
+      || state.hasFoldableGameRooms;
     els.sidebarFoldAllBtn.classList.toggle('hidden', !hasFoldable);
     const expandAction = !state.anyWorkspaceExpanded;
     const label = nav(expandAction ? 'expandAll' : 'collapseAll');
@@ -4396,17 +4398,23 @@
     const hasFoldable = state.foldableWorkspaceKeys.length > 0
       || state.foldableMachineKeys.length > 0
       || state.foldableAgentIds.length > 0
-      || state.hasFoldableRooms;
+      || state.hasFoldableRooms
+      || state.hasFoldableGameRooms;
     if (!hasFoldable) return;
     const shouldExpand = !state.anyWorkspaceExpanded;
     if (shouldExpand) {
       state.roomsCollapsed = false;
+      state.gameRoomsCollapsed = false;
       state.machinesSectionCollapsed = false;
       state.collapsedMachines.clear();
       saveCollapsedMachines();
       state.collapsedAgents.clear();
     } else {
       state.roomsCollapsed = true;
+      state.gameRoomsCollapsed = true;
+      if (state.gameRoom && state.gameRoom.expandedGameTypes) {
+        state.gameRoom.expandedGameTypes.clear();
+      }
       state.machinesSectionCollapsed = true;
       for (const mKey of state.foldableMachineKeys) {
         state.collapsedMachines.add(mKey);
@@ -5192,6 +5200,7 @@
       state.foldableMachineKeys = [];
       state.foldableAgentIds = [];
       state.hasFoldableRooms = false;
+      state.hasFoldableGameRooms = false;
       state.anyWorkspaceExpanded = false;
       state.canReorderSidebar = false;
       updateSidebarFoldAllButton();
@@ -5594,7 +5603,9 @@
     const foldableWorkspaceKeys = [];
     const foldableAgentIds = hosts.map((h) => h.hostId);
     const hasFoldableRooms = roomSessions.length > 0;
-    let anyWorkspaceExpanded = hasFoldableRooms && !state.roomsCollapsed;
+    const hasFoldableGameRooms = !embedMode && gameCatalog.length > 0;
+    let anyWorkspaceExpanded = (hasFoldableRooms && !state.roomsCollapsed)
+      || (hasFoldableGameRooms && !state.gameRoomsCollapsed);
 
     const createDragHandleIcon = (titleText) => {
       const handle = document.createElement('span');
@@ -6709,6 +6720,7 @@
     state.foldableMachineKeys = foldableMachineKeys;
     state.foldableAgentIds = foldableAgentIds;
     state.hasFoldableRooms = hasFoldableRooms;
+    state.hasFoldableGameRooms = hasFoldableGameRooms;
     state.anyWorkspaceExpanded = anyWorkspaceExpanded;
     state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
