@@ -38,8 +38,13 @@ test('dispatch reply summaries retain latest state, executor and ID even for lon
 
 test('jump to quote supports dispatch notice and ordinary rows with repeatable highlight', () => {
   const calls = [];
+  const activity = { open: false };
   const row = { dataset: { messageId: 'notice' }, offsetWidth: 10,
-    scrollIntoView: (v) => calls.push(v.block, v.behavior),
+    closest: (selector) => selector === '.sm-collab-card' ? activity : null,
+    scrollIntoView: (v) => {
+      assert.ok(activity.open, 'the collapsed group opens before scrolling');
+      calls.push(v.block, v.behavior);
+    },
     classList: { remove: (v) => calls.push('-' + v), add: (v) => calls.push('+' + v) } };
   const c = vm.createContext({
     state: { autoScrollPinned: true }, clearTimeout: () => {}, setTimeout: () => 1,
@@ -60,6 +65,17 @@ test('jump to quote supports dispatch notice and ordinary rows with repeatable h
   assert.equal(c.jumpToMessageById('notice'), true);
   assert.ok(calls.includes('instant'));
   assert.equal(c.jumpToMessageById('missing'), false);
+});
+
+test('explicit incomplete lookup replies do not count as normal evidence', () => {
+  const c = vm.createContext({});
+  load(c, 'isIncompleteSuperMasterReceipt');
+  for (const answer of ['未查到：工具不可用', '**核查结论：** 我没有查到记录', '缺少所需的工具，无法核查', 'MCP 未登录']) {
+    assert.equal(c.isIncompleteSuperMasterReceipt({ status: 'ok', answer }), true, answer);
+  }
+  for (const answer of ['已核查：未发现紧急事项', '已找到记录，上一批才是未查到', '工具恢复后已核查']) {
+    assert.equal(c.isIncompleteSuperMasterReceipt({ status: 'ok', answer }), false, answer);
+  }
 });
 
 test('dispatch summaries support summary metadata and redact node errors', () => {

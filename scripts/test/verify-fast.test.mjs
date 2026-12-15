@@ -77,6 +77,7 @@ test('selectChecks routes targeted browser shards and auto mode accurately', () 
     [['scripts/verify-azure-ui.mjs'], ['web', 'browser-probes', 'guardrails']],
     [['scripts/verify-embed-mode.mjs'], ['web', 'browser-probes', 'guardrails']],
     [['scripts/verify-decision-inbox-ui.mjs'], ['web', 'browser-probes', 'guardrails']],
+    [['scripts/verify-dispatch-ownership-ui.mjs'], ['web', 'browser-probes', 'guardrails']],
     [['scripts/ux-probe/browser.mjs'], ['web', 'browser-probes', 'guardrails']],
     [['web/decision-inbox.js'], ['web', 'browser-suites']],
     [['scripts/test/decision-inbox-cleanup-ui.test.mjs'], ['browser-suites', 'guardrails']],

@@ -55,6 +55,7 @@ const webProbeScripts = new Set([
   'scripts/verify-azure-ui.mjs',
   'scripts/verify-embed-mode.mjs',
   'scripts/verify-decision-inbox-ui.mjs',
+  'scripts/verify-dispatch-ownership-ui.mjs',
   'scripts/verify-super-master-ui.mjs',
   'scripts/verify-favorites-ui.mjs',
 ]);
