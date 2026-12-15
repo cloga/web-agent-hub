@@ -1454,7 +1454,6 @@ async function handleAppendMessage(request, {
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
     ...(failurePhase ? { failurePhase } : {}),
     ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
-    ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),
     ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 80) } : {}),
     ...(typeof body.modelConfirmed === 'boolean' ? { modelConfirmed: body.modelConfirmed } : {}),
@@ -1510,7 +1509,7 @@ async function handleAppendMessage(request, {
       }
       const activeTurn = latest.superMasterActiveTurns?.[body.turnId];
       const sourceMessageId = activeTurn?.sourceMessageId;
-      const { isNativeReplaySource, nativeWakeRegistration, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
+      const { belongsToSuperMasterSteer, isNativeReplaySource, nativeWakeRegistration, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
         NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
       const needsPageProof = needsFreshPageContext(latest, entry, latest.queueActiveTurns?.[body.turnId]);
       const source = (nativeContextRejection || needsPageProof) && !completed && sourceMessageId
@@ -1538,8 +1537,10 @@ async function handleAppendMessage(request, {
         && latest.queueActiveTurns[body.turnId].sourceTurnId;
       const followupWakeTurnId = queuedTurn?.followupWakeTurnId || nativeWakeRegistration(latest, body.turnId)?.followupWakeTurnId;
       const requireFreshPage = visibleRecoverySource && needsPageProof;
+      const boundSteers = steeredTurnIds.filter((id) => belongsToSuperMasterSteer(latest, hostAuth.hostId, id, body.turnId));
       const entryToSave = {
         ...entry,
+        ...(boundSteers.length ? { steeredTurnIds: boundSteers } : {}),
         ...(orphanRecovery ? { createdAt: body.createdAt } : {}),
         ...(requireFreshPage ? {
           content: FRESH_PAGE_CONTEXT_NOTICE,
@@ -1585,13 +1586,11 @@ async function handleAppendMessage(request, {
         // ACKs do not take the runner lease. Settle only this turn against
         // the current map, preserving any concurrent sibling acknowledgement.
         const active = { ...current.superMasterActiveTurns };
-        for (const id of steeredTurnIds) {
-          if (active[id]?.steerParentTurnId === body.turnId) delete active[id];
-        }
         delete active[body.turnId];
         if (saved.status === 'failed') {
           for (const [id, turn] of Object.entries(active)) {
-            if (turn.steerParentTurnId === body.turnId) active[id] = { ...turn, parentFailedAt: new Date().toISOString() };
+            if (turn.steerParentTurnId === body.turnId && !current.queueActiveTurns?.[id]?.parentTurnIds?.length
+              && current.queueDispatch?.turnId !== id) active[id] = { ...turn, parentFailedAt: new Date().toISOString() };
           }
         }
         return { patch: {
@@ -2297,8 +2296,9 @@ async function handleAppendMessage(request, {
     }
   }
 
+  const savedSteers = leasedSuperMaster && Array.isArray(message.steeredTurnIds) ? message.steeredTurnIds : [];
   const settleQueue = () => require('./sessionQueue').settleSessionQueue(store, sessionId, [
-    body.turnId, ...steeredTurnIds,
+    body.turnId, ...new Set([...savedSteers, ...steeredTurnIds]),
   ], hostAuth.hostId, { receipt: message, sourceMessage });
   if (body.turnId && !isWorkOrderExecution) await settleQueue();
 

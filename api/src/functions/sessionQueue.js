@@ -683,8 +683,9 @@ async function recoverHostQueues(store, hostId, {
     const interactive = isInteractiveSuperMasterSession(session);
     const wakes = new Set(interactive ? Object.keys(session.superMasterActiveTurns || {}).filter((id) =>
       isBackgroundWake(id) && !session.queueActiveTurns?.[id]?.followupWakeTurnId) : []);
+    const steers = interactive && Object.values(session.superMasterActiveTurns || {}).some((turn) => turn.steerParentTurnId);
     const hasQueueState = Boolean(
-      wakes.size || (session.queuedTurns || []).length
+      wakes.size || steers || (session.queuedTurns || []).length
       || (session.queueOutbox || []).length
       || session.queueDispatch?.inputOutboxId
       || session.queueDispatch?.outboxId
@@ -824,7 +825,7 @@ async function recoverHostQueues(store, hostId, {
             if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
           }
         }
-        if (sessionIdle) {
+        if (sessionIdle && !interactive) {
           const candidates = Object.entries(session.queueActiveTurns || {}).filter(([turnId, turn]) =>
             turn.hostId === hostId && turn.parentTurnIds?.length && !(activeTurnSet && activeTurnSet.has(turnId)));
           if (candidates.length) {
@@ -952,6 +953,11 @@ async function recoverHostQueues(store, hostId, {
           if (saved?.failurePhase === 'orphan') {
             console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
           }
+        }
+        if (interactive && (steers || activeForHost.some(([, turn]) => turn.parentTurnIds?.length))) {
+          await serviceFor(store).reconcileSuperMasterSteers(session, hostId, {
+            idle: sessionIdle, activeTurnIds: activeTurnSet, now, confirmMs: orphanIdleConfirmMs,
+          });
         }
         const pendingConfirmItems = (session.queuedTurns || []).filter(
           (item) => item && item.awaitingSettleConfirm && item.retryOfTurnId,

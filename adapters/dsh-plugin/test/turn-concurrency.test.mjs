@@ -763,6 +763,85 @@ test('Copilot bridge injects only authenticated Super Master Steer bound to the 
   }
 });
 
+for (const outcome of ['false', 'reject', 'late acceptance']) {
+  test(`Copilot native Steer handles ${outcome} after the parent ends`, async (t) => {
+    const h = harness(t, 'copilot-cli');
+    let finishSteer;
+    let steerCalls = 0;
+    h.bridge.runner.steer = () => {
+      steerCalls++;
+      return new Promise((resolve, reject) => {
+        finishSteer = outcome === 'reject' ? () => reject(new Error('SDK send failed'))
+          : () => resolve(outcome === 'late acceptance');
+      });
+    };
+    const payload = {
+      isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive',
+      localEditPolicy: 'orchestrate_only', executionMode: 'readonly', superMasterNativeAutopilot: true,
+    };
+    const parent = h.start('parent', 'sm_epoch_1', payload, 'server');
+    await until(() => h.gates.has('parent'));
+    const send = () => h.start('steer', 'sm_epoch_1', {
+      ...payload, deliveryMode: 'steer', superMasterSteerParentTurnId: 'parent',
+    }, 'server');
+    const steering = send();
+    await until(() => finishSteer);
+    await send();
+    if (outcome === 'reject') {
+      await h.start('next', 'sm_epoch_1', payload, 'server');
+      await h.start('next-in-fifo', 'sm_epoch_1', payload, 'server');
+    }
+    h.gates.get('parent')();
+    await parent;
+    await h.bridge.sendHeartbeat();
+    const announced = h.requests.some(({ body }) => body?.activeTurnIds?.includes('steer'));
+    finishSteer();
+    await steering;
+    assert.equal(steerCalls, 1);
+    const remaining = outcome === 'late acceptance' ? [] : outcome === 'reject' ? ['next', 'next-in-fifo', 'steer'] : ['steer'];
+    for (const id of remaining) {
+      await until(() => h.gates.has(id));
+      assert.equal(h.calls.find((turn) => turn.turnId === id).signal.aborted, false);
+      h.gates.get(id)();
+    }
+    await until(() => !h.bridge.hasActiveWork());
+    assert.deepEqual(h.calls.map((turn) => turn.turnId), ['parent', ...remaining]);
+    assert.ok(announced);
+  });
+}
+
+for (const termination of ['runner failure', 'hard timeout', 'idle reap', 'shutdown']) {
+  test(`Copilot reports accepted Steers with parent ${termination}`, async (t) => {
+    const h = harness(t, 'copilot-cli');
+    let fail;
+    h.bridge.runner.runTurn = () => new Promise((_, reject) => { fail = reject; });
+    const payload = {
+      isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive',
+      localEditPolicy: 'orchestrate_only', executionMode: 'readonly', superMasterNativeAutopilot: true,
+      reportFailureToHub: true,
+    };
+    const parent = h.start('parent', 'sm_epoch_1', payload, 'server');
+    await until(() => fail);
+    await h.start('accepted', 'sm_epoch_1', {
+      ...payload, deliveryMode: 'steer', superMasterSteerParentTurnId: 'parent',
+    }, 'server');
+    if (termination === 'idle reap') {
+      h.bridge.staleTurnIdleMs = 5;
+      assert.deepEqual(h.bridge.reapStaleTurns(Date.now() + 100), ['parent']);
+    }
+    if (termination === 'shutdown') await h.bridge.flushActiveTurnsOnShutdown();
+    fail(Object.assign(new Error('Parent failed'), { timedOut: termination === 'hard timeout', zeroSideEffect: true }));
+    await parent;
+    const status = termination === 'shutdown' ? 'interrupted' : 'failed';
+    await until(() => h.requests.some(({ body }) => body?.status === status));
+    const receipt = h.requests.find(({ body }) => body?.status === status).body;
+    assert.equal(receipt.turnId, 'parent');
+    assert.deepEqual(receipt.steeredTurnIds, ['accepted']);
+    if (status === 'failed') assert.equal(receipt.timedOut, termination !== 'runner failure');
+    if (termination === 'runner failure' || termination === 'hard timeout') assert.equal(receipt.zeroSideEffect, false);
+  });
+}
+
 for (const cancel of [false, true]) {
   test(`DSH removes a claimed prompt returned after ${cancel ? 'explicit cancellation' : 'pre-admission failure'}`, async (t) => {
     let turn;

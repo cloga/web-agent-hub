@@ -213,6 +213,10 @@ test('fresh idle heartbeat reconciles absorbed steering failures without discard
   assert.equal((await rollover()).status, 409);
   store.hosts.get('a').busy = false;
   store.hosts.get('a').activeTurnsCount = 0;
+  const now = Date.now();
+  await recoverHostQueues(store, 'a', { activeSessionIds: [], activeTurnIds: [], now, orphanIdleConfirmMs: 1 });
+  assert.equal((await rollover()).status, 409);
+  await recoverHostQueues(store, 'a', { activeSessionIds: [], activeTurnIds: [], now: now + 2, orphanIdleConfirmMs: 1 });
   const next = await rollover();
   assert.equal(next.status, 201);
   assert.match(JSON.stringify(next.jsonBody.session.compactCheckpoint), /Original instruction/);
@@ -3440,13 +3444,13 @@ test('compactSuperMaster failedChildren cleanup uses CAS and never resurrects co
     superMasterActiveTurns: { t_child: { hostId: 'a', parentFailedAt: failedAt } },
     queueActiveTurns: {
       t_parent: { hostId: 'a', createdAt: failedAt },
-      t_child: { hostId: 'a', createdAt: failedAt, parentTurnIds: ['t_parent'] },
+      t_child: { hostId: 'a', createdAt: failedAt },
     },
   });
-  const listPending = store.listPendingTurns.bind(store);
+  const getPending = store.getPendingTurn.bind(store);
   let settledParent = false;
-  store.listPendingTurns = async (...args) => {
-    const res = await listPending(...args);
+  store.getPendingTurn = async (...args) => {
+    const res = await getPending(...args);
     if (!settledParent) {
       settledParent = true;
       await settleSessionQueue(store, 'sm', ['t_parent'], 'a');
