@@ -14,7 +14,11 @@ const crypto = require('node:crypto');
 const { redact, recordUnifiedPremergeDegradation } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
-const { parseChatPreferenceEdits, applyChatPreferenceEdits } = require('../lib/chatPreferences');
+const {
+  parseChatPreferenceEdits,
+  applyChatPreferenceEdits,
+  resolveDirectChatReasoning,
+} = require('../lib/chatPreferences');
 const {
   isPlainObject,
   sanitizePageContext,
@@ -1654,7 +1658,16 @@ async function handleAppendMessage(request, {
     if (!message) return { status: 409, jsonBody: {
       error: 'Receipt is not a valid lifecycle event for the assigned work-order turn.', code: 'WORK_ORDER_RECEIPT_INVALID',
     } };
-  } else message = persistedMessage || await store.appendMessage(sessionId, entry);
+  } else {
+    const directReasoningMeta = (!isRoom && entry.role === 'assistant' && body.turnTelemetry)
+      ? buildMessageReasoningMeta({
+        turnTelemetry: body.turnTelemetry,
+        fallbackDurationMs: durationMs,
+      })
+      : null;
+    const directEntry = directReasoningMeta ? { ...entry, reasoningMeta: directReasoningMeta } : entry;
+    message = persistedMessage || await store.appendMessage(sessionId, directEntry);
+  }
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     if (workOrder && workOrder.verificationRunId === session.verificationRunId) {
@@ -3121,6 +3134,45 @@ async function submitDirectTurn({
   if (options.nativeReplayMessageId && (!isInteractiveSuperMasterSession(session) || replaySource?.role !== 'user' || replaySource.hidden)) {
     return { status: 409, jsonBody: { error: '原始消息不可用，无法安全重放。' } };
   }
+  const isSuperMasterTurn = Boolean(session.isSuperMaster);
+  const { isInteractiveHumanSession } = require('../lib/sessionQueue');
+  const isDirectChatTurn = !isSuperMasterTurn && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
+  let directChatReasoningEffort = '';
+  const rawSuperMasterTurnReasoningOverride = isSuperMasterTurn && body.reasoningEffort !== undefined && body.reasoningEffort !== null
+    ? String(body.reasoningEffort).trim().toLowerCase()
+    : '';
+  if (isSuperMasterTurn && rawSuperMasterTurnReasoningOverride
+    && !SUPER_MASTER_REASONING_EFFORTS.includes(rawSuperMasterTurnReasoningOverride)) {
+    return {
+      status: 400,
+      jsonBody: {
+        error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
+        code: 'INVALID_REASONING_EFFORT',
+      },
+    };
+  }
+  if (isDirectChatTurn) {
+    const directHostAdapter = hostMap.get(session.hostId)?.adapterType
+      || nodeMap.get(session.hostId)?.adapterType
+      || session.agentType
+      || '';
+    const directResolved = resolveDirectChatReasoning({
+      session,
+      hostAdapterType: directHostAdapter,
+      bodyReasoningEffort: body.reasoningEffort,
+    });
+    if (!directResolved.ok) {
+      return {
+        status: directResolved.status,
+        jsonBody: {
+          error: directResolved.error,
+          code: directResolved.code,
+        },
+      };
+    }
+    directChatReasoningEffort = directResolved.reasoningEffort;
+  }
+
   const userMessage = replaySource || await store.appendMessage(sessionId, {
     ...messageIdentity,
     turnId,
@@ -3139,7 +3191,6 @@ async function submitDirectTurn({
     });
   }
 
-  const isSuperMasterTurn = Boolean(session.isSuperMaster);
   let superMasterSystemPrompt = '';
   let superMasterCapabilityPacks = [];
   let superMasterLocalEditPolicy = DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
@@ -3149,18 +3200,7 @@ async function submitDirectTurn({
   let effectiveSuperMasterModel = '';
   let superMasterModelFallbackNotice = '';
   if (isSuperMasterTurn) {
-    const rawTurnReasoningOverride = body.reasoningEffort !== undefined && body.reasoningEffort !== null
-      ? String(body.reasoningEffort).trim().toLowerCase()
-      : '';
-    if (rawTurnReasoningOverride && !SUPER_MASTER_REASONING_EFFORTS.includes(rawTurnReasoningOverride)) {
-      return {
-        status: 400,
-        jsonBody: {
-          error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
-          code: 'INVALID_REASONING_EFFORT',
-        },
-      };
-    }
+    const rawTurnReasoningOverride = rawSuperMasterTurnReasoningOverride;
     const rawPolicy = typeof store.getSuperMasterPolicy === 'function'
       ? await store.getSuperMasterPolicy(member.memberId).catch(() => null)
       : null;
@@ -3223,6 +3263,7 @@ async function submitDirectTurn({
       dshSessionId: session.dshSessionId || undefined,
       workspacePath: session.workspacePath || undefined,
       member: memberPayload,
+      ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,
         ...superMasterRunnerPayload(session),
