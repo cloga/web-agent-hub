@@ -64,8 +64,12 @@ function boundWorkOrderPr(order) {
   const projectRepo = order.configSnapshot?.projectRepo || order.projectRepo;
   const boundRepo = normalizeRepo(projectRepo?.repo || projectRepo);
   const currentHead = sha(order.headSha);
+  const precheck = order.verificationPrecheck;
+  const reviewBase = precheck?.reviewBase;
+  const legacyBinding = reviewBase && sha(precheck.headSha)
+    ? { repo: reviewBase.repo, prNumber: reviewBase.prNumber, headSha: precheck.headSha } : null;
   for (const candidate of [
-    order.verificationPrecheck?.prReady, order.acceptedDelivery?.precheck?.prReady,
+    precheck?.prReady, legacyBinding, order.acceptedDelivery?.precheck?.prReady,
     order.mergeState, order.deliveryEvidence, order.releaseEvidence, order,
   ]) {
     if (!candidate) continue;

@@ -58,7 +58,7 @@ function explainVerificationStrategy({
   if (deliveryContract) return legacy('deterministic_delivery');
   if (!parallelVerification) return legacy('parallel_verification_disabled');
   if (!Array.isArray(targetHosts) || targetHosts.length === 0) return legacy('no_target_hosts');
-  if (!targetHosts.every(isHostUnifiedPremergeCapable)) return legacy('host_legacy');
+  if (!targetHosts.every((host) => isHostUnifiedPremergeCapable(host))) return legacy('host_legacy');
   const repo = normalizeRepo(projectRepo);
   if (!repo) return legacy('repo_out_of_scope');
   const repos = configuredPremergeRepos(env);

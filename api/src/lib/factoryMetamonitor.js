@@ -571,7 +571,8 @@ function mergeOrdersByPr(orders) {
     const confirmed = order.verificationStatus === 'verified' && receipt?.status === 'passed'
       && receipt.state === 'pr_merged' && receipt.repo === repo
       && receipt.prNumber === contract.prNumber && receipt.headSha === contract.headSha;
-    const active = !isSupersededOrClosedOrder(order) && (hasLiveWork(order) || order.status === 'queued_blocked');
+    const active = !isSupersededOrClosedOrder(order) && order.dependencyState?.status !== 'permanently_blocked'
+      && (hasLiveWork(order) || order.status === 'queued_blocked');
     if (!confirmed && !active) continue;
     const key = `${repo}#${contract.prNumber}`;
     if (!byPr.has(key)) byPr.set(key, new Set());
