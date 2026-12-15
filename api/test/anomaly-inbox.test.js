@@ -190,6 +190,23 @@ test('reflection distills repeated rejections, escalations, latency and anomalie
   assert.ok([...result.guardrailCandidates, ...result.platformFixCandidates].every((r) => r.automaticAction === false));
 });
 
+test('reflection groups timeout aliases together, not with ordinary slow orders', () => {
+  const updatedAt = new Date().toISOString();
+  const orders = ['timed_out', 'timeout', 'completed'].map((status) => ({ status, updatedAt, durationMs: 1200000 }));
+  const { guardrailCandidates } = buildReflection(orders, { items: [] });
+  assert.deepEqual(guardrailCandidates.map(({ reason, occurrences }) => [reason, occurrences]), [['Work order timeout', 2]]);
+});
+
+test('reflection retains a human decision boundary across grouped rejection and latency evidence', () => {
+  const updatedAt = new Date().toISOString();
+  const order = { updatedAt, durationMs: 1200000, verificationHistory: [{ at: updatedAt, verdict: 'rejected', evidence: '缺少验证' }] };
+  for (const orders of [[order, { ...order, pendingHumanApproval: true }], [{ ...order, escalationTier: 'needs_human_decision' }, order]]) {
+    const { guardrailCandidates } = buildReflection(orders, { items: [] });
+    assert.deepEqual(guardrailCandidates.map(({ kind, level, requiresHumanDecision, automaticAction }) =>
+      [kind, level, requiresHumanDecision, automaticAction]), [['rejection', 'L3', true, false], ['latency', 'L3', true, false]]);
+  }
+});
+
 test('HTTP hook captures unhandled/5xx errors and game failures, never successful or non-HTTP invocations', async () => {
   const store = new MemoryStore();
   resetStoreForTest(store);
