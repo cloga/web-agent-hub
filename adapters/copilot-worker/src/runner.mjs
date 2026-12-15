@@ -44,7 +44,9 @@ import {
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
-import { createTurnClientPool } from './turn-client-pool.mjs';
+import {
+  createTurnClientPool, DEFAULT_TURN_POOL_MAX, DEFAULT_TURN_SESSION_IDLE_MS, DEFAULT_TURN_CLIENT_IDLE_MS,
+} from './turn-client-pool.mjs';
 import {
   BUILTIN_GITHUB_MCP, BUILTIN_MCP_NAMES, isBuiltinGitHubMcpName, resolveAskMcpScope, verifyBuiltinGitHubMcp,
 } from './ask-mcp-scope.mjs';
@@ -925,9 +927,9 @@ export function createCopilotRunner({
   startupRetryDelayMs = 1500,
   startupMaxRetries = 1,
   startupTimeoutMs = 0,
-  turnPoolMax = Number(process.env.COPILOT_WORKER_TURN_POOL_MAX ?? 4),
-  turnClientIdleMs = Number(process.env.COPILOT_WORKER_CLIENT_IDLE_MS ?? 300_000),
-  turnSessionIdleMs = Number(process.env.COPILOT_WORKER_SESSION_IDLE_MS ?? 90_000),
+  turnPoolMax = Number(process.env.COPILOT_WORKER_TURN_POOL_MAX ?? DEFAULT_TURN_POOL_MAX),
+  turnClientIdleMs = Number(process.env.COPILOT_WORKER_CLIENT_IDLE_MS ?? DEFAULT_TURN_CLIENT_IDLE_MS),
+  turnSessionIdleMs = Number(process.env.COPILOT_WORKER_SESSION_IDLE_MS ?? DEFAULT_TURN_SESSION_IDLE_MS),
   skillBudgetCacheTtlMs = Number(process.env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS ?? 60_000),
   autopilotMaxContinues = process.env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES,
   spawnImpl = spawn,
