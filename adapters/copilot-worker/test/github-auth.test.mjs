@@ -844,12 +844,19 @@ test('outdated gh CLI unsupported-flag failures report cli_upgrade_required with
   const { configDir } = resolveGitHubProfile('example-owner', { homeDir, create: true });
   fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
   let upgraded = false;
+  let transientTimeout = false;
   let deviceFetchCalls = 0;
   const fakeLaunch = (args, opts) => {
     if (args[0] === '--version') {
       return {
         cancel() {},
         completion: Promise.resolve({ code: 0, stdout: 'gh version 2.71.2 (2025-04-24)\nhttps://github.com/cli/cli/releases/tag/v2.71.2\n', error: '' }),
+      };
+    }
+    if (transientTimeout) {
+      return {
+        cancel() {},
+        completion: Promise.resolve({ code: null, stdout: '', error: '', timedOut: true }),
       };
     }
     if (!upgraded) {
@@ -898,6 +905,14 @@ test('outdated gh CLI unsupported-flag failures report cli_upgrade_required with
   assert.equal(reports.at(-1).status, 'cli_upgrade_required');
   assert.equal(controller.getCached().cliUpgradeRequired, true);
   assert.equal(controller.getCached().cliVersion, '2.71.2');
+
+  // Transient error on default compatibility probe during unauthenticated refresh preserves cliUpgradeRequired and fails closed
+  transientTimeout = true;
+  await controller.action({ operationId: 'op-empty-timeout-refresh', profileId: 'empty-profile', action: 'refresh' });
+  assert.equal(reports.at(-1).status, 'login_failed');
+  assert.equal(controller.getCached().cliUpgradeRequired, true);
+  assert.equal(controller.getCached().cliVersion, '2.71.2');
+  transientTimeout = false;
 
   // Once gh is upgraded on the host, refresh on an unauthenticated profile verifies gh and clears cliUpgradeRequired
   upgraded = true;

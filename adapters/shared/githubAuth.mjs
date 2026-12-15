@@ -419,8 +419,10 @@ export function createGitHubAuthController(options = {}) {
             await report(operation, 'cli_upgrade_required');
             return;
           }
-          const { cliUpgradeRequired: _u, cliVersion: _v, ...rest } = cache.value;
-          cache.value = rest;
+          if (precheck.cliAvailable && precheck.profiles.every((item) => item.status !== 'error')) {
+            const { cliUpgradeRequired: _u, cliVersion: _v, ...rest } = cache.value;
+            cache.value = rest;
+          }
         }
         const timeoutMs = Math.max(1, Math.min(options.loginTimeoutMs ?? 8 * 60000, 15 * 60000));
         const expiresAt = Math.min(Date.now() + timeoutMs, Date.parse(request.expiresAt) || Infinity);
@@ -454,7 +456,10 @@ export function createGitHubAuthController(options = {}) {
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
       const previous = cache.value;
       const profiles = [...(previous?.profiles || []).filter((item) => item.profileId !== request.profileId), summary];
-      const keepPreviousUpgrade = (action === 'logout' || summary?.status === 'error') && previous?.cliUpgradeRequired;
+      const defaultErrored = probeIds.includes('default')
+        && snapshot.profiles.some((item) => item.profileId === 'default' && item.status === 'error');
+      const keepPreviousUpgrade = Boolean(previous?.cliUpgradeRequired)
+        && (action === 'logout' || summary?.status === 'error' || (summary?.status !== 'authenticated' && defaultErrored));
       const upgradeState = snapshot.cliUpgradeRequired
         ? { cliUpgradeRequired: true, ...(snapshot.cliVersion ? { cliVersion: snapshot.cliVersion } : previous?.cliVersion ? { cliVersion: previous.cliVersion } : {}) }
         : keepPreviousUpgrade
@@ -471,6 +476,7 @@ export function createGitHubAuthController(options = {}) {
       options.onProfileChanged?.();
       await report(operation, !snapshot.cliAvailable ? 'cli_unavailable'
         : snapshot.cliUpgradeRequired && action !== 'logout' ? 'cli_upgrade_required'
+        : action === 'refresh' && defaultErrored && summary?.status !== 'authenticated' ? 'login_failed'
         : summary?.status === 'auth_required' && action !== 'login' ? 'succeeded'
         : summary?.status === 'error' ? 'login_failed'
         : action === 'login' && summary?.status !== 'authenticated' ? 'auth_required' : 'succeeded', { profile: summary });
