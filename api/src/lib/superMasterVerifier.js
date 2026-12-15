@@ -494,10 +494,10 @@ function sameReviewBase(left, right) {
 
 async function checkLiveReviewBase(workOrder) {
   const { reviewBase, headSha } = workOrder.verificationPrecheck || {};
-  if (!normalizeFullSha(reviewBase?.mergeBaseSha)) return 'unavailable';
-  const { status, base } = await createGitHubIssueReader(reviewBase.repo)
+  if (!normalizeFullSha(reviewBase?.mergeBaseSha)) return { status: 'unavailable' };
+  const observed = await createGitHubIssueReader(reviewBase.repo)
     .readPullRequestBase(reviewBase.prNumber, headSha, { allowMerged: !isUnifiedPremergeOrder(workOrder) });
-  return status === 'confirmed' && !samePrTarget(reviewBase, base) ? 'changed' : status;
+  return observed.status === 'confirmed' && !samePrTarget(reviewBase, observed.base) ? { status: 'changed' } : observed;
 }
 
 function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, reviewBase } = {}) {
@@ -1565,7 +1565,7 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
   if (!targetHost) {
     return { dispatched: false, reason: 'no_capable_merge_host', workOrder };
   }
-  const liveBase = baseReviewed ? await checkLiveReviewBase(workOrder) : 'changed';
+  const liveBase = baseReviewed ? (await checkLiveReviewBase(workOrder)).status : 'changed';
   const nowIso = new Date(nowMs).toISOString();
   const leaseUntil = new Date(nowMs + MERGE_LEASE_MS).toISOString();
   const claim = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {

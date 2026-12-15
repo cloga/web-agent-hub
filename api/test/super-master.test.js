@@ -592,6 +592,28 @@ test('directory reports counts without limits and Super Master placement accepts
   }
 });
 
+test('Super Master directory exposes bounded, non-secret Hub readiness in both views', async (t) => {
+  const { store, cookie } = await createAskFixture(t, ['sm']);
+  const { METAMONITOR_STATE_KEY } = require('../src/lib/factoryMetamonitor');
+  process.env.HUB_GITHUB_PREMERGE_READ_REPO = ' Example/First, example/SECOND, example/first, invalid ';
+  process.env.HUB_GITHUB_PREMERGE_READ_TOKEN = 'sample-private-read-token';
+  await store.saveProtocolProbe(METAMONITOR_STATE_KEY, undefined, {
+    lastCheckedAt: new Date().toISOString(), alerts: { active: [{ reason: 'internal alert detail' }] },
+  });
+  for (const view of ['', '?view=ledger']) {
+    const response = await handleSuperMasterDirectory(makeReq({
+      headers: { cookie }, url: `http://localhost/api/super-master/directory${view}`,
+    }));
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.jsonBody.hubControlPlane, {
+      premergeRepoConfigured: true, githubReadTokenConfigured: true, configuredPremergeRepoCount: 2,
+      configuredPremergeRepos: ['example/first', 'example/second'], factoryHealthAlertCount: 1,
+    });
+    assert.doesNotMatch(JSON.stringify(response.jsonBody), /sample-private-read-token|internal alert detail/);
+    assert.ok(toolBytes(response.jsonBody) < 16000);
+  }
+});
+
 test('directory controlPlane uses server-derived capabilities and allowlisted heartbeat telemetry for both adapters', async (t) => {
   const { store, cookie } = await createAskFixture(t, ['worker-dsh', 'worker-copilot', 'legacy', 'other']);
   const directory = () => handleSuperMasterDirectory(makeReq({ headers: { cookie } }));

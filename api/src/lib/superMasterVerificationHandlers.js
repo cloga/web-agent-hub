@@ -1205,13 +1205,16 @@ function createSuperMasterVerificationHandlers({
       }
       const staleRun = staleIsolatedRun(latest);
       if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
+      let githubMergeReceipt;
       if (needsBaseConfirmation(latest)) {
-        const status = liveBase === 'confirmed'
-          && !sameReviewBase(existing.verificationPrecheck?.reviewBase, latest.verificationPrecheck.reviewBase)
-          ? 'changed' : liveBase;
+        const status = liveBase?.status === 'confirmed'
+          && (!sameReviewBase(existing.verificationPrecheck?.reviewBase, latest.verificationPrecheck.reviewBase)
+            || existing.verificationPrecheck.headSha !== latest.verificationPrecheck.headSha)
+          ? 'changed' : liveBase?.status;
         if (status !== 'confirmed') {
           return { patch: retryPrReviewPatch(latest, status || 'unavailable'), result: { retryPrReview: true, liveBase: status } };
         }
+        githubMergeReceipt = liveBase.githubMergeReceipt;
       }
       const missingReviewInputs = missingInputsReported
         && severityEval.blockingFindings.length === 0 && !evaluatePremergeFindings({ evidence }).hasBlockingFindings;
@@ -1515,11 +1518,14 @@ function createSuperMasterVerificationHandlers({
       const finalPivot = rootPivot;
       const finalVerdict = effectiveVerdict;
       const finalBreaker = escalatedByCircuitBreaker;
+      const mergedPrecheck = finalVerdict === 'verified' && githubMergeReceipt
+        ? { ...latest.verificationPrecheck, githubMergeReceipt } : null;
       return {
         patch: {
           verificationStatus: finalVerdict,
           verificationAlertPending: finalVerdict === 'escalated',
           verificationEvidence: evidence,
+          ...(mergedPrecheck ? { verificationPrecheck: mergedPrecheck } : {}),
           verificationAttempts: finalAttempts,
           blockedAsWork: syncedBlockedAsWork,
           ...(latest.verificationBaseRetry ? { verificationBaseRetry: null } : {}),
@@ -1536,6 +1542,7 @@ function createSuperMasterVerificationHandlers({
             ? { sourceMessageId: serialTrigger.messageId, turnId: latest.verificationSerial.turnId } : null,
           ...(finalVerdict === 'verified' && !unifiedNeedsL3Approval ? { acceptedDelivery: verifiedDelivery({
             ...verdictOrder, verificationStatus: 'verified', verificationEvidence: evidence, verifiedAt: nowIso,
+            ...(mergedPrecheck ? { verificationPrecheck: mergedPrecheck } : {}),
           }) } : {}),
           ...(unifiedMergeState ? { mergeState: unifiedMergeState } : {}),
           ...(finalPivot ? { boundedPivot: finalPivot } : {}),

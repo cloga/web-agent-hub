@@ -151,6 +151,7 @@ async function fixture(t, adapterType = 'copilot-cli') {
   });
   const network = [];
   let githubHeadSha = SHA;
+  let githubMergeReceipt;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const requestUrl = new URL(url);
     if (requestUrl.origin === 'https://api.github.com') {
@@ -158,6 +159,7 @@ async function fixture(t, adapterType = 'copilot-cli') {
       if (pr) return Response.json({
         number: Number(pr[1]), html_url: `https://github.com/example/project/pull/${pr[1]}`, state: 'open', draft: false,
         head: { sha: githubHeadSha }, base: { ref: PR_BASE.ref, sha: PR_BASE.sha, repo: { full_name: PR_BASE.repo } },
+        ...(githubMergeReceipt ? { state: 'closed', merged: true, ...githubMergeReceipt } : {}),
       });
       if (requestUrl.pathname === `/repos/example/project/compare/${PR_BASE.sha}...${githubHeadSha}`) {
         return Response.json({ merge_base_commit: { sha: PR_BASE.mergeBaseSha } });
@@ -211,7 +213,35 @@ async function fixture(t, adapterType = 'copilot-cli') {
       verdict: 'verified', evidence: EVIDENCE, ...body,
     },
   }));
-  return { store, smSession, workOrder, hosts, execution, network, dispatched, sent, start, verify };
+  return { store, smSession, workOrder, hosts, execution, network, dispatched, sent, start, verify,
+    setGitHubMergeReceipt: (receipt) => { githubMergeReceipt = receipt; },
+  };
+}
+
+for (const scenario of ['already merged', 'merged during review', 'open with test merge SHA']) {
+  test(`legacy verification reads GitHub merge evidence: ${scenario}`, async (t) => {
+    const { evaluateFactoryHealth } = require('../src/lib/factoryMetamonitor');
+    const f = await fixture(t);
+    const mergedAt = new Date(Date.now() - 1000).toISOString();
+    const mergeCommitSha = 'e'.repeat(40);
+    const receipt = { merge_commit_sha: mergeCommitSha, merged_at: mergedAt };
+    if (scenario === 'already merged') f.setGitHubMergeReceipt(receipt);
+    const started = await f.start();
+    if (scenario === 'merged during review') f.setGitHubMergeReceipt(receipt);
+    const isOpen = scenario === 'open with test merge SHA';
+    if (isOpen) f.setGitHubMergeReceipt({ ...receipt, state: 'open', merged: false, merged_at: null });
+    const result = await f.verify(started);
+    assert.equal(result.status, 200);
+    const order = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+    assert.equal(order.verificationStatus, 'verified');
+    assert.deepEqual(order.verificationPrecheck.githubMergeReceipt, isOpen ? undefined : {
+      repo: 'example/project', prNumber: 123, headSha: SHA, mergeCommitSha, mergedAt,
+    });
+    assert.equal(f.network.some(({ envelope }) => envelope.type === 'work_order.merge_pr'), false);
+    const report = await evaluateFactoryHealth({ store: f.store, nowMs: Date.parse(order.verifiedAt) + 15 * 60_000 + 1 });
+    assert.deepEqual(report.planes.schedulerFollowup.stalledVerifiedMerges.map(({ workOrderId }) => workOrderId),
+      isOpen ? [order.workOrderId] : []);
+  });
 }
 
 test('isolated verification dispatches merge as a server frame and the bridge rejects a group frame', async (t) => {

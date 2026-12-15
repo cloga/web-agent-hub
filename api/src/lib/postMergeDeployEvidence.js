@@ -1,5 +1,7 @@
 'use strict';
 
+const { premergeReadTokenForRepo } = require('./githubAuth');
+
 const SOURCE_REPO = 'cloga/web-agent-hub';
 const DEPLOY_REPO = 'cloga/web-agent-hub-deploy';
 const DEPLOY_WORKFLOW = 'deploy-swa.yml';
@@ -21,10 +23,8 @@ const version = (value) => typeof value === 'string' && VERSION.test(value) ? va
 const verifiedReads = new Map();
 
 function repoToken(env, repo) {
-  if (String(env.HUB_GITHUB_PREMERGE_READ_REPO || '').trim().toLowerCase() === repo) {
-    const token = String(env.HUB_GITHUB_PREMERGE_READ_TOKEN || '').trim();
-    if (token) return token;
-  }
+  const premergeToken = premergeReadTokenForRepo(repo, env);
+  if (premergeToken) return premergeToken;
   try {
     const token = JSON.parse(env.HUB_GITHUB_PATROL_TOKENS_JSON || '{}')?.[repo];
     return typeof token === 'string' ? token.trim() : '';

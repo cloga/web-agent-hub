@@ -1104,6 +1104,15 @@ export async function runFactoryFaultDrill({
     }));
   }
 
+  // Close the synthetic PR before subsequent fault scenarios expect a healthy baseline.
+  await store.mutateWorkOrder(smSession.sessionId, 'wo_drill_ci_failure', (latest) => {
+    const pr = latest.verificationPrecheck?.prReady;
+    if (!pr) return { abort: true };
+    return {
+      patch: { mergeState: { repo: pr.repo, prNumber: pr.prNumber, headSha: pr.headSha,
+        status: 'merged', mergedAt: new Date(currentMs).toISOString() } },
+    };
+  });
   await runHealthyPatrolTick(await advanceTo(13 * HOUR_MS + 30 * MINUTE_MS));
   await runHealthyPatrolTick(await advanceTo(14 * HOUR_MS));
   await runHealthyPatrolTick(await advanceTo(14 * HOUR_MS + 30 * MINUTE_MS));

@@ -127,6 +127,277 @@ test('all four control planes report healthy with zero model calls and zero side
   assert.equal(report.incompleteGoals.unownedBlockedCount, 0);
 });
 
+test('metamonitor alerts once for recent capable Super Master orders missing pre-merge repo config', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const order = {
+    ownerKind: 'super_master', taskType: 'implementation', status: 'running',
+    targetHostIds: ['worker'], createdAt: new Date(BASE_MS).toISOString(),
+    verificationStrategy: 'legacy_dual', verificationFallbackReason: 'premerge_repo_unconfigured',
+  };
+  for (const [workOrderId, overrides] of [
+    ['recent', {}],
+    ['promoted', { createdAt: new Date(BASE_MS - DAY_MS).toISOString(), dequeuedAt: order.createdAt }],
+    ['old', { createdAt: new Date(BASE_MS - DAY_MS).toISOString() }],
+    ['legacy-host', { verificationFallbackReason: 'host_legacy' }],
+    ['wrong-repo', { verificationFallbackReason: 'repo_out_of_scope' }],
+    ['readonly', { configSnapshot: { executionMode: 'readonly' } }],
+    ['ordinary', { ownerKind: 'room' }],
+  ]) await seedWorkOrder(store, sm.sessionId, { ...order, workOrderId, ...overrides });
+
+  const run = () => runFactoryMetamonitor({ store, members: MEMBERS, nowMs, env: ENV });
+  const report = await run();
+  assert.deepEqual(report.planes.verification.premergeConfigFallbacks.map((item) => item.workOrderId).sort(),
+    ['promoted', 'recent']);
+  const [alert] = report.alerts;
+  assert.equal(alert.plane, 'verification');
+  assert.equal(alert.nextAction, 'inspect_premerge_repo_configuration');
+  assert.match(alert.reason, /premerge_repo_unconfigured/);
+  assert.equal(report.modelCalls, 0);
+  assert.equal((await run()).openedAlerts.length, 0);
+  assert.equal((await store.listAnomalies()).length, 1);
+});
+
+test('metamonitor detects verified open PRs without a merge owner strictly after 15 minutes', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const bound = { projectRepo: { repo: 'org/repo' } };
+  const order = {
+    status: 'completed', taskType: 'implementation', verificationStatus: 'verified',
+    verifiedAt: new Date(nowMs - 15 * MINUTE_MS - 1).toISOString(),
+    configSnapshot: bound,
+  };
+  const sha = 'a'.repeat(40);
+  for (const [workOrderId, overrides] of [
+    ['stranded', { deliveryEvidence: { repo: 'org/repo', prNumber: 12, headSha: sha } }],
+    ['boundary', { prNumber: 13, verifiedAt: new Date(nowMs - 15 * MINUTE_MS).toISOString() }],
+    ['state-merged', { prNumber: 14, mergeState: { status: 'merged' } }],
+    ['release-merged', { prNumber: 15, releaseStatus: { merged: { status: 'confirmed' } } }],
+    ['host-merging', { verificationStrategy: 'hub_unified_premerge', mergeState: { prNumber: 16, status: 'merging' } }],
+    ['separate-merge-order', { prNumber: 17, headSha: sha }],
+    ['no-bound-pr', { resultPreview: 'PR #18' }],
+    ['human-gate', { prNumber: 19, pendingHumanApproval: true }],
+    ['readonly-review', { prNumber: 20, taskType: 'review' }],
+    ['wrong-repo', { deliveryEvidence: { repo: 'other/repo', prNumber: 21 } }],
+    ['old-head-merge-order', { prNumber: 22, headSha: sha }],
+    ['completed-merge-order', { prNumber: 23, headSha: sha }],
+    ['legacy-github-binding', { headSha: sha, verificationPrecheck: {
+      headSha: sha, reviewBase: { repo: 'org/repo', prNumber: 24, sha: 'b'.repeat(40) },
+    } }],
+    ['blocked-merge-order', { prNumber: 25, headSha: sha }],
+    ['obsolete-github-receipt', { prNumber: 26, headSha: sha, verificationPrecheck: {
+      githubMergeReceipt: {
+        repo: 'org/repo', prNumber: 26, headSha: 'b'.repeat(40),
+        mergeCommitSha: 'c'.repeat(40), mergedAt: order.verifiedAt,
+      },
+    } }],
+    ['historical-merged-pr', { prNumber: 27, headSha: sha }],
+    ['unavailable-pr', { prNumber: 28, headSha: sha }],
+    ['head-replaced', { prNumber: 29, headSha: sha }],
+  ]) await seedWorkOrder(store, sm.sessionId, { ...order, workOrderId, ...overrides });
+  await store.createSession({ sessionId: 'merge_room', kind: 'room', memberId: 'owner' });
+  for (const [workOrderId, prNumber, headSha, projectRepo] of [
+    ['matching', 17, sha, bound.projectRepo],
+    ['other-repo', 12, sha, { repo: 'org/other' }],
+    ['stale-head', 22, 'b'.repeat(40), bound.projectRepo],
+    ['base-sha-not-reviewed', 24, 'b'.repeat(40), bound.projectRepo],
+  ]) {
+    await seedWorkOrder(store, 'merge_room', {
+      workOrderId, status: 'running',
+      configSnapshot: { projectRepo, deliveryContract: { state: 'pr_merged', prNumber, headSha } },
+    });
+  }
+  await seedWorkOrder(store, 'merge_room', {
+    workOrderId: 'permanently-blocked', status: 'queued_blocked', dependencyState: { status: 'permanently_blocked' },
+    configSnapshot: { ...bound, deliveryContract: { state: 'pr_merged', prNumber: 25, headSha: sha } },
+  });
+  await seedWorkOrder(store, 'merge_room', {
+    workOrderId: 'confirmed', status: 'completed', verificationStatus: 'verified',
+    configSnapshot: { ...bound, deliveryContract: { state: 'pr_merged', prNumber: 23, headSha: sha } },
+    verificationPrecheck: { githubOperationVerification: {
+      state: 'pr_merged', status: 'passed', repo: 'org/repo', prNumber: 23, headSha: sha,
+    } },
+  });
+  const reads = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.method, 'GET');
+    const prNumber = Number(/^https:\/\/api\.github\.com\/repos\/org\/repo\/pulls\/([1-9]\d*)$/.exec(url)?.[1]);
+    assert.ok(prNumber);
+    reads.push(prNumber);
+    if (prNumber === 28) return new Response(null, { status: 503 });
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/org/repo/pull/${prNumber}`,
+      state: prNumber === 27 ? 'closed' : 'open', merged: prNumber === 27,
+      head: { sha: prNumber === 29 ? 'f'.repeat(40) : sha }, base: { repo: { full_name: 'org/repo' } },
+    });
+  });
+  const report = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs, env: ENV });
+  assert.deepEqual(report.planes.schedulerFollowup.stalledVerifiedMerges
+    .map(({ workOrderId, repo, prNumber }) => [workOrderId, repo, prNumber]).sort(),
+  [
+    ['blocked-merge-order', 'org/repo', 25], ['legacy-github-binding', 'org/repo', 24],
+    ['obsolete-github-receipt', 'org/repo', 26], ['old-head-merge-order', 'org/repo', 22], ['stranded', 'org/repo', 12],
+  ]);
+  assert.deepEqual(reads.sort((a, b) => a - b), [12, 22, 24, 25, 26, 27, 28, 29]);
+  assert.equal(report.planes.schedulerFollowup.verifiedMergeChecks.unavailable, 1);
+  assert.equal(report.alerts.find((item) => item.plane === 'schedulerFollowup').nextAction, 'inspect_verified_pr_merge_ownership');
+  assert.equal(report.modelCalls, 0);
+  assert.equal(report.sideEffectsDispatched, 0);
+});
+
+test('bounded PR rotation retains a confirmed stall until a conclusive check clears it', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const repo = 'org/repo';
+  const headSha = 'a'.repeat(40);
+  for (const [index, prNumber] of [1, 2, 3, 4, 5, 6, 7, 8, 9, 9].entries()) {
+    await seedWorkOrder(store, sm.sessionId, {
+      workOrderId: `work-${index}`, prNumber, headSha, status: 'completed', verificationStatus: 'verified',
+      verifiedAt: new Date(nowMs - 16 * MINUTE_MS).toISOString(),
+      configSnapshot: { projectRepo: { repo } },
+    });
+  }
+  const reads = [];
+  let firstState = 'open';
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const prNumber = Number(new URL(url).pathname.split('/').at(-1));
+    reads.push(prNumber);
+    if (prNumber === 1 && firstState === 'unavailable') return new Response(null, { status: 503 });
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`, state: prNumber === 1 ? firstState : 'closed',
+      head: { sha: headSha }, base: { repo: { full_name: repo } },
+    });
+  });
+  const tick = (offset) => runFactoryMetamonitor({ store, members: MEMBERS, nowMs: nowMs + offset, env: ENV });
+  let verifiedStall;
+  for (const offset of [0, MINUTE_MS]) {
+    const before = reads.length;
+    const report = await tick(offset);
+    assert.ok(reads.length - before <= 8);
+    if (reads.slice(before).includes(1)) {
+      verifiedStall = report.alerts.find(({ plane }) => plane === 'schedulerFollowup');
+      assert.equal(verifiedStall?.nextAction, 'inspect_verified_pr_merge_ownership');
+    }
+  }
+  assert.deepEqual(reads.sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  firstState = 'unavailable';
+  for (const offset of [2 * MINUTE_MS, 3 * MINUTE_MS]) {
+    const report = await tick(offset);
+    const alert = report.alerts.find(({ plane }) => plane === 'schedulerFollowup');
+    assert.equal(alert?.alertId, verifiedStall.alertId);
+    assert.equal(alert?.deadlineAt, verifiedStall.deadlineAt);
+    assert.equal(report.planes.schedulerFollowup.stalledVerifiedMerges[0]?.prNumber, 1);
+  }
+  firstState = 'closed';
+  await tick(4 * MINUTE_MS);
+  const recovered = await tick(5 * MINUTE_MS);
+  assert.equal(recovered.alerts.some(({ plane }) => plane === 'schedulerFollowup'), false);
+  assert.equal(recovered.resolvedAlerts.some(({ alertId }) => alertId === verifiedStall.alertId), true);
+});
+
+test('stall persistence is not truncated to the eight records shown in a report', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const repo = 'org/repo';
+  const headSha = 'a'.repeat(40);
+  for (let prNumber = 1; prNumber <= 9; prNumber++) {
+    await seedWorkOrder(store, sm.sessionId, {
+      workOrderId: `work-${prNumber}`, prNumber, headSha, status: 'completed', verificationStatus: 'verified',
+      verifiedAt: new Date(nowMs - 16 * MINUTE_MS).toISOString(),
+      configSnapshot: { projectRepo: { repo } },
+    });
+  }
+  let closedThrough = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const prNumber = Number(new URL(url).pathname.split('/').at(-1));
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`,
+      state: prNumber <= closedThrough ? 'closed' : 'open',
+      head: { sha: headSha }, base: { repo: { full_name: repo } },
+    });
+  });
+  const tick = (offset) => runFactoryMetamonitor({ store, members: MEMBERS, nowMs: nowMs + offset * MINUTE_MS, env: ENV });
+  const first = await tick(0);
+  const alert = first.alerts.find(({ plane }) => plane === 'schedulerFollowup');
+  const second = await tick(1);
+  assert.equal(second.planes.schedulerFollowup.stalledVerifiedMerges.length, 8);
+  closedThrough = 8;
+  const third = await tick(2);
+  assert.deepEqual(third.planes.schedulerFollowup.stalledVerifiedMerges.map(({ prNumber }) => prNumber), [9]);
+  assert.equal(third.alerts.find(({ plane }) => plane === 'schedulerFollowup')?.alertId, alert.alertId);
+  closedThrough = 9;
+  assert.equal((await tick(3)).resolvedAlerts.some(({ alertId }) => alertId === alert.alertId), true);
+});
+
+test('stall ledger overflow waits for a complete clean PR rotation before clearing', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const repo = 'org/repo';
+  const headSha = 'a'.repeat(40);
+  const otherRoom = await store.createSession({ sessionId: 'other_room', kind: 'room', memberId: 'owner' });
+  for (let i = 0; i < 257; i++) {
+    await seedWorkOrder(store, i < 150 ? sm.sessionId : otherRoom.sessionId, {
+      workOrderId: `work-${i}`, prNumber: i % 9 + 1, headSha,
+      status: 'completed', verificationStatus: 'verified', verifiedAt: new Date(nowMs - 16 * MINUTE_MS).toISOString(),
+      configSnapshot: { projectRepo: { repo } },
+    });
+  }
+  let state = 'open';
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const prNumber = Number(new URL(url).pathname.split('/').at(-1));
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`,
+      state, head: { sha: headSha }, base: { repo: { full_name: repo } },
+    });
+  });
+  const tick = (offset) => runFactoryMetamonitor({ store, members: MEMBERS, nowMs: nowMs + offset * MINUTE_MS, env: ENV });
+  await tick(0);
+  const overflow = await tick(1);
+  assert.equal(overflow.planes.schedulerFollowup.verifiedMergeChecks.overflow, true);
+  state = 'closed';
+  assert.equal((await tick(2)).planes.schedulerFollowup.state, PLANE_STATES.MISSED_TRIGGER);
+  assert.equal((await tick(3)).planes.schedulerFollowup.state, PLANE_STATES.MISSED_TRIGGER);
+  const clean = await tick(4);
+  assert.equal(clean.planes.schedulerFollowup.state, PLANE_STATES.HEALTHY);
+  assert.equal(clean.planes.schedulerFollowup.verifiedMergeChecks.overflow, false);
+});
+
+test('verified merge monitoring binds the accepted append, not the original delivery PR', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const repo = 'org/repo';
+  const headSha = 'a'.repeat(40);
+  const original = {
+    status: 'completed', verificationStatus: 'verified',
+    verifiedAt: new Date(nowMs - 16 * MINUTE_MS).toISOString(),
+    headSha: 'b'.repeat(40), configSnapshot: { projectRepo: { repo } },
+    deliveryEvidence: { repo, prNumber: 1, headSha: 'b'.repeat(40) },
+    verificationPrecheck: { deliveryKey: '1:0', headSha: 'b'.repeat(40), reviewBase: { repo, prNumber: 1 } },
+    acceptedDelivery: { deliveryKey: '1:1' },
+  };
+  await seedWorkOrder(store, sm.sessionId, {
+    ...original, workOrderId: 'serial-append',
+    appends: [{ status: 'completed', deliveryEvidence: { repo, prNumber: 2, headSha } }],
+  });
+  await seedWorkOrder(store, sm.sessionId, {
+    ...original, workOrderId: 'serial-append-after-merge',
+    releaseStatus: { merged: { status: 'confirmed', prNumber: 1 } },
+    appends: [{ status: 'completed', deliveryEvidence: { repo, prNumber: 3, headSha } }],
+  });
+  const reads = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const prNumber = Number(new URL(url).pathname.split('/').at(-1));
+    reads.push(prNumber);
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`, state: prNumber === 2 ? 'closed' : 'open',
+      head: { sha: prNumber === 1 ? 'b'.repeat(40) : headSha }, base: { repo: { full_name: repo } },
+    });
+  });
+  const report = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs, env: ENV });
+  assert.deepEqual(reads, [2, 3]);
+  assert.deepEqual(report.planes.schedulerFollowup.stalledVerifiedMerges.map(({ prNumber }) => prNumber), [3]);
+});
+
 test('independent heartbeat stop on each control plane is detected <=5m with unique owner, deadline, bounded nextAction, and alert deduplication', async () => {
   // 1) roomBatchSweep heartbeat stopped
   {
