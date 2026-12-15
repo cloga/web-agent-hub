@@ -893,6 +893,15 @@ test('cli_upgrade_required status, sanitized cliVersion and gh_upgrade_required 
   assert.equal(polled.jsonBody.status, 'failed');
   assert.equal(polled.jsonBody.error, 'cli_upgrade_required');
 
+  // Logout (status: auth_required) must preserve cliUpgradeRequired/cliVersion until gh is actually upgraded
+  const logoutOp = (await handlers.handleGithubAction(request({ profileId: 'work', action: 'logout' }, 'owner', { hostId: 'pc' }))).jsonBody.operationId;
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(logoutOp, {
+    status: 'succeeded', profile: { profileId: 'work', status: 'auth_required', login: '', host: 'github.com', checkedAt: '2026-12-15T12:02:00.000Z' },
+  }))).status, 200);
+  const afterLogout = await store.getHost('pc');
+  assert.equal(afterLogout.githubAuth.cliUpgradeRequired, true);
+  assert.equal(afterLogout.githubAuth.cliVersion, '2.71.2');
+
   // Once gh is upgraded and a subsequent operation succeeds, stale upgrade metadata clears
   const op2 = (await start(store)).jsonBody.operationId;
   assert.equal((await handlers.handleUpdateGithubOperation(opRequest(op2, {

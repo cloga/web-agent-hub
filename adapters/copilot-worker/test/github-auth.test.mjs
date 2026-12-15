@@ -892,8 +892,22 @@ test('outdated gh CLI unsupported-flag failures report cli_upgrade_required with
   await controller.action({ operationId: 'op-outdated-refresh', profileId: 'example-owner', action: 'refresh' });
   assert.equal(reports.at(-1).status, 'cli_upgrade_required');
 
-  // Once gh is upgraded on the host, refresh succeeds and clears cliUpgradeRequired/cliVersion
+  // Refresh on an unauthenticated named profile without hosts.yml still probes gh and keeps cliUpgradeRequired
+  resolveGitHubProfile('empty-profile', { homeDir, create: true });
+  await controller.action({ operationId: 'op-empty-refresh', profileId: 'empty-profile', action: 'refresh' });
+  assert.equal(reports.at(-1).status, 'cli_upgrade_required');
+  assert.equal(controller.getCached().cliUpgradeRequired, true);
+  assert.equal(controller.getCached().cliVersion, '2.71.2');
+
+  // Once gh is upgraded on the host, refresh on an unauthenticated profile verifies gh and clears cliUpgradeRequired
   upgraded = true;
+  await controller.action({ operationId: 'op-empty-upgraded-refresh', profileId: 'empty-profile', action: 'refresh' });
+  assert.equal(reports.at(-1).status, 'succeeded');
+  assert.equal(reports.at(-1).profile.status, 'auth_required');
+  assert.equal(controller.getCached().cliUpgradeRequired, undefined);
+  assert.equal(controller.getCached().cliVersion, undefined);
+
+  // Refresh on the credentialed profile also succeeds cleanly
   await controller.action({ operationId: 'op-upgraded-refresh', profileId: 'example-owner', action: 'refresh' });
   assert.equal(reports.at(-1).status, 'succeeded');
   assert.equal(reports.at(-1).profile.status, 'authenticated');

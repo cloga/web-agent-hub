@@ -446,17 +446,20 @@ export function createGitHubAuthController(options = {}) {
         catch (error) { if (error.code !== 'ENOENT') throw error; }
       }
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
-      const snapshot = await probe({ profileIds: [request.profileId], explicitOnly: true, force: true, operation, cache: {} });
+      const probeIds = action === 'refresh' && cache.value?.cliUpgradeRequired && request.profileId !== 'default'
+        ? ['default', request.profileId] : [request.profileId];
+      const snapshot = await probe({ profileIds: probeIds, explicitOnly: true, force: true, operation, cache: {} });
       const summary = snapshot.profiles.find((item) => item.profileId === request.profileId);
       await delivery;
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
       const previous = cache.value;
       const profiles = [...(previous?.profiles || []).filter((item) => item.profileId !== request.profileId), summary];
+      const keepPreviousUpgrade = (action === 'logout' || summary?.status === 'error') && previous?.cliUpgradeRequired;
       const upgradeState = snapshot.cliUpgradeRequired
         ? { cliUpgradeRequired: true, ...(snapshot.cliVersion ? { cliVersion: snapshot.cliVersion } : previous?.cliVersion ? { cliVersion: previous.cliVersion } : {}) }
-        : (action === 'logout' && previous?.cliUpgradeRequired
+        : keepPreviousUpgrade
           ? { cliUpgradeRequired: true, ...(previous.cliVersion ? { cliVersion: previous.cliVersion } : {}) }
-          : {});
+          : {};
       cache.value = {
         cliAvailable: previous?.cliAvailable || snapshot.cliAvailable,
         ...upgradeState,
@@ -466,9 +469,9 @@ export function createGitHubAuthController(options = {}) {
       cache.at = previous ? Date.now() : 0;
       observedSnapshot = cache.value;
       options.onProfileChanged?.();
-      await report(operation, summary?.status === 'auth_required' && action !== 'login' ? 'succeeded'
-        : !snapshot.cliAvailable ? 'cli_unavailable'
-        : snapshot.cliUpgradeRequired ? 'cli_upgrade_required'
+      await report(operation, !snapshot.cliAvailable ? 'cli_unavailable'
+        : snapshot.cliUpgradeRequired && action !== 'logout' ? 'cli_upgrade_required'
+        : summary?.status === 'auth_required' && action !== 'login' ? 'succeeded'
         : summary?.status === 'error' ? 'login_failed'
         : action === 'login' && summary?.status !== 'authenticated' ? 'auth_required' : 'succeeded', { profile: summary });
     } catch (error) {
