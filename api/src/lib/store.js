@@ -62,6 +62,43 @@ function sanitizeHostCapabilities(raw) {
   };
 }
 
+const HOST_PROBE_REASONS = {
+  spawnPipe: new Set(['spawn_eperm', 'spawn_eacces', 'spawn_etimedout', 'spawn_enoent', 'spawn_invalid_output', 'spawn_failed']),
+  playwrightBrowser: new Set(['playwright_unavailable', 'browser_binary_missing', 'browser_probe_failed']),
+  githubApi: new Set(['gh_unavailable', 'github_auth_required', 'github_api_failed', 'github_unauthorized', 'github_forbidden',
+    'github_dns_failed', 'github_connection_refused', 'github_tls_failed', 'github_eperm', 'github_eacces', 'github_etimedout',
+    'github_enoent', 'github_probe_pending']),
+};
+
+function sanitizeHostProbes(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const probe = (value, key) => {
+    if (!value || typeof value.ok !== 'boolean' || Array.isArray(value)) return undefined;
+    const reason = typeof value.reason === 'string' && value.reason.length <= 40 && (value.ok
+      ? key === 'githubApi' && value.reason === 'rate_limited' : HOST_PROBE_REASONS[key].has(value.reason))
+      ? value.reason : '';
+    return { ok: value.ok, ...(reason ? { reason } : {}) };
+  };
+  const next = {};
+  for (const key of Object.keys(HOST_PROBE_REASONS)) {
+    const value = probe(raw[key], key);
+    if (value) next[key] = value;
+  }
+  if (!Object.keys(next).length) return undefined;
+  const profiles = raw.githubApi?.profiles;
+  if (next.githubApi && profiles && typeof profiles === 'object' && !Array.isArray(profiles)) {
+    const entries = Object.entries(profiles).slice(0, 32).flatMap(([id, value]) => {
+      if (!/^[a-zA-Z0-9._-]{1,48}$/.test(id) || /^(?:gh[pousr]_|github_pat_)/i.test(id)) return [];
+      const result = probe(value, 'githubApi');
+      return result ? [[id, result]] : [];
+    });
+    if (entries.length) next.githubApi.profiles = Object.fromEntries(entries);
+  }
+  const checkedAt = typeof raw.checkedAt === 'string' && raw.checkedAt.length <= 40 ? Date.parse(raw.checkedAt) : NaN;
+  if (Number.isFinite(checkedAt)) next.checkedAt = new Date(checkedAt).toISOString();
+  return next;
+}
+
 function superMasterMemoryPartition(memberId) {
   if (typeof memberId !== 'string' || !memberId) throw new Error('Invalid memberId');
   return `sm_memory:${crypto.createHash('sha256').update(memberId).digest('hex')}`;
@@ -508,6 +545,11 @@ function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CH
 }
 
 function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
+  if (record.controlPlane && Object.hasOwn(record.controlPlane, 'probes')) {
+    const { probes: raw, ...controlPlane } = record.controlPlane;
+    const probes = sanitizeHostProbes(raw);
+    record = { ...record, controlPlane: { ...controlPlane, ...(probes ? { probes } : {}) } };
+  }
   if (Object.hasOwn(record, 'githubAuth')) {
     record = { ...record, githubAuth: sanitizeGithubAuth(record.githubAuth) };
     if (JSON.stringify(record).length > maxChars && record.githubAuth) {
@@ -4541,6 +4583,7 @@ module.exports = {
   unpackMessagePayloadFromTable,
   fitHostRecordToBudget,
   sanitizeHostCapabilities,
+  sanitizeHostProbes,
   ALLOWED_MIME_TYPES,
   EXTENSION_TO_MIME,
   sanitizeRelativePath,

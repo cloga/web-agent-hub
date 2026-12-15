@@ -5,17 +5,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
+import { probeGitHubApi, probeSpawnPipe, runTurnPreflight } from '../../shared/hostPreflight.mjs';
 import { clearToolchainsCache, getCachedHostToolchains, probeHostToolchains } from '../../shared/toolchains.mjs';
 
 function fakeExec({ python = 'Python 3.12.8', login = 'example-owner', accounts = login, az = '2.67.0', installedGh = true } = {}) {
   const calls = [];
   const exec = (binary, args, options) => {
     calls.push({ binary, args, options });
+    if (binary === process.execPath && args[0] === '-e') return 'ok';
     if (binary === resolveGitExecutable()) return 'git version 2.47.1.windows.1';
     if (binary === 'python') return python;
     if (binary === 'gh') {
       if (!installedGh) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
       if (args[0] === '--version') return 'gh version 2.65.0 (2025-01-01)';
+      if (args[0] === 'api') return 'HTTP/2.0 200 OK\r\n';
       return args.includes('--active') ? login : accounts;
     }
     if (binary === 'az') return az;
@@ -29,18 +32,22 @@ test('toolchains probe publishes only compact versions and verified GitHub login
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
   const { exec, calls } = fakeExec();
   const result = probeHostToolchains({ homeDir, execFileSyncImpl: exec, timeoutMs: 99999, cacheTtlMs: 0, playwrightSearchRoots: [] });
-  assert.deepEqual(result, {
+  const { probes, ...versions } = result;
+  assert.deepEqual(versions, {
     node: process.versions.node.split('.').slice(0, 2).join('.'),
     git: '2.47', python: '3.12', gh: 'auth:example-owner', az: '2.67',
     ghPrOwners: ['example-owner'], ghActiveProfiles: { default: 'example-owner' }, dotnet: null, playwright: false,
   });
+  assert.ok(Number.isFinite(Date.parse(probes.checkedAt)));
+  assert.deepEqual(probes.spawnPipe, { ok: true });
+  assert.deepEqual(probes.githubApi, { ok: true, profiles: { default: { ok: true } } });
   assert.ok(Buffer.byteLength(JSON.stringify(result)) < 768);
   assert.equal(calls.some(({ binary }) => binary === 'node'), false);
   for (const { args, options } of calls) {
-    assert.equal(options.timeout, args[0] === 'auth' ? 3000 : 800);
+    assert.equal(options.timeout, { auth: 3000, api: 2500, '-e': 1000 }[args[0]] || 800);
     assert.equal(options.windowsHide, true);
-    assert.equal(options.env.GIT_TERMINAL_PROMPT, '0');
-    assert.equal(options.env.GH_PROMPT_DISABLED, '1');
+    if (!['api', '-e'].includes(args[0])) assert.equal(options.env.GIT_TERMINAL_PROMPT, '0');
+    if (args[0] !== '-e') assert.equal(options.env.GH_PROMPT_DISABLED, '1');
     assert.deepEqual(options.stdio, ['ignore', 'pipe', 'pipe']);
     assert.equal(options.shell, undefined);
   }
@@ -122,6 +129,7 @@ test('stale Windows PATH finds gh and Python without changing inherited PATH or 
     },
     execFileSyncImpl(binary, args, options) {
       calls.push(binary);
+      if (args[0] === '-e') return 'ok';
       assert.equal(options.env.Path, env.Path);
       if (binary === nativePy) return 'Windows Store alias';
       if (binary === py) return 'Python 3.12.8';
@@ -154,8 +162,10 @@ test('toolchains distinguishes missing gh, unauthenticated gh, timeouts and sani
       throw Object.assign(new Error('secret timeout'), { code: 'ETIMEDOUT', stdout: 'secret', stderr: 'secret' });
     },
   });
-  assert.deepEqual(result, { node: process.versions.node.split('.').slice(0, 2).join('.'), git: null, python: null, gh: null,
+  const { probes, ...versions } = result;
+  assert.deepEqual(versions, { node: process.versions.node.split('.').slice(0, 2).join('.'), git: null, python: null, gh: null,
     ghPrOwners: [], dotnet: null, playwright: false });
+  assert.deepEqual(probes.spawnPipe, { ok: false, reason: 'spawn_etimedout' });
   assert.ok(!JSON.stringify(result).includes('secret'));
   const { exec } = fakeExec({ python: 'Python 999.999.999', login: 'a'.repeat(39), az: '999.999.999' });
   const compact = probeHostToolchains({ execFileSyncImpl: exec });
@@ -226,15 +236,24 @@ test('dotnet selects the newest installed SDK, falls back to version and rejects
   }
 });
 
-test('Playwright detects an existing local or npx cache package without executing or installing anything', (t) => {
+test('Playwright requires an executable matching the installed Chromium revision', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-playwright-probe-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const packageDir = path.join(root, 'node_modules', '@playwright', 'test');
+  const packageDir = path.join(root, 'node_modules', 'playwright-core');
   fs.mkdirSync(packageDir, { recursive: true });
-  fs.writeFileSync(path.join(packageDir, 'package.json'), JSON.stringify({ name: '@playwright/test', version: '1.57.0' }));
+  fs.writeFileSync(path.join(packageDir, 'package.json'), JSON.stringify({ name: 'playwright-core', version: '1.57.0' }));
+  fs.writeFileSync(path.join(packageDir, 'browsers.json'), JSON.stringify({ browsers: [{ name: 'chromium-headless-shell', revision: '1234' }] }));
   const { exec, calls } = fakeExec();
-  const options = { cacheTtlMs: 0, execFileSyncImpl: exec, playwrightSearchRoots: [path.join(root, 'node_modules')] };
+  const options = { cacheTtlMs: 0, execFileSyncImpl: exec, platform: 'linux',
+    env: { PLAYWRIGHT_BROWSERS_PATH: '0' }, playwrightSearchRoots: [path.join(root, 'node_modules')] };
+  const missing = probeHostToolchains(options);
+  assert.equal(missing.playwright, false);
+  assert.deepEqual(missing.probes.playwrightBrowser, { ok: false, reason: 'browser_binary_missing' });
+  const binary = path.join(packageDir, '.local-browsers', 'chromium_headless_shell-1234', 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+  fs.mkdirSync(path.dirname(binary), { recursive: true });
+  fs.writeFileSync(binary, '', { mode: 0o755 });
   assert.equal(probeHostToolchains(options).playwright, '1.57');
+  assert.deepEqual(probeHostToolchains(options).probes.playwrightBrowser, { ok: true });
   fs.writeFileSync(path.join(packageDir, 'package.json'), '{broken');
   assert.equal(probeHostToolchains(options).playwright, false);
   assert.ok(!calls.some(({ binary }) => /npx|npm|playwright/.test(binary)));
@@ -265,6 +284,7 @@ test('isolated GitHub profiles contribute authenticated owners even if the defau
     homeDir, env: { GH_TOKEN: 'fixture', GITHUB_TOKEN: 'fixture' },
     cacheTtlMs: 0, playwrightSearchRoots: [],
     execFileSyncImpl(binary, args, options) {
+      if (args[0] === 'api') assert.equal(options.env.GH_CONFIG_DIR, configDir);
       if (binary !== 'gh' || args[0] !== 'auth') return exec(binary, args, options);
       if (options.env.GH_CONFIG_DIR !== configDir) return '';
       assert.equal(options.env.GH_TOKEN, undefined);
@@ -275,6 +295,68 @@ test('isolated GitHub profiles contribute authenticated owners even if the defau
   assert.equal(result.gh, 'auth:example-owner');
   assert.deepEqual(result.ghPrOwners, ['example-owner']);
   assert.deepEqual(result.ghActiveProfiles, { default: null, 'example-owner': 'example-owner' });
+  assert.deepEqual(result.probes.githubApi, { ok: true, profiles: { 'example-owner': { ok: true } } });
+});
+
+test('GitHub API failures are classified without copying credential-bearing diagnostics', () => {
+  const env = { GH_TOKEN: 'fixture', GITHUB_TOKEN: 'fixture', GH_ENTERPRISE_TOKEN: 'fixture',
+    GITHUB_ENTERPRISE_TOKEN: 'fixture', GH_DEBUG: 'api' };
+  for (const [error, expected] of [
+    [null, { ok: true }],
+    [{ code: 'EPERM' }, { ok: false, reason: 'github_eperm' }],
+    [{ stderr: 'dial tcp: lookup api.github.com: no such host' }, { ok: false, reason: 'github_dns_failed' }],
+    [{ stderr: 'dial tcp: connect: connection refused' }, { ok: false, reason: 'github_connection_refused' }],
+    [{ stderr: 'tls: failed to verify certificate' }, { ok: false, reason: 'github_tls_failed' }],
+    [{ stdout: 'HTTP/2.0 401 Unauthorized' }, { ok: false, reason: 'github_unauthorized' }],
+    [{ stdout: 'HTTP/2.0 403 Forbidden' }, { ok: false, reason: 'github_forbidden' }],
+    [{ stdout: 'HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\n' }, { ok: true, reason: 'rate_limited' }],
+    [{ stdout: 'HTTP/2.0 429 Too Many Requests' }, { ok: true, reason: 'rate_limited' }],
+  ]) {
+    const calls = [];
+    const result = probeGitHubApi({ ghBinary: 'gh', configDir: 'managed', env, execFileSyncImpl(binary, args, options) {
+      calls.push({ binary, args, options });
+      if (!error) return 'HTTP/2.0 200 OK\r\nAuthorization: should-not-leak\r\n';
+      throw Object.assign(new Error('should-not-leak'), { ...error, stderr: `${error.stderr || ''}\nshould-not-leak` });
+    } });
+    assert.deepEqual(result, expected);
+    assert.match(calls[0].args.join(' '), /github\.com.*\/rate_limit$/);
+    assert.ok(calls[0].options.timeout <= 2500);
+    assert.equal(calls[0].options.env.GH_CONFIG_DIR, 'managed');
+    for (const key of Object.keys(env)) assert.equal(calls[0].options.env[key], undefined);
+  }
+  assert.equal(env.GH_TOKEN, 'fixture');
+});
+
+test('write preflight is local, checks the bound profile without creating it, and fails immediately on EPERM', async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wah-preflight-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const denied = () => { throw Object.assign(new Error('private path'), { code: 'EPERM' }); };
+  assert.deepEqual(probeSpawnPipe({ execFileSyncImpl: denied }), { ok: false, reason: 'spawn_eperm' });
+  const input = { executionMode: 'autopilot', taskType: 'implementation', workspaceDir: root,
+    githubTaskContext: { profileId: 'release', repo: 'example-owner/project' }, githubProfileOptions: { homeDir: root } };
+  assert.deepEqual(await runTurnPreflight(input, { execFileSyncImpl: denied }), { ok: false, reason: 'spawn_eperm' });
+  const commands = [];
+  const execFileSyncImpl = (_command, args) => {
+    commands.push(args[0]);
+    return args[0] === '-e' ? 'ok' : 'git version 2.47.0';
+  };
+  assert.deepEqual(await runTurnPreflight(input, { execFileSyncImpl }), { ok: false, reason: 'github_profile_unavailable' });
+  assert.equal(fs.existsSync(path.join(root, '.web-agent-hub')), false);
+  fs.mkdirSync(path.join(root, '.web-agent-hub', 'gh-profiles', 'release'), { recursive: true });
+  assert.deepEqual(await runTurnPreflight(input, { execFileSyncImpl }), { ok: false, reason: 'gh_unavailable' });
+  assert.deepEqual(commands, ['-e', '--version', '-e', '--version', '--version']);
+  assert.deepEqual(await runTurnPreflight({ ...input, workspaceDir: path.join(root, 'missing') }, { execFileSyncImpl }),
+    { ok: false, reason: 'workspace_missing' });
+});
+
+test('real pipe and Git checks complete within the write turn budget without a GitHub binding', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-live-preflight-'));
+  t.after(() => fs.rmdirSync(root));
+  const started = performance.now();
+  const result = await runTurnPreflight({ executionMode: 'autopilot', taskType: 'refactor',
+    workspaceDir: root, repo: 'octocat/example', githubProfileOptions: { homeDir: root, env: {} } });
+  assert.deepEqual(result, { ok: true, githubTaskContext: null });
+  assert.ok(performance.now() - started < 2000);
 });
 
 test('a full account display still probes isolated profiles for workspace readiness', (t) => {

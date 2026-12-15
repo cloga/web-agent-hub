@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { findWindowsPythonExecutables, resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
 import { githubChildEnvironment, hasGitHubProfileConfig, listGitHubProfileIds, resolveGitHubProfile } from './githubAuth.mjs';
+import { probeGitHubApi, probePlaywrightBrowser, probeSpawnPipe } from './hostPreflight.mjs';
 
 const CACHE_TTL_MS = 600000;
 let probeCache = new WeakMap();
@@ -13,24 +14,28 @@ let backgroundCache = null;
 let backgroundCheckedAt = 0;
 let pendingWorker = null;
 
-function probePlaywright(roots) {
+function probePlaywright(roots, options) {
+  let browser = probePlaywrightBrowser(null);
   for (const root of roots) {
     for (const name of ['playwright', '@playwright/test', 'playwright-core']) {
       try {
-        const manifest = JSON.parse(fs.readFileSync(path.join(root, name, 'package.json'), 'utf8'));
+        const manifestPath = path.join(root, name, 'package.json');
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
         if (manifest.name === name && /^\d+\.\d+\.\d+/.test(manifest.version || '')) {
-          return manifest.version.split('.').slice(0, 2).join('.');
+          browser = probePlaywrightBrowser(manifestPath, options);
+          if (browser.ok) return { version: manifest.version.split('.').slice(0, 2).join('.'), browser };
         }
       } catch (error) {
         if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code) && !(error instanceof SyntaxError)) throw error;
       }
     }
   }
-  return false;
+  return { version: false, browser };
 }
 
 function playwrightRoots() {
-  const roots = [path.join(process.cwd(), 'node_modules'), path.join(os.homedir(), 'node_modules')];
+  const roots = [path.join(process.cwd(), 'node_modules'), path.join(process.cwd(), 'scripts', 'ux-probe', 'node_modules'),
+    path.join(os.homedir(), 'node_modules')];
   for (const name of ['playwright', '@playwright/test', 'playwright-core']) {
     try {
       const manifest = createRequire(import.meta.url).resolve(`${name}/package.json`);
@@ -99,6 +104,9 @@ export function probeHostToolchains({
   };
   const ghBinary = execFileSyncImpl === execFileSync || platform === 'win32' && fsImpl !== fs
     ? resolveGhExecutable({ env, platform, fsImpl }).command : 'gh';
+  const checkedAt = new Date().toISOString();
+  const spawnPipe = probeSpawnPipe({ execFileSyncImpl });
+  const { version: playwright, browser: playwrightBrowser } = probePlaywright(playwrightSearchRoots || playwrightRoots(), { env, platform, homeDir });
   let git = null;
   try {
     git = version(run(resolveGitExecutable(), ['--version']), /^git version (\d{1,3})\.(\d{1,3})(?:\.|\s|$)/);
@@ -112,8 +120,9 @@ export function probeHostToolchains({
     gh: null,
     ghPrOwners: [],
     dotnet: null,
-    playwright: probePlaywright(playwrightSearchRoots || playwrightRoots()),
+    playwright,
   };
+  let githubApi = { ok: false, reason: 'gh_unavailable' };
   const pythonCandidates = platform === 'win32' && (execFileSyncImpl === execFileSync || fsImpl !== fs)
     ? findWindowsPythonExecutables({ env, fsImpl }) : ['python', 'python3', 'py'];
   for (const binary of pythonCandidates) {
@@ -142,7 +151,12 @@ export function probeHostToolchains({
       '--jq', '.hosts["github.com"][] | select(.state == "success") | .login',
     ];
     const activeProfiles = new Map([['default', isLogin(login) ? login : null]]);
+    const apiProfiles = new Map();
+    const checkApi = (id, configDir) => {
+      apiProfiles.set(id, probeGitHubApi({ ghBinary, env, configDir, execFileSyncImpl }));
+    };
     if (isLogin(login)) addOwners(login);
+    if (isLogin(login)) checkApi('default');
     addOwners(run(ghBinary, accountsArgs, authTimeout));
     for (const profileId of listGitHubProfileIds({ homeDir })) {
       let configDir;
@@ -162,12 +176,17 @@ export function probeHostToolchains({
       ], authTimeout, profileEnv);
       const active = accounts?.split(/\r?\n/).find((line) => line.startsWith('active:'))?.slice(7);
       activeProfiles.set(profileId, isLogin(active) ? active : null);
+      if (isLogin(active)) checkApi(profileId, configDir);
       addOwners(accounts?.replace(/^active:/gm, ''));
     }
     result.ghPrOwners = [...owners.values()];
     result.ghActiveProfiles = Object.fromEntries(activeProfiles);
     const authenticatedLogin = result.ghPrOwners[0];
     result.gh = authenticatedLogin ? `auth:${authenticatedLogin}` : 'unauth';
+    const apiChecks = [...apiProfiles.values()];
+    const apiHealth = apiChecks.find((check) => check.ok && !check.reason)
+      || apiChecks.find((check) => check.ok) || apiChecks[0] || { ok: false, reason: 'github_auth_required' };
+    githubApi = { ...apiHealth, ...(apiProfiles.size ? { profiles: Object.fromEntries(apiProfiles) } : {}) };
   }
   const sdks = (run('dotnet', ['--list-sdks']) || '').split(/\r?\n/)
     .map((line) => version(line, /^(\d{1,3})\.(\d{1,3})\.\d+(?:[-\s]|$)/))
@@ -176,34 +195,58 @@ export function probeHostToolchains({
   result.dotnet = sdks[0] || version(run('dotnet', ['--version']), /^(\d{1,3})\.(\d{1,3})\.\d+(?:[-\s]|$)/);
   const az = version(run('az', ['version', '--query', '"azure-cli"', '--output', 'tsv']), /^(\d{1,3})\.(\d{1,3})(?:\.|\s|$)/);
   if (az) result.az = az;
+  result.probes = { checkedAt, spawnPipe, playwrightBrowser, githubApi };
   const value = Object.freeze(result);
   if (cacheTtlMs > 0) probeCache.set(execFileSyncImpl, { checkedAt: Date.now(), value });
   return value;
 }
 
 // Keep synchronous process startup and slow/missing tools off the heartbeat event loop.
-export function getCachedHostToolchains(logger = console) {
-  if (!pendingWorker && Date.now() - backgroundCheckedAt >= CACHE_TTL_MS) {
+export function getCachedHostToolchains(logger = console, { refreshGitHub = false, onReady, WorkerImpl = Worker } = {}) {
+  if (refreshGitHub || (!pendingWorker && Date.now() - backgroundCheckedAt >= CACHE_TTL_MS)) {
     backgroundCheckedAt = Date.now();
-    backgroundCache = null;
+    let refreshFallback;
+    if (refreshGitHub) {
+      const oldWorker = pendingWorker;
+      pendingWorker = null;
+      if (oldWorker) void oldWorker.terminate();
+      const { gh, ghPrOwners, ghActiveProfiles, githubCheckedAt, probes, ...tools } = backgroundCache || {};
+      refreshFallback = { ...tools, githubCheckedAt: 0, probes: { ...probes,
+        githubApi: { ok: false, reason: 'github_probe_pending' } } };
+      backgroundCache = refreshFallback;
+    } else {
+      backgroundCache = null;
+    }
+    const failRefresh = () => {
+      if (!refreshFallback || backgroundCache !== refreshFallback) return;
+      backgroundCache = { ...refreshFallback, probes: { ...refreshFallback.probes,
+        githubApi: { ok: false, reason: 'github_api_failed' } } };
+      onReady?.();
+    };
     let worker;
     try {
-      worker = new Worker(new URL('./toolchains.mjs', import.meta.url), {
+      worker = new WorkerImpl(new URL('./toolchains.mjs', import.meta.url), {
         workerData: { probeToolchains: true },
       });
     } catch {
       logger.warn('[web-agent-hub] toolchain probe worker could not start; readiness unavailable');
-      return null;
+      failRefresh();
+      return backgroundCache;
     }
     pendingWorker = worker;
-    worker.on('message', (value) => {
-      if (pendingWorker === worker) backgroundCache = Object.freeze(value);
+    worker.once('message', (value) => {
+      if (pendingWorker !== worker) return;
+      backgroundCache = Object.freeze(value);
+      onReady?.();
     });
-    worker.on('error', () => logger.warn('[web-agent-hub] toolchain probe worker failed; readiness unavailable'));
-    worker.on('exit', (code) => {
+    worker.once('error', () => {
+      if (pendingWorker === worker) logger.warn('[web-agent-hub] toolchain probe worker failed; readiness unavailable');
+    });
+    worker.once('exit', (code) => {
       if (pendingWorker !== worker) return;
       pendingWorker = null;
       if (code !== 0) logger.warn('[web-agent-hub] toolchain probe worker exited without readiness');
+      failRefresh();
     });
     worker.unref();
   }

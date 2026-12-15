@@ -90,7 +90,8 @@ test('DSH adapter: generic tool_activity fails closed and authoritative failure 
     hostId: 'dsh-host',
     hostToken: 'tok',
     adapterType: 'dsh',
-    workspacesBaseRoot: root,
+    workspacesMap: { owner: root },
+    runTurnPreflightImpl: async () => ({ ok: true, githubTaskContext: null }),
     runner: {
       runTurn: async ({ onDeliveryLifecycle }) => {
         onDeliveryLifecycle({

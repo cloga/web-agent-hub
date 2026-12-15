@@ -7,7 +7,8 @@ import { DeltaBatcher } from './deltaBatcher.mjs';
 import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
 import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
-import { clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
+import { applyGitHubHttpsReadiness, clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
+import { hasGitWorkspace, needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from './hostPreflight.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -87,7 +88,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.92',
+    version = '0.2.93',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -137,6 +138,7 @@ export class WebAgentHubBridge {
     githubAuthOptions = {},
     githubBindings = {},
     inspectGitWorkspaceImpl = inspectGitWorkspace,
+    runTurnPreflightImpl = runTurnPreflight,
   }) {
     this.hubUrl = String(hubUrl || '').replace(/\/+$/, '');
     this.hostId = String(hostId || 'home-pc');
@@ -275,17 +277,15 @@ export class WebAgentHubBridge {
     this.githubPromptOptions = githubAuthOptions;
     this.githubBindings = githubBindings;
     this.inspectGitWorkspace = inspectGitWorkspaceImpl;
+    this.runTurnPreflight = runTurnPreflightImpl;
     this._githubStatusNotifications = new Map();
     this.githubAuth = githubAuthController || createGitHubAuthController({
       logger: this.logger,
       ...githubAuthOptions,
       onProfileChanged: () => {
         this._invalidateGitWorkspaceReadiness();
-        setImmediate(() => {
-          if (this.stopped) return;
-          if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
-          else this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
-        }).unref?.();
+        this.getToolchains?.(this.logger, { refreshGitHub: true, onReady: () => this._queueGitHubHeartbeat() });
+        this._queueGitHubHeartbeat();
       },
       emit: async ({ operationId, ...status }) => {
         const url = `${this.hubUrl}/api/github-auth/hosts/${encodeURIComponent(this.hostId)}/operations/${encodeURIComponent(operationId)}/update`;
@@ -329,6 +329,16 @@ export class WebAgentHubBridge {
   _invalidateGitWorkspaceReadiness() {
     clearGitInspectCache();
     if (this._lastWorkspaceTree) this._lastWorkspaceTree = this._lastWorkspaceTree.map(({ git, ...ws }) => ws);
+  }
+
+  _queueGitHubHeartbeat() {
+    if (this.stopped) return;
+    if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
+    else setImmediate(() => {
+      if (this.stopped) return;
+      if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
+      else this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
+    }).unref?.();
   }
 
   async sendHeartbeat() {
@@ -421,7 +431,7 @@ export class WebAgentHubBridge {
       let ghActiveProfiles;
       if (this.getToolchains) {
         if (readiness || githubAuth.cliAvailable) {
-          const { ghPrOwners, ghActiveProfiles: profiles, githubCheckedAt, ...toolchains } = readiness || {};
+          const { ghPrOwners, ghActiveProfiles: profiles, githubCheckedAt, probes, ...toolchains } = readiness || {};
           ghActiveProfiles = profiles;
           let owners = ghPrOwners;
           if ((!readiness || githubCheckedAt < Date.parse(githubAuth.checkedAt)) && githubAuth.cliAvailable) {
@@ -437,10 +447,10 @@ export class WebAgentHubBridge {
             owners = [...logins.values()].slice(0, 8);
             toolchains.gh = owners.length ? `auth:${owners[0]}` : 'unauth';
           }
-          controlPlane = { ...controlPlane, toolchains,
+          controlPlane = { ...controlPlane, toolchains, ...(probes ? { probes } : {}),
             ...(Array.isArray(owners) ? {
               ghPrOwners: owners,
-              canCreatePr: owners.length > 0,
+              canCreatePr: owners.length > 0 && probes?.spawnPipe?.ok !== false && probes?.githubApi?.ok !== false,
             } : {}),
           };
         } else {
@@ -545,13 +555,19 @@ export class WebAgentHubBridge {
           if (!ws.git) return ws;
           const git = { ...ws.git };
           const owner = /^([^/]+)\/[^/]+$/.exec(String(git.repo || ''))?.[1].toLowerCase();
-          if (owner && git.remoteHost === 'github.com' && ghActiveProfiles) {
-            const profileId = resolveGitHubProfileForRepo(git.repo, this.githubBindings, this.githubPromptOptions) || 'default';
+          const profileId = owner && git.remoteHost === 'github.com'
+            ? resolveGitHubProfileForRepo(git.repo, this.githubBindings, this.githubPromptOptions) || 'default' : '';
+          if (profileId && profileId !== 'default') git.githubProfileId = profileId;
+          if (profileId && ghActiveProfiles) {
             git.githubProfileReady = Object.hasOwn(ghActiveProfiles, profileId)
               && ghActiveProfiles[profileId]?.toLowerCase() === owner;
           }
           git.canCreatePr = Boolean(owner) && git.remoteHost === 'github.com' && git.githubProfileReady !== false
-            && controlPlane?.ghPrOwners?.some((login) => login.toLowerCase() === owner) === true;
+            && controlPlane?.canCreatePr === true && controlPlane.probes?.githubApi?.profiles?.[profileId]?.ok !== false
+            && (Boolean(profileId && profileId !== 'default' && git.githubProfileReady)
+              || controlPlane.ghPrOwners?.some((login) => login.toLowerCase() === owner) === true);
+          applyGitHubHttpsReadiness(git, { profileId, probes: controlPlane?.probes,
+            profileReady: git.githubProfileId ? git.githubProfileReady : undefined });
           if (git.pushTransport === 'ssh') {
             if (git.sshIdentityVerified !== true || treeResult === TIMEOUT) {
               git.sshIdentityVerified = false;
@@ -1782,25 +1798,21 @@ export class WebAgentHubBridge {
     return count;
   }
 
-  async _githubContextForTurn(payload, workspaceDir, sessionId, turnId) {
-    let repo = payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '';
+  async _githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext) {
+    if (preflightContext === null) return null;
+    let repo = preflightContext?.repo || payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '';
     if (!repo && workspaceDir) {
-      if (this.inspectGitWorkspace === inspectGitWorkspace) {
-        let directory = path.resolve(workspaceDir);
-        while (!fs.existsSync(path.join(directory, '.git'))) {
-          const parent = path.dirname(directory);
-          if (parent === directory) return null;
-          directory = parent;
-        }
-      }
+      if (this.inspectGitWorkspace === inspectGitWorkspace && !hasGitWorkspace(workspaceDir)) return null;
       const workspace = await this.inspectGitWorkspace(workspaceDir);
       if (workspace?.remoteHost && workspace.remoteHost !== 'github.com') return null;
       repo = workspace?.repo || '';
     }
-    const profileId = resolveGitHubProfileForRepo(repo, payload.githubBindings ?? this.githubBindings, this.githubPromptOptions);
+    const profileId = preflightContext?.profileId
+      || resolveGitHubProfileForRepo(repo, payload.githubBindings ?? this.githubBindings, this.githubPromptOptions);
     if (!profileId) return null;
     repo = normalizeGitRepoInput(repo).repo;
-    const { configDir } = resolveGitHubProfile(profileId, { ...this.githubPromptOptions, create: profileId !== 'default' });
+    const configDir = preflightContext?.configDir
+      || resolveGitHubProfile(profileId, { ...this.githubPromptOptions, create: profileId !== 'default' }).configDir;
     const cached = this.githubAuth.getCached().profiles.find((item) => item.profileId === profileId);
     const expectedLogin = cached?.login || '';
     if (typeof sessionId === 'string' && sessionId && sessionId.length <= 256) {
@@ -4672,26 +4684,52 @@ export class WebAgentHubBridge {
     const participantId = payload.participantId ? String(payload.participantId).trim().slice(0, 80) : '';
     const runnerSessionId = resolveTurnQueueKey(sessionId, participantId);
     const member = payload.member || { memberId: 'family', role: 'family', workspaceKey: 'family' };
+    const rawExecMode = String(payload.executionMode || (payload.autoApprove ? 'autopilot' : 'hitl')).toLowerCase();
+    const baseExecMode = ['autopilot', 'hitl', 'readonly', 'no_tools'].includes(rawExecMode) ? rawExecMode : 'hitl';
+    const isSuperMasterTurn = Boolean(payload.isSuperMaster);
+    const localEditPolicy = isSuperMasterTurn ? String(payload.localEditPolicy || '').trim().toLowerCase() : '';
+    // Peer messages can never authorize autopilot. Restricted Super Master turns stay read-only.
+    const executionMode = payload.isPeerMessage ? (baseExecMode === 'readonly' ? 'readonly' : 'hitl')
+      : isSuperMasterTurn && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
+    const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
+    const requiresPreflight = needsTurnPreflight(preflightInput);
+    const reportPreflightFailure = async (reason) => {
+      const code = 'INFRA_PREFLIGHT_FAILED';
+      const message = `[WORK_ORDER_BLOCKED] [${code}] ${reason}: host preflight failed before starting the runner.`;
+      const turnTelemetry = interactiveTelemetry(Date.now() - activeState.startedAt);
+      const failure = { failurePhase: 'pre_start', zeroSideEffect: true, ...(turnTelemetry ? { turnTelemetry } : {}) };
+      this.publishToSession(sessionId, 'turn.error', turnId, {
+        message, code, reason, ...failure, ...(participantId ? { participantId } : {}),
+      });
+      if (payload.reportFailureToHub) {
+        await this._reportTurnFailure(sessionId, turnId, message, payload.model || '', participantId, {
+          ...failure, deliveryBinding,
+        });
+      }
+    };
     let workspaceDir;
     try {
       if (payload.workspacePath && typeof payload.workspacePath === 'string') {
         const allowedPaths = [];
-        try {
-          allowedPaths.push(resolveMemberWorkspace(member.workspaceKey || member.memberId, this.workspacesMap, this.workspacesBaseRoot));
-        } catch {}
-        if (this.getWorkspaceTree) {
+        if (member.role !== 'owner') {
           try {
-            const tree = await Promise.resolve(this.getWorkspaceTree());
-            for (const ws of (Array.isArray(tree) ? tree : [])) {
-              if (ws && typeof ws.path === 'string' && ws.path.trim()) allowedPaths.push(ws.path);
-            }
+            allowedPaths.push(resolveMemberWorkspace(member.workspaceKey || member.memberId, this.workspacesMap, this.workspacesBaseRoot));
           } catch {}
+          if (this.getWorkspaceTree) {
+            try {
+              const tree = await Promise.resolve(this.getWorkspaceTree());
+              for (const ws of (Array.isArray(tree) ? tree : [])) {
+                if (ws && typeof ws.path === 'string' && ws.path.trim()) allowedPaths.push(ws.path);
+              }
+            } catch {}
+          }
         }
         workspaceDir = validateRequestedWorkspacePath(payload.workspacePath, {
           role: member && member.role ? member.role : 'family',
           allowedWorkspacePaths: allowedPaths,
         });
       } else if (payload.requireWorkspacePath) {
+        if (requiresPreflight) return reportPreflightFailure('workspace_missing');
         throw new Error('项目讨论室未匹配到本地仓库工作区，已拦截静默降级，请先在群设置中确认初始化。');
       } else {
         workspaceDir = ensureWorkspaceDir(
@@ -4699,6 +4737,8 @@ export class WebAgentHubBridge {
         );
       }
     } catch (err) {
+      const reason = workspacePreflightReason(err);
+      if (requiresPreflight && reason) return reportPreflightFailure(reason);
       const msg = err && err.message ? err.message : '工作目录校验失败';
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
@@ -4711,6 +4751,20 @@ export class WebAgentHubBridge {
         });
       }
       return;
+    }
+
+    let preflightContext;
+    if (requiresPreflight) {
+      const result = await this.runTurnPreflight({
+        ...preflightInput, workspaceDir,
+        githubTaskContext: payload.githubContext || null,
+        repo: payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '',
+        githubBindings: payload.githubBindings ?? this.githubBindings,
+        githubProfileOptions: { homeDir: this.githubPromptOptions.homeDir, env: this.githubPromptOptions.env },
+      });
+      if (!result.ok) return reportPreflightFailure(result.reason);
+      if (abortController.signal.aborted) return;
+      preflightContext = result.githubTaskContext;
     }
 
     let textEpoch = 0;
@@ -4794,23 +4848,10 @@ export class WebAgentHubBridge {
         if (this.adapterType === 'dsh') dshSessionId = boundDshId;
         this.onSessionBound(boundDshId, String(sessionId));
       }
-      const rawExecMode = String(payload.executionMode || (payload.autoApprove ? 'autopilot' : 'hitl')).toLowerCase();
-      const baseExecMode = ['autopilot', 'hitl', 'readonly'].includes(rawExecMode) ? rawExecMode : 'hitl';
-      const isSuperMasterTurn = Boolean(payload.isSuperMaster);
-      const localEditPolicy = isSuperMasterTurn
-        ? String(payload.localEditPolicy || '').trim().toLowerCase()
-        : '';
       const rawReasoningEffort = String(payload.reasoningEffort || '').trim().toLowerCase();
       const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : '';
-      // Peer messages are never human-authorized autopilot commands; enforce hitl/readonly approval gate.
-      // Super Master orchestrate_only/readonly turns are hard-gated to readonly execution mode.
-      const executionMode = payload.isPeerMessage
-        ? (baseExecMode === 'readonly' ? 'readonly' : 'hitl')
-        : (isSuperMasterTurn && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy)
-          ? 'readonly'
-          : baseExecMode);
       const beforeDeliverables = snapshotWorkspaceDeliverables(workspaceDir);
       const superMasterSystemPrompt = (isSuperMasterTurn && payload.superMasterSystemPrompt)
         ? String(payload.superMasterSystemPrompt).trim()
@@ -4869,7 +4910,7 @@ export class WebAgentHubBridge {
             onTool: emitTool,
           })
           : []);
-      const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId);
+      const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;

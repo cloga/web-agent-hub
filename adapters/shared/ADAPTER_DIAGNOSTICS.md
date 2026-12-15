@@ -46,6 +46,17 @@ authentication budget (configurable up to 8,000 ms), and a ten-minute memory cac
 heartbeat may omit readiness until the worker finishes. Missing or older-host
 telemetry is unknown, not proof that tools are available.
 
+`controlPlane.probes` reports when the worker last checked child-process pipes,
+an executable Chromium or Chromium headless shell matching the local Playwright
+package, and GitHub API connectivity. The worker does not launch a browser or
+push anything. GitHub is checked with a read-only, 2.5-second `/rate_limit`
+request per active account, scoped to that account's CLI profile. Rate limiting
+means the API is reachable, not that the credentials are broken. An API success
+does not guarantee write access to a particular repository.
+After a profile login, logout, account change, or explicit refresh, a new
+background probe replaces the cached API result. GitHub readiness remains blocked
+while that probe is pending, and its result triggers a fresh heartbeat.
+
 Only major/minor versions and GitHub login state are published: `node`, `git`,
 `python`, `gh`, and optional `az`. Missing tools are `null`; installed GitHub CLI
 without a verified github.com login in the default or isolated profiles is
@@ -64,9 +75,21 @@ allowlist. Under the 25,000-byte directory limit, toolchain summaries are droppe
 before work or reference history, with `toolchainsTruncated=true` when the marker
 itself fits. Missing summaries must always be treated as unknown readiness.
 
-HTTPS GitHub repositories without verified `gh` authentication report a push
-warning, not a block: credential helpers may still support Git pushes. SSH
-readiness remains independent of `gh`. Neither probe proves push authorization.
+An authenticated matching managed profile clears the legacy global `gh` login
+warning for a direct HTTPS GitHub workspace. A failed pipe or GitHub probe, or an
+unauthenticated bound profile, leaves it ineligible. Unbound workspaces use the
+default profile's probe; another profile's success does not override its failure.
+SSH push authentication is independent of `gh`.
+
+The bridge initializes the default member workspace on first use. An explicit
+project workspace must already exist; the bridge never creates it or silently
+falls back to the default. Before a write turn starts its runner, the bridge
+checks workspace readability, child-process pipes, and `git --version` within a
+1.75-second budget. For a bound GitHub delivery it also checks the profile
+directory and `gh --version` locally, without checking the network or creating
+profile files. Failures are reported
+as `[INFRA_PREFLIGHT_FAILED]` with a reason code and no runner call. Read-only,
+research, review, no-tools and Super Master Ask turns are exempt.
 The DSH build copies all shared modules into `lib/`, including the worker entry;
 the Copilot release explicitly includes it. Both adapters require the coordinated
 version update; no shell minimum is raised and no live host is modified here.

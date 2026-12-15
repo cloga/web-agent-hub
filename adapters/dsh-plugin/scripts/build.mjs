@@ -6,7 +6,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sharedDir = path.resolve(root, '..', 'shared');
 const srcDir = path.join(root, 'src');
 const libDir = path.join(root, 'lib');
-const requiredSharedFiles = ['azureAuth.mjs', 'azureProcess.mjs', 'githubAuth.mjs', 'toolchains.mjs'];
+const requiredSharedFiles = ['azureAuth.mjs', 'azureProcess.mjs', 'githubAuth.mjs', 'hostPreflight.mjs', 'toolchains.mjs'];
 
 for (const file of requiredSharedFiles) {
   if (!fs.statSync(path.join(sharedDir, file)).isFile()) throw new Error(`Missing shared runtime: ${file}`);

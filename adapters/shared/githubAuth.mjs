@@ -303,16 +303,31 @@ export function createGitHubAuthController(options = {}) {
   const cache = {}, active = new Map(), seen = new Set(), cancellations = new Map(), processes = new Set(), unsafeDirs = new Set();
   const localClientId = (options.env || process.env).HUB_GITHUB_OAUTH_CLIENT_ID;
   const deviceLoginConfigured = isGitHubDeviceLoginConfigured(localClientId);
-  let disposed = false, scheduled = false;
+  let disposed = false, scheduled = false, observedSnapshot;
   const launch = (args, settings) => {
     const proc = (options.launch || launchGitHubProcess)(args, settings);
     processes.add(proc);
     proc.completion.then(() => processes.delete(proc), () => processes.delete(proc));
     return proc;
   };
-  const probe = (settings = {}) => probeGitHubAuth({ ...options, ...settings, cache: settings.cache || cache,
-    shouldCancel: () => disposed || settings.operation?.cancelled,
-    launch, onProcess: (proc) => settings.operation?.processes.add(proc) });
+  const probe = async (settings = {}) => {
+    const snapshot = await probeGitHubAuth({ ...options, ...settings, cache: settings.cache || cache,
+      shouldCancel: () => disposed || settings.operation?.cancelled,
+      launch, onProcess: (proc) => settings.operation?.processes.add(proc) });
+    if (!settings.operation && !disposed && snapshot !== observedSnapshot) {
+      const previous = observedSnapshot;
+      observedSnapshot = snapshot;
+      const oldProfiles = new Map(previous?.profiles.map((profile) => [profile.profileId, profile]));
+      if (previous && (previous.cliAvailable !== snapshot.cliAvailable
+        || snapshot.profiles.some(({ profileId, status, login }) => {
+          const old = oldProfiles.get(profileId);
+          return old ? old.status !== status || old.login !== login : status === 'authenticated';
+        })
+        || previous.profiles.some(({ profileId, status }) => status === 'authenticated'
+          && !snapshot.profiles.some((profile) => profile.profileId === profileId)))) options.onProfileChanged?.();
+    }
+    return snapshot;
+  };
   const report = async (operation, status, extra = {}) => {
     try { await options.emit?.({ operationId: operation.operationId, status, ...extra }); }
     catch (error) {
@@ -376,7 +391,8 @@ export function createGitHubAuthController(options = {}) {
       const profiles = [...(previous?.profiles || []).filter((item) => item.profileId !== request.profileId), summary];
       cache.value = { ...snapshot, cliAvailable: previous?.cliAvailable || snapshot.cliAvailable, profiles };
       cache.at = previous ? Date.now() : 0;
-      if (action === 'login' || action === 'logout') options.onProfileChanged?.();
+      observedSnapshot = cache.value;
+      options.onProfileChanged?.();
       await report(operation, summary?.status === 'auth_required' && action !== 'login' ? 'succeeded'
         : !snapshot.cliAvailable ? 'cli_unavailable' : summary?.status === 'error' ? 'login_failed'
         : action === 'login' && summary?.status !== 'authenticated' ? 'auth_required' : 'succeeded', { profile: summary });
