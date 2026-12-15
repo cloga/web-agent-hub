@@ -303,11 +303,23 @@ test('direct-chat distinguishes matching clipped prompts from competing same-tex
   ctx.state = { messages: [] };
   assert.deepEqual(Array.from(merge(reconcile(history, true), hub, opts)), hub);
 
-  const hubPair = [prompt('one', 10, 'Continue'), final('one', 18)];
-  const skewed = [native(hubPair[0], 2), native(hubPair[1], 6), native(prompt('two', 0, 'Continue'), 13), native(final('two', 0), 15)];
-  ctx.state.messages = hubPair;
-  const ids = Array.from(merge(hubPair, reconcile(skewed, true), opts), (row) => row.messageId);
-  assert.ok(ids.includes(skewed[2].messageId) && ids.includes(skewed[3].messageId), 'an ambiguous echo cannot swallow a later turn');
+  for (const nativeFirst of [false, true]) {
+    const replay = (hubRows, nativeRows) => {
+      ctx.state = { messages: nativeFirst ? [] : hubRows };
+      const rows = reconcile(nativeRows, true);
+      return nativeFirst ? merge(rows, hubRows, opts) : merge(hubRows, rows, opts);
+    };
+    for (const [firstAt, nextAt] of [[2, 13], [2, 10], [6, 10]]) {
+      const hubPair = [prompt('one', 10, 'Continue'), final('one', 18)];
+      const skewed = [native(hubPair[0], firstAt), native(hubPair[1], firstAt + 3),
+        native(prompt('two', 0, 'Continue'), nextAt), native(final('two', 0), nextAt + 2)];
+      const ids = Array.from(replay(hubPair, skewed), (row) => row.messageId);
+      assert.ok(ids.includes(skewed[2].messageId) && ids.includes(skewed[3].messageId), 'an ambiguous echo cannot swallow a later turn');
+    }
+    const repeated = [prompt('one', 10, 'Continue'), final('one', 15), prompt('two', 26, 'Continue'), final('two', 35)];
+    const echoes = repeated.map((row, index) => native(row, [11, 14, 27, 34][index]));
+    assert.deepEqual(Array.from(replay(repeated, echoes)), repeated, 'confirmed earlier matches do not block later turns');
+  }
 });
 
 test('real browser: issue-117 native history is idempotent and user actions stay clean', async () => {

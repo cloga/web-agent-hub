@@ -16392,16 +16392,18 @@
         if (!eligible) continue;
         if (!sameText && previous._nativeHistory && userIndexes.some((index) => {
           const other = incoming[index];
-          return other !== hub && !other._nativeHistory && (!native.turnId || !other.turnId || native.turnId === other.turnId)
+          return index !== i && !matches.has(index) && !other._nativeHistory
+            && (!native.turnId || !other.turnId || native.turnId === other.turnId)
             && timing(other, native, hubRows).eligible && normalizeUserTextForMatch(other.content).startsWith(nativeContent);
         })) continue;
         // A nearby earlier same-text prompt may be the real echo from a skewed host.
         // Do not bind a later guess and mistake its assistant reply for this turn's.
-        if (nativeAt && hubAt && nativeAt !== hubAt && nativeRows.some((other) => {
+        if (nativeAt && hubAt && nativeRows.some((other, index) => {
           if (other === native || other.role !== 'user' || !other._nativeHistory
+            || (previous._nativeHistory ? !available.has(index) : matches.has(index))
             || (other.turnId && other.turnId !== hub.turnId)) return false;
           const otherAt = getMessageTimestampMs(other);
-          return otherAt && otherAt >= hubAt - 30000 && otherAt < hubAt - 5000
+          return otherAt && otherAt >= hubAt - 30000 && otherAt < nativeAt
             && normalizeUserTextForMatch(other.content) === nativeContent;
         })) continue;
         if (!sameText) prefixMatches++;
