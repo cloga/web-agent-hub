@@ -4,6 +4,7 @@ import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { evaluateCiBrowserScope, isPureAdaptersDiff } from '../ci-browser-scope.mjs';
 
 const read = (file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const workflow = read('.github/workflows/ci.yml');
@@ -55,7 +56,14 @@ test('npm and Chromium caches preserve pinned installs, skip redundant api ci, a
     assert.doesNotMatch(browser, /npm --prefix api ci/, name);
     assert.match(browser, /npm --prefix scripts\/ux-probe ci --no-audit --no-fund/, name);
     assert.ok(browser.includes([
-      '',
+      '        id: scope',
+      '        env:',
+      '          CI_EVENT_NAME: ${{ github.event_name }}',
+      '          CI_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}',
+      '        run: node scripts/ci-browser-scope.mjs',
+    ].join('\n')), name);
+    assert.ok(browser.includes([
+      "        if: steps.scope.outputs.run_browser == 'true'",
       '        id: playwright-cache',
       '        uses: actions/cache@v4',
       '        with:',
@@ -65,13 +73,13 @@ test('npm and Chromium caches preserve pinned installs, skip redundant api ci, a
     ].join('\n')), name);
     assert.doesNotMatch(browser, /^\s+restore-keys:/m, name);
     assert.ok(browser.includes([
-      "        if: steps.playwright-cache.outputs.cache-hit != 'true'",
+      "        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'",
       '        env:', browserPath, `        run: ${cli} install chromium --only-shell --with-deps`,
     ].join('\n')), name);
     // Cache-hit step must verify shared libraries via ldd and fail-closed to install-deps chromium.
     assert.ok(browser.includes([
       '      - name: Verify or install system dependencies for cached Chromium',
-      "        if: steps.playwright-cache.outputs.cache-hit == 'true'",
+      "        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit == 'true'",
       '        env:',
       browserPath,
       '        run: |',
@@ -82,9 +90,75 @@ test('npm and Chromium caches preserve pinned installs, skip redundant api ci, a
     assert.match(browser, /elif ! LDD_OUT="\$\(ldd "\$CHROME_BIN" 2>&1\)" \|\| \[ -z "\$LDD_OUT" \] \|\| \[\[ "\$LDD_OUT" == \*'not found'\* \]\]; then/, name);
     assert.match(browser, /node scripts\/ux-probe\/node_modules\/playwright\/cli\.js install-deps chromium/, name);
     assert.ok(browser.includes([
+      "        if: steps.scope.outputs.run_browser == 'true'",
       '        env:', browserPath, "          HUB_LOCAL_CI_NO_LOCK: '1'",
       `        run: node scripts/verify-ci-local.mjs --fast-stages=${stage}`,
     ].join('\n')), name);
+  }
+});
+
+test('ci-browser-scope skips Playwright only for pure adapters/** PRs and fails closed otherwise', () => {
+  const baseSha = 'a'.repeat(40);
+  const seenArgs = [];
+  const gitWith = (files, status = 0) => (_cmd, args) => {
+    seenArgs.push(args);
+    return { status, stdout: files.join('\0') };
+  };
+
+  assert.equal(isPureAdaptersDiff(['adapters/copilot-worker/src/runner.mjs', 'adapters/dsh-plugin/test/a.test.mjs']), true);
+  assert.equal(isPureAdaptersDiff(['adapters/copilot-worker/src/runner.mjs', 'api/src/functions/hosts.js']), false);
+  assert.equal(isPureAdaptersDiff([]), false);
+  assert.equal(isPureAdaptersDiff(['adapters/../web/app.js']), false);
+
+  const pure = evaluateCiBrowserScope({
+    eventName: 'pull_request',
+    baseSha,
+    git: gitWith(['adapters/copilot-worker/src/runner.mjs', 'adapters/shared/bridge.mjs']),
+  });
+  assert.equal(pure.runBrowser, false);
+  assert.equal(pure.reason, 'pure_adapters_pr');
+  assert.ok(seenArgs[0].includes('--no-renames'));
+  assert.ok(seenArgs[0].includes('--no-ext-diff'));
+  assert.ok(seenArgs[0].includes('--no-textconv'));
+  assert.ok(seenArgs[0].includes('--ignore-submodules=none'));
+
+  for (const [label, opts] of [
+    ['push to main always runs browser shards', { eventName: 'push', baseSha, git: gitWith(['adapters/dsh-plugin/src/index.mjs']) }],
+    ['mixed adapters + api runs browser shards', { eventName: 'pull_request', baseSha, git: gitWith(['adapters/copilot-worker/package.json', 'api/src/functions/hosts.js']) }],
+    ['web change runs browser shards', { eventName: 'pull_request', baseSha, git: gitWith(['web/app.js']) }],
+    ['missing base SHA fails closed', { eventName: 'pull_request', baseSha: '', git: gitWith(['adapters/a.mjs']) }],
+    ['all-zero base SHA fails closed', { eventName: 'pull_request', baseSha: '0'.repeat(40), git: gitWith(['adapters/a.mjs']) }],
+    ['git diff failure fails closed', { eventName: 'pull_request', baseSha, git: gitWith([], 128) }],
+    ['empty diff fails closed', { eventName: 'pull_request', baseSha, git: gitWith([]) }],
+  ]) {
+    const res = evaluateCiBrowserScope(opts);
+    assert.equal(res.runBrowser, true, label);
+  }
+
+  // Real git check: renaming a file from web/ into adapters/ must NOT be treated as pure adapters/**.
+  const repo = mkdtempSync(path.join(tmpdir(), 'wah-ci-scope-'));
+  try {
+    const runGit = (...args) => {
+      const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    runGit('init', '-q', '-b', 'main');
+    runGit('config', 'user.name', 'test');
+    runGit('config', 'user.email', 'test@example.test');
+    mkdirSync(path.join(repo, 'web'), { recursive: true });
+    mkdirSync(path.join(repo, 'adapters'), { recursive: true });
+    writeFileSync(path.join(repo, 'web', 'moved.js'), 'export const x = 1;\n');
+    runGit('add', '.');
+    runGit('commit', '-qm', 'base');
+    const base = runGit('rev-parse', 'HEAD');
+    runGit('mv', 'web/moved.js', 'adapters/moved.js');
+    runGit('commit', '-qm', 'rename into adapters');
+    const renamed = evaluateCiBrowserScope({ eventName: 'pull_request', baseSha: base, cwd: repo });
+    assert.equal(renamed.runBrowser, true);
+    assert.equal(renamed.reason, 'non_adapter_paths_changed');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
   }
 });
 
