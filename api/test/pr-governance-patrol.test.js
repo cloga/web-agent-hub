@@ -852,12 +852,19 @@ for (const factory of createStoreFactoryList()) {
     store = instance.restart(store);
     const snapshot = await readPrGovernanceSnapshot({ store, member: OWNER, repoFilter: repo, nowMs: BASE_TIME + 31 * MIN_MS });
     assert.deepEqual(snapshot.wakeSignals, [item.wakeSignal]);
+    await store.mutateWorkOrder(roomId, 'wo-linked', () => ({ patch: { batchAttempt: 2 } }));
+    const changedGeneration = await readPrGovernanceSnapshot({
+      store, member: OWNER, repoFilter: repo, nowMs: BASE_TIME + 31 * MIN_MS,
+    });
+    assert.equal(changedGeneration.wakeSignals.length, 0);
+    assert.equal((await tick(31)).snapshot.wakeSignals.length, 0);
     assert.equal((await tick(45)).snapshot.wakeSignals.length, 0);
     headSha = sha(1, 'b');
     await tick(50);
     const changed = await tick(80);
     assert.equal(changed.newTriageActionCount, 1);
     assert.notEqual(changed.snapshot.triageActions[0].id, item.id);
+    assert.deepEqual(changed.snapshot.triageActions[0].responsibility, { role: 'governance_review' });
     open = false;
     assert.equal((await tick(90)).snapshot.triageActions.length, 0);
     open = true;
@@ -902,7 +909,7 @@ for (const factory of createStoreFactoryList()) {
     assert.deepEqual(
       { ...exhausted.snapshot.blockedWork[0].probe },
       {
-        source: 'pr_patrol', status: 'exhausted_unconfirmed', attempts: 3, maxAttempts: 3,
+        source: 'pr_patrol', kind: 'mergeability', status: 'exhausted_unconfirmed', attempts: 3, maxAttempts: 3,
         deadlineAt: new Date(BASE_TIME + 45 * MIN_MS).toISOString(), nextCheckAt: null,
         lastCheckedAt: new Date(BASE_TIME + 30 * MIN_MS).toISOString(),
       },
@@ -988,6 +995,9 @@ test('Blocked-as-Work uses exact evidence, reuses the work-order probe, and proj
   const due = await tick(120);
   assert.equal(due.snapshot.blockedWork[0].reviewDueAt, byPr.get(1).reviewDueAt);
   assert.ok(due.snapshot.wakeSignals.length > 0);
+  await store.mutateWorkOrder(roomId, 'wo-4', () => ({ patch: { batchAttempt: 2 } }));
+  const advanced = await readPrGovernanceSnapshot({ store, member, repoFilter: repo, nowMs: BASE_TIME + 121 * MIN_MS });
+  assert.ok(!advanced.blockedWork.some((entry) => entry.prNumber === 4));
   await store.saveAgentNode({ agentId: 'target', allowedMembers: ['owner'] });
   const revoked = await readPrGovernanceSnapshot({ store, member, repoFilter: repo, nowMs: BASE_TIME + 121 * MIN_MS });
   assert.equal(revoked.pullRequests.length, 7);
@@ -995,6 +1005,47 @@ test('Blocked-as-Work uses exact evidence, reuses the work-order probe, and proj
   assert.equal(revoked.blockedWork.length, 0);
   assert.equal(revoked.wakeSignals.length, 0);
   assert.ok(revoked.pullRequests.every((pr) => pr.linkedWorkOrders.length === 0));
+});
+
+test('exhausted missing-check budget does not block mergeability read after CI recovers', async () => {
+  const { store } = createAzureStore();
+  await seedStandardHosts(store);
+  const repo = 'acme/alpha';
+  const roomId = 'sm-recovered';
+  await store.createSession({ sessionId: roomId, memberId: 'owner', hostId: 'shared', isSuperMaster: true });
+  await store.createWorkOrder(roomId, {
+    roomId, workOrderId: 'wo-linked', status: 'completed',
+    deliveryEvidence: { repo, prNumber: 1, headSha: sha(1) },
+  });
+  let ciRecovered = false;
+  let details = 0;
+  const fetchImpl = async (input) => {
+    const { pathname } = new URL(input);
+    if (pathname === `/repos/${repo}/pulls`) return Response.json([makePr(repo, 1, { mergeable: null })]);
+    if (pathname === `/repos/${repo}/pulls/1`) {
+      details += 1;
+      return Response.json(makePr(repo, 1));
+    }
+    return Response.json(ciRecovered
+      ? { total_count: 1, check_runs: [{ head_sha: sha(1), status: 'completed', conclusion: 'success' }] }
+      : { total_count: 0, check_runs: [] });
+  };
+  const tick = (minutes) => runPrGovernancePatrol({
+    store, member: OWNER, repoFilter: repo, nowMs: BASE_TIME + minutes * MIN_MS, fetchImpl, respectSchedule: false,
+  });
+  await tick(0);
+  await tick(15);
+  const exhausted = await tick(30);
+  assert.equal(exhausted.snapshot.blockedWork[0].probe.kind, 'evidence');
+  assert.equal(exhausted.snapshot.blockedWork[0].probe.status, 'exhausted_unconfirmed');
+  assert.equal(details, 1);
+  ciRecovered = true;
+  const recovered = await tick(45);
+  assert.equal(details, 2);
+  assert.equal(recovered.snapshot.pullRequests[0].timingPaused, false);
+  assert.equal(recovered.snapshot.blockedWork.length, 0);
+  const ready = await tick(75);
+  assert.equal(ready.snapshot.triageActions[0].milestone, 'ready_gate_30m');
 });
 
 test('mid-run interruption resumes remaining repos on cold restart without duplicating completed repo alerts', async () => {

@@ -1,5 +1,7 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
+
 const TICK_MS = 15 * 60 * 1000;
 const MAX_PROBES = 3;
 const PROBE_WINDOW_MS = 3 * TICK_MS;
@@ -71,7 +73,8 @@ function projectTriage(pr, items, nowMs) {
     const responsibility = triageResponsibility(pr);
     const sameOwner = item.wakeOwner?.role === responsibility.role
       && item.wakeOwner?.roomId === responsibility.roomId
-      && item.wakeOwner?.workOrderId === responsibility.workOrderId;
+      && item.wakeOwner?.workOrderId === responsibility.workOrderId
+      && item.wakeBinding === triageBinding(pr);
     return {
       ...item.action,
       state: active ? 'pending_review' : 'paused',
@@ -85,9 +88,15 @@ function projectTriage(pr, items, nowMs) {
   });
 }
 
+function triageBinding(pr) {
+  const bindings = (pr.linkedWorkOrders || []).map(({ binding }) => binding).filter(Boolean).sort();
+  return createHash('sha256').update(bindings.join(':')).digest('hex');
+}
+
 function triageResponsibility(pr) {
-  const [link] = pr.linkedWorkOrders || [];
-  return pr.blockedWork?.responsibility || (pr.linkedWorkOrders?.length === 1
+  const bound = pr.linkedWorkOrders?.filter((link) => link.binding) || [];
+  const [link] = bound;
+  return pr.blockedWork?.responsibility || (bound.length === 1
     ? { role: 'work_order_owner', roomId: link.roomId, workOrderId: link.workOrderId }
     : { role: 'governance_review' });
 }
@@ -103,4 +112,4 @@ function stampBlockedWork(block, prior, nowMs) {
   };
 }
 
-module.exports = { TICK_MS, reserveProbe, classifyWork, projectTriage, stampBlockedWork, triageResponsibility };
+module.exports = { TICK_MS, reserveProbe, classifyWork, projectTriage, stampBlockedWork, triageResponsibility, triageBinding };

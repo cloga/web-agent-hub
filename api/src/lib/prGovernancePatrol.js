@@ -7,10 +7,10 @@ const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
-const { currentInconclusiveState, INCONCLUSIVE_STATUSES } = require('./dueWorkOrderSweep');
+const { currentInconclusiveState, INCONCLUSIVE_STATUSES, workOrderGeneration } = require('./dueWorkOrderSweep');
 const { hasHumanBoundary, HUMAN_TIER } = require('./humanBoundaryGate');
 const {
-  TICK_MS, reserveProbe, classifyWork, projectTriage, stampBlockedWork, triageResponsibility,
+  TICK_MS, reserveProbe, classifyWork, projectTriage, stampBlockedWork, triageResponsibility, triageBinding,
 } = require('./prGovernanceTriage');
 
 const PATROL_INTERVAL_MS = TICK_MS;
@@ -408,6 +408,30 @@ function isOrderActivelyManagingPr(order) {
   return false;
 }
 
+function currentOrderHead(order) {
+  const append = Array.isArray(order.appends) ? order.appends.filter((a) => a && !a.isolatedFailure
+    && ['completed', 'blocked', 'failed'].includes(a.status) && a.deliveryEvidence).at(-1) : null;
+  return order.headSha || append?.deliveryEvidence?.headSha || order.deliveryEvidence?.headSha
+    || order.mergeState?.headSha || order.verificationPrecheck?.prReady?.headSha
+    || order.acceptedDelivery?.precheck?.prReady?.headSha || '';
+}
+
+function orderBinding(order, ref) {
+  const rawHead = currentOrderHead(order);
+  const head = isFullSha(rawHead) ? rawHead.toLowerCase() : '';
+  const closed = order.stoppedAt || order.supersededBy || order.humanResolvedAt
+    || ['stopped', 'superseded', 'archived', 'cancelled'].includes(order.status);
+  if (closed || !ref?.headShas?.has(head)) return null;
+  return {
+    headSha: head,
+    version: sha256Hex(JSON.stringify([
+      ref.repo, ref.prNumber, head, workOrderGeneration(order).key,
+      order.status, order.verificationStatus, order.pendingHumanApproval, order.escalationTier,
+      ref.mergeStatusByHead?.get(head), order.mergeState?.reconciliation, currentInconclusiveState(order),
+    ])),
+  };
+}
+
 async function mapWithBoundedConcurrency(items, concurrency, mapper) {
   if (!items.length) return [];
   const limit = Math.max(1, Math.min(concurrency, items.length));
@@ -481,22 +505,9 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
       if (!targetRepoSet.has(repo)) continue;
       const key = `${repo}#${prNumber}`;
       const bucket = index.get(key) || [];
-      const latestAppendDelivery = Array.isArray(order.appends)
-        ? order.appends.filter((a) => a && !a.isolatedFailure
-          && ['completed', 'blocked', 'failed'].includes(a.status)
-          && a.deliveryEvidence && typeof a.deliveryEvidence === 'object').at(-1)?.deliveryEvidence
-        : null;
-      const headSha = order.headSha
-        || latestAppendDelivery?.headSha
-        || order.deliveryEvidence?.headSha
-        || order.mergeState?.headSha
-        || order.verificationPrecheck?.prReady?.headSha
-        || order.acceptedDelivery?.precheck?.prReady?.headSha
-        || '';
-      const normalizedHead = isFullSha(headSha) ? headSha.toLowerCase() : '';
-      const closed = order.stoppedAt || order.supersededBy || order.humanResolvedAt
-        || ['stopped', 'superseded', 'archived', 'cancelled'].includes(order.status);
-      const attributedHeadSha = !closed && headShas?.has(normalizedHead) ? normalizedHead : null;
+      const headSha = currentOrderHead(order);
+      const binding = orderBinding(order, { repo, prNumber, headShas, mergeStatusByHead });
+      const attributedHeadSha = binding?.headSha;
       const exactMergeStatus = attributedHeadSha && mergeStatusByHead?.get(attributedHeadSha);
       const inc = attributedHeadSha && currentInconclusiveState(order);
       const probe = inc && [INCONCLUSIVE_STATUSES.INCONCLUSIVE, INCONCLUSIVE_STATUSES.EXHAUSTED_UNCONFIRMED].includes(inc.status)
@@ -513,6 +524,7 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
         mergeStatus: order.mergeState?.status || '',
         headSha,
         attributedHeadSha,
+        binding,
         blocked: ['blocked', 'failed'].includes(order.status) || exactMergeStatus === 'blocked',
         humanBoundary: exactMergeStatus === 'awaiting_l3_approval'
           || (attributedHeadSha && (order.pendingHumanApproval === true || order.escalationTier === HUMAN_TIER)
@@ -1033,6 +1045,7 @@ function evaluatePrRecord(prev, pr, linkedOrders, observation, nowMs) {
     status: o.status,
     ...(o.verificationStatus ? { verificationStatus: o.verificationStatus } : {}),
     ...(o.mergeStatus ? { mergeStatus: o.mergeStatus } : {}),
+    ...(o.binding?.headSha === pr.headSha ? { binding: o.binding.version } : {}),
     isLive: o.isLive,
     updatedAt: o.updatedAt,
   }));
@@ -1116,11 +1129,24 @@ async function fetchPrMergeability(pr, options) {
   return { observationState: 'complete', pauseReason: null };
 }
 
-async function reservePrProbe(table, headPart, pr, nowMs) {
+async function reservePrProbe(table, headPart, pr, nowMs, kind) {
   return casMutateJsonEntity(table, headPart, headRowKey(pr), (prior) => {
-    const probe = reserveProbe(prior?.probe, nowMs);
+    const previous = prior?.probes?.[kind];
+    const probe = reserveProbe(previous, nowMs);
     if (!probe) return { abort: true };
-    return { value: { ...prior, probe }, result: probe.attempts > (prior?.probe?.attempts || 0) };
+    return {
+      value: { ...prior, probes: { ...prior?.probes, [kind]: { ...probe, kind } } },
+      result: probe.attempts > (previous?.attempts || 0),
+    };
+  });
+}
+
+async function clearPrProbe(table, headPart, pr, kind) {
+  await casMutateJsonEntity(table, headPart, headRowKey(pr), (prior) => {
+    if (!prior?.probes?.[kind]) return { abort: true };
+    const probes = { ...prior.probes };
+    delete probes[kind];
+    return { value: { ...prior, probes } };
   });
 }
 
@@ -1136,27 +1162,33 @@ async function observePr(table, headPart, pr, linkedOrders, prev, nowMs, options
   let observation = classifyPrObservationState(pr.checkReadback);
   let reservation;
   const ci = pr.checkReadback?.ciStatus;
-  const needsMergeability = (ci === 'passed' || (linkedOrders.length > 0 && ci === 'none'))
+  const needsMergeability = (ci === 'passed'
+    || (linkedOrders.length > 0 && ci === 'none' && prev?.blockedWork?.category !== 'missing_evidence'))
     && pr.mergeableState !== 'dirty' && (pr.mergeable === null || pr.mergeableState === 'unknown');
   if (observation.observationState === 'complete' && needsMergeability) {
-    reservation = await reservePrProbe(table, headPart, pr, nowMs);
+    reservation = await reservePrProbe(table, headPart, pr, nowMs, 'mergeability');
     observation = reservation.result
       ? await fetchPrMergeability(pr, options)
       : { observationState: 'unreadable', pauseReason: 'mergeability_unknown' };
     if (!await options.ownsLease()) return null;
+  }
+  const waitingForMergeability = reservation && observation.observationState !== 'complete';
+  const priorKind = prev?.headSha === pr.headSha ? prev.blockedWork?.probe?.kind : null;
+  if (!waitingForMergeability && (reservation || (priorKind === 'mergeability'
+    && (pr.mergeableState === 'dirty' || (typeof pr.mergeable === 'boolean' && pr.mergeableState !== 'unknown'))))) {
+    await clearPrProbe(table, headPart, pr, 'mergeability');
   }
   let block = classifyWork(pr, linkedOrders, observation.pauseReason);
   if (block?.category === 'work_order_evidence') {
     observation = { observationState: 'unreadable', pauseReason: 'work_order_evidence' };
   }
   if (block?.nextAction === 'read_pr_evidence') {
-    reservation ||= await reservePrProbe(table, headPart, pr, nowMs);
-    block = attachPrProbe(block, reservation.value?.probe);
-  } else if (block?.state !== 'inconclusive'
-    && (reservation?.value?.probe || prev?.blockedWork?.probe?.source === 'pr_patrol')) {
-    await casMutateJsonEntity(table, headPart, headRowKey(pr), (prior) => (
-      prior?.probe ? { value: { ...prior, probe: null } } : { abort: true }
-    ));
+    const kind = waitingForMergeability ? 'mergeability' : 'evidence';
+    const saved = waitingForMergeability ? reservation : await reservePrProbe(table, headPart, pr, nowMs, kind);
+    block = attachPrProbe(block, saved.value?.probes?.[kind]);
+  }
+  if (priorKind === 'evidence' && (block?.state !== 'inconclusive' || (waitingForMergeability && ci === 'passed'))) {
+    await clearPrProbe(table, headPart, pr, 'evidence');
   }
   return { observation, block };
 }
@@ -1191,6 +1223,7 @@ async function persistTriage(table, headPart, pr, nowMs) {
           createdAt: new Date(nowMs).toISOString(),
         },
         wakeOwner: pr.ledgerState === 'linked' ? triageResponsibility(pr) : null,
+        wakeBinding: triageBinding(pr),
         wakeUntil: pr.ledgerState === 'linked' ? new Date(nowMs + PATROL_INTERVAL_MS).toISOString() : null,
       };
     }
@@ -1583,14 +1616,14 @@ async function readPrGovernanceSnapshot({
 
   pullRequests.sort((a, b) => a.repo.localeCompare(b.repo) || a.prNumber - b.prNumber);
 
-  const accessibleSessionIds = new Set(accessibleSessions.map(({ sessionId }) => sessionId));
+  const sessionById = new Map(accessibleSessions.map((session) => [session.sessionId, session]));
   const accessByOrder = new Map();
-  function canReadStoredOrder(link) {
-    if (!accessibleSessionIds.has(link.roomId)) return false;
+  function readAccessibleStoredOrder(link) {
+    if (!sessionById.has(link.roomId)) return null;
     const key = `${link.roomId}/${link.workOrderId}`;
     if (!accessByOrder.has(key)) {
       accessByOrder.set(key, store.getWorkOrder(link.roomId, link.workOrderId).then((order) => (
-        Boolean(order && canAccessWorkOrder(member, order, nodeMap))
+        order && canAccessWorkOrder(member, order, nodeMap) ? order : null
       )));
     }
     return accessByOrder.get(key);
@@ -1598,18 +1631,29 @@ async function readPrGovernanceSnapshot({
   const triageActions = (await mapWithBoundedConcurrency(pullRequests, 8, async (pr) => {
     const links = pr.linkedWorkOrders || [];
     pr.linkedWorkOrders = [];
+    let stale = false;
     for (const link of links) {
-      if (await canReadStoredOrder(link)) pr.linkedWorkOrders.push(link);
+      const order = await readAccessibleStoredOrder(link);
+      if (!order) continue;
+      if (link.binding) {
+        const { refs } = extractPrRefsFromOrder(order, sessionById.get(link.roomId));
+        const ref = refs.find(({ repo, prNumber }) => repo === pr.repo && prNumber === pr.prNumber);
+        const current = orderBinding(order, ref);
+        stale ||= current?.headSha !== pr.headSha || current.version !== link.binding;
+      }
+      pr.linkedWorkOrders.push(link);
     }
-    if (pr.linkedWorkOrders.length !== links.length) {
+    let actions = [];
+    if (stale || pr.linkedWorkOrders.length !== links.length) {
       pr.blockedWork = null;
-      return [];
+    } else if (pr.triageMilestones?.length) {
+      const { value } = await readJsonEntity(table, headPartitionKey(scopeHash, pr.repo), headRowKey(pr));
+      const items = Object.fromEntries(pr.triageMilestones.filter((key) => value?.items?.[key])
+        .map((key) => [key, value.items[key]]));
+      actions = projectTriage(pr, items, nowMs);
     }
-    if (!pr.triageMilestones?.length) return [];
-    const { value } = await readJsonEntity(table, headPartitionKey(scopeHash, pr.repo), headRowKey(pr));
-    const items = Object.fromEntries(pr.triageMilestones.filter((key) => value?.items?.[key])
-      .map((key) => [key, value.items[key]]));
-    return projectTriage(pr, items, nowMs);
+    for (const link of pr.linkedWorkOrders) delete link.binding;
+    return actions;
   })).flat();
   const blockedWork = pullRequests.filter((pr) => pr.blockedWork).map((pr) => ({
     repo: pr.repo, prNumber: pr.prNumber, headSha: pr.headSha, ...pr.blockedWork,
@@ -1838,14 +1882,14 @@ async function runPrGovernancePatrol({
           leaseLost = true;
           break;
         }
-        const probe = await reservePrProbe(table, headPart, prev, nowMs);
+        const probe = await reservePrProbe(table, headPart, prev, nowMs, 'evidence');
         await casMutateJsonEntity(table, prPart, prRowKey(prNumber), (latestPrev) => {
           if (!latestPrev || latestPrev.headSha !== prev.headSha || Date.parse(latestPrev.lastObservedAt) > nowMs) {
             return { abort: true };
           }
           const value = computePausedPrRecord(latestPrev, result.readbackState, result.reason, nowIso);
           value.blockedWork = stampBlockedWork(
-            attachPrProbe(classifyWork(value, [], result.reason), probe.value?.probe), latestPrev.blockedWork, nowMs,
+            attachPrProbe(classifyWork(value, [], result.reason), probe.value?.probes?.evidence), latestPrev.blockedWork, nowMs,
           );
           return { value };
         });
