@@ -7945,10 +7945,16 @@
         return preamble.startsWith(profile) || (profile.startsWith(preamble)
           && ('verify before writes.'.startsWith(login) || /^[\w-]{0,39}$/.test(login)));
       }
-      const key = github ? 'Active GH_CONFIG_DIR=' : 'Set AZURE_CONFIG_DIR=';
+      const configDir = github ? 'GH_CONFIG_DIR' : 'AZURE_CONFIG_DIR';
+      const key = `${github ? 'Active' : 'Set'} ${configDir}=`;
+      const scopedKey = `Inherit the scoped ${configDir}`;
+      let clipKey = key;
       let configLine;
       if (github && profile.startsWith('Profile: default;')) {
         configLine = 'Default configuration is read-only: never login, logout, switch accounts or change its files.';
+      } else if (config.startsWith(scopedKey) || (allowClip && scopedKey.startsWith(config))) {
+        configLine = `${scopedKey}; do not override it${github ? ' or inject GitHub token variables' : ''}.`;
+        clipKey = scopedKey;
       } else {
         if (!config.startsWith(`${key}"`)) return afterAzure && `${key}"`.startsWith(config)
           && (body === profile || body === `${profile}\n${config}`);
@@ -7972,7 +7978,7 @@
       ]), `[/Host ${kind} task context]`].join('\n');
       // An opening marker and Profile alone are common in user-authored examples.
       if (body === expected) return true;
-      if (!allowClip || (!afterAzure && config.length < key.length) || !expected.startsWith(body)) return false;
+      if (!allowClip || (!afterAzure && config.length < clipKey.length) || !expected.startsWith(body)) return false;
       // Old workers trimmed after slicing. Only known template whitespace can
       // account for a short replay; a CRLF costs two characters at the cap.
       const missing = expected.slice(body.length).replaceAll('\n', eol).slice(0, trimmedChars);

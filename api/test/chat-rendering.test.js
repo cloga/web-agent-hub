@@ -49,7 +49,7 @@ test('completed traces honor non-empty reply and steered turn IDs on non-optimis
   assert.equal(entries[3]._traceAnchorMessage, steer);
 });
 
-// 2026-12-15: Host logs can contain the execution prompt; the API keeps the member's original.
+// 2026-12-16: Both host directive forms must reconcile with the API's original prompt.
 const hostGitHubSuffix = [
   '[Host GitHub task context - command scoping required; not a security sandbox]',
   'Profile: example; hostname: github.com; expected login: example.',
@@ -69,6 +69,12 @@ const azureSuffix = [
   'NEVER run az account set or change global/default Azure credentials. Do not print or transmit tokens, CLI credential files, raw authentication output, or AZURE_CONFIG_DIR contents.',
   '[/Host Azure task context]',
 ].join('\n');
+
+const scopedGitHubSuffix = hostGitHubSuffix.replace(/^Active GH_CONFIG_DIR=.*$/m,
+  'Inherit the scoped GH_CONFIG_DIR; do not override it or inject GitHub token variables.');
+const scopedAzureSuffix = azureSuffix.replace(/^Set AZURE_CONFIG_DIR=.*$/m,
+  'Inherit the scoped AZURE_CONFIG_DIR; do not override it.');
+const scopedSuffix = `${scopedAzureSuffix}\n\n${scopedGitHubSuffix}`;
 
 test('issue-117: native user cleanup recognizes the host suffix but preserves examples', async () => {
   const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
@@ -107,11 +113,13 @@ test('issue-117: old Worker single-envelope replay removes host text at whitespa
   const end = source.indexOf('  function renderUserMessageContent(', start);
   const clean = vm.runInNewContext(`${source.slice(start, end)}\ncleanNativeUserMessage`);
   const { sanitizeRelayText, stripSystemInjections } = await import('../../adapters/copilot-worker/src/sanitize.mjs');
-  for (const suffix of [windowsGitHubSuffix, azureSuffix]) {
+  for (const suffix of [windowsGitHubSuffix, azureSuffix, scopedGitHubSuffix, scopedAzureSuffix]) {
     for (const eol of ['\n', '\r', '\r\n']) {
       const raw = eol.repeat(2) + suffix.replaceAll('\n', eol);
-      const pathEnd = raw.indexOf('"', raw.indexOf('CONFIG_DIR="') + 'CONFIG_DIR="'.length) + 1;
-      for (let cut = pathEnd; cut < raw.length; cut++) {
+      const firstEvidence = raw.includes('CONFIG_DIR="')
+        ? raw.indexOf('"', raw.indexOf('CONFIG_DIR="') + 'CONFIG_DIR="'.length) + 1
+        : raw.indexOf('CONFIG_DIR;') + 'CONFIG_DIR;'.length;
+      for (let cut = firstEvidence; cut < raw.length; cut++) {
         if (!/\s/.test(raw[cut - 1])) continue;
         const prompt = 'Q'.repeat(3000 - cut);
         const content = stripSystemInjections(sanitizeRelayText(prompt + raw, 3000));
@@ -134,21 +142,19 @@ test('native replay drops an incomplete page-context echo instead of using it as
   assert.equal(clean({ role: 'user', content: `${context}\n</system-reminder>\n\nActual prompt` }).content, 'Actual prompt');
 });
 
-test('issue-117: old 3000-char replay clipped inside the second envelope removes only host text', async () => {
+test('issue-117: old 3000-char replay clipped inside the second envelope removes only host text', () => {
   const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
   const end = source.indexOf('  function renderUserMessageContent(', start);
   const clean = vm.runInNewContext(`${source.slice(start, end)}\ncleanNativeUserMessage`);
-  const { annotateAzurePrompt } = await import('../../adapters/shared/azureAuth.mjs');
-  const { annotateGitHubPrompt } = await import('../../adapters/shared/githubAuth.mjs');
-  const options = { homeDir: root, env: {} };
-  for (const newline of ['\n', '\r\n']) {
-    const combined = annotateGitHubPrompt(annotateAzurePrompt('', { profileId: 'example' }, options),
-      { profileId: 'example', login: 'example' }, options).replaceAll('\n', newline);
-    const second = combined.indexOf('[Host GitHub');
-    for (let cut = second; cut <= combined.length; cut++) {
-      const prefix = 'Q'.repeat(3000 - cut);
-      const content = (prefix + combined).slice(0, 3000).trim(); // actual old relay order
-      assert.equal(clean({ role: 'user', content }).content === prefix, true, `second envelope offset ${cut - second}`);
+  for (const suffix of [`${azureSuffix}\n\n${windowsGitHubSuffix}`, scopedSuffix]) {
+    for (const newline of ['\n', '\r\n']) {
+      const combined = `\n\n${suffix}`.replaceAll('\n', newline);
+      const second = combined.indexOf('[Host GitHub');
+      for (let cut = second; cut <= combined.length; cut++) {
+        const prefix = 'Q'.repeat(3000 - cut);
+        const content = (prefix + combined).slice(0, 3000).trim(); // actual old relay order
+        assert.equal(clean({ role: 'user', content }).content === prefix, true, `second envelope offset ${cut - second}`);
+      }
     }
   }
 });
@@ -163,7 +169,8 @@ test('issue-117: unmarked native history preserves unfenced authored host exampl
   // The missing character would be H, not whitespace discarded by the old relay.
   const copied = `Unfenced excerpt:\n\n${hostGitHubSuffix.split('EACH')[0]}EAC`.padStart(2999, 'Q');
   assert.equal(clean({ role: 'user', content: copied }).content, copied);
-  for (const lines of [hostGitHubSuffix.split('\n'), azureSuffix.split('\n')]) {
+  for (const suffix of [hostGitHubSuffix, azureSuffix, scopedGitHubSuffix, scopedAzureSuffix]) {
+    const lines = suffix.split('\n');
     const excerpt = `My example:\n\n${lines.slice(0, 3).join('\n')}`;
     assert.equal(clean({ role: 'user', content: excerpt }).content, excerpt, 'a short copied template prefix was not clipped');
     for (const body of ['Profile: my handwritten example', `${lines[1]}\nThese are my instructions.`,
@@ -201,11 +208,18 @@ function coldDirectHistoryFixture() {
 }
 
 test('issue-117: cold API page followed by native history binds the first echo only', () => {
-  const { merge, hub, reply, first, second } = coldDirectHistoryFixture();
-  let page = merge([], [hub, reply], { directHistory: true });
-  for (let replay = 0; replay < 2; replay++) {
-    page = merge(page, [first, second], { directHistory: true });
-    assert.deepEqual(Array.from(page, (m) => m.messageId), ['hub_1', 'A', 'N2']);
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const clean = vm.runInNewContext(`${source.slice(start, end)}\ncleanNativeUserMessage`);
+  for (const suffix of [hostGitHubSuffix, azureSuffix, scopedGitHubSuffix, scopedAzureSuffix, scopedSuffix]) {
+    const { merge, hub, reply, first, second } = coldDirectHistoryFixture();
+    const echo = clean({ ...first, content: `${first.content}\n\n${suffix}` });
+    let page = merge([], [hub, reply], { directHistory: true });
+    for (let replay = 0; replay < 2; replay++) {
+      page = merge(page, [echo, second], { directHistory: true });
+      assert.deepEqual(Array.from(page, (m) => m.messageId), ['hub_1', 'A', 'N2']);
+      assert.ok(page.filter((m) => m.role === 'user').every((m) => m.content === hub.content));
+    }
   }
 });
 
@@ -437,7 +451,7 @@ test('real browser: issue-117 native history is idempotent and user actions stay
           // A native echo may arrive after submit, before the API replaces the optimistic object.
           const submitted = 'Check once more';
           await page.route('**/api/sessions/chat/turns', async (route) => {
-            await ws(native('submitted-native', submitted));
+            await ws(native('submitted-native', historyFirst ? submitted : `${submitted}\n\n${scopedSuffix}`));
             const message = { ...native('submitted-hub', submitted), turnId: 'submitted-turn', seq: 5,
               createdAt: new Date().toISOString() };
             stored.push(message);
@@ -461,7 +475,7 @@ test('real browser: issue-117 native history is idempotent and user actions stay
             window.uxFixture.state.messages = [];
           }, adapter === 'dsh' ? 'host-0' : 'host-1');
           await load();
-          const cold = [{ ...native('N1', prompt), createdAt: first.createdAt },
+          const cold = [{ ...native('N1', historyFirst ? prompt : `${prompt}\n\n${scopedSuffix}`), createdAt: first.createdAt },
             { ...native('N2', prompt), createdAt: '2026-12-12T00:01:32Z' }];
           const orderedIds = () => page.locator('#messages .msg-row[data-message-id]').evaluateAll((rows) =>
             rows.map((row) => row.dataset.messageId));

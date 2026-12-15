@@ -74,11 +74,38 @@ test('history: relay the authored user field, never the transformed model input'
   fs.mkdirSync(dir);
   // Even a byte-identical copy of a real host template can be authored content.
   const content = annotateAzurePrompt('Explain this example:', { profileId: 'default' }, { homeDir: root });
-  const transformedContent = annotateGitHubPrompt(content, { profileId: 'default' }, { homeDir: root, env: {} });
+  const transformedContent = annotateGitHubPrompt(content, { profileId: 'example' },
+    { homeDir: root, env: {}, environmentScoped: true });
   fs.writeFileSync(path.join(dir, 'events.jsonl'), JSON.stringify({ type: 'user.message', data: { content, transformedContent } }));
   const [message] = readCopilotSessionHistory('session', { sessionStateRoot: root });
   assert.equal(message.content, content);
   assert.equal(message.hostTaskContextChecked, true, 'the browser must not reinterpret a capped display field as model input');
+});
+
+test('history: strip legacy and environment-scoped host context before clipping user messages', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-host-scope-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'session');
+  fs.mkdirSync(dir);
+  const eventsPath = path.join(dir, 'events.jsonl');
+  for (const [annotate, scope] of [
+    [annotateGitHubPrompt, { profileId: 'example', login: 'example' }],
+    [annotateAzurePrompt, { profileId: 'example' }],
+  ]) {
+    for (const environmentScoped of [false, true]) {
+      const options = { homeDir: root, env: {}, environmentScoped };
+      const archived = 'Read the archived turn';
+      const fresh = 'Read the fresh turn';
+      const events = [
+        { content: annotate(archived, scope, options) },
+        { content: fresh, transformedContent: annotate(fresh, scope, options) },
+      ];
+      fs.writeFileSync(eventsPath, events.map((data) => JSON.stringify({ type: 'user.message', data })).join('\n'));
+      const history = readCopilotSessionHistory('session', { sessionStateRoot: root, maxMessageChars: 80 });
+      assert.deepEqual(history.map((message) => message.content), [archived, fresh], `${annotate.name}, scoped=${environmentScoped}`);
+      assert.ok(history.every((message) => message.hostTaskContextChecked && !message.contentTruncated));
+    }
+  }
 });
 
 test('sessions: discovers local sessions, detects busy locks with fail-closed idle check, and redacts history', async () => {
