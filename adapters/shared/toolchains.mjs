@@ -9,6 +9,7 @@ import { githubChildEnvironment, hasGitHubProfileConfig, isGitHubCliUnsupportedF
 import { probeGitHubApi, probePlaywrightBrowser, probeSpawnPipe } from './hostPreflight.mjs';
 
 const CACHE_TTL_MS = 600000;
+const HEALTHY_REFRESH_GRACE_MS = 30000;
 const NEGATIVE_CACHE_TTL_MS = 30000;
 const NEGATIVE_MAX_AGE_MS = 60000;
 const GH_VERSION_TIMEOUT_MS = 2500;
@@ -16,6 +17,7 @@ let probeCache = new WeakMap();
 let backgroundCache = null;
 let backgroundCheckedAt = -Infinity;
 let backgroundAttemptedAt = -Infinity;
+let backgroundAuthSignature;
 let pendingWorker = null;
 
 function readinessTtl(value, ttl = CACHE_TTL_MS) {
@@ -74,6 +76,7 @@ export function clearToolchainsCache() {
   backgroundCache = null;
   backgroundCheckedAt = -Infinity;
   backgroundAttemptedAt = -Infinity;
+  backgroundAuthSignature = undefined;
   const worker = pendingWorker;
   pendingWorker = null;
   if (worker) void worker.terminate();
@@ -150,7 +153,7 @@ export function probeHostToolchains({
   let ghAvailable = /^gh version \d+\.\d+(?:\.|\s|$)/.test(ghVersion || '');
   const versionTimedOut = versionError === 'ETIMEDOUT';
   let githubApi = { ok: false, reason: versionError === 'ENOENT' ? 'gh_unavailable'
-    : versionTimedOut ? 'github_etimedout' : 'github_api_failed' };
+    : ['ETIMEDOUT', 'EPERM', 'EACCES'].includes(versionError) ? `github_${versionError.toLowerCase()}` : 'github_api_failed' };
   // A slow version check does not invalidate the resolved command. Recheck auth
   // with that command rather than reviving a cached login.
   if (ghAvailable || versionTimedOut) {
@@ -240,26 +243,30 @@ function withoutGitHubReadiness(value, reason, keepOtherProbes) {
 }
 
 // Keep synchronous process startup and slow/missing tools off the heartbeat event loop.
-export function getCachedHostToolchains(logger = console, { refreshGitHub = false, onReady, WorkerImpl = Worker } = {}) {
+export function getCachedHostToolchains(logger = console, { refreshGitHub = false, authSignature, onReady, WorkerImpl = Worker } = {}) {
+  const invalidateGitHub = refreshGitHub || (authSignature !== undefined
+    && backgroundAuthSignature !== undefined && authSignature !== backgroundAuthSignature);
+  if (authSignature !== undefined) backgroundAuthSignature = authSignature;
   const now = Date.now();
   const ttl = readinessTtl(backgroundCache);
   const age = now - backgroundCheckedAt;
-  const retry = refreshGitHub || (!pendingWorker && age >= ttl && now - backgroundAttemptedAt >= NEGATIVE_CACHE_TTL_MS);
-  const expired = Number.isFinite(backgroundCheckedAt) && age >= (ttl === CACHE_TTL_MS ? ttl : NEGATIVE_MAX_AGE_MS);
-  if (refreshGitHub || expired) {
+  const retry = invalidateGitHub || (!pendingWorker && age >= ttl && now - backgroundAttemptedAt >= NEGATIVE_CACHE_TTL_MS);
+  const maxAge = ttl === CACHE_TTL_MS ? ttl + HEALTHY_REFRESH_GRACE_MS : NEGATIVE_MAX_AGE_MS;
+  const expired = Number.isFinite(backgroundCheckedAt) && age >= maxAge;
+  if (invalidateGitHub || expired) {
     backgroundCache = withoutGitHubReadiness(backgroundCache,
-      retry || pendingWorker ? 'github_probe_pending' : 'github_api_failed', refreshGitHub);
+      retry || pendingWorker ? 'github_probe_pending' : 'github_api_failed', invalidateGitHub);
     backgroundCheckedAt = -Infinity;
   }
   if (retry) {
     backgroundAttemptedAt = now;
-    if (refreshGitHub) {
+    if (invalidateGitHub) {
       const oldWorker = pendingWorker;
       pendingWorker = null;
       if (oldWorker) void oldWorker.terminate();
     }
     const failProbe = () => {
-      if (Number.isFinite(backgroundCheckedAt)) return;
+      backgroundCheckedAt = -Infinity;
       backgroundCache = withoutGitHubReadiness(backgroundCache, 'github_api_failed', true);
       onReady?.();
     };
@@ -274,20 +281,27 @@ export function getCachedHostToolchains(logger = console, { refreshGitHub = fals
       return backgroundCache;
     }
     pendingWorker = worker;
+    let receivedResult = false;
     worker.once('message', (value) => {
       if (pendingWorker !== worker) return;
+      receivedResult = true;
       backgroundCache = Object.freeze(value);
       backgroundCheckedAt = Date.now();
       onReady?.();
     });
     worker.once('error', () => {
-      if (pendingWorker === worker) logger.warn('[web-agent-hub] toolchain probe worker failed; readiness unavailable');
+      if (pendingWorker !== worker) return;
+      pendingWorker = null;
+      logger.warn('[web-agent-hub] toolchain probe worker failed; readiness unavailable');
+      failProbe();
     });
     worker.once('exit', (code) => {
       if (pendingWorker !== worker) return;
       pendingWorker = null;
-      if (code !== 0) logger.warn('[web-agent-hub] toolchain probe worker exited without readiness');
-      failProbe();
+      if (code !== 0 || !receivedResult) {
+        logger.warn('[web-agent-hub] toolchain probe worker exited without readiness');
+        failProbe();
+      }
     });
     worker.unref();
   }

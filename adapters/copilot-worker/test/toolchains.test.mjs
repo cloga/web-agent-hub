@@ -177,11 +177,13 @@ test('toolchains distinguishes missing gh, unauthenticated gh, timeouts and sani
   assert.ok(Buffer.byteLength(JSON.stringify(compact)) < 768);
 });
 
-test('missing gh, CLI or API timeout, and pipe timeout are retried within 60 seconds', (t) => {
+test('missing or inaccessible gh, CLI or API timeout, and pipe timeout are retried within 60 seconds', (t) => {
   let now = 1000000;
   t.mock.method(Date, 'now', () => now);
   for (const [command, code, probe, reason] of [
     ['gh', 'ENOENT', 'githubApi', 'gh_unavailable'],
+    ['gh', 'EPERM', 'githubApi', 'github_eperm'],
+    ['gh', 'EACCES', 'githubApi', 'github_eacces'],
     ['gh', 'ETIMEDOUT', 'githubApi', 'github_etimedout'],
     ['api', 'ETIMEDOUT', 'githubApi', 'github_etimedout'],
     ['-e', 'ETIMEDOUT', 'spawnPipe', 'spawn_etimedout'],
@@ -221,7 +223,7 @@ test('a timed-out gh version check can still verify auth and the API using the r
   assert.deepEqual(recovered.probes.githubApi, { ok: true, profiles: { default: { ok: true } } });
 });
 
-test('background readiness keeps negative evidence during a short retry and publishes recovery', (t) => {
+test('background readiness expires negative evidence and only serves healthy evidence during a bounded refresh', (t) => {
   clearToolchainsCache();
   t.after(clearToolchainsCache);
   let now = 1000000;
@@ -258,8 +260,13 @@ test('background readiness keeps negative evidence during a short retry and publ
   assert.equal(read(), healthy);
   assert.equal(workers.length, 3);
   now += 1;
-  assert.deepEqual(read().probes.githubApi, { ok: false, reason: 'github_probe_pending' });
+  assert.equal(read(), healthy, 'normal refresh must not report pending on the first heartbeat after TTL');
   assert.equal(workers.length, 4);
+  now += 29999;
+  assert.equal(read(), healthy, 'a pending refresh retains the verified result inside the grace period');
+  now += 1;
+  assert.deepEqual(read().probes.githubApi, { ok: false, reason: 'github_probe_pending' });
+  assert.equal(workers.length, 4, 'reads cannot extend grace or duplicate a pending probe');
 });
 
 test('toolchains cache respects TTL, disabled caching, executor isolation and explicit clearing', (t) => {

@@ -297,8 +297,7 @@ export class WebAgentHubBridge {
       logger: this.logger,
       ...githubAuthOptions,
       onProfileChanged: () => {
-        this._invalidateGitWorkspaceReadiness();
-        this.getToolchains?.(this.logger, { refreshGitHub: true, onReady: () => this._queueGitHubHeartbeat() });
+        this._readToolchainReadiness(this.githubAuth.getCached(), true);
         this._queueGitHubHeartbeat();
       },
       emit: async ({ operationId, ...status }) => {
@@ -386,6 +385,21 @@ export class WebAgentHubBridge {
     if (this._lastWorkspaceTree) this._lastWorkspaceTree = this._lastWorkspaceTree.map(({ git, ...ws }) => ws);
   }
 
+  _readToolchainReadiness(githubAuth, refreshGitHub = false) {
+    const profiles = githubAuth.profiles.map(({ profileId, status, login }) => [profileId, status, login])
+      .sort(([a], [b]) => a.localeCompare(b));
+    const authSignature = JSON.stringify([githubAuth.cliAvailable,
+      Boolean(githubAuth.cliUpgradeRequired), Boolean(githubAuth.probeTimedOut),
+      profiles.filter(([, status]) => status !== 'auth_required')]);
+    const readiness = this.getToolchains?.(this.logger, { refreshGitHub, authSignature, onReady: () => this._queueGitHubHeartbeat() });
+    const gitAuthEvidence = JSON.stringify([readiness?.gh, readiness?.ghPrOwners, readiness?.ghActiveProfiles, authSignature, profiles]);
+    if (refreshGitHub || this._gitAuthEvidence !== gitAuthEvidence) {
+      this._gitAuthEvidence = gitAuthEvidence;
+      this._invalidateGitWorkspaceReadiness();
+    }
+    return { readiness, gitAuthEvidence };
+  }
+
   _queueGitHubHeartbeat() {
     if (this.stopped) return;
     if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
@@ -402,17 +416,7 @@ export class WebAgentHubBridge {
     this._heartbeatInFlight = true;
     const TIMEOUT = Symbol('heartbeat-collect-timeout');
     try {
-      const githubAuth = this.githubAuth.getCached();
-      const readiness = this.getToolchains?.(this.logger);
-      const gitAuthEvidence = JSON.stringify([
-        readiness?.gh, readiness?.ghPrOwners, readiness?.ghActiveProfiles, githubAuth.cliAvailable,
-        Boolean(githubAuth.cliUpgradeRequired), Boolean(githubAuth.probeTimedOut),
-        githubAuth.profiles.map(({ profileId, status, login }) => [profileId, status, login]),
-      ]);
-      if (this._gitAuthEvidence !== gitAuthEvidence) {
-        this._gitAuthEvidence = gitAuthEvidence;
-        this._invalidateGitWorkspaceReadiness();
-      }
+      const { gitAuthEvidence } = this._readToolchainReadiness(this.githubAuth.getCached());
       const [modelsResult, treeResult, mcpResult, scheduledResult, controlPlaneResult] = await Promise.all([
         this.getModels
           ? this._withTimeout(
@@ -484,6 +488,11 @@ export class WebAgentHubBridge {
         }
       }
 
+      const updateStatus = this.getUpdateStatus
+        ? await Promise.resolve().then(() => this.getUpdateStatus()).catch(() => null)
+        : null;
+      const githubAuth = this.githubAuth.getCached();
+      const { readiness, gitAuthEvidence: currentGitAuthEvidence } = this._readToolchainReadiness(githubAuth);
       let ghActiveProfiles;
       if (this.getToolchains) {
         if (readiness || githubAuth.cliAvailable) {
@@ -491,7 +500,8 @@ export class WebAgentHubBridge {
           let probes = cachedProbes;
           ghActiveProfiles = profiles;
           let owners = ghPrOwners;
-          if ((!readiness || githubCheckedAt < Date.parse(githubAuth.checkedAt)) && githubAuth.cliAvailable) {
+          const newerCliEvidence = githubAuth.cliAvailable && (!readiness || githubCheckedAt < Date.parse(githubAuth.checkedAt));
+          if (newerCliEvidence) {
             ghActiveProfiles = { ...profiles };
             const logins = new Map((owners || []).map((login) => [login.toLowerCase(), login]));
             for (const profile of githubAuth.profiles) {
@@ -504,7 +514,7 @@ export class WebAgentHubBridge {
             owners = [...logins.values()].slice(0, 8);
             toolchains.gh = owners.length ? `auth:${owners[0]}` : 'unauth';
           }
-          if (toolchains.gh?.startsWith('auth:') && probes?.githubApi?.reason === 'gh_unavailable') {
+          if ((newerCliEvidence || toolchains.gh?.startsWith('auth:')) && probes?.githubApi?.reason === 'gh_unavailable') {
             probes = { ...probes, githubApi: { ok: false, reason: 'github_probe_pending' } };
           }
           controlPlane = { ...controlPlane, toolchains, ...(probes ? { probes } : {}),
@@ -536,10 +546,6 @@ export class WebAgentHubBridge {
         }
       }
       const mcpServers = Array.from(this._mcpServerCache.values());
-
-      const updateStatus = this.getUpdateStatus
-        ? await Promise.resolve().then(() => this.getUpdateStatus()).catch(() => null)
-        : null;
 
       const activeTurnsCount = this.activeTurns.size;
       const drainingSessionIds = Array.from(this.externalDrainingSessions);
@@ -607,7 +613,7 @@ export class WebAgentHubBridge {
       } else {
         const tree = Array.isArray(treeResult) ? treeResult : [];
         this._lastWorkspaceTree = tree;
-        if (this._githubHeartbeatPending) this._invalidateGitWorkspaceReadiness();
+        if (gitAuthEvidence !== currentGitAuthEvidence) this._invalidateGitWorkspaceReadiness();
         payload.workspaceTree = this._lastWorkspaceTree;
       }
       if (Array.isArray(payload.workspaceTree)) {

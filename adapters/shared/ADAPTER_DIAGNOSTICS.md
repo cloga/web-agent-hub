@@ -43,11 +43,13 @@ Both adapters report `controlPlane.toolchains` through the shared bridge.
 Read-only probes run in a background worker, never on the heartbeat event loop,
 with an 800 ms maximum for most local version commands, 2,500 ms for `gh --version`
 and the Node pipe check, and a 3,000 ms per-command GitHub authentication budget
-(configurable up to 8,000 ms). Healthy readiness is cached for ten minutes;
-failed pipe or GitHub checks are retried after 30 seconds, with failed snapshots
-expiring after at most 60 seconds even if the retry has not succeeded. The first heartbeat
-may omit readiness until the worker finishes. Missing or older-host telemetry
-is unknown, not proof that tools are available.
+(configurable up to 8,000 ms). After ten minutes, a normal refresh can retain the
+last healthy result for up to another 30 seconds if authentication is unchanged.
+An auth change or a failed refresh invalidates that result immediately. Failed
+pipe or GitHub checks are retried after 30 seconds; failed snapshots expire
+after at most 60 seconds even if a retry has not succeeded. The first heartbeat
+may omit readiness until the worker finishes. Missing or older-host telemetry is
+unknown, not proof that tools are available.
 
 `controlPlane.probes` reports when the worker last checked child-process pipes,
 an executable Chromium or Chromium headless shell matching the local Playwright
@@ -59,9 +61,9 @@ does not guarantee write access to a particular repository.
 After a profile login, logout, account change, or explicit refresh, a new
 background probe replaces the cached API result. GitHub readiness remains blocked
 while that probe is pending, and its result triggers a fresh heartbeat.
-A CLI startup timeout is distinct from a missing executable. If a newer auth
-snapshot proves the CLI is present, stale `gh_unavailable` becomes
-`github_probe_pending` until the API is checked.
+CLI startup timeouts and permission errors are distinct from a missing
+executable. If a newer auth snapshot proves the CLI is present, even when
+signed out, stale `gh_unavailable` becomes `github_probe_pending` until rechecked.
 
 Only major/minor versions and GitHub login state are published: `node`, `git`,
 `python`, `gh`, and optional `az`. Missing tools are `null`; installed GitHub CLI
