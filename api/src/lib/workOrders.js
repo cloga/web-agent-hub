@@ -2,9 +2,11 @@
 
 const crypto = require('crypto');
 const { isDeepStrictEqual } = require('node:util');
+const { configuredPremergeRepos, normalizeRepo } = require('./githubAuth');
 const { hasPendingMergeReceipt, TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
+const { buildHandoverInjectionBlock, hasHandoverInjectionBlock } = require('./workOrderHandover');
 
 const DEFAULT_WORK_ORDER_TIMEOUT_MS = 10 * 60 * 1000;
 const MIN_WORK_ORDER_TIMEOUT_MS = 30 * 1000;
@@ -26,30 +28,47 @@ const VERIFICATION_STRATEGIES = Object.freeze({
   HUB_UNIFIED_PREMERGE: 'hub_unified_premerge',
 });
 const UNIFIED_PREMERGE_CONTRACT_VERSION = 1;
+const PREMERGE_REPO_UNCONFIGURED = 'premerge_repo_unconfigured';
 
-function isHostUnifiedPremergeCapable(host) {
+function isHostUnifiedPremergeCapable(host, { minVersion = UNIFIED_PREMERGE_CONTRACT_VERSION } = {}) {
   if (!host || typeof host !== 'object') return false;
   const cp = host.controlPlane && typeof host.controlPlane === 'object' ? host.controlPlane : null;
   const cap = host.capabilities && typeof host.capabilities === 'object' ? host.capabilities : null;
   const enabled = cp?.unifiedPremerge === true || cap?.unifiedPremerge === true;
   if (!enabled) return false;
   const version = Number(cp?.unifiedPremergeContractVersion ?? cap?.unifiedPremergeContractVersion ?? 0);
-  return Number.isSafeInteger(version) && version >= UNIFIED_PREMERGE_CONTRACT_VERSION;
+  return Number.isSafeInteger(version) && version >= minVersion;
 }
 
-function negotiateVerificationStrategy({
+function explainVerificationStrategy({
   isSuperMasterWorkOrder = false,
   taskType = '',
   executionMode = 'hitl',
+  deliveryContract = null,
+  projectRepo = '',
   targetHosts = [],
   parallelVerification = true,
+  env = process.env,
 } = {}) {
-  if (!isSuperMasterWorkOrder || !parallelVerification) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
-  if (isReadOnlyWorkOrder({ taskType }, executionMode)) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
-  if (!Array.isArray(targetHosts) || targetHosts.length === 0) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
-  return targetHosts.every((host) => isHostUnifiedPremergeCapable(host))
-    ? VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
-    : VERIFICATION_STRATEGIES.LEGACY_DUAL;
+  const legacy = (verificationFallbackReason) => ({
+    verificationStrategy: VERIFICATION_STRATEGIES.LEGACY_DUAL, verificationFallbackReason,
+  });
+  if (!isSuperMasterWorkOrder) return legacy(null);
+  if (isReadOnlyWorkOrder({ taskType }, executionMode)) return legacy('readonly_order');
+  if (deliveryContract) return legacy('deterministic_delivery');
+  if (!parallelVerification) return legacy('parallel_verification_disabled');
+  if (!Array.isArray(targetHosts) || targetHosts.length === 0) return legacy('no_target_hosts');
+  if (!targetHosts.every((host) => isHostUnifiedPremergeCapable(host))) return legacy('host_legacy');
+  const repo = normalizeRepo(projectRepo);
+  if (!repo) return legacy('repo_out_of_scope');
+  const repos = configuredPremergeRepos(env);
+  if (repos.size === 0) return legacy(PREMERGE_REPO_UNCONFIGURED);
+  if (!repos.has(repo)) return legacy('repo_out_of_scope');
+  return { verificationStrategy: VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE, verificationFallbackReason: null };
+}
+
+function negotiateVerificationStrategy(options) {
+  return explainVerificationStrategy(options).verificationStrategy;
 }
 
 const HIGH_RISK_ACTION_PATTERNS = [
@@ -208,6 +227,7 @@ function summarizeWorkOrder(workOrder) {
     ...(workOrder.verificationStatus ? { verificationStatus: workOrder.verificationStatus } : {}),
     ...(Number.isFinite(Number(workOrder.verificationAttempts)) ? { verificationAttempts: Number(workOrder.verificationAttempts) } : {}),
     ...(workOrder.verificationStrategy ? { verificationStrategy: workOrder.verificationStrategy } : {}),
+    ...(workOrder.verificationFallbackReason ? { verificationFallbackReason: workOrder.verificationFallbackReason } : {}),
     ...(workOrder.mergeState ? { mergeState: workOrder.mergeState } : {}),
     ...(workOrder.reviewMetrics ? { reviewMetrics: workOrder.reviewMetrics } : {}),
     ...(workOrder.releaseStatus ? { releaseStatus: normalizeReleaseStatus(workOrder) } : {}),
@@ -274,6 +294,7 @@ function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
     verificationStatus: wo.verificationStatus,
     verificationAttempts: summary.verificationAttempts,
     ...(wo.verificationStrategy ? { verificationStrategy: wo.verificationStrategy } : {}),
+    ...(wo.verificationFallbackReason ? { verificationFallbackReason: wo.verificationFallbackReason } : {}),
     ...(wo.mergeState ? { mergeState: wo.mergeState } : {}),
     ...(wo.reviewMetrics ? { reviewMetrics: wo.reviewMetrics } : {}),
     ...(summary.releaseStatus ? { releaseStatus: summary.releaseStatus } : {}),
@@ -411,8 +432,8 @@ function executionModeLabel(mode) {
   return '允许修改 · 改前确认';
 }
 
-function isReadOnlyWorkOrder(workOrder, execMode) {
-  const taskType = String((workOrder && workOrder.taskType) || '').trim().toLowerCase();
+function isReadOnlyWorkOrder(workOrder, execMode = workOrder?.configSnapshot?.executionMode || workOrder?.executionMode) {
+  const taskType = String(workOrder?.taskType || workOrder?.configSnapshot?.taskType || '').trim().toLowerCase();
   return execMode === 'readonly' || ['research', 'review', 'readonly'].includes(taskType);
 }
 
@@ -439,7 +460,7 @@ function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
 }
 
 function workOrderDeliveryBaseline(workOrder, execMode) {
-  const taskType = String((workOrder && workOrder.taskType) || '').trim().toLowerCase();
+  const taskType = String(workOrder?.taskType || workOrder?.configSnapshot?.taskType || '').trim().toLowerCase();
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
     const baseline = '只读交付：严禁写源码或远端推送；结论区分已核实事实、第三方报告与未知项，并附文件路径或行号证据。';
     return isReviewWorkOrder(workOrder)
@@ -460,13 +481,14 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
     return `${prefix}推送前执行 git fetch origin && git rebase origin/main，运行 npm run verify:fast（仅修改 web/ 或浏览器探针时加 --browser=auto）与 node scripts/agent-risk-tier.mjs --base origin/main --json；开出 PR 并等待该精确 headSha 的云端必需 CI 全绿后，交付 pr_ready 结构化证据。不要在本会话重复启动本地 Critic，也不要自行合入 PR——由 Hub 执行单次独立只读合前审校并在通过后下发零 LLM 确定性合入。
 Call submit_pr_ready before finishing. After it stages the candidate, give a short plain-text summary, not duplicate JSON. Only when the tool is unavailable, return one standalone JSON object with state="pr_ready", prNumber, prUrl, headSha, riskTier, requiredChecks and checkRuns for that SHA.`;
   }
-  if (taskType === 'refactor') {
-    return '重构交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。';
-  }
-  if (!taskType || taskType === 'implementation') {
-    return '实现交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。';
-  }
-  return '';
+  const legacyCloseout = workOrder?.verificationStrategy === VERIFICATION_STRATEGIES.LEGACY_DUAL
+    ? '\n(legacy_dual) You own PR closeout: when authorized, merge the exact reviewed head after independent review, required CI, and all repository and human approval gates. Do not wait for a Hub pre-merge or merge command.'
+    : '';
+  if (taskType && !['implementation', 'refactor'].includes(taskType)) return legacyCloseout.trim();
+  const prefix = taskType === 'refactor'
+    ? '重构交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；'
+    : '实现交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；';
+  return `${prefix}合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。${legacyCloseout}`;
 }
 
 const WORK_ORDER_EXECUTION_GUIDANCE = [
@@ -481,10 +503,11 @@ function executionGuidance(order) {
     : `${WORK_ORDER_EXECUTION_GUIDANCE}\n同步等审：若本轮启动后台独立 Critic 或子代理审查，必须同步阻塞等待最终 VERDICT: PASS 并完成必要修复复审后再交付，禁止在 Critic 尚未返回时提前结束本轮交卷。`;
 }
 
-function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
+function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '', continuationSource = null }) {
   const snap = (workOrder && workOrder.configSnapshot) || {};
   const execMode = snap.executionMode || 'hitl';
   const isSuperMasterDirect = workOrder?.ownerKind === 'super_master';
+  const isContinuation = Boolean(workOrder?.continuationOf || continuationSource);
   const lines = [
     isSuperMasterDirect ? SUPER_MASTER_DISPATCH_HEADER : WORK_ORDER_DISPATCH_HEADER,
     '<work_order_context>',
@@ -515,7 +538,13 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
 
   lines.push('', '<permission_boundary>', workOrderPermissionBoundary(workOrder, execMode), '</permission_boundary>');
   const baseline = workOrderDeliveryBaseline(workOrder, execMode);
-  if (baseline) lines.push('', '<delivery_baseline>', baseline, '</delivery_baseline>');
+  if (baseline) {
+    lines.push('', '<delivery_baseline>', baseline);
+    if (isContinuation) {
+      lines.push('Previous delivery and merge instructions are historical. Follow the active delivery baseline for merge ownership; preserve explicit user restrictions and all approval requirements.');
+    }
+    lines.push('</delivery_baseline>');
+  }
   lines.push('', '<execution_guidance>', executionGuidance(workOrder), '</execution_guidance>');
 
   const criteria = Array.isArray(workOrder && workOrder.acceptanceCriteria)
@@ -526,7 +555,32 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
     criteria.forEach((c, idx) => lines.push(`${idx + 1}. ${c}`));
     lines.push('</acceptance_criteria>');
   }
-  lines.push('', '<task_instruction>', String((workOrder && workOrder.prompt) || '').trim(), '</task_instruction>');
+
+  const promptText = String((workOrder && workOrder.prompt) || '').trim();
+  if (isContinuation && !hasHandoverInjectionBlock(promptText)) {
+    const sourceRef = workOrder?.continuationOf
+      || (continuationSource?.roomId && continuationSource?.workOrderId
+        ? { roomId: continuationSource.roomId, workOrderId: continuationSource.workOrderId }
+        : null);
+    const handoverSnapshot = continuationSource?.handoverSnapshot
+      ?? workOrder?.priorHandoverSnapshot
+      ?? workOrder?.handoverSnapshot
+      ?? null;
+    const verificationHistory = Array.isArray(continuationSource?.verificationHistory) && continuationSource.verificationHistory.length
+      ? continuationSource.verificationHistory
+      : (workOrder?.verificationHistory || []);
+    const handoverBlock = buildHandoverInjectionBlock({
+      sourceOrder: continuationSource || workOrder,
+      handoverSnapshot,
+      verificationHistory,
+      sourceRef,
+      targetHostId: nodeSnapshot?.hostId || '',
+      includeMissingNotice: true,
+    });
+    if (handoverBlock) lines.push('', handoverBlock);
+  }
+
+  lines.push('', '<task_instruction>', promptText, '</task_instruction>');
   return lines.join('\n');
 }
 
@@ -841,6 +895,9 @@ function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSn
   const baseline = workOrderDeliveryBaseline(workOrder, execMode);
   if (baseline) lines.push('', '<delivery_baseline>', baseline, '</delivery_baseline>');
   lines.push('', '<execution_guidance>', executionGuidance(workOrder), '</execution_guidance>');
+  if (append?.orphanRecoveryAttempts) {
+    lines.push('上一回合未返回完成回执。继续前先只读检查原工作区、分支、提交、PR 与测试结果；已有成果直接报告，只补齐本次追加尚未完成的部分。');
+  }
   lines.push('', '<append_instruction>', String((append && append.content) || '').trim(), '</append_instruction>');
   return lines.join('\n');
 }
@@ -873,7 +930,9 @@ module.exports = {
   DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS,
   VERIFICATION_STRATEGIES,
   UNIFIED_PREMERGE_CONTRACT_VERSION,
+  PREMERGE_REPO_UNCONFIGURED,
   isHostUnifiedPremergeCapable,
+  explainVerificationStrategy,
   negotiateVerificationStrategy,
   isReviewWorkOrder,
   isUnifiedPremergeOrder,

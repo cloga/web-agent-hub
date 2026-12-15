@@ -25,7 +25,8 @@ const {
 } = require('../lib/superMasterMemory');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { azureDirectorySummary } = require('../lib/azureAuth');
-const { githubDirectorySummary, normalizeRepo } = require('../lib/githubAuth');
+const { githubDirectorySummary, hubPremergeReadiness, normalizeRepo } = require('../lib/githubAuth');
+const { readFactoryMetamonitorHeartbeat } = require('../lib/factoryMetamonitor');
 const { createGitHubIssueReader, parseIssueRef, unknownPullRequest, MAX_EVIDENCE_PRS } = require('../lib/githubIssueEvidence');
 const { MAX_PRS_PER_ORDER } = require('../lib/workOrderIssueLinks');
 const {
@@ -442,6 +443,8 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
     ...(latestAppend ? { latestAppendStatus: latestAppend.status || '', latestAppendAt: latestAppend.createdAt || '' } : {}),
     ...(wo.dispatchedBySuperMasterSessionId ? { dispatchedBySuperMasterSessionId: wo.dispatchedBySuperMasterSessionId } : {}),
     ...(wo.verificationStatus ? { verificationStatus: wo.verificationStatus } : {}),
+    ...(wo.verificationStrategy ? { verificationStrategy: wo.verificationStrategy } : {}),
+    ...(wo.verificationFallbackReason ? { verificationFallbackReason: wo.verificationFallbackReason } : {}),
     ...(Number.isFinite(Number(wo.verificationAttempts)) ? { verificationAttempts: Number(wo.verificationAttempts) } : {}),
     ...(wo.verifiedAt ? { verifiedAt: wo.verifiedAt } : {}),
     attemptCount: Math.max(0, Number(wo.attemptCount) || 0, ...Object.values(nodes).map((node) => Number(node && node.attempt) || 0)),
@@ -1269,10 +1272,11 @@ async function handleSuperMasterDirectory(request) {
   const member = auth.member;
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
-  const [{ hbMap, nodeMap }, allSessions, githubConfig] = await Promise.all([
+  const [{ hbMap, nodeMap }, allSessions, githubConfig, factoryHeartbeat] = await Promise.all([
     loadHostAndNodeMaps(store),
     store.listSessionsForMember(member.memberId, member.role === 'owner'),
     loadGithubReadinessBindings(store, member),
+    readFactoryMetamonitorHeartbeat({ store, nowMs: now }),
   ]);
   const readonlyFailures = await loadReadonlyCapabilityFailures(store, member.memberId, allSessions);
 
@@ -1434,6 +1438,10 @@ async function handleSuperMasterDirectory(request) {
 
   const jsonBody = {
     anomalies24h: await compactAnomalies(store, member, nodeMap),
+    hubControlPlane: {
+      ...hubPremergeReadiness({ includeRepoNames: member.role === 'owner' }),
+      ...(!factoryHeartbeat.stale ? { factoryHealthAlertCount: factoryHeartbeat.activeAlertCount } : {}),
+    },
     generatedAt: nowIso,
     memberId: member.memberId,
     policy,

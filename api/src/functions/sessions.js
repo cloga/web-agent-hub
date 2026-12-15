@@ -2,12 +2,13 @@
 
 const {
   appendTarget, bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt,
-  isActiveAppend, isStoppedWorkOrder, persistExecutionReceipt,
+  isActiveAppend, isStoppedWorkOrder, persistExecutionReceipt, reserveAppendRecovery,
   settleAppend, verifiedDelivery, workOrderTurnFields,
 } = require('../lib/workOrderAppendLifecycle');
+const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
-const { compareHostCapacity, isHostExecutionHealthy } = require('../lib/hostCapacity');
+const { compareHostCapacity, isHostExecutionHealthy, HOST_ONLINE_TTL_MS } = require('../lib/hostCapacity');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
@@ -60,7 +61,7 @@ const {
 } = require('../lib/superMaster');
 const {
   withSuperMasterLease, switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
-  rolloverSuperMaster, compactSuperMaster, prepareSuperMasterHandover, recordSuperMasterDelivery,
+  rolloverSuperMaster, resetSuperMaster, compactSuperMaster, prepareSuperMasterHandover, recordSuperMasterDelivery,
 } = require('../lib/superMasterSessions');
 const {
   SUPER_MASTER_REASONING_EFFORTS,
@@ -154,7 +155,7 @@ const {
   buildWorkOrderPrompt,
   buildWorkOrderAppendPrompt,
   isReadOnlyWorkOrder,
-  negotiateVerificationStrategy,
+  explainVerificationStrategy,
   detectBlockedWorkOrderReply,
   formatWorkOrderCompletionSummary,
   formatWorkOrderAppendSummary,
@@ -172,15 +173,16 @@ const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriage
   authorizeLeadTriageHandback, needsLeadTriageHandback, resolveLeadTriageParent,
   canAccessLeadTriage } = require('../lib/leadTriage');
 const { canAccessContinuation, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
-const { HOST_RESTART_CONTINUATION, isHostRestartContinuationAuthorized } = require('../lib/hostRestartRecovery');
+const {
+  HOST_RESTART_CONTINUATION, isHostRestartContinuationAuthorized, appendOrphanReason, MAX_APPEND_ORPHAN_RECOVERIES,
+} = require('../lib/hostRestartRecovery');
 
-const HOST_ONLINE_TTL_MS = 90 * 1000;
 const ROOM_TIMELINE_LIST_LIMIT = 500;
 const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 
 async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend,
-  authorizeTransport,
+  authorizeTransport, requireNewRegistration = false,
   dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '', reportAcknowledged = false,
 } = {}) {
   const safeHostId = sanitizeId(targetHostId);
@@ -209,6 +211,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
     if (registerActive) {
       const savedBinding = envelope.payload?.queueBinding;
       const { result: registered } = await store.mutateSession(envelope.sessionId, async (latest) => {
+        if (requireNewRegistration && latest.queueActiveTurns?.[turnId]) return { abort: true };
         if (fenced && (latest.archivedAt || latest.superMasterCompletedTurns?.[turnId]
           || (Number(dispatchLeaseUntil) > 0 && Date.now() >= Number(dispatchLeaseUntil))
           || (authorizeDispatch && await authorizeDispatch() === false))) return { abort: true };
@@ -230,7 +233,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
           },
         } }, result: true };
       });
-      if (fenced && !registered) return { sent: false, reason: 'already_delivered' };
+      if ((fenced || requireNewRegistration) && !registered) return { sent: false, reason: 'already_delivered' };
     }
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     enqueuedPending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, {
@@ -2610,6 +2613,11 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   return require('./sessionQueue').submitSessionTurn(store, sessionId, member, body);
 }
 
+function preparationConflict() {
+  const { QueueError } = require('../lib/sessionQueue');
+  return new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
+}
+
 async function submitTurnForMember(store, session, member, body, options = {}) {
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
@@ -2631,8 +2639,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   if (!prompt && attachments.length === 0) {
     return { status: 400, jsonBody: { error: 'Prompt or attachment is required.' } };
   }
-  const previousQueuedMessage = options.messageCreatedAt
-    ? await store.getMessage(sessionId, `m_${options.turnId}`) : null;
+  const previousQueuedMessage = options.preparedUserMessage || (options.messageCreatedAt
+    ? await store.getMessage(sessionId, `m_${options.turnId}`) : null);
   const messageIdentity = {
     ...(options.turnId ? { messageId: `m_${options.turnId}` } : {}),
     ...(options.messageCreatedAt ? { createdAt: options.messageCreatedAt } : {}),
@@ -3054,6 +3062,11 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   }
 
   if (session.isSuperMaster) {
+    // A heartbeat reclaiming an immutable immediate input must not replay it as history too.
+    if (session.queueDispatch?.inputOutboxId && session.queueDispatch.turnId === options.turnId
+      && previousQueuedMessage?.role === 'user' && previousQueuedMessage.turnId === options.turnId) {
+      options = { ...options, preparedUserMessage: previousQueuedMessage };
+    }
     if (options.superMasterLeaseToken
       && session.superMasterLease?.token === options.superMasterLeaseToken
       && session.superMasterLease.expiresAt > Date.now()
@@ -3063,7 +3076,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
       });
     }
-    return withSuperMasterLease(store, sessionId, async (latest) => {
+    const result = await withSuperMasterLease(store, sessionId, async (latest) => {
+      if (options.preparationOwner && latest.queueDispatch?.leaseOwner !== options.preparationOwner) throw preparationConflict();
       if (latest.archivedAt || latest.rolloverTargetId) {
         return rolloverSuperMaster(store, latest, member, nodeMap, hostMap);
       }
@@ -3083,7 +3097,9 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
           || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
         if (failoverReason) {
-          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, { reason: failoverReason });
+          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, {
+            reason: failoverReason, preparationOwner: options.preparationOwner,
+          });
           target = failover.session;
           notice = failover.notice;
         }
@@ -3099,7 +3115,12 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         return result;
       };
       return submit(latest);
-    }, { waitMs: options.superMasterLeaseWaitMs });
+    }, { waitMs: options.superMasterLeaseWaitMs, preparationOwner: options.preparationOwner });
+    if (options.preparationOwner && session.queueDispatch?.inputOutboxId && result.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
+      const { QueueError } = require('../lib/sessionQueue');
+      throw new QueueError(409, 'Super Master is busy; the saved message is retained for retry.');
+    }
+    return result;
   }
   return submitDirectTurn({
     store, session, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
@@ -3112,15 +3133,24 @@ async function submitDirectTurn({
   executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
 }) {
   const sessionId = session.sessionId;
+  const inputOutboxId = session.isSuperMaster && session.queueDispatch?.turnId === options.turnId
+    ? session.queueDispatch?.inputOutboxId : null;
   let history = session.isSuperMaster ? (await store.listMessagePage(sessionId, { limit: 80 })).messages : [];
+  const inputMessageId = inputOutboxId ? messageIdentity.messageId : options.preparedUserMessage?.messageId;
+  if (inputMessageId) history = history.filter((m) => m.messageId !== inputMessageId);
   let compactNotice = null;
   if (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE) {
-    const compacted = await compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic: true, messages: history });
+    const compacted = await compactSuperMaster(store, session, member, nodeMap, hostMap, {
+      automatic: true, preparationOwner: options.preparationOwner || '', messages: history, inputOutboxId,
+    });
+    if (!compacted) throw preparationConflict();
     session = compacted.session;
     compactNotice = compacted.message;
     if (compactNotice) history = [...history, compactNotice];
   }
-  if (session.isSuperMaster && Object.keys(session.superMasterActiveTurns || {}).length >= 20) {
+  const ownSlot = inputOutboxId && session.superMasterActiveTurns?.[options.turnId]?.sourceMessageId === inputMessageId
+    ? options.turnId : null;
+  if (session.isSuperMaster && Object.keys(session.superMasterActiveTurns || {}).filter((id) => id !== ownSlot).length >= 20) {
     return { status: 409, jsonBody: { error: '待处理指令较多，请等待当前轮次或切换宿主后重试。', code: 'SUPER_MASTER_QUEUE_FULL' } };
   }
   const turnId = options.turnId || `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -3173,7 +3203,8 @@ async function submitDirectTurn({
     directChatReasoningEffort = directResolved.reasoningEffort;
   }
 
-  const userMessage = replaySource || await store.appendMessage(sessionId, {
+  // The original request and a reclaiming heartbeat can both reach the first transcript write.
+  const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
     ...messageIdentity,
     turnId,
     role: 'user',
@@ -3182,7 +3213,8 @@ async function submitDirectTurn({
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
     ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
     ...(executionMode ? { executionMode } : {}),
-  });
+  }, { insertOnly: Boolean(inputOutboxId) });
+  if (inputOutboxId) options.onInputSaved?.(userMessage);
 
   if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
     const nextTitle = prompt.replace(/\s+/g, ' ').slice(0, 28);
@@ -3249,7 +3281,7 @@ async function submitDirectTurn({
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
   const handover = isSuperMasterTurn
     ? await prepareSuperMasterHandover(store, session, member, nodeMap, history) : '';
-  let envelope = buildEnvelope(
+  const envelope = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
       prompt: buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
@@ -3287,7 +3319,20 @@ async function submitDirectTurn({
   );
 
   if (options.dispatch && isSuperMasterTurn) {
-    await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting);
+    const registered = await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, {
+      reasoning: superMasterReasoningRouting, preparationOwner: options.preparationOwner,
+    });
+    if (!registered) {
+      // No envelope has left preparation. Rebuild once under a fresh lease, without appending the input again.
+      const current = await store.getSession(sessionId);
+      if (options.preparedUserMessage || !options.preparationOwner
+        || current?.queueDispatch?.leaseOwner !== options.preparationOwner || current.queueDispatch.turnId !== turnId) {
+        throw preparationConflict();
+      }
+      return submitTurnForMember(store, current, member, body, {
+        ...options, superMasterLeaseToken: '', preparedUserMessage: userMessage,
+      });
+    }
   }
   let dispatch = await dispatchPreparedTurn(store, session.hostId, envelope, {
     requireDurability: isSuperMasterTurn,
@@ -3295,28 +3340,22 @@ async function submitDirectTurn({
   });
   if (options.afterPreparation) {
     const delivered = await options.afterPreparation({ status: 202, jsonBody: { turnId, message: userMessage } });
-    dispatch = { sent: delivered.jsonBody.realtimeDispatched };
+    // A receipt for an input recovered by another owner is not a failed send.
+    dispatch = delivered.dispatch;
   }
   const systemMessages = compactNotice ? [compactNotice] : [];
-  if (isSuperMasterTurn && !dispatch.sent && dispatch.reason !== 'pubsub_not_configured') {
+  if (isSuperMasterTurn && dispatch && !dispatch.sent && !['pubsub_not_configured', 'already_delivered'].includes(dispatch.reason)) {
     const currentHost = (await store.listHosts()).find((h) => h.hostId === session.hostId);
     if (!isHostOnline(currentHost) || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.status)
       || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {
-      const moved = await failoverSuperMasterHost(store, await store.getSession(sessionId), member, hostMap, nodeMap, {
+      const moved = await failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
         reason: 'dispatch_unreachable',
+        failedTurn: { envelope, userMessage, prompt: effectivePrompt, pageContext, explicitModel: explicitTurnModel },
       });
-      systemMessages.push(moved.notice);
+      if (moved.notice) systemMessages.push(moved.notice);
       if (moved.session.hostId !== session.hostId) {
-        session = moved.session;
-        const context = await prepareSuperMasterHandover(store, session, member, nodeMap, history);
-        const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId));
-        envelope = { ...envelope, hostId: session.hostId, payload: {
-          ...envelope.payload, ...superMasterRunnerPayload(session), model: explicitTurnModel || modelRes.effectiveModel || undefined,
-          prompt: buildPromptWithPageContext([context, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
-        } };
-        dispatch = await dispatchTurnStartReliably(store, session.hostId, envelope, {
-          requireDurability: true, beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting),
-        });
+        const deliveries = await require('./sessionQueue').flushSessionOutbox(store, sessionId);
+        dispatch = deliveries.find((entry) => entry.turnId === turnId);
       }
     }
   }
@@ -3486,7 +3525,13 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
       }
     }
     for (const hId of stopHostIds) {
-      if (hId) await store.deletePendingTurnsForSession(hId, sessionId);
+      if (!hId) continue;
+      try {
+        await store.deletePendingTurnsForSession(hId, sessionId);
+      } catch (error) {
+        // Cancellation is already recorded. Pending cleanup cannot prevent signaling running turns.
+        console.warn('[sessions] Stop pending cleanup deferred.', sessionId, hId, error.message);
+      }
     }
   }
 
@@ -3545,6 +3590,71 @@ const handleSuperMasterCompact = handleSuperMasterRollover;
 app.http('superMasterSessionCompact', {
   methods: ['POST'], authLevel: 'anonymous', route: 'super-master/session/compact',
   handler: handleSuperMasterCompact,
+});
+
+async function handleSuperMasterReset(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+  let body;
+  try { body = await request.json(); } catch {
+    return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+  if (!isPlainObject(body) || !sanitizeId(body.sessionId)) {
+    return { status: 400, jsonBody: { error: 'Supply the Super Master sessionId.' } };
+  }
+  if (body.carryQueue !== undefined && typeof body.carryQueue !== 'boolean') {
+    return { status: 400, jsonBody: { error: 'carryQueue must be a boolean when provided.' } };
+  }
+  const carryQueue = body.carryQueue !== false;
+  const store = getStore();
+  const session = await store.getSession(sanitizeId(body.sessionId));
+  if (!session) return { status: 404, jsonBody: { error: 'Session not found.' } };
+  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+  if (session.memberId !== member.memberId
+    || !canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+    return { status: 403, jsonBody: { error: 'Forbidden' } };
+  }
+  if (!isOrdinarySuperMaster(session) || session.kind === 'room' || session.workOrderId || session.targetWorkOrderId) {
+    return { status: 400, jsonBody: { error: 'Only a primary Super Master can be reset.' } };
+  }
+  const result = await withSuperMasterLease(store, session.sessionId, async (latest) => {
+    if (latest.memberId !== member.memberId
+      || !canMemberAccessSession(member, latest, nodeMap.get(latest.hostId) || null, nodeMap)) {
+      return { status: 403, jsonBody: { error: 'Forbidden' } };
+    }
+    return resetSuperMaster(store, latest, member, nodeMap, hostMap, { carryQueue });
+  }, { waitMs: 5000 });
+  if (result.status !== 201 || !result.jsonBody?.session?.sessionId) {
+    return result;
+  }
+  const sessionQueue = require('./sessionQueue');
+  const { queueSnapshot } = require('../lib/sessionQueue');
+  if (result.jsonBody.previousSession) {
+    await sessionQueue.broadcastSessionQueue(result.jsonBody.previousSession).catch(() => {});
+  }
+  await sessionQueue.broadcastSessionQueue(result.jsonBody.session).catch(() => {});
+  if (result.jsonBody.carriedQueueCount > 0) {
+    try {
+      await sessionQueue.drainSessionQueue(store, result.jsonBody.session.sessionId);
+    } catch (error) {
+      console.warn('[super-master] Carried queue drain after reset deferred for heartbeat recovery:', result.jsonBody.session.sessionId, error.message);
+    }
+  }
+  const refreshed = (await store.getSession(result.jsonBody.session.sessionId)) || result.jsonBody.session;
+  return {
+    status: 201,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      ...result.jsonBody,
+      session: refreshed,
+      queue: queueSnapshot(refreshed),
+    },
+  };
+}
+
+app.http('superMasterSessionReset', {
+  methods: ['POST'], authLevel: 'anonymous', route: 'super-master/session/reset',
+  handler: handleSuperMasterReset,
 });
 
 async function handleDeleteSession(request) {
@@ -4093,8 +4203,84 @@ async function settleWorkOrderFollowupAndVerification(store, roomId, order, nowM
   return updated;
 }
 
-// Reconcile running WorkOrder nodes purely on host liveness (heartbeat offline grace).
-// Never enforce a fixed wall-clock execution deadline or auto-cancel active tasks.
+async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowMs) {
+  const { hostId, sessionId } = appendTarget(order, append);
+  const accessRevoked = 'Append recovery cannot dispatch: the original requester or execution route is no longer authorized.';
+  const settle = async (body, receipt = null) => {
+    const result = await handleAppendMessage({ params: { sessionId }, json: async () => body }, {
+      authenticatedHost: { hostId }, persistedMessage: receipt, store,
+    });
+    if (result.status >= 400) throw new Error(`Could not reconcile append ${append.appendId}: ${result.jsonBody.error}`);
+    const latest = await store.getWorkOrder(order.roomId, order.workOrderId);
+    if (!latest) throw new Error('Work order disappeared during append recovery.');
+    return latest;
+  };
+  const dispatch = async (current, pending, index) => {
+    const room = await store.getSession(order.roomId);
+    const member = loadMembers().find((m) => m.memberId === pending.requestedBy?.memberId);
+    if (room && !room.archivedAt && member) {
+      const result = await dispatchWorkOrderAppendTurn(store, room, current, pending, index + 1, member);
+      if (!result.accessDenied) return result.workOrder;
+    }
+    return settle({
+      turnId: pending.turnId, role: 'system', status: 'failed',
+      content: accessRevoked,
+    });
+  };
+
+  if (!isHostOnline(host, nowMs)) return order;
+  if (append.orphanRecoveryAttempts && append.dispatchStatus === 'pending') {
+    const [session, heartbeat, pending] = await Promise.all([
+      store.getSession(sessionId), store.getHost(hostId), store.getPendingTurn(hostId, append.turnId),
+    ]);
+    const active = session?.queueActiveTurns?.[append.turnId];
+    if (heartbeat?.activeTurnIds?.includes(append.turnId) || active?.deliveredAt || pending) {
+      return markAppendDispatchQueued(store, order, append);
+    }
+    // An unacknowledged registration may still be delivering. Let the heartbeat retire it before retrying.
+    if (active || !isHostOnline(heartbeat, nowMs) || heartbeat.draining || !Array.isArray(heartbeat.activeTurnIds)) return order;
+    return dispatch(order, append, order.appends.indexOf(append));
+  }
+  if (!appendOrphanReason(append, host, nowMs)) return order;
+  const claimed = await store.mutateWorkOrder(order.roomId, order.workOrderId, async (latest) => {
+    const current = findBoundAppend(latest, hostId, sessionId, append.turnId);
+    if (!canRecoverRunningAppend(latest)
+      || current?.appendId !== append.appendId || current?.status !== 'running') return { abort: true };
+    const [session, heartbeat] = await Promise.all([store.getSession(sessionId), store.getHost(hostId)]);
+    const reason = appendOrphanReason(current, heartbeat, nowMs);
+    if (!reason || session?.workOrderId !== latest.workOrderId || session.workOrderRoomId !== latest.roomId
+      || session.archivedAt || session.hostId !== hostId || session.queueActiveTurns?.[current.turnId]
+      || session.superMasterActiveTurns?.[current.turnId]
+      || session.queueOutbox?.some((entry) => entry.hostId === hostId && entry.turnId === current.turnId)
+      || await store.getPendingTurn(hostId, current.turnId)) return { abort: true };
+    const receipt = await findStoredAppendReceipt(store, latest, current);
+    if (receipt) return { abort: true, result: { receipt } };
+    if (!await canDeliverWorkOrderAppend(store, latest, current, current.requestedBy?.memberId)) {
+      return { abort: true, result: { accessDenied: true } };
+    }
+    const attempts = current.orphanRecoveryAttempts || 0;
+    if (attempts >= MAX_APPEND_ORPHAN_RECOVERIES) return { abort: true, result: { exhausted: true } };
+    return {
+      patch: reserveAppendRecovery(latest, current, attempts + 1, reason, nowMs),
+      result: { index: latest.appends.indexOf(current) },
+    };
+  });
+  if (claimed.result?.receipt) return settle(claimed.result.receipt, claimed.result.receipt);
+  if (claimed.result?.accessDenied) return settle({
+    turnId: append.turnId, role: 'system', status: 'failed', content: accessRevoked,
+  });
+  if (claimed.result?.exhausted) return settle({
+    turnId: append.turnId, role: 'system', status: 'failed', failurePhase: 'orphan',
+    content: `Append recovery exhausted after ${MAX_APPEND_ORPHAN_RECOVERIES} retries without a terminal receipt.`,
+  });
+  if (claimed.result?.index != null) {
+    const { index } = claimed.result;
+    return dispatch(claimed.workOrder, claimed.workOrder.appends[index], index);
+  }
+  return claimed.workOrder || order;
+}
+
+// Reconcile work-order liveness without enforcing a fixed wall-clock execution deadline.
 async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date.now(), options = {}) {
   if (!store || !roomId || !workOrder || typeof store.mutateWorkOrder !== 'function') return workOrder;
   const graceMs = resolveWorkOrderOfflineGraceMs();
@@ -4108,6 +4294,10 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
     const livenessAnchor = append.backgroundWait?.lastHeartbeatAt || append.backgroundWait?.startedAt || append.startedAt || append.createdAt;
     const offline = (append.execSessionId || append.backgroundWait)
       && isHostOfflineBeyondGrace(hostMap.get(hostId), livenessAnchor, nowMs, graceMs);
+    if (!receipt && append.status === 'running' && canRecoverRunningAppend(workOrder)) {
+      workOrder = await reconcileOrphanedWorkOrderAppend(store, workOrder, append, hostMap.get(hostId), nowMs);
+    }
+    if (options.appendOnly && !receipt) continue;
     if (!receipt && !offline && !waitExpired) continue;
     const result = await handleAppendMessage({ params: { sessionId }, json: async () => receipt || {
       turnId: append.turnId, role: 'system', status: 'failed',
@@ -4121,6 +4311,7 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
     workOrder = await store.getWorkOrder(roomId, workOrder.workOrderId);
     if (!workOrder) throw new Error('Work order disappeared during append reconciliation.');
   }
+  if (options.appendOnly) return workOrder;
   const nodes = workOrder.nodes && typeof workOrder.nodes === 'object' ? workOrder.nodes : {};
   const runningEntries = Object.entries(nodes).filter(([, n]) => n && n.status === WORK_ORDER_NODE_STATUSES.RUNNING);
   if (runningEntries.length === 0) return workOrder;
@@ -4806,6 +4997,14 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
       && (!sourceTurnId || sourceTurnId === actor.sourceMessage.turnId) ? actor.sourceMessage.turnId : '',
   };
+  const verificationTargets = (at) => targetHostIds.map((hid) => (
+    mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, at, member)
+  ));
+  const verificationForTargets = (targetHosts) => isSuperMasterDispatch ? explainVerificationStrategy({
+    isSuperMasterWorkOrder: true, taskType, executionMode, deliveryContract, targetHosts,
+    projectRepo: effectiveProjectRepo?.repo,
+    parallelVerification: superMasterPolicy?.parallelVerification !== false,
+  }) : {};
   let initialDependencyState = null;
   if (hasDependencyOrConflict && !automaticActor) {
     const roomOrders = typeof store.listWorkOrders === 'function'
@@ -4914,6 +5113,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
         ...(isSuperMasterDispatch ? {
           dispatchedBySuperMasterSessionId: session.isSuperMaster ? session.sessionId : (actor.superMasterSessionId || ''),
+          ...verificationForTargets(verificationTargets(Date.parse(nowIsoQueued))),
           verificationStatus: 'pending_delivery',
           verificationEvidence: '',
           verificationAttempts: 0,
@@ -5210,7 +5410,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, taskType: order.taskType, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
           ...(contEffort ? { reasoningEffort: contEffort } : {}),
-          ...workOrderTurnFields(order),
+          ...workOrderTurnFields(claim.workOrder),
           reportFailureToHub: true, member: memberPayload,
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
@@ -5336,15 +5536,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   if (existingFollowupSuccessorResponse) {
     return existingFollowupSuccessorResponse;
   }
-  const targetHostRecords = targetHostIds.map((hid) => (
-    mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, nowMs, member)
-  ));
-  const verificationStrategy = isSuperMasterDispatch
-    ? negotiateVerificationStrategy({
-      isSuperMasterWorkOrder: true, taskType, executionMode, targetHosts: targetHostRecords,
-      parallelVerification: superMasterPolicy?.parallelVerification !== false,
-    })
-    : '';
+  const targetHostRecords = verificationTargets(nowMs);
+  const verification = verificationForTargets(targetHostRecords);
+  const { verificationStrategy } = verification;
   if (!continuationOf && dispatchKeyInfo.key) {
     if (typeof store.listWorkOrders === 'function') {
       const mergeContract = deliveryContract?.state === 'pr_merged';
@@ -5608,7 +5802,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     ? actor.superMasterSessionId
     : (session.isSuperMaster ? session.sessionId : '');
   isSuperMasterWorkOrder = Boolean(dispatchedBySuperMasterSessionId || session.isSuperMaster);
-  if (isSuperMasterWorkOrder && verificationStrategy === 'legacy_dual') {
+  if (isSuperMasterWorkOrder && verificationStrategy === VERIFICATION_STRATEGIES.LEGACY_DUAL && !deliveryContract) {
     await recordUnifiedPremergeDegradation(store, {
       verificationStrategy,
       isSuperMasterWorkOrder,
@@ -5661,7 +5855,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       : (continuationSource?.followupOf ? { followupOf: continuationSource.followupOf } : {})),
     ...(dispatchedBySuperMasterSessionId ? {
       dispatchedBySuperMasterSessionId,
-      ...(verificationStrategy ? { verificationStrategy } : {}),
+      ...verification,
       verificationStatus: allImmediatelyTerminal ? 'pending_verification' : 'pending_delivery',
       verificationEvidence: '',
       verificationAttempts: continuationSource?.verificationAttempts || 0,
@@ -6745,7 +6939,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   });
   const existingAppends = Array.isArray(existing.appends) ? existing.appends : [];
   const appendAccessDenied = () => ({ status: 403, jsonBody: {
-    code: 'FORBIDDEN', error: 'Access to the bound append execution session or workspace has been revoked.',
+    code: 'FORBIDDEN', error: 'Access to the bound append owner session, execution session, or workspace has been revoked.',
   } });
   const dupAppend = findDuplicateAppend(existingAppends, appendKeyInfo);
   if (dupAppend) {
@@ -6995,35 +7189,47 @@ async function authorizeWorkOrderTurnDispatch(store, workOrder, target, isCurren
   return false;
 }
 
-async function canDeliverWorkOrderAppend(store, workOrder, append, member) {
+async function canDeliverWorkOrderAppend(store, workOrder, append, memberId) {
   const { hostId, sessionId } = appendTarget(workOrder, append);
   const target = sessionId && await store.getSession(sessionId);
   const node = workOrder.nodes?.[hostId];
-  if (!target || target.archivedAt || node?.execSessionId !== sessionId || target.hostId !== hostId
+  if (!memberId || !target || target.archivedAt || node?.execSessionId !== sessionId || target.hostId !== hostId
     || (target.workOrderId && target.workOrderId !== workOrder.workOrderId)
     || (target.workOrderRoomId && target.workOrderRoomId !== workOrder.roomId)) return false;
   const workspacePath = workOrder.configSnapshot?.nodes?.[hostId]?.workspacePath || node.workspacePath || '';
-  return Boolean(await require('./sessionQueue').resolveQueueMember(store, member.memberId, target, hostId, {
-    turnId: append.turnId, payload: { workspacePath },
+  return Boolean(await require('./sessionQueue').resolveQueueMember(store, memberId, target, hostId, {
+    turnId: append.turnId, payload: { workspacePath, ...workOrderTurnFields(workOrder, append) },
   }));
+}
+
+async function markAppendDispatchQueued(store, workOrder, append) {
+  const { workOrder: updated } = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
+    if (isStoppedWorkOrder(latest)) return { abort: true };
+    const current = latest.appends?.find((a) => a.appendId === append.appendId && a.turnId === append.turnId);
+    if (!isActiveAppend(current) || current.dispatchStatus !== 'pending') return { abort: true };
+    return { patch: { appends: latest.appends.map((a) => a === current ? { ...a, dispatchStatus: 'queued' } : a) } };
+  });
+  if (!updated) throw new Error('Work order disappeared while confirming append dispatch.');
+  return updated;
 }
 
 async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, appendIndex, member) {
   const snap = workOrder.configSnapshot || {};
-  const targetHostId = (workOrder.targetHostIds || Object.keys(workOrder.nodes || {}))[0];
+  const { hostId: targetHostId } = appendTarget(workOrder, append);
   const node = workOrder.nodes?.[targetHostId];
   if (!node?.execSessionId) throw new Error('Pending work-order append has no execution session.');
   let accessDenied = false;
   const readLatest = async () => ({ workOrder: await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId), accessDenied });
   const authorizeDispatch = async () => {
     if (await findStoredAppendReceipt(store, workOrder, append)) return false;
-    const authorized = !append.dispatchStatus || await canDeliverWorkOrderAppend(store, workOrder, append, member);
+    const authorized = !append.dispatchStatus || await canDeliverWorkOrderAppend(store, workOrder, append, member.memberId);
     if (!authorized) accessDenied = true;
     return authorizeWorkOrderTurnDispatch(store, workOrder, {
       hostId: targetHostId, execSessionId: node.execSessionId, turnId: append.turnId,
     }, (latest) => {
       const current = latest.appends?.find((a) => a.appendId === append.appendId && a.turnId === append.turnId);
       return authorized && isActiveAppend(current) && latest.nodes?.[targetHostId]?.execSessionId === node.execSessionId
+        && (!append.orphanRecoveryAttempts || canRecoverRunningAppend(latest))
         && (!append.dispatchStatus || latest.verificationRunId === workOrder.verificationRunId);
     });
   };
@@ -7041,14 +7247,15 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     roomTitle: session.isSuperMaster ? (session.title || 'Super Master') : (session.title || 'Group Chat'),
   });
   await store.appendMessage(node.execSessionId, {
-    ...(append.dispatchStatus ? { messageId: sanitizeId(`m_${append.appendId}`) } : {}),
+    ...(append.orphanRecoveryAttempts ? { messageId: `m_${append.turnId}` }
+      : append.dispatchStatus ? { messageId: sanitizeId(`m_${append.appendId}`) } : {}),
     turnId: append.turnId,
     role: 'user',
     content: execPrompt,
     senderType: 'member',
     senderId: member.memberId,
     senderName: member.displayName || member.memberId,
-  });
+  }, { insertOnly: Boolean(append.orphanRecoveryAttempts) });
 
   const memberPayload = {
     memberId: member.memberId,
@@ -7093,16 +7300,14 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   );
   const delivery = await dispatchTurnStartReliably(store, targetHostId, env, {
     requireDurability: Boolean(append.dispatchStatus), authorizeDispatch,
+    ...(append.orphanRecoveryAttempts ? {
+      dispatchLeaseSeq: 1, reportAcknowledged: true, authorizeTransport: authorizeDispatch, requireNewRegistration: true,
+    } : {}),
   });
   if (delivery.reason === 'already_delivered') return readLatest();
+  if (delivery.reason === 'dispatch_not_reserved') throw new Error('Could not reserve recovered append dispatch.');
   if (!append.dispatchStatus) return { workOrder };
-  const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
-    if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
-    return { patch: { appends: (latest.appends || []).map((a) =>
-      a.appendId === append.appendId && a.turnId === append.turnId && ['queued', 'running'].includes(a.status)
-        ? { ...a, dispatchStatus: 'queued' } : a) } };
-  });
-  return { workOrder: result.workOrder };
+  return { workOrder: await markAppendDispatchQueued(store, workOrder, append) };
 }
 
 async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
@@ -7228,10 +7433,12 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
     const taskType = spec.taskType || wo.taskType || 'implementation';
     const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
-    const verificationStrategy = smOrder && negotiateVerificationStrategy({
+    const verification = smOrder ? explainVerificationStrategy({
       isSuperMasterWorkOrder: true, taskType, executionMode: execMode, targetHosts: [chosen.host],
+      deliveryContract: wo.configSnapshot?.deliveryContract,
+      projectRepo: targetRepo?.repo,
       parallelVerification: (await loadSuperMasterPolicy(store, member)).parallelVerification !== false,
-    });
+    }) : {};
     const reasoningEffort = smOrder ? resolveDerivedRoleReasoningEffort('dispatch_task', {
       requestedEffort: spec.reasoningEffort, taskType, title: wo.title, prompt: wo.prompt,
       acceptanceCriteria: wo.acceptanceCriteria,
@@ -7290,7 +7497,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
           status: 'running',
           targetHostIds: [chosenHostId],
           nodes: { [chosenHostId]: nodeEntry },
-          ...(verificationStrategy ? { verificationStrategy, reasoningEffort } : {}),
+          ...(smOrder ? { ...verification, reasoningEffort } : {}),
           configSnapshot: {
             ...(latest.configSnapshot || {}),
             nodes: { [chosenHostId]: nodeSnap },
@@ -8102,6 +8309,7 @@ if (typeof app.timer === 'function') {
 
 module.exports = {
   handleSuperMasterCompact,
+  handleSuperMasterReset,
   buildParticipantInfos,
   submitTurnForMember,
   dispatchTurnStartReliably,

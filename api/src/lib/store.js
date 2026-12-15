@@ -25,6 +25,36 @@ function pendingTurnDigest(record) {
   return crypto.createHash('sha256').update(JSON.stringify(record)).digest('hex');
 }
 
+function precedesRunnerEpoch(record, epoch) {
+  // Pending deliveries made before runner epochs were introduced belong to epoch one.
+  return record && (record.envelope?.payload?.runnerEpoch ?? 1) < epoch;
+}
+
+function canReclaimUnsentTurn(existing, fence) {
+  return existing.retiredUnsent === true && fence.dispatchLeaseSeq > existing.dispatchLeaseSeq;
+}
+
+// Orders and sessions are in separate Table partitions. Pin the order version
+// without changing the ledger payload. The next writer must invalidate the
+// reading session's CAS first, or observe that the checkpoint already won.
+function wakeCheckpointGuard(session) {
+  return {
+    checkpointSessionId: session.sessionId,
+    checkpointLeaseHash: crypto.createHash('sha256')
+      .update(`${session.superMasterLease.token}:${session.runnerEpoch || 1}`).digest('hex'),
+  };
+}
+
+async function invalidateWakeCheckpoint(store, guard, replacement) {
+  if (guard.checkpointLeaseHash === replacement?.checkpointLeaseHash) return;
+  await store.mutateSession(guard.checkpointSessionId, (session) => {
+    const lease = session.superMasterLease;
+    if (!lease?.token || lease.checkpointInvalidated
+      || wakeCheckpointGuard(session).checkpointLeaseHash !== guard.checkpointLeaseHash) return { abort: true };
+    return { patch: { superMasterLease: { ...lease, checkpointInvalidated: true } } };
+  }, { preserveUpdatedAt: true });
+}
+
 function pendingLeaseCompare(existing, fence) {
   const exSeq = Number(existing?.dispatchLeaseSeq || 0);
   const fSeq = Number(fence?.dispatchLeaseSeq || 0);
@@ -520,6 +550,7 @@ const MAX_WORK_ORDER_PAYLOAD_CHARS = 28000;
 
 function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CHARS) {
   if (!record || JSON.stringify(record).length <= maxChars) return record;
+  // handoverSnapshot is already hard-capped at 4,096 UTF-8 bytes and preserved atomically.
   const next = JSON.parse(JSON.stringify(record));
   const trimFields = (roleLimit, previewLimit, promptLimit) => {
     if (next.configSnapshot && next.configSnapshot.nodes && typeof next.configSnapshot.nodes === 'object') {
@@ -674,6 +705,7 @@ function buildWorkOrderListSummary(record) {
   }
   const targets = Array.isArray(record.targets) ? record.targets.map((target) => ({
     ...(target?.hostId ? { hostId: target.hostId } : {}),
+    ...(target?.workspaceId ? { workspaceId: target.workspaceId } : {}),
     ...(target?.sessionId ? { sessionId: target.sessionId } : {}),
     ...(target?.status ? { status: target.status } : {}),
     ...(target?.summary ? { summary: truncateSummaryText(target.summary, 300) } : {}),
@@ -785,6 +817,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.attemptCount !== undefined ? { attemptCount: record.attemptCount } : {}),
     ...(record.batchAttempt !== undefined ? { batchAttempt: record.batchAttempt } : {}),
     ...(record.targetHostId ? { targetHostId: record.targetHostId } : {}),
+    ...(record.targetWorkspaceId ? { targetWorkspaceId: record.targetWorkspaceId } : {}),
     ...(Array.isArray(record.targetHostIds) && record.targetHostIds.length ? { targetHostIds: record.targetHostIds } : {}),
     ...(record.targetDisplayName ? { targetDisplayName: truncateSummaryText(record.targetDisplayName, 80) } : {}),
     ...(record.verifierHostId ? { verifierHostId: record.verifierHostId } : {}),
@@ -799,6 +832,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.error ? { error: truncateSummaryText(record.error, 400) } : {}),
     ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
     ...(record.verificationStrategy ? { verificationStrategy: record.verificationStrategy } : {}),
+    ...(record.verificationFallbackReason ? { verificationFallbackReason: record.verificationFallbackReason } : {}),
     ...(record.verificationAttempts !== undefined ? { verificationAttempts: record.verificationAttempts } : {}),
     ...(record.verifiedAt ? { verifiedAt: record.verifiedAt } : {}),
     ...(record.verificationRunId ? { verificationRunId: record.verificationRunId } : {}),
@@ -828,6 +862,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
       ...compactPrIdentity(record.mergeState),
+      mergedAt: record.mergeState.mergedAt,
     } } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
@@ -846,6 +881,11 @@ function buildWorkOrderListSummary(record) {
     ...(record.releaseStatus ? { releaseStatus: record.releaseStatus } : {}),
     ...(record.releaseEvidence ? { releaseEvidence: record.releaseEvidence } : {}),
     ...(record.deliveryEvidence ? { deliveryEvidence: record.deliveryEvidence } : {}),
+    ...(record.handoverSnapshot && typeof record.handoverSnapshot === 'object' ? { handoverSnapshot: record.handoverSnapshot } : {}),
+    ...(record.handoverSnapshotLastRejection && typeof record.handoverSnapshotLastRejection === 'object'
+      ? { handoverSnapshotLastRejection: record.handoverSnapshotLastRejection } : {}),
+    ...(Array.isArray(record.handoverSnapshotSeenEventIds) && record.handoverSnapshotSeenEventIds.length
+      ? { handoverSnapshotSeenEventIds: record.handoverSnapshotSeenEventIds.slice(-32) } : {}),
   };
   for (const key of ['releaseEvidence', 'deliveryEvidence']) {
     const evidence = summary[key];
@@ -913,17 +953,54 @@ function normalizeReplyToMeta(raw) {
   };
 }
 
-async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
-  const { session: previous } = await store.mutateSession(sessionId, (latest) => {
-    if (!latest.isSuperMaster || latest.sessionRole === 'super_master_verifier') {
+async function rolloverSuperMasterSession(store, sessionId, handoverSummary, options = {}) {
+  const force = Boolean(options && options.force === true);
+  const carryQueue = options?.carryQueue === true;
+  const sanitizeCarriedTurns = typeof options?.sanitizeCarriedTurns === 'function' ? options.sanitizeCarriedTurns : null;
+  const fallbackCarriedTurns = force && Array.isArray(options?.carriedTurns) ? options.carriedTurns : [];
+  const { session: previous, result: retiredState } = await store.mutateSession(sessionId, (latest) => {
+    if (!latest.isSuperMaster || ['super_master_verifier', 'super_master_lead_triage'].includes(latest.sessionRole)
+      || latest.kind === 'room' || latest.workOrderId || latest.targetWorkOrderId) {
       throw new Error('Only a primary Super Master session can roll over.');
     }
     if (latest.nextSessionId || latest.rolloverTargetId) return { abort: true };
-    if (Object.keys(latest.superMasterActiveTurns || {}).length) throw new Error('Super Master has active turns.');
-    return { patch: {
-      rolloverTargetId: `s_${crypto.randomBytes(8).toString('hex')}`,
-      rolloverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
-    } };
+    if (!force && Object.keys(latest.superMasterActiveTurns || {}).length) throw new Error('Super Master has active turns.');
+    const targetId = `s_${crypto.randomBytes(8).toString('hex')}`;
+    const boundCarried = force
+      ? (sanitizeCarriedTurns
+        ? (carryQueue ? sanitizeCarriedTurns(latest.queuedTurns || [], targetId) : [])
+        : fallbackCarriedTurns.map((item) => ({ ...item, sessionId: targetId })))
+      : [];
+    const captured = force ? {
+      hostId: latest.hostId || '',
+      superMasterActiveTurns: latest.superMasterActiveTurns ? { ...latest.superMasterActiveTurns } : {},
+      queueActiveTurns: latest.queueActiveTurns ? { ...latest.queueActiveTurns } : {},
+      queueOutbox: Array.isArray(latest.queueOutbox) ? [...latest.queueOutbox] : [],
+      queueDispatch: latest.queueDispatch ? { ...latest.queueDispatch } : null,
+      priorQueueCount: Array.isArray(latest.queuedTurns) ? latest.queuedTurns.length : 0,
+    } : null;
+    return {
+      patch: {
+        rolloverTargetId: targetId,
+        rolloverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        ...(force ? {
+          rolloverForce: true,
+          rolloverCarriedTurns: boundCarried,
+          queuedTurns: [],
+          queueActiveTurns: {},
+          queueOutbox: [],
+          queueDispatch: null,
+          queuePaused: null,
+          queueEditLock: null,
+          queueError: '',
+          queueVersion: Number(latest.queueVersion || 0) + 1,
+          superMasterActiveTurns: {},
+          nativeContextSessionId: '',
+          nativeContextNeedsCheckpoint: false,
+        } : {}),
+      },
+      result: captured,
+    };
   });
   if (!previous) throw new Error('Super Master session not found.');
   const targetId = previous.nextSessionId || previous.rolloverTargetId;
@@ -931,25 +1008,34 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
   let session = await store.getSession(targetId);
   if (!session) {
     const configKeys = ['memberId', 'hostId', 'title', 'agentType', 'workspaceKey', 'workspaceId',
-      'workspaceTitle', 'workspacePath', 'preferredModel', 'allowPeerMessages', 'blockedPeerSessionIds', 'azureContext'];
+      'workspaceTitle', 'workspacePath', 'preferredModel', 'allowPeerMessages', 'blockedPeerSessionIds',
+      'azureContext', 'chatPreferences'];
     const config = Object.fromEntries(configKeys.filter((key) => previous[key] !== undefined).map((key) => [key, previous[key]]));
+    const effectiveCarried = Array.isArray(previous.rolloverCarriedTurns) && previous.rolloverCarriedTurns.length > 0
+      ? previous.rolloverCarriedTurns.map((item) => ({ ...item, sessionId: targetId }))
+      : [];
     session = await store.createSession({
       ...config, sessionId: targetId, isSuperMaster: true, sessionRole: 'super_master',
       previousSessionId: previous.sessionId, handoverSummary: previous.rolloverSummary || handoverSummary,
+      ...(effectiveCarried.length > 0 ? { queuedTurns: effectiveCarried } : {}),
       ifNotExists: true,
     });
   }
   if (session.previousSessionId !== previous.sessionId || session.memberId !== previous.memberId) {
     throw new Error('Super Master successor lineage does not match the rollover intent.');
   }
+  if (previous.archivedAt && previous.nextSessionId === targetId) {
+    return { session, previousSession: previous, ...(retiredState ? { retiredState } : {}) };
+  }
   const archived = await store.updateSession(sessionId, {
     archivedAt: previous.archivedAt || new Date().toISOString(), nextSessionId: targetId,
-    rolloverSummary: '', superMasterActiveTurns: {},
+    rolloverSummary: '', rolloverCarriedTurns: [], rolloverForce: false, superMasterActiveTurns: {},
   });
-  return { session, previousSession: archived };
+  return { session, previousSession: archived, ...(retiredState ? { retiredState } : {}) };
 }
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
+const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
 
 function dispatchAddress(roomId, dispatchKey, leaseId) {
   const rid = sanitizeId(roomId);
@@ -978,6 +1064,16 @@ async function* sweepTableRows(table, filter, afterId, limit, abortSignal) {
 }
 
 class MemoryStore {
+  async getPostMergeDeployBatch() {
+    return structuredClone(this.postMergeDeployBatch || null);
+  }
+
+  async savePostMergeDeployBatch(expectedEtag, value) {
+    if (this.postMergeDeployBatch?.etag !== expectedEtag) return false;
+    this.postMergeDeployBatch = { etag: (expectedEtag || 0) + 1, value: structuredClone(value) };
+    return true;
+  }
+
   async getProtocolProbe(hostId) {
     return structuredClone(this.protocolProbes.get(hostId) || null);
   }
@@ -1057,6 +1153,7 @@ class MemoryStore {
     this.shares = new Map();
     this.workOrders = new Map();
     this._workOrderVersions = new Map();
+    this._wakeCheckpointGuards = new Map();
     this.workOrderIssueLinks = new Map();
     this.workOrderDispatches = new Map();
     this.bulkResolveRequests = new Map();
@@ -1093,6 +1190,7 @@ class MemoryStore {
       ...existing,
       ...host,
       ...normalizeHostCapacity(host),
+      activeTurnIds: host.activeTurnIds ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
         ? host.workspaceTree
@@ -1182,7 +1280,9 @@ class MemoryStore {
       const current = bucket.get(safeTurnId);
       if (current) {
         const cmp = pendingLeaseCompare(current, fence);
-        if (current.ackedAt) return reportAcknowledged && cmp === 0 ? { acknowledged: true } : null;
+        if (current.ackedAt && !canReclaimUnsentTurn(current, fence)) {
+          return reportAcknowledged && cmp === 0 ? { acknowledged: true } : null;
+        }
         if (cmp > 0) return null;
         if (cmp === 0 && Date.parse(current.expiresAt) > now) return structuredClone(current);
       }
@@ -1220,7 +1320,7 @@ class MemoryStore {
     return record && !record.ackedAt && Date.parse(record.expiresAt) > Date.now() ? structuredClone(record) : null;
   }
 
-  async ackPendingTurn(hostId, turnId, { expectedDigest } = {}) {
+  async ackPendingTurn(hostId, turnId, { expectedDigest, retireUnsent = false } = {}) {
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId);
     if (!safeHostId || !safeTurnId) return false;
@@ -1238,6 +1338,7 @@ class MemoryStore {
         ...(Number(existing.dispatchLeaseUntil || 0) > 0 ? { dispatchLeaseUntil: Number(existing.dispatchLeaseUntil) } : {}),
         ...(Number(existing.dispatchLeaseSeq || 0) > 0 ? { dispatchLeaseSeq: Number(existing.dispatchLeaseSeq) } : {}),
         ...(existing.dispatchLeaseToken ? { dispatchLeaseToken: String(existing.dispatchLeaseToken) } : {}),
+        ...(retireUnsent && expectedDigest ? { retiredUnsent: true } : {}),
         ackedAt: new Date().toISOString(),
       });
       return true;
@@ -1245,7 +1346,7 @@ class MemoryStore {
     return bucket.delete(safeTurnId);
   }
 
-  async deletePendingTurnsForSession(hostId, sessionId) {
+  async deletePendingTurnsForSession(hostId, sessionId, { beforeRunnerEpoch } = {}) {
     const safeHostId = sanitizeId(hostId);
     const safeSessionId = sanitizeId(sessionId);
     if (!safeHostId || !safeSessionId) return 0;
@@ -1253,7 +1354,7 @@ class MemoryStore {
     if (!bucket) return 0;
     let removed = 0;
     for (const [tid, rec] of bucket.entries()) {
-      if (rec && rec.sessionId === safeSessionId) {
+      if (rec && rec.sessionId === safeSessionId && (!beforeRunnerEpoch || precedesRunnerEpoch(rec, beforeRunnerEpoch))) {
         bucket.delete(tid);
         removed += 1;
       }
@@ -1299,6 +1400,8 @@ class MemoryStore {
     allowPeerMessages = false,
     blockedPeerSessionIds = [],
     azureContext = null,
+    chatPreferences = null,
+    queuedTurns = [],
     ifNotExists = false,
   }) {
     const id = sanitizeId(sessionId) || `s_${crypto.randomBytes(8).toString('hex')}`;
@@ -1311,6 +1414,13 @@ class MemoryStore {
       ? Array.from(new Set(blockedPeerSessionIds.map((sid) => sanitizeId(sid)).filter(Boolean))).slice(0, 50)
       : [];
     const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 100);
+    const initialQueuedTurns = Array.isArray(queuedTurns)
+      ? queuedTurns.map((item) => ({ ...item, sessionId: id }))
+      : [];
+    const initialQueueReceipts = initialQueuedTurns
+      .filter((item) => item && item.clientItemId && item.id)
+      .map((item) => ({ memberId: item.createdBy || memberId, clientItemId: item.clientItemId, itemId: item.id }))
+      .slice(-50);
     const session = {
       ...(azureContext ? { azureContext: require('./azureRouting').cleanContext(azureContext) } : {}),
       sessionId: id,
@@ -1363,9 +1473,11 @@ class MemoryStore {
       updatedAt: now,
       lastMessagePreview: '',
       messageCount: 0,
-      queuedTurns: [],
+      ...(chatPreferences && typeof chatPreferences === 'object' ? { chatPreferences } : {}),
+      queuedTurns: initialQueuedTurns,
+      ...(initialQueueReceipts.length > 0 ? { queueReceipts: initialQueueReceipts } : {}),
       queueEditLock: null,
-      queueVersion: 0,
+      queueVersion: initialQueuedTurns.length > 0 ? 1 : 0,
       queueCollapsed: false,
     };
     await require('./azureRouting').initializeSessionAzureContext(this, session);
@@ -1419,8 +1531,8 @@ class MemoryStore {
     return session;
   }
 
-  async rolloverSuperMasterSession(sessionId, handoverSummary) {
-    return rolloverSuperMasterSession(this, sessionId, handoverSummary);
+  async rolloverSuperMasterSession(sessionId, handoverSummary, options) {
+    return rolloverSuperMasterSession(this, sessionId, handoverSummary, options);
   }
 
   async deleteSession(sessionId) {
@@ -1457,9 +1569,17 @@ class MemoryStore {
       roomMap = new Map();
       this.workOrders.set(rid, roomMap);
     }
+    const key = `${rid}:${wid}`;
     if (ifAbsent && roomMap.has(wid)) return null;
+    const guard = this._wakeCheckpointGuards.get(key);
+    if (guard) {
+      await invalidateWakeCheckpoint(this, guard);
+      if (this._wakeCheckpointGuards.get(key) !== guard) throw new Error('Concurrent work order replacement conflict.');
+    }
     if (executor && !this._commitExecutor(rid, wid, executor)) return null;
     roomMap.set(wid, JSON.parse(JSON.stringify(record)));
+    this._wakeCheckpointGuards.delete(key);
+    this._workOrderVersions.set(key, (this._workOrderVersions.get(key) || 0) + 1);
     this._bumpLedgerRevision();
     return JSON.parse(JSON.stringify(record));
   }
@@ -1743,13 +1863,20 @@ class MemoryStore {
       const existing = roomMap ? roomMap.get(wid) : null;
       if (!existing) return { workOrder: null, result: null };
       const ver = this._workOrderVersions.get(key) || 0;
+      const guard = this._wakeCheckpointGuards.get(key);
       const snapshot = JSON.parse(JSON.stringify(existing));
       const outcome = await mutator(snapshot);
       if (!outcome || outcome.abort) {
         return { workOrder: JSON.parse(JSON.stringify(existing)), result: outcome ? outcome.result : null };
       }
+      if (guard) await invalidateWakeCheckpoint(this, guard, outcome.checkpointGuard);
       if ((this._workOrderVersions.get(key) || 0) !== ver) {
         continue;
+      }
+      if (outcome.checkpointGuard) {
+        this._wakeCheckpointGuards.set(key, outcome.checkpointGuard);
+        this._workOrderVersions.set(key, ver + 1);
+        return { workOrder: snapshot, result: outcome.result };
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
@@ -1757,6 +1884,7 @@ class MemoryStore {
         return { workOrder: structuredClone(existing), result: { staleExecutor: true } };
       }
       roomMap.set(wid, JSON.parse(JSON.stringify(updated)));
+      this._wakeCheckpointGuards.delete(key);
       this._workOrderVersions.set(key, ver + 1);
       this._bumpLedgerRevision();
       return { workOrder: JSON.parse(JSON.stringify(updated)), result: outcome.result !== undefined ? outcome.result : null };
@@ -2255,6 +2383,31 @@ class MemoryStore {
 }
 
 class AzureStorageStore {
+  async getPostMergeDeployBatch() {
+    await this._ensureInit();
+    try {
+      const { etag, payloadJson } = await this.sessionsTable.getEntity(POST_MERGE_DEPLOY_ROW.partitionKey, POST_MERGE_DEPLOY_ROW.rowKey);
+      if (!etag || etag === '*') throw new Error('Deploy batch requires a storage ETag.');
+      return { etag, value: JSON.parse(payloadJson) };
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async savePostMergeDeployBatch(expectedEtag, value) {
+    await this._ensureInit();
+    const row = { ...POST_MERGE_DEPLOY_ROW, payloadJson: JSON.stringify(value) };
+    try {
+      if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
+      else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false;
+      throw error;
+    }
+  }
+
   // One overwriteable slot per host, shared by all Function instances. No new resource or business record.
   async getProtocolProbe(hostId) {
     await this._ensureInit();
@@ -2492,6 +2645,7 @@ class AzureStorageStore {
         adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
         status: String(host.status || parsed.status || 'online'),
         ...capacity,
+        activeTurnIds: host.activeTurnIds ?? null,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
         workspaces: Array.isArray(host.workspaces) ? host.workspaces : (Array.isArray(parsed.workspaces) ? parsed.workspaces : []),
@@ -2794,7 +2948,7 @@ class AzureStorageStore {
       }
       if (leaseExpired()) break;
       if (existing) {
-        if (existing.ackedAt) break;
+        if (existing.ackedAt && !canReclaimUnsentTurn(existing, fence)) break;
         const cmp = pendingLeaseCompare(existing, fence);
         if (cmp > 0) break;
         if (cmp === 0 && Date.parse(existing.expiresAt) > Date.now()) {
@@ -2945,7 +3099,7 @@ class AzureStorageStore {
     return this._readPendingTurnEntity(entity);
   }
 
-  async ackPendingTurn(hostId, turnId, { expectedDigest } = {}) {
+  async ackPendingTurn(hostId, turnId, { expectedDigest, retireUnsent = false } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId);
@@ -2975,6 +3129,7 @@ class AzureStorageStore {
           ...(Number(existing.dispatchLeaseUntil || 0) > 0 ? { dispatchLeaseUntil: Number(existing.dispatchLeaseUntil) } : {}),
           ...(Number(existing.dispatchLeaseSeq || 0) > 0 ? { dispatchLeaseSeq: Number(existing.dispatchLeaseSeq) } : {}),
           ...(existing.dispatchLeaseToken ? { dispatchLeaseToken: String(existing.dispatchLeaseToken) } : {}),
+          ...(retireUnsent && expectedDigest ? { retiredUnsent: true } : {}),
           ackedAt: new Date().toISOString(),
         };
         try {
@@ -3001,7 +3156,7 @@ class AzureStorageStore {
     throw new Error('Concurrent pending turn ack conflict exceeded retries.');
   }
 
-  async deletePendingTurnsForSession(hostId, sessionId) {
+  async deletePendingTurnsForSession(hostId, sessionId, { beforeRunnerEpoch } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
     const safeSessionId = sanitizeId(sessionId);
@@ -3011,9 +3166,19 @@ class AzureStorageStore {
     for await (const entity of this.messagesTable.listEntities({
       queryOptions: { filter: `PartitionKey eq '${pk}'` },
     })) {
-      if (String(entity.sessionId || '') === safeSessionId) {
-        await this.messagesTable.deleteEntity(pk, entity.rowKey).catch(() => {});
+      if (String(entity.sessionId || '') !== safeSessionId) continue;
+      if (beforeRunnerEpoch) {
+        if (!precedesRunnerEpoch(await this._readPendingTurnEntity(entity), beforeRunnerEpoch)) continue;
+        if (!entity.etag) throw new Error('Missing ETag on old-runner pending turn.');
+      }
+      try {
+        await this.messagesTable.deleteEntity(pk, entity.rowKey, { etag: entity.etag });
         removed += 1;
+      } catch (error) {
+        if (error.statusCode === 404 || error.statusCode === 412) continue;
+        if (beforeRunnerEpoch) throw error;
+        // Verifier and work-order cancellation must continue even when a pending row cannot be deleted.
+        console.warn('[pending-turns] Session cleanup deferred.', safeSessionId, entity.rowKey, error.statusCode || error.name);
       }
     }
     return removed;
@@ -3057,6 +3222,8 @@ class AzureStorageStore {
     allowPeerMessages = false,
     blockedPeerSessionIds = [],
     azureContext = null,
+    chatPreferences = null,
+    queuedTurns = [],
     ifNotExists = false,
   }) {
     await this._ensureInit();
@@ -3069,6 +3236,13 @@ class AzureStorageStore {
       ? Array.from(new Set(blockedPeerSessionIds.map((sid) => sanitizeId(sid)).filter(Boolean))).slice(0, 50)
       : [];
     const cleanPreferredModel = String(preferredModel || '').trim().slice(0, 100);
+    const initialQueuedTurns = Array.isArray(queuedTurns)
+      ? queuedTurns.map((item) => ({ ...item, sessionId: id }))
+      : [];
+    const initialQueueReceipts = initialQueuedTurns
+      .filter((item) => item && item.clientItemId && item.id)
+      .map((item) => ({ memberId: item.createdBy || memberId, clientItemId: item.clientItemId, itemId: item.id }))
+      .slice(-50);
     const session = {
       ...(azureContext ? { azureContext: require('./azureRouting').cleanContext(azureContext) } : {}),
       sessionId: id,
@@ -3121,9 +3295,11 @@ class AzureStorageStore {
       updatedAt: now,
       lastMessagePreview: '',
       messageCount: 0,
-      queuedTurns: [],
+      ...(chatPreferences && typeof chatPreferences === 'object' ? { chatPreferences } : {}),
+      queuedTurns: initialQueuedTurns,
+      ...(initialQueueReceipts.length > 0 ? { queueReceipts: initialQueueReceipts } : {}),
       queueEditLock: null,
-      queueVersion: 0,
+      queueVersion: initialQueuedTurns.length > 0 ? 1 : 0,
       queueCollapsed: false,
     };
     await require('./azureRouting').initializeSessionAzureContext(this, session);
@@ -3231,8 +3407,8 @@ class AzureStorageStore {
     return session;
   }
 
-  async rolloverSuperMasterSession(sessionId, handoverSummary) {
-    return rolloverSuperMasterSession(this, sessionId, handoverSummary);
+  async rolloverSuperMasterSession(sessionId, handoverSummary, options) {
+    return rolloverSuperMasterSession(this, sessionId, handoverSummary, options);
   }
 
   async deleteSession(sessionId) {
@@ -3292,7 +3468,7 @@ class AzureStorageStore {
     };
   }
 
-  async _readWorkOrderPayload(entity, { projection = 'full' } = {}) {
+  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true } = {}) {
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         const summary = JSON.parse(entity.listSummaryJson);
@@ -3301,6 +3477,7 @@ class AzureStorageStore {
       } catch {}
     }
     const unpacked = unpackMessagePayloadFromTable(entity);
+    if (unpacked.mode === 'blob' && !allowBlobRead) return null;
     const raw = unpacked.mode === 'blob'
       ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
       : unpacked.json;
@@ -3347,25 +3524,30 @@ class AzureStorageStore {
       updatedAt: now,
       ...await this._packWorkOrderPayload(record),
     };
-    if (executor || ifAbsent) {
-      try {
-        if (executor) {
-          if (await this._commitExecutor(rid, executor, ['create', entity])) {
-            this._bumpLedgerRevision();
-            return record;
-          }
-        } else {
-          await this.sessionsTable.createEntity(entity);
-          this._bumpLedgerRevision();
-          return record;
-        }
-      } catch (error) {
-        if (error.statusCode !== 409 && !(executor && error.statusCode === 412)) throw error;
-      }
+    const discard = async () => {
       if (entity.payloadBlobKey) await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
       return null;
+    };
+    try {
+      if (executor) {
+        if (!await this._commitExecutor(rid, executor, ['create', entity])) return discard();
+      } else await this.sessionsTable.createEntity(entity);
+    } catch (error) {
+      if (error.statusCode !== 409 && !(executor && error.statusCode === 412)) throw error;
+      if (executor || ifAbsent) return discard();
+      // An unconditional upsert could erase a concurrent checkpoint reservation.
+      let writing = false;
+      try {
+        const prior = await this.sessionsTable.getEntity(entity.partitionKey, wid);
+        if (!prior.etag || prior.etag === '*') throw new Error('Work order replacement requires a storage ETag.');
+        if (prior.checkpointSessionId) await invalidateWakeCheckpoint(this, prior);
+        writing = true;
+        await this.sessionsTable.updateEntity(entity, 'Replace', { etag: prior.etag });
+      } catch (conflict) {
+        if (!writing || [404, 412].includes(conflict.statusCode)) await discard();
+        throw conflict;
+      }
     }
-    await this.sessionsTable.upsertEntity(entity, 'Replace');
     this._bumpLedgerRevision();
     return record;
   }
@@ -3383,7 +3565,9 @@ class AzureStorageStore {
     }
   }
 
-  async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal, projection = 'full' } = {}) {
+  async listWorkOrders(roomId, limit = 50, {
+    includeAll = false, sweepAfterId, abortSignal, projection = 'full', allowBlobRead = true,
+  } = {}) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const filter = `PartitionKey eq 'wo_${escapeOdata(rid)}' and RowKey ge '-'`;
@@ -3394,11 +3578,11 @@ class AzureStorageStore {
         page.push(entity);
         if (page.length === limit) break;
       }
-      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection })));
+      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead })));
       return loaded.map((result) => {
         if (result.status === 'rejected') throw result.reason;
         return result.value;
-      });
+      }).filter(Boolean);
     }
     const entities = [];
     for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter }, abortSignal })) {
@@ -3407,9 +3591,9 @@ class AzureStorageStore {
     const out = await mapWithConcurrency(
       entities,
       WORK_ORDER_BLOB_READ_CONCURRENCY,
-      (entity) => this._readWorkOrderPayload(entity, { projection }),
+      (entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead }),
     );
-    return out
+    return out.filter(Boolean)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
   }
@@ -3925,6 +4109,18 @@ class AzureStorageStore {
       const outcome = await mutator(JSON.parse(JSON.stringify(existing)));
       if (!outcome || outcome.abort) {
         return { workOrder: existing, result: outcome ? outcome.result : null };
+      }
+      if (entity.checkpointSessionId) await invalidateWakeCheckpoint(this, entity, outcome.checkpointGuard);
+      if (outcome.checkpointGuard) {
+        if (!entity.etag || entity.etag === '*') throw new Error('A checkpoint reservation requires a storage ETag.');
+        try {
+          await this.sessionsTable.updateEntity({ partitionKey: pk, rowKey: wid, ...outcome.checkpointGuard },
+            'Merge', { etag: entity.etag });
+          return { workOrder: existing, result: outcome.result };
+        } catch (error) {
+          if (error.statusCode === 412) continue;
+          throw error;
+        }
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = fitWorkOrderRecordToBudget({ ...existing, ...patch, updatedAt: new Date().toISOString() });
@@ -5007,9 +5203,12 @@ module.exports = {
   packMessagePayloadForTable,
   unpackMessagePayloadFromTable,
   fitHostRecordToBudget,
+  fitWorkOrderRecordToBudget,
+  buildWorkOrderListSummary,
   sanitizeHostCapabilities,
   sanitizeHostProbes,
   pendingTurnDigest,
+  wakeCheckpointGuard,
   ALLOWED_MIME_TYPES,
   EXTENSION_TO_MIME,
   sanitizeRelativePath,

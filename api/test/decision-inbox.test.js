@@ -184,6 +184,11 @@ test('canonical PR sources and repo conflicts agree between full records and sto
     workOrderId: 'receipt', roomId: 'other', title: 'Original delivery', projectRepo, status: 'completed',
     mergeState: { status: 'merged', prNumber: 211 },
   };
+  await t.test('merge receipts retain both canonical PR identity and delivery timing', async () => {
+    const mergedAt = '2026-01-02T03:04:05.000Z';
+    const summary = await asListSummary({ ...receipt, mergeState: { status: 'merged', ...pr, mergedAt } });
+    assert.deepEqual(summary.mergeState, { status: 'merged', ...pr, repo: 'bound/repo', mergedAt });
+  });
   const contract = { state: 'pr_merged', prNumber: 211, headSha: 'a'.repeat(40) };
   for (const [name, patch, archived, merged = receipt] of [
     ['failed merge-only contract', { status: 'completed', mergeState: { status: 'failed' },

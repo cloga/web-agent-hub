@@ -69,13 +69,14 @@ function hasUserRecovery(session) {
 }
 
 function shouldDeferBackgroundWake(session, { ignoreTurnId = '', ignoreTurnIds = [] } = {}) {
-  if (!session) return false;
+  if (!session || session.archivedAt) return false;
   const ignored = (ignoreTurnId || ignoreTurnIds?.length)
     ? new Set([ignoreTurnId, ...(Array.isArray(ignoreTurnIds) ? ignoreTurnIds : [])].filter(Boolean))
     : null;
   const isIgnored = (id) => Boolean(ignored && id && ignored.has(id));
   const otherKeys = (map) => Object.keys(map || {}).some((id) => !isIgnored(id));
-  return hasUserRecovery(session)
+  return Boolean(session.rolloverTargetId)
+    || hasUserRecovery(session)
     || (Array.isArray(session.queuedTurns) && session.queuedTurns.length > 0)
     || (Array.isArray(session.queueOutbox) && session.queueOutbox.some((entry) => !isIgnored(entry?.turnId)))
     || Boolean(session.queueDispatch && !isIgnored(session.queueDispatch.turnId))

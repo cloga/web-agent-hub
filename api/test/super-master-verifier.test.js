@@ -8,7 +8,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { FOLLOWUP_BATCH_WINDOW_MS, FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
 const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
-const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
+const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -30,6 +30,7 @@ try {
 
 const SHA = '1234567890abcdef1234567890abcdef12345678';
 const NEXT_SHA = 'abcdef1234567890abcdef1234567890abcdef12';
+const PR_BASE = { repo: 'example/project', prNumber: 123, ref: 'main', sha: 'b'.repeat(40), mergeBaseSha: 'c'.repeat(40) };
 const EVIDENCE = `Independently checked every acceptance criterion at commit ${SHA}; regression tests PASSED.`;
 const PRIVATE_HISTORY = 'PRIVATE_PARENT_CONVERSATION_MUST_NOT_LEAK';
 const {
@@ -149,7 +150,23 @@ async function fixture(t, adapterType = 'copilot-cli') {
     process.env = previousEnv;
   });
   const network = [];
+  let githubHeadSha = SHA;
+  let githubMergeReceipt;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const requestUrl = new URL(url);
+    if (requestUrl.origin === 'https://api.github.com') {
+      const pr = /^\/repos\/example\/project\/pulls\/([1-9]\d*)$/.exec(requestUrl.pathname);
+      if (pr) return Response.json({
+        number: Number(pr[1]), html_url: `https://github.com/example/project/pull/${pr[1]}`, state: 'open', draft: false,
+        head: { sha: githubHeadSha }, base: { ref: PR_BASE.ref, sha: PR_BASE.sha, repo: { full_name: PR_BASE.repo } },
+        ...(githubMergeReceipt ? { state: 'closed', merged: true, ...githubMergeReceipt } : {}),
+      });
+      if (requestUrl.pathname === `/repos/example/project/compare/${PR_BASE.sha}...${githubHeadSha}`) {
+        return Response.json({ merge_base_commit: { sha: PR_BASE.mergeBaseSha } });
+      }
+      assert.match(requestUrl.pathname, /^\/repos\/example\/project\/compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}$/);
+      return new Response(null, { status: 404 });
+    }
     assert.match(String(url), /^https:\/\/pubsub\.example\.test\//, 'No live cloud or host requests');
     network.push({ url: String(url), options, envelope: JSON.parse(options.body) });
     return { ok: true, status: 202, async text() { return ''; } };
@@ -176,14 +193,17 @@ async function fixture(t, adapterType = 'copilot-cli') {
     online: true, activeTurnsCount: hostId === 'sm-host' ? 1 : 0,
   }));
   const dispatched = [], sent = [];
-  const start = (overrides = {}) => verifier.startIsolatedVerification({
-    store, roomId: smSession.sessionId, workOrder, smSession, hosts,
-    policy: { parallelVerification: true, verificationMode: 'light' },
-    member: { memberId: 'owner', role: 'owner' },
-    dispatch: async (_store, hostId, envelope) => { dispatched.push({ hostId, envelope }); },
-    send: async (message) => { sent.push(message); return { sent: true }; },
-    ...overrides,
-  });
+  const start = (overrides = {}) => {
+    githubHeadSha = verifier.runStage1DeterministicPrecheck(overrides.workOrder || workOrder).headSha || SHA;
+    return verifier.startIsolatedVerification({
+      store, roomId: smSession.sessionId, workOrder, smSession, hosts,
+      policy: { parallelVerification: true, verificationMode: 'light' },
+      member: { memberId: 'owner', role: 'owner' },
+      dispatch: async (_store, hostId, envelope) => { dispatched.push({ hostId, envelope }); },
+      send: async (message) => { sent.push(message); return { sent: true }; },
+      ...overrides,
+    });
+  };
   const verify = async (started, body = {}, hostId = started.verifierSession.hostId, orderId = workOrder.workOrderId) => sessions.handleVerifyWorkOrder(request({
     headers: { authorization: `Bearer ${token}`, 'x-hub-host-id': hostId },
     params: { sessionId: smSession.sessionId, workOrderId: orderId },
@@ -193,7 +213,35 @@ async function fixture(t, adapterType = 'copilot-cli') {
       verdict: 'verified', evidence: EVIDENCE, ...body,
     },
   }));
-  return { store, smSession, workOrder, hosts, execution, network, dispatched, sent, start, verify };
+  return { store, smSession, workOrder, hosts, execution, network, dispatched, sent, start, verify,
+    setGitHubMergeReceipt: (receipt) => { githubMergeReceipt = receipt; },
+  };
+}
+
+for (const scenario of ['already merged', 'merged during review', 'open with test merge SHA']) {
+  test(`legacy verification reads GitHub merge evidence: ${scenario}`, async (t) => {
+    const { evaluateFactoryHealth } = require('../src/lib/factoryMetamonitor');
+    const f = await fixture(t);
+    const mergedAt = new Date(Date.now() - 1000).toISOString();
+    const mergeCommitSha = 'e'.repeat(40);
+    const receipt = { merge_commit_sha: mergeCommitSha, merged_at: mergedAt };
+    if (scenario === 'already merged') f.setGitHubMergeReceipt(receipt);
+    const started = await f.start();
+    if (scenario === 'merged during review') f.setGitHubMergeReceipt(receipt);
+    const isOpen = scenario === 'open with test merge SHA';
+    if (isOpen) f.setGitHubMergeReceipt({ ...receipt, state: 'open', merged: false, merged_at: null });
+    const result = await f.verify(started);
+    assert.equal(result.status, 200);
+    const order = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+    assert.equal(order.verificationStatus, 'verified');
+    assert.deepEqual(order.verificationPrecheck.githubMergeReceipt, isOpen ? undefined : {
+      repo: 'example/project', prNumber: 123, headSha: SHA, mergeCommitSha, mergedAt,
+    });
+    assert.equal(f.network.some(({ envelope }) => envelope.type === 'work_order.merge_pr'), false);
+    const report = await evaluateFactoryHealth({ store: f.store, nowMs: Date.parse(order.verifiedAt) + 15 * 60_000 + 1 });
+    assert.deepEqual(report.planes.schedulerFollowup.stalledVerifiedMerges.map(({ workOrderId }) => workOrderId),
+      isOpen ? [order.workOrderId] : []);
+  });
 }
 
 test('isolated verification dispatches merge as a server frame and the bridge rejects a group frame', async (t) => {
@@ -203,7 +251,7 @@ test('isolated verification dispatches merge as a server frame and the bridge re
     hostId: 'worker',
     adapterType: 'copilot-cli',
     lastSeenAt: new Date().toISOString(),
-    capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 1 },
+    capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 2 },
   });
   const deliveryEvidence = {
     state: 'pr_ready', repo: 'example/project', prNumber: 123,
@@ -218,7 +266,7 @@ test('isolated verification dispatches merge as a server frame and the bridge re
       },
     });
     assert.equal(verificationPrecheck.passed, true);
-    return { patch: { ...patch, verificationPrecheck } };
+    return { patch: { ...patch, verificationPrecheck: { ...verificationPrecheck, reviewBase: PR_BASE } } };
   });
 
   const result = await f.verify(started, { evidence: `VERDICT: PASS\n${EVIDENCE}` });
@@ -228,6 +276,8 @@ test('isolated verification dispatches merge as a server frame and the bridge re
   assert.equal(sends.length, 1);
   const [{ url, options, envelope }] = sends;
   assert.equal(envelope.payload.expectedHeadSha, SHA);
+  assert.equal(envelope.payload.expectedBaseRef, PR_BASE.ref);
+  assert.equal(envelope.payload.expectedBaseSha, PR_BASE.sha);
   const recipient = new URL(url).pathname;
 
   const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
@@ -911,6 +961,9 @@ test('host selection prioritizes idle independent hosts, with healthy authorized
   const choose = (hosts, preferredHostId = 'parent') => verifier.selectVerifierHost({ workOrder: delivery(), hosts, preferredHostId });
   assert.equal(choose([worker, parent, independent]).hostId, 'independent');
   assert.equal(choose([worker, parent]).hostId, 'parent', 'The parent host is a fallback, not an idle-independent winner');
+  const idleParent = { ...parent, hostId: 'a-parent', busy: false, activeTurnsCount: 0 };
+  assert.equal(choose([idleParent, independent], idleParent.hostId).hostId, 'independent');
+  assert.equal(choose([idleParent], idleParent.hostId).hostId, idleParent.hostId);
   assert.equal(choose([worker]).hostId, 'worker');
   assert.equal(choose([{ ...independent, busy: true }, worker], 'absent').hostId, 'independent');
   assert.equal(choose([
@@ -938,7 +991,7 @@ test('host selection skips idle preferred DSH hosts without explicit Super Maste
   }
 });
 
-test('verifier preserves isolation and capability gates while ranking capacity before host affinity', () => {
+test('verifier preserves isolation and capability gates while ranking capacity before owner-host tie-breaking', () => {
   const host = (hostId, activeTurnsCount, maxRecommendedConcurrency) => ({
     hostId, adapterType: 'copilot-cli', online: true, activeTurnsCount, maxRecommendedConcurrency,
   });
@@ -952,6 +1005,46 @@ test('verifier preserves isolation and capability gates while ranking capacity b
   assert.equal(choose([hosts[2], { ...host('bad', 0, 4), sdkAvailable: false }]).hostId, 'large');
   assert.equal(choose([hosts[2], { ...host('bad', 0, 4), readonlyCapable: false }]).hostId, 'large');
   assert.equal(choose([hosts[0], { ...hosts[1], activeTurnsCount: 4 }, hosts[2]]).hostId, 'large');
+});
+
+test('concurrent Critic starts across members spread before heartbeats update', async (t) => {
+  const f = await fixture(t);
+  const otherRoom = await f.store.createSession({ sessionId: 'other_room', kind: 'room', memberId: 'reader' });
+  const otherMaster = await f.store.createSession({
+    sessionId: 'other_master', isSuperMaster: true, hostId: f.smSession.hostId, memberId: 'reader',
+  });
+  const unavailableRoom = await f.store.createSession({ sessionId: 'unavailable_room', kind: 'room', memberId: 'reader' });
+  const readOrders = f.store.listWorkOrders.bind(f.store);
+  t.mock.method(f.store, 'listWorkOrders', (roomId, ...args) => {
+    if (roomId === unavailableRoom.sessionId) throw new Error('Ledger partition unavailable');
+    return readOrders(roomId, ...args);
+  });
+  const otherOrder = await f.store.createWorkOrder(otherRoom.sessionId, {
+    ...f.workOrder, workOrderId: 'wo_second', dispatchedBySuperMasterSessionId: otherMaster.sessionId,
+  });
+  const hosts = [
+    ...f.hosts, { ...f.hosts.find((host) => host.hostId === 'reviewer'), hostId: 'reviewer-b' },
+  ];
+  await f.store.createWorkOrder(otherRoom.sessionId, {
+    ...f.workOrder, workOrderId: 'wo_finished', verificationStatus: 'verified', verifierHostId: 'reviewer',
+  });
+  const results = await Promise.all([
+    f.start({ hosts }),
+    f.start({ hosts, roomId: otherRoom.sessionId, workOrder: otherOrder, smSession: otherMaster,
+      member: { memberId: 'reader', role: 'family' } }),
+  ]);
+  assert.deepEqual(results.map(({ workOrder }) => workOrder.verifierHostId).sort(), ['reviewer', 'reviewer-b']);
+});
+
+test('host selection uses in-flight verifying load without double-counting heartbeat turns', () => {
+  const first = { hostId: 'reviewer-a', adapterType: 'copilot-cli', online: true, activeTurnsCount: 0 };
+  const second = { ...first, hostId: 'reviewer-b' };
+  const inFlightCounts = new Map([[first.hostId, { verifying: 2 }]]);
+  const choose = (hosts) => verifier.selectVerifierHost({ hosts, workOrder: delivery(), inFlightCounts });
+  assert.equal(choose([first, second]).hostId, second.hostId);
+  assert.equal(choose([{ ...first, activeTurnsCount: 2 }, { ...second, activeTurnsCount: 3 }]).hostId, first.hostId);
+  inFlightCounts.set(first.hostId, { preparing: 1 });
+  assert.equal(choose([{ ...first, activeTurnsCount: 1 }, { ...second, activeTurnsCount: 1 }]).hostId, second.hostId);
 });
 
 test('host selection allows DSH hosts only with explicit Super Master capability', () => {
@@ -1592,6 +1685,7 @@ test('proactive stalled-verifier repair replaces only an expired run and preserv
     store: f.store, finding, member: auth.findMemberById('owner'),
   });
   assert.equal(live.status, 409, 'Fresh verifier progress must supersede an old start timestamp');
+  await f.store.upsertHost({ hostId: initial.workOrder.verifierHostId, activeTurnsCount: 1 });
   const repaired = await sessions.repairSuperMasterFinding({
     store: f.store, finding, member: auth.findMemberById('owner'), nowMs: Date.now() + 31 * 60000,
   });
@@ -3804,7 +3898,9 @@ test('real sender HTTP failure retains the alert outbox and Azure retry uses one
   // Simulate simultaneous/ambiguous reads: correctness cannot depend on the existence check.
   t.mock.method(f.store, 'getMessage', async () => null);
   let transportHealthy = false, calls = 0;
-  t.mock.method(globalThis, 'fetch', async () => {
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (!String(url).startsWith('https://pubsub.example.test/')) return fetch(url, options);
     calls++;
     return { ok: transportHealthy, status: transportHealthy ? 202 : 503, async text() { return 'temporary failure'; } };
   });
@@ -4360,6 +4456,12 @@ function azureWorkOrderFixture() {
   };
   store.sessionsTable = {
     upsertEntity: save, updateEntity: save,
+    async createEntity(entity) {
+      if (tableRows.has(`${entity.partitionKey}:${entity.rowKey}`)) {
+        throw Object.assign(new Error('EntityAlreadyExists'), { statusCode: 409 });
+      }
+      return save(entity);
+    },
     async getEntity(partitionKey, rowKey) {
       const row = tableRows.get(`${partitionKey}:${rowKey}`);
       if (!row) throw Object.assign(new Error('NotFound'), { statusCode: 404 });
@@ -4686,6 +4788,219 @@ test('Critic Round 2+ uses a verifiable repair patch when the latest Critic reje
   assert.deepEqual(packet.priorCriticRejection, { evidence });
   assert.deepEqual(packet.reviewScope, { mode: 'repair_patch', fallbackReason: 'missing_persisted_baseline' });
 });
+
+test('GitHub ancestry rejects invalid SHAs without performing a read and requires a complete positive result', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', () => Response.json({ status: 'ahead' }));
+  const reader = createGitHubIssueReader('example/project');
+  assert.deepEqual(await reader.checkCommitAncestry(SHA, 'refs/heads/main'), { verified: false });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(await reader.checkCommitAncestry(SHA, NEXT_SHA), { verified: false });
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('an isolated progress checkpoint cannot advance the reviewed SHA before rework', async (t) => {
+  const f = await fixture(t);
+  const first = await f.start();
+  const progress = await f.verify(first, {
+    verdict: 'in_progress', evidence: 'A new commit was observed.', objectiveEvidence: { headSha: NEXT_SHA },
+  });
+  assert.equal(progress.status, 200);
+  assert.equal(progress.jsonBody.progressAwareness.lastHeadSha, NEXT_SHA);
+  assert.equal(progress.jsonBody.workOrder.headSha, SHA);
+  const rejected = await f.verify(first, { verdict: 'rejected', evidence: '[P1] Add a regression test.' });
+  assert.equal(rejected.status, 200);
+  assert.equal(rejected.jsonBody.workOrder.verificationHistory.at(-1).reviewedSha, SHA);
+});
+
+test('a legacy PR with unavailable scope cannot be accepted as a commit-only delivery', async (t) => {
+  const f = await fixture(t);
+  const transport = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => new URL(url).origin === 'https://api.github.com'
+    ? new Response(null, { status: 503 }) : transport(url, options));
+  const started = await f.start();
+  assert.equal(started.workOrder.verificationPrecheck.reviewBase, null);
+  const result = await f.verify(started);
+  assert.equal(result.jsonBody.code, 'VERIFICATION_BASE_UNAVAILABLE');
+  const queued = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+  assert.equal(queued.verificationStatus, 'pending_verification');
+  assert.equal(queued.verificationAttempts || 0, 0);
+});
+
+test('a legacy Critic verdict cannot cite a different PR at the reviewed head', async (t) => {
+  const f = await fixture(t);
+  const started = await f.start();
+  const result = await f.verify(started, { prNumber: PR_BASE.prNumber + 1, headSha: SHA });
+  assert.equal(result.jsonBody.code, 'PR_BINDING_MISMATCH');
+  assert.equal((await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId)).verificationStatus, 'verifying');
+});
+
+test('a slow GitHub failure cannot reset a newer active base retry', async (t) => {
+  const f = await fixture(t);
+  const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+    patch: { verificationBaseRetry: { forceFull: false, notBefore: 0 } },
+  }));
+  const transport = globalThis.fetch;
+  const { promise: reading, resolve: markReading } = Promise.withResolvers();
+  const { promise: failedRead, resolve: releaseFailure } = Promise.withResolvers();
+  let blocked = false;
+  let baseRef = PR_BASE.ref;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (new URL(url).pathname.endsWith(`/pulls/${PR_BASE.prNumber}`)) {
+      if (!blocked) {
+        blocked = true;
+        markReading();
+        return failedRead;
+      }
+      return Response.json({
+        number: PR_BASE.prNumber, html_url: `https://github.com/${PR_BASE.repo}/pull/${PR_BASE.prNumber}`,
+        state: 'open', draft: false, head: { sha: SHA },
+        base: { ref: baseRef, sha: PR_BASE.sha, repo: { full_name: PR_BASE.repo } },
+      });
+    }
+    return transport(url, options);
+  });
+  const slow = f.start({ workOrder });
+  await reading;
+  const fast = await f.start({ workOrder });
+  let current = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+  assert.equal(current.verificationStatus, 'verifying');
+  assert.deepEqual(current.verificationPrecheck.reviewBase, PR_BASE);
+  baseRef = 'release';
+  const verdict = await f.verify(fast);
+  assert.equal(verdict.jsonBody.code, 'STALE_VERIFICATION_BASE');
+  releaseFailure(new Response(null, { status: 503 }));
+  await slow;
+  current = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+  assert.equal(current.verificationStatus, 'pending_verification');
+  assert.equal(current.verificationRunId, fast.workOrder.verificationRunId);
+  assert.equal(current.verificationBaseRetry.forceFull, true);
+  assert.equal(current.verificationAttempts || 0, 0);
+  assert.equal(f.dispatched.length, 1);
+});
+
+test('commit-only legacy rework cannot narrow the PR review scope', async (t) => {
+  const f = await fixture(t);
+  const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, (latest) => ({
+    patch: {
+      nodes: { worker: { ...latest.nodes.worker, resultPreview: `Commit ${NEXT_SHA}; tests PASSED` } },
+      verificationHistory: [{ isolatedVerifier: true, verdict: 'rejected', evidence: '[P1] Add coverage.',
+        reviewedSha: SHA, reviewedBase: false }],
+    },
+  }));
+  const result = await f.start({ workOrder });
+  assert.equal(result.workOrder.verificationPrecheck.reviewBase, false);
+  assert.equal(result.workOrder.reviewMetrics.reviewScopeMode, 'repair_patch');
+  assert.equal(globalThis.fetch.mock.calls.some(({ arguments: [url] }) => new URL(url).hostname === 'api.github.com'), false);
+});
+
+for (const [label, response, isAncestor, baseRef = PR_BASE.ref, mergeBaseSha = PR_BASE.mergeBaseSha] of [
+  ['linear history', () => Response.json({ status: 'ahead', behind_by: 0, total_commits: 1,
+    commits: [{ sha: NEXT_SHA, parents: [{ sha: SHA }] }] }), true],
+  ['merge history', () => Response.json({ status: 'ahead', behind_by: 0, total_commits: 1,
+    commits: [{ sha: NEXT_SHA, parents: [{ sha: PR_BASE.sha }, { sha: SHA }] }] }), true],
+  ['truncated graph', () => Response.json({ status: 'ahead', behind_by: 0, total_commits: 2,
+    commits: [{ sha: NEXT_SHA, parents: [{ sha: SHA }] }] })],
+  ['rebased history', () => Response.json({ status: 'diverged', behind_by: 2 }), false],
+  ['nonzero behind count', () => Response.json({ status: 'ahead', behind_by: 1 }), false],
+  ['missing commit', () => new Response(null, { status: 404 })],
+  ['network error', () => { throw new TypeError('fetch failed'); }],
+  ['retargeted PR', null, undefined, 'release'],
+  ['changed effective merge base', null, undefined, PR_BASE.ref, PR_BASE.sha],
+]) {
+  test(`Critic re-review uses live GitHub ancestry: ${label}`, async (t) => {
+    const f = await fixture(t);
+    const { roomId, workOrderId } = f.workOrder;
+    const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+      patch: {
+        resultPreview: `Commit ${NEXT_SHA}; PR #123; test PASSED`,
+        verificationHistory: [{
+          verdict: 'rejected', isolatedVerifier: true, reviewedSha: SHA, reviewedBase: PR_BASE, evidence: '[P1] Add a regression test.',
+        }],
+        ...(label === 'missing commit' ? { appends: [{
+          appendId: 'rework', status: 'completed', resultPreview: `Commit ${NEXT_SHA}; PR #123; test PASSED`,
+          verificationAncestry: { verified: true, priorSha: SHA, headSha: NEXT_SHA, isAncestor: true },
+        }] } : {}),
+      },
+    }));
+    const transport = globalThis.fetch;
+    const compareCalls = [];
+    let targetRef = baseRef, unavailable = false;
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+      if (!String(url).startsWith('https://api.github.com/')) return transport(url, options);
+      assert.equal(options.method, 'GET');
+      assert.equal(options.redirect, 'manual');
+      assert.ok(options.signal instanceof AbortSignal);
+      if (new URL(url).pathname === '/repos/example/project/pulls/123') {
+        if (unavailable) return new Response(null, { status: 503 });
+        return Response.json({
+          number: 123, html_url: 'https://github.com/example/project/pull/123', state: 'open', draft: false,
+          head: { sha: NEXT_SHA }, base: { ref: targetRef, sha: PR_BASE.sha, repo: { full_name: PR_BASE.repo } },
+        });
+      }
+      if (new URL(url).pathname === `/repos/example/project/compare/${PR_BASE.sha}...${NEXT_SHA}`) {
+        return Response.json({ merge_base_commit: { sha: mergeBaseSha } });
+      }
+      assert.equal(new URL(url).pathname, `/repos/example/project/compare/${SHA}...${NEXT_SHA}`);
+      assert.ok(response, 'A retargeted PR must not attempt to establish a repair delta');
+      compareCalls.push(url);
+      return response();
+    });
+
+    const started = await f.start({ workOrder });
+    const [packetMessage] = await f.store.listMessages(started.verifierSession.sessionId, 5);
+    const { reviewScope } = JSON.parse(packetMessage.content);
+    if (!response) {
+      assert.equal(compareCalls.length, 0);
+      assert.deepEqual(reviewScope, { mode: 'full', fallbackReason: 'review_base_changed_or_unverified' });
+      assert.match(f.dispatched.at(-1).envelope.payload.prompt, /Full re-review: Review the full delivery diff/);
+      return;
+    }
+    assert.equal(compareCalls.length, 1);
+    assert.deepEqual(reviewScope, isAncestor === true
+      ? label === 'merge history' ? { mode: 'full', fallbackReason: 'non_linear_history' }
+        : { mode: 'incremental', diffRange: `${SHA}..${NEXT_SHA}` }
+      : { mode: 'repair_patch', fallbackReason: isAncestor === false ? 'not_ancestor' : 'ancestry_unverifiable' });
+    const saved = await f.store.getWorkOrder(roomId, workOrderId);
+    assert.equal(saved.reviewMetrics.reviewScopeMode, reviewScope.mode);
+    assert.equal(saved.reviewMetrics.fallbackReason, reviewScope.fallbackReason || '');
+    assert.equal(saved.verificationAncestry.verified, isAncestor !== undefined);
+    assert.equal(saved.verificationAncestry.priorSha, SHA);
+    assert.equal(saved.verificationAncestry.headSha, NEXT_SHA);
+    if (isAncestor !== undefined) assert.equal(saved.verificationAncestry.isAncestor, isAncestor);
+    if (label === 'linear history') {
+      targetRef = 'release';
+      const { workOrder: preparing } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+        patch: { verificationStatus: 'preparing', verificationLeaseUntil: new Date(0).toISOString() },
+      }));
+      const recovered = await f.start({ workOrder: preparing });
+      assert.equal(recovered.workOrder.verificationRunId, started.workOrder.verificationRunId);
+      assert.equal(recovered.workOrder.reviewMetrics.reviewScopeMode, 'incremental');
+      assert.deepEqual(recovered.workOrder.verificationPrecheck.reviewBase, PR_BASE);
+      const stale = await f.verify(recovered);
+      assert.equal(stale.status, 409);
+      assert.equal(stale.jsonBody.code, 'STALE_VERIFICATION_BASE');
+      const requeued = await f.store.getWorkOrder(roomId, workOrderId);
+      assert.equal(requeued.verificationStatus, 'pending_verification');
+      assert.equal(requeued.verificationAttempts || 0, saved.verificationAttempts || 0);
+      assert.equal(requeued.verificationBaseRetry.forceFull, true);
+      const retired = await f.store.getSession(recovered.verifierSession.sessionId);
+      assert.ok(retired.archivedAt);
+      assert.equal(retired.verifierNoVerdictAt, undefined);
+      const full = await f.start({ workOrder: requeued });
+      assert.equal(full.workOrder.reviewMetrics.reviewScopeMode, 'full');
+      assert.notEqual(full.workOrder.verificationRunId, recovered.workOrder.verificationRunId);
+    } else if (label === 'missing commit') {
+      unavailable = true;
+      const retry = await f.verify(started);
+      assert.equal(retry.status, 409);
+      assert.equal(retry.jsonBody.code, 'VERIFICATION_BASE_UNAVAILABLE');
+      const requeued = await f.store.getWorkOrder(roomId, workOrderId);
+      assert.equal(requeued.verificationStatus, 'pending_verification');
+      assert.ok(requeued.verificationBaseRetry.notBefore > Date.now());
+      assert.equal(requeued.verificationBaseRetry.forceFull, false);
+    }
+  });
+}
 
 for (const { report, hasReviewedBaseline = false } of [
   { report: 'Cannot tell whether CI failed.' },

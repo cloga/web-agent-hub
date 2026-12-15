@@ -59,8 +59,8 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.105',
-  'copilot-cli': '0.2.108',
+  dsh: '0.2.107',
+  'copilot-cli': '0.2.111',
 });
 
 function parseSemverTuple(raw) {
@@ -481,6 +481,23 @@ async function handleHostHeartbeat(request) {
   const hasMcpServers = Object.prototype.hasOwnProperty.call(body, 'mcpServers') && Array.isArray(body.mcpServers);
   const hasScheduledTasks = Object.prototype.hasOwnProperty.call(body, 'scheduledTasks') && Array.isArray(body.scheduledTasks);
   const capacity = normalizeHostCapacity({ ...body, draining: body.draining === true });
+  const activeSessionIds = Array.isArray(body.activeSessionIds)
+    ? new Set(body.activeSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
+    : null;
+  const activeTurnIds = Array.isArray(body.activeTurnIds)
+    ? new Set(body.activeTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
+    : null;
+  // An omitted draining session is not an idle session.
+  const reportedTurns = (capacity.activeTurnsCount || 0) + (capacity.queuedTurnsCount || 0);
+  const incompleteActivity = !activeSessionIds || !activeTurnIds
+    || activeSessionIds.size >= 200 || activeTurnIds.size >= 200
+    || activeSessionIds.size !== body.activeSessionIds.length || activeTurnIds.size !== body.activeTurnIds.length
+    || body.activeSessionIds.some((id) => !activeSessionIds.has(id)) || body.activeTurnIds.some((id) => !activeTurnIds.has(id))
+    || activeTurnIds.size < reportedTurns || (activeTurnIds.size > 0 && !activeSessionIds.size)
+    || ((body.busy === true || body.status === 'busy') && !capacity.draining && !activeTurnIds.size)
+    || ((body.draining === true || capacity.draining) && !body.drainingSessionIds?.length)
+    || (body.drainingSessionIds !== undefined && (!Array.isArray(body.drainingSessionIds)
+      || body.drainingSessionIds.length >= 200 || body.drainingSessionIds.some((id) => !activeSessionIds.has(id))));
   const nowIso = new Date().toISOString();
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
   const capabilities = sanitizeHostCapabilities(body.capabilities);
@@ -490,6 +507,7 @@ async function handleHostHeartbeat(request) {
     adapterType: body.adapterType || (node && node.adapterType) || 'dsh',
     status: body.status || (capacity.busy ? 'busy' : 'online'),
     ...capacity,
+    activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
     models: Array.isArray(body.models) ? body.models.slice(0, 50) : [],
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),
     workspaces: Array.isArray(body.workspaces) ? body.workspaces.slice(0, 20) : [],
@@ -536,23 +554,6 @@ async function handleHostHeartbeat(request) {
       automationFailure = { status: 'failed', code: 'CADENCE_FAILED' };
     }
   }
-  const activeSessionIds = Array.isArray(body.activeSessionIds)
-    ? new Set(body.activeSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
-    : null;
-  const activeTurnIds = Array.isArray(body.activeTurnIds)
-    ? new Set(body.activeTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
-    : null;
-  // An omitted draining session is not an idle session.
-  const reportedTurns = (capacity.activeTurnsCount || 0) + (capacity.queuedTurnsCount || 0);
-  const incompleteActivity = !activeSessionIds || !activeTurnIds
-    || activeSessionIds.size >= 200 || activeTurnIds.size >= 200
-    || activeSessionIds.size !== body.activeSessionIds.length || activeTurnIds.size !== body.activeTurnIds.length
-    || body.activeSessionIds.some((id) => !activeSessionIds.has(id)) || body.activeTurnIds.some((id) => !activeTurnIds.has(id))
-    || activeTurnIds.size < reportedTurns || (activeTurnIds.size > 0 && !activeSessionIds.size)
-    || ((body.busy === true || body.status === 'busy') && !capacity.draining && !activeTurnIds.size)
-    || (body.draining === true && !body.drainingSessionIds?.length)
-    || (body.drainingSessionIds !== undefined && (!Array.isArray(body.drainingSessionIds)
-      || body.drainingSessionIds.length >= 200 || body.drainingSessionIds.some((id) => !activeSessionIds.has(id))));
   const recoveryBudgetMs = maintenanceDeadlineAt - Date.now();
   if (recoveryBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.recoverInFlight.has(hostAuth.hostId)) {
     const recoveryPromise = Promise.resolve()

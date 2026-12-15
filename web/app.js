@@ -138,6 +138,7 @@
     const saved = loadExecutionTraceSnapshots().find(([id, trace]) => id === sessionId && trace.turnId === turnId)?.[1];
     return saved ? { turnId, ...restoreExecutionTrace({ tools: [] }, saved),
       ...(Number.isSafeInteger(saved.traceStartedAt) && saved.traceStartedAt > 0 ? { traceStartedAt: saved.traceStartedAt } : {}),
+      ...(Number.isSafeInteger(saved.steerRevision) ? { steerRevision: saved.steerRevision } : {}),
       ...(Array.isArray(saved.steeredTurnIds) ? { steeredTurnIds: saved.steeredTurnIds } : {}) } : null;
   }
 
@@ -148,7 +149,7 @@
       entries.push([sessionId, { turnId: stream.turnId,
         tools: stream.tools.map(normalizeExecutionStep), totalCount: traceCount(stream),
         traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete, traceStartedAt: stream.traceStartedAt,
-        steeredTurnIds: stream.steeredTurnIds }]);
+        steerRevision: stream.steerRevision, steeredTurnIds: stream.steeredTurnIds }]);
     }
     try {
       localStorage.setItem(executionTraceStorageKey(), JSON.stringify(entries.slice(-EXECUTION_TRACE_LIMIT)));
@@ -761,6 +762,14 @@
     smPolicyStatus: document.getElementById('sm-policy-status'),
     smPolicySaveBtn: document.getElementById('sm-policy-save-btn'),
     smRolloverBtn: document.getElementById('sm-rollover-btn'),
+    smResetBtn: document.getElementById('sm-reset-btn'),
+    smResetConfirm: document.getElementById('sm-reset-confirm'),
+    smResetConfirmText: document.getElementById('sm-reset-confirm-text'),
+    smResetCarryWrap: document.getElementById('sm-reset-carry-wrap'),
+    smResetCarryCheckbox: document.getElementById('sm-reset-carry-checkbox'),
+    smResetCarryLabelText: document.getElementById('sm-reset-carry-label-text'),
+    smResetConfirmBtn: document.getElementById('sm-reset-confirm-btn'),
+    smResetCancelBtn: document.getElementById('sm-reset-cancel-btn'),
     smHistorySelect: document.getElementById('sm-history-select'),
     mentionPopover: document.getElementById('mention-popover'),
     roomModal: document.getElementById('room-modal'),
@@ -8866,7 +8875,7 @@
     status.classList.toggle('is-queued', waiting || Boolean(stream.queued));
   }
 
-  function unplacedLiveTurnSource({ turnId, automaticRoomSummary }, root, oldestMessageAt) {
+  function unplacedLiveTurnSource({ turnId, automaticRoomSummary, queued }, root, oldestMessageAt, directHistory) {
     if (turnId?.startsWith('t_followup_')) return '后台自动跟进';
     if (automaticRoomSummary || /^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) {
       return '后台自动处理';
@@ -8874,6 +8883,9 @@
     // An opaque root can also be a new prompt whose message hasn't arrived yet.
     if (oldestMessageAt && /^t_\d{13}_[0-9a-f]{8}$/.test(root) && Number(root.split('_')[1]) < oldestMessageAt) {
       return '较早消息触发';
+    }
+    if (directHistory && !queued && (root?.startsWith('t_q_') || /^t_\d{13}_[0-9a-f]{8}$/.test(root))) {
+      return '本轮提问尚未同步';
     }
     return '来源暂不明确';
   }
@@ -9028,24 +9040,26 @@
     )) : 0;
     for (const stream of streams) {
       const root = inRoom ? stream.replyToTurnId : rootOf(stream);
+      const promptRoot = (directHistory && stream.steeredTurnIds?.at(-1)) || root;
       const owned = (msg) => msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta
         && (msg.turnId === stream.turnId || (!inRoom && roots.get(msg) === root && !msg.turnId && msg._nativeHistory));
-      const promptAnchor = prompts.get(root);
+      const promptAnchor = prompts.get(promptRoot);
       const ownedAnchor = ordered.findLast(owned);
       let anchor = ownedAnchor || promptAnchor || null;
-      if (directHistory) {
+      if (directHistory && promptAnchor) {
         // Replay can add unkeyed progress after the prompt without proving that it belongs
         // to the active turn. Keep it above the live row without claiming it for Copy Turn.
         const promptIndex = ordered.indexOf(promptAnchor);
-        const nextPrompt = promptAnchor ? ordered.findIndex((msg, index) => index > promptIndex
-          && msg.role === 'user' && msg.turnId && msg.turnId !== root) : -1;
+        const nextPrompt = ordered.findIndex((msg, index) => index > promptIndex
+          && msg.role === 'user' && msg.turnId && msg.turnId !== promptRoot);
         anchor = ordered[nextPrompt < 0 ? ordered.length - 1 : nextPrompt - 1] || null;
       }
       const progress = ordered.filter((msg) => msg._nativeHistory && owned(msg));
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
-      const sourceLabel = promptAnchor || ownedAnchor ? '' : unplacedLiveTurnSource(stream, root, oldestMessageAt);
+      const sourceLabel = promptAnchor || (ownedAnchor && !directHistory)
+        ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory);
       after.get(anchor).push({ _liveTurnAnchor: { stream, root, progress, covered: duplicates, sourceLabel } });
     }
     return {
@@ -10079,6 +10093,11 @@
     if (!els.smPolicyModal) return;
     if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
     if (els.smPolicyStatus) els.smPolicyStatus.textContent = '';
+    if (els.smResetConfirm) els.smResetConfirm.classList.add('hidden');
+    if (els.smResetCarryCheckbox) els.smResetCarryCheckbox.checked = true;
+    const activeSmForActions = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const canManageActiveSm = Boolean(activeSmForActions && activeSmForActions.isSuperMaster && !activeSmForActions.archivedAt);
+    if (els.smResetBtn) els.smResetBtn.disabled = !canManageActiveSm;
     renderSuperMasterHostSelect();
     if (els.smHistorySelect) {
       els.smHistorySelect.textContent = '';
@@ -10293,6 +10312,17 @@
   if (els.smRolloverBtn) {
     els.smRolloverBtn.addEventListener('click', () => { rolloverSuperMasterSession(); });
   }
+  if (els.smResetBtn) {
+    els.smResetBtn.addEventListener('click', () => { openSuperMasterResetConfirm(); });
+  }
+  if (els.smResetCancelBtn) {
+    els.smResetCancelBtn.addEventListener('click', () => {
+      if (els.smResetConfirm) els.smResetConfirm.classList.add('hidden');
+    });
+  }
+  if (els.smResetConfirmBtn) {
+    els.smResetConfirmBtn.addEventListener('click', () => { resetSuperMasterSession(); });
+  }
   if (els.smHistorySelect) {
     els.smHistorySelect.addEventListener('change', () => {
       if (!els.smHistorySelect.value) return;
@@ -10313,7 +10343,7 @@
     });
   }
 
-  function rememberSuperMasterTransition(session, previousSession) {
+  function rememberSuperMasterTransition(session, previousSession, { carryQueue = true } = {}) {
     for (const record of [previousSession, session].filter(Boolean)) {
       const index = state.sessions.findIndex((s) => s.sessionId === record.sessionId);
       const current = index >= 0 ? state.sessions[index] : null;
@@ -10329,11 +10359,80 @@
       else state.sessions.unshift(record);
     }
     if (previousSession && session.sessionId !== previousSession.sessionId) {
-      state.queuedTurns = state.queuedTurns.map((turn) => turn.sessionId === previousSession.sessionId
-        ? { ...turn, sessionId: session.sessionId } : turn);
+      state.queuedTurns = carryQueue
+        ? state.queuedTurns.map((turn) => turn.sessionId === previousSession.sessionId
+          ? { ...turn, sessionId: session.sessionId } : turn)
+        : state.queuedTurns.filter((turn) => turn.sessionId !== previousSession.sessionId);
       state.sessionStreams.delete(previousSession.sessionId);
     }
     renderSessions();
+  }
+
+  function openSuperMasterResetConfirm() {
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    if (!active || !active.isSuperMaster || active.archivedAt || !els.smResetConfirm) return;
+    const queuedCount = state.queuedTurns.filter((item) => item && item.sessionId === active.sessionId).length;
+    if (els.smResetCarryCheckbox) els.smResetCarryCheckbox.checked = true;
+    if (els.smResetCarryLabelText) {
+      els.smResetCarryLabelText.textContent = queuedCount > 0
+        ? `自动将当前 ${queuedCount} 条待发送消息带入新会话继续发送`
+        : '自动将待发送队列带入新会话继续发送';
+    }
+    if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
+    els.smResetConfirm.classList.remove('hidden');
+  }
+
+  async function resetSuperMasterSession({ carryQueue } = {}) {
+    if (els.smResetConfirmBtn?.disabled) return;
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    if (!active || !active.isSuperMaster || active.archivedAt) return;
+    const shouldCarry = typeof carryQueue === 'boolean'
+      ? carryQueue
+      : (els.smResetCarryCheckbox ? els.smResetCarryCheckbox.checked : true);
+    const draft = els.promptInput ? els.promptInput.value : '';
+    if (els.smResetBtn) els.smResetBtn.disabled = true;
+    if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = true;
+    if (els.smResetCancelBtn) els.smResetCancelBtn.disabled = true;
+    if (els.smRolloverBtn) els.smRolloverBtn.disabled = true;
+    if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
+    try {
+      const data = await api('/api/super-master/session/reset', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId: active.sessionId, carryQueue: shouldCarry }),
+      });
+      state.sessionStreams.delete(active.sessionId);
+      if (state.activeSessionId === active.sessionId) {
+        state.streamingTurnId = null;
+        state.sendingTurn = false;
+      }
+      state.queuePausedMap?.delete(active.sessionId);
+      state.queueLocks?.delete(active.sessionId);
+      state.queueRecoveryErrors?.delete(active.sessionId);
+      rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: shouldCarry });
+      if (draft && data.session?.sessionId) {
+        saveDraft(data.session.sessionId, draft);
+      }
+      closeSuperMasterPolicyModal();
+      if (data.session?.sessionId) {
+        await selectSession(data.session.sessionId);
+        if (data.queue) serverQueue.accept(data.queue, data.session.sessionId);
+      }
+      renderStreamingControls();
+      showTurnRailPreview('Super Master', data.notice || '已重置并交接至新会话。', 5000);
+    } catch (error) {
+      if (els.smPolicyError) {
+        els.smPolicyError.textContent = error.message || '重置并交接失败，请重试。';
+        els.smPolicyError.classList.remove('hidden');
+      }
+    } finally {
+      if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = false;
+      if (els.smResetCancelBtn) els.smResetCancelBtn.disabled = false;
+      if (els.smRolloverBtn) els.smRolloverBtn.disabled = false;
+      const currentActive = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+      if (els.smResetBtn) {
+        els.smResetBtn.disabled = !Boolean(currentActive && currentActive.isSuperMaster && !currentActive.archivedAt);
+      }
+    }
   }
 
   async function rolloverSuperMasterSession() {
@@ -15013,8 +15112,8 @@
           state.sessionStreams.delete(staleKey);
         }
       }
-      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.traceStartedAt, prev.steeredTurnIds])
-        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.traceStartedAt, next.steeredTurnIds])) {
+      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.traceStartedAt, prev.steerRevision, prev.steeredTurnIds])
+        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.traceStartedAt, next.steerRevision, next.steeredTurnIds])) {
         persistExecutionTraceSnapshot(sessionId, next);
       }
     } else {
@@ -15203,7 +15302,17 @@
     const eventAt = executionStepAt(env.ts);
     const progressAt = env.type === 'turn.delta' || env.type === 'turn.tool'
       ? eventAt : Array.isArray(p.tools) && p.tools.reduce((latest, step) => Math.max(latest, executionStepAt(step.at) || 0), 0);
+    let steering = {};
+    if (Number.isSafeInteger(p.steerRevision) && p.steerRevision > (stream.steerRevision || 0)
+      && Array.isArray(p.steeredTurnIds)) {
+      const ids = p.steeredTurnIds.filter((id) => typeof id === 'string' && id).slice(-10);
+      if (ids.length) steering = { steerRevision: p.steerRevision, steeredTurnIds: ids };
+    } else if (env.type === 'turn.tool' && !p.steerRevision && !stream.steerRevision
+      && typeof p.steeredTurnId === 'string' && p.steeredTurnId && !stream.steeredTurnIds?.includes(p.steeredTurnId)) {
+      steering = { steeredTurnIds: [...(stream.steeredTurnIds || []), p.steeredTurnId].slice(-10) };
+    }
     return {
+      ...steering,
       ...(stream.awaiting ? { awaiting: false, startedAt: Date.now() } : {}),
       ...(stream.queued ? { queued: false } : {}),
       ...(stream.unsynced ? { unsynced: false } : {}),
@@ -15852,15 +15961,10 @@
       const p = env.payload || {};
       const label = String(p.label || '正在处理…');
       const hadStream = Boolean(state.streamingTurnId);
-      const steeredTurnId = String(p.steeredTurnId || '').trim();
-      upsertSessionStream(targetSid, (s) => {
-        const steeredTurnIds = Array.isArray(s.steeredTurnIds) ? s.steeredTurnIds.slice() : [];
-        if (steeredTurnId && !steeredTurnIds.includes(steeredTurnId)) {
-          steeredTurnIds.push(steeredTurnId);
-        }
-        return { ...s, turnId: env.turnId || s.turnId || 'active', tool: label, ...observeLiveTurn(s, env),
-          ...appendExecutionStep(s, label, p), steeredTurnIds };
-      }, env.turnId);
+      upsertSessionStream(targetSid, (s) => ({
+        ...s, turnId: env.turnId || s.turnId || 'active', tool: label,
+        ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, p),
+      }), env.turnId);
       if (!hadStream) renderStreamingControls();
       scheduleLiveStreamRender({ isRoom: false });
     } else if (env.type === 'turn.approval_request') {
@@ -16232,12 +16336,13 @@
 
   // Session-local identity evidence, not display data. Carry it across API refreshes
   // without changing render signatures or mutating the received message objects.
-  const confirmedNativeUserIds = new WeakMap();
+  const confirmedNativeMessageIds = new WeakMap();
+  const nativeAssistantPrompts = new WeakMap();
 
   function sameDirectUserId(a, b) {
     return (a.messageId && a.messageId === b.messageId) || (a.turnId && a.turnId === b.turnId)
-      || (a._nativeHistory && confirmedNativeUserIds.get(b)?.has(a.messageId))
-      || (b._nativeHistory && confirmedNativeUserIds.get(a)?.has(b.messageId));
+      || (a._nativeHistory && confirmedNativeMessageIds.get(b)?.has(a.messageId))
+      || (b._nativeHistory && confirmedNativeMessageIds.get(a)?.has(b.messageId));
   }
 
   function matchDirectUserMessages(existing, incoming) {
@@ -16257,12 +16362,25 @@
     // Reserve proven IDs first, then align legacy rows in conversation order.
     // A later same-text native turn must not claim an earlier echo's Hub row.
     const attachmentKey = (file) => file.url || file.relativePath || file.filename || file.name;
+    const promptsWithReplies = new Set([...existing, ...incoming].map((row) => nativeAssistantPrompts.get(row)));
+    const timing = (hub, native, hubRows) => {
+      const hubAt = getMessageTimestampMs(hub);
+      const nativeAt = getMessageTimestampMs(native);
+      const replyAt = hub.turnId ? getMessageTimestampMs(hubRows
+        .find((row) => row.role === 'assistant' && row.turnId === hub.turnId)) : 0;
+      const tooEarly = hubAt && nativeAt && nativeAt < hubAt - 5000;
+      const tooLate = hubAt && replyAt && nativeAt && nativeAt > replyAt + 5000;
+      return { hubAt, nativeAt, eligible: !tooEarly && !tooLate,
+        distance: hubAt && nativeAt ? Math.abs(hubAt - nativeAt) : Number.MAX_SAFE_INTEGER };
+    };
     for (const i of userIndexes) {
       if (matches.has(i)) continue;
       const current = incoming[i];
       const content = normalizeUserTextForMatch(current.content);
       let best = -1;
       let bestDistance = Infinity;
+      let exact = false;
+      let prefixMatches = 0;
       for (let j = 0; j < existing.length; j++) {
         const previous = existing[j];
         if (!available.has(j) || previous.role !== 'user'
@@ -16273,56 +16391,139 @@
         const b = current.attachments || [];
         if (a.length && b.length && (a.length !== b.length
           || a.some((file, index) => attachmentKey(file) !== attachmentKey(b[index])))) continue;
-        if ((!content && !a.length && !b.length) || content !== normalizeUserTextForMatch(previous.content)) continue;
+        if (!content && !a.length && !b.length) continue;
         const hub = previous._nativeHistory ? current : previous;
         const native = previous._nativeHistory ? previous : current;
+        const previousContent = normalizeUserTextForMatch(previous.content);
+        const sameText = content === previousContent;
+        const nativeContent = previous._nativeHistory ? previousContent : content;
+        const hubContent = previous._nativeHistory ? content : previousContent;
+        if (!sameText && (exact || !native.contentTruncated || !nativeContent || !hubContent.startsWith(nativeContent))) continue;
         // Text and proximity can pair an unbound row once, never replace its
         // known native identity with an unrelated same-text event from the next WS frame.
-        if (native._nativeHistory && confirmedNativeUserIds.has(hub)) continue;
-        const hubAt = getMessageTimestampMs(hub);
-        const nativeAt = getMessageTimestampMs(native);
-        const replyAt = hub.turnId ? getMessageTimestampMs((previous._nativeHistory ? incoming : existing)
-          .find((message) => message.role === 'assistant' && message.turnId === hub.turnId)) : 0;
-        if (hubAt && nativeAt && (nativeAt < hubAt - 5000 || (replyAt && nativeAt > replyAt + 5000))) continue;
-        const distance = hubAt && nativeAt ? Math.abs(hubAt - nativeAt) : Number.MAX_SAFE_INTEGER;
-        if (distance < bestDistance) {
+        if (native._nativeHistory && confirmedNativeMessageIds.has(hub)) continue;
+        const hubRows = previous._nativeHistory ? incoming : existing;
+        const nativeRows = previous._nativeHistory ? existing : incoming;
+        const { hubAt, nativeAt, eligible, distance } = timing(hub, native, hubRows);
+        if (!eligible) continue;
+        if (!sameText && previous._nativeHistory && userIndexes.some((index) => {
+          const other = incoming[index];
+          return index !== i && !matches.has(index) && !other._nativeHistory
+            && (!native.turnId || !other.turnId || native.turnId === other.turnId)
+            && timing(other, native, hubRows).eligible && normalizeUserTextForMatch(other.content).startsWith(nativeContent);
+        })) continue;
+        // Do not let an ambiguous prompt alias hide a separate assistant reply.
+        if (nativeAt && hubAt && nativeRows.some((other, index) => {
+          if (other === native || other.role !== 'user' || !other._nativeHistory
+            || (previous._nativeHistory ? !available.has(index) : matches.has(index))
+            || (other.turnId && other.turnId !== hub.turnId)
+            || normalizeUserTextForMatch(other.content) !== nativeContent) return false;
+          const otherAt = getMessageTimestampMs(other);
+          if (!otherAt || otherAt < hubAt - 30000) return false;
+          if (otherAt <= nativeAt) return true;
+          // Keep the legacy exact-time user echo only if no assistant history is at stake.
+          const competingReply = promptsWithReplies.has(native) || promptsWithReplies.has(other);
+          return (nativeAt !== hubAt || competingReply) && timing(hub, other, hubRows).eligible;
+        })) continue;
+        if (!sameText) prefixMatches++;
+        if ((sameText && !exact) || distance < bestDistance) {
           best = j;
           bestDistance = distance;
+          exact = sameText;
         }
       }
-      match(i, best);
+      if (exact || prefixMatches === 1) match(i, best);
     }
     return matches;
+  }
+
+  function matchDirectAssistantMessage(existing, candidate, userTimes) {
+    const content = normalizeAssistantTextForMatch(candidate.content);
+    if (!content) return -1;
+    const at = getMessageTimestampMs(candidate);
+    let best = -1;
+    let bestDistance = Infinity;
+    for (const [index, previous] of existing.entries()) {
+      if (previous.role !== 'assistant' || previous.superMasterRun
+        || Boolean(previous._nativeHistory) === Boolean(candidate._nativeHistory)) continue;
+      const hub = candidate._nativeHistory ? previous : candidate;
+      const native = candidate._nativeHistory ? candidate : previous;
+      if (hub.turnId && native.turnId && hub.turnId !== native.turnId) continue;
+      const aliases = confirmedNativeMessageIds.get(hub);
+      if (aliases?.has(native.messageId)) return index;
+      const previousContent = normalizeAssistantTextForMatch(previous.content);
+      const nativeContent = candidate._nativeHistory ? content : previousContent;
+      const hubContent = candidate._nativeHistory ? previousContent : content;
+      if (!nativeContent || (hubContent !== nativeContent
+        && !(native.contentTruncated === true && hubContent.startsWith(nativeContent)))) continue;
+      if (hub.turnId && hub.turnId === native.turnId) return index;
+      if (aliases) continue;
+      const prompt = nativeAssistantPrompts.get(native);
+      if (prompt) {
+        // Prompt identity is stronger than comparing host time with Hub write time.
+        if (existing.some((row) => row.role === 'user' && !row._nativeHistory && row.turnId
+          && (row.turnId === hub.turnId || hub.steeredTurnIds?.includes(row.turnId))
+          && sameDirectUserId(row, prompt))) return index;
+        continue;
+      }
+      const previousAt = getMessageTimestampMs(previous);
+      const distance = Math.abs(previousAt - at);
+      // Unkeyed native timestamps can be slightly ahead of or behind Hub persistence,
+      // but an intervening prompt is evidence of a different turn.
+      if (!at || !previousAt || distance > 5000 || userTimes.some((time) =>
+        Math.min(at, previousAt) < time && time <= Math.max(at, previousAt))) continue;
+      if (distance < bestDistance) {
+        best = index;
+        bestDistance = distance;
+      } else if (distance === bestDistance) {
+        best = -1;
+      }
+    }
+    return best;
   }
 
   function mergePagedMessages(existing, incoming, { directHistory = false } = {}) {
     const merged = existing.slice();
     const userMatches = directHistory ? matchDirectUserMessages(existing, incoming) : null;
+    const userTimes = directHistory ? [...existing, ...incoming]
+      .filter((message) => message.role === 'user').map(getMessageTimestampMs) : [];
     for (const [i, message] of incoming.entries()) {
-      const index = userMatches && message.role === 'user' ? userMatches.get(i) ?? merged.findIndex((previous) =>
-        previous.role === 'user' && sameDirectUserId(previous, message))
-        : merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
-        ? isSameMessage(previous, message)
-        : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent
-          && (!previous._nativeHistory || previous.role === 'assistant')
-          ? previous.messageId === message.messageId : isSameMessage(previous, message));
+      const directUser = directHistory && message.role === 'user';
+      const directAssistant = directHistory && message.role === 'assistant' && !message.superMasterRun;
+      let index;
+      if (directUser) {
+        index = userMatches.get(i) ?? merged.findIndex((previous) => previous.role === 'user' && sameDirectUserId(previous, message));
+      } else if (directAssistant) {
+        index = merged.findIndex((previous) => previous.role === 'assistant' && !previous.superMasterRun
+          && (previous.messageId && message.messageId ? previous.messageId === message.messageId
+            : !previous._nativeHistory && !message._nativeHistory && previous.turnId && previous.turnId === message.turnId));
+        if (index < 0) index = matchDirectAssistantMessage(merged, message, userTimes);
+      } else {
+        index = merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
+          ? isSameMessage(previous, message)
+          : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent
+            && (!previous._nativeHistory || previous.role === 'assistant')
+            ? previous.messageId === message.messageId : isSameMessage(previous, message));
+      }
       const previous = merged[index];
       if (index < 0) merged.push(message);
       else if (message.superMasterRun) merged[index] = mergeSuperMasterRunMessage(merged[index], message);
-      else if (userMatches && message.role === 'user'
-        && Boolean(message._nativeHistory) !== Boolean(merged[index]._nativeHistory)) {
-        const hub = message._nativeHistory ? merged[index] : message;
-        const native = message._nativeHistory ? message : merged[index];
+      else if ((directUser || directAssistant) && Boolean(message._nativeHistory) !== Boolean(previous._nativeHistory)) {
+        const hub = message._nativeHistory ? previous : message;
+        const native = message._nativeHistory ? message : previous;
         merged[index] = mergeAttachmentFields(hub, native);
       } else {
         merged[index] = mergeAttachmentFields(message, previous);
       }
-      if (userMatches && previous && message.role === 'user') {
-        const ids = new Set(confirmedNativeUserIds.get(previous));
-        for (const id of confirmedNativeUserIds.get(message) || []) ids.add(id);
+      if (previous && (directUser || directAssistant) && !merged[index]._nativeHistory) {
+        const ids = new Set(confirmedNativeMessageIds.get(previous));
+        for (const id of confirmedNativeMessageIds.get(message) || []) ids.add(id);
         if (previous._nativeHistory && previous.messageId) ids.add(previous.messageId);
         if (message._nativeHistory && message.messageId) ids.add(message.messageId);
-        if (ids.size) confirmedNativeUserIds.set(merged[index], ids);
+        if (ids.size) confirmedNativeMessageIds.set(merged[index], ids);
+      } else if (previous && directAssistant) {
+        const prompt = nativeAssistantPrompts.get(message) || nativeAssistantPrompts.get(previous);
+        if (prompt) nativeAssistantPrompts.set(merged[index], prompt);
       }
     }
     const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
@@ -16331,14 +16532,18 @@
 
   function reconcileNativeHistory(incoming, directHistory) {
     const available = state.messages.slice().reverse();
-    return incoming.slice().reverse().map((message) => {
+    const reconciled = incoming.slice().reverse().map((message) => {
       if (message.superMasterRun) return message;
       if (directHistory && message.role === 'user') return { ...message, _nativeHistory: true };
       let index = message.messageId ? available.findIndex((previous) => previous.messageId === message.messageId) : -1;
       if (index >= 0) {
         const previous = available.splice(index, 1)[0];
+        if (directHistory && message.role === 'assistant' && previous.role === 'assistant' && !previous._nativeHistory) {
+          return mergeAttachmentFields({ ...previous, content: message.content }, message);
+        }
         return mergeAttachmentFields({ ...previous, ...message }, previous);
       }
+      if (directHistory && message.role === 'assistant') return { ...message, _nativeHistory: true };
       if (message.role === 'user') index = available.findIndex((previous) => isSameMessage(previous, message));
       if (message.role === 'assistant' && !state.streamingTurnId && !isRoomSession(getActiveSession())
         && !message.turnId && !getMessageTimestampMs(message)) {
@@ -16348,6 +16553,14 @@
       if (index < 0) return { ...message, _nativeHistory: true };
       return mergeAttachmentFields(available.splice(index, 1)[0], message);
     }).reverse();
+    if (directHistory) {
+      let prompt;
+      for (const message of reconciled) {
+        if (message.role === 'user') prompt = message;
+        if (prompt && message.role === 'assistant' && message._nativeHistory) nativeAssistantPrompts.set(message, prompt);
+      }
+    }
+    return reconciled;
   }
 
   function mergeVisibleMessages(incoming, { latestPage = false, directHistory = false } = {}) {
@@ -16361,8 +16574,8 @@
     const ids = new Set(state.messages.map((message) => message.messageId).filter(Boolean));
     const runIds = new Set(state.messages.map((message) => message.superMasterRun?.runId).filter(Boolean));
     const visible = (message) => ids.has(message.messageId) || runIds.has(message.superMasterRun?.runId)
-      || (directHistory && message.role === 'user' && message._nativeHistory && state.messages.some((row) =>
-        confirmedNativeUserIds.get(row)?.has(message.messageId)));
+      || (directHistory && message._nativeHistory && state.messages.some((row) =>
+        row.role === message.role && confirmedNativeMessageIds.get(row)?.has(message.messageId)));
     const offscreen = incoming.filter((message) => !visible(message));
     if (offscreen.length) paging.hasNewer = true;
     cacheHiddenSuperMasterRuns(paging, offscreen);
@@ -19373,8 +19586,8 @@
         );
         const optIdx = state.messages.findIndex((m) => m.messageId === optimisticId);
         if (optIdx >= 0) {
-          const nativeIds = confirmedNativeUserIds.get(state.messages[optIdx]);
-          if (nativeIds) confirmedNativeUserIds.set(persistedMsg, nativeIds);
+          const nativeIds = confirmedNativeMessageIds.get(state.messages[optIdx]);
+          if (nativeIds) confirmedNativeMessageIds.set(persistedMsg, nativeIds);
           state.messages[optIdx] = persistedMsg;
         } else if (!state.messages.some((m) => isSameMessage(m, persistedMsg))) {
           state.messages.push(persistedMsg);

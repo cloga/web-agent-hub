@@ -501,7 +501,7 @@ function humanDecisionStateError(order, body, projected = order) {
 }
 
 const RELEASE_STAGE_KEYS = Object.freeze(['merged', 'deployed', 'hostUpdated']);
-const RELEASE_STAGE_STATUSES = new Set(['confirmed', 'not_applicable', 'pending', 'unconfirmed']);
+const RELEASE_STAGE_STATUSES = new Set(['confirmed', 'not_applicable', 'pending', 'unconfirmed', 'inconclusive', 'failed', 'partial']);
 
 function normalizeReleaseStage(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -531,6 +531,10 @@ function normalizeReleaseStatus(order = {}) {
   const out = {};
   for (const key of RELEASE_STAGE_KEYS) {
     out[key] = normalizeReleaseStage(source[key]);
+  }
+  const batch = order.releaseStatus?.deploymentBatch;
+  if (/^deploy-[a-f0-9]{32}$/.test(batch?.batchId) && /^[a-f0-9]{40}$/.test(batch?.targetSha)) {
+    out.deploymentBatch = { batchId: batch.batchId, targetSha: batch.targetSha, sealedAt: batch.sealedAt, channel: batch.channel };
   }
   return { ...out, ...projectLiveRelease(order?.releaseStatus) };
 }

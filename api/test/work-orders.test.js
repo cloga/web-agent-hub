@@ -46,19 +46,25 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
   const repo = 'cloga/web-agent-hub';
   const sha = '1'.repeat(40);
   const newerSha = '2'.repeat(40);
+  const baseSha = '3'.repeat(40);
+  const mergeBaseSha = '4'.repeat(40);
   const prUrl = `https://github.com/${repo}/pull/196`;
   const names = ['api-unit', 'adapters-guardrails', 'browser-ux-probes', 'browser-ux-auth', 'browser-ux-suites'];
   for (const [scenario, blocker] of [
-    ['body only', /PR was not found/], ['unavailable', /PR data is unavailable/],
+    ['body only', /404 without Hub cloud read credentials/], ['unavailable', /PR data is unavailable/],
     ['draft', /not open and non-draft/], ['closed', /not open and non-draft/],
     ['wrong head', /head SHA does not match/], ['unrelated workflow', /workflow run is bound/],
     ['missing check', /browser-ux-suites/], ['wrong check SHA', /api-unit/],
     ['non-Actions check', /api-unit/], ['skipped check', /api-unit/], ['failed check', /api-unit/],
-    ['head moved during lookup', /changed or became unavailable/], ['primary green'], ['append green'],
+    ['head moved during lookup', /changed or became unavailable/], ['primary green'], ['append green'], ['append incremental'],
+    ['retarget after review'], ['base retry unavailable'],
   ]) {
     await t.test(scenario, async (t) => {
       const store = new MemoryStore();
-      const append = scenario === 'append green';
+      const incremental = scenario === 'append incremental';
+      const retarget = scenario === 'retarget after review';
+      const baseRetry = scenario === 'base retry unavailable';
+      const append = scenario === 'append green' || incremental || retarget;
       const readRepoKey = 'HUB_GITHUB_PREMERGE_READ_REPO';
       const readTokenKey = 'HUB_GITHUB_PREMERGE_READ_TOKEN';
       const priorEnv = { [readRepoKey]: process.env[readRepoKey], [readTokenKey]: process.env[readTokenKey] };
@@ -79,6 +85,12 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         configSnapshot: { projectRepo: { repo } },
         nodes: { worker: { status: append ? 'completed' : 'running', execSessionId: 'execution', turnId: 'primary' } },
         appends: append ? [{ appendId: 'app', status: 'running', turnId: 'append', execSessionId: 'execution', targetHostId: 'worker' }] : [],
+        ...(incremental || retarget ? { verificationHistory: [{
+          verdict: 'rejected', isolatedVerifier: true, reviewedSha: newerSha, evidence: '[P1] Add a regression test.',
+          reviewedBase: { repo, prNumber: 196, ref: 'main', sha: baseSha, mergeBaseSha },
+        }] } : {}),
+        ...(baseRetry ? { verificationStatus: 'pending_verification', verificationAttempts: 1,
+          verificationBaseRetry: { forceFull: false, notBefore: 0 } } : {}),
       });
       const reply = await handleAppendMessage({
         params: { sessionId: 'execution' },
@@ -102,12 +114,19 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         if (path === '/pulls/196') {
           prReads++;
           if (scenario === 'body only') return new Response(null, { status: 404 });
-          if (scenario === 'unavailable') return new Response(null, { status: 503 });
+          if (scenario === 'unavailable' || baseRetry) return new Response(null, { status: 503 });
           return Response.json({
             number: 196, html_url: prUrl, state: scenario === 'closed' ? 'closed' : 'open', draft: scenario === 'draft',
-            base: { repo: { full_name: repo } },
+            base: { ref: retarget ? 'release' : 'main', sha: baseSha, repo: { full_name: repo } },
             head: { sha: scenario === 'wrong head' || (scenario === 'head moved during lookup' && prReads === 2) ? newerSha : sha },
           });
+        }
+        if (incremental && path.startsWith(`/compare/${newerSha}...${sha}?per_page=`)) {
+          return Response.json({ status: 'ahead', behind_by: 0, total_commits: 1,
+            commits: [{ sha, parents: [{ sha: newerSha }] }] });
+        }
+        if (path === `/compare/${baseSha}...${sha}?per_page=1`) {
+          return Response.json({ merge_base_commit: { sha: mergeBaseSha } });
         }
         if (path === `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${sha}&per_page=100`) {
           return Response.json({ total_count: 1, workflow_runs: [{
@@ -135,6 +154,14 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         dispatch: async (_store, hostId) => { dispatched.push(hostId); return { sent: true }; },
         send: async () => ({ sent: true }),
       });
+      if (baseRetry) {
+        assert.equal(result.workOrder.verificationStatus, 'pending_verification');
+        assert.equal(result.workOrder.verificationAttempts, 1);
+        assert.equal(result.workOrder.verificationPrecheck, null);
+        assert.ok(result.workOrder.verificationBaseRetry.notBefore > Date.now());
+        assert.deepEqual(dispatched, []);
+        return;
+      }
       const precheck = result.workOrder.verificationPrecheck;
       assert.equal(precheck.passed, !blocker);
       if (blocker) {
@@ -145,6 +172,8 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         assert.equal(prReads, 2);
         assert.equal(precheck.githubVerification.headSha, sha);
         assert.deepEqual(precheck.githubVerification.checkRuns.map(({ name }) => name), names);
+        assert.equal(result.workOrder.reviewMetrics.reviewScopeMode, incremental ? 'incremental' : 'full');
+        if (retarget) assert.equal(result.workOrder.verificationScopeRequiresApproval, true);
         assert.deepEqual(dispatched, ['critic']);
       }
     });

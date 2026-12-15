@@ -775,6 +775,7 @@ function validateDeliveryBindingMatch({
 
   const expectedRepo = String(
     workOrder?.verificationPrecheck?.prReady?.repo
+    || workOrder?.verificationPrecheck?.reviewBase?.repo
     || workOrder?.configSnapshot?.projectRepo?.repo
     || workOrder?.projectRepo?.repo
     || '',
@@ -790,7 +791,8 @@ function validateDeliveryBindingMatch({
   }
 
   const expectedPr = normalizePositiveInt(
-    workOrder?.verificationPrecheck?.prReady?.prNumber || workOrder?.prNumber,
+    workOrder?.verificationPrecheck?.prReady?.prNumber || workOrder?.verificationPrecheck?.reviewBase?.prNumber
+    || workOrder?.prNumber,
   );
   const gotPr = normalizePositiveInt(body?.prNumber || objectiveEvidence?.prNumber || binding.prNumber);
   if (expectedPr && gotPr && expectedPr !== gotPr) {
@@ -1000,6 +1002,36 @@ function isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy } = {})
   return Boolean(currentReview && currentReview.design === prior.internalDesignReview.design);
 }
 
+function normalizeCriticEvidenceRefs(rawRefs, { maxItems = 10 } = {}) {
+  if (!Array.isArray(rawRefs)) return [];
+  const allowedKinds = new Set(['commit', 'pr', 'ci_check', 'test_log', 'diff', 'file', 'message', 'artifact', 'url', 'control_plane']);
+  const out = [];
+  const seen = new Set();
+  for (const item of rawRefs) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const kind = String(item.kind || '').trim().toLowerCase();
+    if (!allowedKinds.has(kind)) continue;
+    const ref = String(item.ref || item.id || '').trim().replace(/\s+/g, ' ').slice(0, 160);
+    if (!ref) continue;
+    const digest = String(item.digest || '').trim().toLowerCase();
+    const validDigest = /^[a-f0-9]{12,64}$/.test(digest) ? digest : '';
+    const uri = typeof item.uri === 'string' && /^https?:\/\/[^\s]{4,240}$/i.test(item.uri.trim())
+      ? item.uri.trim()
+      : '';
+    const key = `${kind}:${ref}:${validDigest}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      kind,
+      ref,
+      ...(validDigest ? { digest: validDigest } : {}),
+      ...(uri ? { uri } : {}),
+    });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 module.exports = {
   MAX_PROGRESS_CHECKPOINTS,
   DEFAULT_BACKGROUND_WAIT_MAX_MS,
@@ -1009,6 +1041,8 @@ module.exports = {
   isTrustedInFlightWaitPayload,
   classifyTrustedDeliveryState,
   isWorkOrderDeliveryInFlight,
+  readCriticEvidence,
+  normalizeCriticEvidenceRefs,
   evaluateCriticSeverity,
   computeObjectiveProgressFingerprint,
   evaluateProgressCheckpoint,

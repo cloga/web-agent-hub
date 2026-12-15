@@ -22,6 +22,9 @@ const {
   disposeWorkOrderFollowup,
   cancelWorkOrderFollowup,
   resolveFollowupOwnerSession,
+  followupWakeIds,
+  isFollowupWakeMessage,
+  wakeWorkOrderFollowup,
   reconcileFollowupTurnCompleted,
   recordFollowupWakeDelivery,
   withdrawUnsentWake,
@@ -225,7 +228,7 @@ async function dispatchBatchBucket({
 }) {
   if (!bucketOrders.length) return { dispatched: false, count: 0 };
   const first = bucketOrders[0];
-  const parent = await resolveFollowupOwnerSession(store, first);
+  const parent = await resolveFollowupOwnerSession(store, first, { includeRollingOver: true });
   if (shouldDeferBackgroundWake(parent)) return { dispatched: false, count: 0 };
   if (!parent) {
     for (const order of bucketOrders) {
@@ -249,6 +252,21 @@ async function dispatchBatchBucket({
     }
   }
   if (!authorizedOrders.length) return { dispatched: false, count: 0 };
+
+  // A single wake persists its trigger before enqueue. Finish that attempt under
+  // its original ID even if the pending write is still in flight when the lease expires.
+  for (const order of authorizedOrders) {
+    const hook = order.followupHook;
+    if (hook.wakeLeaseSeq === 0) continue; // Older hooks have no sequence.
+    const { messageId, turnId } = followupWakeIds(order.roomId, order.workOrderId, hook);
+    if (!isFollowupWakeMessage(await store.getMessage(parent.sessionId, messageId))) continue;
+    const retried = await wakeWorkOrderFollowup({
+      store, order, expectedWake: hook, nowMs, dispatch, authorizeRunner, buildRunnerContext,
+    });
+    const dispatched = retried?.followupHook?.status === FOLLOWUP_STATUSES.ENQUEUED
+      && retried.followupHook.wakeTurnId === turnId;
+    return { dispatched, count: dispatched ? 1 : 0, turnId };
+  }
 
   const allHosts = typeof store.listHosts === 'function' ? await store.listHosts() : [];
   const hostRecord = allHosts.find((h) => h && h.hostId === parent.hostId) || null;
@@ -493,6 +511,7 @@ async function dispatchBatchBucket({
     for (const order of claimedOrders) {
       await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => (
         cur.followupHook?.wakeLeaseUntil === leaseUntil && cur.followupHook.followupId === order.followupHook.followupId
+          && cur.followupHook.wakeLeaseSeq === order.followupHook.wakeLeaseSeq
           && cur.followupHook.wakeEventKey === order.followupHook.wakeEventKey
           ? { patch: { followupHook: { ...cur.followupHook, wakeLeaseUntil: 0 } } }
           : { abort: true }
@@ -683,7 +702,7 @@ async function detectAndRedeliverMissedFollowups({
     if (hook.status === FOLLOWUP_STATUSES.ENQUEUED) {
       rearmed = await withFollowupWakeDelivery(store, order, nowMs, recover);
     } else {
-      const owner = await resolveFollowupOwnerSession(store, order);
+      const owner = await resolveFollowupOwnerSession(store, order, { includeRollingOver: true });
       if (shouldDeferBackgroundWake(owner, { ignoreTurnIds: [hook.wakeTurnId] })) continue;
       rearmed = await recover(order, { session: owner, turnId: hook.wakeTurnId });
     }

@@ -10,7 +10,7 @@ Module._load = function (request) {
   return originalLoad.apply(this, arguments);
 };
 const { handleSubmitTurn, handleListMessages, handleAppendMessage, handlePostMessage } = require('../src/functions/sessions');
-require('../src/functions/sessionQueue');
+const { drainSessionQueue } = require('../src/functions/sessionQueue');
 Module._load = originalLoad;
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
@@ -97,6 +97,49 @@ test('pageContext: /turns keeps canonical text and dispatches execution-only con
   });
 });
 
+test('pageContext: dequeued and steered prompts are visible in GET /messages before host delivery', async () => {
+  await fixture(async (store, cookie) => {
+    const context = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [
+      `field${i}`, 'PRIVATE_CONTEXT '.repeat(30),
+    ]));
+    for (const hostId of ['copilot', 'dsh']) {
+      const { sessionId } = await store.createSession({ memberId: 'owner', hostId });
+      await store.updateSession(sessionId, { queuePaused: { reason: 'test' } });
+      const enqueue = store.enqueuePendingTurn.bind(store);
+      const observed = [];
+      store.enqueuePendingTurn = async (...args) => {
+        const [, , envelope] = args;
+        const history = await handleListMessages(request(sessionId, cookie));
+        const matching = history.jsonBody.messages.filter((row) => row.turnId === envelope.turnId && row.role === 'user');
+        assert.equal(matching.length, 1);
+        assert.equal(matching[0].messageId, envelope.payload.sourceMessageId);
+        assert.ok(envelope.payload.prompt.length > 3000);
+        observed.push([envelope.payload.deliveryMode, matching[0].content]);
+        return enqueue(...args);
+      };
+      try {
+        const queued = await handleSubmitTurn(request(sessionId, cookie, {
+          prompt: 'Dequeue my prompt', deliveryMode: 'queue', clientItemId: 'queued', pageContext: context,
+        }));
+        assert.equal(queued.status, 202);
+        assert.deepEqual(observed, []);
+        await store.updateSession(sessionId, { queuePaused: null });
+        await drainSessionQueue(store, sessionId);
+        const steered = await handleSubmitTurn(request(sessionId, cookie, {
+          prompt: 'Replace the active instruction', deliveryMode: 'steer', pageContext: context,
+        }));
+        assert.equal(steered.status, 202);
+        assert.deepEqual(observed, [
+          ['normal', 'Dequeue my prompt'],
+          ['steer', 'Replace the active instruction'],
+        ]);
+      } finally {
+        store.enqueuePendingTurn = enqueue;
+      }
+    }
+  });
+});
+
 test('pageContext: project-room fanout preserves clean timeline for both host types and all delivery modes', async () => {
   await fixture(async (store, cookie) => {
     for (const deliveryMode of ['normal', 'queue', 'steer']) {
@@ -164,6 +207,7 @@ test('pageContext: native DSH and Copilot reconstruction strip context, includin
   const { buildPromptWithPageContext, sanitizePageContext, stripPageContextFromHistory } = require('../src/lib/pageContext');
   const { readDshSessionHistory } = await import('../../adapters/dsh-plugin/src/runtime.mjs');
   const { readCopilotSessionHistory } = await import('../../adapters/copilot-worker/src/sessions.mjs');
+  const { formatAttachmentPromptPrefix } = await import('../../adapters/shared/attachments.mjs');
   const fs = require('node:fs');
   const path = require('node:path');
   const root = fs.mkdtempSync(path.join(__dirname, 'page-context-history-'));
@@ -186,7 +230,8 @@ test('pageContext: native DSH and Copilot reconstruction strip context, includin
       }) + '\n');
       const copilot = readCopilotSessionHistory('test-session', { sessionStateRoot: root });
       assert.equal(JSON.stringify(copilot).includes('PRIVATE_NATIVE_CONTEXT'), false);
-      if (count === 1) assert.deepEqual(copilot.map((message) => message.content), ['original user text']);
+      assert.deepEqual(copilot.map((message) => message.content), ['original user text']);
+      assert.equal(copilot[0].contentTruncated, undefined, 'context does not consume the display budget');
       fs.writeFileSync(path.join(root, 'test-session', 'events.jsonl'), JSON.stringify({
         type: 'user.message', data: { content: '[attachment prefix]\n' + prompt },
       }) + '\n');
@@ -195,8 +240,22 @@ test('pageContext: native DSH and Copilot reconstruction strip context, includin
         .map((message) => ({ ...message, content: stripPageContextFromHistory(message.content) }))
         .filter((message) => message.content.trim());
       assert.equal(JSON.stringify(safeHistory).includes('PRIVATE_NATIVE_CONTEXT'), false);
-      if (count === 16) assert.deepEqual(safeHistory, [], 'do not merge a truncated execution echo into canonical API history');
+      assert.deepEqual(safeHistory.map((message) => message.content), ['[attachment prefix]\n\n\noriginal user text']);
     }
+    const prefix = formatAttachmentPromptPrefix([{ filename: 'report.txt', localPath: 'uploads/report.txt' }]);
+    const unusable = `${prefix}<system_reminder>\n${'PRIVATE_INCOMPLETE '.repeat(250)}`;
+    const authored = 'What does the opening tag `<system_reminder>` mean?';
+    const contents = [unusable, authored];
+    const dsh = await readDshSessionHistory({
+      sessionPersistence: { async open() { return {
+        async read() { return { events: contents.map((content) => ({ type: 'user/message', data: { content } })) }; },
+        async close() {},
+      }; } },
+    }, 'test-session');
+    fs.writeFileSync(path.join(root, 'test-session', 'events.jsonl'), contents.map((content) =>
+      JSON.stringify({ type: 'user.message', data: { content } })).join('\n'));
+    assert.deepEqual(dsh.map((message) => message.content), [authored]);
+    assert.deepEqual(readCopilotSessionHistory('test-session', { sessionStateRoot: root }).map((message) => message.content), [authored]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -1,3 +1,23 @@
+import { stripVTControlCharacters } from 'node:util';
+
+const SYSTEM_INJECTION_BLOCK_RE =
+  /<(system[-_]reminder|system[-_]notification|current_datetime|app_user_message_source_json)>[\s\S]*?<\/\1>/gi;
+const LEADING_SYSTEM_INJECTION_RE =
+  /^\s*<(?:system[-_](?:reminder|notification)|current_datetime|app_user_message_source_json)>/i;
+const ATTACHMENT_BRIDGE_PREFIX_RE =
+  /^\s*\[用户通过网页上传的附件已下载到本地工作目录，请直接用文件工具读取处理\]\r?\n(?:- [^\r\n]*(?:\r?\n|$))*/;
+const SUPER_MASTER_PROMPT_WRAPPER_RE =
+  /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
+
+export function stripSystemInjections(text) {
+  const cleaned = stripVTControlCharacters(String(text || '')).replace(SYSTEM_INJECTION_BLOCK_RE, '');
+  if (LEADING_SYSTEM_INJECTION_RE.test(cleaned.replace(ATTACHMENT_BRIDGE_PREFIX_RE, ''))
+    || /<system-reminder>\s*\[Page context: untrusted read-only data\]/i.test(cleaned)) {
+    return '';
+  }
+  return cleaned.replace(SUPER_MASTER_PROMPT_WRAPPER_RE, '').trim();
+}
+
 // Remove complete execution-prompt suffixes before native user history is relayed or truncated.
 export function stripHostTaskContexts(text) {
   const content = String(text || '');

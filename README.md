@@ -438,10 +438,21 @@ The reply identifies a candidate, not a CI result. Before pre-merge review the
 Hub independently reads GitHub for the bound repository and verifies an open,
 non-draft PR at the exact head SHA and all five required GitHub Actions checks
 from its `CI` pull-request run as completed/success. Unavailable PR or CI data
-fails closed. To avoid anonymous rate limits or read a private repository,
-configure `HUB_GITHUB_PREMERGE_READ_REPO` (`owner/repo`) and
-`HUB_GITHUB_PREMERGE_READ_TOKEN` (a repository-scoped token with read-only
-Pull Requests, Actions and Checks permissions) in the Hub service environment.
+fails closed. Set `HUB_GITHUB_PREMERGE_READ_REPO` in the Hub environment to one
+`owner/repo` or a comma-separated allowlist. Entries are case-insensitive,
+trimmed, and deduplicated. `HUB_GITHUB_PREMERGE_READ_TOKEN` is sent only to
+allowlisted repositories; use read-only Pull Requests, Actions and Checks
+permissions scoped to those repositories for private PRs or higher rate limits.
+
+Work-order dispatch and status report `verificationFallbackReason` when a
+Super Master order uses `legacy_dual` instead of unified pre-merge. Resumed or
+reassigned orders follow their own negotiated strategy: the Hub owns merge only
+for unified pre-merge; otherwise the executor completes ordinary PR delivery
+within the task's authorization and the repository's review and approval gates.
+`GET /api/health` reports the allowlist count and read-token presence in
+`hubControlPlane` (not token validity). The owner's Super Master directory also
+lists up to eight configured repository names and the metamonitor’s active-alert
+count when its heartbeat is fresh. Neither surface includes credentials.
 
 ### Super Master escalation and self-healing (2026-12-12)
 
@@ -590,6 +601,18 @@ Archived sessions are not reused as the primary entry, and late sends to an old
 phase are forwarded to its current successor. Session leases serialize sends,
 switches, reply persistence and rollover; concurrent transitions return an
 explicit retryable conflict.
+
+When a primary Super Master session becomes stranded by stuck active/outbox
+turns or repeated native-context failures, `POST /api/super-master/session/reset`
+accepts `{ "sessionId": "...", "carryQueue": true }` (default `true`) from the
+owning member. Under the session lease it reserves a durable rollover intent,
+cancels and clears old pending/active/outbox turns on retired hosts, archives
+the stuck session with `archivedAt` / `nextSessionId` so late host replies are
+fenced, opens a fresh successor session with `handoverSummary`, and migrates
+unsent `queuedTurns` (preserving attachments while stripping stale old-session
+recovery metadata) before immediately draining the new session queue. Work-order
+follow-ups, lead triage, and verification automatically follow `nextSessionId`
+to the successor.
 
 ## Documentation
 
