@@ -8022,6 +8022,9 @@
       add('polygon', { points: '22 2 15 22 11 13 2 9 22 2' });
     } else if (name === 'chevron-right') {
       add('polyline', { points: '9 18 15 12 9 6' });
+    } else if (name === 'chevron-up' || name === 'chevron-down') {
+      svg.setAttribute('stroke-width', '2');
+      add('polyline', { points: name === 'chevron-up' ? '18 15 12 9 6 15' : '6 9 12 15 18 9' });
     } else if (name === 'close') {
       add('line', { x1: 18, y1: 6, x2: 6, y2: 18 });
       add('line', { x1: 6, y1: 6, x2: 18, y2: 18 });
@@ -12018,11 +12021,13 @@
         }
       }));
     }
-    const toggle = button(collapsed ? '⌄ 展开' : '⌃ 收起', collapsed ? '展开队列' : '收起队列', async () => {
+    const toggle = button(collapsed ? '展开' : '收起', collapsed ? '展开队列' : '收起队列', async () => {
       const sessionId = state.activeSessionId;
       try { await queueRequest(sessionId, 'PATCH', '', { queueCollapsed: !state.queueCollapsed }); }
       catch (err) { alert(`更新队列折叠状态失败：${err.message}`); }
     });
+    toggle.classList.add('queue-toggle-btn');
+    toggle.prepend(createActionSvg(collapsed ? 'chevron-down' : 'chevron-up', 14));
     toggle.disabled = editing || readonly || remotelyEditing;
     toggle.setAttribute('aria-expanded', String(!collapsed));
     toggle.setAttribute('aria-controls', 'queue-list');
