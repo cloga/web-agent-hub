@@ -30,7 +30,9 @@ function indexedTable({ emptyPage = false, serverPageSize = Infinity } = {}) {
   const store = (row) => rows.set(keyOf(row.partitionKey, row.rowKey), { ...structuredClone(row), etag: String(++version) });
   const recordRows = (page) => {
     metrics.rows += page.length;
-    metrics.bytes += page.reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify(row)), 0);
+    metrics.bytes += page.reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify(
+      row, (_key, value) => typeof value === 'bigint' ? String(value) : value,
+    )), 0);
   };
   const table = {
     async createTable() {},

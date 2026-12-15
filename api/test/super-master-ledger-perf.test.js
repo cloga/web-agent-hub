@@ -32,6 +32,7 @@ const {
 } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const cookieFor = (memberId) => buildSessionCookie(signSessionToken(memberId)).split(';')[0];
+const { AzureLedgerPageCache } = require('../src/lib/ledgerSnapshotCache');
 const { projectWorkOrderInbox } = require('../src/lib/workOrderInbox');
 const { loadProactiveScope } = require('../src/lib/superMasterProactive');
 const {
@@ -50,7 +51,7 @@ function makeReq({ method = 'GET', url = 'http://localhost/api/super-master/work
   };
 }
 
-function createMockAzureStore({ tableScanDelayMs = 0, blobReadDelayMs = 0 } = {}) {
+function createMockAzureStore({ tableScanDelayMs = 0, blobReadDelayMs = 0, ledgerViewTable } = {}) {
   const metrics = {
     tableScans: 0,
     pointReads: 0,
@@ -112,9 +113,96 @@ function createMockAzureStore({ tableScanDelayMs = 0, blobReadDelayMs = 0 } = {}
       };
     },
   };
-  const open = () => Object.assign(Object.create(AzureStorageStore.prototype), backing, { _initialized: true, _ledgerRevision: 0 });
-  return { store: open(), open, metrics };
+  const open = () => Object.assign(Object.create(AzureStorageStore.prototype), backing, {
+    _initialized: true,
+    _ledgerRevision: 0,
+    ...(ledgerViewTable && { _azureLedgerPages: new AzureLedgerPageCache(ledgerViewTable, backing.blobContainer) }),
+  });
+  return { store: open(), open, metrics, blobs };
 }
+
+test('Azure SDK round-trips a recent failure expiry and cleans up rejected ledger views', async (t) => {
+  const { TableClient } = require('@azure/data-tables');
+  const { createHttpHeaders } = require('@azure/core-rest-pipeline');
+  const failedAt = Date.parse('2026-01-05T00:00:00.123Z');
+  const expiresAt = failedAt + 86_400_001;
+  t.mock.timers.enable({ apis: ['Date'], now: failedAt + 1 });
+  t.after(() => resetStoreForTest());
+
+  let manifest, rejectStatus;
+  let etag = 0;
+  const ledgerViewTable = new TableClient('https://table.example.invalid', 'sessions', {
+    retryOptions: { maxRetries: 0 },
+    httpClient: {
+      async sendRequest(request) {
+        const reply = (status, body) => ({
+          request, status, headers: createHttpHeaders({ 'content-type': 'application/json' }),
+          bodyAsText: JSON.stringify(body),
+        });
+        if (request.method === 'GET') return manifest ? reply(200, manifest) : reply(404);
+        assert.ok(['POST', 'PUT'].includes(request.method));
+        const row = JSON.parse(request.body);
+        for (const [key, value] of Object.entries(row)) {
+          if (typeof value === 'number' && Number.isInteger(value) && !row[`${key}@odata.type`]
+            && (value < -2147483648 || value > 2147483647)) {
+            return reply(400, { 'odata.error': { code: 'InvalidInput', message: { value: `${key} exceeds Edm.Int32` } } });
+          }
+        }
+        if (request.method === 'PUT') assert.equal(request.headers.get('if-match'), manifest['odata.etag']);
+        if (rejectStatus === 400 || rejectStatus === 412) return reply(rejectStatus);
+        manifest = { ...row, 'odata.etag': `W/"${++etag}"` };
+        return reply(rejectStatus || 204);
+      },
+    },
+  });
+  const { store, open, blobs } = createMockAzureStore({ ledgerViewTable });
+  const memory = new MemoryStore();
+  const memberId = 'member_a_157';
+  const roomId = 'wire42';
+  const time = new Date(failedAt).toISOString();
+  for (const backing of [store, memory]) {
+    await backing.saveAgentNode({ agentId: 'visible', allowedMembers: [memberId] });
+    await backing.createSession({ sessionId: roomId, memberId, hostId: 'visible', kind: 'room', participants: ['visible'] });
+    await backing.createWorkOrder(roomId, {
+      workOrderId: 'wire_failure', title: 'Recent failure', targetHostId: 'visible',
+      status: 'failed', completedAt: time,
+    });
+  }
+  const ledger = async (backing) => {
+    resetStoreForTest(backing);
+    return handleSuperMasterWorkOrders(makeReq({ headers: { cookie: cookieFor(memberId) } }), {
+      error: (...args) => t.diagnostic(args.join(' ')),
+    });
+  };
+  const before = await ledger(memory);
+  assert.equal(before.status, 200);
+  assert.deepEqual(await ledger(open()), before);
+  assert.equal(manifest['expiresAt@odata.type'], 'Edm.Int64');
+  assert.equal(manifest.expiresAt, String(expiresAt));
+  assert.equal(before.jsonBody.workOrders.length, 1);
+  const firstBlob = manifest.blobKey;
+
+  t.mock.timers.setTime(expiresAt - 1);
+  assert.deepEqual(await ledger(open()), await ledger(memory));
+  assert.equal(manifest.blobKey, firstBlob, 'valid through the last millisecond before expiry');
+  delete manifest['expiresAt@odata.type'];
+  assert.deepEqual(await ledger(open()), await ledger(memory), 'also accepts a legacy decimal-string expiry');
+
+  t.mock.timers.setTime(expiresAt);
+  for (const status of [400, 412, 503]) {
+    rejectStatus = status;
+    const response = await ledger(open());
+    if (status === 412) assert.deepEqual(response, await ledger(memory));
+    else assert.equal(response.status, 503);
+    const views = [...blobs.keys()].filter((key) => key.startsWith('ledger-views/'));
+    assert.deepEqual(views, [manifest.blobKey], `only the published view survives HTTP ${status}`);
+    if (status !== 503) assert.equal(manifest.blobKey, firstBlob);
+  }
+  assert.notEqual(manifest.blobKey, firstBlob);
+  assert.equal(manifest.expiresAt, undefined, 'replacement omits the expiry once the failure goes stale');
+  assert.deepEqual(await ledger(open()), await ledger(memory));
+  assert.equal((await ledger(open())).jsonBody.workOrders[0].autoArchivedReason, 'stale');
+});
 
 test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoids per-page rescans, avoids Blob downloads, preserves ACL & drift safety, and completes well under 20s', async () => {
   const { store, metrics } = createMockAzureStore({ tableScanDelayMs: 8, blobReadDelayMs: 25 });

@@ -547,7 +547,10 @@ to at most two compressed 100-order blocks in the existing Blob container. A
 changed view is rebuilt from the room checkpoint and primary-key deltas, preserving
 exact counts and cross-order decisions. A missing checkpoint or incomplete delta
 index requires one canonical range traversal before publishing a replacement; no
-partial view is served.
+partial view is served. If a recent failure becomes stale without a write, the
+view expires at that transition. Its epoch milliseconds use Azure Table's
+[explicit `Edm.Int64` encoding](https://learn.microsoft.com/en-us/rest/api/storageservices/payload-format-for-table-service-operations#property-types-in-a-json-feed)
+to retain the exact cutoff without exceeding an untyped `Edm.Int32`.
 
 The Web ledger and task badge load up to 100 orders per page and replace the
 visible ledger only after every page succeeds. `snapshotKey` identifies the

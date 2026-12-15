@@ -132,7 +132,7 @@ class AzureLedgerPageCache {
     return { counts, total, snapshotKey, orders: orders.slice(offset % VIEW_BLOCK, offset % VIEW_BLOCK + limit) };
   }
 
-  async save(key, revision, { counts, total, snapshotKey, orders, expiresAt }) {
+  async save(key, revision, { counts, total, snapshotKey, orders, expiresAt = null }) {
     const previous = await getRow(this.table, VIEW_PARTITION, key);
     const positions = [0];
     const blocks = [];
@@ -143,30 +143,46 @@ class AzureLedgerPageCache {
     }
     const directory = JSON.stringify(positions);
     if (directory.length > 28_000) return;
-    let blobKey, blobEtag, blob;
-    if (blocks.length) {
-      blobKey = `ledger-views/v1/${key}/${randomUUID()}.gz`;
-      blob = this.blobs.getBlockBlobClient(blobKey);
-      ({ etag: blobEtag } = await blob.uploadData(Buffer.concat(blocks)));
-      if (!blobEtag) throw new Error('Ledger view upload did not return a Blob ETag.');
-    }
     const meta = {
-      partitionKey: VIEW_PARTITION, rowKey: key, revision, ...(blob ? { blobKey, blobEtag } : {}),
-      ...(expiresAt !== null ? { expiresAt } : {}), positions: directory,
+      partitionKey: VIEW_PARTITION, rowKey: key, revision, positions: directory,
       summary: JSON.stringify({ counts, total, snapshotKey }),
+      // The Table SDK encodes bigint as Edm.Int64; untyped JSON integers are Edm.Int32.
+      ...(expiresAt !== null ? { expiresAt: BigInt(expiresAt) } : {}),
+    };
+    let blob;
+    if (blocks.length) {
+      meta.blobKey = `ledger-views/v1/${key}/${randomUUID()}.gz`;
+      blob = this.blobs.getBlockBlobClient(meta.blobKey);
+      ({ etag: meta.blobEtag } = await blob.uploadData(Buffer.concat(blocks)));
+      if (!meta.blobEtag) {
+        await blob.deleteIfExists();
+        throw new Error('Ledger view upload did not return a Blob ETag.');
+      }
+    }
+    const deletePreviousBlob = async () => {
+      if (previous?.blobKey) await this.blobs.getBlockBlobClient(previous.blobKey).deleteIfExists();
     };
     try {
       if (previous) await this.table.updateEntity(meta, 'Replace', { etag: previous.etag });
       else await this.table.createEntity(meta);
     } catch (error) {
-      if (!writeConflict(error)) throw error;
-      const current = await getRow(this.table, VIEW_PARTITION, key);
-      if (!blob || current?.blobKey !== blobKey) {
-        await blob?.deleteIfExists();
-        return;
+      const conflict = writeConflict(error);
+      try {
+        if ([400, 413].includes(error.statusCode)) {
+          await blob?.deleteIfExists();
+        } else {
+          // A lost response can follow a committed write. Never delete its live blob.
+          const current = await getRow(this.table, VIEW_PARTITION, key);
+          if (current && current.blobKey === meta.blobKey) await deletePreviousBlob();
+          else if (conflict) await blob?.deleteIfExists();
+        }
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'Ledger manifest write and Blob reconciliation failed.');
       }
+      if (!conflict) throw error;
+      return;
     }
-    if (previous?.blobKey) await this.blobs.getBlockBlobClient(previous.blobKey).deleteIfExists();
+    await deletePreviousBlob();
   }
 }
 
