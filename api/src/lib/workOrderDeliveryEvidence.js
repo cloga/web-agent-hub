@@ -1,0 +1,173 @@
+'use strict';
+
+const PR_URL = /^https:\/\/github\.com\/([a-z\d][a-z\d-]*\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
+const WORK_ORDER_BLOCKED_RE = /\[WORK_ORDER_BLOCKED\]/i;
+const MAX_JSON_FENCES = 16;
+const MAX_JSON_FENCE_CHARS = 64 * 1024;
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const text = (value) => typeof value === 'string' ? value.trim() : '';
+const normalized = (value) => text(value).toLowerCase();
+const sha = (value) => typeof value === 'string' && value.length === 40 && /^[a-f\d]+$/i.test(value)
+  ? value.toLowerCase() : '';
+const hasValue = (value) => value != null && value !== '';
+const isPrReady = (value) => isObject(value) && (value.state === 'pr_ready' || value.status === 'pr_ready');
+
+function parseFencedJson(body) {
+  let quoted = false;
+  // Unicode line breaks are fence separators, but literal characters in JSON strings must survive.
+  const json = body.replace(/\\[\s\S]|"|[\u2028\u2029]/g, (token) => {
+    if (token === '"') quoted = !quoted;
+    return !quoted && (token === '\u2028' || token === '\u2029') ? '\n' : token;
+  });
+  try {
+    return JSON.parse(json);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return null;
+  }
+}
+
+function fencedEvidence(sources) {
+  const evidence = [];
+  let jsonFences = 0;
+  for (const source of sources) {
+    let start = 0;
+    let delimiter = '';
+    let fenceLength = 0;
+    let jsonStart = -1;
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i <= source.length; i++) {
+      const char = source[i];
+      const physicalBreak = char === '\r' || char === '\n';
+      if (jsonStart >= 0) {
+        if (physicalBreak) {
+          // Raw CR/LF cannot be part of a JSON string, even after a backslash.
+          inString = escaped = false;
+        } else if (escaped) {
+          escaped = false;
+        } else if (inString && char === '\\') {
+          escaped = true;
+        } else if (char === '"') {
+          inString = !inString;
+        }
+        if (inString && char !== undefined) {
+          if (i - jsonStart >= MAX_JSON_FENCE_CHARS) return null;
+          continue;
+        }
+      }
+      if (!physicalBreak && char !== '\u2028' && char !== '\u2029' && char !== undefined) continue;
+      const lineStart = start;
+      const lineEnd = i;
+      if (char === '\r' && source[i + 1] === '\n') i++;
+      start = char === undefined ? i : i + 1;
+      let cursor = lineStart;
+      while (cursor < lineEnd && cursor < lineStart + 3 && source[cursor] === ' ') cursor++;
+      const marker = source[cursor];
+      const markerStart = cursor;
+      if (marker === '`' || marker === '~') {
+        while (cursor < lineEnd && source[cursor] === marker) cursor++;
+      }
+      const length = cursor - markerStart;
+      if (!delimiter && length >= 3) {
+        delimiter = marker;
+        fenceLength = length;
+        const info = source.slice(cursor, lineEnd).trim();
+        if (info.length === 4 && info.toLowerCase() === 'json') {
+          if (++jsonFences > MAX_JSON_FENCES) return null;
+          jsonStart = start;
+        }
+      } else if (delimiter && marker === delimiter && length >= fenceLength && !source.slice(cursor, lineEnd).trim()) {
+        if (jsonStart >= 0) {
+          if (lineStart - jsonStart > MAX_JSON_FENCE_CHARS) return null;
+          const parsed = parseFencedJson(source.slice(jsonStart, lineStart));
+          if (isPrReady(parsed)) evidence.push(parsed);
+        }
+        delimiter = '';
+        jsonStart = -1;
+      } else if (jsonStart >= 0 && start - jsonStart > MAX_JSON_FENCE_CHARS) {
+        return null;
+      }
+    }
+  }
+  return evidence;
+}
+
+function normalizeEvidence(value, boundRepo) {
+  if (!isPrReady(value) || (hasValue(value.state) && value.state !== 'pr_ready')
+    || (hasValue(value.status) && value.status !== 'pr_ready')) return null;
+  const { prNumber } = value;
+  const headSha = sha(value.headSha);
+  const url = PR_URL.exec(text(value.prUrl));
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !headSha || !url || Number(url[2]) !== prNumber) return null;
+  const repo = url[1].toLowerCase();
+  if (['.', '..'].includes(repo.split('/')[1])
+    || (hasValue(value.repo) && normalized(value.repo) !== repo) || (boundRepo && boundRepo !== repo)) return null;
+
+  const runs = Array.isArray(value.checkRuns) ? value.checkRuns : Array.isArray(value.checks) ? value.checks : [];
+  const riskTier = text(value.riskTier).toUpperCase();
+  return {
+    state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${url[1]}/pull/${prNumber}`, headSha,
+    ...(['L1', 'L2', 'L3'].includes(riskTier) ? { riskTier } : {}),
+    ...(value.requiresHumanApproval === true || riskTier === 'L3' ? { requiresHumanApproval: true } : {}),
+    ...(text(value.ciStatus) ? { ciStatus: normalized(value.ciStatus) } : {}),
+    ...(typeof value.tests?.passed === 'boolean' ? { tests: { passed: value.tests.passed } } : {}),
+    requiredChecks: Array.isArray(value.requiredChecks) ? value.requiredChecks.map(text).filter(Boolean) : [],
+    checkRuns: runs.filter(isObject).map((check) => ({
+      name: text(check.name), headSha: sha(check.headSha || check.head_sha || check.commitSha),
+      status: normalized(check.status), conclusion: normalized(check.conclusion),
+    })),
+  };
+}
+
+function extractWorkOrderDeliveryEvidence(receipt, order) {
+  const phases = [receipt.deliveryState, receipt.executionState?.phase];
+  // The shared bridge sends has_result on successful work-order turns without a status field.
+  const completed = receipt.status === 'completed' || (receipt.status == null && phases.includes('has_result'));
+  if (!completed || receipt.role === 'system' || receipt.timedOut === true
+    || hasValue(receipt.error) || hasValue(receipt.executionError)
+    || phases.some((phase) => hasValue(phase) && phase !== 'has_result')) return null;
+  const sources = [receipt.result, receipt.content].filter((source) => typeof source === 'string');
+  if (sources.some((source) => WORK_ORDER_BLOCKED_RE.test(source))) return null;
+  const fenced = fencedEvidence(sources);
+  if (!fenced) return null;
+  const boundRepo = normalized(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo);
+  const candidates = [
+    ...(receipt.deliveryEvidence == null ? [] : [receipt.deliveryEvidence]),
+    ...fenced,
+  ].map((value) => normalizeEvidence(value, boundRepo));
+  const [first] = candidates;
+  if (!first || candidates.some((next) => !next || next.repo !== first.repo
+    || next.prNumber !== first.prNumber || next.headSha !== first.headSha)) return null;
+
+  const required = new Map(candidates.flatMap((candidate) => candidate.requiredChecks.map((name) => [name.toLowerCase(), name])));
+  const checkRuns = new Map();
+  let ciStatus;
+  let testsPassed;
+  let riskTier;
+  for (const candidate of candidates) {
+    const passed = candidate.tests?.passed;
+    if ((ciStatus !== undefined && candidate.ciStatus !== undefined && candidate.ciStatus !== ciStatus)
+      || (testsPassed !== undefined && passed !== undefined && passed !== testsPassed)
+      || (riskTier !== undefined && candidate.riskTier !== undefined && candidate.riskTier !== riskTier)) return null;
+    ciStatus ??= candidate.ciStatus;
+    testsPassed ??= passed;
+    riskTier ??= candidate.riskTier;
+    for (const check of candidate.checkRuns) {
+      const name = check.name.toLowerCase();
+      if (check.headSha !== first.headSha || !required.has(name)) continue;
+      const prior = checkRuns.get(name);
+      if (prior?.status === 'completed' && check.status === 'completed' && prior.conclusion !== check.conclusion) return null;
+      if (!prior || (prior.status !== 'completed' && check.status === 'completed')) checkRuns.set(name, check);
+    }
+  }
+  return {
+    ...first, requiredChecks: [...required.values()], checkRuns: [...checkRuns.values()],
+    ...(ciStatus !== undefined ? { ciStatus } : {}),
+    ...(testsPassed !== undefined ? { tests: { passed: testsPassed } } : {}),
+    ...(riskTier !== undefined ? { riskTier } : {}),
+    ...(candidates.some((candidate) => candidate.requiresHumanApproval) ? { requiresHumanApproval: true } : {}),
+  };
+}
+
+module.exports = { extractWorkOrderDeliveryEvidence, WORK_ORDER_BLOCKED_RE };

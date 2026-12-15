@@ -19,6 +19,9 @@ const {
   MAX_HOST_PAYLOAD_CHARS,
 } = require('../src/lib/store');
 const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
+const { handleAppendMessage, reconcileWorkOrderLiveness } = require('../src/functions/sessions');
+const { findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
+const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 
 function createMockTableClient({ supportsCas = true } = {}) {
   const rows = new Map();
@@ -76,6 +79,11 @@ function createMockTableClient({ supportsCas = true } = {}) {
 function createMockBlobContainer() {
   const blobs = new Map();
   return {
+    async *listBlobsFlat({ prefix = '' } = {}) {
+      for (const name of blobs.keys()) {
+        if (name.startsWith(prefix)) yield { name };
+      }
+    },
     getBlockBlobClient(key) {
       return {
         async uploadData(buf) {
@@ -110,6 +118,326 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+function prReady(headSha = 'a'.repeat(40)) {
+  return {
+    state: 'pr_ready', repo: 'cloga/web-agent-hub', prNumber: 145,
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/145', headSha, riskTier: 'L2',
+    requiredChecks: ['API'],
+    checkRuns: [{ name: 'API', headSha, status: 'completed', conclusion: 'success' }],
+  };
+}
+
+test('delivery evidence round-trips through MemoryStore and Azure Table/Blob, including budget trimming', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const original = prReady();
+    const followup = prReady('b'.repeat(40));
+    const prompt = 'Work order context. '.repeat(2000);
+    await store.createWorkOrder('room', {
+      workOrderId: 'evidence', prompt, deliveryEvidence: original,
+      appends: [{ appendId: 'followup', deliveryEvidence: followup }],
+    });
+    const fromTable = await store.getWorkOrder('room', 'evidence');
+    if (store instanceof AzureStorageStore) {
+      assert.ok(fromTable.prompt.length < prompt.length);
+      assert.ok((await store.sessionsTable.getEntity('wo_room', 'evidence')).payloadJson);
+    }
+    assert.deepEqual(fromTable.deliveryEvidence, original);
+    assert.deepEqual(fromTable.appends[0].deliveryEvidence, followup);
+
+    await store.mutateWorkOrder('room', 'evidence', (order) => ({
+      patch: { appends: [{ ...order.appends[0], content: 'x'.repeat(340_000) }] },
+    }));
+    if (store instanceof AzureStorageStore) {
+      assert.ok((await store.sessionsTable.getEntity('wo_room', 'evidence')).payloadBlobKey);
+    }
+    const fromBlob = await store.getWorkOrder('room', 'evidence');
+    assert.deepEqual(fromBlob.deliveryEvidence, original);
+    assert.deepEqual(fromBlob.appends[0].deliveryEvidence, followup);
+  }
+});
+
+async function startEvidenceOrder(store, { append = false } = {}) {
+  await store.createSession({
+    sessionId: 'execution', memberId: 'owner', hostId: 'worker',
+    workOrderId: 'evidence', workOrderRoomId: 'room',
+  });
+  await store.createWorkOrder('room', {
+    workOrderId: 'evidence', status: 'running', verificationStrategy: 'hub_unified_premerge',
+    configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+    targetHostIds: ['worker'],
+    nodes: { worker: { status: 'running', turnId: 'original', execSessionId: 'execution' } },
+    appends: append ? [{
+      appendId: 'followup', status: 'queued', turnId: 'followup',
+      targetHostId: 'worker', execSessionId: 'execution',
+    }] : [],
+  });
+  return async (turnId, fields) => {
+    const response = await handleAppendMessage({
+      params: { sessionId: 'execution' },
+      json: async () => ({ role: 'assistant', status: 'completed', turnId, ...fields }),
+    }, { authenticatedHost: { hostId: 'worker' }, store });
+    assert.equal(response.status, 201);
+    return store.getWorkOrder('room', 'evidence');
+  };
+}
+
+test('long original and append callbacks persist exact-SHA evidence for Stage-1 on both stores', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const complete = await startEvidenceOrder(store);
+    const original = prReady();
+    const longReply = 'Implementation notes.\n'.repeat(150);
+    const order = await complete('original', {
+      status: undefined, deliveryState: 'has_result',
+      content: `${longReply}\`\`\`json\n${JSON.stringify(original)}\n\`\`\``,
+    });
+    assert.ok(!order.nodes.worker.resultPreview.includes('pr_ready'));
+    assert.deepEqual(order.deliveryEvidence, original);
+    const originalPrecheck = runStage1DeterministicPrecheck(order);
+    assert.equal(originalPrecheck.passed, true, originalPrecheck.blockers.join('\n'));
+
+    await store.mutateWorkOrder('room', 'evidence', () => ({
+      patch: { appends: [{
+        appendId: 'followup', status: 'running', turnId: 'followup',
+        targetHostId: 'worker', execSessionId: 'execution',
+      }] },
+    }));
+    const followup = prReady('b'.repeat(40));
+    const { state, ...fields } = followup;
+    const afterAppend = await complete('followup', {
+      status: undefined, deliveryState: 'has_result',
+      content: longReply,
+      result: `${longReply}~~~json\n${JSON.stringify({ ...fields, status: state })}\n~~~`,
+    });
+    assert.deepEqual(afterAppend.deliveryEvidence, original);
+    assert.ok(!afterAppend.appends[0].resultPreview.includes('pr_ready'));
+    assert.deepEqual(afterAppend.appends[0].deliveryEvidence, followup);
+    const appendPrecheck = runStage1DeterministicPrecheck(afterAppend);
+    assert.equal(appendPrecheck.passed, true, appendPrecheck.blockers.join('\n'));
+    assert.equal(appendPrecheck.headSha, followup.headSha);
+  }
+});
+
+test('append receipt crash replay preserves direct Stage-1 delivery evidence on both stores', async (t) => {
+  const success = { ...prReady(), tests: { passed: true } };
+  const failure = { ...success, tests: { passed: false } };
+  const fence = (value) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
+  for (const [name, create] of [['MemoryStore', () => new MemoryStore()], ['AzureStorageStore', createAzureStore]]) {
+    for (const [label, fields, expected, passed] of [
+      ['explicit conflict', { content: fence(success), deliveryEvidence: failure, deliveryEvidenceResolved: true }, null, false],
+      ['result conflict', { content: fence(success), result: fence(failure) }, null, false],
+      ['explicit failure', { content: fence(prReady()), deliveryEvidence: failure }, failure, false],
+      ['explicit success', { content: 'Rework complete.', deliveryEvidence: success }, success, true],
+      ['result success with large message', {
+        status: undefined, deliveryState: 'has_result', content: 'Rework complete.\n'.repeat(22_000), result: fence(success),
+      }, success, true],
+    ]) {
+      await t.test(`${name}: ${label}`, async (t) => {
+        const verify = (order) => {
+          assert.equal(order.appends[0].status, 'completed');
+          const precheck = runStage1DeterministicPrecheck(order);
+          assert.equal(precheck.passed, passed, precheck.blockers.join('\n'));
+          assert.deepEqual(order.appends[0].deliveryEvidence, expected);
+        };
+        const direct = await startEvidenceOrder(create(), { append: true });
+        await direct('original', { content: 'Initial delivery.' });
+        verify(await direct('followup', fields));
+
+        const store = create();
+        const complete = await startEvidenceOrder(store, { append: true });
+        await complete('original', { content: 'Initial delivery.' });
+        const crash = new Error('Interrupted after receipt write, before work-order settlement');
+        t.mock.method(store, 'mutateWorkOrder', async () => { throw crash; }, { times: 1 });
+        await assert.rejects(complete('followup', fields), crash);
+
+        const unsettled = await store.getWorkOrder('room', 'evidence');
+        assert.equal(unsettled.appends[0].status, 'running');
+        const receipt = await findStoredAppendReceipt(store, unsettled, unsettled.appends[0]);
+        assert.ok(receipt);
+        const replayed = await reconcileWorkOrderLiveness(store, 'room', unsettled, Date.now(), { hostMap: new Map() });
+        verify(replayed);
+        assert.equal(replayed.appends[0].receiptMessageId, receipt.messageId);
+        assert.equal(receipt.deliveryEvidenceResolved, true);
+        assert.deepEqual(receipt.deliveryEvidence, expected);
+      });
+    }
+  }
+});
+
+test('explicit evidence and fenced evidence must agree on PR identity and exact-head required conclusions', async () => {
+  const explicit = prReady();
+  for (const [label, change, accepted] of [
+    ['optional failure', {
+      checkRuns: [...explicit.checkRuns, { name: 'optional', headSha: explicit.headSha, status: 'completed', conclusion: 'failure' }],
+    }, true],
+    ['old SHA failure', {
+      checkRuns: [...explicit.checkRuns, { ...explicit.checkRuns[0], headSha: 'b'.repeat(40), conclusion: 'failure' }],
+    }, true],
+    ['required failure', { checkRuns: [{ ...explicit.checkRuns[0], conclusion: 'failure' }] }, false],
+    ['conflicting head', { headSha: 'b'.repeat(40) }, false],
+    ['wrong PR number in URL', { prUrl: 'https://github.com/cloga/web-agent-hub/pull/146' }, false],
+    ['wrong bound repo', { repo: 'cloga/other', prUrl: 'https://github.com/cloga/other/pull/145' }, false],
+  ]) {
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const content = `\`\`\`json\n${JSON.stringify({ ...explicit, ...change })}\n\`\`\``;
+    const order = await complete('original', { deliveryEvidence: explicit, content });
+    assert.deepEqual(order.deliveryEvidence ?? null, accepted ? explicit : null, label);
+  }
+});
+
+test('delivery evidence merges missing gate fields but rejects conflicting values', async (t) => {
+  const base = prReady();
+  for (const [label, explicit, fenced, expected, blocker] of [
+    ['fenced CI failure', {}, { ciStatus: 'failure' }, { ciStatus: 'failure' }, /Structured CI status reports failure/],
+    ['fenced test failure', {}, { tests: { passed: false } }, { tests: { passed: false } }, /Structured test evidence reports failure/],
+    ['fenced L3', { riskTier: undefined }, { riskTier: ' l3 ' }, { riskTier: 'L3', requiresHumanApproval: true }],
+    ['fenced approval flag', {}, { requiresHumanApproval: true }, { requiresHumanApproval: true }],
+    ['normalized agreement', { ciStatus: ' SUCCESS ', tests: { passed: true } },
+      { ciStatus: 'success', tests: { passed: true } }, { ciStatus: 'success', tests: { passed: true } }],
+    ['conflicting CI status', { ciStatus: 'success' }, { ciStatus: 'failure' }, null],
+    ['conflicting tests', { tests: { passed: true } }, { tests: { passed: false } }, null],
+    ['conflicting risk tiers', {}, { riskTier: 'L3' }, null],
+  ]) {
+    await t.test(label, async () => {
+      const complete = await startEvidenceOrder(new MemoryStore());
+      const order = await complete('original', {
+        deliveryEvidence: { ...base, ...explicit },
+        content: `\`\`\`json\n${JSON.stringify({ ...base, ...fenced })}\n\`\`\``,
+      });
+      assert.deepEqual(order.deliveryEvidence ?? null, expected ? { ...base, ...expected } : null);
+      if (blocker || !expected) {
+        const precheck = runStage1DeterministicPrecheck(order);
+        assert.equal(precheck.passed, false);
+        assert.equal(precheck.inFlight, false);
+        assert.match(precheck.shortCircuitReason, blocker || /requires structured pr_ready evidence/);
+      }
+    });
+  }
+});
+
+test('fence markers inside JSON strings cannot hide conflicting exact-head failures', async () => {
+  const explicit = prReady();
+  for (const [separator, marker] of [['\u2028', '```'], ['\u2029', '~~~']]) {
+    const failed = {
+      note: ['escaped " and \\', marker, 'trailing \\'].join(separator),
+      ...explicit,
+      checkRuns: [{ ...explicit.checkRuns[0], conclusion: 'failure' }],
+    };
+    const content = [`${marker}json`, JSON.stringify(failed), marker].join(separator);
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const order = await complete('original', { deliveryEvidence: explicit, content });
+    assert.equal(order.deliveryEvidence ?? null, null, marker);
+    const precheck = runStage1DeterministicPrecheck(order);
+    assert.equal(precheck.passed, false);
+    assert.equal(precheck.inFlight, false);
+
+    const completeFencedOnly = await startEvidenceOrder(new MemoryStore());
+    const fencedOnly = await completeFencedOnly('original', { content });
+    assert.deepEqual(fencedOnly.deliveryEvidence?.checkRuns, failed.checkRuns, marker);
+  }
+});
+
+test('complementary exact-head required checks merge and pass Stage-1 after both stores read them back', async () => {
+  const evidence = prReady();
+  const api = evidence.checkRuns[0];
+  const web = { ...api, name: 'Web' };
+  const deliveryEvidence = {
+    ...evidence, requiredChecks: ['API', 'Web'],
+    checkRuns: [
+      api,
+      { ...web, status: 'queued', conclusion: '' },
+      { ...web, headSha: 'b'.repeat(40) },
+    ],
+  };
+  const content = `\`\`\`json\n${JSON.stringify({
+    ...evidence, requiredChecks: ['API', 'Web'],
+    checkRuns: [{ ...api, name: 'api' }, web, { ...web, name: 'Optional' }],
+  })}\n\`\`\``;
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const complete = await startEvidenceOrder(store);
+    const order = await complete('original', { deliveryEvidence, content, result: content });
+    assert.deepEqual(order.deliveryEvidence?.checkRuns, [api, web]);
+    const precheck = runStage1DeterministicPrecheck(order);
+    assert.equal(precheck.passed, true, precheck.blockers.join('\n'));
+  }
+});
+
+test('fenced delivery evidence recognizes all supported line endings', async () => {
+  const evidence = prReady();
+  evidence.requiredChecks[0] = 'API\u2028Smoke';
+  evidence.checkRuns[0].name = evidence.requiredChecks[0];
+  for (const separator of ['\n', '\r\n', '\r', '\u2028', '\u2029']) {
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const content = [
+      'Implementation notes', '   ~~~~JSON ', ...JSON.stringify(evidence, null, 2).split('\n'), '   ~~~~~ ',
+    ].join(separator);
+    const order = await complete('original', { content });
+    assert.deepEqual(order.deliveryEvidence, evidence, JSON.stringify(separator));
+  }
+});
+
+test('oversized JSON fences and too many candidates do not persist evidence', async () => {
+  const evidence = prReady();
+  const fence = (value) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\`\n`;
+  const valid = fence(evidence);
+  const nonDelivery = fence({ note: 'not delivery evidence' });
+  const withinLimit = await startEvidenceOrder(new MemoryStore());
+  const orderWithinLimit = await withinLimit('original', { result: nonDelivery.repeat(15), content: valid });
+  assert.deepEqual(orderWithinLimit.deliveryEvidence, evidence);
+  for (const fields of [
+    { content: fence({ ...evidence, note: 'x'.repeat(64 * 1024) }) },
+    { result: nonDelivery.repeat(16), content: valid },
+  ]) {
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const order = await complete('original', fields);
+    assert.equal(order.deliveryEvidence ?? null, null);
+  }
+
+  const complete = await startEvidenceOrder(new MemoryStore());
+  const started = performance.now();
+  const order = await complete('original', {
+    content: `\`\`\`json\u2028${'x'.repeat(1_000_000)}\u2029\`\`\`\n${valid}`,
+  });
+  assert.equal(order.deliveryEvidence ?? null, null);
+  assert.ok(performance.now() - started < 1500, 'long malformed block must be rejected promptly');
+});
+
+test('a closing fence accepts the exact body size limit but rejects one character over it', async () => {
+  const evidence = prReady();
+  const body = JSON.stringify(evidence);
+  for (const excess of [0, 1]) {
+    const padding = ' '.repeat(64 * 1024 - body.length - 1 + excess);
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const order = await complete('original', {
+      deliveryEvidence: excess ? evidence : undefined,
+      content: `~~~json\n${body}${padding}\n~~~`,
+    });
+    assert.deepEqual(order.deliveryEvidence ?? null, excess ? null : evidence);
+  }
+});
+
+test('original and append callbacks do not persist PR evidence for unsuccessful or invalid receipts', async () => {
+  const evidence = prReady();
+  for (const invalid of [
+    { status: undefined }, { status: 'aborted' }, { status: 'blocked' }, { status: 'cancelled' },
+    { status: 'aborted', deliveryState: 'has_result' },
+    { status: 'timed_out' }, { role: 'system' }, { timedOut: true },
+    { error: 'execution error' }, { executionError: 'execution error' },
+    { result: `${'long reply\n'.repeat(250)}[WORK_ORDER_BLOCKED]` },
+    { result: `${'long reply\n'.repeat(250)}[work_order_blocked]` },
+    { content: 'Implementation notes\n[Work_Order_Blocked]' },
+    { deliveryEvidence: { ...evidence, headSha: 'bad-sha' } },
+  ]) {
+    const store = new MemoryStore();
+    const complete = await startEvidenceOrder(store, { append: true });
+    const fields = { deliveryEvidence: evidence, content: 'Implementation notes', ...invalid };
+    const order = await complete('original', fields);
+    assert.equal(order.deliveryEvidence ?? null, null);
+    const afterAppend = await complete('followup', fields);
+    assert.notEqual(afterAppend.appends[0].status, 'running');
+    assert.equal(afterAppend.appends[0].deliveryEvidence ?? null, null);
+  }
+});
 
 for (const { name, create } of STORE_FACTORIES) {
   test(`store parity [${name}]: host upsert/get/list round-trip preserves capabilities, controlPlane, workspaceTree, version and recommendedVersion`, async () => {

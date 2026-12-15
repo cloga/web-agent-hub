@@ -21,6 +21,7 @@ const {
   pendingAppendEvidence,
 } = require('./workOrders');
 const { evaluateTrustedCriticEvidenceReuse, isEligibleIsolatedBottleneckBlockedDelivery } = require('./criticAcceptance');
+const { WORK_ORDER_BLOCKED_RE } = require('./workOrderDeliveryEvidence');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
@@ -58,7 +59,7 @@ function normalizePrReadyEvidence(workOrder) {
     ? structured.checkRuns
     : (Array.isArray(structured.checks) ? structured.checks : []);
   const requiredChecks = Array.isArray(structured.requiredChecks)
-    ? structured.requiredChecks.map((name) => String(name || '').trim()).filter(Boolean)
+    ? structured.requiredChecks.filter((name) => typeof name === 'string').map((name) => name.trim()).filter(Boolean)
     : [];
   return {
     state: String(structured.state || structured.status || '').trim().toLowerCase(),
@@ -191,8 +192,17 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   const warnings = [];
   const activeOrderStatus = ['running', 'queued', 'retrying'].includes(workOrder.status)
     || Boolean(workOrder.appends?.some((append) => append && ['running', 'queued'].includes(append.status)));
-  const checkRuns = Array.isArray(structured?.checkRuns) ? structured.checkRuns
+  const reportedChecks = Array.isArray(structured?.checkRuns) ? structured.checkRuns
     : (Array.isArray(structured?.checks) ? structured.checks : []);
+  const unified = isUnifiedPremergeOrder(workOrder);
+  const prReady = unified ? normalizePrReadyEvidence(workOrder) : null;
+  const requiredNames = new Set(prReady?.requiredChecks.map((name) => name.toLowerCase()));
+  const checkRuns = !unified ? reportedChecks : reportedChecks.filter((check) => {
+    const reportedSha = check?.headSha || check?.head_sha || check?.commitSha;
+    const checkSha = typeof reportedSha === 'string' && reportedSha.length === 40 ? normalizeFullSha(reportedSha) : '';
+    return checkSha && checkSha === prReady?.headSha
+      && requiredNames.has(String(check?.name || '').trim().toLowerCase());
+  });
   const failedChecks = checkRuns.filter((check) => {
     if (!check || typeof check !== 'object') return false;
     const status = String(check.status || '').trim().toLowerCase();
@@ -205,8 +215,6 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   });
   const structuredCiStatus = String(structured?.ciStatus || '').trim().toLowerCase();
   const structuredState = String(structured?.state || structured?.status || '').trim().toLowerCase();
-  const unified = isUnifiedPremergeOrder(workOrder);
-  const prReady = unified ? normalizePrReadyEvidence(workOrder) : null;
   let unifiedPendingRequired = false;
   if (unified) {
     if (!prReady) {
@@ -227,14 +235,6 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
       for (const check of checkRuns) {
         if (!check || typeof check !== 'object') continue;
         const name = String(check.name || '').trim();
-        const rawCheckSha = String(check.headSha || check.head_sha || check.commitSha || '').trim();
-        if (rawCheckSha) {
-          const checkSha = normalizeFullSha(rawCheckSha);
-          if (!checkSha || (prReady.headSha && checkSha !== prReady.headSha)) {
-            blockers.push(`CI check ${name || 'unknown'} head SHA ${rawCheckSha.slice(0, 12)} does not match ${prReady.headSha.slice(0, 7) || 'headSha'}.`);
-            continue;
-          }
-        }
         const status = String(check.status || '').trim().toLowerCase();
         const conclusion = String(check.conclusion || '').trim().toLowerCase();
         if (IN_FLIGHT_CI_STATUSES.has(status)) {
@@ -245,33 +245,38 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
           blockers.push(`CI check ${name || 'unknown'} has unrecognized status ${status || 'missing'}.`);
         }
       }
-      if (checkRuns.length === 0 && structuredState !== 'in_flight' && !IN_FLIGHT_CI_STATUSES.has(structuredCiStatus)) {
-        blockers.push('Unified pre-merge delivery is missing PR CI check runs for headSha.');
+      if (!requiredNames.size) {
+        blockers.push('Unified pre-merge delivery is missing required CI check names.');
+      } else if (checkRuns.length === 0) {
+        blockers.push('Unified pre-merge delivery is missing PR CI check runs for the exact head SHA.');
       }
       for (const reqName of prReady.requiredChecks) {
         const key = reqName.toLowerCase();
         if (passedNames.has(key)) continue;
         if (pendingNames.has(key)) {
           unifiedPendingRequired = true;
-        } else if (structuredState !== 'in_flight' && !IN_FLIGHT_CI_STATUSES.has(structuredCiStatus)) {
+        } else {
           blockers.push(`Required CI check ${reqName} has not passed for headSha.`);
         }
       }
     }
   }
+  const ciFailed = FAILED_CI_STATUSES.has(structuredCiStatus);
+  const testsFailed = structured?.tests?.passed === false;
+  const waitingForCi = unified ? unifiedPendingRequired : (
+    structuredState === 'in_flight' || IN_FLIGHT_CI_STATUSES.has(structuredCiStatus) || pendingChecks.length > 0
+  );
   const inFlight = activeOrderStatus || (
-    failedChecks.length === 0
-    && !FAILED_CI_STATUSES.has(structuredCiStatus)
-    && (structuredState === 'in_flight' || IN_FLIGHT_CI_STATUSES.has(structuredCiStatus) || pendingChecks.length > 0 || unifiedPendingRequired)
+    workOrder.status === 'completed' && !ciFailed && failedChecks.length === 0 && !testsFailed && waitingForCi
   );
   if (workOrder.status !== 'completed') blockers.push(`Terminal delivery is ${workOrder.status || 'unknown'}, not completed.`);
-  if (FAILED_CI_STATUSES.has(structuredCiStatus)) {
+  if (ciFailed) {
     blockers.push(`Structured CI status reports ${structuredCiStatus}.`);
   }
   for (const check of failedChecks.slice(0, 5)) {
     blockers.push(`CI check ${check.name || 'unknown'} completed with conclusion ${check.conclusion || 'missing'}.`);
   }
-  if (structured?.tests?.passed === false) {
+  if (testsFailed) {
     blockers.push('Structured test evidence reports failure.');
   }
   const latestAppend = latestDeliveryAppend(workOrder.appends);
@@ -285,7 +290,7 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
     latestAppend?.error,
   ].filter(Boolean);
   if (deliveryErrors.length) blockers.push(`Delivery reports an error: ${deliveryErrors.join('; ').slice(0, 500)}`);
-  if (/\[WORK_ORDER_BLOCKED\]/i.test(text)) blockers.push('Delivery explicitly reports [WORK_ORDER_BLOCKED].');
+  if (WORK_ORDER_BLOCKED_RE.test(text)) blockers.push('Delivery explicitly reports [WORK_ORDER_BLOCKED].');
   const hostRestartInterrupted = isHostRestartInterruption(workOrder);
   if (hostRestartInterrupted) {
     blockers.push('Execution was interrupted by a host/worker restart and requires bounded automatic resume.');

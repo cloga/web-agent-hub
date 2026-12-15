@@ -3,6 +3,7 @@
 const {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
 } = require('../lib/workOrderAppendLifecycle');
+const { extractWorkOrderDeliveryEvidence } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy } = require('../lib/hostCapacity');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
@@ -1524,7 +1525,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
       ...(body.deliveryBinding ? { deliveryBinding: body.deliveryBinding } : {}),
       ...(body.eventId ? { eventId: body.eventId } : {}),
-    }, persistedMessage);
+    }, persistedMessage, body);
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
@@ -2172,7 +2173,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
           ...(body.deliveryBinding ? { deliveryBinding: body.deliveryBinding } : {}),
           ...(body.eventId ? { eventId: body.eventId } : {}),
-        }, hostAuth.hostId, sessionId);
+        }, hostAuth.hostId, sessionId, body);
 
         if (node.execSessionId !== sessionId || (body.turnId && node.turnId && node.turnId !== body.turnId)) {
           return { abort: true };
@@ -2233,6 +2234,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           : executionFailed ? WORK_ORDER_NODE_STATUSES.FAILED : terminalNodeStatus;
         const resolvedNodeError = waitExpired ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。'
           : executionFailed ? String(body.error || content || '执行失败').slice(0, 400) : terminalError;
+        const deliveryEvidence = resolvedNodeStatus === WORK_ORDER_NODE_STATUSES.COMPLETED && !resolvedNodeError
+          ? extractWorkOrderDeliveryEvidence(body, latest) : null;
         const nextNode = {
           ...node,
           status: legacyPromotion
@@ -2259,6 +2262,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
             nodes,
             ...(appends.length > 0 ? { appends } : {}),
             status: nextStatus,
+            ...(deliveryEvidence || latest.deliveryEvidence ? { deliveryEvidence } : {}),
             ...(nextStatus === WORK_ORDER_NODE_STATUSES.COMPLETED ? { verificationPrecheck: null } : {}),
             ...(shouldPostSummary ? { summaryAttempt: batchAttempt } : {}),
           },
