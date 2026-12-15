@@ -44,7 +44,8 @@ Read-only probes run in a background worker, never on the heartbeat event loop,
 with an 800 ms maximum for most local version commands, 2,500 ms for `gh --version`
 and the Node pipe check, and a 3,000 ms per-command GitHub authentication budget
 (configurable up to 8,000 ms). Healthy readiness is cached for ten minutes;
-failed pipe or GitHub checks are retried after 30 seconds. The first heartbeat
+failed pipe or GitHub checks are retried after 30 seconds, with failed snapshots
+expiring after at most 60 seconds even if the retry has not succeeded. The first heartbeat
 may omit readiness until the worker finishes. Missing or older-host telemetry
 is unknown, not proof that tools are available.
 

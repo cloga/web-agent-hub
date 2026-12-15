@@ -232,27 +232,34 @@ test('background readiness keeps negative evidence during a short retry and publ
     terminate() {}
     unref() {}
   }
-  const read = () => getCachedHostToolchains(console, { WorkerImpl: ProbeWorker });
+  const read = () => getCachedHostToolchains({ warn() {} }, { WorkerImpl: ProbeWorker });
   assert.equal(read(), null);
-  const negative = { probes: { githubApi: { ok: false, reason: 'gh_unavailable' } } };
-  workers[0].emit('message', negative);
+  const mixed = { gh: 'auth:example-owner', ghPrOwners: ['example-owner'], probes: { githubApi: { ok: true, profiles: {
+    default: { ok: true }, secondary: { ok: false, reason: 'github_etimedout' },
+  } } } };
+  workers[0].emit('message', mixed);
   workers[0].emit('exit', 0);
   now += 1;
-  assert.equal(read(), negative);
+  assert.equal(read(), mixed);
   assert.equal(workers.length, 1);
-  now += 59999;
-  assert.equal(read(), negative, 'lack of fresh API evidence must not imply readiness');
+  now += 29999;
+  assert.equal(read(), mixed, 'keep the default API success while the secondary profile is retried');
   assert.equal(workers.length, 2);
+  now += 30000;
+  assert.deepEqual(read().probes.githubApi, { ok: false, reason: 'github_probe_pending' });
+  workers[1].emit('exit', 1);
+  assert.equal(read().probes.githubApi.ok, false, 'failed retries must not extend expired API evidence');
+  assert.equal(workers.length, 3);
   const healthy = { gh: 'auth:example-owner', probes: { githubApi: { ok: true } } };
-  workers[1].emit('message', healthy);
-  workers[1].emit('exit', 0);
+  workers[2].emit('message', healthy);
+  workers[2].emit('exit', 0);
   assert.equal(read(), healthy);
   now += 599999;
   assert.equal(read(), healthy);
-  assert.equal(workers.length, 2);
-  now += 1;
-  assert.equal(read(), null);
   assert.equal(workers.length, 3);
+  now += 1;
+  assert.deepEqual(read().probes.githubApi, { ok: false, reason: 'github_probe_pending' });
+  assert.equal(workers.length, 4);
 });
 
 test('toolchains cache respects TTL, disabled caching, executor isolation and explicit clearing', (t) => {

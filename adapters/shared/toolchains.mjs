@@ -10,10 +10,12 @@ import { probeGitHubApi, probePlaywrightBrowser, probeSpawnPipe } from './hostPr
 
 const CACHE_TTL_MS = 600000;
 const NEGATIVE_CACHE_TTL_MS = 30000;
+const NEGATIVE_MAX_AGE_MS = 60000;
 const GH_VERSION_TIMEOUT_MS = 2500;
 let probeCache = new WeakMap();
 let backgroundCache = null;
 let backgroundCheckedAt = -Infinity;
+let backgroundAttemptedAt = -Infinity;
 let pendingWorker = null;
 
 function readinessTtl(value, ttl = CACHE_TTL_MS) {
@@ -71,6 +73,7 @@ export function clearToolchainsCache() {
   probeCache = new WeakMap();
   backgroundCache = null;
   backgroundCheckedAt = -Infinity;
+  backgroundAttemptedAt = -Infinity;
   const worker = pendingWorker;
   pendingWorker = null;
   if (worker) void worker.terminate();
@@ -229,27 +232,35 @@ export function probeHostToolchains({
   return value;
 }
 
+function withoutGitHubReadiness(value, reason, keepOtherProbes) {
+  const { gh, ghPrOwners, ghActiveProfiles, githubCheckedAt, probes, ...tools } = value || {};
+  return { ...tools, githubCheckedAt: 0, probes: {
+    ...(keepOtherProbes ? probes : undefined), githubApi: { ok: false, reason },
+  } };
+}
+
 // Keep synchronous process startup and slow/missing tools off the heartbeat event loop.
 export function getCachedHostToolchains(logger = console, { refreshGitHub = false, onReady, WorkerImpl = Worker } = {}) {
+  const now = Date.now();
   const ttl = readinessTtl(backgroundCache);
-  if (refreshGitHub || (!pendingWorker && Date.now() - backgroundCheckedAt >= ttl)) {
-    backgroundCheckedAt = Date.now();
-    let refreshFallback;
+  const age = now - backgroundCheckedAt;
+  const retry = refreshGitHub || (!pendingWorker && age >= ttl && now - backgroundAttemptedAt >= NEGATIVE_CACHE_TTL_MS);
+  const expired = Number.isFinite(backgroundCheckedAt) && age >= (ttl === CACHE_TTL_MS ? ttl : NEGATIVE_MAX_AGE_MS);
+  if (refreshGitHub || expired) {
+    backgroundCache = withoutGitHubReadiness(backgroundCache,
+      retry || pendingWorker ? 'github_probe_pending' : 'github_api_failed', refreshGitHub);
+    backgroundCheckedAt = -Infinity;
+  }
+  if (retry) {
+    backgroundAttemptedAt = now;
     if (refreshGitHub) {
       const oldWorker = pendingWorker;
       pendingWorker = null;
       if (oldWorker) void oldWorker.terminate();
-      const { gh, ghPrOwners, ghActiveProfiles, githubCheckedAt, probes, ...tools } = backgroundCache || {};
-      refreshFallback = { ...tools, githubCheckedAt: 0, probes: { ...probes,
-        githubApi: { ok: false, reason: 'github_probe_pending' } } };
-      backgroundCache = refreshFallback;
-    } else if (ttl === CACHE_TTL_MS) {
-      backgroundCache = null;
     }
-    const failRefresh = () => {
-      if (!refreshFallback || backgroundCache !== refreshFallback) return;
-      backgroundCache = { ...refreshFallback, probes: { ...refreshFallback.probes,
-        githubApi: { ok: false, reason: 'github_api_failed' } } };
+    const failProbe = () => {
+      if (Number.isFinite(backgroundCheckedAt)) return;
+      backgroundCache = withoutGitHubReadiness(backgroundCache, 'github_api_failed', true);
       onReady?.();
     };
     let worker;
@@ -259,7 +270,7 @@ export function getCachedHostToolchains(logger = console, { refreshGitHub = fals
       });
     } catch {
       logger.warn('[web-agent-hub] toolchain probe worker could not start; readiness unavailable');
-      failRefresh();
+      failProbe();
       return backgroundCache;
     }
     pendingWorker = worker;
@@ -276,7 +287,7 @@ export function getCachedHostToolchains(logger = console, { refreshGitHub = fals
       if (pendingWorker !== worker) return;
       pendingWorker = null;
       if (code !== 0) logger.warn('[web-agent-hub] toolchain probe worker exited without readiness');
-      failRefresh();
+      failProbe();
     });
     worker.unref();
   }
