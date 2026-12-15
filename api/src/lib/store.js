@@ -740,7 +740,7 @@ function buildWorkOrderListSummary(record) {
       typeof item === 'string' ? truncateSummaryText(item, 200) : item
     ))
     : [];
-  return {
+  const summary = {
     workOrderId: record.workOrderId,
     roomId: record.roomId,
     inboxPrIdentityVersion: WORK_ORDER_INBOX_PR_IDENTITY_VERSION,
@@ -843,14 +843,19 @@ function buildWorkOrderListSummary(record) {
     ...(record.autoArchivedReason ? { autoArchivedReason: record.autoArchivedReason } : {}),
     ...(record.automationMeta ? { automationMeta: record.automationMeta } : {}),
     ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
-    ...(record.releaseStatus ? { releaseStatus: {
-      ...record.releaseStatus,
-      ...(record.releaseStatus.merged
-        ? { merged: { ...record.releaseStatus.merged, ...compactPrIdentity(record.releaseStatus.merged) } } : {}),
-    } } : {}),
-    ...(record.releaseEvidence ? { releaseEvidence: { ...record.releaseEvidence, ...compactPrIdentity(record.releaseEvidence) } } : {}),
-    ...(record.deliveryEvidence ? { deliveryEvidence: { ...record.deliveryEvidence, ...compactPrIdentity(record.deliveryEvidence) } } : {}),
+    ...(record.releaseStatus ? { releaseStatus: record.releaseStatus } : {}),
+    ...(record.releaseEvidence ? { releaseEvidence: record.releaseEvidence } : {}),
+    ...(record.deliveryEvidence ? { deliveryEvidence: record.deliveryEvidence } : {}),
   };
+  for (const key of ['releaseEvidence', 'deliveryEvidence']) {
+    const evidence = summary[key];
+    if (evidence?.repo != null) summary[key] = { ...evidence, ...compactPrIdentity(evidence) };
+  }
+  const merged = summary.releaseStatus?.merged;
+  if (merged?.repo != null) summary.releaseStatus = {
+    ...summary.releaseStatus, merged: { ...merged, ...compactPrIdentity(merged) },
+  };
+  return summary;
 }
 
 function serializeWorkOrderListSummary(record) {
