@@ -4731,6 +4731,14 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     return { status: 400, jsonBody: { error: 'Invalid conflictPaths (expected relative POSIX paths).', code: 'INVALID_CONFLICT_CONFIG' } };
   }
   const hasDependencyOrConflict = normalizedDependsOn.length > 0 || Boolean(normalizedConflictScope) || normalizedConflictPaths.length > 0;
+  // Queue readiness changes over time; it must not change the identity of a dispatch.
+  const dispatchIdentity = {
+    roomId: sessionId, sourceMessageId, sourceTurnId, title, prompt, targetHostIds, executionMode, taskType,
+    dispatchKey: body.dispatchKey, deliveryContract, dependsOn: normalizedDependsOn,
+    projectRepo: normalizeRepo(effectiveProjectRepo?.repo),
+    querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
+      && (!sourceTurnId || sourceTurnId === actor.sourceMessage.turnId) ? actor.sourceMessage.turnId : '',
+  };
   let initialDependencyState = null;
   if (hasDependencyOrConflict && !automaticActor) {
     const roomOrders = typeof store.listWorkOrders === 'function'
@@ -4805,16 +4813,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         const owner = roomOrders.find((order) => ownsMerge(order, effectiveProjectRepo.repo, deliveryContract));
         if (owner) return existingDelivery(store, member, nodeMap, owner);
       }
-      const queuedDispatchKeyInfo = computeDispatchKey({
-        roomId: sessionId,
-        projectRepo: normalizeRepo(effectiveProjectRepo?.repo),
-        deliveryContract,
-        targetHostIds,
-        prompt,
-        executionMode,
-        idempotencyKey: body.idempotencyKey,
-        nowMs: Date.now(),
-      });
+      const queuedDispatchKeyInfo = computeDispatchKey({ ...dispatchIdentity, idempotencyKey: body.idempotencyKey });
       if (queuedDispatchKeyInfo.key) {
         const existingDup = findDuplicateWorkOrder(roomOrders, queuedDispatchKeyInfo);
         if (existingDup) {
@@ -4835,6 +4834,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       const queuedWo = {
         workOrderId: candidateWoId,
         roomId: sessionId,
+        sourceMessageId,
+        sourceTurnId,
+        ...(body.independentTask === true ? { independentTask: true } : {}),
         pivotRoot: { roomId: sessionId, workOrderId: candidateWoId },
         ownerKind: session.isSuperMaster ? 'super_master' : 'room',
         ...(queuedDispatchKeyInfo.key ? { dispatchKey: queuedDispatchKeyInfo.key } : {}),
@@ -4999,25 +5001,14 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
   const dispatchSource = gate.dispatchSource;
   const detectedHighRiskActions = gate.detectedHighRiskActions || [];
-  const directRepo = !automaticActor && !continuationOf && !followupSourceRef && !normalizedDependsOn.length
+  const directRepo = !automaticActor && !continuationOf && !followupSourceRef
     ? directFeatureRepo(session, actor, effectiveProjectRepo) : '';
-  const singleDelivery = directRepo && body.independentTask !== true && !deliveryContract
+  const singleDelivery = directRepo && !normalizedDependsOn.length && body.independentTask !== true && !deliveryContract
     && ['implementation', 'refactor', 'review'].includes(taskType);
   const dispatchKeyInfo = computeDispatchKey({
-    roomId: sessionId,
-    projectRepo: deliveryContract ? normalizeRepo(effectiveProjectRepo.repo) : directRepo,
-    deliveryContract,
-    querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
-      && (!sourceTurnId || sourceTurnId === actor.sourceMessage.turnId) ? actor.sourceMessage.turnId : '',
-    dispatchKey: body.dispatchKey,
+    ...dispatchIdentity,
+    projectRepo: deliveryContract || hasDependencyOrConflict ? dispatchIdentity.projectRepo : directRepo,
     idempotencyKey: derivedIdempotencyKey,
-    sourceMessageId,
-    sourceTurnId,
-    title,
-    prompt,
-    targetHostIds,
-    executionMode,
-    taskType,
   });
 
   const participants = Array.isArray(session.participants) ? session.participants : [];

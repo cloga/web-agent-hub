@@ -526,6 +526,42 @@ test('native dependencies keep their own executor and negotiate delivery when a 
   assert.equal((await dispatch({ dependsOn, prompt: 'Another ready dependency.' })).status, 201);
 });
 
+test('identical child instructions keep distinct repositories and prerequisites before and after dequeue', async (t) => {
+  const { store, dispatch } = await singleRepoFixture(t);
+  const child = (name, dependsOn) => dispatch({ projectRepo: `sample/${name}`, dependsOn, prompt: 'Apply the change.' });
+  for (const [workOrderId, name] of [['one', 'first'], ['two', 'other'], ['three', 'first']]) {
+    await store.createWorkOrder('s', {
+      workOrderId, configSnapshot: { projectRepo: { repo: `sample/${name}` } },
+      status: 'completed', verificationStatus: 'verified',
+    });
+  }
+  const first = await child('first', ['one']);
+  const other = await child('other', ['two']);
+  assert.equal(first.status, 201);
+  assert.equal(other.status, 201);
+  assert.notEqual(first.jsonBody.workOrder.nodes.worker.execSessionId, other.jsonBody.workOrder.nodes.worker.execSessionId);
+  assert.equal((await child('first', ['three'])).status, 201);
+  const joint = await child('first', ['three', 'one']);
+  assert.equal(joint.status, 201);
+  assert.equal((await child('first', ['one', 'three'])).jsonBody.workOrder.workOrderId, joint.jsonBody.workOrder.workOrderId);
+  for (const workOrderId of ['waiting-a', 'waiting-b']) {
+    await store.createWorkOrder('s', {
+      workOrderId, configSnapshot: { projectRepo: { repo: 'sample/first' } }, status: 'running',
+    });
+  }
+  const pending = await child('first', ['waiting-a']);
+  const separate = await child('first', ['waiting-b']);
+  assert.equal(pending.status, 201);
+  assert.equal(separate.status, 201);
+  assert.notEqual(pending.jsonBody.workOrder.workOrderId, separate.jsonBody.workOrder.workOrderId);
+  await store.mutateWorkOrder('s', 'waiting-a', () => ({ patch: { status: 'completed', verificationStatus: 'verified' } }));
+  const promoted = await promoteQueuedBlockedWorkOrder(store, 's', pending.jsonBody.workOrder.workOrderId);
+  assert.equal(promoted.state, 'dispatched');
+  const replay = await child('first', ['waiting-a']);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.jsonBody.workOrder.workOrderId, promoted.workOrder.workOrderId);
+});
+
 test('concurrent review and legacy dispatch respect the pending unified executor reservation', async (t) => {
   const { store, dispatch } = await singleRepoFixture(t);
   const entered = Promise.withResolvers();
