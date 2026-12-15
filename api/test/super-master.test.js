@@ -657,6 +657,7 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
     assert.deepEqual(card.controlPlane, {
       autoUpdateCapable: true, canDispatchSelfHeal: true, runningVersion: '0.1.0',
       recommendedVersion: RECOMMENDED_ADAPTER_VERSIONS[adapterType], updateAvailable: true, ...expected,
+      toolchains: { ...expected.toolchains, az: null },
     });
     assert.ok(Buffer.byteLength(JSON.stringify(card.controlPlane)) < 500);
     store.hosts.get(hostId).lastSeenAt = '2000-01-01T00:00:00Z';
