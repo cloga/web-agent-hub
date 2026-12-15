@@ -1625,7 +1625,8 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
 
   const scopeIdentity = [member.memberId, smSession.sessionId, validated.question, validated.requiredMcp];
   const requestKey = waitMode ? hashSourceValue(JSON.stringify([smSession.sessionId, auth.sourceMessageId,
-    validated.question, [...validated.targets].sort(), validated.requiredMcp, validated.projectRepo, validated.workspaceId])) : '';
+    validated.question, [...validated.targets].sort(), validated.requiredMcp, validated.projectRepo, validated.workspaceId,
+    ...(validated.requireLocalWorkspace === false ? ['no_local_workspace'] : [])])) : '';
   const runId = waitMode
     ? `smr_${requestKey.slice(0, 60)}`
     : `smr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
