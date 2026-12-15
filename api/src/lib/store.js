@@ -1035,6 +1035,7 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
 }
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
+const QUEUE_OUTBOX_CLEANUP_ROW = { partitionKey: 'maintenance', rowKey: 'queue-outbox-cleanup' };
 const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
 
 function dispatchAddress(roomId, dispatchKey, leaseId) {
@@ -1095,6 +1096,19 @@ class MemoryStore {
     if (this.roomBatchSweepNotBefore !== leaseUntil) return false;
     this.roomBatchSweepNotBefore = nextAt;
     this.roomBatchSweepCursor = structuredClone(cursor);
+    return true;
+  }
+
+  async claimQueueOutboxCleanup(nowMs, leaseUntil) {
+    const notBefore = Number(this.queueOutboxCleanupNotBefore || 0);
+    if (notBefore > nowMs) return { claimed: false, notBefore };
+    this.queueOutboxCleanupNotBefore = leaseUntil;
+    return { claimed: true, notBefore: leaseUntil };
+  }
+
+  async finishQueueOutboxCleanup(leaseUntil, nextAt) {
+    if (this.queueOutboxCleanupNotBefore !== leaseUntil) return false;
+    this.queueOutboxCleanupNotBefore = nextAt;
     return true;
   }
 
@@ -1236,6 +1250,16 @@ class MemoryStore {
   async listQueueOutboxes(sessionId) {
     return [...this.queueOutboxes.values()].filter((r) => r.sessionId === sessionId)
       .map(({ outboxId, createdAt }) => ({ outboxId, createdAt }));
+  }
+
+  async listAllQueueOutboxes({ limit = 500 } = {}) {
+    const out = [];
+    const max = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 500)));
+    for (const r of this.queueOutboxes.values()) {
+      out.push({ sessionId: r.sessionId, outboxId: r.outboxId, createdAt: r.createdAt });
+      if (out.length >= max) break;
+    }
+    return out;
   }
 
   async deleteQueueOutbox(sessionId, outboxId) {
@@ -2472,6 +2496,54 @@ class AzureStorageStore {
     }
   }
 
+  async _getQueueOutboxCleanupEntity() {
+    await this._ensureInit();
+    try {
+      return await this.sessionsTable.getEntity(
+        QUEUE_OUTBOX_CLEANUP_ROW.partitionKey,
+        QUEUE_OUTBOX_CLEANUP_ROW.rowKey,
+      );
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async claimQueueOutboxCleanup(nowMs, leaseUntil) {
+    const previous = await this._getQueueOutboxCleanupEntity();
+    const prevNotBefore = Date.parse(previous?.notBefore || '');
+    if (Number.isFinite(prevNotBefore) && prevNotBefore > nowMs) {
+      return { claimed: false, notBefore: prevNotBefore };
+    }
+    const entity = { ...QUEUE_OUTBOX_CLEANUP_ROW, notBefore: new Date(leaseUntil).toISOString() };
+    try {
+      if (previous) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: previous.etag });
+      else await this.sessionsTable.createEntity(entity);
+      return { claimed: true, notBefore: leaseUntil };
+    } catch (error) {
+      if (error.statusCode === (previous ? 412 : 409)) {
+        const latest = await this._getQueueOutboxCleanupEntity().catch(() => null);
+        const latestNotBefore = Date.parse(latest?.notBefore || '');
+        return { claimed: false, notBefore: Number.isFinite(latestNotBefore) ? latestNotBefore : leaseUntil };
+      }
+      throw error;
+    }
+  }
+
+  async finishQueueOutboxCleanup(leaseUntil, nextAt) {
+    const previous = await this._getQueueOutboxCleanupEntity();
+    if (Date.parse(previous?.notBefore || '') !== leaseUntil) return false;
+    try {
+      await this.sessionsTable.updateEntity({
+        ...QUEUE_OUTBOX_CLEANUP_ROW, notBefore: new Date(nextAt).toISOString(),
+      }, 'Replace', { etag: previous.etag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === 412) return false;
+      throw error;
+    }
+  }
+
   async _getSessionFavoritesEntity(memberId) {
     await this._ensureInit();
     try { return await this.sessionsTable.getEntity('session-favorites', memberId); }
@@ -2826,6 +2898,28 @@ class AzureStorageStore {
     return out;
   }
 
+  async listAllQueueOutboxes({ limit = 500 } = {}) {
+    await this._ensureInit();
+    const out = [];
+    const max = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 500)));
+    for await (const entity of this.messagesTable.listEntities({
+      queryOptions: {
+        filter: "PartitionKey ge 'queueOutbox:' and PartitionKey lt 'queueOutbox;'",
+        select: ['partitionKey', 'rowKey', 'createdAt'],
+      },
+    })) {
+      const pk = String(entity.partitionKey || '');
+      if (!pk.startsWith('queueOutbox:')) continue;
+      out.push({
+        sessionId: pk.slice('queueOutbox:'.length),
+        outboxId: entity.rowKey,
+        createdAt: entity.createdAt,
+      });
+      if (out.length >= max) break;
+    }
+    return out;
+  }
+
   async deleteQueueOutbox(sessionId, outboxId) {
     await this._ensureInit();
     const pk = `queueOutbox:${sanitizeId(sessionId)}`;
@@ -2854,6 +2948,7 @@ class AzureStorageStore {
     for await (const blob of this.blobContainer.listBlobsFlat({ prefix })) {
       if (!(Date.parse(blob.properties?.lastModified) < before)) continue;
       const [, sid, outboxId] = blob.name.split('/');
+      if (!sid || !outboxId) continue;
       const session = await this.getSession(sid);
       if (session?.queueDispatch?.outboxId === outboxId
         || session?.queueDispatch?.inputOutboxId === outboxId

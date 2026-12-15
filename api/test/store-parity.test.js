@@ -59,6 +59,8 @@ function createMockTableClient({ supportsCas = true } = {}) {
     listEntities({ queryOptions, abortSignal } = {}) {
       const filter = String(queryOptions?.filter || '');
       const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
+      const pkGeMatch = /PartitionKey ge '([^']+)'/.exec(filter);
+      const pkLtMatch = /PartitionKey lt '([^']+)'/.exec(filter);
       const memberMatch = /memberId eq '([^']+)'/.exec(filter);
       const lower = /RowKey ge '([^']*)'/.exec(filter);
       const after = /RowKey gt '([^']*)'/.exec(filter);
@@ -68,6 +70,8 @@ function createMockTableClient({ supportsCas = true } = {}) {
         for (const row of candidates) {
           abortSignal?.throwIfAborted();
           if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
+          if (pkGeMatch && row.partitionKey < pkGeMatch[1]) continue;
+          if (pkLtMatch && row.partitionKey >= pkLtMatch[1]) continue;
           if (memberMatch && row.memberId !== memberMatch[1]) continue;
           if (lower && row.rowKey < lower[1]) continue;
           if (after && row.rowKey <= after[1]) continue;
