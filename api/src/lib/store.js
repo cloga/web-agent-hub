@@ -208,6 +208,8 @@ function messageExecutionMeta(message) {
   const recoveryMeta = sanitizeRecoveryMeta(message.recoveryMeta);
   const executionMode = typeof message.executionMode === 'string' && message.executionMode.trim()
     ? message.executionMode.trim().slice(0, 24) : '';
+  const steeredTurnIds = Array.isArray(message.steeredTurnIds)
+    ? [...new Set(message.steeredTurnIds.slice(0, 10).map(sanitizeId).filter(Boolean))] : [];
   return {
     ...(typeof message.durationMs === 'number' && Number.isFinite(message.durationMs)
       && message.durationMs >= 0 && message.durationMs <= 86400000
@@ -217,6 +219,7 @@ function messageExecutionMeta(message) {
     ...(typeof message.zeroSideEffect === 'boolean' ? { zeroSideEffect: message.zeroSideEffect } : {}),
     ...(recoveryMeta ? { recoveryMeta } : {}),
     ...(executionMode ? { executionMode } : {}),
+    ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(message.workOrderWait === true ? { workOrderWait: true } : {}),
     ...(message.deliveryEvidenceResolved === true
       ? { deliveryEvidenceResolved: true, deliveryEvidence: message.deliveryEvidence ?? null } : {}),

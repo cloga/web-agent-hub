@@ -1327,7 +1327,7 @@ async function wakeWorkOrderFollowup({
     ].filter(Boolean).join('\n');
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...runnerContext,
-      ...superMasterRunnerPayload(runner),
+      ...superMasterRunnerPayload(runner, { background: true }),
       workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true,
       sourceMessageId: trigger.messageId,

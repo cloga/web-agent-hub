@@ -1454,7 +1454,6 @@ async function handleAppendMessage(request, {
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
     ...(failurePhase ? { failurePhase } : {}),
     ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
-    ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),
     ...(body.requestedModel ? { requestedModel: String(body.requestedModel).slice(0, 80) } : {}),
     ...(typeof body.modelConfirmed === 'boolean' ? { modelConfirmed: body.modelConfirmed } : {}),
@@ -1510,7 +1509,7 @@ async function handleAppendMessage(request, {
       }
       const activeTurn = latest.superMasterActiveTurns?.[body.turnId];
       const sourceMessageId = activeTurn?.sourceMessageId;
-      const { isNativeReplaySource, nativeWakeRegistration, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
+      const { belongsToSuperMasterSteer, isNativeReplaySource, nativeWakeRegistration, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
         NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
       const needsPageProof = needsFreshPageContext(latest, entry, latest.queueActiveTurns?.[body.turnId]);
       const source = (nativeContextRejection || needsPageProof) && !completed && sourceMessageId
@@ -1538,8 +1537,10 @@ async function handleAppendMessage(request, {
         && latest.queueActiveTurns[body.turnId].sourceTurnId;
       const followupWakeTurnId = queuedTurn?.followupWakeTurnId || nativeWakeRegistration(latest, body.turnId)?.followupWakeTurnId;
       const requireFreshPage = visibleRecoverySource && needsPageProof;
+      const boundSteers = steeredTurnIds.filter((id) => belongsToSuperMasterSteer(latest, hostAuth.hostId, id, body.turnId));
       const entryToSave = {
         ...entry,
+        ...(boundSteers.length ? { steeredTurnIds: boundSteers } : {}),
         ...(orphanRecovery ? { createdAt: body.createdAt } : {}),
         ...(requireFreshPage ? {
           content: FRESH_PAGE_CONTEXT_NOTICE,
@@ -1585,13 +1586,11 @@ async function handleAppendMessage(request, {
         // ACKs do not take the runner lease. Settle only this turn against
         // the current map, preserving any concurrent sibling acknowledgement.
         const active = { ...current.superMasterActiveTurns };
-        for (const id of steeredTurnIds) {
-          if (active[id]?.steerParentTurnId === body.turnId) delete active[id];
-        }
         delete active[body.turnId];
         if (saved.status === 'failed') {
           for (const [id, turn] of Object.entries(active)) {
-            if (turn.steerParentTurnId === body.turnId) active[id] = { ...turn, parentFailedAt: new Date().toISOString() };
+            if (turn.steerParentTurnId === body.turnId && !current.queueActiveTurns?.[id]?.parentTurnIds?.length
+              && current.queueDispatch?.turnId !== id) active[id] = { ...turn, parentFailedAt: new Date().toISOString() };
           }
         }
         return { patch: {
@@ -2297,8 +2296,9 @@ async function handleAppendMessage(request, {
     }
   }
 
+  const savedSteers = leasedSuperMaster && Array.isArray(message.steeredTurnIds) ? message.steeredTurnIds : [];
   const settleQueue = () => require('./sessionQueue').settleSessionQueue(store, sessionId, [
-    body.turnId, ...steeredTurnIds,
+    body.turnId, ...new Set([...savedSteers, ...steeredTurnIds]),
   ], hostAuth.hostId, { receipt: message, sourceMessage });
   if (body.turnId && !isWorkOrderExecution) await settleQueue();
 
@@ -2605,7 +2605,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
       ...body,
       clientItemId: body.clientItemId ?? crypto.randomUUID(),
       replyTo: body.replyToMessageId ? { messageId: sanitizeId(body.replyToMessageId) } : null,
-    });
+    }, { steer: true });
   }
   if (session.isSuperMaster) {
     return submitTurnForMember(store, session, member, body, { queueIngress: true, superMasterLeaseWaitMs: 3000 });
@@ -3276,11 +3276,14 @@ async function submitDirectTurn({
   }
   const superMasterRestrictedEdit = isSuperMasterTurn
     && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
-  const effectiveExecutionMode = superMasterRestrictedEdit ? 'readonly' : executionMode;
+  const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
   const explicitTurnModel = body.model ? String(body.model).trim().slice(0, 80) : '';
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
   const handover = isSuperMasterTurn
     ? await prepareSuperMasterHandover(store, session, member, nodeMap, history) : '';
+  const superMasterSteerParentTurnId = options.superMasterSteerParentTurnId;
+  const recordDelivery = (preparationOwner) => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode,
+    { reasoning: superMasterReasoningRouting, superMasterSteerParentTurnId, preparationOwner });
   const envelope = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
@@ -3300,7 +3303,12 @@ async function submitDirectTurn({
         isSuperMaster: true,
         ...superMasterRunnerPayload(session),
         ...(isInteractiveSuperMasterSession(session)
-          ? { turnProfile: 'super_master_interactive', ...(options.queuedAt ? { queuedAt: options.queuedAt } : {}) } : {}),
+          ? {
+            turnProfile: 'super_master_interactive',
+            ...(options.queuedAt ? { queuedAt: options.queuedAt } : {}),
+            ...(executionMode === 'autopilot' ? { superMasterNativeAutopilot: true } : {}),
+            ...(superMasterSteerParentTurnId ? { superMasterSteerParentTurnId } : {}),
+          } : {}),
         reportFailureToHub: true,
         sourceMessageId: userMessage.messageId,
         superMasterSystemPrompt,
@@ -3319,9 +3327,7 @@ async function submitDirectTurn({
   );
 
   if (options.dispatch && isSuperMasterTurn) {
-    const registered = await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, {
-      reasoning: superMasterReasoningRouting, preparationOwner: options.preparationOwner,
-    });
+    const registered = await recordDelivery(options.preparationOwner);
     if (!registered) {
       // No envelope has left preparation. Rebuild once under a fresh lease, without appending the input again.
       const current = await store.getSession(sessionId);
@@ -3336,7 +3342,7 @@ async function submitDirectTurn({
   }
   let dispatch = await dispatchPreparedTurn(store, session.hostId, envelope, {
     requireDurability: isSuperMasterTurn,
-    ...(isSuperMasterTurn ? { beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting) } : {}),
+    ...(isSuperMasterTurn ? { beforeSend: () => recordDelivery() } : {}),
   });
   if (options.afterPreparation) {
     const delivered = await options.afterPreparation({ status: 202, jsonBody: { turnId, message: userMessage } });

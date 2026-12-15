@@ -106,6 +106,7 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
   if (!Number.isSafeInteger(queueGraceMs) || queueGraceMs < 1 || queueGraceMs >= WRAP_MS) {
     throw new RangeError('Interactive queue grace must be a positive integer below 150000 ms.');
   }
+  let started = false;
   let timer;
   let pressureTimer;
   let stopped = false;
@@ -172,7 +173,7 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
     }
     return notices.length ? notices.join('\n\n') : undefined;
   };
-  const inactive = () => !timer || stopped || signal.aborted;
+  const inactive = () => !started || stopped || signal.aborted;
   const serialize = (key, execute) => {
     const result = Promise.resolve(mutations.get(key)).then(() => {
       if (inactive()) throw codedError('TURN_INACTIVE', INACTIVE_TURN);
@@ -187,10 +188,12 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
 
   return {
     turnId,
-    instructions: START_INSTRUCTION,
-    start({ supportsQueuePressure = true } = {}) {
-      if (timer || stopped || signal.aborted) return;
+    get instructions() { return started && !timer ? RECEIPT_INSTRUCTION : START_INSTRUCTION; },
+    start({ supportsQueuePressure = true, advisories = true } = {}) {
+      if (started || stopped || signal.aborted) return;
+      started = true;
       signal.addEventListener('abort', stop, { once: true });
+      if (!advisories) return;
       if (supportsQueuePressure) {
         pressureTimer = setTimeout(() => {
           graceElapsed = true;
@@ -231,7 +234,7 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
       if (unavailable.has(probeKey(name, args, registeredHubTool))) return PROBE_INSTRUCTION;
     },
     observeNativeFailure(name, args, code) {
-      if (timer && UNAVAILABLE_CODES.has(code)) markUnavailable(probeKey(name, args, false));
+      if (!inactive() && UNAVAILABLE_CODES.has(code)) markUnavailable(probeKey(name, args, false));
     },
     get requested() { return requested; },
     get handoffStatus() { return finalStatus ?? summarizeHandoffs(); },

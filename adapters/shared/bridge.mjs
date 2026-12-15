@@ -51,7 +51,7 @@ function messageRetryAfterMs(headers) {
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
-const TRUSTED_PRESSURE_START = Symbol('trusted-pressure-start');
+const TRUSTED_SUPER_MASTER_START = Symbol('trusted-super-master-start');
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -77,9 +77,18 @@ export function buildPeerMessagePrompt({ fromSessionId = '', fromSessionTitle = 
   ].join('\n');
 }
 
+function isSuperMasterMain(payload) {
+  return payload?.isSuperMaster && (!payload.sessionRole || payload.sessionRole === 'super_master')
+    && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId;
+}
+
 function isInteractiveSuperMaster(payload) {
-  return payload?.turnProfile === 'super_master_interactive' && payload.isSuperMaster && payload.sourceMessageId
-    && (!payload.sessionRole || payload.sessionRole === 'super_master') && !payload.isPeerMessage;
+  return payload?.turnProfile === 'super_master_interactive' && payload.sourceMessageId && isSuperMasterMain(payload);
+}
+
+function isBackgroundSuperMaster(payload) {
+  return payload?.turnProfile === 'super_master_background' && payload.sourceMessageId
+    && isSuperMasterMain(payload) && payload.executionMode === 'readonly';
 }
 
 export function resolveTurnQueueKey(sessionId, participantId) {
@@ -96,7 +105,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.107',
+    version = '0.2.108',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -1156,19 +1165,55 @@ export class WebAgentHubBridge {
     }
   }
 
-  _queueSteeredTurn(env) {
+  _queueSteeredTurn(env, { interrupt = true } = {}) {
     const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
     const q = this.sessionQueues.get(queueKey) || [];
-    let insertIdx = 0;
+    let insertIdx = interrupt ? 0 : q.length;
     while (insertIdx < q.length && String(q[insertIdx]?.payload?.deliveryMode || '').toLowerCase() === 'steer') insertIdx++;
     q.splice(insertIdx, 0, env);
     this.sessionQueues.set(queueKey, q);
     this._notifyActiveSessions();
+    if (!interrupt && env.turnId) this._publishToolProgress(env.sessionId, env.turnId, '即时插话未送达，将按顺序执行…', {
+      queued: true,
+      queuePosition: q.length,
+      ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
+    });
     const running = this.activeSessionTurns.get(queueKey);
     if (running) {
-      running.cancel?.();
+      if (interrupt) running.cancel?.();
     } else if (!this._reapingSessionLocks.has(queueKey)) {
       this._drainSessionQueue(queueKey);
+    }
+  }
+
+  async _trySteerRunningTurn(env, queueKey, running, nativeSteer) {
+    const { sessionId, turnId, payload = {} } = env;
+    const controller = nativeSteer ? new AbortController() : null;
+    if (controller) {
+      // Keep ambiguous SDK delivery visible to heartbeat recovery until it resolves.
+      this._preparingTurns.set(turnId, { sessionId, participantId: running.participantId, startedAt: Date.now(),
+        cancel: () => controller.abort() });
+      this._notifyActiveSessions();
+    }
+    let accepted;
+    try {
+      const githubContext = await this._githubContextForTurn(payload, running.workspaceDir, sessionId, turnId);
+      if (controller?.signal.aborted) return true;
+      if (this.activeSessionTurns.get(queueKey) !== running || (nativeSteer && running.closing) || this.stopped) return false;
+      const prompt = annotateGitHubPrompt(annotateAzurePrompt(String(payload.prompt || '').trim(), payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
+      if (!prompt || typeof this.runner?.steer !== 'function'
+        || (running.azureProfileId || '') !== (payload.azureContext?.profileId || '')
+        || (running.githubProfileId || '') !== (githubContext?.profileId || '')) return false;
+      accepted = await this.runner.steer(queueKey, {
+        prompt, turnId, ...(nativeSteer ? { requireSuperMasterAutopilot: true } : {}),
+      });
+      if (accepted) this._publishSteeredTurn(running, turnId);
+      return Boolean(accepted || controller?.signal.aborted);
+    } catch (error) {
+      this.logger.warn('[web-agent-hub] runner did not confirm Steer delivery:', error.message);
+      return Boolean(accepted || controller?.signal.aborted);
+    } finally {
+      if (controller) this._preparingTurns.delete(turnId);
     }
   }
 
@@ -1185,6 +1230,7 @@ export class WebAgentHubBridge {
       reaped.push(turnId);
       this.activeTurns.delete(turnId);
       const queueKey = resolveTurnQueueKey(entry.sessionId, entry.participantId);
+      const steeredTurnIds = [...(entry.steeredTurnIds || [])].slice(0, 10);
       const cur = this.activeSessionTurns.get(queueKey);
       if (cur && cur.turnId === turnId) {
         this.activeSessionTurns.delete(queueKey);
@@ -1207,6 +1253,7 @@ export class WebAgentHubBridge {
             message: msg,
             timedOut: true,
             durationMs,
+            ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
             ...(externalSessionId ? { externalSessionId } : {}),
             ...(entry.participantId ? { participantId: entry.participantId } : {}),
           });
@@ -1216,6 +1263,7 @@ export class WebAgentHubBridge {
           externalSessionId,
           timedOut: true,
           durationMs,
+          steeredTurnIds,
           deliveryBinding: entry.deliveryBinding,
         }).catch(() => {});
         const finalizeReapedSession = () => {
@@ -1259,6 +1307,8 @@ export class WebAgentHubBridge {
     const tasks = entries.map(async (state) => {
       const { sessionId, participantId } = state;
       if (!sessionId || !state || !state.turnId) return;
+      state.closing = true;
+      const steeredTurnIds = [...(state.steeredTurnIds || [])].slice(0, 10);
       const partial = String(state.text || '').trim();
       const content = partial
         ? `${partial}\n\n---\n⚠️ ${reason}（已保存中断前的部分输出，可继续追问恢复执行）`
@@ -1274,6 +1324,7 @@ export class WebAgentHubBridge {
         role: 'assistant',
         status: 'interrupted',
         content,
+        ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
       }, {
         maxAttempts: 2, baseDelayMs: 150, maxRetryDelayMs: 150, timeoutMs: Math.min(this.httpTimeoutMs, 1000),
@@ -1844,13 +1895,12 @@ export class WebAgentHubBridge {
 
   _steerSnapshot(running) {
     const ids = running.steeredTurnIds;
-    return ids?.length ? { steerRevision: ids.length, steeredTurnIds: ids.slice(-10) } : {};
+    return ids?.size ? { steerRevision: ids.size, steeredTurnIds: [...ids].slice(-10) } : {};
   }
 
   _publishSteeredTurn(running, steeredTurnId) {
     if (steeredTurnId) {
-      running.steeredTurnIds ||= [];
-      if (!running.steeredTurnIds.includes(steeredTurnId)) running.steeredTurnIds.push(steeredTurnId);
+      (running.steeredTurnIds ||= new Set()).add(steeredTurnId);
     }
     this._publishToolProgress(running.sessionId, running.turnId, '⚡ 已插队注入新指令，正在转向当前任务…', {
       ...(steeredTurnId ? { steeredTurnId, ...this._steerSnapshot(running) } : {}),
@@ -1954,8 +2004,13 @@ export class WebAgentHubBridge {
       if (!response.ok) this.logger.warn('[web-agent-hub] Protocol probe receipt not accepted:', response.status);
       return;
     }
-    if (env.type === 'turn.start' && env.payload?.queuePressure != null
-      && (!fromHub || env.hostId !== this.hostId)) return;
+    if (env.type === 'turn.start') {
+      if (!fromHub || env.hostId !== this.hostId) {
+        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId) return;
+      } else if (isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload)) {
+        env = { ...env, [TRUSTED_SUPER_MASTER_START]: true };
+      }
+    }
 
     if (env.type === 'turn.queue_pressure') {
       if (!fromHub || env.hostId !== this.hostId || typeof env.turnId !== 'string' || !env.turnId
@@ -1964,7 +2019,7 @@ export class WebAgentHubBridge {
       // While Azure authorization is pending, keep buffering pressure as pre-start state.
       if (active?.acceptsQueuePressure !== undefined) {
         if (active.acceptsQueuePressure && active.sessionId === env.sessionId) {
-          active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
+          active.updateQueuePressure(env.payload);
         }
         return;
       }
@@ -1972,7 +2027,7 @@ export class WebAgentHubBridge {
         const index = queue.findIndex((turn) => turn.turnId === env.turnId && turn.sessionId === env.sessionId);
         if (index < 0) continue;
         const turn = queue[index];
-        if (turn[TRUSTED_PRESSURE_START]) {
+        if (turn[TRUSTED_SUPER_MASTER_START]) {
           const queuePressure = newerQueuePressure(turn.payload.queuePressure?.queueVersion ?? -1, env.payload);
           if (queuePressure) queue[index] = { ...turn, payload: { ...turn.payload, queuePressure } };
         }
@@ -2158,28 +2213,26 @@ export class WebAgentHubBridge {
       return;
     }
 
+    const nativeSuperMasterSteer = (running) => Boolean(running && env[TRUSTED_SUPER_MASTER_START]
+      && this.adapterType === 'copilot-cli' && isInteractiveSuperMaster(env.payload)
+      && env.payload.superMasterSteerParentTurnId === running.turnId);
+
     if (this.draining) {
       if (env.type === 'turn.start' && env.sessionId) {
         const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
         const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
         const running = this.activeSessionTurns.get(queueKey);
-        if (running && deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
-          const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, env.sessionId, env.turnId);
-          if (this.activeSessionTurns.get(queueKey) !== running) return;
-          const steerPrompt = annotateGitHubPrompt(annotateAzurePrompt(String((env.payload && env.payload.prompt) || '').trim(), env.payload?.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
-          if (this.runner && typeof this.runner.steer === 'function' && steerPrompt
-            && (running.azureProfileId || '') === (env.payload?.azureContext?.profileId || '')
-            && (running.githubProfileId || '') === (githubContext?.profileId || '')) {
-            const steered = await Promise.resolve(
-              this.runner.steer(queueKey, { prompt: steerPrompt, turnId: env.turnId }),
-            ).catch(() => false);
-            if (steered) {
-              if (env.turnId) {
-                this._markTurnSeen(env.turnId);
-                this._ackPendingTurn(env.turnId);
-              }
-              this._publishSteeredTurn(running, env.turnId);
-            }
+        const nativeSteer = nativeSuperMasterSteer(running);
+        if (running && deliveryMode === 'steer' && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
+          if (nativeSteer && (this._hasSeenTurn(env.turnId) || this._preparingTurns.has(env.turnId))) return;
+          if (await this._trySteerRunningTurn(env, queueKey, running, nativeSteer) && env.turnId) {
+            this._markTurnSeen(env.turnId);
+            this._ackPendingTurn(env.turnId);
+          }
+          if (nativeSteer) {
+            this._notifyActiveSessions();
+            this._maybeReleaseDrainingSession(env.sessionId);
+            this._checkDrainComplete();
           }
         }
       }
@@ -2253,12 +2306,9 @@ export class WebAgentHubBridge {
 
     if (env.type === 'turn.start') {
       const sid = env.sessionId;
-      if (fromHub && env.hostId === this.hostId && isInteractiveSuperMaster(env.payload)) {
-        env = { ...env, [TRUSTED_PRESSURE_START]: true };
-      }
       const queueKey = resolveTurnQueueKey(sid, env.payload?.participantId);
       const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
-      let running = sid ? this.activeSessionTurns.get(queueKey) : null;
+      const running = sid ? this.activeSessionTurns.get(queueKey) : null;
 
       const externallyLocked = Boolean(!running && sid && this._isExternallyLocked(sid));
       const externallyDraining = Boolean(!running && sid && (this.externalDrainingSessions.has(sid) || externallyLocked));
@@ -2278,7 +2328,7 @@ export class WebAgentHubBridge {
         const key = JSON.stringify([sid, env.turnId]);
         const pendingPressure = this._prestartQueuePressure.get(key);
         this._prestartQueuePressure.delete(key);
-        if (env[TRUSTED_PRESSURE_START] && pendingPressure?.expiresAt > Date.now()) {
+        if (env[TRUSTED_SUPER_MASTER_START] && pendingPressure?.expiresAt > Date.now()) {
           const queuePressure = newerQueuePressure(env.payload.queuePressure?.queueVersion ?? -1, pendingPressure.snapshot);
           if (queuePressure) env = { ...env, payload: { ...env.payload, queuePressure } };
         }
@@ -2316,24 +2366,16 @@ export class WebAgentHubBridge {
 
       if (running) {
         // Neither runner guarantees same-turn delivery for these prompts.
-        if (deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
-          const originalRunning = running;
-          const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, sid, env.turnId);
-          running = this.activeSessionTurns.get(queueKey);
-          if (!running) return this._queueSteeredTurn(env);
-          const steerPrompt = annotateGitHubPrompt(annotateAzurePrompt(String((env.payload && env.payload.prompt) || '').trim(), env.payload?.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
-          if (running === originalRunning && this.runner && typeof this.runner.steer === 'function' && steerPrompt
-            && (running.azureProfileId || '') === (env.payload?.azureContext?.profileId || '')
-            && (running.githubProfileId || '') === (githubContext?.profileId || '')) {
-            const steered = await Promise.resolve(
-              this.runner.steer(queueKey, { prompt: steerPrompt, turnId: env.turnId }),
-            ).catch(() => false);
-            if (steered) {
-              this._publishSteeredTurn(running, env.turnId);
-              return;
-            }
+        const nativeSteer = nativeSuperMasterSteer(running);
+        if (deliveryMode === 'steer' && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
+          const steered = await this._trySteerRunningTurn(env, queueKey, running, nativeSteer);
+          if (!steered && !this.stopped) this._queueSteeredTurn(env, { interrupt: !nativeSteer });
+          if (nativeSteer) {
+            this._notifyActiveSessions();
+            this._maybeReleaseDrainingSession(sid);
+            this._checkDrainComplete();
           }
-          return this._queueSteeredTurn(env);
+          return;
         }
         // Queue behind running turn in FIFO order
         const q = this.sessionQueues.get(queueKey) || [];
@@ -4654,7 +4696,7 @@ export class WebAgentHubBridge {
   }
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
-    partialText = '', externalSessionId = '', timedOut = false, durationMs,
+    partialText = '', externalSessionId = '', timedOut = false, durationMs, steeredTurnIds = [],
     failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
     deliveryBinding = { sessionId, turnId },
   } = {}) {
@@ -4682,6 +4724,7 @@ export class WebAgentHubBridge {
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
+      ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
       ...(turnTelemetry ? { turnTelemetry } : {}),
       ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}),
       ...(requestedModel ? { requestedModel: String(requestedModel).slice(0, 80), modelConfirmed: false } : {}),
@@ -4732,8 +4775,16 @@ export class WebAgentHubBridge {
       onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
         participantId ? { participantId } : {}, undefined, { recordActivity: false }),
     }) : undefined;
-    const acceptsQueuePressure = env[TRUSTED_PRESSURE_START] === true;
-    if (acceptsQueuePressure) interactiveWrap?.updateQueuePressure(env.turnId, env.payload.queuePressure);
+    const acceptsQueuePressure = Boolean(interactiveWrap && env[TRUSTED_SUPER_MASTER_START]);
+    const foregroundAutopilot = interactiveWrap && (env.payload.executionMode === 'autopilot'
+      || (env.payload.executionMode === 'readonly' && env.payload.superMasterNativeAutopilot === true
+        && isSuperMasterRestrictedLocalEditPolicy(env.payload.localEditPolicy)));
+    const nativeAutopilot = this.adapterType === 'copilot-cli' && env[TRUSTED_SUPER_MASTER_START] === true
+      && (isBackgroundSuperMaster(env.payload) || foregroundAutopilot);
+    const updateQueuePressure = (snapshot) => {
+      interactiveWrap?.updateQueuePressure(env.turnId, snapshot);
+    };
+    if (acceptsQueuePressure) updateQueuePressure(env.payload.queuePressure);
     const activeState = {
       sessionId: env.sessionId,
       participantId,
@@ -4741,6 +4792,7 @@ export class WebAgentHubBridge {
       azureProfileId: env.payload?.azureContext?.profileId || '',
       githubProfileId: '',
       workspaceDir: '',
+      steeredTurnIds: new Set(),
       cancel: () => abortController.abort(),
       text: '',
       tool: '',
@@ -4749,6 +4801,8 @@ export class WebAgentHubBridge {
       lastActivityAt: startedAt,
       interactiveWrap,
       acceptsQueuePressure,
+      updateQueuePressure,
+      nativeAutopilot,
     };
     // Reserve the participant before workspace discovery or any other asynchronous setup.
     this.activeSessionTurns.set(queueKey, activeState);
@@ -4804,7 +4858,7 @@ export class WebAgentHubBridge {
     const localEditPolicy = isSuperMasterTurn ? String(payload.localEditPolicy || '').trim().toLowerCase() : '';
     // Peer messages can never authorize autopilot. Restricted Super Master turns stay read-only.
     const executionMode = payload.isPeerMessage ? (baseExecMode === 'readonly' ? 'readonly' : 'hitl')
-      : isSuperMasterTurn && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
+      : baseExecMode !== 'no_tools' && isSuperMasterTurn && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = needsTurnPreflight(preflightInput);
     const reportPreflightFailure = async (reason) => {
@@ -4923,6 +4977,7 @@ export class WebAgentHubBridge {
       deliveryBinding,
       interactiveWrap,
       acceptsQueuePressure: activeState.acceptsQueuePressure,
+      updateQueuePressure: activeState.updateQueuePressure,
       cancel: cancelTurn,
       startedAt,
       lastActivityAt: startedAt,
@@ -4931,6 +4986,7 @@ export class WebAgentHubBridge {
       requestedModel: String(payload.model || '').slice(0, 80),
       getPartialText: () => String(fullText || activeState.text || ''),
       getExternalSessionId: () => String(dshSessionId || ''),
+      steeredTurnIds: activeState.steeredTurnIds,
     };
     this.activeTurns.set(turnId, activeTurnEntry);
     this._preparingTurns.delete(turnId);
@@ -5092,8 +5148,8 @@ export class WebAgentHubBridge {
         } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
-        ...(isSuperMasterTurn && (!payload.sessionRole || payload.sessionRole === 'super_master')
-          ? { isSuperMasterMain: true } : {}),
+        ...(isSuperMasterMain(payload) ? { isSuperMasterMain: true } : {}),
+        ...(activeState.nativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
         ...(localEditPolicy ? { localEditPolicy } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
         autoApprove: executionMode === 'autopilot',
@@ -5169,6 +5225,7 @@ export class WebAgentHubBridge {
         },
       });
 
+      activeState.closing = true;
       interactiveWrap?.stop();
       const runnerCompletedAt = Date.now();
       const deliveryEvidence = prReadyTool?.finish();
@@ -5216,7 +5273,7 @@ export class WebAgentHubBridge {
       const requestedModel = String(payload.model || '').slice(0, 80);
       const modelConfirmed = Boolean(confirmedModel && (!result || result.modelConfirmed !== false));
 
-      const steeredTurnIds = Array.isArray(activeState.steeredTurnIds) ? activeState.steeredTurnIds.slice(0, 10) : [];
+      const steeredTurnIds = [...activeState.steeredTurnIds].slice(0, 10);
       const durationMs = Math.max(0, Date.now() - (activeState.startedAt || Date.now()));
       const rawTel = (result && result.telemetry && typeof result.telemetry === 'object') ? result.telemetry : null;
       const mergedDelegatedEffort = (() => {
@@ -5309,6 +5366,7 @@ export class WebAgentHubBridge {
         modelConfirmed,
       });
     } catch (err) {
+      activeState.closing = true;
       interactiveWrap?.stop();
       batcher.dispose();
       if (activeTurnEntry.reaped) return;
@@ -5321,7 +5379,9 @@ export class WebAgentHubBridge {
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)
         : 0;
-      const zeroSideEffect = Boolean(err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0);
+      const steeredTurnIds = [...activeState.steeredTurnIds].slice(0, 10);
+      const zeroSideEffect = Boolean(err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0
+        && steeredTurnIds.length === 0);
       const failurePhase = zeroSideEffect && err && err.failurePhase === 'pre_start'
         ? 'pre_start'
         : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
@@ -5331,6 +5391,7 @@ export class WebAgentHubBridge {
         durationMs,
         failurePhase,
         zeroSideEffect,
+        ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(turnTelemetry ? { turnTelemetry } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(participantId ? { participantId } : {}),
@@ -5341,6 +5402,7 @@ export class WebAgentHubBridge {
           externalSessionId: effectiveExternalSessionId,
           timedOut,
           durationMs,
+          steeredTurnIds,
           failurePhase,
           zeroSideEffect,
           handoffStatus: interactiveWrap?.handoffStatus,

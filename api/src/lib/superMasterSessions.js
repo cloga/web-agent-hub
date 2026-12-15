@@ -619,35 +619,26 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     .filter(([, turn]) => turn.parentFailedAt && Date.parse(host?.lastSeenAt) > Date.parse(turn.parentFailedAt));
   if (nativeSession && nativeSession.busy === false && host.busy === false
     && host.activeTurnsCount === 0 && failedChildren.length) {
-    const queued = new Set((await store.listPendingTurns(session.hostId, { limit: 50, sessionId: session.sessionId })).map((turn) => turn.turnId));
-    const reconciledIds = failedChildren.map(([id]) => id).filter((id) => !queued.has(id));
-    if (reconciledIds.length) {
-      const { session: cleaned } = await store.mutateSession(session.sessionId, (latest) => {
-        if (!ownsRunnerLease(session, latest)) return { abort: true };
-        const active = { ...(latest.superMasterActiveTurns || {}) };
-        const queueActive = { ...(latest.queueActiveTurns || {}) };
-        let activeChanged = false;
-        let queueActiveChanged = false;
-        for (const id of reconciledIds) {
-          if (active[id]?.parentFailedAt) {
-            delete active[id];
-            activeChanged = true;
-          }
-          if (queueActive[id]) {
-            delete queueActive[id];
-            queueActiveChanged = true;
-          }
-        }
-        if (!activeChanged && !queueActiveChanged) return { abort: true };
-        return {
-          patch: {
-            ...(activeChanged ? { superMasterActiveTurns: active } : {}),
-            ...(queueActiveChanged ? { queueActiveTurns: queueActive } : {}),
-          },
-        };
-      });
-      if (ownsRunnerLease(session, cleaned)) session = cleaned;
-    }
+    const { session: cleaned } = await store.mutateSession(session.sessionId, async (current) => {
+      if (!ownsRunnerLease(session, current) || current.superMasterHostEpoch !== session.superMasterHostEpoch) return { abort: true };
+      const active = { ...current.superMasterActiveTurns };
+      const queued = { ...current.queueActiveTurns };
+      let changed = false;
+      for (const [id, turn] of failedChildren) {
+        if (active[id]?.parentFailedAt !== turn.parentFailedAt || queued[id]?.parentTurnIds?.length
+          || active[id].hostId !== session.hostId || (active[id].runnerEpoch || 1) !== runnerEpoch(current)
+          || current.superMasterCompletedTurns?.[turn.steerParentTurnId]?.messageId
+          || (queued[id] && (queued[id].hostId !== session.hostId || queued[id].cancelRequestedAt))
+          || current.queueDispatch?.turnId === id || current.queueOutbox?.some((entry) => entry.turnId === id)
+          || await store.getPendingTurn(session.hostId, id)) continue;
+        delete active[id];
+        delete queued[id];
+        changed = true;
+      }
+      return changed && ownsRunnerLease(session, current)
+        ? { patch: { superMasterActiveTurns: active, queueActiveTurns: queued } } : { abort: true };
+    });
+    if (ownsRunnerLease(session, cleaned)) session = cleaned;
   }
   const nativeBusy = (host?.workspaceTree || []).some((ws) => (ws.sessions || [])
     .some((s) => s.busy && [session.dshSessionId, session.sessionId].includes(s.sessionId)));
@@ -708,6 +699,7 @@ async function prepareSuperMasterHandover(store, session, member, nodeMap, messa
 
 async function recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, reasoningOrOpts = null) {
   const registerQueueActive = Boolean(reasoningOrOpts && typeof reasoningOrOpts === 'object' && reasoningOrOpts.registerQueueActive === true);
+  const steerParentTurnId = reasoningOrOpts?.superMasterSteerParentTurnId;
   const reasoningRouting = reasoningOrOpts && typeof reasoningOrOpts === 'object'
     ? (reasoningOrOpts.policyMode || reasoningOrOpts.classifiedTier ? reasoningOrOpts : (reasoningOrOpts.reasoning || null))
     : null;
@@ -747,8 +739,8 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
           hostId: session.hostId, sourceMessageId: userMessage.messageId, runnerEpoch: runnerEpoch(session), startedAt: new Date().toISOString(),
           ...(reasoningOrOpts?.nativeWakeOutboxId ? { nativeWakeOutboxId: reasoningOrOpts.nativeWakeOutboxId } : {}),
           ...(safeReasoning ? { reasoning: safeReasoning } : {}),
-          ...(deliveryMode === 'steer' && Object.keys(latest.superMasterActiveTurns || {}).length
-            ? { steerParentTurnId: Object.keys(latest.superMasterActiveTurns)[0] } : {}),
+          ...(deliveryMode === 'steer' && (steerParentTurnId || Object.keys(latest.superMasterActiveTurns || {}).length)
+            ? { steerParentTurnId: steerParentTurnId || Object.keys(latest.superMasterActiveTurns)[0] } : {}),
         },
       },
     }, result: true };
