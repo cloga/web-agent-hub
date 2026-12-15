@@ -832,17 +832,19 @@ test('a read failure can converge on the next check, but a missed deadline never
   });
 });
 
-test('a base change detected at the merge host queues fresh review and approval', async (t) => {
-  const f = await dispatchedMerge(t, { riskTier: 'L3' });
-  const result = await f.callback({ ok: false, merged: false, code: 'STALE_BASE' });
-  assert.equal(result.ok, true);
-  const saved = await f.read();
-  assert.equal(saved.verificationStatus, 'pending_verification');
-  assert.equal(saved.mergeState, null);
-  assert.equal(saved.verificationBaseRetry.forceFull, true);
-  assert.equal(saved.approvedHeadSha, '');
-  assert.equal(saved.verificationAttempts, 0);
-});
+for (const transport of [202, 'timeout']) {
+  test(`host base veto queues fresh review and approval after dispatch ${transport}`, async (t) => {
+    const f = await dispatchedMerge(t, { riskTier: 'L3', transport });
+    const result = await f.callback({ ok: false, merged: false, code: 'STALE_BASE' });
+    assert.equal(result.ok, true);
+    const saved = await f.read();
+    assert.equal(saved.verificationStatus, 'pending_verification');
+    assert.equal(saved.mergeState, null);
+    assert.equal(saved.verificationBaseRetry.forceFull, true);
+    assert.equal(saved.approvedHeadSha, '');
+    assert.equal(saved.verificationAttempts, 0);
+  });
+}
 
 test('a replacement review of the same head does not inherit a late merge callback', async (t) => {
   const f = await dispatchedMerge(t);

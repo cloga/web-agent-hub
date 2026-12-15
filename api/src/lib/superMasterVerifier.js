@@ -489,7 +489,6 @@ function samePrTarget(left, right) {
 }
 
 function sameReviewBase(left, right) {
-  if (left === false && right === false) return true;
   return samePrTarget(left, right) && Boolean(left.mergeBaseSha && left.mergeBaseSha === right.mergeBaseSha);
 }
 
@@ -964,7 +963,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     const currentCandidate = latest.status === 'completed' && !offlineExecution ? boundPrCandidate(latest) : null;
     const currentOperation = latest.status === 'completed' && !offlineExecution
       ? boundOperationCandidate(latest, structuredDeliveryEvidence(latest)) : null;
-    if (deliveryKey !== observedDeliveryKey || ((candidate || currentCandidate) && !samePrBinding(candidate, currentCandidate))
+    if (deliveryKey !== observedDeliveryKey || latest.verificationRunId !== workOrder.verificationRunId
+      || ((candidate || currentCandidate) && !samePrBinding(candidate, currentCandidate))
       || ((operationCandidate || currentOperation) && !sameOperationBinding(operationCandidate, currentOperation))) {
       return { abort: true };
     }
@@ -975,7 +975,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     const precheck = runStage1DeterministicPrecheck(latest, { hostSnapshot, githubVerification, githubOperationVerification });
     if (precheck.inFlight) return { abort: true, result: { inFlight: true } };
     if (!recovering && latest.verificationStatus === 'pending_verification' && latest.verificationBaseRetry
-      && latest.verificationRunId === workOrder.verificationRunId && (githubVerification?.retryable
+      && (githubVerification?.retryable
         || (precheck.passed && observedPrNumber !== undefined && !observedReviewBase?.mergeBaseSha))) {
       return { patch: retryPrReviewPatch(latest, 'unavailable'), result: { deferredBaseRetry: true } };
     }
@@ -1738,7 +1738,7 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
       };
     }
     const code = String(body.code || (body.merged === true ? 'MERGE_UNCONFIRMED' : 'MERGE_FAILED')).trim().slice(0, 64);
-    if (code === 'STALE_BASE' && ms.expectedBaseRef && ms.status === 'merging') {
+    if (code === 'STALE_BASE' && ms.expectedBaseRef && ['merging', 'inconclusive'].includes(ms.status)) {
       return { patch: retryPrReviewPatch(latest, 'changed', Date.parse(nowIso)), result: { ok: true, merged: false, code } };
     }
     if (code === 'MERGE_UNCONFIRMED' && ms.status === 'inconclusive') {

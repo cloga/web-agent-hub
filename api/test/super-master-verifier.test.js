@@ -4813,24 +4813,54 @@ test('a slow GitHub failure cannot reset a newer active base retry', async (t) =
   const { promise: reading, resolve: markReading } = Promise.withResolvers();
   const { promise: failedRead, resolve: releaseFailure } = Promise.withResolvers();
   let blocked = false;
+  let baseRef = PR_BASE.ref;
   t.mock.method(globalThis, 'fetch', (url, options) => {
-    if (!blocked && new URL(url).pathname.endsWith(`/pulls/${PR_BASE.prNumber}`)) {
-      blocked = true;
-      markReading();
-      return failedRead;
+    if (new URL(url).pathname.endsWith(`/pulls/${PR_BASE.prNumber}`)) {
+      if (!blocked) {
+        blocked = true;
+        markReading();
+        return failedRead;
+      }
+      return Response.json({
+        number: PR_BASE.prNumber, html_url: `https://github.com/${PR_BASE.repo}/pull/${PR_BASE.prNumber}`,
+        state: 'open', draft: false, head: { sha: SHA },
+        base: { ref: baseRef, sha: PR_BASE.sha, repo: { full_name: PR_BASE.repo } },
+      });
     }
     return transport(url, options);
   });
   const slow = f.start({ workOrder });
   await reading;
   const fast = await f.start({ workOrder });
+  let current = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+  assert.equal(current.verificationStatus, 'verifying');
+  assert.deepEqual(current.verificationPrecheck.reviewBase, PR_BASE);
+  baseRef = 'release';
+  const verdict = await f.verify(fast);
+  assert.equal(verdict.jsonBody.code, 'STALE_VERIFICATION_BASE');
   releaseFailure(new Response(null, { status: 503 }));
   await slow;
-  const current = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
-  assert.equal(current.verificationStatus, 'verifying');
+  current = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+  assert.equal(current.verificationStatus, 'pending_verification');
   assert.equal(current.verificationRunId, fast.workOrder.verificationRunId);
-  assert.deepEqual(current.verificationPrecheck.reviewBase, PR_BASE);
+  assert.equal(current.verificationBaseRetry.forceFull, true);
+  assert.equal(current.verificationAttempts || 0, 0);
   assert.equal(f.dispatched.length, 1);
+});
+
+test('commit-only legacy rework cannot narrow the PR review scope', async (t) => {
+  const f = await fixture(t);
+  const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, (latest) => ({
+    patch: {
+      nodes: { worker: { ...latest.nodes.worker, resultPreview: `Commit ${NEXT_SHA}; tests PASSED` } },
+      verificationHistory: [{ isolatedVerifier: true, verdict: 'rejected', evidence: '[P1] Add coverage.',
+        reviewedSha: SHA, reviewedBase: false }],
+    },
+  }));
+  const result = await f.start({ workOrder });
+  assert.equal(result.workOrder.verificationPrecheck.reviewBase, false);
+  assert.equal(result.workOrder.reviewMetrics.reviewScopeMode, 'full');
+  assert.equal(globalThis.fetch.mock.calls.some(({ arguments: [url] }) => new URL(url).hostname === 'api.github.com'), false);
 });
 
 for (const [label, response, isAncestor, baseRef = PR_BASE.ref, mergeBaseSha = PR_BASE.mergeBaseSha] of [
