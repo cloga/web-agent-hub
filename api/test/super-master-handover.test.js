@@ -25,7 +25,7 @@ const { compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDe
 const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
 const { handleAckPendingTurn, handleListPendingTurns } = require('../src/functions/hosts');
 const {
-  registerWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
+  registerWorkOrderFollowup, cancelWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
   FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS,
 } = require('../src/lib/workOrderFollowup');
 const { flushCoalescedFollowupBatches, detectAndRedeliverMissedFollowups } = require('../src/lib/workOrderFollowupBatch');
@@ -285,7 +285,7 @@ test('all-hosts-offline retains the instruction and exposes an honest recovery n
 });
 
 test('realtime failure fails over only when current health also becomes unreachable, not on shared PubSub fallback', async (t) => {
-  const { store, submit } = await fixture(t);
+  const { store, submit, reply } = await fixture(t);
   globalThis.fetch = async (_url, options) => {
     const event = JSON.parse(options.body);
     if (event.type === 'turn.start' && event.hostId === 'a') {
@@ -296,12 +296,63 @@ test('realtime failure fails over only when current health also becomes unreacha
   };
   const moved = await submit('Dispatch during host failure');
   assert.equal(moved.jsonBody.session.hostId, 'b');
+  assert.equal(moved.jsonBody.realtimeDispatched, true);
   assert.equal((await store.listPendingTurns('a')).length, 0);
   assert.equal((await store.listMessages('sm')).filter((m) => m.role === 'user').length, 1);
+  const retry = await filterQueuePendingTurns(store, await store.listPendingTurns('b'));
+  assert.deepEqual(retry.map((row) => row.turnId), [moved.jsonBody.turnId]);
+  assert.equal(retry[0].envelope.payload.prompt.split('Dispatch during host failure').length, 2);
+  assert.equal((await reply(moved.jsonBody.turnId, 'b')).status, 201);
   delete process.env.WEB_PUBSUB_CONNECTION_STRING;
   const stayed = await submit('Storage fallback');
   assert.equal(stayed.jsonBody.session.hostId, 'b');
   assert.equal(stayed.jsonBody.realtimeDispatched, false);
+});
+
+test('a late A-to-B cleanup cannot remove a new polling delivery after returning to A', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, switchHost } = await fixture(t);
+  delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  await submit('Old epoch');
+  const remove = store.deletePendingTurnsForSession.bind(store);
+  let accepted;
+  t.mock.method(store, 'deletePendingTurnsForSession', async (...args) => {
+    t.mock.timers.tick(120001);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await switchHost('a')).status, 200);
+    accepted = await submit('New epoch');
+    return remove(...args);
+  }, { times: 1 });
+  await switchHost('b');
+  assert.equal(accepted.status, 202);
+  const pending = await filterQueuePendingTurns(store, await store.listPendingTurns('a'));
+  assert.deepEqual(pending.map((row) => [row.turnId, row.envelope.payload.runnerEpoch]), [[accepted.jsonBody.turnId, 3]]);
+});
+
+test('Stop after the failover commit fences both polling and realtime delivery on the backup', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, headers, sent } = await fixture(t);
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const event = JSON.parse(options.body);
+    if (event.type !== 'turn.start' || event.hostId !== 'a') return fetch(url, options);
+    await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+    return { ok: false, status: 503, text: async () => 'Unavailable' };
+  };
+  const remove = store.deletePendingTurnsForSession.bind(store);
+  let stopped;
+  t.mock.method(store, 'deletePendingTurnsForSession', async (...args) => {
+    assert.equal((await store.getSession('sm')).hostId, 'b');
+    t.mock.timers.tick(120001);
+    stopped = await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+    return remove(...args);
+  }, { times: 1 });
+  const result = await submit('Stop on B').catch((error) => error);
+  assert.equal(stopped.status, 200);
+  const poll = await handleListPendingTurns(req({}, { authorization: 'Bearer host-token', 'x-hub-host-id': 'b' }));
+  assert.deepEqual(poll.jsonBody.pendingTurns.map((row) => row.turnId), []);
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start'), []);
+  if (result instanceof Error) throw result;
 });
 
 test('native context passes the old pressure boundary, preserves the transcript, and manual compaction still rotates', async (t) => {
@@ -828,6 +879,24 @@ test('native context: a room sweep retries an interrupted single wake before bat
   }
 });
 
+test('a cancelled single wake cannot supply the goal of a new same-key registration', async (t) => {
+  const { store } = await fixture(t);
+  const { orders: [first], pending, wakeOptions } = await prepareHiddenWake(store, { interrupt: true });
+  assert.equal((await cancelWorkOrderFollowup(store, 'sm', first.workOrderId)).ok, true);
+  const replacement = await registerWorkOrderFollowup(store, 'sm', first.workOrderId, {
+    dedupeKey: first.followupHook.dedupeKey, precondition: { kind: 'verified' }, nextGoal: 'Replacement goal',
+    ownerSuperMasterSessionId: 'sm', ownerMemberId: 'owner', wakeOnTerminal: true, nowMs: Date.now() - 70_000,
+  });
+  assert.equal(replacement.created, true);
+  await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
+  await flushCoalescedFollowupBatches({ ...wakeOptions, orders: [replacement.workOrder] });
+  const permitted = await filterQueuePendingTurns(store, await store.listPendingTurns('a'));
+  assert.equal(permitted.length, 1);
+  assert.match(permitted[0].envelope.payload.prompt, /Replacement goal/);
+  assert.doesNotMatch(permitted[0].envelope.payload.prompt, /Reconcile the delivery/);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+});
+
 for (const reason of ['foreground deferral', 'checkpoint after interruption']) {
   test(`native context: ${reason} preserves the next polling delivery for the same wake`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -1042,9 +1111,7 @@ test('native context: a delayed user preparation rebuilds on the checkpointed ru
   assert.deepEqual(await filterQueuePendingTurns(store, [retry]), [retry]);
 });
 
-test('native context: an immediate input saved before lease loss stays accepted through a busy heartbeat', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const { store, submit, sent } = await fixture(t);
+async function retainBusyInput(t, store, submit, { missedRead = false } = {}) {
   const append = store.appendMessage.bind(store);
   t.mock.method(store, 'appendMessage', async (...args) => {
     const saved = await append(...args);
@@ -1054,10 +1121,17 @@ test('native context: an immediate input saved before lease loss stays accepted 
       superMasterLease: { token: 'checkpoint', expiresAt: Date.now() + 60000 },
       runnerEpoch: 2, activeRunner: { hostId: 'a', runnerEpoch: 2 },
     });
+    // Azure's general transcript lookup can miss the saved row when its Blob is temporarily unavailable.
+    if (missedRead) t.mock.method(store, 'getMessage', async () => null, { times: 2 });
     return saved;
   }, { times: 1 });
+  return submit('Execute exactly once');
+}
 
-  const result = await submit('Execute exactly once');
+test('native context: an immediate input saved before lease loss stays accepted through a busy heartbeat', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  const result = await retainBusyInput(t, store, submit, { missedRead: true });
   const starts = () => sent.filter((event) => event.type === 'turn.start');
   assert.equal(result.status, 202, 'a retained instruction must not restore a retryable client draft');
   const { turnId, message, realtimeDispatched } = result.jsonBody;
@@ -1074,6 +1148,50 @@ test('native context: an immediate input saved before lease loss stays accepted 
   assert.equal(starts()[0].payload.sourceMessageId, message.messageId);
   assert.equal(starts()[0].payload.prompt.split('Execute exactly once').length, 2);
   assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user'), [message]);
+});
+
+test('a later submission cannot evict an accepted immediate input when the host goes offline', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  const first = await retainBusyInput(t, store, submit);
+  assert.equal(first.status, 202);
+  await store.updateSession('sm', { superMasterLease: null });
+  await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+  await store.upsertHost({ hostId: 'b', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+  const second = await submit('Next instruction');
+  await recoverHostQueues(store, 'b', { idle: true });
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.deepEqual(starts.map((e) => [e.hostId, e.turnId]), [['b', first.jsonBody.turnId]]);
+  assert.equal(starts[0].payload.prompt.split('Execute exactly once').length, 2);
+  assert.equal(second.status, 409);
+});
+
+test('a late prepared outbox from A cannot overwrite a heartbeat reclaim on B', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  const put = store.putQueueOutbox.bind(store);
+  let delayed, committed;
+  t.mock.method(store, 'putQueueOutbox', async (...args) => {
+    const hostId = args[2].envelopes?.[0].hostId;
+    if (hostId === 'a' && !delayed) {
+      delayed = args;
+      t.mock.timers.tick(120001);
+      await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+      await store.upsertHost({ hostId: 'b', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      await recoverHostQueues(store, 'a', { idle: true });
+      return committed;
+    }
+    if (hostId === 'b' && delayed) committed = await put(...delayed);
+    return put(...args);
+  });
+  const result = await submit('Keep the winning host');
+  assert.ok(committed);
+  assert.equal(result.status, 202);
+  await recoverHostQueues(store, 'b', { idle: true });
+  const starts = sent.filter((e) => e.type === 'turn.start');
+  assert.deepEqual(starts.map((e) => [e.hostId, e.turnId]), [['b', result.jsonBody.turnId]]);
+  assert.equal(starts[0].payload.sourceMessageId, result.jsonBody.message.messageId);
+  assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user'), [result.jsonBody.message]);
 });
 
 for (const takeover of ['heartbeat', 'heartbeat with native replay', 'Stop']) {

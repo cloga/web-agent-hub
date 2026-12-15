@@ -666,6 +666,7 @@ function createQueueService({
     const { session, result: claim } = await store.mutateSession(sessionId, async (latest) => {
       const previous = latest.queueDispatch;
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
+      if (previous?.inputOutboxId && latest.isSuperMaster && latest.superMasterLease?.expiresAt > now) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
       const replay = latest.queuedTurns?.[0]?.nativeReplayMessageId;
       if (steerItemId && (replay || hasPendingNativeWakeReplay(latest))) throw new QueueError(409, '正在恢复刚才的消息，请稍后插队。');
@@ -691,7 +692,9 @@ function createQueueService({
       }
       const reservation = {
         itemId: item.id, turnId: previous?.turnId || `t_${item.id}`,
-        outboxId: previous?.outboxId || `ob_${crypto.randomUUID()}`,
+        // A recovering runner shares the input, never the old owner's immutable host-specific envelope.
+        outboxId: previous?.outboxId && !(latest.isSuperMaster && previous.inputOutboxId)
+          ? previous.outboxId : `ob_${crypto.randomUUID()}`,
         ...(previous?.inputOutboxId ? { inputOutboxId: previous.inputOutboxId } : {}),
         createdAt: previous?.createdAt || item.createdAt || new Date(now).toISOString(),
         memberId: item.createdBy || previous?.memberId,
@@ -705,7 +708,7 @@ function createQueueService({
         deliveryMode: previous?.deliveryMode || (steerItemId ? 'steer' : 'normal'),
         leaseOwner: owner, leaseExpiresAt: new Date(now + PREPARATION_TTL_MS).toISOString(),
       };
-      return { patch: { queueDispatch: reservation }, result: { reservation, item } };
+      return { patch: { queueDispatch: reservation }, result: { reservation, item, recoveredInput: Boolean(previous?.inputOutboxId) } };
     });
     if (!claim) return null;
     return finishPreparation(sessionId, session, claim, owner);
@@ -736,6 +739,7 @@ function createQueueService({
   }
 
   async function finishPreparation(sessionId, session, claim, owner) {
+    let savedInput;
     try {
       const initiator = await resolveMember(claim.reservation.memberId, session);
       if (!initiator) throw new QueueError(403, 'Queued message author is no longer authorized or host is not permitted.');
@@ -755,6 +759,7 @@ function createQueueService({
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.item.createdAt && !claim.reservation.inputOutboxId ? { queuedAt: claim.item.createdAt } : {}),
           ...(session.isSuperMaster ? {
+            onInputSaved: (message) => { savedInput = message; },
             afterPreparation: async (response) => {
               await store.putQueueOutbox(sessionId, claim.reservation.outboxId, {
                 createdAt: new Date().toISOString(), memberId: claim.reservation.memberId, envelopes, response,
@@ -798,8 +803,19 @@ function createQueueService({
         });
       }
       const { envelopes, response } = prepared;
+      savedInput = response?.jsonBody?.message;
       const { session: committed, result: committedByUs } = await store.mutateSession(sessionId, (latest) => {
-        if (latest.queueDispatch?.leaseOwner !== owner) return { abort: true };
+        if (latest.queueDispatch?.leaseOwner !== owner || latest.queueDispatch.outboxId !== claim.reservation.outboxId) {
+          return { abort: true };
+        }
+        if (latest.isSuperMaster && claim.reservation.inputOutboxId) {
+          const [entry] = envelopes;
+          const active = latest.superMasterActiveTurns?.[claim.reservation.turnId];
+          if (envelopes.length !== 1 || entry.turnId !== claim.reservation.turnId || entry.hostId !== latest.hostId
+            || active?.hostId !== entry.hostId || active.runnerEpoch !== runnerEpoch(latest)
+            || entry.envelope.payload.runnerEpoch !== active.runnerEpoch
+            || entry.envelope.payload.sourceMessageId !== active.sourceMessageId) return { abort: true };
+        }
         const active = { ...(latest.queueActiveTurns || {}) };
         const parents = Object.entries(active).filter(([, turn]) => !turn.parentTurnIds?.length).map(([id]) => id);
         const nowIso = new Date().toISOString();
@@ -857,16 +873,18 @@ function createQueueService({
       };
     } catch (error) {
       const { turnId, inputOutboxId } = claim.reservation;
-      const message = session.isSuperMaster && inputOutboxId && error instanceof QueueError && error.status === 409
-        ? await store.getMessage(sessionId, `m_${turnId}`) : null;
-      const saved = message?.role === 'user' && message.turnId === turnId;
+      const inputConflict = session.isSuperMaster && inputOutboxId && error instanceof QueueError && error.status === 409;
+      // Keep the insert receipt: a later transcript scan can miss a temporarily unavailable Blob.
+      const message = inputConflict ? savedInput || await store.getInsertedMessage(sessionId, `m_${turnId}`) : null;
+      const saved = message?.role === 'user' && message.turnId === turnId && message.messageId === `m_${turnId}`;
+      // Heartbeat recovery cannot revoke a previously accepted input on transient runner contention.
+      const release = (error instanceof QueueError && error.status === 403) || (inputConflict && !saved && !claim.recoveredInput);
       const { session: failed, result: changed } = await store.mutateSession(sessionId, (latest) => {
         if (latest.queueDispatch?.leaseOwner !== owner) return { abort: true };
-        const denied = error instanceof QueueError && error.status === 403;
         return {
           patch: queuePatch(latest, {
-            queueDispatch: denied ? null : { ...latest.queueDispatch, leaseExpiresAt: new Date(0).toISOString() },
-            ...(denied ? {
+            queueDispatch: release ? null : { ...latest.queueDispatch, leaseExpiresAt: new Date(0).toISOString() },
+            ...(release ? {
               queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
               ...(latest.activeHopChain?.rootTurnId === claim.reservation.turnId
                 ? { activeHopChain: { ...latest.activeHopChain, stopped: true, phase: 'done', activeTurns: {} } } : {}),
@@ -878,7 +896,7 @@ function createQueueService({
       });
       if (changed) {
         await broadcast(failed);
-        if (error instanceof QueueError && error.status === 403) {
+        if (release) {
           await cleanupOutboxes(sessionId, {
             completedOutboxIds: [claim.reservation.outboxId, claim.reservation.inputOutboxId],
           });

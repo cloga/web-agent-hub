@@ -2636,8 +2636,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   if (!prompt && attachments.length === 0) {
     return { status: 400, jsonBody: { error: 'Prompt or attachment is required.' } };
   }
-  const previousQueuedMessage = options.messageCreatedAt
-    ? await store.getMessage(sessionId, `m_${options.turnId}`) : null;
+  const previousQueuedMessage = options.preparedUserMessage || (options.messageCreatedAt
+    ? await store.getMessage(sessionId, `m_${options.turnId}`) : null);
   const messageIdentity = {
     ...(options.turnId ? { messageId: `m_${options.turnId}` } : {}),
     ...(options.messageCreatedAt ? { createdAt: options.messageCreatedAt } : {}),
@@ -3113,7 +3113,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       };
       return submit(latest);
     }, { waitMs: options.superMasterLeaseWaitMs, preparationOwner: options.preparationOwner });
-    if (options.preparedUserMessage && result.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
+    if (options.preparationOwner && session.queueDispatch?.inputOutboxId && result.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
       const { QueueError } = require('../lib/sessionQueue');
       throw new QueueError(409, 'Super Master is busy; the saved message is retained for retry.');
     }
@@ -3209,6 +3209,7 @@ async function submitDirectTurn({
     ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
     ...(executionMode ? { executionMode } : {}),
   }, { insertOnly: Boolean(inputOutboxId) });
+  if (inputOutboxId) options.onInputSaved?.(userMessage);
 
   if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
     const nextTitle = prompt.replace(/\s+/g, ' ').slice(0, 28);
@@ -3275,7 +3276,7 @@ async function submitDirectTurn({
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
   const handover = isSuperMasterTurn
     ? await prepareSuperMasterHandover(store, session, member, nodeMap, history) : '';
-  let envelope = buildEnvelope(
+  const envelope = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
       prompt: buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
@@ -3343,20 +3344,13 @@ async function submitDirectTurn({
     if (!isHostOnline(currentHost) || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.status)
       || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {
       const moved = await failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
-        reason: 'dispatch_unreachable', failedTurnId: turnId,
+        reason: 'dispatch_unreachable',
+        failedTurn: { envelope, userMessage, prompt: effectivePrompt, pageContext, explicitModel: explicitTurnModel },
       });
       if (moved.notice) systemMessages.push(moved.notice);
       if (moved.session.hostId !== session.hostId) {
-        session = moved.session;
-        const context = await prepareSuperMasterHandover(store, session, member, nodeMap, history);
-        const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId));
-        envelope = { ...envelope, hostId: session.hostId, payload: {
-          ...envelope.payload, ...superMasterRunnerPayload(session), model: explicitTurnModel || modelRes.effectiveModel || undefined,
-          prompt: buildPromptWithPageContext([context, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
-        } };
-        dispatch = await dispatchTurnStartReliably(store, session.hostId, envelope, {
-          requireDurability: true, beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting),
-        });
+        const deliveries = await require('./sessionQueue').flushSessionOutbox(store, sessionId);
+        dispatch = deliveries.find((entry) => entry.turnId === turnId);
       }
     }
   }

@@ -428,6 +428,10 @@ async function drainSessionQueue(store, sessionId, options = {}) {
   return serviceFor(store).drain(sessionId, options);
 }
 
+async function flushSessionOutbox(store, sessionId) {
+  return serviceFor(store).flushOutbox(sessionId);
+}
+
 async function recoverNativeContextTurn(store, session, turnId, hostId) {
   return serviceFor(store).recoverNativeContext(session, turnId, hostId);
 }
@@ -705,7 +709,8 @@ async function recoverHostQueues(store, hostId, {
             if (reclaimed) {
               console.warn('[session.queue] Reclaimed foreign-host orphaned active turns after host switch.', session.sessionId, reclaimed.removedTurns);
               for (const foreignHostId of reclaimed.foreignHosts) {
-                await store.deletePendingTurnsForSession(foreignHostId, session.sessionId).catch(() => {});
+                await store.deletePendingTurnsForSession(foreignHostId, session.sessionId,
+                  interactive ? { beforeRunnerEpoch: runnerEpoch(cleaned) + 1 } : {});
               }
               if (typeof store.deleteQueueOutbox === 'function') {
                 for (const outboxId of reclaimed.droppedOutboxIds) {
@@ -1089,6 +1094,6 @@ app.http('sessionQueueRecover', {
 });
 
 module.exports = {
-  handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, settleSessionQueue, recoverHostQueues,
+  handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, flushSessionOutbox, settleSessionQueue, recoverHostQueues,
   filterQueuePendingTurns, resolveQueueMember, recoverNativeContextTurn, continueNativeContextReplay,
 };

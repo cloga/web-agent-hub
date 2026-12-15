@@ -168,6 +168,24 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
 
+test('Azure: late host cleanup excludes new epochs and a replacement between read and delete', async (t) => {
+  const store = createAzureStore();
+  const enqueue = (turnId, runnerEpoch) => store.enqueuePendingTurn('a', turnId, {
+    type: 'turn.start', sessionId: 'sm', turnId, payload: { runnerEpoch },
+  });
+  await enqueue('old', 1);
+  await enqueue('reused', 1);
+  await enqueue('new', 3);
+  const remove = store.messagesTable.deleteEntity;
+  t.mock.method(store.messagesTable, 'deleteEntity', async (pk, id, opts) => {
+    if (id === 'reused') await enqueue(id, 3);
+    return remove(pk, id, opts);
+  });
+  assert.equal(await store.deletePendingTurnsForSession('a', 'sm', { beforeRunnerEpoch: 2 }), 1);
+  assert.equal(await store.getPendingTurn('a', 'old'), null);
+  for (const id of ['new', 'reused']) assert.equal((await store.getPendingTurn('a', id)).envelope.payload.runnerEpoch, 3);
+});
+
 test('only a higher claim can reuse an unsent retirement; a host ACK remains final', async () => {
   for (const store of [new MemoryStore(), createAzureStore()]) {
     const turnId = 't_followup_retry';
@@ -214,6 +232,32 @@ async function interruptedWake(t, store) {
 }
 
 for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+  test(`${name}: expiry between wake registration and charging releases only the unsent attempt`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const store = create();
+    const { pending, wake, checkpoint } = await interruptedWake(t, store);
+    const mutate = store.mutateSession.bind(store);
+    let packet;
+    t.mock.method(store, 'mutateSession', async (...args) => {
+      const result = await mutate(...args);
+      if (!packet && result.session?.superMasterActiveTurns?.[pending.turnId]) {
+        packet = result.session.queueActiveTurns[pending.turnId].nativeWakeOutboxId;
+        t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      }
+      return result;
+    });
+    const order = await wake(() => assert.fail('the interrupted wake is already pending'));
+    assert.ok(packet);
+    assert.equal(order.followupHook.status, 'wake_pending');
+    assert.equal(order.followupHook.wakeAttempts, 0);
+    const session = await store.getSession('sm');
+    assert.equal(session.superMasterActiveTurns?.[pending.turnId], undefined);
+    assert.equal(session.queueActiveTurns?.[pending.turnId], undefined);
+    assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    assert.equal(await store.getQueueOutbox('sm', packet), null);
+    assert.equal((await checkpoint()).status, 201);
+  });
+
   for (const delayed of ['ackPendingTurn', 'deleteQueueOutbox']) {
     test(`${name}: late ${delayed} cannot delete a same-epoch follow-up retry`, async (t) => {
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() });

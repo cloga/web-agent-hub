@@ -25,6 +25,11 @@ function pendingTurnDigest(record) {
   return crypto.createHash('sha256').update(JSON.stringify(record)).digest('hex');
 }
 
+function precedesRunnerEpoch(record, epoch) {
+  // Pending deliveries made before runner epochs were introduced belong to epoch one.
+  return record && (record.envelope?.payload?.runnerEpoch ?? 1) < epoch;
+}
+
 function canReclaimUnsentTurn(existing, fence) {
   return existing.retiredUnsent === true && fence.dispatchLeaseSeq > existing.dispatchLeaseSeq;
 }
@@ -1239,7 +1244,7 @@ class MemoryStore {
     return bucket.delete(safeTurnId);
   }
 
-  async deletePendingTurnsForSession(hostId, sessionId) {
+  async deletePendingTurnsForSession(hostId, sessionId, { beforeRunnerEpoch } = {}) {
     const safeHostId = sanitizeId(hostId);
     const safeSessionId = sanitizeId(sessionId);
     if (!safeHostId || !safeSessionId) return 0;
@@ -1247,7 +1252,7 @@ class MemoryStore {
     if (!bucket) return 0;
     let removed = 0;
     for (const [tid, rec] of bucket.entries()) {
-      if (rec && rec.sessionId === safeSessionId) {
+      if (rec && rec.sessionId === safeSessionId && (!beforeRunnerEpoch || precedesRunnerEpoch(rec, beforeRunnerEpoch))) {
         bucket.delete(tid);
         removed += 1;
       }
@@ -3012,7 +3017,7 @@ class AzureStorageStore {
     throw new Error('Concurrent pending turn ack conflict exceeded retries.');
   }
 
-  async deletePendingTurnsForSession(hostId, sessionId) {
+  async deletePendingTurnsForSession(hostId, sessionId, { beforeRunnerEpoch } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
     const safeSessionId = sanitizeId(sessionId);
@@ -3022,9 +3027,16 @@ class AzureStorageStore {
     for await (const entity of this.messagesTable.listEntities({
       queryOptions: { filter: `PartitionKey eq '${pk}'` },
     })) {
-      if (String(entity.sessionId || '') === safeSessionId) {
-        await this.messagesTable.deleteEntity(pk, entity.rowKey).catch(() => {});
+      if (String(entity.sessionId || '') !== safeSessionId) continue;
+      if (beforeRunnerEpoch) {
+        if (!precedesRunnerEpoch(await this._readPendingTurnEntity(entity), beforeRunnerEpoch)) continue;
+        if (!entity.etag) throw new Error('Missing ETag on old-runner pending turn.');
+      }
+      try {
+        await this.messagesTable.deleteEntity(pk, entity.rowKey, { etag: entity.etag });
         removed += 1;
+      } catch (error) {
+        if (error.statusCode !== 404 && error.statusCode !== 412) throw error;
       }
     }
     return removed;
