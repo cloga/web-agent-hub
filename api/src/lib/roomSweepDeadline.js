@@ -11,7 +11,6 @@ async function withRoomSweepDeadline(deadlineAtMs, action) {
   const remainingMs = deadlineAtMs - Date.now();
   if (remainingMs <= 0) abort();
   const timer = remainingMs > 0 ? setTimeout(abort, remainingMs) : null;
-  if (timer && typeof timer.unref === 'function') timer.unref();
   const scope = { signal: controller.signal, deadlineAtMs, requests: new Set() };
   try {
     return await sweepScope.run(scope, action, scope.signal);
