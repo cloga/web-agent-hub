@@ -1087,3 +1087,294 @@ test('multi-page check-runs, truncated->complete recovery, and linked awaiting_l
   assert.equal(res.snapshot.readyUnhandled.length, 1);
 });
 
+test('Critic regressions: real GitHub /repositories/<id> Link pagination, repo-ID mismatch & userinfo rejection', async () => {
+  const { store } = createAzureStore();
+  await store.saveAgentNode({ agentId: 'h1', allowedMembers: ['owner'] });
+  await store.upsertHost({
+    hostId: 'h1',
+    adapterType: 'copilot-cli',
+    lastSeenAt: new Date(BASE_TIME).toISOString(),
+    workspaceTree: [
+      makeWorkspace('w1', 'acme/numeric-ok'),
+      makeWorkspace('w2', 'acme/numeric-mismatch'),
+      makeWorkspace('w3', 'acme/userinfo-link'),
+    ],
+  });
+
+  const makeRepoPr = (repo, number, repoId) => {
+    const base = makePr(repo, number, { draft: false, headSha: sha(number) });
+    base.base.repo.id = repoId;
+    return base;
+  };
+
+  const fetchImpl = async (input) => {
+    const url = new URL(input);
+    if (url.pathname === '/repos/acme/numeric-ok/pulls') {
+      return Response.json([makeRepoPr('acme/numeric-ok', 1, 1494886019)], {
+        headers: { Link: '<https://api.github.com/repositories/1494886019/pulls?state=open&per_page=1&page=2>; rel="next"' },
+      });
+    }
+    if (url.pathname === '/repositories/1494886019/pulls') {
+      return Response.json([makeRepoPr('acme/numeric-ok', 2, 1494886019)]);
+    }
+    if (url.pathname === `/repos/acme/numeric-ok/commits/${sha(1)}/check-runs`) {
+      return Response.json({
+        total_count: 2,
+        check_runs: [{ id: 1, name: 'ci-1', head_sha: sha(1), status: 'completed', conclusion: 'success' }],
+      }, {
+        headers: { Link: `<https://api.github.com/repositories/1494886019/commits/${sha(1)}/check-runs?per_page=1&filter=latest&page=2>; rel="next"` },
+      });
+    }
+    if (url.pathname === `/repositories/1494886019/commits/${sha(1)}/check-runs`) {
+      return Response.json({
+        total_count: 2,
+        check_runs: [{ id: 2, name: 'ci-2', head_sha: sha(1), status: 'completed', conclusion: 'success' }],
+      });
+    }
+    if (url.pathname === `/repos/acme/numeric-ok/commits/${sha(2)}/check-runs`) {
+      return Response.json({
+        total_count: 1,
+        check_runs: [{ id: 3, name: 'ci', head_sha: sha(2), status: 'completed', conclusion: 'success' }],
+      });
+    }
+    if (url.pathname === '/repos/acme/numeric-mismatch/pulls') {
+      return Response.json([makeRepoPr('acme/numeric-mismatch', 1, 1001)], {
+        headers: { Link: '<https://api.github.com/repositories/9999/pulls?state=open&per_page=1&page=2>; rel="next"' },
+      });
+    }
+    if (url.pathname === '/repos/acme/userinfo-link/pulls') {
+      return Response.json([makeRepoPr('acme/userinfo-link', 1, 1002)], {
+        headers: { Link: '<https://user:pass@api.github.com/repos/acme/userinfo-link/pulls?page=2>; rel="next"' },
+      });
+    }
+    throw new Error(`Unexpected URL: ${input}`);
+  };
+
+  const res = await runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME, fetchImpl, respectSchedule: false, perPage: 1 });
+  const byRepo = new Map(res.snapshot.repos.map((r) => [r.repo, r]));
+  assert.equal(byRepo.get('acme/numeric-ok').readbackState, 'complete');
+  assert.equal(byRepo.get('acme/numeric-ok').pagesFetched, 2);
+  assert.equal(byRepo.get('acme/numeric-ok').openPrCount, 2);
+  const okPr1 = res.snapshot.pullRequests.find((p) => p.repo === 'acme/numeric-ok' && p.prNumber === 1);
+  assert.equal(okPr1.ciStatus, 'passed');
+  assert.equal(okPr1.ciSummary.total, 2);
+  assert.equal(byRepo.get('acme/numeric-mismatch').readbackState, 'unreadable');
+  assert.equal(byRepo.get('acme/numeric-mismatch').reason, 'invalid_pagination_link');
+  assert.equal(byRepo.get('acme/userinfo-link').readbackState, 'unreadable');
+  assert.equal(byRepo.get('acme/userinfo-link').reason, 'invalid_pagination_link');
+});
+
+test('Critic regressions: session.projectRepo cannot bypass workspace ACL, disabled host token blocked, and revoked cursor hidden', async (t) => {
+  const secretToken = 'private-owner-token-should-never-be-sent';
+  setEnv(t, {
+    HUB_SESSION_SECRET: 'pr-governance-acl-regression-secret',
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ shared: 'shared-tok', disabled: 'disabled-tok' }),
+    HUB_MEMBERS_JSON: JSON.stringify([OWNER, FAMILY]),
+    HUB_GITHUB_PREMERGE_READ_REPO: 'acme/gamma',
+    HUB_GITHUB_PREMERGE_READ_TOKEN: secretToken,
+  });
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  await seedStandardHosts(store);
+  await store.saveAgentNode({ agentId: 'disabled', allowedMembers: ['owner', 'family'], enabled: false });
+  await store.upsertHost({
+    hostId: 'disabled',
+    adapterType: 'copilot-cli',
+    lastSeenAt: new Date(BASE_TIME).toISOString(),
+    workspaceTree: [makeWorkspace('ws-dis', 'acme/disabled-repo')],
+  });
+  await store.createSession({ sessionId: 'sm-disabled', memberId: 'owner', hostId: 'disabled', isSuperMaster: true });
+  // Family creates a room pointing to owner-only repo acme/gamma via user-writable projectRepo.
+  await store.createSession({
+    sessionId: 'room-forged',
+    memberId: 'family',
+    hostId: 'shared',
+    kind: 'room',
+    participants: ['shared'],
+    projectRepo: { repo: 'acme/gamma' },
+  });
+
+  const familyCookie = `hub_session=${signSessionToken('family')}`;
+  let githubCalls = 0;
+  const fetchImpl = async () => {
+    githubCalls += 1;
+    return Response.json([]);
+  };
+
+  // Family still gets 403 for acme/gamma and zero GitHub calls are made.
+  const deniedGet = await handlePrGovernanceGet({
+    url: 'http://localhost/api/super-master/pr-governance?repo=acme/gamma',
+    headers: { cookie: familyCookie },
+  }, { store, nowMs: BASE_TIME });
+  assert.equal(deniedGet.status, 403);
+  const deniedPost = await handlePrGovernanceRun({
+    method: 'POST',
+    url: 'http://localhost/api/super-master/pr-governance',
+    headers: { cookie: familyCookie },
+    async text() { return JSON.stringify({ repo: 'acme/gamma' }); },
+  }, { store, fetchImpl, nowMs: BASE_TIME });
+  assert.equal(deniedPost.status, 403);
+  assert.equal(githubCalls, 0);
+
+  // Disabled host authenticating via HUB_HOST_TOKENS_JSON is rejected with 403 HOST_DISABLED.
+  const disabledHostGet = await handlePrGovernanceGet({
+    url: 'http://localhost/api/super-master/pr-governance?superMasterSessionId=sm-disabled',
+    headers: { authorization: 'Bearer disabled-tok', 'x-hub-host-id': 'disabled' },
+  }, { store, nowMs: BASE_TIME });
+  assert.equal(disabledHostGet.status, 403);
+  assert.equal(disabledHostGet.jsonBody.code, 'HOST_DISABLED');
+
+  // After family patrols acme/alpha + acme/beta and loses acme/beta access, cursor.repoCursor must not leak acme/beta.
+  await runPrGovernancePatrol({ store, member: FAMILY, nowMs: BASE_TIME, fetchImpl, respectSchedule: false });
+  await store.saveAgentNode({
+    agentId: 'shared',
+    displayName: 'Shared',
+    adapterType: 'copilot-cli',
+    allowedMembers: ['owner', 'family'],
+    hiddenWorkspaces: { family: ['ws-hidden', 'ws-beta'] },
+  });
+  const snapAfterRevoke = await readPrGovernanceSnapshot({ store, member: FAMILY, nowMs: BASE_TIME + MIN_MS });
+  assert.equal(snapAfterRevoke.cursor.repoCursor, null);
+  assert.equal(snapAfterRevoke.cursor.pageCheckpoint, null);
+});
+
+test('Critic regressions: mid-body response.json() timeout, cross-repo order guard, acceptedDelivery.precheck.prReady, and dedup on check re-run & lease loss', async () => {
+  const { store } = createAzureStore();
+  await store.saveAgentNode({
+    agentId: 'h1',
+    allowedMembers: ['owner', 'family'],
+    hiddenWorkspaces: { family: ['ws-secret-dup'] },
+  });
+  await store.upsertHost({
+    hostId: 'h1',
+    adapterType: 'copilot-cli',
+    lastSeenAt: new Date(BASE_TIME).toISOString(),
+    workspaceTree: [
+      makeWorkspace('ws-a', 'acme/alpha'),
+      makeWorkspace('ws-b', 'acme/beta'),
+    ],
+  });
+  await store.createSession({ sessionId: 'sm-owner', memberId: 'owner', hostId: 'h1', isSuperMaster: true });
+
+  // Order bound to acme/alpha with cross-repo deliveryEvidence claiming acme/beta#5 MUST NOT link acme/beta#5!
+  await store.createWorkOrder('sm-owner', {
+    workOrderId: 'wo-cross',
+    roomId: 'sm-owner',
+    status: 'running',
+    configSnapshot: { projectRepo: { repo: 'acme/alpha' } },
+    deliveryEvidence: { state: 'pr_ready', repo: 'acme/beta', prNumber: 5, prUrl: 'https://github.com/acme/beta/pull/5', headSha: sha(5) },
+    createdAt: new Date(BASE_TIME - MIN_MS).toISOString(),
+    updatedAt: new Date(BASE_TIME - MIN_MS).toISOString(),
+  });
+  // Active order holding PR #7 solely under acceptedDelivery.precheck.prReady (verificationPrecheck cleared) MUST link acme/alpha#7!
+  await store.createWorkOrder('sm-owner', {
+    workOrderId: 'wo-accepted-nested',
+    roomId: 'sm-owner',
+    status: 'running',
+    verificationPrecheck: null,
+    configSnapshot: { projectRepo: { repo: 'acme/alpha' } },
+    acceptedDelivery: {
+      precheck: {
+        prReady: { repo: 'acme/alpha', prNumber: 7, prUrl: 'https://github.com/acme/alpha/pull/7', headSha: sha(7) },
+      },
+    },
+    createdAt: new Date(BASE_TIME - MIN_MS).toISOString(),
+    updatedAt: new Date(BASE_TIME - MIN_MS).toISOString(),
+  });
+
+  // 1) Mid-body TimeoutError during response.json() marks repo unreadable cleanly and releases lease.
+  const midBodyTimeoutFetch = async (input) => {
+    const url = new URL(input);
+    if (url.pathname === '/repos/acme/alpha/pulls') {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        async json() { throw new DOMException('Body stream timed out', 'TimeoutError'); },
+      };
+    }
+    return Response.json([]);
+  };
+  const timeoutRes = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME, fetchImpl: midBodyTimeoutFetch, respectSchedule: false,
+  });
+  assert.equal(timeoutRes.ok, true);
+  assert.equal(timeoutRes.snapshot.cursor.leaseActive, false);
+  assert.equal(timeoutRes.snapshot.cursor.interrupted, false);
+  assert.equal(timeoutRes.snapshot.repos.find((r) => r.repo === 'acme/alpha').readbackState, 'unreadable');
+  assert.equal(timeoutRes.snapshot.repos.find((r) => r.repo === 'acme/alpha').reason, 'timeout');
+
+  // 2) Cross-repo contamination blocked, acceptedDelivery.precheck.prReady linked, and transient CI re-run does NOT duplicate ready_gate_30m!
+  let betaCheckStatus = 'passed'; // 'passed' | 'pending'
+  const normalFetch = async (input) => {
+    const url = new URL(input);
+    if (url.pathname === '/repos/acme/alpha/pulls') {
+      return Response.json([makePr('acme/alpha', 7, { draft: false, headSha: sha(7) })]);
+    }
+    if (url.pathname === '/repos/acme/beta/pulls') {
+      return Response.json([makePr('acme/beta', 5, { draft: false, headSha: sha(5) })]);
+    }
+    const headSha = url.pathname.split('/')[5];
+    if (headSha === sha(5) && betaCheckStatus === 'pending') {
+      return Response.json({
+        total_count: 1,
+        check_runs: [{ id: 1, name: 'ci', head_sha: headSha, status: 'in_progress', conclusion: null }],
+      });
+    }
+    return Response.json({
+      total_count: 1,
+      check_runs: [{ id: 1, name: 'ci', head_sha: headSha, status: 'completed', conclusion: 'success' }],
+    });
+  };
+
+  let res = await runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME + 15 * MIN_MS, fetchImpl: normalFetch, respectSchedule: false });
+  const alpha7 = res.snapshot.pullRequests.find((p) => p.repo === 'acme/alpha' && p.prNumber === 7);
+  const beta5 = res.snapshot.pullRequests.find((p) => p.repo === 'acme/beta' && p.prNumber === 5);
+  assert.equal(alpha7.ledgerState, 'linked');
+  assert.equal(alpha7.governanceStatus, 'managed');
+  assert.equal(beta5.ledgerState, 'unlinked', 'acme/alpha order must never link acme/beta#5');
+  assert.equal(beta5.governanceStatus, 'pending_review');
+
+  // +30m -> beta#5 emits ready_gate_30m once.
+  res = await runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME + 45 * MIN_MS, fetchImpl: normalFetch, respectSchedule: false });
+  assert.equal(res.newAlerts.filter((a) => a.alertType === 'ready_gate_30m').length, 1);
+
+  // Transient CI check re-run (in_progress) at +60m, then green again at +75m -> +105m (+30m green again on SAME headSha).
+  betaCheckStatus = 'pending';
+  res = await runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME + 60 * MIN_MS, fetchImpl: normalFetch, respectSchedule: false });
+  assert.equal(res.snapshot.readyUnhandled.length, 0);
+  betaCheckStatus = 'passed';
+  res = await runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME + 75 * MIN_MS, fetchImpl: normalFetch, respectSchedule: false });
+  assert.equal(res.newAlerts.length, 0);
+  res = await runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME + 105 * MIN_MS, fetchImpl: normalFetch, respectSchedule: false });
+  assert.equal(res.newAlerts.filter((a) => a.alertType === 'ready_gate_30m').length, 0, 'same (streakId, headSha) must never re-emit duplicate ready_gate_30m');
+  assert.equal(res.snapshot.readyUnhandled.length, 1);
+
+  // 3) Lease loss fencing: if another worker steals an expired lease mid-run, the stale worker aborts without writing subsequent repos!
+  let secondRepoFetchedByStale = false;
+  const racingFetch = async (input) => {
+    const url = new URL(input);
+    if (url.pathname === '/repos/acme/alpha/pulls') {
+      // Simulate worker 2 claiming the lease after expiry (+10m) while worker 1 is mid-fetch!
+      const worker2 = await runPrGovernancePatrol({
+        store, member: OWNER, nowMs: BASE_TIME + 200 * MIN_MS + 10 * MIN_MS, fetchImpl: normalFetch, respectSchedule: false,
+      });
+      assert.equal(worker2.ok, true);
+      return Response.json([makePr('acme/alpha', 7, { draft: false, headSha: sha(7) })]);
+    }
+    if (url.pathname === '/repos/acme/beta/pulls') {
+      secondRepoFetchedByStale = true;
+    }
+    return Response.json([]);
+  };
+  const staleRes = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME + 200 * MIN_MS, fetchImpl: racingFetch, respectSchedule: false,
+  });
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.skipped, true);
+  assert.equal(staleRes.reason, 'lease_lost');
+  assert.equal(secondRepoFetchedByStale, false);
+});
+
+

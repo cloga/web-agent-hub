@@ -237,7 +237,16 @@ function workOrderTargetIds(order) {
 function canAccessWorkOrder(member, order, nodeMap) {
   const ids = workOrderTargetIds(order);
   if (!ids.length) return true;
-  return ids.every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
+  return ids.every((id) => {
+    const node = nodeMap.get(id) || null;
+    if (!canMemberAccessAgentNode(member, id, node)) return false;
+    if (member.role === 'owner') return true;
+    const workspaceId = order.configSnapshot?.nodes?.[id]?.workspaceId || order.nodes?.[id]?.workspaceId;
+    if (!workspaceId) return true;
+    const hidden = Array.isArray(node?.hiddenWorkspaces?.[member.memberId])
+      ? node.hiddenWorkspaces[member.memberId].map(String) : [];
+    return !hidden.includes(String(workspaceId));
+  });
 }
 
 async function discoverAuthorizedVisibleRepos(store, member, { nowMs = Date.now() } = {}) {
@@ -251,22 +260,8 @@ async function discoverAuthorizedVisibleRepos(store, member, { nowMs = Date.now(
   const onlineSince = nowMs - HOST_ONLINE_TTL_MS;
   const repoSet = new Set();
 
-  const hiddenReposForMember = new Set();
-  if (member.role !== 'owner') {
-    for (const hb of heartbeats) {
-      const node = nodeMap.get(hb.hostId) || null;
-      const hidden = new Set(Array.isArray(node?.hiddenWorkspaces?.[member.memberId])
-        ? node.hiddenWorkspaces[member.memberId].map(String) : []);
-      if (!hidden.size) continue;
-      for (const ws of (Array.isArray(hb.workspaceTree) ? hb.workspaceTree : [])) {
-        if (ws && hidden.has(String(ws.workspaceId))) {
-          const r = normalizeRepo(ws.git?.repo);
-          if (r) hiddenReposForMember.add(r);
-        }
-      }
-    }
-  }
-
+  // Derive authorized GitHub repos strictly from accessible, enabled hosts' non-hidden workspaces.
+  // Never trust user-writable session.projectRepo strings for repository authorization.
   for (const hb of heartbeats) {
     const node = nodeMap.get(hb.hostId) || null;
     if (node?.enabled === false) continue;
@@ -286,17 +281,6 @@ async function discoverAuthorizedVisibleRepos(store, member, { nowMs = Date.now(
     && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)
     && canMemberAccessSessionRecord(member, session, nodeMap)
   ));
-
-  for (const session of accessibleSessions) {
-    if (!(session.kind === 'room' || session.isSuperMaster)) continue;
-    const rawRepo = typeof session.projectRepo === 'string'
-      ? session.projectRepo : session.projectRepo?.repo;
-    const remoteHost = typeof session.projectRepo === 'object' && session.projectRepo?.remoteHost
-      ? String(session.projectRepo.remoteHost).trim().toLowerCase() : 'github.com';
-    if (!ALLOWED_GITHUB_HOSTS.has(remoteHost)) continue;
-    const repo = normalizeRepo(rawRepo);
-    if (repo && !hiddenReposForMember.has(repo)) repoSet.add(repo);
-  }
 
   return {
     repos: [...repoSet].sort(),
@@ -350,6 +334,7 @@ function extractPrRefsFromOrder(order, ownerSession) {
     const repo = normalizeRepo(rawRepo) || urlRepo || orderRepo;
     const prNumber = Number(rawNumber) || urlNumber;
     if (!repo || !Number.isSafeInteger(prNumber) || prNumber < 1) return;
+    if (orderRepo && repo !== orderRepo) return;
     if (urlRepo && urlRepo !== repo) return;
     if (urlNumber && urlNumber !== prNumber) return;
     refs.set(`${repo}#${prNumber}`, { repo, prNumber });
@@ -367,6 +352,10 @@ function extractPrRefsFromOrder(order, ownerSession) {
   }
   if (order.acceptedDelivery && typeof order.acceptedDelivery === 'object') {
     addRef(order.acceptedDelivery.repo, order.acceptedDelivery.prNumber, order.acceptedDelivery.prUrl);
+    if (order.acceptedDelivery.precheck?.prReady && typeof order.acceptedDelivery.precheck.prReady === 'object') {
+      const acceptedReady = order.acceptedDelivery.precheck.prReady;
+      addRef(acceptedReady.repo, acceptedReady.prNumber, acceptedReady.prUrl);
+    }
   }
   if (order.releaseStatus?.merged && typeof order.releaseStatus.merged === 'object') {
     addRef(orderRepo, order.releaseStatus.merged.prNumber);
@@ -392,6 +381,22 @@ function isOrderActivelyManagingPr(order) {
   return false;
 }
 
+async function mapWithBoundedConcurrency(items, concurrency, mapper) {
+  if (!items.length) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const out = new Array(items.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      out[idx] = await mapper(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, worker));
+  return out;
+}
+
 async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, targetRepos) {
   const targetRepoSet = new Set(targetRepos);
   const index = new Map(); // `${repo}#${prNumber}` -> array of work order records
@@ -402,51 +407,74 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
   })));
 
   const seenOrders = new Set();
+  const candidates = [];
   for (const { ownerSession, list } of listsByOwner) {
     for (const order of list) {
       const orderKey = `${ownerSession.sessionId}/${order?.workOrderId}`;
       if (!order?.workOrderId || seenOrders.has(orderKey) || isInternalWorkOrder(order)) continue;
       if (!canAccessWorkOrder(member, order, nodeMap)) continue;
       seenOrders.add(orderKey);
-
       const { orderRepo, refs } = extractPrRefsFromOrder(order, ownerSession);
-      const refMap = new Map(refs.map((r) => [`${r.repo}#${r.prNumber}`, r]));
+      candidates.push({ ownerSession, order, orderRepo, refs });
+    }
+  }
 
-      if (orderRepo && targetRepoSet.has(orderRepo) && typeof store.getWorkOrderIssueLink === 'function') {
-        const link = await store.getWorkOrderIssueLink(orderRepo, ownerSession.sessionId, order.workOrderId).catch(() => null);
-        if (link && normalizeRepo(link.issue?.repo) === orderRepo && Array.isArray(link.prNumbers)) {
-          for (const prNumber of link.prNumbers) {
-            if (Number.isSafeInteger(prNumber) && prNumber >= 1) {
-              refMap.set(`${orderRepo}#${prNumber}`, { repo: orderRepo, prNumber });
-            }
-          }
+  const issueLinkCandidates = typeof store.getWorkOrderIssueLink === 'function'
+    ? candidates.filter(({ orderRepo }) => Boolean(orderRepo && targetRepoSet.has(orderRepo)))
+    : [];
+  const issueLinkResults = await mapWithBoundedConcurrency(
+    issueLinkCandidates,
+    8,
+    async ({ ownerSession, order, orderRepo }) => {
+      const link = await store.getWorkOrderIssueLink(orderRepo, ownerSession.sessionId, order.workOrderId).catch(() => null);
+      return { key: `${ownerSession.sessionId}/${order.workOrderId}`, link };
+    },
+  );
+  const issueLinksByOrder = new Map(issueLinkResults.map((entry) => [entry.key, entry.link]));
+
+  for (const { ownerSession, order, orderRepo, refs } of candidates) {
+    const refMap = new Map(refs.map((r) => [`${r.repo}#${r.prNumber}`, r]));
+    const link = issueLinksByOrder.get(`${ownerSession.sessionId}/${order.workOrderId}`);
+    if (link && normalizeRepo(link.issue?.repo) === orderRepo
+      && (order.createdAt || '') === (link.sourceCreatedAt || '')
+      && Array.isArray(link.prNumbers)) {
+      for (const prNumber of link.prNumbers) {
+        if (Number.isSafeInteger(prNumber) && prNumber >= 1) {
+          refMap.set(`${orderRepo}#${prNumber}`, { repo: orderRepo, prNumber });
         }
       }
+    }
 
-      for (const { repo, prNumber } of refMap.values()) {
-        if (!targetRepoSet.has(repo)) continue;
-        const key = `${repo}#${prNumber}`;
-        const bucket = index.get(key) || [];
-        bucket.push({
-          roomId: ownerSession.sessionId,
-          workOrderId: order.workOrderId,
-          status: order.status || 'queued',
-          verificationStatus: order.verificationStatus || '',
-          verificationStrategy: order.verificationStrategy || '',
-          mergeStatus: order.mergeState?.status || '',
-          headSha: order.headSha || order.deliveryEvidence?.headSha || order.mergeState?.headSha || '',
-          isLive: isOrderActivelyManagingPr(order),
-          updatedAt: order.updatedAt || order.createdAt || '',
-        });
-        index.set(key, bucket);
-      }
+    for (const { repo, prNumber } of refMap.values()) {
+      if (!targetRepoSet.has(repo)) continue;
+      const key = `${repo}#${prNumber}`;
+      const bucket = index.get(key) || [];
+      bucket.push({
+        roomId: ownerSession.sessionId,
+        workOrderId: order.workOrderId,
+        status: order.status || 'queued',
+        verificationStatus: order.verificationStatus || '',
+        verificationStrategy: order.verificationStrategy || '',
+        mergeStatus: order.mergeState?.status || '',
+        headSha: order.headSha
+          || order.deliveryEvidence?.headSha
+          || order.mergeState?.headSha
+          || order.verificationPrecheck?.prReady?.headSha
+          || order.acceptedDelivery?.precheck?.prReady?.headSha
+          || '',
+        isLive: isOrderActivelyManagingPr(order),
+        updatedAt: order.updatedAt || order.createdAt || '',
+      });
+      index.set(key, bucket);
     }
   }
   return index;
 }
 
-function parseNextLinkUrl(linkHeader, expectedOrigin, expectedPathname) {
-  if (typeof linkHeader !== 'string' || !linkHeader.trim()) return { hasNext: false, nextUrl: null, invalidLink: false };
+function parseNextLinkUrl(linkHeader, expectedOrigin, expectedPathname, expectedSuffix, boundRepoId = null) {
+  if (typeof linkHeader !== 'string' || !linkHeader.trim()) {
+    return { hasNext: false, nextUrl: null, invalidLink: false, observedRepoId: boundRepoId };
+  }
   const segments = linkHeader.split(',');
   for (const segment of segments) {
     const match = /<([^>]+)>/.exec(segment);
@@ -454,15 +482,28 @@ function parseNextLinkUrl(linkHeader, expectedOrigin, expectedPathname) {
     if (!/;\s*rel\s*=\s*"?next"?(?:\s*;|\s*$)/i.test(segment)) continue;
     try {
       const parsed = new URL(match[1]);
-      if (parsed.origin !== expectedOrigin || parsed.pathname.toLowerCase() !== expectedPathname.toLowerCase()) {
-        return { hasNext: true, nextUrl: null, invalidLink: true };
+      if (parsed.origin !== expectedOrigin || parsed.username || parsed.password) {
+        return { hasNext: true, nextUrl: null, invalidLink: true, observedRepoId: boundRepoId };
       }
-      return { hasNext: true, nextUrl: parsed.href, invalidLink: false };
+      const lowerPath = parsed.pathname.toLowerCase();
+      if (lowerPath === expectedPathname.toLowerCase()) {
+        return { hasNext: true, nextUrl: parsed.href, invalidLink: false, observedRepoId: boundRepoId };
+      }
+      // GitHub REST API commonly emits /repositories/<numericRepoId>/<suffix> for rel="next".
+      const numericMatch = /^\/repositories\/([1-9]\d*)(\/.*)$/i.exec(parsed.pathname);
+      if (numericMatch && expectedSuffix && numericMatch[2].toLowerCase() === expectedSuffix.toLowerCase()) {
+        const repoId = numericMatch[1];
+        if (boundRepoId != null && String(boundRepoId) !== repoId) {
+          return { hasNext: true, nextUrl: null, invalidLink: true, observedRepoId: boundRepoId };
+        }
+        return { hasNext: true, nextUrl: parsed.href, invalidLink: false, observedRepoId: repoId };
+      }
+      return { hasNext: true, nextUrl: null, invalidLink: true, observedRepoId: boundRepoId };
     } catch {
-      return { hasNext: true, nextUrl: null, invalidLink: true };
+      return { hasNext: true, nextUrl: null, invalidLink: true, observedRepoId: boundRepoId };
     }
   }
-  return { hasNext: false, nextUrl: null, invalidLink: false };
+  return { hasNext: false, nextUrl: null, invalidLink: false, observedRepoId: boundRepoId };
 }
 
 async function classifyGithubHttpError(response) {
@@ -489,7 +530,10 @@ async function classifyGithubHttpError(response) {
     try {
       const parsed = await response.json();
       bodyMessage = typeof parsed?.message === 'string' ? parsed.message : '';
-    } catch {
+    } catch (error) {
+      if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+        return { readbackState: READBACK_STATES.UNREADABLE, reason: 'timeout', httpStatus: status };
+      }
       bodyMessage = '';
     }
     if (/rate\s*limit|secondary rate|abuse/i.test(bodyMessage)) {
@@ -504,7 +548,14 @@ async function classifyGithubHttpError(response) {
   };
 }
 
-async function fetchGithubJsonPage(url, { fetchImpl = globalThis.fetch, token = '', signal, expectedPathname }) {
+async function fetchGithubJsonPage(url, {
+  fetchImpl = globalThis.fetch,
+  token = '',
+  signal,
+  expectedPathname,
+  expectedSuffix = '',
+  boundRepoId = null,
+}) {
   let response;
   try {
     response = await fetchImpl(url, {
@@ -539,17 +590,33 @@ async function fetchGithubJsonPage(url, { fetchImpl = globalThis.fetch, token = 
   try {
     value = await response.json();
   } catch (error) {
+    if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+      return { ok: false, readbackState: READBACK_STATES.UNREADABLE, reason: 'timeout', httpStatus: response.status };
+    }
     if (error instanceof SyntaxError || error instanceof TypeError) {
       return { ok: false, readbackState: READBACK_STATES.UNREADABLE, reason: 'invalid_json', httpStatus: response.status };
     }
     throw error;
   }
 
-  const link = parseNextLinkUrl(response.headers?.get('link') || '', GITHUB_API_ORIGIN, expectedPathname);
+  const link = parseNextLinkUrl(
+    response.headers?.get('link') || '',
+    GITHUB_API_ORIGIN,
+    expectedPathname,
+    expectedSuffix,
+    boundRepoId,
+  );
   if (link.invalidLink) {
     return { ok: false, readbackState: READBACK_STATES.UNREADABLE, reason: 'invalid_pagination_link', httpStatus: response.status };
   }
-  return { ok: true, value, hasNext: link.hasNext, nextUrl: link.nextUrl, httpStatus: response.status };
+  return {
+    ok: true,
+    value,
+    hasNext: link.hasNext,
+    nextUrl: link.nextUrl,
+    observedRepoId: link.observedRepoId,
+    httpStatus: response.status,
+  };
 }
 
 async function fetchHeadCheckRuns(repo, headSha, {
@@ -558,11 +625,14 @@ async function fetchHeadCheckRuns(repo, headSha, {
   checkPerPage = DEFAULT_CHECK_PER_PAGE,
   maxCheckPages = DEFAULT_MAX_CHECK_PAGES,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  boundRepoId = null,
 } = {}) {
-  const expectedPathname = `/repos/${repo}/commits/${headSha}/check-runs`;
+  const expectedSuffix = `/commits/${headSha}/check-runs`;
+  const expectedPathname = `/repos/${repo}${expectedSuffix}`;
   const visited = new Set();
   const runsByKey = new Map();
   let totalCount = null;
+  let activeRepoId = boundRepoId;
   let nextUrl = `${GITHUB_API_ORIGIN}${expectedPathname}?per_page=${checkPerPage}&filter=latest&page=1`;
   let pages = 0;
 
@@ -580,6 +650,8 @@ async function fetchHeadCheckRuns(repo, headSha, {
       token,
       signal: AbortSignal.timeout(requestTimeoutMs),
       expectedPathname,
+      expectedSuffix,
+      boundRepoId: activeRepoId,
     });
     if (!page.ok) {
       return {
@@ -589,6 +661,7 @@ async function fetchHeadCheckRuns(repo, headSha, {
         ciSummary: null,
       };
     }
+    if (page.observedRepoId != null) activeRepoId = page.observedRepoId;
     const runs = page.value?.check_runs;
     const pageTotal = page.value?.total_count;
     if (!Array.isArray(runs) || !Number.isSafeInteger(pageTotal) || pageTotal < 0
@@ -654,12 +727,14 @@ async function fetchRepoOpenPullRequests(rawRepo, {
   if (!repo) throw new TypeError('Expected a valid GitHub owner/repo.');
   const safePerPage = Math.max(1, Math.min(100, Math.floor(Number(perPage) || DEFAULT_PER_PAGE)));
   const safeMaxPages = Math.max(1, Math.floor(Number(maxPagesPerRun) || DEFAULT_MAX_PAGES_PER_RUN));
-  const expectedPathname = `/repos/${repo}/pulls`;
+  const expectedSuffix = '/pulls';
+  const expectedPathname = `/repos/${repo}${expectedSuffix}`;
   const webPrefix = `${GITHUB_WEB_ORIGIN}/${repo}`;
 
   const visited = new Set();
   const prsByNumber = new Map();
   let pagesFetched = 0;
+  let boundRepoId = null;
   let nextUrl = `${GITHUB_API_ORIGIN}${expectedPathname}?state=open&sort=created&direction=asc&per_page=${safePerPage}&page=1`;
 
   while (nextUrl) {
@@ -695,6 +770,8 @@ async function fetchRepoOpenPullRequests(rawRepo, {
       token,
       signal: AbortSignal.timeout(requestTimeoutMs),
       expectedPathname,
+      expectedSuffix,
+      boundRepoId,
     });
     if (!page.ok) {
       return {
@@ -728,7 +805,26 @@ async function fetchRepoOpenPullRequests(rawRepo, {
     for (const item of page.value) {
       const number = item?.number;
       const expectedUrl = `${webPrefix}/pull/${number}`;
-      if (!Number.isSafeInteger(number) || number < 1
+      const itemRepoId = item?.base?.repo?.id;
+      const validRepoId = itemRepoId === undefined || (Number.isSafeInteger(itemRepoId) && itemRepoId > 0);
+      if (validRepoId && itemRepoId !== undefined) {
+        if (boundRepoId != null && String(boundRepoId) !== String(itemRepoId)) {
+          return {
+            repo,
+            readbackState: READBACK_STATES.UNREADABLE,
+            reason: 'invalid_pr_payload',
+            httpStatus: page.httpStatus,
+            pagesFetched,
+            truncated: true,
+            pageCheckpoint: null,
+            prs: [],
+            error: 'GitHub returned inconsistent repository IDs across pull request pages.',
+          };
+        }
+        boundRepoId = String(itemRepoId);
+      }
+      if (!validRepoId
+        || !Number.isSafeInteger(number) || number < 1
         || !matchesUrl(item.html_url, expectedUrl)
         || normalizeRepo(item.base?.repo?.full_name) !== repo
         || item.state !== 'open'
@@ -768,6 +864,22 @@ async function fetchRepoOpenPullRequests(rawRepo, {
         checkReadback: null,
       });
     }
+    if (page.observedRepoId != null) {
+      if (boundRepoId != null && String(boundRepoId) !== String(page.observedRepoId)) {
+        return {
+          repo,
+          readbackState: READBACK_STATES.UNREADABLE,
+          reason: 'invalid_pagination_link',
+          httpStatus: page.httpStatus,
+          pagesFetched,
+          truncated: true,
+          pageCheckpoint: null,
+          prs: [],
+          error: 'GitHub pagination link repository ID did not match the pull request repository.',
+        };
+      }
+      boundRepoId = String(page.observedRepoId);
+    }
     nextUrl = page.hasNext ? page.nextUrl : null;
   }
 
@@ -775,23 +887,16 @@ async function fetchRepoOpenPullRequests(rawRepo, {
   if (includeChecks && prs.length > 0) {
     const uniqueShas = [...new Set(prs.map((pr) => pr.headSha))];
     const checksBySha = new Map();
-    const concurrency = Math.min(6, uniqueShas.length);
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < uniqueShas.length) {
-        const idx = cursor;
-        cursor += 1;
-        const headSha = uniqueShas[idx];
-        checksBySha.set(headSha, await fetchHeadCheckRuns(repo, headSha, {
-          fetchImpl,
-          token,
-          checkPerPage,
-          maxCheckPages,
-          requestTimeoutMs,
-        }));
-      }
-    };
-    await Promise.all(Array.from({ length: concurrency }, worker));
+    await mapWithBoundedConcurrency(uniqueShas, 6, async (headSha) => {
+      checksBySha.set(headSha, await fetchHeadCheckRuns(repo, headSha, {
+        fetchImpl,
+        token,
+        checkPerPage,
+        maxCheckPages,
+        requestTimeoutMs,
+        boundRepoId,
+      }));
+    });
     for (const pr of prs) {
       pr.checkReadback = checksBySha.get(pr.headSha);
     }
@@ -885,12 +990,16 @@ function evaluatePrRecord(prev, pr, linkedOrders, nowMs) {
     pauseReason,
     ledgerState,
     governanceStatus: observationState !== 'complete'
-      ? (ledgerState === 'unlinked' ? 'pending_review' : (activelyManaged ? 'managed' : 'unknown'))
+      ? (ledgerState === 'unlinked' ? 'pending_review' : 'unknown')
       : (activelyManaged ? 'managed' : (ledgerState === 'unlinked' ? 'pending_review' : 'unmanaged')),
     linkedWorkOrders: compactLinked,
     ciStatus: pr.checkReadback?.ciStatus || 'unknown',
     ciSummary: pr.checkReadback?.ciSummary || null,
   };
+
+  const priorReadyAlertsBySha = prev?.emittedReadyAlertsBySha && typeof prev.emittedReadyAlertsBySha === 'object'
+    ? { ...prev.emittedReadyAlertsBySha }
+    : (prev?.emittedReadyAlert?.headSha ? { [prev.emittedReadyAlert.headSha]: prev.emittedReadyAlert } : {});
 
   if (observationState !== 'complete') {
     const sameHead = !prev?.readyGateHeadSha || prev.readyGateHeadSha === pr.headSha;
@@ -908,6 +1017,7 @@ function evaluatePrRecord(prev, pr, linkedOrders, nowMs) {
         readyGateLastTickAt: null,
         readyGateHeadSha: pr.headSha,
         emittedReadyAlert: sameHead ? (prev?.emittedReadyAlert || null) : null,
+        emittedReadyAlertsBySha: priorReadyAlertsBySha,
       },
       newAlerts: [],
     };
@@ -916,7 +1026,16 @@ function evaluatePrRecord(prev, pr, linkedOrders, nowMs) {
   const newAlerts = [];
 
   if (activelyManaged) {
-    const nextStreakId = prev && prev.governanceStatus !== 'managed'
+    const hasPriorUnmanagedHistory = Boolean(
+      prev && (
+        prev.governanceStatus !== 'managed'
+        || Number(prev.unmanagedEvidenceMs) > 0
+        || Object.keys(prev.emittedMilestones || {}).length > 0
+        || Object.keys(priorReadyAlertsBySha).length > 0
+        || prev.emittedReadyAlert
+      ),
+    );
+    const nextStreakId = hasPriorUnmanagedHistory
       ? (Number(prev.unmanagedStreakId) || 1) + 1
       : (Number(prev?.unmanagedStreakId) || 1);
     return {
@@ -933,6 +1052,7 @@ function evaluatePrRecord(prev, pr, linkedOrders, nowMs) {
         readyGateLastTickAt: null,
         readyGateHeadSha: pr.headSha,
         emittedReadyAlert: null,
+        emittedReadyAlertsBySha: {},
       },
       newAlerts,
     };
@@ -976,6 +1096,7 @@ function evaluatePrRecord(prev, pr, linkedOrders, nowMs) {
 
   // Ready + gate-satisfied unhandled 30-minute timer (strictly bound to headSha).
   const gateSatisfied = isReadyGateSatisfied(pr, pr.checkReadback, linkedOrders);
+  const emittedReadyAlertsBySha = { ...priorReadyAlertsBySha };
   let readyGateEvidenceMs = 0;
   let readyGateAnchorAt = null;
   let readyGateLastTickAt = null;
@@ -990,29 +1111,42 @@ function evaluatePrRecord(prev, pr, linkedOrders, nowMs) {
     readyGateAnchorAt = (sameHead && prev?.readyGateAnchorAt) ? prev.readyGateAnchorAt : nowIso;
     readyGateLastTickAt = Number.isFinite(prevReadyTickMs) && prevReadyTickMs > nowMs
       ? prev.readyGateLastTickAt : nowIso;
+    const previouslyEmitted = emittedReadyAlertsBySha[pr.headSha] || null;
     emittedReadyAlert = sameHead && prev?.emittedReadyAlert?.headSha === pr.headSha
       ? prev.emittedReadyAlert : null;
 
     if (readyGateEvidenceMs >= READY_GATE_UNHANDLED_MS && !emittedReadyAlert) {
-      const dedupeKey = `pr_gov:${pr.repo}#${pr.prNumber}:streak:${streakId}:ready30m:${pr.headSha}`;
-      emittedReadyAlert = {
-        alertType: 'ready_gate_30m',
-        thresholdMs: READY_GATE_UNHANDLED_MS,
-        repo: pr.repo,
-        prNumber: pr.prNumber,
-        url: pr.url,
-        title: pr.title,
-        isDraft: false,
-        headSha: pr.headSha,
-        ledgerState,
-        governanceStatus: base.governanceStatus,
-        evidencedMs: readyGateEvidenceMs,
-        emittedAt: nowIso,
-        streakId,
-        dedupeKey,
-        recommendedAction: ledgerState === 'unlinked' ? 'pending_manual_review' : 'ready_pr_needs_disposition',
-      };
-      newAlerts.push(emittedReadyAlert);
+      if (previouslyEmitted) {
+        // Already emitted for this (streakId, headSha): restore active state without re-emitting a duplicate alert.
+        emittedReadyAlert = previouslyEmitted;
+      } else {
+        const dedupeKey = `pr_gov:${pr.repo}#${pr.prNumber}:streak:${streakId}:ready30m:${pr.headSha}`;
+        emittedReadyAlert = {
+          alertType: 'ready_gate_30m',
+          thresholdMs: READY_GATE_UNHANDLED_MS,
+          repo: pr.repo,
+          prNumber: pr.prNumber,
+          url: pr.url,
+          title: pr.title,
+          isDraft: false,
+          headSha: pr.headSha,
+          ledgerState,
+          governanceStatus: base.governanceStatus,
+          evidencedMs: readyGateEvidenceMs,
+          emittedAt: nowIso,
+          streakId,
+          dedupeKey,
+          recommendedAction: ledgerState === 'unlinked' ? 'pending_manual_review' : 'ready_pr_needs_disposition',
+        };
+        emittedReadyAlertsBySha[pr.headSha] = emittedReadyAlert;
+        const shaKeys = Object.keys(emittedReadyAlertsBySha);
+        if (shaKeys.length > 8) {
+          for (const staleSha of shaKeys.slice(0, shaKeys.length - 8)) {
+            delete emittedReadyAlertsBySha[staleSha];
+          }
+        }
+        newAlerts.push(emittedReadyAlert);
+      }
     }
   }
 
@@ -1030,6 +1164,7 @@ function evaluatePrRecord(prev, pr, linkedOrders, nowMs) {
       readyGateLastTickAt,
       readyGateHeadSha,
       emittedReadyAlert,
+      emittedReadyAlertsBySha,
     },
     newAlerts,
   };
@@ -1086,9 +1221,9 @@ async function claimPatrolCursor(table, scopeHash, memberId, { nowMs, respectSch
       intervalMs: PATROL_INTERVAL_MS,
       leaseToken,
       leaseUntil,
-      inProgressRunId: activeRunId,
-      completedReposInRun,
-      lastRunStartedAt: resuming ? cursor.lastRunStartedAt : nowIso,
+      inProgressRunId: repoFilter ? (cursor.inProgressRunId || null) : activeRunId,
+      completedReposInRun: repoFilter ? (cursor.completedReposInRun || []) : completedReposInRun,
+      lastRunStartedAt: repoFilter ? (cursor.lastRunStartedAt || nowIso) : (resuming ? cursor.lastRunStartedAt : nowIso),
       zeroModelCalls: true,
     };
     return {
@@ -1101,10 +1236,18 @@ async function claimPatrolCursor(table, scopeHash, memberId, { nowMs, respectSch
   return { ...result, cursor: value };
 }
 
-async function checkpointRepoCompletion(table, scopeHash, leaseToken, repo, pageCheckpoint, nowMs) {
-  const leaseUntil = new Date(nowMs + PATROL_LEASE_MS).toISOString();
-  await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (cursor) => {
+async function hasActivePatrolLease(table, scopeHash, leaseToken) {
+  const { value } = await readJsonEntity(table, 'pr_gov_cursor', scopeHash);
+  return Boolean(value && value.leaseToken === leaseToken);
+}
+
+async function checkpointRepoCompletion(table, scopeHash, leaseToken, repo, pageCheckpoint, leaseNowMs, { repoFilter = '' } = {}) {
+  const leaseUntil = new Date(leaseNowMs + PATROL_LEASE_MS).toISOString();
+  const { written } = await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (cursor) => {
     if (!cursor || cursor.leaseToken !== leaseToken) return { abort: true };
+    if (repoFilter) {
+      return { value: { ...cursor, leaseUntil } };
+    }
     const completed = new Set(Array.isArray(cursor.completedReposInRun) ? cursor.completedReposInRun : []);
     completed.add(repo);
     return {
@@ -1117,13 +1260,27 @@ async function checkpointRepoCompletion(table, scopeHash, leaseToken, repo, page
       },
     };
   });
+  return { written };
 }
 
 async function finishPatrolCursor(table, scopeHash, leaseToken, { runId, nowMs, repoFilter, summary, pageCheckpoint }) {
   const nowIso = new Date(nowMs).toISOString();
   const nextDueAt = new Date(nowMs + PATROL_INTERVAL_MS).toISOString();
-  const { value } = await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (cursor) => {
+  const { written, value } = await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (cursor) => {
     if (!cursor || cursor.leaseToken !== leaseToken) return { abort: true };
+    if (repoFilter) {
+      return {
+        value: {
+          ...cursor,
+          leaseToken: null,
+          leaseUntil: null,
+          lastRunId: runId,
+          lastRunCompletedAt: nowIso,
+          runCount: (Number(cursor.runCount) || 0) + 1,
+          zeroModelCalls: true,
+        },
+      };
+    }
     return {
       value: {
         ...cursor,
@@ -1133,7 +1290,7 @@ async function finishPatrolCursor(table, scopeHash, leaseToken, { runId, nowMs, 
         completedReposInRun: [],
         lastRunId: runId,
         lastRunCompletedAt: nowIso,
-        nextDueAt: repoFilter ? (cursor.nextDueAt || null) : nextDueAt,
+        nextDueAt,
         pageCheckpoint: pageCheckpoint || null,
         runCount: (Number(cursor.runCount) || 0) + 1,
         zeroModelCalls: true,
@@ -1141,10 +1298,10 @@ async function finishPatrolCursor(table, scopeHash, leaseToken, { runId, nowMs, 
       },
     };
   });
-  return value;
+  return { written, value };
 }
 
-function buildPublicCursor(cursor, nowMs) {
+function buildPublicCursor(cursor, nowMs, visibleRepos = []) {
   if (!cursor) {
     return {
       lastRunId: null,
@@ -1158,18 +1315,22 @@ function buildPublicCursor(cursor, nowMs) {
       pageCheckpoint: null,
     };
   }
+  const visibleSet = new Set(visibleRepos);
   const leaseExpiresMs = cursor.leaseUntil ? Date.parse(cursor.leaseUntil) : NaN;
   const leaseActive = Boolean(cursor.leaseToken && Number.isFinite(leaseExpiresMs) && leaseExpiresMs > nowMs);
+  const repoCursor = cursor.repoCursor && visibleSet.has(cursor.repoCursor) ? cursor.repoCursor : null;
+  const pageCheckpoint = cursor.pageCheckpoint && visibleSet.has(cursor.pageCheckpoint.repo)
+    ? cursor.pageCheckpoint : null;
   return {
     lastRunId: cursor.lastRunId || null,
     lastRunStartedAt: cursor.lastRunStartedAt || null,
     lastRunCompletedAt: cursor.lastRunCompletedAt || null,
     nextDueAt: cursor.nextDueAt || null,
-    repoCursor: cursor.repoCursor || null,
+    repoCursor,
     runCount: Number(cursor.runCount) || 0,
     leaseActive,
     interrupted: Boolean(cursor.inProgressRunId),
-    pageCheckpoint: cursor.pageCheckpoint || null,
+    pageCheckpoint,
   };
 }
 
@@ -1271,7 +1432,7 @@ async function readPrGovernanceSnapshot({
     memberId: member.memberId,
     generatedAt: new Date(nowMs).toISOString(),
     policy: GOVERNANCE_POLICY,
-    cursor: buildPublicCursor(cursor, nowMs),
+    cursor: buildPublicCursor(cursor, nowMs, targetRepos),
     summary,
     repos,
     pullRequests,
@@ -1343,10 +1504,18 @@ async function runPrGovernancePatrol({
     ? await buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, reposToProcess)
     : new Map();
 
+  const startWallMs = Date.now();
+  const leaseNowMs = () => nowMs + Math.max(0, Date.now() - startWallMs);
   const nowIso = new Date(nowMs).toISOString();
   const newAlerts = [];
+  let leaseLost = false;
 
   for (const repo of reposToProcess) {
+    if (!await hasActivePatrolLease(table, scopeHash, claim.leaseToken)) {
+      leaseLost = true;
+      break;
+    }
+
     const token = String(tokenResolver(repo) || '');
     const result = await fetchRepoOpenPullRequests(repo, {
       fetchImpl,
@@ -1358,6 +1527,12 @@ async function runPrGovernancePatrol({
       requestTimeoutMs,
       includeChecks: true,
     });
+
+    // Re-verify lease ownership after network I/O before writing any repo or PR state.
+    if (!await hasActivePatrolLease(table, scopeHash, claim.leaseToken)) {
+      leaseLost = true;
+      break;
+    }
 
     const prPart = prPartitionKey(scopeHash, repo);
     const existingRows = await listJsonEntities(table, prPart);
@@ -1412,12 +1587,36 @@ async function runPrGovernancePatrol({
       },
     }));
 
-    await checkpointRepoCompletion(table, scopeHash, claim.leaseToken, repo, result.pageCheckpoint, nowMs);
+    const checkpoint = await checkpointRepoCompletion(
+      table,
+      scopeHash,
+      claim.leaseToken,
+      repo,
+      result.pageCheckpoint,
+      leaseNowMs(),
+      { repoFilter: normalizedFilter },
+    );
+    if (!checkpoint.written) {
+      leaseLost = true;
+      break;
+    }
   }
 
   const preFinishSnapshot = await readPrGovernanceSnapshot({ store, member, nowMs, repoFilter: normalizedFilter });
+  if (leaseLost) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: 'lease_lost',
+      runId: claim.runId,
+      memberId: member.memberId,
+      newAlerts,
+      snapshot: preFinishSnapshot,
+    };
+  }
+
   const activePageCheckpoint = preFinishSnapshot.repos.find((r) => r.pageCheckpoint)?.pageCheckpoint || null;
-  const finishedCursor = await finishPatrolCursor(table, scopeHash, claim.leaseToken, {
+  const finish = await finishPatrolCursor(table, scopeHash, claim.leaseToken, {
     runId: claim.runId,
     nowMs,
     repoFilter: normalizedFilter,
@@ -1425,9 +1624,22 @@ async function runPrGovernancePatrol({
     pageCheckpoint: activePageCheckpoint,
   });
 
+  if (!finish.written) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: 'lease_lost',
+      runId: claim.runId,
+      memberId: member.memberId,
+      newAlerts,
+      snapshot: preFinishSnapshot,
+    };
+  }
+
+  const finishedCursor = finish.value;
   const snapshot = {
     ...preFinishSnapshot,
-    cursor: buildPublicCursor(finishedCursor, nowMs),
+    cursor: buildPublicCursor(finishedCursor, nowMs, targetRepos),
   };
 
   return {

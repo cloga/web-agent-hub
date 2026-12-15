@@ -58,6 +58,9 @@ async function resolveGovernanceCaller(request, store, { body = null, env = proc
   }
   const nodes = typeof store.listAgentNodes === 'function' ? await store.listAgentNodes() : [];
   const node = nodes.find((n) => n.agentId === hostAuth.hostId) || null;
+  if (node?.enabled === false) {
+    return { ok: false, status: 403, code: 'HOST_DISABLED', error: 'Authenticated host is disabled.' };
+  }
   if (!canMemberAccessAgentNode(resolvedMember, hostAuth.hostId, node)) {
     return { ok: false, status: 403, code: 'FORBIDDEN', error: 'The session member cannot access the Super Master host.' };
   }
@@ -148,11 +151,13 @@ async function handlePrGovernanceRun(request, {
       repoFilter,
       respectSchedule,
     });
-    if (result.skipped && result.reason === 'lease_active') {
+    if (result.skipped && (result.reason === 'lease_active' || result.reason === 'lease_lost')) {
       return respond(409, {
         ok: false,
-        code: 'PATROL_IN_PROGRESS',
-        error: 'A PR governance patrol run is already in progress for this member.',
+        code: result.reason === 'lease_lost' ? 'PATROL_LEASE_LOST' : 'PATROL_IN_PROGRESS',
+        error: result.reason === 'lease_lost'
+          ? 'The PR governance patrol lease was taken over by another worker.'
+          : 'A PR governance patrol run is already in progress for this member.',
         cursor: result.snapshot.cursor,
       });
     }

@@ -7,7 +7,8 @@ Implements the P0 first slice of Issue #124 (part of roadmap #133; Refs #98, #31
 - **Zero model calls**: The patrol is strictly deterministic HTTP `GET` readback and storage reconciliation; no LLM or runner turn is invoked.
 - **Read-only on GitHub**: Never comments, labels, approves, merges, or closes PRs.
 - **Unlinked PRs stay `pending_review`**: Open PRs without a matching same-repo work order in the delivery ledger are marked `ledgerState: "unlinked"` and `governanceStatus: "pending_review"`. They are never auto-claimed, written back to GitHub, closed by age, or redispatched.
-- **No age-based closure and no hard PR count cap**: Pagination follows GitHub `Link: rel="next"` across all pages (validated to stay on `https://api.github.com/repos/<owner>/<repo>/pulls` with cycle protection and `redirect: "manual"`). Every open PR is persisted in its own Azure Table row so PR counts are not bounded by a single-row payload limit.
+- **No age-based closure and no hard PR count cap**: Pagination follows GitHub `Link: rel="next"` across all pages (accepting both `/repos/<owner>/<repo>/...` and GitHub's numeric `/repositories/<repoId>/...` links bound to the exact repository ID, with cycle protection and `redirect: "manual"`). Every open PR is persisted in its own Azure Table row so PR counts are not bounded by a single-row payload limit.
+- **Workspace-derived repository ACL**: Authorized visible GitHub repositories are discovered strictly from non-hidden `workspaceTree` entries on accessible, enabled hosts (never from user-writable `session.projectRepo` fields).
 
 ## Readback States
 
@@ -16,7 +17,7 @@ Every authorized visible repository records one of three explicit readback state
 | State | Meaning | Effect on Tracked PRs & Timers |
 | --- | --- | --- |
 | `complete` | All open-PR pages fetched and validated without truncation or error (including an actual empty `[]` list). | Updates open PR rows, removes PRs confirmed closed/merged, advances evidenced timers for PRs whose check-runs are also `complete`. |
-| `unreadable` | HTTP `429`, rate-limited `403`, `5xx`, `3xx` redirect, timeout, network error, invalid JSON/payload, cyclic/invalid `Link`, or truncated pagination. | Preserves existing tracked PR rows, saves `pageCheckpoint` when mid-pagination, and **pauses timing**. |
+| `unreadable` | HTTP `429`, rate-limited `403`, `5xx`, `3xx` redirect, timeout (including mid-body stream timeout), network error, invalid JSON/payload, cyclic/invalid `Link`, or truncated pagination. | Preserves existing tracked PR rows, saves a diagnostic `pageCheckpoint` when mid-pagination, and **pauses timing**. |
 | `permission_denied` | HTTP `401`, non-rate-limit `403`, or `404` (private or inaccessible repository under current credentials). | Preserves existing tracked PR rows and **pauses timing**. |
 
 At the PR level, if check-runs are incomplete (`runs.length < total_count`, truncated, timed out, or permission-denied), `observationState` is set to `incomplete_checks`, `unreadable`, or `permission_denied` and that PR's timers are likewise **paused**.
@@ -32,7 +33,7 @@ Timers advance **only** across consecutive `complete` observations (`[t_complete
 
 Reuses existing `WebAgentHubSessions` (`store.sessionsTable` on `AzureStorageStore`, with an identical CAS `WeakMap` table emulator on `MemoryStore`) with zero new cloud resources or dependencies:
 
-- `pr_gov_cursor` / `<scopeHash>`: patrol lease (`4m` TTL), 15-minute schedule (`nextDueAt`), `inProgressRunId`, `completedReposInRun` mid-run checkpoint, `repoCursor`, and `pageCheckpoint`.
+- `pr_gov_cursor` / `<scopeHash>`: patrol lease (`4m` TTL, extended per completed repository and verified before every repository write), 15-minute schedule (`nextDueAt`), `inProgressRunId`, `completedReposInRun` mid-run checkpoint, `repoCursor`, and diagnostic `pageCheckpoint` (subsequent runs always fetch from page 1 so closed PRs are only pruned after an atomic complete listing; cursor fields are filtered against currently authorized repositories on read).
 - `pr_gov_repo_<scopeHash>` / `<repoHash>`: per-repo readback state and pagination metadata.
 - `pr_gov_pr_<scopeHash>_<repoHash24>` / `pr_<10-digit-number>`: per-PR evidenced timing state and deduplicated alert watermarks (partition-isolated per member and per repo).
 
