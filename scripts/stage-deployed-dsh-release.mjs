@@ -14,19 +14,45 @@ function newerVersion(candidate, existing) {
   return false;
 }
 
-export async function stageDeployedDshRelease({ origin, version, outDir, fetchImpl = fetch }) {
+export async function stageDeployedDshRelease({
+  origin, version, outDir, fetchImpl = fetch, maxAttempts = 3, retryDelayMs = 1500,
+}) {
   if (!versionPattern.test(version)) throw new Error('Invalid DSH package version.');
   const site = new URL(origin);
   if (site.protocol !== 'https:' || ![site.origin, `${site.origin}/`].includes(origin)) {
     throw new Error('DSH release staging requires the deployment HTTPS origin.');
   }
+  const attempts = Number.isInteger(maxAttempts) && maxAttempts >= 1 ? maxAttempts : 1;
 
   const download = async (file) => {
-    const response = await fetchImpl(`${site.origin}${directory}${file}`, {
-      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(30000),
-    });
-    if (!response.ok) throw new Error(`Cannot read deployed DSH ${file} (HTTP ${response.status}).`);
-    return Buffer.from(await response.arrayBuffer());
+    const url = `${site.origin}${directory}${file}`;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      let response;
+      try {
+        response = await fetchImpl(url, {
+          cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(30000),
+        });
+      } catch (error) {
+        if (attempt >= attempts) throw error;
+        if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
+        continue;
+      }
+      if (!response.ok) {
+        const retryable = response.status === 429 || response.status >= 500;
+        if (retryable && attempt < attempts) {
+          if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
+          continue;
+        }
+        throw new Error(`Cannot read deployed DSH ${file} (HTTP ${response.status}).`);
+      }
+      try {
+        return Buffer.from(await response.arrayBuffer());
+      } catch (error) {
+        if (attempt >= attempts) throw error;
+        if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
+      }
+    }
+    throw new Error(`Cannot read deployed DSH ${file}.`);
   };
   const manifestBytes = await download('manifest.json');
   const manifest = JSON.parse(manifestBytes.toString('utf8'));
