@@ -8,7 +8,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { stripHostTaskContexts } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.103';
+export const RUNTIME_VERSION = '0.2.105';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -659,12 +659,23 @@ export function createCordisRunner(ctx) {
     }
 
     const applyModelSelection = (agent) => {
-      if (!requestedModel && !requestedReasoningEffort) return '';
       if (!agent || !agent.model || typeof agent.model.select !== 'function') return '';
-      const currentSelection = !requestedModel
-        ? (typeof agent.model.current === 'function' ? agent.model.current() : (agent.model.selection || defaultSelection))
-        : defaultSelection;
-      const targetSelection = parseModelSelection(requestedModel, currentSelection, requestedReasoningEffort);
+      const currentSelection = typeof agent.model.current === 'function'
+        ? agent.model.current()
+        : (agent.model.selection || defaultSelection);
+      if (!requestedModel && !requestedReasoningEffort) {
+        if (options.isExternalSession || !currentSelection || !currentSelection.reasoningEffort) return '';
+        if (!currentSelection.provider || !currentSelection.model) return '';
+        const { reasoningEffort: _cleared, ...clearedSelection } = currentSelection;
+        try {
+          agent.model.select(clearedSelection);
+        } catch (err) {
+          ctx.logger?.warn?.('[web-agent-hub] Failed to clear reasoningEffort on DSH agent:', err && err.message ? err.message : err);
+        }
+        return '';
+      }
+      const fallbackSelection = !requestedModel ? currentSelection : defaultSelection;
+      const targetSelection = parseModelSelection(requestedModel, fallbackSelection, requestedReasoningEffort);
       if (!targetSelection || !targetSelection.provider || !targetSelection.model) return '';
       try {
         agent.model.select(targetSelection);
@@ -747,7 +758,7 @@ export function createCordisRunner(ctx) {
       throw new Error('DSH ctx.agents.create/resume did not return a valid AgentHandle.');
     }
     let effectiveReasoningEffort = effectiveSelection?.reasoningEffort || '';
-    if (persisted && (requestedModel || requestedReasoningEffort)) {
+    if (persisted) {
       const applied = applyModelSelection(handle.agent);
       if (applied) effectiveReasoningEffort = applied;
     }
@@ -886,6 +897,7 @@ export function createCordisRunner(ctx) {
           trackPrompt ? signal : undefined, {
             reasoningEffort: normalizedReasoningEffort,
             permissionPolicy,
+            isExternalSession,
             onSettingsApplied: (settings) => { appliedSettings = settings; },
           });
         if (!isSuperMasterAsk) return opened;

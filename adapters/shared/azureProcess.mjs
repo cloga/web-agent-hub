@@ -65,6 +65,12 @@ export function launchAzureProcess(args, {
   let output = '';
   let finishProcess;
   let treePending = false;
+  let childClosed = false;
+  let killerConfirmed128 = false;
+  const isPidGone = (pid) => {
+    try { killImpl(pid, 0); return false; }
+    catch (error) { return error?.code === 'ESRCH'; }
+  };
   const cancel = () => {
     if (settled || cancelled) return;
     cancelled = true;
@@ -81,7 +87,16 @@ export function launchAzureProcess(args, {
           windowsHide: true, shell: false, stdio: 'ignore',
         });
         killer.on('error', () => finishProcess(null, 'AZURE_TERMINATION_UNCONFIRMED', true));
-        killer.on('close', (code) => finishProcess(null, code === 0 ? '' : 'AZURE_TERMINATION_UNCONFIRMED', code !== 0));
+        killer.on('close', (code) => {
+          if (code === 0 || (code === 128 && childClosed)) {
+            finishProcess(null, '', false);
+          } else if (code === 128 && isPidGone(child.pid)) {
+            // Wait for child 'close' (stdio EOF) before killTimer expires; fail closed if descendants hold pipes open.
+            killerConfirmed128 = true;
+          } else {
+            finishProcess(null, 'AZURE_TERMINATION_UNCONFIRMED', true);
+          }
+        });
         killTimer = setTimeout(() => finishProcess(null, 'AZURE_TERMINATION_UNCONFIRMED', true), 8000);
         killTimer.unref?.();
       } catch { finishProcess(null, 'AZURE_TERMINATION_UNCONFIRMED', true); }
@@ -128,7 +143,11 @@ export function launchAzureProcess(args, {
       });
       child.stderr?.on('data', (data) => onData?.(String(data)));
       child.on('error', () => { if (!treePending) finish(null, 'AZURE_CLI_UNAVAILABLE'); });
-      child.on('close', (code) => { if (!treePending) finish(code); });
+      child.on('close', (code) => {
+        childClosed = true;
+        if (!treePending) finish(code);
+        else if (killerConfirmed128) finish(null, '', false);
+      });
       timer = setTimeout(() => {
         timedOut = true;
         cancel();

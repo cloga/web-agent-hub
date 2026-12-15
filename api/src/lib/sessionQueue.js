@@ -11,6 +11,7 @@ const {
 } = require('./superMaster');
 const { withSuperMasterLease, retireCheckpointWakes } = require('./superMasterSessions');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
+const { resolveDirectChatReasoning } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 
 const MAX_QUEUE_ITEMS = 20;
@@ -275,7 +276,7 @@ function createQueueService({
 
   async function mutate(sessionId, member, method, itemId, body = {}) {
     const newId = `q_${crypto.randomBytes(12).toString('hex')}`;
-    const { session, result } = await store.mutateSession(sessionId, (latest) => {
+    const { session, result } = await store.mutateSession(sessionId, async (latest) => {
       const queue = [...(latest.queuedTurns || [])];
       const lock = liveEditLock(latest);
       const ownsLock = lock && lock.memberId === member.memberId && lock.lockToken === body.lockToken;
@@ -308,9 +309,32 @@ function createQueueService({
         if (body.executionMode !== undefined && !EXECUTION_MODES.includes(body.executionMode)) {
           throw new QueueError(400, 'Invalid execution mode.');
         }
-        const reasoningEffort = interactiveSuperMaster ? String(body.reasoningEffort ?? '').trim().toLowerCase() : '';
-        if (reasoningEffort && !SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
-          throw new QueueError(400, 'Invalid Super Master reasoning effort.');
+        let reasoningEffort = '';
+        if (interactiveSuperMaster) {
+          reasoningEffort = String(body.reasoningEffort ?? '').trim().toLowerCase();
+          if (reasoningEffort && !SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
+            throw new QueueError(400, 'Invalid Super Master reasoning effort.');
+          }
+        } else if (latest.kind !== 'room' && !latest.dshSessionId && isInteractiveHumanSession(latest)) {
+          const hostRecord = typeof store.getHost === 'function'
+            ? await store.getHost(latest.hostId).catch(() => null)
+            : null;
+          const nodeRecord = !hostRecord?.adapterType && typeof store.getAgentNode === 'function'
+            ? await store.getAgentNode(latest.hostId).catch(() => null)
+            : null;
+          const directResolved = resolveDirectChatReasoning({
+            session: latest,
+            hostAdapterType: hostRecord?.adapterType || nodeRecord?.adapterType || latest.agentType || '',
+            bodyReasoningEffort: body.reasoningEffort,
+          });
+          if (!directResolved.ok) {
+            throw new QueueError(directResolved.status, directResolved.error);
+          }
+          if (body.reasoningEffort !== undefined && body.reasoningEffort !== null && String(body.reasoningEffort).trim()) {
+            reasoningEffort = directResolved.reasoningEffort || 'auto';
+          } else if (directResolved.reasoningEffort) {
+            reasoningEffort = directResolved.reasoningEffort;
+          }
         }
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments,

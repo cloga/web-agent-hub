@@ -910,6 +910,22 @@ test('cli_upgrade_required status, sanitized cliVersion and gh_upgrade_required 
   const after = await store.getHost('pc');
   assert.equal(after.githubAuth.cliUpgradeRequired, undefined);
   assert.equal(after.githubAuth.cliVersion, undefined);
+
+  // probeTimedOut allowlists cleanly and clears when an authenticated profile projects
+  const hbTimedOut = await handleHostHeartbeat(hostRequest({
+    githubAuth: {
+      cliAvailable: true, probeTimedOut: true, deviceLoginConfigured: true,
+      checkedAt: '2026-12-15T12:10:00.000Z',
+      profiles: [{ profileId: 'work', status: 'error', host: 'github.com', checkedAt: '2026-12-15T12:10:00.000Z' }],
+    },
+  }));
+  assert.equal(hbTimedOut.status, 200);
+  assert.equal((await store.getHost('pc')).githubAuth.probeTimedOut, true);
+  const op3 = (await start(store)).jsonBody.operationId;
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(op3, {
+    status: 'succeeded', profile: { ...profile(), checkedAt: '2026-12-15T12:12:00.000Z' },
+  }))).status, 200);
+  assert.equal((await store.getHost('pc')).githubAuth.probeTimedOut, undefined);
 });
 
 test('Azure heartbeat round-trips sanitized GitHub metadata and preserves it when omitted', async (t) => {

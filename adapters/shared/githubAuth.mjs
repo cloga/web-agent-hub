@@ -203,6 +203,7 @@ export async function probeGitHubAuth(options = {}) {
   cache.pending = (async () => {
     let cliAvailable = true;
     let cliUpgradeRequired = false;
+    let probeTimedOut = false;
     let cliVersion = '';
     const checkedAt = new Date().toISOString();
     const profiles = [];
@@ -225,6 +226,7 @@ export async function probeGitHubAuth(options = {}) {
         if (error.terminationUnconfirmed) throw error;
         if (error.code === 'GITHUB_CLI_UNAVAILABLE') cliAvailable = false;
         if (error.code === 'GITHUB_CLI_UPGRADE_REQUIRED') cliUpgradeRequired = true;
+        if (error.code === 'GITHUB_TIMEOUT') probeTimedOut = true;
         profiles.push({ profileId, status: 'error', host: 'github.com', checkedAt });
       }
     }
@@ -235,6 +237,7 @@ export async function probeGitHubAuth(options = {}) {
     cache.value = {
       cliAvailable,
       ...(cliUpgradeRequired ? { cliUpgradeRequired: true, ...(cliVersion ? { cliVersion } : {}) } : {}),
+      ...(probeTimedOut ? { probeTimedOut: true } : {}),
       checkedAt,
       profiles,
     };
@@ -361,6 +364,7 @@ export function createGitHubAuthController(options = {}) {
       const oldProfiles = new Map(previous?.profiles.map((profile) => [profile.profileId, profile]));
       if (previous && (previous.cliAvailable !== snapshot.cliAvailable
         || Boolean(previous.cliUpgradeRequired) !== Boolean(snapshot.cliUpgradeRequired)
+        || Boolean(previous.probeTimedOut) !== Boolean(snapshot.probeTimedOut)
         || snapshot.profiles.some(({ profileId, status, login }) => {
           const old = oldProfiles.get(profileId);
           return old ? old.status !== status || old.login !== login : status === 'authenticated';
@@ -465,9 +469,13 @@ export function createGitHubAuthController(options = {}) {
         : keepPreviousUpgrade
           ? { cliUpgradeRequired: true, ...(previous.cliVersion ? { cliVersion: previous.cliVersion } : {}) }
           : {};
+      const keepPreviousTimedOut = Boolean(previous?.probeTimedOut)
+        && (action === 'logout' || (summary?.status !== 'authenticated'
+          && (profiles.some((item) => item.status === 'error') || !previous.cliAvailable)));
       cache.value = {
         cliAvailable: previous?.cliAvailable || snapshot.cliAvailable,
         ...upgradeState,
+        ...(snapshot.probeTimedOut || keepPreviousTimedOut ? { probeTimedOut: true } : {}),
         checkedAt: snapshot.checkedAt,
         profiles,
       };
@@ -476,6 +484,7 @@ export function createGitHubAuthController(options = {}) {
       options.onProfileChanged?.();
       await report(operation, !snapshot.cliAvailable ? 'cli_unavailable'
         : snapshot.cliUpgradeRequired && action !== 'logout' ? 'cli_upgrade_required'
+        : snapshot.probeTimedOut && action !== 'logout' && summary?.status !== 'authenticated' ? 'timeout'
         : action === 'refresh' && defaultErrored && summary?.status !== 'authenticated' ? 'login_failed'
         : summary?.status === 'auth_required' && action !== 'login' ? 'succeeded'
         : summary?.status === 'error' ? 'login_failed'
@@ -524,8 +533,15 @@ export function createGitHubAuthController(options = {}) {
           scheduled = false;
           if (disposed || active.size) return;
           probe().catch(() => {
-            cache.value = { cliAvailable: false, checkedAt: new Date().toISOString(), profiles: [] };
-            cache.at = Date.now();
+            if (disposed) return;
+            const previous = cache.value;
+            cache.value = previous
+              ? { ...previous, probeTimedOut: true, checkedAt: new Date().toISOString() }
+              : { cliAvailable: false, probeTimedOut: true, checkedAt: new Date().toISOString(), profiles: [] };
+            const ttl = options.ttlMs ?? 120000;
+            cache.at = Date.now() - Math.max(0, ttl - Math.min(ttl, 30000));
+            observedSnapshot = cache.value;
+            if (previous && !previous.probeTimedOut) options.onProfileChanged?.();
             (options.logger || console).warn('[web-agent-hub] GitHub authentication snapshot failed.');
           });
         }).unref?.();

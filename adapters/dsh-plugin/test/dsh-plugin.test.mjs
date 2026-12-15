@@ -5083,6 +5083,64 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
     model: 'gpt-5.3-codex',
     reasoningEffort: 'high',
   });
+
+  // 4. Live reuse turn with empty reasoningEffort ('model-default' / one-turn 'auto') clears pinned reasoningEffort
+  const resClearLive = await runner.runTurn({
+    sessionId: 's_effort_1',
+    turnId: 't_4',
+    reasoningEffort: '',
+    executionMode: 'hitl',
+    prompt: 'clear live effort turn',
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(selectedModels.at(-1).selection, {
+    provider: 'github-copilot',
+    model: 'gpt-5.3-codex',
+  });
+  assert.equal(resClearLive.telemetry.effectiveReasoningEffort, undefined);
+
+  // 5. Persisted resume carrying a stale pinned reasoningEffort clears it when resumed with empty reasoningEffort
+  liveAgents.clear();
+  const prevResume = ctx.agents.resume;
+  ctx.agents.resume = async (opts) => {
+    resumedOpts.push(opts);
+    const agent = makeAgent(opts.resumeSessionId, { provider: 'github-copilot', model: 'gpt-5.3-codex', reasoningEffort: 'high' });
+    liveAgents.set(opts.resumeSessionId, agent);
+    return { agent, dispose: async () => {} };
+  };
+  try {
+    const resClearResume = await runner.runTurn({
+      sessionId: 's_effort_1',
+      turnId: 't_5',
+      reasoningEffort: '',
+      executionMode: 'hitl',
+      prompt: 'clear resumed effort turn',
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(selectedModels.at(-1).selection, {
+      provider: 'github-copilot',
+      model: 'gpt-5.3-codex',
+    });
+    assert.equal(resClearResume.telemetry.effectiveReasoningEffort, undefined);
+  } finally {
+    ctx.agents.resume = prevResume;
+  }
+
+  // 6. Imported external Desktop session keeps its native reasoningEffort untouched when Hub omits reasoningEffort
+  const nativeAgent = makeAgent('native-desktop-1', { provider: 'github-copilot', model: 'gpt-5.3-codex', reasoningEffort: 'high' });
+  liveAgents.set('native-desktop-1', nativeAgent);
+  const countBeforeExternal = selectedModels.length;
+  await runner.runTurn({
+    sessionId: 's_external_watch',
+    externalSessionId: 'native-desktop-1',
+    turnId: 't_6',
+    reasoningEffort: '',
+    executionMode: 'hitl',
+    prompt: 'external native turn',
+    signal: new AbortController().signal,
+  });
+  assert.equal(selectedModels.length, countBeforeExternal);
+  assert.equal(nativeAgent.model.current().reasoningEffort, 'high');
   assert.equal(resResume.telemetry.effectiveReasoningEffort, 'high');
   await runner.dispose();
 });

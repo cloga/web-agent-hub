@@ -1020,6 +1020,80 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       } finally { await f.close(); }
     });
 
+  test('probeTimedOut renders clear load-timeout guidance and stale failure notice clears once heartbeat recovers', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+      let recovered = false;
+      await page.route('**/api/github-auth/config', (route) => route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({
+          bindings: {},
+          oauthClientId: 'Iv1.exampleApp',
+          hubDeviceLoginConfigured: true,
+          oauthClientIdSource: 'hub_config',
+          hosts: [{
+            hostId: 'host-0',
+            displayName: 'Dev PC',
+            online: true,
+            githubAuth: recovered
+              ? {
+                  cliAvailable: true,
+                  deviceLoginConfigured: true,
+                  supportsRemoteClientId: true,
+                  checkedAt: new Date(Date.now() + 60000).toISOString(),
+                  profiles: [{ profileId: PROFILE_ID, status: 'authenticated', login: LOGIN, host: 'github.com', checkedAt: new Date(Date.now() + 60000).toISOString() }],
+                }
+              : {
+                  cliAvailable: true,
+                  probeTimedOut: true,
+                  deviceLoginConfigured: true,
+                  supportsRemoteClientId: true,
+                  checkedAt: new Date().toISOString(),
+                  profiles: [{ profileId: PROFILE_ID, status: 'error', host: 'github.com', checkedAt: new Date().toISOString() }],
+                },
+          }],
+        }),
+      }));
+      await page.route('**/api/github-auth/operations/*', (route) => {
+        const opId = new URL(route.request().url()).pathname.split('/').at(-1);
+        return route.fulfill({
+          contentType: 'application/json',
+          body: JSON.stringify({
+            operationId: opId,
+            hostId: 'host-0',
+            profileId: PROFILE_ID,
+            status: 'failed',
+            error: 'login_failed',
+            expiresAt: new Date(Date.now() + 60000).toISOString(),
+          }),
+        });
+      });
+      await page.evaluate(() => document.getElementById('devices-btn').click());
+      await page.locator('#tab-btn-agents').click();
+      const panel = page.locator('#github-auth-panel');
+      const hostCard = panel.locator('.azure-host').first();
+      await hostCard.getByText('GitHub CLI 可用 · 最近一次探测超时', { exact: true }).waitFor();
+      await hostCard.getByText(/宿主机 GitHub 状态探测超时（可能当前负载较高），本地凭据未丢失/).waitFor();
+      await hostCard.getByText('探测超时', { exact: true }).waitFor();
+      assert.equal(await hostCard.getByText('GitHub CLI 不可用').count(), 0);
+
+      // Trigger a failed login so the failure notice appears
+      await hostCard.getByRole('button', { name: '登录', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
+      await dialog.getByText(/操作失败 · login_failed/).waitFor();
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      assert.match(await hostCard.locator('.github-host-notice').textContent(), /操作失败 · login_failed/);
+
+      // Once heartbeat recovers to authenticated, refreshing the view clears the stale failure notice
+      recovered = true;
+      await panel.getByRole('button', { name: '刷新视图', exact: true }).click();
+      await hostCard.getByText(SIGNED_IN, { exact: true }).waitFor();
+      assert.equal(await hostCard.locator('.github-host-notice').textContent(), '');
+      assert.equal(await panel.evaluate((el) => el.scrollWidth > el.clientWidth + 1), false);
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
+
   test('newer auth_required replaces live login polling and ignores the delayed success response', { timeout: 20000 }, async (t) => {
     const require = createRequire(import.meta.url);
     const load = Module._load;
