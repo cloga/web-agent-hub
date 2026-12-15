@@ -12,8 +12,8 @@ const MAX_WINDOW_HOURS = 168;
 const PHASES = ['totalMs', 'codingMs', 'waitVerifyMs', 'reviewReworkMs', 'releaseMs'];
 const INTERNAL_TYPES = ['verification', 'verifier', 'internal'];
 const time = (value) => typeof value === 'string' ? Date.parse(value) : NaN;
-const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
-const validPr = (value) => validCount(value) && value > 0;
+const positiveInt = (value) => Number.isSafeInteger(value) && value > 0;
+const confirmed = (stage) => stage?.status === 'confirmed';
 const repoOf = (value) => normalizeRepo(typeof value === 'string' ? value : value?.repo);
 const duration = (start, end) => end >= start ? end - start : null;
 const round2 = (value) => Math.round(value * 100) / 100;
@@ -34,15 +34,15 @@ function projectRepo(order, session) {
 function mergeReceipt(order, session) {
   const { mergeState, releaseStatus, deliveryEvidence } = order;
   const release = releaseStatus?.merged;
-  const confirmed = release && (!release.status || release.status === 'confirmed');
+  const releaseConfirmed = confirmed(release);
   const merged = mergeState?.status === 'merged';
   const verifiedOperation = order.verificationStatus === 'verified' && deliveryEvidence?.state === 'pr_merged';
-  if (!confirmed && !merged && !verifiedOperation) return null;
+  if (!releaseConfirmed && !merged && !verifiedOperation) return null;
 
-  const evidence = [confirmed ? release.verifiedAt : null, merged ? mergeState.mergedAt : null, order.verifiedAt];
+  const evidence = [releaseConfirmed ? release.verifiedAt : null, merged ? mergeState.mergedAt : null, order.verifiedAt];
   const rank = evidence.findIndex((value) => Number.isFinite(time(value)));
   if (rank < 0) return null;
-  const prNumber = [confirmed ? release.prNumber : null, merged ? mergeState.prNumber : null, deliveryEvidence?.prNumber, order.prNumber].find(validPr);
+  const prNumber = [releaseConfirmed ? release.prNumber : null, merged ? mergeState.prNumber : null, deliveryEvidence?.prNumber, order.prNumber].find(positiveInt);
   const project = projectRepo(order, session);
   const repo = repoOf(merged && mergeState.repo)
     || (deliveryEvidence?.prNumber === prNumber ? repoOf(deliveryEvidence?.repo) : '')
@@ -62,7 +62,8 @@ function phaseDurations(order, mergedMs, nowMs) {
   const ready = Math.min(...[order.deliveryEvidence?.prReadyAt, primaryNode?.completedAt, order.completedAt].map(time)
     .filter((at) => at <= mergedMs && !(at < created)));
   const codingEnd = Math.min(ready, started ?? Infinity);
-  const released = [order.releaseStatus?.deployed?.verifiedAt, order.releaseStatus?.hostUpdated?.verifiedAt].map(time)
+  const released = [order.releaseStatus?.deployed, order.releaseStatus?.hostUpdated]
+    .filter(confirmed).map((stage) => time(stage.verifiedAt))
     .find((at) => at >= mergedMs && at <= nowMs);
   return {
     totalMs: duration(created, mergedMs),
@@ -91,10 +92,12 @@ function summarize(records, nowMs) {
     for (const [phase, ms] of Object.entries(phaseDurations(order, mergedMs, nowMs))) {
       if (ms !== null) samples[phase].push(ms);
     }
-    if (validCount(order.reviewMetrics?.reviewRounds)) {
-      rounds.push(order.reviewMetrics.reviewRounds);
-    } else if (order.reviewMetrics == null && validCount(order.verificationAttempts)) {
-      rounds.push(order.verificationAttempts + 1);
+    const recordedRounds = order.reviewMetrics?.reviewRounds;
+    const retries = order.verificationAttempts;
+    if (positiveInt(recordedRounds)) {
+      rounds.push(recordedRounds);
+    } else if (Number.isSafeInteger(retries) && retries >= 0 && retries < Number.MAX_SAFE_INTEGER) {
+      rounds.push(retries + 1);
     }
   }
   return {
@@ -187,7 +190,11 @@ function stalledFromSnapshot({ repos, pullRequests }, nowMs) {
   if (!repos.length) return { ...unavailable, stalledOpenPrReason: 'no_visible_repos' };
   let count = 0;
   let oldestSnapshot = Infinity;
-  const byRepo = Map.groupBy(pullRequests, (pr) => pr.repo);
+  const byRepo = new Map();
+  for (const pr of pullRequests) {
+    if (!byRepo.has(pr.repo)) byRepo.set(pr.repo, []);
+    byRepo.get(pr.repo).push(pr);
+  }
   for (const repo of repos) {
     const checkedAt = time(repo.lastCompleteAt);
     const prs = byRepo.get(repo.repo) || [];
@@ -195,7 +202,7 @@ function stalledFromSnapshot({ repos, pullRequests }, nowMs) {
       || repo.openPrCount !== prs.length || new Set(prs.map((pr) => pr.prNumber)).size !== prs.length) return unavailable;
     for (const pr of prs) {
       const created = time(pr.prCreatedAt);
-      if (!validPr(pr.prNumber) || !(created <= checkedAt) || pr.lastObservedAt !== repo.lastCompleteAt) return unavailable;
+      if (!positiveInt(pr.prNumber) || !(created <= checkedAt) || pr.lastObservedAt !== repo.lastCompleteAt) return unavailable;
       if (nowMs - created > 2 * HOUR_MS) count++;
     }
     oldestSnapshot = Math.min(oldestSnapshot, checkedAt);
@@ -230,8 +237,7 @@ async function loadPrDeliveryMetrics({ store, member, nowMs = Date.now(), window
     });
   }));
   const patrol = readPrGovernanceSnapshot({ store, member, nowMs, repoFilter, openPrAgesOnly: true })
-    .then((snapshot) => stalledFromSnapshot(snapshot, nowMs))
-    .catch((error) => {
+    .then((snapshot) => stalledFromSnapshot(snapshot, nowMs), (error) => {
       if (error?.status === 403) throw error;
       console.warn('[pr-metrics] Patrol cache unavailable.', error?.name);
       return { stalledOpenPrCount: null, stalledOpenPrReason: 'patrol_unavailable' };

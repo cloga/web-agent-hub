@@ -23,7 +23,10 @@ function order(prNumber, end, total, rounds = 1, review = 1) {
     deliveryEvidence: { repo: REPO, prNumber, prReadyAt: iso(created + 2), state: 'pr_ready' },
     verificationStartedAt: iso(end - review), verificationDispatchedAt: iso(end - review - 0.5),
     reviewMetrics: { reviewRounds: rounds },
-    releaseStatus: { merged: { status: 'confirmed', prNumber, verifiedAt: iso(end) }, deployed: { verifiedAt: iso(end + 1) } },
+    releaseStatus: {
+      merged: { status: 'confirmed', prNumber, verifiedAt: iso(end) },
+      deployed: { status: 'confirmed', verifiedAt: iso(end + 1) },
+    },
   };
 }
 
@@ -79,11 +82,54 @@ test('use attested merge fallbacks, preserve real zeroes and leave missing stage
 test('compares exact five-percent boundaries and accepts host update as the release anchor', () => {
   const legacy = order(1, -3, 9.5, 1, 1.05);
   legacy.releaseStatus.deployed.verifiedAt = iso(-4);
-  legacy.releaseStatus.hostUpdated = { verifiedAt: iso(-1) };
+  legacy.releaseStatus.hostUpdated = { status: 'confirmed', verifiedAt: iso(-1) };
   const { current, comparison } = aggregatePrDeliveryMetrics([legacy, order(2, -25, 10)], { nowMs: NOW });
   assert.deepEqual(current.releaseMs, { count: 1, p50Ms: 2 * HOUR, p90Ms: 2 * HOUR });
   assert.deepEqual(comparison.totalP50, { deltaMs: -0.5 * HOUR, deltaPct: -5, trend: 'improved' });
   assert.deepEqual(comparison.reviewReworkP50, { deltaMs: 0.05 * HOUR, deltaPct: 5, trend: 'regressed' });
+});
+
+test('only confirmed stage observations can establish a merge or release anchor', () => {
+  for (const status of ['pending', 'failed', 'unconfirmed', 'inconclusive', 'partial', 'not_applicable', undefined]) {
+    const sample = order(1, -4, 6);
+    sample.releaseStatus.deployed = { status, verifiedAt: iso(-3) };
+    sample.releaseStatus.hostUpdated = { status, verifiedAt: iso(-2) };
+    const summarize = () => aggregatePrDeliveryMetrics([sample], { nowMs: NOW }).current;
+    assert.deepEqual(summarize().releaseMs, { count: 0, p50Ms: null, p90Ms: null }, `${status} deployment and host observation`);
+
+    sample.releaseStatus.hostUpdated.status = 'confirmed';
+    assert.deepEqual(summarize().releaseMs, { count: 1, p50Ms: 2 * HOUR, p90Ms: 2 * HOUR }, `${status} deployment cannot mask a confirmed host update`);
+
+    sample.releaseStatus.merged = { status, prNumber: 1, verifiedAt: iso(-25) };
+    const { current, previous } = aggregatePrDeliveryMetrics([sample], { nowMs: NOW });
+    assert.equal(current.mergedCount + previous.mergedCount, 0, `${status} is not merge evidence`);
+    sample.mergeState = { status: 'merged', repo: REPO, prNumber: 1, mergedAt: iso(-4) };
+    assert.equal(summarize().mergedCount, 1, `${status} release observation cannot displace an attested merge`);
+  }
+});
+
+test('uses valid attempts when round counters are missing or invalid, without inventing a round', () => {
+  const record = (pr, reviewMetrics, verificationAttempts) => ({
+    ...order(pr, -4, 6), reviewMetrics, verificationAttempts,
+  });
+  const forms = [undefined, {}, { reviewRounds: 0 }, { reviewRounds: -1 }, { reviewRounds: 1.5 }, { reviewRounds: '1' }];
+  const { current } = aggregatePrDeliveryMetrics([
+    ...forms.map((metrics, index) => record(index + 1, metrics, 0)),
+    record(7, { reviewRounds: 0 }, 2),
+    record(8, { reviewRounds: 2 }, 0),
+    record(9, { reviewRounds: 0 }),
+    record(10, {}, -1),
+    record(11, {}, Number.MAX_SAFE_INTEGER),
+  ], { nowMs: NOW });
+  assert.equal(current.firstPassRate, 0.75);
+  assert.equal(current.avgReviewRounds, 1.38);
+  const unknown = aggregatePrDeliveryMetrics([
+    record(1, { reviewRounds: 0 }),
+    record(2, {}, -1),
+    record(3, {}, Number.MAX_SAFE_INTEGER),
+  ], { nowMs: NOW }).current;
+  assert.equal(unknown.firstPassRate, null);
+  assert.equal(unknown.avgReviewRounds, null);
 });
 
 const env = {
@@ -101,6 +147,9 @@ const workspace = (workspaceId, repo) => ({ workspaceId, path: `/fixture/${works
 
 test('GET honors member, host, room workspace and repo ACL; reads only stored summaries and patrol data', async (t) => {
   t.mock.method(globalThis, 'fetch', () => assert.fail('Metrics must not make network calls'));
+  if (typeof Map.groupBy === 'function') {
+    t.mock.method(Map, 'groupBy', () => assert.fail('SWA runs on Node 20 without Map.groupBy'));
+  }
   const store = new MemoryStore();
   await store.saveAgentNode({ agentId: 'shared', allowedMembers: ['family', 'other'], hiddenWorkspaces: { family: ['hidden', 'shadow'] } });
   await store.saveAgentNode({ agentId: 'private', allowedMembers: ['other'] });
@@ -135,9 +184,11 @@ test('GET honors member, host, room workspace and repo ACL; reads only stored su
   t.mock.method(store, 'getWorkOrder', () => assert.fail('Patrol metrics must not read full work orders'));
   const hash = (value, len) => createHash('sha256').update(value).digest('hex').slice(0, len);
   const scope = hash('member:family', 40);
+  const repoPartition = `pr_gov_repo_${scope}`;
+  const prPartition = (repo) => `pr_gov_pr_${scope}_${hash(`repo:${repo}`, 24)}`;
   const patrolRows = new Map([
-    [`pr_gov_repo_${scope}`, [{ repo: REPO, readbackState: 'complete', lastCompleteAt: iso(-0.25), openPrCount: 2 }]],
-    [`pr_gov_pr_${scope}_${hash(`repo:${REPO}`, 24)}`, [-3, -2].map((at, i) => ({
+    [repoPartition, [{ repo: REPO, readbackState: 'complete', lastCompleteAt: iso(-0.25), openPrCount: 2 }]],
+    [prPartition(REPO), [-3, -2].map((at, i) => ({
       repo: REPO, prNumber: i + 19, prCreatedAt: iso(at), lastObservedAt: iso(-0.25),
       linkedWorkOrders: [{ roomId: 'sm', workOrderId: 'order-1' }],
     }))],
@@ -172,10 +223,18 @@ test('GET honors member, host, room workspace and repo ACL; reads only stored su
   assert.equal(unpatrolled.jsonBody.stalledOpenPrCount, null);
   assert.equal(unpatrolled.jsonBody.stalledOpenPrReason, 'patrol_incomplete');
   assert.equal((await get('?windowHours=1')).jsonBody.current.mergedCount, 0);
-  const [repoSnapshot] = patrolRows.get(`pr_gov_repo_${scope}`);
+  const [repoSnapshot] = patrolRows.get(repoPartition);
+  const extraRepo = 'acme/extra';
+  patrolRows.get(repoPartition).push({ repo: extraRepo, readbackState: 'complete', lastCompleteAt: iso(-0.5), openPrCount: 1 });
+  patrolRows.set(prPartition(extraRepo), [{
+    repo: extraRepo, prNumber: 19, prCreatedAt: iso(-6), lastObservedAt: iso(-0.5),
+  }]);
+  const complete = await get('');
+  assert.equal(complete.jsonBody.stalledOpenPrCount, 2, 'identical PR numbers in different repos are independent');
+  assert.equal(complete.jsonBody.stalledOpenPrAsOf, iso(-0.5));
   repoSnapshot.openPrCount = 0;
   assert.equal((await get(`?repo=${REPO}`)).jsonBody.stalledOpenPrCount, null, 'inconsistent snapshot is unknown');
-  patrolRows.delete(`pr_gov_pr_${scope}_${hash(`repo:${REPO}`, 24)}`);
+  patrolRows.delete(prPartition(REPO));
   assert.equal((await get(`?repo=${REPO}`)).jsonBody.stalledOpenPrCount, 0, 'completed empty snapshot is zero');
 });
 
