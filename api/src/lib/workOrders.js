@@ -190,7 +190,7 @@ function summarizeWorkOrder(workOrder) {
     workOrderId: workOrder.workOrderId,
     roomId: workOrder.roomId,
     title: workOrder.title || '派单任务',
-    status: deriveWorkOrderStatus(nodes, targetIds, appends),
+    status: workOrder.status === 'queued_blocked' ? 'queued_blocked' : deriveWorkOrderStatus(nodes, targetIds, appends),
     executionMode: (workOrder.configSnapshot && workOrder.configSnapshot.executionMode) || 'hitl',
     appendCount: appends.length,
     activeAppendCount,
@@ -202,6 +202,10 @@ function summarizeWorkOrder(workOrder) {
     ...(workOrder.verificationStrategy ? { verificationStrategy: workOrder.verificationStrategy } : {}),
     ...(workOrder.mergeState ? { mergeState: workOrder.mergeState } : {}),
     ...(workOrder.followupHook ? { followup: summarizeFollowupHook(workOrder.followupHook) } : {}),
+    ...(Array.isArray(workOrder.dependsOn) && workOrder.dependsOn.length > 0 ? { dependsOn: workOrder.dependsOn } : {}),
+    ...(workOrder.conflictScope ? { conflictScope: workOrder.conflictScope } : {}),
+    ...(Array.isArray(workOrder.conflictPaths) && workOrder.conflictPaths.length > 0 ? { conflictPaths: workOrder.conflictPaths } : {}),
+    ...(workOrder.dependencyState ? { dependencyState: workOrder.dependencyState } : {}),
     ...counts,
   };
 }

@@ -7,7 +7,7 @@
     ['completed_digest', '静默验收摘要', 'completedDigest'],
   ];
   const STATUS = {
-    running: '执行中', queued: '排队中', preparing: '准备中', retrying: '重试中',
+    running: '执行中', queued: '排队中', queued_blocked: '依赖排队中', preparing: '准备中', retrying: '重试中',
     pending_verification: '待并行验收', verifying: '并行验收中', reworking: '自动返工中',
     pending_delivery: '待新交付', verified: '验收通过', escalated: '需要拍板',
     rejected: '验收驳回', completed: '已交付 · 未验收', blocked: '执行阻塞', failed: '执行失败',
@@ -97,7 +97,7 @@
   function inboxOrders(orders) {
     return orders.filter((order) => !/^(?:legacy_sm_verify_|sm_verify_)/.test(order.workOrderId || '')
       && order.recoveredFromSession !== true).map((order) => {
-      const active = ['running', 'queued', 'preparing', 'retrying'].includes(order.status)
+      const active = ['running', 'queued', 'queued_blocked', 'preparing', 'retrying'].includes(order.status)
         || order.verificationReworkPending
         || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
       if (!active && (order.humanResolvedAt || order.autoArchivedReason)) return { ...order, bucket: 'completed_digest' };
@@ -177,6 +177,15 @@
         return [order.verificationStatus === 'verifying' ? '正在验收，尚无结论。' : '等待验收。',
           ['completed', 'done'].includes(order.status) ? '执行已结束，但这次交付还没有验收结论。' : '当前仍缺少本轮验收结论。',
           '由验收方核对；当前不需要你批准。'];
+      }
+      if (order.status === 'queued_blocked') {
+        const permanent = order.dependencyState?.status === 'permanently_blocked';
+        const depReason = order.dependencyState?.reason || '';
+        return [
+          permanent ? '前置依赖永久阻塞，无法自动出队。' : '依赖排队中，前置满足后自动派发。',
+          depReason || '当前正在等待前置工单、PR 合并或冲突域释放。',
+          permanent ? '请取消排队或调整依赖。' : '系统会在前置满足后零 LLM 自动出队；也可按需取消或调整依赖。',
+        ];
       }
       if (['running', 'queued', 'preparing', 'retrying'].includes(order.status)) {
         return [`${STATUS[order.status]}，尚未确认验收。`, '当前记录只确认了执行进度。',
@@ -661,7 +670,9 @@
       if (order.targetSessionId) nav('打开执行会话', () => this.navigate(order.targetSessionId));
       if (order.ownerKind !== 'super_master' && order.roomTitle) nav('跳转项目群', () => this.navigate(order.roomId, true));
       if (this.openIssue && order.roomId) nav('GitHub Issue', () => this.openIssue(order));
-      if (['running', 'queued', 'retrying'].includes(order.status)) nav('急停', () => this.stop(order));
+      if (['running', 'queued', 'queued_blocked', 'retrying'].includes(order.status)) {
+        nav(order.status === 'queued_blocked' ? '取消排队' : '急停', () => this.stop(order));
+      }
       card.append(navigation);
       card.append(this.disclosure(key, 'acceptance', '查看验收详情',
         (details) => this.acceptanceDetails(details, order, key, brief, label), 'sm-ledger-quote-details inbox-details'));
