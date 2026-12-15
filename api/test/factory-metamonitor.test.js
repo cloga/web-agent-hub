@@ -127,6 +127,88 @@ test('all four control planes report healthy with zero model calls and zero side
   assert.equal(report.incompleteGoals.unownedBlockedCount, 0);
 });
 
+test('metamonitor alerts once for recent capable Super Master orders missing pre-merge repo config', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const order = {
+    ownerKind: 'super_master', taskType: 'implementation', status: 'running',
+    targetHostIds: ['worker'], createdAt: new Date(BASE_MS).toISOString(),
+    verificationStrategy: 'legacy_dual', verificationFallbackReason: 'premerge_repo_unconfigured',
+  };
+  for (const [workOrderId, overrides] of [
+    ['recent', {}],
+    ['promoted', { createdAt: new Date(BASE_MS - DAY_MS).toISOString(), dequeuedAt: order.createdAt }],
+    ['old', { createdAt: new Date(BASE_MS - DAY_MS).toISOString() }],
+    ['legacy-host', { verificationFallbackReason: 'host_legacy' }],
+    ['wrong-repo', { verificationFallbackReason: 'repo_out_of_scope' }],
+    ['readonly', { configSnapshot: { executionMode: 'readonly' } }],
+    ['ordinary', { ownerKind: 'room' }],
+  ]) await seedWorkOrder(store, sm.sessionId, { ...order, workOrderId, ...overrides });
+
+  const run = () => runFactoryMetamonitor({ store, members: MEMBERS, nowMs, env: ENV });
+  const report = await run();
+  assert.deepEqual(report.planes.verification.premergeConfigFallbacks.map((item) => item.workOrderId).sort(),
+    ['promoted', 'recent']);
+  const [alert] = report.alerts;
+  assert.equal(alert.plane, 'verification');
+  assert.equal(alert.nextAction, 'inspect_premerge_repo_configuration');
+  assert.match(alert.reason, /premerge_repo_unconfigured/);
+  assert.equal(report.modelCalls, 0);
+  assert.equal((await run()).openedAlerts.length, 0);
+  assert.equal((await store.listAnomalies()).length, 1);
+});
+
+test('metamonitor detects verified PRs without a merge owner strictly after 15 minutes', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const bound = { projectRepo: { repo: 'org/repo' } };
+  const order = {
+    status: 'completed', taskType: 'implementation', verificationStatus: 'verified',
+    verifiedAt: new Date(nowMs - 15 * MINUTE_MS - 1).toISOString(),
+    configSnapshot: bound,
+  };
+  const sha = 'a'.repeat(40);
+  for (const [workOrderId, overrides] of [
+    ['stranded', { deliveryEvidence: { repo: 'org/repo', prNumber: 12, headSha: sha } }],
+    ['boundary', { prNumber: 13, verifiedAt: new Date(nowMs - 15 * MINUTE_MS).toISOString() }],
+    ['state-merged', { prNumber: 14, mergeState: { status: 'merged' } }],
+    ['release-merged', { prNumber: 15, releaseStatus: { merged: { status: 'confirmed' } } }],
+    ['host-merging', { verificationStrategy: 'hub_unified_premerge', mergeState: { prNumber: 16, status: 'merging' } }],
+    ['separate-merge-order', { prNumber: 17, headSha: sha }],
+    ['no-bound-pr', { resultPreview: 'PR #18' }],
+    ['human-gate', { prNumber: 19, pendingHumanApproval: true }],
+    ['readonly-review', { prNumber: 20, taskType: 'review' }],
+    ['wrong-repo', { deliveryEvidence: { repo: 'other/repo', prNumber: 21 } }],
+    ['old-head-merge-order', { prNumber: 22, headSha: sha }],
+    ['completed-merge-order', { prNumber: 23, headSha: sha }],
+  ]) await seedWorkOrder(store, sm.sessionId, { ...order, workOrderId, ...overrides });
+  await store.createSession({ sessionId: 'merge_room', kind: 'room', memberId: 'owner' });
+  for (const [workOrderId, prNumber, headSha, projectRepo] of [
+    ['matching', 17, sha, bound.projectRepo],
+    ['other-repo', 12, sha, { repo: 'org/other' }],
+    ['stale-head', 22, 'b'.repeat(40), bound.projectRepo],
+  ]) {
+    await seedWorkOrder(store, 'merge_room', {
+      workOrderId, status: 'running',
+      configSnapshot: { projectRepo, deliveryContract: { state: 'pr_merged', prNumber, headSha } },
+    });
+  }
+  await seedWorkOrder(store, 'merge_room', {
+    workOrderId: 'confirmed', status: 'completed', verificationStatus: 'verified',
+    configSnapshot: { ...bound, deliveryContract: { state: 'pr_merged', prNumber: 23, headSha: sha } },
+    verificationPrecheck: { githubOperationVerification: {
+      state: 'pr_merged', status: 'passed', repo: 'org/repo', prNumber: 23, headSha: sha,
+    } },
+  });
+  const report = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs, env: ENV });
+  assert.deepEqual(report.planes.schedulerFollowup.stalledVerifiedMerges
+    .map(({ workOrderId, repo, prNumber }) => [workOrderId, repo, prNumber]).sort(),
+  [['old-head-merge-order', 'org/repo', 22], ['stranded', 'org/repo', 12]]);
+  assert.equal(report.alerts.find((item) => item.plane === 'schedulerFollowup').nextAction, 'inspect_verified_pr_merge_ownership');
+  assert.equal(report.modelCalls, 0);
+  assert.equal(report.sideEffectsDispatched, 0);
+});
+
 test('independent heartbeat stop on each control plane is detected <=5m with unique owner, deadline, bounded nextAction, and alert deduplication', async () => {
   // 1) roomBatchSweep heartbeat stopped
   {

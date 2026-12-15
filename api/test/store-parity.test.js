@@ -1499,7 +1499,8 @@ for (const { name, create } of STORE_FACTORIES) {
       prompt: 'Implement parity contract',
       acceptanceCriteria: ['Store parity passes', 'No field loss'],
       dispatchedBySuperMasterSessionId: 'sm_wo_room',
-      verificationStrategy: 'hub_unified_premerge',
+      verificationStrategy: 'legacy_dual',
+      verificationFallbackReason: 'premerge_repo_unconfigured',
       verificationStatus: 'pending_delivery',
       status: 'running',
       targetHostIds: ['parity-host-1'],
@@ -1514,7 +1515,8 @@ for (const { name, create } of STORE_FACTORIES) {
     });
 
     assert.equal(created.workOrderId, 'wo_parity_1');
-    assert.equal(created.verificationStrategy, 'hub_unified_premerge');
+    assert.equal(created.verificationStrategy, 'legacy_dual');
+    assert.equal(created.verificationFallbackReason, 'premerge_repo_unconfigured');
 
     const mutated = await store.mutateWorkOrder('sm_wo_room', 'wo_parity_1', (latest) => ({
       patch: {
@@ -1538,7 +1540,10 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.equal(fetched.ownerKind, 'super_master');
     assert.equal(fetched.taskType, 'implementation');
     assert.equal(fetched.status, 'completed');
-    assert.equal(fetched.verificationStrategy, 'hub_unified_premerge');
+    assert.equal(fetched.verificationStrategy, 'legacy_dual');
+    assert.equal(fetched.verificationFallbackReason, 'premerge_repo_unconfigured');
+    const [listed] = await store.listWorkOrders('sm_wo_room', 5, { projection: 'summary' });
+    assert.equal(listed.verificationFallbackReason, 'premerge_repo_unconfigured');
     assert.equal(fetched.verificationStatus, 'verified');
     assert.equal(fetched.verificationEvidence, 'PR #166 CI green');
     assert.deepEqual(fetched.acceptanceCriteria, ['Store parity passes', 'No field loss']);
@@ -1739,6 +1744,8 @@ for (const { name, create } of STORE_FACTORIES) {
       patch: {
         appends: [{ appendId: 'app_blob', status: 'completed', content: 'x'.repeat(340_000) }],
         reviewMetrics: latest.reviewMetrics,
+        verificationStrategy: 'legacy_dual',
+        verificationFallbackReason: 'premerge_repo_unconfigured',
       },
     }));
     if (store instanceof AzureStorageStore) {
@@ -1751,5 +1758,6 @@ for (const { name, create } of STORE_FACTORIES) {
     const summaryMatch = summaryList.find((row) => row.workOrderId === 'wo_metrics_1');
     assert.ok(summaryMatch);
     assert.deepEqual(summaryMatch.reviewMetrics, refetched.reviewMetrics);
+    assert.equal(summaryMatch.verificationFallbackReason, 'premerge_repo_unconfigured');
   });
 }

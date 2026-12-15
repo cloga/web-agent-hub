@@ -60,6 +60,28 @@ function boundOperationCandidate(order, evidence) {
   return { ...candidate, notBefore, ...(contract.title ? { title: contract.title } : {}) };
 }
 
+function boundWorkOrderPr(order) {
+  const projectRepo = order.configSnapshot?.projectRepo || order.projectRepo;
+  const boundRepo = normalizeRepo(projectRepo?.repo || projectRepo);
+  const currentHead = sha(order.headSha);
+  for (const candidate of [
+    order.verificationPrecheck?.prReady, order.acceptedDelivery?.precheck?.prReady,
+    order.mergeState, order.deliveryEvidence, order.releaseEvidence, order,
+  ]) {
+    if (!candidate) continue;
+    const url = PR_URL.exec(text(candidate.prUrl));
+    const urlRepo = url && normalizeRepo(url[1]);
+    const urlNumber = url && Number(url[2]);
+    const repo = normalizeRepo(candidate.repo) || urlRepo || boundRepo;
+    const prNumber = Number(candidate.prNumber ?? urlNumber);
+    const headSha = sha(candidate.headSha) || currentHead;
+    if (repo && (!boundRepo || repo === boundRepo) && (!currentHead || headSha === currentHead)
+      && (!candidate.prUrl || (urlRepo === repo && urlNumber === prNumber))
+      && Number.isSafeInteger(prNumber) && prNumber > 0) return { repo, prNumber, headSha };
+  }
+  return null;
+}
+
 function sameOperationBinding(candidate, observed) {
   return Boolean(candidate && observed && Object.keys(candidate).every((key) => candidate[key] === observed[key]));
 }
@@ -292,6 +314,7 @@ function combineEvidence(candidates, binding) {
 }
 
 module.exports = {
+  boundWorkOrderPr,
   extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt, WORK_ORDER_BLOCKED_RE,
   dispatchDeliveryContract, boundOperationCandidate, sameOperationBinding,
 };

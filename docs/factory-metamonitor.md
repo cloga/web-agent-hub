@@ -17,8 +17,8 @@ When a control plane stops heartbeating, the failed process cannot vouch for its
 `api/src/lib/factoryMetamonitor.js` evaluates four planes independently:
 
 1. **`roomBatchSweep`** — Reads the persisted sweep maintenance row (`room-batch-sweep`) directly without claiming or extending its lease; detects missing receipts, missed 60s cadence windows, repeated `slowRooms` failures, and sweep execution anomalies.
-2. **`schedulerFollowup`** — Audits `queued_blocked` dependency promotion readiness, non-terminal `followupHook` wake/delivery/disposition stalls, pending `mergeState` reconciliations, and triage/host-restart handback leases.
-3. **`verification`** — Audits terminal orders stuck in `pending_delivery` / `pending_verification`, expired `preparing` / `verifying` leases, unflushed rework/escalation flags, and verifier runtime failures (normal Critic rejections that queue bounded rework are healthy control-plane behavior).
+2. **`schedulerFollowup`** — Audits blocked dependencies, follow-up hooks, merge receipt reconciliation, and triage or host-restart handbacks. It flags orders verified for more than 15 minutes with a bound PR but no confirmed merge, in-flight receipt, or active merge order for that repo/PR and known head. Pending human approvals and read-only reports are excluded. This is a ledger alert, not a live GitHub merge check or authorization to merge.
+3. **`verification`** — Audits verification stalls, expired leases, unflushed rework/escalation flags, and runtime failures. It also flags recent Super Master write orders with `premerge_repo_unconfigured`: their targets passed the unified pre-merge capability check, but no valid repo allowlist was configured when the order was negotiated.
 4. **`cadence`** — Audits `daily_proactive` (24h) and `weekly_dreaming` (7d) tasks on each member's authoritative Super Master session for missed trigger windows, expired claim leases, stale action reservations, and explicit disable switches.
 
 Each plane reports exactly one explicit state:

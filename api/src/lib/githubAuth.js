@@ -61,6 +61,24 @@ function normalizeRepo(raw, wildcard = false) {
   return /^[a-z0-9._-]{1,100}$/.test(parts[1]) && !['.', '..'].includes(parts[1])
     && !parts[1].endsWith('.git') ? value : '';
 }
+function configuredPremergeRepos(env = process.env) {
+  const raw = env.HUB_GITHUB_PREMERGE_READ_REPO;
+  return new Set(typeof raw === 'string'
+    ? raw.split(',').map((entry) => normalizeRepo(entry.trim())).filter(Boolean) : []);
+}
+function premergeReadTokenForRepo(repo, env = process.env) {
+  return configuredPremergeRepos(env).has(normalizeRepo(repo))
+    ? String(env.HUB_GITHUB_PREMERGE_READ_TOKEN || '').trim() : '';
+}
+function hubPremergeReadiness({ includeRepoNames = false, env = process.env } = {}) {
+  const repos = configuredPremergeRepos(env);
+  return {
+    premergeRepoConfigured: repos.size > 0,
+    githubReadTokenConfigured: Boolean(String(env.HUB_GITHUB_PREMERGE_READ_TOKEN || '').trim()),
+    configuredPremergeRepoCount: repos.size,
+    ...(includeRepoNames ? { configuredPremergeRepos: [...repos].slice(0, 8) } : {}),
+  };
+}
 function isValidOauthClientId(value) {
   if (typeof value !== 'string') return false;
   const id = value.trim();
@@ -121,6 +139,7 @@ function safeOperationStatus(raw, record) {
 
 module.exports = {
   isObject, uuid, display, isValidProfileId, isValidOauthClientId, timestamp, normalizeRepo,
+  configuredPremergeRepos, premergeReadTokenForRepo, hubPremergeReadiness,
   safeLogin: login,
   sanitizeGithubAuth, githubDirectorySummary, sanitizeGithubConfig, sanitizeStoredGithubConfig, resolveGithubBindingForRepo,
   PROFILE_STATUSES, OPERATION_STATUSES, OPERATION_TTL_MS, TERMINAL, safeOperationStatus,

@@ -154,7 +154,7 @@ const {
   buildWorkOrderPrompt,
   buildWorkOrderAppendPrompt,
   isReadOnlyWorkOrder,
-  negotiateVerificationStrategy,
+  explainVerificationStrategy,
   detectBlockedWorkOrderReply,
   formatWorkOrderCompletionSummary,
   formatWorkOrderAppendSummary,
@@ -4913,6 +4913,14 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
       && (!sourceTurnId || sourceTurnId === actor.sourceMessage.turnId) ? actor.sourceMessage.turnId : '',
   };
+  const verificationTargets = (at) => targetHostIds.map((hid) => (
+    mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, at, member)
+  ));
+  const verificationForTargets = (targetHosts) => isSuperMasterDispatch ? explainVerificationStrategy({
+    isSuperMasterWorkOrder: true, taskType, executionMode, deliveryContract, targetHosts,
+    projectRepo: effectiveProjectRepo?.repo,
+    parallelVerification: superMasterPolicy?.parallelVerification !== false,
+  }) : {};
   let initialDependencyState = null;
   if (hasDependencyOrConflict && !automaticActor) {
     const roomOrders = typeof store.listWorkOrders === 'function'
@@ -5021,6 +5029,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
         ...(isSuperMasterDispatch ? {
           dispatchedBySuperMasterSessionId: session.isSuperMaster ? session.sessionId : (actor.superMasterSessionId || ''),
+          ...verificationForTargets(verificationTargets(Date.parse(nowIsoQueued))),
           verificationStatus: 'pending_delivery',
           verificationEvidence: '',
           verificationAttempts: 0,
@@ -5317,7 +5326,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, taskType: order.taskType, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
           ...(contEffort ? { reasoningEffort: contEffort } : {}),
-          ...workOrderTurnFields(order),
+          ...workOrderTurnFields(claim.workOrder),
           reportFailureToHub: true, member: memberPayload,
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
@@ -5443,16 +5452,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   if (existingFollowupSuccessorResponse) {
     return existingFollowupSuccessorResponse;
   }
-  const targetHostRecords = targetHostIds.map((hid) => (
-    mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, nowMs, member)
-  ));
-  const verificationStrategy = isSuperMasterDispatch
-    ? negotiateVerificationStrategy({
-      isSuperMasterWorkOrder: true, taskType, executionMode, targetHosts: targetHostRecords,
-      projectRepo: effectiveProjectRepo?.repo,
-      parallelVerification: superMasterPolicy?.parallelVerification !== false,
-    })
-    : '';
+  const targetHostRecords = verificationTargets(nowMs);
+  const verification = verificationForTargets(targetHostRecords);
+  const { verificationStrategy } = verification;
   if (!continuationOf && dispatchKeyInfo.key) {
     if (typeof store.listWorkOrders === 'function') {
       const mergeContract = deliveryContract?.state === 'pr_merged';
@@ -5716,7 +5718,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     ? actor.superMasterSessionId
     : (session.isSuperMaster ? session.sessionId : '');
   isSuperMasterWorkOrder = Boolean(dispatchedBySuperMasterSessionId || session.isSuperMaster);
-  if (isSuperMasterWorkOrder && verificationStrategy === 'legacy_dual') {
+  if (isSuperMasterWorkOrder && verificationStrategy === VERIFICATION_STRATEGIES.LEGACY_DUAL && !deliveryContract) {
     await recordUnifiedPremergeDegradation(store, {
       verificationStrategy,
       isSuperMasterWorkOrder,
@@ -5769,7 +5771,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       : (continuationSource?.followupOf ? { followupOf: continuationSource.followupOf } : {})),
     ...(dispatchedBySuperMasterSessionId ? {
       dispatchedBySuperMasterSessionId,
-      ...(verificationStrategy ? { verificationStrategy } : {}),
+      ...verification,
       verificationStatus: allImmediatelyTerminal ? 'pending_verification' : 'pending_delivery',
       verificationEvidence: '',
       verificationAttempts: continuationSource?.verificationAttempts || 0,
@@ -7336,11 +7338,12 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
     const taskType = spec.taskType || wo.taskType || 'implementation';
     const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
-    const verificationStrategy = smOrder && negotiateVerificationStrategy({
+    const verification = smOrder ? explainVerificationStrategy({
       isSuperMasterWorkOrder: true, taskType, executionMode: execMode, targetHosts: [chosen.host],
+      deliveryContract: wo.configSnapshot?.deliveryContract,
       projectRepo: targetRepo?.repo,
       parallelVerification: (await loadSuperMasterPolicy(store, member)).parallelVerification !== false,
-    });
+    }) : {};
     const reasoningEffort = smOrder ? resolveDerivedRoleReasoningEffort('dispatch_task', {
       requestedEffort: spec.reasoningEffort, taskType, title: wo.title, prompt: wo.prompt,
       acceptanceCriteria: wo.acceptanceCriteria,
@@ -7399,7 +7402,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
           status: 'running',
           targetHostIds: [chosenHostId],
           nodes: { [chosenHostId]: nodeEntry },
-          ...(verificationStrategy ? { verificationStrategy, reasoningEffort } : {}),
+          ...(smOrder ? { ...verification, reasoningEffort } : {}),
           configSnapshot: {
             ...(latest.configSnapshot || {}),
             nodes: { [chosenHostId]: nodeSnap },

@@ -3,7 +3,10 @@
 const crypto = require('node:crypto');
 const { loadMembers } = require('./auth');
 const { redact, recordAnomaly } = require('./anomalyInbox');
-const { hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
+const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
+const { normalizeRepo } = require('./githubAuth');
+const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
+const { isReadOnlyWorkOrder, PREMERGE_REPO_UNCONFIGURED, VERIFICATION_STRATEGIES } = require('./workOrders');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const {
   LEAD_TRIAGE,
@@ -71,6 +74,7 @@ const ROOM_SWEEP_INTERVAL_MS = 60_000;
 const ROOM_SWEEP_LEASE_MS = 2 * ROOM_SWEEP_INTERVAL_MS;
 const VERIFICATION_PREP_LEASE_MS = 2 * 60_000;
 const VERIFICATION_DEADLINE_MS = 30 * 60_000;
+const VERIFIED_PR_MERGE_GRACE_MS = 15 * 60_000;
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60_000;
 const DEFAULT_THRESHOLDS = Object.freeze({
   roomSweepIntervalMs: ROOM_SWEEP_INTERVAL_MS,
@@ -555,6 +559,41 @@ function latestDependencyTransitionMs(order, roomOrders, lastCheckMs) {
   return anchor;
 }
 
+function mergeOrdersByPr(orders) {
+  const byPr = new Map();
+  for (const order of orders) {
+    if (!order || isInternalWorkOrder(order)) continue;
+    const contract = order.configSnapshot?.deliveryContract;
+    if (contract?.state !== 'pr_merged') continue;
+    const repo = normalizeRepo(order.configSnapshot?.projectRepo?.repo);
+    if (!repo) continue;
+    const receipt = order.verificationPrecheck?.githubOperationVerification;
+    const confirmed = order.verificationStatus === 'verified' && receipt?.status === 'passed'
+      && receipt.state === 'pr_merged' && receipt.repo === repo
+      && receipt.prNumber === contract.prNumber && receipt.headSha === contract.headSha;
+    const active = !isSupersededOrClosedOrder(order) && (hasLiveWork(order) || order.status === 'queued_blocked');
+    if (!confirmed && !active) continue;
+    const key = `${repo}#${contract.prNumber}`;
+    if (!byPr.has(key)) byPr.set(key, new Set());
+    byPr.get(key).add(contract.headSha);
+  }
+  return byPr;
+}
+
+function stalledVerifiedMerge(order, mergeOrders, nowMs) {
+  const ageMs = nowMs - parseMs(order.verifiedAt);
+  if (order.verificationStatus !== 'verified' || !(ageMs > VERIFIED_PR_MERGE_GRACE_MS)
+    || isReadOnlyWorkOrder(order) || order.configSnapshot?.deliveryContract
+    || order.pendingHumanApproval || order.pendingApproval || hasHumanBoundary(order)
+    || order.mergeState?.status === 'merged' || order.releaseStatus?.merged?.status === 'confirmed'
+    || hasPendingMergeReceipt(order)) return null;
+  const pr = boundWorkOrderPr(order);
+  if (!pr) return null;
+  const owners = mergeOrders.get(`${pr.repo}#${pr.prNumber}`);
+  if (owners && (!pr.headSha || owners.has(pr.headSha))) return null;
+  return { roomId: order.roomId, workOrderId: order.workOrderId, repo: pr.repo, prNumber: pr.prNumber, lagMs: ageMs };
+}
+
 async function evaluateSchedulerFollowupPlane({
   orders, ordersByRoom, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds,
 }) {
@@ -568,6 +607,7 @@ async function evaluateSchedulerFollowupPlane({
     stalledQueuedBlocked: [],
     stalledFollowups: [],
     stalledMergeReconciliations: [],
+    stalledVerifiedMerges: [],
     stalledHandbacks: [],
     failedItems: [],
     readError: null,
@@ -600,11 +640,13 @@ async function evaluateSchedulerFollowupPlane({
   const stalledQueuedBlocked = [];
   const stalledFollowups = [];
   const stalledMergeReconciliations = [];
+  const stalledVerifiedMerges = [];
   const stalledHandbacks = [];
   const failedItems = [];
 
   // Mirror roomBatchReconciler's batchScopeKeyOf grouping so multi-order coalesced buckets use the 30m cooldown.
   const followupScopeCounts = new Map();
+  const mergeOrders = mergeOrdersByPr(orders);
   for (const candidate of orders) {
     if (!candidate || isInternalWorkOrder(candidate) || isSupersededOrClosedOrder(candidate)) continue;
     if (candidate.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(candidate.followupHook.status)) {
@@ -616,6 +658,8 @@ async function evaluateSchedulerFollowupPlane({
   for (const order of orders) {
     if (!order || isInternalWorkOrder(order) || isSupersededOrClosedOrder(order)) continue;
     const roomOrders = ordersByRoom.get(order.roomId) || [order];
+    const stalledMerge = stalledVerifiedMerge(order, mergeOrders, nowMs);
+    if (stalledMerge) stalledVerifiedMerges.push(stalledMerge);
 
     // Track last observed healthy progression across scheduler & follow-up signals.
     if (order.followupHook?.disposedAt) noteSuccess(order.followupHook.disposedAt);
@@ -829,6 +873,7 @@ async function evaluateSchedulerFollowupPlane({
     stalledQueuedBlocked: stalledQueuedBlocked.slice(0, MAX_EVIDENCE_ITEMS),
     stalledFollowups: stalledFollowups.slice(0, MAX_EVIDENCE_ITEMS),
     stalledMergeReconciliations: stalledMergeReconciliations.slice(0, MAX_EVIDENCE_ITEMS),
+    stalledVerifiedMerges: stalledVerifiedMerges.slice(0, MAX_EVIDENCE_ITEMS),
     stalledHandbacks: stalledHandbacks.slice(0, MAX_EVIDENCE_ITEMS),
     failedItems: failedItems.slice(0, MAX_EVIDENCE_ITEMS),
   };
@@ -844,19 +889,23 @@ async function evaluateSchedulerFollowupPlane({
     };
   }
   const totalStalled = stalledQueuedBlocked.length + stalledFollowups.length
-    + stalledMergeReconciliations.length + stalledHandbacks.length;
+    + stalledMergeReconciliations.length + stalledHandbacks.length + stalledVerifiedMerges.length;
   if (totalStalled > 0 || hbOverride?.state === PLANE_STATES.MISSED_TRIGGER) {
     return {
       ...summary,
       state: PLANE_STATES.MISSED_TRIGGER,
-      reason: totalStalled > 0
-        ? `schedulerFollowup has ${totalStalled} overdue item(s) not advanced within SLA.`
-        : hbOverride.reason,
+      reason: stalledVerifiedMerges.length
+        ? `schedulerFollowup has ${totalStalled} overdue item(s), including ${stalledVerifiedMerges.length} verified PR(s) unconfirmed and without a merge owner after 15 minutes.`
+        : totalStalled > 0
+          ? `schedulerFollowup has ${totalStalled} overdue item(s) not advanced within SLA.`
+          : hbOverride.reason,
+      ...(stalledVerifiedMerges.length ? { nextAction: 'inspect_verified_pr_merge_ownership' } : {}),
       lagMs: hbOverride?.lagMs ?? Math.max(
         0,
         ...stalledQueuedBlocked.map((i) => i.ageMs || 0),
         ...stalledFollowups.map((i) => i.lagMs || 0),
         ...stalledMergeReconciliations.map((i) => i.lagMs || 0),
+        ...stalledVerifiedMerges.map((i) => i.lagMs),
         ...stalledHandbacks.map((i) => i.lagMs || 0),
       ),
     };
@@ -882,6 +931,7 @@ function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, paused
     expiredLeases: [],
     stalledReworks: [],
     failedVerifiers: [],
+    premergeConfigFallbacks: [],
     readError: null,
   };
 
@@ -913,9 +963,22 @@ function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, paused
   const expiredLeases = [];
   const stalledReworks = [];
   const failedVerifiers = [];
+  const premergeConfigFallbacks = [];
 
   for (const order of orders) {
     if (!order || isInternalWorkOrder(order) || isSupersededOrClosedOrder(order)) continue;
+
+    // This reason is negotiated only after every target has passed the host capability check.
+    const dispatchAge = nowMs - parseMs(order.dequeuedAt || order.createdAt);
+    if ((order.ownerKind === 'super_master' || order.dispatchedBySuperMasterSessionId)
+      && !isReadOnlyWorkOrder(order) && order.targetHostIds?.length
+      && order.verificationStrategy === VERIFICATION_STRATEGIES.LEGACY_DUAL
+      && order.verificationFallbackReason === PREMERGE_REPO_UNCONFIGURED
+      && dispatchAge >= 0 && dispatchAge <= thresholds.anomalyLookbackMs) {
+      premergeConfigFallbacks.push({
+        roomId: order.roomId, workOrderId: order.workOrderId, verificationFallbackReason: PREMERGE_REPO_UNCONFIGURED,
+      });
+    }
 
     if (order.verifiedAt) noteSuccess(order.verifiedAt);
     for (const h of order.verificationHistory || []) {
@@ -1010,16 +1073,22 @@ function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, paused
     expiredLeases: expiredLeases.slice(0, MAX_EVIDENCE_ITEMS),
     stalledReworks: stalledReworks.slice(0, MAX_EVIDENCE_ITEMS),
     failedVerifiers: failedVerifiers.slice(0, MAX_EVIDENCE_ITEMS),
+    premergeConfigFallbacks: premergeConfigFallbacks.slice(0, MAX_EVIDENCE_ITEMS),
   };
 
   if (hbOverride?.state === PLANE_STATES.UNREADABLE || hbOverride?.state === PLANE_STATES.FAILED) {
     return { ...summary, state: hbOverride.state, reason: hbOverride.reason };
   }
-  if (failedVerifiers.length > 0 || recentVerifierAnomalies.length > 0) {
+  if (premergeConfigFallbacks.length || failedVerifiers.length || recentVerifierAnomalies.length) {
+    const failures = failedVerifiers.length + recentVerifierAnomalies.length;
+    const runtimeReason = failures ? `verification control plane recorded ${failures} verifier runtime failure(s).` : '';
+    const configReason = premergeConfigFallbacks.length
+      ? `${premergeConfigFallbacks.length} recent capable-host work order(s) fell back to legacy_dual: ${PREMERGE_REPO_UNCONFIGURED}.` : '';
     return {
       ...summary,
       state: PLANE_STATES.FAILED,
-      reason: `verification control plane recorded ${failedVerifiers.length + recentVerifierAnomalies.length} verifier runtime failure(s).`,
+      reason: [configReason, runtimeReason].filter(Boolean).join(' '),
+      ...(configReason ? { nextAction: 'inspect_premerge_repo_configuration' } : {}),
     };
   }
   const totalStalled = stalledPending.length + expiredLeases.length + stalledReworks.length;
@@ -1305,7 +1374,7 @@ function buildAlertsSnapshot(planes, existingAlerts, ownerInfo, nowMs, threshold
     const dedupeKey = `plane:${planeId}:${planeReport.state}`;
     const isPaused = planeReport.state === PLANE_STATES.PAUSED;
     const severity = isPaused ? 'P2' : 'P0';
-    const nextAction = BOUNDED_NEXT_ACTIONS[planeId]?.[planeReport.state] || 'inspect_control_plane_readonly';
+    const nextAction = planeReport.nextAction || BOUNDED_NEXT_ACTIONS[planeId]?.[planeReport.state] || 'inspect_control_plane_readonly';
 
     if (prior && prior.dedupeKey === dedupeKey && prior.status === 'open') {
       deduplicatedCount += 1;
@@ -1313,6 +1382,7 @@ function buildAlertsSnapshot(planes, existingAlerts, ownerInfo, nowMs, threshold
         ...prior,
         lastSeenAt: nowIso,
         occurrences: Number(prior.occurrences || 1) + 1,
+        nextAction,
         reason: redact(planeReport.reason || prior.reason, 240),
         lagMs: planeReport.lagMs ?? prior.lagMs ?? null,
       });

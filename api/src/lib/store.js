@@ -805,6 +805,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.error ? { error: truncateSummaryText(record.error, 400) } : {}),
     ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
     ...(record.verificationStrategy ? { verificationStrategy: record.verificationStrategy } : {}),
+    ...(record.verificationFallbackReason ? { verificationFallbackReason: record.verificationFallbackReason } : {}),
     ...(record.verificationAttempts !== undefined ? { verificationAttempts: record.verificationAttempts } : {}),
     ...(record.verifiedAt ? { verifiedAt: record.verifiedAt } : {}),
     ...(record.verificationRunId ? { verificationRunId: record.verificationRunId } : {}),

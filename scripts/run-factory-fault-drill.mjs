@@ -1105,6 +1105,10 @@ export async function runFactoryFaultDrill({
   }
 
   await runHealthyPatrolTick(await advanceTo(13 * HOUR_MS + 30 * MINUTE_MS));
+  // Close the synthetic PR before subsequent fault scenarios expect a healthy baseline.
+  await store.mutateWorkOrder(smSession.sessionId, 'wo_drill_ci_failure', () => ({
+    patch: { mergeState: { status: 'merged', mergedAt: new Date(currentMs).toISOString() } },
+  }));
   await runHealthyPatrolTick(await advanceTo(14 * HOUR_MS));
   await runHealthyPatrolTick(await advanceTo(14 * HOUR_MS + 30 * MINUTE_MS));
 
