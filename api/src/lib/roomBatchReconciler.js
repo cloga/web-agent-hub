@@ -28,6 +28,7 @@ const {
 const { beginHandoffPage, finishHandoffPage, isMissedHandoffDue, reconcileMissedHandoff } = require('./missedHandoffs');
 const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
 const { roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
+const { needsPostMergeReconciliation, runPostMergeDeployCoordinator } = require('./postMergeDeployCoordinator');
 const { batchScopeKeyOf, isUrgentFollowupTrigger } = require('./workOrderFollowupBatch');
 const { evaluateAuthoritativeTrigger, isOrderStoppedOrSuperseded, shouldDeferFollowup } = require('./workOrderFollowup');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
@@ -937,8 +938,30 @@ function createRoomBatchReconciler({
       }
       return { detail: 'recorded_safe_compensation_ready' };
     };
+    const postMergeOrders = new Map();
+    const queuePostMerge = (order) => {
+      if (process.env.HUB_PUBLIC_URL && needsPostMergeReconciliation(order)) {
+        postMergeOrders.set(JSON.stringify([order.roomId, order.workOrderId]), order);
+      }
+    };
+    const flushPostMerge = async () => {
+      if (!postMergeOrders.size) return;
+      checkpoint.postMergeRefs = [...postMergeOrders.keys()].slice(0, 24).map((key) => JSON.parse(key));
+      try {
+        const budget = AbortSignal.timeout(2500);
+        await runPostMergeDeployCoordinator({
+          store, orders: [...postMergeOrders.values()], nowMs, signal: abortSignal ? AbortSignal.any([budget, abortSignal]) : budget,
+        });
+      } catch (error) {
+        if (stopped()) throw error;
+        console.warn('[post-merge] Reconciliation deferred to the next room sweep.', redact(error.message, 160));
+      }
+      delete checkpoint.postMergeRefs;
+      postMergeOrders.clear();
+    };
     async function reconcileOrder(room, wo) {
       if (wo.stoppedAt || wo.verificationStatus === 'stopped') return;
+      queuePostMerge(wo);
       const failureKey = `${room.sessionId}:${wo.workOrderId || ''}`;
       const woVersion = String(wo.updatedAt || '');
       const priorFailure = failureMap.get(failureKey);
@@ -966,6 +989,7 @@ function createRoomBatchReconciler({
           next = await reconcileMergeReceipt({ store, order: wo, nowMs, send: sendToGroup });
           if (!next) return;
         }
+        if (next !== wo) queuePostMerge(next);
         checkDeadline();
         const runFollowupReconcile = async (targetOrder) => {
           if (targetOrder?.followupHook
@@ -1613,6 +1637,12 @@ function createRoomBatchReconciler({
     let interrupted = false;
     try {
       checkDeadline();
+      if (checkpoint.postMergeRefs?.length) {
+        const resumed = await Promise.all(checkpoint.postMergeRefs.map(([roomId, workOrderId]) => store.getWorkOrder(roomId, workOrderId)));
+        resumed.forEach(queuePostMerge);
+        delete checkpoint.postMergeRefs;
+        await flushPostMerge();
+      }
       if (checkpoint.followups.length) await flushCheckpointedFollowups();
       if (checkpoint.stage === 'batch' || checkpoint.stage === 'orders') {
         await scanRoom(await store.getSession(checkpoint.roomId));
@@ -1642,10 +1672,14 @@ function createRoomBatchReconciler({
         }
         if (rooms.length < ROOM_SWEEP_PAGE_SIZE) checkpoint.stage = 'followups';
       }
+      await flushPostMerge();
       if (checkpoint.followups.length > 0) await flushCheckpointedFollowups();
     } catch (error) {
       if (!stopped()) throw error;
       interrupted = true;
+      if (postMergeOrders.size && !checkpoint.postMergeRefs) {
+        checkpoint.postMergeRefs = [...postMergeOrders.keys()].slice(0, 24).map((key) => JSON.parse(key));
+      }
       if (flushingRefs) {
         const stalled = new Set(flushingRefs);
         const roomIds = new Set(flushingRefs.map(([roomId]) => roomId));
