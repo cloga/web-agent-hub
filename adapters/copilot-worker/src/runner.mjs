@@ -139,13 +139,14 @@ function isScopedMcpServerMatch(serverName, mcpScopeName = '') {
   return Boolean(normalized) && normalized === scope;
 }
 
-function isReadonlyHookPermissionAllowed(req, { isAsk, mcpScopeName = '' } = {}) {
+function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpScopeName = '' } = {}) {
   const reqToolName = String((req && req.toolName) || '').trim();
   if (!reqToolName) return false;
   if (req && (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true)) {
     return false;
   }
   const lowerToolName = reqToolName.toLowerCase();
+  if (lowerToolName === 'ask_user') return hasUserInputHandler === true && !req.serverName;
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
   if (isAsk) {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) return false;
@@ -1944,14 +1945,15 @@ export function createCopilotRunner({
           const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
           if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
           if (!readonly && !isNoTools) return;
-          if (isNoTools) {
+          if (isNoTools || (lowerToolName === 'ask_user' && !hasUserInputHandler)) {
             logAndRecordDenial({
               phase: 'pre_tool_use',
               kind: 'pre_tool_use',
               toolName: rawToolName || 'tool',
-              reasonCode: 'no_tools_isolation',
+              reasonCode: isNoTools ? 'no_tools_isolation' : 'user_input_unavailable',
             });
-            return { permissionDecision: 'deny', permissionDecisionReason: 'No-tools game isolation.' };
+            return { permissionDecision: 'deny', permissionDecisionReason: isNoTools
+              ? 'No-tools game isolation.' : 'No interactive user input handler is registered.' };
           }
           if (isAsk && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) {
             logAndRecordDenial({
@@ -2007,6 +2009,7 @@ export function createCopilotRunner({
             if (reqKind === 'hook') {
               const hookAllowed = isReadonlyHookPermissionAllowed(req, {
                 isAsk,
+                hasUserInputHandler,
                 mcpScopeName: mcpScope?.name || '',
               });
               if (hookAllowed) return { kind: 'approve-once' };

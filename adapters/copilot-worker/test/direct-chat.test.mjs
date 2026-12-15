@@ -110,11 +110,25 @@ test('direct Copilot question routes a scoped answer and cleans up on cancellati
 for (const adapterType of ['copilot-cli', 'dsh']) {
   test(`${adapterType} scans only after possible file writes and handles explicit links without scanning`, async (t) => {
     const f = fixture(t, adapterType, async (ctx) => {
-      if (ctx.turnId === 'read') ctx.onTool('Read a file', { id: 'read', phase: 'start', name: 'view' });
+      if (ctx.turnId === 'read') {
+        ctx.onTool('Read a file', { id: 'read', phase: 'start', name: 'view' });
+        ctx.onTool('Finished reading', { id: 'read', phase: 'finish', success: true });
+        ctx.onTool('Finished searching', { id: 'search', phase: 'finish', success: false });
+        ctx.onTool('Search', { id: 'search', phase: 'start', name: 'grep' });
+        ctx.onTool('Question', { id: 'question', phase: 'start', name: adapterType === 'dsh' ? 'ask_user_question' : 'ask_user' });
+        ctx.onTool('Finished asking', { id: 'question', phase: 'finish' });
+        if (adapterType === 'copilot-cli') {
+          ctx.onTool('Task complete', { id: 'done', phase: 'start', name: 'task_complete' });
+          ctx.onTool('Finished', { id: 'done', phase: 'finish' });
+        }
+      }
       if (ctx.turnId === 'write') {
         // Some transports report the lifecycle after the file already exists.
         fs.writeFileSync(path.join(f.root, 'new.md'), 'new output');
-        ctx.onTool('Shell', { id: 'write', phase: 'start', name: 'powershell' });
+        ctx.onTool('Shell completed', { id: 'write', phase: 'finish', name: 'powershell' });
+      }
+      if (ctx.turnId === 'unknown') {
+        ctx.onTool('Finished unrecognized tool', { id: 'read', phase: 'finish' });
       }
       return { text: ctx.turnId === 'reference' ? '[Report](prior.md)' : 'Reply' };
     });
@@ -145,6 +159,10 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.deepEqual(f.outputs, ['prior.md']);
     await f.turn('write');
     assert.equal(walks, 1);
+    assert.deepEqual(f.outputs, ['prior.md', 'new.md']);
+    t.mock.timers.tick(1000);
+    await f.turn('unknown');
+    assert.equal(walks, 2, 'an unmatched completion still scans; IDs are not shared across turns');
     assert.deepEqual(f.outputs, ['prior.md', 'new.md']);
   });
 }

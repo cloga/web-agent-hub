@@ -30,7 +30,7 @@ import {
   uploadDeliverables,
 } from './attachments.mjs';
 
-import { ToolTrace } from './tool-trace.mjs';
+import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
 import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 import { UNIFIED_PREMERGE_CONTRACT_VERSION, VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
@@ -53,7 +53,7 @@ const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
 const TRUSTED_SUPER_MASTER_START = Symbol('trusted-super-master-start');
-const NON_FILE_CHAT_TOOLS = new Set(['ask_user', 'ask_user_question', 'report_intent', 'think', 'update_todo']);
+const NON_FILE_CHAT_TOOLS = new Set(['ask_user', 'ask_user_question', 'report_intent', 'task_complete', 'think', 'update_todo']);
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -5046,10 +5046,20 @@ export class WebAgentHubBridge {
       activeState.lastActivityAt = now;
     };
     let mayProduceFiles = false;
+    const observedToolIds = new Map();
     const emitTool = (label, lifecycle) => {
-      if (directChat && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
+      if (directChat && !mayProduceFiles && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
         const name = String(lifecycle.name || '').trim().toLowerCase();
-        if (!NON_FILE_CHAT_TOOLS.has(name) && !isToolAllowedUnderLocalEditPolicy(name, 'readonly')) mayProduceFiles = true;
+        const { id } = lifecycle;
+        if (name && !NON_FILE_CHAT_TOOLS.has(name) && !isToolAllowedUnderLocalEditPolicy(name, 'readonly')) {
+          mayProduceFiles = true;
+        } else if (typeof id === 'string' && id.trim() && id.length <= 256
+          && (observedToolIds.has(id) || observedToolIds.size < TOOL_TRACE_ID_LIMIT)) {
+          // A nameless result may arrive before the call that identifies it.
+          if (name || !observedToolIds.has(id)) observedToolIds.set(id, Boolean(name));
+        } else if (!name) {
+          mayProduceFiles = true;
+        }
       }
       this._publishToolProgress(sessionId, turnId, label, {
         ...(participantId ? { participantId } : {}),
@@ -5306,7 +5316,7 @@ export class WebAgentHubBridge {
       ].filter(Boolean).join('\n\n');
       const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
       // Tool progress can arrive after a fast write; use the runner start time, not the event time.
-      const newlyGenerated = !directChat || mayProduceFiles
+      const newlyGenerated = !directChat || mayProduceFiles || [...observedToolIds.values()].includes(false)
         ? collectNewDeliverables(workspaceDir, beforeDeliverables, { changedSince: directChat ? runnerStartedAt : null })
         : [];
       const referencedFiles = extractReferencedDeliverables(finalText, workspaceDir);
