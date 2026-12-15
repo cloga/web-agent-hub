@@ -5157,11 +5157,33 @@ test('issue-275: DSH permission policy aligns sandbox/mode and approval/policy p
   assert.equal(r2.telemetry.effectiveApprovalPolicy, 'ask');
   assert.deepEqual(presetCalls, [{ sessionId: toDshSessionId('s_perm'), preset: 'workspace-write' }]);
 
-  // 3. Repeat autopilot turn does not redundantly re-apply preset
-  await runner.runTurn({ sessionId: 's_perm', turnId: 't_3', executionMode: 'autopilot', prompt: 'write again', signal: new AbortController().signal });
+  // 3. Repeat autopilot turn with bridge-synthesized hub-<32hex> externalSessionId still aligns & deduplicates
+  const synthesizedHubId = toDshSessionId('s_perm');
+  const r3 = await runner.runTurn({
+    sessionId: 's_perm',
+    externalSessionId: synthesizedHubId,
+    turnId: 't_3',
+    executionMode: 'autopilot',
+    prompt: 'write again via bridge externalSessionId',
+    signal: new AbortController().signal,
+  });
+  assert.equal(r3.telemetry.effectiveSandboxMode, 'workspace-write');
   assert.equal(presetCalls.length, 1);
 
-  // 4. Imported external Desktop session is never mutated
+  // 3b. Bridge-synthesized hub-<32hex> externalSessionId on a fresh Hub-owned session aligns read-only
+  const bridgeOwnedId = toDshSessionId('s_bridge_owned');
+  const rBridge = await runner.runTurn({
+    sessionId: 's_bridge_owned',
+    externalSessionId: bridgeOwnedId,
+    turnId: 't_3b',
+    executionMode: 'readonly',
+    prompt: 'bridge owned readonly',
+    signal: new AbortController().signal,
+  });
+  assert.equal(rBridge.telemetry.effectiveSandboxMode, 'read-only');
+  assert.equal(rBridge.telemetry.effectiveApprovalPolicy, 'ask');
+
+  // 4. Imported external Desktop session (non-hub-* ID) is never mutated
   const extBefore = appendedEvents.length + presetCalls.length;
   await runner.runTurn({ sessionId: 's_ext', externalSessionId: 'desktop_native_1', turnId: 't_4', executionMode: 'autopilot', prompt: 'ext', signal: new AbortController().signal });
   assert.equal(appendedEvents.length + presetCalls.length, extBefore);

@@ -847,7 +847,17 @@ export function createCordisRunner(ctx) {
       } else askLifecycle = null;
       signal?.throwIfAborted();
       const normalizedReasoningEffort = normalizeReasoningEffort(reasoningEffort);
-      const isExternalSession = Boolean(externalSessionId && !isSuperMasterAsk);
+      const epochKey = Number(sessionEpoch) > 0 ? `${sessionId}#e${Math.floor(Number(sessionEpoch))}` : sessionId;
+      const hubDshSessionId = toDshSessionId(epochKey);
+      const normalizedExternalId = !isSuperMasterAsk && externalSessionId ? String(externalSessionId).trim() : '';
+      const dshSessionId = normalizedExternalId || hubDshSessionId;
+      // WebAgentHubBridge passes synthesized hub-<32hex> IDs via externalSessionId for Hub-owned turns;
+      // only non-Hub Desktop IDs are imported external sessions whose native permissions stay untouched.
+      const isExternalSession = Boolean(
+        normalizedExternalId
+        && normalizedExternalId !== hubDshSessionId
+        && !/^hub-[0-9a-f]{32}$/i.test(normalizedExternalId),
+      );
       const permissionPolicy = resolveDshPermissionPolicy({
         executionMode,
         localEditPolicy,
@@ -862,8 +872,6 @@ export function createCordisRunner(ctx) {
         : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
       const boundTools = effectiveHubTools.filter((tool) => tool?.turnBound);
       const trackPrompt = Boolean(interactiveWrap || boundTools.length);
-      const epochKey = Number(sessionEpoch) > 0 ? `${sessionId}#e${Math.floor(Number(sessionEpoch))}` : sessionId;
-      const dshSessionId = isExternalSession ? String(externalSessionId) : toDshSessionId(epochKey);
       let askHandle;
       let cleanup;
       const disposeAsk = () => {
