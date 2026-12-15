@@ -300,6 +300,8 @@ test('open-source export does not advertise an unsupported fast runner', () => {
     assert.doesNotMatch(exported(name), /verify:fast|--with-browser|--browser=/);
     assert.match(exported(name), /npm run test:ci/);
   }
+  assert.match(exported('AGENTS.md'), /Before pushing or merging, rebase onto the latest/);
+  assert.doesNotMatch(exported('AGENTS.md'), /match-head-commit/);
 });
 
 test('real CLI keeps browser tests out of the web-only path and stops on a failed stage', (t) => {

@@ -110,13 +110,9 @@ function cacheFixture(t) {
   const checkedAssets = [...assets, 'new-helper.js'];
   const html = '<link rel="stylesheet" href="/styles.css">\n'
     + checkedAssets.slice(1).map((asset) => `<script defer src="/${asset}"></script>`).join('\n');
-  const workflow = `    run: node scripts/configure-swa-deployment.mjs
-    run: |
-      npx --yes @azure/static-web-apps-cli deploy ./web --env production`;
   write(root, 'web/index.html', html);
   for (const asset of checkedAssets) write(root, `web/${asset}`, asset);
-  write(root, '.github/workflows/deploy-swa.yml', workflow);
-  return { root, checkedAssets, html, workflow };
+  return { root, checkedAssets, html };
 }
 
 test('release dependency scan follows both entry points, multiline re-exports, side effects, shared modules and cycles without executing code', (t) => {
@@ -223,12 +219,6 @@ test('cache gate rejects manually versioned and missing files outside the core a
   assert.throws(() => verifyCacheBusting({ repoRoot: root }), /new-helper\.js.*manual.*\?v=/i);
   write(root, 'web/index.html', html.replace('/new-helper.js', '/missing.js'));
   assert.throws(() => verifyCacheBusting({ repoRoot: root }), /missing\.js/);
-});
-
-test('cache gate requires the default stamping CLI before the SWA upload', (t) => {
-  const { root, workflow } = cacheFixture(t);
-  write(root, '.github/workflows/deploy-swa.yml', workflow.replace('.mjs', '.mjs --out tmp.json'));
-  assert.throws(() => verifyCacheBusting({ repoRoot: root }), /default configure-swa-deployment\.mjs preflight/);
 });
 
 test('changing only a newly added script invalidates only its own deployed URL', () => {

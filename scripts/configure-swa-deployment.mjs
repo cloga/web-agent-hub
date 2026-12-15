@@ -119,14 +119,22 @@ export function configureDeployment(baseline, env) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { values } = parseArgs({ options: { out: { type: 'string' }, 'html-out': { type: 'string' } } });
+  const { values } = parseArgs({
+    options: { out: { type: 'string' }, 'html-out': { type: 'string' }, 'html-only': { type: 'boolean' } },
+  });
+  if (values['html-only'] && values.out !== undefined) {
+    throw new Error('--html-only does not generate a config file; do not combine it with --out.');
+  }
   const configPath = join(WEB_ROOT, 'staticwebapp.config.json');
   const indexPath = join(WEB_ROOT, 'index.html');
   const htmlOut = values['html-out'] ?? (values.out === undefined ? indexPath : undefined);
-  const baseline = JSON.parse(readFileSync(configPath, 'utf8'));
-  const { config, url } = configureDeployment(baseline, process.env);
+  const deployment = values['html-only'] ? null : configureDeployment(
+    JSON.parse(readFileSync(configPath, 'utf8')), process.env,
+  );
   const html = htmlOut === undefined ? undefined : stampWebAssetHashes(readFileSync(indexPath, 'utf8'));
-  writeFileSync(values.out ?? configPath, `${JSON.stringify(config, null, 2)}\n`);
+  if (deployment) writeFileSync(values.out ?? configPath, `${JSON.stringify(deployment.config, null, 2)}\n`);
   if (htmlOut !== undefined) writeFileSync(htmlOut, html);
-  if (process.env.GITHUB_OUTPUT) writeFileSync(process.env.GITHUB_OUTPUT, `url=${url}\n`, { flag: 'a' });
+  if (deployment && process.env.GITHUB_OUTPUT) {
+    writeFileSync(process.env.GITHUB_OUTPUT, `url=${deployment.url}\n`, { flag: 'a' });
+  }
 }

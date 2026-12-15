@@ -63,7 +63,7 @@ test('production preflight rejects absent, empty, or malformed deployment variab
   }
   const deploy = read('.github/workflows/deploy-swa.yml');
   for (const key of keys) assert.ok(deploy.includes(`${key}: \${{ vars.${key} }}`));
-  assert.match(deploy, /id: config[\s\S]*?run: node scripts\/configure-swa-deployment\.mjs/);
+  assert.match(deploy, /id: config[\s\S]*?run: node scripts\/configure-swa-deployment\.mjs[ \t]*\r?$/m);
   assert.match(deploy, /if: \$\{\{ success\(\) && steps\.config\.outcome == 'success' && steps\.dsh_assets\.outcome == 'success' \}\}[\s\S]*?npx .* deploy /);
 });
 
@@ -157,15 +157,18 @@ test('deployment CLI stamps default and explicit staged HTML without rewriting c
   await writeFile(config, baseline);
   await writeFile(join(web, 'nested', 'theme.css'), 'abc');
   await writeFile(join(web, 'app.js'), app);
-  const run = (...args) => spawnSync(process.execPath, [script, ...args], {
-    cwd: dir, encoding: 'utf8',
-    env: {
-      ...process.env, GITHUB_OUTPUT: '',
-      HUB_DEPLOY_URL: 'https://hub.example.test',
-      HUB_DEPLOY_CONNECT_ORIGINS_JSON: '["https://connect.example.test"]',
-      HUB_DEPLOY_FRAME_ANCESTORS_JSON: '["https://embed.example.test"]',
-    },
-  });
+  const run = (...args) => {
+    const htmlOnly = args.includes('--html-only');
+    return spawnSync(process.execPath, [script, ...args], {
+      cwd: dir, encoding: 'utf8',
+      env: {
+        ...process.env, GITHUB_OUTPUT: '',
+        HUB_DEPLOY_URL: htmlOnly ? '' : 'https://hub.example.test',
+        HUB_DEPLOY_CONNECT_ORIGINS_JSON: htmlOnly ? '' : '["https://connect.example.test"]',
+        HUB_DEPLOY_FRAME_ANCESTORS_JSON: htmlOnly ? '' : '["https://embed.example.test"]',
+      },
+    });
+  };
   const succeeds = (...args) => {
     const result = run(...args);
     assert.equal(result.status, 0, result.stderr);
@@ -176,6 +179,10 @@ test('deployment CLI stamps default and explicit staged HTML without rewriting c
   succeeds('--out', stagedConfig, '--html-out', stagedHtml);
   assert.equal(await readFile(stagedHtml, 'utf8'), expected);
   assert.equal(await readFile(index, 'utf8'), html);
+  succeeds('--html-only');
+  assert.equal(await readFile(index, 'utf8'), expected);
+  assert.equal(await readFile(config, 'utf8'), baseline, 'export stamping retains the checked-in CSP');
+  await writeFile(index, html);
   succeeds();
   assert.equal(await readFile(index, 'utf8'), expected);
   succeeds();

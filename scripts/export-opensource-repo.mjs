@@ -124,6 +124,7 @@ on:
       - 'api/**'
       - 'adapters/shared/**'
       - 'adapters/copilot-worker/**'
+      - 'scripts/configure-swa-deployment.mjs'
       - '.github/workflows/deploy-swa.yml'
   workflow_dispatch:
 
@@ -146,6 +147,8 @@ jobs:
         run: node adapters/copilot-worker/scripts/build-release.mjs --out web/releases/copilot-worker
       - name: Install production API dependencies
         run: npm --prefix api ci --omit=dev --no-audit --no-fund || npm --prefix api install --omit=dev --no-audit --no-fund
+      - name: Stamp Web asset URLs
+        run: node scripts/configure-swa-deployment.mjs --html-only
       - name: Deploy to Azure Static Web Apps
         env:
           CI: 'true'
@@ -293,8 +296,8 @@ export function transformExportedFile(relPath, content) {
     content = content
       .replace(/^## Local Fast Feedback & PR Merge Gates[\s\S]*?(?=^## )/m,
         '## Local Verification & PR CI\n\nRun `npm run test:ci` (Node.js >= 22) for API, Copilot worker, and Web checks. Require green PR CI before merging.\n\n')
-      .replace(/^- Before pushing or merging,.*$/m,
-        '- Before pushing or merging, rebase onto the latest `origin/main` and rerun `npm run test:ci`.');
+      .replace(/(^## Final commit and cleanup\r?\n\r?\n)[\s\S]*?(?=^- After merging\/pushing)/m,
+        '$1- Before pushing or merging, rebase onto the latest `origin/main` and rerun `npm run test:ci`.\n');
   }
   return content;
 }

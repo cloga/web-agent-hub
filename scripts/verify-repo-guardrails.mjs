@@ -548,13 +548,16 @@ export function verifyCacheBusting({ repoRoot = ROOT } = {}) {
     }
   }
 
+  return { checkedAssets: [...bytes.keys()] };
+}
+
+function verifySwaDeploymentWiring(repoRoot) {
   const workflow = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'deploy-swa.yml'), 'utf8');
-  const preflight = workflow.search(/^\s*run: node scripts\/configure-swa-deployment\.mjs[ \t]*\r?$/m);
-  const upload = workflow.search(/^\s*npx --yes @azure\/static-web-apps-cli deploy \.\/web\s/m);
+  const preflight = workflow.search(/^[ \t]*run: node scripts\/configure-swa-deployment\.mjs[ \t]*\r?$/m);
+  const upload = workflow.search(/^[ \t]*npx --yes @azure\/static-web-apps-cli deploy \.\/web\s/m);
   if (preflight < 0 || upload <= preflight) {
     throw new Error('deploy-swa.yml: run the default configure-swa-deployment.mjs preflight before uploading ./web');
   }
-  return { checkedAssets: [...bytes.keys()] };
 }
 
 export function verifyHumanApprovalPolicy(repoRoot = ROOT) {
@@ -581,6 +584,7 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: adapter version bumps verified against ${versionBumps.baseRef.slice(0, 12)} (required: ${versionBumps.requiredAdapters.join(', ') || 'none'}).`);
   const release = await verifyReleaseBuild(repoRoot);
   log(`[verify-repo-guardrails] OK: temporary release built (${release.sizeBytes} bytes) and cleaned.`);
+  verifySwaDeploymentWiring(repoRoot);
   const cache = verifyCacheBusting({ repoRoot });
   log(`[verify-repo-guardrails] OK: deploy-time cache hashes for ${cache.checkedAssets.length} local assets.`);
   return { runtimeFiles, versions, versionBumps, release, cache, publicRoot };
