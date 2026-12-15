@@ -4422,18 +4422,18 @@ async function reserveFeatureExecutor(store, member, nodeMap, { roomId, sourceMe
     if (owner.workOrderId === workOrderId) return {};
     return { error: await existingDelivery(store, member, nodeMap, owner) };
   }
-
-  async function releaseFeatureExecutor(store, roomId, key, workOrderId) {
-    try {
-      await store.releaseWorkOrderDispatch(roomId, key, workOrderId);
-    } catch (error) {
-      // A transient cleanup failure must not strand an already persisted turn before dispatch.
-      console.warn('[work-order] Executor reservation cleanup deferred to expiry.', workOrderId, error.message);
-    }
-  }
   return { error: { status: 409, jsonBody: {
     code: 'WORK_ORDER_DISPATCH_IN_PROGRESS', error: 'This request is already assigning an executor. Check get_task_status.',
   } } };
+}
+
+async function releaseFeatureExecutor(store, roomId, key, workOrderId) {
+  try {
+    await store.releaseWorkOrderDispatch(roomId, key, workOrderId);
+  } catch (error) {
+    // A transient cleanup failure must not strand an already persisted turn before dispatch.
+    console.warn('[work-order] Executor reservation cleanup deferred to expiry.', workOrderId, error.message);
+  }
 }
 
 async function createWorkOrder(request, { automaticActor = null, recoveryLease, store = getStore() } = {}) {
