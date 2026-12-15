@@ -190,6 +190,10 @@ function sanitizeRecoveryMeta(raw) {
     ...(typeof raw.paused === 'boolean' ? { paused: raw.paused } : {}),
     ...(raw.notBeforeAt ? { notBeforeAt: String(raw.notBeforeAt).slice(0, 40) } : {}),
     ...(raw.pausedAt ? { pausedAt: String(raw.pausedAt).slice(0, 40) } : {}),
+    ...(['resumed', 'skipped'].includes(raw.resolvedAction) ? {
+      resolvedAction: raw.resolvedAction,
+      ...(raw.resolvedAt ? { resolvedAt: String(raw.resolvedAt).slice(0, 40) } : {}),
+    } : {}),
   };
 }
 

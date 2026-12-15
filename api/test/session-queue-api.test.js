@@ -326,6 +326,8 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     const worker = starts('researcher')[0];
     assert.equal((await finish(worker, 'Research completed with evidence')).status, 201);
     await reconcileAllExpiredRoomBatches(store);
+    // Clear the in-flight verification turn on `s` so single-flight permits the terminal follow-up wake on the next sweep.
+    await store.updateSession('s', { queueActiveTurns: {}, superMasterActiveTurns: {} });
     await reconcileAllExpiredRoomBatches(store);
     const terminal = await store.getWorkOrder('s', orderId);
     assert.equal(terminal.status, 'completed');

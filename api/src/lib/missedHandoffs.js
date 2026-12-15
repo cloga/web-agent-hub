@@ -4,7 +4,7 @@ const { inspectVerifierExit, reconcileVerificationRun } = require('./superMaster
 const { hasHandbackBoundary, isIncompleteForHandback, resolveLeadTriageParent, canAccessLeadTriage,
   handbackIds, handbackDelivery, handbackAttempt, isLeadTriageHandbackMessage } = require('./leadTriage');
 const { loadMembers } = require('./auth');
-const { hasUserRecovery } = require('./superMaster');
+const { shouldDeferBackgroundWake } = require('./superMaster');
 
 const INTERVAL = 15 * 60000;
 const PAGE_SIZE = 32;
@@ -95,7 +95,7 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
       wakeTriage: updated => wakeTriage(store, updated) });
     return;
   }
-  if (hasUserRecovery(parent)) return;
+  if (shouldDeferBackgroundWake(parent)) return;
   const { turnId, messageId } = handbackIds(order);
   if ((order.triageParentSessionId && parent.sessionId !== order.triageParentSessionId)
     || (order.triageParentTurnId && order.triageParentTurnId !== turnId)

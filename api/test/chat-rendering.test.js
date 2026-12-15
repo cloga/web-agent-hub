@@ -592,6 +592,103 @@ test('live turns keep their anchors and label only evidenced sources at the bott
   assert.equal(label('room-turn', { inRoom: true }), '来源暂不明确', 'a room turn without a root is not a known prompt');
 });
 
+test('live wait labels distinguish approval, active tools, host handoff and a measured gap in progress', () => {
+  const start = source.indexOf('  function liveTurnStatus(');
+  const end = source.indexOf('  function updateLiveTurnStatus(', start);
+  const state = { pendingApproval: { turnId: 'approved' } };
+  const status = vm.runInNewContext(`${source.slice(start, end)}\nliveTurnStatus`, { state });
+  assert.equal(status({ awaiting: true, handoff: true }, { online: true }), '交接请求已提交，等待新宿主机接手…');
+  assert.equal(status({ turnId: 'approved', lastProgressAt: 1000 }, {}, 50000), '等待审批');
+  const quiet = { turnId: 'waiting', lastProgressAt: 1000 };
+  assert.equal(status({ ...quiet, tools: [{ status: 'running' }], totalCount: 1 }, {}, 50000), '进行中 · 1 项运行中');
+  assert.equal(status(quiet, {}, 30999), '进行中');
+  assert.equal(status(quiet, {}, 31000), '等待模型继续输出…');
+});
+
+test('real browser: recovery resolves in place and reports evidence-based waits at desktop and mobile widths', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const site = await serveLocalSite();
+  const browser = await launchBrowser();
+  try {
+    for (const [width, resolvedAction, alreadyResolved] of [[1280, 'resumed', false], [360, 'skipped', true], [390, 'skipped', false]]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      try {
+        const turnId = 'interrupted';
+        const paused = { interruptedTurnId: turnId, paused: true, reason: 'mid_turn', canResume: true };
+        const receipt = { role: 'system', status: 'failed', turnId, messageId: 'failed', recoveryMeta: paused, content: '上一回合中断' };
+        const resolution = { turnId, resolvedAction, resolvedAt: new Date().toISOString() };
+        const pending = { id: 'later', prompt: 'Later', attachments: [] };
+        let snapshot = { sessionId: 'chat', queueVersion: 1, queuePaused: paused, queuedTurns: [pending], recoveryResolutions: [] };
+        let persisted = receipt;
+        let response = null;
+        await page.route('**/api/sessions/chat/queue/recover', (route) => {
+          response = route.request().postDataJSON();
+          snapshot = { ...snapshot, queueVersion: 2, queuePaused: null, recoveryResolutions: [resolution],
+            queuedTurns: resolvedAction === 'resumed' ? [{ ...pending, recoverOfTurnId: turnId }] : [] };
+          return route.fulfill({ json: { ...snapshot, recoveryResult: { ...resolution, alreadyResolved } } });
+        });
+        await page.route('**/api/sessions/chat/queue', (route) => route.fulfill({ json: snapshot }));
+        await page.route('**/api/sessions/chat/messages**', (route) =>
+          route.fulfill({ json: { messages: [persisted], queueSnapshot: snapshot } }));
+        const open = async () => {
+          await page.goto(site.url);
+          await page.evaluate(renderLocalState, 'idle');
+          await page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
+        };
+        const row = page.locator('.system-event-row').filter({ hasText: receipt.content });
+        const badge = row.getByText(resolvedAction === 'resumed' ? '已续跑' : '已跳过', { exact: true });
+        await open();
+        if (resolvedAction === 'resumed') await page.evaluate(() => {
+          window.uxFixture.state.sessionStreams.set('chat', { turnId: 'active', tools: [], text: '', startedAt: Date.now() });
+        });
+        const skip = width === 390;
+        await row.getByRole('button', { name: skip ? '跳过并继续后续队列' : '继续刚才那条' }).click();
+        assert.deepEqual(response, { action: skip ? 'skip_and_continue' : 'resume_interrupted', turnId });
+        await badge.waitFor({ timeout: 3000 });
+        assert.equal(await page.locator('[data-queue-recover]').count(), 0);
+        const feedback = alreadyResolved ? '这条消息已跳过，无需再次操作。'
+          : skip ? '已跳过这条消息，后续队列可继续。' : '续跑已加入队列，等待当前回合结束。';
+        await page.getByText(feedback, { exact: true }).waitFor({ timeout: 3000 });
+        if (skip) {
+          snapshot = { ...snapshot, recoveryResolutions: [] };
+          persisted = { ...receipt, recoveryMeta: { ...paused, ...resolution, canResume: false, paused: false } };
+        }
+        await open();
+        await badge.waitFor({ timeout: 3000 });
+        assert.equal(await row.getByRole('button').count(), 0);
+
+        await page.evaluate(() => {
+          const { state, handleHubEvent } = window.uxFixture;
+          state.hosts[0].online = false;
+          state.messages.push({ messageId: 'new-user', turnId: 'new', role: 'user', content: '续跑提示' });
+          handleHubEvent({ type: 'session.queue.updated', sessionId: 'chat', payload: {
+            sessionId: 'chat', queueVersion: 3, queuedTurns: [],
+            recoveryHandoff: { turnId: 'new', hostId: 'host-0', createdAt: new Date().toISOString() },
+          } });
+          window.advanceRecoveryFixture = () => {
+            state.hosts[0].online = true;
+            handleHubEvent({ type: 'turn.tool', sessionId: 'chat', hostId: 'host-0', turnId: 'new',
+              ts: new Date(Date.now() - 32000).toISOString(), payload: { label: '正在思考并规划下一步…' } });
+          };
+        });
+        const activity = page.locator('[data-live-stream-status]');
+        await activity.getByRole('status').filter({ hasText: '宿主机离线，等待重连…' }).waitFor({ timeout: 3000 });
+        await page.evaluate(() => window.advanceRecoveryFixture());
+        await activity.getByRole('status').filter({ hasText: '等待模型继续输出…' }).waitFor({ timeout: 3000 });
+        assert.match(await activity.locator('[data-live-wait-duration]').textContent(), /^至少 \d+s$/);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px has no horizontal overflow`);
+      } finally {
+        await page.close();
+      }
+    }
+    assert.deepEqual(site.unexpected, []);
+  } finally {
+    await browser.close();
+    await site.close();
+  }
+});
+
 test('real browser: live activity announces its source without moving or clipping the row', async () => {
   const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
   const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');

@@ -253,8 +253,17 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
   assert.equal(f.sent.length, 0);
 
   // resume_interrupted prepends anti-duplicate-side-effect prefix and dispatches immediately
-  const resumeSnapshot = await f.service.recover('s2', f.member, { action: 'resume_interrupted' });
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const resumeSnapshot = await f.service.recover('s2', f.member, { action: 'resume_interrupted', now });
   assert.ok(resumeSnapshot.recoveredTurnIds.includes('t_mid'));
+  const resumed = { turnId: 't_mid', resolvedAction: 'resumed', resolvedAt: new Date(now).toISOString() };
+  assert.deepEqual(resumeSnapshot.recoveryResolutions, [resumed]);
+  assert.deepEqual(resumeSnapshot.recoveryResult, { ...resumed, alreadyResolved: false });
+  assert.equal(resumeSnapshot.recoveryHandoff.turnId, f.sent[0].envelope.turnId);
+  assert.deepEqual((await f.store.getMessage('s2', 'm_err_mid')).recoveryMeta, {
+    ...persistedReceipt.recoveryMeta, canResume: false, paused: false,
+    resolvedAction: 'resumed', resolvedAt: resumed.resolvedAt,
+  });
   assert.equal(f.sent.length, 1);
   assert.ok(f.sent[0].envelope.payload.prompt.startsWith(RESUME_INTERRUPTED_PREFIX));
   assert.ok(f.sent[0].envelope.payload.prompt.includes('deploy release v2'));
@@ -262,7 +271,8 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
   assert.equal(f.sent[0].envelope.payload.model, 'claude-sonnet');
 
   // Idempotent second call does NOT double-enqueue
-  await f.service.recover('s2', f.member, { action: 'resume_interrupted', turnId: 't_mid' });
+  const repeated = await f.service.recover('s2', f.member, { action: 'resume_interrupted', turnId: 't_mid' });
+  assert.deepEqual(repeated.recoveryResult, { ...resumed, alreadyResolved: true });
   assert.equal(f.sent.length, 1);
 
   // Once resumed turn finishes normally, remaining queue ('followup verify') drains automatically
@@ -289,8 +299,22 @@ test('Tier 2 mid_turn & orphan pause queue, block drain, and support resume_inte
   assert.equal((await f.store.getSession('s2')).queuePaused.reason, 'orphan');
   assert.equal(await f.service.drain('s2'), null);
 
-  await f.service.recover('s2', f.member, { action: 'skip_and_continue' });
+  // An old click can acknowledge its own resolution without disturbing the current pause.
+  const stale = await f.service.recover('s2', f.member, { action: 'skip_and_continue', turnId: 't_mid' });
+  assert.deepEqual(stale.recoveryResult, { ...resumed, alreadyResolved: true });
+  assert.equal(stale.queuePaused.interruptedTurnId, activeFollowId);
+
+  const skipped = await f.service.recover('s2', f.member, { action: 'skip_and_continue', now });
   assert.equal((await f.store.getSession('s2')).queuePaused, null);
+  assert.equal(skipped.recoveryResult.resolvedAction, 'skipped');
+  assert.equal(skipped.recoveryResolutions.find((item) => item.turnId === activeFollowId).resolvedAction, 'skipped');
+  const skippedMeta = (await f.store.getMessage('s2', 'm_orphan_1')).recoveryMeta;
+  assert.equal(skippedMeta.resolvedAction, 'skipped');
+  assert.equal(skippedMeta.paused, false);
+  assert.equal(skippedMeta.canResume, false);
+  const staleResume = await f.service.recover('s2', f.member, { action: 'resume_interrupted', turnId: activeFollowId });
+  assert.equal(staleResume.recoveryResult.resolvedAction, 'skipped');
+  assert.equal(staleResume.recoveryResult.alreadyResolved, true);
   assert.equal(f.sent.length, 3);
   assert.equal(f.sent[2].envelope.payload.prompt, 'third task');
 });
@@ -464,6 +488,27 @@ function withTestMembers(fn) {
   };
 }
 
+test('complete restart heartbeat starts orphan confirmation early, but an active draining turn clears the observation', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store);
+  const heartbeat = { idle: true, activeSessionIds: [], activeTurnIds: [], hostStartedAt: new Date(now + 1000).toISOString() };
+  const active = async () => (await store.getSession(sessionId)).queueActiveTurns[turnId];
+  await recoverHostQueues(store, hostId, { ...heartbeat, incompleteActivity: true, now: now + 2000 });
+  assert.equal((await active()).idleObservedAt, undefined);
+  await recoverHostQueues(store, hostId, { ...heartbeat, now: now + 3000 });
+  assert.equal((await active()).idleObservedAt, new Date(now + 3000).toISOString());
+  await recoverHostQueues(store, hostId, { ...heartbeat, activeSessionIds: [sessionId], activeTurnIds: [turnId], now: now + 29000 });
+  assert.equal((await active()).idleObservedAt, undefined);
+  await recoverHostQueues(store, hostId, { ...heartbeat, now: now + 30000 });
+  await recoverHostQueues(store, hostId, { ...heartbeat, now: now + 54000 });
+  assert.ok(await active(), 'a second idle report before the confirmation window cannot settle the turn');
+  await recoverHostQueues(store, hostId, { ...heartbeat, now: now + 55000 });
+  const session = await store.getSession(sessionId);
+  assert.equal(session.queueActiveTurns[turnId], undefined);
+  assert.equal(session.queuePaused.interruptedTurnId, turnId);
+}));
+
 test('Atomic settle: concurrent drain racing settleSessionQueue dispatches zero follow-up turns', withTestMembers(async () => {
   const store = new MemoryStore();
   resetStoreForTest(store);
@@ -622,11 +667,13 @@ test('Recover actions (resume_interrupted and skip_and_continue) never replay on
     failureRecovery: { turnId: 't_1', receipt: fail1, activeTurn: { hostId: 'h1', memberId: 'owner' } },
   });
 
-  await Promise.all([
+  const concurrentResumes = await Promise.all([
     f.service.recover('s_noreplay', f.member, { action: 'resume_interrupted', turnId: 't_1' }),
     f.service.recover('s_noreplay', f.member, { action: 'resume_interrupted', turnId: 't_1' }),
   ]);
   assert.equal(f.sent.length, 1, 'concurrent resume_interrupted must not double-dispatch');
+  assert.deepEqual(concurrentResumes.map((snap) => snap.recoveryResult.alreadyResolved).sort(), [false, true]);
+  assert.ok(concurrentResumes.every((snap) => snap.recoveryResult.resolvedAction === 'resumed'));
 
   const resumedTurnId = f.sent[0].envelope.turnId;
   const fail2 = await f.store.appendMessage('s_noreplay', {

@@ -213,6 +213,48 @@ async function interruptedWake(t, store) {
   return { checkpoint, pending, wake };
 }
 
+for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+  for (const delayed of ['ackPendingTurn', 'deleteQueueOutbox']) {
+    test(`${name}: late ${delayed} cannot delete a same-epoch follow-up retry`, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const store = create();
+      const { pending, wake } = await interruptedWake(t, store);
+      const pollOnly = async (target, hostId, envelope, options) => {
+        assert.ok(await target.enqueuePendingTurn(hostId, envelope.turnId, envelope, options));
+        await options.beforeSend();
+        return { sent: false, reason: 'pubsub_not_configured' };
+      };
+      const put = store.putQueueOutbox.bind(store);
+      t.mock.method(store, 'putQueueOutbox', async (...args) => {
+        const packet = await put(...args);
+        // The hook changes after authorization but before activation can charge it.
+        await store.mutateWorkOrder('sm', 'wake', (order) => ({ patch: {
+          followupHook: { ...order.followupHook, wakeLeaseUntil: 0 },
+        } }));
+        return packet;
+      }, { times: 1 });
+      const cleanup = store[delayed].bind(store);
+      let winner;
+      t.mock.method(store, delayed, async (...args) => {
+        t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+        winner = (await wake(pollOnly)).followupHook;
+        return cleanup(...args);
+      }, { times: 1 });
+
+      await wake(pollOnly);
+      assert.equal(winner.status, 'enqueued');
+      assert.equal(winner.wakeAttempts, 1);
+      assert.equal(winner.wakeTurnId, pending.turnId);
+      const retry = await store.getPendingTurn('a', pending.turnId);
+      assert.ok(retry, 'the winner still needs its polling delivery');
+      assert.equal(retry.dispatchLeaseSeq, winner.wakeLeaseSeq);
+      const active = (await store.getSession('sm')).queueActiveTurns[pending.turnId];
+      const packet = await store.getQueueOutbox('sm', active.nativeWakeOutboxId);
+      assert.equal(packet?.nativeWake?.sourceMessageId, winner.wakeMessageId);
+    });
+  }
+}
+
 test('Azure: a peer claiming an interrupted wake at the session write fences the checkpoint', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const store = createAzureStore();

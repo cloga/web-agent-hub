@@ -311,7 +311,7 @@ async function pendingWakeRegistration(store, session, record) {
     const source = await store.getMessage(sessionId, wake.sourceMessageId);
     if (!member || !await authorizeFollowupWake(store, session, member, nodes, source, turnId)) return null;
     if (existing) return existing;
-    const outboxId = nativeWakeOutboxId(turnId, wake.runnerEpoch);
+    const outboxId = wake.nativeWakeOutboxId || nativeWakeOutboxId(turnId, wake.runnerEpoch);
     const retained = (await store.getQueueOutbox(sessionId, outboxId))?.nativeWake;
     if (retained?.sourceMessageId === wake.sourceMessageId && retained.turnId === turnId
       && retained.hostId === hostId && retained.runnerEpoch === wake.runnerEpoch) registration.nativeWakeOutboxId = outboxId;
@@ -837,8 +837,11 @@ async function recoverHostQueues(store, hostId, {
           if (activeTurnSet && activeTurnSet.has(turnId)) continue;
           if (await store.getPendingTurn(hostId, turnId)) continue;
           const turnTs = resolveActiveTurnTimestampMs(turnId, turn);
+          // A complete restart heartbeat includes draining workers. Still require the second idle observation.
+          const restartObservedIdle = !turn.followupWakeTurnId && !incompleteActivity && activeSessionSet !== null && activeTurnSet !== null
+            && hostStartedMs > turnTs && hostStartedMs <= now;
           const idleConfirmed = sessionIdle && (
-            !Number.isFinite(turnTs) || (now - turnTs) >= orphanIdleGraceMs
+            restartObservedIdle || !Number.isFinite(turnTs) || (now - turnTs) >= orphanIdleGraceMs
           );
           const hostRestartedPastDrain = !(turn.followupWakeTurnId && turn.idleObservedAt)
             && Number.isFinite(hostStartedMs)

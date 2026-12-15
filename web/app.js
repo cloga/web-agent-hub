@@ -8347,7 +8347,7 @@
   }
 
   let msgToastTimer = null;
-  function showMsgActionToast(message) {
+  function showMsgActionToast(message, durationMs = 1500) {
     if (!message) return;
     let toast = document.getElementById('msg-action-toast');
     if (!toast) {
@@ -8363,7 +8363,7 @@
     if (msgToastTimer) clearTimeout(msgToastTimer);
     msgToastTimer = setTimeout(() => {
       toast.classList.remove('is-visible');
-    }, 1500);
+    }, durationMs);
   }
 
   async function copyTextWithFeedback(text, btn, defaultLabel) {
@@ -8833,17 +8833,37 @@
     return null;
   }
 
-  function liveTurnStatus(stream) {
-    if (stream.unsynced) return '回合状态待同步';
+  function liveTurnStatus(stream, host, now = Date.now()) {
     if (stream.queued) return '排队中';
-    if (stream.awaiting) return '已发送，等待宿主机响应…';
-    if (state.pendingApproval?.turnId === stream.turnId) return '等待审批';
-    if (state.pendingQuestion?.turnId === stream.turnId) return '等待回答';
+    if (state.pendingApproval && state.pendingApproval.turnId === stream.turnId) return '等待审批';
+    if (state.pendingQuestion && state.pendingQuestion.turnId === stream.turnId) return '等待回答';
+    if (host?.online === false) return '宿主机离线，等待重连…';
+    if (stream.unsynced) return '等待同步宿主机进展…';
+    if (stream.awaiting) return stream.handoff ? '交接请求已提交，等待新宿主机接手…' : '等待宿主机接手…';
     const tools = stream.tools || [];
     const running = !stream.traceIncomplete && tools.length === stream.totalCount
       && tools.every((step) => ['running', 'success', 'failed', 'finished'].includes(step.status))
       && tools.filter((step) => step.status === 'running').length;
-    return running ? `进行中 · ${running} 项运行中` : '进行中';
+    if (running) return `进行中 · ${running} 项运行中`;
+    if (!tools.some((step) => step.status === 'running') && stream.lastProgressAt > 0
+      && now - stream.lastProgressAt >= 30000) return '等待模型继续输出…';
+    return '进行中';
+  }
+
+  function updateLiveTurnStatus(status, now = Date.now()) {
+    const { stream, sourceLabel } = status._liveStatus;
+    const host = getHostInfo(stream.hostId || getActiveSession()?.hostId);
+    const phase = liveTurnStatus(stream, host, now);
+    const label = status.querySelector('[role="status"]');
+    const text = sourceLabel ? `${phase} · ${sourceLabel}` : phase;
+    if (label.textContent !== text) label.textContent = text;
+    const since = stream.lastProgressAt || (stream.awaiting ? stream.startedAt : 0);
+    const waiting = !stream.queued && (host?.online === false || stream.awaiting || stream.unsynced || phase === '等待模型继续输出…');
+    const elapsed = waiting && since > 0 && now - since >= 1000 ? `至少 ${formatTurnDuration(now - since)}` : '';
+    const duration = status.querySelector('[data-live-wait-duration]');
+    if (duration.textContent !== elapsed) duration.textContent = elapsed;
+    duration.hidden = !elapsed;
+    status.classList.toggle('is-queued', waiting || Boolean(stream.queued));
   }
 
   function unplacedLiveTurnSource({ turnId, automaticRoomSummary }, root, oldestMessageAt) {
@@ -8870,15 +8890,17 @@
       const label = document.createElement('span');
       label.className = 'activity-text';
       label.setAttribute('role', 'status');
-      status.append(pulse, label);
+      const duration = document.createElement('span');
+      duration.className = 'turn-wait-duration';
+      duration.dataset.liveWaitDuration = '1';
+      duration.title = '距上次观察到进展的时长';
+      status.append(pulse, label, duration);
       row.appendChild(status);
     }
     const waiting = stream.queued || stream.awaiting || stream.unsynced;
-    status.classList.toggle('is-queued', Boolean(waiting));
-    const label = status.querySelector('[role="status"]');
-    const sourceLabel = row._liveTurn.sourceLabel;
-    const text = sourceLabel ? `${liveTurnStatus(stream)} · ${sourceLabel}` : liveTurnStatus(stream);
-    if (label.textContent !== text) label.textContent = text;
+    status._liveStatus = { stream, sourceLabel: row._liveTurn.sourceLabel };
+    status.toggleAttribute('data-live-wait-clock', !stream.queued);
+    updateLiveTurnStatus(status);
     const timer = status.querySelector('.turn-elapsed.is-live');
     if (waiting) timer?.remove();
     else if (timer) timer.dataset.turnStartedAt = String(stream.startedAt || timer.dataset.turnStartedAt);
@@ -10616,6 +10638,15 @@
     const isFailedSystem = Boolean(msg && msg.role === 'system' && msg.status === 'failed' && msg.turnId);
     const meta = msg && msg.recoveryMeta && typeof msg.recoveryMeta === 'object' ? msg.recoveryMeta : null;
     const matchesPaused = Boolean(paused && paused.interruptedTurnId && paused.interruptedTurnId === msg.turnId);
+    const resolvedAction = state.queueRecoveryResolutions?.get(activeSessionId)?.find((item) => item.turnId === msg.turnId)?.resolvedAction
+      || meta?.resolvedAction || (recoveredTurns?.has(msg.turnId) ? 'resumed' : '');
+    if (isFailedSystem && resolvedAction) {
+      const badge = document.createElement('span');
+      badge.className = 'queue-resolution-badge';
+      badge.textContent = resolvedAction === 'skipped' ? '已跳过' : '已续跑';
+      strip.appendChild(badge);
+      return row;
+    }
     const alreadyRecovered = Boolean(recoveredTurns?.has(msg.turnId)
       || state.queuedTurns.some((q) => q.sessionId === activeSessionId && q.recoverOfTurnId === msg.turnId));
     // Historical paused turns only keep action buttons while their pause is still active.
@@ -12271,6 +12302,7 @@
     state.queueLocks ||= new Map();
     state.queuePausedMap ||= new Map();
     state.queueRecoveredMap ||= new Map();
+    state.queueRecoveryResolutions ||= new Map();
     const prevPaused = state.queuePausedMap.get(snapshot.sessionId) || null;
     const nextPaused = snapshot.queuePaused || null;
     const prevRecovered = state.queueRecoveredMap.get(snapshot.sessionId) || null;
@@ -12278,6 +12310,10 @@
     const nextRecovered = hasRecoveredList ? new Set(snapshot.recoveredTurnIds) : (prevRecovered || new Set());
     const recoveredChanged = hasRecoveredList && (!prevRecovered || prevRecovered.size !== nextRecovered.size
       || snapshot.recoveredTurnIds.some((id) => !prevRecovered.has(id)));
+    const prevResolutions = state.queueRecoveryResolutions.get(snapshot.sessionId);
+    const resolutionsChanged = Array.isArray(snapshot.recoveryResolutions)
+      && JSON.stringify(prevResolutions) !== JSON.stringify(snapshot.recoveryResolutions);
+    if (resolutionsChanged) state.queueRecoveryResolutions.set(snapshot.sessionId, snapshot.recoveryResolutions);
     if (!nextPaused || prevPaused?.interruptedTurnId !== nextPaused.interruptedTurnId
       || prevPaused?.pausedAt !== nextPaused.pausedAt) state.queueRecoveryErrors?.delete(snapshot.sessionId);
     state.queueLocks.set(snapshot.sessionId, snapshot.editLock);
@@ -12286,6 +12322,19 @@
     state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId)
       .concat(snapshot.queuedTurns.map((item) => ({ ...item, sessionId: snapshot.sessionId })));
     if (snapshot.sessionId !== state.activeSessionId) return;
+    const handoff = snapshot.recoveryHandoff;
+    const recoveryStarted = handoff?.turnId && !state.sessionStreams.has(snapshot.sessionId)
+      && !state.retiredTraceTurns.has(JSON.stringify([snapshot.sessionId, handoff.turnId]))
+      && !state.messages.some((msg) => msg.turnId === handoff.turnId && isTurnTerminalMessage(msg));
+    if (recoveryStarted) {
+      upsertSessionStream(snapshot.sessionId, () => ({
+        turnId: handoff.turnId, hostId: handoff.hostId, awaiting: true,
+        startedAt: Date.parse(handoff.createdAt), text: '', tool: '', tools: [],
+      }));
+      state.pendingReplyPollUntil = Math.max(state.pendingReplyPollUntil, Date.now() + 90000);
+      startFallbackPolling();
+      renderStreamingControls();
+    }
     state.queueCollapsed = Boolean(snapshot.queueCollapsed);
     if (queueEdit?.sessionId === snapshot.sessionId && !queueEdit.saving) {
       const lock = snapshot.editLock;
@@ -12296,12 +12345,25 @@
       }
     }
     renderQueueBanner();
-    if ((JSON.stringify(prevPaused) !== JSON.stringify(nextPaused) || recoveredChanged)
+    if ((JSON.stringify(prevPaused) !== JSON.stringify(nextPaused) || recoveredChanged || resolutionsChanged || recoveryStarted)
       && typeof renderMessages === 'function') {
       renderMessages();
     }
     if (snapshot.queueError) queueEditError(`队列暂停：${typeof snapshot.queueError === 'string'
       ? snapshot.queueError : snapshot.queueError.message || '宿主机暂不可用，请稍后重试。'}`);
+  }
+
+  function queueRecoveryFeedback(result, turnId, active) {
+    const receipt = result.recoveryResult;
+    if (!receipt) return turnId ? '这条消息的恢复状态已变更，请查看当前队列。' : '队列状态已更新。';
+    if (receipt.alreadyResolved) {
+      return `这条消息${receipt.resolvedAction === 'skipped' ? '已跳过' : '已续跑'}，无需再次操作。`;
+    }
+    if (receipt.resolvedAction === 'skipped') return '已跳过这条消息，后续队列可继续。';
+    if (result.queuedTurns.some((item) => item.recoverOfTurnId === receipt.turnId)) {
+      return active ? '续跑已加入队列，等待当前回合结束。' : '续跑已加入队列，等待宿主机接手。';
+    }
+    return '续跑请求已提交，留意消息区的新进展。';
   }
 
   async function recoverSessionQueue(sessionId, action, turnId = '') {
@@ -12320,14 +12382,20 @@
     renderQueueBanner();
     renderMessages();
     try {
-      await serverQueue.recover(sessionId, action, { turnId });
-      await refreshQueue(sessionId);
+      const result = await serverQueue.recover(sessionId, action, { turnId });
       if (state.activeSessionId === sessionId) {
-        await loadMessages(sessionId, { isPoll: true }).catch(() => {});
+        const active = state.sessionStreams.has(sessionId) || countLiveRoomStreams(sessionId) > 0;
+        showMsgActionToast(queueRecoveryFeedback(result, turnId, active), 4500);
+        await loadMessages(sessionId, { isPoll: true });
       }
     } catch (err) {
       const current = state.queuePausedMap?.get(sessionId);
-      if (current?.interruptedTurnId === pause?.interruptedTurnId && current?.pausedAt === pause?.pausedAt) {
+      const resolved = state.queueRecoveryResolutions?.get(sessionId)?.find((item) => item.turnId === (turnId || pause?.interruptedTurnId));
+      if (resolved) {
+        if (state.activeSessionId === sessionId) {
+          showMsgActionToast(`这条消息${resolved.resolvedAction === 'skipped' ? '已跳过' : '已续跑'}；进展同步失败，请稍后刷新。`, 4500);
+        }
+      } else if (current?.interruptedTurnId === pause?.interruptedTurnId && current?.pausedAt === pause?.pausedAt) {
         state.queueRecoveryErrors.set(sessionId, `恢复队列失败：${err?.message || '请稍后重试'}`);
       }
     } finally {
@@ -14582,7 +14650,8 @@
     if (typeof target.zeroSideEffect !== 'boolean' && typeof source.zeroSideEffect === 'boolean') {
       ensureNext().zeroSideEffect = source.zeroSideEffect;
     }
-    if (!target.recoveryMeta && source.recoveryMeta && typeof source.recoveryMeta === 'object') {
+    if ((!target.recoveryMeta || !target.recoveryMeta.resolvedAction && source.recoveryMeta?.resolvedAction)
+      && source.recoveryMeta && typeof source.recoveryMeta === 'object') {
       ensureNext().recoveryMeta = source.recoveryMeta;
     }
     return next || target;
@@ -14723,7 +14792,8 @@
 
   function refreshLiveTurnTimers() {
     const nodes = els.messages ? els.messages.querySelectorAll('[data-turn-started-at]') : [];
-    if (nodes.length === 0) {
+    const statuses = els.messages ? els.messages.querySelectorAll('[data-live-wait-clock]') : [];
+    if (nodes.length === 0 && statuses.length === 0) {
       if (liveTurnTimerInterval) {
         clearInterval(liveTurnTimerInterval);
         liveTurnTimerInterval = null;
@@ -14731,6 +14801,7 @@
       return;
     }
     const now = Date.now();
+    for (const status of statuses) updateLiveTurnStatus(status, now);
     for (const node of nodes) {
       const start = Number(node.dataset.turnStartedAt || 0);
       if (start > 0) {
@@ -14741,7 +14812,7 @@
 
   function ensureLiveTurnTimerTicker() {
     refreshLiveTurnTimers();
-    const hasLive = Boolean(els.messages && els.messages.querySelector('[data-turn-started-at]'));
+    const hasLive = Boolean(els.messages && els.messages.querySelector('[data-turn-started-at], [data-live-wait-clock]'));
     if (hasLive && !liveTurnTimerInterval) {
       liveTurnTimerInterval = setInterval(refreshLiveTurnTimers, 1000);
     }
@@ -14994,11 +15065,14 @@
     const p = env.payload || {};
     const startedAt = Number(p.traceStartedAt || (env.type === 'turn.state' ? p.startedAt : 0));
     const eventAt = executionStepAt(env.ts);
+    const progressAt = env.type === 'turn.delta' || env.type === 'turn.tool'
+      ? eventAt : Array.isArray(p.tools) && p.tools.reduce((latest, step) => Math.max(latest, executionStepAt(step.at) || 0), 0);
     return {
       ...(stream.awaiting ? { awaiting: false, startedAt: Date.now() } : {}),
       ...(stream.queued ? { queued: false } : {}),
       ...(stream.unsynced ? { unsynced: false } : {}),
       ...(eventAt !== null ? { eventAt: Math.max(stream.eventAt || 0, eventAt) } : {}),
+      ...(progressAt > 0 ? { lastProgressAt: Math.max(stream.lastProgressAt || 0, progressAt) } : {}),
       ...(Number.isSafeInteger(startedAt) && startedAt > 0 && !stream.traceStartedAt
         ? { traceStartedAt: startedAt, startedAt } : {}),
     };
@@ -16257,6 +16331,8 @@
       queueVersion: data.session.queueVersion, queueCollapsed: data.session.queueCollapsed,
       queueError: data.session.queueError, queuePaused: data.session.queuePaused || null,
       recoveredTurnIds: data.session.recoveredTurnIds || data.session.queueRecoveredTurns || [],
+      recoveryResolutions: data.session.recoveryResolutions || data.session.queueRecoveryResolutions,
+      recoveryHandoff: data.session.recoveryHandoff,
     }, sessionId);
     if (
       requestSeq !== state.loadMessagesSeq
@@ -19045,6 +19121,9 @@
       renderMessages({ forceScroll: true });
 
       const activeForTurn = state.sessions.find((s) => s.sessionId === targetSessionId);
+      const handoff = activeForTurn?.isSuperMaster && Boolean(activeForTurn.lastSuperMasterHostId
+        && activeForTurn.lastSuperMasterHostId !== activeForTurn.hostId);
+      const handoffLabel = '正在准备交接上下文…';
       const turnReasoningOverride = (activeForTurn && activeForTurn.isSuperMaster && smPanelState.turnReasoningOverride)
         ? smPanelState.turnReasoningOverride
         : '';
@@ -19065,10 +19144,22 @@
         queuedSteerBody = body;
       }
       const send = async (payload) => {
-        const result = await api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
+        if (handoff && state.activeSessionId === targetSessionId) {
+          setSessionSyncing(true, { timeoutMs: 0, label: handoffLabel });
+          renderMessages();
+        }
+        let result;
+        try {
+          result = await api(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+        } finally {
+          if (handoff && state.activeSessionId === targetSessionId && state.syncingSessionLabel === handoffLabel) {
+            setSessionSyncing(false);
+            renderMessages();
+          }
+        }
         if (queuedSteerBody) {
           const acknowledged = result?.queued
             ? result.queued === true && QueueManager.isQueueSnapshot(result, targetSessionId)
@@ -19190,6 +19281,7 @@
           upsertSessionStream(targetSessionId, () => ({
             turnId: data.turnId,
             awaiting: true,
+            handoff,
             text: '',
             tool: '已发送到宿主机，等待响应…',
             tools: [],

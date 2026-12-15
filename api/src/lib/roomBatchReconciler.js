@@ -863,7 +863,7 @@ function createRoomBatchReconciler({
         const runFollowupReconcile = async (targetOrder) => {
           if (targetOrder?.followupHook
             && !['disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
-            if (targetOrder.followupHook.wakeOnTerminal && typeof flushFollowupBatches === 'function') {
+            if (typeof flushFollowupBatches === 'function') {
               checkpoint.followups.push([targetOrder.roomId, targetOrder.workOrderId]);
             } else if (typeof reconcileFollowup === 'function') {
               await reconcileFollowup(store, targetOrder, nowMs);
@@ -983,9 +983,18 @@ function createRoomBatchReconciler({
         checkDeadline();
         flushingRefs = items.map(({ ref }) => ref);
         const orders = items.map(({ order }) => order);
-        await flushFollowupBatches(store, orders, nowMs, { deferredRooms });
-        checkDeadline();
-        if (typeof detectMissedFollowups === 'function') await detectMissedFollowups(store, orders, nowMs, { deferredRooms });
+        const shouldCoalesce = orders.length >= 2 || orders.some((order) => order.followupHook?.wakeOnTerminal);
+        if (shouldCoalesce) {
+          await flushFollowupBatches(store, orders, nowMs, { deferredRooms });
+          checkDeadline();
+          if (typeof detectMissedFollowups === 'function') await detectMissedFollowups(store, orders, nowMs, { deferredRooms });
+        } else if (typeof reconcileFollowup === 'function') {
+          await reconcileFollowup(store, orders[0], nowMs);
+        } else {
+          await flushFollowupBatches(store, orders, nowMs, { deferredRooms });
+          checkDeadline();
+          if (typeof detectMissedFollowups === 'function') await detectMissedFollowups(store, orders, nowMs, { deferredRooms });
+        }
         checkDeadline();
         const finishedRefs = new Set(flushingRefs);
         checkpoint.followups = checkpoint.followups.filter((ref) => !finishedRefs.has(ref));

@@ -14,6 +14,7 @@ const {
 } = require('./leadTriage');
 const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
 const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch, hasUserRecovery,
+  shouldDeferBackgroundWake,
   nativeWakeOutboxId: wakePacketId } = require('./superMaster');
 
 const FOLLOWUP_STATUSES = Object.freeze({
@@ -855,19 +856,20 @@ async function reserveUnactivatedFollowup(store, session, member, nodeMap, recor
     const { findWakeReceipt } = require('./sessionQueue');
     if (owner?.sessionId !== sessionId || owner.hostId !== hostId
       || !await canAccessLeadTriage(store, member, session, order, nodeMap)
-      || await store.getQueueOutbox(sessionId, wakePacketId(turnId, payload.runnerEpoch))
       || await findWakeReceipt(store, sessionId, turnId, source.messageId)) return { abort: true };
     return { checkpointGuard: wakeCheckpointGuard(session), result: true };
   });
   return Boolean(result);
 }
 
-async function recordFollowupWakeDelivery(store, session, trigger, turnId, payload, prompt) {
+async function recordFollowupWakeDelivery(store, session, trigger, turnId, payload, prompt, wakeLeaseSeq) {
   let nativeWakeOutboxId = '';
   if (prompt && trigger.hidden === true && isFollowupWakeMessage(trigger) && isInteractiveSuperMasterSession(session)) {
     // The host ACKs pending commands before running them. Retain the server-built packet separately
     // from the transcript and public queue until this attempt settles.
-    nativeWakeOutboxId = wakePacketId(turnId, runnerEpoch(session));
+    // A delayed withdrawal owns only its immutable packet, even on a same-turn, same-epoch retry.
+    const packetId = wakePacketId(turnId, runnerEpoch(session));
+    nativeWakeOutboxId = wakeLeaseSeq ? `${packetId}_${wakeLeaseSeq.toString(36)}` : packetId;
     await store.putQueueOutbox(session.sessionId, nativeWakeOutboxId, {
       createdAt: new Date().toISOString(),
       nativeWake: {
@@ -1020,7 +1022,7 @@ async function withFollowupWakeDelivery(store, order, nowMs, action) {
     const turnId = replayTurnId || hook.wakeTurnId;
     const done = completed[turnId];
     const receipt = done?.messageId ? await store.getMessage(session.sessionId, done.messageId) : null;
-    if (!receipt && hasUserRecovery(session)) return { workOrder: latest };
+    if (!receipt && shouldDeferBackgroundWake(session, { ignoreTurnId: turnId })) return { workOrder: latest };
     const pending = hook.wakeHostId && turnId && Boolean(await store.getPendingTurn(hook.wakeHostId, turnId));
     const active = Boolean(queueActive[turnId] || smActive[turnId]);
     const replayScope = replayTurnId && session && !session.archivedAt && !session.rolloverTargetId
@@ -1075,7 +1077,7 @@ async function wakeWorkOrderFollowup({
   }
 
   const parent = await resolveFollowupOwnerSession(store, latest);
-  if (hasUserRecovery(parent)) return latest;
+  if (shouldDeferBackgroundWake(parent)) return latest;
   if (!parent || !(await authorizeRunner(parent, latest))) {
     const res = await disposeWorkOrderFollowup(store, roomId, workOrderId, {
       disposition: 'blocked',
@@ -1097,13 +1099,18 @@ async function wakeWorkOrderFollowup({
     && current.followupHook.followupId === hook.followupId && current.followupHook.wakeEventKey === hook.wakeEventKey
     && current.followupHook.wakeLeaseUntil === leaseUntil && current.followupHook.wakeLeaseSeq === hook.wakeLeaseSeq;
 
+  let deferredByBusyRunner = false;
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
     const effectiveNowMs = nowMs + Math.max(0, Date.now() - leaseStartedAt);
     if (!isCurrentFollowupClaim(current, hook, effectiveNowMs)
       || (Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     const resolved = await resolveFollowupOwnerSession(store, current);
-    return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId && !hasUserRecovery(resolved)
+    if (shouldDeferBackgroundWake(resolved)) {
+      deferredByBusyRunner = true;
+      return false;
+    }
+    return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
       && await authorizeRunner(resolved, current);
   };
 
@@ -1137,16 +1144,26 @@ async function wakeWorkOrderFollowup({
     }
     const activate = async (trigger, payload, prompt) => {
       if (!(await authorizeDispatch())) return null;
-      await recordFollowupWakeDelivery(store, runner, trigger, turnId, payload, prompt);
+      await recordFollowupWakeDelivery(store, runner, trigger, turnId, payload, prompt, hook.wakeLeaseSeq);
       const saved = await recordEnqueued(new Date().toISOString());
       if (!saved.result) await withdrawUnsentWake(store, runner, turnId, messageId, [claimed.workOrder]);
       return saved;
     };
+    const dispatchFence = () => ({
+      dispatchLeaseUntil: leaseUntil,
+      dispatchLeaseSeq: hook.wakeLeaseSeq,
+      dispatchLeaseToken: followupDispatchToken(runner, hook),
+    });
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
-    const pendingPayload = existingTrigger && (await store.getPendingTurn(parent.hostId, turnId))?.envelope?.payload;
+    const pending = existingTrigger && await store.getPendingTurn(parent.hostId, turnId);
+    const pendingPayload = pending?.envelope?.payload;
     if (pendingPayload?.prompt && pendingPayload.sourceMessageId === existingTrigger.messageId
       && pendingPayload.runnerEpoch === runnerEpoch(runner)) {
-      return { saved: await activate(existingTrigger, pendingPayload, pendingPayload.prompt) };
+      // Reuse the command, not its previous claim's ACK digest. Polling is the only transport here.
+      const retry = await store.enqueuePendingTurn(parent.hostId, turnId, pending.envelope, dispatchFence());
+      if (!retry) return {};
+      const payload = retry.envelope.payload;
+      return { saved: await activate(existingTrigger, payload, payload.prompt) };
     }
     const context = await buildRunnerContext(runner, { prepareCheckpoint: true });
     if (!context || !(await authorizeDispatch())) return {};
@@ -1230,9 +1247,7 @@ async function wakeWorkOrderFollowup({
       requireDurability: true,
       authorizeDispatch,
       registerActive: false,
-      dispatchLeaseUntil: leaseUntil,
-      dispatchLeaseSeq: hook.wakeLeaseSeq,
-      dispatchLeaseToken: followupDispatchToken(runner, hook),
+      ...dispatchFence(),
       beforeSend: async () => {
         saved = await activate(trigger, envelope.payload, wakePrompt);
         return Boolean(saved?.result);
@@ -1253,6 +1268,16 @@ async function wakeWorkOrderFollowup({
   if (delivered?.result) return delivered.workOrder;
   const released = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
     if (!ownsLease(current)) return { abort: true };
+    if (deferredByBusyRunner) {
+      return {
+        patch: {
+          followupHook: {
+            ...current.followupHook,
+            wakeLeaseUntil: 0,
+          },
+        },
+      };
+    }
     const backoffMs = computeFallbackBackoffMs(current.followupHook.wakeAttempts || 0);
     return {
       patch: {
@@ -1384,6 +1409,13 @@ async function reconcileWorkOrderFollowup({
         });
       }
       if (pending) await store.ackPendingTurn(current.wakeHostId, turnId);
+      if (session?.sessionId && (session.queueActiveTurns?.[turnId] || session.superMasterActiveTurns?.[turnId])) {
+        await store.mutateSession(session.sessionId, (s) => {
+          const { [turnId]: qRemoved, ...queueActiveTurns } = s.queueActiveTurns || {};
+          const { [turnId]: smRemoved, ...superMasterActiveTurns } = s.superMasterActiveTurns || {};
+          return qRemoved || smRemoved ? { patch: { queueActiveTurns, superMasterActiveTurns } } : { abort: true };
+        });
+      }
       return markFollowupWakePending(store, order.roomId, order.workOrderId, {
         expectedWake: current,
         trigger: 'missed_enqueue_recovery',

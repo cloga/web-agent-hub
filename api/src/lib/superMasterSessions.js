@@ -9,6 +9,7 @@ const { pendingTurnDigest } = require('./store');
 const {
   buildSuperMasterHandoverContext, buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
   isOrdinarySuperMaster, isInteractiveSuperMasterSession, isNativeContextBootstrap, shouldDeferNativeBackgroundCheckpoint,
+  nativeWakeOutboxId,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
@@ -266,6 +267,7 @@ async function checkpointPendingWakes(store, session, member, nodeMap, retireTur
       || session.superMasterRetiredTurns?.some((turn) => turn.turnId === turnId))) return null;
   const { reserveUnactivatedFollowup } = require('./workOrderFollowup');
   const pending = [];
+  let packets;
   let idleSince = null;
   for (const { turnId, createdAt } of refs) {
     const record = await store.getPendingTurn(hostId, turnId);
@@ -275,6 +277,10 @@ async function checkpointPendingWakes(store, session, member, nodeMap, retireTur
       pending.push(retired);
       continue;
     }
+    // Both legacy and claim-specific packets are evidence of a possibly activated wake.
+    packets ??= await store.listQueueOutboxes(sessionId);
+    const packetId = nativeWakeOutboxId(turnId, runnerEpoch(session));
+    if (packets.some(({ outboxId }) => outboxId === packetId || outboxId.startsWith(`${packetId}_`))) return null;
     if (!await reserveUnactivatedFollowup(store, session, member, nodeMap, record)) return null;
     const enqueuedAt = Date.parse(createdAt);
     if (!Number.isFinite(enqueuedAt)) return null;
@@ -405,6 +411,7 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
         ...(latest.superMasterActiveTurns || {}),
         [turnId]: {
           hostId: session.hostId, sourceMessageId: userMessage.messageId, runnerEpoch: runnerEpoch(session), startedAt: new Date().toISOString(),
+          ...(reasoningOrOpts?.nativeWakeOutboxId ? { nativeWakeOutboxId: reasoningOrOpts.nativeWakeOutboxId } : {}),
           ...(safeReasoning ? { reasoning: safeReasoning } : {}),
           ...(deliveryMode === 'steer' && Object.keys(latest.superMasterActiveTurns || {}).length
             ? { steerParentTurnId: Object.keys(latest.superMasterActiveTurns)[0] } : {}),

@@ -626,8 +626,12 @@ test('native context never replays without the execution-only page snapshot', as
   const skipped = await handleSessionQueue(req({ action: 'skip_and_continue', turnId }, headers, { sessionId: 'sm' }),
     { operation: 'RECOVER' });
   assert.equal(skipped.status, 200);
-  assert.equal((await handleSessionQueue(req({ action: 'resume_interrupted', turnId }, headers, { sessionId: 'sm' }),
-    { operation: 'RECOVER' })).status, 409);
+  const staleResume = await handleSessionQueue(req({ action: 'resume_interrupted', turnId }, headers, { sessionId: 'sm' }),
+    { operation: 'RECOVER' });
+  assert.equal(staleResume.status, 200);
+  assert.deepEqual(staleResume.jsonBody.recoveryResult, {
+    ...skipped.jsonBody.recoveryResult, turnId, resolvedAction: 'skipped', alreadyResolved: true,
+  });
   assert.equal(starts().length, 1);
   assert.equal(JSON.stringify(await store.listMessages('sm')).includes('Transient snapshot'), false);
 });
@@ -789,8 +793,8 @@ test('native context: an unactivated follow-up cannot strand the next user on a 
 test('native context: interrupted follow-up enqueue permits one silent replay and manual recovery before the FIFO', async (t) => {
   const env = await fixture(t);
   const { store, submit, reply, sent, headers } = env;
-  const original = (await submit('Recover me')).jsonBody;
   await prepareHiddenWake(store, { interrupt: true });
+  const original = (await submit('Recover me')).jsonBody;
   const waiting = await queueTwoUserMessages(store, headers);
   const reject = (id) => reply(id, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
   assert.equal((await reject(original.turnId)).jsonBody.nativeContextReplayed, true);
@@ -803,6 +807,7 @@ test('native context: interrupted follow-up enqueue permits one silent replay an
   const resumed = await handleSessionQueue(req({ action: 'resume_interrupted', turnId: replay.turnId }, headers,
     { sessionId: 'sm' }), { operation: 'RECOVER' });
   assert.equal(resumed.status, 200);
+  assert.equal(resumed.jsonBody.recoveryResult.resolvedAction, 'resumed');
   assert.equal(starts().at(-1).payload.runnerEpoch, 3);
   assert.equal(starts().at(-1).payload.sourceMessageId, original.message.messageId);
   await reply(starts().at(-1).turnId);
@@ -811,8 +816,8 @@ test('native context: interrupted follow-up enqueue permits one silent replay an
 
 test('native context: Continue waits for idle evidence and the wake lease, then recovers before TTL', async (t) => {
   const { store, submit, reply, sent, headers } = await fixture(t);
-  const user = (await submit('Interrupted')).jsonBody;
   const { pending, orders: [order] } = await prepareHiddenWake(store, { interrupt: true });
+  const user = (await submit('Interrupted')).jsonBody;
   const setLease = (wakeLeaseUntil) => store.mutateWorkOrder('sm', order.workOrderId, (current) => ({
     patch: { followupHook: { ...current.followupHook, wakeLeaseUntil } },
   }));
@@ -850,10 +855,11 @@ test('native context: live leases, uncertain follow-ups and unrelated pending de
   await setHook({ status: 'enqueued', wakeTurnId: pending.turnId });
   assert.equal(await compact(), 409);
   await setHook({});
-  const packetId = `wake_${pending.turnId}_1`;
-  await store.putQueueOutbox('sm', packetId, { nativeWake: { turnId: pending.turnId } });
-  assert.equal(await compact(), 409);
-  await store.deleteQueueOutbox('sm', packetId);
+  for (const packetId of [`wake_${pending.turnId}_1`, `wake_${pending.turnId}_1_1`]) {
+    await store.putQueueOutbox('sm', packetId, { nativeWake: { turnId: pending.turnId } });
+    assert.equal(await compact(), 409);
+    await store.deleteQueueOutbox('sm', packetId);
+  }
   const host = await store.getHost('a');
   t.mock.method(store, 'getHost', async () => ({ ...host, queuedTurnsCount: undefined }), { times: 1 });
   assert.equal(await compact(), 409);
@@ -937,29 +943,98 @@ test('native context: delayed wake activation cannot restore a checkpointed runn
 
 test('native context: a delayed user preparation rebuilds on the checkpointed runner without duplicating the message', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const { store, submit, rollover, sent } = await fixture(t);
+  const { store, submit, reply, rollover, sent } = await fixture(t);
   const { orders: [order], wakeOptions, pending } = await prepareHiddenWake(store, { interrupt: true });
+  const wake = () => wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
   const append = store.appendMessage.bind(store);
   t.mock.method(store, 'appendMessage', async (...args) => {
     const message = await append(...args);
     t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
     await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
     assert.equal((await rollover()).status, 201);
-    await wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+    assert.equal((await wake()).followupHook.wakeAttempts, 0, 'background wakes wait for the user preparation');
     return message;
   }, { times: 1 });
 
   const user = await submit('Save this once');
   assert.equal(user.status, 202);
   const starts = sent.filter((event) => event.type === 'turn.start');
-  assert.deepEqual(starts.map((event) => event.payload.runnerEpoch), [2, 2]);
-  assert.equal(starts[1].turnId, user.jsonBody.turnId);
+  assert.deepEqual(starts.map((event) => event.payload.runnerEpoch), [2]);
+  assert.equal(starts[0].turnId, user.jsonBody.turnId);
   assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user').map((m) => m.messageId),
     [user.jsonBody.message.messageId]);
   assert.deepEqual((await store.getSession('sm')).activeRunner, { hostId: 'a', runnerEpoch: 2 });
+  assert.equal((await reply(user.jsonBody.turnId)).status, 201);
+  assert.equal((await wake()).followupHook.wakeAttempts, 1);
   const retry = await store.getPendingTurn('a', pending.turnId);
+  assert.equal(retry.envelope.payload.runnerEpoch, 2);
   assert.deepEqual(await filterQueuePendingTurns(store, [retry]), [retry]);
 });
+
+test('native context: an immediate input saved before lease loss stays accepted through a busy heartbeat', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  const append = store.appendMessage.bind(store);
+  t.mock.method(store, 'appendMessage', async (...args) => {
+    const saved = await append(...args);
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    await store.updateSession('sm', {
+      superMasterLease: { token: 'checkpoint', expiresAt: Date.now() + 60000 },
+      runnerEpoch: 2, activeRunner: { hostId: 'a', runnerEpoch: 2 },
+    });
+    return saved;
+  }, { times: 1 });
+
+  const result = await submit('Execute exactly once');
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  assert.equal(result.status, 202, 'a retained instruction must not restore a retryable client draft');
+  const { turnId, message, realtimeDispatched } = result.jsonBody;
+  assert.equal(message.turnId, turnId);
+  assert.equal(realtimeDispatched, false);
+  await recoverHostQueues(store, 'a', { idle: true });
+  assert.equal((await store.getSession('sm')).queueDispatch.turnId, turnId);
+  assert.equal(starts().length, 0);
+  await store.updateSession('sm', { superMasterLease: null });
+  await recoverHostQueues(store, 'a', { idle: true });
+  await recoverHostQueues(store, 'a', { idle: true });
+  assert.deepEqual(starts().map((event) => event.turnId), [turnId]);
+  assert.equal(starts()[0].payload.runnerEpoch, 2);
+  assert.equal(starts()[0].payload.sourceMessageId, message.messageId);
+  assert.equal(starts()[0].payload.prompt.split('Execute exactly once').length, 2);
+  assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user'), [message]);
+});
+
+for (const takeover of ['heartbeat', 'Stop']) {
+  test(`native context: a late immediate submit reflects ${takeover} taking over its expired preparation`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { store, submit, headers, sent } = await fixture(t);
+    const append = store.appendMessage.bind(store);
+    let saved;
+    t.mock.method(store, 'appendMessage', async (...args) => {
+      saved = await append(...args);
+      t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      if (takeover === 'heartbeat') await recoverHostQueues(store, 'a', { idle: true });
+      else await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+      return saved;
+    }, { times: 1 });
+
+    const response = await submit('Single delivery');
+    await recoverHostQueues(store, 'a', { idle: true });
+    const starts = sent.filter((event) => event.type === 'turn.start');
+    if (takeover === 'heartbeat') {
+      assert.equal(response.status, 202);
+      assert.equal(response.jsonBody.turnId, saved.turnId);
+      assert.deepEqual(response.jsonBody.message, saved);
+      assert.deepEqual(starts.map((event) => event.turnId), [saved.turnId]);
+    } else {
+      assert.equal(response.status, 409);
+      assert.equal(starts.length, 0);
+      assert.equal((await store.getSession('sm')).queueDispatch, null);
+    }
+  });
+}
 
 test('native context: an expired enqueue cannot overwrite the polling-only retry of the same attempt', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -1000,6 +1075,9 @@ test('native context: a losing activation cannot unregister the winner after its
     if (!takenOver && outcome.session?.superMasterActiveTurns?.[pending.turnId]) {
       takenOver = true;
       t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      assert.equal((await send()).followupHook.status, 'wake_pending', 'a live registration blocks another wake');
+      // Model a peer cleaning the abandoned registration while the old writer is suspended.
+      await store.updateSession('sm', { queueActiveTurns: {}, superMasterActiveTurns: {} });
       const winner = await send();
       assert.equal(winner.followupHook.status, 'enqueued');
       const record = await store.getPendingTurn('a', pending.turnId);
@@ -1017,8 +1095,8 @@ test('native context: a losing activation cannot unregister the winner after its
 for (const retryVia of ['poll', 'Continue']) {
   test(`native context: ${retryVia} retries a failed retirement ACK before TTL, independently of patrol`, async (t) => {
     const { store, submit, reply, sent, headers } = await fixture(t);
-    const user = (await submit('Recover now')).jsonBody;
     const { pending } = await prepareHiddenWake(store, { interrupt: true });
+    const user = (await submit('Recover now')).jsonBody;
     const ack = store.ackPendingTurn.bind(store);
     let attempts = 0;
     t.mock.method(store, 'ackPendingTurn', async (hostId, turnId, options) => {
@@ -1151,10 +1229,17 @@ test('Super Master: a durable ACK suppresses redelivery even when pending deleti
 
 test('Super Master: settling a sibling does not overwrite a split ACK or delete a replacement row', async (t) => {
   const { store, submit, reply } = await fixture(t);
-  const user = (await submit('Sibling')).jsonBody.turnId;
   const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false });
+  const wakeActive = (await store.getSession('sm')).superMasterActiveTurns[wakeTurnId];
+  // Simulate a sibling user turn arriving while a background wake is already in flight.
+  await store.updateSession('sm', { queueActiveTurns: {}, superMasterActiveTurns: {} });
+  const user = (await submit('Sibling')).jsonBody.turnId;
   const active = (await store.getSession('sm')).queueActiveTurns;
-  await store.updateSession('sm', { queueActiveTurns: { [user]: active[user] } });
+  const smActive = (await store.getSession('sm')).superMasterActiveTurns;
+  await store.updateSession('sm', {
+    queueActiveTurns: { [user]: active[user] },
+    superMasterActiveTurns: { ...smActive, [wakeTurnId]: wakeActive },
+  });
   const append = store.appendMessage.bind(store);
   t.mock.method(store, 'appendMessage', async (...args) => {
     const saved = await append(...args);
@@ -1316,7 +1401,18 @@ for (const batch of [false, true]) {
     const first = await submit('Previous long turn');
     await reply(first.jsonBody.turnId, 'a', 'Context ready', 'sm', { nativeContext: true, externalSessionId: 'native-session' });
     const longTurn = await submit('Long turn after binding');
+    const savedActive = {
+      queueActiveTurns: (await store.getSession('sm')).queueActiveTurns,
+      superMasterActiveTurns: (await store.getSession('sm')).superMasterActiveTurns,
+    };
+    // Simulate a wake already acknowledged before longTurn finished and rotated native context.
+    await store.updateSession('sm', { queueActiveTurns: {}, superMasterActiveTurns: {} });
     const { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending } = await enqueueHiddenWake(store, { batch });
+    const withWake = await store.getSession('sm');
+    await store.updateSession('sm', {
+      queueActiveTurns: { ...savedActive.queueActiveTurns, ...withWake.queueActiveTurns },
+      superMasterActiveTurns: { ...savedActive.superMasterActiveTurns, ...withWake.superMasterActiveTurns },
+    });
     await reply(longTurn.jsonBody.turnId, 'a', 'Finished without verified compaction');
     assert.equal((await store.getSession('sm')).nativeContextNeedsCheckpoint, true);
     const report = () => reply(wakeTurnId, 'a', 'SDK requires a checkpoint', 'sm', nativeContextLoss);
@@ -2111,4 +2207,61 @@ test('handleSubmitTurn waits briefly for the Super Master lease and still reject
   assert.match(busy.jsonBody.error, /输入框/);
   assert.equal((await store.getSession('sm')).superMasterLease.token, heldLease.token);
 });
+
+
+test('issue-262: failed native_context receipts for hidden follow-ups and hidden triage handbacks stay hidden and localized in Chinese', async (t) => {
+  const { store, reply } = await fixture(t);
+  // Seed a hidden follow-up wake whose native replay cannot run (e.g. session already needs checkpoint with replay blocked via paused queue).
+  const followupTrigger = await store.appendMessage('sm', {
+    messageId: 'm_followup_hidden_nc',
+    role: 'system',
+    senderType: 'system',
+    content: '重点工单跟进唤醒',
+    hidden: true,
+    superMasterVerificationMeta: {
+      kind: 'work_order_followup',
+      roomId: 'sm',
+      workOrderId: 'wo_hidden_nc',
+      followupId: 'fu_hidden_nc',
+    },
+  });
+  const triageTrigger = await store.appendMessage('sm', {
+    messageId: 'm_triage_hidden_nc',
+    role: 'system',
+    senderType: 'system',
+    content: '内部自治分诊接管',
+    hidden: true,
+    superMasterVerificationMeta: {
+      kind: 'lead_triage_handback',
+      roomId: 'sm',
+      workOrderId: 'wo_triage_nc',
+      triageAttempts: 1,
+    },
+  });
+  await store.updateSession('sm', {
+    queuePaused: { reason: 'native_context', interruptedTurnId: 't_prev' },
+    superMasterActiveTurns: {
+      t_followup_hidden_nc: { hostId: 'a', sourceMessageId: followupTrigger.messageId, runnerEpoch: 1 },
+      t_triage_handback_hidden_nc: { hostId: 'a', sourceMessageId: triageTrigger.messageId, runnerEpoch: 1 },
+    },
+  });
+
+  const followupRes = await reply('t_followup_hidden_nc', 'a', 'Raw English SDK native_context error', 'sm', nativeContextLoss);
+  assert.equal(followupRes.status, 201);
+  assert.equal(followupRes.jsonBody.message.hidden, true);
+  assert.match(followupRes.jsonBody.message.content, /后台跟进未能恢复上下文/);
+
+  const triageRes = await reply('t_triage_handback_hidden_nc', 'a', 'Raw English SDK native_context error', 'sm', nativeContextLoss);
+  assert.equal(triageRes.status, 201);
+  assert.equal(triageRes.jsonBody.message.hidden, true);
+  assert.match(triageRes.jsonBody.message.content, /后台分诊接管未能恢复上下文/);
+  assert.doesNotMatch(triageRes.jsonBody.message.content, /Raw English/);
+
+  // Both receipts remain durably persisted for audit/reconciliation while hidden from member chat transcripts.
+  const persistedFollowup = await store.getMessage('sm', followupRes.jsonBody.message.messageId);
+  const persistedTriage = await store.getMessage('sm', triageRes.jsonBody.message.messageId);
+  assert.equal(persistedFollowup?.hidden, true);
+  assert.equal(persistedTriage?.hidden, true);
+});
+
 

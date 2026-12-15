@@ -2663,6 +2663,8 @@ async function assertColdRoomBackoff(t, slowStage) {
   const wake = await current.getPendingTurn('sm-host', earlyHook.wakeTurnId);
   assert.ok(wake);
   assert.match(wake.envelope.payload.prompt, /工单摘要未包含暂缓巡检的房间/);
+  // Settle the first wake turn so single-flight permits the next room's wake on the following sweep.
+  await current.updateSession(earlyHook.wakeSessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
 
   coldStart();
   await tick();
@@ -2755,6 +2757,8 @@ test('cold SWA follow-up flush isolates a slow reread and queues its due sibling
   const readyHook = (await read(...ready)).followupHook;
   assert.equal(readyHook.status, 'enqueued');
   assert.ok(await cold.getPendingTurn('sm-host', readyHook.wakeTurnId));
+  // Settle the first wake turn so single-flight permits the recovered slow hook on the next sweep.
+  await cold.updateSession(smSession.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
 
   const recovered = coldRoomSweepStore(cold);
   t.mock.timers.tick(FOLLOWUP_BATCH_WINDOW_MS);

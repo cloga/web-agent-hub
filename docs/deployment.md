@@ -141,7 +141,10 @@ A retired turn's `409 SUPER_MASTER_STALE_TURN` is not retried. Shutdown flushes
 and `in_flight` notices keep short budgets and do not retry ahead of the hint.
 
 WebPubSub publishes revisioned `session.queue.updated` snapshots; page load,
-polling and reconnect reconcile the same persisted state. Terminal host message
+polling and reconnect reconcile the same persisted state. Resume and skip record
+the winning action with the queue mutation and mark the failed message resolved.
+Concurrent or repeated requests for that turn report the original outcome.
+Terminal host message
 reports advance the queue without a browser. Existing host heartbeats recover
 expired editing/preparation leases and retry committed dispatch outboxes.
 Complete prepared envelopes are immutable, independent `queueOutbox:{sessionId}`

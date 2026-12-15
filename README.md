@@ -116,10 +116,12 @@ Heartbeat queue recovery treats an explicit `activeSessionIds` list (including
 older draining workers' sessions) as authoritative over the new worker's idle
 flag and restart timestamp. Idle-only orphan recovery waits for a 60-second turn
 grace period, records `queueActiveTurns[turnId].idleObservedAt`, and requires
-another idle observation at least 25 seconds later. Reported session or turn
-activity clears that observation; legacy heartbeats without a session list still
-use the host idle flag. Restart recovery and the existing hard timeout remain
-separate fallbacks.
+another idle observation at least 25 seconds later. Since 2026-12-15, a complete
+heartbeat from a host that restarted after the turn began can start that
+observation immediately; it still needs the second idle report. Reported session
+or turn activity clears the observation, and legacy heartbeats without a session
+list still use the host idle flag. The drain-window and hard-timeout fallbacks
+remain unchanged.
 
 Stopping a work order marks verification `stopped`, clears verification alerts
 and retry intent, and cancels/archives its isolated verifier. Late verdicts are

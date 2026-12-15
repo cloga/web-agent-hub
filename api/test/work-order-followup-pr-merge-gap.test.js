@@ -150,6 +150,7 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
       initialWakeTurnId,
       { messageId: 'm_sm_will_continue', role: 'assistant', status: 'completed', content: '收到，等 PR #777 合并后我将继续创建 B' },
     );
+    await store.updateSession(sm.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
     assert.equal(afterChatOnly.followupHook.status, FOLLOWUP_STATUSES.RECEIVED);
     assert.equal(afterChatOnly.followupHook.successorWorkOrder, null);
 
@@ -384,6 +385,7 @@ test('Append #3 receipt & unresolved boundaries: chat text never creates registe
         cur.followupHook.wakeTurnId,
         { messageId: `m_unmerged_${i}`, status: 'completed', content: 'PR 仍未合并，将继续等待' },
       );
+      await store.updateSession(sm.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
     }
   }
   const exhausted = await reconcileWorkOrderFollowup({

@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
 const { redact } = require('./anomalyInbox');
 const { withSuperMasterLease } = require('./superMasterSessions');
-const { superMasterRunnerPayload, hasUserRecovery } = require('./superMaster');
+const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake } = require('./superMaster');
 const { queueRoutingBinding } = require('./sessionQueue');
 const {
   FOLLOWUP_STATUSES,
@@ -225,7 +225,7 @@ async function dispatchBatchBucket({
   if (!bucketOrders.length) return { dispatched: false, count: 0 };
   const first = bucketOrders[0];
   const parent = await resolveFollowupOwnerSession(store, first);
-  if (hasUserRecovery(parent)) return { dispatched: false, count: 0 };
+  if (shouldDeferBackgroundWake(parent)) return { dispatched: false, count: 0 };
   if (!parent) {
     for (const order of bucketOrders) {
       await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
@@ -256,13 +256,23 @@ async function dispatchBatchBucket({
   const contextPreview = await buildRunnerContext(parent, { followupOrders: authorizedOrders });
   if (!contextPreview) return { dispatched: false, count: 0 };
 
-  const modelRouting = resolveAutoWakeModelRouting({
+  const isLegacyOnlyBucket = authorizedOrders.every((o) => !o.followupHook?.wakeOnTerminal);
+  let modelRouting = resolveAutoWakeModelRouting({
     riskClass: highestRisk,
     hostRecord,
     candidateHosts: resolvedCandidates,
     session: parent,
     policy: contextPreview.policy || {},
   });
+
+  if (!modelRouting.allowed && isLegacyOnlyBucket) {
+    modelRouting = {
+      ...modelRouting,
+      allowed: true,
+      confirmedModel: '',
+      fallbackToSessionDefault: true,
+    };
+  }
 
   if (!modelRouting.allowed) {
     const nowIso = new Date(nowMs).toISOString();
@@ -317,10 +327,11 @@ async function dispatchBatchBucket({
 
   const hasMergeHook = claimedOrders.some((order) => order.followupHook.precondition?.kind === 'pr_merged');
   const enqueued = [];
-  const authorizeDispatch = async (expected = claimedOrders) => {
+  const authorizeDispatch = async (expected = claimedOrders, { ignoreTurnId = '' } = {}) => {
     if (expected.length !== claimedOrders.length) return false;
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
-    if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId || hasUserRecovery(resolved)) return false;
+    if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
+      || shouldDeferBackgroundWake(resolved, { ignoreTurnId })) return false;
     if (hasMergeHook) {
       const current = await Promise.all(expected.map((order) => store.getWorkOrder(order.roomId, order.workOrderId)));
       if (!current.every((order, i) => isCurrentFollowupClaim(order, expected[i].followupHook, nowMs))) return false;
@@ -427,7 +438,7 @@ async function dispatchBatchBucket({
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...runnerContext,
       ...superMasterRunnerPayload(runner),
-      model: modelRouting.confirmedModel,
+      ...(modelRouting.confirmedModel ? { model: modelRouting.confirmedModel } : {}),
       autoWakeModelRouting: modelRouting,
       workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true,
@@ -460,7 +471,7 @@ async function dispatchBatchBucket({
         return ok;
       },
       ...(hasMergeHook ? { authorizeTransport: async () => {
-        if (await authorizeDispatch(enqueued)) return true;
+        if (await authorizeDispatch(enqueued, { ignoreTurnId: turnId })) return true;
         // Never send a partially valid packet. The next flush regroups the remaining eligible items.
         if (await withdrawUnsentWake(store, runner, turnId, messageId, claimedOrders)) ok = false;
         return false;
@@ -623,6 +634,14 @@ async function detectAndRedeliverMissedFollowups({
       } else if (pending) {
         await store.ackPendingTurn(current.wakeHostId, turnId);
       }
+      if (!receipt && session?.sessionId && turnId
+        && (session.queueActiveTurns?.[turnId] || session.superMasterActiveTurns?.[turnId])) {
+        await store.mutateSession(session.sessionId, (s) => {
+          const { [turnId]: qRemoved, ...queueActiveTurns } = s.queueActiveTurns || {};
+          const { [turnId]: smRemoved, ...superMasterActiveTurns } = s.superMasterActiveTurns || {};
+          return qRemoved || smRemoved ? { patch: { queueActiveTurns, superMasterActiveTurns } } : { abort: true };
+        });
+      }
 
       const attempts = Number(current.wakeAttempts || 0);
       if (attempts >= Number(current.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS)) {
@@ -643,9 +662,14 @@ async function detectAndRedeliverMissedFollowups({
       });
     };
 
-    const rearmed = hook.status === FOLLOWUP_STATUSES.ENQUEUED
-      ? await withFollowupWakeDelivery(store, order, nowMs, recover)
-      : await recover(order);
+    let rearmed;
+    if (hook.status === FOLLOWUP_STATUSES.ENQUEUED) {
+      rearmed = await withFollowupWakeDelivery(store, order, nowMs, recover);
+    } else {
+      const owner = await resolveFollowupOwnerSession(store, order);
+      if (shouldDeferBackgroundWake(owner)) continue;
+      rearmed = await recover(order);
+    }
     if (rearmed.wasExhausted) exhausted += 1;
     if (rearmed.triggered && rearmed.workOrder) toFlush.push(rearmed.workOrder);
   }
