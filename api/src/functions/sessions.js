@@ -6359,7 +6359,7 @@ async function handleRetryWorkOrder(request) {
     const execPrompt = buildWorkOrderPrompt({
       workOrder: updatedWo,
       nodeSnapshot: item.nodeSnap,
-      roomTitle: session.title || 'Group Chat',
+      roomTitle: session.isSuperMaster ? (session.title || 'Super Master') : (session.title || 'Group Chat'),
     });
     await store.appendMessage(item.execSessionId, {
       turnId: item.turnId,
@@ -6972,7 +6972,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     append,
     appendIndex,
     nodeSnapshot: nodeSnap,
-    roomTitle: session.title || 'Group Chat',
+    roomTitle: session.isSuperMaster ? (session.title || 'Super Master') : (session.title || 'Group Chat'),
   });
   await store.appendMessage(node.execSessionId, {
     ...(append.dispatchStatus ? { messageId: sanitizeId(`m_${append.appendId}`) } : {}),
