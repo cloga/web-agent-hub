@@ -819,10 +819,12 @@ async function recordFollowupWakeDelivery(store, session, trigger, turnId, paylo
 // Only the pre-transport veto may unwind a wake. The runner lease also fences pending-turn polling.
 async function withdrawUnsentWake(store, runner, turnId, messageId, claims) {
   const { sessionId, hostId } = runner;
+  // The proof event can advance after enqueue. The charge belongs to the exact turn, not the event.
   const sameWake = (hook, claim) => hook?.followupId === claim.followupHook.followupId
+    && hook.registeredAt === claim.followupHook.registeredAt
+    && hook.wakeAttempts === Number(claim.followupHook.wakeAttempts || 0) + 1
     && hook.wakeSessionId === sessionId && hook.wakeHostId === hostId
-    && hook.wakeTurnId === turnId && hook.wakeMessageId === messageId
-    && hook.wakeEventKey === claim.followupHook.wakeEventKey;
+    && hook.wakeTurnId === turnId && hook.wakeMessageId === messageId;
   // Cancelling one batch member also removes the shared pending row. Absence alone is not proof.
   const cancelledMember = async () => {
     for (const claim of claims) {
@@ -856,11 +858,16 @@ async function withdrawUnsentWake(store, runner, turnId, messageId, claims) {
     await store.mutateWorkOrder(claim.roomId, claim.workOrderId, (order) => {
       const hook = order.followupHook;
       if (!sameWake(hook, claim) || hook.successorReservation) return { abort: true };
-      if (hook.status === FOLLOWUP_STATUSES.CANCELLED) {
-        return { patch: { followupHook: { ...hook, wakeAttempts: claim.followupHook.wakeAttempts } } };
+      const before = claim.followupHook;
+      if (hook.status === FOLLOWUP_STATUSES.CANCELLED || hook.status === FOLLOWUP_STATUSES.WAKE_PENDING) {
+        return { patch: { followupHook: {
+          ...hook, wakeAttempts: before.wakeAttempts, wakeTurnId: before.wakeTurnId, wakeMessageId: before.wakeMessageId,
+          wakeSessionId: before.wakeSessionId, wakeHostId: before.wakeHostId, enqueuedAt: before.enqueuedAt,
+          lastWakeAttemptAt: before.lastWakeAttemptAt, redeliveryCooldownUntil: before.redeliveryCooldownUntil,
+        } } };
       }
-      if (hook.status !== FOLLOWUP_STATUSES.ENQUEUED) return { abort: true };
-      return { patch: { followupHook: { ...claim.followupHook, wakeLeaseUntil: 0 } } };
+      if (hook.status !== FOLLOWUP_STATUSES.ENQUEUED || hook.wakeEventKey !== before.wakeEventKey) return { abort: true };
+      return { patch: { followupHook: { ...before, wakeLeaseUntil: 0 } } };
     });
   }
   return true;
@@ -986,7 +993,13 @@ async function wakeWorkOrderFollowup({
 
   const maxAttempts = Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
   if (Number(hook.wakeAttempts || 0) >= maxAttempts) {
+    // Withdrawal clears the active turn before refunding the hook, both under the runner lease.
+    if (hook.precondition?.kind === 'pr_merged' && hook.wakeSessionId && hook.wakeTurnId) {
+      const runner = await store.getSession(hook.wakeSessionId);
+      if (runner?.superMasterLease?.expiresAt > Date.now()) return latest;
+    }
     const res = await disposeWorkOrderFollowup(store, roomId, workOrderId, {
+      expectedWake: hook,
       disposition: 'blocked',
       note: '重点跟进唤醒重试次数已达上限，保留为未解决等待人工或主控核查。',
     });

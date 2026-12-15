@@ -82,7 +82,7 @@ function makeDispatchRecorder(store, sent = []) {
 }
 
 test('a concurrent merge change fences the whole prepared batch, including a non-first item', async (t) => {
-  for (const phase of ['context', 'transport', 'confirmed', 'cancelled']) await t.test(phase, async () => {
+  for (const phase of ['context', 'transport', 'confirmed', 'confirmed_after_enqueue', 'cancelled']) await t.test(phase, async () => {
     const { store, sm, orders } = await seedMultiOrderFixture(2);
     const nowMs = Date.now();
     const precondition = { kind: 'pr_merged', repo: 'cloga/web-agent-hub', prNumber: 145 };
@@ -95,9 +95,21 @@ test('a concurrent merge change fences the whole prepared batch, including a non
       verificationStrategy: 'hub_unified_premerge',
       mergeState: { ...precondition, status: 'merging' },
     } }));
-    if (phase === 'cancelled') await store.mutateWorkOrder(sm.sessionId, orders[0].workOrderId, (current) => ({
+    const lastAttempt = phase === 'cancelled' ? orders[0] : phase === 'confirmed_after_enqueue' ? orders[1] : null;
+    if (lastAttempt) await store.mutateWorkOrder(sm.sessionId, lastAttempt.workOrderId, (current) => ({
       patch: { followupHook: { ...current.followupHook, wakeAttempts: 2 } },
     }));
+    const confirm = async () => {
+      const headSha = 'a'.repeat(40);
+      const mergeCommitSha = 'c'.repeat(40);
+      await store.mutateWorkOrder(sm.sessionId, orders[1].workOrderId, () => ({ patch: {
+        headSha, verificationStrategy: 'hub_unified_premerge',
+        mergeState: { ...precondition, status: 'merged', reviewerVerified: true, headSha, reviewedHeadSha: headSha,
+          mergeCommitSha, mergedAt: new Date(nowMs).toISOString() },
+        releaseStatus: { merged: { status: 'confirmed', prNumber: 145, sha: mergeCommitSha } },
+      } }));
+      await markFollowupWakePending(store, sm.sessionId, orders[1].workOrderId);
+    };
     const sent = [];
     let first = true;
     const dispatch = makeDispatchRecorder(store, sent);
@@ -106,17 +118,7 @@ test('a concurrent merge change fences the whole prepared batch, including a non
       authorizeRunner: async () => true,
       buildRunnerContext: async (_runner, { prepareCheckpoint }) => {
         if (prepareCheckpoint && first && phase === 'context') await reserve();
-        if (prepareCheckpoint && first && phase === 'confirmed') {
-          const headSha = 'a'.repeat(40);
-          const mergeCommitSha = 'c'.repeat(40);
-          await store.mutateWorkOrder(sm.sessionId, orders[1].workOrderId, () => ({ patch: {
-            headSha, verificationStrategy: 'hub_unified_premerge',
-            mergeState: { ...precondition, status: 'merged', reviewerVerified: true, headSha, reviewedHeadSha: headSha,
-              mergeCommitSha, mergedAt: new Date(nowMs).toISOString() },
-            releaseStatus: { merged: { status: 'confirmed', prNumber: 145, sha: mergeCommitSha } },
-          } }));
-          await markFollowupWakePending(store, sm.sessionId, orders[1].workOrderId);
-        }
+        if (prepareCheckpoint && first && phase === 'confirmed') await confirm();
         return { member: { memberId: 'owner', role: 'owner' }, policy: {} };
       },
       dispatch: (s, host, envelope, opts) => dispatch(s, host, envelope, {
@@ -124,6 +126,7 @@ test('a concurrent merge change fences the whole prepared batch, including a non
         beforeSend: async () => {
           const ok = await opts.beforeSend();
           if (first && phase === 'transport') await reserve();
+          if (first && phase === 'confirmed_after_enqueue') await confirm();
           if (first && phase === 'cancelled') await cancelWorkOrderFollowup(store, sm.sessionId, orders[1].workOrderId);
           return ok;
         },
@@ -133,16 +136,23 @@ test('a concurrent merge change fences the whole prepared batch, including a non
     assert.equal(sent.length, 0);
     assert.deepEqual(Object.keys((await store.getSession(sm.sessionId)).queueActiveTurns || {}), []);
     assert.deepEqual(Object.keys((await store.getSession(sm.sessionId)).superMasterActiveTurns || {}), []);
+    if (lastAttempt) {
+      const pending = (await store.getWorkOrder(sm.sessionId, lastAttempt.workOrderId)).followupHook;
+      assert.equal(pending.wakeAttempts, 2, 'the untransmitted batch did not consume the last attempt');
+      assert.equal(pending.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+      if (phase === 'confirmed_after_enqueue') {
+        assert.equal(pending.prMergedEvidence.mergeCommitSha, 'c'.repeat(40));
+        assert.match(pending.wakeEventKey, /^pr_merged:/);
+      }
+    }
     if (phase === 'cancelled') {
-      const sibling = (await store.getWorkOrder(sm.sessionId, orders[0].workOrderId)).followupHook;
-      assert.equal(sibling.wakeAttempts, 2, 'the untransmitted batch did not consume the last attempt');
-      assert.equal(sibling.status, FOLLOWUP_STATUSES.WAKE_PENDING);
       assert.equal((await store.getWorkOrder(sm.sessionId, orders[1].workOrderId)).followupHook.status, FOLLOWUP_STATUSES.CANCELLED);
     }
     first = false;
     await flush();
     assert.equal(sent.length, 1, 'the unaffected item remains eligible');
-    if (phase === 'confirmed') {
+    if (lastAttempt) assert.equal((await store.getWorkOrder(sm.sessionId, lastAttempt.workOrderId)).followupHook.wakeAttempts, 3);
+    if (phase === 'confirmed' || phase === 'confirmed_after_enqueue') {
       assert.match(sent[0].envelope.payload.prompt, /pr_merged_verified/);
       assert.doesNotMatch(sent[0].envelope.payload.prompt, /verified_pr_check/);
     } else {

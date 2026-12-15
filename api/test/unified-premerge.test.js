@@ -909,7 +909,8 @@ test('a registered same-PR follow-up waits for the receipt, not a model merge ch
   assert.equal((await f.read()).followupHook.wakeAttempts, 1);
 });
 
-test('a newly confirmed verdict cannot deliver the previously prepared direct polling packet', async (t) => {
+for (const phase of ['before', 'after']) test(`new proof ${phase} enqueue fences the direct polling packet`, async (t) => {
+  const afterEnqueue = phase === 'after';
   const f = await dispatchedMerge(t);
   const { mergeState } = await f.read();
   await f.store.mutateWorkOrder(f.roomId, f.workOrderId, () => ({
@@ -919,23 +920,36 @@ test('a newly confirmed verdict cannot deliver the previously prepared direct po
     precondition: { kind: 'pr_merged', repo: mergeState.repo, prNumber: mergeState.prNumber },
     nextGoal: 'Inspect the deployment', ownerMemberId: 'owner', ownerSuperMasterSessionId: f.roomId,
   });
+  await f.store.mutateWorkOrder(f.roomId, f.workOrderId, (order) => ({
+    patch: { followupHook: { ...order.followupHook, wakeAttempts: 2 } },
+  }));
   let authorized;
   await wakeWorkOrderFollowup({
     store: f.store, order: workOrder, authorizeRunner: async () => true,
     buildRunnerContext: async () => ({ policy: {} }),
     dispatch: async (store, host, envelope, opts) => {
       assert.match(envelope.payload.prompt, /verified_pr_check/);
+      if (afterEnqueue) {
+        await store.enqueuePendingTurn(host, envelope.turnId, envelope);
+        assert.equal(await opts.beforeSend(), true);
+      }
       await store.mutateWorkOrder(f.roomId, f.workOrderId, () => ({ patch: { mergeState } }));
       assert.equal((await f.callback({ ok: true, merged: true, mergeCommitSha: MERGE_SHA })).status, 200);
       await markFollowupWakePending(store, f.roomId, f.workOrderId);
-      authorized = await opts.authorizeDispatch();
+      if (afterEnqueue) await f.sweep();
+      authorized = afterEnqueue ? await opts.authorizeTransport() : await opts.authorizeDispatch();
       return { sent: false, reason: 'already_delivered' };
     },
   });
   assert.equal(authorized, false);
-  assert.notEqual((await f.read()).followupHook.wakeEventKey, workOrder.followupHook.wakeEventKey);
+  const { followupHook } = await f.read();
+  assert.notEqual(followupHook.wakeEventKey, workOrder.followupHook.wakeEventKey);
+  assert.equal(followupHook.wakeAttempts, 2);
+  assert.equal(followupHook.status, 'wake_pending');
+  assert.equal(followupHook.prMergedEvidence.mergeCommitSha, MERGE_SHA);
   await f.sweep();
   assert.equal(f.commands.length, 2);
+  assert.equal((await f.read()).followupHook.wakeAttempts, 3);
   assert.doesNotMatch(f.commands[1].payload.prompt, /verified_pr_check/);
 });
 
