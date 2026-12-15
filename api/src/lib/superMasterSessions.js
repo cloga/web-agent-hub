@@ -15,7 +15,7 @@ const {
 const { classifyWorkOrder } = require('./workOrderInbox');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
 
-async function withSuperMasterLease(store, sessionId, action, { waitMs = 0 } = {}) {
+async function withSuperMasterLease(store, sessionId, action, { waitMs = 0, preparationOwner } = {}) {
   const token = crypto.randomBytes(12).toString('hex');
   const signal = roomSweepSignal();
   // A bounded sweep can retry a busy runner on its next pass.
@@ -33,7 +33,15 @@ async function withSuperMasterLease(store, sessionId, action, { waitMs = 0 } = {
       claimedOrUncertain = true;
       claim = await store.mutateSession(sessionId, (latest) => {
         if (latest.superMasterLease?.expiresAt > Date.now()) return { abort: true };
-        return { patch: { superMasterLease: { token, expiresAt: Date.now() + leaseTtlMs } }, result: true };
+        const expiresAt = Date.now() + leaseTtlMs;
+        const patch = { superMasterLease: { token, expiresAt } };
+        // A rebuilt input must survive a host switch without reviving a cancelled or superseded reservation.
+        const input = latest.queueDispatch;
+        if (preparationOwner && input?.leaseOwner === preparationOwner && input.inputOutboxId
+          && Date.parse(input.leaseExpiresAt) < expiresAt) {
+          patch.queueDispatch = { ...input, leaseExpiresAt: new Date(expiresAt).toISOString() };
+        }
+        return { patch, result: true };
       });
       if (!claim.result) claimedOrUncertain = false;
       if (claim.result || Date.now() >= deadline) break;
@@ -106,13 +114,29 @@ async function runnerTransitionPatch(store, session, target, member, nodeMap, me
   };
 }
 
-async function switchSuperMasterHost(store, session, target, member, nodeMap) {
+function canFailOverTurn(session, latest, turnId) {
+  const turn = latest?.queueActiveTurns?.[turnId];
+  const active = latest?.superMasterActiveTurns?.[turnId];
+  return ownsRunnerLease(session, latest) && turn?.hostId === session.hostId && !turn.deliveredAt
+    && !turn.cancelRequestedAt && !latest.superMasterCompletedTurns?.[turnId]
+    && active?.hostId === session.hostId && active.runnerEpoch === runnerEpoch(session);
+}
+
+async function switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurnId, preparationOwner } = {}) {
   const messages = (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
-  const transition = await runnerTransitionPatch(store, session, target, member, nodeMap, messages);
+  // A failover sends this input as the current prompt, not as unanswered checkpoint history.
+  const inputMessageId = failedTurnId ? session.superMasterActiveTurns[failedTurnId].sourceMessageId
+    : preparationOwner && session.queueDispatch?.inputOutboxId && `m_${session.queueDispatch.turnId}`;
+  const history = inputMessageId ? messages.filter((m) => m.messageId !== inputMessageId) : messages;
+  const transition = await runnerTransitionPatch(store, session, target, member, nodeMap, history);
   const pending = unfinishedSuperMasterMessages(messages);
   const oldHostId = session.hostId;
-  await store.deletePendingTurnsForSession(oldHostId, session.sessionId);
-  const { session: updated, result: retiredInfo } = await store.mutateSession(session.sessionId, (latest) => {
+  const { session: updated, result: retired } = await store.mutateSession(session.sessionId, (latest) => {
+    // Polling ACKs bypass the runner lease. Check again at the host-switch CAS, before retiring any delivery.
+    if (failedTurnId && !canFailOverTurn(session, latest, failedTurnId)) return { abort: true };
+    if (preparationOwner && (!ownsRunnerLease(session, latest) || latest.queueDispatch?.leaseOwner !== preparationOwner)) {
+      return { abort: true };
+    }
     const prevHostId = latest.hostId || oldHostId;
     const hostWatermarks = { ...(latest.hostWatermarks || {}) };
     if (Object.keys(latest.superMasterActiveTurns || {}).length) delete hostWatermarks[prevHostId];
@@ -166,7 +190,8 @@ async function switchSuperMasterHost(store, session, target, member, nodeMap) {
       result: { prevHostId, retiredIds, droppedOutboxIds, foreignHostIds: [...foreignHostIds] },
     };
   });
-  const retired = retiredInfo || { prevHostId: oldHostId, retiredIds: [], droppedOutboxIds: [], foreignHostIds: [oldHostId] };
+  if (!retired) return null;
+  await store.deletePendingTurnsForSession(oldHostId, session.sessionId);
   for (const foreignHostId of retired.foreignHostIds) {
     if (foreignHostId && foreignHostId !== oldHostId && foreignHostId !== target.hostId) {
       await store.deletePendingTurnsForSession(foreignHostId, session.sessionId).catch(() => {});
@@ -208,14 +233,22 @@ function formatFailoverReason(reason) {
   return code.slice(0, 60);
 }
 
-async function failoverSuperMasterHost(store, session, member, hostMap, nodeMap, { reason = '' } = {}) {
+async function failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
+  reason = '', failedTurnId, preparationOwner,
+} = {}) {
+  if (failedTurnId) {
+    const latest = await store.getSession(session.sessionId);
+    if (!canFailOverTurn(session, latest, failedTurnId)) return { session };
+    session = latest;
+  }
   const hosts = eligibleSuperMasterHosts(member, hostMap, nodeMap);
   const target = selectSuperMasterHost(hosts, [session.hostId]);
   const reasonLabel = formatFailoverReason(reason);
   const reasonSuffix = reasonLabel ? `（${reasonLabel}）` : '';
   if (!target) return { session, notice: await postSuperMasterNotice(store, session,
     `当前宿主暂不可达${reasonSuffix}，暂无健康在线的备用 copilot-cli 节点；指令已保存，等待宿主恢复或手动切换后接力。`) };
-  const updated = await switchSuperMasterHost(store, session, target, member, nodeMap);
+  const updated = await switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurnId, preparationOwner });
+  if (!updated) return { session };
   return { session: updated, notice: await postSuperMasterNotice(store, updated,
     `主宿主暂不可达${reasonSuffix}，已自动切换至 ${target.displayName || target.hostId}，携带上下文接力。`) };
 }
@@ -310,7 +343,7 @@ async function retireCheckpointWakes(store, hostId, pending) {
 }
 
 async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
-  automatic = false, background = false, messages, activeWorkOrders,
+  automatic = false, background = false, messages, activeWorkOrders, inputOutboxId,
 } = {}) {
   messages ||= (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
   const host = hostMap.get(session.hostId);
@@ -337,7 +370,12 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
   if (automatic && needsCheckpoint && background && shouldDeferNativeBackgroundCheckpoint(session)) return { session };
   if (automatic && !needsCheckpoint && !contextPressure(session, messages, { nativeContext })) return { session };
   const { session: updated, result: pending } = await store.mutateSession(session.sessionId, async (latest) => {
-    if (!ownsRunnerLease(session, latest)) throw new Error('Super Master lost its runner lease before checkpoint.');
+    if (inputOutboxId && latest.queueDispatch?.inputOutboxId !== inputOutboxId) return { abort: true };
+    if (!ownsRunnerLease(session, latest)) {
+      // Preserve the stale snapshot so activation must rebuild the immutable input under a fresh lease.
+      if (inputOutboxId) return { abort: true };
+      throw new Error('Super Master lost its runner lease before checkpoint.');
+    }
     const unsettledTurns = Object.entries(latest.queueActiveTurns || {})
       .some(([turnId, turn]) => !turn.cancelRequestedAt && latest.superMasterCompletedTurns?.[turnId]);
     if (Object.keys(latest.superMasterActiveTurns || {}).length || nativeBusy || unsettledTurns) return { abort: true };
@@ -348,6 +386,7 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     return { patch, result: wakes };
   });
   if (!pending) {
+    if (inputOutboxId && updated?.queueDispatch?.inputOutboxId !== inputOutboxId) return null;
     return automatic ? { session } : { status: 409, jsonBody: {
       error: '当前仍有执行中的轮次，请完成或停止后再压缩上下文。', code: 'SUPER_MASTER_TURN_ACTIVE',
     } };

@@ -477,7 +477,7 @@ function createQueueService({
             ? { ...bound.envelope, payload: { ...bound.envelope.payload, queuePressure: queuePressureSnapshot(latest) } }
             : bound.envelope;
           const result = await dispatch(store, entry.hostId, envelope, { authorizeDispatch });
-          deliveries.push({ turnId: entry.turnId, sent: Boolean(result?.sent) });
+          deliveries.push({ turnId: entry.turnId, sent: Boolean(result?.sent), reason: result?.reason });
         }
         const { session: delivered, result: clearedError } = await store.mutateSession(sessionId, (latest) => {
           if (!latest.queueOutbox?.some((item) => item.turnId === entry.turnId && item.leaseOwner === owner)) return { abort: true };
@@ -820,13 +820,17 @@ function createQueueService({
       await broadcast(committed);
       const deliveries = await flushOutbox(sessionId);
       const sent = new Set(deliveries.filter((d) => d.sent).map((d) => d.turnId));
-      return { ...response, jsonBody: {
-        ...response.jsonBody,
-        realtimeDispatched: sent.size > 0,
-        ...(response.jsonBody.turns ? { turns: response.jsonBody.turns.map((turn) => ({
-          ...turn, realtimeDispatched: sent.has(turn.turnId),
-        })) } : {}),
-      } };
+      return {
+        ...response,
+        ...(session.isSuperMaster ? { dispatch: deliveries.find((d) => d.turnId === claim.reservation.turnId) } : {}),
+        jsonBody: {
+          ...response.jsonBody,
+          realtimeDispatched: sent.size > 0,
+          ...(response.jsonBody.turns ? { turns: response.jsonBody.turns.map((turn) => ({
+            ...turn, realtimeDispatched: sent.has(turn.turnId),
+          })) } : {}),
+        },
+      };
     } catch (error) {
       const { turnId, inputOutboxId } = claim.reservation;
       const message = session.isSuperMaster && inputOutboxId && error instanceof QueueError && error.status === 409

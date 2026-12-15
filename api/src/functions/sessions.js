@@ -2582,6 +2582,11 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   return require('./sessionQueue').submitSessionTurn(store, sessionId, member, body);
 }
 
+function preparationConflict() {
+  const { QueueError } = require('../lib/sessionQueue');
+  return new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
+}
+
 async function submitTurnForMember(store, session, member, body, options = {}) {
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
@@ -3041,6 +3046,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       });
     }
     const result = await withSuperMasterLease(store, sessionId, async (latest) => {
+      if (options.preparationOwner && latest.queueDispatch?.leaseOwner !== options.preparationOwner) throw preparationConflict();
       if (latest.archivedAt || latest.rolloverTargetId) {
         return rolloverSuperMaster(store, latest, member, nodeMap, hostMap);
       }
@@ -3060,7 +3066,9 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
           || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
         if (failoverReason) {
-          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, { reason: failoverReason });
+          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, {
+            reason: failoverReason, preparationOwner: options.preparationOwner,
+          });
           target = failover.session;
           notice = failover.notice;
         }
@@ -3076,7 +3084,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         return result;
       };
       return submit(latest);
-    }, { waitMs: options.superMasterLeaseWaitMs });
+    }, { waitMs: options.superMasterLeaseWaitMs, preparationOwner: options.preparationOwner });
     if (options.preparedUserMessage && result.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
       const { QueueError } = require('../lib/sessionQueue');
       throw new QueueError(409, 'Super Master is busy; the saved message is retained for retry.');
@@ -3094,11 +3102,17 @@ async function submitDirectTurn({
   executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
 }) {
   const sessionId = session.sessionId;
+  const inputOutboxId = session.isSuperMaster && session.queueDispatch?.turnId === options.turnId
+    ? session.queueDispatch?.inputOutboxId : null;
   let history = session.isSuperMaster ? (await store.listMessagePage(sessionId, { limit: 80 })).messages : [];
-  if (options.preparedUserMessage) history = history.filter((m) => m.messageId !== options.preparedUserMessage.messageId);
+  const inputMessageId = inputOutboxId ? messageIdentity.messageId : options.preparedUserMessage?.messageId;
+  if (inputMessageId) history = history.filter((m) => m.messageId !== inputMessageId);
   let compactNotice = null;
   if (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE) {
-    const compacted = await compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic: true, messages: history });
+    const compacted = await compactSuperMaster(store, session, member, nodeMap, hostMap, {
+      automatic: true, messages: history, inputOutboxId,
+    });
+    if (!compacted) throw preparationConflict();
     session = compacted.session;
     compactNotice = compacted.message;
     if (compactNotice) history = [...history, compactNotice];
@@ -3117,6 +3131,7 @@ async function submitDirectTurn({
   if (options.nativeReplayMessageId && (!isInteractiveSuperMasterSession(session) || replaySource?.role !== 'user' || replaySource.hidden)) {
     return { status: 409, jsonBody: { error: '原始消息不可用，无法安全重放。' } };
   }
+  // The original request and a reclaiming heartbeat can both reach the first transcript write.
   const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
     ...messageIdentity,
     turnId,
@@ -3126,7 +3141,7 @@ async function submitDirectTurn({
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
     ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
     ...(executionMode ? { executionMode } : {}),
-  });
+  }, { insertOnly: Boolean(inputOutboxId) });
 
   if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
     const nextTitle = prompt.replace(/\s+/g, ' ').slice(0, 28);
@@ -3247,11 +3262,10 @@ async function submitDirectTurn({
     });
     if (!registered) {
       // No envelope has left preparation. Rebuild once under a fresh lease, without appending the input again.
-      const { QueueError } = require('../lib/sessionQueue');
       const current = await store.getSession(sessionId);
       if (options.preparedUserMessage || !options.preparationOwner
         || current?.queueDispatch?.leaseOwner !== options.preparationOwner || current.queueDispatch.turnId !== turnId) {
-        throw new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
+        throw preparationConflict();
       }
       return submitTurnForMember(store, current, member, body, {
         ...options, superMasterLeaseToken: '', preparedUserMessage: userMessage,
@@ -3264,17 +3278,18 @@ async function submitDirectTurn({
   });
   if (options.afterPreparation) {
     const delivered = await options.afterPreparation({ status: 202, jsonBody: { turnId, message: userMessage } });
-    dispatch = { sent: delivered.jsonBody.realtimeDispatched };
+    // A receipt for an input recovered by another owner is not a failed send.
+    dispatch = delivered.dispatch;
   }
   const systemMessages = compactNotice ? [compactNotice] : [];
-  if (isSuperMasterTurn && !dispatch.sent && dispatch.reason !== 'pubsub_not_configured') {
+  if (isSuperMasterTurn && dispatch && !dispatch.sent && !['pubsub_not_configured', 'already_delivered'].includes(dispatch.reason)) {
     const currentHost = (await store.listHosts()).find((h) => h.hostId === session.hostId);
     if (!isHostOnline(currentHost) || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.status)
       || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {
-      const moved = await failoverSuperMasterHost(store, await store.getSession(sessionId), member, hostMap, nodeMap, {
-        reason: 'dispatch_unreachable',
+      const moved = await failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
+        reason: 'dispatch_unreachable', failedTurnId: turnId,
       });
-      systemMessages.push(moved.notice);
+      if (moved.notice) systemMessages.push(moved.notice);
       if (moved.session.hostId !== session.hostId) {
         session = moved.session;
         const context = await prepareSuperMasterHandover(store, session, member, nodeMap, history);

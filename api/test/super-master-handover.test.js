@@ -23,7 +23,7 @@ const {
 } = require('../src/functions/sessions');
 const { compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
 const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
-const { handleAckPendingTurn } = require('../src/functions/hosts');
+const { handleAckPendingTurn, handleListPendingTurns } = require('../src/functions/hosts');
 const {
   registerWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
   FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS,
@@ -1079,6 +1079,127 @@ for (const takeover of ['heartbeat', 'heartbeat with native replay', 'Stop']) {
       assert.equal(starts.length, 0);
       assert.equal((await store.getSession('sm')).queueDispatch, null);
     }
+  });
+}
+
+test('native context: a stale outbox commit cannot fail over an input completed by heartbeat recovery', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, reply, sent } = await fixture(t);
+  const get = store.getQueueOutbox.bind(store);
+  t.mock.method(store, 'getQueueOutbox', async (...args) => {
+    // A backup heartbeat remains fresh when the original preparation finally returns.
+    t.mock.timers.tick(60000);
+    await store.upsertHost({ hostId: 'b' });
+    return get(...args);
+  }, { times: 1 });
+  const mutate = store.mutateSession.bind(store);
+  let completed;
+  t.mock.method(store, 'mutateSession', (id, mutator, options) => mutate(id, async (latest) => {
+    const change = await mutator(latest);
+    if (!completed && latest.queueDispatch?.inputOutboxId && change?.patch?.queueOutbox?.length) {
+      completed = latest.queueDispatch.turnId;
+      t.mock.timers.tick(60001);
+      await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      await recoverHostQueues(store, 'a', { idle: true });
+      assert.equal((await ackWake(completed)).jsonBody.acked, true);
+      assert.equal((await reply(completed)).status, 201);
+      await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+    }
+    return change;
+  }, options));
+
+  const response = await submit('Do not dispatch again').catch((error) => error);
+  const poll = await handleListPendingTurns(req({}, { authorization: 'Bearer host-token', 'x-hub-host-id': 'b' }));
+  assert.equal(poll.status, 200);
+  assert.deepEqual(poll.jsonBody.pendingTurns.map((turn) => turn.turnId), []);
+  if (response instanceof Error) throw response;
+  assert.equal(response.status, 202);
+  assert.equal(response.jsonBody.turnId, completed);
+  assert.equal(response.jsonBody.message.messageId, `m_${completed}`);
+  assert.equal((await store.getSession('sm')).hostId, 'a');
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start').map((e) => [e.hostId, e.turnId]), [['a', completed]]);
+});
+
+test('a host ACK during failover preparation wins over a failed realtime send', async (t) => {
+  const { store, submit } = await fixture(t);
+  const fetch = globalThis.fetch;
+  let acked;
+  globalThis.fetch = async (url, options) => {
+    const event = JSON.parse(options.body);
+    if (event.type !== 'turn.start' || event.hostId !== 'a') return fetch(url, options);
+    await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+    const list = store.listMessagePage.bind(store);
+    t.mock.method(store, 'listMessagePage', async (...args) => {
+      acked = (await ackWake(event.turnId)).jsonBody.acked;
+      return list(...args);
+    }, { times: 1 });
+    return { ok: false, status: 503, text: async () => 'Unavailable' };
+  };
+  const result = await submit('Delivered by polling');
+  assert.equal(acked, true);
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.session.hostId, 'a');
+  assert.ok(result.jsonBody.session.queueActiveTurns[result.jsonBody.turnId].deliveredAt);
+  assert.deepEqual(await store.listPendingTurns('b'), []);
+});
+
+for (const takeover of ['retry', 'heartbeat', 'heartbeat preparing', 'busy runner', 'offline host', 'Stop']) {
+  test(`native context: ${takeover} after the lease expires loading history before checkpoint`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { store, submit, headers, sent } = await fixture(t);
+    await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
+    const list = store.listMessagePage.bind(store);
+    const resume = Promise.withResolvers();
+    let recovering, turnId;
+    t.mock.method(store, 'listMessagePage', async (...args) => {
+      const history = await list(...args);
+      const reservation = (await store.getSession('sm')).queueDispatch;
+      turnId = reservation.turnId;
+      t.mock.timers.tick(120001);
+      await store.upsertHost({ hostId: takeover === 'offline host' ? 'b' : 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      if (takeover === 'heartbeat') await recoverHostQueues(store, 'a', { idle: true });
+      if (takeover === 'heartbeat preparing') {
+        t.mock.method(store, 'listMessagePage', async (...args) => {
+          await resume.promise;
+          return list(...args);
+        }, { times: 1 });
+        recovering = recoverHostQueues(store, 'a', { idle: true });
+        await new Promise(setImmediate);
+        assert.notEqual((await store.getSession('sm')).queueDispatch.leaseOwner, reservation.leaseOwner);
+      }
+      if (takeover === 'busy runner') await store.updateSession('sm', {
+        superMasterLease: { token: 'other-runner', expiresAt: Date.now() + 60000 },
+      });
+      if (takeover === 'Stop') await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+      return history;
+    }, { times: 1 });
+
+    const response = await submit('Survive slow history').finally(async () => {
+      resume.resolve();
+      await recovering;
+    });
+    if (takeover === 'busy runner') {
+      await recoverHostQueues(store, 'a', { idle: true });
+      assert.equal((await store.getSession('sm')).queueDispatch.turnId, turnId);
+      await store.updateSession('sm', { superMasterLease: null });
+    }
+    await recoverHostQueues(store, 'a', { idle: true });
+    const starts = sent.filter((e) => e.type === 'turn.start');
+    const users = (await store.listMessages('sm')).filter((message) => message.role === 'user');
+    assert.equal((await store.getSession('sm')).queueDispatch, null);
+    if (takeover === 'Stop') {
+      assert.equal(response.status, 409);
+      assert.deepEqual(starts, []);
+      assert.deepEqual(users, []);
+      return;
+    }
+    assert.equal(response.status, 202);
+    assert.equal(response.jsonBody.turnId, turnId);
+    assert.deepEqual(users, [response.jsonBody.message]);
+    assert.equal(starts[0].hostId, takeover === 'offline host' ? 'b' : 'a');
+    assert.deepEqual(starts.map((e) => [e.turnId, e.payload.runnerEpoch, e.payload.sourceMessageId]),
+      [[turnId, 2, response.jsonBody.message.messageId]]);
+    assert.equal(starts[0].payload.prompt.split('Survive slow history').length, 2);
   });
 }
 
