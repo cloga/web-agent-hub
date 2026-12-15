@@ -11,8 +11,9 @@ const SUPER_MASTER_PROMPT_WRAPPER_RE =
   /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
 
 export function stripSystemInjections(text) {
-  let cleaned = String(text || '').replace(SYSTEM_INJECTION_BLOCK_RE, '');
-  if (/^\s*<system[-_](?:reminder|notification)>/i.test(cleaned)) {
+  let cleaned = stripVTControlCharacters(String(text || '')).replace(SYSTEM_INJECTION_BLOCK_RE, '');
+  if (/^\s*<system[-_](?:reminder|notification)>/i.test(cleaned)
+    || /<system-reminder>\s*\[Page context: untrusted read-only data\]/i.test(cleaned)) {
     return '';
   }
   cleaned = cleaned.replace(SUPER_MASTER_PROMPT_WRAPPER_RE, '');

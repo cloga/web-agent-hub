@@ -8874,7 +8874,7 @@
     status.classList.toggle('is-queued', waiting || Boolean(stream.queued));
   }
 
-  function unplacedLiveTurnSource({ turnId, automaticRoomSummary }, root, oldestMessageAt) {
+  function unplacedLiveTurnSource({ turnId, automaticRoomSummary, queued }, root, oldestMessageAt, directHistory) {
     if (turnId?.startsWith('t_followup_')) return '后台自动跟进';
     if (automaticRoomSummary || /^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) {
       return '后台自动处理';
@@ -8882,6 +8882,9 @@
     // An opaque root can also be a new prompt whose message hasn't arrived yet.
     if (oldestMessageAt && /^t_\d{13}_[0-9a-f]{8}$/.test(root) && Number(root.split('_')[1]) < oldestMessageAt) {
       return '较早消息触发';
+    }
+    if (directHistory && !queued && (root?.startsWith('t_q_') || /^t_\d{13}_[0-9a-f]{8}$/.test(root))) {
+      return '本轮提问尚未同步';
     }
     return '来源暂不明确';
   }
@@ -9036,24 +9039,26 @@
     )) : 0;
     for (const stream of streams) {
       const root = inRoom ? stream.replyToTurnId : rootOf(stream);
+      const promptRoot = (directHistory && stream.steeredTurnIds?.at(-1)) || root;
       const owned = (msg) => msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta
         && (msg.turnId === stream.turnId || (!inRoom && roots.get(msg) === root && !msg.turnId && msg._nativeHistory));
-      const promptAnchor = prompts.get(root);
+      const promptAnchor = prompts.get(promptRoot);
       const ownedAnchor = ordered.findLast(owned);
       let anchor = ownedAnchor || promptAnchor || null;
-      if (directHistory) {
+      if (directHistory && promptAnchor) {
         // Replay can add unkeyed progress after the prompt without proving that it belongs
         // to the active turn. Keep it above the live row without claiming it for Copy Turn.
         const promptIndex = ordered.indexOf(promptAnchor);
-        const nextPrompt = promptAnchor ? ordered.findIndex((msg, index) => index > promptIndex
-          && msg.role === 'user' && msg.turnId && msg.turnId !== root) : -1;
+        const nextPrompt = ordered.findIndex((msg, index) => index > promptIndex
+          && msg.role === 'user' && msg.turnId && msg.turnId !== promptRoot);
         anchor = ordered[nextPrompt < 0 ? ordered.length - 1 : nextPrompt - 1] || null;
       }
       const progress = ordered.filter((msg) => msg._nativeHistory && owned(msg));
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
-      const sourceLabel = promptAnchor || ownedAnchor ? '' : unplacedLiveTurnSource(stream, root, oldestMessageAt);
+      const sourceLabel = promptAnchor || (ownedAnchor && !directHistory)
+        ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory);
       after.get(anchor).push({ _liveTurnAnchor: { stream, root, progress, covered: duplicates, sourceLabel } });
     }
     return {
@@ -15292,12 +15297,19 @@
     const eventAt = executionStepAt(env.ts);
     const progressAt = env.type === 'turn.delta' || env.type === 'turn.tool'
       ? eventAt : Array.isArray(p.tools) && p.tools.reduce((latest, step) => Math.max(latest, executionStepAt(step.at) || 0), 0);
+    const steered = (env.type === 'turn.state' && Array.isArray(p.steeredTurnIds) ? p.steeredTurnIds
+      : env.type === 'turn.tool' ? [p.steeredTurnId] : []).filter((id) => typeof id === 'string' && id);
+    const previous = stream.steeredTurnIds || [];
+    const steerOrder = !steered.length ? null : eventAt !== null && eventAt < (stream.eventAt || 0)
+      ? [...steered.filter((id) => !previous.includes(id)), ...previous]
+      : [...previous.filter((id) => !steered.includes(id)), ...steered];
     return {
       ...(stream.awaiting ? { awaiting: false, startedAt: Date.now() } : {}),
       ...(stream.queued ? { queued: false } : {}),
       ...(stream.unsynced ? { unsynced: false } : {}),
       ...(eventAt !== null ? { eventAt: Math.max(stream.eventAt || 0, eventAt) } : {}),
       ...(progressAt > 0 ? { lastProgressAt: Math.max(stream.lastProgressAt || 0, progressAt) } : {}),
+      ...(steerOrder ? { steeredTurnIds: [...new Set(steerOrder)].slice(-10) } : {}),
       ...(Number.isSafeInteger(startedAt) && startedAt > 0 && !stream.traceStartedAt
         ? { traceStartedAt: startedAt, startedAt } : {}),
     };
@@ -15941,15 +15953,10 @@
       const p = env.payload || {};
       const label = String(p.label || '正在处理…');
       const hadStream = Boolean(state.streamingTurnId);
-      const steeredTurnId = String(p.steeredTurnId || '').trim();
-      upsertSessionStream(targetSid, (s) => {
-        const steeredTurnIds = Array.isArray(s.steeredTurnIds) ? s.steeredTurnIds.slice() : [];
-        if (steeredTurnId && !steeredTurnIds.includes(steeredTurnId)) {
-          steeredTurnIds.push(steeredTurnId);
-        }
-        return { ...s, turnId: env.turnId || s.turnId || 'active', tool: label, ...observeLiveTurn(s, env),
-          ...appendExecutionStep(s, label, p), steeredTurnIds };
-      }, env.turnId);
+      upsertSessionStream(targetSid, (s) => ({
+        ...s, turnId: env.turnId || s.turnId || 'active', tool: label,
+        ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, p),
+      }), env.turnId);
       if (!hadStream) renderStreamingControls();
       scheduleLiveStreamRender({ isRoom: false });
     } else if (env.type === 'turn.approval_request') {

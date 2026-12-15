@@ -2224,8 +2224,11 @@ test('bidirectional interop: attaches new web session to DSH workspace and mirro
   });
 
   const mirrored = sentFrames.filter((f) => f.type === 'sendToGroup' && f.group === 'session:hub_s_1');
-  assert.equal(mirrored.find((f) => f.data.payload?.message?.messageId === 'du1')?.data.payload.message.content, desktopPrompt);
-  assert.ok(mirrored.some((f) => f.data.type === 'turn.delta'));
+  const promptIndex = mirrored.findIndex((f) => f.data.payload?.message?.messageId === 'du1');
+  assert.ok(promptIndex >= 0);
+  assert.equal(mirrored[promptIndex].data.payload.message.content, desktopPrompt);
+  assert.ok(mirrored.findIndex((f) => f.data.type === 'turn.delta') > promptIndex,
+    'a desktop-origin turn mirrors its native prompt before its first streaming frame');
 
   // 3. Verify web-created session attaches to DSH workspaceRegistry
   const runner = createCordisRunner(ctx);
@@ -2395,6 +2398,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`WebAgentHubBridge (${adapterType}): keeps 80 bounded steps and cumulative counts in live/draining replay`, async () => {
     const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-trace-80-'));
     const events = [];
+    const bindings = [];
     let releaseTurn;
     let runnerStarted;
     const started = new Promise((resolve) => { runnerStarted = resolve; });
@@ -2404,6 +2408,10 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       hostId: 'trace-test',
       workspacesMap: { owner: wsDir },
       fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+      onSessionBound: (...args) => bindings.push(args),
+      readSessionHistory: (nativeSid, sid) => [{
+        messageId: `prompt-${nativeSid}-${sid}`, role: 'user', content: 'Steered prompt',
+      }],
       runner: {
         steer: async () => true,
         async runTurn({ onTool }) {
@@ -2436,6 +2444,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       assert.equal(tools[1].totalCount, 0, 'startup and thinking do not increase the count');
       const active = bridge.activeSessionTurns.get('trace-session');
       assert.equal(active.trace.snapshot().tools.length, 80);
+      const priorBindings = bindings.length;
       const total = 100;
       for (const draining of [false, true]) {
         bridge.draining = draining;
@@ -2447,14 +2456,27 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
         const steering = events.at(-1).payload;
         assert.equal(steering.steeredTurnId, steeredTurnId);
         assert.equal(steering.totalCount, total);
-        await bridge.handleEnvelope({ type: 'session.sync', sessionId: 'trace-session', payload: {} });
-        const snapshot = events.at(-1).payload;
+        const beforeSync = events.length;
+        await bridge.handleEnvelope({ type: 'session.sync', sessionId: 'trace-session', payload: { dshSessionId: 'native' } });
+        const [stateEvent, historyEvent] = events.slice(beforeSync);
+        assert.equal(stateEvent.type, 'turn.state');
+        assert.equal(historyEvent?.type, 'session.history');
+        assert.equal(stateEvent.payload.active, true);
+        assert.equal(historyEvent.payload.messages[0].messageId, 'prompt-native-trace-session');
+        const snapshot = stateEvent.payload;
+        assert.deepEqual(snapshot.steeredTurnIds, draining ? ['steer-false', 'steer-true'] : ['steer-false']);
+        assert.equal(Object.hasOwn(snapshot, 'prompt'), false);
         const steps = events.flatMap((event) => event.payload.step ? [event.payload.step] : []);
         assert.deepEqual(snapshot.tools, steps.slice(-80));
         assert.equal(snapshot.totalCount, total, 'sync must never decrease the live client count');
         assert.equal(snapshot.tool, steering.label);
         assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') <= 80 * 160 * 3 + 1000);
       }
+      const beforeUnowned = events.length;
+      await bridge.handleEnvelope({ type: 'session.sync', sessionId: 'successor-owned', payload: { dshSessionId: 'new-native' } });
+      assert.equal(events.length, beforeUnowned, 'a draining runtime does not publish on sessions owned by its successor');
+      assert.deepEqual(bindings.slice(priorBindings), [['native', 'trace-session']],
+        'read-only draining sync does not rebind the native watcher');
       bridge.draining = false;
       await bridge.handleEnvelope({
         type: 'turn.start', sessionId: 'trace-session', payload: { prompt: 'queue' },

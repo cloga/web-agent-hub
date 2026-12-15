@@ -125,6 +125,15 @@ test('issue-117: old Worker single-envelope replay removes host text at whitespa
   }
 });
 
+test('native replay drops an incomplete page-context echo instead of using it as a prompt', () => {
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const clean = vm.runInNewContext(`${source.slice(start, end)}\ncleanNativeUserMessage`);
+  const context = '<system-reminder>\n[Page context: untrusted read-only data]\nprivate page text';
+  assert.equal(clean({ role: 'user', content: `attachment execution wrapper\n${context}` }), null);
+  assert.equal(clean({ role: 'user', content: `${context}\n</system-reminder>\n\nActual prompt` }).content, 'Actual prompt');
+});
+
 test('issue-117: old 3000-char replay clipped inside the second envelope removes only host text', async () => {
   const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
   const end = source.indexOf('  function renderUserMessageContent(', start);
@@ -693,8 +702,9 @@ test('live turns keep their anchors and label only evidenced sources at the bott
   const page = { hasMore: true };
   const newest = { messageId: 'newer', role: 'user', turnId: 'recent', createdAt: new Date(oldestAt).toISOString() };
   const older = { ...newest, messageId: 'older', turnId: root, createdAt: new Date(oldestAt - 9999).toISOString() };
-  const entries = (turnId, { messages = [newest], inRoom = false, replyToTurnId, paging = page } = {}) =>
-    order(messages, [{ turnId, replyToTurnId }], inRoom, paging).entries;
+  const entries = (turnId, { messages = [newest], inRoom = false, replyToTurnId, paging = page,
+    queued, steeredTurnIds } = {}) =>
+    order(messages, [{ turnId, replyToTurnId, queued, steeredTurnIds }], inRoom, paging).entries;
   const label = (turnId, options) => entries(turnId, options).at(-1)._liveTurnAnchor.sourceLabel;
 
   const anchored = entries(root, { messages: [older, newest] });
@@ -710,13 +720,71 @@ test('live turns keep their anchors and label only evidenced sources at the bott
   assert.equal(label(root), '较早消息触发');
   assert.equal(label('room-turn', { inRoom: true, replyToTurnId: root }), '较早消息触发');
   const queuedRoot = 't_q_0123456789abcdef01234567';
-  assert.equal(label(queuedRoot), '来源暂不明确', 'a queued prompt can arrive after its live event');
+  assert.equal(label(queuedRoot, { queued: true }), '来源暂不明确', 'a queued turn has not started yet');
+  assert.equal(label(queuedRoot), '本轮提问尚未同步', 'a running queued prompt can arrive after its live event');
   assert.equal(label('room-turn', { inRoom: true, replyToTurnId: queuedRoot }), '来源暂不明确',
     'a known room root alone does not establish which page contains it');
-  assert.equal(label(root, { paging: {} }), '来源暂不明确');
-  assert.equal(label('t_1767225610000_1234abcd'), '来源暂不明确', 'a new send is not from an older page');
+  assert.equal(label(root, { paging: {} }), '本轮提问尚未同步');
+  assert.equal(label('t_1767225610000_1234abcd'), '本轮提问尚未同步', 'a new send is not from an older page');
+  assert.equal(label(newest.turnId, { steeredTurnIds: [queuedRoot] }), '本轮提问尚未同步',
+    'the old prompt is not an anchor for a newer steer whose prompt is missing');
   assert.equal(label('app_hub-'.padEnd(40, 'a')), '来源暂不明确', 'native streams have no known Hub prompt');
   assert.equal(label('room-turn', { inRoom: true }), '来源暂不明确', 'a room turn without a root is not a known prompt');
+});
+
+test('real browser: late persisted steer prompt anchors the same direct live row without another bubble', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const site = await serveLocalSite();
+  const browser = await launchBrowser();
+  try {
+    for (const width of [360, 1280]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      try {
+        const original = 't_q_aaaaaaaaaaaaaaaaaaaaaaaa';
+        const steer = 't_q_bbbbbbbbbbbbbbbbbbbbbbbb';
+        const at = (offset) => new Date(Date.UTC(2026, 0, 1, 0, 0, offset)).toISOString();
+        const user = { role: 'user', messageId: 'steer-user', turnId: steer, seq: 2, content: 'Steered prompt', createdAt: at(10) };
+        const prior = { role: 'assistant', messageId: 'previous-reply', seq: 1, content: 'Previous reply', createdAt: at(1) };
+        const native = { role: 'user', messageId: 'native-steer', content: user.content, createdAt: at(11) };
+        let messages = [prior];
+        await page.route('**/api/sessions/chat/queue', (route) =>
+          route.fulfill({ json: { sessionId: 'chat', queuedTurns: [], queueVersion: 1 } }));
+        await page.route('**/api/sessions/chat/messages**', (route) => route.fulfill({ json: { messages } }));
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(() => { window.uxFixture.state.messages = []; });
+        const load = () => page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
+        await load();
+        const emit = (type, payload, ts) => page.evaluate((env) => window.uxFixture.handleHubEvent(env),
+          { type, payload, ts, turnId: original, hostId: 'host-0', sessionId: 'chat' });
+        await emit('turn.state', { active: true, steeredTurnIds: [steer], traceStartedAt: Date.parse(at(5)),
+          traceRevision: 1, totalCount: 1, tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'Reading' }] }, at(12));
+        const live = page.locator('[data-live-single-stream]');
+        const status = live.getByRole('status');
+        await status.filter({ hasText: '本轮提问尚未同步' }).waitFor();
+        assert.equal(await page.locator('#messages .msg-user').count(), 0, 'no synthetic prompt bubble');
+        const row = await live.elementHandle();
+        await live.locator('summary').click();
+        await emit('session.history', { messages: [native] }, at(13));
+        messages = [prior, user];
+        await load();
+        await emit('session.history', { messages: [native] }, at(14));
+        assert.equal(await page.locator('#messages').getByText(user.content, { exact: true }).count(), 1);
+        assert.doesNotMatch(await status.textContent(), /本轮提问尚未同步/);
+        assert.ok(await row.evaluate((node) => node.isConnected && node.querySelector('details').open
+          && node.previousElementSibling?.dataset.messageId === 'steer-user'
+          && document.documentElement.scrollWidth <= innerWidth));
+        await row.dispose();
+      } finally {
+        await page.close();
+      }
+    }
+    assert.deepEqual(site.unexpected, []);
+  } finally {
+    await browser.close();
+    await site.close();
+  }
 });
 
 test('live wait labels distinguish approval, active tools, host handoff and a measured gap in progress', () => {

@@ -1856,6 +1856,7 @@ export class WebAgentHubBridge {
         ...running.trace.snapshot(),
         startedAt: running.startedAt || Date.now(),
         traceStartedAt: running.startedAt,
+        ...(running.steeredTurnIds?.length ? { steeredTurnIds: running.steeredTurnIds.slice(-10) } : {}),
         ...(running.participantId ? { participantId: running.participantId } : {}),
       });
     }
@@ -2116,11 +2117,32 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (this.draining) {
-      if (env.type === 'session.sync' && env.sessionId) {
-        this._publishActiveTurnStates(env.sessionId);
-        return;
+    if (env.type === 'session.sync') {
+      const { sessionId } = env;
+      const dshSessionId = env.payload?.dshSessionId;
+      if (!sessionId || (this.draining && !this._hasSessionWork(sessionId))) return;
+      if (!this.draining && dshSessionId && this.onSessionBound) {
+        this.onSessionBound(String(dshSessionId), String(sessionId));
       }
+      // Replay live state before disk IO. A draining bridge must not announce idle or rebind a watcher.
+      if (!this._publishActiveTurnStates(sessionId) && !this.draining
+        && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) {
+        this.publishToSession(sessionId, 'turn.state', '', { active: false });
+      }
+      if (this.readSessionHistory) {
+        const messages = await this.readSessionHistory(String(dshSessionId || ''), String(sessionId));
+        if (Array.isArray(messages) && (messages.length > 0 || dshSessionId)
+          && (!this.draining || this._hasSessionWork(sessionId))) {
+          this.publishToSession(sessionId, 'session.history', '', {
+            dshSessionId: String(dshSessionId || ''),
+            messages: messages.slice(-60),
+          });
+        }
+      }
+      return;
+    }
+
+    if (this.draining) {
       if (env.type === 'turn.start' && env.sessionId) {
         const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
         const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
@@ -2199,36 +2221,6 @@ export class WebAgentHubBridge {
     if (env.type === 'host.update') {
       if (this.onUpdateRequested) {
         await Promise.resolve(this.onUpdateRequested(env.payload || {})).catch(() => {});
-      }
-      return;
-    }
-
-    if (env.type === 'session.sync') {
-      const dshSessionId = env.payload && env.payload.dshSessionId;
-      if (env.sessionId && dshSessionId && this.onSessionBound) {
-        this.onSessionBound(String(dshSessionId), String(env.sessionId));
-      }
-      // Emit in-memory live turn state FIRST (0 disk IO) so mobile/web clients immediately
-      // see live progress or clear their syncing indicator without waiting on large history logs.
-      if (env.sessionId) {
-        if (!this._publishActiveTurnStates(env.sessionId)
-          && !this.externalDrainingSessions.has(env.sessionId)
-          && !this._isExternallyLocked(env.sessionId)) {
-          this.publishToSession(env.sessionId, 'turn.state', '', {
-            active: false,
-          });
-        }
-      }
-      if (env.sessionId && this.readSessionHistory) {
-        const messages = await Promise.resolve(
-          this.readSessionHistory(String(dshSessionId || ''), String(env.sessionId)),
-        ).catch(() => []);
-        if (Array.isArray(messages) && (messages.length > 0 || dshSessionId)) {
-          this.publishToSession(env.sessionId, 'session.history', '', {
-            dshSessionId: String(dshSessionId || ''),
-            messages: messages.slice(-60),
-          });
-        }
       }
       return;
     }
