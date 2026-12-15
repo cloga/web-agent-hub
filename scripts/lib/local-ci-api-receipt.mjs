@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { audited, quoteFixture, receiptTest } from './local-ci-api-audit.mjs';
+import { apiGraphInputs } from './local-ci-api-loader.mjs';
 import { acquireLocalCiLock } from './local-ci-lock.mjs';
 
 export { receiptTest };
@@ -14,7 +15,8 @@ const hash = (data) => createHash('sha256').update(data).digest('hex');
 const digest = (data) => hash(JSON.stringify(data));
 
 const executor = ['scripts/verify-fast.mjs', 'scripts/verify-ci-local.mjs',
-  'scripts/lib/local-ci-api-audit.mjs', 'scripts/lib/local-ci-api-loader.mjs', 'scripts/lib/local-ci-api-receipt.mjs', 'scripts/lib/local-ci-lock.mjs'];
+  'scripts/lib/local-ci-api-audit.mjs', 'scripts/lib/local-ci-api-loader.mjs', 'scripts/lib/local-ci-api-opaque.mjs',
+  'scripts/lib/local-ci-api-receipt.mjs', 'scripts/lib/local-ci-lock.mjs', 'scripts/lib/vendor/acorn/acorn.mjs'];
 const requiredManifests = ['package.json', 'api/package.json'];
 const packageInputs = ['package-lock.json', 'api/package-lock.json',
   'api/test/package.json', 'api/src/package.json', 'api/src/lib/package.json', 'api/src/functions/package.json',
@@ -62,6 +64,21 @@ export function apiGitStatus(root, env) {
   return gitOutput(root, env, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignore-submodules=none');
 }
 
+export function assertApiGitStable(root, env) {
+  const markers = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer'];
+  const paths = gitOutput(root, env, 'rev-parse', '--path-format=absolute',
+    ...markers.flatMap((marker) => ['--git-path', marker])).trimEnd().split(/\r?\n/);
+  if (paths.length !== markers.length || paths.some((file) => !path.isAbsolute(file))) {
+    throw new Error('cannot identify Git operation state');
+  }
+  const inProgress = paths.findIndex((file) => fs.lstatSync(file, { throwIfNoEntry: false }));
+  if (inProgress !== -1) throw new Error(`Git operation in progress (${markers[inProgress]})`);
+  const index = gitOutput(root, env, 'ls-files', '-v', '-z');
+  if ((index && !index.endsWith('\0')) || index.split('\0').some((entry) => entry && !entry.startsWith('H '))) {
+    throw new Error('Git index contains hidden or unreadable inputs');
+  }
+}
+
 export const apiPlanStamp = hash;
 
 export function readApiPlanInputs(root, inputs) {
@@ -69,7 +86,7 @@ export function readApiPlanInputs(root, inputs) {
   const hashes = [];
   const identities = [];
   for (const file of inputs) {
-    const [bytes, identity] = fileInput(path.join(root, file), false);
+    const [bytes, identity] = fileInput(path.join(root, file), false, file);
     const sha256 = hash(bytes);
     entries.set(file, { bytes, sha256, identity });
     hashes.push([file, sha256]);
@@ -82,23 +99,24 @@ export function apiPlanSnapshot(root, env, context, { duringExecution = false } 
   const errorMessage = duringExecution
     ? 'API inputs changed during execution; rerun verification.'
     : 'API verification plan is stale; rerun verification.';
+  if (context.graph) assertApiGitStable(root, env);
   const revisions = gitOutput(root, env, 'rev-parse', 'HEAD^{commit}', `${context.baselineRef}^{commit}`).trim();
   const status = apiGitStatus(root, env);
   if (revisions.replaceAll('\r', '') !== `${context.head}\n${context.baseline}` || hash(status) !== context.stamp ||
       gitOutput(root, env, 'merge-base', '--all', context.baseline, context.head).trim() !== context.mergeBase) {
     throw new Error(errorMessage);
   }
-  const { inputsDigest, identities } = readApiPlanInputs(root, context.inputs);
+  const { inputsDigest, identities } = readApiPlanInputs(root, context.graph ? apiGraphInputs(root) : context.inputs);
   if (inputsDigest !== context.inputsDigest) throw new Error(errorMessage);
   return digest([inputsDigest, identities]);
 }
 
-function fileInput(file, optional) {
+function fileInput(file, optional, label = 'an input') {
   const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!stat && optional) return [null, null];
-  if (!stat?.isFile() || !samePath(fs.realpathSync(file), file)) throw new Error('an input is missing or linked');
+  if (!stat?.isFile() || !samePath(fs.realpathSync(file), file)) throw new Error(`${label} is missing or linked`);
   const bytes = fs.readFileSync(file);
-  if (statId(stat) !== statId(fs.lstatSync(file, { bigint: true }))) throw new Error('an input changed while reading');
+  if (statId(stat) !== statId(fs.lstatSync(file, { bigint: true }))) throw new Error(`${label} changed while reading`);
   return [bytes, statId(stat)];
 }
 

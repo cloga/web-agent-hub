@@ -76,16 +76,15 @@ fast mode runs all non-browser core checks; pass `--base HEAD~1` explicitly to
 check just the last commit and worktree changes. Affected API/Web contract tests
 run even when their test files live in the other suite.
 
-Local fast mode can select existing standalone API tests or the audited
-Werewolf engine consumers. New, removed, mixed or unrecognized inputs keep
-the original checks. A committed edit to `api/test/fixtures/work-order-quotes.json`
-selects the audited quote suite; identical clean repeats in the same private
-worktree can reuse its success for up to 30 minutes. Edits to executable
-test inputs outside the audit still run without reuse.
-`npm run verify:fast -- --no-reuse` forces real execution. The CLI reports
-executed and reused files separately and always checks affected export inputs.
-Stale plans fail rather than passing on old inputs. CI, full validation and
-independent review are not satisfied by a local receipt.
+For Git-discovered, API-only changes, local fast mode follows static CommonJS
+and ESM dependencies in reverse to run affected API tests, including changed
+and newly added standalone tests. Pinned legacy tests with opaque dependencies
+run in every slice; unchanged, audited Azure loader stubs keep their static
+edges. A changed pin, unknown dependency, removal or rename,
+non-JavaScript input, or missing test consumer triggers the full API unit stage
+with a reason. Slices run real tests without receipt reuse, retain the export
+guard, and fail if the Git or graph inputs change during execution. Cloud CI
+continues to run the full API suite.
 
 Use `npm run verify:fast -- --with-browser` for probe changes or browser debugging,
 or `npm run verify:fast -- --full` to reproduce all six stages locally (equivalent
