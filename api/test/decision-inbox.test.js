@@ -565,6 +565,76 @@ test('notification preparation cannot hold a committed cleanup response past its
   assert.equal(f.events.length, 0, 'reads that finish after the deadline must not send');
 });
 
+test('bulk cleanup avoids O(N) full ledger rescans and deduplicates node/session lookups', async (t) => {
+  const f = await fixture(t);
+  for (let i = 0; i < 25; i++) {
+    await f.create({ ...old, workOrderId: `perf_stale_${i}`, verificationStatus: '', verificationAttempts: 0 });
+  }
+  await f.create({
+    workOrderId: 'perf_successor',
+    status: 'completed',
+    verificationStatus: 'verified',
+    createdAt: '2026-12-11T00:00:00Z',
+    continuationOf: { roomId: 'sm', workOrderId: 'perf_stale_0' },
+  });
+
+  const listSessions = t.mock.method(f.store, 'listSessionsForMember');
+  const listWorkOrders = t.mock.method(f.store, 'listWorkOrders');
+  const listAgentNodes = t.mock.method(f.store, 'listAgentNodes');
+  const origGetSession = f.store.getSession.bind(f.store);
+  let writePhaseGetSessionCalls = 0;
+  let inWritePhase = true;
+  t.mock.method(f.store, 'getSession', async (...args) => {
+    if (inWritePhase) writePhaseGetSessionCalls += 1;
+    return origGetSession(...args);
+  });
+  const origMutate = f.store.mutateWorkOrder.bind(f.store);
+  let mutatedCount = 0;
+  t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+    const res = await origMutate(...args);
+    mutatedCount += 1;
+    if (mutatedCount === 25) inWritePhase = false;
+    return res;
+  });
+
+  const result = await handleSuperMasterWorkOrdersBulkResolve({
+    headers: { cookie: cookie('owner') },
+    json: async () => ({ scope: 'stale', idempotencyKey: 'bulk_perf_stale_25' }),
+  }, { error() {}, warn() {} });
+
+  assert.equal(result.status, 200);
+  assert.equal(result.jsonBody.resolvedCount, 25);
+  assert.equal(result.jsonBody.syncPending, false);
+  const supersededRow = result.jsonBody.workOrders.find((row) => row.workOrderId === 'perf_stale_0');
+  assert.equal(supersededRow?.supersededByWorkOrderId, 'perf_successor');
+  assert.equal(listSessions.mock.callCount(), 1, 'should scan member sessions once per bulk request');
+  assert.equal(listWorkOrders.mock.callCount(), 1, 'should scan owner work orders once per bulk request');
+  assert.equal(listAgentNodes.mock.callCount(), 2, 'should load agent nodes once for writes and once for notifications');
+  assert.equal(writePhaseGetSessionCalls, 0, 'should reuse cached owner sessions during the write phase');
+});
+
+test('bulk cleanup notification node lookup failure degrades to syncPending without failing committed writes', async (t) => {
+  const f = await fixture(t);
+  await f.create({ ...old, workOrderId: 'notify_node_fail', verificationStatus: '', verificationAttempts: 0 });
+  const origListAgentNodes = f.store.listAgentNodes.bind(f.store);
+  let calls = 0;
+  t.mock.method(f.store, 'listAgentNodes', async (...args) => {
+    calls += 1;
+    if (calls >= 2) throw new Error('Transient node table outage');
+    return origListAgentNodes(...args);
+  });
+
+  const result = await handleSuperMasterWorkOrdersBulkResolve({
+    headers: { cookie: cookie('owner') },
+    json: async () => ({ scope: 'stale', idempotencyKey: 'bulk_notify_node_fail' }),
+  }, { error() {}, warn() {} });
+
+  assert.equal(result.status, 200);
+  assert.equal(result.jsonBody.resolvedCount, 1);
+  assert.equal(result.jsonBody.syncPending, true);
+  assert.ok((await f.store.getWorkOrder('sm', 'notify_node_fail')).humanResolvedAt);
+});
+
 const cookie = (id) => buildSessionCookie(signSessionToken(id), { secure: false }).split(';')[0];
 
 async function fixture(t, adapterType = 'copilot-cli') {

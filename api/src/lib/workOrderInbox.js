@@ -129,24 +129,31 @@ function isFailedHistory(order) {
   return FAILURE_STATUSES.has(order.status) || ['failed', 'blocked', 'escalated'].includes(order.verificationStatus);
 }
 
+function buildInboxEntry(order) {
+  const createdMs = Date.parse(order.createdAt);
+  const repo = repository(order);
+  const dispatchKey = typeof order.dispatchKey === 'string' ? order.dispatchKey.trim() : '';
+  const eligibleSuccessor = ['running', 'completed', 'done', 'verified'].includes(order.status)
+    || order.verificationStatus === 'verified';
+  return {
+    order,
+    createdMs,
+    repo,
+    dispatchKey,
+    eligibleSuccessor,
+    titleMeta: null,
+  };
+}
+
+function isSameWorkOrder(a, b) {
+  return a === b
+    || (Boolean(a?.workOrderId) && a.workOrderId === b?.workOrderId && (a.roomId || '') === (b?.roomId || ''));
+}
+
 // Callers must supply only records visible to the same member; hidden continuations are not evidence.
-function projectWorkOrderInbox(orders, now = Date.now()) {
+function createWorkOrderInboxProjector(orders) {
   const visible = orders.filter((order) => !isInternalWorkOrder(order));
-  const entries = visible.map((order) => {
-    const createdMs = Date.parse(order.createdAt);
-    const repo = repository(order);
-    const dispatchKey = typeof order.dispatchKey === 'string' ? order.dispatchKey.trim() : '';
-    const eligibleSuccessor = ['running', 'completed', 'done', 'verified'].includes(order.status)
-      || order.verificationStatus === 'verified';
-    return {
-      order,
-      createdMs,
-      repo,
-      dispatchKey,
-      eligibleSuccessor,
-      titleMeta: null,
-    };
-  });
+  const entries = visible.map(buildInboxEntry);
   const getTitleMeta = (entry) => {
     if (!entry.titleMeta) entry.titleMeta = buildTitleMeta(entry.order.title);
     return entry.titleMeta;
@@ -195,7 +202,7 @@ function projectWorkOrderInbox(orders, now = Date.now()) {
     if (!list) return null;
     for (const candidate of list) {
       if (candidate.createdMs <= rawEntry.createdMs) break;
-      if (candidate.order !== rawEntry.order) return candidate;
+      if (!isSameWorkOrder(candidate.order, rawEntry.order)) return candidate;
     }
     return null;
   };
@@ -218,7 +225,7 @@ function projectWorkOrderInbox(orders, now = Date.now()) {
           for (const candidate of repoList) {
             if (candidate.createdMs <= rawEntry.createdMs) break;
             if (best && candidate.createdMs <= best.createdMs) break;
-            if (candidate.order === raw) continue;
+            if (isSameWorkOrder(candidate.order, raw)) continue;
             if (similarTitleMeta(tm, getTitleMeta(candidate))) {
               best = candidate;
               break;
@@ -230,7 +237,7 @@ function projectWorkOrderInbox(orders, now = Date.now()) {
     return best ? best.order : null;
   };
 
-  return entries.map((entry) => {
+  const projectEntry = (entry, now) => {
     const order = entry.order;
     // Projection hints from an older broadcast must never outlive a new execution.
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionBrief, inboxLabel, ...raw } = order;
@@ -251,7 +258,21 @@ function projectWorkOrderInbox(orders, now = Date.now()) {
     if (result.autoArchivedReason === 'stale') result.inboxLabel = '历史记录已过期';
     if (result.bucket === 'needs_decision') result.decisionBrief = buildDecisionBrief(result);
     return result;
-  });
+  };
+
+  return {
+    projectAll(now = Date.now()) {
+      return entries.map((entry) => projectEntry(entry, now));
+    },
+    projectOne(order, now = Date.now()) {
+      if (!order || isInternalWorkOrder(order)) return undefined;
+      return projectEntry(buildInboxEntry(order), now);
+    },
+  };
+}
+
+function projectWorkOrderInbox(orders, now = Date.now()) {
+  return createWorkOrderInboxProjector(orders).projectAll(now);
 }
 
 function countProjectedWorkOrderBuckets(projected) {
@@ -459,7 +480,7 @@ function normalizeReleaseStatus(order = {}) {
 module.exports = {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets,
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
-  humanDecisionStateError, isInternalWorkOrder, projectWorkOrderInbox, buildDecisionBrief,
+  humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
   hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, TERMINAL_STATUSES,
   failureReferenceTime, normalizeReleaseStatus,
 };
