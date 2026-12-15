@@ -693,6 +693,100 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
   assert.equal(final.jsonBody.agents.find((agent) => agent.hostId === 'legacy').controlPlane.canDispatchSelfHeal, true);
 });
 
+test('host telemetry survives directory compaction without exposing private hosts or machine data', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['dsh-node', 'copilot-node', 'legacy', 'malformed', 'private-node']);
+  const opaque = 'mg_' + 'ad'.repeat(16);
+  const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' };
+  const fresh = { cpuPct: 0, memoryPct: 70, freshness: 'fresh' };
+  const sentinels = ['private-machine-name', 'private-os-user', 'C:\\private\\machine-id', '00:11:22:33:44:55', 'private-token'];
+  const heartbeat = (hostId, body) => handleHostHeartbeat(makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
+    body,
+  }));
+  for (const [hostId, adapterType, queuedTurnsCount] of [
+    ['dsh-node', 'dsh', 0], ['copilot-node', 'copilot-cli', 2], ['private-node', 'copilot-cli', 13],
+  ]) {
+    const node = await store.getAgentNode(hostId);
+    await store.saveAgentNode({
+      ...node, adapterType, allowedMembers: hostId === 'private-node' ? ['owner'] : ['owner', 'kid'],
+    });
+    const res = await heartbeat(hostId, {
+      adapterType, queuedTurnsCount, machineGroupId: opaque,
+      loadSummary: { ...fresh, ageMs: 100, raw: sentinels },
+      machine: sentinels[0],
+    });
+    assert.equal(res.status, 200);
+    const saved = await store.getHost(hostId);
+    assert.equal(saved.machineGroupId, opaque);
+    assert.equal(saved.queuedTurnsCount, queuedTurnsCount);
+    assert.deepEqual(Object.keys(saved.loadSummary).sort(), ['cpuPct', 'memoryPct', 'sampledAtMs']);
+  }
+  const invalid = await heartbeat('malformed', {
+    queuedTurnsCount: '0', machineGroupId: sentinels[2],
+    loadSummary: { cpuPct: sentinels[1], memoryPct: 99, freshness: 'fresh', ageMs: 0, token: sentinels[4] },
+  });
+  assert.equal(invalid.status, 200);
+  assert.equal((await store.getHost('malformed')).machineGroupId, null);
+
+  const directory = (headers = { cookie }) => handleSuperMasterDirectory(makeReq({ headers }));
+  const assertCards = (response) => {
+    assert.equal(response.status, 200);
+    const cards = new Map(response.jsonBody.agents.map((agent) => [agent.hostId, agent]));
+    for (const [id, queue] of [['dsh-node', 0], ['copilot-node', 2]]) {
+      assert.equal(cards.get(id).machineGroupId, opaque);
+      assert.equal(cards.get(id).queuedTurnsCount, queue);
+      assert.deepEqual(cards.get(id).loadSummary, fresh);
+    }
+    for (const id of ['legacy', 'malformed']) {
+      assert.equal(cards.get(id).machineGroupId, undefined);
+      assert.equal(cards.get(id).queuedTurnsCount, null);
+      assert.deepEqual(cards.get(id).loadSummary, unknown);
+    }
+    const serialized = JSON.stringify(response.jsonBody);
+    for (const sentinel of sentinels) assert.ok(!serialized.includes(sentinel), `leaked ${sentinel}`);
+    assert.ok(toolBytes(response.jsonBody) < 16000);
+  };
+  const normal = await directory();
+  assertCards(normal);
+  assert.equal(normal.jsonBody.agentCapabilitiesCompacted, undefined);
+  assert.equal((await directory({})).status, 401);
+  const restricted = await directory({ cookie: makeAuthCookie('kid') });
+  assert.equal(restricted.status, 200);
+  assert.deepEqual(restricted.jsonBody.agents.map((agent) => agent.hostId).sort(), ['copilot-node', 'dsh-node']);
+  await store.createWorkOrder(session.sessionId, {
+    workOrderId: 'telemetry_live', status: 'running', targetHostIds: ['dsh-node'], ownerKind: 'super_master',
+  });
+  for (let i = 0; i < 14; i++) {
+    await store.upsertHost({
+      hostId: `node-${i}`, adapterType: i % 2 ? 'dsh' : 'copilot-cli',
+      machineGroupId: `mg_${i.toString(16).padStart(32, 'f')}`, queuedTurnsCount: i,
+      loadSummary: { cpuPct: 30, memoryPct: 70, sampledAtMs: Date.now() },
+      workspaceTree: [{
+        workspaceId: 'project', path: `/fixtures/${'项目目录/'.repeat(55)}${i}`, git: { repo: 'example/project' },
+      }],
+    });
+    await store.saveAgentNode({ agentId: `node-${i}`, allowedMembers: ['owner', 'kid'] });
+  }
+  const compact = await directory();
+  assertCards(compact);
+  assert.equal(compact.jsonBody.agentCapabilitiesCompacted, true);
+  assert.ok(compact.jsonBody.activeWorkOrders.some((order) => order.workOrderId === 'telemetry_live'));
+  const restrictedCompact = await directory({ cookie: makeAuthCookie('kid') });
+  assert.equal(restrictedCompact.status, 200);
+  assert.equal(restrictedCompact.jsonBody.agentCapabilitiesCompacted, true);
+  assert.equal(restrictedCompact.jsonBody.agents.length, 16);
+  assert.ok(!JSON.stringify(restrictedCompact.jsonBody).includes('private-node'));
+  t.diagnostic(`19-node compact directory: ${toolBytes(compact.jsonBody)} UTF-8 bytes including tool envelope`);
+  const host = await store.getHost('dsh-node');
+  host.loadSummary.sampledAtMs = Date.now() - 60_001;
+  assert.deepEqual((await directory()).jsonBody.agents.find((agent) => agent.hostId === 'dsh-node').loadSummary, unknown);
+  assert.equal((await heartbeat('copilot-node', {})).status, 200);
+  const legacy = (await directory()).jsonBody.agents.find((agent) => agent.hostId === 'copilot-node');
+  assert.equal(legacy.queuedTurnsCount, null);
+  assert.equal(legacy.machineGroupId, undefined);
+  assert.deepEqual(legacy.loadSummary, unknown);
+});
+
 test('supervisor telemetry survives heartbeat and directory allowlists without leaking paths or coercing legacy values', async (t) => {
   const { cookie } = await createAskFixture(t, ['worker']);
   const fields = {
@@ -871,6 +965,10 @@ test('directory preserves toolchains instead of evicting online capability cards
 
 test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {
   const { store, cookie, session } = await createAskFixture(t, ['worker']);
+  await store.upsertHost({
+    hostId: 'worker', queuedTurnsCount: 2, machineGroupId: 'mg_' + 'a7'.repeat(16),
+    loadSummary: { cpuPct: 30, memoryPct: 70, sampledAtMs: Date.now() },
+  });
   const initial = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   const node = await store.getAgentNode('worker');
   const paddingBytes = 15999 - toolBytes(initial.jsonBody) + Buffer.byteLength(node.displayName);

@@ -2,7 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeHostCapacity, compareHostCapacity } = require('../src/lib/hostCapacity');
+const {
+  normalizeHostCapacity, compareHostCapacity, normalizeHostHeartbeatTelemetry, projectHostTelemetry,
+} = require('../src/lib/hostCapacity');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
 
 test('host activity normalizes counts and ignores legacy limits', () => {
@@ -15,8 +17,10 @@ test('host activity normalizes counts and ignores legacy limits', () => {
     });
   }
   assert.equal(normalizeHostCapacity({ activeTurnsCount: '2.9', queuedTurnsCount: '-2' }).activeTurnsCount, 2);
-  assert.equal(normalizeHostCapacity({ activeTurnsCount: '-2', queuedTurnsCount: '3.8' }).queuedTurnsCount, 3);
-  assert.equal(normalizeHostCapacity({ activeTurnsCount: Infinity, queuedTurnsCount: NaN }).queuedTurnsCount, 0);
+  for (const queuedTurnsCount of [null, '0', '3.8', -1, 0.5, false, NaN, Infinity]) {
+    assert.equal(normalizeHostCapacity({ queuedTurnsCount }).queuedTurnsCount, null);
+  }
+  assert.equal(normalizeHostCapacity({ queuedTurnsCount: 0 }).queuedTurnsCount, 0);
   for (const host of [{ busy: true }, { status: 'busy' }, { workspaceTree: [{ sessions: [{ busy: true }] }] }]) {
     assert.deepEqual(normalizeHostCapacity(host), { activeTurnsCount: null, busy: true });
     assert.equal(compareHostCapacity(host, { activeTurnsCount: 1 }), 0);
@@ -76,7 +80,7 @@ test('memory and Azure heartbeat storage omit legacy limits, including from old 
       maxRecommendedConcurrency: 8, loadState: 'idle', busy: false,
     });
     for (const [key, value] of Object.entries({
-      activeTurnsCount: 3, queuedTurnsCount: 0, busy: true,
+      activeTurnsCount: 3, queuedTurnsCount: null, busy: true,
     })) assert.equal(saved[key], value, key);
     if (store === azure) {
       entity.payloadJson = JSON.stringify({ ...JSON.parse(entity.payloadJson), maxRecommendedConcurrency: 8, loadState: 'available' });
@@ -118,4 +122,54 @@ test('memory and Azure heartbeat storage omit legacy limits, including from old 
   const measured = await azure.upsertHost({ hostId: 'worker', activeTurnsCount: 1, queuedTurnsCount: 3 });
   assert.equal(measured.activeTurnsCount, 1);
   assert.equal((await azure.listHosts())[0].activeTurnsCount, 1);
+
+  const sample = { cpuPct: 0, memoryPct: 80, sampledAtMs: Date.now() - 10_000 };
+  const machineGroupId = 'mg_' + 'cd'.repeat(16);
+  const reported = await azure.upsertHost({
+    hostId: 'worker', queuedTurnsCount: 0, machineGroupId, loadSummary: { ...sample, raw: 'private' },
+  });
+  const persisted = JSON.parse(entity.payloadJson);
+  assert.deepEqual(persisted.loadSummary, sample);
+  assert.equal(persisted.machineGroupId, machineGroupId);
+  assert.equal((await azure.getHost('worker')).queuedTurnsCount, 0);
+  assert.deepEqual(projectHostTelemetry((await azure.listHosts())[0], Date.parse(reported.lastSeenAt)), {
+    queuedTurnsCount: 0, machineGroupId, loadSummary: { cpuPct: 0, memoryPct: 80, freshness: 'fresh' },
+  });
+  await azure.upsertHost({ hostId: 'worker', queuedTurnsCount: null, machineGroupId: null, loadSummary: null });
+  assert.equal((await azure.getHost('worker')).loadSummary, null);
+  assert.equal((await azure.getHost('worker')).machineGroupId, null);
+});
+
+test('host telemetry preserves measured zero, expires by sample age, and rejects raw values', () => {
+  const now = 1_800_000_000_000;
+  const opaque = 'mg_' + 'e9'.repeat(16);
+  const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' };
+  const input = {
+    queuedTurnsCount: 0,
+    machineGroupId: opaque,
+    loadSummary: { cpuPct: 0, memoryPct: 70, freshness: 'fresh', ageMs: 20_000, hostname: 'do-not-copy' },
+  };
+  const record = normalizeHostHeartbeatTelemetry(input, now);
+  assert.deepEqual(record, {
+    machineGroupId: opaque,
+    loadSummary: { cpuPct: 0, memoryPct: 70, sampledAtMs: now - 20_000 },
+  });
+  const host = { ...record, queuedTurnsCount: 0, lastSeenAt: new Date(now).toISOString() };
+  assert.deepEqual(projectHostTelemetry(host, now + 40_000), {
+    queuedTurnsCount: 0, machineGroupId: opaque, loadSummary: { cpuPct: 0, memoryPct: 70, freshness: 'fresh' },
+  });
+  assert.deepEqual(projectHostTelemetry(host, now + 40_001).loadSummary, unknown);
+  assert.deepEqual(projectHostTelemetry(host, now + 90_001), {
+    queuedTurnsCount: null, machineGroupId: opaque, loadSummary: unknown,
+  });
+  for (const ageMs of [undefined, -1, 60_001, '0']) {
+    assert.equal(normalizeHostHeartbeatTelemetry({ ...input, loadSummary: { ...input.loadSummary, ageMs } }, now).loadSummary, null);
+  }
+  assert.deepEqual(normalizeHostHeartbeatTelemetry({
+    machineGroupId: 'aa'.repeat(16),
+    loadSummary: { ...input.loadSummary, cpuPct: 1.7 },
+  }, now), {
+    machineGroupId: null,
+    loadSummary: { cpuPct: 'unknown', memoryPct: 70, sampledAtMs: now - 20_000 },
+  });
 });

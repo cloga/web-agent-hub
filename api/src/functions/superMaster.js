@@ -19,6 +19,7 @@ const {
   memberGroup,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { projectHostTelemetry } = require('../lib/hostCapacity');
 const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
@@ -1325,6 +1326,7 @@ async function handleSuperMasterDirectory(request) {
       online: merged.online,
       busy: merged.busy,
       activeTurnsCount: merged.activeTurnsCount,
+      ...projectHostTelemetry(heartbeat, now),
       lastSeenAt: merged.lastSeenAt,
       version: merged.version,
       recommendedVersion: merged.recommendedVersion,
