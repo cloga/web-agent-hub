@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 import { inspectGitWorkspace, cloneManagedRepo, resolveGitSshClient } from '../../shared/gitRepo.mjs';
 import { formatCapabilityPackSyncError, inspectCapabilityPackDir, syncCapabilityPacks } from '../../shared/capabilityPacks.mjs';
@@ -25,6 +26,7 @@ function temporary(t) {
 }
 
 const unavailableGh = async () => { throw Object.assign(new Error('gh unavailable'), { code: 'ENOENT' }); };
+const execFileAsync = promisify(execFile);
 
 test('restricted tool policy admits code search and GitHub Actions queries only', () => {
   for (const policy of ['readonly', 'orchestrate_only']) {
@@ -175,6 +177,8 @@ test('capability-pack gh helper overrides never persist in a real clone config',
     GIT_CONFIG_COUNT: String(count + 1),
     [`GIT_CONFIG_KEY_${count}`]: `url.${pathToFileURL(source).href}.insteadOf`,
     [`GIT_CONFIG_VALUE_${count}`]: 'https://github.com/example-owner/example-toolkit.git',
+    GIT_CONFIG_GLOBAL: path.join(dir, 'no-global-config'),
+    GIT_CONFIG_NOSYSTEM: '1',
   };
   for (const [key, value] of Object.entries(values)) {
     const previous = process.env[key];
@@ -188,7 +192,14 @@ test('capability-pack gh helper overrides never persist in a real clone config',
     workspaceDir: dir,
     homeDir: dir,
     packs: [{ repo: 'example-owner/example-toolkit' }],
+    timeoutMs: 60000,
     execGh: async () => ({ stdout: 'example-owner' }),
+    async execGit(args, { cwd, env }) {
+      // This fixture checks the persisted clone config, not the live HEAD probe deadline.
+      assert.ok(args[0] === 'rev-parse' || (args[0] === 'clone' && args.at(-2).startsWith('https:')));
+      const { stdout } = await execFileAsync(git, args, { cwd, env, timeout: 60000, windowsHide: true });
+      return stdout;
+    },
   });
   assert.equal(result.status, 'synced', result.error);
   const config = fs.readFileSync(path.join(dir, '.hub-capabilities', 'example-owner-example-toolkit', '.git', 'config'), 'utf8');
