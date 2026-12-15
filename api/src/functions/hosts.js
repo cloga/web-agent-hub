@@ -626,16 +626,19 @@ async function handleAckPendingTurn(request) {
   if (!turnId) {
     return { status: 400, jsonBody: { error: 'Invalid turnId.' } };
   }
-  const pending = await store.getPendingTurn(hostAuth.hostId, turnId);
+  const observed = await store.getPendingTurn(hostAuth.hostId, turnId);
+  const pending = observed?.hostId === hostAuth.hostId && observed.turnId === turnId
+    && observed.envelope?.turnId === turnId && observed.envelope.sessionId === observed.sessionId ? observed : null;
   const wakeAck = isBackgroundWake(turnId);
-  const expectedDigest = wakeAck && pending ? pendingTurnDigest(pending) : undefined;
+  const expectedDigest = pending ? pendingTurnDigest(pending) : undefined;
   if (pending?.sessionId) {
     // Persist acknowledgement before deleting the delivery row, including interrupted outbox handoffs.
-    await store.mutateSession(pending.sessionId, (latest) => {
+    await store.mutateSession(pending.sessionId, async (latest) => {
       const active = latest.queueActiveTurns?.[turnId];
       const deliveredAt = new Date().toISOString();
       const patch = {};
-      if (active?.hostId === hostAuth.hostId) {
+      if (active?.hostId === hostAuth.hostId && !active.deliveredAt
+        && !(Date.parse(active.createdAt) > Date.parse(pending.createdAt))) {
         patch.queueActiveTurns = { ...latest.queueActiveTurns, [turnId]: { ...active, deliveredAt } };
       }
       // Fence a concurrent poll even when the old queue index was lost.
@@ -647,10 +650,12 @@ async function handleAckPendingTurn(request) {
           ...latest.superMasterActiveTurns, [turnId]: { ...wake, deliveredAt, pendingAckDigest: expectedDigest },
         };
       }
-      return Object.keys(patch).length ? { patch } : { abort: true };
+      if (!Object.keys(patch).length) return { abort: true };
+      const current = await store.getPendingTurn(hostAuth.hostId, turnId);
+      return current && pendingTurnDigest(current) === expectedDigest ? { patch } : { abort: true };
     });
   }
-  const acked = typeof store.ackPendingTurn === 'function' && (!wakeAck || pending)
+  const acked = pending && typeof store.ackPendingTurn === 'function'
     ? await store.ackPendingTurn(hostAuth.hostId, turnId, { expectedDigest })
     : false;
   return {

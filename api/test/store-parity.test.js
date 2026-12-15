@@ -18,13 +18,15 @@ Module._load = function (request) {
 const {
   MemoryStore,
   AzureStorageStore,
+  resetStoreForTest,
   pendingTurnDigest,
   fitHostRecordToBudget,
   MAX_HOST_PAYLOAD_CHARS,
 } = require('../src/lib/store');
-const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
+const { handleAckPendingTurn, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const sessionQueue = require('../src/functions/sessionQueue');
-const { handleAppendMessage, reconcileWorkOrderLiveness, submitTurnForMember } = require('../src/functions/sessions');
+const { handleAppendMessage, handleAppendWorkOrder, reconcileWorkOrderLiveness, submitTurnForMember } = require('../src/functions/sessions');
+const { buildSessionCookie, sha256Hex, signSessionToken } = require('../src/lib/auth');
 const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { shouldDeferBackgroundWake } = require('../src/lib/superMaster');
@@ -651,6 +653,131 @@ async function startEvidenceOrder(store, { append = false } = {}) {
     return store.getWorkOrder('room', 'evidence');
   };
 }
+
+test('work-order promotion retries an interrupted append with its original identity on both stores', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-append-promotion',
+    HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner' }]),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    for (const mode of ['primary', 'append', 'revoked']) {
+      await t.test(`${name}: ${mode}`, async (t) => {
+        const primary = mode === 'primary';
+        const store = create();
+        resetStoreForTest(store);
+        t.after(() => resetStoreForTest());
+        const complete = await startEvidenceOrder(store, { append: !primary });
+        const load = () => store.getWorkOrder('room', 'evidence');
+        const predecessor = primary ? 'original' : 'followup';
+        if (!primary) await store.mutateWorkOrder('room', 'evidence', (order) => ({
+          patch: {
+            nodes: { worker: { ...order.nodes.worker, status: 'completed' } },
+            appends: [{ ...order.appends[0], status: 'running', dispatchStatus: 'queued' }],
+          },
+        }));
+        await store.upsertHost({ hostId: 'worker' });
+        const cookie = buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0];
+        const append = (key) => handleAppendWorkOrder({
+          params: { sessionId: 'room', workOrderId: 'evidence' },
+          headers: new Headers({ cookie }),
+          json: async () => ({ content: `Follow-up ${key}`, idempotencyKey: key }),
+        });
+        const interrupted = new Error('Pending row write interrupted');
+        t.mock.method(store, 'enqueuePendingTurn', async () => { throw interrupted; }, { times: 1 });
+        await assert.rejects(append('second'), interrupted);
+        const second = (await load()).appends.at(-1);
+        assert.equal(second.status, 'queued');
+        assert.equal(await store.getPendingTurn('worker', second.turnId), null);
+        const thirdResponse = await append('third');
+        assert.equal(thirdResponse.status, 200);
+        const third = thirdResponse.jsonBody.append;
+        assert.equal(await store.getPendingTurn('worker', third.turnId), null, 'third must not overtake second');
+
+        const failure = { role: 'system', status: 'failed', content: 'Predecessor failed.' };
+        if (mode === 'revoked') {
+          await store.mutateWorkOrder('room', 'evidence', (order) => ({
+            patch: { appends: order.appends.map((entry) => entry.appendId === second.appendId
+              ? { ...entry, requestedBy: { memberId: 'former-member' } } : entry) },
+          }));
+          const order = await complete(predecessor, failure);
+          const failed = order.appends.find((entry) => entry.appendId === second.appendId);
+          assert.equal(failed.status, 'failed');
+          assert.match(failed.error, /no longer authorized/);
+          assert.equal(await store.getPendingTurn('worker', second.turnId), null);
+          assert.equal((await store.getPendingTurn('worker', third.turnId))?.envelope.payload.workOrderAppendId, third.appendId);
+          return;
+        }
+        if (primary) {
+          t.mock.method(store, 'enqueuePendingTurn', async () => { throw interrupted; }, { times: 1 });
+          await assert.rejects(complete(predecessor, failure), interrupted);
+          await reconcileWorkOrderLiveness(store, 'room', await load(), Date.now(), { appendOnly: true });
+        } else {
+          await store.mutateWorkOrder('room', 'evidence', (order) => ({
+            patch: { appends: order.appends.map((entry) => {
+              if (entry.appendId !== second.appendId) return entry;
+              const { dispatchStatus, ...legacy } = entry;
+              return legacy;
+            }) },
+          }));
+          await Promise.all([complete(predecessor, failure), complete(predecessor, failure)]);
+        }
+        const pending = await store.getPendingTurn('worker', second.turnId);
+        assert.equal(pending?.envelope.payload.workOrderAppendId, second.appendId);
+        assert.equal((await load()).appends.find((entry) => entry.appendId === second.appendId).dispatchStatus, 'queued');
+        assert.equal((await store.listMessages('execution')).filter((msg) => msg.role === 'user' && msg.turnId === second.turnId).length, 1);
+        assert.equal(await store.getPendingTurn('worker', third.turnId), null);
+        await complete(second.turnId, { content: 'Second completed.' });
+        assert.equal((await store.getPendingTurn('worker', third.turnId))?.envelope.payload.workOrderAppendId, third.appendId);
+      });
+    }
+  }
+});
+
+test('late queue ACKs cannot settle a newer registration or delete a replaced pending row', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    await t.test(name, async (t) => {
+      const store = create();
+      resetStoreForTest(store);
+      t.after(() => resetStoreForTest());
+      await store.saveAgentNode({ agentId: 'worker', tokenHash: `sha256:${sha256Hex('test-ack-token')}` });
+      await store.createSession({ sessionId: 'direct', hostId: 'worker' });
+      await store.updateSession('direct', { queueActiveTurns: {
+        old: { hostId: 'worker', createdAt: '2026-01-01T00:00:00.000Z' },
+        newer: { hostId: 'worker', createdAt: '2026-01-01T00:00:01.000Z' },
+      } });
+      const envelope = (turnId, prompt) => ({ type: 'turn.start', sessionId: 'direct', turnId, payload: { prompt } });
+      const ack = async (turnId) => {
+        const result = await handleAckPendingTurn({
+          params: { turnId },
+          headers: new Headers({ 'x-hub-host-id': 'worker', authorization: 'Bearer test-ack-token' }),
+        });
+        assert.equal(result.status, 200);
+        return result.jsonBody.acked;
+      };
+      await store.enqueuePendingTurn('worker', 'old', envelope('old', 'old'));
+      assert.equal(await ack('old'), true);
+      await sessionQueue.settleSessionQueue(store, 'direct', ['old'], 'worker');
+      assert.deepEqual((await store.getSession('direct')).queueActiveTurns, {
+        newer: { hostId: 'worker', createdAt: '2026-01-01T00:00:01.000Z' },
+      });
+      await store.enqueuePendingTurn('worker', 'newer', envelope('newer', 'first write'));
+      const getPending = store.getPendingTurn.bind(store);
+      t.mock.method(store, 'getPendingTurn', async (hostId, turnId) => {
+        const observed = await getPending(hostId, turnId);
+        await store.enqueuePendingTurn(hostId, turnId, envelope(turnId, 'replacement'));
+        return observed;
+      }, { times: 1 });
+      assert.equal(await ack('newer'), false);
+      assert.equal((await getPending('worker', 'newer'))?.envelope.payload.prompt, 'replacement');
+      assert.equal((await store.getSession('direct')).queueActiveTurns.newer.deliveredAt, undefined);
+    });
+  }
+});
 
 test('long original and append callbacks persist exact-SHA candidates, not independently verified evidence', async () => {
   for (const store of [new MemoryStore(), createAzureStore()]) {

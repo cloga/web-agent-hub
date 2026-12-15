@@ -561,21 +561,24 @@ async function submitSessionTurn(store, sessionId, member, body, options) {
 
 const TURN_ID_EPOCH_RE = /^t_(\d{13})_/;
 
-function resolveActiveTurnTimestampMs(turnId, turn) {
-  const delivered = turn?.deliveredAt ? Date.parse(turn.deliveredAt) : NaN;
-  if (Number.isFinite(delivered)) return delivered;
+function resolveActiveTurnCreatedMs(turnId, turn) {
   const created = turn?.createdAt ? Date.parse(turn.createdAt) : NaN;
   if (Number.isFinite(created)) return created;
   const match = TURN_ID_EPOCH_RE.exec(String(turnId || ''));
   return match ? Number(match[1]) : NaN;
 }
 
+function resolveActiveTurnTimestampMs(turnId, turn) {
+  const delivered = Date.parse(turn?.deliveredAt);
+  return Number.isFinite(delivered) ? delivered : resolveActiveTurnCreatedMs(turnId, turn);
+}
+
 function isPriorDirectOrphan(otherTurnId, otherTurn, parentTurnId, parentTurn) {
   if (!otherTurn || !parentTurn) return false;
   if (otherTurn.cancelRequestedAt) return false;
   if (otherTurn.parentTurnIds?.includes(parentTurnId)) return false;
-  const otherTs = resolveActiveTurnTimestampMs(otherTurnId, otherTurn);
-  const parentTs = resolveActiveTurnTimestampMs(parentTurnId, parentTurn);
+  const otherTs = resolveActiveTurnCreatedMs(otherTurnId, otherTurn);
+  const parentTs = resolveActiveTurnCreatedMs(parentTurnId, parentTurn);
   if (Number.isFinite(otherTs) && Number.isFinite(parentTs)) {
     return otherTs < parentTs;
   }
@@ -597,7 +600,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   const nativeContextStop = receipt?.role === 'system' && receipt.status === 'failed'
     && receipt.failurePhase === 'native_context' && receipt.zeroSideEffect === true;
   const backgroundNativeFailure = nativeContextStop && sourceMessage && !isNativeReplaySource(sourceMessage);
-  const priorOrphanTurnIds = [];
+  const priorOrphanTurns = new Map();
   let activeTurnSnapshot = null;
   let backgroundWake = isInternalHandbackTurn(parentTurnId);
   if (parentTurnId && hostId) {
@@ -620,8 +623,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
       for (const [otherId, otherTurn] of Object.entries(current.queueActiveTurns || {})) {
         if (handled.has(otherId) || otherTurn?.hostId !== hostId || outboxSet.has(otherId)) continue;
         if (!isPriorDirectOrphan(otherId, otherTurn, parentTurnId, parentTurn)) continue;
-        if (await store.getPendingTurn(hostId, otherId)) continue;
-        priorOrphanTurnIds.push(otherId);
+        priorOrphanTurns.set(otherId, otherTurn);
       }
     }
   }
@@ -630,7 +632,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     && parentTurnId && !backgroundWake && !backgroundNativeFailure,
   );
   const settled = await service.settle(sessionId, turnIds, hostId, {
-    priorOrphanTurnIds,
+    priorOrphans: { parent: activeTurnSnapshot, turns: priorOrphanTurns },
     ...(shouldRecoverFailure ? {
       failureRecovery: {
         turnId: parentTurnId,

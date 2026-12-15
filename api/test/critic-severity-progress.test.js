@@ -837,7 +837,7 @@ async function orphanAppendFixture(t, { restarted = false, startedAgoMs = 120_00
   const appends = [1, 2].map((n) => ({
     appendId: `append_${n}`, turnId: `t_append_${n}`, targetHostId: 'worker', execSessionId: execSession.sessionId,
     content: `Follow-up ${n}`, idempotencyKey: `request_${n}`, requestedBy: { memberId: 'owner' },
-    status: n === 1 ? 'running' : 'queued', route: n === 1 ? 'resume' : 'queue',
+    status: n === 1 ? 'running' : 'queued', route: n === 1 ? 'resume' : 'queue', dispatchStatus: 'queued',
     createdAt: new Date(Date.now() - startedAgoMs).toISOString(),
     startedAt: n === 1 ? new Date(Date.now() - startedAgoMs).toISOString() : '',
   }));

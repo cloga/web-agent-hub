@@ -1,5 +1,6 @@
 'use strict';
 
+const { isDeepStrictEqual } = require('node:util');
 const crypto = require('node:crypto');
 const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
@@ -1349,7 +1350,7 @@ function createQueueService({
     });
   }
 
-  async function settle(sessionId, turnIds, hostId, { priorOrphanTurnIds = [], failureRecovery = null } = {}) {
+  async function settle(sessionId, turnIds, hostId, { priorOrphans = null, failureRecovery = null } = {}) {
     const recoveryTurnId = failureRecovery
       ? sanitizeId(failureRecovery.turnId || failureRecovery.receipt?.turnId || turnIds[0])
       : '';
@@ -1377,10 +1378,11 @@ function createQueueService({
       const completed = new Set(turnIds.filter((id) => id === parentTurnId || (interactive
         ? boundSuperMasterParent && belongsToSuperMasterSteer(latest, hostId, id, parentTurnId)
         : (active[id]?.hostId === hostId && active[id].parentTurnIds?.includes(parentTurnId)))));
-      if (parentIsActiveForHost && latest.kind !== 'room' && !interactive
-        && Array.isArray(priorOrphanTurnIds)) {
-        for (const orphanId of priorOrphanTurnIds) {
-          if (active[orphanId]?.hostId === hostId && !active[orphanId].cancelRequestedAt && !outboxSet.has(orphanId)) {
+      if (priorOrphans && parentIsActiveForHost && latest.kind !== 'room' && !interactive
+        && isDeepStrictEqual(active[parentTurnId], priorOrphans.parent)) {
+        for (const [orphanId, snapshot] of priorOrphans.turns) {
+          if (isDeepStrictEqual(active[orphanId], snapshot) && !outboxSet.has(orphanId)
+            && !await store.getPendingTurn(hostId, orphanId)) {
             completed.add(orphanId);
           }
         }
