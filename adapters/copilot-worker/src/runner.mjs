@@ -54,6 +54,7 @@ import { extractToolDetail, sanitizeRelayText } from './sanitize.mjs';
 import {
   defaultSessionStateRoot,
   extractModelFromCopilotEvent,
+  hasCopilotWorkToolRequests,
   isSessionBusy,
   readCopilotSessionModel,
 } from './sessions.mjs';
@@ -683,10 +684,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const alreadyAtTail = Boolean(normText && state.fullText.trimEnd().endsWith(normText));
     if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0) {
       state.sawToolRound = true;
-      const hasWorkToolReq = data.toolRequests.some((req) => {
-        const reqName = String(req?.name || req?.toolName || '').trim().toLowerCase();
-        return reqName !== 'task_complete' && reqName !== 'report_intent';
-      });
+      const hasWorkToolReq = hasCopilotWorkToolRequests(data.toolRequests);
       if (msgId && !state.fullText && state.streamedMsgIds.has(msgId)) return;
       if (normText) {
         state.fullText = text;

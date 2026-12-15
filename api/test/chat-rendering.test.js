@@ -168,18 +168,27 @@ test('issue-117: unmarked native history preserves unfenced authored host exampl
   }
 });
 
+function directHistoryFunctions() {
+  const slice = (start, end) => source.slice(source.indexOf(`  ${start}`), source.indexOf(`  ${end}`));
+  const ctx = vm.createContext({
+    normalizeUserTextForMatch: (s) => s,
+    mergePendingSuperMasterRuns: (_paging, rows) => rows,
+    cacheHiddenSuperMasterRuns: () => {},
+  });
+  const functions = vm.runInContext(`${slice('function normalizeAssistantTextForMatch(', '// Detect overlap')}
+    ${slice('function mergeAttachmentFields(', 'function mergeMessages(')}
+    ${slice('const confirmedNativeMessageIds', 'function mergePendingSuperMasterRuns(')}
+    ({ merge: mergePagedMessages, reconcile: reconcileNativeHistory, mergeVisible: mergeVisibleMessages })`, ctx);
+  return { ctx, ...functions };
+}
+
 function coldDirectHistoryFixture() {
-  const start = source.indexOf('  const confirmedNativeUserIds');
-  const end = source.indexOf('  function reconcileNativeHistory(', start);
-  const ctx = vm.createContext({ normalizeUserTextForMatch: (s) => s, getMessageTimestampMs: (m) => Date.parse(m?.createdAt) || 0,
-    mergeAttachmentFields: (preferred) => preferred, mergePendingSuperMasterRuns: (_paging, rows) => rows,
-    cacheHiddenSuperMasterRuns: () => {} });
-  const merge = vm.runInContext(`${source.slice(start, end)}\nmergePagedMessages`, ctx);
+  const functions = directHistoryFunctions();
   const hub = { role: 'user', messageId: 'hub_1', turnId: 'T1', content: 'Continue', createdAt: '2026-12-15T00:00:00Z' };
   const reply = { role: 'assistant', messageId: 'A', turnId: 'T1', createdAt: '2026-12-15T00:00:01Z' };
   const first = { role: 'user', messageId: 'N1', content: hub.content, createdAt: hub.createdAt, _nativeHistory: true };
   const second = { ...first, messageId: 'N2', createdAt: '2026-12-15T00:00:03Z' };
-  return { ctx, merge, hub, reply, first, second };
+  return { ...functions, hub, reply, first, second };
 }
 
 test('issue-117: cold API page followed by native history binds the first echo only', () => {
@@ -192,16 +201,132 @@ test('issue-117: cold API page followed by native history binds the first echo o
 });
 
 test('issue-117: an already visible native alias does not mark a paged view as stale', () => {
-  const { ctx, merge, hub, reply, first, second } = coldDirectHistoryFixture();
-  const visibleStart = source.indexOf('  function mergeVisibleMessages(');
-  const visibleEnd = source.indexOf('  function mergePendingSuperMasterRuns(', visibleStart);
-  const mergeVisible = vm.runInContext(`${source.slice(visibleStart, visibleEnd)}\nmergeVisibleMessages`, ctx);
+  const { ctx, merge, mergeVisible, hub, reply, first, second } = coldDirectHistoryFixture();
   ctx.state = { messages: merge([hub, reply], [first], { directHistory: true }),
     messagePaging: { viewingOlder: true, hasNewer: false } };
   mergeVisible([first], { directHistory: true });
   assert.equal(ctx.state.messagePaging.hasNewer, false, 'N1 already belongs to the displayed Hub row');
   mergeVisible([second], { directHistory: true });
   assert.equal(ctx.state.messagePaging.hasNewer, true, 'unknown native ID is still offscreen');
+});
+
+test('direct-chat history pairs timestamped native and Hub assistant replies in either arrival order', () => {
+  for (const nativeFirst of [false, true]) {
+    const { ctx, reconcile, mergeVisible } = directHistoryFunctions();
+    const hub = { role: 'assistant', messageId: 'm_stored', content: 'Done.\n\nDetails', turnId: 'turn-one',
+      createdAt: '2026-12-15T00:00:10Z', seq: 2, durationMs: 9000, toolCallCount: 3,
+      attachments: [{ filename: 'report.txt' }] };
+    const native = { role: 'assistant', messageId: '8cff7956-7521-464c-bede-878350b93b74',
+      content: 'Done.\r\n\r\n\r\nDetails  ', createdAt: '2026-12-15T00:00:09Z' };
+    ctx.state = { messages: nativeFirst ? [] : [hub], streamingTurnId: 'turn-two', messagePaging: {} };
+    const replay = (message) => { ctx.state.messages = mergeVisible(reconcile([message], true), { directHistory: true }); };
+    replay(native);
+    const refreshedHub = { ...hub, toolCallCount: 4 };
+    ctx.state.messages = mergeVisible([refreshedHub], { directHistory: true });
+    replay(native);
+    replay({ ...native, messageId: hub.messageId, content: hub.content, durationMs: 4, toolCallCount: 0 });
+    assert.deepEqual(structuredClone(ctx.state.messages), [refreshedHub]);
+
+    const next = { ...native, messageId: 'another-native-id', createdAt: '2026-12-15T00:00:11Z' };
+    replay(next);
+    assert.deepEqual(Array.from(ctx.state.messages, (row) => row.messageId), [hub.messageId, next.messageId],
+      'one matched ID does not claim another same-text native reply');
+    ctx.state.messagePaging.viewingOlder = true;
+    replay(native);
+    assert.notEqual(ctx.state.messagePaging.hasNewer, true, 'replaying a known assistant alias is not new activity');
+  }
+});
+
+test('direct-chat keeps identical assistant text from unrelated turns', () => {
+  const { ctx, reconcile, merge } = directHistoryFunctions();
+  const hub = { role: 'assistant', messageId: 'm_stored', turnId: 'turn-one', content: 'Done.',
+    createdAt: '2026-12-15T00:00:10Z' };
+  const user = { role: 'user', messageId: 'native-prompt', content: 'Try the next file',
+    createdAt: '2026-12-15T00:00:11Z' };
+  const next = { ...hub, messageId: 'native-next', turnId: '', createdAt: '2026-12-15T00:00:12Z' };
+  const delayedHub = { ...hub, createdAt: '2026-12-15T00:00:14Z' };
+  const older = { ...next, messageId: 'native-old', createdAt: '2026-12-15T00:00:01Z' };
+  const differentTurn = { ...hub, messageId: 'native-different', turnId: 'turn-zero', createdAt: '2026-12-15T00:00:09Z' };
+  const unknown = { ...next, messageId: 'native-unknown', createdAt: '' };
+  for (const [existing, history, expected] of [
+    [[hub], [user, next], ['m_stored', 'native-prompt', 'native-next']],
+    [[delayedHub], [user, next], ['native-prompt', 'native-next', 'm_stored']],
+    [[hub], [older], ['native-old', 'm_stored']],
+    [[hub], [differentTurn], ['native-different', 'm_stored']],
+    [[hub], [unknown], ['native-unknown', 'm_stored']],
+    [[hub], [{ ...unknown, turnId: hub.turnId }], ['m_stored']],
+  ]) {
+    ctx.state = { messages: existing, streamingTurnId: 'another-turn' };
+    assert.deepEqual(Array.from(merge(ctx.state.messages, reconcile(history, true), { directHistory: true }), (row) => row.messageId),
+      expected);
+  }
+});
+
+test('direct-chat uses a matched prompt to merge a delayed, truncated native reply', () => {
+  for (const nativeFirst of [false, true]) {
+    const { ctx, reconcile, merge } = directHistoryFunctions();
+    const hubUser = { role: 'user', messageId: 'hub-prompt', turnId: 'the-turn', content: 'Review'.repeat(501),
+      createdAt: '2026-12-15T00:00:00Z' };
+    const hub = { role: 'assistant', messageId: 'hub-final', turnId: nativeFirst ? 'earlier-turn' : hubUser.turnId,
+      ...(nativeFirst ? { steeredTurnIds: [hubUser.turnId] } : {}), content: 'x'.repeat(3008),
+      createdAt: '2026-12-15T00:00:40Z' };
+    const user = { ...hubUser, messageId: 'native-prompt', turnId: '',
+      content: hubUser.content.slice(0, 3000), contentTruncated: true };
+    const reply = { role: 'assistant', messageId: 'native-final', content: hub.content.slice(0, 3000), contentTruncated: true,
+      createdAt: '2026-12-15T00:00:10Z' };
+    const opts = { directHistory: true };
+    ctx.state = { messages: nativeFirst ? [] : [hubUser, hub] };
+    ctx.state.messages = merge(ctx.state.messages, reconcile([user, reply], true), opts);
+    assert.deepEqual(Array.from(merge(ctx.state.messages, [hubUser, hub], opts)), [hubUser, hub]);
+
+    const hubPage = [{ ...hubUser }, { ...hub }, { ...hubUser, messageId: 'other-prompt', turnId: 'other',
+      content: `${hubUser.content} again` }];
+    ctx.state.messages = nativeFirst ? [] : hubPage;
+    const history = reconcile([user, reply], true);
+    const ambiguous = nativeFirst ? merge(history, hubPage, opts) : merge(hubPage, history, opts);
+    assert.equal(ambiguous.some((row) => row.messageId === user.messageId), true, 'a shared prefix does not prove prompt identity');
+    assert.equal(ambiguous.some((row) => row.messageId === reply.messageId), true);
+  }
+});
+
+test('direct-chat distinguishes matching clipped prompts from competing same-text turns', () => {
+  const { ctx, reconcile, merge } = directHistoryFunctions();
+  const at = (offset) => new Date(Date.UTC(2026, 0, 1, 0, 0, offset)).toISOString();
+  const opts = { directHistory: true };
+  const prompt = (turnId, time, content) => ({ role: 'user', messageId: `hub-u-${turnId}`, turnId, createdAt: at(time), content });
+  const final = (turnId, time) => ({ role: 'assistant', messageId: `hub-a-${turnId}`, turnId, createdAt: at(time), content: 'Done.' });
+  const native = (row, time, fields) => ({ ...row, turnId: '', messageId: `native-${row.messageId}`, createdAt: at(time), ...fields });
+  const prefix = 'x'.repeat(3000);
+  const hub = [prompt('one', 10, prefix + ' A'), final('one', 30), prompt('two', 60, prefix + ' B'), final('two', 85)];
+  const clipped = { content: prefix, contentTruncated: true };
+  const history = [native(hub[0], 11, clipped), native(hub[1], 22), native(hub[2], 61, clipped), native(hub[3], 74)];
+  ctx.state = { messages: [] };
+  assert.deepEqual(Array.from(merge(reconcile(history, true), hub, opts)), hub);
+
+  for (const nativeFirst of [false, true]) {
+    const replay = (hubRows, nativeRows) => {
+      ctx.state = { messages: nativeFirst ? [] : hubRows };
+      const rows = reconcile(nativeRows, true);
+      return nativeFirst ? merge(rows, hubRows, opts) : merge(hubRows, rows, opts);
+    };
+    for (const [firstAt, nextAt] of [[2, 13], [2, 10], [6, 10]]) {
+      const hubPair = [prompt('one', 10, 'Continue'), final('one', 18)];
+      const skewed = [native(hubPair[0], firstAt), native(hubPair[1], firstAt + 3),
+        native(prompt('two', 0, 'Continue'), nextAt), native(final('two', 0), nextAt + 2)];
+      const ids = Array.from(replay(hubPair, skewed), (row) => row.messageId);
+      assert.ok(ids.includes(skewed[2].messageId) && ids.includes(skewed[3].messageId), 'an ambiguous echo cannot swallow a later turn');
+    }
+    for (const firstAt of [6, 10]) {
+      const hubPair = [prompt('one', 10, 'Continue'), final('one', 18)];
+      const ambiguous = [native(prompt('two', 0, 'Continue'), firstAt), native(final('two', 0), firstAt + 1),
+        native(hubPair[0], 11), native(hubPair[1], 15)];
+      const ids = Array.from(replay(hubPair, ambiguous), (row) => row.messageId);
+      assert.ok(ambiguous.every((row) => ids.includes(row.messageId)), 'neither plausible native turn may be hidden');
+    }
+    const repeated = [prompt('one', 10, 'Continue'), final('one', 15), prompt('two', 26, 'Continue'), final('two', 35)];
+    const echoes = repeated.map((row, index) => native(row, [11, 14, 27, 34][index]));
+    assert.deepEqual(Array.from(replay(repeated, echoes)), repeated, 'confirmed earlier matches do not block later turns');
+  }
 });
 
 test('real browser: issue-117 native history is idempotent and user actions stay clean', async () => {
@@ -495,6 +620,8 @@ test('real browser: direct chat replay stays before the live turn and groups too
           }
           stored = [prior, prompt, finish];
           await load();
+          await emit('session.history', { messages: [...replay, { role: 'assistant', messageId: 'native-final',
+            content: finish.content, createdAt: at(29) }] });
           assert.deepEqual(await rows(), ['prior', 'older-prompt', 'trace', 'hub-prompt', 'progress', 'final', 'trace']);
           assert.deepEqual(await trace.locator('summary').allTextContents(), ['执行轨迹（累计 7 次）', '执行轨迹（累计 23 次）']);
           assert.equal(await trace.last().locator('li').count(), 12);
