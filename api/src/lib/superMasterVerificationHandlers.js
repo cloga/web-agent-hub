@@ -156,7 +156,7 @@ function createSuperMasterVerificationHandlers({
       const activeWorkOrders = deferredRooms ? followupOrders : undefined;
       const { session: runnerSession } = prepareCheckpoint && (session.nativeContextNeedsCheckpoint || session.nativeContextSessionId)
         ? await compactSuperMaster(store, session, member, nodeMap, hostMap, {
-          automatic: true, messages: history.messages, activeWorkOrders,
+          automatic: true, background: true, messages: history.messages, activeWorkOrders,
         })
         : { session };
       if (prepareCheckpoint && runnerSession.nativeContextNeedsCheckpoint) return null;

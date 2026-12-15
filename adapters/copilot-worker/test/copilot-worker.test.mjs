@@ -296,6 +296,8 @@ test('runner native context resumes after restart and fences older queued envelo
   let outcome = 'ok';
   let metadataReads = 0;
   let journalReads = 0;
+  let compactionStartedAt;
+  let resumeSendCount;
   class Client {
     async start() {}
     async stop() {}
@@ -331,8 +333,25 @@ test('runner native context resumes after restart and fences older queued envelo
           eventLog: { read: async ({ max }) => {
             assert.equal(max, 1);
             if (outcome === 'transient' && journalReads++ === 0) throw new Error('RPC timed out');
-            if (outcome === 'closeout-converges' && journalReads++ === 4) {
-              emit({ type: 'session.compaction_complete', data: { compactionAttemptId: 'running', success: true } });
+            if (outcome === 'closeout-converges' && ++journalReads > 4 && Date.now() >= compactionStartedAt + 3000) {
+              return { cursorStatus: 'ok', events: [{
+                type: 'session.compaction_complete', data: { compactionAttemptId: 'running', success: true },
+              }] };
+            }
+            if (['anonymous-completion', 'anonymous-stale'].includes(outcome) && compactionStartedAt !== undefined) {
+              return { cursorStatus: 'ok', events: [{
+                type: 'session.compaction_complete',
+                timestamp: new Date(compactionStartedAt + (outcome === 'anonymous-stale' ? -1 : 1)).toISOString(),
+                data: { success: true },
+              }] };
+            }
+            if (outcome === 'resume-converges') {
+              const start = { type: 'session.compaction_start', timestamp: new Date(compactionStartedAt).toISOString(), data: {} };
+              return { cursorStatus: 'ok', events: Date.now() < compactionStartedAt + 100 ? [start]
+                : Date.now() < compactionStartedAt + 3000 ? [] : [{
+                  type: 'session.compaction_complete', timestamp: new Date(compactionStartedAt + 3000).toISOString(),
+                  data: { success: true },
+                }] };
             }
             return { cursorStatus: 'ok', events: outcome === 'late-failure'
               ? [{ type: 'session.compaction_complete', data: { success: false } }] : [] };
@@ -356,11 +375,18 @@ test('runner native context resumes after restart and fences older queued envelo
           return () => {};
         },
         async sendAndWait({ attachments }) {
+          if (outcome === 'resume-converges') assert.ok(Date.now() >= compactionStartedAt + 3000);
           sent++;
           assert.equal(attachments[0].displayName, 'evidence.txt');
           if (outcome === 'compaction-failed') this.emit({ type: 'session.compaction_complete', data: { success: false } });
+          if (['compaction-pending', 'closeout-converges', 'anonymous-completion', 'anonymous-stale'].includes(outcome)) {
+            compactionStartedAt = Date.now();
+          }
           if (['compaction-pending', 'closeout-converges'].includes(outcome)) {
             this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'running' } });
+          }
+          if (['anonymous-completion', 'anonymous-stale'].includes(outcome)) {
+            this.emit({ type: 'session.compaction_start', timestamp: new Date(compactionStartedAt).toISOString(), data: {} });
           }
           this.emit({ type: 'assistant.message', data: { messageId: 'm', content: 'Finished' } });
         },
@@ -390,14 +416,10 @@ test('runner native context resumes after restart and fences older queued envelo
   outcome = 'ok';
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   const resumed = { ...turn, nativeContextSessionId: 'native-existing' };
-  outcome = 'closeout-converges';
-  journalReads = 0;
-  assert.equal((await makeRunner().runTurn({ ...resumed, sessionId: outcome })).nativeContext, true);
-  for (outcome of ['unknown', 'ignored-config', 'compaction-failed', 'compaction-pending']) {
+  for (outcome of ['unknown', 'ignored-config', 'compaction-failed']) {
     assert.equal((await makeRunner().runTurn({ ...resumed, sessionId: outcome })).nativeContext, undefined);
+    await assert.rejects(makeRunner().runTurn({ ...turn, sessionId: outcome }), /needs a context checkpoint/);
   }
-  outcome = 'start-during-read';
-  await assert.rejects(makeRunner().runTurn({ ...resumed, sessionId: 'race' }), { failurePhase: 'native_context' });
   const replacement = makeRunner();
   outcome = 'late-failure';
   await assert.rejects(makeRunner().runTurn(turn), { failurePhase: 'native_context', zeroSideEffect: true });
@@ -417,7 +439,56 @@ test('runner native context resumes after restart and fences older queued envelo
     failurePhase: 'native_context', zeroSideEffect: true,
   });
   assert.equal(initialized, 1);
-  assert.equal(sent, 10);
+  assert.equal(sent, 8);
+
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  t.mock.method(performance, 'now', () => Date.now() - now);
+  const runWithClock = async (ms) => {
+    const result = makeRunner().runTurn({ ...resumed, sessionId: outcome });
+    result.catch(() => {});
+    await new Promise(setImmediate);
+    for (let elapsed = 0; elapsed < ms; elapsed += 100) {
+      t.mock.timers.tick(100);
+      await new Promise(setImmediate);
+    }
+    return result;
+  };
+  await t.test('closeout attests a journal completion after three seconds', async () => {
+    outcome = 'closeout-converges';
+    journalReads = 0;
+    assert.equal((await runWithClock(4000)).nativeContext, true);
+    outcome = 'ok';
+    assert.equal((await makeRunner().runTurn({ ...turn, sessionId: 'closeout-converges' })).nativeContext, true);
+  });
+  await t.test('journal completion reconciles an anonymous live start', async () => {
+    outcome = 'anonymous-completion';
+    compactionStartedAt = undefined;
+    assert.equal((await runWithClock(2000)).nativeContext, true);
+  });
+  await t.test('resume waits for an in-flight attempt before sending', async () => {
+    outcome = 'resume-converges';
+    compactionStartedAt = Date.now();
+    resumeSendCount = sent;
+    assert.equal((await runWithClock(4000)).nativeContext, true);
+    assert.equal(sent, resumeSendCount + 1);
+  });
+  await t.test('unresolved compaction still requires a checkpoint within the safety window', async () => {
+    for (outcome of ['compaction-pending', 'anonymous-stale']) {
+      compactionStartedAt = undefined;
+      assert.equal((await runWithClock(16_000)).nativeContext, undefined);
+      await assert.rejects(makeRunner().runTurn({ ...turn, sessionId: outcome }), /needs a context checkpoint/);
+    }
+    const before = sent;
+    outcome = 'start-during-read';
+    await assert.rejects(runWithClock(16_000), { failurePhase: 'native_context', zeroSideEffect: true });
+    assert.equal(sent, before);
+  });
+  outcome = 'compaction-failed';
+  const fresh = { ...turn, sessionId: 'fresh-failed-compaction' };
+  assert.equal((await makeRunner().runTurn(fresh)).nativeContext, undefined);
+  outcome = 'ok';
+  await assert.rejects(makeRunner().runTurn(fresh), /needs a context checkpoint/);
 });
 
 test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {
