@@ -5,6 +5,7 @@ const { compareHostCapacity } = require('./hostCapacity');
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
 const { redact } = require('./anomalyInbox');
 const { sameOrder } = require('./workOrderContinuation');
+const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const {
   LEAD_TRIAGE,
   TRIAGE_DEADLINE_MS,
@@ -424,7 +425,7 @@ async function tryDeterministicHostRestartRecovery({
     };
   } finally {
     if (!completed) {
-      await releaseLease().catch(() => {});
+      await withRoomSweepCleanup(() => releaseLease()).catch(() => {});
     }
   }
 }
