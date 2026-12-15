@@ -372,6 +372,7 @@ test('real loadMessages drops stale out-of-order responses for the same session'
     mergeMessages: (_prev, incoming) => incoming,
     mergeVisibleMessages: (incoming) => incoming,
     mergePagedMessages: (_existing, incoming) => incoming,
+    forgetProvisionalFinals() {},
     boundMessageWindow() {},
     rememberSuperMasterTransition() {},
     getGithubAuth: () => ({ restoreSession() {} }),

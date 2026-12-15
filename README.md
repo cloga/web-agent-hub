@@ -173,6 +173,10 @@ collaboration receipts remain separate from chat execution. Static turn duration
 appear only on messages with a confirmed turn outcome, not on intermediate
 replies, even after history is replayed.
 
+When a non-empty turn completes, its streamed answer stays visible while the
+composer returns to idle. The saved reply replaces it in the same conversation
+turn without a duplicate; Group Chat also matches the replying participant.
+
 On reconnect, unkeyed native history can follow a direct turn only within a
 visible, timestamped prompt window. Replayed messages stay above the current
 live row without assigning unattributed progress to that turn. Direct chat

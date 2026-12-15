@@ -190,13 +190,67 @@ function directHistoryFunctions() {
     normalizeUserTextForMatch: (s) => s,
     mergePendingSuperMasterRuns: (_paging, rows) => rows,
     cacheHiddenSuperMasterRuns: () => {},
+    getActiveSession: () => ctx.state.sessions[0],
+    getHostInfo: () => ({ displayName: 'Host', adapterType: 'copilot-cli' }),
+    isRoomSession: (session) => session.kind === 'room',
+    EXECUTION_TRACE_LIMIT: 80,
   });
   const functions = vm.runInContext(`${slice('function normalizeAssistantTextForMatch(', '// Detect overlap')}
     ${slice('function mergeAttachmentFields(', 'function mergeMessages(')}
+    ${slice('function isTurnTerminalMessage(', 'function pruneCompletedRoomStreams(')}
+    ${slice('const provisionalFinals', 'function handleHubEvent(')}
     ${slice('const confirmedNativeMessageIds', 'function mergePendingSuperMasterRuns(')}
-    ({ merge: mergePagedMessages, reconcile: reconcileNativeHistory, mergeVisible: mergeVisibleMessages })`, ctx);
+    ({ merge: mergePagedMessages, reconcile: reconcileNativeHistory, mergeVisible: mergeVisibleMessages,
+       stageCompletedReply, getProvisionalFinals, discardProvisionalFinal })`, ctx);
   return { ctx, ...functions };
 }
+
+test('provisional room replies reconcile by turn and participant, including while the reader is paged back', () => {
+  const { ctx, mergeVisible, reconcile, stageCompletedReply } = directHistoryFunctions();
+  const turnId = 'turn-a';
+  const participantId = 'worker-a';
+  ctx.state = {
+    messages: [], sessions: [{ kind: 'room' }], messagePaging: {},
+    roomStreams: new Map([[turnId, { sessionId: 'room', participantId, text: 'preview', replyToTurnId: 'root' }]]),
+  };
+  stageCompletedReply({ turnId, hostId: 'host', payload: { effectiveModel: 'model-a' } }, 'room', true, true, false);
+  const [preview] = ctx.state.messages;
+  assert.equal(preview.replyToTurnId, 'root');
+  assert.equal(preview.effectiveModel, 'model-a');
+  const other = { role: 'assistant', turnId, senderId: 'worker-b', messageId: 'other', content: 'preview' };
+  ctx.state.messages = mergeVisible([other]);
+  assert.equal(ctx.state.messages.length, 2);
+  ctx.state.messagePaging.viewingOlder = true;
+  const stored = { ...other, senderId: participantId, messageId: 'stored', content: 'authoritative' };
+  const resolved = mergeVisible(reconcile([stored], false));
+  assert.equal(resolved.length, 2);
+  const final = resolved.find((message) => message.messageId === 'stored');
+  assert.equal(final.content, 'authoritative');
+  assert.equal(final._provisionalFinal, undefined);
+  assert.equal(final._finalHandoffKey, preview._finalHandoffKey);
+  assert.equal(ctx.state.messagePaging.hasNewer, undefined);
+});
+
+test('background handoffs survive a switch without leaking stale, silent or failed replies into the next turn', () => {
+  const { ctx, merge, stageCompletedReply, getProvisionalFinals, discardProvisionalFinal } = directHistoryFunctions();
+  const streams = new Map([['background', { turnId: 'first', text: 'First answer' }]]);
+  ctx.state = { messages: [], sessions: [], sessionStreams: streams, messagePaging: {} };
+  const done = (turnId, silent = false) => stageCompletedReply({ turnId }, 'background', false, false, silent);
+  done('first');
+  streams.set('background', { turnId: 'second', text: 'Second answer' });
+  done('stale');
+  done('second', true);
+  assert.equal(ctx.state.messages.length, 0, 'background completion does not update the active timeline');
+  assert.deepEqual(Array.from(getProvisionalFinals('background'), (message) => message.turnId), ['first']);
+  done('second');
+  const cancelled = { role: 'system', turnId: 'first', status: 'cancelled', messageId: 'cancelled' };
+  ctx.state.messages = merge(getProvisionalFinals('background'), [cancelled], { directHistory: true });
+  assert.deepEqual(Array.from(ctx.state.messages, (message) => message.turnId).sort(), ['first', 'second']);
+  assert.equal(ctx.state.messages.some((message) => message.turnId === 'first' && message._provisionalFinal), false);
+  discardProvisionalFinal('background', { role: 'system', turnId: 'second', status: 'failed' }, true);
+  assert.equal(ctx.state.messages.some((message) => message._provisionalFinal), false);
+  assert.equal(getProvisionalFinals('background').some((message) => message.turnId === 'second'), false);
+});
 
 function coldDirectHistoryFixture() {
   const functions = directHistoryFunctions();
@@ -916,6 +970,86 @@ test('real browser: recovery resolves in place and reports evidence-based waits 
     await browser.close();
     await site.close();
   }
+});
+
+test('real browser: completed replies stay visible while persisted history is delayed', async (t) => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  for (const [mode, width] of [['direct', 360], ['super-master', 1280], ['room', 390]]) {
+    await t.test(mode, async () => {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      try {
+        const reply = 'Answer that must stay visible';
+        const turnId = `${mode}-turn`;
+        const root = mode === 'room' ? 'root-turn' : turnId;
+        const hostId = mode === 'direct' ? 'host-0' : 'host-1';
+        const participantId = mode === 'room' ? 'room-participant' : undefined;
+        const prompt = { role: 'user', turnId: root, messageId: 'prompt', content: 'Please answer', seq: 1 };
+        const saved = { role: 'assistant', turnId, messageId: 'stored-reply', content: reply, seq: 2,
+          ...(participantId ? { senderId: participantId, replyToTurnId: root } : {}) };
+        let requestStarted;
+        const requested = new Promise((resolve) => { requestStarted = resolve; });
+        const persisted = Promise.withResolvers();
+        await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
+        await page.route('**/api/sessions/chat/messages?limit=60', async (route) => {
+          requestStarted();
+          await Promise.all([persisted.promise, new Promise((resolve) => setTimeout(resolve, 550))]);
+          await route.fulfill({ json: { messages: [prompt, saved] } });
+        });
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(({ mode, reply, turnId, root, prompt, hostId, participantId }) => {
+          const { state, handleHubEvent, renderMessages } = window.uxFixture;
+          Object.assign(state.sessions[0], { kind: mode === 'room' ? 'room' : 'direct',
+            isSuperMaster: mode === 'super-master', hostId, participants: [participantId || hostId],
+            turnRoots: { [turnId]: root } });
+          state.selectedHostId = hostId;
+          state.messages = [prompt];
+          const event = (type, payload) => handleHubEvent({
+            type, sessionId: 'chat', turnId, hostId, ts: new Date().toISOString(), payload: { participantId, ...payload },
+          });
+          event('turn.delta', { delta: reply });
+          event('turn.tool', { label: 'Reading evidence', traceRevision: 1, totalCount: 1,
+            step: { ordinal: 1, revision: 1, label: 'Reading evidence' } });
+          renderMessages();
+          document.querySelector('.activity-trace').open = true;
+          const check = () => [...document.querySelectorAll('.msg-row.assistant .msg-bubble')].filter((bubble) =>
+            bubble.textContent.trim() === reply && bubble.checkVisibility()).length === 1;
+          window.replyHandoffGaps = [];
+          const observe = (phase) => { if (!check()) window.replyHandoffGaps.push(phase); };
+          const observer = new MutationObserver(() => observe('DOM update'));
+          observer.observe(document.getElementById('messages'), { childList: true, subtree: true, characterData: true });
+          observe('streaming');
+          event('turn.done', { length: reply.length, traceRevision: 1, totalCount: 1 });
+          observe('turn.done');
+          window.stopReplyHandoffObservation = () => observer.disconnect();
+        }, { mode, reply, turnId, root, prompt, hostId, participantId });
+        await requested;
+        assert.deepEqual(await page.evaluate(() => window.replyHandoffGaps), [], 'reply is present before history returns');
+        assert.equal(await page.locator('[data-live-single-stream], [data-live-room-stream-turn-id]').count(), 0);
+        assert.ok(await page.locator('#stop-btn').isHidden(), 'stop control clears before history returns');
+        persisted.resolve();
+        await page.locator('[data-message-id="stored-reply"]').waitFor({ state: 'visible' });
+        assert.equal(await page.locator('.msg-row.assistant .msg-bubble').getByText(reply, { exact: true }).count(), 1);
+        assert.equal(await page.locator(`[data-message-id="stored-reply"]`).evaluate((row) =>
+          row.previousElementSibling?.dataset.messageId), 'prompt');
+        const trace = page.locator(`[data-completed-trace-turn-id="${turnId}"] details`);
+        assert.ok(await trace.evaluate((details) => details.open), 'execution trace stays expanded');
+        assert.match(await trace.innerText(), /Reading evidence/);
+        assert.deepEqual(await page.evaluate(() => {
+          window.stopReplyHandoffObservation();
+          return window.replyHandoffGaps;
+        }), [], 'reply is visible exactly once throughout the handoff');
+      } finally {
+        await page.close();
+      }
+    });
+  }
+  assert.deepEqual(site.unexpected, []);
 });
 
 test('real browser: live activity announces its source without moving or clipping the row', async () => {

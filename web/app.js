@@ -9116,7 +9116,7 @@
     if (!trace && (fragments?.length || tools.length > (stream.traceRevision === undefined ? 1 : 0) || hint && !stream.queued)) {
       trace = createExecutionTrace({ ...displayedTrace, tools });
       (progressFeed || promptRef || status).after(trace);
-      restoreMessageDetails(row, row.dataset.renderKey);
+      restoreMessageDetails(row, `${state.activeSessionId}:trace:${stream.turnId || 'active'}`);
     }
     if (trace) {
       const title = executionTraceTitle({ ...displayedTrace, tools });
@@ -11684,7 +11684,7 @@
           : row.dataset.githubAuthKey
             ? `github:${row.dataset.githubAuthKey}`
           : m
-            ? `message:${m.messageId || m.id || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
+            ? `message:${m._finalHandoffKey || m.messageId || m.id || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
             : `status:${output.children.length}`;
       row.dataset.renderKey ||= `${state.activeSessionId}:${identity}`;
       row._renderSignature = row._collabRuns || m ? computeMessagesRenderSignature(row._collabRuns || [m]) : '';
@@ -12441,7 +12441,7 @@
         const pendingRuns = mergePagedMessages(state.messagePaging.pendingRuns || [],
           state.messages.filter((message) => message.superMasterRun?.runId));
         state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false, pendingRuns };
-        state.messages = [];
+        state.messages = getProvisionalFinals(state.activeSessionId);
         state.autoScrollPinned = true;
         loadMessages(state.activeSessionId).catch((error) => showTurnRailPreview('加载失败', formatSyncNetworkError(error, '加载消息失败，请重试'), 5000, { tone: 'error' }));
       });
@@ -14101,8 +14101,24 @@
       .trim();
   }
 
+  function matchesProvisionalFinal(preview, message) {
+    if (!preview?._provisionalFinal || !message || message._nativeHistory || message._optimistic
+      || preview.turnId !== message.turnId) return false;
+    if (message.superMasterRun || message.dispatchMeta || (preview.sessionId && message.sessionId
+      && preview.sessionId !== message.sessionId)) return false;
+    const sender = message.participantId || message.senderId;
+    if (message.role === 'system') {
+      return ['failed', 'cancelled'].includes(message.status)
+        && (!preview.participantId || !sender || preview.participantId === sender);
+    }
+    return message.role === 'assistant' && (!preview.participantId || preview.participantId === sender);
+  }
+
   function isSameMessage(a, b) {
     if (!a || !b) return false;
+    if (a._provisionalFinal || b._provisionalFinal) {
+      return a.role === b.role && (matchesProvisionalFinal(a, b) || matchesProvisionalFinal(b, a));
+    }
     if (a.superMasterRun || b.superMasterRun) {
       if (a.sessionId && b.sessionId && a.sessionId !== b.sessionId) return false;
       return Boolean(a.superMasterRun?.runId && a.superMasterRun.runId === b.superMasterRun?.runId);
@@ -14833,6 +14849,71 @@
     }
   }
 
+  // Keep the handoff available across session switches, including turns completed in the background.
+  const provisionalFinals = new Map();
+
+  function getProvisionalFinals(sessionId) {
+    return [...provisionalFinals.values()].filter((message) => message.sessionId === sessionId);
+  }
+
+  function forgetProvisionalFinals(sessionId, messages) {
+    for (const [key, preview] of provisionalFinals) {
+      if (preview.sessionId === sessionId && messages.some((message) =>
+        !message._provisionalFinal && isTurnTerminalMessage(message) && matchesProvisionalFinal(preview, message))) {
+        provisionalFinals.delete(key);
+      }
+    }
+  }
+
+  function discardProvisionalFinal(sessionId, outcome, isActive) {
+    forgetProvisionalFinals(sessionId, [outcome]);
+    if (isActive) state.messages = state.messages.filter((preview) => !matchesProvisionalFinal(preview, outcome));
+  }
+
+  function stageCompletedReply(env, sessionId, room, isActive, hasSilentEmptyReply) {
+    const { turnId, payload = {} } = env;
+    const stream = room ? state.roomStreams.get(turnId) : state.sessionStreams.get(sessionId);
+    const participantId = room ? (payload?.participantId || stream?.participantId || env.hostId) : undefined;
+    if (hasSilentEmptyReply) {
+      discardProvisionalFinal(sessionId, { turnId, participantId, role: 'system', status: 'cancelled' }, isActive);
+      return;
+    }
+    if (!sessionId || !turnId || !stream || stream.unsynced || (room
+      ? stream.sessionId !== sessionId || (stream.participantId && participantId !== stream.participantId)
+      : stream.turnId !== turnId)) return;
+    const content = stream.text || '';
+    const attachments = Array.isArray(payload?.attachments) ? payload.attachments : (stream.attachments || []);
+    if (!content.trim() && !attachments.length) return;
+    const hostId = stream.hostId || env.hostId || state.sessions.find((session) => session.sessionId === sessionId)?.hostId;
+    const host = getHostInfo(hostId);
+    const key = JSON.stringify([sessionId, turnId, participantId]);
+    const message = {
+      sessionId, turnId, role: 'assistant', content, attachments,
+      createdAt: env.ts || new Date().toISOString(),
+      senderHostId: hostId,
+      senderId: participantId || hostId,
+      senderName: stream.displayName || host?.displayName,
+      senderAdapterType: stream.adapterType || host?.adapterType,
+      participantId,
+      effectiveModel: payload?.effectiveModel || stream.effectiveModel,
+      modelConfirmed: payload?.modelConfirmed,
+      externalSessionId: payload?.externalSessionId,
+      durationMs: payload?.durationMs,
+      replyToTurnId: payload?.replyToTurnId || stream.replyToTurnId || (room ? turnId : undefined),
+      steeredTurnIds: payload?.steeredTurnIds || stream.steeredTurnIds,
+      _provisionalFinal: true,
+      _finalHandoffKey: `final:${key}`,
+    };
+    if (provisionalFinals.has(key) || (isActive && state.messages.some((row) =>
+      isTurnTerminalMessage(row) && matchesProvisionalFinal(message, row)))) return;
+    provisionalFinals.set(key, message);
+    if (provisionalFinals.size > EXECUTION_TRACE_LIMIT) provisionalFinals.delete(provisionalFinals.keys().next().value);
+    if (isActive) {
+      if (state.messagePaging.viewingOlder) state.messagePaging.hasNewer = true;
+      else state.messages.push(message);
+    }
+  }
+
   function handleHubEvent(env) {
     if (!env || typeof env !== 'object') return;
     if (env.type === 'game.changed') {
@@ -14937,6 +15018,17 @@
     }
     const terminalTrace = env.type === 'turn.done' && Number.isSafeInteger(env.payload?.traceRevision)
       ? env.payload : null;
+    const hasSilentEmptyReply = env.type === 'turn.done' && Boolean(
+      env.payload
+      && env.payload.length === 0
+      && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
+    );
+    if (env.type === 'turn.done') {
+      stageCompletedReply(env, targetSid, isRoomSession(roomSession), isActive, hasSilentEmptyReply);
+    } else if (env.type === 'turn.error') {
+      discardProvisionalFinal(targetSid, { turnId: env.turnId, participantId: env.payload?.participantId,
+        role: 'system', status: 'failed' }, isActive);
+    }
     if (!isActive) {
       // Keep background session streaming, unread, and attention states alive so the sidebar reflects them immediately.
       let sidebarDirty = false;
@@ -14980,15 +15072,17 @@
       } else if (env.type === 'session.message') {
         const msg = env.payload && env.payload.message;
         if (msg && msg.role !== 'user' && targetSid) {
+          if (isTurnTerminalMessage(msg)) {
+            forgetProvisionalFinals(targetSid, [msg]);
+            if (isRoomSession(roomSession)) pruneCompletedRoomStreams(targetSid, [msg]);
+            else clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: msg.turnId });
+          }
           markSessionUnread(targetSid);
           sidebarDirty = true;
         }
+      } else if (env.type === 'session.history') {
+        forgetProvisionalFinals(targetSid, Array.isArray(env.payload?.messages) ? env.payload.messages : []);
       } else if (env.type === 'turn.done') {
-        const hasSilentEmptyReply = Boolean(
-          env.payload
-          && env.payload.length === 0
-          && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
-        );
         if (isRoomSession(roomSession)) {
           retireTraceTurn(targetSid, env.turnId);
           if (!hasSilentEmptyReply) {
@@ -15046,6 +15140,7 @@
       setSessionLoading(false);
       setSessionSyncing(false);
       if (synced.length > 0) {
+        forgetProvisionalFinals(targetSid, synced);
         state.messages = mergeVisibleMessages(synced, { directHistory });
       }
       if (previous !== computeMessagesRenderSignature(state.messages) || hadNewer !== state.messagePaging.hasNewer || wasLoading || wasSyncing) renderMessages();
@@ -15079,8 +15174,11 @@
         const previous = computeMessagesRenderSignature(state.messages);
         const hadNewer = state.messagePaging.hasNewer;
         const hadStream = state.sessionStreams.has(targetSid);
-        if (directHistory && (msg.role === 'user' || msg.role === 'assistant')) {
-          state.messages = mergeVisibleMessages([native ? { ...msg, _nativeHistory: true } : msg], { directHistory: true });
+        const completesPreview = isTurnTerminalMessage(msg)
+          && [...state.messages, ...getProvisionalFinals(targetSid)].some((row) => matchesProvisionalFinal(row, msg));
+        if (completesPreview || (directHistory && (msg.role === 'user' || msg.role === 'assistant'))) {
+          if (completesPreview) forgetProvisionalFinals(targetSid, [msg]);
+          state.messages = mergeVisibleMessages([native ? { ...msg, _nativeHistory: true } : msg], { directHistory });
         } else {
           const dupIdx = state.messages.findIndex(
             (m, idx) => m.superMasterRun || msg.superMasterRun ? isSameMessage(m, msg)
@@ -15368,11 +15466,6 @@
       scheduleLiveStreamRender({ isRoom: activeIsRoom, turnId: env.turnId });
     } else if (env.type === 'turn.done') {
       setSessionSyncing(false);
-      const hasSilentEmptyReply = Boolean(
-        env.payload
-        && env.payload.length === 0
-        && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
-      );
       if (activeIsRoom) {
         retireTraceTurn(targetSid, env.turnId);
         if (!hasSilentEmptyReply) {
@@ -15589,7 +15682,7 @@
       state.loadMessagesSeq += 1;
       hideMentionPopover();
       clearPendingReplyTo();
-      state.messages = [];
+      state.messages = getProvisionalFinals(sessionId);
       state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
       state.deferredRenderMessages = false;
       if (state.liveStreamRenderTimer) {
@@ -15842,22 +15935,26 @@
   }
 
   function mergePagedMessages(existing, incoming, { directHistory = false } = {}) {
-    const merged = existing.slice();
-    const userMatches = directHistory ? matchDirectUserMessages(existing, incoming) : null;
+    const terminalFailures = incoming.filter((message) => message.role === 'system'
+      && ['failed', 'cancelled'].includes(message.status));
+    const merged = existing.filter((row) => !row._provisionalFinal
+      || !terminalFailures.some((message) => matchesProvisionalFinal(row, message)));
+    const userMatches = directHistory ? matchDirectUserMessages(merged, incoming) : null;
     const userTimes = directHistory ? [...existing, ...incoming]
       .filter((message) => message.role === 'user').map(getMessageTimestampMs) : [];
     for (const [i, message] of incoming.entries()) {
       const directUser = directHistory && message.role === 'user';
       const directAssistant = directHistory && message.role === 'assistant' && !message.superMasterRun;
-      let index;
-      if (directUser) {
+      let index = message.role === 'assistant' && !message._nativeHistory
+        ? merged.findIndex((previous) => previous._provisionalFinal && matchesProvisionalFinal(previous, message)) : -1;
+      if (index < 0 && directUser) {
         index = userMatches.get(i) ?? merged.findIndex((previous) => previous.role === 'user' && sameDirectUserId(previous, message));
-      } else if (directAssistant) {
+      } else if (index < 0 && directAssistant) {
         index = merged.findIndex((previous) => previous.role === 'assistant' && !previous.superMasterRun
           && (previous.messageId && message.messageId ? previous.messageId === message.messageId
             : !previous._nativeHistory && !message._nativeHistory && previous.turnId && previous.turnId === message.turnId));
         if (index < 0) index = matchDirectAssistantMessage(merged, message, userTimes);
-      } else {
+      } else if (index < 0) {
         index = merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
           ? isSameMessage(previous, message)
           : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent
@@ -15867,13 +15964,16 @@
       const previous = merged[index];
       if (index < 0) merged.push(message);
       else if (message.superMasterRun) merged[index] = mergeSuperMasterRunMessage(merged[index], message);
+      else if (previous._provisionalFinal && !message._nativeHistory) merged[index] = message;
       else if ((directUser || directAssistant) && Boolean(message._nativeHistory) !== Boolean(previous._nativeHistory)) {
         const hub = message._nativeHistory ? previous : message;
         const native = message._nativeHistory ? message : previous;
-        merged[index] = mergeAttachmentFields(hub, native);
+        // A native echo can be bound now, but cannot give the handoff a Hub message ID.
+        merged[index] = mergeAttachmentFields(hub, hub._provisionalFinal ? { ...native, messageId: undefined } : native);
       } else {
         merged[index] = mergeAttachmentFields(message, previous);
       }
+      if (previous?._finalHandoffKey) merged[index] = { ...merged[index], _finalHandoffKey: previous._finalHandoffKey };
       if (previous && (directUser || directAssistant) && !merged[index]._nativeHistory) {
         const ids = new Set(confirmedNativeMessageIds.get(previous));
         for (const id of confirmedNativeMessageIds.get(message) || []) ids.add(id);
@@ -15893,6 +15993,7 @@
     const available = state.messages.slice().reverse();
     const reconciled = incoming.slice().reverse().map((message) => {
       if (message.superMasterRun) return message;
+      if (available.some((row) => row._provisionalFinal && matchesProvisionalFinal(row, message))) return message;
       if (directHistory && message.role === 'user') return { ...message, _nativeHistory: true };
       let index = message.messageId ? available.findIndex((previous) => previous.messageId === message.messageId) : -1;
       if (index >= 0) {
@@ -15933,6 +16034,7 @@
     const ids = new Set(state.messages.map((message) => message.messageId).filter(Boolean));
     const runIds = new Set(state.messages.map((message) => message.superMasterRun?.runId).filter(Boolean));
     const visible = (message) => ids.has(message.messageId) || runIds.has(message.superMasterRun?.runId)
+      || state.messages.some((row) => row._provisionalFinal && matchesProvisionalFinal(row, message))
       || (directHistory && message._nativeHistory && state.messages.some((row) =>
         row.role === message.role && confirmedNativeMessageIds.get(row)?.has(message.messageId)));
     const offscreen = incoming.filter((message) => !visible(message));
@@ -15988,6 +16090,7 @@
       const previousHeight = els.messages.scrollHeight;
       const incoming = data.messages || [];
       const active = getActiveSession();
+      forgetProvisionalFinals(sessionId, incoming);
       state.messages = mergePagedMessages(state.messages,
         mergePendingSuperMasterRuns(paging, incoming, incoming[0], state.messages[0] || incoming.at(-1), !data.hasMore),
         { directHistory: !isRoomSession(active) && !active?.isSuperMaster });
@@ -16057,7 +16160,7 @@
     }
     let incoming = Array.isArray(data.messages) ? data.messages : [];
     const persisted = state.messages.filter((message) =>
-      message.messageId && !message._nativeHistory && !message._optimistic && !message._localSent);
+      message.messageId && !message._nativeHistory && !message._optimistic && !message._localSent && !message._provisionalFinal);
     const known = new Set(persisted.map((message) => message.messageId));
     const oldestIncoming = incoming[0];
     const olderKnown = oldestIncoming && persisted.filter((message) => message.seq > 0 && oldestIncoming.seq > 0
@@ -16080,7 +16183,7 @@
         // A long disconnection opens a contiguous latest window; older rows remain pageable.
         paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [],
           state.messages.filter((message) => message.superMasterRun?.runId));
-        state.messages = state.messages.filter((message) => message._optimistic || message._localSent);
+        state.messages = state.messages.filter((message) => message._optimistic || message._localSent || message._provisionalFinal);
         paging.hasMore = Boolean(page.hasMore);
         paging.nextBeforeCursor = page.nextBeforeCursor;
       }
@@ -16090,6 +16193,7 @@
       paging.nextBeforeCursor = data.nextBeforeCursor;
     }
     const active = data.session || state.sessions.find((session) => session.sessionId === sessionId);
+    forgetProvisionalFinals(sessionId, incoming);
     state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster });
     boundMessageWindow();
     if (data.session) {
@@ -17016,6 +17120,7 @@
     composerReasoningOverrides.clear();
     state.activeSessionId = null;
     state.messages = [];
+    provisionalFinals.clear();
     if (els.promptInput) {
       els.promptInput.value = '';
       autoResizePrompt();
