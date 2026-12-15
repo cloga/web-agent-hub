@@ -42,7 +42,8 @@ try {
     $web = (New-Item -ItemType Directory -Path (Join-Path $staging.FullName 'web')).FullName
     Get-ChildItem web -Force | Where-Object Name -ne 'releases' | Copy-Item -Destination $web -Recurse
     $config = Join-Path $web 'staticwebapp.config.json'
-    Invoke-Step { node scripts/configure-swa-deployment.mjs --out $config }
+    $html = Join-Path $web 'index.html'
+    Invoke-Step { node scripts/configure-swa-deployment.mjs --out $config --html-out $html }
     Invoke-Step { npm --prefix api ci --omit=dev --no-audit --no-fund }
     $copilotOut = Join-Path $web 'releases/copilot-worker'
     Invoke-Step { node adapters/copilot-worker/scripts/build-release.mjs --out $copilotOut }

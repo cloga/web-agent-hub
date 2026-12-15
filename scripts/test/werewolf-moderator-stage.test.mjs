@@ -116,13 +116,13 @@ test('stage uses actual phase labels, highlights only moderator audio, and idle/
   assert.equal(intervals, 0);
 });
 
-test('moderator assets enforce CSP, bounded layout, reduced motion and versioned loading', () => {
+test('moderator assets enforce CSP, bounded layout, reduced motion and clean URLs', () => {
   const html = fs.readFileSync(new URL('index.html', web), 'utf8');
   const css = fs.readFileSync(new URL('styles.css', web), 'utf8');
   for (const file of ['werewolf-stage.js', 'werewolf-audio.js']) {
     const source = fs.readFileSync(new URL(file, web), 'utf8');
     assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|setAttribute\(['"](?:style|on\w+)['"]/);
-    assert.match(html, new RegExp(`<script src="/${file.replace('.', '\\.')}\\?v=[^"]+" defer>`));
+    assert.match(html, new RegExp(`<script src="/${file.replace('.', '\\.')}" defer>`));
     assert.ok(source.split('\n').length < 600);
   }
   assert.match(css, /\.ww-stage\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/);

@@ -21,11 +21,11 @@ const all = (root) => [root, ...root.children.flatMap(all)];
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
 const controls = () => fs.readFileSync(new URL('../../web/game-audio-controls.js', import.meta.url), 'utf8');
 
-test('shared stop assets retain CSP-safe versioned loading and idle, hover and keyboard-focus affordances', () => {
+test('shared stop assets retain CSP-safe loading and idle, hover and keyboard-focus affordances', () => {
   const html = fs.readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
   const css = fs.readFileSync(new URL('../../web/styles.css', import.meta.url), 'utf8');
   assert.doesNotMatch(controls(), /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|setAttribute\(['"](?:style|on\w+)['"]/);
-  assert.match(html, /<script src="\/game-audio-controls\.js\?v=[^"]+" defer>/);
+  assert.match(html, /<script src="\/game-audio-controls\.js" defer>/);
   assert.ok(html.indexOf('/game-audio-controls.js?') < html.indexOf('/werewolf-stage.js?'));
   assert.match(css, /\.game-audio-stop\s*\{[^}]*min-height:\s*36px;[^}]*border:\s*1px solid var\(--text-muted\);[^}]*background:\s*var\(--surface-muted\);/);
   assert.match(css, /\.game-audio-stop\.is-active\s*\{[^}]*border-color:\s*var\(--danger\);/);
