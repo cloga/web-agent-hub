@@ -295,6 +295,7 @@ test('Stage-1 precheck for hub_unified_premerge enforces exact-SHA PR CI fail-cl
       prUrl: 'https://github.com/cloga/web-agent-hub/pull/145',
       headSha: SHA_A,
       riskTier: 'L2',
+      requiredChecks: ['API + Adapter Unit Tests'],
       checkRuns: [
         { name: 'API + Adapter Unit Tests', status: 'completed', conclusion: '', headSha: SHA_A },
       ],
@@ -314,6 +315,7 @@ test('Stage-1 precheck for hub_unified_premerge enforces exact-SHA PR CI fail-cl
       prUrl: 'https://github.com/cloga/web-agent-hub/pull/145',
       headSha: SHA_A,
       riskTier: 'L2',
+      requiredChecks: ['API + Adapter Unit Tests'],
       checkRuns: [
         { name: 'API + Adapter Unit Tests', status: 'completed', conclusion: 'success', headSha: SHA_B },
       ],
@@ -333,6 +335,7 @@ test('Stage-1 precheck for hub_unified_premerge enforces exact-SHA PR CI fail-cl
       prUrl: 'https://github.com/cloga/web-agent-hub/pull/145',
       headSha: SHA_A,
       riskTier: 'L2',
+      requiredChecks: ['API + Adapter Unit Tests'],
       checkRuns: [],
     },
   });
@@ -348,6 +351,7 @@ test('Stage-1 precheck for hub_unified_premerge enforces exact-SHA PR CI fail-cl
       prUrl: 'https://github.com/evil/other-repo/pull/145',
       headSha: SHA_A,
       riskTier: 'L2',
+      requiredChecks: ['API'],
       checkRuns: [{ name: 'API', status: 'completed', conclusion: 'success', headSha: SHA_A }],
     },
   });
@@ -359,6 +363,7 @@ test('Stage-1 precheck for hub_unified_premerge enforces exact-SHA PR CI fail-cl
 test('Stage-1 considers only required checks bound to the delivered SHA', () => {
   const order = makeUnifiedOrder();
   const evidence = order.deliveryEvidence;
+  evidence.ciStatus = 'queued';
   evidence.checkRuns.push(
     { name: 'Optional', status: 'queued', headSha: SHA_A },
     { name: 'Optional failure', status: 'completed', conclusion: 'failure', headSha: SHA_A },
@@ -373,6 +378,21 @@ test('Stage-1 considers only required checks bound to the delivered SHA', () => 
   assert.equal(missingSha.inFlight, false);
   assert.equal(missingSha.passed, false);
   assert.match(missingSha.blockers.join('\n'), /has not passed for headSha/);
+});
+
+test('Stage-1 requires nonempty named required checks instead of any passing check', () => {
+  const order = makeUnifiedOrder();
+  order.deliveryEvidence.checkRuns = [
+    { name: 'Optional', status: 'completed', conclusion: 'success', headSha: SHA_A },
+    { name: 'API + Adapter Unit Tests', status: 'completed', conclusion: 'success', headSha: SHA_B },
+  ];
+  for (const requiredChecks of [undefined, [], [' ', 42]]) {
+    order.deliveryEvidence.requiredChecks = requiredChecks;
+    const result = verifier.runStage1DeterministicPrecheck(order);
+    assert.equal(result.passed, false);
+    assert.equal(result.inFlight, false);
+    assert.match(result.blockers.join('\n'), /required CI check names/);
+  }
 });
 
 test('P0/P1/P2 findings grading blocks on P0/P1 and allows advisory-only P2', () => {

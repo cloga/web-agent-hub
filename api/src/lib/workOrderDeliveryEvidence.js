@@ -1,6 +1,9 @@
 'use strict';
 
 const PR_URL = /^https:\/\/github\.com\/([a-z\d][a-z\d-]*\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
+const WORK_ORDER_BLOCKED_RE = /\[WORK_ORDER_BLOCKED\]/i;
+const MAX_JSON_FENCES = 16;
+const MAX_JSON_FENCE_CHARS = 64 * 1024;
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value) => typeof value === 'string' ? value.trim() : '';
 const normalized = (value) => text(value).toLowerCase();
@@ -9,32 +12,62 @@ const sha = (value) => typeof value === 'string' && value.length === 40 && /^[a-
 const hasValue = (value) => value != null && value !== '';
 const isPrReady = (value) => isObject(value) && (value.state === 'pr_ready' || value.status === 'pr_ready');
 
-function* fencedEvidence(source) {
-  let fence = null;
-  let json = null;
-  for (const line of source.split(/\r?\n/)) {
-    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (!fence) {
-      if (match) {
-        fence = match[1];
-        json = normalized(match[2]) === 'json' ? [] : null;
+function parseFencedJson(body) {
+  let quoted = false;
+  // Unicode line breaks are fence separators, but literal characters in JSON strings must survive.
+  const json = body.replace(/\\[\s\S]|"|[\u2028\u2029]/g, (token) => {
+    if (token === '"') quoted = !quoted;
+    return !quoted && (token === '\u2028' || token === '\u2029') ? '\n' : token;
+  });
+  try {
+    return JSON.parse(json);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return null;
+  }
+}
+
+function fencedEvidence(sources) {
+  const evidence = [];
+  let jsonFences = 0;
+  for (const source of sources) {
+    let start = 0;
+    let delimiter = '';
+    let fenceLength = 0;
+    let jsonStart = -1;
+    for (const ending of source.matchAll(/\r\n|[\r\n\u2028\u2029]|$/g)) {
+      const lineStart = start;
+      const lineEnd = ending.index;
+      start = lineEnd + ending[0].length;
+      let cursor = lineStart;
+      while (cursor < lineEnd && cursor < lineStart + 3 && source[cursor] === ' ') cursor++;
+      const marker = source[cursor];
+      const markerStart = cursor;
+      if (marker === '`' || marker === '~') {
+        while (cursor < lineEnd && source[cursor] === marker) cursor++;
       }
-    } else if (match && match[1][0] === fence[0] && match[1].length >= fence.length && !text(match[2])) {
-      if (json) {
-        let parsed;
-        try {
-          parsed = JSON.parse(json.join('\n'));
-        } catch (error) {
-          if (!(error instanceof SyntaxError)) throw error;
+      const length = cursor - markerStart;
+      if (!delimiter && length >= 3) {
+        delimiter = marker;
+        fenceLength = length;
+        const info = source.slice(cursor, lineEnd).trim();
+        if (info.length === 4 && info.toLowerCase() === 'json') {
+          if (++jsonFences > MAX_JSON_FENCES) return null;
+          jsonStart = start;
         }
-        if (isPrReady(parsed)) yield parsed;
+      } else if (delimiter && marker === delimiter && length >= fenceLength && !source.slice(cursor, lineEnd).trim()) {
+        if (jsonStart >= 0) {
+          const parsed = parseFencedJson(source.slice(jsonStart, lineStart));
+          if (isPrReady(parsed)) evidence.push(parsed);
+        }
+        delimiter = '';
+        jsonStart = -1;
+      } else if (jsonStart >= 0 && start - jsonStart > MAX_JSON_FENCE_CHARS) {
+        return null;
       }
-      fence = null;
-      json = null;
-    } else if (json) {
-      json.push(line);
     }
   }
+  return evidence;
 }
 
 function normalizeEvidence(value, boundRepo) {
@@ -64,17 +97,6 @@ function normalizeEvidence(value, boundRepo) {
   };
 }
 
-function requiredConclusions(evidence, required) {
-  const conclusions = new Map();
-  for (const check of evidence.checkRuns) {
-    const key = check.name.toLowerCase();
-    if (check.headSha !== evidence.headSha || !required.has(key) || check.status !== 'completed') continue;
-    if (!conclusions.has(key)) conclusions.set(key, new Set());
-    conclusions.get(key).add(check.conclusion);
-  }
-  return conclusions;
-}
-
 function extractWorkOrderDeliveryEvidence(receipt, order) {
   const phases = [receipt.deliveryState, receipt.executionState?.phase];
   // The shared bridge sends has_result on successful work-order turns without a status field.
@@ -83,29 +105,33 @@ function extractWorkOrderDeliveryEvidence(receipt, order) {
     || hasValue(receipt.error) || hasValue(receipt.executionError)
     || phases.some((phase) => hasValue(phase) && phase !== 'has_result')) return null;
   const sources = [receipt.result, receipt.content].filter((source) => typeof source === 'string');
-  if (sources.some((source) => source.includes('[WORK_ORDER_BLOCKED]'))) return null;
+  if (sources.some((source) => WORK_ORDER_BLOCKED_RE.test(source))) return null;
+  const fenced = fencedEvidence(sources);
+  if (!fenced) return null;
   const boundRepo = normalized(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo);
   const candidates = [
     ...(receipt.deliveryEvidence == null ? [] : [receipt.deliveryEvidence]),
-    ...sources.flatMap((source) => [...fencedEvidence(source)]),
+    ...fenced,
   ].map((value) => normalizeEvidence(value, boundRepo));
   const [first] = candidates;
   if (!first || candidates.some((next) => !next || next.repo !== first.repo
     || next.prNumber !== first.prNumber || next.headSha !== first.headSha)) return null;
 
   const required = new Map(candidates.flatMap((candidate) => candidate.requiredChecks.map((name) => [name.toLowerCase(), name])));
-  const seen = new Map();
+  const checkRuns = new Map();
   for (const candidate of candidates) {
-    for (const [name, conclusions] of requiredConclusions(candidate, required)) {
-      const prior = seen.get(name);
-      if (prior && (prior.size !== conclusions.size || [...prior].some((conclusion) => !conclusions.has(conclusion)))) return null;
-      seen.set(name, conclusions);
+    for (const check of candidate.checkRuns) {
+      const name = check.name.toLowerCase();
+      if (check.headSha !== first.headSha || !required.has(name)) continue;
+      const prior = checkRuns.get(name);
+      if (prior?.status === 'completed' && check.status === 'completed' && prior.conclusion !== check.conclusion) return null;
+      if (!prior || (prior.status !== 'completed' && check.status === 'completed')) checkRuns.set(name, check);
     }
   }
   return {
-    ...first, requiredChecks: [...required.values()],
+    ...first, requiredChecks: [...required.values()], checkRuns: [...checkRuns.values()],
     ...(candidates.some((candidate) => candidate.requiresHumanApproval) ? { requiresHumanApproval: true } : {}),
   };
 }
 
-module.exports = { extractWorkOrderDeliveryEvidence };
+module.exports = { extractWorkOrderDeliveryEvidence, WORK_ORDER_BLOCKED_RE };

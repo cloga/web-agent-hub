@@ -238,6 +238,71 @@ test('explicit evidence and fenced evidence must agree on PR identity and exact-
   }
 });
 
+test('complementary exact-head required checks merge and pass Stage-1 after both stores read them back', async () => {
+  const evidence = prReady();
+  const api = evidence.checkRuns[0];
+  const web = { ...api, name: 'Web' };
+  const deliveryEvidence = {
+    ...evidence, requiredChecks: ['API', 'Web'],
+    checkRuns: [
+      api,
+      { ...web, status: 'queued', conclusion: '' },
+      { ...web, headSha: 'b'.repeat(40) },
+    ],
+  };
+  const content = `\`\`\`json\n${JSON.stringify({
+    ...evidence, requiredChecks: ['API', 'Web'],
+    checkRuns: [{ ...api, name: 'api' }, web, { ...web, name: 'Optional' }],
+  })}\n\`\`\``;
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const complete = await startEvidenceOrder(store);
+    const order = await complete('original', { deliveryEvidence, content, result: content });
+    assert.deepEqual(order.deliveryEvidence?.checkRuns, [api, web]);
+    const precheck = runStage1DeterministicPrecheck(order);
+    assert.equal(precheck.passed, true, precheck.blockers.join('\n'));
+  }
+});
+
+test('fenced delivery evidence recognizes all supported line endings', async () => {
+  const evidence = prReady();
+  evidence.requiredChecks[0] = 'API\u2028Smoke';
+  evidence.checkRuns[0].name = evidence.requiredChecks[0];
+  for (const separator of ['\n', '\r\n', '\r', '\u2028', '\u2029']) {
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const content = [
+      'Implementation notes', '   ~~~~JSON ', ...JSON.stringify(evidence, null, 2).split('\n'), '   ~~~~~ ',
+    ].join(separator);
+    const order = await complete('original', { content });
+    assert.deepEqual(order.deliveryEvidence, evidence, JSON.stringify(separator));
+  }
+});
+
+test('oversized JSON fences and too many candidates do not persist evidence', async () => {
+  const evidence = prReady();
+  const fence = (value) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\`\n`;
+  const valid = fence(evidence);
+  const nonDelivery = fence({ note: 'not delivery evidence' });
+  const withinLimit = await startEvidenceOrder(new MemoryStore());
+  const orderWithinLimit = await withinLimit('original', { result: nonDelivery.repeat(15), content: valid });
+  assert.deepEqual(orderWithinLimit.deliveryEvidence, evidence);
+  for (const fields of [
+    { content: fence({ ...evidence, note: 'x'.repeat(64 * 1024) }) },
+    { result: nonDelivery.repeat(16), content: valid },
+  ]) {
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const order = await complete('original', fields);
+    assert.equal(order.deliveryEvidence ?? null, null);
+  }
+
+  const complete = await startEvidenceOrder(new MemoryStore());
+  const started = performance.now();
+  const order = await complete('original', {
+    content: `\`\`\`json\u2028${'x'.repeat(1_000_000)}\u2029\`\`\`\n${valid}`,
+  });
+  assert.equal(order.deliveryEvidence ?? null, null);
+  assert.ok(performance.now() - started < 1500, 'long malformed block must be rejected promptly');
+});
+
 test('original and append callbacks do not persist PR evidence for unsuccessful or invalid receipts', async () => {
   const evidence = prReady();
   for (const invalid of [
@@ -246,6 +311,8 @@ test('original and append callbacks do not persist PR evidence for unsuccessful 
     { status: 'timed_out' }, { role: 'system' }, { timedOut: true },
     { error: 'execution error' }, { executionError: 'execution error' },
     { result: `${'long reply\n'.repeat(250)}[WORK_ORDER_BLOCKED]` },
+    { result: `${'long reply\n'.repeat(250)}[work_order_blocked]` },
+    { content: 'Implementation notes\n[Work_Order_Blocked]' },
     { deliveryEvidence: { ...evidence, headSha: 'bad-sha' } },
   ]) {
     const store = new MemoryStore();

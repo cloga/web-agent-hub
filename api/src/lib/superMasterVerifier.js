@@ -21,6 +21,7 @@ const {
   pendingAppendEvidence,
 } = require('./workOrders');
 const { evaluateTrustedCriticEvidenceReuse, isEligibleIsolatedBottleneckBlockedDelivery } = require('./criticAcceptance');
+const { WORK_ORDER_BLOCKED_RE } = require('./workOrderDeliveryEvidence');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
@@ -58,7 +59,7 @@ function normalizePrReadyEvidence(workOrder) {
     ? structured.checkRuns
     : (Array.isArray(structured.checks) ? structured.checks : []);
   const requiredChecks = Array.isArray(structured.requiredChecks)
-    ? structured.requiredChecks.map((name) => String(name || '').trim()).filter(Boolean)
+    ? structured.requiredChecks.filter((name) => typeof name === 'string').map((name) => name.trim()).filter(Boolean)
     : [];
   return {
     state: String(structured.state || structured.status || '').trim().toLowerCase(),
@@ -200,7 +201,7 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
     const reportedSha = check?.headSha || check?.head_sha || check?.commitSha;
     const checkSha = typeof reportedSha === 'string' && reportedSha.length === 40 ? normalizeFullSha(reportedSha) : '';
     return checkSha && checkSha === prReady?.headSha
-      && (!requiredNames.size || requiredNames.has(String(check?.name || '').trim().toLowerCase()));
+      && requiredNames.has(String(check?.name || '').trim().toLowerCase());
   });
   const failedChecks = checkRuns.filter((check) => {
     if (!check || typeof check !== 'object') return false;
@@ -244,7 +245,9 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
           blockers.push(`CI check ${name || 'unknown'} has unrecognized status ${status || 'missing'}.`);
         }
       }
-      if (checkRuns.length === 0 && structuredState !== 'in_flight' && !IN_FLIGHT_CI_STATUSES.has(structuredCiStatus)) {
+      if (!requiredNames.size) {
+        blockers.push('Unified pre-merge delivery is missing required CI check names.');
+      } else if (checkRuns.length === 0) {
         blockers.push('Unified pre-merge delivery is missing PR CI check runs for the exact head SHA.');
       }
       for (const reqName of prReady.requiredChecks) {
@@ -252,17 +255,17 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
         if (passedNames.has(key)) continue;
         if (pendingNames.has(key)) {
           unifiedPendingRequired = true;
-        } else if (structuredState !== 'in_flight' && !IN_FLIGHT_CI_STATUSES.has(structuredCiStatus)) {
+        } else {
           blockers.push(`Required CI check ${reqName} has not passed for headSha.`);
         }
       }
     }
   }
-  const inFlight = activeOrderStatus || (
-    failedChecks.length === 0
-    && !FAILED_CI_STATUSES.has(structuredCiStatus)
-    && (structuredState === 'in_flight' || IN_FLIGHT_CI_STATUSES.has(structuredCiStatus) || pendingChecks.length > 0 || unifiedPendingRequired)
+  const waitingForCi = unified ? unifiedPendingRequired : (
+    !FAILED_CI_STATUSES.has(structuredCiStatus)
+    && (structuredState === 'in_flight' || IN_FLIGHT_CI_STATUSES.has(structuredCiStatus) || pendingChecks.length > 0)
   );
+  const inFlight = activeOrderStatus || (failedChecks.length === 0 && waitingForCi);
   if (workOrder.status !== 'completed') blockers.push(`Terminal delivery is ${workOrder.status || 'unknown'}, not completed.`);
   if (FAILED_CI_STATUSES.has(structuredCiStatus)) {
     blockers.push(`Structured CI status reports ${structuredCiStatus}.`);
@@ -284,7 +287,7 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
     latestAppend?.error,
   ].filter(Boolean);
   if (deliveryErrors.length) blockers.push(`Delivery reports an error: ${deliveryErrors.join('; ').slice(0, 500)}`);
-  if (/\[WORK_ORDER_BLOCKED\]/i.test(text)) blockers.push('Delivery explicitly reports [WORK_ORDER_BLOCKED].');
+  if (WORK_ORDER_BLOCKED_RE.test(text)) blockers.push('Delivery explicitly reports [WORK_ORDER_BLOCKED].');
   const hostRestartInterrupted = isHostRestartInterruption(workOrder);
   if (hostRestartInterrupted) {
     blockers.push('Execution was interrupted by a host/worker restart and requires bounded automatic resume.');
