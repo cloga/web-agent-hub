@@ -648,13 +648,19 @@ async function releaseFollowupSuccessorReservation(store, roomId, workOrderId, s
   return workOrder;
 }
 
-async function markFollowupWakePending(store, roomId, workOrderId, { trigger = '', eventKey = '', reason = '', prMergedEvidence = null, nowMs = Date.now() } = {}) {
+async function markFollowupWakePending(store, roomId, workOrderId, {
+  trigger = '', eventKey = '', reason = '', prMergedEvidence = null, terminalOnly = false, nowMs = Date.now(),
+} = {}) {
   const nowIso = new Date(nowMs).toISOString();
   const isRecovery = RECOVERY_WAKE_TRIGGERS.has(trigger);
   const { workOrder, result } = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
     const prev = latest.followupHook;
     if (!prev || TERMINAL_FOLLOWUP_STATUSES.has(prev.status)) {
       return { abort: true, result: { triggered: false, followup: prev || null } };
+    }
+    const isTerminalHook = prev.precondition?.kind === 'terminal';
+    if (terminalOnly && (!isTerminalHook || prev.status !== FOLLOWUP_STATUSES.REGISTERED || !isOrderTerminal(latest))) {
+      return { abort: true, result: { triggered: false, followup: prev } };
     }
     if (isOrderStoppedOrSuperseded(latest)) {
       const cancelled = {
@@ -670,6 +676,10 @@ async function markFollowupWakePending(store, roomId, workOrderId, { trigger = '
     }
     if (shouldDeferToLeadTriage(latest, nowMs)) {
       return { abort: true, result: { triggered: false, deferredToTriage: true, followup: prev } };
+    }
+    // A terminal hook already woken by settlement must not be rearmed by a later verdict.
+    if (!isRecovery && isTerminalHook && (prev.wakeEventKey || prev.status === FOLLOWUP_STATUSES.ENQUEUED)) {
+      return { abort: true, result: { triggered: false, coalesced: true, followup: prev } };
     }
     const evaluated = evaluateAuthoritativeTrigger(latest, {
       ...prev,
@@ -1154,6 +1164,7 @@ module.exports = {
   normalizeRepo,
   normalizeFollowupSpec,
   hasTrustedPrMergedEvidence,
+  isOrderTerminal,
   isOrderStoppedOrSuperseded,
   shouldDeferToLeadTriage,
   evaluateAuthoritativeTrigger,

@@ -44,3 +44,5 @@ npm run verify:fast
 2. **60 秒固定有界合批窗口（`FOLLOWUP_BATCH_WINDOW_MS = 60_000`）**：`api/src/lib/workOrderFollowupBatch.js` 按 `(ownerMemberId, ownerSuperMasterSessionId, projectRepo, toolScope)` 严格隔离合批，截止时间锚定首批到达时间防止饥饿；5~6 张并发同域工单仅唤醒一次且逐项可追踪清账；真实 L3 人工边界与 `#31` 总账波次走紧急旁路零延迟。
 3. **仅自动唤醒的合规模型路由（`resolveAutoWakeModelRouting`）**：严禁修改主对话/全局/默认手动模型；低风险对账优先 `gemini-4-neon`，高风险/复杂排障优先 `gpt-6.3-astra`；严格区分 `modelsSource: 'live' | 'fallback'`（绝不信任静态回退目录）、区分 `requestedModel` 与 `confirmedModel`、尊重显式模型锁，高风险缺授权绝不静默降级而保留待核/合规改派原因。
 4. **供另单 15 分钟无模型巡检复用的入口（`detectAndRedeliverMissedFollowups`）**：不新建定时器，复用共享原单/轮次键（`originRoundKey`）、共用 3 次无进展补发上限与 30 分钟冷却（`FOLLOWUP_REDELIVERY_COOLDOWN_MS`）。
+
+Execution receipts (including the final append) and liveness reconciliation mark eligible `terminal` hooks `wake_pending` at settlement, without waiting for verification. Direct and urgent batch wakes dispatch immediately; normal batches keep the existing coalescing window. A later verdict does not rearm the same terminal hook. Read-only `review` deliveries do not start a second verifier and are not marked `verified`; `verified` and `pr_merged` follow-ups still require their own evidence.

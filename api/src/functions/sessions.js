@@ -450,6 +450,7 @@ const {
   returnVerifierRework,
   wakeTriage,
   wakeFollowup,
+  wakeTerminalFollowup,
   reconcileFollowup,
   flushFollowupBatches,
   detectMissedFollowups,
@@ -2312,15 +2313,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           woResult.completedAppendIndex || 1,
         ).catch(() => {});
       }
-      if (
-        updatedWo.dispatchedBySuperMasterSessionId
-        && updatedWo.status !== WORK_ORDER_NODE_STATUSES.RUNNING
-      ) {
-        await triggerSuperMasterWorkOrderVerification(store, session.workOrderRoomId, updatedWo, {
-          completedAppend: woResult && woResult.completedAppend ? woResult.completedAppend : null,
-          completedAppendIndex: (woResult && woResult.completedAppendIndex) || 0,
-        });
-      }
+      await settleWorkOrderFollowupAndVerification(store, session.workOrderRoomId, updatedWo);
     }
   }
 
@@ -3920,6 +3913,20 @@ function isHostOfflineBeyondGrace(hostRecord, startedAt, nowMs, graceMs) {
   return Number.isFinite(startedMs) && (nowMs - startedMs) >= graceMs;
 }
 
+async function settleWorkOrderFollowupAndVerification(store, roomId, order, nowMs = Date.now()) {
+  let updated = order;
+  try {
+    if (order.dispatchedBySuperMasterSessionId && order.status !== WORK_ORDER_NODE_STATUSES.RUNNING) {
+      const verification = await triggerSuperMasterWorkOrderVerification(store, roomId, order);
+      if (verification?.workOrder) updated = verification.workOrder;
+    }
+  } finally {
+    // Let synchronous failure routing claim triage before attempting a terminal wake.
+    updated = await wakeTerminalFollowup(store, updated, nowMs);
+  }
+  return updated;
+}
+
 // Reconcile running WorkOrder nodes purely on host liveness (heartbeat offline grace).
 // Never enforce a fixed wall-clock execution deadline or auto-cancel active tasks.
 async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date.now(), options = {}) {
@@ -4012,10 +4019,7 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   if (result.shouldPostSummary) {
     await postWorkOrderSummaryToRoom(store, roomId, updated).catch(() => {});
   }
-  if (updated.dispatchedBySuperMasterSessionId && updated.status !== 'running') {
-    await triggerSuperMasterWorkOrderVerification(store, roomId, updated);
-  }
-  return updated;
+  return settleWorkOrderFollowupAndVerification(store, roomId, updated, nowMs);
 }
 
 const reconcileWorkOrderTimeout = reconcileWorkOrderLiveness;

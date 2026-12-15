@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { createHash } = require('node:crypto');
+const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -2121,6 +2122,121 @@ test('an unreadable terminal receipt does not prevent reconciliation in another 
   await sessions.reconcileAllExpiredRoomBatches(f.store, Date.now() + 30 * 60000);
   assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).appends[0].status, 'running');
   assert.equal((await f.store.getWorkOrder(another.sessionId, 'wo_other')).status, 'offline');
+});
+
+test('terminal settlement wakes the registered follow-up once without weakening verification', async (t) => {
+  for (const scenario of [
+    { name: 'DSH main receipt and later verdict', adapter: 'dsh', kind: 'terminal', wake: 'enqueued', verify: true },
+    { name: 'Copilot append receipt', append: true, kind: 'terminal', wakeOnTerminal: true, wake: 'wake_pending' },
+    { name: 'readonly review liveness timeout', review: true, timeout: true, kind: 'terminal', wake: 'enqueued' },
+    { name: 'liveness timeout deferred to lead triage', timeout: true, kind: 'terminal', wake: 'registered' },
+    { name: 'verified gate', kind: 'verified', wake: 'registered' },
+    { name: 'merged gate', kind: 'pr_merged', wake: 'registered' },
+    { name: 'readonly review', review: true, kind: 'terminal', wake: 'enqueued' },
+    { name: 'urgent batched readonly review', review: true, urgent: true, kind: 'terminal', wakeOnTerminal: true, wake: 'enqueued' },
+    { name: 'readonly review with verified gate', review: true, kind: 'verified', wake: 'registered' },
+    { name: 'write-capable review still requires verification', taskType: 'review', kind: 'verified', wake: 'registered' },
+  ]) {
+    await t.test(scenario.name, async (t) => {
+      const f = await fixture(t, scenario.adapter);
+      const { roomId, workOrderId } = f.workOrder;
+      const load = () => f.store.getWorkOrder(roomId, workOrderId);
+      const turnId = 't_terminal';
+      await f.store.saveSuperMasterPolicy('owner', { parallelVerification: true, verificationMode: 'strict' });
+      if (scenario.urgent) {
+        await f.store.upsertHost({ hostId: f.smSession.hostId, models: ['gpt-6.3-astra'], modelsSource: 'live' });
+      }
+      await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: roomId, workOrderId });
+      await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({
+        patch: {
+          taskType: scenario.review ? '' : (scenario.taskType || 'implementation'),
+          configSnapshot: {
+            ...order.configSnapshot,
+            ...(scenario.review ? { taskType: 'review', executionMode: 'readonly' } : {}),
+          },
+          status: 'running',
+          verificationStatus: 'pending_delivery',
+          nodes: { worker: {
+            ...order.nodes.worker, turnId, status: scenario.append ? 'completed' : 'running',
+            ...(scenario.timeout ? { backgroundWait: { deadlineAt: new Date(0).toISOString() } } : {}),
+          } },
+          ...(scenario.urgent ? { automationMeta: { kind: 'ledger_wave' } } : {}),
+          ...(scenario.append ? { appends: [{
+            appendId: 'app_terminal', turnId, status: 'running', targetHostId: 'worker',
+            execSessionId: f.execution.sessionId,
+          }] } : {}),
+        },
+      }));
+      const registration = await registerWorkOrderFollowup(f.store, roomId, workOrderId, {
+        precondition: { kind: scenario.kind, ...(scenario.kind === 'pr_merged' ? { prNumber: 123 } : {}) },
+        wakeOnTerminal: scenario.wakeOnTerminal,
+        nextGoal: 'Read the delivery result and decide the next action.',
+        ownerMemberId: 'owner',
+      });
+      assert.equal(registration.followup.status, 'registered');
+
+      const settle = async () => {
+        if (scenario.timeout) {
+          await sessions.reconcileWorkOrderLiveness(f.store, roomId, await load(), Date.now(), { hostMap: new Map() });
+        } else {
+          const response = await sessions.handleAppendMessage(request({
+            headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+            params: { sessionId: f.execution.sessionId },
+            body: { role: 'assistant', messageId: 'terminal_receipt', turnId, status: 'completed', content: EVIDENCE },
+          }));
+          assert.equal(response.status, 201);
+        }
+      };
+      await settle();
+      const order = await load();
+      const verifyTurns = () => f.network.filter(({ envelope }) =>
+        envelope.type === 'turn.start' && envelope.sessionId.startsWith('sm_verify_'));
+      const followupTurns = () => f.network.filter(({ envelope }) =>
+        envelope.type === 'turn.start' && envelope.turnId.startsWith('t_followup_'));
+      assert.equal(order.status, scenario.timeout ? 'timed_out' : 'completed');
+      if (scenario.timeout && !scenario.review) assert.equal(order.verificationStatus, 'needs_lead_triage');
+      if (!scenario.timeout && !scenario.review) {
+        assert.equal(order.verificationStatus, 'verifying');
+        assert.equal(verifyTurns().length, 1);
+      }
+      if (scenario.review) {
+        assert.equal(verifyTurns().length, 0, 'A readonly review must not be independently reviewed again');
+        assert.equal(order.verificationStatus, '', 'Delivery is completed without recording an acceptance verdict');
+      }
+      assert.equal(order.followupHook.status, scenario.wake);
+      assert.equal(followupTurns().length, scenario.wake === 'enqueued' ? 1 : 0);
+      assert.equal(order.followupHook.auditTrail.filter(({ state }) => state === 'wake_pending').length,
+        scenario.wake === 'registered' ? 0 : 1);
+      if (scenario.timeout) assert.equal(order.followupHook.preconditionSatisfied, false);
+
+      await settle();
+      assert.deepEqual((await load()).followupHook, order.followupHook, 'Receipt replay must not rearm the hook');
+      assert.equal(followupTurns().length, scenario.wake === 'enqueued' ? 1 : 0);
+      if (scenario.verify) {
+        const [turn] = verifyTurns();
+        const verifierSession = await f.store.getSession(turn.envelope.sessionId);
+        const verdict = await f.verify({ verifierSession, triggerMessageId: turn.envelope.payload.sourceMessageId });
+        assert.equal(verdict.jsonBody.verdict, 'verified');
+        assert.deepEqual((await load()).followupHook, order.followupHook, 'A later verdict must not rearm the terminal hook');
+        assert.equal(followupTurns().length, 1);
+      }
+    });
+  }
+});
+
+test('reconciliation does not redispatch verification for a previously completed readonly review', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: true });
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({
+    patch: { taskType: 'review', configSnapshot: { ...order.configSnapshot, executionMode: 'readonly' } },
+  }));
+  await sessions.reconcileAllExpiredRoomBatches(f.store);
+  const order = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(order.status, 'completed');
+  assert.equal(order.verificationStatus, '');
+  assert.ok(!order.verifierSessionId);
+  assert.ok(!f.network.some(({ envelope }) => envelope.type === 'turn.start'));
 });
 
 test('a successful new requirement stays pending acceptance while other nodes finish independently', async (t) => {
