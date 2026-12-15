@@ -7,7 +7,7 @@ import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.m
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.88';
+export const RUNTIME_VERSION = '0.2.89';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -897,8 +897,10 @@ export function createCordisRunner(ctx) {
           } else if (event.type === 'tool/result') {
             const message = event.data?.message;
             const failed = message?.isError === true || Boolean(event.data?.error);
+            const callId = [message?.toolCallId, message?.source?.callId, message?.callId]
+              .find((v) => typeof v === 'string' && v.trim());
             onTool(failed ? '工具执行失败，正在调整方案…' : '工具执行完成，正在分析结果…', {
-              id: message?.callId, phase: 'finish', at: event.time, success: failed ? false : message ? true : undefined,
+              id: callId, phase: 'finish', at: event.time, success: failed ? false : message ? true : undefined,
             });
             if (typeof onDeliveryLifecycle === 'function' && event.data?.deliveryLifecycle && typeof event.data.deliveryLifecycle === 'object') {
               onDeliveryLifecycle(event.data.deliveryLifecycle);

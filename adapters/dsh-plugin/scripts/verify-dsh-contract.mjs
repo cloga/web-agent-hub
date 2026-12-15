@@ -41,5 +41,10 @@ assert.equal(msg.role, 'user');
 assert.deepEqual(msg.source, { kind: 'user' });
 assert.deepEqual(msg.content, [{ type: 'text', text: 'hello' }]);
 assert.ok(typeof msg.id === 'string' && msg.id.length > 0);
+assert.match(
+  String(baseline.contract?.events?.['session/event'] || ''),
+  /\btoolCallId\b/,
+  'dsh-baseline.json session/event contract must document ToolResultMessage.toolCallId',
+);
 
 console.log(`[dsh-web-agent-hub] verified DSH contract against baseline ${baseline.releaseTag}.`);
