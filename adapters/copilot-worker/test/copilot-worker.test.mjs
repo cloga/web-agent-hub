@@ -2434,6 +2434,11 @@ test('Copilot bridge pushes IPC snapshots during workspace preparation, executio
   assert.doesNotThrow(() => bridge._notifyActiveSessions());
 });
 
+function nextWorkerManifest(manifest) {
+  const [major, minor, patch] = manifest.version.split('.').map(Number);
+  return { ...manifest, version: `${major}.${minor}.${patch + 1}` };
+}
+
 test('supervisor (HTTP mode): by-turn drain spawns new worker immediately while old busy worker drains in-flight turns', async () => {
   const { buildCopilotWorkerRelease } = await import('../scripts/build-release.mjs');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-sup-drain-'));
@@ -2454,7 +2459,7 @@ test('supervisor (HTTP mode): by-turn drain spawns new worker immediately while 
     fetchImpl: async (url) => {
       const u = String(url);
       if (u.includes('/manifest.json')) {
-        return { ok: true, status: 200, json: async () => ({ ...manifest, version: '0.2.99' }) };
+        return { ok: true, status: 200, json: async () => nextWorkerManifest(manifest) };
       }
       if (u.includes('/bundle.bin')) {
         return { ok: true, status: 200, arrayBuffer: async () => bundleBuf };
@@ -2548,7 +2553,7 @@ test('supervisor (HTTP mode): releases finished draining sessions individually w
     fetchImpl: async (url) => {
       const u = String(url);
       if (u.includes('/manifest.json')) {
-        return { ok: true, status: 200, json: async () => ({ ...manifest, version: '0.2.99' }) };
+        return { ok: true, status: 200, json: async () => nextWorkerManifest(manifest) };
       }
       if (u.includes('/bundle.bin')) {
         return { ok: true, status: 200, arrayBuffer: async () => bundleBuf };
@@ -2842,7 +2847,7 @@ test('supervisor only falls back to fresh current-child snapshots for connected 
         logger: { info() {}, warn(msg) { logs.push(msg); }, error() {} },
         fetchImpl: async (url) => {
           if (String(url).includes('manifest.json')) {
-            return { ok: true, json: async () => ({ ...manifest, version: '0.2.99' }) };
+            return { ok: true, json: async () => nextWorkerManifest(manifest) };
           }
           if (scenario === 'expires-during-download') supervisor.activeSessionsSnapshot.status.at = Date.now() - 60000;
           return { ok: true, arrayBuffer: async () => bundleBuf };
