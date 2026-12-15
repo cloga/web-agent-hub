@@ -5457,13 +5457,18 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
   // Replay only frozen turn/session identifiers after a crash; the durable queue is idempotent by turnId.
   for (const node of Object.values(order.nodes || {})) {
     if (node.status !== 'running' || !node.execSessionId || !node.turnId) continue;
-    const authorizeDispatch = order.continuationOf ? async () => {
+    const authorizeDispatch = order.continuationOf ? async ({ confirmLease = false } = {}) => {
       const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
       if (!await canAccessContinuation(store, member, order.continuationOf, order.pivotRoot,
         { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order)) return false;
       if (hostRestart) {
-        const source = await store.getWorkOrder(order.continuationOf.roomId, order.continuationOf.workOrderId);
-        return isHostRestartContinuationAuthorized(source, meta, recoveryLease, order);
+        const { roomId, workOrderId } = order.continuationOf;
+        const ownsLease = (source) => isHostRestartContinuationAuthorized(source, meta, recoveryLease, order);
+        if (!confirmLease) return ownsLease(await store.getWorkOrder(roomId, workOrderId));
+        // Confirm on the same row that stop updates, without changing the lease or reservation.
+        const { result } = await store.mutateWorkOrder(roomId, workOrderId, (source) =>
+          ownsLease(source) ? { patch: {}, result: true } : { abort: true });
+        return result === true;
       }
       return meta?.kind !== LEAD_TRIAGE_CONTINUATION || leadContinuationAuthorized(store, meta, node.hostId, order);
     } : undefined;
@@ -5495,7 +5500,11 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
         workspaceKey: member.workspaceKey, approvalPolicy: member.approvalPolicy, systemPromptHint: member.systemPromptHint,
       },
     }, { sessionId: node.execSessionId, turnId: node.turnId, hostId: node.hostId, sessionGroup: sessionGroup(node.execSessionId) }),
-    { requireDurability: true, authorizeDispatch, ...(hostRestart ? { authorizeTransport: authorizeDispatch } : {}) });
+    {
+      requireDurability: true,
+      authorizeDispatch,
+      ...(hostRestart && authorizeDispatch ? { authorizeTransport: () => authorizeDispatch({ confirmLease: true }) } : {}),
+    });
     if (authorizeDispatch && delivered.reason === 'already_delivered') return revoked();
   }
   const marked = await store.mutateWorkOrder(order.roomId, order.workOrderId, () => ({

@@ -43,10 +43,12 @@ orchestrator, new table, and generic failure-to-alert fallback are out of scope.
 **2026-12-15 — Host restart reassignment (Path B).** Register an active
 follow-up on the replacement through the normal `nextGoal` / `dedupeKey`
 contract. The same source recovery lease must still own the reservation, the
-realtime send, and the archive mutation. Stopping the source revokes that
-lease; a polling host may only claim the initial turn after the source records
-the exact replacement. `api/test/super-master-verifier.test.js` exercises
-real creation and deterministic stop races at enqueue, routing, and archival.
+realtime send, and the archive mutation. Immediately before publishing, an
+ETag-conditional write confirms the lease on the source row. If a stop has
+already committed, the stale snapshot cannot authorize the send. A polling
+host may only claim the initial turn after the source records the exact
+replacement. `api/test/super-master-verifier.test.js` exercises real creation
+and deterministic stop races at enqueue, routing, lease confirmation, and archival.
 
 ## Appends after acceptance
 

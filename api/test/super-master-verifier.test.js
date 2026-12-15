@@ -445,6 +445,39 @@ for (const [adapterType, boundary] of [['copilot-cli', 'enqueue'], ['dsh', 'tran
   });
 }
 
+test('Path B: stop invalidates the source snapshot already read for transport confirmation', async (t) => {
+  const f = await hostRestartPathB(t, 'copilot-cli');
+  const routing = require('../src/lib/authRouting');
+  const prepare = routing.prepareHostEnvelope;
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  let routed = false, stopped = false;
+  t.mock.method(routing, 'prepareHostEnvelope', async (store, hostId, envelope) => {
+    const prepared = await prepare(store, hostId, envelope);
+    if (hostId === 'reviewer' && envelope.type === 'turn.start') routed = true;
+    return prepared;
+  });
+  t.mock.method(f.store, 'mutateWorkOrder', (roomId, workOrderId, mutator, options) =>
+    mutate(roomId, workOrderId, async (snapshot) => {
+      const outcome = await mutator(snapshot);
+      if (routed && !stopped && roomId === f.source.roomId && workOrderId === f.source.workOrderId) {
+        assert.ok(snapshot.triageWakeLeaseToken);
+        assert.ok(snapshot.continuationReservation);
+        stopped = true;
+        assert.equal((await f.stop()).status, 200);
+      }
+      return outcome;
+    }, options));
+
+  const { workOrder } = await f.recover();
+  assert.equal(f.network.filter(({ envelope }) => envelope.type === 'turn.start').length, 0);
+  assert.equal(stopped, true, 'Stop must commit after the transport confirmation has read the live lease');
+  assert.equal((await f.store.listPendingTurns('reviewer')).length, 0);
+  assert.equal(workOrder.verificationStatus, 'stopped');
+  assert.equal(workOrder.triageWakeLeaseToken, '');
+  assert.equal(workOrder.continuationReservation, null);
+  assert.equal(Boolean(workOrder.supersededBy || workOrder.archivedAt), false);
+});
+
 test('Path B: a stop after transport starts still prevents source archival', async (t) => {
   const f = await hostRestartPathB(t, 'copilot-cli');
   const send = globalThis.fetch;
